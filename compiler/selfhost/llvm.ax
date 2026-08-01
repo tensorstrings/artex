@@ -17,7 +17,7 @@ use parse::{elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, s
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, run_program, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
 use verify::{bind_err, parse_sentinel_err, parse_unit, spec_render, unbound_err}
-use resolve::{resolve_err, cx_mods, cx_src}
+use resolve::{resolve_err, cx_back, cx_demangle, cx_locs, cx_src}
 use typeck::{tc_err, tc_ok}
 use grade::{gd_err, gd_ok}
 use lia::{fail_nsites, lt}
@@ -3553,20 +3553,25 @@ fn diag_render(msg: Str, path: Str, msrc: Str, off: i64) -> Str {
 }
 fn dg_mod_file(root: Str, m: Str) -> Str { "${root}${m}.ax" }
 
-// map a unit-source byte offset to its module: the assembled unit is each module's src + "\n"
-// in dep_modules_of order (deps first, the ENTRY file last — its path is the one the user
-// typed). Offsets past the end clamp into the last module. Returns [path, msrc, local-off] —
-// the SHARED location record both the human renderer and the --json emitter consume (rung 3).
-fn dg_pos_locate(mods: Dyn, i: i64, root: Str, file: Str, off: i64) -> Dyn {
-    let msrc = get(get(mods, i), 1)
-    let seg = len(msrc) + 1
-    if off < seg || i + 1 >= len(mods) {
-        let path = if i + 1 >= len(mods) { file } else { dg_mod_file(root, get(get(mods, i), 0)) }
-        push(push(push(list(), path), msrc), if off < seg { off } else { len(msrc) })
-    } else { dg_pos_locate(mods, i + 1, root, file, off - seg) }
+// map a unit-source byte offset to its module: the assembled unit is each module's
+// (coexistence-rewritten) src + "\n" in dep_modules_of order (deps first, the ENTRY file
+// last — its path is the one the user typed). Offsets past the end clamp into the last
+// module. `locs` are resolve.ax::cx_locs records [name, ORIGINAL src, rewritten-len,
+// byte-splices]: the walk segments by REWRITTEN lengths (the assembly's real layout), then
+// BACK-MAPS the local offset through the splices (cx_back) so line/col/excerpt/caret all
+// point at the USER's source (ADR-0122 slice 5 — positions never show the mangle). Returns
+// [path, msrc, local-off] — the SHARED location record both the human renderer and the
+// --json emitter consume (rung 3).
+fn dg_pos_locate(locs: Dyn, i: i64, root: Str, file: Str, off: i64) -> Dyn {
+    let l = get(locs, i)
+    let seg = get(l, 2) + 1
+    if off < seg || i + 1 >= len(locs) {
+        let path = if i + 1 >= len(locs) { file } else { dg_mod_file(root, get(l, 0)) }
+        push(push(push(list(), path), get(l, 1)), cx_back(get(l, 3), 0, if off < seg { off } else { get(l, 2) }, 0))
+    } else { dg_pos_locate(locs, i + 1, root, file, off - seg) }
 }
-fn dg_pos_render(msg: Str, mods: Dyn, i: i64, root: Str, file: Str, off: i64) -> Str {
-    let loc = dg_pos_locate(mods, i, root, file, off)
+fn dg_pos_render(msg: Str, locs: Dyn, i: i64, root: Str, file: Str, off: i64) -> Str {
+    let loc = dg_pos_locate(locs, i, root, file, off)
     diag_render(msg, get(loc, 0), get(loc, 1), get(loc, 2))
 }
 
@@ -3690,14 +3695,17 @@ fn dg_format_plain(file: Str, src: Str, e: Str) -> Str {
         let ps = lex_pos(src)
         let idx = dg_idx(e)
         let off = if idx < len(ps) { get(ps, idx) } else { len(src) }
-        // the REWRITTEN pairs (ADR-0122): `src` is the coexistence-resolved assembly, so the
-        // per-module byte lengths must come from the same rewrite to locate offsets correctly.
-        let mods = cx_mods(dep_modules_of(dir_of(file), entry_stem(file)))
-        dg_pos_render(dg_headline(e), mods, 0, entry_root(dir_of(file), entry_stem(file)), file, off)
+        // cx_locs (ADR-0122): `src` is the coexistence-resolved assembly — segment by the
+        // rewritten lengths, then back-map to USER-source offsets (dg_pos_locate).
+        let locs = cx_locs(dep_modules_of(dir_of(file), entry_stem(file)))
+        dg_pos_render(dg_headline(e), locs, 0, entry_root(dir_of(file), entry_stem(file)), file, off)
     } else if dg_is_mpos(e) { dg_mpos_render(file, e) }
     else { "error: ${dg_module_note(file, e)}" }
 }
-fn dg_format(file: Str, src: Str, e: Str) -> Str { dg_coded(dg_code(e), dg_format_plain(file, src, e)) }
+// every rendered diagnostic DEMANGLES first (ADR-0122 slice 5): a coexistence mangle in the
+// message (`std__list__fold`) reads as its surface name + module (`fold` (in `std/list`)).
+fn dg_demangle(file: Str, e: Str) -> Str { cx_demangle(dep_modules_of(dir_of(file), entry_stem(file)), e) }
+fn dg_format(file: Str, src: Str, e: Str) -> Str { let e2 = dg_demangle(file, e)  dg_coded(dg_code(e2), dg_format_plain(file, src, e2)) }
 
 // ─── `ax check --json` (rung 3, artex-y0yw.14): the same diagnostic, machine-shaped ─────────
 // One JSON object per diagnostic, newline-delimited on stdout, replacing the human rendering:
@@ -3755,12 +3763,13 @@ fn dg_locate(file: Str, src: Str, e: Str) -> Dyn {
         let ps = lex_pos(src)
         let idx = dg_idx(e)
         let off = if idx < len(ps) { get(ps, idx) } else { len(src) }
-        let mods = cx_mods(dep_modules_of(dir_of(file), entry_stem(file)))   // rewritten pairs (ADR-0122, cf. dg_format_plain)
-        push(dg_pos_locate(mods, 0, entry_root(dir_of(file), entry_stem(file)), file, off), dg_headline(e))
+        let locs = cx_locs(dep_modules_of(dir_of(file), entry_stem(file)))   // cx location records (ADR-0122, cf. dg_pos_locate)
+        push(dg_pos_locate(locs, 0, entry_root(dir_of(file), entry_stem(file)), file, off), dg_headline(e))
     } else if dg_is_mpos(e) { push(dg_mpos_locate(file, e), dg_mpos_msg(e)) }
     else { push(push(push(push(list(), file), ""), 0 - 1), e) }
 }
-fn dg_json(file: Str, src: Str, e: Str) -> Str {
+fn dg_json(file: Str, src: Str, e0: Str) -> Str {
+    let e = dg_demangle(file, e0)   // surface names in the wire fields too (ADR-0122 slice 5)
     let loc = dg_locate(file, src, e)
     let msrc = get(loc, 1)
     let off = get(loc, 2)
