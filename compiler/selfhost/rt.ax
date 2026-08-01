@@ -25,6 +25,11 @@
 // the containers, growing this module until runtime.c shrinks to the ~50-line runtime_min.c.
 
 // ─── strings: readers ──────────────────────────────────────────────────────────────────────────
+// len(h): the cell's len field @8 as a fixnum — Str byte length, List/Map element count (all three
+// share the { tag@0; len@8 } prefix). The last value-model primitive off C (ADR-0124; the ypp.6
+// port that never shipped — runtime.c's one-liner, now here).
+fn ax_len(h: i64) -> i64 { tag(load64(h, 8)) }
+
 // ord(s): the first byte as a fixnum, or 0 for the empty string.
 fn ax_ord(p: i64) -> i64 {
     if tag(load64(p, 8)) { load8(load64(p, 16), 0) } else { 0 }
@@ -517,9 +522,9 @@ fn ax_closure_cap(h: i64, i: i64) -> i64 {
 // print as 1/0), Str -> itself, List -> "[a, b]", Map -> "{N keys}", Enum -> "V" / "V(a, b)";
 // closures and other cells are abbreviated. ax_display appends the println newline: emitted
 // `print(x)` lowers to ax_print(ax_display(x)), and the `@main` wrapper displays a non-fixnum
-// main result. NO STRING LITERALS in this module — a literal lowers to @ax_str_new (the C
-// raw-ABI constructor), and rt.ll must stay SELF-CONTAINED (intrinsics + malloc only): the GC
-// harness links gc.c + rt.ll with no C runtime at all. Constants are byte-packed via ax_spack.
+// main result. NO STRING LITERALS in this module — a literal lowers to @ax_str_new (the raw-ABI
+// constructor defined right here), and rt.ll must stay SELF-CONTAINED (intrinsics + libc only):
+// a GC link is gc.ll + rt.ll with no other runtime. Constants are byte-packed via ax_spack.
 fn ax_sb_go(buf: i64, p: i64, i: i64, n: i64) -> i64 {
     if i < n { let s = store8(buf, i, p % 256)  ax_sb_go(buf, p / 256, i + 1, n) } else { 0 }
 }
@@ -631,6 +636,31 @@ fn ax_fstr(v: i64) -> i64 {
         }
     } else { ax_spack(110 + 256 * (97 + 256 * 110), 3) }                                     // "nan"
 }
+// ─── float PARSING off C (ADR-0124): the strtod floor ────────────────────────────────────────────
+// fval(s)/str_to_f64_bits(s) keep the exact C shape — len-copy + NUL (ax_cstr), `strtod(nm, 0)`
+// (null endptr: garbage-suffix acceptance, "inf"/hex-float forms, everything libc accepts — the
+// user surface must not drift), then free. The libc call rides @ax_strtod_bits, a hand-IR bridge
+// defined in this same emitted module (ll_lib_floor_defs): cstr in, the double's RAW BITS out —
+// Artex fns can't return a double, so the bits cross as an i64 word.
+// fval: box the parsed double as a Float cell { tag@0 = 6; f64 bits@8 } (runtime.c flt_make).
+fn ax_fval(s: i64) -> i64 {
+    let cs = ax_cstr(s)
+    let bits = ax_strtod_bits(cs)
+    mem_free(cs)
+    let cell = mem_alloc(16)
+    store64(cell, 0, untag(6))                     // tag = T_FLOAT
+    store64(cell, 8, bits)                         // the f64 bits, verbatim
+    cell
+}
+// str_to_f64_bits: eval.ax's raw f64-bits model — the bits as a tagged fixnum (the documented
+// 63-bit round-trip caveat is inherent to the bit-model, exactly as the C FIX(bits) had it).
+fn ax_str_to_f64_bits(s: i64) -> i64 {
+    let cs = ax_cstr(s)
+    let bits = ax_strtod_bits(cs)
+    mem_free(cs)
+    tag(bits)
+}
+
 fn ax_rd_items(p: i64, off: i64, i: i64, n: i64, acc: i64) -> i64 {
     if i < n {
         let a2 = ax_concat(acc, ax_render(load64(p, off + i * 8)))
@@ -736,6 +766,18 @@ fn ax_write_file(path: i64, contents: i64) -> i64 {
     }
 }
 
+// argv(i) off C (ADR-0124): Artex has no module globals, so the argc/argv cells (@g_argc/@g_argv)
+// live in the EMITTED PROGRAM module beside @main (ll_entry_defs), where @ax_set_args stores them;
+// this side reads through the @ax_args_n/@ax_args_p accessor externs (the ax_gcs pattern). Out of
+// range -> the empty string; in range -> a fresh Str from the NUL-terminated argv[i] (strlen).
+fn ax_argv(i: i64) -> i64 {
+    if i < 0 { ax_str_alloc(0) }
+    else if i < tag(ax_args_n()) {
+        let p = load64(ax_args_p(), i * 8)                 // argv[i], a raw char*
+        ax_str_new(p, untag(sys_strlen(p)))
+    } else { ax_str_alloc(0) }
+}
+
 // ─── the JIT floor (ADR-0100 rung 1, artex-wk0.10): runtime loading of a compiled shared object.
 // Both return RAW values (a handle / fn address, 0 = failure), like the raw fds above — the
 // consumers are sys-level (dlsym takes the raw handle; call3 invokes the raw address). A loaded
@@ -790,24 +832,27 @@ fn ax_read_n(fd: i64, n: i64) -> i64 {
     if n < 1 { ax_str_alloc(0) } else { ax_read_n_go(fd, ax_str_alloc(n), 0, n) }
 }
 
-// ─── GC registry + mark-sweep (puxf.4/4b, ADR-0067 §5-6 / ADR-0068 §5d; artex-zyqi) ────────────────
+// ─── GC registry + mark-sweep (puxf.4/4b, ADR-0067 §5-6 / ADR-0068 §5d; artex-zyqi; ADR-0124) ──────
 // The mark-sweep collector's registry and tag-directed walk — ported off gc.c over the systems
-// layer. gc.c keeps only what can't be Artex: the interposed malloc/free/realloc (the interposition
-// point), the HEADER back-pointer protocol (each tracked cell's word[-1] holds its raw registry
-// index, so free/realloc reach their entry in O(1) — the artex-zyqi cut that retired the
-// per-allocation hash), the allocation-threshold trigger (getenv), the conservative machine-stack
-// scan (glibc, §5d debt), and the address-sorted snapshot the mark walk's ptr->entry lookup
-// binary-searches (ax_gc_snapb/ax_gc_snapfind — built once per collect; the walk allocates
-// nothing, so the registry cannot move under it). State is a single heap struct, untracked-
-// allocated and persisted by C in ax_gcs/ax_gcs_set:
-//   GcState @ ax_gcs(): reg@0 reg_len@8 reg_cap@16 (24/32/40 unused, the retired hash) freed@48 gc_in@56 since@64
+// layer. The rest of the collector is Artex too now (selfhost/gc.ax -> gc.ll, ADR-0124): the
+// interposed malloc/free/realloc, the HEADER back-pointer protocol (each tracked cell's word[-1]
+// holds its raw registry index, so free/realloc reach their entry in O(1) — the artex-zyqi cut
+// that retired the per-allocation hash), the allocation-threshold trigger, the conservative
+// machine-stack scan (glibc, §5d debt), and the address-sorted snapshot the mark walk's ptr->entry
+// lookup binary-searches (ax_gc_snapb/ax_gc_snapfind, gc.ax — built once per collect; the walk
+// allocates nothing, so the registry cannot move under it). State is a single heap struct,
+// untracked-allocated and persisted through gc.ll's ax_gcs/ax_gcs_set cell. rt.ax OWNS the layout
+// (the single owner ends the cross-file lockstep hazard):
+//   GcState @ ax_gcs(): reg@0 reg_len@8 reg_cap@16 snap@24 snap_cap@32 snap_len@40 (the retired-
+//   hash slots, now gc.ax's snapshot) freed@48 gc_in@56 since@64 stack_top@72 thr_base@80 (base+1;
+//   0 = uninitialized) threshold@88 — 96 bytes; slots 24..40 and 72..88 are gc.ax's (ADR-0124).
 //   entry i @ reg + i*24: p@0  n@8 (bytes)  mark@16
 // Every struct/entry field is a RAW word (store64 stores verbatim, load64 reads verbatim); tag/untag
 // is confined to where a field feeds the tagged `<`/`if` idioms. Storage grows via ax_raw_alloc/realloc
 // — the UNtracked allocator (bypasses the interposed malloc, so the registry never registers itself).
-// The whole section emits unconditionally but is DEAD unless gc.c's interposed allocator drives it: in
-// a non-GC binary ax_gcs() is null and nothing here is reached. Loops are recursion; depth is bounded
-// by registry size, which the threshold keeps small.
+// The whole section emits unconditionally but is DEAD unless gc.ll's interposed allocator drives it: in
+// a non-GC binary ax_gcs() is null (the weak floor in this module's tail) and nothing here is reached.
+// Loops are recursion; depth is bounded by registry size, which the threshold keeps small.
 
 // state-field access: f is a literal byte offset (tagged); struct slots hold RAW words.
 fn ax_gcf(st: i64, f: i64) -> i64 { tag(load64(st, f)) }                  // read a count field -> tagged
@@ -830,9 +875,9 @@ fn ax_nn(p: i64) -> i64 { if untag(0) < p { 1 } else { 0 } }
 // `if a - b` inverts on raw operands — raw 0 reads as true — so tag both first to restore the idiom.)
 fn ax_ptreq(a: i64, b: i64) -> i64 { if tag(a) - tag(b) { 0 } else { 1 } }
 
-// lazily create the zeroed state (+ initial reg) and persist its pointer in C; return it.
+// lazily create the zeroed state (+ initial reg) and persist its pointer in the floor cell; return it.
 fn ax_gc_state_new() -> i64 {
-    let st = ax_raw_alloc(80)                          // 10 zeroed i64 fields
+    let st = ax_raw_alloc(96)                          // 12 zeroed i64 fields (ADR-0124 layout above)
     ax_gcs_set(st)
     let reg = ax_raw_alloc(256 * 24)                    // 256 entries
     ax_gcwp(st, 0, reg)
@@ -892,7 +937,7 @@ fn ax_gc_repoint(i: i64, q: i64, n: i64) -> i64 {
 }
 
 // ── the four mark-walk accessors, now reading the ported registry directly ──
-// ptr -> T(idx) | T(-1): a binary search of the address-sorted snapshot (gc.c) the collect
+// ptr -> T(idx) | T(-1): a binary search of the address-sorted snapshot (gc.ax) the collect
 // builds — valid exactly during mark, the only caller (artex-zyqi: the hash is retired).
 fn ax_gc_find(p: i64) -> i64 { ax_gc_snapfind(p) }
 fn ax_gc_marked(i: i64) -> i64 { if tag(ax_ent_m(ax_gcp(ax_gc_state(), 0), i)) { 1 } else { 0 } }

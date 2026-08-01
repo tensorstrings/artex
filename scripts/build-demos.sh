@@ -19,7 +19,7 @@ for f in "$root"/compiler/selfhost/demos/*.ax; do
     echo "$out" | grep -E "error|undefined" | head -3 | sed 's/^/     /'
     fail=1
   fi
-  rm -f "$stem" "$stem.ll" "$stem.rt.ll"
+  rm -f "$stem" "$stem.ll" "$stem.rt.ll" "$stem.gc.ll"
 done
 
 exit $fail

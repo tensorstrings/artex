@@ -1,0 +1,339 @@
+// selfhost/gc.ax — the collector, off C (ADR-0124; the gc.c logic, ported). Emitted by
+// `axc emit-gc` (compile_ll_gclib) into gc.ll, one module together with the hand-IR floor
+// llvm.ax::ll_gc_floor_defs appends: the three INTERPOSED allocator symbols (@malloc/@free/
+// @realloc), the @g_gcs cell, the gc_on latch, @ax_gc_default, @ax_stack_lo (llvm.frameaddress),
+// @ax_gci_spill (_setjmp) and @ax_gci_stack_top (pthread_getattr_np — glibc, the ADR-0067 §5d
+// debt). Same-module so -O2 inlines these helpers into the interposer hot path.
+//
+// RULES OF THIS MODULE (the untracked-alloc recursion trap, puxf.1):
+//   - NO string literals (a literal lowers to @ax_str_new -> the interposed malloc — recursion;
+//     emit-gc declares no @ax_str_new, so an accidental literal fails the clang parse loudly);
+//   - NO list()/dict()/mem_alloc — every allocation here is ax_raw_* (__libc_*, gc.ll hand-IR);
+//   - loops are TAIL recursion (clang -O2 TCO — gc.ll always links into -O2 products).
+//
+// STATE (rt.ax owns the layout — GcState @ ax_gcs(), 96 bytes, all slots RAW at rest):
+//   reg@0  reg_len@8  reg_cap@16  snap@24  snap_cap@32  snap_len@40  freed@48  gc_in@56
+//   since@64  stack_top@72  thr_base@80 (base+1; 0 = uninitialized)  threshold@88
+//   entry i @ reg + i*24: p@0  n@8 (bytes)  mark@16
+// The registry LOGIC (track/untrack/repoint/mark/sweep + the tag-directed walk) stays in rt.ax
+// (rt.ll), called through the cross-module declares; this module owns interposition support
+// (header validation), the threshold trigger, the snapshot, and the conservative scan.
+
+// ─── local raw-word helpers (kept local so gc.ll stays self-contained and -O2 inlines them) ──────
+// raw-pointer non-null/positive: a heap address is > 0; null is 0. Returns a tagged bool.
+fn ax_gci_nn(p: i64) -> i64 { if untag(0) < p { 1 } else { 0 } }
+// raw identity: tag both so the tagged-difference idiom applies (a bare `if a - b` inverts on raws).
+fn ax_gci_ptreq(a: i64, b: i64) -> i64 { if tag(a) - tag(b) { 0 } else { 1 } }
+
+// ─── the env floor: raw C strings from packed bytes, over the UNTRACKED allocator ────────────────
+// write `n` bytes of the base-256-packed `p` (low byte first, n <= 7) at buf+off.
+fn ax_gci_pk(buf: i64, off: i64, p: i64, n: i64) -> i64 {
+    if n < 1 { 0 } else {
+        store8(buf, off, p % 256)
+        ax_gci_pk(buf, off + 1, p / 256, n - 1)
+    }
+}
+// "AX_GC" as a fresh NUL-terminated cstr (ax_raw_alloc zeroes, so the tail byte is the NUL).
+fn ax_gci_env_gc_name() -> i64 {
+    let b = ax_raw_alloc(8)
+    ax_gci_pk(b, 0, 65 + 256 * (88 + 256 * (95 + 256 * (71 + 256 * 67))), 5)
+    b
+}
+// "AX_GC_THRESHOLD" (15 bytes, two 7-byte packs + one).
+fn ax_gci_env_thr_name() -> i64 {
+    let b = ax_raw_alloc(16)
+    ax_gci_pk(b, 0, 65 + 256 * (88 + 256 * (95 + 256 * (71 + 256 * (67 + 256 * (95 + 256 * 84))))), 7)
+    ax_gci_pk(b, 7, 72 + 256 * (82 + 256 * (69 + 256 * (83 + 256 * (72 + 256 * (79 + 256 * 76))))), 7)
+    ax_gci_pk(b, 14, 68, 1)
+    b
+}
+// decimal digits of a raw cstr from byte i (stop at the first non-digit) — the atol shape gc.c
+// leaned on, minus leading-whitespace/'+' tolerance (nobody sets " 4096"; digits and '-' only).
+fn ax_gci_dig(p: i64, i: i64, acc: i64) -> i64 {
+    let c = load8(p, i)
+    if c < 48 { acc } else if 57 < c { acc } else { ax_gci_dig(p, i + 1, acc * 10 + (c - 48)) }
+}
+fn ax_gci_atol(p: i64) -> i64 {
+    if load8(p, 0) - 45 { ax_gci_dig(p, 0, 0) } else { 0 - ax_gci_dig(p, 1, 0) }
+}
+// the runtime switch's env read (called once by gc.ll's @ax_gc_on_i latch): $AX_GC "0" -> off,
+// anything else -> on, unset -> the link default (@ax_gc_default via the hand-IR accessor).
+fn ax_gci_env_on() -> i64 {
+    let cs = ax_gci_env_gc_name()
+    let e = sys_getenv(cs)
+    ax_raw_free(cs)
+    if ax_gci_nn(e) {
+        if load8(e, 0) - 48 { 1 } else { if load8(e, 1) { 1 } else { 0 } }
+    } else { ax_gc_defval() }
+}
+// $AX_GC_THRESHOLD, else the 4MB default (the base; 0 = auto off).
+fn ax_gci_thresh_env() -> i64 {
+    let cs = ax_gci_env_thr_name()
+    let e = sys_getenv(cs)
+    ax_raw_free(cs)
+    if ax_gci_nn(e) { ax_gci_atol(e) } else { 4194304 }
+}
+
+// ─── the header back-pointer protocol (artex-zyqi): interposed free/realloc's O(1) entry lookup ──
+// the tracked registry index of raw pointer p, or -1 — validated EXACTLY: idx in range AND the
+// entry's p equals this p iff p is tracked at idx (entries are unique by p, so garbage cannot
+// fake it). Reading p[-1] is as safe as free(p) itself (glibc reads its chunk header below p).
+// A pointer whose validation fails (calloc/aligned bypass, pre-state allocation) forwards
+// verbatim to libc — the bypass tolerance the old hash-find gave, kept. Returns a TAGGED index
+// (the interposers untag; ax_gc_untrack takes it tagged as-is).
+fn ax_gci_hdr_idx(p: i64) -> i64 {
+    let st = ax_gcs()
+    if ax_gci_nn(st) {
+        let idx = tag(load64(p, 0 - 8))
+        if idx < 0 { 0 - 1 }
+        else if idx < tag(load64(st, 8)) {
+            if ax_gci_ptreq(load64(load64(st, 0), idx * 24), p) { idx } else { 0 - 1 }
+        } else { 0 - 1 }
+    } else { 0 - 1 }
+}
+
+// ─── the threshold trigger (B-step-2; artex-zyqi: ADAPTIVE) ──────────────────────────────────────
+// $AX_GC_THRESHOLD is the BASE (floor; 0 = auto off; default 4MB). After each collect the
+// effective threshold becomes max(base, 2*live): collections amortize geometrically against the
+// live set. Base/threshold live in GcState slots 80/88 (base stored +1 so a zeroed slot means
+// "uninitialized"), so they initialize at the first with-state allocation — gc.c's statics read
+// the env at the first allocation outright; getenv is constant, so the timing shift is inert.
+fn ax_gci_thr(st: i64) -> i64 {
+    let enc = tag(load64(st, 80))
+    if enc { tag(load64(st, 88)) }
+    else {
+        let b = ax_gci_thresh_env()
+        store64(st, 80, untag(b + 1))
+        store64(st, 88, untag(b))
+        b
+    }
+}
+// the interposed malloc/realloc's pre-allocation hook: accrue `n` (tagged bytes) and trigger a
+// collect past the threshold. No state -> nothing to collect; mid-collect -> no accrual (the
+// C `!g_gcs || !G_GCIN` guard, folded inside).
+fn ax_gci_maybe(n: i64) -> i64 {
+    let st = ax_gcs()
+    if ax_gci_nn(st) {
+        if tag(load64(st, 56)) { 0 }
+        else {
+            let th = ax_gci_thr(st)
+            let since = tag(load64(st, 64)) + n
+            store64(st, 64, untag(since))
+            if 0 < th { if since < th { 0 } else { ax_gc_collect_auto() } } else { 0 }
+        }
+    } else { 0 }
+}
+
+// ─── the address-sorted snapshot (artex-zyqi): the mark walk's ptr -> entry RANGE lookup ─────────
+// Own heapsort — libc qsort may allocate, and the allocator must stay quiet during a collect.
+// snap/scratch is UNtracked (slots 24/32/40; snap_cap counts ENTRIES). Valid only while a
+// collect's snapshot is current — the walk allocates nothing, so the registry cannot move under
+// it. LAYOUT (an ADR-0124 tune over gc.c's index array): 16-byte PAIRS { p@0 (the entry's raw
+// cell address, the sort key); idx@8 (its raw registry index) } — a heapsort compare is then ONE
+// direct load per side instead of gc.c's index-indirect reg[a[k]*3] chase, and the sort dominates
+// per-collect cost (the churn A/B that motivated this). Same sort, same binary search, same
+// containment check; only the snapshot's private layout changed — gc.ax owns it outright.
+fn ax_gci_sp(a: i64, k: i64) -> i64 { load64(a, k * 16) }
+// sift-down of slot i in heap a[0..n): raw-address order (signed, like gc.c's long compares).
+fn ax_gci_sift(a: i64, i: i64, n: i64) -> i64 {
+    let c0 = 2 * i + 1
+    if c0 < n {
+        let c = if c0 + 1 < n {
+            if ax_gci_sp(a, c0) < ax_gci_sp(a, c0 + 1) { c0 + 1 } else { c0 }
+        } else { c0 }
+        if ax_gci_sp(a, i) < ax_gci_sp(a, c) {
+            let tp = load64(a, i * 16)
+            let ti = load64(a, i * 16 + 8)
+            store64(a, i * 16, load64(a, c * 16))
+            store64(a, i * 16 + 8, load64(a, c * 16 + 8))
+            store64(a, c * 16, tp)
+            store64(a, c * 16 + 8, ti)
+            ax_gci_sift(a, c, n)
+        } else { 0 }
+    } else { 0 }
+}
+fn ax_gci_fill(reg: i64, a: i64, i: i64, n: i64) -> i64 {
+    if i < n {
+        store64(a, i * 16, load64(reg, i * 24))
+        let s = store64(a, i * 16 + 8, untag(i))
+        ax_gci_fill(reg, a, i + 1, n)
+    } else { 0 }
+}
+fn ax_gci_heap(a: i64, i: i64, n: i64) -> i64 {
+    if i < 0 { 0 } else { let s = ax_gci_sift(a, i, n)  ax_gci_heap(a, i - 1, n) }
+}
+fn ax_gci_sortdown(a: i64, n: i64) -> i64 {
+    if n < 1 { 0 } else {
+        let tp = load64(a, 0)
+        let ti = load64(a, 8)
+        store64(a, 0, load64(a, n * 16))
+        store64(a, 8, load64(a, n * 16 + 8))
+        store64(a, n * 16, tp)
+        store64(a, n * 16 + 8, ti)
+        ax_gci_sift(a, 0, n)
+        ax_gci_sortdown(a, n - 1)
+    }
+}
+// (re)build the snapshot: grow the pair array if needed, fill 0..len, heapsort by cell address.
+fn ax_gc_snapb() -> i64 {
+    let st = ax_gcs()
+    if ax_gci_nn(st) {
+        let len = tag(load64(st, 8))
+        let g = if tag(load64(st, 32)) < len {
+            let nc = len * 2 + 256
+            store64(st, 24, ax_raw_realloc(load64(st, 24), nc * 16))
+            store64(st, 32, untag(nc))
+        } else { 0 }
+        let snap = load64(st, 24)
+        ax_gci_fill(load64(st, 0), snap, 0, len)
+        ax_gci_heap(snap, len / 2 - 1, len)
+        ax_gci_sortdown(snap, len - 1)
+        store64(st, 40, untag(len))
+        0
+    } else { 0 }
+}
+// rightmost entry with p <= w (its raw idx as `best`), then the containment check w < p + n.
+fn ax_gci_bs(a: i64, lo: i64, hi: i64, w: i64, best: i64) -> i64 {
+    if hi < lo { best } else {
+        let mid = (lo + hi) / 2
+        if load64(a, mid * 16) <= w { ax_gci_bs(a, mid + 1, hi, w, tag(load64(a, mid * 16 + 8))) }
+        else { ax_gci_bs(a, lo, mid - 1, w, best) }
+    }
+}
+fn ax_gc_snapfind(v: i64) -> i64 {
+    let st = ax_gcs()
+    if ax_gci_nn(st) {
+        if ax_gci_nn(load64(st, 24)) {
+            let best = ax_gci_bs(load64(st, 24), 0, tag(load64(st, 40)) - 1, v, 0 - 1)
+            if best < 0 { 0 - 1 } else {
+                let reg = load64(st, 0)
+                if tag(v) < tag(load64(reg, best * 24)) + tag(load64(reg, best * 24 + 8)) { best }
+                else { 0 - 1 }
+            }
+        } else { 0 - 1 }
+    } else { 0 - 1 }
+}
+
+// ─── the conservative scan: pin every registry entry a root word points into ─────────────────────
+// gc_pin: a plausible cell (first word a known tag 1..5) walks precisely from its base
+// (rt.ll's tag-directed ax_gc_mark_cell); a buffer/unknown entry is marked and its words
+// conservatively walked as values (ax_gc_mark_val skips fixnums and non-entries).
+fn ax_gci_pin_vals(w: i64, k: i64, n: i64) -> i64 {
+    if k < n { let m = ax_gc_mark_val(load64(w, k * 8))  ax_gci_pin_vals(w, k + 1, n) } else { 0 }
+}
+fn ax_gci_pin_buf(reg: i64, i: i64, w: i64, n: i64) -> i64 {
+    store64(reg, i * 24 + 16, untag(1))
+    ax_gci_pin_vals(w, 0, n / 8)
+}
+fn ax_gci_pin(i: i64) -> i64 {
+    let st = ax_gcs()
+    let reg = load64(st, 0)
+    if tag(load64(reg, i * 24 + 16)) { 0 } else {
+        let w = load64(reg, i * 24)
+        let n = tag(load64(reg, i * 24 + 8))
+        let t = if n < 8 { 0 } else { tag(load64(w, 0)) }
+        if t < 1 { ax_gci_pin_buf(reg, i, w, n) }
+        else if t < 6 { ax_gc_mark_cell(i) }
+        else { ax_gci_pin_buf(reg, i, w, n) }
+    }
+}
+// one conservative root word: skip null/negative (no heap address is <= 0 — gc.c skipped only
+// null; a negative word can't match an entry either way) and odd (fixnum-tagged) words. The
+// snapshot/registry pointers ride as parameters — the C statics' one-load-per-word shape —
+// instead of a full ax_gc_snapfind state reload per scanned word.
+fn ax_gci_root(snap: i64, slen: i64, reg: i64, v: i64) -> i64 {
+    if ax_gci_nn(v) {
+        if isfix(v) { 0 } else {
+            let best = ax_gci_bs(snap, 0, slen - 1, v, 0 - 1)
+            if best < 0 { 0 } else {
+                if tag(v) < tag(load64(reg, best * 24)) + tag(load64(reg, best * 24 + 8)) {
+                    ax_gci_pin(best)
+                } else { 0 }
+            }
+        }
+    } else { 0 }
+}
+// scan n 8-byte words from raw address w. Tail recursion -> a TCO'd loop at -O2 (the stack scan
+// is ~1M words on an 8MB stack; flat-stack is load-bearing).
+fn ax_gci_words(snap: i64, slen: i64, reg: i64, w: i64, k: i64, n: i64) -> i64 {
+    if k < n {
+        let r = ax_gci_root(snap, slen, reg, load64(w, k * 8))
+        ax_gci_words(snap, slen, reg, w, k + 1, n)
+    } else { 0 }
+}
+
+// ─── collect (B-step-2): conservative machine-stack/register roots, then sweep ───────────────────
+// the cached stack top (slot 72; the HIGH end — stacks grow down), discovered once via
+// gc.ll's @ax_gci_stack_top (pthread_getattr_np); 0 = discovery failed, retried next collect.
+fn ax_gci_top(st: i64) -> i64 {
+    let t = load64(st, 72)
+    if ax_gci_nn(t) { t } else {
+        let nt = ax_gci_stack_top()
+        store64(st, 72, nt)
+        nt
+    }
+}
+// adapt after a sweep: next collect at max(base, 2*live) — the classic geometric factor;
+// worst-case RSS ~3x live (live + the 2x-live garbage window).
+fn ax_gci_live(reg: i64, i: i64, n: i64, acc: i64) -> i64 {
+    if i < n { ax_gci_live(reg, i + 1, n, acc + tag(load64(reg, i * 24 + 8))) } else { acc }
+}
+fn ax_gci_adapt(st: i64) -> i64 {
+    let th = tag(load64(st, 88))
+    if 0 < th {
+        let live = ax_gci_live(load64(st, 0), 0, tag(load64(st, 8)), 0)
+        let base = tag(load64(st, 80)) - 1
+        store64(st, 88, untag(if base < 2 * live { 2 * live } else { base }))
+        0
+    } else { 0 }
+}
+fn ax_gc_collect_auto() -> i64 {
+    let st = ax_gcs()
+    if ax_gci_nn(st) {
+        store64(st, 56, untag(1))          // gc_in = 1 FIRST: pthread_getattr_np mallocs (reads
+        // /proc/self/maps) — without the guard up, that malloc re-triggers the threshold and
+        // recurses. (Its cell IS still tracked — born marked mid-collect, as in gc.c — and it
+        // lands BEFORE the snapshot builds, so the registry never moves under the walk.)
+        let top = ax_gci_top(st)
+        if ax_gci_nn(top) {
+            ax_gc_reset_all()
+            ax_gc_snapb()
+            // the register spill: _setjmp writes the callee-saved registers (raw rbx/r12..r15 in
+            // glibc's jmp_buf) into a 256-byte UNTRACKED HEAP buffer. Off-stack, the range scan
+            // below cannot see it — so its 8 words are scanned EXPLICITLY as roots (the ADR-0124
+            // root-loss fix): a mutator value living only in a callee-saved register survives.
+            let buf = ax_raw_alloc(256)
+            ax_gci_spill(buf)
+            let snap = load64(st, 24)
+            let slen = tag(load64(st, 40))
+            let reg = load64(st, 0)
+            ax_gci_words(snap, slen, reg, buf, 0, 8)
+            // the machine stack, [lo, top): lo = @ax_stack_lo's own frame (deeper than every live
+            // mutator frame; 16-aligned, so the 8-step walk stays aligned like gc.c's round-up).
+            let lo = ax_stack_lo()
+            ax_gci_words(snap, slen, reg, lo, 0, (tag(top) - tag(lo)) / 8)
+            ax_raw_free(buf)
+            ax_gc_sweep()                  // frees unmarked cells; resets since@64
+            ax_gci_adapt(st)
+            store64(st, 56, untag(0))
+            0
+        } else {                           // no base, no scan — never guess
+            store64(st, 64, untag(0))
+            store64(st, 56, untag(0))
+            0
+        }
+    } else { 0 }
+}
+
+// ─── deterministic introspection + test control (gc.c parity; RAW longs at the C ABI) ────────────
+fn ax_gc_registry_count() -> i64 { let st = ax_gcs()  if ax_gci_nn(st) { load64(st, 8) } else { untag(0) } }
+fn ax_gc_bytes_freed() -> i64 { let st = ax_gcs()  if ax_gci_nn(st) { load64(st, 48) } else { untag(0) } }
+// set base + threshold to raw `n` and reset the accrual. Creates the state if absent (rt.ll's
+// ax_gc_state) — gc.c stored to statics pre-state; the early creation is inert.
+fn ax_gc_set_threshold(n: i64) -> i64 {
+    let st = ax_gc_state()
+    store64(st, 80, untag(tag(n) + 1))
+    store64(st, 88, n)
+    store64(st, 64, untag(0))
+    0
+}
