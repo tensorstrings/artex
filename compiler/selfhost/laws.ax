@@ -1,0 +1,226 @@
+// selfhost/laws.ax — LAW-BEARING STRUCTURES with exact-or-approximate law checking (artex-yiu.9).
+//
+// This is the first mechanism slice of the "first-class structure" the language is built on
+// (ADR-0005: a structure = carrier + operations + LAW-EVIDENCE; laws are dischargeable, not prose).
+// A `Monoid`-style STRUCTURE bundles operation signatures with LAWS (associativity, unit); an
+// INSTANCE binds those operations to concrete bodies over a carrier. On instantiation every law
+// becomes a universally-quantified OBLIGATION `∀ vars. lhs == rhs`, and — the point of this spike —
+// the obligation is ROUTED to one of two discharge tiers by the carrier's decidability:
+//
+//   • EXACT tier  — a decidable carrier (integers, linear over + - *): the equation is decided by a
+//     canonical LINEAR NORMAL FORM (a sound & complete decision procedure for the linear-equality
+//     fragment — the same normalisation the LIA leaf in lia.ax/proofck.ax rests on). Verdict is
+//     `proven`, or `refuted` with a counterexample variable (the one carrying the imbalance).
+//   • APPROX tier — a float / nonlinear carrier where exact discharge does not apply: the law is
+//     checked by a SAMPLED PROPERTY-TEST runner — evaluate both sides on N deterministically-sampled
+//     assignments and accept iff |lhs − rhs| ≤ δ on every sample ("associativity-holds-to-δ").
+//     Verdict is `holds`, or `violated` with the count of witnessing samples.
+//
+// The routing itself is legible: `tier_of` reports which tier a (law, instance) took, exactly as
+// units.ax reports a domain's decidability grade (ADR-0065). Surface syntax (`structure Monoid { … }`,
+// bounds `[T: Monoid]`) is deliberately OUT of scope — it is artex-d43o's coordinated host+selfhost
+// grammar change; this spike proves the underlying MECHANISM data-level, so the frozen stage-0
+// grammar (ADR-0071) and the self-host fixpoint are untouched. Driven by laws_demo.ax.
+//
+// Everything is Artex data (tagged lists), the bytecode-ABI tradition of the rest of selfhost. The
+// term grammar reuses verify.ax's VTerm vocabulary (var/int/add/sub/mul) so an obligation is the
+// real VC IR shape; `div` and `opcall` are the two additions this file layers on top.
+
+use ast   // streq (Str contents-equality; a bare `==` on a get'd Dyn Str is a handle compare)
+
+// ─── tagged-term constructors (local, to avoid pulling in emit.ax for bc1/bc2) ────────────────────
+fn t1(tag: Str, a: Dyn) -> Dyn { push(push(list(), tag), a) }
+fn t2(tag: Str, a: Dyn, b: Dyn) -> Dyn { push(push(push(list(), tag), a), b) }
+fn t3(tag: Str, a: Dyn, b: Dyn, c: Dyn) -> Dyn { push(push(push(push(list(), tag), a), b), c) }
+fn tag_of(x: Dyn) -> Str { get(x, 0) }
+fn pair(k: Dyn, v: Dyn) -> Dyn { push(push(list(), k), v) }
+
+// ─── the TERM grammar (op bodies and law expressions share it) ────────────────────────────────────
+//   ["var", name]  ["int", n]  ["add"|"sub"|"mul"|"div", a, b]  ["opcall", opname, [arg..]]
+// op bodies use the formal-parameter vars "$0","$1"; law expressions use the law's bound vars.
+pub fn tvar(n: Str) -> Dyn { t1("var", n) }
+pub fn tint(n: i64) -> Dyn { t1("int", n) }
+pub fn tadd(a: Dyn, b: Dyn) -> Dyn { t2("add", a, b) }
+pub fn tsub(a: Dyn, b: Dyn) -> Dyn { t2("sub", a, b) }
+pub fn tmul(a: Dyn, b: Dyn) -> Dyn { t2("mul", a, b) }
+pub fn tdiv(a: Dyn, b: Dyn) -> Dyn { t2("div", a, b) }
+pub fn top(op: Str, args: Dyn) -> Dyn { t2("opcall", op, args) }   // args = list of terms
+
+// ─── a LAW and an INSTANCE, as records ────────────────────────────────────────────────────────────
+//   law      = ["law", name, lhs-expr, rhs-expr, [var-name..]]
+//   instance = ["instance", carrier, [[op-name, body-term]..]]    carrier ∈ {"Int","Float"}
+pub fn mklaw(name: Str, lhs: Dyn, rhs: Dyn, vars: Dyn) -> Dyn {
+    push(push(push(push(push(list(), "law"), name), lhs), rhs), vars)
+}
+pub fn law_name(l: Dyn) -> Str { get(l, 1) }
+pub fn law_lhs(l: Dyn) -> Dyn { get(l, 2) }
+pub fn law_rhs(l: Dyn) -> Dyn { get(l, 3) }
+pub fn law_vars(l: Dyn) -> Dyn { get(l, 4) }
+pub fn mkinst(carrier: Str, impls: Dyn) -> Dyn { push(push(push(list(), "instance"), carrier), impls) }
+pub fn inst_carrier(i: Dyn) -> Str { get(i, 1) }
+pub fn inst_impls(i: Dyn) -> Dyn { get(i, 2) }
+
+fn impl_of(impls: Dyn, op: Str, i: i64) -> Dyn {
+    if i < len(impls) {
+        let pr = get(impls, i)
+        if streq(get(pr, 0), op) > 0 { get(pr, 1) } else { impl_of(impls, op, i + 1) }
+    } else { t1("var", "$MISSING") }
+}
+
+// ─── INLINING: substitute each op-body for its opcall, binding params $0/$1 to the argument terms ──
+// Result is a pure term over the law's bound vars (var/int/add/sub/mul/div) — obligation-ready.
+fn subst(body: Dyn, args: Dyn) -> Dyn {
+    let tg = tag_of(body)
+    if streq(tg, "var") > 0 {
+        let nm = get(body, 1)
+        if streq(nm, "$0") > 0 { get(args, 0) }
+        else if streq(nm, "$1") > 0 { get(args, 1) } else { body }
+    }
+    else if streq(tg, "int") > 0 { body }
+    else if streq(tg, "opcall") > 0 { body }    // op bodies are opcall-free by construction
+    else { t2(tg, subst(get(body, 1), args), subst(get(body, 2), args)) }
+}
+fn inline_args(raw: Dyn, impls: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(raw) { inline_args(raw, impls, i + 1, push(acc, inline(get(raw, i), impls))) } else { acc }
+}
+pub fn inline(le: Dyn, impls: Dyn) -> Dyn {
+    let tg = tag_of(le)
+    if streq(tg, "opcall") > 0 {
+        let op = get(le, 1)
+        let args = inline_args(get(le, 2), impls, 0, list())
+        subst(impl_of(impls, op, 0), args)
+    }
+    else if streq(tg, "var") > 0 { le }
+    else if streq(tg, "int") > 0 { le }
+    else { t2(tg, inline(get(le, 1), impls), inline(get(le, 2), impls)) }
+}
+
+// ─── the EXACT tier: a canonical LINEAR NORMAL FORM over ℤ ─────────────────────────────────────────
+// A term normalises to ["lin", const, [[var, coeff]..]] or ["nonlin"] (a var·var or division — the
+// signal to route to the approximate tier). Two terms are equal over ℤ iff their normal forms agree;
+// this is sound AND complete for the linear fragment (Gaussian/Omega normalisation is canonical).
+fn nonlin() -> Dyn { push(list(), "nonlin") }
+fn is_lin(l: Dyn) -> Bool { streq(get(l, 0), "lin") > 0 }
+fn lin_const(l: Dyn) -> i64 { get(l, 1) }
+fn lin_terms(l: Dyn) -> Dyn { get(l, 2) }
+fn is_const(l: Dyn) -> Bool { len(lin_terms(l)) == 0 }
+fn lin_c(c: i64) -> Dyn { t2("lin", c, list()) }
+fn lin_v(v: Str) -> Dyn { t2("lin", 0, push(list(), pair(v, 1))) }
+
+// bump `terms` by adding dc to var v's coefficient (appending v if absent). O(n) per call; n ≤ 3.
+fn bump(terms: Dyn, v: Str, dc: i64, i: i64, acc: Dyn, seen: i64) -> Dyn {
+    if i < len(terms) {
+        let pr = get(terms, i)
+        if streq(get(pr, 0), v) > 0 { bump(terms, v, dc, i + 1, push(acc, pair(v, get(pr, 1) + dc)), 1) }
+        else { bump(terms, v, dc, i + 1, push(acc, pr), seen) }
+    } else if seen > 0 { acc } else { push(acc, pair(v, dc)) }
+}
+fn fold_terms(dst: Dyn, src: Dyn, i: i64, k: i64) -> Dyn {   // dst += k·src (over the var basis)
+    if i < len(src) { let pr = get(src, i)  fold_terms(bump(dst, get(pr, 0), k * get(pr, 1), 0, list(), 0), src, i + 1, k) }
+    else { dst }
+}
+fn scale_terms(terms: Dyn, k: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(terms) { let pr = get(terms, i)  scale_terms(terms, k, i + 1, push(acc, pair(get(pr, 0), get(pr, 1) * k))) }
+    else { acc }
+}
+fn lin_add(a: Dyn, b: Dyn) -> Dyn { t2("lin", lin_const(a) + lin_const(b), fold_terms(lin_terms(a), lin_terms(b), 0, 1)) }
+fn lin_scale(a: Dyn, k: i64) -> Dyn { t2("lin", lin_const(a) * k, scale_terms(lin_terms(a), k, 0, list())) }
+fn lin_neg(a: Dyn) -> Dyn { lin_scale(a, 0 - 1) }
+
+fn lnf(tm: Dyn) -> Dyn {
+    let tg = tag_of(tm)
+    if streq(tg, "int") > 0 { lin_c(get(tm, 1)) }
+    else if streq(tg, "var") > 0 { lin_v(get(tm, 1)) }
+    else if streq(tg, "add") > 0 {
+        let la = lnf(get(tm, 1))  let lb = lnf(get(tm, 2))
+        if is_lin(la) && is_lin(lb) { lin_add(la, lb) } else { nonlin() }
+    }
+    else if streq(tg, "sub") > 0 {
+        let la = lnf(get(tm, 1))  let lb = lnf(get(tm, 2))
+        if is_lin(la) && is_lin(lb) { lin_add(la, lin_neg(lb)) } else { nonlin() }
+    }
+    else if streq(tg, "mul") > 0 {
+        let la = lnf(get(tm, 1))  let lb = lnf(get(tm, 2))
+        if is_lin(la) && is_lin(lb) {
+            if is_const(la) { lin_scale(lb, lin_const(la)) }
+            else if is_const(lb) { lin_scale(la, lin_const(lb)) } else { nonlin() }
+        } else { nonlin() }
+    }
+    else { nonlin() }   // div / opcall-residue / unknown → not linear-decidable
+}
+
+fn all_zero(terms: Dyn, i: i64) -> Bool {
+    if i < len(terms) { if get(get(terms, i), 1) == 0 { all_zero(terms, i + 1) } else { false } } else { true }
+}
+fn first_nonzero_var(terms: Dyn, i: i64) -> Str {
+    if i < len(terms) { let pr = get(terms, i)  if get(pr, 1) == 0 { first_nonzero_var(terms, i + 1) } else { get(pr, 0) } }
+    else { "const" }
+}
+// exact result: ["exact", "proven"|"refuted", witness-var]  |  ["nonlin"] when not linear-decidable.
+fn exact_check(lhs: Dyn, rhs: Dyn) -> Dyn {
+    let la = lnf(lhs)  let lb = lnf(rhs)
+    if is_lin(la) && is_lin(lb) {
+        let diff = lin_add(la, lin_neg(lb))
+        if lin_const(diff) == 0 && all_zero(lin_terms(diff), 0) { t2("exact", "proven", "") }
+        else { t2("exact", "refuted", first_nonzero_var(lin_terms(diff), 0)) }
+    } else { nonlin() }
+}
+
+// ─── the APPROX tier: a deterministic SAMPLED property-test runner ─────────────────────────────────
+// Floats are IEEE F64 (ADR-0052). Samples are deterministic (a fixed-seed LCG) so the demo is stable
+// and — as the same values recur every build — the self-host fixpoint stays byte-identical. Each var
+// draws a value k/10 for an integer k ∈ [-30,30]; a law "holds" iff |lhs−rhs| ≤ δ on every sample.
+fn lcg(s: i64) -> i64 { (s * 1_103_515_245 + 12345) % 0x7FFF_FFFF }
+fn advance(s: i64, k: i64) -> i64 { if k <= 0 { s } else { advance(lcg(s), k - 1) } }
+fn samp_val(s: i64) -> Dyn { fdiv(itof((s % 61) - 30), itof(10)) }   // s>0 → k∈[-30,30] → k/10
+fn fabs(x: Dyn) -> Dyn { if flt(x, itof(0)) > 0 { fsub(itof(0), x) } else { x } }
+fn flookup(env: Dyn, v: Str, i: i64) -> Dyn {
+    if i < len(env) { let pr = get(env, i)  if streq(get(pr, 0), v) > 0 { get(pr, 1) } else { flookup(env, v, i + 1) } }
+    else { itof(0) }
+}
+fn feval(tm: Dyn, env: Dyn) -> Dyn {
+    let tg = tag_of(tm)
+    if streq(tg, "int") > 0 { itof(get(tm, 1)) }
+    else if streq(tg, "var") > 0 { flookup(env, get(tm, 1), 0) }
+    else if streq(tg, "add") > 0 { fadd(feval(get(tm, 1), env), feval(get(tm, 2), env)) }
+    else if streq(tg, "sub") > 0 { fsub(feval(get(tm, 1), env), feval(get(tm, 2), env)) }
+    else if streq(tg, "mul") > 0 { fmul(feval(get(tm, 1), env), feval(get(tm, 2), env)) }
+    else if streq(tg, "div") > 0 { fdiv(feval(get(tm, 1), env), feval(get(tm, 2), env)) }
+    else { itof(0) }
+}
+fn build_env(vars: Dyn, i: i64, seed: i64, env: Dyn) -> Dyn {
+    if i < len(vars) {
+        let s = advance(seed, i + 1)
+        build_env(vars, i + 1, seed, push(env, pair(get(vars, i), samp_val(s))))
+    } else { env }
+}
+fn approx_loop(lhs: Dyn, rhs: Dyn, vars: Dyn, n: i64, seed: i64, delta: Dyn, bad: i64) -> Dyn {
+    if n <= 0 {
+        if bad == 0 { t2("approx", "holds", "0") } else { t2("approx", "violated", int_to_str(bad)) }
+    } else {
+        let env = build_env(vars, 0, seed, list())
+        let d = fabs(fsub(feval(lhs, env), feval(rhs, env)))
+        let hit = if flt(delta, d) > 0 { 1 } else { 0 }   // δ < |lhs−rhs| → this sample witnesses
+        approx_loop(lhs, rhs, vars, n - 1, advance(seed, len(vars)), delta, bad + hit)
+    }
+}
+fn approx_check(lhs: Dyn, rhs: Dyn, vars: Dyn) -> Dyn {
+    approx_loop(lhs, rhs, vars, 64, 20260707, fval("0.01"), 0)
+}
+
+// ─── ROUTING + DISCHARGE ───────────────────────────────────────────────────────────────────────────
+// A decidable carrier whose inlined law is linear takes the EXACT tier; everything else (a float
+// carrier, or an integer carrier with a nonlinear law) falls to the sampled APPROX tier. `tier_of`
+// exposes the routing decision as a legible grade, and `discharge` returns [tier, verdict, witness].
+pub fn discharge(law: Dyn, inst: Dyn) -> Dyn {
+    let impls = inst_impls(inst)
+    let lhs = inline(law_lhs(law), impls)
+    let rhs = inline(law_rhs(law), impls)
+    if streq(inst_carrier(inst), "Int") > 0 {
+        let ex = exact_check(lhs, rhs)
+        if streq(get(ex, 0), "exact") > 0 { ex } else { approx_check(lhs, rhs, law_vars(law)) }
+    } else { approx_check(lhs, rhs, law_vars(law)) }
+}
+pub fn tier_of(law: Dyn, inst: Dyn) -> Str { get(discharge(law, inst), 0) }
+pub fn verdict_of(law: Dyn, inst: Dyn) -> Str { get(discharge(law, inst), 1) }
+pub fn witness_of(law: Dyn, inst: Dyn) -> Str { get(discharge(law, inst), 2) }

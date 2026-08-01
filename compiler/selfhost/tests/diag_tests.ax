@@ -1,0 +1,461 @@
+// selfhost/tests/diag_tests.ax — self-hosted diagnostics (artex-0tb.14.3), ported from jit.rs
+// self_hosted_diagnostics_tc_err_gd_err (artex-m24g). tc_err/gd_err return a MESSAGE (not just 1/0):
+// they must agree with tc_ok/gd_ok on accept/reject, and name the offending fn + a specific reason —
+// exactly what `axc check` prints. No Rust checker on the path.
+//   scripts/ax test compiler/selfhost/tests/diag_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+
+// consistency: the message is empty iff the boolean checker accepts.
+fn ct(src: Str) -> i64 { if tc_ok(src) == 1 { chk("tc_err empty when tc_ok accepts", len(tc_err(src)) == 0) } else { chk("tc_err nonempty when tc_ok rejects", len(tc_err(src)) > 0) } }
+fn cg(src: Str) -> i64 { if gd_ok(src) == 1 { chk("gd_err empty when gd_ok accepts", len(gd_err(src)) == 0) } else { chk("gd_err nonempty when gd_ok rejects", len(gd_err(src)) > 0) } }
+
+fn test_diag_consistency() -> i64 {
+    ct("fn f(x: i64) -> i64 { x + 1 } fn main() -> i64 { f(2) }")
+    + ct("fn main() -> i64 { \"a\" + 1 }")
+    + ct("fn g(n: i64) -> i64 { q + n }")
+    + ct("fn m(x: i64) -> Str { x }")
+    + cg("fn f(x: lin i64) -> i64 { x + x }")
+    + cg("fn f(x: ghost i64) -> i64 { x }")
+}
+
+fn test_diag_message_quality() -> i64 {
+    chk_has("a Str + Int mismatch names main + the operands", tc_err("fn main() -> i64 { \"a\" + 1 }"), "`main`: Str + Int")
+    + chk_has("an unbound variable is named", tc_err("fn g(n: i64) -> i64 { q + n }"), "unbound variable `q`")
+    + chk_has("a return-type mismatch names the expected type", tc_err("fn m(x: i64) -> Str { x }"), "expected Str")
+    + chk_has("a linear over-use is named", gd_err("fn f(x: lin i64) -> i64 { x + x }"), "linear `x`")
+    + chk_has("a ghost use is named", gd_err("fn f(x: ghost i64) -> i64 { x }"), "ghost `x`")
+}
+
+// artex-nnsg regression: a capitalized binder can never be read back (a bare capitalized name in
+// expression position is a nullary ctor), so the front end must reject the BINDING by name — on the
+// compile path (unbound_err, inside unit_resolve_err) and the `axc test` gate (bind_err) alike.
+fn test_capitalized_binder_rejected() -> i64 {
+    chk_has("a capitalized let binder is rejected by name", unbound_err("fn main() -> i64 { let T = 42 T }"), "cannot bind capitalized name `T` in `main`")
+    + chk_has("a capitalized param is rejected by name", unbound_err("fn f(X: i64) -> i64 { X + 1 } fn main() -> i64 { f(2) }"), "cannot bind capitalized name `X` in `f`")
+    + chk_has("bind_err (the axc-test gate) rejects the same binder", bind_err("fn main() -> i64 { let T = 42 T }"), "cannot bind capitalized name `T`")
+    + chk("a lowercase binder stays clean", len(unbound_err("fn main() -> i64 { let t = 42 t }")) == 0)
+    + chk("bind_err stays empty on a clean unit", len(bind_err("fn f(x: i64) -> i64 { x + 1 } fn main() -> i64 { f(2) }")) == 0)
+}
+
+// ─── diagnostics rung 1 (ADR-0111): positions + rustc anatomy for lex/parse errors ────────
+
+// the lexer's parallel positions list: same index as the token list, start byte offsets.
+fn test_lex_pos_parallel() -> i64 {
+    let ps = lex_pos("let x = 42")
+    chk_i("four tokens, four positions", len(ps), 4)
+    + chk_i("token 0 at offset 0", get(ps, 0), 0)
+    + chk_i("token 1 at offset 4", get(ps, 1), 4)
+    + chk_i("token 2 at offset 6", get(ps, 2), 6)
+    + chk_i("token 3 at offset 8", get(ps, 3), 8)
+    + chk_i("a newline is just whitespace to positions", get(lex_pos("a\n  b"), 1), 4)
+}
+
+// the gates now return "@pos:<tokidx>:<headline>" — pin exact indices and headlines.
+fn test_positioned_gates() -> i64 {
+    chk_s("a mismatched closer names both and points at the closer",
+        parse_err("fn main() -> i64 { (1 + 2 }"), "@pos:12:expected ')', got '}'")
+    + chk_s("an unclosed delimiter points at the unmatched OPENER",
+        parse_err("fn f() -> i64 { 1"), "@pos:7:unclosed delimiter, expected '}'")
+    + chk_s("a lex error points at the offending token",
+        lex_err("fn main() -> i64 { 1 # 2 }"), "@pos:9:unexpected character '#'")
+    + chk_s("the expected-expression sentinel carries the exact token index",
+        parse_sentinel_err("fn main() -> i64 { 1 + }"), "@pos:10:expected expression, got '}'")
+    + chk_s("a clean unit trips no gate",
+        parse_sentinel_err("fn main() -> i64 { 1 + 2 }"), "")
+}
+
+// the rendered anatomy, byte for byte: headline, --> file:line:col, gutter, excerpt, caret.
+fn test_diag_render_anatomy() -> i64 {
+    let msrc = "fn main() -> i64 {\n    1 +\n}\n"
+    let want = "error: boom\n --> demo.ax:2:7\n  |\n2 |     1 +\n  |       ^"
+    chk_s("rustc-style anatomy is exact", diag_render("boom", "demo.ax", msrc, 25), want)
+}
+
+// a TAB before the caret column is copied into the pad, so the caret stays aligned.
+fn test_diag_render_tab() -> i64 {
+    let msrc = "fn m() -> i64 {\n\t1 # 2\n}\n"
+    let out = diag_render("unexpected character '#'", "t.ax", msrc, 19)
+    chk_has("the caret pad preserves the tab", out, "\n  | \t  ^")
+}
+
+// end to end through the driver verdict: file:line:col of a real entry file on disk.
+fn test_diag_end_to_end() -> i64 {
+    let f = "/tmp/ax_diag_e2e.ax"
+    write_file(f, "fn main() -> i64 {\n    1 +\n}\n")
+    let e = unit_check_err(f, unit_of_file(f))
+    let g = "/tmp/ax_diag_e2e_ok.ax"
+    write_file(g, "fn main() -> i64 { 41 + 1 }\n")
+    chk_has("the headline is the coded error form", e, "error[AX0002]: expected expression, got '}'")
+    + chk_has("the arrow line names file:line:col", e, "--> /tmp/ax_diag_e2e.ax:3:1")
+    + chk_s("a clean unit renders no diagnostic", unit_check_err(g, unit_of_file(g)), "")
+}
+
+// ─── diagnostics rung 2 (ADR-0113): AST atom spans → positioned type errors + did-you-mean ──
+
+// spans thread parse → typeck: the exact token index rides the "@pos:" message.
+fn test_positioned_type_errors() -> i64 {
+    chk_s("a binop mismatch is positioned at the blamed expression's first token",
+        tc_err("fn main() -> i64 { \"a\" + 1 }"), "@pos:8:in `main`: Str + Int")
+    + chk_s("a return-type mismatch is positioned at the body's tail expression",
+        tc_err("fn m(x: i64) -> Str { x }"), "@pos:11:in `m`: returns Int, expected Str")
+    + chk_has("an unbound variable is positioned at its use",
+        tc_err("fn g(n: i64) -> i64 { q + n }"), "@pos:11:in `g`: unbound variable `q`")
+}
+
+// the Levenshtein core: ≤ 2 (≤ 1 for names ≤ 4 chars), best match only (ast.ax::dym_*).
+fn test_dym_distance() -> i64 {
+    chk_i("identical names are distance 0", dym_dist("abc", "abc"), 0)
+    + chk_i("one insertion", dym_dist("cont", "count"), 1)
+    + chk_i("one deletion", dym_dist("helpr", "helper"), 1)
+    + chk_i("far apart", dym_dist("qqzk", "main"), 4)
+}
+
+fn test_did_you_mean_variable() -> i64 {
+    chk_has("a near-miss variable suggests the in-scope name",
+        tc_err("fn count_up(count: i64) -> i64 { cont + 1 } fn main() -> i64 { count_up(3) }"),
+        "help: a variable `count` is in scope — did you mean that?")
+    + chk("no suggestion when nothing is near",
+        !str_has(tc_err("fn main() -> i64 { zzqx + 1 }"), "help:"))
+}
+
+fn test_did_you_mean_fn() -> i64 {
+    let e = unbound_err("fn helper(x: i64) -> i64 { x + 1 } fn main() -> i64 { helpr(2) }")
+    chk_has("a near-miss callee suggests the unit fn", e, "help: a function `helper` exists — did you mean that?")
+    + chk_has("the unbound fn is positioned at the call site", e, "@pos:")
+    + chk("a far-off callee gets no suggestion",
+        !str_has(unbound_err("fn main() -> i64 { qqzk(1) }"), "help:"))
+}
+
+// resolution errors position via "@mpos:<module>:<tokidx>:" (module-local index) and suggest
+// from the target module's actual pub exports.
+fn test_resolution_did_you_mean() -> i64 {
+    let mods = [["m", "pub fn parse_expr(x: i64) -> i64 { x }\n"],
+        ["app", "use m::{parse_expor}\nfn main() -> i64 { 0 }\n"]]
+    let e = resolve_err(mods)
+    chk_has("a selector typo is positioned in its module", e, "@mpos:app:")
+    + chk_has("the typo suggests the module's pub export", e, "help: `parse_expr` is pub there — did you mean that?")
+}
+
+// end to end through the driver: the rendered anatomy points at the exact line:col, and a
+// help line lands AFTER the caret block (rustc's shape).
+fn test_diag_rung2_end_to_end() -> i64 {
+    let f = "/tmp/ax_diag_rung2.ax"
+    write_file(f, "fn main() -> i64 {\n    let a = 1 + 2\n    \"x\" + a\n}\n")
+    let e = unit_check_err(f, unit_of_file(f))
+    let g = "/tmp/ax_diag_rung2b.ax"
+    write_file(g, "fn count_up(count: i64) -> i64 {\n    cont + 1\n}\nfn main() -> i64 { count_up(3) }\n")
+    let e2 = unit_check_err(g, unit_of_file(g))
+    chk_has("the headline names the mismatch with its code", e, "error[AX0005]: type error in `main`: Str + Int")
+    + chk_has("the arrow points at the blamed line:col", e, "--> /tmp/ax_diag_rung2.ax:3:5")
+    + chk_has("the help line renders after the caret", e2, "^\nhelp: a variable `count` is in scope")
+}
+
+// artex-jrq7 regression: an unbound variable inside a `${..}` interpolation hole. parse_istr
+// re-lexes the hole's raw text, so the hole expression's token indices refer to a PRIVATE
+// sub-stream — they used to escape into the outer unit's stream (blaming token 0, `fn`, at
+// 1:1) and, worse, the lenient `axc test` gate had no unbound-VAR scan at all: the
+// interpreter fallback read the missing env slot and SEGFAULTED. Both paths now reject
+// POSITIONED at the istr's opening quote (ADR-0111 — the hole has no offsets of its own).
+fn test_unbound_in_hole() -> i64 {
+    // tokens: fn=0 main=1 (=2 )=3 -=4 >=5 Str=6 {=7 istr=8 — the hole anchors at index 8.
+    chk_s("tc positions an unbound hole var at the istr's opening quote",
+        tc_err("fn main() -> Str { \"a\${ zzz }b\" }"), "@pos:8:in `main`: unbound variable `zzz`")
+    + chk_s("bind_err (the axc-test gate) rejects it at the same anchor",
+        bind_err("fn main() -> Str { \"a\${ zzz }b\" }"), "@pos:8:unbound variable `zzz` in `main`")
+    + chk_has("the hole's did-you-mean suggests the in-scope name",
+        tc_err("fn f(count: i64) -> Str { \"n=\${ int_to_str(cont) }\" } fn main() -> Str { f(1) }"),
+        "help: a variable `count` is in scope — did you mean that?")
+    + chk("a hole referencing a param stays clean on the test gate",
+        len(bind_err("fn f(x: Str) -> Str { \"v=\${ x }\" } fn main() -> Str { f(\"q\") }")) == 0)
+    + chk("a hole referencing a let stays clean on the test gate",
+        len(bind_err("fn main() -> Str { let who = \"w\"  \"hi \${ who }\" }")) == 0)
+}
+
+// ─── diagnostics rung 3 (ADR-0115): op-site positions, error codes, `ax check --json` ──────
+
+// an effect-row violation carets the offending OP SITE (the `ask(1)` call), not the fn name.
+fn test_positioned_row_violation() -> i64 {
+    // tokens: effect=0 Cost=1 {=2 ask=3 .. }=12 fn=13 f=14 .. performs=20 {=21 ask=22
+    chk_s("a direct op leak is positioned at the performing call",
+        tc_err("effect Cost { ask(x: i64) -> i64 } fn f() -> i64 performs { ask(1) } fn main() -> i64 { 0 }"),
+        "@pos:22:in `f`: unhandled effect `ask` not in declared effect row")
+    // a leak riding a declared-row CALLEE blames the call that contributes it (`risky(3)`).
+    + chk_has("a callee-carried failure is positioned at the contributing call",
+        tc_err("effect Fail { raise(x: i64) -> Never } fn risky(x: i64) -> i64 performs raise { raise(x) } fn caller() -> i64 performs { risky(3) } fn main() -> i64 { 0 }"),
+        "@pos:40:in `caller`: unhandled failure `raise`")
+}
+
+// a usage-grade violation carets the offending parameter's use site; a dropped linear (no
+// use site) anchors at the fn NAME token (record slot 8) — never positionless prose.
+fn test_positioned_grade_errors() -> i64 {
+    // tokens: fn=0 f=1 (=2 x=3 .. {=11 x=12 +=13 x=14
+    chk_s("a linear over-use is positioned at the param's use site",
+        gd_err("fn f(x: lin i64) -> i64 { x + x }"), "@pos:12:in `f`: linear `x` used more than once")
+    + chk_s("a ghost use is positioned at the use site",
+        gd_err("fn f(x: ghost i64) -> i64 { x }"), "@pos:12:in `f`: ghost `x` not erased")
+    + chk_s("a dropped linear anchors at the fn name",
+        gd_err("fn f(x: lin i64) -> i64 { 1 }"), "@pos:1:in `f`: linear `x` may be dropped on a path")
+}
+
+// a qualified `m::name` visibility error is positioned at the member token (module-local)
+// and suggests from the target's actual pub exports — ADR-0113 left these file-only.
+fn test_positioned_qualified_access() -> i64 {
+    let mods = [["m", "fn secret(x: i64) -> i64 { x }\npub fn open(x: i64) -> i64 { x }\n"],
+        ["app", "use m\nfn main() -> i64 { m::secret(1) }\n"]]
+    let e = resolve_err(mods)
+    let mods2 = [["m", "pub fn parse_expr(x: i64) -> i64 { x }\n"],
+        ["app", "use m\nfn main() -> i64 { m::parse_expor(1) }\n"]]
+    let e2 = resolve_err(mods2)
+    // app tokens: use=0 m=1 fn=2 main=3 (=4 )=5 -=6 >=7 i64=8 {=9 m=10 :=11 :=12 secret=13
+    chk_has("a qualified visibility error is positioned at the member token", e, "@mpos:app:13:")
+    + chk_has("the diagnostic still names ref, module, and violation", e, "`secret` is not pub in `m`")
+    + chk_has("a qualified typo suggests the module's pub export", e2, "help: `parse_expr` is pub there — did you mean that?")
+}
+
+// stable error codes render rustc-style in the headline: `error[AXnnnn]: ...` (ADR-0115
+// carries the registry table; dg_code in llvm.ax is the one classifying fn).
+fn test_error_codes_in_human_output() -> i64 {
+    let f = "/tmp/ax_diag_code_ty.ax"
+    write_file(f, "fn main() -> i64 { \"a\" + 1 }\n")
+    let g = "/tmp/ax_diag_code_gd.ax"
+    write_file(g, "fn f(x: lin i64) -> i64 { x + x }\nfn main() -> i64 { f(1) }\n")
+    let h = "/tmp/ax_diag_code_ub.ax"
+    write_file(h, "fn main() -> i64 { helpr(2) }\n")
+    chk_has("a type mismatch carries AX0005", unit_check_err(f, unit_of_file(f)), "error[AX0005]: ")
+    + chk_has("a grade violation carries AX0013", unit_check_err(g, unit_of_file(g)), "error[AX0013]: ")
+    + chk_has("an unbound fn carries AX0004", unit_check_err(h, unit_of_file(h)), "error[AX0004]: ")
+}
+
+// artex-vkj8: a directed perform on a provably-non-capability receiver is AX0025 at check
+// time, positioned at the receiver; a capability — including through a Dyn param — stays
+// gradual (the interpreter reports loudly at runtime instead of the former silent 0).
+fn test_directed_perform_receiver() -> i64 {
+    let f = "/tmp/ax_diag_dperf.ax"
+    write_file(f, "fn main() -> i64 {\n    let xs = push(push(list(), 1), 2)\n    let n = xs.filter(fn(x) => x > 1)\n    n\n}\n")
+    let g = "/tmp/ax_diag_dperf_ok.ax"
+    write_file(g, "effect C9 { bump(n: i64) -> i64 }\nhandler T9: C9 { bump(n) => n + 1 }\nfn use_cap(c: Dyn) -> i64 { c.bump(41) }\nfn main() -> i64 {\n    with c = T9 { use_cap(c) }\n    0\n}\n")
+    chk_has("a list receiver is AX0025", unit_check_err(f, unit_of_file(f)), "error[AX0025]: ")
+    + chk_has("the message teaches the pipe alternative", unit_check_err(f, unit_of_file(f)), "-> filter(..)")
+    + chk_s("a capability through a Dyn param stays lenient", unit_check_err(g, unit_of_file(g)), "")
+}
+
+// `ax check --json`: one JSON object per diagnostic, same data as the human rendering.
+fn test_check_json_shape() -> i64 {
+    let f = "/tmp/ax_diag_json.ax"
+    write_file(f, "fn main() -> i64 {\n    let a = 1 + 2\n    \"x\" + a\n}\n")
+    let j = unit_check_json(f, unit_of_file(f))
+    let g = "/tmp/ax_diag_json_ok.ax"
+    write_file(g, "fn main() -> i64 { 41 + 1 }\n")
+    chk_has("the code field is stable", j, "\"code\":\"AX0005\"")
+    + chk_has("the severity field is error", j, "\"severity\":\"error\"")
+    + chk_has("the message field carries the headline", j, "\"message\":\"type error in `main`: Str + Int\"")
+    + chk_has("the file field names the entry file", j, "\"file\":\"/tmp/ax_diag_json.ax\"")
+    + chk_has("line and col match the human arrow (3:5)", j, "\"line\":3,\"col\":5")
+    + chk_has("an absent help renders as the empty string", j, "\"help\":\"\"")
+    + chk_s("a clean unit emits no JSON line", unit_check_json(g, unit_of_file(g)), "")
+}
+
+// the help field carries the did-you-mean text (quotes/newlines JSON-escaped away).
+fn test_check_json_help() -> i64 {
+    let f = "/tmp/ax_diag_json_help.ax"
+    write_file(f, "fn count_up(count: i64) -> i64 {\n    cont + 1\n}\nfn main() -> i64 { count_up(3) }\n")
+    let j = unit_check_json(f, unit_of_file(f))
+    chk_has("the help field carries the suggestion", j, "\"help\":\"a variable `count` is in scope — did you mean that?\"")
+    + chk_has("the message field excludes the help line", j, "\"message\":\"type error in `count_up`: unbound variable `cont`\"")
+}
+
+// artex-vglz.1: `dict()` is the empty-map ctor; the name `map` is FREED for the future
+// higher-order stdlib fn. Guard both directions so the freed name cannot silently regress
+// into a builtin again: dict() resolves and works, a bare map() call is an unbound fn.
+fn test_dict_ctor_and_freed_map() -> i64 {
+    let d = insert(dict(), "k", 7)
+    chk_i("dict() insert/get roundtrip", get(d, "k"), 7)
+    + chk_i("dict_copy is a fresh copy", get(dict_copy(d), "k"), 7)
+    + chk("dict() passes the resolver", len(unbound_err("fn main() -> i64 { let d = dict() len(keys(d)) }")) == 0)
+    + chk_has("the freed name `map` is unbound", unbound_err("fn main() -> i64 { let m = map() 0 }"), "unbound fn `map` in `main`")
+    + chk_has("the freed name `map_copy` is unbound", unbound_err("fn main() -> i64 { let m = map_copy(dict()) 0 }"), "unbound fn `map_copy` in `main`")
+}
+
+// ─── artex-a1t3: cross-module same-name collisions bind correctly or ERROR — never silently ──
+// The unit namespace is flat (the LAST definition of a name wins the ftable); a selector or
+// qualified reference that MEANS a losing module's definition is refused as an AX0023
+// ambiguity, positioned at the reference. A reference meaning the WINNER stays clean — the
+// binding is correct there (this is what keeps `use std::list` + `use std::dict` units green
+// when the shared name is taken from the last-imported module).
+
+fn test_cross_module_misbind_refused() -> i64 {
+    let mods = [["liba", "pub fn who() -> Str { \"liba\" }\n"],
+        ["libb", "pub fn who() -> Str { \"libb\" }\npub fn other() -> Str { \"o\" }\n"],
+        ["app", "use liba::{who}\nuse libb::{other}\nfn main() -> i64 { let s = who()  0 }\n"]]
+    let e = resolve_err(mods)
+    chk_has("a selector meaning the losing module is refused", e, "ambiguous name in `app`")
+    + chk_has("the diagnostic names the meant and the winning module", e, "means `liba`'s, but the unit binds `libb`'s")
+    + chk_has("the refusal is positioned at the bare reference", e, "@mpos:app:")
+}
+
+fn test_cross_module_winner_binds_clean() -> i64 {
+    let mods = [["liba", "pub fn who() -> Str { \"liba\" }\n"],
+        ["libb", "pub fn who() -> Str { \"libb\" }\n"],
+        ["app", "use libb::{who}\nfn main() -> i64 { let s = who()  0 }\n"]]
+    let mods2 = [["liba", "pub fn who() -> Str { \"liba\" }\n"],
+        ["libb", "pub fn who() -> Str { \"libb\" }\n"],
+        ["app", "use liba\nuse libb\nfn main() -> i64 { let s = libb::who()  0 }\n"]]
+    chk("a selector meaning the winning module stays clean", len(resolve_err(mods)) == 0)
+    + chk("a qualified access to the winning module stays clean", len(resolve_err(mods2)) == 0)
+}
+
+fn test_qualified_misbind_refused() -> i64 {
+    let mods = [["liba", "pub fn who() -> Str { \"liba\" }\n"],
+        ["libb", "pub fn who() -> Str { \"libb\" }\n"],
+        ["app", "use liba\nuse libb\nfn main() -> i64 { let s = liba::who()  0 }\n"]]
+    let e = resolve_err(mods)
+    chk_has("a qualified access meaning the losing module is refused", e, "ambiguous name in `app`")
+    + chk_has("the qualified refusal names the winner", e, "the unit binds `libb`'s")
+    + chk_has("the refusal is positioned at the member token", e, "@mpos:app:")
+}
+
+fn test_import_collisions_refused() -> i64 {
+    let mods = [["liba", "pub fn who() -> Str { \"liba\" }\n"],
+        ["libb", "pub fn who() -> Str { \"libb\" }\n"],
+        ["app", "use liba::{who}\nuse libb::{who}\nfn main() -> i64 { let s = who()  0 }\n"]]
+    let mods2 = [["liba", "pub fn who() -> Str { \"liba\" }\n"],
+        ["app", "use liba::{who}\nfn who() -> Str { \"local\" }\nfn main() -> i64 { let s = who()  0 }\n"]]
+    chk_has("a name imported from two modules cannot be called bare",
+        resolve_err(mods), "imported from more than one module")
+    + chk_has("an import colliding with a local definition cannot be called bare",
+        resolve_err(mods2), "imported from `liba` but also defined in this module")
+}
+
+fn test_in_module_duplicate_still_errors() -> i64 {
+    let mods = [["m", "pub fn f(x: i64) -> i64 { x }\n"],
+        ["app", "use m::{f}\nfn g(x: i64) -> i64 { x }\nfn g(y: i64) -> i64 { y }\nfn main() -> i64 { f(1) }\n"]]
+    chk_has("an in-module duplicate is still a hard error",
+        resolve_err(mods), "duplicate definition in `app`: `g` is defined twice")
+}
+
+// a losing module's synthesized `$loop$FN$n` helper (ADR-0116) is DEAD code — the flat
+// ftable keeps only the winner's FN — so its helper refs must not trip the detector.
+fn test_loop_helper_collision_exempt() -> i64 {
+    let mods = [["liba", "pub fn tot(xs: Dyn) -> i64 { var t := 0\nfor x in xs { t := t + x }\nt }\n"],
+        ["libb", "pub fn tot(xs: Dyn) -> i64 { var t := 1\nfor x in xs { t := t * x }\nt }\n"],
+        ["app", "use libb::{tot}\nfn main() -> i64 { tot([2, 3]) }\n"]]
+    chk("looping fns colliding across modules stay clean when the winner is meant", len(resolve_err(mods)) == 0)
+}
+
+// end to end through the driver: the std list+dict fold collision — importing the WINNER
+// (the later `use`'s module) runs; importing the loser is error[AX0023], never a misbind
+// (it used to bind std/dict's 3-ary fold to a 2-ary call site and segfault).
+fn test_std_fold_coexistence_end_to_end() -> i64 {
+    let f = "/tmp/ax_a1t3_std_bad.ax"
+    write_file(f, "use std::list::{fold}\nuse std::dict::{get_or}\nfn main() -> i64 { fold([1], 0, fn(a, x) => a + x) }\n")
+    let e = unit_check_err(f, unit_of_file(f))
+    let g = "/tmp/ax_a1t3_std_ok.ax"
+    write_file(g, "use std::list::{map}\nuse std::dict::{fold, from_list}\nfn main() -> i64 { fold(from_list([[\"a\", 2]]), 0, fn(acc, k, v) => acc + v) - 2 }\n")
+    chk_has("the losing std fold import carries AX0023", e, "error[AX0023]: ")
+    + chk_has("the diagnostic names both std modules", e, "the unit binds `std/dict`'s")
+    + chk_s("importing the winning std fold stays clean", unit_check_err(g, unit_of_file(g)), "")
+}
+
+// ─── artex-zhok: TYPE-LEVEL cross-module collisions (struct/enum/effect-op/handler) are hard ──
+// errors, never a silent last-wins — the flat parse keeps only the last @s:/@e:/@op:/@h: entry
+// and elaboration bakes the WINNER's positional slots into every module's field reads (worse
+// than the fn case a1t3 fixed). Detected in the same resolve pass, coded AX0026, positioned at
+// the LATER declarer's declaration (ADR-0122 slice 1).
+
+fn test_cross_module_struct_collision_refused() -> i64 {
+    let mods = [["liba", "pub struct P { x: i64, y: i64 }\npub fn mk() -> i64 { 0 }\n"],
+        ["libb", "pub struct P { y: i64, x: i64 }\n"],
+        ["app", "use liba::{mk}\nfn main() -> i64 { mk() }\n"]]
+    let e = resolve_err(mods)
+    chk_has("a struct declared in two modules is refused", e, "struct `P` is defined in both `liba` and `libb`")
+    + chk_has("the refusal teaches the rule", e, "cross-module type collisions are not supported")
+    + chk_has("the refusal is positioned at the later declaration", e, "@mpos:libb:")
+}
+
+fn test_cross_module_enum_collision_refused() -> i64 {
+    let mods = [["liba", "pub enum Color { Red, Green }\npub fn mk() -> i64 { 0 }\n"],
+        ["libb", "pub enum Color { Green, Red }\n"],
+        ["app", "use liba::{mk}\nfn main() -> i64 { mk() }\n"]]
+    // two enums with DIFFERENT names but a shared variant: the ctor namespace is flat too.
+    let mods2 = [["liba", "pub enum A { Mk(i64) }\npub fn f() -> i64 { 0 }\n"],
+        ["libb", "pub enum B { Mk(i64, i64) }\n"],
+        ["app", "use liba::{f}\nfn main() -> i64 { f() }\n"]]
+    chk_has("an enum declared in two modules is refused",
+        resolve_err(mods), "enum `Color` is defined in both `liba` and `libb`")
+    + chk_has("a shared variant ctor across two enums is refused",
+        resolve_err(mods2), "enum variant `Mk` is defined in both `liba` and `libb`")
+}
+
+fn test_cross_module_effect_op_collision_refused() -> i64 {
+    // the ops collide (flat perform dispatch is by op name) even though the effects differ.
+    let mods = [["liba", "effect Log { log(m: Str) -> i64 }\npub fn f() -> i64 { 0 }\n"],
+        ["libb", "effect Trace { log(m: Str) -> i64 }\n"],
+        ["app", "use liba::{f}\nfn main() -> i64 { f() }\n"]]
+    // the same-named EFFECT in two modules is refused even with disjoint op sets.
+    let mods2 = [["liba", "effect Ask { ask() -> i64 }\npub fn f() -> i64 { 0 }\n"],
+        ["libb", "effect Ask { tell(x: i64) -> i64 }\n"],
+        ["app", "use liba::{f}\nfn main() -> i64 { f() }\n"]]
+    let e = resolve_err(mods)
+    chk_has("an effect op declared in two effects is refused", e, "effect op `log` is defined in both `liba` and `libb`")
+    + chk_has("the op refusal is positioned at the later declaration", e, "@mpos:libb:")
+    + chk_has("a same-named effect in two modules is refused",
+        resolve_err(mods2), "effect `Ask` is defined in both `liba` and `libb`")
+}
+
+fn test_cross_module_handler_collision_refused() -> i64 {
+    let mods = [["liba", "effect Ask { ask() -> i64 }\nhandler Cap for Ask { ask() => 1 }\npub fn f() -> i64 { 0 }\n"],
+        ["libb", "handler Cap for Ask { ask() => 2 }\n"],
+        ["app", "use liba::{f}\nfn main() -> i64 { f() }\n"]]
+    let e = resolve_err(mods)
+    chk_has("a handler declared in two modules is refused", e, "handler `Cap` is defined in both `liba` and `libb`")
+    + chk_has("the handler refusal is positioned at the later declaration", e, "@mpos:libb:")
+}
+
+// no false positives: ONE declaring module, many USING modules — a struct constructed and
+// field-read cross-module, an effect performed and handled away from its declaration.
+fn test_cross_module_type_use_stays_clean() -> i64 {
+    let mods = [["liba", "pub struct P { x: i64, y: i64 }\npub fn mk(a: i64, b: i64) -> P { P(x: a, y: b) }\n"],
+        ["app", "use liba::{P, mk}\nfn main() -> i64 { let p = mk(1, 2)  p.x }\n"]]
+    let mods2 = [["liba", "effect Ask { ask() -> i64 }\npub fn get() -> i64 { ask() }\n"],
+        ["libb", "handler Capa for Ask { ask() => 41 }\npub fn h() -> i64 { 0 }\n"],
+        ["app", "use liba::{get}\nuse libb::{h}\nfn main() -> i64 { get() + h() }\n"]]
+    // same-named fns with break loops in two modules synthesize the SAME per-loop abort
+    // effect/op ("$le$find$1"/"$lx$find$1", ADR-0120) — dead code on the loser, exempt like
+    // res_ref_one's `$loop$` case (this is how std/list + std/str `contains` coexist).
+    let floop = "pub fn find(xs: Dyn) -> i64 {\n    var i := 0\n    for x in xs {\n        if x > 2 { break } else { 0 }\n        i := i + 1\n    }\n    i\n}\n"
+    let mods3 = [["liba", floop], ["libb", floop],
+        ["app", "use libb::{find}\nfn main() -> i64 { find([1, 5]) }\n"]]
+    chk("a struct declared once and used cross-module stays clean", len(resolve_err(mods)) == 0)
+    + chk("an effect declared once, performed and handled cross-module, stays clean", len(resolve_err(mods2)) == 0)
+    + chk("colliding fns' synthesized loop-abort effects stay exempt", len(resolve_err(mods3)) == 0)
+}
+
+// end to end through the driver: the collision renders as error[AX0026] with both modules named.
+fn test_type_collision_end_to_end() -> i64 {
+    let a = "/tmp/ax_zhok_liba.ax"
+    let b = "/tmp/ax_zhok_libb.ax"
+    let f = "/tmp/ax_zhok_app.ax"
+    write_file(a, "pub struct Pt { x: i64, y: i64 }\npub fn mk() -> i64 { 0 }\n")
+    write_file(b, "pub struct Pt { y: i64, x: i64 }\npub fn other() -> i64 { 0 }\n")
+    write_file(f, "use ax_zhok_liba::{mk}\nuse ax_zhok_libb::{other}\nfn main() -> i64 { mk() + other() }\n")
+    let e = unit_check_err(f, unit_of_file(f))
+    chk_has("the type collision carries AX0026", e, "error[AX0026]: ")
+    + chk_has("the rendered diagnostic names both modules", e, "is defined in both `ax_zhok_liba` and `ax_zhok_libb`")
+}
+
+fn main() -> i64 { 0 }

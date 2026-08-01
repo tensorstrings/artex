@@ -1,0 +1,396 @@
+// selfhost/fmt.ax — `ax fmt`, the zero-config Artex formatter (ADR-0114, artex-y0yw.10).
+// (Supersedes the Stage-2 toy pretty-printer that lived here — an AST reprinter over the
+// parser.ax demo grammar; its round-trip spirit survives as the guarantees below.)
+//
+// v1 is a LINE-PRESERVING NORMALIZER in the gofmt spirit: it never re-breaks the author's
+// lines, it only canonicalizes whitespace. It works on SOURCE BYTES, not tokens — the lexer
+// cooks its tokens (hex -> decimal, escapes resolved, comments dropped as trivia), so a
+// token-stream reprinter could not reproduce comments or literal spellings. Instead fmt walks
+// the raw source with a small scanner that mirrors lexer.ax's protected-region rules exactly
+// (strings incl. `${}` interpolation via the shared interp_hole_end, `//`-family line
+// comments, nestable `/* */` blocks) and copies every protected byte VERBATIM.
+//
+// What v1 canonicalizes (docs/style-guide.md "Formatting", now enforced):
+//   - leading indentation: 4 spaces per nesting level, OPENER-RELATIVE (a line indents to
+//     the formatted indent of the line that opened the innermost still-open bracket, + 4; a
+//     line whose first char is a closer aligns to its opener's line). Opener-relative — not
+//     depth-based — so the legacy dense `else { if .. } }` chains keep flat indentation
+//     instead of marching off the right margin.
+//   - no trailing whitespace; CRLF normalizes to LF.
+//   - blank-line runs of 3+ collapse to 1 (runs of 1-2 are kept); leading blank lines drop;
+//     exactly one newline at EOF.
+//   - `,` takes no space before and at least one after (wider runs AFTER a comma are kept —
+//     comma-aligned tables survive).
+//   - a lone `:` (not `::`) takes no space before and at least one after.
+//   - `->` / `=>` take at least one space on each side.
+//   - a whitespace run of 2+ (or any run containing a tab/CR) adjacent to an operator byte
+//     (= + - * / % < > & | ! :) collapses to one space — EXCEPT runs before a comment, which
+//     are kept verbatim (trailing-comment column alignment is sacred in this corpus).
+//
+// What v1 deliberately does NOT do (v2, per ADR-0114): max-width line breaking (Wadler-style),
+// joining/splitting lines, brace placement, `performs`-before-`where` reordering, inserting
+// spaces where the author put none around binary operators.
+//
+// The two HARD guarantees, corpus-enforced by tests/fmt_tests.ax on every .ax file in the
+// repository: fmt(fmt(x)) == fmt(x) (idempotence) and lex(x) == lex(fmt(x)) token-for-token —
+// the lexer drops whitespace and parse.ax recombines multi-char operators by TOKEN-STREAM
+// adjacency (not byte adjacency), so token equality IS parse equality.
+
+use lexer::{interp_hole_end, lex}
+use listops::{join_nl}
+
+// ─── character classes ──────────────────────────────────────────────────────
+
+// horizontal whitespace only — '\n' (10) is the line driver's own dispatch.
+fn fs_ws(o: i64) -> Bool { o == 32 || o == 9 || o == 13 }
+
+fn fs_opener(o: i64) -> Bool { o == 40 || o == 91 || o == 123 }     // ( [ {
+fn fs_closer(o: i64) -> Bool { o == 41 || o == 93 || o == 125 }     // ) ] }
+
+// operator bytes: a 2+ whitespace run touching one of these collapses to a single space.
+//   = + - * / % < > & | ! :
+fn fs_op(o: i64) -> Bool {
+    o == 61 || o == 43 || o == 45 || o == 42 || o == 47 || o == 37
+    || o == 60 || o == 62 || o == 38 || o == 124 || o == 33 || o == 58
+}
+
+fn fs_ident_ch(o: i64) -> Bool {
+    (o >= 97 && o <= 122) || (o >= 65 && o <= 90) || (o >= 48 && o <= 57) || o == 95
+}
+
+// ─── the opener-indent stack (the parse.ax string-stack idiom, ADR-0111) ────
+// Each open bracket records the FORMATTED indent of the line it was opened on, as a 4-digit
+// zero-padded entry on a string stack. fs_top of the empty stack is -4 so that "top + 4" is
+// 0 at top level (fs_max0 clamps the closer-line case).
+
+fn fs_pad4(s: Str) -> Str { if len(s) < 4 { fs_pad4(concat("0", s)) } else { s } }
+fn fs_push(stk: Str, ind: i64) -> Str { concat(stk, fs_pad4(int_to_str(ind))) }
+fn fs_pop(stk: Str) -> Str { if len(stk) >= 4 { substr(stk, 0, len(stk) - 4) } else { stk } }
+fn fs_top(stk: Str) -> i64 {
+    if len(stk) >= 4 { str_to_int(substr(stk, len(stk) - 4, 4)) } else { 0 - 4 }
+}
+fn fs_max0(x: i64) -> i64 { if x < 0 { 0 } else { x } }
+
+fn fs_spaces(k: i64) -> Str { if k <= 0 { "" } else { concat(" ", fs_spaces(k - 1)) } }
+
+// ─── small scanners (indices only; each mirrors lexer.ax's reading of the bytes) ──
+
+// end of a horizontal-whitespace run.
+fn fs_ws_end(src: Str, i: i64, n: i64) -> i64 {
+    if i < n && fs_ws(ord(char_at(src, i))) { fs_ws_end(src, i + 1, n) } else { i }
+}
+
+// does the run src[i..j) contain anything but a plain space (tab/CR)?
+fn fs_run_odd(src: Str, i: i64, j: i64) -> Bool {
+    if i < j { if ord(char_at(src, i)) != 32 { true } else { fs_run_odd(src, i + 1, j) } } else { false }
+}
+
+// index of the newline ending a `//`-family comment (or n at EOF).
+fn fs_lc_end(src: Str, i: i64, n: i64) -> i64 {
+    if i < n && ord(char_at(src, i)) != 10 { fs_lc_end(src, i + 1, n) } else { i }
+}
+
+// `/* */`, nestable (lexer.ax scan_block_comment): i is just past an opener; index past the
+// outermost close (or n if unterminated).
+fn fs_bc_end(src: Str, i: i64, n: i64, depth: i64) -> i64 {
+    if depth == 0 { i }
+    else if i >= n { i }
+    else if ord(char_at(src, i)) == 42 && i + 1 < n && ord(char_at(src, i + 1)) == 47 {
+        fs_bc_end(src, i + 2, n, depth - 1)
+    }
+    else if ord(char_at(src, i)) == 47 && i + 1 < n && ord(char_at(src, i + 1)) == 42 {
+        fs_bc_end(src, i + 2, n, depth + 1)
+    }
+    else { fs_bc_end(src, i + 1, n, depth) }
+}
+
+// index past the closing quote of a string literal whose contents start at i (just past the
+// open quote). Escape-aware (`\` consumes the next byte) and interpolation-aware: a `${ .. }`
+// hole is skipped whole via the lexer's own balanced scan — so a plain string, a multi-line
+// string, and an istr all resolve to the exact bytes lexer.ax folds into the token.
+fn fs_str_end(src: Str, i: i64, n: i64) -> i64 {
+    if i >= n { n }
+    else {
+        let o = ord(char_at(src, i))
+        if o == 34 { i + 1 }
+        else if o == 92 && i + 1 < n { fs_str_end(src, i + 2, n) }
+        else if o == 36 && i + 1 < n && ord(char_at(src, i + 1)) == 123 {
+            fs_str_end(src, interp_hole_end(src, i + 2, n, 1) + 1, n)
+        }
+        else { fs_str_end(src, i + 1, n) }
+    }
+}
+
+// ─── line-buffer helpers ────────────────────────────────────────────────────
+
+fn fs_last(cur: Str) -> i64 { if len(cur) == 0 { 0 } else { ord(char_at(cur, len(cur) - 1)) } }
+
+fn fs_rtrim(cur: Str) -> Str {
+    if len(cur) > 0 && fs_ws(fs_last(cur)) { fs_rtrim(substr(cur, 0, len(cur) - 1)) } else { cur }
+}
+
+// is the word `w` at src[i..] with an identifier boundary after it?
+fn fs_word_at(src: Str, i: i64, n: i64, w: Str) -> Bool {
+    if i + len(w) > n { false }
+    else if substr(src, i, len(w)) == w {
+        i + len(w) >= n || !fs_ident_ch(ord(char_at(src, i + len(w))))
+    }
+    else { false }
+}
+
+// a signature-clause continuation line (`performs` / `where` / `defect` first) indents one
+// level past its base — the corpus writes clauses inline today, but a broken signature must
+// not land at column 0.
+fn fs_clause(src: Str, i: i64, n: i64) -> Bool {
+    fs_word_at(src, i, n, "performs") || fs_word_at(src, i, n, "where") || fs_word_at(src, i, n, "defect")
+}
+
+fn fs_push_blanks(lines: Dyn, k: i64) -> i64 {
+    if k > 0 { let p = push(lines, "")  fs_push_blanks(lines, k - 1) } else { 0 }
+}
+
+// pending blank lines before a content line: leading blanks drop; a run of 3+ collapses to 1.
+fn fs_flush_blanks(lines: Dyn, blanks: i64) -> i64 {
+    if len(lines) == 0 { 0 }
+    else { fs_push_blanks(lines, if blanks >= 3 { 1 } else { blanks }) }
+}
+
+// ─── the line driver ────────────────────────────────────────────────────────
+// fs_line runs at each line start with the scanner in code state (a line that starts inside
+// a string or block comment never reaches here — those newlines are consumed inside the
+// verbatim copy in fs_code, so protected interiors are untouched by construction). It skips
+// the original indent, decides blank vs content, computes the canonical indent, and hands
+// the rest of the line to fs_code.
+
+fn fs_line(src: Str, n: i64, lines: Dyn, stk: Str, i: i64, blanks: i64) -> i64 {
+    if i >= n { 0 }
+    else {
+        let j = fs_ws_end(src, i, n)
+        if j >= n { 0 }
+        else if ord(char_at(src, j)) == 10 { fs_line(src, n, lines, stk, j + 1, blanks + 1) }
+        else {
+            let b = fs_flush_blanks(lines, blanks)
+            let o = ord(char_at(src, j))
+            // `base` is the line's structural indent — brackets opened on this line record it;
+            // a clause continuation DISPLAYS one level deeper but stays at base structurally
+            // (so `where .. {` at top level shows at 4 while its brace's body lands at 4, not 8).
+            let base = if fs_closer(o) { fs_max0(fs_top(stk)) } else { fs_max0(fs_top(stk) + 4) }
+            let disp = if fs_clause(src, j, n) { base + 4 } else { base }
+            fs_code(src, n, lines, stk, j, fs_spaces(disp), base)
+        }
+    }
+}
+
+// one whitespace run inside a line: [i..j) with a real byte at j (EOF/newline are dispatched
+// by fs_code before this). Decides drop / single space / verbatim.
+fn fs_run(src: Str, n: i64, lines: Dyn, stk: Str, i: i64, j: i64, cur: Str, ind: i64) -> i64 {
+    let o2 = ord(char_at(src, j))
+    // before a comment: verbatim — trailing-comment column alignment is preserved.
+    if o2 == 47 && j + 1 < n && (ord(char_at(src, j + 1)) == 47 || ord(char_at(src, j + 1)) == 42) {
+        fs_code(src, n, lines, stk, j, concat(cur, substr(src, i, j - i)), ind)
+    }
+    // before a comma: dropped (no space before `,`).
+    else if o2 == 44 { fs_code(src, n, lines, stk, j, cur, ind) }
+    // before a lone `:` (not `::`, and not after an emitted `:`): dropped.
+    else if o2 == 58 && !(j + 1 < n && ord(char_at(src, j + 1)) == 58) && fs_last(cur) != 58 {
+        fs_code(src, n, lines, stk, j, cur, ind)
+    }
+    // a run containing a tab/CR normalizes to one space; a single space stays; a 2+ run
+    // collapses to one space only when it touches an operator byte, else it is the author's
+    // alignment and stays verbatim.
+    else if fs_run_odd(src, i, j) { fs_code(src, n, lines, stk, j, concat(cur, " "), ind) }
+    else if j - i == 1 { fs_code(src, n, lines, stk, j, concat(cur, " "), ind) }
+    else if fs_op(fs_last(cur)) || fs_op(o2) { fs_code(src, n, lines, stk, j, concat(cur, " "), ind) }
+    else { fs_code(src, n, lines, stk, j, concat(cur, substr(src, i, j - i)), ind) }
+}
+
+fn fs_code(src: Str, n: i64, lines: Dyn, stk: Str, i: i64, cur: Str, ind: i64) -> i64 {
+    if i >= n { let p = push(lines, fs_rtrim(cur))  0 }
+    else {
+        let o = ord(char_at(src, i))
+        if o == 10 { let p = push(lines, fs_rtrim(cur))  fs_line(src, n, lines, stk, i + 1, 0) }
+        else if fs_ws(o) {
+            let j = fs_ws_end(src, i, n)
+            if j >= n || ord(char_at(src, j)) == 10 { fs_code(src, n, lines, stk, j, cur, ind) }
+            else { fs_run(src, n, lines, stk, i, j, cur, ind) }
+        }
+        // a string literal (plain, multi-line, or interpolated): verbatim, brackets unseen.
+        else if o == 34 {
+            let e = fs_str_end(src, i + 1, n)
+            fs_code(src, n, lines, stk, e, concat(cur, substr(src, i, e - i)), ind)
+        }
+        // `//`-family line comment (incl. `///` docs): verbatim to end of line.
+        else if o == 47 && i + 1 < n && ord(char_at(src, i + 1)) == 47 {
+            let e = fs_lc_end(src, i + 2, n)
+            fs_code(src, n, lines, stk, e, concat(cur, substr(src, i, e - i)), ind)
+        }
+        // `/* */` block comment: verbatim, newlines and all.
+        else if o == 47 && i + 1 < n && ord(char_at(src, i + 1)) == 42 {
+            let e = fs_bc_end(src, i + 2, n, 1)
+            fs_code(src, n, lines, stk, e, concat(cur, substr(src, i, e - i)), ind)
+        }
+        // `,` — at least one space after (unless the line ends there or a closer follows).
+        else if o == 44 {
+            let sp = if i + 1 < n {
+                let o2 = ord(char_at(src, i + 1))
+                !fs_ws(o2) && o2 != 10 && !fs_closer(o2)
+            } else { false }
+            fs_code(src, n, lines, stk, i + 1, concat(cur, if sp { ", " } else { "," }), ind)
+        }
+        // `:=` — the rebind operator (ADR-0116): one space on each side, like `=>`.
+        else if o == 58 && i + 1 < n && ord(char_at(src, i + 1)) == 61 {
+            let pre = if len(cur) > 0 && !fs_ws(fs_last(cur)) { concat(cur, " ") } else { cur }
+            let sp = if i + 2 < n {
+                let o2 = ord(char_at(src, i + 2))
+                !fs_ws(o2) && o2 != 10
+            } else { false }
+            fs_code(src, n, lines, stk, i + 2, concat(pre, if sp { ":= " } else { ":=" }), ind)
+        }
+        // `:` — a `::` pair is copied bare; a lone colon gets at least one space after.
+        else if o == 58 {
+            let pair = fs_last(cur) == 58 || (i + 1 < n && ord(char_at(src, i + 1)) == 58)
+            let sp = if pair { false }
+            else if i + 1 < n {
+                let o2 = ord(char_at(src, i + 1))
+                !fs_ws(o2) && o2 != 10
+            } else { false }
+            fs_code(src, n, lines, stk, i + 1, concat(cur, if sp { ": " } else { ":" }), ind)
+        }
+        // `->` / `=>` — at least one space on each side.
+        else if (o == 45 || o == 61) && i + 1 < n && ord(char_at(src, i + 1)) == 62 {
+            let pre = if len(cur) > 0 && !fs_ws(fs_last(cur)) { concat(cur, " ") } else { cur }
+            let sp = if i + 2 < n {
+                let o2 = ord(char_at(src, i + 2))
+                !fs_ws(o2) && o2 != 10
+            } else { false }
+            fs_code(src, n, lines, stk, i + 2,
+                concat(pre, if sp { concat(substr(src, i, 2), " ") } else { substr(src, i, 2) }), ind)
+        }
+        else if fs_opener(o) {
+            fs_code(src, n, lines, fs_push(stk, ind), i + 1, concat(cur, char_at(src, i)), ind)
+        }
+        else if fs_closer(o) {
+            fs_code(src, n, lines, fs_pop(stk), i + 1, concat(cur, char_at(src, i)), ind)
+        }
+        else { fs_code(src, n, lines, stk, i + 1, concat(cur, char_at(src, i)), ind) }
+    }
+}
+
+// ─── the API ────────────────────────────────────────────────────────────────
+
+/// Format Artex source: the canonical whitespace form of `src` (see the header — indentation,
+/// trailing whitespace, blank-line runs, comma/colon/arrow spacing; lines are never re-broken).
+/// Idempotent, and lex(src) == lex(fmt_src(src)) token-for-token.
+pub fn fmt_src(src: Str) -> Str {
+    let lines = list()
+    let d = fs_line(src, len(src), lines, "", 0, 0)
+    join_nl(lines)
+}
+
+// ─── the `axc fmt` driver (ADR-0114): `ax fmt [--check] <file.ax|dir>...` ───
+// A `.ax` argument formats in place (writes only when the file actually changes); any other
+// argument is a directory, expanded with `find` (history/ and target/ trees are skipped).
+// `--check` rewrites nothing: it prints `would reformat: <file>` and exits 1 if any file is
+// not already canonical.
+
+fn fmt_ends_ax(p: Str) -> Bool { len(p) > 3 && substr(p, len(p) - 3, 3) == ".ax" }
+
+// split a newline-separated file list (`find` output) into a list of paths.
+fn fmt_split_go(s: Str, i: i64, n: i64, start: i64, out: Dyn) -> Dyn {
+    if i >= n { if i > start { push(out, substr(s, start, i - start)) } else { out } }
+    else if ord(char_at(s, i)) == 10 {
+        let o2 = if i > start { push(out, substr(s, start, i - start)) } else { out }
+        fmt_split_go(s, i + 1, n, i + 1, o2)
+    }
+    else { fmt_split_go(s, i + 1, n, start, out) }
+}
+pub fn fmt_split_lines(s: Str) -> Dyn { fmt_split_go(s, 0, len(s), 0, list()) }
+
+// format one file; 0 = clean, 1 = would-reformat (--check) or unreadable.
+fn fmt_one(path: Str, check: i64) -> i64 {
+    let src = read_file(path)
+    if len(src) == 0 { let p = print("ax fmt: cannot read (or empty): ${path}")  1 }
+    else {
+        let out = fmt_src(src)
+        if out == src { 0 }
+        else if check == 1 { let p = print("would reformat: ${path}")  1 }
+        else { let w = write_file(path, out)  0 }
+    }
+}
+
+fn fmt_files(fs: Dyn, i: i64, check: i64, bad: i64) -> i64 {
+    if i < len(fs) { fmt_files(fs, i + 1, check, bad + fmt_one(get(fs, i), check)) } else { bad }
+}
+
+fn fmt_dir(path: Str, check: i64) -> i64 {
+    let tmp = "/tmp/ax_fmt_files.txt"
+    let r = system("find ${path} -name '*.ax' -not -path '*/history/*' -not -path '*/target/*' | sort > ${tmp}")
+    fmt_files(fmt_split_lines(read_file(tmp)), 0, check, 0)
+}
+
+fn fmt_args(k: i64, check: i64, bad: i64) -> i64 {
+    let a = argv(k)
+    if a == "" { if bad > 0 { 1 } else { 0 } }
+    else {
+        let r = if fmt_ends_ax(a) { fmt_one(a, check) } else { fmt_dir(a, check) }
+        fmt_args(k + 1, check, bad + r)
+    }
+}
+
+// ─── `--verify` — the guarantee harness, ONE file per process (ADR-0114) ────
+// The default runtime never frees (artex-8uye), so the corpus guarantee sweep must not share
+// a process: ax-test.sh loops the corpus and spawns `axc fmt --verify <file>` per file under
+// a vmem cap — each file's leaks die with its process exit.
+
+fn fmt_vtoks(path: Str, a: Dyn, b: Dyn, i: i64) -> i64 {
+    if i >= len(a) { 0 }
+    else if get(a, i) == get(b, i) { fmt_vtoks(path, a, b, i + 1) }
+    else {
+        print("fmt verify: lex drift at token ${int_to_str(i)} in ${path}: ${get(a, i)} -> ${get(b, i)}")
+        1
+    }
+}
+
+// 0 = both guarantees hold for this file; 1 = a violation (printed).
+fn fmt_verify(path: Str) -> i64 {
+    let src = read_file(path)
+    if len(src) == 0 { print("fmt verify: cannot read (or empty): ${path}")  1 }
+    else {
+        let f1 = fmt_src(src)
+        if fmt_src(f1) != f1 { print("fmt verify: not idempotent: ${path}")  1 }
+        else {
+            let ta = lex(src)
+            let tb = lex(f1)
+            if len(ta) != len(tb) {
+                print("fmt verify: token count ${int_to_str(len(ta))} -> ${int_to_str(len(tb))}: ${path}")
+                1
+            }
+            else { fmt_vtoks(path, ta, tb, 0) }
+        }
+    }
+}
+
+fn fmt_vargs(k: i64, bad: i64) -> i64 {
+    let a = argv(k)
+    if a == "" { if bad > 0 { 1 } else { 0 } }
+    else { fmt_vargs(k + 1, bad + fmt_verify(a)) }
+}
+
+pub fn axc_fmt() -> i64 {
+    let a2 = argv(2)
+    if a2 == "" { let p = print("usage: axc fmt [--check|--verify] <file.ax|dir>...")  2 }
+    else if a2 == "--check" {
+        if argv(3) == "" { let p = print("usage: axc fmt [--check|--verify] <file.ax|dir>...")  2 }
+        else { fmt_args(3, 1, 0) }
+    }
+    else if a2 == "--verify" {
+        if argv(3) == "" { let p = print("usage: axc fmt [--check|--verify] <file.ax|dir>...")  2 }
+        else { fmt_vargs(3, 0) }
+    }
+    else { fmt_args(2, 0, 0) }
+}
+
+// standalone smoke: the canonical form of a deliberately mis-spaced one-liner.
+fn main() -> i64 {
+    len(fmt_src("fn f(x:i64) ->i64 { x }\n"))
+}

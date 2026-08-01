@@ -1,0 +1,164 @@
+// selfhost/tests/pipe_tests.ax — the pipe operator (ADR-0118, artex-vglz.5): `x -> f(a)`
+// desugars AT PARSE TIME to `f(x, a)` — first-argument insertion over the subject-first
+// stdlib (ADR-0117). `x -> f` is `f(x)`; one explicit `_` hole overrides the insertion
+// position; chains fold left; the RHS is restricted to a call or bare fn name (AX0024).
+// No new AE node — downstream passes see a plain ACall, so behavior tests run NATIVE and
+// the interp-parity tests drive the SAME parse through eval.ax::run_program. The error
+// pins drive the front end (parse_sentinel_err / tc_err) like diag_tests; their message
+// markers are the dg_code classifiers (AX0024), so the pins hold the code stable.
+//   scripts/ax test compiler/selfhost/tests/pipe_tests.ax
+
+use tests::prelude
+use std::list::{filter, fold, map, sort, take}
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+
+// subject-first fixtures: the argument ORDER is observable (subd is non-commutative).
+fn pt_double(x: i64) -> i64 { x * 2 }
+fn pt_add(x: i64, y: i64) -> i64 { x + y }
+fn pt_subd(x: i64, y: i64) -> i64 { x - y }
+fn pt_clamp(lo: i64, x: i64, hi: i64) -> i64 { if x < lo { lo } else if x > hi { hi } else { x } }
+fn pt_scale(x: i64, m: i64, d: i64) -> i64 { x * m / d }
+
+// ─── the desugar: insertion, bare names, chains ─────────────────────────────────
+
+fn test_basic_pipe_inserts_first() -> i64 {
+    chk_i("x -> f(a) is f(x, a)", 10 -> pt_subd(3), 7)
+    + chk_i("x -> f(a, b) is f(x, a, b)", 10 -> pt_scale(3, 2), 15)
+    + chk_i("a call subject pipes", pt_add(2, 3) -> pt_double, 10)
+}
+
+fn test_bare_name_pipe() -> i64 {
+    chk_i("x -> f is f(x)", 21 -> pt_double, 42)
+}
+
+fn test_chain_folds_left() -> i64 {
+    // x -> f -> g(a) is g(f(x), a): 1 -> add(1) = 2 -> double = 4 -> add(100) = 104
+    chk_i("three links", 1 -> pt_add(1) -> pt_double -> pt_add(100), 104)
+    + chk_i("four links", 2 -> pt_double -> pt_double -> pt_double -> pt_double, 32)
+    + chk_i("left assoc is observable", 100 -> pt_subd(30) -> pt_subd(30), 40)
+}
+
+// ─── the `_` hole: first / middle / last, mixed with insertion ──────────────────
+
+fn test_hole_positions() -> i64 {
+    chk_i("hole first is plain insertion", 10 -> pt_subd(_, 3), 7)
+    + chk_i("hole last flips the order", 10 -> pt_subd(3, _), 0 - 7)
+    + chk_i("hole in the middle", 99 -> pt_clamp(0, _, 10), 10)
+}
+
+fn test_chain_mixes_holes_and_insertion() -> i64 {
+    chk_i("insert, then hole", 100 -> pt_subd(30) -> pt_subd(_, 30), 40)
+    + chk_i("hole, then insert", 30 -> pt_subd(100, _) -> pt_subd(20), 50)
+}
+
+// ─── the real consumer: std::list is subject-first by design (ADR-0117) ─────────
+
+fn test_pipe_into_stdlib() -> i64 {
+    let r = [4, 1, 3, 2]
+    -> sort
+    -> map(fn(x) => x * 10)
+    -> filter(fn(x) => x > 10)
+    -> fold(0, fn(a, x) => a + x)
+    chk_i("sort |> map |> filter |> fold reads top-down", r, 90)
+    + chk_i("take pipes", len([5, 6, 7] -> take(2)), 2)
+}
+
+// ─── grammar positions: let RHS, fn tail, call argument, if condition, headers ──
+
+fn pt_tail(x: i64) -> i64 {
+    x -> pt_add(1) -> pt_double
+}
+
+fn test_pipe_positions() -> i64 {
+    let a = 5 -> pt_double                                  // let RHS
+    chk_i("let RHS", a, 10)
+    + chk_i("fn tail position", pt_tail(4), 10)
+    + chk_i("call argument", pt_double(3 -> pt_add(2)), 10)
+    + chk_i("if condition (bare-name RHS)", if (2 -> pt_double) > 3 { 1 } else { 0 }, 1)
+    + chk_i("parenthesized subject", (1 + 2) -> pt_double, 6)
+}
+
+fn test_pipe_in_loop_header_and_scrutinee() -> i64 {
+    // pinned LEGAL (ADR-0118): the RHS restriction disambiguates, so a for-header
+    // iterable and a match scrutinee may pipe.
+    var s := 0
+    for x in [5, 6, 7] -> take(2) { s := s + x }
+    let m = match [9, 8] -> sort { xs => get(xs, 0) }
+    chk_i("for x in xs -> take(2)", s, 11)
+    + chk_i("match (xs -> sort) { .. }", m, 8)
+}
+
+// ─── the `-` neighborhood: what the pipe token pair must NOT disturb ────────────
+
+fn test_minus_regressions() -> i64 {
+    chk_i("binary minus", 7 - 2, 5)
+    + chk_i("minus a negative literal", 7 - -2, 9)
+    + chk_i("unary minus on the RHS of minus, chained", 10 - -pt_double(2), 14)
+    + chk_i("comparison then unary minus", if 3 > -1 { 1 } else { 0 }, 1)
+    + chk_i("piping a subtraction subject", (10 - 3) -> pt_double, 14)
+}
+
+// the signature arrow parses on the def path, untouched: a wrong declared return type
+// must still be the SIGNATURE'S error, not a pipe misparse.
+fn test_signature_arrow_regression() -> i64 {
+    chk("sig -> still typechecks returns", len(tc_err("fn m(x: i64) -> Str { x }")) > 0)
+    + chk("a piped unit is clean end to end",
+        len(tc_err("fn d(x: i64) -> i64 { x * 2 } fn main() -> i64 { 5 -> d }")) == 0)
+}
+
+// ─── interpreter+native parity: the SAME parse through eval.ax ──────────────────
+
+fn test_interp_parity() -> i64 {
+    chk_i("interp: chain with holes",
+        run_program("fn sub(x: i64, y: i64) -> i64 { x - y } fn main() -> i64 { 100 -> sub(30) -> sub(_, 30) }"), 40)
+    + chk_i("interp: bare-name pipe",
+        run_program("fn d(x: i64) -> i64 { x * 2 } fn main() -> i64 { 21 -> d }"), 42)
+    + chk_i("interp: minus regression untouched",
+        run_program("fn main() -> i64 { 7 - -2 }"), 9)
+}
+
+// ─── error pins (AX0024 markers + the pre-existing `_` behavior) ────────────────
+
+fn pt_err(src: Str) -> Str {
+    let se = parse_sentinel_err(src)
+    if len(se) > 0 { se } else { tc_err(src) }
+}
+
+fn test_err_rhs_literal() -> i64 {
+    chk_has("x -> 3", pt_err("fn main() -> i64 { 5 -> 3 }"), "must be a call or a function name")
+}
+fn test_err_rhs_operator_expr() -> i64 {
+    chk_has("x -> f + 1", pt_err("fn f(x: i64) -> i64 { x } fn main() -> i64 { 5 -> f + 1 }"), "must be a call or a function name")
+}
+fn test_err_rhs_lambda() -> i64 {
+    chk_has("x -> fn(y) => y", pt_err("fn main() -> i64 { 5 -> fn(y) => y }"), "must be a call or a function name")
+}
+fn test_err_rhs_bare_hole() -> i64 {
+    chk_has("x -> _", pt_err("fn main() -> i64 { 5 -> _ }"), "must be a call or a function name")
+}
+fn test_err_double_hole() -> i64 {
+    chk_has("two holes", pt_err("fn g(x: i64, y: i64) -> i64 { x } fn main() -> i64 { 5 -> g(_, _) }"), "at most one `_` hole")
+}
+fn test_err_hole_outside_pipe() -> i64 {
+    // `_` in a plain call was an error before the pipe and stays one (the hole is
+    // consumed only inside a pipe's RHS).
+    chk_has("f(_) outside a pipe", pt_err("fn g(x: i64, y: i64) -> i64 { x } fn main() -> i64 { g(_, 2) }"), "unbound variable `_`")
+}
+fn test_err_arity_carets_the_rhs() -> i64 {
+    // an arity fault on the DESUGARED call still reads as the callee's fault: the span
+    // anchors at the pipe's RHS callee token (ADR-0113), and the message names the fn.
+    chk_has("wrong arity through a pipe", pt_err("fn d(x: i64) -> i64 { x * 2 } fn main() -> i64 { 5 -> d(1) }"), "bad call to `d`")
+}

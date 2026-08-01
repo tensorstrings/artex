@@ -1,0 +1,214 @@
+// selfhost/tests/overlay_tests.ax — ADR-0123 S3 (bead artex-0tb.5; artex-td6w): the LSP
+// buffer overlay + the js_esc JSON sanitizer.
+//
+// Overlay contract under test (llvm.ax::ov_read/module_src): with AX_LSP_OVERLAY_PATH set,
+// a module read whose constructed path — "${dir}${name}.ax", i.e. the byte-exact entry
+// argument for the entry, "<unit-root><use-stem>.ax" for a dep — EQUALS it reads
+// AX_LSP_OVERLAY_FILE instead of disk. Positions must map against the BUFFER's byte
+// lengths (entry and disk fixtures differ in length before the error line on purpose).
+// The overlay needs env vars, so these tests drive the REAL axc child via system();
+// env unset must be byte-identical to today (checked against the in-unit verdict).
+//
+// js_esc contract under test: \\ \" \n \t \r as before; other bytes < 0x20 as \u00XX;
+// invalid/truncated/overlong/surrogate UTF-8 bytes each become U+FFFD (EF BF BD); valid
+// multi-byte sequences pass through. Output always parses with json.ax (never JErr).
+//   scripts/ax test compiler/selfhost/tests/overlay_tests.ax
+
+use tests::prelude
+use json
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+
+// ─── the child driver: the rebuilt axc binary, located via scripts/ax's AX_RT_SRC ────────
+// (AX_RT_SRC = "<root>/compiler/selfhost/rt.ax"; the binary is <root>/compiler/target/
+// native/axc. Fallback: the repo-root-relative path — ax-test.sh runs from the root.)
+fn ovt_axc() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf {
+        "${substr(r, 0, len(r) - len(suf))}target/native/axc"
+    } else { "compiler/target/native/axc" }
+}
+// run `axc check --json <entry>` under `env` (an env-assignment prefix, "" for none),
+// capturing stdout into `out`; returns the child's exit status (0 = clean).
+fn ovt_run(env: Str, entry: Str, out: Str) -> i64 {
+    system("${env}${ovt_axc()} check --json ${entry} > ${out} 2>/dev/null")
+}
+fn ovt_env(path: Str, buf: Str) -> Str {
+    "AX_LSP_OVERLAY_PATH=${path} AX_LSP_OVERLAY_FILE=${buf} "
+}
+fn ovt_fffd() -> Str { "${chr(239)}${chr(191)}${chr(189)}" }
+
+// ─── overlay end to end ──────────────────────────────────────────────────────────────────
+
+// (1) disk clean, buffer erroneous: the diagnostic must exist and its position must be the
+// BUFFER's (line 3 col 5) — the buffer is longer than the whole disk text before the error
+// line, so any disk re-read would clamp/mis-attribute the offset.
+fn test_overlay_buffer_error_buffer_position() -> i64 {
+    let f = "/tmp/ax_s3_ov1.ax"
+    let b = "/tmp/ax_s3_ov1.buf"
+    let out = "/tmp/ax_s3_ov1.out"
+    write_file(f, "fn main() -> i64 { 41 + 1 }\n")
+    write_file(b, "// padding padding padding: longer than the entire disk text before the error\nfn main() -> i64 {\n    \"x\" + 1\n}\n")
+    let rc = ovt_run(ovt_env(f, b), f, out)
+    let j = read_file(out)
+    let v = json_parse(j)
+    chk("the overlaid check rejects", rc != 0)
+    + chk("the diagnostic line is valid JSON", !jv_is_err(v))
+    + chk_s("the file field is the DISK entry path", jv_str_or(jv_get(v, "file"), "?"), f)
+    + chk_i("the line is the buffer's error line", jv_int_or(jv_get(v, "line"), -1), 3)
+    + chk_i("the col is the buffer's error col", jv_int_or(jv_get(v, "col"), -1), 5)
+    + chk_has("the code is the type-error code", j, "\"code\":\"AX0005\"")
+}
+
+// (2) disk erroneous, buffer clean: the overlaid check is clean — exit 0, no output.
+fn test_overlay_buffer_fixes_disk_error() -> i64 {
+    let f = "/tmp/ax_s3_ov2.ax"
+    let b = "/tmp/ax_s3_ov2.buf"
+    let out = "/tmp/ax_s3_ov2.out"
+    write_file(f, "fn main() -> i64 {\n    \"x\" + 1\n}\n")
+    write_file(b, "fn main() -> i64 { 42 }\n")
+    let rc = ovt_run(ovt_env(f, b), f, out)
+    chk_i("the overlaid check is clean", rc, 0)
+    + chk_i("a clean check emits nothing", len(read_file(out)), 0)
+}
+
+// (3) multi-module: entry overlaid (longer than disk), dep read from DISK, error in the
+// dep — the diagnostic points at the dep file with the dep's disk-correct position.
+fn test_overlay_dep_resolves_from_disk() -> i64 {
+    let d = "/tmp/ax_s3_dep.ax"
+    let f = "/tmp/ax_s3_ovm.ax"
+    let b = "/tmp/ax_s3_ovm.buf"
+    let out = "/tmp/ax_s3_ovm.out"
+    write_file(d, "pub fn good(x: i64) -> i64 {\n    \"a\" + x\n}\n")
+    write_file(f, "use ax_s3_dep::{good}\nfn main() -> i64 { good(1) }\n")
+    write_file(b, "// entry buffer padding line, changing the entry's length vs its disk text\nuse ax_s3_dep::{good}\nfn main() -> i64 { good(2) }\n")
+    let rc = ovt_run(ovt_env(f, b), f, out)
+    let j = read_file(out)
+    let v = json_parse(j)
+    chk("the check rejects on the dep's error", rc != 0)
+    + chk("the diagnostic line is valid JSON", !jv_is_err(v))
+    + chk_s("the file field is the DEP's disk path", jv_str_or(jv_get(v, "file"), "?"), d)
+    + chk_i("the line is the dep's disk line", jv_int_or(jv_get(v, "line"), -1), 2)
+    + chk_i("the col is the dep's disk col", jv_int_or(jv_get(v, "col"), -1), 5)
+}
+
+// (4a) no overlay env: the child's verdict is byte-identical to the in-unit verdict (the
+// test binary is compiled from the same source as the child binary), clean stays clean.
+fn test_no_overlay_env_is_todays_behavior() -> i64 {
+    let f = "/tmp/ax_s3_plain.ax"
+    let g = "/tmp/ax_s3_plain_ok.ax"
+    let out = "/tmp/ax_s3_plain.out"
+    write_file(f, "fn main() -> i64 {\n    let a = 1 + 2\n    \"x\" + a\n}\n")
+    write_file(g, "fn main() -> i64 { 41 + 1 }\n")
+    let rc = ovt_run("", f, out)
+    let child = read_file(out)
+    let local = unit_check_json(f, unit_of_file(f))
+    let rc2 = ovt_run("", g, out)
+    chk("an error file still rejects", rc != 0)
+    + chk_s("the child verdict is byte-identical to the in-unit verdict", child, concat(local, "\n"))
+    + chk_i("a clean file still passes", rc2, 0)
+    + chk_i("a clean file still emits nothing", len(read_file(out)), 0)
+}
+
+// (4b) the match is EXACT string equality: an overlay for a different path is ignored, the
+// entry reads from disk.
+fn test_overlay_nonmatching_path_ignored() -> i64 {
+    let f = "/tmp/ax_s3_ov4.ax"
+    let b = "/tmp/ax_s3_ov4.buf"
+    let out = "/tmp/ax_s3_ov4.out"
+    write_file(f, "fn main() -> i64 { 42 }\n")
+    write_file(b, "fn main() -> i64 {\n    \"x\" + 1\n}\n")
+    let rc = ovt_run(ovt_env("/tmp/ax_s3_other.ax", b), f, out)
+    chk_i("a non-matching overlay path leaves the disk read intact", rc, 0)
+    + chk_i("and the check stays clean", len(read_file(out)), 0)
+}
+
+// ─── js_esc: the escaper directly ────────────────────────────────────────────────────────
+
+fn test_js_esc_existing_escapes() -> i64 {
+    chk_s("backslash and quote", js_esc("a\"b\\c"), "a\\\"b\\\\c")
+    + chk_s("newline", js_esc("x\ny"), "x\\ny")
+    + chk_s("tab", js_esc("\t"), "\\t")
+    + chk_s("carriage return", js_esc(chr(13)), "\\r")
+    + chk_s("plain ASCII is untouched", js_esc("hello, artex!"), "hello, artex!")
+}
+
+fn test_js_esc_control_bytes() -> i64 {
+    chk_s("NUL", js_esc(chr(0)), "\\u0000")
+    + chk_s("SOH", js_esc(chr(1)), "\\u0001")
+    + chk_s("backspace", js_esc(chr(8)), "\\u0008")
+    + chk_s("ESC", js_esc(chr(27)), "\\u001b")
+    + chk_s("unit separator (the 0x1f fence)", js_esc(chr(31)), "\\u001f")
+    + chk_s("space is untouched (0x20 is not a control)", js_esc(" "), " ")
+    + chk_s("DEL passes through (valid in JSON)", js_esc(chr(127)), chr(127))
+}
+
+fn test_js_esc_valid_utf8_passes() -> i64 {
+    let two = "${chr(195)}${chr(169)}"                              // é: C3 A9
+    let three = "${chr(226)}${chr(130)}${chr(172)}"                 // €: E2 82 AC
+    let four = "${chr(240)}${chr(159)}${chr(152)}${chr(128)}"       // 😀: F0 9F 98 80
+    chk_s("a valid 2-byte sequence passes", js_esc(two), two)
+    + chk_s("a valid 3-byte sequence passes", js_esc(three), three)
+    + chk_s("a valid 4-byte sequence passes", js_esc(four), four)
+    + chk_s("U+FFFD itself passes", js_esc(ovt_fffd()), ovt_fffd())
+}
+
+fn test_js_esc_invalid_utf8_replaced() -> i64 {
+    let r = ovt_fffd()
+    chk_s("a lone lead byte (C3) is replaced", js_esc(chr(195)), r)
+    + chk_s("a truncated 3-byte sequence (E2 82) is replaced per byte",
+        js_esc("${chr(226)}${chr(130)}"), concat(r, r))
+    + chk_s("a bare continuation byte (80) is replaced", js_esc(chr(128)), r)
+    + chk_s("an overlong pair (C0 AF) is replaced per byte",
+        js_esc("${chr(192)}${chr(175)}"), concat(r, r))
+    + chk_s("a surrogate (ED A0 80) is replaced per byte",
+        js_esc("${chr(237)}${chr(160)}${chr(128)}"), concat(r, concat(r, r)))
+    + chk_s("past U+10FFFF (F4 90 80 80) is replaced per byte",
+        js_esc("${chr(244)}${chr(144)}${chr(128)}${chr(128)}"), concat(r, concat(r, concat(r, r))))
+    + chk_s("a never-lead byte (FE) is replaced", js_esc(chr(254)), r)
+    + chk_s("valid text around an invalid byte survives",
+        js_esc("a${chr(195)}b"), "a${r}b")
+}
+
+// ─── js_esc: end to end through `check --json` (the artex-td6w probe) ────────────────────
+
+// a lex error on `é` in an identifier position embeds a LONE C3 byte in the message
+// (char_at is per-byte) — the emitted JSON must still parse, carrying U+FFFD instead.
+fn test_check_json_invalid_utf8_message_parses() -> i64 {
+    let f = "/tmp/ax_s3_utf8.ax"
+    write_file(f, "fn main() -> i64 { ${chr(195)}${chr(169)} }\n")
+    let j = unit_check_json(f, unit_of_file(f))
+    let v = json_parse(j)
+    chk("a diagnostic was emitted", len(j) > 0)
+    + chk("the emitted JSON parses (no JErr)", !jv_is_err(v))
+    + chk_has("the message carries the U+FFFD replacement", j, ovt_fffd())
+    + chk_has("the lex error is the one probed", jv_str_or(jv_get(v, "message"), "?"), "unexpected character")
+    + chk_has("the code is the lex code", j, "\"code\":\"AX0001\"")
+}
+
+// a raw control byte in the source reaches the message as \u00XX, and the JSON parses.
+fn test_check_json_control_byte_message_parses() -> i64 {
+    let f = "/tmp/ax_s3_ctl.ax"
+    write_file(f, "fn main() -> i64 { ${chr(1)} }\n")
+    let j = unit_check_json(f, unit_of_file(f))
+    let v = json_parse(j)
+    chk("the emitted JSON parses (no JErr)", !jv_is_err(v))
+    + chk_has("the control byte is \\u00XX-escaped", j, "\\u0001")
+    + chk_i("the decoded message carries the raw byte back",
+        if str_has(jv_str_or(jv_get(v, "message"), "?"), chr(1)) { 1 } else { 0 }, 1)
+}
+
+fn main() -> i64 { 0 }

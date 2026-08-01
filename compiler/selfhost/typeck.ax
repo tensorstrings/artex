@@ -1,0 +1,1319 @@
+// selfhost/typeck.ax — a TYPECHECKER WRITTEN IN ARTEX over the *real* production AST
+// (artex-2aq, the keystone front-end migration). Unlike the tc.ax demo (which checks
+// lang.ax's parallel mini-AST), this checks ast.ax's `AE` — the very AST that
+// parse.ax/eval.ax/emit.ax operate on, the surface the self-hosted compiler ingests.
+// It reads the DECLARED types parse.ax retains in the ftable record (slots [4]/[5],
+// artex-ns4.1) AND scans the `enum` declarations parse.ax skips (artex-ns4.3), so it now
+// checks call/ctor argument types, return types, constructor arity, and — the deep
+// parity item — match EXHAUSTIVENESS. Wired into artex.ax's check_program/run_checked
+// path (artex-ns4.2).
+//
+// This file is the CHECKER CORE only — every function takes parameters and lowers to a
+// native scalar kernel, so `use typeck` keeps artex.ax's gradient partition clean. The
+// runnable differential harness (corpus vs `ax check`, real-file self-application) lives in
+// the sibling selfhost/typeck_demo.ax, which is NOT part of the artex.ax unit.
+//
+// ENUM DECLARATIONS. parse_defs discards `enum` decls, so the checker re-scans them into
+// the ftable under RESERVED keys (functions never start with '@', so they never collide):
+//   "@t:<Tag>"  -> [enum-name, payload-type-name-list]   (per constructor / variant)
+//   "@e:<Enum>" -> [variant-tag, ...]                    (per enum, for exhaustiveness)
+// check_defs skips these reserved keys. Stashing them in the ftable keeps `tc`'s hot
+// signature unchanged — only the enum-aware helpers take the ftable.
+//
+// Differential oracle: the host typeck.rs (bidirectional, artex-5cw). Agreement:
+//   • unbound variables, call arity, arg-type vs declared param, body vs declared return
+//   • CONSTRUCTOR arity + payload types         (typeck.rs: Expr::Call variant arm)
+//   • match EXHAUSTIVENESS on a known enum      (typeck.rs: Match arm + bind_pattern)
+//   • arithmetic on a non-int, comparison/branch agreement
+// and, like the oracle, PERMISSIVE at the dynamic edge: `Dyn` parameters, builtin/unknown
+// calls, and constructors of an out-of-scope enum are `TyAny`, the .ax mirror of host Dyn.
+//
+// THE .ax VALUE SPACE. parse.ax desugars `true`/`false` to `1`/`0` and `AV` carries no
+// boolean — bool *is* i64 here, so there is no TyBool: comparisons/logical ops yield TyInt
+// and conditions require an int. A constructed value is TyEnum(name) (nominal); non-scalar
+// declared types not naming an in-scope enum (generics, Dyn) map to the permissive TyAny,
+// so no well-typed selfhost file is ever falsely rejected. Array[T,N] is SHAPED — parse.ax
+// encodes "Array:<elem>:<dim>", TyArray carries it, and shape checking has host parity
+// (operand/return/call-site mismatches all agree with typeck.rs — verified artex-7d1).
+
+use lexer
+use ast
+use parse
+use ugrade
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{lex}
+use ast::{ae_span, ae_span2, ae_tail_span, call_site_span, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use parse::{hz_pat_names, named_fix, parse, parse_defs, read, skip_to_brace, skip_type}
+use llvm::{esc}
+use verify::{fail_pre_reason, loopinv_reason, undischarged_failops}
+use ugrade::{body_grade, body_row_deep, strict_walk, ug_row}
+use listops::{has_elem, join_sep}
+
+// the checked type. TyAny is the dynamic pole (compatible with everything, like host Dyn);
+// TyEnum(name) is a constructed value of a NOMINAL enum; TyArray(elem, n) is a shaped array
+// (host Type::Array { elem, n }); TyErr is the ill-typed bottom.
+enum Ty { TyInt, TyStr, TyEnum(Str), TyArray(Str, i64), TyAny, TyErr, TyF32 }   // TyF32 mirrors host Ty::F32 (artex-qqb.4)
+
+// ─── scanning the enum declarations parse_defs skips (into the ftable, reserved keys) ──
+
+// record every top-level `enum Name { .. }` as "@t:<Tag>" + "@e:<Name>" entries; returns ftable.
+// skip_to_brace locates the body's '{' robustly — past an optional `[T, ..]` generic header.
+pub fn scan_enums(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> Dyn {
+    if i < n {
+        if get(toks, i) == "id:enum" {
+            scan_enums(toks, scan_variants(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable), n, ftable)
+        } else { scan_enums(toks, i + 1, n, ftable) }
+    } else { ftable }
+}
+
+// `i` is just past the enum's '{'; record each variant until '}', then "@e:<ename>" -> tags.
+fn scan_variants(toks: Dyn, i: i64, n: i64, ename: Str, tags: Dyn, ftable: Dyn) -> i64 {
+    if i < n && get(toks, i) == "punct:}" {
+        insert(ftable, concat("@e:", ename), tags)
+        i + 1
+    } else {
+        let tag = name_of(get(toks, i))
+        if i + 1 < n && get(toks, i + 1) == "punct:(" {
+            match scan_ptypes(toks, i + 2, n, list()) {
+                ET(types, j) => {
+                    insert(ftable, concat("@t:", tag), push(push(list(), ename), types))
+                    scan_variants(toks, skip_comma(toks, j, n), n, ename, push(tags, tag), ftable)
+                }
+            }
+        } else {
+            insert(ftable, concat("@t:", tag), push(push(list(), ename), list()))
+            scan_variants(toks, skip_comma(toks, i + 1, n), n, ename, push(tags, tag), ftable)
+        }
+    }
+}
+
+// collect a variant's payload type-NAMEs until ')' (skip_type is bracket-aware for Array[..]).
+fn scan_ptypes(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Et {
+    if i < n && get(toks, i) == "punct:)" { ET(acc, i + 1) }
+    else { scan_ptypes(toks, skip_comma(toks, skip_type(toks, i, n, 0), n), n, push(acc, name_of(get(toks, i)))) }
+}
+
+// map a declared type-NAME to a checked Ty. Scalars are precise; Bool collapses to Int (the
+// .ax representation); an in-scope enum name is its nominal TyEnum; everything else is TyAny.
+fn ty_of_name(s: Str, ftable: Dyn) -> Ty {
+    if substr(s, 0, 6) == "Array:" { array_of_name(s) }   // the "Array:<elem>:<dim>" shape parse.ax encodes
+    else if s == "i64" { TyInt }
+    else if s == "Bool" { TyInt }
+    else if s == "Str" { TyStr }
+    else if s == "f32" { TyF32 }   // IEEE float — mirrors host `"f32" => Ty::F32` (artex-qqb.4)
+    else if substr(s, 0, 6) == "Field:" || s == "Field" { TyInt }   // GF(p): the i64 representative (host Type::Field -> Ty::Int); range is a refinement (artex-6eq.1)
+    else if has(ftable, concat("@e:", s)) || has(ftable, concat("@s:", s)) { TyEnum(s) } else { TyAny }   // enum/struct nominal; Dyn/generic -> dynamic
+}
+
+// decode "Array:<elem>:<dim>" -> TyArray(elem, dim). The fixed "Array:" prefix is 6 chars;
+// the second ':' splits the element type-name from the dimension (substr's 3rd arg is a LENGTH).
+fn array_of_name(s: Str) -> Ty {
+    let c2 = find_colon_from(s, 6)
+    TyArray(substr(s, 6, c2 - 6), str_to_int(substr(s, c2 + 1, len(s) - c2 - 1)))
+}
+fn find_colon_from(s: Str, i: i64) -> i64 {
+    if i < len(s) { if char_at(s, i) == ":" { i } else { find_colon_from(s, i + 1) } } else { len(s) }
+}
+
+// ─── compatibility predicates (TyAny reconciles with anything, like host `compatible`) ──
+
+fn is_int(t: Ty) -> Bool { match t { TyInt => true, TyAny => true, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false } }
+fn is_str(t: Ty) -> Bool { match t { TyStr => true, TyAny => true, TyInt => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false } }
+fn is_any(t: Ty) -> Bool { match t { TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false } }
+fn not_err(t: Ty) -> Bool { match t { TyErr => false, TyInt => true, TyStr => true, TyEnum(e) => true, TyArray(el, k) => true, TyAny => true, TyF32 => true } }
+// a float (host Ty::F32) reconciles with the same, or the dynamic pole — no int widening (host parity).
+fn is_f32(t: Ty) -> Bool { match t { TyF32 => true, TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false } }
+
+// a nominal enum reconciles with the SAME enum (or the dynamic pole).
+fn is_enum_named(t: Ty, e: Str) -> Bool { match t { TyEnum(e2) => e2 == e, TyAny => true, TyInt => false, TyStr => false, TyArray(el, k) => false, TyErr => false, TyF32 => false } }
+
+// a shaped array reconciles with the SAME shape (same elem + dim), or the dynamic pole.
+fn is_array(t: Ty) -> Bool { match t { TyArray(el, k) => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyAny => false, TyErr => false, TyF32 => false } }
+fn is_array_named(t: Ty, el: Str, k: i64) -> Bool { match t { TyArray(e2, k2) => e2 == el && k2 == k, TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyErr => false, TyF32 => false } }
+
+// two types reconcile (the host `compatible`): both well-typed, and either is dynamic or they match.
+fn ty_compat(a: Ty, b: Ty) -> Bool {
+    if not_err(a) && not_err(b) {
+        match a { TyAny => true, TyInt => is_int(b), TyStr => is_str(b), TyEnum(e) => is_enum_named(b, e), TyArray(el, k) => is_array_named(b, el, k), TyErr => false, TyF32 => is_f32(b) }
+    } else { false }
+}
+
+// unify two compatible types to the more specific one (a dynamic side defers to a concrete).
+fn unify(a: Ty, b: Ty) -> Ty {
+    match a { TyAny => b, TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyErr => b, TyF32 => a }
+}
+
+// ─── the inferencer: AE -> Ty, over a type env (name -> Ty) + the ftable ────────────
+
+pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    match e {
+        ANum(n, sp) => TyInt,
+        AStr(s, sp) => TyStr,
+        AVar(x, sp) => tc_var(x, tenv, ftable),
+        AAdd(a, b) => tc_add(a, b, tenv, ftable),
+        ASub(a, b) => tc_arith(a, b, tenv, ftable),
+        AMul(a, b) => tc_arith(a, b, tenv, ftable),
+        ADiv(a, b) => tc_arith(a, b, tenv, ftable),
+        AMod(a, b) => tc_arith(a, b, tenv, ftable),
+        ALt(a, b) => tc_cmp(a, b, tenv, ftable),
+        AGt(a, b) => tc_cmp(a, b, tenv, ftable),
+        ALe(a, b) => tc_cmp(a, b, tenv, ftable),
+        AGe(a, b) => tc_cmp(a, b, tenv, ftable),
+        AEq(a, b) => tc_cmp(a, b, tenv, ftable),
+        ANe(a, b) => tc_cmp(a, b, tenv, ftable),
+        AAnd(a, b) => tc_logic(a, b, tenv, ftable),
+        AOr(a, b) => tc_logic(a, b, tenv, ftable),
+        ALet(x, v, body) => tc_let(x, v, body, tenv, ftable),
+        AIf(c, t, el) => tc_if(c, t, el, tenv, ftable),
+        ACall(f, args, sp) => tc_call(f, args, tenv, ftable),
+        ACtor(tag, args, sp) => tc_ctor(tag, args, tenv, ftable),
+        AMatch(scrut, arms) => tc_match(scrut, arms, tenv, ftable),
+        AField(base, fld) => tc_field(tc(base, tenv, ftable), fld, ftable),
+        // `with H { body }` has the type of its body; an effect op call types as TyAny (dynamic).
+        AWith(h, body) => tc(body, tenv, ftable),
+        // a lambda is typed leniently as TyAny (host bm2: a function value at the dynamic pole);
+        // its body is still checked, with the parameters bound at TyAny.
+        ALam(params, body) => tc_lam(params, body, tenv, ftable),
+        // `try { body } handle E(e) => h`: both arms checked (the binder is dynamic); result unifies them.
+        ATry(body, meta, hbody) => tc_try(body, get(meta, 1), hbody, tenv, ftable),
+        // `with c = H { body }`: c is a Capability (dynamic); body has the body's type.
+        AWithCap(c, h, body) => tc(body, insert(dict_copy(tenv), c, TyAny), ftable),
+        // `c.op(args)` — a directed perform; arguments checked, result dynamic (TyAny).
+        APerform(capx, op, args) => if not_err(tc(capx, tenv, ftable)) && args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr },
+    }
+}
+
+fn tc_try(body: AE, binder: Str, hbody: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let bt = tc(body, tenv, ftable)
+    let ht = tc(hbody, insert(dict_copy(tenv), binder, TyAny), ftable)
+    if not_err(bt) && not_err(ht) && ty_compat(bt, ht) { unify(bt, ht) } else { TyErr }
+}
+
+fn tc_lam(params: Dyn, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let benv = lam_params(params, 0, dict_copy(tenv))
+    if not_err(tc(body, benv, ftable)) { TyAny } else { TyErr }
+}
+
+fn lam_params(params: Dyn, i: i64, env: Dyn) -> Dyn {
+    if i < len(params) { lam_params(params, i + 1, insert(env, get(params, i), TyAny)) } else { env }
+}
+
+// `base.field`: if base is a known struct, yield the field's declared type; anything else is
+// an ERROR (artex-il1r). The backends lower a field via a positional slot resolved STATICALLY
+// (parse.ax elaborate_fields), so a receiver whose struct is unknown at check time — a Dyn
+// base, or an enum — would compile to a silent slot-0 read; the check must refuse it instead.
+fn tc_field(bt: Ty, fld: Str, ftable: Dyn) -> Ty {
+    match bt {
+        TyEnum(s) => if has(ftable, concat("@s:", s)) { field_ty(get(ftable, concat("@s:", s)), fld, ftable) } else { TyErr },
+        TyAny => TyErr, TyInt => TyErr, TyStr => TyErr, TyArray(el, k) => TyErr, TyErr => TyErr, TyF32 => TyErr,
+    }
+}
+fn field_ty(fields: Dyn, fld: Str, ftable: Dyn) -> Ty {
+    field_ty_go(fields, fld, 0, ftable)
+}
+fn field_ty_go(fields: Dyn, fld: Str, i: i64, ftable: Dyn) -> Ty {
+    if i < len(fields) {
+        if get(get(fields, i), 0) == fld { ty_of_name(get(get(fields, i), 1), ftable) } else { field_ty_go(fields, fld, i + 1, ftable) }
+    } else { TyErr }   // struct has no such field
+}
+
+// a variable: a local binding, else a top-level function used as a value (a function
+// reference — dynamic, like host `prog.function(n) => Dyn`), else unbound (an error).
+fn tc_var(x: Str, tenv: Dyn, ftable: Dyn) -> Ty {
+    if has(tenv, x) { get(tenv, x) }
+    else if has(ftable, x) { TyAny } else { TyErr }
+}
+
+// arithmetic `a (+|-|*|/|%) b`: both operands int-compatible -> Int; else a same-shape
+// Array op Array (host elementwise) -> that array; anything else (shape mismatch, Array op
+// Int) is an error.
+fn tc_arith(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let ta = tc(a, tenv, ftable)
+    let tb = tc(b, tenv, ftable)
+    if is_int(ta) && is_int(tb) { TyInt } else { arith_array(ta, tb) }
+}
+
+// `+` alone also CONCATENATES: Str + Str = Str (artex-x243 — the style guide's promise).
+// The int check runs first, so Any + Any stays Int-compatible exactly as before; the Str arm
+// fires only when a REAL Str is on a side (is_str admits Any as the gradual edge, so
+// `s + d` with d: Dyn types as Str and dispatches at runtime). A statically-known mixed
+// `Str + Int` still falls through to arith_array -> TyErr ("Str + Int", positioned).
+// `- * / %` on Str stay errors: they route to tc_arith above.
+fn tc_add(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let ta = tc(a, tenv, ftable)
+    let tb = tc(b, tenv, ftable)
+    if is_int(ta) && is_int(tb) { TyInt }
+    else if is_str(ta) && is_str(tb) { TyStr }
+    else { arith_array(ta, tb) }
+}
+
+// the array case of arithmetic: a shaped array against a matching shape (or a dynamic operand)
+// yields the array; a dynamic operand against an array yields the array; else an error.
+fn arith_array(x: Ty, y: Ty) -> Ty {
+    match x {
+        TyArray(el, k) => if is_array_named(y, el, k) { x } else { TyErr },
+        TyAny => if is_array(y) { y } else { TyErr },
+        TyInt => TyErr, TyStr => TyErr, TyEnum(e) => TyErr, TyErr => TyErr, TyF32 => TyErr,
+    }
+}
+
+// a comparison `<,>,<=,>=,==,!=`: operands must reconcile and be well-typed -> Int (0/1).
+fn tc_cmp(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    if ty_compat(tc(a, tenv, ftable), tc(b, tenv, ftable)) { TyInt } else { TyErr }
+}
+
+// logical `&& ||`: both operands must be int-compatible (the 0/1 truth values) -> Int.
+fn tc_logic(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    if is_int(tc(a, tenv, ftable)) && is_int(tc(b, tenv, ftable)) { TyInt } else { TyErr }
+}
+
+fn tc_let(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let vt = tc(v, tenv, ftable)
+    if not_err(vt) { tc(body, insert(dict_copy(tenv), x, vt), ftable) } else { TyErr }
+}
+
+fn tc_if(c: AE, t: AE, el: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let ct = tc(c, tenv, ftable)
+    let tt = tc(t, tenv, ftable)
+    let et = tc(el, tenv, ftable)
+    // condition must be an int (0/1); the result is the unified type of the branches.
+    if is_int(ct) && not_err(tt) && ty_compat(tt, et) { unify(tt, et) } else { TyErr }
+}
+
+// ─── DEPENDENT bounds (artex-fa6.3, ADR-0059): the unified core checking ONE dependent property
+// natively — no external proof tier. Indexing `a[k]` desugars to `get(a, k)`; when `a : Array[T, N]`
+// (a length-indexed type) and `k` is a static literal, the checker READS the length index N (a value
+// IN the type) to DECIDE "k is in bounds": legal iff 0 <= k < N, else refuted in-core. `a[0]` on
+// `Array[_, 0]` is the head-of-empty case (0 < 0 is false). Array dims are literals (parse.ax), so N
+// is Φ=spec (static) BY CONSTRUCTION; a dynamic `Dyn` array, or a non-literal (Φ=run) index, is the
+// gradual edge — permissive, never coerced into a spec proof (ADR-0059's run↛spec law, which averts
+// GRIP wildcard trivialization). The `get` accessor is shared with maps/lists, so the dependent check
+// fires ONLY on an `Array`-typed base with a literal index; every other `get` is unchanged.
+fn is_index(f: Str, args: Dyn) -> Bool { streq(f, "get") > 0 && len(args) == 2 }
+fn tc_index(base: AE, idx: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    match tc(base, tenv, ftable) {
+        TyArray(elem, n) => tc_index_bound(idx, n, tenv, ftable),
+        TyAny => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },   // map/list/dynamic base: unchanged permissive `get`
+        TyInt => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
+        TyStr => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
+        TyEnum(e) => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
+        TyF32 => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
+        TyErr => TyErr,
+    }
+}
+// on an Array base: a STATIC literal index (Φ=spec) is bounds-checked against N; a run-phase
+// (non-literal) index stays permissive — run↛spec, no static decision, no coercion.
+fn tc_index_bound(idx: AE, n: i64, tenv: Dyn, ftable: Dyn) -> Ty {
+    match idx {
+        ANum(k, sp) => if k >= 0 && k < n { TyAny } else { TyErr },   // in-bounds -> permissive (parity-safe); out-of-bounds refuted in-core
+        _ => if not_err(tc(idx, tenv, ftable)) { TyAny } else { TyErr },
+    }
+}
+fn args_ok2(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Bool { not_err(tc(a, tenv, ftable)) && not_err(tc(b, tenv, ftable)) }
+
+// a call: a call into a KNOWN function checks arity (record slot 0) and each argument's
+// type against the declared parameter type (slot 4), yielding the declared return type
+// (slot 5). Builtins / unknown names are dynamic (TyAny) — args must still be well-typed.
+fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
+    if is_index(f, args) { tc_index(get(args, 0), get(args, 1), tenv, ftable) }
+    else if has(ftable, f) {
+        let fdef = get(ftable, f)
+        if len(args) == len(get(fdef, 0)) {
+            // INFER each type-param's binding from the args (slot 7 = the `[T,..]` header) and
+            // require it consistent (jv9.7); a non-type-param arg checks against its declared
+            // type, exactly as before (a non-generic fn has an empty header -> the old path).
+            let tps = get(fdef, 7)
+            let subst = infer_args(args, get(fdef, 4), tps, 0, tenv, ftable, dict())
+            if has(subst, "@bad") { TyErr }
+            else if len(membership_reason(f, subst, ftable)) > 0 { TyErr } else { ret_ty(get(fdef, 5), tps, subst, ftable) }
+        } else { TyErr }
+    } else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+}
+
+// walk the args: a type-param param binds/constrains the type-param (bind_tp); any other param's
+// arg must reconcile with its declared type. A reserved "@bad" key in the returned map marks an
+// inconsistency (a type-param at two concrete types, an arg vs declared mismatch, an ill arg).
+fn infer_args(args: Dyn, ptypes: Dyn, tps: Dyn, i: i64, tenv: Dyn, ftable: Dyn, subst: Dyn) -> Dyn {
+    if has(subst, "@bad") { subst }
+    else if i < len(args) {
+        let at = tc(get(args, i), tenv, ftable)
+        let pn = get(ptypes, i)
+        if not_err(at) {
+            if has_elem(tps, pn) { infer_args(args, ptypes, tps, i + 1, tenv, ftable, bind_tp(subst, pn, at)) }
+            else if ty_compat(at, ty_of_name(pn, ftable)) { infer_args(args, ptypes, tps, i + 1, tenv, ftable, subst) } else { insert(subst, "@bad", at) }
+        } else { insert(subst, "@bad", at) }
+    } else { subst }
+}
+
+// bind a type-param to a CONCRETE arg type; conflict with a prior binding flags "@bad". A
+// dynamic (TyAny) arg never constrains — the Boundary stays permissive (host: a Dyn arg).
+fn bind_tp(subst: Dyn, pn: Str, at: Ty) -> Dyn {
+    if is_any(at) { subst }
+    else if has(subst, pn) { if ty_compat(get(subst, pn), at) { subst } else { insert(subst, "@bad", at) } } else { insert(subst, pn, at) }
+}
+
+// the call's result type: a type-param return resolves to its inferred binding (TyAny if the
+// param was never constrained by a concrete arg); else the declared return type-name.
+fn ret_ty(rn: Str, tps: Dyn, subst: Dyn, ftable: Dyn) -> Ty {
+    if has_elem(tps, rn) { if has(subst, rn) { get(subst, rn) } else { TyAny } } else { ty_of_name(rn, ftable) }
+}
+
+// each argument must merely be well-typed (for a dynamic/builtin callee with no declared params).
+fn args_ok(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Bool {
+    if i < len(args) {
+        if not_err(tc(get(args, i), tenv, ftable)) { args_ok(args, i + 1, tenv, ftable) } else { false }
+    } else { true }
+}
+
+// a constructor `Tag(args)`: for an IN-SCOPE variant, check arity + payload types and yield
+// its nominal enum type; an out-of-scope tag is dynamic (TyAny), like a host unknown call.
+fn tc_ctor(tag: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
+    // a NAMED literal (ADR-0112): resolve the marker to its positional ctor and check that; a
+    // resolution fault (unknown struct / dup / unknown / missing field) is ill-typed outright.
+    if nlit_is(tag) {
+        match named_fix(tag, args, ftable) {
+            ACtor(t2, a2, s2) => tc_ctor(t2, a2, tenv, ftable),
+            _ => TyErr,
+        }
+    }
+    else if has(ftable, concat("@t:", tag)) {
+        let info = get(ftable, concat("@t:", tag))   // [enum-name, payload-type-names]
+        let types = get(info, 1)
+        if len(args) == len(types) && ctor_args_ok(args, types, 0, tenv, ftable) { TyEnum(get(info, 0)) } else { TyErr }
+    } else {
+        // a struct constructor `Point(1, 2)`: positional arity + field types -> the struct type.
+        if has(ftable, concat("@s:", tag)) {
+            let fields = get(ftable, concat("@s:", tag))   // [[field, type], ..]
+            if len(args) == len(fields) && struct_args_ok(args, fields, 0, tenv, ftable) { TyEnum(tag) } else { TyErr }
+        } else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+    }
+}
+
+fn struct_args_ok(args: Dyn, fields: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Bool {
+    if i < len(args) {
+        if ty_compat(tc(get(args, i), tenv, ftable), ty_of_name(get(get(fields, i), 1), ftable)) {
+            struct_args_ok(args, fields, i + 1, tenv, ftable)
+        } else { false }
+    } else { true }
+}
+
+fn ctor_args_ok(args: Dyn, types: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Bool {
+    if i < len(args) {
+        if ty_compat(tc(get(args, i), tenv, ftable), ty_of_name(get(types, i), ftable)) {
+            ctor_args_ok(args, types, i + 1, tenv, ftable)
+        } else { false }
+    } else { true }
+}
+
+// a match: each arm body well-typed (its pattern variables bound), the arm types unified, and
+// — if the scrutinee is a known enum with no catch-all — every variant covered (exhaustiveness).
+fn tc_match(scrut: AE, arms: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
+    let st = tc(scrut, tenv, ftable)
+    if not_err(st) {
+        let bt = tc_arms(arms, 0, tenv, ftable, st, TyAny)
+        if not_err(bt) && exhaustive(st, arms, ftable) { bt } else { TyErr }
+    } else { TyErr }
+}
+
+fn tc_arms(arms: Dyn, i: i64, tenv: Dyn, ftable: Dyn, st: Ty, acc: Ty) -> Ty {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(pat, guards, body) => {
+                // the pattern must be SOUND against the scrutinee type (host bind_pattern errors).
+                if pat_ok(pat, st, ftable) {
+                    let benv = bind_pat(pat, st, dict_copy(tenv), ftable)
+                    let bt = tc(body, benv, ftable)
+                    // a guard (if present) must be int/bool-typed in the arm's bound env.
+                    if guard_typed(guards, benv, ftable) && not_err(bt) && ty_compat(acc, bt) {
+                        tc_arms(arms, i + 1, tenv, ftable, st, unify(acc, bt))
+                    } else { TyErr }
+                } else { TyErr }
+            }
+        }
+    } else { acc }
+}
+
+// ─── pattern soundness (host bind_pattern / bind_sub error cases) ─────────────────
+// A BARE uppercase name (`A`, no args) is host `Pattern::Bind`: it covers a *nullary*
+// variant of the scrutinee's enum, or (if not a variant) binds the whole value — never an
+// error on its own, EXCEPT a bare name for a payload-carrying variant ("needs arguments").
+// A constructor WITH ARGS (`A(x)`) is host `Pattern::Ctor`: it MUST be a variant of the
+// scrutinee's enum with matching arity, else an error (wrong enum / arity / non-enum scrut).
+fn pat_ok(pat: APat, ety: Ty, ftable: Dyn) -> Bool {
+    match pat {
+        PWild => true,
+        PVar(x) => true,
+        PCtor(tag, subs) => pctor_ok(tag, subs, ety, ftable),
+        PInt(k) => true,                                  // an int-literal pattern is allowed on any scrutinee (host Pattern::Int => Ok)
+        POr(subs) => or_pat_ok(subs, ety, 0, ftable),       // every alternative must be sound
+    }
+}
+
+fn or_pat_ok(subs: Dyn, ety: Ty, i: i64, ftable: Dyn) -> Bool {
+    if i < len(subs) { if pat_ok(get(subs, i), ety, ftable) { or_pat_ok(subs, ety, i + 1, ftable) } else { false } } else { true }
+}
+
+fn pctor_ok(tag: Str, subs: Dyn, ety: Ty, ftable: Dyn) -> Bool {
+    match ety {
+        TyAny => true,                          // dynamic scrutinee: ctor patterns unchecked (host Dyn)
+        TyEnum(e) => pctor_enum_ok(tag, subs, e, ftable),
+        TyInt => len(subs) == 0,                  // bare name binds; a ctor WITH ARGS on a non-enum is an error
+        TyStr => len(subs) == 0,
+        TyArray(el, k) => len(subs) == 0,
+        TyErr => false,
+        TyF32 => len(subs) == 0,
+    }
+}
+
+fn pctor_enum_ok(tag: Str, subs: Dyn, e: Str, ftable: Dyn) -> Bool {
+    if has(ftable, concat("@t:", tag)) {
+        let info = get(ftable, concat("@t:", tag))
+        if get(info, 0) == e {
+            // a variant of THIS enum: pattern arity must match its payload (a bare name for a
+            // payload variant — len 0 vs >0 — is the host "needs arguments" error).
+            if len(subs) == len(get(info, 1)) { subs_ok(subs, get(info, 1), 0, ftable) } else { false }
+        } else { len(subs) == 0 }   // another enum's variant: bare name binds (ok); WITH ARGS -> "no variant"
+    } else { len(subs) == 0 }       // unknown tag: bare name binds (ok); WITH ARGS -> error
+}
+
+fn subs_ok(subs: Dyn, types: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(subs) {
+        if pat_ok(get(subs, i), ty_of_name(get(types, i), ftable), ftable) { subs_ok(subs, types, i + 1, ftable) } else { false }
+    } else { true }
+}
+
+// a match-arm guard ([] = none, [g] = a predicate) must be int/bool-typed in the bound env.
+fn guard_typed(guards: Dyn, tenv: Dyn, ftable: Dyn) -> Bool {
+    if len(guards) == 0 { true } else { is_int(tc(get(guards, 0), tenv, ftable)) }
+}
+
+// exhaustiveness: only obligated when the scrutinee is a known enum and no arm is a catch-all
+// (a `_`, a variable, or a BARE non-variant name — host treats the last as a binding) — then
+// every variant tag must be covered by a constructor arm.
+pub fn exhaustive(st: Ty, arms: Dyn, ftable: Dyn) -> Bool {
+    match st {
+        TyEnum(e) => if has(ftable, concat("@e:", e)) {
+            let vtags = get(ftable, concat("@e:", e))
+            if has_catchall(arms, 0, vtags) { true } else { covers_all(vtags, 0, arms) }
+        } else { true },
+        TyInt => true, TyStr => true, TyArray(el, k) => true, TyAny => true, TyErr => true, TyF32 => true,
+    }
+}
+
+fn has_catchall(arms: Dyn, i: i64, vtags: Dyn) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => if pat_is_catchall(pat, vtags) { true } else { has_catchall(arms, i + 1, vtags) } }
+    } else { false }
+}
+
+// a `_`, a variable, or a BARE uppercase name that is NOT a variant of the enum (a binding).
+fn pat_is_catchall(pat: APat, vtags: Dyn) -> Bool {
+    match pat {
+        PWild => true, PVar(x) => true,
+        PCtor(t, s) => if len(s) == 0 { !has_elem(vtags, t) } else { false },
+        PInt(k) => false,                                 // refutable — never a catch-all
+        POr(subs) => or_catchall(subs, vtags, 0),          // catch-all if any alternative is
+    }
+}
+
+fn or_catchall(subs: Dyn, vtags: Dyn, i: i64) -> Bool {
+    if i < len(subs) { if pat_is_catchall(get(subs, i), vtags) { true } else { or_catchall(subs, vtags, i + 1) } } else { false }
+}
+
+fn covers_all(vtags: Dyn, i: i64, arms: Dyn) -> Bool {
+    if i < len(vtags) {
+        if covered_by(get(vtags, i), arms, 0) { covers_all(vtags, i + 1, arms) } else { false }
+    } else { true }
+}
+
+fn covered_by(tag: Str, arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => if pat_covers(pat, tag) { true } else { covered_by(tag, arms, i + 1) } }
+    } else { false }
+}
+
+fn pat_covers(pat: APat, tag: Str) -> Bool {
+    match pat {
+        PCtor(t, s) => t == tag, PWild => false, PVar(x) => false,
+        PInt(k) => false,
+        POr(subs) => or_covers(subs, tag, 0),              // an or-pattern covers a tag any alternative covers
+    }
+}
+
+fn or_covers(subs: Dyn, tag: Str, i: i64) -> Bool {
+    if i < len(subs) { if pat_covers(get(subs, i), tag) { true } else { or_covers(subs, tag, i + 1) } } else { false }
+}
+
+// ─── binding a pattern's variables, carrying the EXPECTED type (host bind_pattern/bind_sub) ──
+
+fn bind_pat(pat: APat, ety: Ty, tenv: Dyn, ftable: Dyn) -> Dyn {
+    match pat {
+        PWild => tenv,
+        PVar(x) => insert(tenv, x, ety),
+        PCtor(tag, subs) => bind_pctor(tag, subs, ety, tenv, ftable),
+        PInt(k) => tenv,                                    // an int-literal pattern binds nothing
+        POr(subs) => bind_or(subs, ety, 0, tenv, ftable),  // bind every alternative (same vars)
+    }
+}
+
+fn bind_or(subs: Dyn, ety: Ty, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(subs) { bind_or(subs, ety, i + 1, bind_pat(get(subs, i), ety, tenv, ftable), ftable) } else { tenv }
+}
+
+// a constructor sub-pattern binds its fields to the variant's payload types. A dynamic
+// scrutinee binds every sub at the dynamic pole. A BARE name that is not a variant of the
+// scrutinee's enum is a host `Bind` — it binds the whole value to that name.
+fn bind_pctor(tag: Str, subs: Dyn, ety: Ty, tenv: Dyn, ftable: Dyn) -> Dyn {
+    if is_any(ety) { bind_subs_any(subs, 0, tenv, ftable) }
+    else if len(subs) == 0 && not_variant_of(tag, ety, ftable) { insert(tenv, tag, ety) }
+    else { bind_ctor(tag, subs, tenv, ftable) }
+}
+
+// is `tag` NOT a variant of the (enum) type `ety`? (a bare name on a non-enum scrutinee is a binding too)
+fn not_variant_of(tag: Str, ety: Ty, ftable: Dyn) -> Bool {
+    match ety {
+        TyEnum(e) => if has(ftable, concat("@t:", tag)) { get(get(ftable, concat("@t:", tag)), 0) != e } else { true },
+        TyAny => false, TyInt => true, TyStr => true, TyArray(el, k) => true, TyErr => true, TyF32 => true,
+    }
+}
+
+fn bind_ctor(tag: Str, subs: Dyn, tenv: Dyn, ftable: Dyn) -> Dyn {
+    if has(ftable, concat("@t:", tag)) {
+        let types = get(get(ftable, concat("@t:", tag)), 1)
+        if len(subs) == len(types) { bind_subs(subs, types, 0, tenv, ftable) } else { bind_subs_any(subs, 0, tenv, ftable) }
+    } else { bind_subs_any(subs, 0, tenv, ftable) }
+}
+
+fn bind_subs(subs: Dyn, types: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(subs) {
+        bind_subs(subs, types, i + 1, bind_pat(get(subs, i), ty_of_name(get(types, i), ftable), tenv, ftable), ftable)
+    } else { tenv }
+}
+
+fn bind_subs_any(subs: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(subs) { bind_subs_any(subs, i + 1, bind_pat(get(subs, i), TyAny, tenv, ftable), ftable) } else { tenv }
+}
+
+// ─── whole-program checking ─────────────────────────────────────────────────────
+
+// bind a function's parameters (record slot 0) to their declared types (slot 4) in a fresh env.
+fn param_tenv(names: Dyn, ptypes: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(names) { param_tenv(names, ptypes, i + 1, insert(env, get(names, i), ty_of_name(get(ptypes, i), ftable)), ftable) }
+    else { env }
+}
+
+// every function body must be well-typed AND its type must reconcile with the declared return
+// type — the .ax mirror of typeck.rs::check_function over every function.
+pub fn def_ok(fdef: Dyn, ftable: Dyn) -> Bool {
+    let bt = tc(get(fdef, 1), param_tenv(get(fdef, 0), get(fdef, 4), 0, dict(), ftable), ftable)
+    not_err(bt) && ty_compat(bt, ty_of_name(get(fdef, 5), ftable))
+}
+
+// ─── trait bounds (artex-d43o, ADR-0072): a `[T: Bound]` header recorded a "@bounds:NAME" key of
+// [[param, bound], ..]; a bound is well-formed iff it names a DECLARED `structure` ("@structure:B").
+// Membership DISCHARGE (does the concrete type instantiated for T satisfy Bound's laws?) rides
+// laws.ax and needs an instance-declaration surface — deferred; this is the scope/well-formedness
+// gate. Under erasure a bound never affects the body's type, so this is a pure typeck-tier check.
+fn unresolved_bound(bd: Dyn, i: i64, ftable: Dyn) -> Str {
+    if i >= len(bd) { "" }
+    else {
+        let pr = get(bd, i)
+        if has(ftable, concat("@structure:", get(pr, 1))) { unresolved_bound(bd, i + 1, ftable) }
+        else { "unknown structure bound `${get(pr, 1)}` on type parameter `${get(pr, 0)}`" }
+    }
+}
+fn bounds_reason(name: Str, ftable: Dyn) -> Str {
+    if has(ftable, concat("@bounds:", name)) { unresolved_bound(get(ftable, concat("@bounds:", name)), 0, ftable) } else { "" }
+}
+fn bounds_ok(name: Str, ftable: Dyn) -> Bool { len(bounds_reason(name, ftable)) == 0 }
+
+// ─── call-site MEMBERSHIP (artex-poup, ADR-0072): once inference (tc_call) binds a bounded
+// type-param T:=Carrier from the args, a declared `instance S[Carrier]` ("@instance:S:Carrier")
+// must exist. A param that stays dynamic/un-inferred (TyAny) imposes NO obligation — the Boundary
+// stays permissive, exactly as jv9.7's inference does. `carrier_key` names a concrete Ty the way an
+// instance's carrier is written (i64/Str/f32/EnumName); "" = no concrete carrier (skip).
+fn carrier_key(t: Ty) -> Str {
+    match t {
+        TyInt => "i64", TyStr => "Str", TyF32 => "f32", TyEnum(e) => e,
+        TyArray(el, k) => "Array", TyAny => "", TyErr => ""
+    }
+}
+fn missing_instance(bd: Dyn, i: i64, subst: Dyn, ftable: Dyn) -> Str {
+    if i >= len(bd) { "" }
+    else {
+        let pr = get(bd, i)   // [type-param, bound-structure]
+        if has(subst, get(pr, 0)) {
+            let ck = carrier_key(get(subst, get(pr, 0)))
+            if len(ck) > 0 {
+                if has(ftable, "@instance:${get(pr, 1)}:${ck}") { missing_instance(bd, i + 1, subst, ftable) }
+                else { "no instance of `${get(pr, 1)}` for `${ck}`" }
+            } else { missing_instance(bd, i + 1, subst, ftable) }
+        } else { missing_instance(bd, i + 1, subst, ftable) }
+    }
+}
+// the membership diagnostic for a call to `f` whose type-params inference resolved into `subst`.
+fn membership_reason(f: Str, subst: Dyn, ftable: Dyn) -> Str {
+    if has(ftable, concat("@bounds:", f)) { missing_instance(get(ftable, concat("@bounds:", f)), 0, subst, ftable) } else { "" }
+}
+
+// ─── instance LAW discharge (artex-g57m, ADR-0072): does a declared `instance S[i64]` actually
+// SATISFY structure S's laws? This is the compiler-native EXACT tier — the same linear-normal-form
+// decision ADR-0072 pins (sound & complete for the linear-equality fragment), applied directly to
+// the AST. For each law `L == R`, inline the instance's op BODIES into L and R and compare their
+// normal forms; unequal ⇒ the instance violates the law. laws.ax stays the canonical/full engine
+// (it also carries the sampled APPROX tier for float carriers); this native check is float-free so
+// it runs at typecheck time for integer carriers. Nonlinear laws (a division / var·var) are not
+// exactly decidable here and are left unrefuted (accepted). LNF = ["lin", const, [[var,coeff]..]].
+fn lk_pair(k: Str, v: i64) -> Dyn { push(push(list(), k), v) }
+fn lk_c(c: i64) -> Dyn { push(push(push(list(), "lin"), c), list()) }
+fn lk_v(v: Str) -> Dyn { push(push(push(list(), "lin"), 0), push(list(), lk_pair(v, 1))) }
+fn lk_islin(l: Dyn) -> Bool { streq(get(l, 0), "lin") > 0 }
+fn lk_const(l: Dyn) -> i64 { get(l, 1) }
+fn lk_terms(l: Dyn) -> Dyn { get(l, 2) }
+fn lk_isconst(l: Dyn) -> Bool { len(lk_terms(l)) == 0 }
+fn lk_bump(terms: Dyn, v: Str, dc: i64, i: i64, out: Dyn, seen: i64) -> Dyn {
+    if i < len(terms) { let pr = get(terms, i)  if streq(get(pr, 0), v) > 0 { lk_bump(terms, v, dc, i + 1, push(out, lk_pair(v, get(pr, 1) + dc)), 1) } else { lk_bump(terms, v, dc, i + 1, push(out, pr), seen) } }
+    else if seen > 0 { out } else { push(out, lk_pair(v, dc)) }
+}
+fn lk_fold(dst: Dyn, src: Dyn, i: i64, k: i64) -> Dyn {
+    if i < len(src) { let pr = get(src, i)  lk_fold(lk_bump(dst, get(pr, 0), k * get(pr, 1), 0, list(), 0), src, i + 1, k) } else { dst }
+}
+fn lk_scale_t(terms: Dyn, k: i64, i: i64, out: Dyn) -> Dyn {
+    if i < len(terms) { let pr = get(terms, i)  lk_scale_t(terms, k, i + 1, push(out, lk_pair(get(pr, 0), get(pr, 1) * k))) } else { out }
+}
+fn lk_add2(a: Dyn, b: Dyn) -> Dyn { push(push(push(list(), "lin"), lk_const(a) + lk_const(b)), lk_fold(lk_terms(a), lk_terms(b), 0, 1)) }
+fn lk_scale(a: Dyn, k: i64) -> Dyn { push(push(push(list(), "lin"), lk_const(a) * k), lk_scale_t(lk_terms(a), k, 0, list())) }
+fn lk_neg(a: Dyn) -> Dyn { lk_scale(a, 0 - 1) }
+fn lk_mul2(a: Dyn, b: Dyn) -> Dyn {
+    if lk_islin(a) && lk_islin(b) { if lk_isconst(a) { lk_scale(b, lk_const(a)) } else if lk_isconst(b) { lk_scale(a, lk_const(b)) } else { push(list(), "nonlin") } } else { push(list(), "nonlin") }
+}
+// an inline env: op-param name -> the arg's LNF (built fresh per opcall, so no cross-frame capture).
+fn lk_env_get(env: Dyn, v: Str, i: i64) -> Dyn {
+    if i < len(env) { let pr = get(env, i)  if streq(get(pr, 0), v) > 0 { get(pr, 1) } else { lk_env_get(env, v, i + 1) } } else { list() }
+}
+fn iop_find(iops: Dyn, op: Str, i: i64) -> Dyn {
+    if i < len(iops) { let e = get(iops, i)  if streq(get(e, 0), op) > 0 { push(push(list(), get(e, 1)), get(e, 2)) } else { iop_find(iops, op, i + 1) } } else { list() }
+}
+fn lk_bind(params: Dyn, args: Dyn, iops: Dyn, cenv: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(params) { lk_bind(params, args, iops, cenv, i + 1, push(out, lk_pair(get(params, i), lk_lnf(get(args, i), iops, cenv)))) } else { out }
+}
+// the normal form of a law expression, INLINING each op call through the instance's bodies. An
+// AVar is an op-param (look up its bound LNF) or a free law var; an ACall inlines the op body under
+// a fresh param->arg-LNF env; non-arithmetic nodes are nonlinear (undecidable here).
+fn lk_lnf(ae: AE, iops: Dyn, env: Dyn) -> Dyn {
+    match ae {
+        ANum(k, sp) => lk_c(k),
+        AVar(x, sp) => { let e = lk_env_get(env, x, 0)  if len(e) > 0 { e } else { lk_v(x) } },
+        AAdd(a, b) => { let x = lk_lnf(a, iops, env)  let y = lk_lnf(b, iops, env)  if lk_islin(x) && lk_islin(y) { lk_add2(x, y) } else { push(list(), "nonlin") } },
+        ASub(a, b) => { let x = lk_lnf(a, iops, env)  let y = lk_lnf(b, iops, env)  if lk_islin(x) && lk_islin(y) { lk_add2(x, lk_neg(y)) } else { push(list(), "nonlin") } },
+        AMul(a, b) => lk_mul2(lk_lnf(a, iops, env), lk_lnf(b, iops, env)),
+        ACall(op, args, sp) => { let ob = iop_find(iops, op, 0)  if len(ob) == 0 { push(list(), "nonlin") } else { lk_lnf(get(ob, 1), iops, lk_bind(get(ob, 0), args, iops, env, 0, list())) } },
+        _ => push(list(), "nonlin")
+    }
+}
+fn lk_allzero(terms: Dyn, i: i64) -> Bool {
+    if i < len(terms) { if get(get(terms, i), 1) == 0 { lk_allzero(terms, i + 1) } else { false } } else { true }
+}
+fn lk_decidable(la: Dyn, lb: Dyn) -> Bool { lk_islin(la) && lk_islin(lb) }
+fn lk_proven(la: Dyn, lb: Dyn) -> Bool { let d = lk_add2(la, lk_neg(lb))  lk_const(d) == 0 && lk_allzero(lk_terms(d), 0) }
+
+// ─── the APPROX tier (artex-jv9.9, ADR-0072): a float-free EXACT-RATIONAL sampled property-test.
+// When the exact-linear tier is inconclusive (a nonlinear body — var·var or a division), sample the
+// law's free vars as RATIONALS (num/den i64 pairs) and evaluate both sides in exact rational
+// arithmetic over the inlined op bodies; a law is REFUTED iff lhs ≠ rhs on any sample, else accepted
+// ("holds on N samples" — never "proven"). Rationals (not IEEE floats) keep the check identical on
+// every engine that runs typeck.ax and fixpoint-safe (the typeck.ax:613 "float-free" invariant), and
+// answer the ALGEBRAIC law question — no rounding noise, so no δ. Sound one-way: exact arithmetic
+// never FALSELY refutes a lawful instance; it may miss an off-sample violation (property-testing is
+// incomplete), hence accept = a weaker grade than exact. Carrier-agnostic: linear identities with
+// integer coefficients hold over ℤ and ℝ alike, so i64 AND f32 carriers share this one machinery.
+// A rational is ["num","den"] with den>0 and gcd(|num|,den)=1; den==0 is POISON (an undefined/
+// non-arithmetic sub-term or a division by zero) — poison propagates and never witnesses a violation.
+// The poison sentinel is written inline as `push(push(list(), 0), 0)`, matching how the exact tier
+// above spells its `push(list(), "nonlin")` sentinel (a nullary fn can't climb to a scalar kernel).
+fn rnum(r: Dyn) -> i64 { get(r, 0) }
+fn rden(r: Dyn) -> i64 { get(r, 1) }
+fn rpois(r: Dyn) -> Bool { rden(r) == 0 }
+fn rabs_i(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+fn rgcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { rgcd(b, a % b) } }   // a,b ≥ 0
+fn rmk(n: i64, d: i64) -> Dyn {
+    if d == 0 { push(push(list(), 0), 0) }
+    else {
+        let s = if d < 0 { 0 - 1 } else { 1 }
+        let nn = n * s   let dd = d * s   // force den>0
+        if nn == 0 { push(push(list(), 0), 1) }
+        else { let g = rgcd(rabs_i(nn), dd)  push(push(list(), nn / g), dd / g) }
+    }
+}
+fn radd(a: Dyn, b: Dyn) -> Dyn { if rpois(a) || rpois(b) { push(push(list(), 0), 0) } else { rmk(rnum(a) * rden(b) + rnum(b) * rden(a), rden(a) * rden(b)) } }
+fn rsub(a: Dyn, b: Dyn) -> Dyn { if rpois(a) || rpois(b) { push(push(list(), 0), 0) } else { rmk(rnum(a) * rden(b) - rnum(b) * rden(a), rden(a) * rden(b)) } }
+fn rmul(a: Dyn, b: Dyn) -> Dyn { if rpois(a) || rpois(b) { push(push(list(), 0), 0) } else { rmk(rnum(a) * rnum(b), rden(a) * rden(b)) } }
+fn rdiv(a: Dyn, b: Dyn) -> Dyn { if rpois(a) || rpois(b) { push(push(list(), 0), 0) } else { rmk(rnum(a) * rden(b), rden(a) * rnum(b)) } }   // rnum(b)==0 → den 0 → poison
+fn req(a: Dyn, b: Dyn) -> Bool { if rpois(a) || rpois(b) { true } else { rnum(a) == rnum(b) && rden(a) == rden(b) } }   // poison never witnesses
+
+// a decimal float-literal text ("0.0", "2.5", "-1.75", "12") → an exact rational. Float literals
+// desugar to `fval("<text>")` (parse.ax:247), so the sampler parses that text here rather than
+// touching any IEEE builtin — keeping the tier float-free.
+fn dec_pow10(k: i64, acc: i64) -> i64 { if k <= 0 { acc } else { dec_pow10(k - 1, acc * 10) } }
+fn dec_dot(s: Str, i: i64, n: i64) -> i64 { if i < n { if ord(char_at(s, i)) == 46 { i } else { dec_dot(s, i + 1, n) } } else { n } }   // 46 = '.'
+fn dec_to_rat(s0: Str) -> Dyn {
+    let neg = len(s0) > 0 && ord(char_at(s0, 0)) == 45   // 45 = '-'
+    let s = if neg { substr(s0, 1, len(s0)) } else { s0 }
+    let n = len(s)
+    let dot = dec_dot(s, 0, n)
+    let base = if dot >= n { rmk(str_to_int(s), 1) }
+    else {
+        let fp = substr(s, dot + 1, n)
+        let flen = len(fp)
+        let scale = dec_pow10(flen, 1)
+        let ival = if dot > 0 { str_to_int(substr(s, 0, dot)) } else { 0 }
+        let fv = if flen > 0 { str_to_int(fp) } else { 0 }
+        rmk(ival * scale + fv, scale)
+    }
+    if neg { rmk(0 - rnum(base), rden(base)) } else { base }
+}
+
+// evaluate a law expression to a rational, INLINING each op call through the instance's bodies —
+// the sampled twin of `lk_lnf`. An AVar is a sample-bound law var or an op param (env lookup); an
+// ACall inlines the op body under a FRESH param→arg-rational env (`fval` is the float-literal
+// intrinsic, evaluated to its exact rational); any non-arithmetic node is poison (never refutes).
+fn re_bind(params: Dyn, args: Dyn, iops: Dyn, outer: Dyn, i: i64, benv: Dyn) -> Dyn {
+    if i < len(params) { let v = re_eval(get(args, i), iops, outer)  let m = insert(benv, get(params, i), v)  re_bind(params, args, iops, outer, i + 1, benv) } else { benv }
+}
+fn re_eval(ae: AE, iops: Dyn, env: Dyn) -> Dyn {
+    match ae {
+        ANum(k, sp) => rmk(k, 1),
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { push(push(list(), 0), 0) },
+        AAdd(a, b) => radd(re_eval(a, iops, env), re_eval(b, iops, env)),
+        ASub(a, b) => rsub(re_eval(a, iops, env), re_eval(b, iops, env)),
+        AMul(a, b) => rmul(re_eval(a, iops, env), re_eval(b, iops, env)),
+        ADiv(a, b) => rdiv(re_eval(a, iops, env), re_eval(b, iops, env)),
+        ACall(op, args, sp) => {
+            if streq(op, "fval") > 0 { match get(args, 0) { AStr(t, s2) => dec_to_rat(t), _ => push(push(list(), 0), 0) } }
+            else { let ob = iop_find(iops, op, 0)  if len(ob) == 0 { push(push(list(), 0), 0) } else { re_eval(get(ob, 1), iops, re_bind(get(ob, 0), args, iops, env, 0, dict())) } }
+        },
+        _ => push(push(list(), 0), 0)
+    }
+}
+
+// deterministic sampling: a fixed-seed LCG (same family as laws.ax) mixes (sample j, var k) into a
+// rational num∈[-12,12] / den∈[1,6]. Fixed values every build ⇒ the self-host fixpoint stays
+// byte-identical. `rat_sample` returns true iff some sample in [j,n) refutes lhs==rhs.
+fn rlcg(s: i64) -> i64 { (s * 1_103_515_245 + 12345) % 0x7FFF_FFFF }
+fn samp_of(seed: i64) -> Dyn { let a = rlcg(seed)  let b = rlcg(a)  rmk((a % 25) - 12, (b % 6) + 1) }
+fn seed_for(j: i64, k: i64) -> i64 { rlcg(rlcg(20260707 + j * 97 + k * 7)) }
+fn samp_env(vars: Dyn, j: i64, k: i64, env: Dyn) -> Dyn {
+    if k < len(vars) { let m = insert(env, get(vars, k), samp_of(seed_for(j, k)))  samp_env(vars, j, k + 1, env) } else { env }
+}
+fn rat_sample(l: AE, r: AE, iops: Dyn, vars: Dyn, j: i64, n: i64) -> Bool {
+    if j < n {
+        let env = samp_env(vars, j, 0, dict())
+        if req(re_eval(l, iops, env), re_eval(r, iops, env)) { rat_sample(l, r, iops, vars, j + 1, n) } else { true }
+    } else { false }
+}
+// does the instance's op bodies REFUTE the (nonlinear) law l == r on any sample? (fv_collect over
+// l and r yields the sample basis — op names it also collects are harmless, resolved via iops.)
+fn rat_refutes(l: AE, r: AE, iops: Dyn) -> Bool {
+    let fvs = dict()
+    fv_collect(l, fvs)
+    fv_collect(r, fvs)
+    rat_sample(l, r, iops, keys(fvs), 0, 24)
+}
+
+// the first law of S the instance's op bodies fail to satisfy (exactly), or "" if none is refuted.
+fn inst_law_err(slaws: Dyn, iops: Dyn, i: i64) -> Str {
+    if i < len(slaws) {
+        let law = get(slaws, i)
+        let eq = get(law, 1)
+        match eq {
+            AEq(l, r) => {
+                let la = lk_lnf(l, iops, list())
+                let lb = lk_lnf(r, iops, list())
+                if lk_decidable(la, lb) { if lk_proven(la, lb) { inst_law_err(slaws, iops, i + 1) } else { "violates law `${get(law, 0)}`" } }
+                else if rat_refutes(l, r, iops) { "violates law `${get(law, 0)}` (approx: sampled counterexample)" } else { inst_law_err(slaws, iops, i + 1) }
+            },
+            _ => inst_law_err(slaws, iops, i + 1)
+        }
+    } else { "" }
+}
+// discharge every declared integer-carrier instance's laws; "" = all lawful, else the first violation.
+fn check_instances(names: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 10) == "@instance:" {
+            let iv = get(ftable, k)   // [structure-name, carrier]
+            let s = get(iv, 0)
+            let c = get(iv, 1)
+            if (streq(c, "i64") > 0 || streq(c, "f32") > 0) && has(ftable, concat("@slaws:", s)) && has(ftable, "@iops:${s}:${c}") {
+                let msg = inst_law_err(get(ftable, concat("@slaws:", s)), get(ftable, "@iops:${s}:${c}"), 0)
+                if len(msg) > 0 { "instance ${s}[${c}] ${msg}" } else { check_instances(names, ftable, i + 1) }
+            } else { check_instances(names, ftable, i + 1) }
+        } else { check_instances(names, ftable, i + 1) }
+    } else { "" }
+}
+
+// ─── EFFECT-ROW TYPING (artex-2czn) — the keystone's typed half ───────────────────────────────
+// Effects RUN in eval.ax (perform/resume/handlers, ADR-0045) but typed as TyAny — the effect ROW
+// (the scoped-label set of Operations a fn may perform *unhandled*, ADR-0003/0008) had no type-level
+// presence. This gate INFERS a fn's row and checks it against a DECLARED row (`fn f() -> T performs
+// op..`, parse.ax @row:). An op that is neither handled by an enclosing `with H {}` / `try handle E`
+// NOR declared is a first-class effect error. OPT-IN & GRADUAL: a fn with no `performs` clause has no
+// @row: key and is unchecked (dynamic) — the gradient gains no new cliff. Deterministic Koka-style
+// scoped labels, no subtyping. The row filtered to multiplicity-0 ops (parse.ax @mz:, a `-> Never`
+// resume type) is the fn's ERROR SURFACE, read here to classify a violation (Failure vs ordinary).
+
+// The R factor's body-walk now lives in ugrade.ax::body_grade (the unified grade); `fn_escaping`
+// reads its `ug_row` projection. The old standalone row_walk was deleted with the fusion (artex-s0o1).
+// the escaping row of fn `fdef`'s body — the R PROJECTION of the unified body-grade (ugrade.ax),
+// no longer a standalone row_walk (artex-s0o1, ADR-0076: the fusion made real in the checker).
+fn fn_escaping(fdef: Dyn, ftable: Dyn) -> Dyn { ug_row(body_grade(get(fdef, 1), dict(), ftable)) }
+// the COMPLETE inferred row (rh1a slice a, ADR-0089): like fn_escaping but recurses through
+// UNDECLARED callees (ug body_grade_deep), so it surfaces every op the fn can actually perform —
+// including those reached via an unchecked helper. ADVISORY: this is for SURFACING / climbing
+// guidance (and the substrate row polymorphism's call-site instantiation reuses), never for the
+// enforcement gate — undeclared code stays a gradual hole in `fn_escaping` (VISION.md §5). `pub`
+// so tests/tooling can query it.
+pub fn fn_inferred_row(fdef: Dyn, ftable: Dyn) -> Dyn { body_row_deep(get(fdef, 1), dict(), ftable) }
+// query by NAME: the complete inferred row of fn `name`, or [] if it is not a function key.
+pub fn inferred_row_of(name: Str, ftable: Dyn) -> Dyn {
+    if has(ftable, name) && substr(name, 0, 1) != "@" { fn_inferred_row(get(ftable, name), ftable) } else { list() }
+}
+// SURFACE the complete inferred row of fn `name` in `src` as "op,op,.." (or "" if none / not a fn).
+// Mirrors tc_err's ftable build (lex -> read -> parse_defs -> scan_enums). Advisory query surface.
+pub fn inferred_row_str(src: Str, name: Str) -> Str {
+    let toks = read(lex(src))
+    let ftable = dict()
+    parse_defs(toks, 0, len(toks), ftable)
+    scan_enums(toks, 0, len(toks), ftable)
+    join_sep(inferred_row_of(name, ftable), ",")
+}
+// the first escaping op NOT in the declared row `decl`, or "" if the declaration is respected.
+fn row_undeclared(esc: Dyn, decl: Dyn, i: i64) -> Str {
+    if i < len(esc) { if has_elem(decl, get(esc, i)) { row_undeclared(esc, decl, i + 1) } else { get(esc, i) } } else { "" }
+}
+// PROOF-refined variant (artex-r3ui, ADR-0091): the first un-declared escaping op that is a genuine
+// violation. An escaping op is OK if declared; a FAILURE (@mz:) that is NOT in `undis` (the reachable
+// Failures — verify.ax::undischarged_failops) is DISCHARGED by proof (provably unreachable) and skipped;
+// an ordinary effect, or a reachable Failure, is a violation. So `f performs {}` with a `raise` ruled
+// out by its precondition now typechecks — proof refines the gradual row gate.
+fn row_undeclared_p(esc: Dyn, decl: Dyn, undis: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(esc) {
+        let op = get(esc, i)
+        if has_elem(decl, op) { row_undeclared_p(esc, decl, undis, ftable, i + 1) }
+        else if has(ftable, concat("@mz:", op)) {
+            if has(undis, op) { op } else { row_undeclared_p(esc, decl, undis, ftable, i + 1) }
+        } else { op }
+    } else { "" }
+}
+// the blame set for a row violation of `op`: the op itself, plus every declared-row callee
+// that CONTRIBUTES it — so the op-site scan finds `risky(3)` when the leak rides a callee's
+// declared row, not just a direct `raise(x)` (rung 3, artex-y0yw.14).
+fn row_blame_add(ks: Dyn, op: Str, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let acc2 = if substr(k, 0, 5) == "@row:" && has_elem(get(ftable, k), op) { insert(acc, substr(k, 5, len(k) - 5), 1) } else { acc }
+        row_blame_add(ks, op, ftable, i + 1, acc2)
+    } else { acc }
+}
+fn row_blame_set(op: Str, ftable: Dyn) -> Dyn { row_blame_add(keys(ftable), op, ftable, 0, insert(dict(), op, 1)) }
+// a fn that DECLARES a row (`performs`) must perform no op outside it (unhandled), UNLESS proof shows a
+// Failure is unreachable (ADR-0091). "" = ok, else the diagnostic — reading @mz: to classify the
+// offending op as a Failure (mult-0 error surface) or an ordinary effect. A fn with no @row: key is
+// unchecked (opt-in), so this returns "" immediately — and never invokes the prover. The violation is
+// POSITIONED at the offending OP SITE (the perform/raise/call token — rung 3, artex-y0yw.14); a body
+// with no findable site (a synthetic subtree) falls back to the fn-name anchor via def_wrap.
+fn row_reason(name: Str, fdef: Dyn, ftable: Dyn) -> Str {
+    if has(ftable, concat("@row:", name)) {
+        let bad = row_undeclared_p(fn_escaping(fdef, ftable), get(ftable, concat("@row:", name)), undischarged_failops(name, ftable), ftable, 0)
+        if len(bad) == 0 { "" }
+        else {
+            let site = call_site_span(get(fdef, 1), row_blame_set(bad, ftable))
+            if has(ftable, concat("@mz:", bad)) { pos_at(site, "unhandled failure `${bad}` not in declared effect row (mult-0 error surface)") }
+            else { pos_at(site, "unhandled effect `${bad}` not in declared effect row") }
+        }
+    } else { "" }
+}
+fn row_ok(name: Str, fdef: Dyn, ftable: Dyn) -> Bool { len(row_reason(name, fdef, ftable)) == 0 }
+// opt-in STRICT param-row check (ADR-0093): "" (ok) if every `performs <=` hard-contract fn-param is
+// respected at this fn's call sites, else the first violation. ugrade.ax::strict_walk walks the body
+// (hset empty at entry; with/try extend it). A fn that calls no @pstrict callee returns "" — so the
+// selfhost unit (no `performs <=`) is entirely unaffected and the bootstrap fixpoint is unchanged.
+fn strict_ok(fdef: Dyn, ftable: Dyn) -> Bool { len(strict_walk(get(fdef, 1), dict(), ftable)) == 0 }
+// declared-Failure PRECONDITION check (ADR-0096): "" (ok) if every `performs raise where P` op's raise
+// sites prove `path => P`, else the violation. verify.ax::fail_pre_reason discharges the L1 VCs. A fn
+// with no @fpre key returns "" — the selfhost unit (no `performs .. where`) is unaffected, fixpoint kept.
+fn fail_pre_ok(name: Str, ftable: Dyn) -> Bool { len(fail_pre_reason(name, ftable)) == 0 }
+
+// check every function; the reserved "@t:"/"@e:" enum-declaration keys (not functions) are skipped.
+fn check_defs(names: Dyn, ftable: Dyn, i: i64) -> Bool {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" { check_defs(names, ftable, i + 1) }
+        else if bounds_ok(k, ftable) && def_ok(get(ftable, k), ftable) && row_ok(k, get(ftable, k), ftable) && strict_ok(get(ftable, k), ftable) && fail_pre_ok(k, ftable) { check_defs(names, ftable, i + 1) } else { false }
+    } else { true }
+}
+
+// the FIXED type KERNEL over an ALREADY-BUILT ftable (artex-4xc.7): re-check every def in a
+// table the caller has already parsed AND elaborated. This is the trusted re-check point of the
+// trusted-kernel / open-elaborator split — an arbitrarily-hacked elaborator produces an ftable,
+// and this kernel (which the hack cannot modify) validates the ELABORATED core, not the surface.
+// The ftable must already carry scan_enums's @t:/@e: keys or ctor/match/field checks go permissive.
+pub fn tc_ok_ftable(ftable: Dyn) -> i64 {
+    if check_defs(keys(ftable), ftable, 0) { if len(check_instances(keys(ftable), ftable, 0)) == 0 { 1 } else { 0 } } else { 0 }
+}
+
+// typecheck a whole program of `fn`/`enum` definitions: 1 if every body checks, else 0.
+// The entry point the artex.ax pipeline calls (the same accept/reject as host `ax check`).
+pub fn tc_ok(src: Str) -> i64 {
+    let toks = read(lex(src))   // apply user-defined notation (artex-4xc.2); identity if none declared
+    let ftable = dict()
+    parse_defs(toks, 0, len(toks), ftable)
+    scan_enums(toks, 0, len(toks), ftable)
+    tc_ok_ftable(ftable)
+}
+
+// ─── diagnostics (artex-0tb.14.3): tc_err mirrors tc_ok but returns a MESSAGE ("" = ok, else
+// the first offending function + reason). The inferencer is TyErr-sentinel (no reasons), so on a
+// reject we RE-WALK the failing def's body to name the first error site. This runs ONLY on the
+// reject path; tc / tc_ok stay byte-identical (hot path + fixpoint). ────────────────────────
+
+// render a Ty for a human message.
+fn ty_name(t: Ty) -> Str {
+    match t {
+        TyInt => "Int", TyStr => "Str", TyF32 => "f32", TyAny => "Any",
+        TyEnum(e) => e, TyArray(el, k) => "Array", TyErr => "?"
+    }
+}
+// a binary node's reason: descend into the first ill-typed operand, else report the operand
+// types the operator could not reconcile ("Str + Int") — positioned at the blamed
+// expression's first source token (ae_span2, ADR-0113).
+fn bin_diag(a: AE, b: AE, op: Str, tenv: Dyn, ftable: Dyn) -> Str {
+    let da = tc_diag(a, tenv, ftable)
+    if len(da) > 0 { da }
+    else {
+        let db = tc_diag(b, tenv, ftable)
+        if len(db) > 0 { db }
+        else { pos_at(ae_span2(a, b), "${ty_name(tc(a, tenv, ftable))} ${op} ${ty_name(tc(b, tenv, ftable))}") }
+    }
+}
+fn if_diag(c: AE, t: AE, el: AE, tenv: Dyn, ftable: Dyn) -> Str {
+    let dc = tc_diag(c, tenv, ftable)
+    if len(dc) > 0 { dc }
+    else { let dt = tc_diag(t, tenv, ftable)
+        if len(dt) > 0 { dt }
+        else { let de = tc_diag(el, tenv, ftable)
+            if len(de) > 0 { de } else { "if branches have different types" } } }
+}
+fn let_diag(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Str {
+    let dv = tc_diag(v, tenv, ftable)
+    if len(dv) > 0 { dv }
+    else { tc_diag(body, insert(dict_copy(tenv), x, tc(v, tenv, ftable)), ftable) }
+}
+fn args_diag(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    if i < len(args) { let d = tc_diag(get(args, i), tenv, ftable)  if len(d) > 0 { d } else { args_diag(args, i + 1, tenv, ftable) } } else { "" }
+}
+fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    let d = args_diag(args, 0, tenv, ftable)
+    if len(d) > 0 { d }
+    else if has(ftable, f) {
+        // re-derive inference to name a MEMBERSHIP failure (no instance for the inferred carrier)
+        // before falling back to the generic arity/type message (artex-poup).
+        let fdef = get(ftable, f)
+        let mr = if len(args) == len(get(fdef, 0)) { membership_reason(f, infer_args(args, get(fdef, 4), get(fdef, 7), 0, tenv, ftable, dict()), ftable) } else { "" }
+        if len(mr) > 0 { pos_at(sp, mr) } else { pos_at(sp, "bad call to `${f}` (wrong argument count or types)") }
+    }
+    else { pos_at(sp, concat("unknown function `${f}`", dym_help_fn(f, ftable))) }
+}
+// a `help:` suggestion line for a misspelled FUNCTION name, or "" — candidates are the unit's
+// fn names (the non-"@" ftable keys; dym_best skips reserved keys itself). Rendered by the
+// driver after the caret (rustc's help line).
+fn dym_help_fn(f: Str, ftable: Dyn) -> Str {
+    let s = dym_best(f, keys(ftable))
+    if len(s) == 0 { "" } else { "\nhelp: a function `${s}` exists — did you mean that?" }
+}
+// the suggestion for an unbound VARIABLE: first the names in scope (params + lets — the tenv
+// at the blame point), then the unit's fn names (a fn can be referenced as a value).
+fn dym_help_var(x: Str, tenv: Dyn, ftable: Dyn) -> Str {
+    let s = dym_best(x, keys(tenv))
+    if len(s) > 0 { "\nhelp: a variable `${s}` is in scope — did you mean that?" }
+    else { dym_help_fn(x, ftable) }
+}
+// why `base.fld` is ill-typed, positioned at the receiver (artex-il1r): a struct without the
+// field (did-you-mean over its declared fields), an enum receiver, a non-struct receiver, or
+// a receiver whose struct is statically UNKNOWN — which the backends could only lower as a
+// silent slot-0 read, so the check names it instead.
+fn field_diag(base: AE, fld: Str, tenv: Dyn, ftable: Dyn) -> Str {
+    let d = tc_diag(base, tenv, ftable)
+    if len(d) > 0 { d } else {
+        match tc(base, tenv, ftable) {
+            TyEnum(s) =>
+            if has(ftable, concat("@s:", s)) {
+                let cand = dym_best(fld, field_names(get(ftable, concat("@s:", s)), 0, list()))
+                let help = if len(cand) > 0 { "\nhelp: struct `${s}` has a field `${cand}` — did you mean that?" } else { "" }
+                // "on struct", not "in struct" — the latter is AX0015's named-literal marker (dg_code).
+                pos_at(ae_span(base), concat("no field `${fld}` on struct `${s}`", help))
+            } else { pos_at(ae_span(base), "no field `${fld}`: `${s}` is an enum, not a struct\nhelp: destructure an enum with `match`") },
+            TyAny => pos_at(ae_span(base), "field `${fld}` cannot be resolved: the receiver's struct type is statically unknown\nhelp: type the receiver as a struct — a struct-typed param or let, a constructor, or a call whose declared return type is a struct"),
+            TyInt => pos_at(ae_span(base), "no field `${fld}` on an i64"),
+            TyStr => pos_at(ae_span(base), "no field `${fld}` on a Str"),
+            TyArray(el, k) => pos_at(ae_span(base), "no field `${fld}` on an array"),
+            TyF32 => pos_at(ae_span(base), "no field `${fld}` on an f32"),
+            TyErr => "no field `${fld}`",
+        }
+    }
+}
+fn field_names(fields: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(fields) { field_names(fields, i + 1, push(acc, get(get(fields, i), 0))) } else { acc }
+}
+// the reason a dependent index `a[k]` is ill-typed — names the refuted in-bounds property.
+fn index_diag(base: AE, idx: AE, tenv: Dyn, ftable: Dyn) -> Str {
+    let db = tc_diag(base, tenv, ftable)
+    if len(db) > 0 { db }
+    else {
+        let di = tc_diag(idx, tenv, ftable)
+        if len(di) > 0 { di }
+        else {
+            match tc(base, tenv, ftable) {
+                TyArray(elem, n) => match idx {
+                    ANum(k, sp) => if k >= 0 && k < n { "" } else { pos_at(sp, "dependent: index ${int_to_str(k)} out of bounds for Array[_, ${int_to_str(n)}]") },
+                    _ => "",
+                },
+                TyAny => "", TyInt => "", TyStr => "", TyEnum(e) => "", TyF32 => "", TyErr => "type error",
+            }
+        }
+    }
+}
+// "" if `e` types under `tenv`, else the first error site described. Enumerates AE like `tc`.
+fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
+    if not_err(tc(e, tenv, ftable)) { "" }
+    else {
+        match e {
+            ANum(n, sp) => "type error",
+            AStr(s, sp) => "type error",
+            AVar(x, sp) => pos_at(sp, concat("unbound variable `${x}`", dym_help_var(x, tenv, ftable))),
+            AAdd(a, b) => bin_diag(a, b, "+", tenv, ftable),
+            ASub(a, b) => bin_diag(a, b, "-", tenv, ftable),
+            AMul(a, b) => bin_diag(a, b, "*", tenv, ftable),
+            ADiv(a, b) => bin_diag(a, b, "/", tenv, ftable),
+            AMod(a, b) => bin_diag(a, b, "%", tenv, ftable),
+            ALt(a, b) => bin_diag(a, b, "<", tenv, ftable),
+            AGt(a, b) => bin_diag(a, b, ">", tenv, ftable),
+            ALe(a, b) => bin_diag(a, b, "<=", tenv, ftable),
+            AGe(a, b) => bin_diag(a, b, ">=", tenv, ftable),
+            AEq(a, b) => bin_diag(a, b, "==", tenv, ftable),
+            ANe(a, b) => bin_diag(a, b, "!=", tenv, ftable),
+            AAnd(a, b) => bin_diag(a, b, "&&", tenv, ftable),
+            AOr(a, b) => bin_diag(a, b, "||", tenv, ftable),
+            ALet(x, v, body) => let_diag(x, v, body, tenv, ftable),
+            AIf(c, t, el) => if_diag(c, t, el, tenv, ftable),
+            ACall(f, args, sp) => if is_index(f, args) { index_diag(get(args, 0), get(args, 1), tenv, ftable) } else { call_diag(f, args, sp, tenv, ftable) },
+            ACtor(tag, args, sp) => ctor_diag(tag, args, sp, tenv, ftable),
+            AMatch(scrut, arms) => { let d = tc_diag(scrut, tenv, ftable)  if len(d) > 0 { d } else { "ill-typed match" } },
+            AField(base, fld) => field_diag(base, fld, tenv, ftable),
+            AWith(h, body) => tc_diag(body, tenv, ftable),
+            ALam(params, body) => "type error in lambda",
+            ATry(body, meta, hbody) => { let d = tc_diag(body, tenv, ftable)  if len(d) > 0 { d } else { "type error in try" } },
+            AWithCap(c, h, body) => tc_diag(body, tenv, ftable),
+            APerform(capx, op, args) => "ill-typed perform"
+        }
+    }
+}
+// the ctor reason. A named literal (ADR-0112) names its resolution fault POSITIONED (the
+// @perr sentinel named_fix yields becomes "@pos:", rung 2); a resolvable named literal
+// recurses as the positional ctor it desugars to.
+fn ctor_diag(tag: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    if nlit_is(tag) {
+        match named_fix(tag, args, ftable) {
+            ACall(f, a, s2) => concat("@pos:", substr(f, 6, len(f))),   // named_fix errors are @perr calls
+            ACtor(t2, a2, s2) => ctor_diag(t2, a2, s2, tenv, ftable),
+            _ => "ill-typed constructor",
+        }
+    } else { pos_at(sp, "ill-typed constructor `${tag}`") }
+}
+// the reason a single def fails def_ok (mirrors it: slot 0 params, 1 body, 4 ptypes, 5 return).
+fn def_reason(fdef: Dyn, ftable: Dyn) -> Str {
+    let tenv = param_tenv(get(fdef, 0), get(fdef, 4), 0, dict(), ftable)
+    let bt = tc(get(fdef, 1), tenv, ftable)
+    if not_err(bt) {
+        if ty_compat(bt, ty_of_name(get(fdef, 5), ftable)) { "" }
+        // a return-type mismatch points at the body's TAIL expression (ADR-0113).
+        else { pos_at(ae_tail_span(get(fdef, 1)), "returns ${ty_name(bt)}, expected ${ty_name(ty_of_name(get(fdef, 5), ftable))}") }
+    } else { tc_diag(get(fdef, 1), tenv, ftable) }
+}
+// wrap a reason in its fn qualifier, position-aware (ADR-0113): a positioned reason keeps its
+// exact token; an unpositioned one is anchored at the fn's NAME token (record slot 8,
+// parse.ax) so every def-level diagnostic names at least a file:line:col.
+fn def_wrap(k: Str, r: Str, ftable: Dyn) -> Str {
+    // a synthesized loop helper reports as its ENCLOSING fn (ADR-0116: diagnostics through
+    // the desugar); its record anchor (slot 8) is the loop's head token.
+    let m = pos_wrap("in `${surface_fn(k)}`: ", r)
+    if substr(m, 0, 5) == "@pos:" { m }
+    else {
+        let fd = get(ftable, k)
+        if len(fd) > 8 { "@pos:${int_to_str(get(fd, 8))}:${m}" } else { m }
+    }
+}
+// ─── directed-perform receiver check (artex-vkj8) ──────────────────────────────────────────
+// `recv.op(..)` needs a CAPABILITY receiver — one is born only at `with c = H { .. }`. A
+// receiver with definite non-capability evidence (a literal, arithmetic/comparison result,
+// lambda, enum/struct value, list/dict constructor builtin, or a let-bound name carrying
+// such evidence) is a positioned check error — the interpreter used to fall through to a
+// SILENT 0 on `xs.filter(f)`. Dyn-typed receivers stay gradual (checked loudly at runtime,
+// eval.ax perform_directed). Bounded evidence in the struct_of_expr spirit: only certainty
+// errors; anything unresolved is lenient.
+fn dp_nocap_call(f: Str) -> Bool {
+    f == "list" || f == "push" || f == "insert" || f == "dict" || f == "keys" || f == "concat" || f == "substr" || f == "int_to_str" || f == "len"
+}
+fn dp_nocap_arms(arms: Dyn, i: i64, env: Dyn) -> Bool {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => if dp_nocap(b, env) { dp_nocap_arms(arms, i + 1, env) } else { false } } } else { true }
+}
+fn dp_nocap(e: AE, env: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AStr(s, sp) => true,
+        AVar(x, sp) => if has(env, x) { get(env, x) == 1 } else { false },
+        AAdd(a, b) => true,
+        ASub(a, b) => true,
+        AMul(a, b) => true,
+        ADiv(a, b) => true,
+        AMod(a, b) => true,
+        ALt(a, b) => true,
+        AGt(a, b) => true,
+        ALe(a, b) => true,
+        AGe(a, b) => true,
+        AEq(a, b) => true,
+        ANe(a, b) => true,
+        AAnd(a, b) => true,
+        AOr(a, b) => true,
+        ALam(p, b) => true,
+        ACtor(t, a, sp) => true,
+        ACall(f, a, sp) => dp_nocap_call(f),
+        AIf(c, t, el) => dp_nocap(t, env) && dp_nocap(el, env),
+        AMatch(s, arms) => dp_nocap_arms(arms, 0, env),
+        ALet(x, v, b) => dp_nocap(b, dp_bind(env, x, v)),
+        _ => false,
+    }
+}
+fn dp_bind(env: Dyn, x: Str, v: AE) -> Dyn {
+    let e2 = dict_copy(env)
+    insert(e2, x, if dp_nocap(v, env) { 1 } else { 0 })
+    e2
+}
+fn dp_mark0(env: Dyn, names: Dyn, i: i64) -> Dyn {
+    if i < len(names) { let u = insert(env, get(names, i), 0)  dp_mark0(env, names, i + 1) } else { env }
+}
+fn dp_msg(op: Str, sp: i64) -> Str {
+    pos_at(sp, "directed perform `.${op}(..)` — the receiver must be a capability (`with c = H { .. }` binds one); to call the function `${op}`, write `${op}(<receiver>, ..)` or pipe: `<receiver> -> ${op}(..)`")
+}
+fn dperf_list(xs: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Str {
+    if i < len(xs) { let d = dperf_walk(get(xs, i), env, ftable)  if len(d) > 0 { d } else { dperf_list(xs, i + 1, env, ftable) } } else { "" }
+}
+fn dperf_arms(arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Str {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let pn = dict()
+                hz_pat_names(p, pn)
+                let d = dperf_walk(b, dp_mark0(dict_copy(env), keys(pn), 0), ftable)
+                if len(d) > 0 { d } else { dperf_arms(arms, i + 1, env, ftable) }
+            }
+        }
+    } else { "" }
+}
+fn dperf_2(a: AE, b: AE, env: Dyn, ftable: Dyn) -> Str {
+    let d = dperf_walk(a, env, ftable)
+    if len(d) > 0 { d } else { dperf_walk(b, env, ftable) }
+}
+fn dperf_walk(e: AE, env: Dyn, ftable: Dyn) -> Str {
+    match e {
+        ANum(n, sp) => "",
+        AStr(s, sp) => "",
+        AVar(x, sp) => "",
+        AAdd(a, b) => dperf_2(a, b, env, ftable),
+        ASub(a, b) => dperf_2(a, b, env, ftable),
+        AMul(a, b) => dperf_2(a, b, env, ftable),
+        ADiv(a, b) => dperf_2(a, b, env, ftable),
+        AMod(a, b) => dperf_2(a, b, env, ftable),
+        ALt(a, b) => dperf_2(a, b, env, ftable),
+        AGt(a, b) => dperf_2(a, b, env, ftable),
+        ALe(a, b) => dperf_2(a, b, env, ftable),
+        AGe(a, b) => dperf_2(a, b, env, ftable),
+        AEq(a, b) => dperf_2(a, b, env, ftable),
+        ANe(a, b) => dperf_2(a, b, env, ftable),
+        AAnd(a, b) => dperf_2(a, b, env, ftable),
+        AOr(a, b) => dperf_2(a, b, env, ftable),
+        ALet(x, v, b) => {
+            let d = dperf_walk(v, env, ftable)
+            if len(d) > 0 { d } else { dperf_walk(b, dp_bind(env, x, v), ftable) }
+        },
+        AIf(c, t, el) => { let d = dperf_walk(c, env, ftable)  if len(d) > 0 { d } else { dperf_2(t, el, env, ftable) } },
+        ACall(f, args, sp) => dperf_list(args, 0, env, ftable),
+        ACtor(t, args, sp) => dperf_list(args, 0, env, ftable),
+        AMatch(s, arms) => { let d = dperf_walk(s, env, ftable)  if len(d) > 0 { d } else { dperf_arms(arms, 0, env, ftable) } },
+        AField(b, f) => dperf_walk(b, env, ftable),
+        AWith(h, b) => dperf_walk(b, env, ftable),
+        ALam(p, b) => dperf_walk(b, dp_mark0(dict_copy(env), p, 0), ftable),
+        ATry(b, m, h) => {
+            let d = dperf_walk(b, env, ftable)
+            if len(d) > 0 { d } else { dperf_walk(h, dp_mark0(dict_copy(env), push(list(), get(m, 1)), 0), ftable) }
+        },
+        AWithCap(c, h, b) => dperf_walk(b, dp_mark0(dict_copy(env), push(list(), c), 0), ftable),
+        APerform(capx, op, args) => {
+            if dp_nocap(capx, env) { dp_msg(op, ae_span(capx)) }
+            else {
+                let d = dperf_walk(capx, env, ftable)
+                if len(d) > 0 { d } else { dperf_list(args, 0, env, ftable) }
+            }
+        },
+    }
+}
+fn dperf_reason(k: Str, ftable: Dyn) -> Str { dperf_walk(get(get(ftable, k), 1), dict(), ftable) }
+
+fn def_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" { def_err(names, ftable, i + 1) }
+        else {
+            let br = bounds_reason(k, ftable)
+            if len(br) > 0 { def_wrap(k, br, ftable) }
+            else {
+                let r = def_reason(get(ftable, k), ftable)
+                if len(r) > 0 { def_wrap(k, r, ftable) }
+                else {
+                    let rr = row_reason(k, get(ftable, k), ftable)
+                    if len(rr) > 0 { def_wrap(k, rr, ftable) }
+                    else {
+                        let sr = strict_walk(get(get(ftable, k), 1), dict(), ftable)
+                        if len(sr) > 0 { def_wrap(k, sr, ftable) }
+                        else {
+                            let fp = fail_pre_reason(k, ftable)
+                            if len(fp) > 0 { def_wrap(k, fp, ftable) }
+                            else {
+                                // artex-vkj8: a directed perform on a provably-non-capability
+                                // receiver is a check error, not a silent runtime 0.
+                                let dp = dperf_reason(k, ftable)
+                                if len(dp) > 0 { def_wrap(k, dp, ftable) }
+                                else {
+                                    // ADR-0116 slice 3: a `$loop$` helper's `where inv` must be
+                                    // established at the entry call + preserved by the self-call
+                                    // (loop vocabulary; anchored at the loop head via slot 8).
+                                    let li = loopinv_reason(k, ftable)
+                                    if len(li) == 0 { def_err(names, ftable, i + 1) } else { def_wrap(k, li, ftable) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else { "" }
+}
+// tc_ok's message-returning twin: "" if well-typed, else "in `fn`: <reason>".
+pub fn tc_err(src: Str) -> Str {
+    let toks = read(lex(src))
+    let ftable = dict()
+    parse_defs(toks, 0, len(toks), ftable)
+    scan_enums(toks, 0, len(toks), ftable)
+    let de = def_err(keys(ftable), ftable, 0)
+    if len(de) > 0 { de } else { check_instances(keys(ftable), ftable, 0) }
+}

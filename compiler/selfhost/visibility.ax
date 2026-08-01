@@ -1,0 +1,238 @@
+// selfhost/visibility.ax — the self-hosted module-visibility LINT (artex-jv9.4 step 4), the .ax
+// mirror of src/visibility.rs — extracted from verify.ax at ilt3 (ADR-0098 step e staging).
+//
+// Resolves cross-module visibility over per-module symbol tables: a module referencing another
+// module's non-`pub` symbol is a finding, and a bare reference to a name `pub` in >1 modules is an
+// ambiguity finding unless qualified. `vis_lint_modules` counts findings (0 = clean); `vis_lint_names`
+// lists them. This is the SUCCESSOR to the Rust visibility.rs::lint_modules oracle (ADR-0068): when the
+// selfhost source leaves the frozen seed's shared subset (the dialect flip), the host cross-check
+// retires and this module + the fixpoint + a golden corpus carry it. Consumes verify.ax::parse_unit
+// and ast.ax::rs_names/rs_walk; feeds resolve.ax (the module-info foundation) and artex.ax::vis_check_unit.
+
+// the names a unit declares `pub` (the "@pub:Name" markers parse.ax records), sorted. The .ax mirror
+// of src/visibility.rs::pub_names — the surface the visibility resolver checks cross-module refs against.
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{lex}
+use ast::{is_id_tok, name_of, rs_names, rs_walk}
+use parse::{qual_end}
+use verify::{parse_unit}
+
+fn pub_collect(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 5) == "@pub:" { pub_collect(ks, i + 1, push(acc, substr(k, 5, len(k) - 5))) }
+        else { pub_collect(ks, i + 1, acc) }
+    } else { acc }
+}
+fn pub_names_of(src: Str) -> Dyn { let ft = parse_unit(src)  pub_collect(keys(ft), 0, list()) }
+
+// the `module::name` qualified references in `src`, as [final-name, immediate-module] pairs — the
+// .ax mirror of src/parser.rs's Program.qualified side-list (lets the resolver exempt an explicit
+// qualified ref from same-pub-name ambiguity). A `::` lexes as two `punct::` tokens and only ever
+// appears in reference position, so a lexical scan suffices: at a chain start (id followed by `::`),
+// qual_end finds the final segment `e`; the immediate module is the id three tokens back (`seg :: :: seg`).
+fn qual_scan(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i < n {
+        if is_id_tok(get(toks, i)) && i + 2 < n && get(toks, i + 1) == "punct::" && get(toks, i + 2) == "punct::" {
+            let e = qual_end(toks, i, n)
+            // only a real `id::id` chain advances (e > i); `::` followed by a non-id (e.g. the `::{`
+            // of a selector import) leaves e == i — skip it rather than index `e - 3` (< 0, a crash).
+            if e > i {
+                qual_scan(toks, e + 1, n, push(acc, push(push(list(), name_of(get(toks, e))), name_of(get(toks, e - 3)))))
+            } else { qual_scan(toks, i + 1, n, acc) }
+        } else { qual_scan(toks, i + 1, n, acc) }
+    } else { acc }
+}
+pub fn qualified_of(src: Str) -> Dyn { let toks = lex(src)  qual_scan(toks, 0, len(toks), list()) }
+
+// ─── the self-hosted visibility LINT (artex-jv9.4 step 4d): the .ax mirror of lint_modules ───────
+// Resolve cross-module visibility over per-module symbol tables. A module referencing another
+// module's non-`pub` symbol is a finding; a bare reference to a name `pub` in >1 modules is an
+// ambiguity finding unless that reference is qualified. Counts findings (0 = clean), the .ax mirror
+// of src/visibility.rs::lint_modules. Operates on `mods` = list of [name, src]. (fn/struct surface;
+// enum-name visibility is deferred — the .ax parser drops enum declarations.)
+
+// the referenced names (AVar / ACall callee) across a module's fn bodies, MINUS each
+// function's locally-bound names — params, lets, lambda params, match-pattern binders,
+// try/with-capability binders (artex-0tb.13: a local colliding with another module's
+// private fn is not a cross-module ref). Body-wide binding, mirroring the host's
+// visibility.rs::collect_block_binds over-approximation so the differential holds.
+// carry each ref's SPAN (its first use's module-local token index, ast.ax::rs_note) as the
+// map value — resolve.ax renders "not imported" with file:line:col from it (ADR-0113).
+// Keep-first: an earlier fn's use of the name wins, matching the walk order.
+fn vis_add_free(src: Dyn, ns: Dyn, i: i64, bound: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ns) {
+        let n = get(ns, i)
+        let u = if has(bound, n) || has(acc, n) { 0 } else { let z = insert(acc, n, get(src, n))  0 }
+        vis_add_free(src, ns, i + 1, bound, acc)
+    } else { acc }
+}
+fn vis_refs(ft: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" { vis_refs(ft, ks, i + 1, acc) }
+        else {
+            let row = get(ft, k)
+            let bound = dict()
+            rs_names(get(row, 0), 0, bound)   // the fn's params
+            let calls = dict()
+            let vars = dict()
+            rs_walk(get(row, 1), bound, calls, vars)
+            vis_add_free(calls, keys(calls), 0, bound, acc)
+            vis_add_free(vars, keys(vars), 0, bound, acc)
+            vis_refs(ft, ks, i + 1, acc)
+        }
+    } else { acc }
+}
+// the qualified-ref names of `src` as a set map (the final-name of each module::name pair).
+fn vis_qualset(pairs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(pairs) { let u = insert(acc, get(get(pairs, i), 0), 1)  vis_qualset(pairs, i + 1, acc) } else { acc }
+}
+// the DECLARED names of a module: its fn names (plain ftable keys) + struct names ("@s:") +
+// enum names AND their variants ("@e:" rows — variants inherit the enum's visibility, the
+// host decl_names model; artex-jv9.8).
+pub fn vis_setall(xs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { let u = insert(acc, get(xs, i), 1)  vis_setall(xs, i + 1, acc) } else { acc }
+}
+fn vis_declset(ft: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" {
+            if substr(k, 0, 3) == "@s:" { let u = insert(acc, substr(k, 3, len(k) - 3), 1)  vis_declset(ft, ks, i + 1, acc) }
+            else if substr(k, 0, 3) == "@e:" {
+                let u = insert(acc, substr(k, 3, len(k) - 3), 1)
+                vis_setall(get(ft, k), 0, acc)
+                vis_declset(ft, ks, i + 1, acc)
+            } else { vis_declset(ft, ks, i + 1, acc) }
+        } else { let u = insert(acc, k, 1)  vis_declset(ft, ks, i + 1, acc) }
+    } else { acc }
+}
+// a `pub enum E` exports its VARIANTS too: for each pub name that is an enum, union the
+// "@e:" variant list into the pubset (mirrors the host's pub_names).
+fn vis_pub_expand(ft: Dyn, ps: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ps) {
+        let p = get(ps, i)
+        let u = if has(ft, concat("@e:", p)) { let z = vis_setall(get(ft, concat("@e:", p)), 0, acc)  0 } else { 0 }
+        vis_pub_expand(ft, ps, i + 1, acc)
+    } else { acc }
+}
+// per-module info: [name, ft, pubset-map, refs-map, qual-map, decls-map].
+fn vis_modinfo(name: Str, src: Str) -> Dyn {
+    let ft = parse_unit(src)
+    let pubs = pub_collect(keys(ft), 0, list())
+    let pubset = vis_pub_expand(ft, pubs, 0, vis_qualset0(pubs, 0, dict()))   // pub names (+ pub enums' variants)
+    let refs = vis_refs(ft, keys(ft), 0, dict())
+    let qual = vis_qualset(qualified_of(src), 0, dict())
+    let decls = vis_declset(ft, keys(ft), 0, dict())
+    push(push(push(push(push(push(list(), name), ft), pubset), refs), qual), decls)
+}
+fn vis_qualset0(xs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { let u = insert(acc, get(xs, i), 1)  vis_qualset0(xs, i + 1, acc) } else { acc }
+}
+pub fn mi_name(m: Dyn) -> Str { get(m, 0) }
+pub fn mi_ft(m: Dyn) -> Dyn { get(m, 1) }
+pub fn mi_pub(m: Dyn) -> Dyn { get(m, 2) }
+pub fn mi_refs(m: Dyn) -> Dyn { get(m, 3) }
+pub fn mi_qual(m: Dyn) -> Dyn { get(m, 4) }
+fn mi_decls(m: Dyn) -> Dyn { get(m, 5) }
+pub fn vis_infos(mods: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(mods) { vis_infos(mods, i + 1, push(acc, vis_modinfo(get(get(mods, i), 0), get(get(mods, i), 1)))) } else { acc }
+}
+// owner map: a module's PRIVATE declared name (declared, not pub) -> its module (first writer
+// wins). Declared = fns + structs + enums + variants (mi_decls, artex-jv9.8).
+fn owner_decls(name: Str, pubset: Dyn, ks: Dyn, i: i64, owner: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if has(pubset, k) { owner_decls(name, pubset, ks, i + 1, owner) }
+        else if has(owner, k) { owner_decls(name, pubset, ks, i + 1, owner) }
+        else { let u = insert(owner, k, name)  owner_decls(name, pubset, ks, i + 1, owner) }
+    } else { owner }
+}
+fn build_owner(infos: Dyn, i: i64, owner: Dyn) -> Dyn {
+    if i < len(infos) {
+        let m = get(infos, i)
+        // PRIVATE-BY-DEFAULT (ADR-0064, artex-0tb.1): every module contributes its non-`pub`
+        // declared names as privates — no opt-in gate. A cross-module reference to any name a
+        // module did not export is a visibility finding. (Was: only modules declaring >=1 `pub`
+        // opted in; that flat back-compat model is dropped.)
+        build_owner(infos, i + 1, owner_decls(mi_name(m), mi_pub(m), keys(mi_decls(m)), 0, owner))
+    } else { owner }
+}
+// pub-name -> count of modules declaring it pub (for same-pub-name ambiguity).
+fn count_pub(pubks: Dyn, i: i64, cnt: Dyn) -> Dyn {
+    if i < len(pubks) { let k = get(pubks, i)  let c = if has(cnt, k) { get(cnt, k) } else { 0 }  let u = insert(cnt, k, c + 1)  count_pub(pubks, i + 1, cnt) } else { cnt }
+}
+fn build_pubcount(infos: Dyn, i: i64, cnt: Dyn) -> Dyn {
+    if i < len(infos) { build_pubcount(infos, i + 1, count_pub(keys(mi_pub(get(infos, i))), 0, cnt)) } else { cnt }
+}
+// findings for one module's refs: a cross-module private ref, or an unqualified same-pub-name ref.
+fn vis_findings(m: Dyn, owner: Dyn, pubcount: Dyn, rks: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(rks) {
+        let r = get(rks, i)
+        if has(mi_decls(m), r) { vis_findings(m, owner, pubcount, rks, i + 1, acc) }   // declared here: local
+        else {
+            let priv_hit = if has(owner, r) { if get(owner, r) == mi_name(m) { 0 } else { 1 } } else { 0 }
+            let ambig_hit = if has(pubcount, r) { if get(pubcount, r) > 1 { if has(mi_qual(m), r) { 0 } else { 1 } } else { 0 } } else { 0 }
+            vis_findings(m, owner, pubcount, rks, i + 1, acc + priv_hit + ambig_hit)
+        }
+    } else { acc }
+}
+fn vis_count(infos: Dyn, owner: Dyn, pubcount: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(infos) {
+        let m = get(infos, i)
+        vis_count(infos, owner, pubcount, i + 1, acc + vis_findings(m, owner, pubcount, keys(mi_refs(m)), 0, 0))
+    } else { acc }
+}
+// in-module DUPLICATE-definition findings (ADR-0064, artex-0tb.1): two top-level `fn NAME` in
+// ONE module's source is a hard finding (subsumes 0tb.2). Cross-module reuse is fine — this scans
+// a single module's tokens. `seen` maps a name to 1 once declared; a re-declaration adds a finding.
+fn dup_in_src(toks: Dyn, i: i64, n: i64, seen: Dyn, acc: i64) -> i64 {
+    if i + 1 < n {
+        if get(toks, i) == "id:fn" && is_id_tok(get(toks, i + 1)) {
+            let nm = name_of(get(toks, i + 1))
+            if has(seen, nm) { dup_in_src(toks, i + 2, n, seen, acc + 1) }
+            else { let u = insert(seen, nm, 1)  dup_in_src(toks, i + 2, n, seen, acc) }
+        } else { dup_in_src(toks, i + 1, n, seen, acc) }
+    } else { acc }
+}
+fn dup_count(src: Str) -> i64 { let toks = lex(src)  dup_in_src(toks, 0, len(toks), dict(), 0) }
+fn dup_modules(mods: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(mods) { dup_modules(mods, i + 1, acc + dup_count(get(get(mods, i), 1))) } else { acc }
+}
+
+// DIAGNOSTIC (artex-0tb.1): the flagged cross-module refs as "module:ref" strings — parallels
+// vis_findings so a migration gap can be named, not guessed.
+fn vis_find_names(m: Dyn, owner: Dyn, pubcount: Dyn, rks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(rks) {
+        let r = get(rks, i)
+        if has(mi_ft(m), r) { vis_find_names(m, owner, pubcount, rks, i + 1, acc) }
+        else {
+            let priv_hit = if has(owner, r) { if get(owner, r) == mi_name(m) { 0 } else { 1 } } else { 0 }
+            let ambig_hit = if has(pubcount, r) { if get(pubcount, r) > 1 { if has(mi_qual(m), r) { 0 } else { 1 } } else { 0 } } else { 0 }
+            if priv_hit + ambig_hit > 0 {
+                vis_find_names(m, owner, pubcount, rks, i + 1, push(acc, concat(concat(mi_name(m), ":"), r)))
+            } else { vis_find_names(m, owner, pubcount, rks, i + 1, acc) }
+        }
+    } else { acc }
+}
+fn vis_names(infos: Dyn, owner: Dyn, pubcount: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(infos) {
+        let m = get(infos, i)
+        vis_names(infos, owner, pubcount, i + 1, vis_find_names(m, owner, pubcount, keys(mi_refs(m)), 0, acc))
+    } else { acc }
+}
+pub fn vis_lint_names(mods: Dyn) -> Dyn {
+    let infos = vis_infos(mods, 0, list())
+    let owner = build_owner(infos, 0, dict())
+    let pubcount = build_pubcount(infos, 0, dict())
+    vis_names(infos, owner, pubcount, 0, list())
+}
+
+// the visibility findings count over a unit's modules (`mods` = list of [name, src]). 0 = clean.
+// Sums cross-module visibility findings (private access / pub ambiguity) and in-module duplicates.
+pub fn vis_lint_modules(mods: Dyn) -> i64 {
+    let infos = vis_infos(mods, 0, list())
+    let owner = build_owner(infos, 0, dict())
+    let pubcount = build_pubcount(infos, 0, dict())
+    vis_count(infos, owner, pubcount, 0, 0) + dup_modules(mods, 0, 0)
+}

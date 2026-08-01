@@ -1,0 +1,109 @@
+// selfhost/fri.ax — the FRI (Fast Reed–Solomon IOP of Proximity) commit-and-fold protocol + query
+// verifier for the native .ax proving system (epic artex-3p7v, slice 6). FRI is the STARK low-degree
+// test: it proves a committed codeword is close to a polynomial of bounded degree. Each round HALVES
+// the domain and the degree via the fold
+//     f'(x²) = (f(x) + f(−x))/2  +  β·(f(x) − f(−x))/(2x)
+// where β is a Fiat-Shamir challenge (transcript.ax). Over the n-th roots of unity, −x is the sibling
+// at index j+n/2, so folding pairs index j with j+n/2. Layers are Merkle-committed (merkle.ax); a
+// query authenticates the two opened leaves against the layer root and checks the fold is consistent
+// with the next layer — the check that makes FRI succinct (a verifier touches O(log n) points, not the
+// whole codeword). Flat lib: bare refs to field.ax (f_*/f_root_of_unity), merkle.ax, transcript.ax.
+//
+// SCOPE: the fold algebra + a full-authentication query verifier + the low-degree test, driven by
+// fixed OR transcript-derived betas. The query here re-derives each layer's root locally; production
+// FRI commits roots into the transcript BEFORE drawing β (so tampering a layer changes β) — that
+// binding is fri_commit_ts. Coset-domain / grinding / batching harden later (rides with artex-4gf/uok).
+
+use field::{f_add, f_exp, f_inv, f_mul, f_root_of_unity, f_sub}
+use merkle::{mk_proof, mk_root, mk_verify}
+use transcript::{ts_absorb_digest, ts_challenge, ts_init}
+
+// the fold of one (x, −x) pair to its image at x²: even part + β·odd part.
+// even = (f(x)+f(−x))/2,  odd = (f(x)−f(−x))/(2x);  x must be nonzero (a root of unity, always is).
+pub fn fri_fold_value(a: i64, b: i64, x: i64, beta: i64) -> i64 {
+    let two_inv = f_inv(2)
+    let even = f_mul(f_add(a, b), two_inv)
+    let odd = f_mul(f_sub(a, b), f_mul(two_inv, f_inv(x)))
+    f_add(even, f_mul(beta, odd))
+}
+
+// fold a whole layer: codeword of size n over the n-th roots of unity -> size n/2 over the (n/2)-th
+// roots. `x` runs ω_n^0, ω_n^1, … so pair j is (cw[j] @ x, cw[j+half] @ −x); result[j] = fold at x².
+fn fri_fold_go(cw: Dyn, wn: i64, x: i64, j: i64, half: i64, beta: i64, out: Dyn) -> Dyn {
+    if j < half {
+        let a = get(cw, j)
+        let b = get(cw, j + half)
+        fri_fold_go(cw, wn, f_mul(x, wn), j + 1, half, beta, push(out, fri_fold_value(a, b, x, beta)))
+    } else { out }
+}
+pub fn fri_fold(cw: Dyn, beta: i64) -> Dyn {
+    let n = len(cw)
+    fri_fold_go(cw, f_root_of_unity(n), 1, 0, n / 2, beta, list())
+}
+
+// COMMIT phase: fold `cw` through the list `betas`, returning the layer list [cw_0, cw_1, …, cw_r]
+// (each entry half the previous). With enough betas to reach length 1, cw_r is the final constant.
+fn fri_build(cw: Dyn, betas: Dyn, i: i64, layers: Dyn) -> Dyn {
+    if i < len(betas) {
+        let folded = fri_fold(cw, get(betas, i))
+        fri_build(folded, betas, i + 1, push(layers, folded))
+    } else { layers }
+}
+pub fn fri_commit(cw: Dyn, betas: Dyn) -> Dyn { fri_build(cw, betas, 0, push(list(), cw)) }
+
+// is every element of a codeword equal? The base case of the low-degree test: after folding a
+// genuinely low-degree codeword down to the blowup size, the final layer is a constant polynomial.
+fn fri_const_go(cw: Dyn, i: i64) -> Bool {
+    if i < len(cw) { if get(cw, i) == get(cw, 0) { fri_const_go(cw, i + 1) } else { false } } else { true }
+}
+pub fn fri_is_constant(cw: Dyn) -> Bool { fri_const_go(cw, 0) }
+
+// the LOW-DEGREE TEST: fold `cw` through `betas` (stopping at the blowup-sized final layer) and assert
+// it collapsed to a constant. True iff `cw` was within the tested degree bound. Give one fewer beta
+// than would reach length 1 so the final layer has ≥2 points and the constant check has teeth.
+pub fn fri_lowdegree(cw: Dyn, betas: Dyn) -> Bool {
+    let layers = fri_commit(cw, betas)
+    fri_is_constant(get(layers, len(layers) - 1))
+}
+
+// QUERY verifier: walk one query index `q` down the layers. At each fold step it opens the pair
+// (a_idx, a_idx+half) of the current layer, Merkle-authenticates BOTH against that layer's root, and
+// checks the fold equals the committed next-layer value at a_idx. a_idx = q mod half folds q and its
+// sibling into the same next-layer slot (fold is symmetric in x/−x), so the walk index becomes a_idx.
+fn fri_query_go(layers: Dyn, betas: Dyn, q: i64, i: i64) -> Bool {
+    if i >= len(layers) - 1 { true }                      // reached the final layer — done folding
+    else {
+        let cw = get(layers, i)
+        let n = len(cw)
+        let half = n / 2
+        let a_idx = q % half
+        let b_idx = a_idx + half
+        let root = mk_root(cw)
+        let a = get(cw, a_idx)
+        let b = get(cw, b_idx)
+        let x = f_exp(f_root_of_unity(n), a_idx)
+        let folded = fri_fold_value(a, b, x, get(betas, i))
+        if mk_verify(a, a_idx, mk_proof(cw, a_idx), root) {
+            if mk_verify(b, b_idx, mk_proof(cw, b_idx), root) {
+                if folded == get(get(layers, i + 1), a_idx) {
+                    fri_query_go(layers, betas, a_idx, i + 1)
+                } else { false }
+            } else { false }
+        } else { false }
+    }
+}
+pub fn fri_query(layers: Dyn, betas: Dyn, q: i64) -> Bool { fri_query_go(layers, betas, q, 0) }
+
+// TRANSCRIPT-DRIVEN commit: derive each round's β by absorbing the layer's Merkle root into the
+// Fiat-Shamir transcript, then squeezing a challenge — the binding that makes tampering a committed
+// layer change its β. Returns [layers, betas] (nested). `nrounds` = how many folds to run.
+fn fri_ts_go(cw: Dyn, st: Dyn, i: i64, nrounds: i64, layers: Dyn, betas: Dyn) -> Dyn {
+    if i < nrounds {
+        let st2 = ts_absorb_digest(st, mk_root(cw))
+        let ch = ts_challenge(st2)
+        let beta = get(ch, 0)
+        let folded = fri_fold(cw, beta)
+        fri_ts_go(folded, get(ch, 1), i + 1, nrounds, push(layers, folded), push(betas, beta))
+    } else { push(push(list(), layers), betas) }
+}
+pub fn fri_commit_ts(cw: Dyn, nrounds: i64) -> Dyn { fri_ts_go(cw, ts_init(), 0, nrounds, push(list(), cw), list()) }

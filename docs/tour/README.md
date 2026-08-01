@@ -1,0 +1,49 @@
+# The Artex Tour
+
+Ten small, runnable programs that teach the language as it exists today. Every chapter
+compiles and runs in CI (`scripts/ax-test.sh` sweeps this directory): its `main` returns 0
+on success, so a green build means every snippet on these pages still works. Stale docs
+are how trust dies pre-1.0; this tour cannot rot silently.
+
+## Install
+
+One prerequisite: `clang`. From the repo root:
+
+```bash
+scripts/rebuild-native.sh     # builds the self-hosted compiler `axc` from the checked-in seed
+```
+
+## The 60-second loop
+
+```bash
+scripts/ax check  file.ax     # typecheck + grade-check — names the error, with position
+scripts/ax run    file.ax     # compile to a native exe and execute (exit code = main's i64)
+scripts/ax test   file.ax     # run a *_tests.ax unit's test_* fns
+scripts/ax fmt    file.ax     # zero-config formatter (--check to verify, not rewrite)
+scripts/ax verify file.ax     # prove `where` refinements + the failure surface (chapter 07)
+```
+
+## Chapters
+
+| Chapter | What it teaches |
+|---|---|
+| [01_hello.ax](01_hello.ax) | functions, `let`, blocks as expressions, statements, `main` and exit codes |
+| [02_control.ax](02_control.ax) | `if`/`else if` as expressions, `match` with guards and or-patterns, prefix `!` |
+| [03_data.ax](03_data.ax) | enums, structs with named construction `P(x: 3, y: 4)`, arrays, patterns |
+| [04_strings.ax](04_strings.ax) | `${..}` interpolation, escapes (incl. `\${`), the text builtins |
+| [05_numbers.ax](05_numbers.ax) | `1_000_000`, `0xFF`, floats and their arithmetic/compare, `itof`/`ftoi` |
+| [06_effects.ax](06_effects.ax) | `effect`/`handler`/`with`/`resume`, `performs` rows, `try`/`handle` |
+| [07_grades.ax](07_grades.ax) | `lin`/`aff`/`ghost`, `where` refinements, the `defect` grade |
+| [08_modules/](08_modules/main.ax) | `use`, selector imports, `pub`, private-by-default, qualified paths |
+| [09_loops.ax](09_loops.ax) | `var`/`:=` rebindable locals, `while`/`for`/ranges, `break`/`continue` |
+| [10_collections.ax](10_collections.ax) | the standard library (`use std::list`/`dict`/`str`, ADR-0117), shipped as source in `lib/std/` |
+
+Read them in order — each leans on the previous. Chapter 08 is a two-file program
+(`main.ax` + `shapes.ax`); run its `main.ax`.
+
+## Going deeper
+
+- **`docs/style-guide.md`** — naming, casing, and the canonical builtin vocabulary.
+- **`CONTEXT.md`** — the language's locked glossary (Grade, Effect row, Cast, Boundary, …).
+- **`ARCHITECTURE.md`** — how the self-hosted compiler itself is put together.
+- **`compiler/examples/`** — the wider example corpus the tour distills.

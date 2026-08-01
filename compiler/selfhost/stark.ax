@@ -1,0 +1,247 @@
+// selfhost/stark.ax — the succinct end-to-end STARK for the native .ax proving system (epic
+// artex-3p7v, slice 10 = artex-3p7v.1). This is the capstone: slice 9 (air_stark.ax) computes the
+// transition quotient Q = C/Z on a coset LDE but certifies its low-degree-ness by INTERPOLATING
+// (coefficient-domain check) — correct, not succinct. This slice proves it with FRI instead, and
+// binds the trace to the full CLAIM (x, y), not just to transition-consistency:
+//
+//   1. COSET-THREADED FRI. The slice-6/7 fold pairs j with j+n/2 and evaluates at x = ω^j — a
+//      plain-subgroup domain. On the coset {s·ω_n^j} the sibling of s·ω^j is −s·ω^j = s·ω^(j+n/2)
+//      (same pairing) but x = s·ω^j, and the folded word lives on {s²·ω_{n/2}^j}: the shift SQUARES
+//      each round. coset_fri_prove/coset_fri_check thread (shift, shift², …) through the fold and
+//      take an INITIAL transcript state, so the FRI challenges bind everything absorbed before them.
+//   2. BOUNDARY QUOTIENTS. B0 = (T − x)/(X − 1) and B1 = (T − y)/(X − ω^(n−1)) are low-degree iff
+//      row 0 = x and the last row = y — the claim, bound polynomially.
+//   3. RANDOM LINEAR COMBINATION. α₁, α₂ are squeezed from the transcript AFTER absorbing the trace
+//      commitment; G = Q + α₁·B0 + α₂·B1 is one codeword whose low-degree-ness implies all three.
+//
+// PROOF LAYOUT (nested Dyn):  proof = [t_root, y, fri_proof, trace_openings]
+//   t_root         : Merkle root of the coset trace LDE (the trace commitment)
+//   y              : the claimed public output (row n−1); x is the verifier's input
+//   fri_proof      : [roots, final, openings] — exactly fri_prover.ax's layout, coset-folded
+//   trace_openings : one per query q: [t_lde[q], path_q, t_lde[q'], path_q'] with q' = (q+blowup)%N
+//                    (the "next row" T(ω·d_q) is the codeword rotated by blowup — slice 9's identity)
+//
+// The verifier re-derives α's, betas and query positions from the roots (Fiat-Shamir), walks each
+// query's fold chain (authenticated against the layer roots), and RECOMPUTES G at each query point
+// from the authenticated trace openings — checking it equals FRI layer 0's opened value. That last
+// check is what binds the FRI codeword to the committed trace: it touches O(nq·log N) points, never
+// a full layer. Soundness of a cheating trace rests on the final-layer constant check (a high-degree
+// G folds to a non-constant final layer; each query lands on a random slot of it).
+//
+// Flat lib: bare refs to field.ax (f_*), ntt.ax (coset_ntt/coset_intt via air_stark), air.ax
+// (air_trace/air_output), air_stark.ax (air_coset_lde/air_quotient), fri.ax (fri_fold_value),
+// merkle.ax (mk_*), transcript.ax (ts_*). Regression-gated by tests/stark_tests.ax against an
+// independent python mirror. Hashing rides the widened Poseidon stack (artex-4gf + artex-3p7v.2):
+// roots and the trace commitment are 8-element digests; the transcript is the frame-tagged duplex.
+
+use air::{air_output, air_trace}
+use air_stark::{air_coset_lde, air_quotient}
+use field::{f_add, f_exp, f_gen, f_inv, f_mul, f_norm, f_root_of_unity, f_sub}
+use fri::{fri_fold_value}
+use merkle::{mk_proof, mk_root, mk_verify}
+use transcript::{ts_absorb, ts_absorb_digest, ts_challenge, ts_init}
+
+// ─── the coset fold ─────────────────────────────────────────────────────────────────────────────
+// fold one layer over the coset {s·ω_n^j}: pair (j, j+n/2), evaluate at x = s·ω^j (x starts at s,
+// not 1 — the only difference from fri.ax's subgroup fold). Result lives on the s² coset.
+fn st_fold_go(cw: Dyn, wn: i64, x: i64, j: i64, half: i64, beta: i64, out: Dyn) -> Dyn {
+    if j < half { st_fold_go(cw, wn, f_mul(x, wn), j + 1, half, beta, push(out, fri_fold_value(get(cw, j), get(cw, j + half), x, beta))) } else { out }
+}
+pub fn coset_fri_fold(cw: Dyn, beta: i64, shift: i64) -> Dyn {
+    st_fold_go(cw, f_root_of_unity(len(cw)), shift, 0, len(cw) / 2, beta, list())
+}
+
+// ─── prover: commit walk from an initial transcript state, shift squaring per round ─────────────
+// mirror of fri_prover.ax's fp_commit_go with (st0, shift) threaded. Returns [layers, roots, betas, post].
+fn st_commit_go(cw: Dyn, st: Dyn, sh: i64, i: i64, nrounds: i64, layers: Dyn, roots: Dyn, betas: Dyn) -> Dyn {
+    if i < nrounds {
+        let root = mk_root(cw)
+        let ch = ts_challenge(ts_absorb_digest(st, root))
+        let folded = coset_fri_fold(cw, get(ch, 0), sh)
+        st_commit_go(folded, get(ch, 1), f_mul(sh, sh), i + 1, nrounds, push(layers, folded), push(roots, root), push(betas, get(ch, 0)))
+    } else { push(push(push(push(list(), layers), roots), betas), st) }
+}
+fn st_squeeze(st: Dyn, nq: i64, n: i64, i: i64, out: Dyn) -> Dyn {
+    if i < nq { let ch = ts_challenge(st)  st_squeeze(get(ch, 1), nq, n, i + 1, push(out, get(ch, 0) % n)) } else { out }
+}
+pub fn st_queries(post: Dyn, final: i64, nq: i64, n: i64) -> Dyn { st_squeeze(ts_absorb(post, final), nq, n, 0, list()) }
+
+fn st_open_layer(cw: Dyn, q: i64) -> Dyn {
+    let half = len(cw) / 2
+    let a_idx = q % half
+    push(push(push(push(list(), get(cw, a_idx)), get(cw, a_idx + half)), mk_proof(cw, a_idx)), mk_proof(cw, a_idx + half))
+}
+fn st_open_query(layers: Dyn, q: i64, i: i64, nrounds: i64, out: Dyn) -> Dyn {
+    if i < nrounds { let cw = get(layers, i)  st_open_query(layers, q % (len(cw) / 2), i + 1, nrounds, push(out, st_open_layer(cw, q))) } else { out }
+}
+fn st_open_all(layers: Dyn, queries: Dyn, nrounds: i64, k: i64, out: Dyn) -> Dyn {
+    if k < len(queries) { st_open_all(layers, queries, nrounds, k + 1, push(out, st_open_query(layers, get(queries, k), 0, nrounds, list()))) } else { out }
+}
+
+// prove + the query positions it opened at (the STARK layer — and the circuit STARK, cstark.ax —
+// need them for the trace openings; pub for that reuse, artex-3p7v.5).
+pub fn st_fri_prove_q(cw: Dyn, st0: Dyn, shift: i64, nrounds: i64, nq: i64) -> Dyn {
+    let c = st_commit_go(cw, st0, shift, 0, nrounds, push(list(), cw), list(), list())
+    let layers = get(c, 0)
+    let final = get(get(layers, len(layers) - 1), 0)
+    let queries = st_queries(get(c, 3), final, nq, len(cw))
+    let proof = push(push(push(list(), get(c, 1)), final), st_open_all(layers, queries, nrounds, 0, list()))
+    push(push(list(), proof), queries)
+}
+// COSET FRI PROVE: fri_prover.ax's compact layout, over a coset domain, from transcript state st0.
+pub fn coset_fri_prove(cw: Dyn, st0: Dyn, shift: i64, nrounds: i64, nq: i64) -> Dyn {
+    get(st_fri_prove_q(cw, st0, shift, nrounds, nq), 0)
+}
+
+// ─── verifier: coset fold-chain walk ────────────────────────────────────────────────────────────
+pub fn st_betas_go(roots: Dyn, st: Dyn, i: i64, nrounds: i64, betas: Dyn) -> Dyn {
+    if i < nrounds { let ch = ts_challenge(ts_absorb_digest(st, get(roots, i)))  st_betas_go(roots, get(ch, 1), i + 1, nrounds, push(betas, get(ch, 0))) } else { push(push(list(), betas), st) }
+}
+// one query's walk: authenticate the pair, check continuity with the previous fold, fold at
+// x = sh_i·ω^a_idx (sh squares per round), and at the end compare against the final constant.
+// A loop over rounds — (q, sh, ncur, prev) are the fold-chain state (artex-vglz.6).
+pub fn st_fv_query(qopen: Dyn, q0: i64, betas: Dyn, roots: Dyn, final: i64, sh0: i64, n: i64, nrounds: i64) -> Bool {
+    var q := q0
+    var sh := sh0
+    var ncur := n
+    var prev := 0
+    var ok := true
+    for i in 0..nrounds {
+        let lo = get(qopen, i)
+        let a_val = get(lo, 0)
+        let b_val = get(lo, 1)
+        let half = ncur / 2
+        let a_idx = q % half
+        let root = get(roots, i)
+        let cur = if q < half { a_val } else { b_val }
+        if mk_verify(a_val, a_idx, get(lo, 2), root) && mk_verify(b_val, a_idx + half, get(lo, 3), root)
+        && (i == 0 || prev == cur) {
+            let x = f_mul(sh, f_exp(f_root_of_unity(ncur), a_idx))
+            prev := fri_fold_value(a_val, b_val, x, get(betas, i))
+            q := a_idx
+            sh := f_mul(sh, sh)
+            ncur := half
+        } else {
+            ok := false
+            break
+        }
+    }
+    ok && prev == final
+}
+fn st_fv_all(openings: Dyn, queries: Dyn, betas: Dyn, roots: Dyn, final: i64, sh: i64, n: i64, nrounds: i64) -> Bool {
+    var ok := true
+    for k in 0..len(queries) {
+        if st_fv_query(get(openings, k), get(queries, k), betas, roots, final, sh, n, nrounds) { 0 } else {
+            ok := false
+            break
+        }
+    }
+    ok
+}
+// COSET FRI CHECK: verify a compact coset-FRI proof from the same initial transcript state st0.
+pub fn coset_fri_check(proof: Dyn, st0: Dyn, shift: i64, n: i64, nrounds: i64, nq: i64) -> Bool {
+    let roots = get(proof, 0)
+    let final = get(proof, 1)
+    let bd = st_betas_go(roots, st0, 0, nrounds, list())
+    let queries = st_queries(get(bd, 1), final, nq, n)
+    st_fv_all(get(proof, 2), queries, get(bd, 0), roots, final, shift, n, nrounds)
+}
+
+// ─── the STARK layer ────────────────────────────────────────────────────────────────────────────
+// a boundary quotient codeword over the coset {shift·ω_N^j}: (t[j] − val)/(d_j − pt). Low-degree
+// iff T(pt) = val — the polynomial form of "the trace pins this boundary value".
+fn st_bq_go(t: Dyn, val: i64, pt: i64, wn: i64, d: i64, j: i64, out: Dyn) -> Dyn {
+    if j < len(t) { st_bq_go(t, val, pt, wn, f_mul(d, wn), j + 1, push(out, f_mul(f_sub(get(t, j), val), f_inv(f_sub(d, pt))))) } else { out }
+}
+pub fn stark_boundary_quotient(t_lde: Dyn, val: i64, pt: i64, shift: i64) -> Dyn {
+    st_bq_go(t_lde, f_norm(val), pt, f_root_of_unity(len(t_lde)), shift, 0, list())
+}
+// G = Q + a1·B0 + a2·B1 pointwise — one codeword carrying all three constraints.
+fn st_comb_go(qc: Dyn, b0: Dyn, b1: Dyn, a1: i64, a2: i64, j: i64, out: Dyn) -> Dyn {
+    if j < len(qc) { st_comb_go(qc, b0, b1, a1, a2, j + 1, push(out, f_add(get(qc, j), f_add(f_mul(a1, get(b0, j)), f_mul(a2, get(b1, j)))))) } else { out }
+}
+fn st_log2(n: i64) -> i64 { if n <= 1 { 0 } else { 1 + st_log2(n / 2) } }
+
+// open the trace LDE at each query q and its blowup-rotated partner (the "next row" point).
+fn st_topen_go(t_lde: Dyn, queries: Dyn, blowup: i64, k: i64, out: Dyn) -> Dyn {
+    if k < len(queries) {
+        let q = get(queries, k)
+        let qn = (q + blowup) % len(t_lde)
+        st_topen_go(t_lde, queries, blowup, k + 1, push(out, push(push(push(push(list(), get(t_lde, q)), mk_proof(t_lde, q)), get(t_lde, qn)), mk_proof(t_lde, qn))))
+    } else { out }
+}
+
+// PROVE from an explicit trace (the cheating-trace tests need this seam); row 0 is the claimed x.
+pub fn stark_prove_trace(trace: Dyn, blowup: i64, nq: i64) -> Dyn {
+    let n = len(trace)
+    let shift = f_gen()
+    let t_lde = air_coset_lde(trace, blowup, shift)
+    let t_root = mk_root(t_lde)
+    let ch1 = ts_challenge(ts_absorb_digest(ts_init(), t_root))
+    let ch2 = ts_challenge(get(ch1, 1))
+    let b0 = stark_boundary_quotient(t_lde, get(trace, 0), 1, shift)
+    let b1 = stark_boundary_quotient(t_lde, air_output(trace), f_exp(f_root_of_unity(n), n - 1), shift)
+    let g = st_comb_go(air_quotient(t_lde, blowup, shift), b0, b1, get(ch1, 0), get(ch2, 0), 0, list())
+    let pq = st_fri_prove_q(g, get(ch2, 1), shift, st_log2(n), nq)
+    push(push(push(push(list(), t_root), air_output(trace)), get(pq, 0)), st_topen_go(t_lde, get(pq, 1), blowup, 0, list()))
+}
+// PROVE the square-chain claim x^(2^k) = y: build the honest trace and prove it. k+1 must be a
+// power of two (air_trace(x, 3) -> 4 rows).
+pub fn stark_prove(x: i64, k: i64, blowup: i64, nq: i64) -> Dyn { stark_prove_trace(air_trace(x, k), blowup, nq) }
+
+// the trace-binding check at one query: authenticate both trace openings, recompute Q, B0, B1 at
+// d_q from them, combine with the re-derived alphas, and demand equality with FRI layer 0's opened
+// value at q. ctx = [t_root, x, y, a1, a2, n, blowup, shift].
+fn st_consist(topen: Dyn, fopen0: Dyn, q: i64, ctx: Dyn) -> Bool {
+    let t_root = get(ctx, 0)
+    let n = get(ctx, 5)
+    let blowup = get(ctx, 6)
+    let shift = get(ctx, 7)
+    let cap = n * blowup
+    let tv = get(topen, 0)
+    let tn = get(topen, 2)
+    if mk_verify(tv, q, get(topen, 1), t_root) {
+        if mk_verify(tn, (q + blowup) % cap, get(topen, 3), t_root) {
+            let d = f_mul(shift, f_exp(f_root_of_unity(cap), q))
+            let last = f_exp(f_root_of_unity(n), n - 1)
+            let zt = f_mul(f_sub(f_exp(d, n), 1), f_inv(f_sub(d, last)))
+            let qv = f_mul(f_sub(tn, f_mul(tv, tv)), f_inv(zt))
+            let b0 = f_mul(f_sub(tv, f_norm(get(ctx, 1))), f_inv(f_sub(d, 1)))
+            let b1 = f_mul(f_sub(tv, f_norm(get(ctx, 2))), f_inv(f_sub(d, last)))
+            let g = f_add(qv, f_add(f_mul(get(ctx, 3), b0), f_mul(get(ctx, 4), b1)))
+            let half = cap / 2
+            let want = if q < half { get(fopen0, 0) } else { get(fopen0, 1) }
+            g == want
+        } else { false }
+    } else { false }
+}
+fn st_verify_go(openings: Dyn, topens: Dyn, queries: Dyn, betas: Dyn, roots: Dyn, final: i64, ctx: Dyn) -> Bool {
+    var ok := true
+    for k in 0..len(queries) {
+        let q = get(queries, k)
+        let cap = get(ctx, 5) * get(ctx, 6)
+        if st_fv_query(get(openings, k), q, betas, roots, final, get(ctx, 7), cap, len(betas))
+        && st_consist(get(topens, k), get(get(openings, k), 0), q, ctx) { 0 }
+        else {
+            ok := false
+            break
+        }
+    }
+    ok
+}
+// VERIFY the claim x^(2^(n-1))… — precisely: that the committed trace satisfies the square-chain
+// transition on all n rows, starts at x, and ends at the proof's public y. Succinct: touches only
+// the openings. The caller supplies (x, n, blowup, nq) as public parameters and reads y from the proof.
+pub fn stark_verify(proof: Dyn, x: i64, n: i64, blowup: i64, nq: i64) -> Bool {
+    let t_root = get(proof, 0)
+    let fproof = get(proof, 2)
+    let ch1 = ts_challenge(ts_absorb_digest(ts_init(), t_root))
+    let ch2 = ts_challenge(get(ch1, 1))
+    let roots = get(fproof, 0)
+    let final = get(fproof, 1)
+    let nrounds = st_log2(n)
+    let bd = st_betas_go(roots, get(ch2, 1), 0, nrounds, list())
+    let queries = st_queries(get(bd, 1), final, nq, n * blowup)
+    let ctx = push(push(push(push(push(push(push(push(list(), t_root), x), get(proof, 1)), get(ch1, 0)), get(ch2, 0)), n), blowup), f_gen())
+    st_verify_go(get(fproof, 2), get(proof, 3), queries, get(bd, 0), roots, final, ctx)
+}

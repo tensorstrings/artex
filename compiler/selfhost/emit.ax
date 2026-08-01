@@ -1,0 +1,822 @@
+// selfhost/emit.ax — split out of artex.ax (artex-9iz.2). Part of the self-hosted
+// compiler unit; the entry `artex.ax` `use`s it. Flat namespace across the unit.
+
+// ─── self-hosted bytecode EMITTER (artex-bj6.8 / artex-bj6.9) ─────────────────────
+// Instead of tree-walking the AE AST (eval, above), LOWER it to bytecode-as-Artex-data
+// in the ABI format (artex-bj6.7) — the self-hosted side is a COMPILER. The output runs on
+// the VM via `run_bytecode`. Now covers the FULL scalar surface: Int/Str/vars, arithmetic
+// + comparisons, &&/||, if, `let` (local slots + Store), calls (program fn or builtin),
+// constructors (Ctor), and `match` (IsVariant tag-test + Field bind), so it can compile the
+// real self-hosted files. Jumps are ABSOLUTE: `emit(e, base, ..)` is told the offset `e`'s
+// code starts at and threads `base + len(prefix)` through sequences (no back-patching —
+// Artex lists have no index-set). A mutable `ctr` map ({"n": next-free-slot}) hands out
+// local slots for params/lets/match-binds; `scope` maps a name to its slot.
+
+// allocate the next local slot (mutating the shared counter map), returning it.
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{lex}
+use parse::{elaborate, macros_of, parse_defs, read}
+use eval::{gather_run, group_members, group_size, is_lam}
+use llvm::{unit_src}
+use typeck::{tc, tc_ok}
+use grade::{gd_ok}
+
+pub fn alloc(ctr: Dyn) -> i64 { let n = get(ctr, "n")  let u = insert(ctr, "n", n + 1)  n }
+
+// jt(base, off): a jump / instruction target — the position `off` instructions past `base`.
+// THE COMPILER VERIFIES PART OF ITSELF HERE (artex-bj6.13): the `where` refinement proves the
+// target never precedes `base` — this emitter is back-patch-free and only ever computes
+// FORWARD positions, so every jump lands at or after the fragment it belongs to. Discharged
+// by crate::verify's L1 SMT rung (`ax check` → "refine jt: verified"); see ADR-0037.
+fn jt(base: i64, off: i64 where 0 <= off) -> i64 where base <= result { base + off }
+
+// op encoders: [tag], [tag, a], [tag, a, b].
+fn bc0(t: Str) -> Dyn { push(list(), t) }
+pub fn bc1(t: Str, a: Dyn) -> Dyn { push(push(list(), t), a) }
+pub fn bc2(t: Str, a: Dyn, b: Dyn) -> Dyn { push(push(push(list(), t), a), b) }
+fn bc3(t: Str, a: Dyn, b: Dyn, c: Dyn) -> Dyn { push(push(push(push(list(), t), a), b), c) }
+
+// append every element of `src` onto `dst` (mutating, Artex lists are shared) -> dst.
+pub fn app(dst: Dyn, src: Dyn, i: i64) -> Dyn {
+    if i < len(src) { app(push(dst, get(src, i)), src, i + 1) } else { dst }
+}
+pub fn cat(dst: Dyn, src: Dyn) -> Dyn { app(dst, src, 0) }
+
+// a binary op: emit lhs, then rhs (at the advanced base), then the Bin op.
+fn emit_bin(a: AE, b: AE, op: Str, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let ca = emit(a, base, scope, ctr, nidx)
+    let cb = emit(b, base + len(ca), scope, ctr, nidx)
+    let code = list()
+    cat(code, ca)
+    cat(code, cb)
+    push(code, bc1("Bin", op))
+}
+
+// short-circuit `&&`: cc; JIF f; rc; JIF f; PushBool 1; Jump end; f: PushBool 0; end:
+fn emit_and(a: AE, b: AE, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let cc = emit(a, base, scope, ctr, nidx)
+    let lc = len(cc)
+    let cb = emit(b, base + lc + 1, scope, ctr, nidx)   // rc starts after cc + the first JIF
+    let lr = len(cb)
+    let f = jt(base, lc + lr + 4)
+    let nd = jt(base, lc + lr + 5)
+    let code = list()
+    cat(code, cc)
+    push(code, bc1("JumpIfFalse", f))
+    cat(code, cb)
+    push(code, bc1("JumpIfFalse", f))
+    push(code, bc1("PushBool", 1))
+    push(code, bc1("Jump", nd))
+    push(code, bc1("PushBool", 0))
+}
+
+// short-circuit `||`: cc; JIT t; rc; JIT t; PushBool 0; Jump end; t: PushBool 1; end:
+fn emit_or(a: AE, b: AE, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let cc = emit(a, base, scope, ctr, nidx)
+    let lc = len(cc)
+    let cb = emit(b, base + lc + 1, scope, ctr, nidx)
+    let lr = len(cb)
+    let t = jt(base, lc + lr + 4)
+    let nd = jt(base, lc + lr + 5)
+    let code = list()
+    cat(code, cc)
+    push(code, bc1("JumpIfTrue", t))
+    cat(code, cb)
+    push(code, bc1("JumpIfTrue", t))
+    push(code, bc1("PushBool", 0))
+    push(code, bc1("Jump", nd))
+    push(code, bc1("PushBool", 1))
+}
+
+// if: cc; JumpIfFalse else; then; Jump end; else: els; end:
+fn emit_if(c: AE, t: AE, el: AE, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let cc = emit(c, base, scope, ctr, nidx)
+    let lc = len(cc)
+    let ot = jt(base, lc + 1)         // then starts after cond + JumpIfFalse
+    let tc = emit(t, ot, scope, ctr, nidx)
+    let tlen = len(tc)
+    let oe = jt(ot, tlen + 1)           // else starts after then + Jump
+    let ec = emit(el, oe, scope, ctr, nidx)
+    let nd = jt(oe, len(ec))          // end
+    let code = list()
+    cat(code, cc)
+    push(code, bc1("JumpIfFalse", oe))
+    cat(code, tc)
+    push(code, bc1("Jump", nd))
+    cat(code, ec)
+}
+
+// `let x = v  body` — a RECURSIVE binding group (ADR-0049) when `v` is a lambda whose body
+// references `x` (or a mutually-referencing sibling lambda); else an ordinary sequential let.
+// Group detection is shared with the interpreter (gather_run/group_size/group_members in eval.ax).
+fn emit_let(x: Str, v: AE, body: AE, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    if is_lam(v) {
+        let run = gather_run(x, v, body, list())
+        let gsz = group_size(run)
+        if gsz > 0 { emit_rec_group(run, gsz, base, scope, ctr, nidx) } else { emit_seq_let(x, v, body, base, scope, ctr, nidx) }
+    } else { emit_seq_let(x, v, body, base, scope, ctr, nidx) }
+}
+// an ordinary let — emit v, Store into a fresh slot bound to x in body's scope, emit body.
+fn emit_seq_let(x: Str, v: AE, body: AE, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let cv = emit(v, base, scope, ctr, nidx)
+    let slot = alloc(ctr)
+    let scope2 = insert(dict_copy(scope), x, slot)
+    let cbody = emit(body, base + len(cv) + 1, scope2, ctr, nidx)
+    let code = list()
+    cat(code, cv)
+    push(code, bc1("Store", slot))
+    cat(code, cbody)
+}
+
+// a recursive group (ADR-0049): each member becomes a chunk whose locals are [group-names..,
+// outer-caps.., member-params..]. Each member's closure is built with MakeRecClosure as
+// ["$R", fidx, ngroup, group-fidxs.., outer-caps..]; CallClosure reconstructs the group members
+// into the callee frame. Self/sibling references in a body are ordinary Loads of the group-name
+// slots — emit_call is unchanged. Members SHARE the over-captured outer scope. Back-patch-free:
+// the chunks synth_push FIRST (post-order, fidxs known), then the setup code references them.
+pub fn member_names(members: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(members) { member_names(members, i + 1, push(acc, get(get(members, i), 0))) } else { acc }
+}
+// build & synth each member's chunk; return the list of assigned fidxs (the group fidxs).
+fn rec_chunks(members: Dyn, gnames: Dyn, caps: Dyn, nidx: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(members) {
+        let m = get(members, i)
+        let pnames = cat(cat(cat(list(), gnames), caps), get(m, 1))   // group-names ++ caps ++ params
+        let chunk = emit_chunk("rec$", push(push(list(), pnames), get(m, 2)), nidx)
+        rec_chunks(members, gnames, caps, nidx, i + 1, push(acc, synth_push(nidx, chunk)))
+    } else { acc }
+}
+// allocate a fresh local slot for each group name in `scope` (mutated; pass a copy).
+fn alloc_slots(gnames: Dyn, scope: Dyn, ctr: Dyn, i: i64) -> Dyn {
+    if i < len(gnames) { let slot = alloc(ctr)  let u = insert(scope, get(gnames, i), slot)  alloc_slots(gnames, scope, ctr, i + 1) } else { scope }
+}
+// per member: Load the outer caps, MakeRecClosure ["$R", fidx, ngroup, gfs.., caps..], Store to slot.
+fn rec_setup(members: Dyn, gfs: Dyn, caps: Dyn, scope: Dyn, scope2: Dyn, gnames: Dyn, i: i64, code: Dyn) -> Dyn {
+    if i < len(members) {
+        emit_loads(caps, scope, code, 0)
+        push(code, bc3("MakeRecClosure", get(gfs, i), gfs, len(caps)))
+        push(code, bc1("Store", get(scope2, get(gnames, i))))
+        rec_setup(members, gfs, caps, scope, scope2, gnames, i + 1, code)
+    } else { code }
+}
+fn emit_rec_group(run: Dyn, gsz: i64, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let members = group_members(run, gsz, 0, list())
+    let gnames = member_names(members, 0, list())
+    let caps = keys(scope)                                  // outer caps (shared by all members)
+    let gfs = rec_chunks(members, gnames, caps, nidx, 0, list())
+    let scope2 = alloc_slots(gnames, dict_copy(scope), ctr, 0)
+    let setup = rec_setup(members, gfs, caps, scope, scope2, gnames, 0, list())
+    let tail = get(get(run, gsz - 1), 3)                    // the body after the last group member
+    let tcode = emit(tail, base + len(setup), scope2, ctr, nidx)
+    let out = list()
+    cat(out, setup)
+    cat(out, tcode)
+}
+
+// emit each call/ctor argument in sequence, threading the base, into `code`.
+fn emit_args(args: Dyn, i: i64, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn, code: Dyn) -> i64 {
+    if i < len(args) {
+        let c = emit(get(args, i), base, scope, ctr, nidx)
+        cat(code, c)
+        emit_args(args, i + 1, base + len(c), scope, ctr, nidx, code)
+    } else { 0 }
+}
+
+// a (lowercase) call: push args, then Call #fidx for a program function, else a Builtin.
+// A call to a LOCAL name (in `scope`) is an indirect closure call: load the closure value,
+// push the args, then CallClosure (the closure carries its code chunk + captured env).
+fn emit_call(f: Str, args: Dyn, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    if has(scope, f) {
+        let code = list()
+        push(code, bc1("Load", get(scope, f)))
+        emit_args(args, 0, base + 1, scope, ctr, nidx, code)
+        push(code, bc1("CallClosure", len(args)))
+    } else {
+        let code = list()
+        emit_args(args, 0, base, scope, ctr, nidx, code)
+        // `resume(e)` -> Resume (the arg is on the stack); an ambient effect op -> Perform; a program
+        // function -> Call; otherwise a builtin (D3c, ADR-0045). resume/perform precede Call/Builtin.
+        if f == "resume" { push(code, bc0("Resume")) }
+        else if has(get(nidx, "$ft"), concat("@op:", f)) { push(code, bc2("Perform", f, len(args))) }
+        else if has(nidx, f) { push(code, bc2("Call", get(nidx, f), len(args))) }
+        else { push(code, bc2("Builtin", f, len(args))) }
+    }
+}
+
+// `fn(params) => body` -> a closure value. The body becomes a synthesized chunk whose params
+// are the captured enclosing locals (over-captured: all of them, in `keys(scope)` order) followed
+// by the lambda's own params — so inside the body a captured name and a parameter are both plain
+// locals. MakeClosure pops the captured values and builds ["$C", chunk_fidx, caps..]; a later
+// CallClosure reshuffles [closure, args..] into the chunk's locals [caps.., args..]. Mirrors the
+// `with`-body capture machinery (emit_with), so it is back-patch-free (post-order synth_push).
+fn emit_lam(params: Dyn, body: AE, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let caps = keys(scope)
+    let pnames = cat(cat(list(), caps), params)            // caps first, then the lambda params
+    let lchunk = emit_chunk("lam$", push(push(list(), pnames), body), nidx)
+    let lidx = synth_push(nidx, lchunk)
+    let code = list()
+    emit_loads(caps, scope, code, 0)              // push each captured local's value
+    push(code, bc2("MakeClosure", lidx, len(caps)))
+}
+
+// a constructor `Tag(args)`: push args, then build the Enum value.
+fn emit_ctor(tag: Str, args: Dyn, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let code = list()
+    emit_args(args, 0, base, scope, ctr, nidx, code)
+    push(code, bc2("Ctor", tag, len(args)))
+}
+
+// a `match`: store the scrutinee in a temp slot, then dispatch the arms.
+fn emit_match(scrut: AE, arms: Dyn, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let cs = emit(scrut, base, scope, ctr, nidx)
+    let s = alloc(ctr)
+    let code = list()
+    cat(code, cs)
+    push(code, bc1("Store", s))
+    cat(code, emit_arms(arms, 0, s, base + len(cs) + 1, scope, ctr, nidx))
+}
+
+// PWild / PVar match anything (a catch-all); PCtor is a tag test.
+pub fn pat_catchall(pat: APat) -> Bool {
+    match pat { PWild => true, PVar(x) => true, PCtor(t, subs) => false, PInt(k) => false, POr(s) => false }
+}
+
+// The LEGACY ctor/wild/bind dispatch (no guards, no int/or patterns) assumes exhaustiveness, so its
+// final arm is unconditional — mirrors the host `src/bytecode.rs` split between `compile_match`
+// (legacy) and `compile_match_general`. A match that uses a GUARD or an int/or pattern takes the
+// general path, where the last arm is unconditional ONLY when it is a guard-free catch-all (the
+// host's `match_eligible` invariant); forcing a guarded/refutable last arm unconditional would drop
+// its test and wrongly run its body on a non-match (artex-6uj).
+pub fn match_is_legacy(arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) =>
+            if len(guards) > 0 { false }
+            else { match pat {
+                PInt(k) => false,
+                POr(s) => false,
+                PWild => match_is_legacy(arms, i + 1),
+                PVar(x) => match_is_legacy(arms, i + 1),
+                PCtor(t, subs) => match_is_legacy(arms, i + 1)
+            } }
+        }
+    } else { true }
+}
+
+// bind a matched pattern's variables against scrutinee slot `s` (mutating `scope`), emitting
+// the Load/Field/Store ops; returns that bind code.
+fn emit_bind(pat: APat, s: i64, scope: Dyn, ctr: Dyn) -> Dyn {
+    match pat {
+        PWild => list(),
+        PVar(x) => {
+            let slot = alloc(ctr)
+            insert(scope, x, slot)
+            push(push(list(), bc1("Load", s)), bc1("Store", slot))
+        },
+        PCtor(tag, subs) => emit_bind_subs(subs, 0, s, scope, ctr, list()),
+        PInt(k) => list(),                                  // int/or patterns are interpreter-tier (eval.ax) — unreachable here
+        POr(sub) => list()
+    }
+}
+
+fn emit_bind_subs(subs: Dyn, i: i64, s: i64, scope: Dyn, ctr: Dyn, code: Dyn) -> Dyn {
+    emit_bind_psubs(subs, i, s, scope, ctr, code, list())
+}
+// `path` is the Field index trail from the scrutinee to this sub-pattern list's parent cell —
+// empty at the top level, extended per nested ctor (artex-tok0: nested subs were skipped).
+fn emit_bind_psubs(subs: Dyn, i: i64, s: i64, scope: Dyn, ctr: Dyn, code: Dyn, path: Dyn) -> Dyn {
+    if i < len(subs) {
+        match get(subs, i) {
+            PVar(x) => {
+                let slot = alloc(ctr)
+                insert(scope, x, slot)
+                push(code, bc1("Load", s))
+                emit_field_trail(path, 0, code)
+                push(code, bc1("Field", i))
+                push(code, bc1("Store", slot))
+                emit_bind_psubs(subs, i + 1, s, scope, ctr, code, path)
+            },
+            PWild => emit_bind_psubs(subs, i + 1, s, scope, ctr, code, path),
+            PCtor(t2, s2) => {
+                let a = emit_bind_psubs(s2, 0, s, scope, ctr, code, push(cat(list(), path), i))
+                emit_bind_psubs(subs, i + 1, s, scope, ctr, code, path)
+            },
+            PInt(k) => emit_bind_psubs(subs, i + 1, s, scope, ctr, code, path),
+            POr(sub) => emit_bind_psubs(subs, i + 1, s, scope, ctr, code, path)
+        }
+    } else { code }
+}
+fn emit_field_trail(path: Dyn, i: i64, code: Dyn) -> Dyn {
+    if i < len(path) { push(code, bc1("Field", get(path, i)))  emit_field_trail(path, i + 1, code) } else { code }
+}
+
+// does any sub-pattern (at any depth) need a runtime TEST beyond the parent's tag check?
+pub fn subs_refutable(subs: Dyn, i: i64) -> Bool {
+    if i < len(subs) {
+        match get(subs, i) {
+            PCtor(t, s2) => true,
+            PInt(k) => true,
+            PVar(x) => subs_refutable(subs, i + 1),
+            PWild => subs_refutable(subs, i + 1),
+            POr(s2) => subs_refutable(subs, i + 1)
+        }
+    } else { false }
+}
+// the instruction count of the refutable-sub tests under one ctor pattern, so forward offsets
+// stay back-patch-free (ADR-0033). `depth` = Field ops to reach a sub at this level (1 at the
+// top). Per sub: PCtor = Load + depth Fields + IsVariant + JIF (depth+3), recursing into its
+// subs; PInt = Load + depth Fields + PushInt + Bin Eq + JIF (depth+4).
+fn subtest_size(subs: Dyn, i: i64, depth: i64, acc: i64) -> i64 {
+    if i < len(subs) {
+        match get(subs, i) {
+            PCtor(t2, s2) => subtest_size(subs, i + 1, depth, subtest_size(s2, 0, depth + 1, acc + depth + 3)),
+            PInt(k) => subtest_size(subs, i + 1, depth, acc + depth + 4),
+            PVar(x) => subtest_size(subs, i + 1, depth, acc),
+            PWild => subtest_size(subs, i + 1, depth, acc),
+            POr(s2) => subtest_size(subs, i + 1, depth, acc)
+        }
+    } else { acc }
+}
+// emit those tests: each mismatch jumps to `off_next` (the next arm / alternative); a pass
+// falls through to the next test (artex-tok0: these were silently skipped, so a nested
+// pattern's arm matched on the outer tag alone and bound garbage).
+fn emit_subtests(subs: Dyn, i: i64, s: i64, path: Dyn, off_next: i64, code: Dyn) -> Dyn {
+    if i < len(subs) {
+        match get(subs, i) {
+            PCtor(t2, s2) => {
+                push(code, bc1("Load", s))
+                emit_field_trail(path, 0, code)
+                push(code, bc1("Field", i))
+                push(code, bc2("IsVariant", t2, len(s2)))
+                push(code, bc1("JumpIfFalse", off_next))
+                let a = emit_subtests(s2, 0, s, push(cat(list(), path), i), off_next, code)
+                emit_subtests(subs, i + 1, s, path, off_next, code)
+            },
+            PInt(k) => {
+                push(code, bc1("Load", s))
+                emit_field_trail(path, 0, code)
+                push(code, bc1("Field", i))
+                push(code, bc1("PushInt", k))
+                push(code, bc1("Bin", "Eq"))
+                push(code, bc1("JumpIfFalse", off_next))
+                emit_subtests(subs, i + 1, s, path, off_next, code)
+            },
+            PVar(x) => emit_subtests(subs, i + 1, s, path, off_next, code),
+            PWild => emit_subtests(subs, i + 1, s, path, off_next, code),
+            POr(s2) => emit_subtests(subs, i + 1, s, path, off_next, code)
+        }
+    } else { code }
+}
+
+// the instruction count of one or-pattern alternative's test (Load + test + JumpIfTrue), so
+// the shared-body offset can be computed forward (emit stays back-patch-free, ADR-0033).
+// PInt: Load, PushInt, Bin Eq, JumpIfTrue (4); PCtor: Load, IsVariant, JumpIfTrue (3) — or,
+// with refutable subs, Load, IsVariant, JIF, subtests, Jump-to-body (4 + subtests, artex-tok0);
+// PWild: an unconditional Jump-to-body (1). Binding alternatives (PVar) are excluded upstream.
+fn or_alt_size(apat: APat) -> i64 {
+    match apat {
+        PInt(k) => 4,
+        PCtor(t, subs) => if subs_refutable(subs, 0) { 4 + subtest_size(subs, 0, 1, 0) } else { 3 },
+        PWild => 1, PVar(x) => 0, POr(s) => 0 }
+}
+
+fn or_total(alts: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(alts) { or_total(alts, i + 1, acc + or_alt_size(get(alts, i))) } else { acc }
+}
+
+// emit each alternative's test; a matching one jumps straight to `body_start`. `off` is the
+// instruction offset where alternative i's test begins, so a nested-sub alternative can jump
+// past ITSELF to the next alternative on a sub mismatch (artex-tok0).
+fn or_tests(alts: Dyn, i: i64, s: i64, body_start: i64, off: i64, code: Dyn) -> Dyn {
+    if i < len(alts) {
+        let noff = off + or_alt_size(get(alts, i))
+        match get(alts, i) {
+            PInt(k) => {
+                let a = push(code, bc1("Load", s))
+                push(code, bc1("PushInt", k))
+                push(code, bc1("Bin", "Eq"))
+                push(code, bc1("JumpIfTrue", body_start))
+                or_tests(alts, i + 1, s, body_start, noff, code)
+            },
+            PCtor(tag, subs) => {
+                if subs_refutable(subs, 0) {
+                    // tag miss or any sub miss -> the next alternative (or, after the last, the
+                    // fall-through Jump that leaves this arm); all subs pass -> the shared body.
+                    let a = push(code, bc1("Load", s))
+                    push(code, bc2("IsVariant", tag, len(subs)))
+                    push(code, bc1("JumpIfFalse", noff))
+                    emit_subtests(subs, 0, s, list(), noff, code)
+                    push(code, bc1("Jump", body_start))
+                } else {
+                    let a = push(code, bc1("Load", s))
+                    push(code, bc2("IsVariant", tag, len(subs)))
+                    push(code, bc1("JumpIfTrue", body_start))
+                }
+                or_tests(alts, i + 1, s, body_start, noff, code)
+            },
+            PWild => { let a = push(code, bc1("Jump", body_start))  or_tests(alts, i + 1, s, body_start, noff, code) },
+            PVar(x) => or_tests(alts, i + 1, s, body_start, noff, code),
+            POr(sub) => or_tests(alts, i + 1, s, body_start, noff, code)
+        }
+    } else { code }
+}
+
+// the guard-expr code for an arm (emitted ONCE — re-emitting would double any synth chunks
+// the guard contains), without its trailing JumpIfFalse. Empty for an unguarded arm. `gbase`
+// is the instruction offset where the guard begins (so its own jumps resolve).
+fn emit_guard_body(guards: Dyn, gbase: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    if len(guards) == 0 { list() } else { emit(get(guards, 0), gbase, scope, ctr, nidx) }
+}
+// the guard segment's length: 0 if unguarded, else its code + the JumpIfFalse.
+fn guard_seg_len(gbody: Dyn, guards: Dyn) -> i64 {
+    if len(guards) == 0 { 0 } else { len(gbody) + 1 }
+}
+// append the guard's `JumpIfFalse off_next` (only when guarded) to its already-emitted body.
+fn guard_seg(gbody: Dyn, guards: Dyn, off_next: i64) -> Dyn {
+    if len(guards) == 0 { gbody } else { push(gbody, bc1("JumpIfFalse", off_next)) }
+}
+
+// emit arms [i..] starting at `base`. The last arm (assumed an exhaustive/catch-all fall-through)
+// and an UNGUARDED catch-all are unconditional; every other arm tests its pattern (PCtor IsVariant,
+// PInt Bin Eq, POr per-alternative) and — when present — its `if`-GUARD (artex-jv9.6/7jo.5),
+// falling through to the next arm if either fails. Forward offsets keep emit back-patch-free.
+fn emit_arms(arms: Dyn, i: i64, s: i64, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    // a general-match dispatch (guard/int/or) can fall off the end when its last arm is refutable
+    // or guarded and fails; push 0 there so the result equals the interpreter's no-match value
+    // (eval.ax `try_arm` returns AVInt(0)). Legacy matches never reach here — their last arm is
+    // forced unconditional below — so this adds no bytecode to the bootstrap fixpoint (artex-6uj).
+    if i >= len(arms) { push(list(), bc1("PushInt", 0)) }
+    else { match get(arms, i) { Arm(pat, guards, body) =>
+        if (pat_catchall(pat) && len(guards) == 0) || (match_is_legacy(arms, 0) && i + 1 >= len(arms)) {
+            let bscope = dict_copy(scope)
+            let bcode = emit_bind(pat, s, bscope, ctr)
+            let bc = emit(body, base + len(bcode), bscope, ctr, nidx)
+            let code = list()
+            cat(code, bcode)
+            cat(code, bc)
+        } else {
+            match pat { PCtor(tag, subs) => {
+                let bscope = dict_copy(scope)
+                let bcode = emit_bind(pat, s, bscope, ctr)   // Load/Field/Store for var subs
+                let stsize = subtest_size(subs, 0, 1, 0)     // nested/int sub tests (artex-tok0)
+                let gbase = base + 3 + stsize + len(bcode)   // after Load s, IsVariant, JIF, subtests, bind
+                let gbody = emit_guard_body(guards, gbase, bscope, ctr, nidx)
+                let body_start = gbase + guard_seg_len(gbody, guards)
+                let body_code = emit(body, body_start, bscope, ctr, nidx)
+                let off_next = body_start + len(body_code) + 1   // after body + the Jump
+                let gcode = guard_seg(gbody, guards, off_next)
+                let rest = emit_arms(arms, i + 1, s, off_next, scope, ctr, nidx)
+                let nd = off_next + len(rest)
+                let code = list()
+                push(code, bc1("Load", s))
+                push(code, bc2("IsVariant", tag, len(subs)))
+                push(code, bc1("JumpIfFalse", off_next))
+                emit_subtests(subs, 0, s, list(), off_next, code)
+                cat(code, bcode)
+                cat(code, gcode)
+                cat(code, body_code)
+                push(code, bc1("Jump", nd))
+                cat(code, rest)
+            }
+                // an int-literal arm: test the scrutinee against `k` (Bin Eq), then the guard, run the
+                // body, then Jump past the rest; on either mismatch fall through to the next arm.
+                PInt(k) => {
+                    let gbase = base + 4                       // Load s, PushInt k, Bin Eq, JIF
+                    let gbody = emit_guard_body(guards, gbase, scope, ctr, nidx)
+                    let body_start = gbase + guard_seg_len(gbody, guards)
+                    let body_code = emit(body, body_start, scope, ctr, nidx)
+                    let off_next = body_start + len(body_code) + 1
+                    let gcode = guard_seg(gbody, guards, off_next)
+                    let rest = emit_arms(arms, i + 1, s, off_next, scope, ctr, nidx)
+                    let nd = off_next + len(rest)
+                    let code = list()
+                    push(code, bc1("Load", s))
+                    push(code, bc1("PushInt", k))
+                    push(code, bc1("Bin", "Eq"))
+                    push(code, bc1("JumpIfFalse", off_next))
+                    cat(code, gcode)
+                    cat(code, body_code)
+                    push(code, bc1("Jump", nd))
+                    cat(code, rest)
+                },
+                // an or-pattern arm: any binding-free alternative that matches jumps to the shared
+                // body; the guard (if any) is tested there; if none match (or the guard fails), fall
+                // through to the next arm.
+                POr(alts) => {
+                    let dispatch = or_total(alts, 0, 0) + 1    // alt tests + the fall-through Jump
+                    let body_start = base + dispatch
+                    let gbody = emit_guard_body(guards, body_start, scope, ctr, nidx)
+                    let bc_start = body_start + guard_seg_len(gbody, guards)
+                    let body_code = emit(body, bc_start, scope, ctr, nidx)
+                    let off_next = bc_start + len(body_code) + 1
+                    let gcode = guard_seg(gbody, guards, off_next)
+                    let rest = emit_arms(arms, i + 1, s, off_next, scope, ctr, nidx)
+                    let nd = off_next + len(rest)
+                    let code = list()
+                    or_tests(alts, 0, s, body_start, base, code)
+                    push(code, bc1("Jump", off_next))   // no alternative matched
+                    cat(code, gcode)
+                    cat(code, body_code)
+                    push(code, bc1("Jump", nd))
+                    cat(code, rest)
+                },
+                // a catch-all pattern WITH a guard (an unguarded one is unconditional above): no
+                // pattern test — bind, then test the guard, falling through if it fails.
+                PVar(x) => emit_guarded_catchall(pat, guards, body, arms, i, s, base, scope, ctr, nidx),
+                PWild => emit_guarded_catchall(pat, guards, body, arms, i, s, base, scope, ctr, nidx) }
+        }
+    } }
+}
+
+// a guarded catch-all arm (`x if cond => ..` / `_ if cond => ..`): bind, eval the guard, and on
+// failure fall through to the next arm.
+fn emit_guarded_catchall(pat: APat, guards: Dyn, body: AE, arms: Dyn, i: i64, s: i64, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let bscope = dict_copy(scope)
+    let bcode = emit_bind(pat, s, bscope, ctr)
+    let gbase = base + len(bcode)
+    let gbody = emit_guard_body(guards, gbase, bscope, ctr, nidx)
+    let body_start = gbase + guard_seg_len(gbody, guards)
+    let body_code = emit(body, body_start, bscope, ctr, nidx)
+    let off_next = body_start + len(body_code) + 1
+    let gcode = guard_seg(gbody, guards, off_next)
+    let rest = emit_arms(arms, i + 1, s, off_next, scope, ctr, nidx)
+    let nd = off_next + len(rest)
+    let code = list()
+    cat(code, bcode)
+    cat(code, gcode)
+    cat(code, body_code)
+    push(code, bc1("Jump", nd))
+    cat(code, rest)
+}
+
+// ─── effects: lower with/perform/resume to the explicit-stack ops (artex-shp D3c, ADR-0045) ──
+// The compiled-tier mirror of src/bytecode.rs's D3a: `with H { body }` -> Install (a synthesized
+// body chunk + one clause chunk per op) then Leave; an ambient `op(args)` -> Perform; `resume(e)`
+// -> Resume. Making the body/clauses SEPARATE chunks is what lets the VM capture a delimited
+// continuation as WHOLE frames. The synth machinery rides the `nidx` map (keys "$ft"/"$base"/
+// "$extra"): chunks are appended POST-ORDER (a chunk's nested synths land first), so each fidx is
+// final when assigned — keeping emit back-patch-free (no `set`, which the fixpoint forbids).
+
+// append a synthesized chunk, returning its fidx (= base + its position among the extras).
+fn synth_push(nidx: Dyn, chunk: Dyn) -> i64 {
+    let extra = get(nidx, "$extra")
+    let idx = get(nidx, "$base") + len(extra)
+    push(extra, chunk)
+    idx
+}
+
+// the operations a handler H discharges: scan ftable keys for "@h:H:<op>", collecting <op>.
+pub fn handler_ops(h: Str, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let pre = concat("@h:", concat(h, ":"))
+        let pl = len(pre)
+        if len(k) > pl {
+            if substr(k, 0, pl) == pre { handler_ops(h, ks, i + 1, push(acc, substr(k, pl, len(k) - pl))) }
+            else { handler_ops(h, ks, i + 1, acc) }
+        } else { handler_ops(h, ks, i + 1, acc) }
+    } else { acc }
+}
+
+// synthesize one clause chunk per op (params = the clause binders, body = the clause AE),
+// returning the [[op, clause_fidx] ..] table the Install op carries.
+fn emit_clauses(h: Str, ft: Dyn, ops: Dyn, i: i64, nidx: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ops) {
+        let op = get(ops, i)
+        let clause = get(ft, concat("@h:", concat(h, concat(":", op))))   // [binders, body-AE]
+        let cchunk = emit_chunk(concat("clause$", concat(h, concat("$", op))),
+            push(push(list(), get(clause, 0)), get(clause, 1)), nidx)
+        let cidx = synth_push(nidx, cchunk)
+        emit_clauses(h, ft, ops, i + 1, nidx, push(acc, push(push(list(), op), cidx)))
+    } else { acc }
+}
+
+// emit a `Load` for each enclosing local (in `pnames` order), pushing them as the body's args.
+fn emit_loads(pnames: Dyn, scope: Dyn, code: Dyn, i: i64) -> i64 {
+    if i < len(pnames) { let p = push(code, bc1("Load", get(scope, get(pnames, i))))  emit_loads(pnames, scope, code, i + 1) } else { 0 }
+}
+
+// `with H { body }` -> [Load enclosing-locals.., Install(effect, clauses, body-chunk, nargs), Leave].
+// The body chunk takes the enclosing locals as params (so it can reference the surrounding scope);
+// they ride the captured continuation, so a multi-shot resume re-runs the body over that snapshot.
+// The body chunk is appended AFTER its own nested synths (post-order); ditto each clause.
+fn emit_with(h: Str, body: AE, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let ft = get(nidx, "$ft")
+    let ops = handler_ops(h, keys(ft), 0, list())
+    let pnames = keys(scope)                                   // enclosing locals -> body params 0..k
+    let bchunk = emit_chunk(concat("with$", h), push(push(list(), pnames), body), nidx)
+    let body_idx = synth_push(nidx, bchunk)
+    let clauses = emit_clauses(h, ft, ops, 0, nidx, list())
+    let eff = if len(ops) > 0 { get(ft, concat("@op:", get(ops, 0))) } else { "" }
+    let inst = push(push(push(push(push(push(list(), "Install"), eff), clauses), body_idx), len(pnames)), 0)
+    let code = list()
+    emit_loads(pnames, scope, code, 0)
+    push(code, inst)
+    push(code, bc0("Leave"))
+}
+
+// `with c = H { body }` -> like emit_with, but the body chunk takes the capability `c` as its LAST
+// param (Install pushes a ["$cap", id] value) so `c.op()` can perform instance-directed (D3 fu 2).
+fn emit_with_cap(cname: Str, h: Str, body: AE, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let ft = get(nidx, "$ft")
+    let ops = handler_ops(h, keys(ft), 0, list())
+    let pnames = push(keys(scope), cname)                      // enclosing locals + the capability
+    let bchunk = emit_chunk(concat("with$", h), push(push(list(), pnames), body), nidx)
+    let body_idx = synth_push(nidx, bchunk)
+    let clauses = emit_clauses(h, ft, ops, 0, nidx, list())
+    let eff = if len(ops) > 0 { get(ft, concat("@op:", get(ops, 0))) } else { "" }
+    // nargs = the enclosing locals only; Install pushes the capability itself (binds_cap = 1).
+    let inst = push(push(push(push(push(push(list(), "Install"), eff), clauses), body_idx), len(pnames) - 1), 1)
+    let code = list()
+    emit_loads(keys(scope), scope, code, 0)
+    push(code, inst)
+    push(code, bc0("Leave"))
+}
+
+// the operations of effect `effect`: scan ftable keys for "@op:<op>" whose value is `effect`.
+pub fn ops_of_effect(ft: Dyn, effect: Str, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if len(k) > 4 {
+            if substr(k, 0, 4) == "@op:" {
+                if get(ft, k) == effect { ops_of_effect(ft, effect, ks, i + 1, push(acc, substr(k, 4, len(k) - 4))) }
+                else { ops_of_effect(ft, effect, ks, i + 1, acc) }
+            } else { ops_of_effect(ft, effect, ks, i + 1, acc) }
+        } else { ops_of_effect(ft, effect, ks, i + 1, acc) }
+    } else { acc }
+}
+
+// a try-clause's params: `arity` names, the binder `e` first (bound to the op's first arg), the
+// rest anonymous. A nullary op yields no params (so `e` is unbound, as in the interpreter).
+pub fn try_params(binder: Str, arity: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < arity { try_params(binder, arity, i + 1, push(acc, if i == 0 { binder } else { concat("$th", int_to_str(i)) })) } else { acc }
+}
+
+// one clause chunk per op of E (params from the op's arity, body = the handler), mult-0.
+fn emit_try_clauses(binder: Str, hbody: AE, ft: Dyn, ops: Dyn, i: i64, nidx: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ops) {
+        let op = get(ops, i)
+        let params = try_params(binder, get(ft, concat("@oa:", op)), 0, list())
+        let cchunk = emit_chunk(concat("clause$try$", op), push(push(list(), params), hbody), nidx)
+        let cidx = synth_push(nidx, cchunk)
+        emit_try_clauses(binder, hbody, ft, ops, i + 1, nidx, push(acc, push(push(list(), op), cidx)))
+    } else { acc }
+}
+
+// `try { body } handle E(e) => hbody` -> Install over E's ops (mult-0: the clause never resumes,
+// so the captured continuation is dropped and the clause value becomes the region value) + Leave.
+fn emit_try(body: AE, meta: Dyn, hbody: AE, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let ft = get(nidx, "$ft")
+    let effect = get(meta, 0)
+    let ops = ops_of_effect(ft, effect, keys(ft), 0, list())
+    let pnames = keys(scope)
+    let bchunk = emit_chunk(concat("try$", effect), push(push(list(), pnames), body), nidx)
+    let body_idx = synth_push(nidx, bchunk)
+    let clauses = emit_try_clauses(get(meta, 1), hbody, ft, ops, 0, nidx, list())
+    let inst = push(push(push(push(push(push(list(), "Install"), effect), clauses), body_idx), len(pnames)), 0)
+    let code = list()
+    emit_loads(pnames, scope, code, 0)
+    push(code, inst)
+    push(code, bc0("Leave"))
+}
+
+// `c.op(args)` -> push the capability value, then the args, then PerformDirected (D3 fu 2).
+fn emit_perform_directed(cx: AE, op: Str, args: Dyn, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    let code = list()
+    let cc = emit(cx, base, scope, ctr, nidx)
+    cat(code, cc)
+    emit_args(args, 0, base + len(cc), scope, ctr, nidx, code)
+    push(code, bc2("PerformDirected", op, len(args)))
+}
+
+// lower one AE node to its bytecode (a list of op-lists), correct when placed at `base`.
+pub fn emit(e: AE, base: i64, scope: Dyn, ctr: Dyn, nidx: Dyn) -> Dyn {
+    match e {
+        ANum(n, sp) => push(list(), bc1("PushInt", n)),
+        AStr(s, sp) => push(list(), bc1("PushStr", s)),
+        AVar(x, sp) => push(list(), bc1("Load", get(scope, x))),
+        AAdd(a, b) => emit_bin(a, b, "Add", base, scope, ctr, nidx),
+        ASub(a, b) => emit_bin(a, b, "Sub", base, scope, ctr, nidx),
+        AMul(a, b) => emit_bin(a, b, "Mul", base, scope, ctr, nidx),
+        ADiv(a, b) => emit_bin(a, b, "Div", base, scope, ctr, nidx),
+        AMod(a, b) => emit_bin(a, b, "Mod", base, scope, ctr, nidx),
+        ALt(a, b) => emit_bin(a, b, "Lt", base, scope, ctr, nidx),
+        AGt(a, b) => emit_bin(a, b, "Gt", base, scope, ctr, nidx),
+        ALe(a, b) => emit_bin(a, b, "Le", base, scope, ctr, nidx),
+        AGe(a, b) => emit_bin(a, b, "Ge", base, scope, ctr, nidx),
+        AEq(a, b) => emit_bin(a, b, "Eq", base, scope, ctr, nidx),
+        ANe(a, b) => emit_bin(a, b, "Ne", base, scope, ctr, nidx),
+        AAnd(a, b) => emit_and(a, b, base, scope, ctr, nidx),
+        AOr(a, b) => emit_or(a, b, base, scope, ctr, nidx),
+        AIf(c, t, el) => emit_if(c, t, el, base, scope, ctr, nidx),
+        ACall(f, args, sp) => emit_call(f, args, base, scope, ctr, nidx),
+        ALet(x, v, body) => emit_let(x, v, body, base, scope, ctr, nidx),
+        ACtor(t, args, sp) => emit_ctor(t, args, base, scope, ctr, nidx),
+        AMatch(s, arms) => emit_match(s, arms, base, scope, ctr, nidx),
+        // a struct field access, ELABORATED to a positional index (parse.ax elaborate_fields):
+        // emit the base, then a `Field i` op (the VM reads slot 2+i, the ctor's i-th field) —
+        // the same op a ctor pattern-bind uses. Un-elaborated AField is interpreter-tier.
+        AField(b, f) => push(emit(b, base, scope, ctr, nidx), bc1("Field", str_to_int(f))),
+        // `with H { body }` lowers to Install + Leave with synthesized body/clause chunks (D3c).
+        AWith(h, b) => emit_with(h, b, scope, ctr, nidx),
+        // `fn(params) => body` -> a closure value (MakeClosure over the captured locals).
+        ALam(p, b) => emit_lam(p, b, scope, ctr, nidx),
+        // `try { body } handle E(e) => h` lowers to Install over E's ops (mult-0, D3 follow-up 1).
+        ATry(b, m, h) => emit_try(b, m, h, scope, ctr, nidx),
+        // `with c = H { body }` binds a capability; `c.op(args)` performs directed (D3 fu 2).
+        AWithCap(c, h, b) => emit_with_cap(c, h, b, scope, ctr, nidx),
+        APerform(cx, o, ar) => emit_perform_directed(cx, o, ar, base, scope, ctr, nidx),
+    }
+}
+
+// params occupy local slots 0..n_params.
+fn param_scope(params: Dyn, i: i64, sc: Dyn) -> Dyn {
+    if i < len(params) { param_scope(params, i + 1, insert(sc, get(params, i), i)) } else { sc }
+}
+
+// emit one function as a chunk: [name, n_params, n_locals, code]. n_locals is the final slot
+// count (params + lets + match-binds), read from the counter after emitting the body.
+fn emit_chunk(name: Str, fdef: Dyn, nidx: Dyn) -> Dyn {
+    let params = get(fdef, 0)
+    let body = get(fdef, 1)
+    let np = len(params)
+    let scope = param_scope(params, 0, dict())
+    let ctr = insert(dict(), "n", np)
+    let code = emit(body, 0, scope, ctr, nidx)
+    push(code, bc0("Ret"))
+    push(push(push(push(list(), name), np), get(ctr, "n")), code)
+}
+
+// name -> chunk index (same order as emit_chunks, so Call fidx == decode position).
+fn build_nidx(names: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(names) { build_nidx(names, i + 1, insert(acc, get(names, i), i)) } else { acc }
+}
+
+fn emit_chunks(names: Dyn, ftable: Dyn, nidx: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(names) {
+        let chunk = emit_chunk(get(names, i), get(ftable, get(names, i)), nidx)
+        emit_chunks(names, ftable, nidx, i + 1, push(out, chunk))
+    } else { out }
+}
+
+// a function table -> a bytecode program (the ABI value run_bytecode accepts).
+fn emit_program(ftable: Dyn) -> Dyn {
+    let names = func_names(keys(ftable), 0, list())   // drop reserved @-decl keys (e.g. `@s:` struct)
+    let nidx = build_nidx(names, 0, dict())
+    // channels the effect lowering rides (D3c): the ftable (operation/clause lookup), the
+    // top-level chunk count (synth fidx base), and the synth-chunk accumulator. For an
+    // effect-free unit `$extra` stays empty, so the emitted program is byte-identical.
+    insert(nidx, "$ft", ftable)
+    insert(nidx, "$base", len(names))
+    insert(nidx, "$extra", list())
+    let chunks = emit_chunks(names, ftable, nidx, 0, list())
+    cat(chunks, get(nidx, "$extra"))                  // append synthesized with-body/clause chunks
+}
+
+// the function names in the table, dropping the reserved metadata keys (`@s:`/`@op:`/`@h:` etc.)
+// so the chunk list and the name->index map align and no struct-decl record is emitted as code.
+fn func_names(all: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(all) {
+        if substr(get(all, i), 0, 1) == "@" { func_names(all, i + 1, acc) } else { func_names(all, i + 1, push(acc, get(all, i))) }
+    } else { acc }
+}
+
+// the self-hosted compile pipeline: source -> lex -> parse -> EMIT bytecode.
+pub fn compile_bc(src: Str) -> Dyn {
+    let toks = read(lex(src))   // apply user-defined notation (artex-4xc.2); identity if none declared
+    let ftable = dict()
+    parse_defs(toks, 0, len(toks), ftable)
+    elaborate(ftable, macros_of(ftable, list()))   // unified: macros (guarded) + arrays + fields (artex-4v3h)
+    emit_program(ftable)
+}
+
+// compile to bytecode and run it on the VM — the self-hosted compiler, end to end.
+fn run_compiled(src: Str) -> i64 { run_bytecode(compile_bc(src)) }
+
+// expose just the compiler's OUTPUT (the bytecode), without running it — a 1-arg entry so a
+// driver can extract `compile_bc(src)` across the Boundary (used by the bootstrap fixpoint).
+fn compile_src(src: Str) -> Dyn { compile_bc(src) }
+
+// ─── front-end gate: typecheck + grade-check BEFORE emit (artex-kxa.2 / artex-kxa.3) ──────────
+// The self-hosted typeck.ax (tc_ok) and grade.ax (gd_ok) checkers EXIST and accept all of
+// selfhost/*.ax, but compile_bc never ran them — so the bytecode tier emitted code for programs
+// it had not checked (the LLVM tier already gates via compile_ll_checked). Wire the same gate
+// onto the bytecode path. The gate is SEPARATE from compile_bc (emit stays independent), so the
+// bootstrap fixpoint — which extracts raw bytecode via compile_src — is byte-identical.
+
+// the front-end verdict: 1 iff the program typechecks AND grade-checks (host order: types, then
+// grades — see src/cli.rs front_checked). The shared accept/reject for both compile tiers.
+fn front_ok(src: Str) -> i64 { if tc_ok(src) == 1 { gd_ok(src) } else { 0 } }
+
+// compile to bytecode ONLY if the front-end accepts; an ill-typed/ill-graded program yields the
+// empty program (len 0), so a driver refuses to emit code for it — the .ax compiler checking its
+// own input on the bytecode path, mirroring compile_ll_checked on the native path.
+fn compile_bc_checked(src: Str) -> Dyn { if front_ok(src) == 1 { compile_bc(src) } else { list() } }
+
+// compile-check-and-run: the front-end-gated run entry. A rejected program returns the sentinel
+// 0 - 1 (it never reaches the VM); an accepted one runs as `run_compiled`.
+fn run_compiled_checked(src: Str) -> i64 { if front_ok(src) == 1 { run_bytecode(compile_bc(src)) } else { 0 - 1 } }
+
+// resolve a unit (deps-first, so the entry's main wins parse_defs's last-wins ftable),
+// then COMPILE it to bytecode and run on the VM — the self-hosted compiler over a real
+// multi-file program. Result is int or (Str-typed main) a string.
+fn run_compiled_file(dir: Str, name: Str) -> Dyn { run_bytecode(compile_bc(unit_src(dir, name))) }

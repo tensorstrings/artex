@@ -1,0 +1,396 @@
+// selfhost/resolve.ax — module-unit RESOLUTION with diagnostics (ADR-0064 slice b, the resolve pass).
+//
+// Extracted from verify.ax at ilt3 slice b2 (the extraction verify.ax's own header long anticipated):
+// the resolution verdict `resolve_err(mods)` is a distinct pass from the visibility LINT it grew beside
+// (that stays `vis_*` in verify.ax). resolve_err returns "" if a unit's modules resolve clean, else the
+// FIRST diagnostic (the tc_err message convention). It reuses verify.ax's module-info foundation
+// (`vis_infos`/`mi_*`/`qualified_of`, now pub) and the token helpers (`lex`/`is_id_tok`/`name_of`/
+// `qual_end`). Called by llvm.ax::unit_resolve_err.
+
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{lex}
+use ast::{dym_best, is_id_tok, name_of}
+use parse::{qual_end}
+use visibility::{mi_ft, mi_name, mi_pub, mi_qual, mi_refs, qualified_of, vis_infos}
+
+// resolution diagnostics are POSITIONED where the token index is derivable (ADR-0113):
+// "@mpos:<module>:<tokidx>:<msg>" — a MODULE-LOCAL token index the driver (llvm.ax dg_format)
+// renders against that module's own source. tokidx -1 = no position (falls back to prose).
+fn res_pos(mname: Str, idx: i64, msg: Str) -> Str {
+    if idx >= 0 { "@mpos:${mname}:${int_to_str(idx)}:${msg}" } else { msg }
+}
+// a did-you-mean over the target module's actual pub exports (Levenshtein, ast.ax::dym_best).
+fn res_help_pub(s: Str, pubset: Dyn) -> Str {
+    let b = dym_best(s, keys(pubset))
+    if len(b) == 0 { "" } else { "\nhelp: `${b}` is pub there — did you mean that?" }
+}
+fn res_msg_vis(mname: Str, s: Str, target: Str) -> Str {
+    "visibility error in `${mname}`: `${s}` is not pub in `${target}`"
+}
+
+// a module's BINDING name is its path's last segment (`use demos::helper` binds `helper`,
+// ADR-0064); the full root-relative stem stays its identity. The pub map answers to both.
+fn res_short_scan(name: Str, i: i64) -> Str {
+    if i < 0 { name } else if char_at(name, i) == "/" { substr(name, i + 1, len(name) - i - 1) } else { res_short_scan(name, i - 1) }
+}
+fn res_short(name: Str) -> Str { res_short_scan(name, len(name) - 1) }
+
+// module name (full path AND binding name) -> its pub-name set, over vis_modinfo infos.
+fn res_pubmap(infos: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(infos) {
+        let m = get(infos, i)
+        insert(acc, mi_name(m), mi_pub(m))
+        insert(acc, res_short(mi_name(m)), mi_pub(m))
+        res_pubmap(infos, i + 1, acc)
+    } else { acc }
+}
+
+// the selected names of a `use target::{a, b}`: each id up to the closing `}` must be pub
+// in the target module. `j` is just past the `{`.
+fn res_sel_items(mname: Str, target: Str, pubset: Dyn, toks: Dyn, j: i64, n: i64) -> Str {
+    if j < n {
+        let t = get(toks, j)
+        if t == "punct:}" { "" }
+        else if is_id_tok(t) {
+            let s = name_of(t)
+            if has(pubset, s) { res_sel_items(mname, target, pubset, toks, j + 1, n) }
+            // positioned at the selector token, with a did-you-mean over the target's pub exports.
+            else { res_pos(mname, j, concat(res_msg_vis(mname, s, target), res_help_pub(s, pubset))) }
+        } else { res_sel_items(mname, target, pubset, toks, j + 1, n) }    // commas
+    } else { "" }
+}
+
+// walk module `mname`'s tokens checking each `use path::{…}` selector import; the target
+// module is the path's LAST segment (qual_end follows the `::seg` chain).
+fn res_selectors(mname: Str, toks: Dyn, i: i64, n: i64, pubmap: Dyn) -> Str {
+    if i + 1 < n {
+        if get(toks, i) == "id:use" && is_id_tok(get(toks, i + 1)) {
+            let e = qual_end(toks, i + 1, n)
+            if e + 3 < n && get(toks, e + 1) == "punct::" && get(toks, e + 2) == "punct::" && get(toks, e + 3) == "punct:{" {
+                let target = name_of(get(toks, e))
+                let pubset = if has(pubmap, target) { get(pubmap, target) } else { dict() }
+                let err = res_sel_items(mname, target, pubset, toks, e + 4, n)
+                if len(err) > 0 { err } else { res_selectors(mname, toks, e + 4, n, pubmap) }
+            } else { res_selectors(mname, toks, e + 1, n, pubmap) }
+        } else { res_selectors(mname, toks, i + 1, n, pubmap) }
+    } else { "" }
+}
+
+// ── the ADR-0064 dialect trigger: a unit is MODULE-dialect iff any `use` carries path
+// syntax (`::` segments or an `as` alias). Bare `pub` is NOT a trigger (it predates the
+// ADR as advisory flat surface). Flat units resolve as today, so resolve_err is "" there.
+fn res_use_pathy(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i + 2 < n {
+        if get(toks, i) == "id:use" && is_id_tok(get(toks, i + 1)) {
+            if get(toks, i + 2) == "id:as" { 1 }
+            else if i + 3 < n && get(toks, i + 2) == "punct::" && get(toks, i + 3) == "punct::" { 1 }
+            else { res_use_pathy(toks, i + 2, n) }
+        } else { res_use_pathy(toks, i + 1, n) }
+    } else { 0 }
+}
+fn res_is_module_unit(mods: Dyn, i: i64) -> i64 {
+    if i < len(mods) {
+        let src = get(get(mods, i), 1)
+        let toks = lex(src)
+        if res_use_pathy(toks, 0, len(toks)) == 1 { 1 }
+        else if len(qualified_of(src)) > 0 { 1 }     // a qualified `m::name` ref also triggers
+        else { res_is_module_unit(mods, i + 1) }
+    } else { 0 }
+}
+
+// ── import binding: `use target::{a, b}` is the ONLY thing that binds a cross-module name
+// unqualified. res_selmap collects a module's selector bindings as name -> target module
+// ("*" when two selectors import the same name from DIFFERENT modules — a bare use of that
+// name cannot choose, artex-a1t3).
+fn res_selmap_names(toks: Dyn, j: i64, n: i64, target: Str, acc: Dyn) -> Dyn {
+    if j < n {
+        let t = get(toks, j)
+        if t == "punct:}" { acc }
+        else if is_id_tok(t) {
+            let s = name_of(t)
+            let v = if has(acc, s) { if get(acc, s) == target { target } else { "*" } } else { target }
+            res_selmap_names(toks, j + 1, n, target, insert(acc, s, v))
+        } else { res_selmap_names(toks, j + 1, n, target, acc) }
+    } else { acc }
+}
+fn res_sel_end(toks: Dyn, j: i64, n: i64) -> i64 {
+    if j < n { if get(toks, j) == "punct:}" { j + 1 } else { res_sel_end(toks, j + 1, n) } } else { n }
+}
+fn res_selmap(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i + 1 < n {
+        if get(toks, i) == "id:use" && is_id_tok(get(toks, i + 1)) {
+            let e = qual_end(toks, i + 1, n)
+            if e + 3 < n && get(toks, e + 1) == "punct::" && get(toks, e + 2) == "punct::" && get(toks, e + 3) == "punct:{" {
+                res_selmap(toks, res_sel_end(toks, e + 4, n), n, res_selmap_names(toks, e + 4, n, name_of(get(toks, e)), acc))
+            } else { res_selmap(toks, e + 1, n, acc) }
+        } else { res_selmap(toks, i + 1, n, acc) }
+    } else { acc }
+}
+
+// declared name -> its module (first declarer wins; pub and private alike; "@"-slots skipped).
+fn res_decls(ft: Dyn, mname: Str, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" { res_decls(ft, mname, ks, i + 1, acc) }
+        else if has(acc, k) { res_decls(ft, mname, ks, i + 1, acc) }
+        else { let u = insert(acc, k, mname)  res_decls(ft, mname, ks, i + 1, acc) }
+    } else { acc }
+}
+fn res_declmap(infos: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(infos) {
+        let m = get(infos, i)
+        res_declmap(infos, i + 1, res_decls(mi_ft(m), mi_name(m), keys(mi_ft(m)), 0, acc))
+    } else { acc }
+}
+
+// ── the flat-unit WINNER (artex-a1t3): the unit namespace is flat and the LAST definition
+// of a name wins the ftable (unit_src order = these infos' order, deps first, entry last).
+// winmap: name -> the module whose definition a call would ACTUALLY bind. The misbind
+// detector compares it to the module a reference MEANS (its selector's target, its
+// qualifier, or the module it is defined in) — until module-qualified tables land, a
+// reference whose meant module is not the winner is a hard AX0023 ambiguity, never a
+// silent wrong binding.
+fn res_win_decls(mname: Str, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" { res_win_decls(mname, ks, i + 1, acc) }
+        else { let u = insert(acc, k, mname)  res_win_decls(mname, ks, i + 1, acc) }
+    } else { acc }
+}
+fn res_winmap(infos: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(infos) {
+        let m = get(infos, i)
+        res_winmap(infos, i + 1, res_win_decls(mi_name(m), keys(mi_ft(m)), 0, acc))
+    } else { acc }
+}
+
+fn res_msg_misbind(mname: Str, r: Str, meant: Str, win: Str) -> Str {
+    "ambiguous name in `${mname}`: `${r}` here means `${meant}`'s, but the unit binds `${win}`'s — the flat namespace keeps only the LAST definition of a name\nhelp: rename one `${r}`, or reference `${res_short(win)}`'s — per-module bindings for a shared name are not supported yet"
+}
+fn res_msg_amb_local(mname: Str, r: Str, t: Str) -> Str {
+    "ambiguous name in `${mname}`: `${r}` is imported from `${t}` but also defined in this module — a bare `${r}` cannot choose\nhelp: drop the import or rename one `${r}`"
+}
+fn res_msg_amb_multi(mname: Str, r: Str) -> Str {
+    "ambiguous name in `${mname}`: `${r}` is imported from more than one module — a bare `${r}` cannot choose\nhelp: keep a single `use ...::{${r}}`"
+}
+
+// the first duplicated `fn NAME` in one module's tokens ("" if none) — dup_in_src with the
+// name kept, so the diagnostic can cite it (ADR-0064: in-module duplicates are hard errors).
+fn res_dup_name(mname: Str, toks: Dyn, i: i64, n: i64, seen: Dyn) -> Str {
+    if i + 1 < n {
+        if get(toks, i) == "id:fn" && is_id_tok(get(toks, i + 1)) {
+            let nm = name_of(get(toks, i + 1))
+            // positioned at the SECOND definition's name token (ADR-0113).
+            if has(seen, nm) { res_pos(mname, i + 1, res_msg_dup(mname, nm)) }
+            else { let u = insert(seen, nm, 1)  res_dup_name(mname, toks, i + 2, n, seen) }
+        } else { res_dup_name(mname, toks, i + 1, n, seen) }
+    } else { "" }
+}
+fn res_msg_dup(mname: Str, nm: Str) -> Str {
+    "duplicate definition in `${mname}`: `${nm}` is defined twice"
+}
+
+// ── type-level cross-module collisions (artex-zhok, ADR-0122 slice 1) ───────────────────────
+// parse.ax records type-level decls as ftable @-keys: structs "@s:Name" (field order — the flat
+// parse's LAST entry wins, and elaboration bakes the winner's positional slots into EVERY
+// module's field reads), enums "@e:Name" -> [variant..] (ctors are flat, recognized by name),
+// effect ops "@op:op" -> effect name, handlers "@h:H:op". res_declmap/res_winmap skip all
+// @-keys, so two DIFFERENT modules declaring the same type-level name was a silent memory-level
+// misbind — refused here as a hard positioned error (AX0026: `is defined in both`). Same-module
+// repeats never fire (an in-module duplicate is its own error), and USES of another module's
+// type/effect record no @-keys in the user's ftable, so they cannot false-positive.
+fn res_ty_msg(kind: Str, nm: Str, m1: Str, m2: Str) -> Str {
+    "${kind} `${nm}` is defined in both `${res_short(m1)}` and `${res_short(m2)}` — cross-module type collisions are not supported (types cannot be module-qualified; rename one)"
+}
+// the token index of this module's `KW NAME` declaration head ("id:struct" P etc.), or -1.
+fn res_ty_tok(toks: Dyn, i: i64, n: i64, kw: Str, nm: Str) -> i64 {
+    if i + 1 < n {
+        if get(toks, i) == kw && is_id_tok(get(toks, i + 1)) && name_of(get(toks, i + 1)) == nm { i + 1 }
+        else { res_ty_tok(toks, i + 1, n, kw, nm) }
+    } else { 0 - 1 }
+}
+// the token index of the first id `nm` INSIDE a `KW .. { .. }` body (an effect's op, an enum's
+// variant), or -1. st: 0 = outside, 1 = past KW awaiting `{`, 2 = in the body (no inner braces
+// there — effect bodies are signatures, enum bodies are variant lists).
+fn res_body_tok(toks: Dyn, i: i64, n: i64, kw: Str, nm: Str, st: i64) -> i64 {
+    if i < n {
+        let t = get(toks, i)
+        if st == 0 { res_body_tok(toks, i + 1, n, kw, nm, if t == kw { 1 } else { 0 }) }
+        else if st == 1 { res_body_tok(toks, i + 1, n, kw, nm, if t == "punct:{" { 2 } else { 1 }) }
+        else if t == "punct:}" { res_body_tok(toks, i + 1, n, kw, nm, 0) }
+        else if is_id_tok(t) && name_of(t) == nm { i }
+        else { res_body_tok(toks, i + 1, n, kw, nm, 2) }
+    } else { 0 - 1 }
+}
+fn res_ty_pos(toks: Dyn, n: i64, kind: Str, nm: Str) -> i64 {
+    if kind == "struct" { res_ty_tok(toks, 0, n, "id:struct", nm) }
+    else if kind == "enum" { res_ty_tok(toks, 0, n, "id:enum", nm) }
+    else if kind == "handler" { res_ty_tok(toks, 0, n, "id:handler", nm) }
+    else if kind == "effect" { res_ty_tok(toks, 0, n, "id:effect", nm) }
+    else if kind == "effect op" { res_body_tok(toks, 0, n, "id:effect", nm, 0) }
+    else { res_body_tok(toks, 0, n, "id:enum", nm, 0) }   // enum variant
+}
+// record one (kind, name) under "<kind> <name>" -> module; a DIFFERENT module already holding
+// the slot is the collision, positioned at THIS module's declaration (the later declarer).
+// A synthesized `$`-name (the loop hoist's per-loop `$lx$FN$n` abort op / `$le$FN$n` effect,
+// ADR-0120) collides exactly when its enclosing FN does — and the flat ftable keeps only the
+// winner's FN, so a losing module's helper is dead code, never a reachable misbind (the same
+// reasoning as res_ref_one's `$loop$` exemption). User declarations cannot start with `$`.
+fn res_ty_one(mname: Str, toks: Dyn, seen: Dyn, kind: Str, nm: Str) -> Str {
+    let key = "${kind} ${nm}"
+    if substr(nm, 0, 1) == "$" { "" }
+    else if has(seen, key) {
+        if get(seen, key) == mname { "" }
+        else { res_pos(mname, res_ty_pos(toks, len(toks), kind, nm), res_ty_msg(kind, nm, get(seen, key), mname)) }
+    } else { let u = insert(seen, key, mname)  "" }
+}
+fn res_ty_variants(mname: Str, toks: Dyn, seen: Dyn, vs: Dyn, i: i64) -> Str {
+    if i < len(vs) {
+        let e = res_ty_one(mname, toks, seen, "enum variant", get(vs, i))
+        if len(e) > 0 { e } else { res_ty_variants(mname, toks, seen, vs, i + 1) }
+    } else { "" }
+}
+// "@h:H:op" -> the handler name H (the segment before the second ':').
+fn res_h_scan(k: Str, i: i64) -> i64 {
+    if i < len(k) { if char_at(k, i) == ":" { i } else { res_h_scan(k, i + 1) } } else { i }
+}
+fn res_h_name(k: Str) -> Str { let e = res_h_scan(k, 3)  substr(k, 3, e - 3) }
+fn res_ty_keys(mname: Str, ft: Dyn, toks: Dyn, ks: Dyn, i: i64, seen: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let e = if substr(k, 0, 3) == "@s:" { res_ty_one(mname, toks, seen, "struct", substr(k, 3, len(k) - 3)) }
+        else if substr(k, 0, 3) == "@e:" {
+            let e1 = res_ty_one(mname, toks, seen, "enum", substr(k, 3, len(k) - 3))
+            if len(e1) > 0 { e1 } else { res_ty_variants(mname, toks, seen, get(ft, k), 0) }
+        }
+        else if substr(k, 0, 4) == "@op:" {
+            // the key is the OP, the value its EFFECT — both are flat binding surface.
+            let e1 = res_ty_one(mname, toks, seen, "effect", get(ft, k))
+            if len(e1) > 0 { e1 } else { res_ty_one(mname, toks, seen, "effect op", substr(k, 4, len(k) - 4)) }
+        }
+        else if substr(k, 0, 3) == "@h:" { res_ty_one(mname, toks, seen, "handler", res_h_name(k)) }
+        else { "" }
+        if len(e) > 0 { e } else { res_ty_keys(mname, ft, toks, ks, i + 1, seen) }
+    } else { "" }
+}
+fn res_ty_mods(mods: Dyn, infos: Dyn, i: i64, seen: Dyn) -> Str {
+    if i < len(mods) {
+        let ft = mi_ft(get(infos, i))
+        let e = res_ty_keys(get(get(mods, i), 0), ft, lex(get(get(mods, i), 1)), keys(ft), 0, seen)
+        if len(e) > 0 { e } else { res_ty_mods(mods, infos, i + 1, seen) }
+    } else { "" }
+}
+
+fn res_msg_imp(mname: Str, r: Str, d: Str) -> Str {
+    "resolution error in `${mname}`: `${r}` is not imported from `${d}`\nhelp: `${r}` is defined in `${d}` — import it with `use ${d}::{${r}}`"
+}
+
+// enforce bindings over one module's references: local names, selector-imported names, and
+// qualified accesses pass ONLY when the flat unit actually binds the module they mean
+// (winmap, artex-a1t3) — a losing binding is a positioned ambiguity, never a silent misbind.
+// A bare reference to another module's name is refused as before. Names declared nowhere in
+// the unit are left alone (builtins). The refs map's VALUE is the ref's module-local token
+// index (visibility.ax::vis_add_free), so every refusal is positioned.
+fn res_ref_one(m: Dyn, selmap: Dyn, declmap: Dyn, winmap: Dyn, r: Str) -> Str {
+    let mname = mi_name(m)
+    let win = if has(winmap, r) { get(winmap, r) } else { "" }
+    // a synthesized `$loop$FN$n` helper (ADR-0116) collides exactly when its enclosing FN
+    // does — and the flat ftable keeps only the winner's FN, so a losing module's helper
+    // ref is dead code, never a reachable misbind. The FN-level check is the real gate.
+    if substr(r, 0, 6) == "$loop$" { "" }
+    else if has(mi_ft(m), r) {
+        if has(selmap, r) && get(selmap, r) != res_short(mname) { res_pos(mname, get(mi_refs(m), r), res_msg_amb_local(mname, r, get(selmap, r))) }
+        else if win != mname { res_pos(mname, get(mi_refs(m), r), res_msg_misbind(mname, r, res_short(mname), win)) }
+        else { "" }
+    } else if has(selmap, r) {
+        let t = get(selmap, r)
+        if t == "*" { res_pos(mname, get(mi_refs(m), r), res_msg_amb_multi(mname, r)) }
+        else if len(win) > 0 && res_short(win) != t { res_pos(mname, get(mi_refs(m), r), res_msg_misbind(mname, r, t, win)) }
+        else { "" }
+    } else if has(mi_qual(m), r) { "" }
+    else if has(declmap, r) {
+        if get(declmap, r) == mname { "" }
+        else { res_pos(mname, get(mi_refs(m), r), res_msg_imp(mname, r, get(declmap, r))) }
+    } else { "" }
+}
+fn res_refs(m: Dyn, selmap: Dyn, declmap: Dyn, winmap: Dyn, rks: Dyn, i: i64) -> Str {
+    if i < len(rks) {
+        let e = res_ref_one(m, selmap, declmap, winmap, get(rks, i))
+        if len(e) > 0 { e } else { res_refs(m, selmap, declmap, winmap, rks, i + 1) }
+    } else { "" }
+}
+
+// module-alias bindings: `use path as ALIAS` binds ALIAS to the path's last segment.
+fn res_alias_map(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i + 1 < n {
+        if get(toks, i) == "id:use" && is_id_tok(get(toks, i + 1)) {
+            let e = qual_end(toks, i + 1, n)
+            if e + 2 < n && get(toks, e + 1) == "id:as" && is_id_tok(get(toks, e + 2)) {
+                res_alias_map(toks, e + 3, n, insert(acc, name_of(get(toks, e + 2)), name_of(get(toks, e))))
+            } else { res_alias_map(toks, e + 1, n, acc) }
+        } else { res_alias_map(toks, i + 1, n, acc) }
+    } else { acc }
+}
+
+// the module-local token index of the member in the first `q`::`r` access ("q :: :: r" in
+// punct tokens), or -1 — the position a qualified-access diagnostic anchors at (rung 3,
+// artex-y0yw.14; ADR-0113 left these file-only because qualified_of pairs carry no index).
+fn res_qual_tok(toks: Dyn, i: i64, n: i64, q: Str, r: Str) -> i64 {
+    if i + 3 < n {
+        if is_id_tok(get(toks, i)) && name_of(get(toks, i)) == q && get(toks, i + 1) == "punct::" && get(toks, i + 2) == "punct::" && is_id_tok(get(toks, i + 3)) && name_of(get(toks, i + 3)) == r { i + 3 }
+        else { res_qual_tok(toks, i + 1, n, q, r) }
+    } else { 0 - 1 }
+}
+// each qualified `mod::name` access: the target module (alias-resolved — an alias is a
+// rename, not a keyhole) must export `name`; the diagnostic names the REAL module and is
+// POSITIONED at the member token, with a did-you-mean over the target's pub exports. A
+// qualifier that names no unit module is left alone (a later rung decides unknowns).
+// The flat unit resolves `mod::name` to its final segment (parse.ax), so a qualified
+// access whose target is NOT the winning definer would misbind — refused (artex-a1t3).
+fn res_quals(mname: Str, pairs: Dyn, i: i64, pubmap: Dyn, aliases: Dyn, toks: Dyn, winmap: Dyn) -> Str {
+    if i < len(pairs) {
+        let r = get(get(pairs, i), 0)
+        let q = get(get(pairs, i), 1)
+        let target = if has(aliases, q) { get(aliases, q) } else { q }
+        if has(pubmap, target) {
+            if has(get(pubmap, target), r) {
+                let win = if has(winmap, r) { get(winmap, r) } else { "" }
+                if len(win) > 0 && res_short(win) != target { res_pos(mname, res_qual_tok(toks, 0, len(toks), q, r), res_msg_misbind(mname, r, target, win)) }
+                else { res_quals(mname, pairs, i + 1, pubmap, aliases, toks, winmap) }
+            }
+            else { res_pos(mname, res_qual_tok(toks, 0, len(toks), q, r), concat(res_msg_vis(mname, r, target), res_help_pub(r, get(pubmap, target)))) }
+        } else { res_quals(mname, pairs, i + 1, pubmap, aliases, toks, winmap) }
+    } else { "" }
+}
+
+fn res_mod_i(mods: Dyn, i: i64, infos: Dyn, pubmap: Dyn, declmap: Dyn, winmap: Dyn) -> Str {
+    if i < len(mods) {
+        let mname = get(get(mods, i), 0)
+        let src = get(get(mods, i), 1)
+        let toks = lex(src)
+        let n = len(toks)
+        let dup = res_dup_name(mname, toks, 0, n, dict())
+        if len(dup) > 0 { dup } else {
+            let e1 = res_selectors(mname, toks, 0, n, pubmap)
+            if len(e1) > 0 { e1 } else {
+                let e2 = res_quals(mname, qualified_of(src), 0, pubmap, res_alias_map(toks, 0, n, dict()), toks, winmap)
+                if len(e2) > 0 { e2 } else {
+                    let m = get(infos, i)
+                    let e3 = res_refs(m, res_selmap(toks, 0, n, dict()), declmap, winmap, keys(mi_refs(m)), 0)
+                    if len(e3) > 0 { e3 } else { res_mod_i(mods, i + 1, infos, pubmap, declmap, winmap) }
+                }
+            }
+        }
+    } else { "" }
+}
+
+// the resolution verdict over a unit's modules (`mods` = [name, src] pairs, dep_modules_of
+// order): "" = clean, else the first diagnostic. Flat units are always clean here.
+pub fn resolve_err(mods: Dyn) -> Str {
+    if res_is_module_unit(mods, 0) == 1 {
+        let infos = vis_infos(mods, 0, list())
+        let ty = res_ty_mods(mods, infos, 0, dict())
+        if len(ty) > 0 { ty }
+        else { res_mod_i(mods, 0, infos, res_pubmap(infos, 0, dict()), res_declmap(infos, 0, dict()), res_winmap(infos, 0, dict())) }
+    } else { "" }
+}

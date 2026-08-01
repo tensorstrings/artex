@@ -1,0 +1,2836 @@
+// selfhost/parse.ax — split out of artex.ax (artex-9iz.2). Part of the self-hosted
+// compiler unit; the entry `artex.ax` `use`s it. Flat namespace across the unit.
+
+// ─── structural pre-check (artex-n0pe) ──────────────────────────────────────────
+// The recursive-descent parser below builds an AST by threading a token index; it has no
+// error channel, so on malformed structure it degrades to a partial tree (parse_factor's
+// fallback is `ANum(0)`; the `( expr )` arm skips its closer unchecked) and the program
+// silently typechecks. The host REJECTS such input. `parse_err` is a self-contained token
+// pre-pass — run by the axc driver before typeck — that catches the load-bearing structural
+// fault the AST-less parser can't: unbalanced / mismatched delimiters. It uses a string as a
+// stack of expected closers (concat to push, substr to peek/pop — no list-stack builtin).
+// String/comment content is already folded into str:/doc: tokens, so a brace inside a string
+// is never counted. (Finer parse errors — missing `=>`, bad params — remain future work.)
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{interp_hole_end, lex, scan_string}
+use ast::{ae_respan, ae_span, ae_span2, doc_text, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
+
+// each open delimiter's TOKEN INDEX rides a parallel string stack `istk` (8-digit zero-padded
+// entries — a string is the only stack we have, ADR-0111), so `unclosed delimiter` can point
+// at the unmatched OPENER, rustc-style, instead of end-of-file.
+fn bs_pad8(s: Str) -> Str { if len(s) < 8 { bs_pad8(concat("0", s)) } else { s } }
+fn bs_top_idx(istk: Str) -> i64 { str_to_int(substr(istk, len(istk) - 8, 8)) }
+
+fn bracket_scan(toks: Dyn, i: i64, n: i64, stack: Str, istk: Str) -> Str {
+    if i >= n {
+        if len(stack) == 0 { "" }
+        else { "@pos:${int_to_str(bs_top_idx(istk))}:unclosed delimiter, expected '${substr(stack, len(stack) - 1, 1)}'" }
+    }
+    else {
+        let t = get(toks, i)
+        if t == "punct:(" { bracket_scan(toks, i + 1, n, concat(stack, ")"), concat(istk, bs_pad8(int_to_str(i)))) }
+        else if t == "punct:[" { bracket_scan(toks, i + 1, n, concat(stack, "]"), concat(istk, bs_pad8(int_to_str(i)))) }
+        else if t == "punct:{" { bracket_scan(toks, i + 1, n, concat(stack, "}"), concat(istk, bs_pad8(int_to_str(i)))) }
+        else if t == "punct:)" || t == "punct:]" || t == "punct:}" {
+            let c = substr(t, 6, 1)                             // the closer byte
+            if len(stack) == 0 { "@pos:${int_to_str(i)}:unexpected closing '${c}'" }
+            else {
+                let top = substr(stack, len(stack) - 1, 1)
+                if top == c { bracket_scan(toks, i + 1, n, substr(stack, 0, len(stack) - 1), substr(istk, 0, len(istk) - 8)) }
+                else { "@pos:${int_to_str(i)}:expected '${top}', got '${c}'" }
+            }
+        }
+        else { bracket_scan(toks, i + 1, n, stack, istk) }
+    }
+}
+
+// the real-Artex structural gate: "" if delimiters balance/match, else a POSITIONED diagnostic
+// "@pos:<tokidx>:<headline>" (ADR-0111) the driver renders with file:line:col + excerpt. Called
+// only on the axc compile path (axc_check/axc_build), so the toy language (lang.ax) is
+// unaffected — same layering as lex_err (artex-nuc4).
+pub fn parse_err(src: Str) -> Str {
+    let toks = lex(src)
+    bracket_scan(toks, 0, len(toks), "", "")
+}
+
+// the "expected expression" message for parse_factor's sentinel (artex-v68u): name the token
+// that couldn't start a factor, or end-of-input if we ran off the end. Kept prose-only (no
+// tokens embedded raw) so it reads like the host's `expected expression, got <X>`.
+fn perr_msg(toks: Dyn, i: i64, n: i64) -> Str {
+    if i >= n { "expected expression, got end of input" }
+    else { "expected expression, got '${tok_lexeme(get(toks, i))}'" }
+}
+
+// a token's surface lexeme, for diagnostics: strip the "kind:" prefix ("punct:}" -> "}",
+// "id:foo" -> "foo", "int:5" -> "5"). substr's length arg clamps, mirroring name_of.
+fn tok_lexeme(t: Str) -> Str {
+    if substr(t, 0, 6) == "punct:" { substr(t, 6, len(t)) }
+    else if substr(t, 0, 6) == "float:" { substr(t, 6, len(t)) }
+    else if substr(t, 0, 4) == "int:" { substr(t, 4, len(t)) }
+    else if substr(t, 0, 4) == "str:" { substr(t, 4, len(t)) }
+    else if substr(t, 0, 5) == "istr:" { substr(t, 5, len(t)) }
+    else if substr(t, 0, 3) == "id:" { substr(t, 3, len(t)) }
+    else { t }
+}
+
+// the UNCONSUMED-TOKENS gate (artex-pve6): the host parser rejects any input it can't parse
+// to completion; the self-hosted parser instead degrades to a partial AST and the leftover
+// tokens are silently dropped (tc_err binds parse_defs's return index but ignores it). Re-run
+// the top-level parse and, if it stopped short of the end, report the first stranded token —
+// this catches trailing junk after a def AND the tokens a hardened parser (parse_arms /
+// parse_arm_tail bail) leaves behind on a malformed arm. Uses read(lex(..)) to see exactly the
+// stream parse_defs consumes in the real pipeline. axc-path-only, like the sibling gates.
+pub fn parse_tail_err(src: Str) -> Str {
+    let toks = read(lex(src))
+    let ft = dict()
+    let after = parse_defs(toks, 0, len(toks), ft)
+    if after < len(toks) { "@pos:${int_to_str(after)}:unexpected token '${tok_lexeme(get(toks, after))}'" }
+    else { "" }
+}
+
+// ─── a braced block: '{' (let-stmt)* tail '}' — lets fold into nested ALet ──────
+
+fn parse_block(toks: Dyn, i: i64, n: i64) -> AP {
+    parse_stmts(toks, i + 1, n)   // i is '{'; statements start after it
+}
+
+fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
+    let t = get(toks, i)
+    if t == "id:let" {
+        // `let NAME := e` is a positioned error with a fix-it (ADR-0116): `let` binds once.
+        if i + 3 < n && get(toks, i + 2) == "punct::" && get(toks, i + 3) == "punct:=" {
+            match parse_expr(toks, i + 4, n) {
+                AR(val, j) => parse_stmt_rest(toks, j, n, name_of(get(toks, i + 1)), ACall("@perr:${int_to_str(i + 2)}:`let` binds once with `=` — write `let ${name_of(get(toks, i + 1))} = ...`, or `var ${name_of(get(toks, i + 1))} := ...` for a rebindable", list(), i + 2))
+            }
+        } else {
+            // let NAME = expr   (i: 'let', i+1: NAME, i+2: '=', i+3: value)
+            match parse_expr(toks, i + 3, n) {
+                AR(val, j) => parse_stmt_rest(toks, j, n, name_of(get(toks, i + 1)), val)
+            }
+        }
+    }
+    // `var x := e` — a REBINDABLE local declaration (ADR-0116). The "@vd" call wrapper marks it
+    // for the hoist pass (parse-time, hoist_body), which strips it — downstream passes see the
+    // plain ALet they always saw. `var` stays contextual: any other following shape falls
+    // through to the expression-statement path (where the factor-level guard names the fix).
+    else if t == "id:var" && i + 3 < n && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "punct::" && get(toks, i + 3) == "punct:=" {
+        match parse_expr(toks, i + 4, n) {
+            AR(val, j) => parse_stmt_rest_s(toks, j, n, name_of(get(toks, i + 1)), ACall("@vd", push(list(), val), i))
+        }
+    }
+    else if t == "id:var" && i + 2 < n && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "punct:=" {
+        // `var x = e` — positioned error + fix-it (ADR-0116): rebindables declare with `:=`.
+        match parse_expr(toks, i + 3, n) {
+            AR(val, j) => parse_stmt_rest_s(toks, j, n, name_of(get(toks, i + 1)), ACall("@perr:${int_to_str(i + 2)}:`var` declares with `:=` — write `var ${name_of(get(toks, i + 1))} := ...`", list(), i + 2))
+        }
+    }
+    else if is_id_tok(t) && i + 2 < n && get(toks, i + 1) == "punct::" && get(toks, i + 2) == "punct:=" {
+        // `x := e` — a REBIND statement (ADR-0116). "@as:x" marks it for the hoist pass, which
+        // checks the target is a `var` in scope and lowers it to a shadowing let (SSA account).
+        // (`mod::name` stays a qualified ref: its i+2 is a second ':', not '='.)
+        match parse_expr(toks, i + 3, n) {
+            AR(val, j) => parse_stmt_rest_s(toks, j, n, concat("$as$", int_to_str(i)), ACall(concat("@as:", name_of(t)), push(list(), val), i))
+        }
+    }
+    else if t == "id:while" { parse_while(toks, i, n) }
+    else if t == "id:for" && i + 2 < n && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "id:in" { parse_for(toks, i, n) }
+    else {
+        // an expression: the TAIL iff the block closes right after it — otherwise it is an
+        // EXPRESSION STATEMENT (ADR-0109), desugared to the same ALet chain a `let` builds,
+        // under a binder no source program can spell: `$stmt$<tokidx>` (`$` is not a legal
+        // surface byte — the `$mac$` hygiene trick). Blocks stay expressions: the tail is
+        // still required, and downstream (typeck/grade/eval/emit) sees only the ALet it
+        // always saw — a discarded LINEAR value still trips the grade checker's unused-binder
+        // rule. The `j < n` guard keeps malformed input terminating (parse_expr's `@perr:`
+        // sentinel advances past EOF forever otherwise).
+        match parse_expr(toks, i, n) {
+            AR(e, j) =>
+            if j < n && get(toks, j) != "punct:}" {
+                parse_stmt_rest(toks, j, n, concat("$stmt$", int_to_str(i)), e)
+            } else { AR(e, j + 1) }
+        }
+    }
+}
+
+fn parse_stmt_rest(toks: Dyn, i: i64, n: i64, name: Str, val: AE) -> AP {
+    match parse_stmts(toks, i, n) {
+        AR(rest, k) => AR(ALet(name, val, rest), k)
+    }
+}
+
+// STATEMENT-CLASS rest (ADR-0116): after a `var`/`:=`/loop statement, a closing `}` is legal —
+// the block gets an implicit `0` tail (these statements act by binding/rebinding, not by
+// value; a loop's results flow out through the rebound vars). `let` and expression
+// statements keep requiring an explicit tail, unchanged.
+fn parse_stmt_rest_s(toks: Dyn, i: i64, n: i64, name: Str, val: AE) -> AP {
+    if i < n && get(toks, i) == "punct:}" { AR(ALet(name, val, ANum(0, i)), i + 1) }
+    else { parse_stmt_rest(toks, i, n, name, val) }
+}
+
+// ─── loops as statements (ADR-0116) ─────────────────────────────────────────────
+// `while cond [where inv] { body }` — parsed to the "@whl" marker ctor ([cond, body] or
+// [cond, body, inv]) under an unspellable `$lw$<tok>` binder; the hoist pass (hoist_body,
+// run at parse time from finish_def) rewrites it into a synthesized tail-recursive ftable
+// helper, so downstream passes see only nodes that already exist.
+fn parse_while(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_expr(toks, i + 1, n) {
+        AR(c, j) =>
+        if j < n && get(toks, j) == "id:where" {
+            match parse_expr(toks, j + 1, n) {
+                AR(inv, j2) => match parse_block(toks, j2, n) {
+                    AR(body, k) => parse_stmt_rest_s(toks, k, n, concat("$lw$", int_to_str(i)), ACtor("@whl", push(push(push(list(), c), body), inv), i))
+                }
+            }
+        } else {
+            match parse_block(toks, j, n) {
+                AR(body, k) => parse_stmt_rest_s(toks, k, n, concat("$lw$", int_to_str(i)), ACtor("@whl", push(push(list(), c), body), i))
+            }
+        }
+    }
+}
+
+// `for x in a..b { }` / `for x in a..=b { }` (ranges are HEADER-ONLY syntax in v1) /
+// `for x in xs { }` (an array-backed list). Bounds parse via parse_pipe, NOT parse_expr —
+// the expression-level range guard would fire. The pipe tier is safe (and legal, ADR-0118)
+// in a header: `for x in xs -> take(3) { }` pipes, while `a..b` never triggers it — after
+// a complete bound the next token is `.` or `{`, never the `- >` pair. Markers:
+// "@for:<x>:<0|1>" [lo, hi, body] (1 = inclusive) and "@forl:<x>" [xs, body].
+fn parse_for(toks: Dyn, i: i64, n: i64) -> AP {
+    let x = name_of(get(toks, i + 1))
+    match parse_pipe(toks, i + 3, n) {
+        AR(lo, j) =>
+        if j + 1 < n && get(toks, j) == "punct:." && get(toks, j + 1) == "punct:." {
+            let incl = if j + 2 < n && get(toks, j + 2) == "punct:=" { 1 } else { 0 }
+            match parse_pipe(toks, j + 2 + incl, n) {
+                AR(hi, j2) => match parse_block(toks, j2, n) {
+                    AR(body, k) => parse_stmt_rest_s(toks, k, n, concat("$lf$", int_to_str(i)), ACtor("@for:${x}:${int_to_str(incl)}", push(push(push(list(), lo), hi), body), i))
+                }
+            }
+        } else {
+            match parse_block(toks, j, n) {
+                AR(body, k) => parse_stmt_rest_s(toks, k, n, concat("$lf$", int_to_str(i)), ACtor(concat("@forl:", x), push(push(list(), lo), body), i))
+            }
+        }
+    }
+}
+
+// ─── expressions: cmp / add / mul / factor ──────────────────────────────────────
+
+// precedence (low to high): -> (the pipe) , || , && , comparisons , + - , * .
+pub fn parse_expr(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_pipe(toks, i, n) { AR(e, j) => parse_expr_guard(toks, j, n, e) }
+}
+
+// ADR-0116 guards at an expression's END. Both token pairs are unreachable after a complete
+// expression in any pre-0116 grammar position, so the peek is inert for legal code:
+//  - `a..b` / `a..=b` outside a for-header ("ranges are loop-header syntax" — value-ranges are
+//    deliberately not a thing in v1; the for-header parses its bounds via parse_or instead);
+//  - `x := e` in expression position (`f(x := 1)` — `:=` is a statement, no walrus).
+// Each consumes the right-hand side so the parse stays in sync and terminates.
+fn parse_expr_guard(toks: Dyn, j: i64, n: i64, e: AE) -> AP {
+    if j + 1 < n && get(toks, j) == "punct:." && get(toks, j + 1) == "punct:." {
+        let k = if j + 2 < n && get(toks, j + 2) == "punct:=" { j + 3 } else { j + 2 }
+        match parse_or(toks, k, n) {
+            AR(hi, m) => AR(ACall("@perr:${int_to_str(j)}:ranges are loop-header syntax — `a..b` is only legal in `for x in a..b { .. }`", list(), j), m)
+        }
+    }
+    else if j + 1 < n && get(toks, j) == "punct::" && get(toks, j + 1) == "punct:=" {
+        match parse_or(toks, j + 2, n) {
+            AR(v, m) => AR(ACall("@perr:${int_to_str(j)}:`:=` is a statement, not an expression — rebinding has no value", list(), j), m)
+        }
+    }
+    else { AR(e, j) }
+}
+
+// ─── the pipe operator `x -> f(a)` (ADR-0118) ──────────────────────────────────
+// A PARSE-TIME desugar to FIRST-ARGUMENT insertion (the stdlib is subject-first by design,
+// ADR-0117): `x -> f(a, b)` builds the plain ACall `f(x, a, b)` right here — no new AE
+// node, every downstream pass sees a call it already knows. `x -> f` (a bare fn name) is
+// `f(x)`. A single explicit `_` hole overrides the insertion position: `x -> f(a, _)` is
+// `f(a, x)` (exactly one hole; `_` anywhere else stays what it always was — an unbound
+// variable). Chains fold LEFT: `x -> f -> g(a)` is `g(f(x), a)`.
+//
+// The tier sits LOOSER than `||` (parse_expr calls it; it calls parse_or), and the RHS is
+// RESTRICTED to a call or bare fn name — an operator expression / literal / lambda on the
+// right is a positioned error (AX0024). That restriction is what keeps the precedence
+// story trivial: the RHS parses at the parse_or tier and anything that isn't a call shape
+// is rejected, so `->` never competes with the binary operators for operands.
+//
+// `->` is the token PAIR `punct:-` `punct:>` — token-STREAM adjacency, the same gluing
+// idiom as `<=` / `=>` / `||`. parse_add_tail declines a `-` whose next token is `>`, so
+// binary minus (`a - b`) and unary minus (`a - -1`) are untouched; the signature arrow
+// (`fn f() -> i64`) parses on the def path (ret_type_name / op_never), which never enters
+// parse_expr at all.
+fn parse_pipe(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_or(toks, i, n) { AR(left, j) => parse_pipe_tail(toks, j, n, left) }
+}
+
+fn parse_pipe_tail(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
+    if i + 1 < n && get(toks, i) == "punct:-" && get(toks, i + 1) == "punct:>" {
+        match parse_or(toks, i + 2, n) {
+            AR(rhs, k) => parse_pipe_tail(toks, k, n, pipe_desugar(left, rhs, i))
+        }
+    } else { AR(left, i) }
+}
+
+// is this argument the explicit hole `_`? (`_` lexes as an ordinary id, so it arrives as
+// AVar; the pipe consumes it at parse time — outside a pipe RHS it remains unbound.)
+fn pipe_is_hole(e: AE) -> Bool { match e { AVar(x, sp) => x == "_", _ => false } }
+
+fn pipe_holes(args: Dyn, i: i64, c: i64) -> i64 {
+    if i >= len(args) { c }
+    else if pipe_is_hole(get(args, i)) { pipe_holes(args, i + 1, c + 1) }
+    else { pipe_holes(args, i + 1, c) }
+}
+
+// the span of the SECOND `_` hole — the multi-hole error's anchor (ADR-0113: point at the
+// first token that made the expression wrong).
+fn pipe_hole2_sp(args: Dyn, i: i64, seen: i64) -> i64 {
+    if i >= len(args) { 0 - 1 }
+    else if pipe_is_hole(get(args, i)) {
+        if seen == 1 { ae_span(get(args, i)) } else { pipe_hole2_sp(args, i + 1, seen + 1) }
+    }
+    else { pipe_hole2_sp(args, i + 1, seen) }
+}
+
+// append args[i..] onto acc (acc already carries the inserted subject when filling first).
+fn pipe_append(args: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i >= len(args) { acc } else { pipe_append(args, i + 1, push(acc, get(args, i))) }
+}
+
+// rebuild the arg list with the (single) `_` hole replaced by the piped subject.
+fn pipe_fill(args: Dyn, left: AE, i: i64, acc: Dyn) -> Dyn {
+    if i >= len(args) { acc }
+    else if pipe_is_hole(get(args, i)) { pipe_fill(args, left, i + 1, push(acc, left)) }
+    else { pipe_fill(args, left, i + 1, push(acc, get(args, i))) }
+}
+
+fn pipe_bad_rhs(pi: i64, sp: i64) -> AE {
+    let a = if sp >= 0 { sp } else { pi }
+    ACall("@perr:${int_to_str(a)}:the pipe's right-hand side must be a call or a function name — `x -> f(a)` is `f(x, a)`, `x -> f` is `f(x)`", list(), a)
+}
+
+// one pipe step: left `->` rhs. Spans anchor at the RHS CALLEE token (ADR-0113) — the
+// ACall keeps the ti it parsed with, so an arity/type error on the desugared call carets
+// the pipe's RHS, not the subject.
+fn pipe_desugar(left: AE, rhs: AE, pi: i64) -> AE {
+    match rhs {
+        AVar(f, ti) =>
+        if f == "_" { pipe_bad_rhs(pi, ti) }
+        else { ACall(f, push(list(), left), ti) },
+        ACall(f, args, ti) =>
+        // a `@perr:` sentinel (or any reserved-@ marker) from the RHS parse: propagate it
+        // unchanged — the underlying parse error owns the diagnostic.
+        if substr(f, 0, 1) == "@" { rhs }
+        else {
+            let h = pipe_holes(args, 0, 0)
+            if h == 0 { ACall(f, pipe_append(args, 0, push(list(), left)), ti) }
+            else if h == 1 { ACall(f, pipe_fill(args, left, 0, list()), ti) }
+            else { ACall("@perr:${int_to_str(pipe_hole2_sp(args, 0, 0))}:a pipe's call takes at most one `_` hole — `x -> f(a, _)` already places x", list(), ti) }
+        },
+        _ => pipe_bad_rhs(pi, ae_span(rhs))
+    }
+}
+
+fn parse_or(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_and(toks, i, n) { AR(left, j) => parse_or_tail(toks, j, n, left) }
+}
+
+fn parse_or_tail(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
+    if i + 1 < n && get(toks, i) == "punct:|" && get(toks, i + 1) == "punct:|" {
+        match parse_and(toks, i + 2, n) { AR(r, k) => parse_or_tail(toks, k, n, AOr(left, r)) }
+    } else { AR(left, i) }
+}
+
+fn parse_and(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_cmp(toks, i, n) { AR(left, j) => parse_and_tail(toks, j, n, left) }
+}
+
+fn parse_and_tail(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
+    if i + 1 < n && get(toks, i) == "punct:&" && get(toks, i + 1) == "punct:&" {
+        match parse_cmp(toks, i + 2, n) { AR(r, k) => parse_and_tail(toks, k, n, AAnd(left, r)) }
+    } else { AR(left, i) }
+}
+
+// a single (non-associative) comparison; two-token forms (<=, >=, ==) before single (<, >).
+fn parse_cmp(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_add(toks, i, n) { AR(left, j) => parse_cmp_op(toks, j, n, left) }
+}
+
+fn parse_cmp_op(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
+    if i + 1 < n && get(toks, i) == "punct:<" && get(toks, i + 1) == "punct:=" {
+        match parse_add(toks, i + 2, n) { AR(r, k) => AR(ALe(left, r), k) }
+    } else if i + 1 < n && get(toks, i) == "punct:>" && get(toks, i + 1) == "punct:=" {
+        match parse_add(toks, i + 2, n) { AR(r, k) => AR(AGe(left, r), k) }
+    } else if i + 1 < n && get(toks, i) == "punct:=" && get(toks, i + 1) == "punct:=" {
+        match parse_add(toks, i + 2, n) { AR(r, k) => AR(AEq(left, r), k) }
+    }
+    else if i + 1 < n && get(toks, i) == "punct:!" && get(toks, i + 1) == "punct:=" {
+        match parse_add(toks, i + 2, n) { AR(r, k) => AR(ANe(left, r), k) }
+    } else if i < n && get(toks, i) == "punct:<" {
+        match parse_add(toks, i + 1, n) { AR(r, k) => AR(ALt(left, r), k) }
+    } else if i < n && get(toks, i) == "punct:>" {
+        match parse_add(toks, i + 1, n) { AR(r, k) => AR(AGt(left, r), k) }
+    } else { AR(left, i) }
+}
+
+fn parse_add(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_mul(toks, i, n) {
+        AR(left, j) => parse_add_tail(toks, j, n, left)
+    }
+}
+
+fn parse_add_tail(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
+    if i < n && get(toks, i) == "punct:+" {
+        match parse_mul(toks, i + 1, n) { AR(right, j) => parse_add_tail(toks, j, n, AAdd(left, right)) }
+        // the `- >` pair is the PIPE (ADR-0118), never binary minus: decline it here so it
+        // reaches parse_pipe_tail. Binary `a - b` and `a - -1` fire on `-` + anything else.
+    } else if i < n && get(toks, i) == "punct:-" && !(i + 1 < n && get(toks, i + 1) == "punct:>") {
+        match parse_mul(toks, i + 1, n) { AR(right, j) => parse_add_tail(toks, j, n, ASub(left, right)) }
+    } else { AR(left, i) }
+}
+
+fn parse_mul(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_postfix(toks, i, n) {
+        AR(left, j) => parse_mul_tail(toks, j, n, left)
+    }
+}
+
+fn parse_mul_tail(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
+    if i < n && get(toks, i) == "punct:*" {
+        match parse_postfix(toks, i + 1, n) { AR(right, j) => parse_mul_tail(toks, j, n, AMul(left, right)) }
+    } else if i < n && get(toks, i) == "punct:/" {
+        match parse_postfix(toks, i + 1, n) { AR(right, j) => parse_mul_tail(toks, j, n, ADiv(left, right)) }
+    } else if i < n && get(toks, i) == "punct:%" {
+        match parse_postfix(toks, i + 1, n) { AR(right, j) => parse_mul_tail(toks, j, n, AMod(left, right)) }
+    } else { AR(left, i) }
+}
+
+// a factor followed by a chain of `.field` accesses (postfix, binds tightest): `p.x.y`.
+fn parse_postfix(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_factor(toks, i, n) { AR(e, j) => parse_postfix_tail(toks, j, n, e) }
+}
+
+fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
+    // `e[idx]` — array/list indexing (artex-ypp.4.1), desugared to get(e, idx) over the List value
+    // model; chains like `a[i][j]` / `a[i].f` fall out of the postfix recursion.
+    if i < n && get(toks, i) == "punct:[" {
+        match parse_expr(toks, i + 1, n) { AR(idx, j) => parse_postfix_tail(toks, j + 1, n, ACall("get", push(push(list(), e), idx), i)) }
+    }
+    // `e as Type` — a Schema-as-Cast (artex-0tb.14.7). The self-hosted checker treats it as
+    // type-transparent: consume the target type (skip_type handles `Array[..]`) and keep `e`, whose
+    // Dyn/dynamic operand reconciles with the cast target (parity with the host on boundary.ax). The
+    // full runtime Cast/CastFail semantics remain the host's (the honest floor).
+    else if i < n && get(toks, i) == "id:as" {
+        parse_postfix_tail(toks, skip_type(toks, i + 1, n, 0), n, e)
+    }
+    // `a..b` — a RANGE, not a field access (ADR-0116): stop the postfix chain so the range
+    // lands with the caller (the for-header, or parse_expr_guard's positioned error). Before
+    // this, `1..5` silently parsed as AField with a garbage name cut from the `punct:.` token.
+    else if i + 1 < n && get(toks, i) == "punct:." && get(toks, i + 1) == "punct:." { AR(e, i) }
+    else if i + 1 < n && get(toks, i) == "punct:." {
+        if i + 2 < n && get(toks, i + 2) == "punct:(" {
+            // `e.op(args)` — a DIRECTED perform against the capability `e`.
+            match parse_arglist(toks, i + 3, n, list()) {
+                ET(args, j) => parse_postfix_tail(toks, j, n, APerform(e, name_of(get(toks, i + 1)), args))
+            }
+        } else { parse_postfix_tail(toks, i + 2, n, AField(e, name_of(get(toks, i + 1)))) }
+    } else { AR(e, i) }
+}
+
+// parse a comma-separated argument list up to ')'; returns the args + the index past ')'.
+fn parse_arglist(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Et {
+    if i >= n { ET(acc, i) }                        // EOF guard (artex-pve6): don't loop past the end
+    else if get(toks, i) == "punct:)" { ET(acc, i + 1) }
+    else { match parse_expr(toks, i, n) { AR(arg, j) => parse_arglist(toks, skip_comma(toks, j, n), n, push(acc, arg)) } }
+}
+
+// an ARRAY LITERAL `[e0, e1, ..]` (artex-ypp.4.1): desugars left-to-right to `push(..push(list(), e0)
+// .., ek)` over the List value model (ADR-0051), so an Array[i64,N] works in every tier with no new
+// AE node or codegen. `acc` threads the growing push-expression; returns it + the index past ']'.
+fn parse_arr(toks: Dyn, i: i64, n: i64, acc: AE) -> AP {
+    if i >= n { AR(acc, i) }                        // EOF guard (artex-pve6): don't loop past the end
+    else if get(toks, i) == "punct:]" { AR(acc, i + 1) }
+    else { match parse_expr(toks, i, n) { AR(e, j) => parse_arr(toks, skip_comma(toks, j, n), n, ACall("push", push(push(list(), acc), e), i)) } }
+}
+
+fn parse_factor(toks: Dyn, i: i64, n: i64) -> AP {
+    let t = get(toks, i)
+    if is_int_tok(t) { AR(ANum(int_value(t), i), i + 1) }
+    else if is_str_tok(t) { AR(AStr(str_text(t), i), i + 1) }
+    // an interpolated string literal (ADR-0108): desugars right here to the concat chain.
+    else if is_istr_tok(t) { AR(parse_istr(istr_text(t), i), i + 1) }
+    // a float literal desugars to `fval("<text>")` (artex-qqb.1): no new AE node — the builtin
+    // parses the text to a boxed IEEE float (AVData "F64"). Handled in every tier via ACall.
+    else if is_float_tok(t) { AR(ACall("fval", push(list(), AStr(float_text(t), i)), i), i + 1) }
+    else {
+        // unary minus. Applied directly to a FLOAT literal, fold the sign into the literal's text
+        // (artex-28j6): `-1.5` becomes `fval("-1.5")` — a true negative float, not the `0 - e`
+        // int-subtraction desugar (which on a boxed float subtracted a CELL ADDRESS). Everything
+        // else keeps the `0 - e` desugar (binds tighter than * / %); a float-evidence operand
+        // still subtracts IEEE there, via the emit-side @ax_arith_sub dispatch.
+        if t == "punct:-" {
+            if i + 1 < n && is_float_tok(get(toks, i + 1)) {
+                AR(ACall("fval", push(list(), AStr(concat("-", float_text(get(toks, i + 1))), i)), i), i + 2)
+            } else { match parse_factor(toks, i + 1, n) { AR(e, j) => AR(ASub(ANum(0, i), e), j) } }
+        }
+        // prefix `!e` — boolean not (ADR-0106): desugars to `if e { false } else { true }`, the
+        // exact AIf shape the corpus already spelled by hand — no new AE node, and the AIf wrap
+        // keeps the builtin-i64-in-Bool-position i1 coercion (see the wrap note near rw_arr's
+        // AVar case). Operand is parse_postfix, so `!` binds above binary ops and below the
+        // postfix chain: `!has(m, k)`, `!x.f` negate the whole chain; `!x == y` is `(!x) == y`.
+        // The `punct:=` adjacency guard keeps `a != b` for parse_cmp_op's two-token glue.
+        else if t == "punct:!" && (i + 1 >= n || get(toks, i + 1) != "punct:=") {
+            match parse_postfix(toks, i + 1, n) { AR(e, j) => AR(AIf(e, ANum(0, i), ANum(1, i)), j) }
+        }
+        else if t == "id:if" { parse_if(toks, i + 1, n) }
+        else if t == "id:with" { parse_with(toks, i + 1, n) }   // `with H { body }` (effects)
+        else if t == "id:fn" { parse_lambda(toks, i + 1, n) }   // `fn(params) => body` (a lambda)
+        else if t == "id:try" { parse_try(toks, i + 1, n) }     // `try { body } handle E(e) => h`
+        else if t == "punct:{" { parse_block(toks, i, n) }
+        else {
+            // `[e0, e1, ..]` — an array literal (artex-ypp.4.1), desugared to list()/push.
+            // An f32-buffer literal (artex-ypp.4.3) iff the FIRST element is a float literal:
+            // pack the parsed List of boxed floats into a raw f32 buffer via arrf_lit (the
+            // type-blind parse keys on this syntactic signal; int/other elems stay a List).
+            if t == "punct:[" {
+                match parse_arr(toks, i + 1, n, ACall("list", list(), i)) {
+                    AR(lst, j) => if i + 1 < n && is_float_tok(get(toks, i + 1)) { AR(ACall("arrf_lit", push(list(), lst), i), j) } else { AR(lst, j) }
+                }
+            }
+            else if t == "punct:(" {
+                match parse_expr(toks, i + 1, n) { AR(e, j) => AR(e, j + 1) }   // '(' expr ')'
+            } else {
+                // a qualified name `mod::name` resolves to its final segment (the unit is one
+                // flat namespace); qual_end skips the `mod::` prefix.
+                if is_id_tok(t) { let qi = qual_end(toks, i, n)  parse_id_factor(name_of(get(toks, qi)), toks, qi, n) }
+                // `@ann e` — an annotation macro (e.g. `@inbounds { .. }`): transparent to the
+                // self-hosted checker (artex-0tb.14.7). Skip `@` + the annotation name, parse the
+                // annotated expression, so its type is the wrapped expression's (not the ANum(0)
+                // fallback, which made `@inbounds { a + b }` type as Int).
+                else if t == "punct:@" { parse_factor(toks, i + 2, n) }
+                // no factor starts here — the token can't begin an expression (artex-v68u).
+                // The old ANum(0) fallback silently invented a `0`, so `1 +` typechecked as
+                // `1 + 0`. Instead plant a `@perr:<tokidx>:<msg>` call sentinel: it rides the
+                // ordinary ACall node (no new AE variant, so every exhaustive AE match stays
+                // valid) and is caught by the unbound-fn resolver (ub_diff), which surfaces it
+                // as a positioned parse error — the token index maps to file:line:col at the
+                // driver (ADR-0111). Advance past the token so the parse still terminates.
+                else { AR(ACall("@perr:${int_to_str(i)}:${perr_msg(toks, i, n)}", list(), i), i + 1) }
+            }
+        }
+    }
+}
+
+// ─── string interpolation (ADR-0108): `"a ${e} b"` desugars to concat("a ", concat(e, " b")) ──
+// The lexer folds an interpolated literal into ONE `istr:<raw>` token — the raw source between
+// the quotes, escapes UNresolved (cooking there would erase the `\$`-vs-`$` distinction this
+// splitter keys on). Split the raw text into cooked literal segments (scan_string, the lexer's
+// own cooker, so escapes behave identically) and `${..}` holes (interp_hole_end, the lexer's
+// balanced-brace string-aware scan); each hole's text is re-lexed and fed to the ordinary
+// expression parser, and the parts fold rightward into the concat shape the corpus wrote by
+// hand. Every hole lands as a concat ARGUMENT (a lone `"${e}"` wraps as concat("", e)), so
+// typeck's Str-only concat rule enforces v1's no-auto-stringify semantics — `${int_to_str(n)}`
+// is the idiom for ints. Errors ride the `@perr:` call sentinel (artex-v68u): empty `${}`, a
+// nested interpolated string inside a hole (forbidden in v1), trailing tokens after the hole's
+// expression. No new AE node — typeck/eval/emit see only the AStr/ACall("concat") they know.
+
+// `ti` is the OUTER istr token's index (ADR-0111): a hole's error positions at the literal's
+// opening quote — the hole's own sub-stream is a re-lex of raw text with no offsets of its own.
+fn istr_perr(msg: Str, ti: i64) -> AE { ACall("@perr:${int_to_str(ti)}:${msg}", list(), ti) }
+
+fn istr_nested(toks: Dyn, i: i64, n: i64) -> Bool {
+    if i >= n { false } else if is_istr_tok(get(toks, i)) { true } else { istr_nested(toks, i + 1, n) }
+}
+
+// one hole's token stream -> its AE: reject empty/nested, parse, reject trailing tokens.
+fn istr_expr(toks: Dyn, ti: i64) -> AE {
+    let n = len(toks)
+    // NB: the `\$` in these messages is load-bearing — a bare `${` here would make the
+    // compiler's own source interpolate (the meta-circular trap; the fixpoint caught it).
+    if n == 0 { istr_perr("empty interpolation `\${}`", ti) }
+    else if istr_nested(toks, 0, n) { istr_perr("nested interpolated string inside `\${..}` (not allowed)", ti) }
+    else {
+        match parse_expr(toks, 0, n) {
+            // ae_respan: the sub-stream's token indices are meaningless in the outer unit's
+            // stream (they alias its first tokens — the artex-jrq7 mis-anchor), so every span
+            // in the hole's expression respans to the outer istr token `ti`.
+            AR(e, j) => if j < n { istr_perr("unexpected token '${tok_lexeme(get(toks, j))}' in `\${..}`", ti) } else { ae_respan(e, ti) }
+        }
+    }
+}
+
+// split raw[pos..] into ordered parts: AStr segments (cooked) + hole expressions.
+fn istr_parts(raw: Str, pos: i64, n: i64, acc: Dyn, ti: i64) -> Dyn {
+    if pos >= n { acc }
+    else {
+        match scan_string(raw, pos, n, "") {
+            // no unescaped `"` survives in the raw text, so SR means end-of-raw: the last segment.
+            SR(text, j) => if len(text) > 0 { push(acc, AStr(text, ti)) } else { acc },
+            SRI(text, k) => {
+                let a2 = if len(text) > 0 { push(acc, AStr(text, ti)) } else { acc }
+                let close = interp_hole_end(raw, k + 2, n, 1)      // raw[k] is `$`, raw[k+1] is `{`
+                let a3 = push(a2, istr_expr(lex(substr(raw, k + 2, close - (k + 2))), ti))
+                istr_parts(raw, close + 1, n, a3, ti)
+            }
+        }
+    }
+}
+
+// fold the parts rightward: concat(p0, concat(p1, .. pk)) — the hand-written nesting order.
+fn istr_fold(parts: Dyn, i: i64, ti: i64) -> AE {
+    let e = get(parts, i)
+    if i + 1 < len(parts) { ACall("concat", push(push(list(), e), istr_fold(parts, i + 1, ti)), ti) } else { e }
+}
+
+fn parse_istr(raw: Str, ti: i64) -> AE {
+    let parts = istr_parts(raw, 0, len(raw), list(), ti)
+    // a lone hole (`"${e}"`): wrap as concat("", e) so the literal still TYPES as Str —
+    // desugaring to bare `e` would let a non-Str expression masquerade as a string literal.
+    if len(parts) == 1 { ACall("concat", push(push(list(), AStr("", ti)), get(parts, 0)), ti) }
+    else { istr_fold(parts, 0, ti) }
+}
+
+// `try { body } handle E(binder) => hbody`. `i` is at the body's '{'.
+fn parse_try(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_block(toks, i, n) {
+        AR(body, k) =>      // k: 'handle', k+1: E, k+2: '(', k+3: binder, then ')' (an optional
+        // trailing comma may precede it, ADR-0109), '=' '>', hbody.
+        { let c = if get(toks, k + 4) == "punct:," { k + 5 } else { k + 4 }   // c: ')'
+            match parse_expr(toks, c + 3, n) {
+                AR(hbody, m) => AR(ATry(body, push(push(list(), name_of(get(toks, k + 1))), name_of(get(toks, k + 3))), hbody), m)
+            } }
+    }
+}
+
+// `with H { body }`, or the DIRECTED `with c = H { body }` (binds c as a Capability value).
+fn parse_with(toks: Dyn, i: i64, n: i64) -> AP {
+    if i + 1 < n && get(toks, i + 1) == "punct:=" {
+        // c at i, '=' at i+1, H at i+2, block at i+3.
+        match parse_block(toks, i + 3, n) { AR(body, k) => AR(AWithCap(name_of(get(toks, i)), name_of(get(toks, i + 2)), body), k) }
+    } else {
+        match parse_block(toks, i + 1, n) { AR(body, k) => AR(AWith(name_of(get(toks, i)), body), k) }
+    }
+}
+
+// follow a `mod::` qualifier chain from the id at `i` to its final segment's index (`::`
+// lexes as two `punct::` tokens). `other::api` -> the index of `api`.
+pub fn qual_end(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i + 3 < n && get(toks, i + 1) == "punct::" && get(toks, i + 2) == "punct::" && is_id_tok(get(toks, i + 3)) {
+        qual_end(toks, i + 3, n)
+    } else { i }
+}
+
+// `fn ( params ) => body` — a lambda. `i` is at '('; params are typed (types skipped). The
+// captured env makes it a closure at eval time.
+fn parse_lambda(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_params(toks, i + 1, n, list(), list(), list(), list(), list()) {
+        PR(names, extras, j) => match parse_expr(toks, j + 2, n) {   // skip '=' '>'; the body
+            AR(body, k) => AR(ALam(names, body), k)
+        }
+    }
+}
+
+fn parse_call(nm: Str, ni: i64, toks: Dyn, i: i64, n: i64, acc: Dyn) -> AP {
+    if i < n && get(toks, i) == "punct:)" { AR(ACall(nm, acc, ni), i + 1) }
+    else {
+        match parse_expr(toks, i, n) {
+            AR(arg, j) => parse_call(nm, ni, toks, skip_comma(toks, j, n), n, push(acc, arg))
+        }
+    }
+}
+
+// is `break` at token i-1 BARE (no value)? It is when what follows cannot continue an
+// expression the break would carry: a closer, a comma, or end of input.
+fn brk_bare_at(toks: Dyn, i: i64, n: i64) -> Bool {
+    if i >= n { true }
+    else {
+        let t = get(toks, i)
+        t == "punct:}" || t == "punct:," || t == "punct:)"
+    }
+}
+
+// an identifier in factor position: the `match` keyword, an uppercase constructor, or a
+// lowercase variable / call.
+fn parse_id_factor(nm: Str, toks: Dyn, i: i64, n: i64) -> AP {
+    // `true`/`false` literals (ADR-0014) — modeled as 1/0 like every other bool here.
+    if nm == "true" { AR(ANum(1, i), i + 1) }
+    else if nm == "false" { AR(ANum(0, i), i + 1) }
+    else if nm == "match" { parse_match(toks, i + 1, n) }
+    // ─── loop control (ADR-0116) ─────────────────────────────────────────────────
+    // `break` / `continue` parse ANYWHERE an expression can start; the hoist pass rewrites the
+    // markers into loop-scoped aborts (or positioned errors outside a loop / across a lambda).
+    // `break v` PARSES and errors: break-with-value is reserved for the future `loop` form.
+    else if nm == "break" {
+        if brk_bare_at(toks, i + 1, n) { AR(ACall("@brk", list(), i), i + 1) }
+        else {
+            match parse_expr(toks, i + 1, n) {
+                AR(v, j) => AR(ACall("@perr:${int_to_str(i)}:break-with-value is reserved for `loop` — `while`/`for` never yield a value; results flow out through rebound `var`s", list(), i), j)
+            }
+        }
+    }
+    else if nm == "continue" { AR(ACall("@cnt", list(), i), i + 1) }
+    else if nm == "while" || nm == "for" {
+        AR(ACall("@perr:${int_to_str(i)}:a loop is a statement, not an expression — results flow out through the rebound `var`s still in scope after it", list(), i), i + 1)
+    }
+    else if nm == "var" {
+        AR(ACall("@perr:${int_to_str(i)}:`var` declares with `:=` — write `var x := ...` (a statement)", list(), i), i + 1)
+    }
+    else if is_upper(nm) {
+        if i + 1 < n && get(toks, i + 1) == "punct:(" {
+            // NAMED construction `P(x: 3, y: 4)` (ADR-0112): the first argument decides the
+            // mode. `id :` at argument-head position can start no expression today (`::`
+            // qualifiers are TWO colon tokens), so the dispatch is a strict grammar extension.
+            if named_arg_at(toks, i + 2, n) { parse_named(nm, i, toks, i + 2, n, list(), "") }
+            else { parse_ctor(nm, i, toks, i + 2, n, list()) }
+        }
+        else { AR(ACtor(nm, list(), i), i + 1) }
+    } else if i + 1 < n && get(toks, i + 1) == "punct:(" { parse_call(nm, i, toks, i + 2, n, list()) }
+    else { AR(AVar(nm, i), i + 1) }
+}
+
+fn parse_ctor(nm: Str, ni: i64, toks: Dyn, i: i64, n: i64, acc: Dyn) -> AP {
+    if i < n && get(toks, i) == "punct:)" { AR(ACtor(nm, acc, ni), i + 1) }
+    // a named field after a positional first argument (ADR-0112): modes cannot mix — plant the
+    // positioned sentinel as this argument's value (the value still parses, so the walk stays
+    // in sync and terminates; the sentinel gate reports the exact token).
+    else if named_arg_at(toks, i, n) {
+        match parse_expr(toks, i + 2, n) {
+            AR(v, j) => parse_ctor(nm, ni, toks, skip_comma(toks, j, n), n, push(acc, ACall("@perr:${int_to_str(i)}:positional and named fields cannot mix in `${nm}(..)`", list(), i)))
+        }
+    }
+    else {
+        match parse_expr(toks, i, n) {
+            AR(arg, j) => parse_ctor(nm, ni, toks, skip_comma(toks, j, n), n, push(acc, arg))
+        }
+    }
+}
+
+// ─── named struct construction `P(x: 3, y: 4)` (ADR-0112) ──────────────────────────────────
+// does a NAMED field start at token i? `id` + a SINGLE `:` (a `::` qualifier is two colon
+// tokens, so `P(mod::f(), 2)` stays positional). No current expression can start `id :`, so
+// this lookahead can never re-read legal positional code.
+fn named_arg_at(toks: Dyn, i: i64, n: i64) -> Bool {
+    i + 1 < n && is_id_tok(get(toks, i)) && get(toks, i + 1) == "punct::"
+    && !(i + 2 < n && get(toks, i + 2) == "punct::")
+    // `f(x := 1)` is not a named field (ADR-0116): leave it to the expression path, whose
+    // `:=`-is-a-statement guard rejects it with the exact position.
+    && !(i + 2 < n && get(toks, i + 2) == "punct:=")
+}
+
+// the marker tag: "@named:<headtok>:<Tag>:<f1>@<t1>,<f2>@<t2>,.." (accessors in ast.ax).
+fn nlit_mk(nm: Str, hidx: i64, names: Str) -> Str { "@named:${int_to_str(hidx)}:${nm}:${names}" }
+
+// parse `field: value, ..` up to ')'. Values accumulate in WRITTEN order; names + their token
+// indices ride the tag string. The field order is NOT resolved here — the parser has no struct
+// table (forward/cross-module declarations) — named_fix reorders where the ftable is complete.
+fn parse_named(nm: Str, hidx: i64, toks: Dyn, i: i64, n: i64, vals: Dyn, names: Str) -> AP {
+    if i >= n { AR(ACtor(nlit_mk(nm, hidx, names), vals, hidx), i) }        // EOF guard (artex-pve6)
+    else if get(toks, i) == "punct:)" { AR(ACtor(nlit_mk(nm, hidx, names), vals, hidx), i + 1) }
+    else if named_arg_at(toks, i, n) {
+        let entry = "${name_of(get(toks, i))}@${int_to_str(i)}"
+        match parse_expr(toks, i + 2, n) {
+            AR(v, j) => parse_named(nm, hidx, toks, skip_comma(toks, j, n), n, push(vals, v), if len(names) == 0 { entry } else { "${names},${entry}" })
+        }
+    } else {
+        // a positional argument inside a named literal — the mirror of parse_ctor's mix guard.
+        match parse_expr(toks, i, n) {
+            AR(v, j) => parse_named(nm, hidx, toks, skip_comma(toks, j, n), n, push(vals, ACall("@perr:${int_to_str(i)}:positional and named fields cannot mix in `${nm}(..)`", list(), i)), if len(names) == 0 { "?@${int_to_str(i)}" } else { "${names},?@${int_to_str(i)}" })
+        }
+    }
+}
+
+// match scrut { pat => body , ... }
+fn parse_match(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_expr(toks, i, n) {                 // scrutinee
+        AR(scrut, j) => parse_arms(toks, j + 1, n, scrut, list())   // j is '{'
+    }
+}
+
+fn parse_arms(toks: Dyn, i: i64, n: i64, scrut: AE, acc: Dyn) -> AP {
+    // terminate at EOF as well as at '}' (artex-pve6): the arm loop only stopped on its closer,
+    // so a malformed arm that skipped the '}' recursed past the end forever — a stack-overflow
+    // segfault on input like `match x { 1 0 }`. Bailing here leaves the rest unconsumed for the
+    // top-level `parse_tail_err` to reject. Valid matches hit '}' first, so this is inert for them.
+    if i >= n { AR(AMatch(scrut, acc), i) }
+    else if get(toks, i) == "punct:}" { AR(AMatch(scrut, acc), i + 1) }
+    else {
+        match parse_pat(toks, i, n) { PQ(pat, j) => parse_arm_body(toks, j, n, scrut, acc, pat) }
+    }
+}
+
+// after the pattern: an optional `if GUARD`, then `=> body`.
+fn parse_arm_body(toks: Dyn, i: i64, n: i64, scrut: AE, acc: Dyn, pat: APat) -> AP {
+    if i < n && get(toks, i) == "id:if" {
+        match parse_expr(toks, i + 1, n) {         // the guard, parsed up to '=>'
+            AR(guard, j) => parse_arm_tail(toks, j, n, scrut, acc, pat, push(list(), guard))
+        }
+    } else { parse_arm_tail(toks, i, n, scrut, acc, pat, list()) }
+}
+
+fn parse_arm_tail(toks: Dyn, i: i64, n: i64, scrut: AE, acc: Dyn, pat: APat, guards: Dyn) -> AP {
+    // require the `=>` (two `punct:` tokens) before skipping it (artex-pve6). Blindly doing
+    // parse_expr(i + 2) when it was absent skipped real tokens — including the match's '}' —
+    // and drove parse_arms off the end (the segfault above). On a missing '=>' bail with the
+    // arms so far, leaving this arm's tokens unconsumed for parse_tail_err. Inert for valid arms.
+    if i + 1 < n && get(toks, i) == "punct:=" && get(toks, i + 1) == "punct:>" {
+        match parse_expr(toks, i + 2, n) {             // skip '=' '>'; the arm body
+            AR(body, j) => parse_arms(toks, skip_comma(toks, j, n), n, scrut, push(acc, Arm(pat, guards, body)))
+        }
+    } else { AR(AMatch(scrut, acc), i) }
+}
+
+// a pattern is one-or-more primaries joined by `|` (an or-pattern): `A | B | 0`.
+fn parse_pat(toks: Dyn, i: i64, n: i64) -> Pq {
+    match parse_pat_primary(toks, i, n) { PQ(p, j) => parse_pat_or(toks, j, n, push(list(), p)) }
+}
+
+fn parse_pat_or(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
+    if i < n && get(toks, i) == "punct:|" {
+        match parse_pat_primary(toks, i + 1, n) { PQ(p, j) => parse_pat_or(toks, j, n, push(acc, p)) }
+    } else if len(acc) == 1 { PQ(get(acc, 0), i) } else { PQ(POr(acc), i) }
+}
+
+fn parse_pat_primary(toks: Dyn, i: i64, n: i64) -> Pq {
+    let t = get(toks, i)
+    if is_int_tok(t) { PQ(PInt(int_value(t)), i + 1) }   // an int-literal pattern (refutable)
+    else {
+        let nm = name_of(t)
+        if nm == "_" { PQ(PWild, i + 1) }
+        else if is_upper(nm) {
+            if i + 1 < n && get(toks, i + 1) == "punct:(" { parse_subpats(nm, toks, i + 2, n, list()) }
+            else { PQ(PCtor(nm, list()), i + 1) }
+        } else { PQ(PVar(nm), i + 1) }
+    }
+}
+
+fn parse_subpats(tag: Str, toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
+    if i >= n { PQ(PCtor(tag, acc), i) }            // EOF guard (artex-pve6): don't loop past the end
+    else if get(toks, i) == "punct:)" { PQ(PCtor(tag, acc), i + 1) }
+    else {
+        match parse_pat(toks, i, n) { PQ(p, j) => parse_subpats(tag, toks, skip_comma(toks, j, n), n, push(acc, p)) }
+    }
+}
+
+// if cond { then-block } else { else-block } — and `else if` chaining (ADR-0105):
+// after `else`, a bare `if` recurses directly into parse_if instead of requiring a brace
+// block. Pure parse-level desugar to the same nested AIf; the chain's FINAL `else { .. }`
+// stays mandatory because every `if` is an expression.
+fn parse_if(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_expr(toks, i, n) {                 // condition
+        AR(c, j) => match parse_block(toks, j, n) {     // then-block (j is '{')
+            AR(thn, k) => match parse_else(toks, k + 1, n) {   // k is 'else'; k+1 is '{' or 'if'
+                AR(els, m) => AR(AIf(c, thn, els), m)
+            }
+        }
+    }
+}
+
+// the else-arm: a brace block, or `if` → recurse (the else-if chain, ADR-0105).
+fn parse_else(toks: Dyn, i: i64, n: i64) -> AP {
+    if i < n && get(toks, i) == "id:if" { parse_if(toks, i + 1, n) }
+    else { parse_block(toks, i, n) }
+}
+
+// ─── function declarations: fn NAME ( params ) -> Type { block } ────────────────
+// Types are skipped (the dynamic interpreter ignores them); functions go in a table.
+
+// skip a `use` import in any of its module-dialect forms (ADR-0064), returning the index
+// just past it. The path grammar: `use seg(::seg)* (as ALIAS | ::{a, b, ..})?`
+//   use a                 use demos::admit          (path; `::` = two `punct::` tokens)
+//   use a as x            use demos::admit as x     (alias)
+//   use a::{x, y}         use demos::sub::{x, y}    (selector; skips past the matching })
+// Without this, parse_defs stopped inside the import and dropped the rest of the module.
+// `i` is at `id:use`; the walk starts just past the first path segment. (pub: the module
+// resolvers in artex.ax advance over imports with it.)
+pub fn skip_use(toks: Dyn, i: i64, n: i64) -> i64 { skip_use_tail(toks, i + 2, n) }
+
+// `j` is just past a path segment: follow `::seg` chains, then an optional `as ALIAS`
+// tail or a `::{...}` selector ends the import.
+fn skip_use_tail(toks: Dyn, j: i64, n: i64) -> i64 {
+    if j + 1 < n && get(toks, j) == "punct::" && get(toks, j + 1) == "punct::" {
+        if j + 2 < n && get(toks, j + 2) == "punct:{" { skip_braces(toks, j + 2, n, 0) }
+        else { skip_use_tail(toks, j + 3, n) }
+    } else if j + 1 < n && get(toks, j) == "id:as" { j + 2 } else { j }
+}
+
+// a run of consecutive `doc:` tokens starting at i: its end index, and the lines joined "\n".
+fn doc_run_end(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && is_doc_tok(get(toks, i)) { doc_run_end(toks, i + 1, n) } else { i }
+}
+fn doc_join(toks: Dyn, i: i64, j: i64) -> Str {
+    var acc := ""
+    for k in i..j {
+        let sep = if len(acc) > 0 { "\n" } else { "" }
+        acc := "${acc}${sep}${doc_text(get(toks, k))}"
+    }
+    acc
+}
+
+pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
+    // a `///` doc run: join the consecutive doc lines and attach them to the next `fn NAME`
+    // (looking past an optional `pub`) as "@doc:NAME" metadata for `axc doc` (artex-0tb.14.8;
+    // mirrors the host parser's join("\n") attach). Docs before a non-fn decl are dropped,
+    // matching what the host's `ax doc` renders (fns only).
+    if i < n && is_doc_tok(get(toks, i)) {
+        let j = doc_run_end(toks, i, n)
+        let k = if j < n && get(toks, j) == "id:pub" { j + 1 } else { j }
+        let mark = if k + 1 < n && get(toks, k) == "id:fn" && is_id_tok(get(toks, k + 1)) {
+            insert(ftable, concat("@doc:", name_of(get(toks, k + 1))), doc_join(toks, i, j))
+        } else { ftable }
+        parse_defs(toks, j, n, ftable)
+    } else {
+        // a `pub` visibility modifier: RECORD the following declaration's name as public (slot
+        // "@pub:Name") for the self-hosted visibility resolver (artex-jv9.4), then parse the decl
+        // normally. `pub fn/struct/enum NAME` ⇒ NAME is the token two past `pub`. Additive: the
+        // selfhost unit declares no `pub`, so no marker is added and the ftable/fixpoint are unchanged.
+        if i < n && get(toks, i) == "id:pub" {
+            let mark = if i + 2 < n { insert(ftable, concat("@pub:", name_of(get(toks, i + 2))), 1) } else { ftable }
+            parse_defs(toks, i + 1, n, ftable)
+        }
+        else if i < n && get(toks, i) == "id:fn" {
+            parse_defs(toks, parse_def(toks, i, n, ftable), n, ftable)
+        } else {
+            // `enum Name { A, B(T, ..) }` — record the VARIANT NAMES under "@e:Name" so the
+            // visibility resolver mirrors the host's decl_names (variants inherit the enum's
+            // visibility, artex-jv9.8). Constructors are still recognized dynamically by their
+            // uppercase names — the marker is resolver metadata, not evaluation.
+            if i < n && get(toks, i) == "id:enum" {
+                parse_defs(toks, scan_enum(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable), n, ftable)
+            } else {
+                // `struct Name { f: T, .. }` — record the field order/types under "@s:Name" so eval.ax
+                // resolves `p.field` to a positional index and typeck.ax checks construction/access.
+                if i < n && get(toks, i) == "id:struct" {
+                    parse_defs(toks, scan_struct(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable), n, ftable)
+                } else {
+                    // `structure Name { .. }` — a law-bearing algebraic structure (ADR-0072). Record the NAME
+                    // under "@structure:Name" so a trait bound `[T: Name]` can be checked to name a declared
+                    // structure (typeck.ax). The body (operations + laws) is skipped here — the discharge
+                    // MECHANISM lives data-level in laws.ax; this is only the nameable surface for bounds.
+                    if i < n && get(toks, i) == "id:structure" {
+                        insert(ftable, concat("@structure:", name_of(get(toks, i + 1))), 1)
+                        parse_defs(toks, scan_slaws(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable), n, ftable)
+                    } else {
+                        // `instance S[Carrier] { op(params) = expr .. }` — record "@instance:S:Carrier" (value
+                        // [S, Carrier]) so a bounded call can check an instance exists (artex-poup), AND parse the
+                        // op bodies into "@iops:S:Carrier" so the structure's LAWS can be discharged against them at
+                        // check time (artex-g57m). Carrier is the type-NAME after '['.
+                        if i < n && get(toks, i) == "id:instance" {
+                            let sn = name_of(get(toks, i + 1))
+                            let carrier = if i + 3 < n && get(toks, i + 2) == "punct:[" { name_of(get(toks, i + 3)) } else { "" }
+                            insert(ftable, "@instance:${sn}:${carrier}", push(push(list(), sn), carrier))
+                            parse_defs(toks, scan_iops(toks, skip_to_brace(toks, i + 2, n) + 1, n, sn, carrier, list(), ftable), n, ftable)
+                        } else {
+                            // `effect E { op(..) -> T .. }` — record each operation name under "@op:op" so a bare
+                            // `op(..)` call is recognized as an effect PERFORM (eval.ax) against the handler stack.
+                            if i < n && get(toks, i) == "id:effect" {
+                                parse_defs(toks, scan_effect(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), ftable), n, ftable)
+                            } else {
+                                // `handler H for E { op(binders) => body .. }` — record each clause under "@h:H:op" as
+                                // [binders, body] so a perform of `op` while H is installed runs that body (tail-resume).
+                                if i < n && get(toks, i) == "id:handler" {
+                                    parse_defs(toks, scan_handler(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), ftable), n, ftable)
+                                } else {
+                                    // `macro NAME(params) = EXPR` — a user-declared ELABORATION rule (artex-4xc.7 surface).
+                                    // Recorded under "@macro:NAME" as the reified descriptor the open elaborator expands; the
+                                    // fixed kernel re-checks the result. Additive: the selfhost unit declares no `macro`, so no
+                                    // marker is added and the ftable/fixpoint are unchanged (like effect/handler/struct above).
+                                    if i < n && get(toks, i) == "id:macro" {
+                                        parse_defs(toks, parse_macro_def(toks, i, n, ftable), n, ftable)
+                                    } else {
+                                        // a top-level `use NAME` import: artex.ax runs a single source string, so it
+                                        // can't resolve sibling modules — the import is skipped (the imported fns are
+                                        // simply not in the table). Real multi-file resolution is a later step.
+                                        if i + 1 < n && get(toks, i) == "id:use" {
+                                            parse_defs(toks, skip_use(toks, i, n), n, ftable)
+                                        } else { i }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// scan a `structure` body (i just past '{'), extracting each `law NAME: EXPR` into
+// "@slaws:Sname" = [[lawname, equation-AE], ..] (the equation is an AEq the discharge splits at
+// check time). Non-law clauses (bare operation signatures) are skipped — an instance supplies the
+// op BODIES discharge inlines into the laws (artex-g57m, ADR-0072). Returns the index past '}'.
+fn scan_slaws(toks: Dyn, i: i64, n: i64, sname: Str, acc: Dyn, ftable: Dyn) -> i64 {
+    if i >= n || get(toks, i) == "punct:}" { let m = insert(ftable, concat("@slaws:", sname), acc)  i + 1 }
+    else if get(toks, i) == "id:law" {
+        match parse_expr(toks, i + 3, n) {   // i+1: law NAME, i+2: ':', i+3: the equation EXPR
+            AR(eq, k) => scan_slaws(toks, k, n, sname, push(acc, push(push(list(), name_of(get(toks, i + 1))), eq)), ftable)
+        }
+    } else { scan_slaws(toks, i + 1, n, sname, acc, ftable) }
+}
+
+// scan an `instance` body (i just past '{'), extracting each `op(params) = EXPR` into
+// "@iops:Sname:Carrier" = [[opname, [param..], body-AE], ..] (each body is an AE over its own param
+// names). Discharge inlines these into the structure's laws (artex-g57m). Returns index past '}'.
+fn scan_iops(toks: Dyn, i: i64, n: i64, sname: Str, carrier: Str, acc: Dyn, ftable: Dyn) -> i64 {
+    if i >= n || get(toks, i) == "punct:}" { let m = insert(ftable, "@iops:${sname}:${carrier}", acc)  i + 1 }
+    else if is_id_tok(get(toks, i)) && i + 1 < n && get(toks, i + 1) == "punct:(" {
+        match parse_binders(toks, i + 2, n, list()) {
+            ET(params, j) =>
+            match parse_expr(toks, j + 1, n) {   // j: '=', body at j+1
+                AR(body, k) => scan_iops(toks, k, n, sname, carrier, push(acc, push(push(push(list(), name_of(get(toks, i))), params), body)), ftable)
+            }
+        }
+    } else { scan_iops(toks, i + 1, n, sname, carrier, acc, ftable) }
+}
+
+// scan an effect body (i is just past '{') recording each `op(` as "@op:op" -> effect (a
+// marker so eval.ax treats a bare `op(..)` as a perform). A `gr[*]` (multi-shot) op is ALSO
+// recorded under "@m:op" so eval.ax performs it via reified-continuation re-evaluation
+// (ADR-0045). The rest of the signature is erased.
+fn scan_effect(toks: Dyn, i: i64, n: i64, ename: Str, ftable: Dyn) -> i64 {
+    if i < n && get(toks, i) == "punct:}" { i + 1 }
+    else if i + 1 < n && is_id_tok(get(toks, i)) && get(toks, i + 1) == "punct:(" {
+        let m = insert(ftable, concat("@op:", name_of(get(toks, i))), ename)   // op -> its effect (for perform/try dispatch)
+        let m2 = if is_multishot_op(toks, i) { insert(ftable, concat("@m:", name_of(get(toks, i))), "*") } else { ftable }
+        insert(ftable, concat("@oa:", name_of(get(toks, i))), op_arity(toks, i, n))   // op -> arity (try-clause params, D3)
+        let m4 = if op_never(toks, i, n) { insert(ftable, concat("@mz:", name_of(get(toks, i))), "0") } else { ftable }   // `-> Never` ⇒ multiplicity 0 (a Failure); its row membership is a fn's ERROR SURFACE (artex-2czn)
+        scan_effect(toks, i + 1, n, ename, ftable)
+    } else { scan_effect(toks, i + 1, n, ename, ftable) }
+}
+
+// the arity of the op at index `i` (i+1 is '('): 0 if empty, else 1 + the top-level commas in the
+// parameter list (bracket-nested commas, e.g. inside an `Array[T, N]` type, don't count).
+fn op_arity(toks: Dyn, i: i64, n: i64) -> i64 {
+    if get(toks, i + 2) == "punct:)" { 0 } else { 1 + op_commas(toks, i + 2, n, 0, 0) }
+}
+fn op_commas(toks: Dyn, j: i64, n: i64, depth: i64, c: i64) -> i64 {
+    if j < n {
+        let t = get(toks, j)
+        if depth == 0 && t == "punct:)" { c }
+        else {
+            let nd = if t == "punct:[" || t == "punct:(" { depth + 1 } else if t == "punct:]" || t == "punct:)" { depth - 1 } else { depth }
+            // a TRAILING comma (`,` right before the closing `)`, ADR-0109) separates nothing:
+            // counting it would inflate the "@oa:" arity the try-clause lowering trusts.
+            let nc = if depth == 0 && t == "punct:," && !(j + 1 < n && get(toks, j + 1) == "punct:)") { c + 1 } else { c }
+            op_commas(toks, j + 1, n, nd, nc)
+        }
+    } else { c }
+}
+
+// is the op at index `i` declared multi-shot? It is iff preceded by `gr [ * ]` — and `*`
+// directly before `]` is unique to `gr[*]` (gr[0]/gr[1] put a digit there). Returns false
+// for omitted/ghost/aff/lin (all one-shot-or-fewer).
+fn is_multishot_op(toks: Dyn, i: i64) -> Bool {
+    if i >= 2 { get(toks, i - 1) == "punct:]" && get(toks, i - 2) == "punct:*" } else { false }
+}
+
+// does the op at `i` (i+1 = '(') declare resume-type `Never`? `op(params) -> Never` forces
+// multiplicity 0 (a Failure — CONTEXT.md): membership of such an op in a fn's declared row is that
+// fn's ERROR SURFACE (the row filtered to mult-0). Recorded under "@mz:op" (artex-2czn).
+fn op_never(toks: Dyn, i: i64, n: i64) -> Bool {
+    let c = op_close(toks, i + 1, n, 0)
+    c + 3 < n && get(toks, c + 1) == "punct:-" && get(toks, c + 2) == "punct:>" && name_of(get(toks, c + 3)) == "Never"
+}
+// the index of the ')' matching the '(' at j (called at depth 0 → the paren at j takes it to 1).
+fn op_close(toks: Dyn, j: i64, n: i64, depth: i64) -> i64 {
+    if j >= n { j }
+    else { let t = get(toks, j)
+        if t == "punct:(" { op_close(toks, j + 1, n, depth + 1) }
+        else if t == "punct:)" { if depth == 1 { j } else { op_close(toks, j + 1, n, depth - 1) } }
+        else { op_close(toks, j + 1, n, depth) } }
+}
+
+// scan a handler body (i is just past '{') recording each clause `op(binders) => body` under
+// "@h:<hname>:<op>" -> [binders, body-AE].
+fn scan_handler(toks: Dyn, i: i64, n: i64, hname: Str, ftable: Dyn) -> i64 {
+    if i < n && get(toks, i) == "punct:}" { i + 1 }
+    // a comma may separate clauses or trail the last one (ADR-0109): skip it here, at the
+    // clause boundary — without this it was read as an OP NAME, deranging the next clause
+    // (between clauses) or recursing past `}` to a stack-overflow SIGSEGV (before it).
+    else if i < n && get(toks, i) == "punct:," { scan_handler(toks, i + 1, n, hname, ftable) }
+    else {
+        let op = name_of(get(toks, i))          // i: op name, i+1: '('
+        match parse_binders(toks, i + 2, n, list()) {
+            ET(binders, j) =>                    // j: index past ')'; j,j+1: '=' '>'; body at j+2
+            match parse_expr(toks, j + 2, n) {
+                AR(body, k) => {
+                    // the iteration hoist runs on clause bodies too (ADR-0116) — a loop in a
+                    // handler clause hoists like one in a fn body (marker-free bodies pass through).
+                    insert(ftable, "@h:${hname}:${op}", push(push(list(), binders), hoist_body("${hname}$${op}", binders, body, ftable)))
+                    scan_handler(toks, k, n, hname, ftable)
+                }
+            }
+        }
+    }
+}
+
+// clause binder names until ')'.
+fn parse_binders(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Et {
+    if i < n && get(toks, i) == "punct:)" { ET(acc, i + 1) }
+    else { parse_binders(toks, skip_comma(toks, i + 1, n), n, push(acc, name_of(get(toks, i)))) }
+}
+
+// parse `macro NAME(params) = EXPR` (i: 'macro', i+1: NAME, i+2: '(') into the reified rule
+// descriptor ["macro", NAME, params, template, "elaboration", NAME] stored under "@macro:NAME".
+// The template is an ordinary AE with AVar(param) placeholders; the open elaborator (apply_rules)
+// splices call args in, and the fixed kernel re-checks the result. Returns the next-decl index.
+fn parse_macro_def(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
+    let name = name_of(get(toks, i + 1))
+    match parse_binders(toks, i + 3, n, list()) {       // i+2: '(', i+3: first param; j: past ')'
+        ET(params, j) =>
+        match parse_expr(toks, j + 1, n) {          // j: '=', template at j+1; k: next decl
+            AR(template, k) => {
+                let desc = push(push(push(push(push(push(list(), "macro"), name), params), template), "elaboration"), name)
+                insert(ftable, concat("@macro:", name), desc)
+                k
+            }
+        }
+    }
+}
+
+// collect every source-declared macro rule (the "@macro:" keys) onto `seed` — the active rule set
+// the open elaborator runs. `seed` lets an embedder prepend its own rules (e.g. artex.ax::elab_rules).
+fn collect_macros(names: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 7) == "@macro:" { collect_macros(names, ftable, i + 1, push(acc, get(ftable, k))) }
+        else { collect_macros(names, ftable, i + 1, acc) }
+    } else { acc }
+}
+pub fn macros_of(ftable: Dyn, seed: Dyn) -> Dyn { collect_macros(keys(ftable), ftable, 0, seed) }
+
+// ─── the READER: user-defined infix NOTATION, a token-level surface hack (artex-4xc.2, ADR-0063 R1) ──
+// Rung-1 hackability: add notation WITHOUT changing meaning. `notation OP = FN` (all identifiers)
+// declares the word OP as an infix operator that desugars to a call of FN, so `x OP y` READS as
+// `FN(x, y)`. Implemented as a token->token pass BEFORE the recursive-descent parser (no grammar
+// change): strip the decls into a registry, then rewrite each `atom OP atom`. IDENTITY when no
+// `notation` is declared (the self-hosted unit) — the tokens, bytecode, and fixpoint are unchanged.
+// Scope (documented limits, follow-ups toward 4xc.3): operands are single ATOMS (id/int/str/float);
+// one infix use per expression (chained `a OP b OP c` fails loudly as a bare id in operator position
+// — compose with `let`); fixed precedence (the call binds as written). A word used in operator
+// position is infix; the same word followed by `(` is an ordinary call — disambiguated by position.
+
+// strip `notation OP = FN` decls (4 tokens: id:notation id:OP punct:= id:FN) into `reg`, copying
+// every other token to `out`. Returns `out` (the decl-free stream); `reg` is filled by side effect.
+fn strip_notations(toks: Dyn, i: i64, n: i64, reg: Dyn, out: Dyn) -> Dyn {
+    if i < n {
+        if i + 3 < n && get(toks, i) == "id:notation" {
+            insert(reg, name_of(get(toks, i + 1)), name_of(get(toks, i + 3)))
+            strip_notations(toks, i + 4, n, reg, out)
+        } else { strip_notations(toks, i + 1, n, reg, push(out, get(toks, i))) }
+    } else { out }
+}
+// an ATOM token — a valid single-token operand for an infix notation.
+fn is_atom_tok(t: Str) -> Bool { is_int_tok(t) || is_str_tok(t) || is_float_tok(t) || is_id_tok(t) }
+// is token `t` a registered infix operator word?
+fn is_notation(t: Str, reg: Dyn) -> Bool { if is_id_tok(t) { if has(reg, name_of(t)) { true } else { false } } else { false } }
+// rewrite `atom OP atom` -> `FN ( atom , atom )` left-to-right; copy every other token verbatim.
+fn read_rewrite(toks: Dyn, reg: Dyn, i: i64, n: i64, out: Dyn) -> Dyn {
+    if i < n {
+        if i + 2 < n && is_atom_tok(get(toks, i)) && is_notation(get(toks, i + 1), reg) && is_atom_tok(get(toks, i + 2)) {
+            push(out, concat("id:", get(reg, name_of(get(toks, i + 1)))))
+            let b = push(out, "punct:(")
+            push(out, get(toks, i))
+            push(out, "punct:,")
+            push(out, get(toks, i + 2))
+            push(out, "punct:)")
+            read_rewrite(toks, reg, i + 3, n, out)
+        } else { read_rewrite(toks, reg, i + 1, n, push(out, get(toks, i))) }
+    } else { out }
+}
+// the reader entry: strip notation decls, then (only if any were declared) rewrite infix uses. When
+// no `notation` is present, returns the decl-free copy unchanged — the fixpoint anchor.
+pub fn read(toks: Dyn) -> Dyn {
+    let reg = dict()
+    let stripped = strip_notations(toks, 0, len(toks), reg, list())
+    if len(keys(reg)) > 0 { read_rewrite(stripped, reg, 0, len(stripped), list()) } else { stripped }
+}
+
+// scan a struct body (i is just past '{') into "@s:<name>" -> [[field, type-name], ..]; the
+// positional order lets eval.ax map `p.field` to an index and typeck.ax type the access.
+// collect an enum body's VARIANT NAMES: `V` or `V(payload types)`, comma-separated; records
+// "@e:Name" -> [variant..] at the closing brace and returns the index past it (artex-jv9.8).
+fn skip_payload(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && get(toks, i) == "punct:(" { skip_payload_go(toks, i + 1, n) } else { i }
+}
+fn skip_payload_go(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i >= n { i } else if get(toks, i) == "punct:)" { i + 1 } else { skip_payload_go(toks, i + 1, n) }
+}
+fn scan_enum(toks: Dyn, i: i64, n: i64, ename: Str, acc: Dyn, ftable: Dyn) -> i64 {
+    if i >= n { i }
+    else if get(toks, i) == "punct:}" {
+        insert(ftable, concat("@e:", ename), acc)
+        i + 1
+    } else if is_doc_tok(get(toks, i)) {
+        // a `///` between variants is a comment, not a variant (artex-0tb.14.8 fallout —
+        // recording it would corrupt the "@e:" visibility metadata).
+        scan_enum(toks, i + 1, n, ename, acc, ftable)
+    } else {
+        let vname = name_of(get(toks, i))
+        scan_enum(toks, skip_comma(toks, skip_payload(toks, i + 1, n), n), n, ename, push(acc, vname), ftable)
+    }
+}
+
+fn scan_struct(toks: Dyn, i: i64, n: i64, sname: Str, acc: Dyn, ftable: Dyn) -> i64 {
+    if i < n && get(toks, i) == "punct:}" {
+        insert(ftable, concat("@s:", sname), acc)
+        i + 1
+    } else if i < n && is_doc_tok(get(toks, i)) {
+        // a `///` inside a struct body is a comment, not a field — consuming it would
+        // silently shift every later field's positional index (artex-0tb.14.8 fallout).
+        scan_struct(toks, i + 1, n, sname, acc, ftable)
+    } else {
+        let fname = name_of(get(toks, i))                       // i: field name, i+1: ':', i+2: type head
+        let ftype = type_name_at(toks, i + 2, n)
+        let j = skip_type(toks, i + 2, n, 0)
+        scan_struct(toks, skip_comma(toks, j, n), n, sname, push(acc, push(push(list(), fname), ftype)), ftable)
+    }
+}
+
+// skip a balanced `{ .. }` starting at the '{' at index i; return the index past '}'.
+fn skip_braces(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
+    if i >= n { i }
+    else {
+        let t = get(toks, i)
+        if t == "punct:{" { skip_braces(toks, i + 1, n, depth + 1) }
+        else if t == "punct:}" {
+            if depth == 1 { i + 1 } else { skip_braces(toks, i + 1, n, depth - 1) }
+        } else { skip_braces(toks, i + 1, n, depth) }
+    }
+}
+
+fn parse_def(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
+    // i: 'fn', i+1: NAME, then the params' '(' — past an optional `[T, ..]` generic header.
+    // The type-param NAMES are captured (record slot 7) so typeck.ax can INFER a type-param's
+    // binding from the concrete arguments and require it consistent (artex-jv9.7); an erased
+    // (un-inferable) type-param still maps to the permissive TyAny. Params start at that '('.
+    let tparams = type_params_at(toks, i + 2, n)
+    let tbounds = type_param_bounds_at(toks, i + 2, n)
+    // record any trait bounds under "@bounds:NAME" -> [[param, bound], ..] (SPARSE: only a bounded
+    // fn gets a key, so the bound-free selfhost unit adds nothing and the fixpoint is unchanged).
+    let bmark = if has_any_bound(tbounds, 0) { insert(ftable, concat("@bounds:", name_of(get(toks, i + 1))), pack_bounds(tparams, tbounds, 0, list())) } else { ftable }
+    let lp = skip_to_paren(toks, i + 2, n)
+    // `i + 1` is the fn's NAME token — carried to record slot 8 (ADR-0113), the anchor for
+    // fn-level diagnostics (return-mismatch fallback, row/bounds wraps). An additive SLOT, not
+    // an ftable key: map lookups are linear scans, so a per-fn key would tax every has(ftable, ..)
+    // in the compiler (measured ~+45% on the self-compile). Bundled with tparams to keep arity.
+    match parse_params(toks, lp + 1, n, list(), list(), list(), list(), list()) {
+        PR(names, extras, j) => parse_def_body(toks, j, n, ftable, name_of(get(toks, i + 1)), names, extras, push(push(list(), tparams), i + 1))
+    }
+}
+
+// the type-param names of a `[T, U, ..]` or `[T: Bound, ..]` header at index i (the token after
+// the fn NAME), or []. A `: Bound` is SKIPPED here so the name list stays clean; bounds are
+// collected in an aligned parallel list by type_param_bounds_at (artex-d43o, ADR-0072).
+fn type_params_at(toks: Dyn, i: i64, n: i64) -> Dyn {
+    if i < n && get(toks, i) == "punct:[" { collect_tparams(toks, i + 1, n, list()) } else { list() }
+}
+fn collect_tparams(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i >= n || get(toks, i) == "punct:]" { acc }
+    else if get(toks, i) == "punct:," { collect_tparams(toks, i + 1, n, acc) }
+    else if get(toks, i) == "punct::" { collect_tparams(toks, i + 2, n, acc) }   // skip `: Bound`
+    else { collect_tparams(toks, i + 1, n, push(acc, name_of(get(toks, i)))) }
+}
+
+// the trait BOUND on each type param, aligned 1:1 with type_params_at ("" = unbounded). A bound is
+// the identifier after a `:` in the header — `[T: Ord, U]` -> ["Ord", ""] (artex-d43o).
+fn type_param_bounds_at(toks: Dyn, i: i64, n: i64) -> Dyn {
+    if i < n && get(toks, i) == "punct:[" { collect_bounds(toks, i + 1, n, list()) } else { list() }
+}
+fn collect_bounds(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i >= n || get(toks, i) == "punct:]" { acc }
+    else if get(toks, i) == "punct:," { collect_bounds(toks, i + 1, n, acc) }
+    else if i + 1 < n && get(toks, i + 1) == "punct::" { collect_bounds(toks, i + 3, n, push(acc, name_of(get(toks, i + 2)))) }
+    else { collect_bounds(toks, i + 1, n, push(acc, "")) }
+}
+// pack the parallel (names, bounds) into [[param, bound], ..] for the BOUNDED params only.
+fn pack_bounds(tparams: Dyn, tbounds: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i >= len(tbounds) { acc }
+    else if len(get(tbounds, i)) > 0 { pack_bounds(tparams, tbounds, i + 1, push(acc, push(push(list(), get(tparams, i)), get(tbounds, i)))) }
+    else { pack_bounds(tparams, tbounds, i + 1, acc) }
+}
+fn has_any_bound(tbounds: Dyn, i: i64) -> Bool {
+    if i >= len(tbounds) { false } else if len(get(tbounds, i)) > 0 { true } else { has_any_bound(tbounds, i + 1) }
+}
+
+// the index of the first '(' at or after i (the params open, past an optional generic header).
+fn skip_to_paren(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i >= n { i } else if get(toks, i) == "punct:(" { i } else { skip_to_paren(toks, i + 1, n) }
+}
+
+fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn, extras: Dyn, tp: Dyn) -> i64 {
+    // skip an optional `-> Type [where PRED]` up to the body's '{', capturing the return
+    // refinement (if any) as an AE for verify.ax, and the return TYPE-name for typeck.ax.
+    // extras = [param-refinements, param-type-names, param-grades].
+    let brace = skip_to_brace(toks, i, n)
+    let rref = ret_ref(toks, i, brace, n)
+    let sig = push(push(push(list(), get(extras, 1)), ret_type_name(toks, i, n)), get(extras, 2))   // [ptypes, rettype, pgrades]
+    // record an optional `-> T performs op, op` effect-row declaration under "@row:NAME" (SPARSE,
+    // like @bounds: — only a fn with a `performs` clause gets a key, so the row-free selfhost unit
+    // adds nothing and the bootstrap fixpoint is unchanged). typeck.ax infers the body's row and
+    // checks it against this declaration (artex-2czn, effect-row typing). NATIVE-ONLY (ADR-0071).
+    let rowmark = if has_performs(toks, i, brace) { insert(ftable, concat("@row:", name), collect_row(toks, performs_idx(toks, i, brace) + 1, brace, list())) } else { ftable }
+    // per-op FAILURE PRECONDITIONS `performs raise where P` (ADR-0096): `@fpre:NAME` -> [[op, predAE], ..].
+    // SPARSE + native-only — a fn with no `performs .. where` gets no key, so the selfhost unit and the
+    // bootstrap fixpoint are unchanged. verify.ax reads @fpre to prove each raise site's path implies P.
+    let fpre = if has_performs(toks, i, brace) { collect_fpre(toks, performs_idx(toks, i, brace) + 1, brace, "", list()) } else { list() }
+    let fpmark = if len(fpre) > 0 { insert(ftable, concat("@fpre:", name), fpre) } else { ftable }
+    // record an optional DEFECT grade (artex-fa6.4, ADR-0044/0005): `defect k` is the ε this fn
+    // CONTRIBUTES (@defect:NAME); `defect <= k` is a BOUND its body must accumulate under
+    // (@dbound:NAME). Both SPARSE + native-only — the defect-free selfhost unit adds no key and the
+    // fixpoint is unchanged. grade.ax composes the [0,∞] quantale and checks the bound (no SMT).
+    let dj = defect_idx(toks, i, brace)
+    let dmark = if dj < brace { if defect_is_bound(toks, dj) { insert(ftable, concat("@dbound:", name), defect_num(toks, dj)) } else { insert(ftable, concat("@defect:", name), defect_num(toks, dj)) } } else { ftable }
+    // record ROW-POLYMORPHIC params (rh1a slice b): "@prow:NAME" -> [[param_index, row_var], ..] for
+    // each function-typed param carrying a `performs E` row (extras[3] = per-param frows, aligned with
+    // names). SPARSE + native-only — a fn with no row-variable param gets no key, so the selfhost unit
+    // adds nothing and the fixpoint is unchanged. typeck.ax reads @prow: to check the body against the
+    // row variable and to INSTANTIATE it at call sites.
+    let prow = prow_pairs(get(extras, 3), 0, list())
+    let pmark = if len(prow) > 0 { insert(ftable, concat("@prow:", name), prow) } else { ftable }
+    // opt-in STRICT param rows (ADR-0093): `f: (..) -> T performs <= op` is a HARD subset contract on
+    // f's argument — a deliberate cliff, unlike the gradual @row:/@prow rows. SPARSE + native-only: no
+    // `performs <=` in the selfhost unit, so no @pstrict key and the fixpoint is unchanged.
+    let pstrict = pstrict_pairs(get(extras, 3), 0, list())
+    let smark = if len(pstrict) > 0 { insert(ftable, concat("@pstrict:", name), pstrict) } else { ftable }
+    match parse_block(toks, brace, n) {
+        AR(body, k) => finish_def(ftable, name, names, body, get(extras, 0), rref, sig, tp, k)
+    }
+}
+// pack the per-param row-variable list (frows) into [[index, rowvar], ..] for the row-poly params only.
+fn prow_pairs(frows: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i >= len(frows) { acc }
+    else { let fr = get(frows, i)
+        if len(fr) > 0 && substr(fr, 0, 1) != "!" { prow_pairs(frows, i + 1, push(acc, push(push(list(), i), fr))) }
+        else { prow_pairs(frows, i + 1, acc) } }
+}
+// pack the per-param STRICT rows (the frow entries the "!" sentinel marks, from `performs <=`) into
+// [[index, [op,..]], ..] — the opt-in hard-contract params (ADR-0093). "!a,b" -> [a,b]; "!" -> []
+// (pure-only). SPARSE + native-only: no `performs <=` in the selfhost unit, so no key, fixpoint-neutral.
+fn pstrict_pairs(frows: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i >= len(frows) { acc }
+    else { let fr = get(frows, i)
+        if len(fr) > 0 && substr(fr, 0, 1) == "!" { pstrict_pairs(frows, i + 1, push(acc, push(push(list(), i), split_csv(substr(fr, 1, len(fr) - 1), 0, "", list())))) }
+        else { pstrict_pairs(frows, i + 1, acc) } }
+}
+// split a comma-joined op string into a list of ops; "" -> [].
+fn split_csv(s: Str, i: i64, cur: Str, acc: Dyn) -> Dyn {
+    if i >= len(s) { if len(cur) > 0 { push(acc, cur) } else { acc } }
+    else if substr(s, i, 1) == "," { split_csv(s, i + 1, "", push(acc, cur)) }
+    else { split_csv(s, i + 1, concat(cur, substr(s, i, 1)), acc) }
+}
+
+// the function record carried in the ftable:
+//   [names, body, param-refinements, return-refinement, param-type-names, return-type-name,
+//    param-grades, type-params, name-token-index].
+// emit.ax/eval.ax read only [0]/[1]; verify.ax reads [2]/[3]; typeck.ax reads [4]/[5]/[7] and
+// the [8] diagnostic anchor (ADR-0113); grade.ax reads [0]/[1]/[6]. Every slot is ADDITIVE, so
+// the emitted bytecode — and the bootstrap fixpoint — are unchanged. `tp` bundles
+// [type-params, name-token-index] (parse_def keeps its arity).
+fn finish_def(ftable: Dyn, name: Str, names: Dyn, body: AE, prefs: Dyn, rref: Dyn, sig: Dyn, tp: Dyn, k: i64) -> i64 {
+    // the ITERATION HOIST (ADR-0116) rewrites var/:=/loop markers before the record lands;
+    // marker-free bodies (the whole selfhost unit) pass through untouched — fixpoint-neutral.
+    let body2 = hoist_body(name, names, body, ftable)
+    let rec = push(push(push(push(push(push(push(push(push(list(), names), body2), prefs), rref), get(sig, 0)), get(sig, 1)), get(sig, 2)), get(tp, 0)), get(tp, 1))
+    insert(ftable, name, rec)
+    k
+}
+
+// ─── the ITERATION HOIST PASS (ADR-0116): var/:= rebindables + statement loops ─────────────
+// Runs at parse time (finish_def / scan_handler), so EVERY parse_defs consumer — typeck, grade,
+// verify, eval, emit, llvm — sees only pre-existing AST nodes. The parse-only marker encoding:
+//   ALet(x, ACall("@vd", [v]), rest)          `var x := v`  (x becomes REBINDABLE in rest)
+//   ALet($as$k, ACall("@as:x", [v]), rest)    `x := v`      (rebind statement)
+//   ALet($lw$k, ACtor("@whl", [cond, body(, inv)]), rest)   `while cond [where inv] { body }`
+//   ALet($lf$k, ACtor("@for:x:0|1", [lo, hi, body]), rest)  `for x in lo..(=)hi { body }`
+//   ALet($lf$k, ACtor("@forl:x", [xs, body]), rest)         `for x in xs { body }`
+//   ACall("@brk"/"@cnt", [])                  `break` / `continue` (any expression position)
+// The rewrite (rung 0 semantics, SSA account):
+//   * a rebind becomes a SHADOWING LET — the rest of the chain nests inside it;
+//   * an if/match/block STATEMENT that assigns vars is φ-threaded: each arm yields the
+//     carrier [value, a1..ak] and the join rebinds (allocation only where := crosses arms).
+//     SCALAR φ (artex-w4qi): k==1 with a DEAD statement value (hz_dead — `$stmt$`/`$ld$`/
+//     `$pd$` binders never read) drops the carrier: arms yield the var's new value directly;
+//   * each loop hoists to a REAL ftable helper fn `$loop$<fn>$<k>` — params = state set S
+//     (assigned vars) + free locals, per-iteration tail SELF-call, ONE carrier at exit, the
+//     join rebinds the surface vars. SCALAR loop (artex-w4qi): m==1 returns the state VALUE
+//     (break-exit extracts slot 0 of the flag carrier); the join binds the surface var
+//     directly. Markers for verify: "@loopsc:" = scalar convention, "@loopbc:" = has
+//     break/continue (post-loop `inv ∧ ¬cond` hyps are unsound there and suppressed).
+//     break/continue lower through the effect-abort machinery:
+//     a per-loop mult-0 op `$lx$<fn>$<k>` performed with [state.., flag] (flag 1 = break),
+//     handled by a try INSIDE the helper (native: the compile-away lexical br — ll_try's
+//     "$"-effect gate; interpreter: the $abort signal) — the self-call stays OUTSIDE the try,
+//     so both tiers keep O(1) stacks. Loops that use neither pay no per-iteration carrier.
+// Every check error here rides the positioned `@perr:` call sentinel (artex-v68u lineage).
+
+fn hz_is_loop_tag(t: Str) -> Bool { t == "@whl" || substr(t, 0, 5) == "@for:" || substr(t, 0, 6) == "@forl:" }
+fn hz_is_as(f: Str) -> Bool { substr(f, 0, 4) == "@as:" }
+fn hz_as_target(f: Str) -> Str { substr(f, 4, len(f) - 4) }
+fn hz_uid(hc: Dyn) -> Str { push(hc, "")  int_to_str(len(hc)) }
+fn hz_perr(sp: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(sp)}:${msg}", list(), sp) }
+fn hz_reps(k: i64, s: Str, acc: Dyn) -> Dyn { if k > 0 { hz_reps(k - 1, s, push(acc, s)) } else { acc } }
+fn hz_cat(a: Dyn, b: Dyn, i: i64) -> Dyn { if i < len(b) { hz_cat(push(a, get(b, i)), b, i + 1) } else { a } }
+
+// does this body contain any iteration marker? The fixpoint gate: marker-free bodies skip the
+// pass entirely and keep their exact AE (the selfhost unit compiles byte-identically).
+fn hz_any_list(xs: Dyn, i: i64) -> Bool {
+    if i < len(xs) { if hz_any(get(xs, i)) { true } else { hz_any_list(xs, i + 1) } } else { false }
+}
+fn hz_any_arms(arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => if hz_any_list(g, 0) { true } else if hz_any(b) { true } else { hz_any_arms(arms, i + 1) } }
+    } else { false }
+}
+fn hz_any2(a: AE, b: AE) -> Bool { if hz_any(a) { true } else { hz_any(b) } }
+pub fn hz_any(e: AE) -> Bool {
+    match e {
+        ANum(v, sp) => false,
+        AStr(s, sp) => false,
+        AVar(x, sp) => false,
+        AAdd(a, b) => hz_any2(a, b),
+        ASub(a, b) => hz_any2(a, b),
+        AMul(a, b) => hz_any2(a, b),
+        ADiv(a, b) => hz_any2(a, b),
+        AMod(a, b) => hz_any2(a, b),
+        ALt(a, b) => hz_any2(a, b),
+        AGt(a, b) => hz_any2(a, b),
+        ALe(a, b) => hz_any2(a, b),
+        AGe(a, b) => hz_any2(a, b),
+        AEq(a, b) => hz_any2(a, b),
+        ANe(a, b) => hz_any2(a, b),
+        AAnd(a, b) => hz_any2(a, b),
+        AOr(a, b) => hz_any2(a, b),
+        ALet(x, v, b) => hz_any2(v, b),
+        AIf(c, t, el) => if hz_any(c) { true } else { hz_any2(t, el) },
+        ACall(f, args, sp) => if f == "@vd" || f == "@brk" || f == "@cnt" || hz_is_as(f) { true } else { hz_any_list(args, 0) },
+        ACtor(t, args, sp) => if hz_is_loop_tag(t) { true } else { hz_any_list(args, 0) },
+        AMatch(s, arms) => if hz_any(s) { true } else { hz_any_arms(arms, 0) },
+        AField(b, f) => hz_any(b),
+        AWith(h, b) => hz_any(b),
+        ALam(p, b) => hz_any(b),
+        ATry(b, m, h) => hz_any2(b, h),
+        AWithCap(c, h, b) => hz_any(b),
+        APerform(cx, o, ar) => if hz_any(cx) { true } else { hz_any_list(ar, 0) },
+    }
+}
+
+// ASSIGNED-name scan: every `@as:y` target in `e`, EXCLUDING targets shadowed by a `var y`
+// re-declaration on the path (a genuine inner shadow is its own state). `sh` = shadowed set.
+fn hz_asn_list(xs: Dyn, i: i64, sh: Dyn, acc: Dyn) -> i64 {
+    if i < len(xs) { let c = hz_asn(get(xs, i), sh, acc)  hz_asn_list(xs, i + 1, sh, acc) } else { 0 }
+}
+fn hz_asn_arms(arms: Dyn, i: i64, sh: Dyn, acc: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => { hz_asn_list(g, 0, sh, acc)  hz_asn(b, sh, acc)  hz_asn_arms(arms, i + 1, sh, acc) } }
+    } else { 0 }
+}
+fn hz_asn2(a: AE, b: AE, sh: Dyn, acc: Dyn) -> i64 { let c = hz_asn(a, sh, acc)  hz_asn(b, sh, acc) }
+fn hz_asn(e: AE, sh: Dyn, acc: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) =>
+        match v {
+            ACall(f, a, sp) =>
+            if f == "@vd" { let c = hz_asn_list(a, 0, sh, acc)  hz_asn(b, insert(dict_copy(sh), x, 1), acc) }
+            else if hz_is_as(f) {
+                let y = hz_as_target(f)
+                let u = if has(sh, y) { 0 } else { let w = insert(acc, y, 1)  0 }
+                let c = hz_asn_list(a, 0, sh, acc)
+                hz_asn(b, sh, acc)
+            }
+            else { hz_asn2(v, b, sh, acc) },
+            _ => hz_asn2(v, b, sh, acc),
+        },
+        AAdd(a, b) => hz_asn2(a, b, sh, acc),
+        ASub(a, b) => hz_asn2(a, b, sh, acc),
+        AMul(a, b) => hz_asn2(a, b, sh, acc),
+        ADiv(a, b) => hz_asn2(a, b, sh, acc),
+        AMod(a, b) => hz_asn2(a, b, sh, acc),
+        ALt(a, b) => hz_asn2(a, b, sh, acc),
+        AGt(a, b) => hz_asn2(a, b, sh, acc),
+        ALe(a, b) => hz_asn2(a, b, sh, acc),
+        AGe(a, b) => hz_asn2(a, b, sh, acc),
+        AEq(a, b) => hz_asn2(a, b, sh, acc),
+        ANe(a, b) => hz_asn2(a, b, sh, acc),
+        AAnd(a, b) => hz_asn2(a, b, sh, acc),
+        AOr(a, b) => hz_asn2(a, b, sh, acc),
+        AIf(c, t, el) => { let x1 = hz_asn(c, sh, acc)  hz_asn2(t, el, sh, acc) },
+        ACall(f, args, sp) => {
+            let u = if hz_is_as(f) { if has(sh, hz_as_target(f)) { 0 } else { let w = insert(acc, hz_as_target(f), 1)  0 } } else { 0 }
+            hz_asn_list(args, 0, sh, acc)
+        },
+        ACtor(t, args, sp) => hz_asn_list(args, 0, sh, acc),
+        AMatch(s, arms) => { let c = hz_asn(s, sh, acc)  hz_asn_arms(arms, 0, sh, acc) },
+        AField(b, f) => hz_asn(b, sh, acc),
+        AWith(h, b) => hz_asn(b, sh, acc),
+        ALam(p, b) => hz_asn(b, sh, acc),
+        ATry(b, m, h) => hz_asn2(b, h, sh, acc),
+        AWithCap(c, h, b) => hz_asn(b, sh, acc),
+        APerform(cx, o, ar) => { let c = hz_asn(cx, sh, acc)  hz_asn_list(ar, 0, sh, acc) },
+        _ => 0,
+    }
+}
+
+// break/continue presence, NOT descending into a nested loop marker's body (those belong to
+// the inner loop) — but descending into lambdas (a marker there is an error either way).
+fn hz_bc_list(xs: Dyn, i: i64) -> Bool {
+    if i < len(xs) { if hz_bc(get(xs, i)) { true } else { hz_bc_list(xs, i + 1) } } else { false }
+}
+fn hz_bc_arms(arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => if hz_bc_list(g, 0) { true } else if hz_bc(b) { true } else { hz_bc_arms(arms, i + 1) } }
+    } else { false }
+}
+fn hz_bc2(a: AE, b: AE) -> Bool { if hz_bc(a) { true } else { hz_bc(b) } }
+// a loop marker's HEADER args only (body arg skipped): @whl -> [cond(,inv)], @for -> [lo,hi], @forl -> [xs].
+fn hz_bc_hdr(t: Str, args: Dyn) -> Bool {
+    if t == "@whl" { if hz_bc(get(args, 0)) { true } else if len(args) > 2 { hz_bc(get(args, 2)) } else { false } }
+    else if substr(t, 0, 5) == "@for:" { hz_bc2(get(args, 0), get(args, 1)) }
+    else { hz_bc(get(args, 0)) }
+}
+fn hz_bc(e: AE) -> Bool {
+    match e {
+        ACall(f, args, sp) => if f == "@brk" || f == "@cnt" { true } else { hz_bc_list(args, 0) },
+        ACtor(t, args, sp) => if hz_is_loop_tag(t) { hz_bc_hdr(t, args) } else { hz_bc_list(args, 0) },
+        AAdd(a, b) => hz_bc2(a, b),
+        ASub(a, b) => hz_bc2(a, b),
+        AMul(a, b) => hz_bc2(a, b),
+        ADiv(a, b) => hz_bc2(a, b),
+        AMod(a, b) => hz_bc2(a, b),
+        ALt(a, b) => hz_bc2(a, b),
+        AGt(a, b) => hz_bc2(a, b),
+        ALe(a, b) => hz_bc2(a, b),
+        AGe(a, b) => hz_bc2(a, b),
+        AEq(a, b) => hz_bc2(a, b),
+        ANe(a, b) => hz_bc2(a, b),
+        AAnd(a, b) => hz_bc2(a, b),
+        AOr(a, b) => hz_bc2(a, b),
+        ALet(x, v, b) => hz_bc2(v, b),
+        AIf(c, t, el) => if hz_bc(c) { true } else { hz_bc2(t, el) },
+        AMatch(s, arms) => if hz_bc(s) { true } else { hz_bc_arms(arms, 0) },
+        AField(b, f) => hz_bc(b),
+        AWith(h, b) => hz_bc(b),
+        ALam(p, b) => hz_bc(b),
+        ATry(b, m, h) => hz_bc2(b, h),
+        AWithCap(c, h, b) => hz_bc(b),
+        APerform(cx, o, ar) => if hz_bc(cx) { true } else { hz_bc_list(ar, 0) },
+        _ => false,
+    }
+}
+
+// ─── scope + small builders ────────────────────────────────────────────────────────────────
+// the scope is a name -> kind map ("v" = var, "c" = for-cursor, "l" = single-assignment),
+// extended FUNCTIONALLY (insert on a dict_copy) so branches never share mutations. keys()
+// order is insertion order — the deterministic order every synthesized param list uses.
+fn hz_sc_add(sc: Dyn, nm: Str, kind: Str) -> Dyn { insert(dict_copy(sc), nm, kind) }
+fn hz_sc_addn(sc: Dyn, names: Dyn, i: i64, kind: Str) -> Dyn {
+    if i < len(names) { hz_sc_addn(hz_sc_add(sc, get(names, i), kind), names, i + 1, kind) } else { sc }
+}
+pub fn hz_pat_names(p: APat, acc: Dyn) -> i64 {
+    match p {
+        PWild => 0,
+        PVar(x) => { let u = insert(acc, x, 1)  0 },
+        PCtor(t, subs) => hz_pats_names(subs, 0, acc),
+        PInt(k) => 0,
+        POr(ps) => hz_pats_names(ps, 0, acc),
+    }
+}
+fn hz_pats_names(ps: Dyn, i: i64, acc: Dyn) -> i64 {
+    if i < len(ps) { let c = hz_pat_names(get(ps, i), acc)  hz_pats_names(ps, i + 1, acc) } else { 0 }
+}
+fn hz_sc_addpat(sc: Dyn, p: APat) -> Dyn {
+    let acc = dict()
+    hz_pat_names(p, acc)
+    hz_sc_addn(sc, keys(acc), 0, "l")
+}
+// the ordered scope names of kind `kind` that appear in the set `memb`.
+fn hz_sel(ks: Dyn, i: i64, sc: Dyn, kind: Str, memb: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if streq(get(sc, k), kind) > 0 && has(memb, k) { hz_sel(ks, i + 1, sc, kind, memb, push(acc, k)) }
+        else { hz_sel(ks, i + 1, sc, kind, memb, acc) }
+    } else { acc }
+}
+// the assigned-and-in-scope var set of `e`, as an ORDERED name list (the state set).
+fn hz_asn_of(e: AE, sc: Dyn) -> Dyn {
+    let acc = dict()
+    hz_asn(e, dict(), acc)
+    hz_sel(keys(sc), 0, sc, "v", acc, list())
+}
+fn hz_avars(names: Dyn, i: i64, sp: i64, acc: Dyn) -> Dyn {
+    if i < len(names) { hz_avars(names, i + 1, sp, push(acc, AVar(get(names, i), sp))) } else { acc }
+}
+// carrier: push(push(list(), e0).., ek) over the expr list.
+fn hz_carrier_go(es: Dyn, i: i64, acc: AE, sp: i64) -> AE {
+    if i < len(es) { hz_carrier_go(es, i + 1, ACall("push", push(push(list(), acc), get(es, i)), sp), sp) } else { acc }
+}
+fn hz_carrier(es: Dyn, sp: i64) -> AE { hz_carrier_go(es, 0, ACall("list", list(), sp), sp) }
+// a DEAD tail binder: its value is never read (artex-w4qi scalarization gate). By construction:
+// `$stmt$` (expression statement), `$ld$` (loop-body tail — neither tkin yield reads it), `$pd$`
+// (a scalar-φ arm value). A user binder or `$pa$` (slot 0 of an enclosing carrier) is LIVE.
+fn hz_dead(x: Str) -> Bool { substr(x, 0, 6) == "$stmt$" || substr(x, 0, 4) == "$ld$" || substr(x, 0, 4) == "$pd$" }
+fn hz_get(lv: Str, k: i64, sp: i64) -> AE { ACall("get", push(push(list(), AVar(lv, sp)), ANum(k, sp)), sp) }
+// rebind `names` (shadowing lets) from carrier slots base.., then `inner`.
+fn hz_rebinds(names: Dyn, i: i64, lv: Str, base: i64, sp: i64, inner: AE) -> AE {
+    if i < len(names) { ALet(get(names, i), hz_get(lv, base + i, sp), hz_rebinds(names, i + 1, lv, base, sp, inner)) } else { inner }
+}
+// does the tk yield (the carrier / self-call / scalar read this chain nests INSIDE any
+// shadow declared here) reference `x`? (artex-n5z9 — the threaded-shadow detector.)
+fn hz_tk_refs(tk: Dyn, x: Str) -> Bool {
+    if len(tk) == 0 { false }
+    else {
+        let bound = dict()
+        let calls = dict()
+        let vars = dict()
+        rs_walk(get(tk, 0), bound, calls, vars)
+        has(vars, x)
+    }
+}
+// is `x` in the active loop's break/continue state list? (break sites read it raw.)
+fn hz_lp_refs(lp: Dyn, x: Str) -> Bool { len(lp) >= 2 && hz_memb(get(lp, 1), 0, x) }
+// does any of `names` appear in the set `memb`? ("" if none — the first hit otherwise)
+fn hz_hit(names: Dyn, i: i64, memb: Dyn) -> Str {
+    if i < len(names) { if has(memb, get(names, i)) { get(names, i) } else { hz_hit(names, i + 1, memb) } } else { "" }
+}
+
+// break/continue marker rewrite: inside a loop -> perform the loop op with [state.., flag]
+// (flag 1 = break, 0 = continue); the placement errors otherwise. lp encodings:
+//   []            not inside a loop        ["!lam"]  a lambda boundary was crossed
+//   ["!hdr"]      inside a loop HEADER     [op, S]   the active loop's op + state names
+fn hz_break(flag: i64, sp: i64, lp: Dyn) -> AE {
+    let what = if flag == 1 { "break" } else { "continue" }
+    if len(lp) == 0 { hz_perr(sp, "`${what}` outside a loop") }
+    else if streq(get(lp, 0), "!lam") > 0 { hz_perr(sp, "`${what}` cannot cross a lambda — a lambda body is its own function; return a value and act on it in the loop body") }
+    else if streq(get(lp, 0), "!hdr") > 0 { hz_perr(sp, "`${what}` cannot appear in a loop header") }
+    else {
+        let es = push(hz_avars(get(lp, 1), 0, sp, list()), ANum(flag, sp))
+        ACall(get(lp, 0), push(list(), hz_carrier(es, sp)), sp)
+    }
+}
+
+// ─── the EXPRESSION transformer: structural, rewriting markers wherever they sit ───────────
+fn hz_list(xs: Dyn, i: i64, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) { hz_list(xs, i + 1, sc, fname, ft, lp, hc, push(acc, hz_expr(get(xs, i), sc, fname, ft, lp, hc))) } else { acc }
+}
+fn hz_arms(arms: Dyn, i: i64, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let sc2 = hz_sc_addpat(sc, p)
+                hz_arms(arms, i + 1, sc, fname, ft, lp, hc, push(acc, Arm(p, hz_list(g, 0, sc2, fname, ft, lp, hc, list()), hz_expr(b, sc2, fname, ft, lp, hc))))
+            }
+        }
+    } else { acc }
+}
+// the ESCAPE BAN (rung 0): a lambda may not capture a `var`-declared name. rs_walk gives the
+// body's refs (`vars` + `calls`) and its bound-anywhere set — over-approximate on the BOUND
+// side, so shadow-heavy bodies only ever SUPPRESS the error, never false-alarm. Cursor
+// capture ("c") is exempt and legal (capture-by-value of that iteration's binding).
+fn hz_lam(p: Dyn, b: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
+    let bound = dict()
+    rs_names(p, 0, bound)
+    let calls = dict()
+    let vars = dict()
+    rs_walk(b, bound, calls, vars)
+    let cap = hz_lam_cap(keys(sc), 0, sc, vars, calls, bound)
+    if len(cap) > 0 { hz_perr(ae_span(b), "a lambda cannot capture the rebindable `${cap}` — pass it as a parameter, or snapshot it first: `let ${cap}_now = ${cap}` (ADR-0116 rung 0 escape ban)") }
+    else {
+        let lp2 = if len(lp) > 0 { push(list(), "!lam") } else { list() }
+        ALam(p, hz_expr(b, hz_sc_addn(sc, p, 0, "l"), fname, ft, lp2, hc))
+    }
+}
+fn hz_lam_cap(ks: Dyn, i: i64, sc: Dyn, vars: Dyn, calls: Dyn, bound: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if streq(get(sc, k), "v") > 0 && !has(bound, k) {
+            if has(vars, k) { k } else if has(calls, k) { k } else { hz_lam_cap(ks, i + 1, sc, vars, calls, bound) }
+        } else { hz_lam_cap(ks, i + 1, sc, vars, calls, bound) }
+    } else { "" }
+}
+fn hz_expr(e: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
+    match e {
+        ANum(v, sp) => e,
+        AStr(s, sp) => e,
+        AVar(x, sp) => e,
+        AAdd(a, b) => AAdd(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        ASub(a, b) => ASub(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AMul(a, b) => AMul(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        ADiv(a, b) => ADiv(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AMod(a, b) => AMod(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        ALt(a, b) => ALt(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AGt(a, b) => AGt(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        ALe(a, b) => ALe(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AGe(a, b) => AGe(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AEq(a, b) => AEq(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        ANe(a, b) => ANe(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AAnd(a, b) => AAnd(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        AOr(a, b) => AOr(hz_expr(a, sc, fname, ft, lp, hc), hz_expr(b, sc, fname, ft, lp, hc)),
+        ALet(x, v, b) => hz_blk(e, sc, fname, ft, lp, hc, list()),
+        AIf(c, t, el) => AIf(hz_expr(c, sc, fname, ft, lp, hc), hz_expr(t, sc, fname, ft, lp, hc), hz_expr(el, sc, fname, ft, lp, hc)),
+        ACall(f, args, sp) =>
+        if f == "@brk" { hz_break(1, sp, lp) }
+        else if f == "@cnt" { hz_break(0, sp, lp) }
+        else if f == "@vd" { hz_perr(sp, "`var` here is not supported — lift the declaration to a statement position") }
+        else if hz_is_as(f) { hz_perr(sp, "`:=` here is not supported — lift the rebind to a statement position") }
+        else { ACall(f, hz_list(args, 0, sc, fname, ft, lp, hc, list()), sp) },
+        ACtor(t, args, sp) =>
+        if hz_is_loop_tag(t) { hz_perr(sp, "a loop is a statement, not an expression") }
+        else { ACtor(t, hz_list(args, 0, sc, fname, ft, lp, hc, list()), sp) },
+        AMatch(s, arms) => AMatch(hz_expr(s, sc, fname, ft, lp, hc), hz_arms(arms, 0, sc, fname, ft, lp, hc, list())),
+        AField(b, f) => AField(hz_expr(b, sc, fname, ft, lp, hc), f),
+        AWith(h, b) => AWith(h, hz_expr(b, sc, fname, ft, lp, hc)),
+        ALam(p, b) => hz_lam(p, b, sc, fname, ft, lp, hc),
+        ATry(b, m, h) => ATry(hz_expr(b, sc, fname, ft, lp, hc), m, hz_expr(h, hz_sc_add(sc, get(m, 1), "l"), fname, ft, lp, hc)),
+        AWithCap(c, h, b) => AWithCap(c, h, hz_expr(b, hz_sc_add(sc, c, "l"), fname, ft, lp, hc)),
+        APerform(cx, o, ar) => APerform(hz_expr(cx, sc, fname, ft, lp, hc), o, hz_list(ar, 0, sc, fname, ft, lp, hc, list())),
+    }
+}
+
+// ─── the STATEMENT-CHAIN transformer ───────────────────────────────────────────────────────
+// tk = [] (plain tail) or [yieldAE, binder]: the tail statement binds to `binder`, then the
+// prebuilt `yieldAE` is the chain's value (a loop body's carrier/self-call; a φ arm's carrier).
+fn hz_blk(e: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
+    match e {
+        ALet(x, v, rest) => hz_stmt(x, v, rest, sc, fname, ft, lp, hc, tk),
+        _ =>
+        if len(tk) == 0 { hz_expr(e, sc, fname, ft, lp, hc) }
+        else {
+            let a = hz_asn_of(e, sc)
+            if len(a) == 0 { ALet(get(tk, 1), hz_expr(e, sc, fname, ft, lp, hc), get(tk, 0)) }
+            else if len(a) == 1 && hz_dead(get(tk, 1)) {
+                // SCALAR φ (artex-w4qi): one assigned var, dead value — the arms yield the
+                // var's new value directly; no carrier, no allocation. The tk yield reads
+                // the fresh shadow.
+                ALet(get(a, 0), hz_phis(e, get(a, 0), sc, fname, ft, lp, hc), get(tk, 0))
+            }
+            else {
+                let pv = concat("$phi$", hz_uid(hc))
+                let sp = ae_span(e)
+                ALet(pv, hz_phi(e, a, sc, fname, ft, lp, hc),
+                    ALet(get(tk, 1), hz_get(pv, 0, sp), hz_rebinds(a, 0, pv, 1, sp, get(tk, 0))))
+            }
+        },
+    }
+}
+fn hz_stmt(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
+    match v {
+        ACall(f, a, sp) =>
+        if f == "@vd" {
+            // `var x := e` — check the name isn't a plain-let shadow trap, then it is REBINDABLE.
+            // Re-declaring a var the ENCLOSING loop/branch is actively THREADING is a positioned
+            // error (artex-n5z9): the tk yield / break-state reads nest lexically inside the
+            // shadow and would silently read IT, not the outer binding (the join saw 100 where
+            // 2 was assigned). A shadow the machinery never reads through — an unthreaded arm,
+            // a plain chain, expression position — stays legal (ADR-0116's pin).
+            if has(sc, x) && streq(get(sc, x), "v") > 0 && (hz_tk_refs(tk, x) || hz_lp_refs(lp, x)) {
+                ALet(x, hz_perr(sp, "cannot shadow the rebindable `${x}` with `var` here: the enclosing loop or branch threads the outer `${x}` through this block — rename the inner variable"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            }
+            else { ALet(x, hz_expr(get(a, 0), sc, fname, ft, lp, hc), hz_blk(rest, hz_sc_add(sc, x, "v"), fname, ft, lp, hc, tk)) }
+        }
+        else if hz_is_as(f) {
+            let y = hz_as_target(f)
+            if !has(sc, y) {
+                ALet(x, hz_perr(sp, "no `var ${y}` in scope for `:=` — declare `var ${y} := ...`, or bind once with `let ${y} = ...`"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            } else if streq(get(sc, y), "l") > 0 {
+                ALet(x, hz_perr(sp, "cannot rebind `${y}`: it was bound with `let` (single-assignment forever) — declare it `var ${y} := ...` to make it rebindable"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            } else if streq(get(sc, y), "c") > 0 {
+                ALet(x, hz_perr(sp, "cannot rebind `${y}`: it is the `for` cursor — an immutable per-iteration binding"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            } else {
+                // the SSA account: a rebind is a shadowing let; the rest nests inside it.
+                ALet(y, hz_expr(get(a, 0), sc, fname, ft, lp, hc), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            }
+        }
+        else { hz_stmt_gen(x, v, rest, sc, fname, ft, lp, hc, tk) },
+        ACtor(t, a, sp) =>
+        if hz_is_loop_tag(t) { hz_loop(t, a, sp, rest, sc, fname, ft, lp, hc, tk) }
+        else { hz_stmt_gen(x, v, rest, sc, fname, ft, lp, hc, tk) },
+        _ => hz_stmt_gen(x, v, rest, sc, fname, ft, lp, hc, tk),
+    }
+}
+// an ordinary statement. If it ASSIGNS in-scope vars across its arms (if/match/block), it is
+// φ-THREADED: the statement yields [value, a1..ak] and the join rebinds — the SSA φ.
+fn hz_stmt_gen(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
+    // a plain `let` re-binding a REBINDABLE name is refused: the φ carriers read the name at
+    // the statement join, so an interposed immutable shadow would leak into the var's state.
+    if has(sc, x) && streq(get(sc, x), "v") > 0 {
+        ALet(x, hz_perr(ae_span(v), "cannot shadow the rebindable `${x}` with `let` — use `${x} := ...` to update it, `var ${x} := ...` to shadow it, or a new name"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+    } else {
+        let a = hz_asn_of(v, sc)
+        if len(a) == 0 { ALet(x, hz_expr(v, sc, fname, ft, lp, hc), hz_blk(rest, hz_sc_add(sc, x, "l"), fname, ft, lp, hc, tk)) }
+        else if len(a) == 1 && hz_dead(x) {
+            // SCALAR φ (artex-w4qi): the statement's value is dead by construction, so the
+            // binder is dropped and the single assigned var rebinds from the arms directly.
+            ALet(get(a, 0), hz_phis(v, get(a, 0), sc, fname, ft, lp, hc), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+        }
+        else {
+            let pv = concat("$phi$", hz_uid(hc))
+            let sp = ae_span(v)
+            ALet(pv, hz_phi(v, a, sc, fname, ft, lp, hc),
+                ALet(x, hz_get(pv, 0, sp), hz_rebinds(a, 0, pv, 1, sp, hz_blk(rest, hz_sc_add(sc, x, "l"), fname, ft, lp, hc, tk))))
+        }
+    }
+}
+// φ-thread the statement `v` (assigning the var set A): every arm/branch yields the carrier
+// [value, a1..ak]; unsupported positions error with a lift-it hint.
+fn hz_phi(v: AE, a: Dyn, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
+    match v {
+        AIf(c, t, el) => AIf(hz_expr(c, sc, fname, ft, lp, hc), hz_parm(t, a, sc, fname, ft, lp, hc), hz_parm(el, a, sc, fname, ft, lp, hc)),
+        AMatch(s, arms) => AMatch(hz_expr(s, sc, fname, ft, lp, hc), hz_phi_arms(arms, 0, a, sc, fname, ft, lp, hc, list())),
+        ALet(x2, v2, b2) => {
+            let pv = concat("$pa$", hz_uid(hc))
+            let sp = ae_span(v)
+            hz_blk(v, sc, fname, ft, lp, hc, push(push(list(), hz_carrier(hz_cat(push(list(), AVar(pv, sp)), hz_avars(a, 0, sp, list()), 0), sp)), pv))
+        },
+        ATry(b, m, h) => {
+            let hb = hz_hit(push(list(), get(m, 1)), 0, hz_set(a))
+            if len(hb) > 0 { hz_perr(ae_span(v), "the `try` binder `${hb}` shadows a rebindable being updated here — rename the binder") }
+            else { ATry(hz_parm(b, a, sc, fname, ft, lp, hc), m, hz_parm(h, a, hz_sc_add(sc, get(m, 1), "l"), fname, ft, lp, hc)) }
+        },
+        AWith(h, b) => AWith(h, hz_parm(b, a, sc, fname, ft, lp, hc)),
+        AWithCap(c, h, b) => AWithCap(c, h, hz_parm(b, a, hz_sc_add(sc, c, "l"), fname, ft, lp, hc)),
+        _ => hz_perr(ae_span(v), "`:=` here is not supported — lift the rebind to a statement position (if/match/block statements thread it)"),
+    }
+}
+fn hz_set(names: Dyn) -> Dyn { let m = dict()  hz_set_go(names, 0, m)  m }
+fn hz_set_go(names: Dyn, i: i64, m: Dyn) -> i64 {
+    if i < len(names) { let u = insert(m, get(names, i), 1)  hz_set_go(names, i + 1, m) } else { 0 }
+}
+// one φ arm: if it assigns too, recurse (same full-A carrier); else evaluate it and read the
+// (unchanged) current bindings into the carrier — the φ identity.
+fn hz_parm(b: AE, a: Dyn, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
+    if len(hz_asn_of(b, sc)) > 0 { hz_phi(b, a, sc, fname, ft, lp, hc) }
+    else {
+        let pv = concat("$pa$", hz_uid(hc))
+        let sp = ae_span(b)
+        ALet(pv, hz_expr(b, sc, fname, ft, lp, hc), hz_carrier(hz_cat(push(list(), AVar(pv, sp)), hz_avars(a, 0, sp, list()), 0), sp))
+    }
+}
+// ─── the SCALAR φ (artex-w4qi): one assigned var, dead statement value ─────────────────────
+// Mirrors hz_phi/hz_parm, but every arm yields the assigned var's CURRENT shadow (its new
+// value) instead of a [value, vars..] carrier — zero allocation per φ. Applicable only when
+// hz_dead says the statement's value can never be read (gated at both call sites).
+fn hz_phis(v: AE, a1: Str, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
+    match v {
+        AIf(c, t, el) => AIf(hz_expr(c, sc, fname, ft, lp, hc), hz_parms(t, a1, sc, fname, ft, lp, hc), hz_parms(el, a1, sc, fname, ft, lp, hc)),
+        AMatch(s, arms) => AMatch(hz_expr(s, sc, fname, ft, lp, hc), hz_phis_arms(arms, 0, a1, sc, fname, ft, lp, hc, list())),
+        ALet(x2, v2, b2) => {
+            let pv = concat("$pd$", hz_uid(hc))
+            hz_blk(v, sc, fname, ft, lp, hc, push(push(list(), AVar(a1, ae_span(v))), pv))
+        },
+        ATry(b, m, h) => {
+            if streq(get(m, 1), a1) > 0 { hz_perr(ae_span(v), "the `try` binder `${a1}` shadows a rebindable being updated here — rename the binder") }
+            else { ATry(hz_parms(b, a1, sc, fname, ft, lp, hc), m, hz_parms(h, a1, hz_sc_add(sc, get(m, 1), "l"), fname, ft, lp, hc)) }
+        },
+        AWith(h, b) => AWith(h, hz_parms(b, a1, sc, fname, ft, lp, hc)),
+        AWithCap(c, h, b) => AWithCap(c, h, hz_parms(b, a1, hz_sc_add(sc, c, "l"), fname, ft, lp, hc)),
+        _ => hz_perr(ae_span(v), "`:=` here is not supported — lift the rebind to a statement position (if/match/block statements thread it)"),
+    }
+}
+// one scalar-φ arm: if it assigns too, recurse; else evaluate it for effects and read the
+// (unchanged) current binding — the φ identity, carrier-free.
+fn hz_parms(b: AE, a1: Str, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
+    if len(hz_asn_of(b, sc)) > 0 { hz_phis(b, a1, sc, fname, ft, lp, hc) }
+    else {
+        let pv = concat("$pd$", hz_uid(hc))
+        ALet(pv, hz_expr(b, sc, fname, ft, lp, hc), AVar(a1, ae_span(b)))
+    }
+}
+fn hz_phis_arms(arms: Dyn, i: i64, a1: Str, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let pn = dict()
+                hz_pat_names(p, pn)
+                let sc2 = hz_sc_addn(sc, keys(pn), 0, "l")
+                let b2 = if has(pn, a1) { hz_perr(ae_span(b), "the pattern binder `${a1}` shadows a rebindable being updated in this match — rename the binder") }
+                else { hz_parms(b, a1, sc2, fname, ft, lp, hc) }
+                hz_phis_arms(arms, i + 1, a1, sc, fname, ft, lp, hc, push(acc, Arm(p, hz_list(g, 0, sc2, fname, ft, lp, hc, list()), b2)))
+            }
+        }
+    } else { acc }
+}
+
+fn hz_phi_arms(arms: Dyn, i: i64, a: Dyn, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let pn = dict()
+                hz_pat_names(p, pn)
+                let clash = hz_hit(keys(pn), 0, hz_set(a))
+                let sc2 = hz_sc_addn(sc, keys(pn), 0, "l")
+                let b2 = if len(clash) > 0 { hz_perr(ae_span(b), "the pattern binder `${clash}` shadows a rebindable being updated in this match — rename the binder") }
+                else { hz_parm(b, a, sc2, fname, ft, lp, hc) }
+                hz_phi_arms(arms, i + 1, a, sc, fname, ft, lp, hc, push(acc, Arm(p, hz_list(g, 0, sc2, fname, ft, lp, hc, list()), b2)))
+            }
+        }
+    } else { acc }
+}
+
+// ─── the LOOP HOIST: each loop marker becomes a REAL ftable helper fn ──────────────────────
+fn hz_colon(t: Str, i: i64) -> i64 { if i < len(t) && substr(t, i, 1) != ":" { hz_colon(t, i + 1) } else { i } }
+fn hz_tag_cursor(t: Str) -> Str {
+    if substr(t, 0, 5) == "@for:" { substr(t, 5, hz_colon(t, 5) - 5) } else { substr(t, 6, len(t) - 6) }
+}
+fn hz_tag_incl(t: Str) -> Bool { substr(t, len(t) - 1, 1) == "1" }
+fn hz_memb(names: Dyn, i: i64, k: Str) -> Bool {
+    if i < len(names) { if streq(get(names, i), k) > 0 { true } else { hz_memb(names, i + 1, k) } } else { false }
+}
+// the ordered in-scope names OUTSIDE the state set that the loop references (helper params).
+fn hz_free(ks: Dyn, i: i64, sc: Dyn, sset: Dyn, calls: Dyn, vars: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if has(sset, k) { hz_free(ks, i + 1, sc, sset, calls, vars, acc) }
+        else if has(vars, k) { hz_free(ks, i + 1, sc, sset, calls, vars, push(acc, k)) }
+        else if has(calls, k) { hz_free(ks, i + 1, sc, sset, calls, vars, push(acc, k)) }
+        else { hz_free(ks, i + 1, sc, sset, calls, vars, acc) }
+    } else { acc }
+}
+// the helper's own scope: bound params "l", state "v", free locals with their OUTER kind
+// (an outer cursor stays "c" so a rebind attempt still names the right fault).
+fn hz_scl_go(m: Dyn, names: Dyn, i: i64, kind: Str) -> i64 {
+    if i < len(names) { let u = insert(m, get(names, i), kind)  hz_scl_go(m, names, i + 1, kind) } else { 0 }
+}
+fn hz_scl_fo(m: Dyn, fo: Dyn, i: i64, sc: Dyn) -> i64 {
+    if i < len(fo) { let u = insert(m, get(fo, i), get(sc, get(fo, i)))  hz_scl_fo(m, fo, i + 1, sc) } else { 0 }
+}
+fn hz_scl(p0: Dyn, s: Dyn, fo: Dyn, sc: Dyn) -> Dyn {
+    let m = dict()
+    hz_scl_go(m, p0, 0, "l")
+    hz_scl_go(m, s, 0, "v")
+    hz_scl_fo(m, fo, 0, sc)
+    m
+}
+fn hz_gets(lr: Str, m: i64, sp: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < m { hz_gets(lr, m, sp, i + 1, push(acc, hz_get(lr, i, sp))) } else { acc }
+}
+// a HEADER-STATIC linear term over non-state names (ADR-0116 slice 3): usable inside the
+// free `for`-range invariant — a state var changes under the loop and would break the claim.
+fn hz_tvars_ok(e: AE, sset: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AVar(x, sp) => !has(sset, x),
+        AAdd(a, b) => if hz_tvars_ok(a, sset) { hz_tvars_ok(b, sset) } else { false },
+        ASub(a, b) => if hz_tvars_ok(a, sset) { hz_tvars_ok(b, sset) } else { false },
+        AMul(a, b) => if hz_tvars_ok(a, sset) { hz_tvars_ok(b, sset) } else { false },
+        _ => false,
+    }
+}
+// the FREE `for i in a..b` invariant (ADR-0116, artex-vglz.3): [cursor == $i$, a <= cursor,
+// $b$ == b'] — each conjunct a machine truth of the desugar (bounds are header-static and the
+// cursor advances by 1 from a), so it is ASSUMED as the helper's param refinements, never
+// checked. Body-side obligations (a raise guarded by the cursor) discharge on it plus the
+// loop guard already on the path.
+fn hz_forinv(cur: Str, lo: AE, hi: AE, iN: Str, bN: Str, sset: Dyn, csp: i64) -> Dyn {
+    let a = push(list(), AEq(AVar(cur, csp), AVar(iN, csp)))
+    let a2 = if hz_tvars_ok(lo, sset) { push(a, ALe(lo, AVar(cur, csp))) } else { a }
+    if hz_tvars_ok(hi, sset) { push(a2, AEq(AVar(bN, csp), hi)) } else { a2 }
+}
+fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
+    let kind = if streq(tag, "@whl") > 0 { 0 } else if substr(tag, 0, 5) == "@for:" { 1 } else { 2 }
+    let body = if kind == 0 { get(args, 1) } else if kind == 1 { get(args, 2) } else { get(args, 1) }
+    let u = hz_uid(hc)
+    let hn = "$loop$${fname}$${u}"
+    // the STATE SET S: in-scope vars the body assigns (ordered by scope insertion).
+    let asn = dict()
+    hz_asn(body, dict(), asn)
+    let s = hz_sel(keys(sc), 0, sc, "v", asn, list())
+    let m = len(s)
+    let sset = hz_set(s)
+    // the FREE set: every other in-scope local the header/body/invariant references.
+    let calls = dict()
+    let vars = dict()
+    let bound = dict()
+    rs_walk(body, bound, calls, vars)
+    let hr = if kind == 0 {
+        let c1 = rs_walk(get(args, 0), bound, calls, vars)
+        if len(args) > 2 { rs_walk(get(args, 2), bound, calls, vars) } else { 0 }
+    } else {
+        let c1 = rs_walk(get(args, 0), bound, calls, vars)
+        if kind == 1 { rs_walk(get(args, 1), bound, calls, vars) } else { 0 }
+    }
+    let fo = hz_free(keys(sc), 0, sc, sset, calls, vars, list())
+    // params: [cursor index + bound (+ backing list)] ++ S ++ free
+    let iN = concat("$i$", u)
+    let bN = concat("$b$", u)
+    let xsN = concat("$xs$", u)
+    let p0 = if kind == 0 { list() } else if kind == 1 { push(push(list(), iN), bN) } else { push(push(push(list(), iN), bN), xsN) }
+    let p = hz_cat(hz_cat(hz_cat(list(), p0, 0), s, 0), fo, 0)
+    let scl = hz_scl(p0, s, fo, sc)
+    let scb = if kind == 0 { scl } else { hz_sc_add(scl, hz_tag_cursor(tag), "c") }
+    let cond2 = if kind == 0 { hz_expr(get(args, 0), scl, fname, ft, push(list(), "!hdr"), hc) }
+    else if kind == 1 { if hz_tag_incl(tag) { ALe(AVar(iN, csp), AVar(bN, csp)) } else { ALt(AVar(iN, csp), AVar(bN, csp)) } }
+    else { ALt(AVar(iN, csp), AVar(bN, csp)) }
+    // break/continue lower through a per-loop mult-0 abort op (the "$"-effect ll_try gate /
+    // the interpreter's $abort signal); a loop that uses neither skips the try entirely and
+    // its per-iteration path allocates NOTHING (the carrier is per-exit only).
+    let usebc = hz_bc(body)
+    let op = "$lx$${fname}$${u}"
+    let eff = "$le$${fname}$${u}"
+    let reg = if usebc { let r1 = insert(ft, concat("@op:", op), eff)  insert(ft, concat("@oa:", op), 1)  0 } else { 0 }
+    let p0adv = if kind == 0 { list() }
+    else if kind == 1 { push(push(list(), AAdd(AVar(iN, csp), ANum(1, csp))), AVar(bN, csp)) }
+    else { push(push(push(list(), AAdd(AVar(iN, csp), ANum(1, csp))), AVar(bN, csp)), AVar(xsN, csp)) }
+    let ld = concat("$ld$", u)
+    let lpin = if usebc { push(push(list(), op), s) } else { list() }
+    // usebc normal completion performs an EXPLICIT continue (ADR-0120 slice 2): every
+    // [state.., flag] carrier then flows through a perform site — the native emit's single
+    // interception point for the allocation-free slot lowering (llvm.ax ll_let_lpsc). The
+    // handler is identity, so the try's value is the same carrier either way.
+    let tkin = if usebc { push(push(list(), ACall(op, push(list(), hz_carrier(push(hz_avars(s, 0, csp, list()), ANum(0, csp)), csp)), csp)), ld) }
+    else { push(push(list(), ACall(hn, hz_cat(hz_cat(hz_cat(list(), p0adv, 0), hz_avars(s, 0, csp, list()), 0), hz_avars(fo, 0, csp, list()), 0), csp)), ld) }
+    let inner = hz_blk(body, scb, fname, ft, lpin, hc, tkin)
+    let bodyw = if kind == 0 { inner }
+    else if kind == 1 { ALet(hz_tag_cursor(tag), AVar(iN, csp), inner) }
+    else { ALet(hz_tag_cursor(tag), ACall("get", push(push(list(), AVar(xsN, csp)), AVar(iN, csp)), csp), inner) }
+    let lr = concat("$lr$", u)
+    let lpv = concat("$lp$", u)
+    let thenarm = if usebc {
+        ALet(lr, ATry(bodyw, push(push(list(), eff), lpv), AVar(lpv, csp)),
+            AIf(AEq(hz_get(lr, m, csp), ANum(1, csp)),
+                if m == 1 { hz_get(lr, 0, csp) } else { AVar(lr, csp) },
+                ACall(hn, hz_cat(hz_cat(hz_cat(list(), p0adv, 0), hz_gets(lr, m, csp, 0, list()), 0), hz_avars(fo, 0, csp, list()), 0), csp)))
+    } else { bodyw }
+    // SCALAR exit (artex-w4qi): a single-state loop returns the state VALUE, not a [s0]
+    // carrier — the join binds it directly ("@loopsc:" tells verify the convention).
+    let exitc = if m == 0 { ANum(0, csp) } else if m == 1 { AVar(get(s, 0), csp) } else { hz_carrier(hz_avars(s, 0, csp, list()), csp) }
+    // ADR-0116 slice 3 (artex-vglz.3): the invariant IS the helper's contract — a `while`'s
+    // `where inv` rides slot 2 (param `where`-refinements: the induction hypothesis at each
+    // iteration entry) and slot 3 (the return refinement: the postcondition at exit); a
+    // `for i in a..b` gets the free invariant on the cursor. verify.ax discharges
+    // establishment (entry call site) + preservation (self-call site) as induction.
+    let prefs = if kind == 0 { if len(args) > 2 { push(list(), get(args, 2)) } else { list() } }
+    else if kind == 1 { hz_forinv(hz_tag_cursor(tag), get(args, 0), get(args, 1), iN, bN, sset, csp) }
+    else { list() }
+    let rrefs = if kind == 0 && len(args) > 2 { push(list(), get(args, 2)) } else { list() }
+    let rec = push(push(push(push(push(push(push(push(push(list(), p), AIf(cond2, thenarm, exitc)), prefs), rrefs), hz_reps(len(p), "Dyn", list())), ""), hz_reps(len(p), "none", list())), list()), csp)
+    insert(ft, hn, rec)
+    // the state-name list rides "@loopst:" (kind 0: state params lead, so the invariant's
+    // names map to helper params by position) — verify.ax reads it to build the induction
+    // goals and the post-loop ¬cond hypothesis at the join.
+    let stm = if kind == 0 { insert(ft, concat("@loopst:", hn), s) } else { ft }
+    let invm = if kind == 0 { if len(args) > 2 { insert(ft, concat("@loopinv:", hn), get(args, 2)) } else { ft } } else { ft }
+    // shape markers for verify (artex-w4qi): "@loopsc:" = the m==1 scalar return convention
+    // (join binds the state var directly, no rebind peel); "@loopbc:" = the loop contains
+    // break/continue, so the post-loop `inv ∧ ¬cond` hypotheses are UNSOUND and suppressed
+    // (a break exit leaves cond possibly true and inv possibly unestablished).
+    let scm = if kind == 0 && m == 1 { insert(ft, concat("@loopsc:", hn), 1) } else { ft }
+    let bcm = if kind == 0 && usebc { insert(ft, concat("@loopbc:", hn), 1) } else { ft }
+    // the JOIN: call the helper (bounds evaluated ONCE, here), rebind the surface vars from
+    // the returned carrier, and continue the enclosing chain.
+    let xv = concat("$xv$", u)
+    let initp0 = if kind == 0 { list() }
+    else if kind == 1 { push(push(list(), hz_expr(get(args, 0), sc, fname, ft, lp, hc)), hz_expr(get(args, 1), sc, fname, ft, lp, hc)) }
+    else { push(push(push(list(), ANum(0, csp)), ACall("len", push(list(), AVar(xv, csp)), csp)), AVar(xv, csp)) }
+    let lv = concat("$lv$", u)
+    let jargs = hz_cat(hz_cat(hz_cat(list(), initp0, 0), hz_avars(s, 0, csp, list()), 0), hz_avars(fo, 0, csp, list()), 0)
+    // m==1: the helper returns the state scalar — bind the surface var from it directly
+    // (no $lv$ carrier, no get() rebinds). Otherwise the carrier join, unchanged.
+    let core = if m == 1 { ALet(get(s, 0), ACall(hn, jargs, csp), hz_blk(rest, sc, fname, ft, lp, hc, tk)) }
+    else {
+        ALet(lv, ACall(hn, jargs, csp),
+            hz_rebinds(s, 0, lv, 0, csp, hz_blk(rest, sc, fname, ft, lp, hc, tk)))
+    }
+    if kind == 2 { ALet(xv, hz_expr(get(args, 0), sc, fname, ft, lp, hc), core) } else { core }
+}
+
+// the entry: transform one fn body (params in scope as single-assignment names). The hz_any
+// gate keeps marker-free bodies — the entire selfhost unit — byte-identical (fixpoint safety).
+fn hoist_body(fname: Str, params: Dyn, body: AE, ft: Dyn) -> AE {
+    if hz_any(body) {
+        let sc = dict()
+        hz_scl_go(sc, params, 0, "l")
+        hz_blk(body, sc, fname, ft, list(), list(), list())
+    } else { body }
+}
+
+// ─── struct-field ELABORATION (artex-1qi): resolve `base.field` to a positional index ──────
+// The backends lower a struct field via a numeric slot (llvm: ax_field(v, i*2+1); bytecode:
+// `Field i`), but AField(base, NAME) carries the field name, and emit.ax/llvm.ax don't thread
+// the struct table or types. This pass — run on the COMPILE ftable between parse_defs and emit
+// (NOT eval, which resolves `.field` by name itself) — rewrites every resolvable AField into
+// AField(base, "<i>"), the field's positional index as a decimal string, so each backend just
+// reads str_to_int(field) and applies its own slot encoding. Field-free code (the whole
+// self-hosted unit) is rewritten to a structurally identical tree, so the bytecode — and the
+// bootstrap fixpoint — are unchanged.
+pub fn elaborate_fields(ftable: Dyn) -> Dyn {
+    elab_defs(keys(ftable), ftable, 0)
+}
+fn elab_defs(names: Dyn, ftable: Dyn, i: i64) -> Dyn {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" { elab_defs(names, ftable, i + 1) }   // skip reserved enum/struct/effect keys
+        else {
+            let rec = get(ftable, k)
+            let env = struct_param_env(get(rec, 0), get(rec, 4), 0, dict(), ftable)   // params declared as structs
+            insert(ftable, k, set_body(rec, elab(get(rec, 1), env, ftable)))
+            elab_defs(names, ftable, i + 1)
+        }
+    } else { ftable }
+}
+
+// rebuild a function record with a new body (slot 1); every other slot is carried verbatim
+// (incl. the [8] name-token anchor; a short synthetic record reads absent slots as 0).
+fn set_body(rec: Dyn, body: AE) -> Dyn {
+    push(push(push(push(push(push(push(push(push(list(), get(rec, 0)), body), get(rec, 2)), get(rec, 3)), get(rec, 4)), get(rec, 5)), get(rec, 6)), get(rec, 7)), get(rec, 8))
+}
+
+// the env of struct-typed parameters: name -> struct-name, for the params whose declared type
+// is a known struct (so a later `p.x` resolves p's field order).
+fn struct_param_env(names: Dyn, ptypes: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(names) {
+        let pt = get(ptypes, i)
+        if has(ftable, concat("@s:", pt)) { struct_param_env(names, ptypes, i + 1, insert(env, get(names, i), pt), ftable) }
+        else { struct_param_env(names, ptypes, i + 1, env, ftable) }
+    } else { env }
+}
+
+// ─── elementwise array ops (artex-ypp.4.2, ADR-0051): type-directed rewrite ──────────────────────
+// `+`/`*` on Array-typed PARAMS (recognized via their "Array:.." ptype) becomes arr_add/arr_mul
+// (loops over the List value model), so `a + b` on arrays is elementwise while scalar `+` stays
+// inline everywhere. arr_add/arr_mul use only list ops, so they run in every tier; they are injected
+// ONLY when a rewrite fires, so a program with no Array params (the self-hosted compiler itself) is
+// untouched — no rewrite, no injection, the bootstrap fixpoint holds. (Minimal: direct Array-param
+// operands + nested array-op results; array ops inside lambdas/effects are a later extension.)
+fn arr_param_set(names: Dyn, ptypes: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(names) {
+        if substr(get(ptypes, i), 0, 6) == "Array:" { arr_param_set(names, ptypes, i + 1, insert(acc, get(names, i), get(ptypes, i))) }
+        else { arr_param_set(names, ptypes, i + 1, acc) }
+    } else { acc }
+}
+// an f32-element Array param? (its stored ptype is "Array:f32:<dim>"). "Array:f32:" is 10 chars.
+fn arrset_is_f32(x: Str, arrset: Dyn) -> Bool {
+    if has(arrset, x) { substr(get(arrset, x), 0, 10) == "Array:f32:" } else { false }
+}
+// ─── f32-array type inference (artex-bic) ─────────────────────────────────────────────────────
+// The "Array:f32:<dim>" type of an f32-array-VALUED expression (or "" if it isn't one). arrset maps
+// each in-scope f32-array NAME (param or let-binding) to its type; the other shapes are self-describing:
+//   a tracked var | an arrf_lit literal (dim = its element count) | an arrf_add/arrf_mul result (dim =
+//   its ANum arg) | a call to a fn declared `-> Array[f32,N]` (rettype = ftable rec slot 5). This is how
+//   type-directed `[]`/`len` and NESTED elementwise recover the element type a raw buffer doesn't carry.
+fn f32_ty_str(n: i64) -> Str { concat("Array:f32:", int_to_str(n)) }
+fn f32_ty_dim(t: Str) -> i64 { if len(t) > 10 { str_to_int(substr(t, 10, len(t) - 10)) } else { 0 } }   // "Array:f32:" is 10 chars
+fn f32_num_arg(e: AE) -> i64 { match e { ANum(k, sp) => k, _ => 0 } }
+fn f32_lit_count(e: AE) -> i64 { match e { ACall(f, a, sp) => if f == "push" { 1 + f32_lit_count(get(a, 0)) } else { 0 }, _ => 0 } }
+fn f32_call_ty(f: Str, a: Dyn, ftable: Dyn) -> Str {
+    if f == "arrf_add" || f == "arrf_mul" { f32_ty_str(f32_num_arg(get(a, 2))) }
+    else if f == "arrf_lit" { f32_ty_str(f32_lit_count(get(a, 0))) }
+    else if has(ftable, f) { let rt = get(get(ftable, f), 5)  if substr(rt, 0, 10) == "Array:f32:" { rt } else { "" } }
+    else { "" }
+}
+fn f32_ty_of(e: AE, arrset: Dyn, ftable: Dyn) -> Str {
+    match e {
+        AVar(x, sp) => if arrset_is_f32(x, arrset) { get(arrset, x) } else { "" },
+        ACall(f, a, sp) => f32_call_ty(f, a, ftable),
+        _ => "",
+    }
+}
+// is `e` a LIST-array (ypp.4.2)? an Array-typed param, or an already-rewritten arr_add/arr_mul result.
+// (f32 arrays are detected separately, via f32_ty_of, since they are raw buffers not Lists.)
+fn is_arr(e: AE, arrset: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => if has(arrset, x) { true } else { false },   // wrap: a builtin i64 in a Bool arm lowers to i1
+        ACall(f, a, sp) => streq(f, "arr_add") > 0 || streq(f, "arr_mul") > 0,
+        _ => false,
+    }
+}
+// an arrf_lit call (an f32-buffer literal, emitted at parse time) means the f32 prelude is needed
+// even when no elementwise op fired — flag it so elaborate_arrays injects arrf_lit/arrf_add/…
+fn mark_arrf(f: Str, used: Dyn) -> i64 { if f == "arrf_lit" { let uf = insert(used, "yf", 1)  0 } else { 0 } }
+fn rw_args(args: Dyn, arrset: Dyn, used: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(args) { rw_args(args, arrset, used, i + 1, push(acc, rw_arr(get(args, i), arrset, used, ftable)), ftable) } else { acc }
+}
+fn rw_arms(arms: Dyn, arrset: Dyn, used: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => rw_arms(arms, arrset, used, i + 1, push(acc, Arm(p, g, rw_arr(b, arrset, used, ftable))), ftable) } } else { acc }
+}
+// rewrite a `+`(kind 0) / `*`(kind 1). f32-array operands (RAW BUFFERS) dispatch to arrf_add/arrf_mul
+// (dim N recovered by f32_ty_of, so NESTED `(a+b)+c` works — the inner result self-describes its dim);
+// List-array operands to arr_add/arr_mul (ypp.4.2); otherwise a scalar op stays inline.
+fn rw_bin(a: AE, b: AE, arrset: Dyn, used: Dyn, kind: i64, ftable: Dyn) -> AE {
+    let ra = rw_arr(a, arrset, used, ftable)
+    let rb = rw_arr(b, arrset, used, ftable)
+    let ta = f32_ty_of(ra, arrset, ftable)
+    let tb = f32_ty_of(rb, arrset, ftable)
+    if len(ta) > 0 && len(tb) > 0 {
+        insert(used, "yf", 1)
+        ACall(if kind == 0 { "arrf_add" } else { "arrf_mul" }, push(push(push(list(), ra), rb), ANum(f32_ty_dim(ta), 0 - 1)), ae_span2(ra, rb))
+    } else if is_arr(ra, arrset) && is_arr(rb, arrset) {
+        insert(used, "y", 1)
+        ACall(if kind == 0 { "arr_add" } else { "arr_mul" }, push(push(list(), ra), rb), ae_span2(ra, rb))
+    } else if kind == 0 { AAdd(ra, rb) } else { AMul(ra, rb) }
+}
+// a call, with type-directed f32-buffer access folded in (artex-bic): on an f32-array operand,
+// `get(z, i)` (the desugaring of surface `z[i]`) becomes `load_f32(z, i * 4)`, and `len(z)` becomes
+// the compile-time dim N. Non-f32 `get`/`len` (Lists, strings) are untouched.
+fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
+    mark_arrf(f, used)
+    let ra = rw_args(a, arrset, used, 0, list(), ftable)
+    if f == "get" && len(ra) == 2 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
+        ACall("load_f32", push(push(list(), get(ra, 0)), AMul(get(ra, 1), ANum(4, 0 - 1))), sp)
+    } else if f == "len" && len(ra) == 1 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
+        ANum(f32_ty_dim(f32_ty_of(get(ra, 0), arrset, ftable)), sp)
+    } else { ACall(f, ra, sp) }
+}
+// a `let`: rewrite the value, then extend arrset with x -> its f32-array type (if any) for the body,
+// so a let-bound f32 array (`let z = a + b` / `let x = [1.0,..]` / `let z = f(..)`) is tracked too.
+fn rw_let(x: Str, v: AE, b: AE, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
+    let rv = rw_arr(v, arrset, used, ftable)
+    let t = f32_ty_of(rv, arrset, ftable)
+    let arrset2 = if len(t) > 0 { insert(dict_copy(arrset), x, t) } else { arrset }
+    ALet(x, rv, rw_arr(b, arrset2, used, ftable))
+}
+fn rw_arr(e: AE, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => rw_bin(a, b, arrset, used, 0, ftable),
+        AMul(a, b) => rw_bin(a, b, arrset, used, 1, ftable),
+        ASub(a, b) => ASub(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        ADiv(a, b) => ADiv(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        AMod(a, b) => AMod(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        ALt(a, b) => ALt(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        AGt(a, b) => AGt(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        ALe(a, b) => ALe(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        AGe(a, b) => AGe(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        AEq(a, b) => AEq(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        ANe(a, b) => ANe(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        AAnd(a, b) => AAnd(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        AOr(a, b) => AOr(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        ALet(x, v, b) => rw_let(x, v, b, arrset, used, ftable),
+        AIf(c, t, el) => AIf(rw_arr(c, arrset, used, ftable), rw_arr(t, arrset, used, ftable), rw_arr(el, arrset, used, ftable)),
+        ACall(f, a, sp) => rw_call(f, a, sp, arrset, used, ftable),
+        ACtor(t, a, sp) => ACtor(t, rw_args(a, arrset, used, 0, list(), ftable), sp),
+        AMatch(s, a) => AMatch(rw_arr(s, arrset, used, ftable), rw_arms(a, arrset, used, 0, list(), ftable)),
+        AField(b, f) => AField(rw_arr(b, arrset, used, ftable), f),
+        _ => e,
+    }
+}
+// inject the arr_add/arr_mul loop helpers (list-op only, so every tier runs them) into the ftable.
+fn inject_arr_prelude(ftable: Dyn) -> Dyn {
+    let src = "fn arr_add(a: Dyn, b: Dyn) -> Dyn { arr_zadd(a, b, 0, len(a), list()) } fn arr_zadd(a: Dyn, b: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn { if i < n { arr_zadd(a, b, i + 1, n, push(acc, get(a, i) + get(b, i))) } else { acc } } fn arr_mul(a: Dyn, b: Dyn) -> Dyn { arr_zmul(a, b, 0, len(a), list()) } fn arr_zmul(a: Dyn, b: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn { if i < n { arr_zmul(a, b, i + 1, n, push(acc, get(a, i) * get(b, i))) } else { acc } }"
+    parse_defs(lex(src), 0, len(lex(src)), ftable)
+    ftable
+}
+// inject the f32-BUFFER helpers (artex-ypp.4.3): arrf_lit packs a List of boxed floats into a raw
+// f32 buffer (mem_alloc + store_f32); arrf_add/arrf_mul are elementwise over two buffers of dim n
+// (load_f32/store_f32 + fadd/fmul into a fresh buffer). Uses the ypp.3 systems layer, so native
+// only — injected solely when an f32-array feature fired, keeping the bootstrap fixpoint untouched.
+fn inject_arrf_prelude(ftable: Dyn) -> Dyn {
+    let src = "fn arrf_lit(vs: Dyn) -> Dyn { arrf_litz(vs, mem_alloc(len(vs) * 4), 0, len(vs)) } fn arrf_litz(vs: Dyn, p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, get(vs, i)) arrf_litz(vs, p, i + 1, n) } else { p } } fn arrf_add(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_addz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_addz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fadd(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_addz(a, b, d, i + 1, n) } else { d } } fn arrf_mul(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_mulz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_mulz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fmul(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_mulz(a, b, d, i + 1, n) } else { d } }"
+    parse_defs(lex(src), 0, len(lex(src)), ftable)
+    ftable
+}
+
+// inject the EXACT-RATIONAL helpers (artex-seh1). Rationals run in the interpreter via eval.ax's
+// eval_rat builtins, but the native tier had no @ax_rat* symbols, so `axc build` died at clang.
+// Rather than grow the C floor (ADR-0068), inject the ops as a COMPILED ARTEX PRELUDE over the
+// same Rat(num,den) data value eval.ax uses — mirroring the arrf approach, so they compile through
+// the normal native path for free. The formulas transliterate eval_rat/mk_rat/gcd EXACTLY (incl.
+// gcd-reduction, positive denominator, and the bare-int -> k/1 promotion in rat_num/rat_den), so
+// the native result matches the interpreter. `rat_gcd` (not `gcd`) avoids colliding with eval.ax's
+// gcd. Injected only when a rat op is used (uses_rat), keeping the fixpoint/other binaries clean.
+fn inject_rat_prelude(ftable: Dyn) -> Dyn {
+    let src = "fn rat_gcd(a: i64, b: i64) -> i64 { if b == 0 { if a < 0 { 0 - a } else { a } } else { rat_gcd(b, a % b) } } fn rat(n: i64, d: i64) -> Dyn { let g = rat_gcd(n, d) let g2 = if g == 0 { 1 } else { g } let s = if d < 0 { 0 - 1 } else { 1 } Rat(s * (n / g2), s * (d / g2)) } fn rat_num(r: Dyn) -> i64 { match r { Rat(n, d) => n, _ => r } } fn rat_den(r: Dyn) -> i64 { match r { Rat(n, d) => d, _ => 1 } } fn rat_add(a: Dyn, b: Dyn) -> Dyn { rat(rat_num(a) * rat_den(b) + rat_num(b) * rat_den(a), rat_den(a) * rat_den(b)) } fn rat_sub(a: Dyn, b: Dyn) -> Dyn { rat(rat_num(a) * rat_den(b) - rat_num(b) * rat_den(a), rat_den(a) * rat_den(b)) } fn rat_mul(a: Dyn, b: Dyn) -> Dyn { rat(rat_num(a) * rat_num(b), rat_den(a) * rat_den(b)) } fn rat_div(a: Dyn, b: Dyn) -> Dyn { rat(rat_num(a) * rat_den(b), rat_den(a) * rat_num(b)) } fn rat_eq(a: Dyn, b: Dyn) -> i64 { if rat_num(a) * rat_den(b) == rat_num(b) * rat_den(a) { 1 } else { 0 } }"
+    parse_defs(lex(src), 0, len(lex(src)), ftable)
+    ftable
+}
+
+// collect every call NAME across all fn/handler bodies (reuses ast.ax rs_walk) so the rat prelude
+// is injected only when the program actually calls a rat op — matching the arrf `used` gate.
+fn rat_calls(ft: Dyn, ks: Dyn, i: i64, calls: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" { rat_calls(ft, ks, i + 1, calls) }
+        else { let w = rs_walk(get(get(ft, k), 1), dict(), calls, dict())  rat_calls(ft, ks, i + 1, calls) }
+    } else { calls }
+}
+fn uses_rat(ft: Dyn) -> Bool {
+    let c = rat_calls(ft, keys(ft), 0, dict())
+    has(c, "rat") || has(c, "rat_add") || has(c, "rat_sub") || has(c, "rat_mul")
+    || has(c, "rat_div") || has(c, "rat_num") || has(c, "rat_den") || has(c, "rat_eq")
+}
+
+fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" { elab_arr_defs(names, ftable, i + 1, used) }
+        else {
+            let rec = get(ftable, k)
+            let arrset = arr_param_set(get(rec, 0), get(rec, 4), 0, dict())
+            insert(ftable, k, set_body(rec, rw_arr(get(rec, 1), arrset, used, ftable)))
+            elab_arr_defs(names, ftable, i + 1, used)
+        }
+    } else { ftable }
+}
+pub fn elaborate_arrays(ftable: Dyn) -> Dyn {
+    let used = dict()
+    elab_arr_defs(keys(ftable), ftable, 0, used)
+    // inject each value-model's helpers only when it fired: "y" = List arrays (ypp.4.2),
+    // "yf" = f32 buffers (ypp.4.3). Both mutate the shared ftable in place; either/both/neither.
+    let d1 = if has(used, "y") { inject_arr_prelude(ftable) } else { ftable }
+    if has(used, "yf") { inject_arrf_prelude(ftable) } else { ftable }
+}
+
+// walk an expression, resolving every struct field access; structurally identity on field-free
+// code. Leaves and the interpreter-tier effect/closure nodes pass through (`_ => e`) — the
+// compiled tier never lowers them, so their interiors need no elaboration.
+// ─── the OPEN ELABORATOR: user-supplied macro rules, re-checked by the fixed kernel (artex-4xc.7) ──
+// The trusted-kernel / fully-open-elaborator split (ADR-0063, Lean4 pattern). An elaboration hack is
+// REIFIED as ordinary data — a rule descriptor ["macro", name, params, template, rung, note] — and
+// EXPANDED by a small FIXED interpreter (expand/apply_call/rw_macro) the hack cannot modify. A rule
+// says: rewrite every call ACall(name, args) by splicing args into `template` (an AE with AVar(param)
+// placeholders). The interpreter is total + structural, exactly like proofck.ax's `check`. Soundness
+// does NOT rest on the interpreter: whatever it produces is RE-CHECKED by the fixed typeck kernel
+// (tc_ok_ftable) and, for rules carrying a proof obligation, the proofck kernel (kernel_checks) — so
+// an arbitrarily-hacked elaborator can change how programs are SPELLED but cannot smuggle unsound
+// core past the kernel. `rules = list()` (the self-hosted unit itself) makes every pass an identity,
+// so the emit path — and the bootstrap fixpoint — are untouched. Expansion is capture-avoiding
+// (hygienic): template-local `let` binders are renamed to `$`-prefixed names (see `hyg`), so a
+// substituted argument can never be captured by a binding the template introduces.
+
+// index of param name `x` in `params`, or -1 (a template AVar that is not a param is left alone).
+fn mac_ix(params: Dyn, x: Str, i: i64) -> i64 {
+    if i < len(params) { if streq(get(params, i), x) > 0 { i } else { mac_ix(params, x, i + 1) } } else { 0 - 1 }
+}
+// HYGIENE: rename a template-local `let` binder to a `$`-prefixed name. No user identifier can
+// begin with `$` (the lexer reserves it for internals like `$abort`/`$h`), so a substituted
+// argument — which only ever mentions ordinary identifiers — can never be CAPTURED by a template's
+// own binding. `macro m(x) = { let t = 1  x + t }` called `m(t)` must read the caller's `t`, not the
+// template's; renaming the template `t` to `$mac$t` guarantees it. (Sibling/nested same-name lets
+// still shadow correctly — the rename is deterministic, so lexical scoping is preserved.)
+fn hyg(x: Str) -> Str { concat("$mac$", x) }
+// substitute AVar(param_i) -> args[i] throughout template `t`, capture-avoidingly (fixed structural
+// walk, mirrors elab). `ren` maps each in-scope template-local binder to its fresh hygienic name.
+pub fn expand(t: AE, params: Dyn, args: Dyn, ren: Dyn) -> AE {
+    match t {
+        AVar(x, sp) => {
+            if has(ren, x) { AVar(get(ren, x), sp) }                              // a template-local binder
+            else { let ix = mac_ix(params, x, 0)  if ix >= 0 { get(args, ix) } else { AVar(x, sp) } }
+        },
+        AAdd(a, b) => AAdd(expand(a, params, args, ren), expand(b, params, args, ren)),
+        ASub(a, b) => ASub(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AMul(a, b) => AMul(expand(a, params, args, ren), expand(b, params, args, ren)),
+        ADiv(a, b) => ADiv(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AMod(a, b) => AMod(expand(a, params, args, ren), expand(b, params, args, ren)),
+        ALt(a, b) => ALt(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AGt(a, b) => AGt(expand(a, params, args, ren), expand(b, params, args, ren)),
+        ALe(a, b) => ALe(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AGe(a, b) => AGe(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AEq(a, b) => AEq(expand(a, params, args, ren), expand(b, params, args, ren)),
+        ANe(a, b) => ANe(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AAnd(a, b) => AAnd(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AOr(a, b) => AOr(expand(a, params, args, ren), expand(b, params, args, ren)),
+        AIf(c, th, el) => AIf(expand(c, params, args, ren), expand(th, params, args, ren), expand(el, params, args, ren)),
+        ACall(f, a, sp) => ACall(f, expand_list(a, params, args, ren, 0, list()), sp),
+        ACtor(tg, a, sp) => ACtor(tg, expand_list(a, params, args, ren, 0, list()), sp),
+        // rename the binder; the RHS sees the OUTER scope (x not yet bound), the body sees x -> fresh.
+        ALet(x, v, b) => { let fx = hyg(x)  ALet(fx, expand(v, params, args, ren), expand(b, params, args, insert(dict_copy(ren), x, fx))) },
+        AField(b, f) => AField(expand(b, params, args, ren), f),
+        _ => t,
+    }
+}
+fn expand_list(xs: Dyn, params: Dyn, args: Dyn, ren: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { expand_list(xs, params, args, ren, i + 1, push(acc, expand(get(xs, i), params, args, ren))) } else { acc }
+}
+// find a rule matching call name `f`; expand it with `args`, then RE-ELABORATE the expansion so a
+// macro may expand into ANOTHER macro's call (COMPOSABLE elaboration — R2 "staged macros",
+// artex-4xc.3). `fuel` bounds the expansion depth: each expansion re-runs rw_macro with fuel-1, so a
+// non-terminating macro stops after `fuel` steps leaving a residual call the fixed kernel then
+// rejects — the elaborator can't diverge or smuggle unsound core. No rule matches -> the call is left
+// as-is (an ordinary function/builtin call).
+fn apply_call(f: Str, args: Dyn, rules: Dyn, i: i64, fuel: i64, sp: i64) -> AE {
+    if i < len(rules) {
+        let r = get(rules, i)
+        if streq(get(r, 0), "macro") > 0 && streq(get(r, 1), f) > 0 {
+            let ex = expand(get(r, 3), get(r, 2), args, dict())
+            if fuel > 0 { rw_macro(ex, rules, fuel - 1) } else { ex }
+        }
+        else { apply_call(f, args, rules, i + 1, fuel, sp) }
+    } else { ACall(f, args, sp) }
+}
+// rewrite one body: recurse into every node; expand any ACall whose name a rule claims. `fuel` is the
+// expansion budget threaded through (structural recursion keeps it; only an expansion consumes it).
+fn rw_macro(e: AE, rules: Dyn, fuel: i64) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        ASub(a, b) => ASub(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AMul(a, b) => AMul(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        ADiv(a, b) => ADiv(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AMod(a, b) => AMod(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        ALt(a, b) => ALt(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AGt(a, b) => AGt(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        ALe(a, b) => ALe(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AGe(a, b) => AGe(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AEq(a, b) => AEq(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        ANe(a, b) => ANe(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AAnd(a, b) => AAnd(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AOr(a, b) => AOr(rw_macro(a, rules, fuel), rw_macro(b, rules, fuel)),
+        AIf(c, t, el) => AIf(rw_macro(c, rules, fuel), rw_macro(t, rules, fuel), rw_macro(el, rules, fuel)),
+        ALet(x, v, b) => ALet(x, rw_macro(v, rules, fuel), rw_macro(b, rules, fuel)),
+        AMatch(s, arms) => AMatch(rw_macro(s, rules, fuel), rw_macro_arms(arms, rules, fuel, 0, list())),
+        ACtor(tg, a, sp) => ACtor(tg, rw_macro_list(a, rules, fuel, 0, list()), sp),
+        AField(b, f) => AField(rw_macro(b, rules, fuel), f),
+        ACall(f, a, sp) => apply_call(f, rw_macro_list(a, rules, fuel, 0, list()), rules, 0, fuel, sp),
+        _ => e,
+    }
+}
+fn rw_macro_list(xs: Dyn, rules: Dyn, fuel: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { rw_macro_list(xs, rules, fuel, i + 1, push(acc, rw_macro(get(xs, i), rules, fuel))) } else { acc }
+}
+fn rw_macro_arms(arms: Dyn, rules: Dyn, fuel: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => rw_macro_arms(arms, rules, fuel, i + 1, push(acc, Arm(pat, guards, rw_macro(body, rules, fuel)))) }
+    } else { acc }
+}
+// rewrite every def's body through the macro rules (mutates ftable in place, like elab_defs). 64 is
+// the expansion-depth budget — ample for composed macros, a hard stop for a runaway one.
+fn mac_defs(names: Dyn, ftable: Dyn, rules: Dyn, i: i64) -> Dyn {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" { mac_defs(names, ftable, rules, i + 1) }
+        else {
+            let rec = get(ftable, k)
+            insert(ftable, k, set_body(rec, rw_macro(get(rec, 1), rules, 64)))
+            mac_defs(names, ftable, rules, i + 1)
+        }
+    } else { ftable }
+}
+// the OPEN elaborator entry: user macro expansion FIRST (so a macro may lower into array/field ops),
+// then the fixed built-in passes. `rules = list()` is a structural identity — the fixpoint anchor.
+pub fn apply_rules(ftable: Dyn, rules: Dyn) -> Dyn { mac_defs(keys(ftable), ftable, rules, 0) }
+
+// the UNIFIED, overridable elaboration driver — the SINGLE entry every compile backend funnels
+// through (emit.ax, llvm.ax). ONE pass order: the open user-rule expansion, then the two fixed
+// built-in passes (elaborate_arrays then elaborate_fields, matching the emit path). The macro pass
+// is GUARDED on non-empty rules, so macro-free input (the self-hosted unit itself) reduces to
+// EXACTLY today's two calls — byte-identical, the fixpoint anchor. A hack passes rules.
+pub fn elaborate(ftable: Dyn, rules: Dyn) -> Dyn {
+    let f0 = if len(rules) > 0 { apply_rules(ftable, rules) } else { ftable }
+    elaborate_arrays(ftable)
+    let f2 = if uses_rat(ftable) { inject_rat_prelude(ftable) } else { ftable }   // artex-seh1
+    elaborate_fields(ftable)
+}
+
+// the eval-path variant: macros + elementwise arrays, but NO field pass — the tree-walker resolves
+// `.field` by name at runtime, so rewriting it to a positional index would break eval (parse.ax:569
+// note). Same guard, so a macro-free program is byte-for-byte today's single elaborate_arrays call.
+pub fn elaborate_run(ftable: Dyn, rules: Dyn) -> Dyn {
+    let f0 = if len(rules) > 0 { apply_rules(ftable, rules) } else { ftable }
+    elaborate_arrays(ftable)
+}
+
+// ─── extension LEGIBILITY (ADR-0063 / artex-4xc.9): the auditable ledger of active hacks ───────────
+// Mirror proofck.ax's pf_axioms: walk the rule list and report each hack's [name, rung, note]. Zero
+// rules = the unit itself (no hacks). A nonempty footprint is what tooling shows instead of being
+// globally defeated: "this region has custom elaboration", declared and bounded.
+fn footprint_walk(rules: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(rules) {
+        let r = get(rules, i)
+        footprint_walk(rules, i + 1, push(acc, push(push(push(list(), get(r, 1)), get(r, 4)), get(r, 5))))
+    } else { acc }
+}
+pub fn rule_footprint(rules: Dyn) -> Dyn { footprint_walk(rules, 0, list()) }
+
+pub fn elab(e: AE, env: Dyn, ftable: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(elab(a, env, ftable), elab(b, env, ftable)),
+        ASub(a, b) => ASub(elab(a, env, ftable), elab(b, env, ftable)),
+        AMul(a, b) => AMul(elab(a, env, ftable), elab(b, env, ftable)),
+        ADiv(a, b) => ADiv(elab(a, env, ftable), elab(b, env, ftable)),
+        AMod(a, b) => AMod(elab(a, env, ftable), elab(b, env, ftable)),
+        ALt(a, b) => ALt(elab(a, env, ftable), elab(b, env, ftable)),
+        AGt(a, b) => AGt(elab(a, env, ftable), elab(b, env, ftable)),
+        ALe(a, b) => ALe(elab(a, env, ftable), elab(b, env, ftable)),
+        AGe(a, b) => AGe(elab(a, env, ftable), elab(b, env, ftable)),
+        AEq(a, b) => AEq(elab(a, env, ftable), elab(b, env, ftable)),
+        ANe(a, b) => ANe(elab(a, env, ftable), elab(b, env, ftable)),
+        AAnd(a, b) => AAnd(elab(a, env, ftable), elab(b, env, ftable)),
+        AOr(a, b) => AOr(elab(a, env, ftable), elab(b, env, ftable)),
+        AIf(c, t, el) => AIf(elab(c, env, ftable), elab(t, env, ftable), elab(el, env, ftable)),
+        ACall(f, args, sp) => ACall(f, elab_list(args, env, ftable, 0, list()), sp),
+        // a named-literal marker resolves to its positional ACtor FIRST (ADR-0112), so the
+        // backends only ever see the ctor shape they already lower; a fault resolves to the
+        // @perr sentinel, which the gates catch long before codegen.
+        ACtor(t, args, sp) => if nlit_is(t) { elab(named_fix(t, args, ftable), env, ftable) } else { ACtor(t, elab_list(args, env, ftable, 0, list()), sp) },
+        AMatch(s, arms) => AMatch(elab(s, env, ftable), elab_arms(arms, env, ftable, 0, list())),
+        ALet(x, v, body) => elab_let(x, v, body, env, ftable),
+        AField(b, f) => elab_field(b, f, env, ftable),
+        _ => e,
+    }
+}
+
+fn elab_list(xs: Dyn, env: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { elab_list(xs, env, ftable, i + 1, push(acc, elab(get(xs, i), env, ftable))) } else { acc }
+}
+
+// elaborate each arm body; the same env is reused (pattern-bound struct vars are not tracked —
+// the bounded slice covers param- and let-bound bases). Pattern + guards are carried verbatim.
+fn elab_arms(arms: Dyn, env: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => elab_arms(arms, env, ftable, i + 1, push(acc, Arm(pat, guards, elab(body, env, ftable)))) }
+    } else { acc }
+}
+
+// a `let` extends the env with x's struct (if its value resolves to one) for the body.
+fn elab_let(x: Str, v: AE, body: AE, env: Dyn, ftable: Dyn) -> AE {
+    let v2 = elab(v, env, ftable)
+    let sn = struct_of_expr(v, env, ftable)
+    let env2 = if sn == "" { env } else { insert(dict_copy(env), x, sn) }
+    ALet(x, v2, elab(body, env2, ftable))
+}
+
+// `base.field`: when base resolves to a known struct, rewrite the field NAME to its positional
+// index; otherwise leave it (an un-resolvable base is interpreter-tier — not compiled).
+fn elab_field(b: AE, f: Str, env: Dyn, ftable: Dyn) -> AE {
+    let sn = struct_of_expr(b, env, ftable)
+    if has(ftable, concat("@s:", sn)) { AField(elab(b, env, ftable), int_to_str(field_index(get(ftable, concat("@s:", sn)), f, 0))) }
+    else { AField(elab(b, env, ftable), f) }
+}
+
+// the struct-name an expression evaluates to ("" if not a known struct): a struct-typed var, a
+// struct constructor, a CALL whose callee's declared return type is a struct (artex-il1r — this
+// was untracked, so `mk(10).b` read slot 0 silently), a field whose declared type is itself a
+// struct (nested), an if/match whose branches agree, or a block's tail. Other shapes
+// (arithmetic, literals) are not tracked in this bounded slice.
+fn struct_of_expr(e: AE, env: Dyn, ftable: Dyn) -> Str {
+    match e {
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { "" },
+        ACtor(tag, args, sp) => if has(ftable, concat("@s:", nlit_ref(tag))) { nlit_ref(tag) } else { "" },   // a named-literal marker tracks as its struct (ADR-0112)
+        ACall(f, args, sp) => call_struct(f, ftable),
+        AField(b, f) => field_struct(struct_of_expr(b, env, ftable), f, ftable),
+        AIf(c, t, el) => both_struct(struct_of_expr(t, env, ftable), struct_of_expr(el, env, ftable)),
+        AMatch(s, arms) => arms_struct(arms, env, ftable, 0, "?"),
+        ALet(x, v, body) => {
+            let sn = struct_of_expr(v, env, ftable)
+            struct_of_expr(body, if sn == "" { env } else { insert(dict_copy(env), x, sn) }, ftable)
+        },
+        _ => "",
+    }
+}
+// a call's struct: the callee's DECLARED return type (fn record slot 5), when known and a struct.
+fn call_struct(f: Str, ftable: Dyn) -> Str {
+    if has(ftable, f) {
+        let rec = get(ftable, f)
+        if len(rec) > 5 && has(ftable, concat("@s:", get(rec, 5))) { get(rec, 5) } else { "" }
+    } else { "" }
+}
+// two branches resolve to a struct only when they AGREE (and both resolve).
+fn both_struct(a: Str, b: Str) -> Str { if a != "" && a == b { a } else { "" } }
+// every arm body must agree ("?" = none seen yet; arm envs are not extended — the same
+// bounded slice elab_arms uses, so resolution and rewriting stay in lockstep).
+fn arms_struct(arms: Dyn, env: Dyn, ftable: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => {
+            let sn = struct_of_expr(body, env, ftable)
+            if sn == "" { "" }
+            else if acc == "?" || acc == sn { arms_struct(arms, env, ftable, i + 1, sn) }
+            else { "" }
+        } }
+    } else { if acc == "?" { "" } else { acc } }
+}
+
+// the positional index of field `fld` in a struct's [[field, type], ..] list (-1 if absent).
+fn field_index(fields: Dyn, fld: Str, i: i64) -> i64 {
+    if i < len(fields) { if get(get(fields, i), 0) == fld { i } else { field_index(fields, fld, i + 1) } } else { 0 - 1 }
+}
+
+// the struct-name of field `fld`'s declared type within struct `sname` ("" if `sname` is unknown
+// or the field's type is not itself a struct).
+fn field_struct(sname: Str, fld: Str, ftable: Dyn) -> Str {
+    if has(ftable, concat("@s:", sname)) {
+        let ft = field_type_name(get(ftable, concat("@s:", sname)), fld, 0)
+        if has(ftable, concat("@s:", ft)) { ft } else { "" }
+    } else { "" }
+}
+fn field_type_name(fields: Dyn, fld: Str, i: i64) -> Str {
+    if i < len(fields) { if get(get(fields, i), 0) == fld { get(get(fields, i), 1) } else { field_type_name(fields, fld, i + 1) } } else { "" }
+}
+
+// ─── named-literal RESOLUTION (ADR-0112): marker ACtor -> positional ACtor ──────────────────
+// The parser emits `P(x: 3, y: 4)` as ACtor("@named:..", [vals-in-written-order]) because the
+// field ORDER is unknowable at parse time. named_fix — called wherever the ftable is complete
+// (tc_ctor, eval_ctor, elab) — reorders the values into declaration order, yielding the exact
+// positional ACtor the whole downstream already handles. A fault (unknown struct, duplicate /
+// unknown / missing field) yields the established `@perr:<tokidx>:<msg>` call sentinel
+// (artex-v68u), so the driver renders file:line:col + excerpt like any parse error (ADR-0111).
+
+fn nf_perr(idx: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(idx)}:${msg}", list(), idx) }
+// split one "name@tokidx" entry; fields can't contain '@', so the first '@' is the seam.
+fn nf_at(x: Str, i: i64) -> i64 { if i < len(x) && substr(x, i, 1) != "@" { nf_at(x, i + 1) } else { i } }
+fn nlit_pairs(items: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(items) {
+        let x = get(items, i)
+        let k = nf_at(x, 0)
+        nlit_pairs(items, i + 1, push(acc, push(push(list(), substr(x, 0, k)), str_to_int(substr(x, k + 1, len(x) - k - 1)))))
+    } else { acc }
+}
+// the first repeated field name's [name, tokidx] (the SECOND occurrence's position), or [].
+fn nf_dup(pairs: Dyn, i: i64, seen: Dyn) -> Dyn {
+    if i < len(pairs) {
+        let p = get(pairs, i)
+        if has(seen, get(p, 0)) { p } else { let u = insert(seen, get(p, 0), 1)  nf_dup(pairs, i + 1, seen) }
+    } else { list() }
+}
+// the first written field that is not declared on the struct, or [].
+fn nf_unknown(pairs: Dyn, fields: Dyn, i: i64) -> Dyn {
+    if i < len(pairs) { if field_index(fields, get(get(pairs, i), 0), 0) < 0 { get(pairs, i) } else { nf_unknown(pairs, fields, i + 1) } } else { list() }
+}
+// the written position of field `f` in pairs, or -1.
+fn nf_find(pairs: Dyn, f: Str, i: i64) -> i64 {
+    if i < len(pairs) { if get(get(pairs, i), 0) == f { i } else { nf_find(pairs, f, i + 1) } } else { 0 - 1 }
+}
+// the first declared field the literal omits, or "".
+fn nf_missing(fields: Dyn, pairs: Dyn, i: i64) -> Str {
+    if i < len(fields) { let f = get(get(fields, i), 0)  if nf_find(pairs, f, 0) < 0 { f } else { nf_missing(fields, pairs, i + 1) } } else { "" }
+}
+// values permuted into DECLARATION order (every field present exactly once by now).
+fn nf_reorder(fields: Dyn, pairs: Dyn, args: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(fields) { nf_reorder(fields, pairs, args, i + 1, push(acc, get(args, nf_find(pairs, get(get(fields, i), 0), 0)))) } else { acc }
+}
+
+pub fn named_fix(tag: Str, args: Dyn, ftable: Dyn) -> AE {
+    let hidx = nlit_head(tag)
+    let nm = nlit_tag(tag)
+    if !has(ftable, concat("@s:", nm)) { nf_perr(hidx, "named fields need a struct: `${nm}` is not a declared struct") }
+    else {
+        let fields = get(ftable, concat("@s:", nm))
+        let pairs = nlit_pairs(split_csv(nlit_fields_raw(tag), 0, "", list()), 0, list())
+        let dup = nf_dup(pairs, 0, dict())
+        if len(dup) > 0 { nf_perr(get(dup, 1), "duplicate field `${get(dup, 0)}` in `${nm}(..)`") }
+        else {
+            let unk = nf_unknown(pairs, fields, 0)
+            if len(unk) > 0 { nf_perr(get(unk, 1), "no field `${get(unk, 0)}` in struct `${nm}`") }
+            else {
+                let miss = nf_missing(fields, pairs, 0)
+                if len(miss) > 0 { nf_perr(hidx, "missing field `${miss}` in `${nm}(..)` — every field is required") }
+                else { ACtor(nm, nf_reorder(fields, pairs, args, 0, list()), hidx) }
+            }
+        }
+    }
+}
+
+// the positioned VALIDATION walk: the first named-literal fault in `e` as "@pos:<tokidx>:<msg>"
+// ("" = clean). Run by the resolution gate (verify.ax::ub_scan / ub_bind_scan) so a bad literal
+// is rejected with file:line:col BEFORE typeck, like every other structural fault (ADR-0111).
+fn nlit_check(t: Str, args: Dyn, ftable: Dyn) -> Str {
+    match named_fix(t, args, ftable) {
+        ACall(f, a, sp) => concat("@pos:", substr(f, 6, len(f))),   // named_fix errors are @perr calls
+        _ => "",
+    }
+}
+fn nlit_err2(a: AE, b: AE, ftable: Dyn) -> Str {
+    let d = nlit_err(a, ftable)
+    if len(d) > 0 { d } else { nlit_err(b, ftable) }
+}
+fn nlit_err_list(xs: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(xs) { let d = nlit_err(get(xs, i), ftable)  if len(d) > 0 { d } else { nlit_err_list(xs, ftable, i + 1) } } else { "" }
+}
+fn nlit_err_arms(arms: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let d = nlit_err_list(g, ftable, 0)
+                let d2 = if len(d) > 0 { d } else { nlit_err(b, ftable) }
+                if len(d2) > 0 { d2 } else { nlit_err_arms(arms, ftable, i + 1) }
+            }
+        }
+    } else { "" }
+}
+pub fn nlit_err(e: AE, ftable: Dyn) -> Str {
+    match e {
+        AAdd(a, b) => nlit_err2(a, b, ftable),
+        ASub(a, b) => nlit_err2(a, b, ftable),
+        AMul(a, b) => nlit_err2(a, b, ftable),
+        ADiv(a, b) => nlit_err2(a, b, ftable),
+        AMod(a, b) => nlit_err2(a, b, ftable),
+        ALt(a, b) => nlit_err2(a, b, ftable),
+        AGt(a, b) => nlit_err2(a, b, ftable),
+        ALe(a, b) => nlit_err2(a, b, ftable),
+        AGe(a, b) => nlit_err2(a, b, ftable),
+        AEq(a, b) => nlit_err2(a, b, ftable),
+        ANe(a, b) => nlit_err2(a, b, ftable),
+        AAnd(a, b) => nlit_err2(a, b, ftable),
+        AOr(a, b) => nlit_err2(a, b, ftable),
+        ALet(x, v, b) => nlit_err2(v, b, ftable),
+        AIf(c, t, el) => { let d = nlit_err(c, ftable)  if len(d) > 0 { d } else { nlit_err2(t, el, ftable) } },
+        ACall(f, args, sp) => nlit_err_list(args, ftable, 0),
+        ACtor(t, args, sp) => {
+            let d = if nlit_is(t) { nlit_check(t, args, ftable) } else { "" }
+            if len(d) > 0 { d } else { nlit_err_list(args, ftable, 0) }
+        },
+        AMatch(s, arms) => { let d = nlit_err(s, ftable)  if len(d) > 0 { d } else { nlit_err_arms(arms, ftable, 0) } },
+        AField(b, f) => nlit_err(b, ftable),
+        AWith(h, b) => nlit_err(b, ftable),
+        ALam(p, b) => nlit_err(b, ftable),
+        ATry(b, m, h) => nlit_err2(b, h, ftable),
+        AWithCap(c, h, b) => nlit_err(b, ftable),
+        APerform(cx, o, ar) => { let d = nlit_err(cx, ftable)  if len(d) > 0 { d } else { nlit_err_list(ar, ftable, 0) } },
+        _ => "",
+    }
+}
+
+// the declared return type-name after `->` (or "Dyn" if there is no arrow), for typeck.ax.
+fn ret_type_name(toks: Dyn, i: i64, n: i64) -> Str {
+    if i + 1 < n && get(toks, i) == "punct:-" && get(toks, i + 1) == "punct:>" { type_name_at(toks, i + 2, n) } else { "Dyn" }
+}
+
+// the index of a top-level `where` in [i, brace), or -1.
+fn where_idx(toks: Dyn, i: i64, brace: i64) -> i64 {
+    if i >= brace { 0 - 1 } else if get(toks, i) == "id:where" { i } else { where_idx(toks, i + 1, brace) }
+}
+// the return refinement as [] (none) or [PRED] (the AE after `where`, parsed up to the '{').
+fn ret_ref(toks: Dyn, i: i64, brace: i64, n: i64) -> Dyn {
+    let w = where_idx(toks, i, brace)
+    if w < 0 { list() } else { match parse_expr(toks, w + 1, n) { AR(p, k) => push(list(), p) } }
+}
+
+// the effect-ROW annotation `-> T (where P)? performs op, op` (artex-2czn): the Operations a fn may
+// PERFORM unhandled — the typed keystone's surface. `performs` follows the return type/where clause.
+// performs_idx returns the index of a top-level `performs` in [i, brace), or brace if absent.
+fn performs_idx(toks: Dyn, i: i64, brace: i64) -> i64 {
+    if i >= brace { brace } else if get(toks, i) == "id:performs" { i } else { performs_idx(toks, i + 1, brace) }
+}
+fn has_performs(toks: Dyn, i: i64, brace: i64) -> Bool { performs_idx(toks, i, brace) < brace }
+// collect the op-NAMEs after `performs` up to the body '{' (identifiers, commas skipped) — stopping
+// at a trailing `defect` clause so `performs raise defect 1` doesn't slurp the defect tokens. An
+// empty list (`performs {`) DECLARES a pure/effect-free fn — distinct from an absent clause.
+fn collect_row(toks: Dyn, i: i64, brace: i64, acc: Dyn) -> Dyn {
+    if i >= brace || get(toks, i) == "id:defect" { acc }
+    else if get(toks, i) == "punct:," { collect_row(toks, i + 1, brace, acc) }
+    // a per-op FAILURE-PRECONDITION `op where P` (ADR-0096): skip the predicate here (it is collected
+    // into @fpre by collect_fpre) so the row still lists just the op names. Selfhost uses no `performs
+    // .. where`, so this branch is never taken compiling the compiler — fixpoint-neutral.
+    else if get(toks, i) == "id:where" { match parse_expr(toks, i + 1, brace) { AR(p, k) => collect_row(toks, k, brace, acc) } }
+    else { collect_row(toks, i + 1, brace, push(acc, name_of(get(toks, i)))) }
+}
+// the per-op failure preconditions of a `performs op [where P], ..` clause: [[op, predAE], ..] for each
+// op carrying a `where` (ADR-0096). `lastop` tracks the op a `where` attaches to. SPARSE + native-only.
+fn collect_fpre(toks: Dyn, i: i64, brace: i64, lastop: Str, acc: Dyn) -> Dyn {
+    if i >= brace || get(toks, i) == "id:defect" { acc }
+    else if get(toks, i) == "punct:," { collect_fpre(toks, i + 1, brace, lastop, acc) }
+    else if get(toks, i) == "id:where" { match parse_expr(toks, i + 1, brace) { AR(p, k) => collect_fpre(toks, k, brace, lastop, push(acc, push(push(list(), lastop), p))) } }
+    else { collect_fpre(toks, i + 1, brace, name_of(get(toks, i)), acc) }
+}
+
+// the DEFECT-grade clause (artex-fa6.4): `defect k` (contribution) or `defect <= k` (bound). The
+// lexer emits single-byte puncts, so `<=` is `punct:<` `punct:=` and the number is an `int:` token.
+// The GRADE clause precedes any `where`/`performs` and its `defect` is followed by an int or `<` —
+// so it never collides with a `where defect(result) <= k` REFINEMENT predicate (the SMT paraphrase,
+// e.g. kernel.ax), which this defect grade deliberately replaces (ADR-0044/0074).
+fn defect_idx(toks: Dyn, i: i64, brace: i64) -> i64 {
+    if i >= brace || get(toks, i) == "id:where" || get(toks, i) == "id:performs" { brace }
+    else if get(toks, i) == "id:defect" && defect_starts(toks, i + 1, brace) { i } else { defect_idx(toks, i + 1, brace) }
+}
+// a real defect-grade clause starts with `<=` (a bound) or a numeric literal (a contribution) —
+// NOT `(` (a `defect(x)` call inside a refinement predicate).
+fn defect_starts(toks: Dyn, j: i64, brace: i64) -> Bool {
+    if j >= brace { false } else { get(toks, j) == "punct:<" || substr(get(toks, j), 0, 4) == "int:" }
+}
+fn defect_is_bound(toks: Dyn, j: i64) -> Bool { get(toks, j + 1) == "punct:<" }   // `defect <= k`
+fn defect_num(toks: Dyn, j: i64) -> i64 {
+    if defect_is_bound(toks, j) { int_value(get(toks, j + 3)) } else { int_value(get(toks, j + 1)) }   // k after `<=` (j+3) or bare (j+1)
+}
+
+// parse `NAME (: (Grade)? Type)? (where PRED)?` parameters until ')', collecting names, the
+// refinement predicates (AE), each param's declared type-name, and each param's GRADE keyword
+// (lin/aff/ghost, or "none") for grade.ax — all parallel lists.
+fn parse_params(toks: Dyn, i: i64, n: i64, names: Dyn, refs: Dyn, ptypes: Dyn, pgrades: Dyn, frows: Dyn) -> Pp {
+    // bundle the parallel refs + ptypes + pgrades + frows lists into one `extras` slot so PR stays at
+    // 3 fields. `frows` (rh1a slice b) is a per-param ROW VARIABLE ("" for non-function/row-less params).
+    if get(toks, i) == "punct:)" { PR(names, push(push(push(push(list(), refs), ptypes), pgrades), frows), i + 1) }
+    else {
+        let nm = name_of(get(toks, i))
+        let ty = param_type_at(toks, i + 1, n)
+        let g = param_grade_at(toks, i + 1, n)
+        let fr = param_frow_at(toks, i + 1, n)
+        let k = skip_param_type(toks, i + 1, n)
+        if k < n && get(toks, k) == "id:where" {
+            match parse_expr(toks, k + 1, n) {
+                AR(pred, k2) => parse_params(toks, skip_comma(toks, k2, n), n, push(names, nm), push(refs, pred), push(ptypes, ty), push(pgrades, g), push(frows, fr))
+            }
+        } else {
+            parse_params(toks, skip_comma(toks, k, n), n, push(names, nm), refs, push(ptypes, ty), push(pgrades, g), push(frows, fr))
+        }
+    }
+}
+
+// a usage GRADE precedes the type: `x: lin i64`. lin/aff/ghost gate the parameter's use count.
+fn is_grade(s: Str) -> Bool { s == "lin" || s == "aff" || s == "ghost" }
+
+// the declared type-name of a param whose ':' (if any) is at index i — the token after ':',
+// or after the grade keyword if one is present; "Dyn" when the param is unannotated.
+fn param_type_at(toks: Dyn, i: i64, n: i64) -> Str {
+    let h = param_type_head(toks, i, n)
+    if h < 0 { "Dyn" } else if get(toks, h) == "punct:(" { "fn" } else { type_name_at(toks, h, n) }
+}
+
+// the declared type-name at head index h. An `Array[elem, dim]` shape is captured as the
+// encoded string "Array:<elem>:<dim>" so typeck.ax can shape-check it (artex-7d1); the ZK type
+// `Field[p]` (GF(p), ADR-0035/0039) as "Field:<p>" so verify.ax can inject its 0<=x<p range
+// (artex-6eq.1); any other type yields its bare head name (the types typeck already understands).
+fn type_name_at(toks: Dyn, h: i64, n: i64) -> Str {
+    if h + 5 < n && name_of(get(toks, h)) == "Array" && get(toks, h + 1) == "punct:[" {
+        "Array:${name_of(get(toks, h + 2))}:${int_to_str(int_value(get(toks, h + 4)))}"
+    } else if h + 3 < n && name_of(get(toks, h)) == "Field" && get(toks, h + 1) == "punct:[" {
+        concat("Field:", int_to_str(int_value(get(toks, h + 2))))
+    } else { name_of(get(toks, h)) }
+}
+
+// the param's grade keyword (the token after ':' when it is lin/aff/ghost), else "none".
+fn param_grade_at(toks: Dyn, i: i64, n: i64) -> Str {
+    if i < n && get(toks, i) == "punct::" && i + 1 < n && is_grade(name_of(get(toks, i + 1))) { name_of(get(toks, i + 1)) } else { "none" }
+}
+
+fn skip_param_type(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && get(toks, i) == "punct::" { skip_type(toks, i + 1, n, 0) } else { i }
+}
+
+// skip a type, stopping at a top-level ',' ')' '}' or `where` (bracket-aware, so Array[f32, 4]
+// is ok). The '}' stop terminates the LAST field's type in a `struct { .. }` body (params end
+// at ')', so a top-level '}' never occurs there — the stop is safe for both callers). PARENS are
+// tracked too (rh1a slice b) so a FUNCTION-TYPE param `f: () -> T performs E` skips its own `()`
+// rather than stopping at the inner `)`; a top-level `)` (params close) at depth 0 still stops.
+pub fn skip_type(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
+    if i >= n { i }
+    else {
+        let t = get(toks, i)
+        if depth == 0 && (t == "punct:," || t == "punct:)" || t == "punct:}" || t == "id:where") { i }
+        else if t == "punct:[" || t == "punct:(" { skip_type(toks, i + 1, n, depth + 1) }
+        else if t == "punct:]" || t == "punct:)" { skip_type(toks, i + 1, n, depth - 1) } else { skip_type(toks, i + 1, n, depth) }
+    }
+}
+// the head index of a param type (past the ':' and an optional grade keyword), or -1 if unannotated.
+fn param_type_head(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && get(toks, i) == "punct::" { if i + 1 < n && is_grade(name_of(get(toks, i + 1))) { i + 2 } else { i + 1 } } else { 0 - 1 }
+}
+// a FUNCTION-TYPE param's ROW VARIABLE (rh1a slice b): `f: (..) -> T performs E` -> "E", else "".
+// Scans the param type's token span (head..skip_type) for `performs <id>` and returns that id — the
+// row variable the param's effects are abstracted over. A non-function or row-less param yields "".
+fn param_frow_at(toks: Dyn, i: i64, n: i64) -> Str {
+    let h = param_type_head(toks, i, n)
+    if h < 0 { "" } else if get(toks, h) != "punct:(" { "" } else { frow_scan(toks, h, skip_type(toks, h, n, 0)) }
+}
+fn frow_scan(toks: Dyn, i: i64, e: i64) -> Str {
+    if i + 1 < e {
+        if get(toks, i) == "id:performs" {
+            // `performs <= op, op` is a fn-typed param's STRICT (subset) contract — opt-in, ADR-0093:
+            // it reads "performs AT MOST these" and mirrors the `defect <= k` bound idiom. A bare
+            // `performs E` is a row VARIABLE (rh1a slice b). A strict row is carried here with a leading
+            // "!" sentinel so prow_pairs/pstrict_pairs route it away from @prow into @pstrict.
+            if i + 2 < e && get(toks, i + 1) == "punct:<" && get(toks, i + 2) == "punct:=" { concat("!", strict_ops(toks, i + 3, e, "")) }
+            else { name_of(get(toks, i + 1)) }
+        } else { frow_scan(toks, i + 1, e) }
+    } else { "" }
+}
+// collect the op ids of a `performs <= op, op` strict param row, comma-joined (commas skipped). An
+// empty result (`performs <=` with no ops) is a PURE-ONLY contract: the argument must perform nothing.
+fn strict_ops(toks: Dyn, i: i64, e: i64, acc: Str) -> Str {
+    if i >= e { acc }
+    else if get(toks, i) == "punct:," { strict_ops(toks, i + 1, e, acc) }
+    else { strict_ops(toks, i + 1, e, if len(acc) == 0 { name_of(get(toks, i)) } else { "${acc},${name_of(get(toks, i))}" }) }
+}
+
+pub fn skip_to_brace(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i >= n { i } else if get(toks, i) == "punct:{" { i } else { skip_to_brace(toks, i + 1, n) }
+}
+
+pub fn parse(toks: Dyn) -> AE {
+    match parse_block(toks, 0, len(toks)) { AR(e, j) => e }
+}

@@ -1,0 +1,166 @@
+// selfhost/tests/lsp_tests.ax — ADR-0123 S4 (bead artex-0tb.5): the `axc lsp` framing loop
+// + lifecycle skeleton, driven END TO END — each test pipes a canned framed session file
+// into the REAL rebuilt axc binary (`axc lsp`, located the overlay_tests way) and asserts
+// BYTE EQUALITY of the whole captured stdout against the expected frames (the server is
+// single-threaded and order-preserving, so output is byte-stable — the ADR's S4
+// acceptance), plus the process exit code (0 after shutdown, 1 without / on corruption).
+// Every run is guarded with `timeout` inside the system() command, so a hang is a FAIL
+// (124), never a stuck suite. AUTHORING FACTS pinned: literals cook only \" \\ \n \t \$
+// (CR is chr(13)); `$` is written \$ so `\$/cancelRequest` stays literal.
+//   scripts/ax test compiler/selfhost/tests/lsp_tests.ax
+
+use tests::prelude
+
+// ─── the child driver: the rebuilt axc binary, located via scripts/ax's AX_RT_SRC ────────
+fn lt_axc() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf {
+        "${substr(r, 0, len(r) - len(suf))}target/native/axc"
+    } else { "compiler/target/native/axc" }
+}
+
+// ─── session/expectation builders (CR is chr(13) — literals do NOT cook \r) ──────────────
+fn lt_cr() -> Str { chr(13) }
+fn lt_frame(b: Str) -> Str { "Content-Length: ${int_to_str(len(b))}${lt_cr()}\n${lt_cr()}\n${b}" }
+// a frame with an extra header — the tolerated-and-ignored Content-Type case.
+fn lt_frame_ct(b: Str) -> Str {
+    "Content-Length: ${int_to_str(len(b))}${lt_cr()}\nContent-Type: application/vscode-jsonrpc; charset=utf-8${lt_cr()}\n${lt_cr()}\n${b}"
+}
+fn lt_init(idr: Str) -> Str { lt_frame("{\"jsonrpc\":\"2.0\",\"id\":${idr},\"method\":\"initialize\",\"params\":{}}") }
+fn lt_req(idr: Str, m: Str) -> Str { lt_frame("{\"jsonrpc\":\"2.0\",\"id\":${idr},\"method\":\"${m}\"}") }
+fn lt_note(m: Str) -> Str { lt_frame("{\"jsonrpc\":\"2.0\",\"method\":\"${m}\"}") }
+fn lt_exit() -> Str { lt_note("exit") }
+
+// the exact response frames the S4 server emits (lsp.ax::ls_init_result et al.).
+fn lt_r_init(idr: Str) -> Str {
+    lt_frame("{\"jsonrpc\":\"2.0\",\"id\":${idr},\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true}},\"serverInfo\":{\"name\":\"axc-lsp\"}}}")
+}
+fn lt_r_null(idr: Str) -> Str { lt_frame("{\"jsonrpc\":\"2.0\",\"id\":${idr},\"result\":null}") }
+fn lt_r_err(idr: Str, code: Str, msg: Str) -> Str {
+    lt_frame("{\"jsonrpc\":\"2.0\",\"id\":${idr},\"error\":{\"code\":${code},\"message\":\"${msg}\"}}")
+}
+
+// run one canned session through `axc lsp`, stdout captured to a file; the exit status is
+// system()'s (timeout makes a hang exit 124 instead of wedging the suite).
+fn lt_run(name: Str, sess: Str) -> i64 {
+    let w = write_file("/tmp/ax_s4_${name}.in", sess)
+    system("timeout 10 ${lt_axc()} lsp < /tmp/ax_s4_${name}.in > /tmp/ax_s4_${name}.out 2>/dev/null")
+}
+fn lt_out(name: Str) -> Str { read_file("/tmp/ax_s4_${name}.out") }
+
+// ─── lifecycle: initialize / shutdown / exit ─────────────────────────────────────────────
+
+// (1) initialize (number id) → the exact framed InitializeResult, byte for byte; the
+// session then just ENDS (EOF before shutdown) → exit 1.
+fn test_initialize_exact_frame() -> i64 {
+    let rc = lt_run("init", lt_init("1"))
+    chk_s("the InitializeResult frame is byte-exact", lt_out("init"), lt_r_init("1"))
+    + chk_i("eof without shutdown exits 1 (and never hangs)", rc, 1)
+}
+
+// (2) a STRING id is echoed back as a string — the id keeps its original JSON type.
+fn test_initialize_string_id() -> i64 {
+    let rc = lt_run("initsid", lt_init("\"abc\""))
+    chk_s("the string id round-trips", lt_out("initsid"), lt_r_init("\"abc\""))
+    + chk_i("eof without shutdown exits 1", rc, 1)
+}
+
+// (3) shutdown answers a null result; exit after shutdown → process exit code 0.
+fn test_shutdown_then_exit_code0() -> i64 {
+    let s = concat(lt_init("1"), concat(lt_req("2", "shutdown"), lt_exit()))
+    let rc = lt_run("clean", s)
+    chk_s("init + null-result shutdown frames, nothing else",
+        lt_out("clean"), concat(lt_r_init("1"), lt_r_null("2")))
+    + chk_i("exit after shutdown is 0", rc, 0)
+}
+
+// (4) exit WITHOUT shutdown → exit code 1 (both after initialize and stone cold).
+fn test_exit_without_shutdown_code1() -> i64 {
+    let rc = lt_run("noshut", concat(lt_init("1"), lt_exit()))
+    let rc2 = lt_run("coldexit", lt_exit())
+    chk_i("exit without shutdown is 1", rc, 1)
+    + chk_s("only the init response was framed", lt_out("noshut"), lt_r_init("1"))
+    + chk_i("a cold exit (no initialize) is still 1", rc2, 1)
+    + chk_i("and emits no frames", len(lt_out("coldexit")), 0)
+}
+
+// (5) EOF right after initialize: the server exits (timeout in lt_run guards the no-hang
+// claim — a wedged server would come back 124, not 1).
+fn test_eof_after_initialize_exits() -> i64 {
+    chk_i("eof right after initialize exits 1, promptly", lt_run("eof", lt_init("9")), 1)
+}
+
+// ─── requests: unknown / early / late ────────────────────────────────────────────────────
+
+// (6) an unknown REQUEST gets -32601 and the loop keeps serving.
+fn test_unknown_request_32601() -> i64 {
+    let s = concat(lt_init("1"), concat(lt_req("2", "workspace/nonsense"), concat(lt_req("3", "shutdown"), lt_exit())))
+    let rc = lt_run("unk", s)
+    chk_s("the -32601 frame lands between init and shutdown",
+        lt_out("unk"),
+        concat(lt_r_init("1"), concat(lt_r_err("2", "-32601", "method not found"), lt_r_null("3"))))
+    + chk_i("the session still closes clean", rc, 0)
+}
+
+// (7) a request BEFORE initialize (other than exit) → -32002; the following bare exit
+// proves the loop survived (and, without shutdown, exits 1).
+fn test_request_before_initialize_32002() -> i64 {
+    let s = concat(lt_req("7", "textDocument/hover"), lt_exit())
+    let rc = lt_run("early", s)
+    chk_s("the -32002 frame", lt_out("early"), lt_r_err("7", "-32002", "server not initialized"))
+    + chk_i("exit without shutdown is 1", rc, 1)
+}
+
+// (8) a request AFTER shutdown → -32600 (invalid request); exit still honors the flag.
+fn test_request_after_shutdown_32600() -> i64 {
+    let s = concat(lt_init("1"), concat(lt_req("2", "shutdown"), concat(lt_req("3", "textDocument/hover"), lt_exit())))
+    let rc = lt_run("late", s)
+    chk_s("the -32600 frame after shutdown",
+        lt_out("late"),
+        concat(lt_r_init("1"), concat(lt_r_null("2"), lt_r_err("3", "-32600", "invalid request"))))
+    + chk_i("exit after shutdown stays 0", rc, 0)
+}
+
+// ─── notifications, malformed bodies, corrupt framing ────────────────────────────────────
+
+// (9) unknown notifications and $/cancelRequest produce NO frames; the shutdown/exit tail
+// proves liveness. Content-Type on the shutdown frame is tolerated and ignored.
+fn test_notifications_ignored() -> i64 {
+    let s = concat(lt_init("1"),
+        concat(lt_note("initialized"),
+            concat(lt_note("\$/cancelRequest"),
+                concat(lt_note("workspace/didChangeConfiguration"),
+                    concat(lt_frame_ct("{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"shutdown\"}"), lt_exit())))))
+    let rc = lt_run("notes", s)
+    chk_s("only init + shutdown frames came back",
+        lt_out("notes"), concat(lt_r_init("1"), lt_r_null("\"s\"")))
+    + chk_i("clean close", rc, 0)
+}
+
+// (10) a correctly framed but MALFORMED JSON body is logged + skipped, never a crash.
+fn test_malformed_body_skipped() -> i64 {
+    let s = concat(lt_init("1"), concat(lt_frame("{oops, not json"), concat(lt_req("2", "shutdown"), lt_exit())))
+    let rc = lt_run("badjson", s)
+    chk_s("the bad body produced no frame and the loop lived on",
+        lt_out("badjson"), concat(lt_r_init("1"), lt_r_null("2")))
+    + chk_i("clean close after the skip", rc, 0)
+}
+
+// (11) framing corruption is FATAL (a framed stream cannot resync): over-cap
+// Content-Length, a non-numeric one, and a colonless header line each exit 1 at once.
+fn test_corrupt_framing_exits1() -> i64 {
+    let cap = "Content-Length: 16777217${lt_cr()}\n${lt_cr()}\n"
+    let bad = "Content-Length: banana${lt_cr()}\n${lt_cr()}\n"
+    let hdr = "this is not a header${lt_cr()}\n${lt_cr()}\n"
+    let rc1 = lt_run("cap", concat(lt_init("1"), cap))
+    let rc2 = lt_run("badcl", bad)
+    let rc3 = lt_run("badhdr", hdr)
+    chk_i("over-cap Content-Length exits 1", rc1, 1)
+    + chk_s("nothing after the init frame", lt_out("cap"), lt_r_init("1"))
+    + chk_i("a non-numeric Content-Length exits 1", rc2, 1)
+    + chk_i("a colonless header line exits 1", rc3, 1)
+    + chk_i("corrupt framing emits no frames", len(lt_out("badcl")) + len(lt_out("badhdr")), 0)
+}
+
+fn main() -> i64 { 0 }

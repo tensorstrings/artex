@@ -1,0 +1,481 @@
+// selfhost/ast.ax — split out of artex.ax (artex-9iz.2). Part of the self-hosted
+// compiler unit; the entry `artex.ax` `use`s it. Flat namespace across the unit.
+
+// the AST as a sum type (A-prefixed to stay clear of other selfhost modules' enums).
+// The ATOM variants (ANum/AStr/AVar/ACall/ACtor) carry a SPAN — their start-token index
+// (ADR-0113, diagnostics rung 2; -1 = synthetic, no source token). Atoms only: every payload
+// stays within the ≤3-field scalar-codegen limit, the shape-sensitive interior matches
+// (vcmp_is, is_let, subst_ae's binop arms, ...) are untouched, and any subtree's position is
+// recoverable as its leftmost spanned atom (ae_span below).
+pub enum AE {
+    ANum(i64, i64),       // value + span
+    AVar(Str, i64),       // name + span
+    AAdd(AE, AE),
+    ASub(AE, AE),
+    AMul(AE, AE),
+    ADiv(AE, AE),
+    AMod(AE, AE),
+    ALt(AE, AE),
+    AGt(AE, AE),
+    ALe(AE, AE),
+    AGe(AE, AE),
+    AEq(AE, AE),
+    ANe(AE, AE),
+    AAnd(AE, AE),
+    AOr(AE, AE),
+    ALet(Str, AE, AE),    // let NAME = val ; rest   (a block desugars to nested ALet)
+    AIf(AE, AE, AE),
+    ACall(Str, Dyn, i64),     // callee + args + span (the callee-name token)
+    ACtor(Str, Dyn, i64),     // Tag(args) — a constructor (uppercase): tag + arg nodes + span
+    AMatch(AE, Dyn),      // match scrut { arms } — scrutinee + a list of AArm
+    AStr(Str, i64),       // a string literal + span
+    AField(AE, Str),      // record field access `base.field` (artex-jv9.5 surface, self-hosted)
+    AWith(Str, AE),       // `with H { body }` — install handler H for body (effects slice, tail-resume)
+    ALam(Dyn, AE),        // `fn(params) => body` — a lambda (param names + body; artex-bm2)
+    ATry(AE, Dyn, AE),    // `try { body } handle E(e) => h` — mult-0 abort; meta = [effect, binder]
+    AWithCap(Str, Str, AE),   // `with c = H { body }` — install H, bind c as a Capability value
+    APerform(AE, Str, Dyn),   // `c.op(args)` — perform op against a specific capability (directed)
+}
+
+// the runtime value: an integer, a string, or a constructed sum value.
+pub enum AV {
+    AVInt(i64),
+    AVStr(Str),
+    AVData(Str, Dyn),
+    AVList(Dyn),    // a list whose elements are AV (a host list)
+    AVMap(Dyn),     // a string-keyed map whose values are AV (a host map)
+    AVClosure(Dyn, AE, Dyn),   // a closure: param names + body + a bundled [outer_env, group] (ADR-0049):
+    // group is [] for an ordinary closure, else [[name,params,body]..] for a
+    // letrec group, reconstructed and bound at apply. Bundled to keep AVClosure
+    // at ≤3 payload fields (the scalar-codegen limit, like PR) — artex-6uj.
+}
+
+pub enum APat { PWild, PVar(Str), PCtor(Str, Dyn), PInt(i64), POr(Dyn) }   // _, binding, Tag(subpats), int-literal, A|B
+pub enum AArm { Arm(APat, Dyn, AE) }                  // pattern (guards: [] | [AE]) => body
+pub enum AP  { AR(AE, i64) }    // parsed node + next-token index
+pub enum Pp  { PR(Dyn, Dyn, i64) }   // parsed param names + extras [refinements(AE), type-name strings] + next index
+// (extras is bundled to keep PR at ≤3 payload fields — the scalar-codegen limit)
+pub enum Pq  { PQ(APat, i64) }  // parsed pattern + next-token index
+pub enum Et  { ET(Dyn, i64) }  // typeck.ax enum-scan: collected payload type-names + next-token index
+pub enum Uu  { U(i64, i64) }   // grade.ax usage count: (min, max) uses of a graded var along a path
+
+// ─── the named-struct-literal marker tag (ADR-0112) ──────────────────────────────
+// `P(x: 3, y: 4)` parses to ACtor with a RESERVED tag — "@named:<headtok>:<Tag>:<f1>@<t1>,.."
+// (args are the field VALUES in written order; the field names + their token indices ride the
+// tag string, `@` being the established reserved namespace) — because the parser cannot know a
+// struct's field order at expression-parse time (no ftable there; forward and cross-module
+// references). parse.ax::named_fix resolves the marker to a plain positional ACtor wherever
+// the ftable is complete (typeck, eval, elab). These accessors live here so every consumer of
+// the encoding shares one definition.
+pub fn nlit_is(t: Str) -> Bool { substr(t, 0, 7) == "@named:" }
+fn nlit_colon(t: Str, i: i64) -> i64 { if i < len(t) && substr(t, i, 1) != ":" { nlit_colon(t, i + 1) } else { i } }
+pub fn nlit_head(t: Str) -> i64 { str_to_int(substr(t, 7, nlit_colon(t, 7) - 7)) }   // the ctor-name token index
+pub fn nlit_tag(t: Str) -> Str { let a = nlit_colon(t, 7) + 1  substr(t, a, nlit_colon(t, a) - a) }
+pub fn nlit_fields_raw(t: Str) -> Str { let a = nlit_colon(t, nlit_colon(t, 7) + 1) + 1  substr(t, a, len(t) - a) }
+// the tag as a NAME REFERENCE: the real struct name for a marker, the tag itself otherwise —
+// so the resolution walk (rs_walk) and visibility see `P`, not the marker string.
+pub fn nlit_ref(t: Str) -> Str { if nlit_is(t) { nlit_tag(t) } else { t } }
+
+// ─── referenced names ────────────────────────────────────────────────────────────
+// collect the names referenced (AVar / ACall callee) anywhere in `e` into the set `acc`.
+// An over-approximation of free variables (bound locals are collected too — artex-0tb.13);
+// sound for its consumers: closure capture (llvm.ax), letrec grouping (eval.ax), and the
+// cross-module visibility resolver (verify.ax).
+fn fv_args(args: Dyn, i: i64, acc: Dyn) -> i64 {
+    if i < len(args) { let c = fv_collect(get(args, i), acc)  fv_args(args, i + 1, acc) } else { 0 }
+}
+fn fv_arms(arms: Dyn, i: i64, acc: Dyn) -> i64 {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => { let c = fv_collect(b, acc)  fv_arms(arms, i + 1, acc) } } } else { 0 }
+}
+pub fn fv_collect(e: AE, acc: Dyn) -> i64 {
+    match e {
+        ANum(n, sp) => 0,
+        AVar(x, sp) => { let u = insert(acc, x, 1)  0 },
+        AAdd(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        ASub(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AMul(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        ADiv(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AMod(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        ALt(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AGt(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        ALe(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AGe(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AEq(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        ANe(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AAnd(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        AOr(a, b) => { let c = fv_collect(a, acc)  fv_collect(b, acc) },
+        ALet(x, v, b) => { let c = fv_collect(v, acc)  fv_collect(b, acc) },
+        AIf(c, t, el) => { let x1 = fv_collect(c, acc)  let x2 = fv_collect(t, acc)  fv_collect(el, acc) },
+        ACall(f, args, sp) => { let u = insert(acc, f, 1)  fv_args(args, 0, acc) },
+        ACtor(t, args, sp) => fv_args(args, 0, acc),
+        AMatch(s, arms) => { let c = fv_collect(s, acc)  fv_arms(arms, 0, acc) },
+        AStr(s, sp) => 0,
+        AField(b, f) => fv_collect(b, acc),
+        AWith(h, b) => fv_collect(b, acc),
+        ALam(p, b) => fv_collect(b, acc),
+        ATry(b, m, h) => { let c = fv_collect(b, acc)  fv_collect(h, acc) },
+        AWithCap(c, h, b) => fv_collect(b, acc),
+        APerform(cx, o, ar) => { let c = fv_collect(cx, acc)  fv_args(ar, 0, acc) },
+    }
+}
+
+// ─── resolution walk (artex-jg4t) ────────────────────────────────────────────────
+// One pass over a fn body collecting three sets: `calls` — every ACall callee name — `vars`
+// — every non-call name reference (AVar incl. fn-name-as-value and locals, ACtor tags) — and
+// `bound` — every locally-bound name (let, lambda param, match-pattern binder, try binder,
+// with-capability binder). Scoping is over-approximated (a name bound anywhere in the body
+// counts as bound everywhere), which only SUPPRESSES diagnostics — never a false alarm.
+// The consumer (verify.ax::unbound_err) diffs `calls` against unit fns + ops + builtins.
+fn rs_args(args: Dyn, i: i64, bound: Dyn, calls: Dyn, vars: Dyn) -> i64 {
+    if i < len(args) { let c = rs_walk(get(args, i), bound, calls, vars)  rs_args(args, i + 1, bound, calls, vars) } else { 0 }
+}
+fn rs_pat(p: APat, bound: Dyn) -> i64 {
+    match p {
+        PWild => 0,
+        PVar(x) => { let u = insert(bound, x, 1)  0 },
+        PCtor(t, subs) => rs_pats(subs, 0, bound),
+        PInt(n) => 0,
+        POr(ps) => rs_pats(ps, 0, bound),
+    }
+}
+fn rs_pats(ps: Dyn, i: i64, bound: Dyn) -> i64 {
+    if i < len(ps) { let c = rs_pat(get(ps, i), bound)  rs_pats(ps, i + 1, bound) } else { 0 }
+}
+pub fn rs_names(xs: Dyn, i: i64, bound: Dyn) -> i64 {   // (pub: verify.ax seeds params through it)
+    if i < len(xs) { let u = insert(bound, get(xs, i), 1)  rs_names(xs, i + 1, bound) } else { 0 }
+}
+// record a referenced name with its FIRST use's span as the map value (keep-first: the
+// diagnostic blames the first site). Consumers that only test membership are unaffected.
+fn rs_note(m: Dyn, x: Str, sp: i64) -> i64 {
+    if has(m, x) { 0 } else { let u = insert(m, x, sp)  0 }
+}
+fn rs_arms(arms: Dyn, i: i64, bound: Dyn, calls: Dyn, vars: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                rs_pat(p, bound)
+                rs_args(g, 0, bound, calls, vars)   // the guard slot is [] | [AE]
+                rs_walk(b, bound, calls, vars)
+                rs_arms(arms, i + 1, bound, calls, vars)
+            }
+        }
+    } else { 0 }
+}
+pub fn rs_walk(e: AE, bound: Dyn, calls: Dyn, vars: Dyn) -> i64 {
+    match e {
+        ANum(n, sp) => 0,
+        AVar(x, sp) => { let u = rs_note(vars, x, sp)  0 },
+        AAdd(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        ASub(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AMul(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        ADiv(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AMod(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        ALt(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AGt(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        ALe(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AGe(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AEq(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        ANe(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AAnd(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AOr(a, b) => { let c = rs_walk(a, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        ALet(x, v, b) => { let u = insert(bound, x, 1)  let c = rs_walk(v, bound, calls, vars)  rs_walk(b, bound, calls, vars) },
+        AIf(c, t, el) => { let x1 = rs_walk(c, bound, calls, vars)  let x2 = rs_walk(t, bound, calls, vars)  rs_walk(el, bound, calls, vars) },
+        ACall(f, args, sp) => { let u = rs_note(calls, f, sp)  rs_args(args, 0, bound, calls, vars) },
+        ACtor(t, args, sp) => { let u = rs_note(vars, nlit_ref(t), sp)  rs_args(args, 0, bound, calls, vars) },   // the ctor TAG is a name ref (host collect_refs parity), not a callee; a named-literal marker refs its struct
+        AMatch(s, arms) => { let c = rs_walk(s, bound, calls, vars)  rs_arms(arms, 0, bound, calls, vars) },
+        AStr(s, sp) => 0,
+        AField(b, f) => rs_walk(b, bound, calls, vars),
+        AWith(h, b) => rs_walk(b, bound, calls, vars),
+        ALam(p, b) => { let u = rs_names(p, 0, bound)  rs_walk(b, bound, calls, vars) },
+        ATry(b, m, h) => { let u = insert(bound, get(m, 1), 1)  let c = rs_walk(b, bound, calls, vars)  rs_walk(h, bound, calls, vars) },
+        AWithCap(c, h, b) => { let u = insert(bound, c, 1)  rs_walk(b, bound, calls, vars) },
+        APerform(cx, o, ar) => { let c = rs_walk(cx, bound, calls, vars)  rs_args(ar, 0, bound, calls, vars) },
+    }
+}
+
+// ─── spans (ADR-0113, diagnostics rung 2) ───────────────────────────────────────
+// the position of an expression: an atom's own span, else its LEFTMOST spanned atom —
+// which is the subtree's first source token (modulo parens), the caret rustc/Elm land on.
+// -1 = no source position (a fully synthetic subtree).
+pub fn ae_span2(a: AE, b: AE) -> i64 { let s = ae_span(a)  if s >= 0 { s } else { ae_span(b) } }
+fn ae_span3(a: AE, b: AE, c: AE) -> i64 { let s = ae_span2(a, b)  if s >= 0 { s } else { ae_span(c) } }
+pub fn ae_span(e: AE) -> i64 {
+    match e {
+        ANum(n, sp) => sp,
+        AStr(s, sp) => sp,
+        AVar(x, sp) => sp,
+        ACall(f, a, sp) => sp,
+        ACtor(t, a, sp) => if nlit_is(t) { nlit_head(t) } else { sp },   // a named-literal marker's head token
+        AAdd(a, b) => ae_span2(a, b),
+        ASub(a, b) => ae_span2(a, b),
+        AMul(a, b) => ae_span2(a, b),
+        ADiv(a, b) => ae_span2(a, b),
+        AMod(a, b) => ae_span2(a, b),
+        ALt(a, b) => ae_span2(a, b),
+        AGt(a, b) => ae_span2(a, b),
+        ALe(a, b) => ae_span2(a, b),
+        AGe(a, b) => ae_span2(a, b),
+        AEq(a, b) => ae_span2(a, b),
+        ANe(a, b) => ae_span2(a, b),
+        AAnd(a, b) => ae_span2(a, b),
+        AOr(a, b) => ae_span2(a, b),
+        ALet(x, v, b) => ae_span2(v, b),
+        AIf(c, t, el) => ae_span3(c, t, el),
+        AMatch(s, arms) => ae_span(s),
+        AField(b, f) => ae_span(b),
+        AWith(h, b) => ae_span(b),
+        ALam(p, b) => ae_span(b),
+        ATry(b, m, h) => ae_span2(b, h),
+        AWithCap(c, h, b) => ae_span(b),
+        APerform(cx, o, ar) => ae_span(cx),
+    }
+}
+// the span of a body's TAIL expression (descend the let-chain a block desugars to) — where a
+// return-type mismatch points. Falls back to the leftmost atom of the tail.
+pub fn ae_tail_span(e: AE) -> i64 {
+    match e {
+        ALet(x, v, b) => ae_tail_span(b),
+        AWith(h, b) => ae_tail_span(b),
+        AWithCap(c, h, b) => ae_tail_span(b),
+        _ => ae_span(e),
+    }
+}
+
+// ─── hole respan (artex-jrq7) ────────────────────────────────────────────────────
+// rewrite EVERY span in `e` to `sp`. parse.ax::parse_istr re-lexes a `${..}` hole's raw text,
+// so the hole expression's token indices refer to its PRIVATE sub-stream — in the outer unit's
+// stream they alias unrelated early tokens (an unbound `zzz` in a hole blamed token 0, `fn`,
+// at 1:1). ADR-0111: a hole's diagnostics anchor at the OUTER istr token (the literal's
+// opening quote), so the whole parsed subtree respans to it — including a named-literal
+// marker's embedded token indices and a `@perr:` sentinel callee's.
+fn ars_list(xs: Dyn, sp: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { ars_list(xs, sp, i + 1, push(acc, ae_respan(get(xs, i), sp))) } else { acc }
+}
+fn ars_arms(arms: Dyn, sp: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => ars_arms(arms, sp, i + 1, push(acc, Arm(p, ars_list(g, sp, 0, list()), ae_respan(b, sp))))
+        }
+    } else { acc }
+}
+// skip a digit run (a marker's embedded token index).
+fn ars_digits(s: Str, i: i64) -> i64 {
+    if i < len(s) && ord(char_at(s, i)) >= 48 && ord(char_at(s, i)) <= 57 { ars_digits(s, i + 1) } else { i }
+}
+// "f1@t1,f2@t2" with every field token index rewritten to `sp`.
+fn ars_nlit_fields(raw: Str, sp: i64, i: i64, acc: Str) -> Str {
+    if i < len(raw) {
+        let c = substr(raw, i, 1)
+        if c == "@" { ars_nlit_fields(raw, sp, ars_digits(raw, i + 1), "${acc}@${int_to_str(sp)}") }
+        else { ars_nlit_fields(raw, sp, i + 1, concat(acc, c)) }
+    } else { acc }
+}
+// a named-literal marker tag ("@named:<head>:<Tag>:<f1>@<t1>,..") respans head + field indices.
+fn ars_tag(t: Str, sp: i64) -> Str {
+    if nlit_is(t) { "@named:${int_to_str(sp)}:${nlit_tag(t)}:${ars_nlit_fields(nlit_fields_raw(t), sp, 0, "")}" } else { t }
+}
+// a `@perr:<tokidx>:<msg>` sentinel callee (istr_expr / parse_factor) respans its index.
+fn ars_callee(f: Str, sp: i64) -> Str {
+    if substr(f, 0, 6) == "@perr:" { let k = pw_colon(f, 6)  "@perr:${int_to_str(sp)}${substr(f, k, len(f))}" } else { f }
+}
+pub fn ae_respan(e: AE, sp: i64) -> AE {
+    match e {
+        ANum(n, s0) => ANum(n, sp),
+        AVar(x, s0) => AVar(x, sp),
+        AAdd(a, b) => AAdd(ae_respan(a, sp), ae_respan(b, sp)),
+        ASub(a, b) => ASub(ae_respan(a, sp), ae_respan(b, sp)),
+        AMul(a, b) => AMul(ae_respan(a, sp), ae_respan(b, sp)),
+        ADiv(a, b) => ADiv(ae_respan(a, sp), ae_respan(b, sp)),
+        AMod(a, b) => AMod(ae_respan(a, sp), ae_respan(b, sp)),
+        ALt(a, b) => ALt(ae_respan(a, sp), ae_respan(b, sp)),
+        AGt(a, b) => AGt(ae_respan(a, sp), ae_respan(b, sp)),
+        ALe(a, b) => ALe(ae_respan(a, sp), ae_respan(b, sp)),
+        AGe(a, b) => AGe(ae_respan(a, sp), ae_respan(b, sp)),
+        AEq(a, b) => AEq(ae_respan(a, sp), ae_respan(b, sp)),
+        ANe(a, b) => ANe(ae_respan(a, sp), ae_respan(b, sp)),
+        AAnd(a, b) => AAnd(ae_respan(a, sp), ae_respan(b, sp)),
+        AOr(a, b) => AOr(ae_respan(a, sp), ae_respan(b, sp)),
+        ALet(x, v, b) => ALet(x, ae_respan(v, sp), ae_respan(b, sp)),
+        AIf(c, t, el) => AIf(ae_respan(c, sp), ae_respan(t, sp), ae_respan(el, sp)),
+        ACall(f, args, s0) => ACall(ars_callee(f, sp), ars_list(args, sp, 0, list()), sp),
+        ACtor(t, args, s0) => ACtor(ars_tag(t, sp), ars_list(args, sp, 0, list()), sp),
+        AMatch(s, arms) => AMatch(ae_respan(s, sp), ars_arms(arms, sp, 0, list())),
+        AStr(s, s0) => AStr(s, sp),
+        AField(b, f) => AField(ae_respan(b, sp), f),
+        AWith(h, b) => AWith(h, ae_respan(b, sp)),
+        ALam(p, b) => ALam(p, ae_respan(b, sp)),
+        ATry(b, m, h) => ATry(ae_respan(b, sp), m, ae_respan(h, sp)),
+        AWithCap(c, h, b) => AWithCap(c, h, ae_respan(b, sp)),
+        APerform(cx, o, ar) => APerform(ae_respan(cx, sp), o, ars_list(ar, sp, 0, list())),
+    }
+}
+
+// ─── surface fn naming for synthesized loop helpers (ADR-0116) ──────────────────
+// a hoisted loop helper is named "$loop$<enclosing-fn>$<uid>"; diagnostics must name the
+// ENCLOSING fn (the helper is unspellable). Everything else passes through unchanged.
+fn sfn_last(s: Str, i: i64, best: i64) -> i64 {
+    if i < len(s) { if substr(s, i, 1) == "$" { sfn_last(s, i + 1, i) } else { sfn_last(s, i + 1, best) } } else { best }
+}
+pub fn surface_fn(k: Str) -> Str {
+    if substr(k, 0, 6) == "$loop$" { let e = sfn_last(k, 6, 6)  substr(k, 6, e - 6) } else { k }
+}
+
+// ─── positioned-message plumbing ("@pos:<tokidx>:<msg>", ADR-0111/0113) ─────────
+fn pw_colon(s: Str, i: i64) -> i64 { if i < len(s) && substr(s, i, 1) != ":" { pw_colon(s, i + 1) } else { i } }
+pub fn is_pos_msg(e: Str) -> Bool { substr(e, 0, 5) == "@pos:" }
+// prefix a positioned message's TEXT while keeping its position prefix intact:
+// pos_wrap("in `f`: ", "@pos:9:unbound variable `q`") = "@pos:9:in `f`: unbound variable `q`".
+pub fn pos_wrap(pre: Str, e: Str) -> Str {
+    if is_pos_msg(e) { let k = pw_colon(e, 5)  "${substr(e, 0, k + 1)}${pre}${substr(e, k + 1, len(e))}" }
+    else { concat(pre, e) }
+}
+// attach a token position to a plain message (no-op when the span is synthetic).
+pub fn pos_at(sp: i64, msg: Str) -> Str { if sp >= 0 { "@pos:${int_to_str(sp)}:${msg}" } else { msg } }
+
+// ─── op/var SITE scan (rung 3, artex-y0yw.14): the token index of the first source site ──
+// where a named call/perform (call_site_span) or a variable use (var_site_span) occurs — the
+// OP-SITE anchor for effect-row / grade violations (the caret lands on the offending use, not
+// the fn name). `fset` is a name SET (map) so a row violation can blame the op itself OR any
+// declared-row callee that contributes it. -1 = no source site found (caller falls back to
+// the fn-name anchor, record slot 8).
+fn cs2(a: AE, b: AE, fset: Dyn) -> i64 { let s = call_site_span(a, fset)  if s >= 0 { s } else { call_site_span(b, fset) } }
+fn cs_list(xs: Dyn, fset: Dyn, i: i64) -> i64 {
+    if i < len(xs) { let s = call_site_span(get(xs, i), fset)  if s >= 0 { s } else { cs_list(xs, fset, i + 1) } } else { 0 - 1 }
+}
+fn cs_arms(arms: Dyn, fset: Dyn, i: i64) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => { let s = call_site_span(b, fset)  if s >= 0 { s } else { cs_arms(arms, fset, i + 1) } }
+        }
+    } else { 0 - 1 }
+}
+pub fn call_site_span(e: AE, fset: Dyn) -> i64 {
+    match e {
+        ANum(n, sp) => 0 - 1,
+        AStr(s, sp) => 0 - 1,
+        AVar(x, sp) => 0 - 1,
+        AAdd(a, b) => cs2(a, b, fset),
+        ASub(a, b) => cs2(a, b, fset),
+        AMul(a, b) => cs2(a, b, fset),
+        ADiv(a, b) => cs2(a, b, fset),
+        AMod(a, b) => cs2(a, b, fset),
+        ALt(a, b) => cs2(a, b, fset),
+        AGt(a, b) => cs2(a, b, fset),
+        ALe(a, b) => cs2(a, b, fset),
+        AGe(a, b) => cs2(a, b, fset),
+        AEq(a, b) => cs2(a, b, fset),
+        ANe(a, b) => cs2(a, b, fset),
+        AAnd(a, b) => cs2(a, b, fset),
+        AOr(a, b) => cs2(a, b, fset),
+        ALet(x, v, b) => cs2(v, b, fset),
+        AIf(c, t, el) => { let s = cs2(c, t, fset)  if s >= 0 { s } else { call_site_span(el, fset) } },
+        ACall(f, args, sp) => if has(fset, f) && sp >= 0 { sp } else { cs_list(args, fset, 0) },
+        ACtor(t, args, sp) => cs_list(args, fset, 0),
+        AMatch(s, arms) => { let k = call_site_span(s, fset)  if k >= 0 { k } else { cs_arms(arms, fset, 0) } },
+        AField(b, f) => call_site_span(b, fset),
+        AWith(h, b) => call_site_span(b, fset),
+        ALam(p, b) => call_site_span(b, fset),
+        ATry(b, m, h) => cs2(b, h, fset),
+        AWithCap(c, h, b) => call_site_span(b, fset),
+        APerform(cx, o, ar) => if has(fset, o) && ae_span(cx) >= 0 { ae_span(cx) } else { cs_list(ar, fset, 0) },
+    }
+}
+fn vs2(a: AE, b: AE, x: Str) -> i64 { let s = var_site_span(a, x)  if s >= 0 { s } else { var_site_span(b, x) } }
+fn vs_list(xs: Dyn, x: Str, i: i64) -> i64 {
+    if i < len(xs) { let s = var_site_span(get(xs, i), x)  if s >= 0 { s } else { vs_list(xs, x, i + 1) } } else { 0 - 1 }
+}
+fn vs_arms(arms: Dyn, x: Str, i: i64) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => { let s = var_site_span(b, x)  if s >= 0 { s } else { vs_arms(arms, x, i + 1) } }
+        }
+    } else { 0 - 1 }
+}
+pub fn var_site_span(e: AE, x: Str) -> i64 {
+    match e {
+        ANum(n, sp) => 0 - 1,
+        AStr(s, sp) => 0 - 1,
+        AVar(v, sp) => if streq(v, x) > 0 { sp } else { 0 - 1 },
+        AAdd(a, b) => vs2(a, b, x),
+        ASub(a, b) => vs2(a, b, x),
+        AMul(a, b) => vs2(a, b, x),
+        ADiv(a, b) => vs2(a, b, x),
+        AMod(a, b) => vs2(a, b, x),
+        ALt(a, b) => vs2(a, b, x),
+        AGt(a, b) => vs2(a, b, x),
+        ALe(a, b) => vs2(a, b, x),
+        AGe(a, b) => vs2(a, b, x),
+        AEq(a, b) => vs2(a, b, x),
+        ANe(a, b) => vs2(a, b, x),
+        AAnd(a, b) => vs2(a, b, x),
+        AOr(a, b) => vs2(a, b, x),
+        ALet(y, v, b) => vs2(v, b, x),
+        AIf(c, t, el) => { let s = vs2(c, t, x)  if s >= 0 { s } else { var_site_span(el, x) } },
+        // a call through the graded name itself (`x(..)`) is a use site too.
+        ACall(f, args, sp) => if streq(f, x) > 0 && sp >= 0 { sp } else { vs_list(args, x, 0) },
+        ACtor(t, args, sp) => vs_list(args, x, 0),
+        AMatch(s, arms) => { let k = var_site_span(s, x)  if k >= 0 { k } else { vs_arms(arms, x, 0) } },
+        AField(b, f) => var_site_span(b, x),
+        AWith(h, b) => var_site_span(b, x),
+        ALam(p, b) => var_site_span(b, x),
+        ATry(b, m, h) => vs2(b, h, x),
+        AWithCap(c, h, b) => var_site_span(b, x),
+        APerform(cx, o, ar) => { let s = var_site_span(cx, x)  if s >= 0 { s } else { vs_list(ar, x, 0) } },
+    }
+}
+
+// ─── did-you-mean (ADR-0113): Levenshtein ≤ 2 (≤ 1 for names ≤ 4 chars), best match only ──
+fn dym_min2(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+fn dym_row0(n: i64, i: i64, acc: Dyn) -> Dyn { if i <= n { dym_row0(n, i + 1, push(acc, i)) } else { acc } }
+fn dym_cells(a: Str, b: Str, i: i64, j: i64, prev: Dyn, cur: Dyn) -> Dyn {
+    if j <= len(b) {
+        let cost = if char_at(a, i - 1) == char_at(b, j - 1) { 0 } else { 1 }
+        let v = dym_min2(dym_min2(get(prev, j) + 1, get(cur, j - 1) + 1), get(prev, j - 1) + cost)
+        dym_cells(a, b, i, j + 1, prev, push(cur, v))
+    } else { cur }
+}
+fn dym_rows(a: Str, b: Str, i: i64, prev: Dyn) -> Dyn {
+    if i <= len(a) { dym_rows(a, b, i + 1, dym_cells(a, b, i, 1, prev, push(list(), i))) } else { prev }
+}
+pub fn dym_dist(a: Str, b: Str) -> i64 { get(dym_rows(a, b, 1, dym_row0(len(b), 0, list())), len(b)) }
+// the edit-distance budget: small relative to the name's length.
+fn dym_cap(nm: Str) -> i64 { if len(nm) <= 4 { 1 } else { 2 } }
+fn dym_scan(nm: Str, cands: Dyn, i: i64, best: Str, bd: i64) -> Str {
+    if i < len(cands) {
+        let c = get(cands, i)
+        // reserved ("@..") and internal ("$..") names are never suggestions.
+        if substr(c, 0, 1) == "@" || substr(c, 0, 1) == "$" || c == nm { dym_scan(nm, cands, i + 1, best, bd) }
+        else {
+            let d = dym_dist(nm, c)
+            if d < bd { dym_scan(nm, cands, i + 1, c, d) } else { dym_scan(nm, cands, i + 1, best, bd) }
+        }
+    } else { best }
+}
+// the closest candidate within the budget, or "" (strict improvement keeps the FIRST of ties).
+pub fn dym_best(nm: Str, cands: Dyn) -> Str { dym_scan(nm, cands, 0, "", dym_cap(nm) + 1) }
+
+// ─── token helpers ──────────────────────────────────────────────────────────────
+
+pub fn is_int_tok(t: Str) -> Bool { substr(t, 0, 4) == "int:" }
+pub fn is_str_tok(t: Str) -> Bool { substr(t, 0, 4) == "str:" }
+pub fn is_istr_tok(t: Str) -> Bool { substr(t, 0, 5) == "istr:" }   // an interpolated literal (ADR-0108)
+pub fn is_id_tok(t: Str) -> Bool { substr(t, 0, 3) == "id:" }
+pub fn is_doc_tok(t: Str) -> Bool { substr(t, 0, 4) == "doc:" }   // a `///` doc line (artex-0tb.14.8)
+pub fn doc_text(t: Str) -> Str { substr(t, 4, len(t)) }
+pub fn is_float_tok(t: Str) -> Bool { substr(t, 0, 6) == "float:" }   // a float literal (artex-qqb.1)
+pub fn int_value(t: Str) -> i64 { str_to_int(substr(t, 4, len(t))) }
+pub fn str_text(t: Str) -> Str { substr(t, 4, len(t)) }   // contents after the "str:" prefix
+pub fn istr_text(t: Str) -> Str { substr(t, 5, len(t)) }   // RAW contents after the "istr:" prefix
+pub fn float_text(t: Str) -> Str { substr(t, 6, len(t)) }   // the digits after the "float:" prefix
+pub fn name_of(t: Str) -> Str { substr(t, 3, len(t)) }
+pub fn is_upper(s: Str) -> Bool { let o = ord(char_at(s, 0))  o >= 65 && o <= 90 }   // 'A'..'Z'
+
+// string equality the JIT recognizes: the `Str`-typed params route `==` through the
+// content-comparing STR_EQ helper. A bare `a == b` on Dyn handles would compile to integer
+// (handle) comparison — two distinct allocations of the same text would read as unequal.
+// (Lives here, the unit floor, so every module that compares strings resolves it in-unit —
+// parse/units/legible/admit call it without pulling the VM into their units; artex-th6x.)
+pub fn streq(a: Str, b: Str) -> i64 { if a == b { 1 } else { 0 } }
+pub fn skip_comma(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && get(toks, i) == "punct:," { i + 1 } else { i }
+}

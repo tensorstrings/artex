@@ -1,0 +1,284 @@
+// selfhost/json.ax — JSON parsing + byte-string food for the LSP loop (ADR-0123 slice S1,
+// bead artex-0tb.5). NOT in the compiler unit yet: artex.ax does not `use` it (that wiring is
+// a later slice), so this module is fixpoint-neutral — only the test unit reaches it today.
+//
+// Scope decisions (documented per ADR-0123):
+//   * Byte-oriented: a JStr payload is the decoded BYTE sequence (escapes cooked, \uXXXX —
+//     surrogate pairs included — encoded to UTF-8 bytes). Str is length-based and NUL-safe.
+//   * Numbers are i64 INTEGERS only (optional leading minus). LSP traffic carries integers;
+//     a fraction or exponent is rejected cleanly (JErr), never mis-truncated.
+//   * MALFORMED INPUT NEVER CRASHES: every failure — bad byte, unterminated string, trailing
+//     garbage, lone surrogate, raw control byte — comes back as the JErr variant with a byte
+//     position in the message. Nesting is depth-capped (512) so an adversarial buffer cannot
+//     smash the server's stack (the child-per-check rationale, applied to the server itself).
+//   * JSON strictness: raw control bytes (< 0x20) in strings are rejected (spec); leading
+//     zeros in numbers are tolerated (lenient — editors never send them anyway).
+//
+// Naming: J-prefixed enums + jp_/jv_ fns keep the flat unit namespace unambiguous by
+// construction (the AX0023/AX0026 collision discipline, per listops.ax).
+
+// the JSON value as a sum type. JObj entries are [key(Str), value(JV)] pairs (host lists),
+// preserving order + duplicates as written; JArr elements are JV.
+pub enum JV {
+    JNull,
+    JTrue,
+    JFalse,
+    JNum(i64),
+    JStr(Str),
+    JArr(Dyn),
+    JObj(Dyn),
+    JErr(Str),
+}
+
+// parsed value + next byte index — the AP/AR pair idiom (ast.ax). On error the JV is JErr
+// and the index is the error position.
+pub enum Jr { JR(JV, i64) }
+
+pub fn jv_is_err(v: JV) -> Bool { match v { JErr(m) => true, _ => false } }
+pub fn jv_err_msg(v: JV) -> Str { match v { JErr(m) => m, _ => "" } }
+pub fn jv_is_null(v: JV) -> Bool { match v { JNull => true, _ => false } }
+
+// ─── string food: byte search (the elem_index sentinel protocol, -1 = absent) ────────────
+fn io_go(hay: Str, needle: Str, i: i64) -> i64 {
+    if i + len(needle) <= len(hay) {
+        if substr(hay, i, len(needle)) == needle { i } else { io_go(hay, needle, i + 1) }
+    } else { -1 }
+}
+/// the byte index of `needle` in `hay` at or after `from`, or -1. An empty needle matches
+/// at `from` (clamped into [0, len]).
+pub fn index_of(hay: Str, needle: Str, from: i64) -> i64 {
+    let f = if from < 0 { 0 } else { from }
+    if len(needle) == 0 { if f <= len(hay) { f } else { -1 } } else { io_go(hay, needle, f) }
+}
+
+// ─── scanning helpers ────────────────────────────────────────────────────────────────────
+fn jp_ws(s: Str, i: i64) -> i64 {
+    if i < len(s) {
+        let c = ord(char_at(s, i))
+        if c == 32 || c == 9 || c == 10 || c == 13 { jp_ws(s, i + 1) } else { i }
+    } else { i }
+}
+
+// D&C chunk join (no separator): O(n log n) total copying — the join_nl_range shape
+// (listops.ax), so decoding a large didChange text body never goes quadratic.
+fn jp_join(xs: Dyn, lo: i64, hi: i64) -> Str {
+    if hi - lo < 1 { "" }
+    else if hi - lo == 1 { get(xs, lo) }
+    else {
+        let mid = lo + (hi - lo) / 2
+        concat(jp_join(xs, lo, mid), jp_join(xs, mid, hi))
+    }
+}
+
+// ─── numbers (integers only — see the header) ────────────────────────────────────────────
+fn jp_dig_end(s: Str, i: i64) -> i64 {
+    if i < len(s) {
+        let c = ord(char_at(s, i))
+        if 48 <= c && c <= 57 { jp_dig_end(s, i + 1) } else { i }
+    } else { i }
+}
+fn jp_num(s: Str, i: i64) -> Jr {
+    let d0 = if ord(char_at(s, i)) == 45 { i + 1 } else { i }
+    let e = jp_dig_end(s, d0)
+    if e == d0 { JR(JErr("expected digits at byte ${int_to_str(i)}"), i) }
+    else if e < len(s) && (ord(char_at(s, e)) == 46 || ord(char_at(s, e)) == 101 || ord(char_at(s, e)) == 69) {
+        JR(JErr("non-integer number at byte ${int_to_str(i)} (LSP carries integers only)"), i)
+    } else { JR(JNum(str_to_int(substr(s, i, e - i))), e) }
+}
+
+// ─── strings: escapes + \uXXXX (surrogate pairs) → UTF-8 bytes ───────────────────────────
+fn jp_hex1(c: i64) -> i64 {
+    if 48 <= c && c <= 57 { c - 48 }
+    else if 97 <= c && c <= 102 { c - 87 }
+    else if 65 <= c && c <= 70 { c - 55 }
+    else { -1 }
+}
+// the 4 hex digits at i as a code unit, or -1 on malformed/short input.
+fn jp_hex4(s: Str, i: i64) -> i64 {
+    if i + 4 <= len(s) {
+        let a = jp_hex1(ord(char_at(s, i)))
+        let b = jp_hex1(ord(char_at(s, i + 1)))
+        let c = jp_hex1(ord(char_at(s, i + 2)))
+        let d = jp_hex1(ord(char_at(s, i + 3)))
+        if a < 0 || b < 0 || c < 0 || d < 0 { -1 } else { ((a * 16 + b) * 16 + c) * 16 + d }
+    } else { -1 }
+}
+// encode a Unicode scalar as UTF-8 bytes (chr writes one raw byte; / and % do the bit split).
+fn jp_utf8(cp: i64) -> Str {
+    if cp < 128 { chr(cp) }
+    else if cp < 2048 { concat(chr(192 + cp / 64), chr(128 + cp % 64)) }
+    else if cp < 65536 {
+        concat(chr(224 + cp / 4096), concat(chr(128 + (cp / 64) % 64), chr(128 + cp % 64)))
+    } else {
+        concat(chr(240 + cp / 262144), concat(chr(128 + (cp / 4096) % 64), concat(chr(128 + (cp / 64) % 64), chr(128 + cp % 64))))
+    }
+}
+// a \uXXXX body with i at the first hex digit. High surrogate (D800-DBFF) requires an
+// immediate \uYYYY low surrogate (DC00-DFFF) — combined to one scalar; lone halves are
+// rejected (ill-formed UTF-8 must not reach the wire — the js_esc lesson, ADR-0123).
+fn jp_u(s: Str, i: i64) -> Jr {
+    let cp = jp_hex4(s, i)
+    if cp < 0 { JR(JErr("bad \\u escape at byte ${int_to_str(i)}"), i) }
+    else if 55296 <= cp && cp <= 56319 {
+        if i + 10 <= len(s) && substr(s, i + 4, 2) == "\\u" {
+            let lo = jp_hex4(s, i + 6)
+            if 56320 <= lo && lo <= 57343 {
+                JR(JStr(jp_utf8(65536 + (cp - 55296) * 1024 + (lo - 56320))), i + 10)
+            } else { JR(JErr("bad low surrogate at byte ${int_to_str(i + 6)}"), i) }
+        } else { JR(JErr("lone high surrogate at byte ${int_to_str(i)}"), i) }
+    } else if 56320 <= cp && cp <= 57343 { JR(JErr("lone low surrogate at byte ${int_to_str(i)}"), i) }
+    else { JR(JStr(jp_utf8(cp)), i + 4) }
+}
+// one escape body (i is the byte after the backslash) → a decoded chunk + next index.
+fn jp_esc(s: Str, i: i64) -> Jr {
+    if i >= len(s) { JR(JErr("unterminated escape"), i) }
+    else {
+        let c = ord(char_at(s, i))
+        if c == 34 { JR(JStr("\""), i + 1) }
+        else if c == 92 { JR(JStr("\\"), i + 1) }
+        else if c == 47 { JR(JStr("/"), i + 1) }
+        else if c == 98 { JR(JStr(chr(8)), i + 1) }
+        else if c == 102 { JR(JStr(chr(12)), i + 1) }
+        else if c == 110 { JR(JStr(chr(10)), i + 1) }
+        else if c == 114 { JR(JStr(chr(13)), i + 1) }
+        else if c == 116 { JR(JStr(chr(9)), i + 1) }
+        else if c == 117 { jp_u(s, i + 1) }
+        else { JR(JErr("bad escape at byte ${int_to_str(i)}"), i) }
+    }
+}
+// scan a string body: plain runs become substr chunks (pushed whole, then D&C-joined);
+// `st` is the current run start, `i` the byte under inspection.
+fn jp_str_go(s: Str, i: i64, st: i64, parts: Dyn) -> Jr {
+    if i >= len(s) { JR(JErr("unterminated string"), i) }
+    else {
+        let c = ord(char_at(s, i))
+        if c == 34 {
+            let p = if i > st { push(parts, substr(s, st, i - st)) } else { parts }
+            JR(JStr(jp_join(p, 0, len(p))), i + 1)
+        } else if c == 92 {
+            let p = if i > st { push(parts, substr(s, st, i - st)) } else { parts }
+            match jp_esc(s, i + 1) {
+                JR(v, j) => match v {
+                    JStr(ch) => {
+                        let q = push(p, ch)
+                        jp_str_go(s, j, j, q)
+                    },
+                    _ => JR(v, j),
+                }
+            }
+        } else if c < 32 { JR(JErr("raw control byte in string at byte ${int_to_str(i)}"), i) }
+        else { jp_str_go(s, i + 1, st, parts) }
+    }
+}
+// `i` points at the opening quote.
+fn jp_str(s: Str, i: i64) -> Jr { jp_str_go(s, i + 1, i + 1, list()) }
+
+// ─── arrays / objects ────────────────────────────────────────────────────────────────────
+fn jp_arr_go(s: Str, i0: i64, d: i64, xs: Dyn) -> Jr {
+    match jp_val(s, i0, d) {
+        JR(v, j0) => if jv_is_err(v) { JR(v, j0) } else {
+            let q = push(xs, v)
+            let j = jp_ws(s, j0)
+            if j >= len(s) { JR(JErr("unterminated array"), j) }
+            else if ord(char_at(s, j)) == 93 { JR(JArr(q), j + 1) }
+            else if ord(char_at(s, j)) == 44 { jp_arr_go(s, j + 1, d, q) }
+            else { JR(JErr("expected ',' or ']' at byte ${int_to_str(j)}"), j) }
+        }
+    }
+}
+// `i0` is the byte just past '['.
+fn jp_arr(s: Str, i0: i64, d: i64) -> Jr {
+    let i = jp_ws(s, i0)
+    if i < len(s) && ord(char_at(s, i)) == 93 { JR(JArr(list()), i + 1) }
+    else { jp_arr_go(s, i0, d, list()) }
+}
+fn jp_obj_go(s: Str, i0: i64, d: i64, ps: Dyn) -> Jr {
+    let i = jp_ws(s, i0)
+    if i >= len(s) || ord(char_at(s, i)) != 34 {
+        JR(JErr("expected '\"' (object key) at byte ${int_to_str(i)}"), i)
+    } else {
+        match jp_str(s, i) {
+            JR(kv, j0) => match kv {
+                JStr(k) => {
+                    let j = jp_ws(s, j0)
+                    if j >= len(s) || ord(char_at(s, j)) != 58 { JR(JErr("expected ':' at byte ${int_to_str(j)}"), j) }
+                    else {
+                        match jp_val(s, j + 1, d) {
+                            JR(v, m0) => if jv_is_err(v) { JR(v, m0) } else {
+                                let q = push(ps, push(push(list(), k), v))
+                                let m = jp_ws(s, m0)
+                                if m >= len(s) { JR(JErr("unterminated object"), m) }
+                                else if ord(char_at(s, m)) == 125 { JR(JObj(q), m + 1) }
+                                else if ord(char_at(s, m)) == 44 { jp_obj_go(s, m + 1, d, q) }
+                                else { JR(JErr("expected ',' or '}' at byte ${int_to_str(m)}"), m) }
+                            }
+                        }
+                    }
+                },
+                _ => JR(kv, j0),
+            }
+        }
+    }
+}
+// `i0` is the byte just past '{'.
+fn jp_obj(s: Str, i0: i64, d: i64) -> Jr {
+    let i = jp_ws(s, i0)
+    if i < len(s) && ord(char_at(s, i)) == 125 { JR(JObj(list()), i + 1) }
+    else { jp_obj_go(s, i0, d, list()) }
+}
+
+// one value at/after i0 (leading whitespace skipped); `d` is the nesting depth guard.
+fn jp_val(s: Str, i0: i64, d: i64) -> Jr {
+    let i = jp_ws(s, i0)
+    if d > 512 { JR(JErr("nesting too deep (depth cap 512)"), i) }
+    else if i >= len(s) { JR(JErr("unexpected end of input"), i) }
+    else {
+        let c = ord(char_at(s, i))
+        if c == 123 { jp_obj(s, i + 1, d + 1) }
+        else if c == 91 { jp_arr(s, i + 1, d + 1) }
+        else if c == 34 { jp_str(s, i) }
+        else if c == 45 || (48 <= c && c <= 57) { jp_num(s, i) }
+        else if substr(s, i, 4) == "true" { JR(JTrue, i + 4) }
+        else if substr(s, i, 5) == "false" { JR(JFalse, i + 5) }
+        else if substr(s, i, 4) == "null" { JR(JNull, i + 4) }
+        else { JR(JErr("unexpected byte at ${int_to_str(i)}"), i) }
+    }
+}
+
+// ─── the API surface ─────────────────────────────────────────────────────────────────────
+/// parse a complete JSON document from `s`: exactly one value, whitespace-padded, nothing
+/// after it. Any malformation returns JErr — never a crash.
+pub fn json_parse(s: Str) -> JV {
+    match jp_val(s, 0, 0) {
+        JR(v, j0) => if jv_is_err(v) { v } else {
+            let j = jp_ws(s, j0)
+            if j < len(s) { JErr("trailing garbage at byte ${int_to_str(j)}") } else { v }
+        }
+    }
+}
+
+// object field lookup by key (first match, textual order). Absence and non-objects come
+// back as JErr (the sentinel the *_or extractors below default through).
+fn jvg_go(ps: Dyn, i: i64, key: Str) -> JV {
+    if i < len(ps) {
+        if get(get(ps, i), 0) == key { get(get(ps, i), 1) } else { jvg_go(ps, i + 1, key) }
+    } else { JErr("absent: no field `${key}`") }
+}
+pub fn jv_get(v: JV, key: Str) -> JV {
+    match v { JObj(ps) => jvg_go(ps, 0, key), _ => JErr("absent: not an object") }
+}
+/// array element by index; JErr out of range / on non-arrays.
+pub fn jv_at(v: JV, i: i64) -> JV {
+    match v {
+        JArr(xs) => if 0 <= i && i < len(xs) { get(xs, i) } else { JErr("absent: index ${int_to_str(i)} out of range") },
+        _ => JErr("absent: not an array"),
+    }
+}
+/// element/entry count of an array/object; 0 for every other variant.
+pub fn jv_len(v: JV) -> i64 { match v { JArr(xs) => len(xs), JObj(ps) => len(ps), _ => 0 } }
+/// the string payload, or `dflt` for any non-JStr (JErr included) — safe chaining off jv_get.
+pub fn jv_str_or(v: JV, dflt: Str) -> Str { match v { JStr(x) => x, _ => dflt } }
+/// the integer payload, or `dflt` for any non-JNum.
+pub fn jv_int_or(v: JV, dflt: i64) -> i64 { match v { JNum(n) => n, _ => dflt } }
+/// the boolean payload, or `dflt` for any non-JTrue/JFalse.
+pub fn jv_bool_or(v: JV, dflt: Bool) -> Bool { match v { JTrue => true, JFalse => false, _ => dflt } }

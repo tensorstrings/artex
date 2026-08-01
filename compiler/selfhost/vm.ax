@@ -1,0 +1,444 @@
+// selfhost/vm.ax — split out of artex.ax (artex-9iz.2). Part of the self-hosted
+// compiler unit; the entry `artex.ax` `use`s it. Flat namespace across the unit.
+
+// ─── the bytecode VM, WRITTEN IN ARTEX (artex-bj6.12) ─────────────────────────────
+// vm_run executes a bytecode program (the bj6.7 ABI: program=[chunk..]; chunk=[name, np,
+// nlocals, code]; op=[tag, arg..]) on an EXPLICIT value+frame stack — the run loop itself
+// self-hosted, mirroring the Rust bytecode VM. The value stack is a list with a logical top
+// `sp`; the frame stack a list with top `fp` (both in the state map `st`); a frame is
+// [func, ip, base]. Booleans are ints (0/1); an enum value is encoded ["$E", variant, fields..].
+// (Artex has no loops, so vm_loop recurses once per executed op — fine for the demonstration,
+// big inputs would want TCO.)
+
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use ast::{streq}
+use emit::{compile_bc}
+
+fn vm_push(stack: Dyn, st: Dyn, v: Dyn) -> i64 {
+    let n = get(st, "sp")
+    let g = if n < len(stack) { set(stack, n, v) } else { push(stack, v) }
+    insert(st, "sp", n + 1)
+    0
+}
+fn vm_pop(stack: Dyn, st: Dyn) -> Dyn {
+    let n = get(st, "sp") - 1
+    insert(st, "sp", n)
+    get(stack, n)
+}
+fn vm_pushn(stack: Dyn, st: Dyn, k: i64) -> i64 {   // push k zeros (non-arg local init)
+    if k > 0 { let p = vm_push(stack, st, 0)  vm_pushn(stack, st, k - 1) } else { 0 }
+}
+
+// apply a Bin op to two values (booleans as int 0/1). The operands are declared `f64`
+// ON PURPOSE (artex-8l7p / artex-q66o): to the typechecker that is TyAny (ty_of_name), but
+// to the native emitter it is float-shape evidence (fs_params), so every arith/ord op below
+// compiles to the TOTAL rt.ax dispatchers (@ax_arith_add../@ax_ord_lt.. — the artex-x1ds/
+// 28j6/x243/eqc5 family) instead of the inline tagged int op: Float/Float is IEEE, a mixed
+// fixnum widens via itof, Str/Str `+` concatenates, List/List `+` concatenates, and any
+// other pairing falls back to the plain tagged op — int/int is byte-identical (`5 / 2`
+// stays integer sdiv, `%` stays srem). Spurious evidence is harmless because the
+// dispatchers are total; on the interpreter tier the annotation is ignored and av_add..
+// av_ge kind-dispatch already. ==/!= were always polymorphic (ax_eq/ax_ne).
+fn vm_bin(op: Str, a: f64, b: f64) -> Dyn {
+    if op == "Add" { a + b }
+    else if op == "Sub" { a - b }
+    else if op == "Mul" { a * b }
+    else if op == "Div" { a / b }
+    else if op == "Mod" { a % b }
+    else if op == "Lt" { if a < b { 1 } else { 0 } }
+    else if op == "Gt" { if a > b { 1 } else { 0 } }
+    else if op == "Le" { if a <= b { 1 } else { 0 } }
+    else if op == "Ge" { if a >= b { 1 } else { 0 } }
+    else if op == "Eq" { if a == b { 1 } else { 0 } } else if a != b { 1 } else { 0 }
+}
+
+// dispatch a builtin call to the host builtins (args already read by index). The float
+// family (eval.ax's is_float_builtin surface) is here too — a float literal parses to
+// `fval("..")` (artex-qqb.1), so without the fval arm a VM-tier float fell into the
+// dict_copy fallback (artex-q66o). `list` is NOT here: it is variadic, and the fixed
+// 3-arg window would drop args — the Builtin executor in vm_loop builds it (artex-8l7p).
+fn vm_builtin(name: Str, a0: Dyn, a1: Dyn, a2: Dyn) -> Dyn {
+    if name == "fval" { fval(a0) }
+    else if name == "fadd" { fadd(a0, a1) }
+    else if name == "fsub" { fsub(a0, a1) }
+    else if name == "fmul" { fmul(a0, a1) }
+    else if name == "fdiv" { fdiv(a0, a1) }
+    else if name == "flt" { flt(a0, a1) }
+    else if name == "fle" { fle(a0, a1) }
+    else if name == "feq" { feq(a0, a1) }
+    else if name == "ftoi" { ftoi(a0) }
+    else if name == "itof" { itof(a0) }
+    else if name == "concat" { concat(a0, a1) }
+    else if name == "len" { len(a0) }
+    else if name == "char_at" { char_at(a0, a1) }
+    else if name == "substr" { substr(a0, a1, a2) }
+    else if name == "ord" { ord(a0) }
+    else if name == "chr" { chr(a0) }
+    else if name == "int_to_str" { int_to_str(a0) }
+    else if name == "str_to_int" { str_to_int(a0) }
+    else if name == "push" { push(a0, a1) }
+    else if name == "get" { get(a0, a1) }
+    else if name == "dict" { dict() }
+    else if name == "insert" { insert(a0, a1, a2) }
+    else if name == "has" { if has(a0, a1) { 1 } else { 0 } }
+    else if name == "keys" { keys(a0) } else {
+        dict_copy(a0) }
+}
+
+// build the enum-value encoding ["$E", variant, f0, f1, ..] from `argc` fields at stack[abase..].
+fn vm_ctor(stack: Dyn, abase: i64, i: i64, argc: i64, acc: Dyn) -> Dyn {
+    if i < argc { vm_ctor(stack, abase, i + 1, argc, push(acc, get(stack, abase + i))) } else { acc }
+}
+
+// ─── closures (artex-1qi): a closure value is ["$C", chunk_fidx, cap0, cap1, ..] ───────────
+// read `n` values from stack[start..start+n] into a fresh list (preserving order).
+fn vm_range(stack: Dyn, start: i64, n: i64, acc: Dyn) -> Dyn {
+    if len(acc) < n { vm_range(stack, start, n, push(acc, get(stack, start + len(acc)))) } else { acc }
+}
+// push a closure's captured values cap0..cap{ncap-1} (they live at indices 2.. of the value).
+fn vm_push_caps(stack: Dyn, st: Dyn, cls: Dyn, i: i64, ncap: i64) -> i64 {
+    if i < ncap { let p = vm_push(stack, st, get(cls, 2 + i))  vm_push_caps(stack, st, cls, i + 1, ncap) } else { 0 }
+}
+// push every value of `xs` in order.
+fn vm_push_all(stack: Dyn, st: Dyn, xs: Dyn, i: i64) -> i64 {
+    if i < len(xs) { let p = vm_push(stack, st, get(xs, i))  vm_push_all(stack, st, xs, i + 1) } else { 0 }
+}
+
+// ─── recursive closures (ADR-0049): a member is ["$R", fidx, ngroup, gf0.., cap0..] ────────────
+// append src[start..start+n] onto acc.
+fn copy_range(src: Dyn, start: i64, n: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < n { copy_range(src, start, n, i + 1, push(acc, get(src, start + i))) } else { acc }
+}
+// rebuild a sibling member ["$R", fidx, ngroup, gfs.., caps..] from `cls` (same gfs & caps, new fidx).
+fn rebuild_member(cls: Dyn, ng: i64, ncap: i64, fidx: Dyn) -> Dyn {
+    copy_range(cls, 3 + ng, ncap, 0, copy_range(cls, 3, ng, 0, push(push(push(list(), "$R"), fidx), ng)))
+}
+// push the ngroup reconstructed group members (member j's fidx is cls[3+j]).
+fn vm_push_group(stack: Dyn, st: Dyn, cls: Dyn, ng: i64, ncap: i64, j: i64) -> i64 {
+    if j < ng { let p = vm_push(stack, st, rebuild_member(cls, ng, ncap, get(cls, 3 + j)))  vm_push_group(stack, st, cls, ng, ncap, j + 1) } else { 0 }
+}
+// push a "$R" closure's caps (which live at indices 3+ng..).
+fn vm_push_rcaps(stack: Dyn, st: Dyn, cls: Dyn, ng: i64, ncap: i64, i: i64) -> i64 {
+    if i < ncap { let p = vm_push(stack, st, get(cls, 3 + ng + i))  vm_push_rcaps(stack, st, cls, ng, ncap, i + 1) } else { 0 }
+}
+
+// ─── effects: true multi-shot via explicit-stack delimited continuations (artex-shp D3b) ──
+// The .ax mirror of src/bytecode.rs's D3a. A handler stack rides `st` under "hs" (a list) with
+// logical top "hsp"; a prompt is [effect, clauses, mark_stack, mark_frame, installer, static_leave]
+// and a clause table is [[op, fidx]..]. A frame is widened to [func, ip, base, cont]; a captured
+// continuation (Cont) is [frames_seg, stack_seg, prompts_seg, base0, frame0]. `Resume` clones the
+// Cont fresh (=> multi-shot) and reinstalls the captured prompts rebased (deep handler), so a
+// perform inside the resumed continuation re-finds the handler — the full 2^n resumption tree.
+
+// fresh copy of src[a..b) — Artex lists have no slice, and capture/restore need pristine copies.
+fn sublist(src: Dyn, a: i64, b: i64, acc: Dyn) -> Dyn {
+    if a < b { sublist(src, a + 1, b, push(acc, get(src, a))) } else { acc }
+}
+
+// push a prompt onto the handler stack (logical top "hsp", reusing slots like vm_push).
+fn vm_hpush(hs: Dyn, st: Dyn, p: Dyn) -> i64 {
+    let n = get(st, "hsp")
+    let g = if n < len(hs) { set(hs, n, p) } else { push(hs, p) }
+    insert(st, "hsp", n + 1)
+    0
+}
+
+// the clause fidx a prompt's clause table gives for `op`, or -1 if it doesn't handle it.
+fn clause_idx(clauses: Dyn, op: Str, i: i64) -> i64 {
+    if i < len(clauses) {
+        if streq(get(get(clauses, i), 0), op) > 0 { get(get(clauses, i), 1) } else { clause_idx(clauses, op, i + 1) }
+    } else { 0 - 1 }
+}
+
+// the nearest prompt (top-down from index j) that handles `op`, or -1.
+fn find_handler(hs: Dyn, op: Str, j: i64) -> i64 {
+    if j >= 0 {
+        if clause_idx(get(get(hs, j), 1), op, 0) >= 0 { j } else { find_handler(hs, op, j - 1) }
+    } else { 0 - 1 }
+}
+
+// the prompt with the given id (top-down from j), or -1 — for an instance-directed `cap.op`.
+fn find_handler_id(hs: Dyn, id: i64, j: i64) -> i64 {
+    if j >= 0 {
+        if get(get(hs, j), 6) == id { j } else { find_handler_id(hs, id, j - 1) }
+    } else { 0 - 1 }
+}
+
+// the shared body of a perform (ambient or directed): given the chosen prompt index `h`, capture
+// the segment above it as a continuation, unwind to the prompt, and call `op`'s clause with the
+// args as params and the continuation attached (so `resume` is multi-shot). Mirrors run_perform.
+fn vm_perform(chunks: Dyn, frames: Dyn, stack: Dyn, st: Dyn, h: i64, opn: Str, argv: Dyn) -> i64 {
+    let hs = get(st, "hs")
+    let prompt = get(hs, h)
+    let cls = clause_idx(get(prompt, 1), opn, 0)
+    let ms = get(prompt, 2)
+    let mf = get(prompt, 3)
+    let cont = push(push(push(push(push(list(),
+        sublist(frames, mf, get(st, "fp"), list())),
+        sublist(stack, ms, get(st, "sp"), list())),
+        sublist(hs, h, get(st, "hsp"), list())), ms), mf)
+    let sk = if get(prompt, 5) > 0 { set(get(frames, get(prompt, 4)), 1, get(get(frames, get(prompt, 4)), 1) + 1) } else { 0 }
+    insert(st, "hsp", h)            // discharge this prompt and any nested
+    insert(st, "fp", mf)            // unwind frames to the prompt
+    insert(st, "sp", ms)            // unwind values to the prompt
+    let nloc = get(get(chunks, cls), 2)
+    vm_push_args(stack, st, argv, 0)
+    vm_pushn(stack, st, nloc - len(argv))
+    let nf = push(push(push(push(list(), cls), 0), ms), cont)   // clause frame carries the cont
+    vm_pushframe(frames, st, nf)
+    0
+}
+
+// push each of `argv` (an op's already-evaluated args) onto the value stack in order.
+fn vm_push_args(stack: Dyn, st: Dyn, argv: Dyn, i: i64) -> i64 {
+    if i < len(argv) { let p = vm_push(stack, st, get(argv, i))  vm_push_args(stack, st, argv, i + 1) } else { 0 }
+}
+
+// reinstall the captured prompts on `Resume`, rebased to the live heights and marked DYNAMIC
+// (static_leave=0) — discharged on Ret when their region unwinds, not by a Leave op.
+fn reinstall_prompts(hs: Dyn, st: Dyn, pseg: Dyn, i: i64, base0: i64, frame0: i64, nb: i64, ff: i64) -> i64 {
+    if i < len(pseg) {
+        let p = get(pseg, i)
+        let np = push(push(push(push(push(push(push(list(), get(p, 0)), get(p, 1)),
+            get(p, 2) - base0 + nb), get(p, 3) - frame0 + ff), get(p, 3) - frame0 + ff - 1), 0), get(p, 6))
+        vm_hpush(hs, st, np)
+        reinstall_prompts(hs, st, pseg, i + 1, base0, frame0, nb, ff)
+    } else { 0 }
+}
+
+// restore the captured continuation frames on `Resume`, rebasing each frame's base by (nb-base0)
+// and clearing its cont slot (a restored frame is ordinary, not itself a clause).
+fn restore_frames(frames: Dyn, st: Dyn, fseg: Dyn, i: i64, base0: i64, nb: i64) -> i64 {
+    if i < len(fseg) {
+        let f = get(fseg, i)
+        let nf = push(push(push(push(list(), get(f, 0)), get(f, 1)), get(f, 2) - base0 + nb), 0)
+        vm_pushframe(frames, st, nf)
+        restore_frames(frames, st, fseg, i + 1, base0, nb)
+    } else { 0 }
+}
+
+// on Ret, discharge any DYNAMIC prompt whose region has fully unwound (mark_frame >= fp). A
+// static prompt waits for its `Leave` — so the strict static check avoids a double-pop.
+fn discharge_dynamic(hs: Dyn, st: Dyn) -> i64 {
+    let hsp = get(st, "hsp")
+    if hsp > 0 {
+        let p = get(hs, hsp - 1)
+        if get(p, 5) == 0 {
+            if get(p, 3) >= get(st, "fp") { let u = insert(st, "hsp", hsp - 1)  discharge_dynamic(hs, st) } else { 0 }
+        } else { 0 }
+    } else { 0 }
+}
+
+// execute one instruction of the current frame, then recurse. Returns the entry's result.
+// The self-call is in TAIL position; compiled at -O3 it is O(1) stack (artex-xnd.1), so this
+// scales past tiny programs. `fuel` is now just a runaway/hang guard (a truly infinite bytecode
+// program would otherwise spin forever): when exhausted it returns a sentinel instead of hanging.
+fn vm_loop(chunks: Dyn, frames: Dyn, stack: Dyn, st: Dyn) -> Dyn {
+    let fuel = get(st, "fuel")
+    if fuel <= 0 { 0 - 999999 } else {
+        insert(st, "fuel", fuel - 1)
+        let fr = get(frames, get(st, "fp") - 1)
+        let func = get(fr, 0)
+        let ip = get(fr, 1)
+        let base = get(fr, 2)
+        let op = get(get(get(chunks, func), 3), ip)
+        let tag = get(op, 0)
+        set(fr, 1, ip + 1)                       // default: advance ip
+        if tag == "PushInt" { let p = vm_push(stack, st, get(op, 1))  vm_loop(chunks, frames, stack, st) }
+        else if tag == "PushBool" { let p = vm_push(stack, st, get(op, 1))  vm_loop(chunks, frames, stack, st) }
+        else if tag == "PushStr" { let p = vm_push(stack, st, get(op, 1))  vm_loop(chunks, frames, stack, st) }
+        else if tag == "Load" { let v = get(stack, base + get(op, 1))  let p = vm_push(stack, st, v)  vm_loop(chunks, frames, stack, st) }
+        else if tag == "Store" { let v = vm_pop(stack, st)  let s = set(stack, base + get(op, 1), v)  vm_loop(chunks, frames, stack, st) }
+        else if tag == "Bin" { let b = vm_pop(stack, st)  let a = vm_pop(stack, st)  let p = vm_push(stack, st, vm_bin(get(op, 1), a, b))  vm_loop(chunks, frames, stack, st) }
+        else if tag == "Jump" { let j = set(fr, 1, get(op, 1))  vm_loop(chunks, frames, stack, st) }
+        else if tag == "JumpIfFalse" { let c = vm_pop(stack, st)  let j = if c == 0 { set(fr, 1, get(op, 1)) } else { 0 }  vm_loop(chunks, frames, stack, st) }
+        else if tag == "JumpIfTrue" { let c = vm_pop(stack, st)  let j = if c != 0 { set(fr, 1, get(op, 1)) } else { 0 }  vm_loop(chunks, frames, stack, st) }
+        else if tag == "Call" {
+            let fidx = get(op, 1)
+            let argc = get(op, 2)
+            let nb = get(st, "sp") - argc
+            let nloc = get(get(chunks, fidx), 2)
+            vm_pushn(stack, st, nloc - argc)
+            let nf = push(push(push(push(list(), fidx), 0), nb), 0)   // [func, ip, base, cont=0]
+            vm_pushframe(frames, st, nf)
+            vm_loop(chunks, frames, stack, st)
+        }
+        else if tag == "Builtin" {
+            let argc = get(op, 2)
+            let abase = get(st, "sp") - argc
+            let a0 = if argc > 0 { get(stack, abase) } else { 0 }
+            let a1 = if argc > 1 { get(stack, abase + 1) } else { 0 }
+            let a2 = if argc > 2 { get(stack, abase + 2) } else { 0 }
+            // variadic list(e0, e1, ..): build from ALL argc slots — the fixed 3-arg
+            // vm_builtin window can't, and the old nullary arm dropped every arg (artex-eqc5).
+            let r = if get(op, 1) == "list" { vm_range(stack, abase, argc, list()) } else { vm_builtin(get(op, 1), a0, a1, a2) }
+            insert(st, "sp", abase)
+            let p = vm_push(stack, st, r)
+            vm_loop(chunks, frames, stack, st)
+        }
+        else if tag == "Ctor" {
+            let argc = get(op, 2)
+            let abase = get(st, "sp") - argc
+            let e = vm_ctor(stack, abase, 0, argc, push(push(list(), "$E"), get(op, 1)))
+            insert(st, "sp", abase)
+            let p = vm_push(stack, st, e)
+            vm_loop(chunks, frames, stack, st)
+        }
+        else if tag == "IsVariant" {
+            let v = vm_pop(stack, st)
+            let ok = if streq(get(v, 1), get(op, 1)) > 0 { if len(v) - 2 == get(op, 2) { 1 } else { 0 } } else { 0 }
+            let p = vm_push(stack, st, ok)
+            vm_loop(chunks, frames, stack, st)
+        }
+        else if tag == "Field" { let v = vm_pop(stack, st)  let p = vm_push(stack, st, get(v, 2 + get(op, 1)))  vm_loop(chunks, frames, stack, st) } else {
+            // ─── closures (artex-1qi) ──────────────────────────────────────────────────────────────
+            if tag == "MakeClosure" {
+                // build ["$C", fidx, cap0, ..] from `ncap` captured values on top of the stack.
+                let ncap = get(op, 2)
+                let abase = get(st, "sp") - ncap
+                let c = vm_ctor(stack, abase, 0, ncap, push(push(list(), "$C"), get(op, 1)))
+                insert(st, "sp", abase)
+                let p = vm_push(stack, st, c)
+                vm_loop(chunks, frames, stack, st)
+            }
+            else if tag == "MakeRecClosure" {
+                // a letrec member (ADR-0049): build ["$R", fidx, ngroup, gf0.., cap0..] from the `ncap`
+                // captured values on the stack and the group fidxs carried in the op.
+                let gfs = get(op, 2)
+                let ncap = get(op, 3)
+                let abase = get(st, "sp") - ncap
+                let head = copy_range(gfs, 0, len(gfs), 0, push(push(push(list(), "$R"), get(op, 1)), len(gfs)))
+                let c = vm_ctor(stack, abase, 0, ncap, head)
+                insert(st, "sp", abase)
+                let p = vm_push(stack, st, c)
+                vm_loop(chunks, frames, stack, st)
+            }
+            else if tag == "CallClosure" {
+                // stack: [.., closure, arg0, .., arg{argc-1}]. Reshuffle into the body chunk's locals,
+                // then push the callee frame. A "$R" (recursive) closure first reconstructs its group
+                // members into [member0, .., outer-caps.., args..]; a "$C" closure is [caps.., args..].
+                let argc = get(op, 1)
+                let sp0 = get(st, "sp")
+                let cpos = sp0 - argc - 1
+                let cls = get(stack, cpos)
+                let argsv = vm_range(stack, sp0 - argc, argc, list())
+                insert(st, "sp", cpos)
+                if get(cls, 0) == "$R" {
+                    let fidx = get(cls, 1)
+                    let ng = get(cls, 2)
+                    let ncap = len(cls) - 3 - ng
+                    vm_push_group(stack, st, cls, ng, ncap, 0)
+                    let pc = vm_push_rcaps(stack, st, cls, ng, ncap, 0)
+                    vm_push_all(stack, st, argsv, 0)
+                    let nloc = get(get(chunks, fidx), 2)
+                    vm_pushn(stack, st, nloc - (ng + ncap + argc))
+                    vm_pushframe(frames, st, push(push(push(push(list(), fidx), 0), cpos), 0))
+                    vm_loop(chunks, frames, stack, st)
+                } else {
+                    let fidx = get(cls, 1)
+                    let ncap = len(cls) - 2
+                    let pc = vm_push_caps(stack, st, cls, 0, ncap)
+                    vm_push_all(stack, st, argsv, 0)
+                    let nloc = get(get(chunks, fidx), 2)
+                    vm_pushn(stack, st, nloc - (ncap + argc))
+                    let nf = push(push(push(push(list(), fidx), 0), cpos), 0)
+                    vm_pushframe(frames, st, nf)
+                    vm_loop(chunks, frames, stack, st)
+                }
+            } else {
+                // ─── effects (D3b) ───────────────────────────────────────────────────────────────────
+                if tag == "Install" {
+                    // record a prompt at the current heights, then run the delimited body chunk. The body's
+                    // params (enclosing locals + maybe the capability) sit on top -> the prompt marks BELOW
+                    // them so they ride the captured continuation. `binds_cap` pushes a ["$cap", id] value as
+                    // the body's last param (the `with c = H` form) for instance-directed performs.
+                    let body = get(op, 3)
+                    let binds = get(op, 5)
+                    let id = get(st, "nid")
+                    insert(st, "nid", id + 1)
+                    let pc = if binds > 0 { vm_push(stack, st, push(push(list(), "$cap"), id)) } else { 0 }
+                    let total = get(op, 4) + binds
+                    let ms = get(st, "sp") - total
+                    let mf = get(st, "fp")
+                    let hs = get(st, "hs")
+                    vm_hpush(hs, st, push(push(push(push(push(push(push(list(), get(op, 1)), get(op, 2)), ms), mf), mf - 1), 1), id))
+                    let nloc = get(get(chunks, body), 2)
+                    vm_pushn(stack, st, nloc - total)
+                    let nf = push(push(push(push(list(), body), 0), ms), 0)
+                    vm_pushframe(frames, st, nf)
+                    vm_loop(chunks, frames, stack, st)
+                }
+                else if tag == "Leave" {            // no outstanding capture — discharge the prompt
+                    insert(st, "hsp", get(st, "hsp") - 1)
+                    vm_loop(chunks, frames, stack, st)
+                }
+                else if tag == "Perform" {
+                    let opn = get(op, 1)
+                    let abase = get(st, "sp") - get(op, 2)
+                    let argv = sublist(stack, abase, get(st, "sp"), list())   // save args before unwinding
+                    let h = find_handler(get(st, "hs"), opn, get(st, "hsp") - 1)
+                    let p = vm_perform(chunks, frames, stack, st, h, opn, argv)
+                    vm_loop(chunks, frames, stack, st)
+                }
+                else if tag == "PerformDirected" {
+                    let opn = get(op, 1)
+                    let abase = get(st, "sp") - get(op, 2)
+                    let argv = sublist(stack, abase, get(st, "sp"), list())
+                    let cap = get(stack, abase - 1)          // the capability sits just below the args
+                    insert(st, "sp", abase - 1)     // pop it (its real copy is in the captured locals)
+                    let h = find_handler_id(get(st, "hs"), get(cap, 1), get(st, "hsp") - 1)
+                    let p = vm_perform(chunks, frames, stack, st, h, opn, argv)
+                    vm_loop(chunks, frames, stack, st)
+                }
+                else if tag == "Resume" {
+                    let v = vm_pop(stack, st)
+                    let cont = get(get(frames, get(st, "fp") - 1), 3)   // the clause frame's captured cont
+                    let base0 = get(cont, 3)
+                    let nb = get(st, "sp")
+                    let ff = get(st, "fp")
+                    // reinstall prompts (deep handler), restore the stack+frame segments, push v as result.
+                    reinstall_prompts(get(st, "hs"), st, get(cont, 2), 0, base0, get(cont, 4), nb, ff)
+                    vm_push_args(stack, st, get(cont, 1), 0)
+                    restore_frames(frames, st, get(cont, 0), 0, base0, nb)
+                    vm_push(stack, st, v)
+                    vm_loop(chunks, frames, stack, st)
+                } else {
+                    // Ret
+                    {
+                        let topv = get(stack, get(st, "sp") - 1)
+                        insert(st, "sp", base)
+                        vm_popframe(st)
+                        discharge_dynamic(get(st, "hs"), st)
+                        if get(st, "fp") == 0 { topv } else { let p = vm_push(stack, st, topv)  vm_loop(chunks, frames, stack, st) }
+                    } } } }
+    }
+}
+
+fn vm_pushframe(frames: Dyn, st: Dyn, fr: Dyn) -> i64 {
+    let n = get(st, "fp")
+    let g = if n < len(frames) { set(frames, n, fr) } else { push(frames, fr) }
+    insert(st, "fp", n + 1)
+    0
+}
+fn vm_popframe(st: Dyn) -> i64 { let u = insert(st, "fp", get(st, "fp") - 1)  0 }
+
+fn vm_main_idx(chunks: Dyn, i: i64) -> i64 {
+    if i < len(chunks) { if get(get(chunks, i), 0) == "main" { i } else { vm_main_idx(chunks, i + 1) } } else { 0 }
+}
+
+// run a bytecode program (the ABI value) on the Artex VM — the self-hosted runtime.
+fn vm_run(prog: Dyn) -> Dyn {
+    let mi = vm_main_idx(prog, 0)
+    let stack = list()
+    let frames = list()
+    // sp/fp/fuel as before, plus the handler stack hs (top "hsp") and the prompt-id counter
+    // "nid" (for instance-directed `cap.op`) for effects (D3b).
+    let st = insert(insert(insert(insert(insert(insert(dict(), "sp", 0), "fp", 0), "fuel", 50_000_000), "hs", list()), "hsp", 0), "nid", 0)
+    vm_pushn(stack, st, get(get(prog, mi), 2))   // main's locals
+    vm_pushframe(frames, st, push(push(push(push(list(), mi), 0), 0), 0))   // [mi, 0, 0, cont=0]
+    vm_loop(prog, frames, stack, st)
+}
+
+// compile to bytecode (bj6.8) and run it on the ARTEX VM (bj6.12) — fully self-hosted.
+// pub: pattern_tests.ax drives the bytecode tier through it (artex-tok0's cross-tier gate).
+pub fn run_on_vm(src: Str) -> i64 { vm_run(compile_bc(src)) }

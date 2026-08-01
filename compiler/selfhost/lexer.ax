@@ -1,0 +1,398 @@
+// selfhost/lexer.ax — a lexer for an Artex subset, WRITTEN IN ARTEX (artex-5tf).
+//
+// The first self-hosting tracer bullet (Stage-2, toward artex-bj6): pure data
+// transformation, FFI-free, running interpreted at the dynamic pole. It leans on
+// every Stage-1 piece at once — strings (char_at/substr/ord), collections
+// (list/push), recursion instead of loops, and integer comparisons for character
+// classification — so the classification logic lives in `.ax`, not the host.
+//
+// It turns a source string into a list of "kind:lexeme" tokens, using bare `<`/`>`,
+// `&&`/`||`, and `true`/`false` (the surface gaps paid down in ADR-0014) — character
+// classes read as plain ranges and the maximal-munch scanners guard array access with
+// short-circuit `&&`. `axr selfhost/lexer.ax` -> 6 tokens for "let x = 42 + foo".
+
+// ─── character classes (by codepoint) ───────────────────────────────────────
+
+fn is_space(o: i64) -> Bool {
+    o == 32 || o == 9 || o == 10 || o == 13      // ' ' '\t' '\n' '\r'
+}
+
+pub fn is_digit(o: i64) -> Bool {
+    o >= 48 && o <= 57                           // '0'..'9'
+}
+
+fn is_alpha(o: i64) -> Bool {
+    (o >= 97 && o <= 122) || (o >= 65 && o <= 90) || o == 95   // 'a'..'z' 'A'..'Z' '_'
+}
+
+fn is_hex_digit(o: i64) -> Bool {
+    is_digit(o) || (o >= 97 && o <= 102) || (o >= 65 && o <= 70)   // '0'..'9' 'a'..'f' 'A'..'F'
+}
+
+// ─── maximal-munch scanners: return the index past the run ───────────────────
+// short-circuit `&&` guards `char_at` so it is never indexed at/after the end.
+
+fn scan_digits(src: Str, i: i64, n: i64) -> i64 {
+    if i < n && is_digit(ord(char_at(src, i))) { scan_digits(src, i + 1, n) } else { i }
+}
+
+// ─── numeric runs with separators (ADR-0107) ────────────────────────────────
+// THE RULE, deliberately simple: inside a numeric run, an `_` (95) is consumed iff the very
+// next character is a digit of the literal's base — so separators sit BETWEEN digits only.
+// `1_000_000` and `0x_dead_beef` scan whole (the prefix case `0x_FF` falls out of the same
+// rule); a leading, trailing, or doubled `_`, or one adjacent to `.`, ends the run instead
+// (and lex_num_tail below turns a dangling `_` into a positioned lex error). Floats get the
+// identical rule in both their integer and fractional parts — same scanner, zero extra cost.
+
+fn scan_numrun(src: Str, i: i64, n: i64) -> i64 {
+    if i < n && is_digit(ord(char_at(src, i))) { scan_numrun(src, i + 1, n) }
+    else if i + 1 < n && ord(char_at(src, i)) == 95 && is_digit(ord(char_at(src, i + 1))) {
+        scan_numrun(src, i + 2, n)
+    } else { i }
+}
+
+fn scan_hexrun(src: Str, i: i64, n: i64) -> i64 {
+    if i < n && is_hex_digit(ord(char_at(src, i))) { scan_hexrun(src, i + 1, n) }
+    else if i + 1 < n && ord(char_at(src, i)) == 95 && is_hex_digit(ord(char_at(src, i + 1))) {
+        scan_hexrun(src, i + 2, n)
+    } else { i }
+}
+
+// copy src[i..end) dropping `_` bytes: separators are STRIPPED before the token is produced,
+// so downstream (parse/eval/emit, and the `fval` builtin for floats) sees plain digits.
+fn strip_seps(src: Str, i: i64, end: i64, acc: Str) -> Str {
+    if i >= end { acc }
+    else if ord(char_at(src, i)) == 95 { strip_seps(src, i + 1, end, acc) }
+    else { strip_seps(src, i + 1, end, concat(acc, char_at(src, i))) }
+}
+
+// the i64 value of the hex run src[i..end) (separators skipped). 87/55 rebase 'a'/'A' to 10.
+fn hex_val(src: Str, i: i64, end: i64, acc: i64) -> i64 {
+    if i >= end { acc }
+    else {
+        let o = ord(char_at(src, i))
+        if o == 95 { hex_val(src, i + 1, end, acc) }
+        else if o >= 97 { hex_val(src, i + 1, end, acc * 16 + (o - 87)) }   // 'a'..'f'
+        else if o >= 65 { hex_val(src, i + 1, end, acc * 16 + (o - 55)) }   // 'A'..'F'
+        else { hex_val(src, i + 1, end, acc * 16 + (o - 48)) }              // '0'..'9'
+    }
+}
+
+fn scan_ident(src: Str, i: i64, n: i64) -> i64 {
+    if i < n && (is_alpha(ord(char_at(src, i))) || is_digit(ord(char_at(src, i)))) {
+        scan_ident(src, i + 1, n)
+    } else { i }
+}
+
+// ─── the driver: recurse over the source, pushing tokens onto the shared list ──
+
+// Every lex_* pusher also records the token's START byte offset in the parallel `pos`
+// list (ADR-0111): same index as `out`, so the diagnostic path can map a token index back
+// to file/line/column. `lex` discards it; `lex_pos` returns it.
+
+// a dangling `_` immediately after a completed numeric run (`1000_`, `1__0`) is emitted as a
+// `punct:_` token: 95 is not real-Artex punctuation, so scan_punct_err flags it with a
+// positioned "unexpected character '_'" on the compile path — instead of silently splitting
+// the literal into a number and an identifier.
+fn lex_num_tail(src: Str, end: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    if end < n && ord(char_at(src, end)) == 95 {
+        push(out, "punct:_")
+        push(pos, end)
+        lex_at(src, end + 1, n, out, pos)
+    } else { lex_at(src, end, n, out, pos) }
+}
+
+fn lex_number(src: Str, i: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    // `0x` + at least one hex digit is a hex INT literal (ADR-0107), CONVERTED to decimal
+    // right here — the token stays the "int:<decimal digits>" shape downstream always saw.
+    // (48 = '0', 120 = 'x'; only lowercase `0x` opens the prefix.) A bare `0x` with no hex
+    // digit keeps the old reading: `0` then an identifier.
+    let hexend = if ord(char_at(src, i)) == 48 && i + 1 < n && ord(char_at(src, i + 1)) == 120 {
+        scan_hexrun(src, i + 2, n)
+    } else { i }
+    if hexend > i + 2 {
+        push(out, concat("int:", int_to_str(hex_val(src, i + 2, hexend, 0))))
+        push(pos, i)
+        lex_num_tail(src, hexend, n, out, pos)
+    } else {
+        let end = scan_numrun(src, i, n)
+        // a `.` followed by a digit makes this a FLOAT literal (artex-qqb.1) — "float:1.5"; else an
+        // integer. (46 = '.'.) The float token's text is parsed to f64 bits by the `fval` builtin.
+        if end < n && ord(char_at(src, end)) == 46 && end + 1 < n && is_digit(ord(char_at(src, end + 1))) {
+            let fend = scan_numrun(src, end + 1, n)
+            push(out, concat("float:", strip_seps(src, i, fend, "")))
+            push(pos, i)
+            lex_num_tail(src, fend, n, out, pos)
+        } else {
+            push(out, concat("int:", strip_seps(src, i, end, "")))
+            push(pos, i)
+            lex_num_tail(src, end, n, out, pos)
+        }
+    }
+}
+
+fn lex_ident(src: Str, i: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    let end = scan_ident(src, i, n)
+    push(out, concat("id:", substr(src, i, end - i)))
+    push(pos, i)
+    lex_at(src, end, n, out, pos)
+}
+
+fn lex_punct(src: Str, i: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    push(out, concat("punct:", char_at(src, i)))
+    push(pos, i)
+    lex_at(src, i + 1, n, out, pos)
+}
+
+// the punctuation bytes REAL ARTEX recognizes — the exact set the host lexer (lexer.rs)
+// matches before its `unexpected character` fallthrough. `lex_punct` above stays permissive
+// (it emits a single `punct:` token for ANY byte) because this lexer is SHARED with the toy
+// object-language (lang.ax), whose grammar uses `;` as a real token. So the real-Artex
+// character set is enforced downstream by `lex_err`, on the axc compile path only.
+// Multi-char operators (`->` `=>` `==` `::` `<=` `&&` …) are single `punct:` tokens here,
+// recombined by parse.ax; this set only decides which single bytes are LEGAL at all.
+//   ! % &        33 37 38
+//   ( ) * + , - . /   40..47
+//   : < = > ? @   58 60..64
+//   [ ]          91 93
+//   { | }        123..125
+fn is_known_punct(o: i64) -> Bool {
+    o == 33 || o == 37 || o == 38
+    || (o >= 40 && o <= 47)
+    || o == 58 || (o >= 60 && o <= 64)
+    || o == 91 || o == 93
+    || (o >= 123 && o <= 125)
+}
+
+// scan a lexed token stream for the first `punct:` token whose byte is not real-Artex
+// punctuation, returning a POSITIONED diagnostic "@pos:<tokidx>:unexpected character '<c>'"
+// (or "" if clean) — the driver maps the token index to file:line:col via lex_pos (ADR-0111).
+// Runs over TOKENS — so a stray `;` inside a string literal or comment, already folded into
+// a `str:`/`doc:` token or dropped as trivia by the lexer, is never flagged.
+//
+// `&` is legal ONLY in the pair `&&`. Since this lexer folds `&&` into two adjacent
+// single-byte `punct:` tokens, we require the pair and skip BOTH tokens; a lone `&` (or
+// `&&&`) is the `unexpected character` a lexer would reject (artex-n0pe). `!` used to be
+// pair-only too (`!=`), but ADR-0106 claims the lone `!` as prefix boolean negation, so any
+// `!` is now legal here; the parser decides `!=` vs prefix `!` by adjacency.
+fn scan_punct_err(toks: Dyn, i: i64, n: i64) -> Str {
+    if i >= n { "" }
+    else {
+        let t = get(toks, i)
+        // a punct token is "punct:" (6 bytes) + exactly one byte; check that byte.
+        if len(t) == 7 && substr(t, 0, 6) == "punct:" {
+            let c = ord(char_at(t, 6))
+            if is_known_punct(c) {
+                if c == 38 {
+                    if i + 1 < n && get(toks, i + 1) == "punct:&" { scan_punct_err(toks, i + 2, n) }
+                    else { "@pos:${int_to_str(i)}:unexpected character '&'" }
+                }
+                else { scan_punct_err(toks, i + 1, n) }
+            }
+            else { "@pos:${int_to_str(i)}:unexpected character '${char_at(t, 6)}'" }
+        }
+        else { scan_punct_err(toks, i + 1, n) }
+    }
+}
+
+// the real-Artex lexical gate (artex-nuc4): reject any byte outside the surface character
+// set, matching the host lexer. Called only from the axc compile path (axc_check/axc_build),
+// never from the toy-language interpreter — so lang.ax's `;` is unaffected.
+pub fn lex_err(src: Str) -> Str {
+    let toks = lex(src)
+    scan_punct_err(toks, 0, len(toks))
+}
+
+// ─── comments (Rust grammar): all discarded as trivia ───────────────────────
+// `//` line + `/* */` block (nestable, like Rust); the doc forms `///`/`//!`
+// (line) and `/** */`/`/*! */` (block) are recognized as comments and skipped
+// too — Artex has no doc subsystem yet, so for now they carry no meaning. The
+// `/` dispatch in lex_at distinguishes these from a bare `/` (division punct).
+
+// `// ...` to end-of-line: return the index of the newline (or n at EOF); the
+// newline itself is left for lex_at to swallow as whitespace.
+fn scan_line_comment(src: Str, i: i64, n: i64) -> i64 {
+    if i >= n { i }
+    else if ord(char_at(src, i)) == 10 { i }       // 10 = '\n' : stop at end of line
+    else { scan_line_comment(src, i + 1, n) }
+}
+
+// an OUTER doc comment `///` (but not `////`) is load-bearing (artex-0tb.14.8): emit a
+// `doc:<trimmed text>` token; parse_defs attaches a doc run to the next fn. Mirrors the
+// host lexer (lexer.rs Tok::Doc): text to end of line, whitespace-trimmed both ends.
+fn doc_trim_start(s: Str, i: i64, n: i64) -> i64 {
+    if i < n && is_space(ord(char_at(s, i))) { doc_trim_start(s, i + 1, n) } else { i }
+}
+fn doc_trim_end(s: Str, j: i64, i: i64) -> i64 {
+    if j > i && is_space(ord(char_at(s, j - 1))) { doc_trim_end(s, j - 1, i) } else { j }
+}
+// `i` is at the FIRST slash of the `///`; the doc text starts at i + 3.
+fn lex_doc(src: Str, i: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    let e = scan_line_comment(src, i + 3, n)
+    let s = doc_trim_start(src, i + 3, e)
+    let j = doc_trim_end(src, e, s)
+    push(pos, i)
+    lex_at(src, e, n, push(out, concat("doc:", substr(src, s, j - s))), pos)
+}
+
+// `/* ... */`, nestable: i points just past an opener, depth counts open blocks.
+// Return the index past the outermost close (or n if unterminated at EOF).
+fn scan_block_comment(src: Str, i: i64, n: i64, depth: i64) -> i64 {
+    if depth == 0 { i }
+    else if i >= n { i }
+    else if ord(char_at(src, i)) == 42 && i + 1 < n && ord(char_at(src, i + 1)) == 47 {
+        scan_block_comment(src, i + 2, n, depth - 1)        // `*/` closes one level
+    }
+    else if ord(char_at(src, i)) == 47 && i + 1 < n && ord(char_at(src, i + 1)) == 42 {
+        scan_block_comment(src, i + 2, n, depth + 1)        // `/*` opens a nested level
+    }
+    else { scan_block_comment(src, i + 1, n, depth) }
+}
+
+// a string literal: scan from the open quote to the matching close-quote, RESOLVING
+// escapes exactly like the host lexer — `\"` `\\` `\n` `\t` `\$`, a `\` before a newline as a
+// line-continuation (backslash and newline both dropped), and `\<other>` kept verbatim.
+// Faithful escape handling is what lets the self-hosted lexer tokenize .ax sources that
+// themselves embed quoted programs (the meta-circular fixpoint, artex-bj6).
+//
+// INTERPOLATION (ADR-0108): an unescaped `${` inside the literal makes it an INTERPOLATED
+// string. The scan stops there (SRI) and lex_string folds the whole literal — holes and all —
+// into one `istr:<raw>` token carrying the RAW source between the quotes, escapes UNresolved
+// (cooking here would erase the `\$`-vs-`$` distinction the parser's splitter needs). The
+// parser (parse_istr) splits the raw text and desugars to the concat chain; a plain string
+// still cooks to a `str:` token right here, so existing literals are byte-identical.
+pub enum Sr {
+    SR(Str, i64),    // a plain segment: the unescaped contents + the index of the terminator
+    SRI(Str, i64),   // interpolated: the cooked prefix + the index of the `$` opening `${`
+}
+
+pub fn scan_string(src: Str, i: i64, n: i64, acc: Str) -> Sr {
+    if i >= n { SR(acc, i) }                            // unterminated: stop at EOF
+    else {
+        let c = ord(char_at(src, i))
+        if c == 34 { SR(acc, i) }                       // 34 = '"' : the closing quote
+        else if c == 92 && i + 1 < n {                // 92 = '\' : an escape sequence
+            scan_escape(src, i, n, acc, ord(char_at(src, i + 1)))
+        }
+        else if c == 36 && i + 1 < n && ord(char_at(src, i + 1)) == 123 {   // `${` (unescaped)
+            SRI(acc, i)
+        }
+        else { scan_string(src, i + 1, n, concat(acc, char_at(src, i))) }
+    }
+}
+
+// `i` points at the `\`; `e` is the codepoint of the escaped char at `i+1`. Both consumed.
+fn scan_escape(src: Str, i: i64, n: i64, acc: Str, e: i64) -> Sr {
+    if e == 34 { scan_string(src, i + 2, n, concat(acc, chr(34))) }        // \" -> "
+    else if e == 92 { scan_string(src, i + 2, n, concat(acc, chr(92))) }  // \\ -> \
+    else if e == 110 { scan_string(src, i + 2, n, concat(acc, chr(10))) } // \n -> newline
+    else if e == 116 { scan_string(src, i + 2, n, concat(acc, chr(9))) }  // \t -> tab
+    else if e == 36 { scan_string(src, i + 2, n, concat(acc, chr(36))) }  // \$ -> $ (ADR-0108: never opens `${`)
+    else if e == 10 { scan_string(src, i + 2, n, acc) }                   // \<newline>: drop both
+    else { if e == 13 { scan_string(src, i + 2, n, acc) }                   // \<cr>: drop both
+        else { scan_string(src, i + 2, n, concat(acc, concat(chr(92), char_at(src, i + 1)))) }   // \<other>: keep
+    }
+}
+
+// ─── interpolation structure scans (ADR-0108) — RAW text, shared with parse_istr ────
+
+// skip a nested string literal inside an interpolation hole: `i` is just past its open
+// quote; returns the index past its closing quote. Escape-aware (a `\"` doesn't close),
+// but not cooked — positions only.
+fn skip_raw_str(s: Str, i: i64, n: i64) -> i64 {
+    if i >= n { i }
+    else if ord(char_at(s, i)) == 34 { i + 1 }
+    else if ord(char_at(s, i)) == 92 && i + 1 < n { skip_raw_str(s, i + 2, n) }
+    else { skip_raw_str(s, i + 1, n) }
+}
+
+// the `}` matching an interpolation opener `${`: `i` is just past the `{`, `depth` counts
+// open braces (callers start at 1). Balanced-brace and string-aware — braces inside a nested
+// string literal don't count, so `${if b { "}" } else { x }}` scans correctly. Returns the
+// index of the matching `}` (or n if unterminated). Shared with the parser's splitter.
+pub fn interp_hole_end(s: Str, i: i64, n: i64, depth: i64) -> i64 {
+    if i >= n { i }
+    else {
+        let c = ord(char_at(s, i))
+        if c == 125 {                                   // '}' closes a level
+            if depth == 1 { i } else { interp_hole_end(s, i + 1, n, depth - 1) }
+        }
+        else if c == 123 { interp_hole_end(s, i + 1, n, depth + 1) }   // '{' opens a level
+        else if c == 34 { interp_hole_end(s, skip_raw_str(s, i + 1, n), n, depth) }
+        else { interp_hole_end(s, i + 1, n, depth) }
+    }
+}
+
+// find the closing quote of an INTERPOLATED string literal from raw index `i`:
+// like the plain scan, but `${ .. }` holes are skipped whole via the balanced scan
+// (a `"` inside a hole's nested string must not terminate the outer literal).
+fn istr_close(src: Str, i: i64, n: i64) -> i64 {
+    if i >= n { i }
+    else {
+        let c = ord(char_at(src, i))
+        if c == 34 { i }
+        else if c == 92 && i + 1 < n { istr_close(src, i + 2, n) }
+        else if c == 36 && i + 1 < n && ord(char_at(src, i + 1)) == 123 {
+            istr_close(src, interp_hole_end(src, i + 2, n, 1) + 1, n)
+        }
+        else { istr_close(src, i + 1, n) }
+    }
+}
+
+fn lex_string(src: Str, i: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    match scan_string(src, i + 1, n, "") {              // i is the open quote; contents at i+1
+        SR(text, endq) => {
+            push(out, concat("str:", text))
+            push(pos, i)
+            lex_at(src, endq + 1, n, out, pos)          // resume past the close quote
+        },
+        SRI(pre, k) => {
+            // interpolated: re-find the true closing quote (hole-aware) and emit the raw text.
+            let endq = istr_close(src, k, n)
+            push(out, concat("istr:", substr(src, i + 1, endq - (i + 1))))
+            push(pos, i)
+            lex_at(src, endq + 1, n, out, pos)
+        }
+    }
+}
+
+fn lex_at(src: Str, i: i64, n: i64, out: Dyn, pos: Dyn) -> Dyn {
+    if i >= n { out }
+    else {
+        let o = ord(char_at(src, i))
+        if is_space(o) { lex_at(src, i + 1, n, out, pos) }
+        // `//`-family line comment: `///` (not `////`) becomes a doc TOKEN (artex-0tb.14.8);
+        // `//`, `//!`, and `////` skip to end of line as trivia.
+        else if o == 47 && i + 1 < n && ord(char_at(src, i + 1)) == 47 {
+            if i + 2 < n && ord(char_at(src, i + 2)) == 47 && (i + 3 >= n || ord(char_at(src, i + 3)) != 47) {
+                lex_doc(src, i, n, out, pos)
+            } else { lex_at(src, scan_line_comment(src, i + 2, n), n, out, pos) }
+        }
+        // `/* */`-family block comment (also `/** */` / `/*! */`), nestable
+        else if o == 47 && i + 1 < n && ord(char_at(src, i + 1)) == 42 {
+            lex_at(src, scan_block_comment(src, i + 2, n, 1), n, out, pos)
+        }
+        else if is_digit(o) { lex_number(src, i, n, out, pos) }
+        else if is_alpha(o) { lex_ident(src, i, n, out, pos) }
+        else if o == 34 { lex_string(src, i, n, out, pos) }   // '"' opens a string literal
+        else { lex_punct(src, i, n, out, pos) }
+    }
+}
+
+pub fn lex(src: Str) -> Dyn {
+    lex_at(src, 0, len(src), list(), list())
+}
+
+// the PARALLEL POSITIONS list (ADR-0111): same indices as lex(src)'s tokens, each entry the
+// token's start byte offset in `src`. A second full scan of the source — only the diagnostic
+// path pays for it, so the token representation ("kind:lexeme" strings) stays untouched.
+pub fn lex_pos(src: Str) -> Dyn {
+    let pos = list()
+    lex_at(src, 0, len(src), list(), pos)
+    pos
+}
+
+fn main() -> i64 {
+    let toks = lex("let x = 42 + foo")
+    len(toks)
+}

@@ -1,0 +1,81 @@
+// selfhost/tests/row_tests.ax — effect-row typing suite, ported from jit.rs self_hosted_* (artex-m24g).
+//   scripts/ax test compiler/selfhost/tests/row_tests.ax
+// Covers: gradual inference (ADR-0089), row polymorphism (ADR-0090), advisory instantiation (ADR-0092).
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ─── ADR-0089: gradual effect-row inference for undeclared callees ───────────────────────────────
+fn test_inference_surfaces_via_undeclared_helper() -> i64 {
+    let src = "effect Cost { ask(x: i64) -> i64 }  effect Fail { raise(x: i64) -> Never } fn helper(x: i64) -> i64 { raise(x) } fn f() -> i64 performs ask { ask(1) + helper(2) } fn main() -> i64 { 0 }"
+    chk_s("f's deep row surfaces ask + the helper's raise", inferred_row_str(src, "f"), "ask,raise")
+    + chk_s("the undeclared helper's own inferred row", inferred_row_str(src, "helper"), "raise")
+    + chk("gradual: f typechecks despite the helper's undeclared raise", tc_ok(src) == 1)
+}
+fn test_inference_pure_and_recursive() -> i64 {
+    let pure = "fn p(x: i64) -> i64 { x + 1 } fn main() -> i64 { 0 }"
+    let rec = "effect Fail { raise(x: i64) -> Never } fn rec(n: i64) -> i64 { if n == 0 { raise(0) } else { rec(n - 1) } } fn g() -> i64 performs { rec(3) } fn main() -> i64 { 0 }"
+    chk_s("a pure fn's inferred row is empty", inferred_row_str(pure, "p"), "")
+    + chk_s("deep inference reaches through a recursive undeclared helper (seen-guarded)", inferred_row_str(rec, "g"), "raise")
+    + chk("gradual: g typechecks despite its empty declared row", tc_ok(rec) == 1)
+}
+fn test_inference_declared_callee_still_enforced() -> i64 {
+    let decl_bad = "effect Fail { raise(x: i64) -> Never } fn risky(x: i64) -> i64 performs raise { raise(x) } fn caller() -> i64 performs { risky(3) } fn main() -> i64 { 0 }"
+    chk("enforcement through a DECLARED callee is unchanged (rejected)", tc_ok(decl_bad) == 0)
+}
+
+// ─── ADR-0090: row polymorphism ──────────────────────────────────────────────────────────────────
+fn fx_cpu() -> Str { "effect Cost { ask() -> i64 }  handler Cpu for Cost { ask() => resume(7) }" }
+fn tw() -> Str { "fn twice[E](f: () -> i64 performs E) -> i64 performs E { f() + f() }" }
+fn test_rowpoly_parses_and_checks() -> i64 {
+    let base = concat(fx_cpu(), concat(" ", concat(tw(), " fn main() -> i64 { 0 }")))
+    chk_s("a row-polymorphic signature parses", parse_err(base), "")
+    + chk("the polymorphic fn typechecks against its row variable", tc_ok(base) == 1)
+}
+fn test_rowpoly_forward_and_reject() -> i64 {
+    let ok_src = concat(fx_cpu(), concat(" ", concat(tw(), " fn user() -> i64 performs ask { twice(fn() => ask()) } fn main() -> i64 { 0 }")))
+    let bad = concat(fx_cpu(), concat(" ", concat(tw(), " fn user() -> i64 performs { twice(fn() => ask()) } fn main() -> i64 { 0 }")))
+    chk("a caller declaring the forwarded effect typechecks", tc_ok(ok_src) == 1)
+    + chk("an unaccounted forwarded effect is rejected", tc_ok(bad) == 0)
+    + chk_has("the rejection names the instantiated op ask", tc_err(bad), "ask")
+}
+fn test_rowpoly_pure_and_handled() -> i64 {
+    let pure_arg = concat(fx_cpu(), concat(" ", concat(tw(), " fn user() -> i64 performs { twice(fn() => 1) } fn main() -> i64 { 0 }")))
+    let handled = concat(fx_cpu(), concat(" ", concat(tw(), " fn user() -> i64 performs { with Cpu { twice(fn() => ask()) } } fn main() -> i64 { 0 }")))
+    chk("a pure argument forwards no effect", tc_ok(pure_arg) == 1)
+    + chk("a handled forwarded effect typechecks", tc_ok(handled) == 1)
+}
+fn test_rowpoly_shared_var_unions() -> i64 {
+    let cmp = "fn compose[E](f: () -> i64 performs E, g: () -> i64 performs E) -> i64 performs E { f() + g() }"
+    let bad = concat(fx_cpu(), concat(" ", concat(cmp, " fn user() -> i64 performs { compose(fn() => 1, fn() => ask()) } fn main() -> i64 { 0 }")))
+    let ok_src = concat(fx_cpu(), concat(" ", concat(cmp, " fn user() -> i64 performs ask { compose(fn() => 1, fn() => ask()) } fn main() -> i64 { 0 }")))
+    chk("a shared row var unions ALL bound args (2nd arg's ask not lost)", tc_ok(bad) == 0)
+    + chk("declaring the unioned effect typechecks", tc_ok(ok_src) == 1)
+}
+
+// ─── ADR-0092: the advisory deep walk instantiates a polymorphic callee ──────────────────────────
+fn test_advisory_instantiation() -> i64 {
+    let src = concat(fx_cpu(), concat(" ", concat(tw(), " fn caller() -> i64 performs ask { twice(fn() => ask()) } fn main() -> i64 { 0 }")))
+    let pure = concat(fx_cpu(), concat(" ", concat(tw(), " fn caller() -> i64 { twice(fn() => 1) } fn main() -> i64 { 0 }")))
+    let handled = concat(fx_cpu(), concat(" ", concat(tw(), " fn caller() -> i64 { with Cpu { twice(fn() => ask()) } } fn main() -> i64 { 0 }")))
+    let cmp = "fn compose[E](f: () -> i64 performs E, g: () -> i64 performs E) -> i64 performs E { f() + g() }"
+    let nested = concat(fx_cpu(), concat(" ", concat(tw(), concat(" ", concat(cmp, " fn caller() -> i64 performs ask { compose(fn() => 1, fn() => twice(fn() => ask())) } fn main() -> i64 { 0 }")))))
+    chk_s("advisory deep row instantiates the callee (no bare E)", inferred_row_str(src, "caller"), "ask")
+    + chk_s("a pure argument forwards no op through the advisory walk", inferred_row_str(pure, "caller"), "")
+    + chk_s("a polymorphic call nested in an argument is instantiated recursively", inferred_row_str(nested, "caller"), "ask")
+    + chk_s("a handled forwarded effect is removed from the advisory row", inferred_row_str(handled, "caller"), "")
+}
+
+fn main() -> i64 { 0 }

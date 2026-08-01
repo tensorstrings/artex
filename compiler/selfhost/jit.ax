@@ -1,0 +1,61 @@
+// selfhost/jit.ax — the JIT library (ADR-0100 rung 2, artex-wk0.11). "The compiler is the JIT":
+// jit_compile takes the SOURCE of a compilation unit (the hot fn + anything it calls) and a fn
+// name, and returns the raw native address of that fn — emitting LLVM IR in-process through the
+// self-hosted emitter (compile_ll_applib, the same fixpoint-trusted codegen as every AOT build),
+// shelling `clang -shared` (the ADR-0036 external backend), and dlopen/dlsym'ing the result.
+// The address is invoked with the call3 intrinsic; args and result are ordinary tagged values
+// (the shared rt.ax ABI — no marshaling across the boundary).
+//
+// The .so cache is CONTENT-ADDRESSED by a hash of the source: the same unit compiles once per
+// machine ever (/tmp scope for now — the cross-run cache policy is artex-wk0.7). The cache probe
+// is dlopen itself (a missing path yields handle 0), so the hit path costs one dlopen. Loaded
+// objects are process-lifetime by design: installed code must stay valid, so nothing dlcloses.
+//
+// A JIT'd fn that touches the value model (lists/strings/maps) references @ax_* symbols the .so
+// leaves undefined; they resolve at dlopen against the HOST process — which is why every program
+// link now carries -Wl,--export-dynamic (build_ll_at / build_interp_at / the axc link itself).
+//
+// In the compiler unit since ADR-0100 rung 3 (eval.ax's adaptive tier drives jit_compile), so the
+// emitter dependency is a proper selector import; the driver builtins (write_file/system) and the
+// JIT floor (dlopen/dlsym) are ambient.
+use llvm::{compile_ll_applib}
+
+// a simple polynomial rolling hash over the source (33·h + byte, windowed under 2^40 so the
+// 33· step stays far inside the tagged-i64 range). Collisions only cost a stale .so name for
+// DIFFERENT source — acceptable for a /tmp cache; wk0.7's persistent cache hardens the key.
+fn jit_hash_go(s: Str, i: i64, h: i64) -> i64 {
+    if i < len(s) { jit_hash_go(s, i + 1, (h * 33 + ord(char_at(s, i))) % 0x100_0000_0000) } else { h }
+}
+fn jit_hash(s: Str) -> i64 { jit_hash_go(s, 0, 5381) }
+// the cache DIRECTORY (artex-wk0.7 policy): $AX_JIT_DIR when set (the caller owns creation and
+// eviction — e.g. a project-local dir for a persistent PGO-like cache), else /tmp (per-boot
+// persistence, OS-owned eviction). Keys are content hashes, so staleness is impossible — an
+// edited unit is a different key; eviction only ever costs a recompile.
+fn jit_dir() -> Str {
+    let d = getenv("AX_JIT_DIR")
+    if len(d) == 0 { "/tmp" } else { d }
+}
+fn jit_so_path(h: i64) -> Str { concat(jit_dir(), concat("/ax_jit_", concat(int_to_str(h), ".so"))) }
+
+// compile `src` to a shared object at `so` and open it: raw handle, 0 on any failure.
+fn jit_build(src: Str, so: Str) -> i64 {
+    let ll = concat(so, ".ll")
+    write_file(ll, compile_ll_applib(src))
+    let cmd = concat("clang -shared -fPIC ", concat(ll, concat(" -o ", concat(so, " 2>/dev/null"))))
+    if system(cmd) == 0 { dlopen(so) } else { 0 }
+}
+
+// JIT-compile fn `name` out of unit source `src`: the raw native address of @ax_<name>, or 0 on
+// failure (emit/clang/dlopen/dlsym). Cached: an existing content-addressed .so is reused.
+// NULL checks are `< 1`, not `tag(x) == 0`: tagging is monotone, so `< 1` reads as "the NULL
+// handle" identically under BOTH value reps (compiled raw 0 < rep(1); interpreted payload 0 < 1)
+// — jit.ax must run on either tier, and `tag` is a rep-level intrinsic the interpreter refuses.
+pub fn jit_compile(src: Str, name: Str) -> i64 {
+    let so = jit_so_path(jit_hash(src))
+    let cached = dlopen(so)
+    let h = if cached < 1 { jit_build(src, so) } else { cached }
+    if h < 1 { 0 } else {
+        let a = dlsym(h, concat("ax_", name))
+        if a < 1 { 0 } else { a }      // normalize raw NULL to a proper source 0 (it decodes as -1 raw)
+    }
+}

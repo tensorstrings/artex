@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Gate: run every Artex-native test unit (selfhost/tests/*_tests.ax) via `axc test` (artex-m24g,
+# ADR-0097). FULL ARTEX — the self-host suite driven by the native compiler, no Rust/cargo/eval_fn.
+# Each unit's `test_*` fns run through the interpreter; a failed check makes `axc test` exit nonzero.
+# `prelude.ax` is the shared support module (chk/chk_i/…), not a runnable unit — the *_tests.ax glob
+# excludes it.
+set -uo pipefail
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+# the fmt guarantee sweep below uses repo-root-relative paths (ADR-0114) — run from the root.
+cd "$root"
+fail=0
+
+shopt -s nullglob
+units=("$root"/compiler/selfhost/tests/*_tests.ax)
+if [[ ${#units[@]} -eq 0 ]]; then
+  echo "ax-test: no test units found (compiler/selfhost/tests/*_tests.ax)"
+  exit 1
+fi
+
+# The unit sweep runs under the AX_GC=0 batch hatch (ADR-0119): several units interpret
+# wholesale (their error-pin tests fail the lenient front end), and the collector's
+# per-allocation tracking cost on those batch loads is not worth paying per gate run
+# (artex-zyqi is the tracking-cost cut). The former ~96GB time bomb (loop_tests' 1M
+# flatness tests interpreting) was defused by splitting them into loopflat_tests.ax,
+# which passes the native front end and runs the tier the claim is about. The default-on
+# collector is still exercised every gate run: the loopdyn dynamic-tier smoke below, the
+# AX_GC_SMOKE section, and rebuild-native.sh's gen3-under-AX_GC=1 fixpoint stage.
+for f in "${units[@]}"; do
+  echo "==> ax test $(basename "$f")"
+  if AX_GC=0 "$root/scripts/ax" test "$f"; then :; else fail=1; fi
+done
+
+# Dynamic-tier collector smoke (ADR-0119): the interpreter tier collects BY DEFAULT now — run
+# the known-leak unit (artex-8uye: 2.4GB RSS uncollected, ~30MB collected) under the default
+# env, so the GC-armed interp child (`axc interp-test`, AX_GC=1) is exercised end to end and
+# its results must be identical to the sweep's AX_GC=0 run above.
+echo "==> ax test loopdyn_tests.ax under the default-on collector (dynamic-tier smoke, ADR-0119)"
+if "$root/scripts/ax" test "$root/compiler/selfhost/tests/loopdyn_tests.ax" >/dev/null 2>&1; then
+  echo "==> dynamic-tier GC smoke: collected interpreter run OK"
+else
+  echo "==> FAIL: loopdyn_tests under the default-on collector (ADR-0119 regression)"
+  fail=1
+fi
+
+# Examples sweep (ADR-0099 step 4): every shipped example must pass the NATIVE front end
+# (`ax check` — parse + typecheck + grade-check). This replaces the retired Rust-host oracle
+# harness (tests/ax_examples.rs); host-dialect files live in examples/history/, not here.
+for f in "$root"/compiler/examples/*.ax; do
+  if "$root/scripts/ax" check "$f" >/dev/null 2>&1; then :; else
+    echo "==> FAIL: ax check $(basename "$f")"
+    "$root/scripts/ax" check "$f" 2>&1 | head -2
+    fail=1
+  fi
+done
+echo "==> ax check examples: swept $(ls "$root"/compiler/examples/*.ax | wc -l) files"
+
+# Tour sweep (artex-y0yw.13): every tour chapter is a RUNNABLE program whose main returns 0
+# on success — `ax run` end to end, so the docs cannot rot. One file per process under the
+# fmt sweep's vmem cap + timeout (the compile itself is the memory hog). Chapter 08 is the
+# multi-file module chapter: its entry point is 08_modules/main.ax (shapes.ax is its library).
+tour_n=0
+for f in "$root"/docs/tour/*.ax "$root"/docs/tour/08_modules/main.ax; do
+  if ( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" run "$f" >/dev/null 2>&1 ); then :; else
+    echo "==> FAIL: ax run ${f#"$root"/} (tour chapter did not exit 0)"
+    "$root/scripts/ax" run "$f" 2>&1 | grep -v -i warning | head -3
+    fail=1
+  fi
+  tour_n=$((tour_n + 1))
+done
+echo "==> ax run tour: swept $tour_n chapters"
+
+# Examples RUN-sweep (artex-eqc5): `ax check` alone let a segfaulting example ship — nondet.ax's
+# `+` on lists crashed natively and the suite never noticed. Every example with a `fn main` now
+# RUNS natively, one file per process under the tour sweep's vmem cap + timeout, and its exit
+# status is PINNED — a crash (segfault = 139, timeout = 124) or a changed result fails the gate.
+# Update a pin only when an example's documented result deliberately changes. The no-main
+# examples (elementwise / from_intent / refined) are library shapes; the check sweep above still
+# covers them. `ax run` drops the exe + .ll next to the source (gitignored, like the tour's).
+declare -A example_exit=(
+  [be_something_else]=255 [capability]=14 [closures]=17 [collections]=5 [control]=121
+  [defect_grade]=4 [dependent_index]=40 [effect_rows]=15 [effects]=13 [elaboration]=12
+  [fibers]=42 [fold]=6 [io]=8 [native_scalar]=181 [nondet]=12 [notation]=92 [ocap]=14
+  [option]=42 [scalar]=42 [string]=0 [tree]=6 [unified_laws]=0
+)
+ex_n=0
+for f in "$root"/compiler/examples/*.ax; do
+  name="$(basename "$f" .ax)"
+  [[ -v "example_exit[$name]" ]] || continue
+  ( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" run "$f" >/dev/null 2>&1 )
+  got=$?
+  if [[ "$got" -ne "${example_exit[$name]}" ]]; then
+    echo "==> FAIL: ax run compiler/examples/$name.ax (exit $got, pinned ${example_exit[$name]})"
+    fail=1
+  fi
+  ex_n=$((ex_n + 1))
+done
+echo "==> ax run examples: swept $ex_n pinned examples"
+
+# fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
+# FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
+# sweep blows memory; per-file subprocesses under a vmem cap + timeout keep any regression
+# from eating the machine. `axc fmt --verify` prints the violation and exits nonzero.
+fmt_n=0
+for f in "$root"/compiler/selfhost/*.ax "$root"/compiler/selfhost/tests/*.ax \
+         "$root"/compiler/selfhost/demos/*.ax "$root"/compiler/examples/*.ax \
+         "$root"/compiler/examples/modules/*.ax "$root"/lib/std/*.ax \
+         "$root"/docs/tour/*.ax "$root"/docs/tour/08_modules/*.ax; do
+  if ( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" fmt --verify "$f" ); then :; else
+    echo "==> FAIL: ax fmt --verify ${f#"$root"/}"
+    fail=1
+  fi
+  fmt_n=$((fmt_n + 1))
+done
+echo "==> ax fmt --verify: swept $fmt_n files"
+
+# AX_GC smoke (artex-8uye): the AOT OPT-IN link (`AX_GC=1 ax build` of a native-shape program,
+# the path ADR-0119's tier split keeps opt-in) must keep BUILDING and keep programs CORRECT —
+# the original bug (gc.c vs runtime_min.c duplicate symbols) lived for months because nothing
+# linked gc.c into an AOT binary. The dynamic tier collects by default now (ADR-0119), so the
+# rest of this suite exercises the collector constantly; this section covers the opt-in AOT
+# link specifically. Env-guarded; CI sets AX_GC_SMOKE=1. A tiny threshold forces real
+# collections mid-run, so the mark/sweep path is exercised, not just the link.
+if [[ "${AX_GC_SMOKE:-0}" == "1" ]]; then
+  echo "==> AX_GC=1 smoke (opt-in collector, ADR-0067 / artex-8uye)"
+  gctmp="$(mktemp -d)"
+  cat > "$gctmp/gcsmoke.ax" <<'EOF'
+// allocate-per-iteration under a forced-collection threshold: result must stay correct.
+fn work(i: i64) -> i64 {
+    let xs = list()
+    push(xs, i)
+    push(xs, concat("row-", int_to_str(i)))
+    len(get(xs, 1)) - len(get(xs, 1)) + get(xs, 0)
+}
+fn main() -> i64 {
+    var acc := 0
+    for i in 0..20000 { acc := acc + work(i) }
+    if acc == 199990000 { 0 } else { 1 }
+}
+EOF
+  if AX_GC=1 "$root/scripts/ax" build "$gctmp/gcsmoke.ax" >/dev/null 2>&1 \
+     && AX_GC_THRESHOLD=1048576 "$gctmp/gcsmoke"; then
+    echo "==> AX_GC smoke: build + forced-collection run OK"
+  else
+    echo "==> FAIL: AX_GC=1 smoke (link or collection regression — see artex-8uye)"
+    fail=1
+  fi
+  rm -rf "$gctmp"
+fi
+
+if [[ $fail -eq 0 ]]; then echo "==> OK: all Artex test units passed"; else echo "==> FAIL: an Artex test unit failed"; fi
+exit $fail

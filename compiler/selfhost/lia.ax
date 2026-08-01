@@ -1,0 +1,669 @@
+// selfhost/lia.ax — a Z3-free decision procedure for the L1 linear-integer fragment, IN ARTEX
+// (artex-6eq, the .ax port of src/lia.rs; spike artex-6rh.1). DISCHARGE has always been native Z3
+// (ADR-0039); this decides the *decidable* L1 fragment without it. A VC `hyps => goal` is VALID iff
+// `hyps ∧ ¬goal` is UNSAT, and UNSAT of a conjunction of linear inequalities is decided by
+// FOURIER–MOTZKIN elimination over ℚ (sound for ℤ: ℚ-UNSAT => ℤ-UNSAT), with GCD tightening and the
+// Omega exactness check: a ℚ-satisfiable system reached through EXACT (unit-coefficient) eliminations
+// has an integer solution, so the VC is REFUTED (Invalid) Z3-free — the dark shadow. A ℚ-satisfiable
+// system with an inexact (gray-shadow) elimination, or anything outside the conjunctive-linear
+// fragment, returns UNKNOWN (Promote to the native Z3/Lean backend). Pure list/map arithmetic — no
+// solver, no FFI. Operates on the verify.ax
+// VC IR: VTerm ["int",n]|["var",x]|["add"|"sub"|"mul",t,t]; VPred ["cmp",op,t,t]|["and"|"or",p,p];
+// VC [ [hyps..], goal, "universal", "L1" ]. Mirror of src/lia.rs.
+//
+// NOTE vs the host: arithmetic is i64 here (the host uses i128 to avoid overflow in FM
+// combinations) — sound for the small coefficients real L1 refinements generate.
+
+// verdict codes (used as literals so there are no zero-arg helpers, which can't cross the scalar
+// boundary): 2 = VALID (proved Z3-free), 1 = UNKNOWN (Promote to Z3/Lean), 0 = INVALID (refuted
+// Z3-free via the dark shadow — a ℤ counterexample provably exists).
+
+// ─── linear terms: a value [ok, coeffs, konst] — ok=1 if linear (coeffs: var->i64; konst i64) ──
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use verify::{parse_unit, vc_for, vcgen_demo, vcgen_failures_for, vcgen_fn, vcgen_fn_vcs}
+
+pub fn lt(ok: i64, coeffs: Dyn, konst: i64) -> Dyn { push(push(push(list(), ok), coeffs), konst) }
+fn lt_ok(t: Dyn) -> i64 { get(t, 0) }
+fn lt_coeffs(t: Dyn) -> Dyn { get(t, 1) }
+fn lt_konst(t: Dyn) -> i64 { get(t, 2) }
+fn is_empty_map(m: Dyn) -> Bool { len(keys(m)) == 0 }
+
+// add `mult * src[k]` into `dst` (mutated — pass a copy) for each key of `src`.
+fn merge_coeffs(dst: Dyn, src: Dyn, mult: i64, ks: Dyn, i: i64) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let cur = if has(dst, k) { get(dst, k) } else { 0 }
+        insert(dst, k, cur + mult * get(src, k))
+        merge_coeffs(dst, src, mult, ks, i + 1)
+    } else { dst }
+}
+// `a + sign*b` over linear terms; non-linear if either operand is.
+fn lt_combine(a: Dyn, b: Dyn, sign: i64) -> Dyn {
+    if lt_ok(a) == 0 || lt_ok(b) == 0 { lt(0, dict(), 0) }
+    else {
+        let c = merge_coeffs(dict_copy(lt_coeffs(a)), lt_coeffs(b), sign, keys(lt_coeffs(b)), 0)
+        lt(1, c, lt_konst(a) + sign * lt_konst(b))
+    }
+}
+fn scale_coeffs(dst: Dyn, s: i64, ks: Dyn, i: i64) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  let u = insert(dst, k, s * get(dst, k))  scale_coeffs(dst, s, ks, i + 1) } else { dst }
+}
+fn lt_scale(a: Dyn, s: i64) -> Dyn {
+    lt(1, scale_coeffs(dict_copy(lt_coeffs(a)), s, keys(lt_coeffs(a)), 0), s * lt_konst(a))
+}
+// lower a VTerm to a linear term.
+fn lin_of(t: Dyn) -> Dyn {
+    let tag = get(t, 0)
+    if tag == "int" { lt(1, dict(), get(t, 1)) }
+    else if tag == "var" { lt(1, insert(dict(), get(t, 1), 1), 0) }
+    else if tag == "add" { lt_combine(lin_of(get(t, 1)), lin_of(get(t, 2)), 1) }
+    else if tag == "sub" { lt_combine(lin_of(get(t, 1)), lin_of(get(t, 2)), 0 - 1) }
+    else if tag == "mul" {
+        let a = lin_of(get(t, 1))
+        let b = lin_of(get(t, 2))
+        if lt_ok(a) == 0 || lt_ok(b) == 0 { lt(0, dict(), 0) }
+        else if is_empty_map(lt_coeffs(a)) { lt_scale(b, lt_konst(a)) }
+        else if is_empty_map(lt_coeffs(b)) { lt_scale(a, lt_konst(b)) }
+        else { lt(0, dict(), 0) }
+    }
+    else { lt(0, dict(), 0) }   // "unsupported" / unknown tag -> non-linear
+}
+
+// ─── constraints: [coeffs, konst, strict] meaning `Σ coeffs·x + konst (< | <=) 0` ───────────────
+fn cons(coeffs: Dyn, konst: i64, strict: i64) -> Dyn { push(push(push(list(), coeffs), konst), strict) }
+fn cn_coeffs(c: Dyn) -> Dyn { get(c, 0) }
+fn cn_konst(c: Dyn) -> i64 { get(c, 1) }
+fn cn_strict(c: Dyn) -> i64 { get(c, 2) }
+fn cn_coeff_of(c: Dyn, v: Str) -> i64 { if has(cn_coeffs(c), v) { get(cn_coeffs(c), v) } else { 0 } }
+
+// ─── GCD tightening (artex-6eq, the Omega "exact" step) ──────────────────────────────────────────
+// `Σ cᵢ·xᵢ + k <= 0` ⟺ `Σ (cᵢ/g)·xᵢ + ceil(k/g) <= 0` over ℤ (g = gcd of the coeffs), since
+// `Σ cᵢ·xᵢ` is always a multiple of g. An EXACT ℤ-equivalence that tightens the ℚ-relaxation, so it
+// can only turn Unknown into Valid — never unsound. Decides the constant gap `2x = 1` (ℚ-sat, ℤ-unsat):
+// `2x <= 1 ∧ 2x >= 1` tightens to `x <= 0 ∧ x >= 1`, a contradiction FM-over-ℚ now sees.
+fn lia_iabs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+fn lia_gcd(a: i64, b: i64) -> i64 { if b == 0 { lia_iabs(a) } else { lia_gcd(b, a % b) } }
+// floor / ceil division by a POSITIVE divisor (i64 `/` truncates toward zero, mirroring src/lia.rs).
+fn lia_floordiv(a: i64, b: i64) -> i64 { let q = a / b  let r = a - q * b  if r < 0 { q - 1 } else { q } }
+fn lia_ceildiv(a: i64, b: i64) -> i64 { 0 - lia_floordiv(0 - a, b) }
+// gcd of the (nonzero) coefficient values; 0 if none (a constant constraint).
+fn coeff_gcd(m: Dyn, ks: Dyn, i: i64, g: i64) -> i64 {
+    if i < len(ks) { let v = get(m, get(ks, i))  if v == 0 { coeff_gcd(m, ks, i + 1, g) } else { coeff_gcd(m, ks, i + 1, lia_gcd(g, v)) } }
+    else { g }
+}
+fn div_coeffs(dst: Dyn, g: i64, ks: Dyn, i: i64) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  let u = insert(dst, k, get(dst, k) / g)  div_coeffs(dst, g, ks, i + 1) } else { dst }
+}
+fn tighten(c: Dyn) -> Dyn {
+    let g = coeff_gcd(cn_coeffs(c), keys(cn_coeffs(c)), 0, 0)
+    if g > 1 { cons(div_coeffs(dict_copy(cn_coeffs(c)), g, keys(cn_coeffs(c)), 0), lia_ceildiv(cn_konst(c), g), cn_strict(c)) }
+    else { c }
+}
+
+// `l (<|<=) r`  ⟹  `l - r (<|<=) 0`; returns [ok, constraint] (ok=0 if non-linear). INTEGER
+// TIGHTENING (artex-6eq #2): coefficients are integers, so `Σc·x + k < 0` ⟺ `Σc·x + (k+1) <= 0`
+// over ℤ — a strict constraint becomes non-strict with konst+1. This decides the open-interval
+// integer gap FM-over-ℚ misses (e.g. `0 < x ⇒ 1 <= x`) soundly; every constraint is now `<= 0`.
+fn le_cons(l: Dyn, r: Dyn, strict: i64) -> Dyn {
+    let d = lt_combine(lin_of(l), lin_of(r), 0 - 1)
+    if lt_ok(d) == 0 { push(list(), 0) } else { push(push(list(), 1), tighten(cons(lt_coeffs(d), lt_konst(d) + strict, 0))) }
+}
+// push `l (<|<=) r` onto `acc`; returns [ok, acc'].
+fn add_le(l: Dyn, r: Dyn, strict: i64, acc: Dyn) -> Dyn {
+    let e = le_cons(l, r, strict)
+    if get(e, 0) == 0 { push(list(), 0) } else { push(push(list(), 1), push(acc, get(e, 1))) }
+}
+// lower a VPred to a conjunction of constraints appended to `acc`; [ok, acc'] (ok=0 if not
+// conjunctive-linear: `or`, `!=`, non-linear).
+fn constraints_of(p: Dyn, acc: Dyn) -> Dyn {
+    let tag = get(p, 0)
+    if tag == "and" {
+        let r1 = constraints_of(get(p, 1), acc)
+        if get(r1, 0) == 0 { r1 } else { constraints_of(get(p, 2), get(r1, 1)) }
+    }
+    else if tag == "cmp" {
+        let op = get(p, 1)
+        let l = get(p, 2)
+        let r = get(p, 3)
+        if op == "<=" { add_le(l, r, 0, acc) }
+        else if op == "<" { add_le(l, r, 1, acc) }
+        else if op == ">=" { add_le(r, l, 0, acc) }
+        else if op == ">" { add_le(r, l, 1, acc) }
+        else if op == "==" {
+            let r1 = add_le(l, r, 0, acc)
+            if get(r1, 0) == 0 { r1 } else { add_le(r, l, 0, get(r1, 1)) }
+        }
+        else { push(list(), 0) }   // "!=" — a disjunction
+    }
+    else { push(list(), 0) }   // "or" / "unsupported"
+}
+// the negation of a single comparison goal (for `hyps ∧ ¬goal`); [ok, constraint].
+fn negate_goal(g: Dyn) -> Dyn {
+    if get(g, 0) == "cmp" {
+        let op = get(g, 1)
+        let l = get(g, 2)
+        let r = get(g, 3)
+        if op == "<=" { le_cons(r, l, 1) }       // ¬(l<=r) = r<l
+        else if op == "<" { le_cons(r, l, 0) }  // ¬(l<r)  = r<=l
+        else if op == ">=" { le_cons(l, r, 1) }
+        else if op == ">" { le_cons(l, r, 0) }
+        else { push(list(), 0) }            // == / != — a disjunction
+    } else { push(list(), 0) }
+}
+
+// ─── Fourier–Motzkin ────────────────────────────────────────────────────────────────────────
+fn add_keys(acc: Dyn, ks: Dyn, j: i64) -> Dyn {
+    if j < len(ks) { let u = insert(acc, get(ks, j), 1)  add_keys(acc, ks, j + 1) } else { acc }
+}
+fn collect_vars(cs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(cs) { collect_vars(cs, i + 1, add_keys(acc, keys(cn_coeffs(get(cs, i))), 0)) } else { acc }
+}
+// a var-free constraint that is false as written: `k<0` with k>=0 (strict), or `k<=0` with k>0.
+fn has_contradiction(cs: Dyn, i: i64) -> Bool {
+    if i < len(cs) {
+        let c = get(cs, i)
+        if is_empty_map(cn_coeffs(c)) {
+            if cn_strict(c) == 1 { if cn_konst(c) >= 0 { true } else { has_contradiction(cs, i + 1) } }
+            else if cn_konst(c) > 0 { true } else { has_contradiction(cs, i + 1) }
+        } else { has_contradiction(cs, i + 1) }
+    } else { false }
+}
+// select constraints whose `v`-coefficient is >0 (want=1), <0 (want=-1), or ==0 (want=0).
+fn select_sign(cs: Dyn, v: Str, want: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(cs) {
+        let cf = cn_coeff_of(get(cs, i), v)
+        let keep = if want == 1 { cf > 0 } else if want == 0 { cf == 0 } else { cf < 0 }
+        if keep { select_sign(cs, v, want, i + 1, push(acc, get(cs, i))) } else { select_sign(cs, v, want, i + 1, acc) }
+    } else { acc }
+}
+// drop key `v` and any zero-valued coefficient from a fresh copy of `m`.
+fn clean_coeffs(ks: Dyn, m: Dyn, v: Str, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if k == v { clean_coeffs(ks, m, v, i + 1, out) }
+        else if get(m, k) == 0 { clean_coeffs(ks, m, v, i + 1, out) }
+        else { let u = insert(out, k, get(m, k))  clean_coeffs(ks, m, v, i + 1, out) }
+    } else { out }
+}
+// combine a positive-`v` and a negative-`v` constraint, eliminating `v` (p·|an| + n·ap).
+fn elim_pair(p: Dyn, n: Dyn, v: Str) -> Dyn {
+    let ap = cn_coeff_of(p, v)          // > 0
+    let an = cn_coeff_of(n, v)          // < 0
+    let mp = 0 - an                     // > 0
+    let mn = ap                         // > 0
+    let c1 = scale_coeffs(dict_copy(cn_coeffs(p)), mp, keys(cn_coeffs(p)), 0)
+    let c2 = merge_coeffs(c1, cn_coeffs(n), mn, keys(cn_coeffs(n)), 0)
+    let c3 = clean_coeffs(keys(c2), c2, v, 0, dict())
+    let strict = if cn_strict(p) == 1 || cn_strict(n) == 1 { 1 } else { 0 }
+    tighten(cons(c3, cn_konst(p) * mp + cn_konst(n) * mn, strict))
+}
+fn combine_pairs(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64, acc: Dyn) -> Dyn {
+    if pi < len(pos) {
+        if ni < len(neg) { combine_pairs(pos, neg, v, pi, ni + 1, push(acc, elim_pair(get(pos, pi), get(neg, ni), v))) }
+        else { combine_pairs(pos, neg, v, pi + 1, 0, acc) }
+    } else { acc }
+}
+// a pos×neg elimination pair is EXACT (Omega: real shadow = dark shadow) iff its v-coefficient is
+// unit (±1) on either side; then ℚ-sat of the projection guarantees an integer x exists.
+fn pair_is_exact(p: Dyn, n: Dyn, v: Str) -> i64 {
+    if lia_iabs(cn_coeff_of(p, v)) == 1 { 1 } else if lia_iabs(cn_coeff_of(n, v)) == 1 { 1 } else { 0 }
+}
+// 1 iff EVERY pos×neg pair of this elimination round is exact (so the round loses no integer points).
+fn round_exact(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64) -> i64 {
+    if pi < len(pos) {
+        if ni < len(neg) { if pair_is_exact(get(pos, pi), get(neg, ni), v) == 0 { 0 } else { round_exact(pos, neg, v, pi, ni + 1) } }
+        else { round_exact(pos, neg, v, pi + 1, 0) }
+    } else { 1 }
+}
+// satisfiability over ℚ: eliminate each variable; a constant contradiction at any point ⇒ UNSAT.
+// Returns [sat, exact]: sat=1 if ℚ-satisfiable; exact=1 iff every elimination pair was exact (so a
+// ℚ solution implies a ℤ solution — the dark shadow that lets us refute, not just fail to prove).
+fn fm(cs: Dyn, vars: Dyn, vi: i64, exact: i64) -> Dyn {
+    if has_contradiction(cs, 0) { push(push(list(), 0), exact) }
+    else if vi >= len(vars) { push(push(list(), 1), exact) }
+    else {
+        let v = get(vars, vi)
+        let pos = select_sign(cs, v, 1, 0, list())
+        let neg = select_sign(cs, v, 0 - 1, 0, list())
+        let zero = select_sign(cs, v, 0, 0, list())
+        let nexact = if exact == 1 { round_exact(pos, neg, v, 0, 0) } else { 0 }
+        fm(combine_pairs(pos, neg, v, 0, 0, zero), vars, vi + 1, nexact)
+    }
+}
+fn satisfiable(cs: Dyn) -> Dyn { fm(cs, keys(collect_vars(cs, 0, dict())), 0, 1) }
+
+// gather every hypothesis' constraints; [ok, constraints].
+fn constraints_all(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(hyps) {
+        let r = constraints_of(get(hyps, i), acc)
+        if get(r, 0) == 0 { push(list(), 0) } else { constraints_all(hyps, i + 1, get(r, 1)) }
+    } else { push(push(list(), 1), acc) }
+}
+// DISCHARGE a universal VC over the L1 fragment without Z3: VALID if `hyps ∧ ¬goal` is UNSAT;
+// UNKNOWN if ℚ-satisfiable (the integer gap) or outside the conjunctive-linear fragment.
+pub fn discharge_lia(vc: Dyn) -> i64 {
+    if len(vc) < 4 { 1 }     // ["none"] / ["skip",..] — nothing to decide here
+    else {
+        let r = constraints_all(get(vc, 0), 0, list())
+        if get(r, 0) == 0 { 1 }
+        else {
+            let ng = negate_goal(get(vc, 1))
+            if get(ng, 0) == 0 { 1 }
+            else {
+                let s = satisfiable(push(get(r, 1), get(ng, 1)))
+                if get(s, 0) == 0 { 2 }                       // ℚ-unsat ⇒ ℤ-unsat ⇒ VALID
+                else if get(s, 1) == 1 { 0 } else { 1 }   // exact ℚ-sat ⇒ INVALID (dark shadow); else UNKNOWN
+            }
+        }
+    }
+}
+
+// ─── Farkas certificate CHECKER (artex-6rh.2): the LCF-style trusted kernel ──────────────────────
+// A system of non-strict linear constraints {Σ cᵢ·x + kᵢ <= 0} is UNSAT iff there exist multipliers
+// λᵢ >= 0 with Σ λᵢ·cᵢ = 0 (the variables cancel) and Σ λᵢ·kᵢ > 0 (a manifest `0 <= c` with c > 0).
+// This CHECKS such a certificate — no search, just a linear-combination tally — so a VALID verdict
+// need not trust the Fourier–Motzkin SEARCH (the big, untrusted prover, which may stay native and
+// merely EMITS λ); it need only trust this small kernel. The .ax counterpart to LRAT/DRAT checking,
+// realizing the epic's thesis (artex-6rh): proving is hard, checking is small and self-hostable.
+//
+// Soundness rests on the lowering (constraints_all/negate_goal/le_cons, incl. the GCD-tighten
+// ℤ-equivalence) being trusted too — the kernel re-lowers the VC ITSELF, so it verifies the same
+// system the search ran on; only λ (the search's output) is untrusted.
+
+// add `lam * coeffs[k]` into the running combination map `acc`, for each key of `coeffs`.
+fn fk_add_coeffs(acc: Dyn, coeffs: Dyn, lam: i64, ks: Dyn, i: i64) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let cur = if has(acc, k) { get(acc, k) } else { 0 }
+        insert(acc, k, cur + lam * get(coeffs, k))
+        fk_add_coeffs(acc, coeffs, lam, ks, i + 1)
+    } else { acc }
+}
+// fold the λ-combination Σ λᵢ·constraintᵢ over all constraints; returns [coeff-sum-map, konst-sum].
+fn fk_combine(cs: Dyn, lambdas: Dyn, i: i64, acc: Dyn, ksum: i64) -> Dyn {
+    if i < len(cs) {
+        let c = get(cs, i)
+        let lam = get(lambdas, i)
+        let acc2 = fk_add_coeffs(acc, cn_coeffs(c), lam, keys(cn_coeffs(c)), 0)
+        fk_combine(cs, lambdas, i + 1, acc2, ksum + lam * cn_konst(c))
+    } else { push(push(list(), acc), ksum) }
+}
+fn fk_nonneg(lambdas: Dyn, i: i64) -> Bool {
+    if i < len(lambdas) { if get(lambdas, i) < 0 { false } else { fk_nonneg(lambdas, i + 1) } } else { true }
+}
+fn fk_all_zero(m: Dyn, ks: Dyn, i: i64) -> Bool {
+    if i < len(ks) { if get(m, get(ks, i)) == 0 { fk_all_zero(m, ks, i + 1) } else { false } } else { true }
+}
+// CHECK that `lambdas` (parallel to the VC's lowered constraints, hyps then ¬goal) is a Farkas
+// certificate refuting `vc`. 1 = ACCEPTED (vc is Valid by this certificate), 0 = REJECTED.
+pub fn farkas_check(vc: Dyn, lambdas: Dyn) -> i64 {
+    if len(vc) < 4 { 0 }
+    else {
+        let r = constraints_all(get(vc, 0), 0, list())
+        if get(r, 0) == 0 { 0 }
+        else {
+            let ng = negate_goal(get(vc, 1))
+            if get(ng, 0) == 0 { 0 }
+            else {
+                let cs = push(get(r, 1), get(ng, 1))
+                if len(lambdas) == len(cs) {
+                    if fk_nonneg(lambdas, 0) {
+                        let cb = fk_combine(cs, lambdas, 0, dict(), 0)
+                        if fk_all_zero(get(cb, 0), keys(get(cb, 0)), 0) { if get(cb, 1) > 0 { 1 } else { 0 } } else { 0 }
+                    } else { 0 }
+                } else { 0 }
+            }
+        }
+    }
+}
+
+// ─── witness CHECKER for Invalid verdicts (artex-6rh.5): the model-certificate dual ──────────────
+// discharge_lia returns INVALID (the dark shadow) when `hyps ∧ ¬goal` is ℤ-SAT — a counterexample
+// exists. Its certificate is a WITNESS: an integer assignment (a var->int map `w`) satisfying every
+// lowered constraint, so the hypotheses hold and the goal is violated. This CHECKS one by substitute-
+// and-compare — no search — the dual of farkas_check: Farkas refutes (proves Valid), this CONFIRMS a
+// refutation (proves Invalid). An unmentioned variable reads as 0 (still a concrete, checked
+// assignment, so the check stays sound). Search (model extraction) is the untrusted native producer.
+
+// evaluate Σ coeffs·w over the assignment, added to `acc` (the konst seed).
+fn wt_eval(coeffs: Dyn, w: Dyn, ks: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let wv = if has(w, k) { get(w, k) } else { 0 }
+        wt_eval(coeffs, w, ks, i + 1, acc + get(coeffs, k) * wv)
+    } else { acc }
+}
+// does every constraint `Σ c·x + konst <= 0` hold at the witness?
+fn wt_all_sat(cs: Dyn, w: Dyn, i: i64) -> Bool {
+    if i < len(cs) {
+        let c = get(cs, i)
+        if wt_eval(cn_coeffs(c), w, keys(cn_coeffs(c)), 0, cn_konst(c)) <= 0 { wt_all_sat(cs, w, i + 1) } else { false }
+    } else { true }
+}
+// CHECK that `w` is a counterexample witness confirming `vc` is INVALID. 1 = confirmed, 0 = rejected.
+fn witness_check(vc: Dyn, w: Dyn) -> i64 {
+    if len(vc) < 4 { 0 }
+    else {
+        let r = constraints_all(get(vc, 0), 0, list())
+        if get(r, 0) == 0 { 0 }
+        else {
+            let ng = negate_goal(get(vc, 1))
+            if get(ng, 0) == 0 { 0 }
+            else if wt_all_sat(push(get(r, 1), get(ng, 1)), w, 0) { 1 } else { 0 }
+        }
+    }
+}
+
+// ─── witness PRODUCER (artex-sdz): extract the counterexample IN ARTEX (Invalid side) ────────────
+// The self-hosted mirror of src/lia.rs::lia_witness — FM back-substitution. Eliminate the variables
+// in order (recording the constraint set before each step), then assign each in REVERSE to an integer
+// within the bounds the already-assigned variables leave open (exactness guarantees the interval holds
+// one). Together with witness_check this closes the Invalid-side produce→check loop in Artex. Returns
+// ["some", assignment-map] for a refutable VC, or ["none"] (a Valid system reduces to a contradiction).
+
+// project `v` out of `cs` (pos×neg combinations + the v-free constraints), NOT tightened.
+fn wt_pairs(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64, acc: Dyn) -> Dyn {
+    if pi < len(pos) {
+        if ni < len(neg) {
+            let cp = get(pos, pi)
+            let cn = get(neg, ni)
+            wt_pairs(pos, neg, v, pi, ni + 1, push(acc, cp_mk_comb(cp, cn, 0 - cn_coeff_of(cn, v), cn_coeff_of(cp, v), v)))
+        } else { wt_pairs(pos, neg, v, pi + 1, 0, acc) }
+    } else { acc }
+}
+fn wt_eliminate(cs: Dyn, v: Str) -> Dyn {
+    wt_pairs(select_sign(cs, v, 1, 0, list()), select_sign(cs, v, 0 - 1, 0, list()), v, 0, 0, select_sign(cs, v, 0, 0, list()))
+}
+// stages[i] = the constraint set just before eliminating vars[i]; stages[len(vars)] = fully reduced.
+fn wt_stages(cs: Dyn, vars: Dyn, vi: i64, acc: Dyn) -> Dyn {
+    if vi < len(vars) { wt_stages(wt_eliminate(cs, get(vars, vi)), vars, vi + 1, push(acc, cs)) } else { push(acc, cs) }
+}
+// `konst + Σ_{k≠v} coeffs[k]·asg[k]` — the constraint's value at the already-assigned variables.
+fn wt_rest(coeffs: Dyn, konst: i64, v: Str, asg: Dyn, ks: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if k == v { wt_rest(coeffs, konst, v, asg, ks, i + 1, acc) }
+        else { let av = if has(asg, k) { get(asg, k) } else { 0 }  wt_rest(coeffs, konst, v, asg, ks, i + 1, acc + get(coeffs, k) * av) }
+    } else { acc + konst }
+}
+// fold v's integer bounds from a stage's constraints; b = [hasLo, lo, hasHi, hi].
+fn wt_bound1(stage: Dyn, v: Str, asg: Dyn, i: i64, b: Dyn) -> Dyn {
+    if i < len(stage) {
+        let c = get(stage, i)
+        let cv = cn_coeff_of(c, v)
+        if cv == 0 { wt_bound1(stage, v, asg, i + 1, b) }
+        else {
+            let rest = wt_rest(cn_coeffs(c), cn_konst(c), v, asg, keys(cn_coeffs(c)), 0, 0)
+            if cv > 0 {
+                let cand = lia_floordiv(0 - rest, cv)                                   // v <= floor(-rest/cv)
+                let nhi = if get(b, 2) == 1 { if cand < get(b, 3) { cand } else { get(b, 3) } } else { cand }
+                wt_bound1(stage, v, asg, i + 1, push(push(push(push(list(), get(b, 0)), get(b, 1)), 1), nhi))
+            } else {
+                let cand = lia_ceildiv(rest, 0 - cv)                                     // v >= ceil(rest/(-cv))
+                let nlo = if get(b, 0) == 1 { if cand > get(b, 1) { cand } else { get(b, 1) } } else { cand }
+                wt_bound1(stage, v, asg, i + 1, push(push(push(push(list(), 1), nlo), get(b, 2)), get(b, 3)))
+            }
+        }
+    } else { b }
+}
+// assign each variable in REVERSE elimination order, threading the partial assignment map `asg`.
+fn wt_backsub(stages: Dyn, vars: Dyn, idx: i64, asg: Dyn) -> Dyn {
+    if idx >= 0 {
+        let v = get(vars, idx)
+        let b = wt_bound1(get(stages, idx), v, asg, 0, push(push(push(push(list(), 0), 0), 0), 0))
+        let val = if get(b, 0) == 1 { get(b, 1) } else if get(b, 2) == 1 { get(b, 3) } else { 0 }
+        wt_backsub(stages, vars, idx - 1, insert(asg, v, val))
+    } else { asg }
+}
+// PRODUCE a counterexample witness for `vc` in Artex. ["some", assignment-map] or ["none"] (UNSAT).
+fn witness_cert(vc: Dyn) -> Dyn {
+    if len(vc) < 4 { push(list(), "none") }
+    else {
+        let r = constraints_all(get(vc, 0), 0, list())
+        if get(r, 0) == 0 { push(list(), "none") }
+        else {
+            let ng = negate_goal(get(vc, 1))
+            if get(ng, 0) == 0 { push(list(), "none") }
+            else {
+                let cs = push(get(r, 1), get(ng, 1))
+                let vars = keys(collect_vars(cs, 0, dict()))
+                let stages = wt_stages(cs, vars, 0, list())
+                if has_contradiction(get(stages, len(vars)), 0) { push(list(), "none") }   // reduces to UNSAT ⇒ no model
+                else { push(push(list(), "some"), wt_backsub(stages, vars, len(vars) - 1, dict())) }
+            }
+        }
+    }
+}
+
+// ─── cutting-plane TRACE checker (artex-6rh.5): the integer-Farkas kernel ────────────────────────
+// Farkas (farkas_check) certifies a VALID verdict whose `hyps ∧ ¬goal` is rationally UNSAT. The
+// integer gap — a system ℚ-feasible but ℤ-infeasible, decided only by an ELIMINATION-time GCD cut
+// (e.g. eliminating x yields `2y <= 1 ∧ 2y >= 1`, tightened to `y <= 0 ∧ y >= 1`) — needs a
+// CUTTING-PLANE proof: a derivation trace whose steps are each a nonnegative COMBINATION of earlier
+// constraints or a CUT (`Σ c·x + k <= 0` with g | every c  ⟹  `Σ (c/g)·x + ceil(k/g) <= 0`, the
+// sound ℤ-tightening). This REPLAYS the trace, validating every step, and confirms a derived constant
+// contradiction. The .ax analogue of an LRAT proof checker; subsumes Farkas (a one-step combination).
+//
+// Trace step encoding:  ["comb", [[j, λ], ..]]  (D[k] = Σ λ·D[j], λ >= 0, j < k)
+//                       ["cut", j, g]           (D[k] = the GCD-g cut of D[j])
+// Originals are D[0..N) (the kernel lowers the VC itself); each step appends the next index.
+
+// fold a combination Σ λ·D[j] over its [j, λ] terms; returns [ok, coeffs, konst] (ok=0 if any λ<0 or
+// j out of range — a malformed/forward reference).
+fn cp_comb(terms: Dyn, d: Dyn, i: i64, coeffs: Dyn, konst: i64) -> Dyn {
+    if i < len(terms) {
+        let t = get(terms, i)
+        let j = get(t, 0)
+        let lam = get(t, 1)
+        if lam < 0 { push(push(push(list(), 0), dict()), 0) }
+        else if j < 0 || j >= len(d) { push(push(push(list(), 0), dict()), 0) }
+        else {
+            let c = get(d, j)
+            let coeffs2 = fk_add_coeffs(coeffs, cn_coeffs(c), lam, keys(cn_coeffs(c)), 0)
+            cp_comb(terms, d, i + 1, coeffs2, konst + lam * cn_konst(c))
+        }
+    } else { push(push(push(list(), 1), coeffs), konst) }
+}
+// does g divide every coefficient of `coeffs`?
+fn cp_divides(coeffs: Dyn, g: i64, ks: Dyn, i: i64) -> Bool {
+    if i < len(ks) { let v = get(coeffs, get(ks, i))  if v - (v / g) * g == 0 { cp_divides(coeffs, g, ks, i + 1) } else { false } } else { true }
+}
+// validate+compute one step against the derived list `d`; returns [ok, constraint].
+fn cp_step(step: Dyn, d: Dyn) -> Dyn {
+    let tag = get(step, 0)
+    if tag == "comb" {
+        let r = cp_comb(get(step, 1), d, 0, dict(), 0)
+        if get(r, 0) == 0 { push(list(), 0) } else { push(push(list(), 1), cons(get(r, 1), get(r, 2), 0)) }
+    }
+    else if tag == "cut" {
+        let j = get(step, 1)
+        let g = get(step, 2)
+        if j < 0 || j >= len(d) || g <= 1 { push(list(), 0) }
+        else {
+            let c = get(d, j)
+            if cp_divides(cn_coeffs(c), g, keys(cn_coeffs(c)), 0) {
+                push(push(list(), 1), cons(div_coeffs(dict_copy(cn_coeffs(c)), g, keys(cn_coeffs(c)), 0), lia_ceildiv(cn_konst(c), g), 0))
+            } else { push(list(), 0) }
+        }
+    } else { push(list(), 0) }   // unknown step kind
+}
+// replay every step, appending each validated derivation to `d`; [ok, d'].
+fn cp_replay(trace: Dyn, d: Dyn, i: i64) -> Dyn {
+    if i < len(trace) {
+        let r = cp_step(get(trace, i), d)
+        if get(r, 0) == 0 { push(list(), 0) } else { cp_replay(trace, push(d, get(r, 1)), i + 1) }
+    } else { push(push(list(), 1), d) }
+}
+// any constraint in `d` a constant contradiction (all coeffs 0, konst > 0)?
+fn cp_has_contra(d: Dyn, i: i64) -> Bool {
+    if i < len(d) {
+        let c = get(d, i)
+        if fk_all_zero(cn_coeffs(c), keys(cn_coeffs(c)), 0) { if cn_konst(c) > 0 { true } else { cp_has_contra(d, i + 1) } }
+        else { cp_has_contra(d, i + 1) }
+    } else { false }
+}
+// ─── cutting-plane PRODUCER (artex-sdz): emit the trace IN ARTEX — no Rust in the proof path ─────
+// The self-hosted mirror of src/lia.rs::cutplane_certificate. Runs FM WITH tightening over the lowered
+// VC, recording every pos×neg combination as a Comb step and every GCD tightening as a Cut step, each
+// appended at the next index (originals are 0..N). Subsumes Farkas: a no-cut trace is a rational
+// proof. Together with cutplane_check this closes the produce→check loop entirely in Artex. Returns
+// ["some", trace] when a contradiction is derived (the VC is Valid), else ["none"] (ℚ-satisfiable).
+
+fn cp_iota(n: i64, i: i64, acc: Dyn) -> Dyn { if i < n { cp_iota(n, i + 1, push(acc, i)) } else { acc } }
+// the variables mentioned by the live constraints (indices into `d`).
+fn cp_collect_vars(d: Dyn, live: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(live) { cp_collect_vars(d, live, i + 1, add_keys(acc, keys(cn_coeffs(get(d, get(live, i)))), 0)) } else { acc }
+}
+// select the live indices whose d[idx] v-coefficient is >0 (want=1), <0 (want=-1), or ==0 (want=0).
+fn cp_select(d: Dyn, live: Dyn, v: Str, want: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(live) {
+        let idx = get(live, i)
+        let cf = cn_coeff_of(get(d, idx), v)
+        let keep = if want == 1 { cf > 0 } else if want == 0 { cf == 0 } else { cf < 0 }
+        if keep { cp_select(d, live, v, want, i + 1, push(acc, idx)) } else { cp_select(d, live, v, want, i + 1, acc) }
+    } else { acc }
+}
+// is any live constraint a constant contradiction (all coeffs 0, konst > 0)?
+fn cp_live_contra(d: Dyn, live: Dyn, i: i64) -> Bool {
+    if i < len(live) {
+        let c = get(d, get(live, i))
+        if fk_all_zero(cn_coeffs(c), keys(cn_coeffs(c)), 0) { if cn_konst(c) > 0 { true } else { cp_live_contra(d, live, i + 1) } }
+        else { cp_live_contra(d, live, i + 1) }
+    } else { false }
+}
+fn cp_term(j: i64, lam: i64) -> Dyn { push(push(list(), j), lam) }
+// the raw (un-tightened) combination mp·d[pi] + mn·d[ni], with `v` eliminated.
+fn cp_mk_comb(cp: Dyn, cn: Dyn, mp: i64, mn: i64, v: Str) -> Dyn {
+    let c1 = scale_coeffs(dict_copy(cn_coeffs(cp)), mp, keys(cn_coeffs(cp)), 0)
+    let c2 = merge_coeffs(c1, cn_coeffs(cn), mn, keys(cn_coeffs(cn)), 0)
+    let c3 = clean_coeffs(keys(c2), c2, v, 0, dict())
+    cons(c3, cn_konst(cp) * mp + cn_konst(cn) * mn, if cn_strict(cp) == 1 || cn_strict(cn) == 1 { 1 } else { 0 })
+}
+// process every pos×neg pair for `v`: append the Comb (and a Cut if the combination has a common
+// factor) to `d`, the step(s) to `trace`, and collect each result's index into `nextacc` (the new live set).
+fn cp_pairs(d: Dyn, trace: Dyn, pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64, nextacc: Dyn) -> Dyn {
+    if pi < len(pos) {
+        if ni < len(neg) {
+            let cp = get(d, get(pos, pi))
+            let cn = get(d, get(neg, ni))
+            let mp = 0 - cn_coeff_of(cn, v)
+            let mn = cn_coeff_of(cp, v)
+            let comb = cp_mk_comb(cp, cn, mp, mn, v)
+            let comb_idx = len(d)
+            push(d, comb)
+            push(trace, push(push(list(), "comb"), push(push(list(), cp_term(get(pos, pi), mp)), cp_term(get(neg, ni), mn))))
+            let g = coeff_gcd(cn_coeffs(comb), keys(cn_coeffs(comb)), 0, 0)
+            let fin = if g > 1 {
+                let ci = len(d)
+                push(d, tighten(comb))
+                push(trace, push(push(push(list(), "cut"), comb_idx), g))
+                ci
+            } else { comb_idx }
+            cp_pairs(d, trace, pos, neg, v, pi, ni + 1, push(nextacc, fin))
+        } else { cp_pairs(d, trace, pos, neg, v, pi + 1, 0, nextacc) }
+    } else { nextacc }
+}
+// eliminate each variable, recording the trace; 1 if a contradiction is derived (Valid), else 0.
+fn cp_elim(d: Dyn, trace: Dyn, live: Dyn, vars: Dyn, vi: i64) -> i64 {
+    if cp_live_contra(d, live, 0) { 1 }
+    else if vi >= len(vars) { 0 }
+    else {
+        let v = get(vars, vi)
+        let pos = cp_select(d, live, v, 1, 0, list())
+        let neg = cp_select(d, live, v, 0 - 1, 0, list())
+        let zero = cp_select(d, live, v, 0, 0, list())
+        cp_elim(d, trace, cp_pairs(d, trace, pos, neg, v, 0, 0, zero), vars, vi + 1)
+    }
+}
+// PRODUCE a cutting-plane trace for `vc` in Artex. ["some", trace] (Valid) or ["none"] (ℚ-sat).
+fn cutplane_cert(vc: Dyn) -> Dyn {
+    if len(vc) < 4 { push(list(), "none") }
+    else {
+        let r = constraints_all(get(vc, 0), 0, list())
+        if get(r, 0) == 0 { push(list(), "none") }
+        else {
+            let ng = negate_goal(get(vc, 1))
+            if get(ng, 0) == 0 { push(list(), "none") }
+            else {
+                let d = push(get(r, 1), get(ng, 1))
+                let live = cp_iota(len(d), 0, list())
+                let trace = list()
+                let found = cp_elim(d, trace, live, keys(cp_collect_vars(d, live, 0, dict())), 0)
+                if found == 1 { push(push(list(), "some"), trace) } else { push(list(), "none") }
+            }
+        }
+    }
+}
+
+// CHECK a cutting-plane trace refutes `vc`. 1 = ACCEPTED (Valid by this proof), 0 = REJECTED.
+fn cutplane_check(vc: Dyn, trace: Dyn) -> i64 {
+    if len(vc) < 4 { 0 }
+    else {
+        let r = constraints_all(get(vc, 0), 0, list())
+        if get(r, 0) == 0 { 0 }
+        else {
+            let ng = negate_goal(get(vc, 1))
+            if get(ng, 0) == 0 { 0 }
+            else {
+                let rp = cp_replay(trace, push(get(r, 1), get(ng, 1)), 0)
+                if get(rp, 0) == 0 { 0 } else if cp_has_contra(get(rp, 1), 0) { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+// the WHOLE proof loop in Artex (artex-sdz): PRODUCE a cutting-plane cert and SELF-CHECK it, so a
+// Valid verdict carries a proof the self-hosted compiler generated AND verified, with no Rust in the
+// proof path. 2 = Valid with a self-checked proof, else 1. (Determinism note: this relies on `keys()`
+// being sorted — variable elimination order decides whether an integer cut is found; artex-5dg.)
+fn cutplane_prove(vc: Dyn) -> i64 {
+    let c = cutplane_cert(vc)
+    if len(c) >= 2 { if cutplane_check(vc, get(c, 1)) == 1 { 2 } else { 1 } } else { 1 }   // ["some", trace] vs ["none"]
+}
+
+// test/demo entry: build a VC from one hypothesis, the return refinement, and the body (the
+// verify.ax demo driver), then discharge it. 2 = Valid (proved Z3-free), 1 = Unknown.
+fn lia_demo(hyp: Str, ret: Str, body: Str) -> i64 { discharge_lia(vcgen_demo(hyp, ret, body)) }
+
+// ─── authoritative path (artex-6eq #1): discharge REAL functions' where-clause refinements ──────
+// discharge the refinement obligation of function `fname` in `src` (its param `where`-hyps imply
+// its return `where`-goal with `result` := the body) — driven off the parsed function record, not
+// a demo string. 2 = Valid (proved Z3-free), 1 = Unknown (no refinement, or Promote to native).
+fn lia_fn(src: Str, fname: Str) -> i64 { discharge_lia(vc_for(src, fname)) }
+
+// FAILURE-surface verdict (artex-r3ui): can fn `fname` fail via an UN-DECLARED Failure? Discharges
+// every failure-reachability VC (verify.ax::vcgen_failures_for) and takes the MIN verdict (0 Invalid <
+// 1 Unknown < 2 Valid, starting Valid): 2 = provably fail-free (every un-declared Failure is
+// unreachable — or there are none), 0 = some Failure is reachable (the fn really can fail), 1 = can't
+// decide. The proof that DISCHARGES an un-declared Failure the row check would otherwise reject.
+fn fail_agg(vcs: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(vcs) { let v = discharge_lia(get(vcs, i))  fail_agg(vcs, i + 1, if v < acc { v } else { acc }) } else { acc }
+}
+pub fn fail_verdict(src: Str, fname: Str) -> i64 { fail_agg(vcgen_failures_for(src, fname), 0, 2) }
+// the NUMBER of un-declared-Failure reachability sites fn `fname` has (0 = no failure surface at all).
+// Lets `ax verify`'s per-fn report distinguish "proved N site(s) unreachable" from a trivially pure fn.
+pub fn fail_nsites(src: Str, fname: Str) -> i64 { len(vcgen_failures_for(src, fname)) }
+
+// the self-hosted VERIFICATION PILLAR over a whole unit: how many functions' L1 refinements this
+// proves Z3-free (Valid). The .ax mirror of `ax check`'s refine pass — the front end now not only
+// typechecks + grade-checks but DISCHARGES the decidable refinements itself. lia can never refute
+// (FM yields Valid/Unknown), so an Unknown is "Promote to Z3/Lean", not a rejection.
+// vcgen_fn_vcs (ADR-0116 slice 3) walks the whole let-chain (SSA), so a fn whose tail sits
+// past a hoisted loop discharges its return refinement via the loop's invariant ∧ ¬cond.
+// "$"-keys are the synthesized helpers themselves — their invariant obligations are spoken
+// in loop vocabulary by loopinv_reason, never counted as fn refinements here.
+fn verify_vcs_ok(vcs: Dyn, i: i64) -> Bool {
+    if i < len(vcs) { if discharge_lia(get(vcs, i)) == 2 { verify_vcs_ok(vcs, i + 1) } else { false } } else { true }
+}
+fn verify_proved(ft: Dyn, names: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { verify_proved(ft, names, i + 1, acc) }
+        else {
+            let vcs = vcgen_fn_vcs(get(ft, k), ft)
+            if len(vcs) > 0 && verify_vcs_ok(vcs, 0) { verify_proved(ft, names, i + 1, acc + 1) }
+            else { verify_proved(ft, names, i + 1, acc) }
+        }
+    } else { acc }
+}
+pub fn verify_all(src: Str) -> i64 { let ft = parse_unit(src)  verify_proved(ft, keys(ft), 0, 0) }

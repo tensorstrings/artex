@@ -1,0 +1,178 @@
+// selfhost/tests/interp_tests.ax — string interpolation (ADR-0108, artex-y0yw.5).
+// `"a ${e} b"` desugars in the parser to concat("a ", concat(e, " b")) — the hand-written
+// nesting order — with `\$` as the escape for a literal `$` before `{` (a bare `$` NOT
+// followed by `{` stays a literal `$`, so "$f:" keys never needed touching). The hole's
+// expression must be Str-typed (v1: no auto-stringify; `${int_to_str(n)}` is the idiom).
+// This unit is compiled by axc, so each test exercises the new lexer routing (the raw
+// `istr:` token) and the parser's splitter end-to-end through the real pipeline. The
+// negative tests go through unbound_err, which surfaces the parser's `@perr:` sentinels —
+// the same channel diag_tests uses.
+//   scripts/ax test compiler/selfhost/tests/interp_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// a plain string is byte-identical to before: braces, a lone `$`, and the "$f:" effect-key
+// shape are all literal (expected sides are ASSEMBLED so no literal can mask a cooking bug).
+fn test_plain_strings_unchanged() -> i64 {
+    chk_s("an LLVM struct template keeps its braces", "{ i64, ptr }", concat("{ i64, ptr ", "}"))
+    + chk_s("a punct sentinel keeps its brace", "punct:{", concat("punct:", "{"))
+    + chk_s("a lone $ stays literal", "$f: costs $5", concat("$f: costs ", concat("$", "5")))
+    + chk_s("an escaped \\$ cooks to $ in a plain string", "\${x}", concat("$", "{x}"))
+}
+
+fn test_single_hole() -> i64 {
+    let who = "world"
+    chk_s("a single hole substitutes", "hello, ${who}!", "hello, world!")
+    + chk_s("segment spaces survive the split", "a ${who} b", "a world b")
+}
+
+fn test_multiple_segments() -> i64 {
+    let a = "x"
+    let b = "y"
+    chk_s("two holes with three segments", "<${a}|${b}>", "<x|y>")
+    + chk_s("a hole at the start", "${a} tail", "x tail")
+    + chk_s("a hole at the end", "head ${b}", "head y")
+    + chk_s("adjacent holes", "${a}${b}", "xy")
+    + chk_s("a lone hole is the whole string", "${a}", "x")
+}
+
+fn test_expressions_in_holes() -> i64 {
+    let a = "x"
+    chk_s("a call with arithmetic in the args", "${int_to_str(1 + 2)}", "3")
+    + chk_s("a nested PLAIN string inside a hole is fine", "${concat("q", "r")}", "qr")
+    + chk_s("braces inside a hole balance", "${if a == "x" { "yes" } else { "no" }}", "yes")
+}
+
+// `\$` before `{` suppresses the hole — inside an interpolated string too.
+fn test_escaped_dollar() -> i64 {
+    let a = "x"
+    chk_s("backslash-dollar next to a real hole stays literal", "${a} = \${a}", concat("x = $", "{a}"))
+    + chk_s("a literal } right after a hole", "${a}}", concat("x", "}"))
+}
+
+// the brace-heavy corpus shapes that made bare `{expr}` a non-starter (ADR-0108's scan).
+fn test_brace_regressions() -> i64 {
+    chk_s("an IR fn body keeps every brace", "define i64 @f() { ret i64 0 }",
+        concat("define i64 @f() ", concat("{ ret i64 0 ", "}")))
+    + chk_i("brace template length is exact", len("{ i64, ptr }"), 12)
+}
+
+// the parse errors ride the @perr sentinel, surfaced by unbound_err (like diag_tests).
+// NB: in these SOURCES-as-strings the `\$` keeps this test file itself uninterpolated;
+// the inner unit under test sees a real `${`.
+fn test_interp_parse_errors() -> i64 {
+    chk_has("an empty hole is a parse error",
+        unbound_err("fn main() -> Str { \"a\${}b\" }"), "empty interpolation")
+    + chk_has("a whitespace-only hole is a parse error",
+        unbound_err("fn main() -> Str { \"a\${ }b\" }"), "empty interpolation")
+    + chk_has("a nested interpolated string is rejected in v1",
+        unbound_err("fn f(s: Str) -> Str { \"a\${ \"x\${s}y\" }b\" }"), "nested interpolated string")
+    + chk_has("trailing tokens in a hole are rejected",
+        unbound_err("fn f(s: Str) -> Str { \"a\${s s}b\" }"), "unexpected token 's'")
+    + chk("a clean interpolated unit resolves",
+        len(unbound_err("fn f(s: Str) -> Str { \"a\${s}b\" } fn main() -> Str { f(\"q\") }")) == 0)
+}
+
+// ─── `+` concatenates Str (artex-x243) ── these run NATIVELY (this unit is compiled by axc),
+// so they exercise the llvm.ax string-evidence routing to @ax_arith_add's Str/Str arm.
+fn plus_greet(name: Str) -> Str { "hi, " + name }   // Str param + fn declared -> Str: evidence both ways
+
+fn test_str_plus_concats() -> i64 {
+    let ab = "a" + "b"
+    chk_s("Str + Str is concat", ab, "ab")
+    + chk_s("a + chain associates left", "x" + "y" + "z", "xyz")
+    + chk_s("+ takes a builtin result (int_to_str)", "n=" + int_to_str(42), "n=42")
+    + chk_s("+ takes an interpolation result", "${int_to_str(4)}${int_to_str(2)}" + "!", "42!")
+    + chk_s("+ through a Str param and a -> Str fn", plus_greet(plus_greet("!")), "hi, hi, !")
+    + chk_s("+ mixes with concat in one expression", concat("a", "b") + substr("xyz", 1, 1), "aby")
+    + chk_s("let-propagated evidence concats", { let t = "4" + "2"  t + "!" }, "42!")
+}
+
+fn test_str_plus_interpreter_tier() -> i64 {
+    chk_s("the eval tier concats Str + Str",
+        run_program_str("fn main() -> Str { \"a\" + \"b\" }"), "ab")
+    + chk_s("the eval tier chains +",
+        run_program_str("fn main() -> Str { \"x\" + \"y\" + \"z\" }"), "xyz")
+}
+
+// ─── `+` concatenates List (artex-eqc5) ── these run NATIVELY (this unit is compiled by axc),
+// so they exercise the llvm.ax list-evidence routing to @ax_arith_add's List/List arm — the arm
+// whose absence made `+` on two lists a raw cell-pointer add (nondet.ax segfaulted). Mixed
+// List/non-List pairings keep the plain tagged-op fallback, the same documented gap as Str.
+fn test_list_plus_concats() -> i64 {
+    let c = list(1, 2) + list(3)
+    chk_i("List + List concatenates (len)", len(c), 3)
+    + chk_i("concat keeps a's elements first", get(c, 0), 1)
+    + chk_i("concat appends b's elements", get(c, 2), 3)
+    + chk_i("a + chain associates left", len(list(1) + list(2, 3) + list(4)), 4)
+    + chk_i("chain order survives", get(list(1) + list(2, 3) + list(4), 3), 4)
+    + chk_i("+ takes a push result (builtin evidence)", len(push(list(), 9) + list(8)), 2)
+    + chk_i("+ takes array literals (they desugar to list/push)", len([1, 2] + [3, 4]), 4)
+    + chk_i("let-propagated evidence concats", { let a = list(1, 2)  let b = list(3)  len(a + b) }, 3)
+}
+fn test_list_plus_leaves_operands() -> i64 {
+    let a = list(1, 2)
+    let b = list(3)
+    let c = a + b
+    chk_i("concat builds a FRESH list — a unmutated", len(a), 2)
+    + chk_i("b unmutated", len(b), 1)
+    + chk_i("the fresh list holds both", len(c), 3)
+}
+// `list(e0, e1, ..)` with ARGS builds the list natively too (same bead: the call lowered to the
+// nullary @ax_list() and silently DROPPED its args — nondet.ax's `list(a + b)` was empty).
+fn test_list_call_takes_args() -> i64 {
+    chk_i("list(7, 8, 9) has three elements", len(list(7, 8, 9)), 3)
+    + chk_i("the first element lands", get(list(7, 8, 9), 0), 7)
+    + chk_i("the last element lands", get(list(7, 8, 9), 2), 9)
+    + chk_i("a computed arg lands", get(list(2 + 3), 0), 5)
+}
+fn test_list_plus_interpreter_tier() -> i64 {
+    chk_i("the eval tier concatenates List + List",
+        run_program("fn main() -> i64 { len(list(1, 2) + list(3)) }"), 3)
+    + chk_i("the eval tier keeps order",
+        run_program("fn main() -> i64 { get(list(1) + list(2, 3), 2) }"), 3)
+    // the shape the bead reported silently wrong on this tier (av_add int-opped two AVLists to 0):
+    // a multi-shot collect-all handler concatenating outcome lists — xs = [1, 2] -> 1 + 2 + 2.
+    + chk_i("the eval tier: the collect-all handler concatenates outcome lists",
+        run_program("effect Amb { gr[*] choose() -> i64 } "
+            + "handler CollectAll for Amb { choose() => resume(1) + resume(2) } "
+            + "fn main() -> i64 { let xs = with CollectAll { list(choose()) }  get(xs, 0) + get(xs, 1) + len(xs) }"), 5)
+}
+// artex-fqua: the choice feeding ARITHMETIC before use lost branches — eval's arith/cmp/if
+// coerced the $mcap capture signal to 0 via as_i instead of propagating it (evs_bin fix).
+fn test_replay_through_arithmetic() -> i64 {
+    let hdr = "effect Amb { gr[*] choose() -> i64 } handler C for Amb { choose() => resume(1) + resume(2) } "
+    chk_i("choose() + 5 keeps both branches", run_program(concat(hdr, "fn main() -> i64 { with C { choose() + 5 } }")), 13)
+    + chk_i("choose() * 10 keeps both branches", run_program(concat(hdr, "fn main() -> i64 { with C { choose() * 10 } }")), 30)
+    + chk_i("a computed choice in a list collects both outcomes",
+        run_program("effect Amb { gr[*] choose() -> i64 } "
+            + "handler CollectAll for Amb { choose() => resume(1) + resume(2) } "
+            + "fn main() -> i64 { len(with CollectAll { list(choose() * 10) }) }"), 2)
+    + chk_i("a choice in an if CONDITION keeps both branches",
+        run_program(concat(hdr, "fn main() -> i64 { with C { if choose() == 1 { 100 } else { 7 } } }")), 107)
+}
+
+fn test_str_plus_still_errors() -> i64 {
+    chk("Str + Str now typechecks", tc_ok("fn main() -> Str { \"a\" + \"b\" }") == 1)
+    + chk("Str - Str stays a type error", tc_ok("fn main() -> i64 { if \"a\" - \"b\" == \"x\" { 0 } else { 1 } }") == 0)
+    + chk_has("the - diagnostic names the operand types",
+        tc_err("fn main() -> i64 { if \"a\" - \"b\" == \"x\" { 0 } else { 1 } }"), "Str - Str")
+    + chk("a statically-known Str + Int stays a type error", tc_ok("fn main() -> Str { \"a\" + 1 }") == 0)
+    + chk_has("the mixed diagnostic names the operand types",
+        tc_err("fn main() -> Str { \"a\" + 1 }"), "Str + Int")
+}
+
+fn main() -> i64 { 0 }

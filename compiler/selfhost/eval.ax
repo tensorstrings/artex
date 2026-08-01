@@ -1,0 +1,1201 @@
+// selfhost/eval.ax — split out of artex.ax (artex-9iz.2). Part of the self-hosted
+// compiler unit; the entry `artex.ax` `use`s it. Flat namespace across the unit.
+
+// ─── tree-walk evaluator over an environment (name -> i64) ──────────────────────
+
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{lex}
+use ast::{fv_collect, nlit_is, rs_names, streq}
+use parse::{elaborate_run, macros_of, named_fix, parse, parse_defs, read}
+use jit::{jit_compile}
+
+pub fn eval(e: AE, env: Dyn, ftable: Dyn) -> AV {
+    match e {
+        ANum(n, sp) => AVInt(n),
+        AVar(x, sp) => get(env, x),
+        // arithmetic dispatches on the value kind (artex-28j6): an F64 operand computes IEEE
+        // (as_i of a data value is 0, so the old int path made every float op 0); int/int keeps
+        // the int op — including `/` (integer division).
+        AAdd(a, b) => evs_bin(0, a, b, env, ftable),
+        ASub(a, b) => evs_bin(1, a, b, env, ftable),
+        AMul(a, b) => evs_bin(2, a, b, env, ftable),
+        ADiv(a, b) => evs_bin(3, a, b, env, ftable),
+        AMod(a, b) => evs_bin(4, a, b, env, ftable),
+        // ordered comparisons dispatch on the value kind (artex-x1ds): an F64 operand compares
+        // IEEE (as_i of a data value is 0, so the old int path made every float `<` false).
+        ALt(a, b) => evs_bin(5, a, b, env, ftable),
+        AGt(a, b) => evs_bin(6, a, b, env, ftable),
+        ALe(a, b) => evs_bin(7, a, b, env, ftable),
+        AGe(a, b) => evs_bin(8, a, b, env, ftable),
+        AEq(a, b) => evs_bin(9, a, b, env, ftable),
+        // `!=` is the negation of `==` (works for ints and strings via av_eq).
+        ANe(a, b) => { let v = evs_bin(9, a, b, env, ftable)  if is_signal(v) { v } else if as_i(v) == 0 { AVInt(1) } else { AVInt(0) } },
+        // short-circuit: don't evaluate the right operand unless needed (signals propagate —
+        // artex-fqua, the evs_bin rule).
+        AAnd(a, b) => { let va = eval(a, env, ftable)  if is_signal(va) { va } else if as_i(va) == 0 { AVInt(0) } else { let vb = eval(b, env, ftable)  if is_signal(vb) { vb } else if as_i(vb) == 0 { AVInt(0) } else { AVInt(1) } } },
+        AOr(a, b) => { let va = eval(a, env, ftable)  if is_signal(va) { va } else if as_i(va) == 0 { let vb = eval(b, env, ftable)  if is_signal(vb) { vb } else if as_i(vb) == 0 { AVInt(0) } else { AVInt(1) } } else { AVInt(1) } },
+        ALet(x, v, body) => eval_let(x, v, body, env, ftable),
+        AIf(c, t, el) => { let vc = eval(c, env, ftable)  if is_signal(vc) { vc } else if as_i(vc) == 0 { eval(el, env, ftable) } else { eval(t, env, ftable) } },
+        ACall(f, args, sp) => eval_call(f, args, env, ftable),
+        ACtor(tag, args, sp) => eval_ctor(tag, args, env, ftable),
+        AMatch(scrut, arms) => eval_match(scrut, arms, env, ftable),
+        AStr(s, sp) => AVStr(s),
+        // record field access `base.field`: the value is a constructed `AVData(tag, fields)`;
+        // "@s:tag" (recorded by parse_defs) gives the field order, so `.field` is a positional get.
+        AField(base, fld) => eval_field(base, fld, env, ftable),
+        // `with H { body }` installs handler H for the body (effects, dynamically scoped).
+        // eval_with also delimits a multi-shot region: it catches the `$mcap` unwind a
+        // multi-shot perform raises (ADR-0045), the way eval_try catches `$abort`.
+        AWith(h, body) => eval_with(h, body, env, ftable),
+        // `fn(params) => body` captures the current env, becoming a first-class closure value.
+        ALam(params, body) => AVClosure(params, body, clos_pack(dict_copy(env), list())),
+        // `try { body } handle E(e) => h` — install a mult-0 abort frame (artex-awj).
+        ATry(body, meta, hbody) => eval_try(body, get(meta, 0), get(meta, 1), hbody, env, ftable),
+        // `with c = H { body }` — install H AND bind c as a Capability value referencing H.
+        AWithCap(c, h, body) => eval(body, insert(with_handler(env, h), c, AVData("$cap", push(list(), AVStr(h)))), ftable),
+        // `c.op(args)` — perform op DIRECTED at the specific capability c (not the nearest handler).
+        APerform(capx, op, args) => perform_directed(eval(capx, env, ftable), op, eval_args(args, env, ftable, 0, list()), env, ftable),
+    }
+}
+
+// every structural position propagates an unwinding SIGNAL ($abort / multi-shot $mcap):
+// let values, ctor/call arguments, match scrutinees, field bases, and — artex-fqua — the
+// arithmetic/comparison/logic operands and if conditions via evs_bin below. The former
+// carve-out ("arith is hot, aborts are rare there") silently int-read a $mcap capture as 0:
+// `with C { choose() + 5 }` lost every branch of the replay. An AVInt operand never reaches
+// the string compare inside is_signal (its match rejects non-AVData first), so the hot int
+// path pays one constructor dispatch.
+fn evs_bin(k: i64, a: AE, b: AE, env: Dyn, ftable: Dyn) -> AV {
+    let va = eval(a, env, ftable)
+    if is_signal(va) { va }
+    else {
+        let vb = eval(b, env, ftable)
+        if is_signal(vb) { vb }
+        else if k == 0 { av_add(va, vb) }
+        else if k == 1 { av_sub(va, vb) }
+        else if k == 2 { av_mul(va, vb) }
+        else if k == 3 { av_div(va, vb) }
+        else if k == 4 { av_mod(va, vb) }
+        else if k == 5 { av_lt(va, vb) }
+        else if k == 6 { av_gt(va, vb) }
+        else if k == 7 { av_le(va, vb) }
+        else if k == 8 { av_ge(va, vb) }
+        else { av_eq(va, vb) }
+    }
+}
+pub fn is_lam(e: AE) -> Bool { match e { ALam(p, b) => true, _ => false } }
+
+// ─── letrec binding-group detection (ADR-0049) ──────────────────────────────────────────────
+// A `let f = fn(..) => ..` whose lambda references `f` (self) or a mutually-referencing sibling
+// lambda is a RECURSIVE group: bind every member before any body runs (defunctionalized — apply
+// reconstructs the group). Detection is auto, lambda-RHS-restricted (a non-lambda RHS like
+// `let x = x + 1` stays sequential), and confined to a maximal CONTIGUOUS run of lambda-lets.
+
+// gather the consecutive lambda-let run starting at (name, v=lambda, rest); each member is
+// [name, params, lambody, after] where `after` is the AE following that let.
+pub fn gather_run(name: Str, v: AE, rest: AE, run: Dyn) -> Dyn {
+    match v {
+        ALam(p, lb) => {
+            let r2 = push(run, push(push(push(push(list(), name), p), lb), rest))
+            match rest { ALet(n2, v2, b2) => if is_lam(v2) { gather_run(n2, v2, b2, r2) } else { r2 }, _ => r2 }
+        },
+        _ => run
+    }
+}
+fn run_name(run: Dyn, i: i64) -> Str { get(get(run, i), 0) }
+fn run_body(run: Dyn, i: i64) -> AE { get(get(run, i), 2) }
+// does `body` reference `nm` anywhere (over-approx free vars via fv_collect — sound for grouping)?
+fn body_refs(body: AE, nm: Str) -> Bool {
+    let acc = dict()
+    fv_collect(body, acc)
+    if has(acc, nm) { true } else { false }
+}
+// any member in [0..k] references `nm`?
+fn any_refs(run: Dyn, k: i64, nm: Str, i: i64) -> Bool {
+    if i <= k { if body_refs(run_body(run, i), nm) { true } else { any_refs(run, k, nm, i + 1) } } else { false }
+}
+// does member `j` reference any name in [0..k] (i.e. back into the current group)?
+fn refs_into(run: Dyn, j: i64, k: i64, i: i64) -> Bool {
+    if i <= k { if body_refs(run_body(run, j), run_name(run, i)) { true } else { refs_into(run, j, k, i + 1) } } else { false }
+}
+// greedily extend the contiguous group: add member k+1 while some member in [0..k] references it
+// AND it references back into [0..k] (mutual recursion). Returns the last group index.
+fn extend_group(run: Dyn, k: i64) -> i64 {
+    if k + 1 < len(run) {
+        if any_refs(run, k, run_name(run, k + 1), 0) { if refs_into(run, k + 1, k, 0) { extend_group(run, k + 1) } else { k } } else { k }
+    } else { k }
+}
+// the head's recursive-group size (member count); 0 if the head is not recursive (self nor mutual).
+pub fn group_size(run: Dyn) -> i64 {
+    let k = extend_group(run, 0)
+    if k > 0 { k + 1 } else if body_refs(run_body(run, 0), run_name(run, 0)) { 1 } else { 0 }
+}
+// the group recipe: the first `gsz` members as [name, params, body] triples.
+pub fn group_members(run: Dyn, gsz: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < gsz { let m = get(run, i)  group_members(run, gsz, i + 1, push(acc, push(push(push(list(), get(m, 0)), get(m, 1)), get(m, 2)))) } else { acc }
+}
+
+fn eval_let(x: Str, v: AE, body: AE, env: Dyn, ftable: Dyn) -> AV {
+    if is_lam(v) {
+        let run = gather_run(x, v, body, list())
+        let gsz = group_size(run)
+        if gsz > 0 {
+            // a recursive group: bind every member (each carrying the group recipe + outer env),
+            // then continue with the body AFTER the last group member (ADR-0049).
+            let members = group_members(run, gsz, 0, list())
+            let genv = bind_group(members, env, 0, dict_copy(env))
+            eval(get(get(run, gsz - 1), 3), genv, ftable)
+        } else { eval_seq_let(x, v, body, env, ftable) }
+    } else { eval_seq_let(x, v, body, env, ftable) }
+}
+// an ordinary sequential let: evaluate the RHS, bind, continue (the pre-letrec behavior).
+fn eval_seq_let(x: Str, v: AE, body: AE, env: Dyn, ftable: Dyn) -> AV {
+    let vt = eval(v, env, ftable)
+    if is_signal(vt) { vt } else { eval(body, insert(dict_copy(env), x, vt), ftable) }
+}
+fn eval_ctor(tag: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    // a NAMED literal (ADR-0112): resolve the marker to its positional ctor and evaluate that
+    // (the eval path runs elaborate_run, which — deliberately — has no field pass; strict
+    // drivers gate a faulty literal before it can reach here).
+    if nlit_is(tag) { eval(named_fix(tag, args, ftable), env, ftable) }
+    else {
+        let argv = eval_args(args, env, ftable, 0, list())
+        let ab = arg_abort(argv, 0)
+        if is_signal(ab) { ab } else { AVData(tag, argv) }
+    }
+}
+fn eval_match(scrut: AE, arms: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    let sv = eval(scrut, env, ftable)
+    if is_signal(sv) { sv } else { try_arm(sv, arms, 0, env, ftable) }
+}
+fn eval_field(base: AE, fld: Str, env: Dyn, ftable: Dyn) -> AV {
+    let bv = eval(base, env, ftable)
+    if is_signal(bv) { bv } else { do_field(bv, fld, ftable) }
+}
+
+fn do_field(c: AV, fld: Str, ftable: Dyn) -> AV {
+    match c {
+        AVData(tag, fields) => get(fields, struct_field_idx(ftable, tag, fld)),
+        AVInt(n) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0),
+    }
+}
+
+// the positional index of field `fld` in struct `tag` (from "@s:tag" = [[name,type],..]); 0 if unknown.
+fn struct_field_idx(ftable: Dyn, tag: Str, fld: Str) -> i64 {
+    if has(ftable, concat("@s:", tag)) { field_idx(get(ftable, concat("@s:", tag)), fld, 0) } else { 0 }
+}
+fn field_idx(fields: Dyn, fld: Str, i: i64) -> i64 {
+    if i < len(fields) { if get(get(fields, i), 0) == fld { i } else { field_idx(fields, fld, i + 1) } } else { 0 }
+}
+
+pub fn as_i(v: AV) -> i64 {
+    match v { AVInt(n) => n, AVStr(s) => 0, AVData(t, fs) => 0, AVList(l) => 0, AVMap(m) => 0, AVClosure(p, b, e) => 0 }
+}
+
+pub fn str_of(v: AV) -> Str {
+    match v { AVStr(s) => s, AVInt(n) => "", AVData(t, fs) => "", AVList(l) => "", AVMap(m) => "", AVClosure(p, b, e) => "" }
+}
+
+// render ANY interpreter value as text (the REPL/display renderer, ADR-0099 step 2): ints via
+// int_to_str, strings as themselves, enums as their tag, lists as `[a, b]`. The AV analogue of the
+// compiled tier's rt.ax::ax_display.
+fn av_show_list(l: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(l) { let sep = if i == 0 { "" } else { ", " }  av_show_list(l, i + 1, "${acc}${sep}${av_show(get(l, i))}") }
+    else { concat(acc, "]") }
+}
+pub fn av_show(v: AV) -> Str {
+    match v {
+        AVStr(s) => s,
+        AVInt(n) => int_to_str(n),
+        // a float renders numerically (artex-pqpl), matching rt.ax::ax_render's tag-6 arm;
+        // every other data value keeps showing its tag.
+        AVData(t, fs) => if t == "F64" { av_fstr(as_i(get(fs, 0))) } else { t },
+        AVList(l) => av_show_list(l, 0, "["),
+        AVMap(m) => concat(int_to_str(len(keys(m))), " keys"),
+        AVClosure(p, b, e) => "<fn>",
+    }
+}
+
+// `==` compares integers, strings, or floats (F64 data values compare by IEEE oeq, matching the
+// native tier's ax_eq tag dispatch — artex-7o5l); other data/list/map/closure values are unequal.
+fn av_eq(x: AV, y: AV) -> AV {
+    match x {
+        AVInt(n) => if n == as_i(y) { AVInt(1) } else { AVInt(0) },
+        AVStr(s) => if s == str_of(y) { AVInt(1) } else { AVInt(0) },
+        AVData(t, fs) => match y {
+            AVData(u, gs) => if t == "F64" && u == "F64" {
+                AVInt(feq(as_i(get(fs, 0)), as_i(get(gs, 0))))
+            } else { AVInt(0) },
+            _ => AVInt(0),
+        },
+        AVList(l) => AVInt(0),
+        AVMap(m) => AVInt(0),
+        AVClosure(p, b, e) => AVInt(0),
+    }
+}
+
+// ordered comparisons `<` `<=` `>` `>=` (artex-x1ds), the interpreter mirror of rt.ax's
+// ax_lt/ax_le/ax_gt/ax_ge: an F64 operand (either side) compares as IEEE f64 via the boxed
+// surface builtins (full 64-bit, artex-ttr8), an AVInt against an F64 widens via itof, and
+// everything else keeps the old as_i int compare (0 for non-ints — unchanged).
+fn av_isf(v: AV) -> Bool { match v { AVData(t, fs) => t == "F64", _ => false } }
+fn av_fwiden(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), _ => itof(as_i(v)) } }
+fn av_lt(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) { AVInt(flt(av_fwiden(x), av_fwiden(y))) }
+    else if as_i(x) < as_i(y) { AVInt(1) } else { AVInt(0) }
+}
+fn av_le(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) { AVInt(fle(av_fwiden(x), av_fwiden(y))) }
+    else if as_i(x) <= as_i(y) { AVInt(1) } else { AVInt(0) }
+}
+fn av_gt(x: AV, y: AV) -> AV { av_lt(y, x) }
+fn av_ge(x: AV, y: AV) -> AV { av_le(y, x) }
+
+// arithmetic `+` `-` `*` `/` `%` (artex-28j6), the interpreter mirror of rt.ax's
+// ax_arith_add/../ax_arith_mod: an F64 operand (either side) computes IEEE f64 via the boxed
+// surface builtins (full 64-bit, artex-ttr8), an AVInt against an F64 widens via itof, and
+// int/int keeps the old as_i int op — `/` stays integer division. `%` with a float is fmod
+// (truncated-quotient remainder, frem semantics) via a - itof(ftoi(a/b))*b.
+fn av_isstr(v: AV) -> Bool { match v { AVStr(s) => true, _ => false } }
+fn av_islist(v: AV) -> Bool { match v { AVList(l) => true, _ => false } }
+// push-walk `src`'s elements onto `dst`, returning `dst` — av_add's list-concat helper
+// builds into a FRESH list so neither operand is mutated (host `push` mutates in place).
+fn av_lcat(dst: Dyn, src: Dyn, i: i64) -> Dyn {
+    if i < len(src) { let p = push(dst, get(src, i))  av_lcat(dst, src, i + 1) } else { dst }
+}
+fn av_add(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) { mkf(fadd(av_fwiden(x), av_fwiden(y))) }
+    // `+` on two Strs CONCATENATES (artex-x243), mirroring rt.ax ax_arith_add's Str/Str arm;
+    // mixed Str/non-Str keeps the int fallback — the old (documented) dynamic behavior.
+    else if av_isstr(x) && av_isstr(y) { AVStr(concat(str_of(x), str_of(y))) }
+    // `+` on two Lists CONCATENATES too (artex-eqc5), mirroring rt.ax's List/List arm —
+    // before this arm the interpreter silently returned as_i(list) + as_i(list) = 0.
+    else if av_islist(x) && av_islist(y) { AVList(av_lcat(av_lcat(list(), as_list(x), 0), as_list(y), 0)) }
+    else { AVInt(as_i(x) + as_i(y)) }
+}
+fn av_sub(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) { mkf(fsub(av_fwiden(x), av_fwiden(y))) }
+    else { AVInt(as_i(x) - as_i(y)) }
+}
+fn av_mul(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) { mkf(fmul(av_fwiden(x), av_fwiden(y))) }
+    else { AVInt(as_i(x) * as_i(y)) }
+}
+fn av_div(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) { mkf(fdiv(av_fwiden(x), av_fwiden(y))) }
+    else { AVInt(as_i(x) / as_i(y)) }
+}
+fn av_mod(x: AV, y: AV) -> AV {
+    if av_isf(x) || av_isf(y) {
+        let a = av_fwiden(x)
+        let b = av_fwiden(y)
+        mkf(fsub(a, fmul(itof(ftoi(fdiv(a, b))), b)))
+    }
+    else { AVInt(as_i(x) % as_i(y)) }
+}
+
+// extract the underlying host list / map (empty if the value is the wrong shape).
+fn as_list(v: AV) -> Dyn { match v { AVList(l) => l, AVInt(n) => list(), AVStr(s) => list(), AVData(t, fs) => list(), AVMap(m) => list(), AVClosure(p, b, e) => list() } }
+fn as_map(v: AV) -> Dyn { match v { AVMap(m) => m, AVInt(n) => dict(), AVStr(s) => dict(), AVData(t, fs) => dict(), AVList(l) => dict(), AVClosure(p, b, e) => dict() } }
+
+// the string builtins, dispatched in a call before user functions; each wraps the
+// corresponding host builtin (so artex.ax can do real text processing).
+// the AUTHORITATIVE interpreter-builtin classifier — eval_call dispatches on it, and the
+// self-hosted resolver (verify.ax ub_defined) now DEFERS to it (artex-t5ey) instead of keeping a
+// parallel name list that rotted (float/rat surface ops were missing, so `axc` rejected every
+// float literal `1.5` -> `fval(..)` as an unbound fn). `pub` so the resolver can reach it; keeping
+// one source of truth means new surface builtins can never desync the resolver again.
+pub fn is_builtin(f: Str) -> Bool {
+    f == "concat" || f == "len" || f == "char_at" || f == "substr" || f == "ord" || f == "str_to_int"
+    || f == "int_to_str" || f == "chr" || f == "list" || f == "push" || f == "get" || f == "dict"
+    || f == "insert" || f == "has" || f == "keys" || f == "dict_copy" || is_rat_builtin(f) || is_float_builtin(f)
+}
+
+// IEEE floats (artex-qqb.1, ADR-0052; representation artex-ttr8): a float is the data value
+// AVData("F64", [AVInt(h)]) where `h` is the NATIVE BOXED float cell (rt.ax {tag=6, double@8},
+// all 64 IEEE bits) — NOT the f64 bits squeezed into a tagged fixnum. The old bits-in-a-fixnum
+// shape lost bit 63 at the shl-1 retag (bit 63 became a copy of bit 62), corrupting every float
+// whose sign bit differed from bit 62 — a positive |x| >= 2, a negative |x| < 2 — AT CREATION.
+// The handle is an untagged heap pointer: it rides an ordinary ctor field slot unchanged (the
+// GC's Enum walk marks it — a tag-6 cell is a leaf), and all arithmetic goes through the boxed
+// surface builtins (fadd/…/feq, ax_* in rt.ll) — the same full-width ops the compiled tier uses.
+// `fval` parses a literal's text; `ftoi`/`itof` cross to/from i64; `fstr` renders (artex-pqpl).
+fn is_float_builtin(f: Str) -> Bool {
+    f == "fval" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv"
+    || f == "flt" || f == "fle" || f == "feq" || f == "ftoi" || f == "itof" || f == "fstr"
+}
+fn fbox(v: AV) -> i64 { match v { AVData(t, xs) => as_i(get(xs, 0)), AVInt(n) => itof(n), AVStr(s) => itof(0), AVList(l) => itof(0), AVMap(m) => itof(0), AVClosure(p, b, e) => itof(0) } }
+fn mkf(h: i64) -> AV { AVData("F64", push(list(), AVInt(h))) }
+fn eval_float(f: Str, argv: Dyn) -> AV {
+    if f == "fval" { mkf(fval(str_of(get(argv, 0)))) }
+    else if f == "fadd" { mkf(fadd(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "fsub" { mkf(fsub(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "fmul" { mkf(fmul(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "fdiv" { mkf(fdiv(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "flt" { AVInt(flt(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "fle" { AVInt(fle(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "feq" { AVInt(feq(fbox(get(argv, 0)), fbox(get(argv, 1)))) }
+    else if f == "ftoi" { AVInt(ftoi(fbox(get(argv, 0)))) }
+    else if f == "fstr" { AVStr(av_fstr(fbox(get(argv, 0)))) }
+    else { mkf(itof(as_i(get(argv, 0)))) }   // itof: i64 -> float
+}
+
+// ─── float -> string (artex-pqpl): the interpreter mirror of rt.ax::ax_fstr ──────────────────────
+// One algorithm on two tiers, so `print(1.5)`, av_show, and the REPL render identically compiled
+// and interpreted. CONTRACT (both copies, keep in sync): deterministic; up to 17 significant
+// digits (round-half-up at the 17th, trailing zeros trimmed); fixed notation when the leading
+// digit's decimal exponent e is in [-4, 16] (a whole-number float keeps a ".0": `2.0`), else
+// scientific `d[.ddd]e<exp>` (`1.5e300`, `1e-5`); specials render `nan`, `inf`, `-inf`, and
+// signed zero keeps its sign (`-0.0`). NOT shortest-round-trip dtoa: digits come from scaling by
+// powers of ten in f64 arithmetic, so the last digit or two can wobble at extreme magnitudes —
+// the documented honest floor until a ryu/grisu port (ADR-0068).
+fn avf_p10(k: i64) -> i64 { if k < 1 { itof(1) } else { fmul(itof(10), avf_p10(k - 1)) } }
+// estimate the leading-digit exponent e by walking s toward [1e16, 1e17) (invariant: the value
+// is s * 10^(e-16)): chunk steps of 1e16 first (finite across the whole f64 range), then digit
+// steps. The walk's accumulated rounding only perturbs the ESTIMATE (fixed up in avf_fin);
+// the digits come from the near-exact avf_scale below.
+fn avf_e(s: i64, e: i64, p16: i64, p17: i64, p33: i64) -> i64 {
+    if fle(p33, s) { avf_e(fdiv(s, p16), e + 16, p16, p17, p33) }
+    else if fle(p17, s) { avf_e(fdiv(s, itof(10)), e + 1, p16, p17, p33) }
+    else if flt(s, itof(1)) { avf_e(fmul(s, p16), e - 16, p16, p17, p33) }
+    else if flt(s, p16) { avf_e(fmul(s, itof(10)), e - 1, p16, p17, p33) }
+    else { e }
+}
+// x * 10^k with the fewest roundings: every 10^j with j <= 22 is EXACT in f64, so within
+// [-22, 22] this is one multiply/divide (one rounding); beyond, chunks of 10^22.
+fn avf_scale(x: i64, k: i64) -> i64 {
+    if k > 22 { avf_scale(fmul(x, avf_p10(22)), k - 22) }
+    else if k < 0 - 22 { avf_scale(fdiv(x, avf_p10(22)), k + 22) }
+    else if k < 0 { fdiv(x, avf_p10(0 - k)) }
+    else { fmul(x, avf_p10(k)) }
+}
+// re-anchor after scaling (the estimate can be off by one at a power boundary), then round.
+fn avf_fin(s: i64, e: i64, p16: i64, p17: i64) -> Str {
+    if fle(p17, s) { avf_fin(fdiv(s, itof(10)), e + 1, p16, p17) }
+    else if flt(s, p16) { avf_fin(fmul(s, itof(10)), e - 1, p16, p17) }
+    else { avf_round(ftoi(fadd(s, fdiv(itof(1), itof(2)))), e) }
+}
+// round-half-up overflowed into an 18th digit -> renormalize; then trim trailing zeros.
+fn avf_round(mi: i64, e: i64) -> Str {
+    if mi >= 100000000000000000 { avf_trim(mi / 10, e + 1, 17) } else { avf_trim(mi, e, 17) }
+}
+fn avf_trim(mi: i64, e: i64, nd: i64) -> Str {
+    if nd > 1 && mi % 10 == 0 { avf_trim(mi / 10, e, nd - 1) } else { avf_fmt(int_to_str(mi), e, nd) }
+}
+fn avf_zeros(k: i64) -> Str { if k < 1 { "" } else { concat("0", avf_zeros(k - 1)) } }
+// d = the nd significant digits; the value is d[0].d[1..] * 10^e.
+fn avf_fmt(d: Str, e: i64, nd: i64) -> Str {
+    if e >= 0 - 4 && e <= 16 {
+        if e < 0 { "0.${avf_zeros(0 - 1 - e)}${d}" }
+        else if nd > e + 1 { "${substr(d, 0, e + 1)}.${substr(d, e + 1, nd - e - 1)}" }
+        else { "${d}${avf_zeros(e + 1 - nd)}.0" }
+    } else {
+        let m = if nd == 1 { d } else { "${substr(d, 0, 1)}.${substr(d, 1, nd - 1)}" }
+        "${m}e${int_to_str(e)}"
+    }
+}
+pub fn av_fstr(h: i64) -> Str {
+    let zero = itof(0)
+    let one = itof(1)
+    if feq(h, h) == 0 { "nan" }
+    else {
+        let inf = fdiv(one, zero)
+        if feq(h, inf) == 1 { "inf" }
+        else if feq(h, fsub(zero, inf)) == 1 { "-inf" }
+        else {
+            // sign: an ordinary negative, or a negative zero (1/x = -inf sorts it out).
+            let neg = if flt(h, zero) == 1 { 1 } else if feq(h, zero) == 1 && flt(fdiv(one, h), zero) == 1 { 1 } else { 0 }
+            let mag = if neg == 1 { fsub(zero, h) } else { h }
+            if feq(mag, zero) == 1 { if neg == 1 { "-0.0" } else { "0.0" } }
+            else {
+                let p16 = avf_p10(16)
+                let p17 = fmul(itof(10), p16)
+                let e = avf_e(mag, 16, p16, p17, fmul(p16, p17))
+                let body = avf_fin(avf_scale(mag, 16 - e), e, p16, p17)
+                if neg == 1 { concat("-", body) } else { body }
+            }
+        }
+    }
+}
+
+// exact rationals as a value library — a rational is the data value Rat(num, den), so no new
+// AV kind is needed (artex-dxw parity at the .ax tier). Surface: rat/rat_add/.../rat_num.
+fn is_rat_builtin(f: Str) -> Bool {
+    f == "rat" || f == "rat_add" || f == "rat_sub" || f == "rat_mul" || f == "rat_div"
+    || f == "rat_num" || f == "rat_den" || f == "rat_eq"
+}
+
+fn eval_builtin(f: Str, argv: Dyn) -> AV {
+    if is_float_builtin(f) { eval_float(f, argv) }
+    else if is_rat_builtin(f) { eval_rat(f, argv) }
+    // ─── strings ───────────────────────────────────────────────────────────────
+    else if f == "concat" { AVStr(concat(str_of(get(argv, 0)), str_of(get(argv, 1)))) }
+    else if f == "char_at" { AVStr(char_at(str_of(get(argv, 0)), as_i(get(argv, 1)))) }
+    else if f == "substr" { AVStr(substr(str_of(get(argv, 0)), as_i(get(argv, 1)), as_i(get(argv, 2)))) }
+    else if f == "ord" { AVInt(ord(str_of(get(argv, 0)))) }
+    else if f == "str_to_int" { AVInt(str_to_int(str_of(get(argv, 0)))) }
+    else if f == "int_to_str" { AVStr(int_to_str(as_i(get(argv, 0)))) }
+    else if f == "chr" { AVStr(chr(as_i(get(argv, 0)))) }
+    // ─── collections ─────────────────────────────────────────────────────────────
+    else if f == "len" { AVInt(len_of(get(argv, 0))) }                       // string or list length
+    else if f == "list" { AVList(argv) }                                     // the evaluated args ARE the list
+    else if f == "push" { AVList(push(as_list(get(argv, 0)), get(argv, 1))) }
+    else if f == "get" { do_get(get(argv, 0), get(argv, 1)) }                // list[i] or map[k]
+    else if f == "dict" { AVMap(dict()) }
+    else if f == "insert" { AVMap(insert(as_map(get(argv, 0)), str_of(get(argv, 1)), get(argv, 2))) }
+    else if f == "has" { if has(as_map(get(argv, 0)), str_of(get(argv, 1))) { AVInt(1) } else { AVInt(0) } }
+    else { if f == "dict_copy" { AVMap(dict_copy(as_map(get(argv, 0)))) }
+        else { AVList(wrap_strs(keys(as_map(get(argv, 0))), 0, list())) }          // keys -> list of strings
+    }
+}
+
+// ─── exact rationals: Rat(num, den) data values (normalized: gcd-reduced, positive den) ──
+
+fn iabs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+pub fn gcd(a: i64, b: i64) -> i64 { if b == 0 { iabs(a) } else { gcd(b, a % b) } }
+
+// the numerator/denominator of a rational, with an int `k` promoted to k/1 (so rat_add(r, 3) works).
+fn rat_n(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), AVInt(k) => k, AVStr(s) => 0, AVList(l) => 0, AVMap(m) => 0, AVClosure(p, b, e) => 0 } }
+fn rat_d(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 1)), AVInt(k) => 1, AVStr(s) => 1, AVList(l) => 1, AVMap(m) => 1, AVClosure(p, b, e) => 1 } }
+
+// build a normalized Rat(n, d) value (reduced by gcd, denominator kept positive).
+fn mk_rat(n: i64, d: i64) -> AV {
+    let g = gcd(n, d)
+    let g2 = if g == 0 { 1 } else { g }
+    let sign = if d < 0 { 0 - 1 } else { 1 }
+    AVData("Rat", push(push(list(), AVInt(sign * (n / g2))), AVInt(sign * (d / g2))))
+}
+
+fn eval_rat(f: Str, argv: Dyn) -> AV {
+    let x = get(argv, 0)
+    if f == "rat" { mk_rat(as_i(x), as_i(get(argv, 1))) }
+    else if f == "rat_num" { AVInt(rat_n(x)) }
+    else if f == "rat_den" { AVInt(rat_d(x)) }
+    else {
+        let y = get(argv, 1)
+        if f == "rat_add" { mk_rat(rat_n(x) * rat_d(y) + rat_n(y) * rat_d(x), rat_d(x) * rat_d(y)) }
+        else if f == "rat_sub" { mk_rat(rat_n(x) * rat_d(y) - rat_n(y) * rat_d(x), rat_d(x) * rat_d(y)) }
+        else if f == "rat_mul" { mk_rat(rat_n(x) * rat_n(y), rat_d(x) * rat_d(y)) }
+        else { if f == "rat_div" { mk_rat(rat_n(x) * rat_d(y), rat_d(x) * rat_n(y)) }
+            else if rat_n(x) * rat_d(y) == rat_n(y) * rat_d(x) { AVInt(1) } else { AVInt(0) }   // rat_eq
+        }
+    }
+}
+
+// list[i] (Int index) or map[k] (string key).
+fn do_get(c: AV, k: AV) -> AV {
+    match c {
+        AVList(l) => get(l, as_i(k)),
+        AVMap(m) => get(m, str_of(k)),
+        AVInt(n) => AVInt(0),
+        AVStr(s) => AVInt(0),
+        AVData(t, fs) => AVInt(0),
+        AVClosure(p, b, e) => AVInt(0),
+    }
+}
+
+fn len_of(c: AV) -> i64 {
+    match c {
+        AVStr(s) => len(s),
+        AVList(l) => len(l),
+        AVInt(n) => 0,
+        AVData(t, fs) => 0,
+        AVMap(m) => 0,
+        AVClosure(p, b, e) => 0,
+    }
+}
+
+// wrap a host list of plain strings (e.g. from `keys`) as a list of AVStr values.
+fn wrap_strs(ks: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) { wrap_strs(ks, i + 1, push(out, AVStr(get(ks, i)))) } else { out }
+}
+
+// ─── match: try each arm against the scrutinee value, binding pattern variables ──
+
+fn try_arm(v: AV, arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(pat, guards, body) => {
+                let benv = dict_copy(env)
+                if match_pat(pat, v, benv) {
+                    // a guard (if present) must hold; otherwise fall through to the next arm.
+                    if guard_ok(guards, benv, ftable) { eval(body, benv, ftable) }
+                    else { try_arm(v, arms, i + 1, env, ftable) }
+                } else { try_arm(v, arms, i + 1, env, ftable) }
+            }
+        }
+    } else { AVInt(0) }   // no arm matched (should be exhaustive)
+}
+
+// a match-arm guard ([] = none, [g] = a predicate evaluated in the arm's bound env).
+fn guard_ok(guards: Dyn, env: Dyn, ftable: Dyn) -> Bool {
+    if len(guards) == 0 { true } else { as_i(eval(get(guards, 0), env, ftable)) != 0 }
+}
+
+fn match_pat(pat: APat, v: AV, env: Dyn) -> Bool {
+    match pat {
+        PWild => true,
+        PVar(x) => bind_one(env, x, v),
+        PCtor(tag, subs) => match_data(tag, subs, v, env),
+        PInt(k) => match v { AVInt(m) => m == k, AVStr(s) => false, AVData(t, f) => false, AVList(l) => false, AVMap(m) => false, AVClosure(p, b, e) => false },
+        POr(subs) => match_any(subs, v, env, 0),
+    }
+}
+
+fn match_any(subs: Dyn, v: AV, env: Dyn, i: i64) -> Bool {
+    if i < len(subs) { if match_pat(get(subs, i), v, env) { true } else { match_any(subs, v, env, i + 1) } } else { false }
+}
+
+fn bind_one(env: Dyn, x: Str, v: AV) -> Bool {
+    insert(env, x, v)
+    true
+}
+
+fn match_data(tag: Str, subs: Dyn, v: AV, env: Dyn) -> Bool {
+    match v {
+        AVData(vtag, fields) => if vtag == tag && len(subs) == len(fields) { match_all(subs, fields, 0, env) } else { false },
+        AVInt(n) => false,
+        AVStr(s) => false,
+        AVList(l) => false,
+        AVMap(m) => false,
+        AVClosure(p, b, e) => false,
+    }
+}
+
+fn match_all(subs: Dyn, fields: Dyn, i: i64, env: Dyn) -> Bool {
+    if i < len(subs) {
+        if match_pat(get(subs, i), get(fields, i), env) { match_all(subs, fields, i + 1, env) } else { false }
+    } else { true }
+}
+
+// The host-edge builtins — kept apart from eval_builtin so the pure-data builtin path
+// stays natively compiled; only these tiny functions trampoline to the host. `read_file`
+// ingests REAL .ax source from disk (run_file → true self-application). `native_run_program`
+// is the CODEGEN SURFACE (artex-bj6.4): instead of tree-walking an inner program, the
+// interpreter hands its source to the host scalar compiler and runs it as NATIVE code — the
+// meta-circular JIT, climbing the gradient inside the tower (the boundary a future
+// artex-native MLIR binding would cross).
+fn is_io(f: Str) -> Bool {
+    f == "read_file" || f == "native_run_program" || f == "vm_run_program" || f == "print"
+    || f == "write_file" || f == "system" || f == "getenv"
+    || f == "dlopen" || f == "dlsym" || f == "call3" || f == "call6"
+}
+// a call3/call6 VALUE argument from the interpreter tier: an int's payload, or a Str's CELL (the
+// shared value model). Lets the meta-tower pass strings into JIT'd code; a Str RESULT cannot be
+// tower-marshaled (eval_io cannot know the callee's return type), so tower tests return ints —
+// the compiled tier (demos/jit_tier_demo.ax) covers Str returns.
+fn eio_arg(argv: Dyn, i: i64) -> Dyn {
+    if i < len(argv) { match get(argv, i) { AVStr(s) => jd_dyn(s), _ => jd_dyn(as_i(get(argv, i))) } } else { jd_dyn(0) }
+}
+fn eval_io(f: Str, argv: Dyn) -> AV {
+    // `print`: render the value with av_show (the AV analogue of the compiled tier's ax_display) and
+    // write it out. Without this the interpreter falls through to the user-fn path and dereferences a
+    // missing ftable entry — a segfault (artex-cfbs); it left every FAILING `axc test` check crashing
+    // instead of printing its label, since tests/prelude.ax only calls print on failure.
+    if f == "print" { AVStr(print(av_show(get(argv, 0)))) }
+    else if f == "read_file" { AVStr(read_file(str_of(get(argv, 0)))) }
+    // the driver-IO edge (artex-wk0.11): write_file/system/getenv so the interpreter tier can run
+    // the JIT library (jit.ax emits + shells clang) and any other driver-shaped .ax; each call runs
+    // NATIVE (this fn is compiled), the interpreter only marshals AV <-> value.
+    else if f == "write_file" { AVInt(write_file(str_of(get(argv, 0)), str_of(get(argv, 1)))) }
+    else if f == "system" { AVInt(system(str_of(get(argv, 0)))) }
+    else if f == "getenv" { AVStr(getenv(str_of(get(argv, 0)))) }
+    // the JIT floor (ADR-0100): raw handles/addresses ride as opaque AVInt payloads — the same
+    // representation round-trip the compiled tier uses (raw in, raw back out into dlsym/call3).
+    else if f == "dlopen" { AVInt(dlopen(str_of(get(argv, 0)))) }
+    else if f == "dlsym" { AVInt(dlsym(as_i(get(argv, 0)), str_of(get(argv, 1)))) }
+    else if f == "call3" { AVInt(call3(as_i(get(argv, 0)), eio_arg(argv, 1), eio_arg(argv, 2), eio_arg(argv, 3))) }
+    else if f == "call6" { AVInt(call6(as_i(get(argv, 0)), eio_arg(argv, 1), eio_arg(argv, 2), eio_arg(argv, 3), eio_arg(argv, 4), eio_arg(argv, 5), eio_arg(argv, 6))) }
+    else if f == "native_run_program" { AVInt(native_run_program(str_of(get(argv, 0)))) }
+    else { AVInt(vm_run_program(str_of(get(argv, 0)))) }
+}
+
+// ─── the ADAPTIVE JIT TIER (ADR-0100 rung 3 / ADR-0022 transplant, artex-wk0.6) ──────────────────
+// Opt-in (AX_JIT=1, or run_program_jit): the interpreter profiles user-fn calls; when any fn
+// crosses the warmup threshold it JIT-compiles the WHOLE unit once (the coarse tier — jit.ax's
+// content-addressed cache makes repeats free) and installs the native address of every fn that
+// classifies SCALAR (pure int arithmetic/control/calls-within-the-set) with arity ≤ 3 (call3's
+// shape). Later calls to installed fns run native — including their internal recursion, which
+// never re-enters the interpreter. Ints-only marshaling (as_i/AVInt is exact); a call whose args
+// aren't all ints falls back to interpretation. Monotone: no deopt, installs never retract.
+
+// the SCALAR classifier: pure arithmetic/comparison/control over bound names, plus calls to
+// plain unit fns (validated against the candidate set by the prune pass below). Anything that
+// touches data shapes, effects, closures, or unbound names is out.
+fn js_call_ok(f: Str, ft: Dyn) -> Bool {
+    has(ft, f) && has(ft, concat("@op:", f)) == 0 && substr(f, 0, 1) != "$" && substr(f, 0, 1) != "@"
+}
+// pure string/int builtins a JIT'd body may use (wk0.12 widening): no allocation escapes the
+// shared value model, both tiers agree on semantics. Anything list/map-shaped stays out — the
+// row-type gate (params/ret in {i64, Bool, Str}) keeps non-marshalable values from entering.
+fn js_pure_builtin(f: Str) -> Bool {
+    f == "concat" || f == "substr" || f == "len" || f == "char_at" || f == "ord" || f == "chr"
+    || f == "int_to_str" || f == "str_to_int"
+}
+fn js_args(args: Dyn, ft: Dyn, bound: Dyn, calls: Dyn, i: i64) -> Bool {
+    if i < len(args) { if js_expr(get(args, i), ft, bound, calls) { js_args(args, ft, bound, calls, i + 1) } else { false } } else { true }
+}
+fn js2(a: AE, b: AE, ft: Dyn, bound: Dyn, calls: Dyn) -> Bool {
+    if js_expr(a, ft, bound, calls) { js_expr(b, ft, bound, calls) } else { false }
+}
+fn js_expr(e: AE, ft: Dyn, bound: Dyn, calls: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AVar(x, sp) => has(bound, x),
+        AAdd(a, b) => js2(a, b, ft, bound, calls),
+        ASub(a, b) => js2(a, b, ft, bound, calls),
+        AMul(a, b) => js2(a, b, ft, bound, calls),
+        ADiv(a, b) => js2(a, b, ft, bound, calls),
+        AMod(a, b) => js2(a, b, ft, bound, calls),
+        ALt(a, b) => js2(a, b, ft, bound, calls),
+        AGt(a, b) => js2(a, b, ft, bound, calls),
+        ALe(a, b) => js2(a, b, ft, bound, calls),
+        AGe(a, b) => js2(a, b, ft, bound, calls),
+        AEq(a, b) => js2(a, b, ft, bound, calls),
+        ANe(a, b) => js2(a, b, ft, bound, calls),
+        AAnd(a, b) => js2(a, b, ft, bound, calls),
+        AOr(a, b) => js2(a, b, ft, bound, calls),
+        ALet(x, v, b) => if js_expr(v, ft, bound, calls) { let u = insert(bound, x, 1)  js_expr(b, ft, bound, calls) } else { false },
+        AIf(c, t, e2) => if js_expr(c, ft, bound, calls) { js2(t, e2, ft, bound, calls) } else { false },
+        ACall(f2, args, sp) => if js_pure_builtin(f2) { js_args(args, ft, bound, calls, 0) } else if js_call_ok(f2, ft) { let u = insert(calls, f2, 1)  js_args(args, ft, bound, calls, 0) } else { false },
+        ACtor(t, a, sp) => false,
+        AMatch(s, arms) => false,
+        AStr(s, sp) => true,
+        AField(b, fl) => false,
+        AWith(h, b) => false,
+        ALam(p, b) => false,
+        ATry(b, m, h) => false,
+        AWithCap(c, h, b) => false,
+        APerform(cx, o, ar) => false,
+    }
+}
+// candidates: every locally-scalar fn row, mapped to its callee set.
+// the marshalable types at the call3/call6 boundary: ints/bools are exact via as_i/AVInt; a Str
+// crosses as its cell pointer (the shared value model — AVStr's payload IS an rt Str). Dyn and
+// data shapes stay interpreted.
+fn jt_int_ty(t: Str) -> Bool { t == "i64" || t == "Bool" }
+fn jt_ok_ty(t: Str) -> Bool { jt_int_ty(t) || t == "Str" }
+fn jt_ptypes_ok(pts: Dyn, i: i64) -> Bool {
+    if i < len(pts) { if jt_ok_ty(get(pts, i)) { jt_ptypes_ok(pts, i + 1) } else { false } } else { true }
+}
+fn jt_row_ok(row: Dyn) -> Bool { jt_ptypes_ok(get(row, 4), 0) && jt_ok_ty(get(row, 5)) }
+fn jit_cand_go(ft: Dyn, ks: Dyn, i: i64, cands: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { jit_cand_go(ft, ks, i + 1, cands) }
+        else {
+            let row = get(ft, k)
+            let bound = dict()
+            rs_names(get(row, 0), 0, bound)
+            let calls = dict()
+            let u = if jt_row_ok(row) && js_expr(get(row, 1), ft, bound, calls) { insert(cands, k, calls) } else { cands }
+            jit_cand_go(ft, ks, i + 1, cands)
+        }
+    } else { cands }
+}
+// prune to the closed set: keep only fns whose callees are all candidates too (fixpoint —
+// mutual recursion inside the set survives; a call out of the set disqualifies transitively).
+fn jit_callees_in(cs: Dyn, cands: Dyn, i: i64) -> Bool {
+    if i < len(cs) { if has(cands, get(cs, i)) { jit_callees_in(cs, cands, i + 1) } else { false } } else { true }
+}
+fn jit_prune_once(cands: Dyn, ks: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if jit_callees_in(keys(get(cands, k)), cands, 0) { insert(out, k, get(cands, k)) } else { out }
+        jit_prune_once(cands, ks, i + 1, out)
+    } else { out }
+}
+fn jit_prune(cands: Dyn) -> Dyn {
+    let nxt = jit_prune_once(cands, keys(cands), 0, dict())
+    if len(keys(nxt)) == len(keys(cands)) { nxt } else { jit_prune(nxt) }
+}
+fn jit_scalar_set(ft: Dyn) -> Dyn { keys(jit_prune(jit_cand_go(ft, keys(ft), 0, dict()))) }
+
+// seed the tier state onto the ftable (mutating maps, so every eval_call sees updates).
+fn jit_seed(src: Str, ft: Dyn) -> i64 {
+    insert(ft, "$jit:src", src)
+    insert(ft, "$jit:cnt", dict())
+    insert(ft, "$jit:addr", dict())
+    0
+}
+fn jit_env_on() -> Bool { getenv("AX_JIT") == "1" }
+fn jit_warmup() -> i64 { 8 }
+fn jd_bump(ft: Dyn, f: Str) -> i64 {
+    let m = get(ft, "$jit:cnt")
+    let c = if has(m, f) { get(m, f) + 1 } else { 1 }
+    insert(m, f, c)
+    c
+}
+// install: JIT the whole unit (cache-amortized), then record every scalar fn's address (arity ≤ 3).
+// A failed compile/lookup just leaves a fn uninstalled — interpretation remains the fallback.
+fn jit_install_go(ft: Dyn, src: Str, scal: Dyn, i: i64) -> i64 {
+    if i < len(scal) {
+        let f = get(scal, i)
+        let ar = len(get(get(ft, f), 0))
+        let a = if ar < 7 { jit_compile(src, f) } else { 0 }
+        let u = if a == 0 { ft } else { insert(get(ft, "$jit:addr"), f, a) }
+        jit_install_go(ft, src, scal, i + 1)
+    } else { 0 }
+}
+fn jit_install(ft: Dyn) -> i64 {
+    insert(ft, "$jit:done", 1)
+    jit_install_go(ft, get(ft, "$jit:src"), jit_scalar_set(ft), 0)
+}
+// dispatch: an installed fn with all-int args runs native via call3 (missing args pad with 0 —
+// the callee reads only its own arity); otherwise interpret, counting toward the one-shot install.
+fn jd_type_ok(v: AV, ty: Str) -> Bool {
+    match v {
+        AVInt(n) => jt_int_ty(ty),
+        AVStr(s) => ty == "Str",
+        AVList(l) => false,
+        AVMap(m) => false,
+        AVClosure(p, b, e) => false,
+        AVData(t, fs) => false,
+    }
+}
+fn jd_args_ok(argv: Dyn, pts: Dyn, i: i64) -> Bool {
+    if len(argv) == len(pts) {
+        if i < len(argv) { if jd_type_ok(get(argv, i), get(pts, i)) { jd_args_ok(argv, pts, i + 1) } else { false } } else { true }
+    } else { false }
+}
+// the value at the boundary: an int's payload (as_i), or a Str's CELL (str_of — the shared value
+// model means the cell IS the compiled-tier value). jd_dyn erases the static type so both branches
+// of the type dispatch agree (a match/if mixing i64 and Str arms is ill-typed even at ret Dyn).
+fn jd_dyn(x: Dyn) -> Dyn { x }
+fn jd_arg(argv: Dyn, pts: Dyn, i: i64) -> Dyn {
+    if i < len(argv) {
+        if get(pts, i) == "Str" { jd_dyn(str_of(get(argv, i))) } else { jd_dyn(as_i(get(argv, i))) }
+    } else { jd_dyn(0) }
+}
+fn jd_wrap_s(r: Dyn) -> AV { AVStr(r) }
+fn jd_wrap_i(r: Dyn) -> AV { AVInt(r) }
+fn jd_wrap(r: Dyn, rt: Str) -> AV { if rt == "Str" { jd_wrap_s(r) } else { jd_wrap_i(r) } }
+fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    let addrs = get(ftable, "$jit:addr")
+    if has(addrs, f) {
+        let row = get(ftable, f)
+        let pts = get(row, 4)
+        if jd_args_ok(argv, pts, 0) {
+            jd_wrap(call6(get(addrs, f), jd_arg(argv, pts, 0), jd_arg(argv, pts, 1), jd_arg(argv, pts, 2), jd_arg(argv, pts, 3), jd_arg(argv, pts, 4), jd_arg(argv, pts, 5)), get(row, 5))
+        }
+        else { eval_user(f, argv, env, ftable) }
+    } else {
+        let c = if has(ftable, "$jit:done") { 0 } else { jd_bump(ftable, f) }
+        let ins = if c == jit_warmup() { jit_install(ftable) } else { 0 }
+        eval_user(f, argv, env, ftable)
+    }
+}
+
+// a call: a builtin, an IO op, `resume` (tail resumption), an EFFECT OPERATION (performed
+// against the dynamically-scoped handler stack), or a user function. A user call seeds the
+// callee's fresh env with the caller's handler stack ("$h"), so handlers are dynamically
+// scoped across calls — `with H { foo() }` handles a perform inside `foo` (effects slice).
+// the tree-walk of a user fn: bind params in a fresh env seeded with the caller's handler stack.
+fn eval_user(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    let fdef = get(ftable, f)
+    eval_tce(f, get(fdef, 0), get(fdef, 1), get(fdef, 1), bind_params(get(fdef, 0), argv, 0, seed_hstack(env, get_h(env))), ftable)
+}
+
+// ─── SELF-TAIL-CALL frame reuse (ADR-0116 feasibility gate 2) ────────────────────────────────
+// eval had no TCE: a 1M-iteration self-tail-recursive fn — exactly the shape the loop hoist
+// synthesizes — nested eval→eval_call→eval_user→eval a million deep (segfault at the default
+// stack; ~14 GB RSS under `ulimit -s unlimited`). eval_tce walks a fn body's TAIL positions
+// (let chain / if arms / match arms) itself, and when the tail is a DIRECT SELF-CALL it rebinds
+// the params and re-walks the ORIGINAL body `body0` — a direct self-tail-call in eval_tce that
+// the native tier's TCE (ADR-0038) turns into a loop: O(1) interpreter stack across iterations.
+// Everything else falls back to `eval` unchanged (letrec-lambda lets, try/with frames, ...),
+// so per-iteration work still uses bounded ordinary recursion — semantics are eval's exactly.
+fn eval_tce(f: Str, params: Dyn, body0: AE, e: AE, env: Dyn, ftable: Dyn) -> AV {
+    match e {
+        ALet(x, v, body) =>
+        if is_lam(v) { eval(e, env, ftable) }   // a lambda-let may open a letrec group — eval owns that
+        else {
+            let vt = eval(v, env, ftable)
+            if is_signal(vt) { vt } else { eval_tce(f, params, body0, body, insert(dict_copy(env), x, vt), ftable) }
+        },
+        AIf(c, t, el) => {
+            let vc = eval(c, env, ftable)
+            if is_signal(vc) { vc }
+            else if as_i(vc) == 0 { eval_tce(f, params, body0, el, env, ftable) }
+            else { eval_tce(f, params, body0, t, env, ftable) }
+        },
+        AMatch(scrut, arms) => {
+            let sv = eval(scrut, env, ftable)
+            if is_signal(sv) { sv } else { tce_arm(f, params, body0, sv, arms, 0, env, ftable) }
+        },
+        ACall(g, args, sp) =>
+        // the self-call shape, mirroring eval_call's dispatch order: not resume, not a local
+        // closure, not a builtin/io/effect op — a plain user call back into this same fn.
+        // (nested ifs, not one mixed && chain — the eval_call dispatch note applies here too.)
+        if tce_selfcall(f, g, env, ftable) {
+            let argv = eval_args(args, env, ftable, 0, list())
+            let ab = arg_abort(argv, 0)
+            if is_signal(ab) { ab }
+            else { eval_tce(f, params, body0, body0, bind_params(params, argv, 0, seed_hstack(env, get_h(env))), ftable) }
+        } else { eval(e, env, ftable) },
+        _ => eval(e, env, ftable),
+    }
+}
+// is the call `g` (in fn `f`'s tail) a plain user self-call? Mirrors eval_call's dispatch
+// order as nested ifs (a resume, local closure, builtin, io op, or effect op is NOT ours).
+fn tce_selfcall(f: Str, g: Str, env: Dyn, ftable: Dyn) -> Bool {
+    if streq(g, f) == 0 { false }
+    else if streq(g, "resume") > 0 { false }
+    else if is_local_closure(env, g) { false }
+    else if is_builtin(g) { false }
+    else if is_io(g) { false }
+    else if has(ftable, concat("@op:", g)) { false }
+    else { has(ftable, g) }
+}
+
+// try_arm's mirror with the arm BODY in tail position (guards/patterns evaluate as usual).
+fn tce_arm(f: Str, params: Dyn, body0: AE, v: AV, arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(pat, guards, body) => {
+                let benv = dict_copy(env)
+                if match_pat(pat, v, benv) {
+                    if guard_ok(guards, benv, ftable) { eval_tce(f, params, body0, body, benv, ftable) }
+                    else { tce_arm(f, params, body0, v, arms, i + 1, env, ftable) }
+                } else { tce_arm(f, params, body0, v, arms, i + 1, env, ftable) }
+            }
+        }
+    } else { AVInt(0) }
+}
+
+fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    // `resume(e)`: a multi-shot clause (it carries "$kont"=[frame_id, slot]) records e at its slot
+    // and RE-EXECUTES the delimited body (ADR-0045, positional trail); a one-shot clause has no
+    // "$kont", so resume is the identity substitution (resume(e) = e — the performed op's value).
+    if f == "resume" {
+        let v = eval(get(args, 0), env, ftable)
+        if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(as_i(get(k, 0)), as_i(get(k, 1)), v, env, ftable) } else { v }
+    }
+    else {
+        let argv = eval_args(args, env, ftable, 0, list())
+        let ab = arg_abort(argv, 0)                                              // a mult-0 abort or multi-shot capture in an argument propagates
+        if is_signal(ab) { ab }
+        else if is_local_closure(env, f) { apply_local(get(env, f), argv, ftable) }   // a local closure
+        else if is_builtin(f) { eval_builtin(f, argv) }
+        else if is_io(f) { eval_io(f, argv) }
+        else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
+        else if has(ftable, f) {
+            // the JIT tier (ADR-0100 rung 3): when seeded, installed fns run native; others count
+            // toward the one-shot coarse install. Unseeded (the default), straight to the tree walk.
+            if has(ftable, "$jit:addr") { jit_dispatch(f, argv, env, ftable) }
+            else { eval_user(f, argv, env, ftable) }
+        } else {
+            // an unknown name would deref a missing ftable row — a SEGFAULT (the artex-cfbs class;
+            // `tag()` reaching the interpreter from jit.ax was the third hit). Name it and yield 0:
+            // the caller's checks fail loudly with the message on record instead of the process dying.
+            print("error: interpreter: unknown fn `${f}` (not a builtin, io op, effect op, or unit fn)")
+            AVInt(0)
+        }
+    }
+}
+
+// the first unwinding SIGNAL ($abort or multi-shot $mcap) among the evaluated arguments (or
+// a non-signal placeholder) — so a perform in an argument position propagates outward.
+fn arg_abort(argv: Dyn, i: i64) -> AV {
+    if i < len(argv) { if is_signal(get(argv, i)) { get(argv, i) } else { arg_abort(argv, i + 1) } } else { AVInt(0) }
+}
+
+// apply a value bound to a local name: a closure runs its body in its captured env extended
+// with the args (first-class functions); any other value isn't callable -> 0.
+fn is_closure(v: AV) -> Bool {
+    match v { AVClosure(p, b, e) => true, AVInt(n) => false, AVStr(s) => false, AVData(t, fs) => false, AVList(l) => false, AVMap(m) => false }
+}
+
+// is `f` a local name bound to a closure? (nested, to keep eval_call's dispatch free of a
+// mixed-type `&&` that the scalar codegen can't lower).
+fn is_local_closure(env: Dyn, f: Str) -> Bool {
+    if has(env, f) { is_closure(get(env, f)) } else { false }
+}
+
+// a closure's 3rd field bundles [outer_env, group] (ADR-0049) to stay within ≤3 payload fields.
+fn clos_pack(env: Dyn, grp: Dyn) -> Dyn { push(push(list(), env), grp) }
+fn clos_env(eg: Dyn) -> Dyn { get(eg, 0) }
+fn clos_grp(eg: Dyn) -> Dyn { get(eg, 1) }
+
+fn apply_local(c: AV, argv: Dyn, ftable: Dyn) -> AV {
+    match c {
+        // bind the recursive GROUP (ADR-0049) into the captured outer env so self/sibling
+        // references resolve, then bind the args. group=[] (an ordinary closure) reconstructs
+        // nothing -> identical to a plain captured-env application.
+        AVClosure(params, body, eg) =>
+        eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, dict_copy(clos_env(eg)))), ftable),
+        AVInt(n) => AVInt(0), AVStr(s) => AVInt(0), AVData(t, fs) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0),
+    }
+}
+
+// bind each member of a letrec group as a closure carrying the SAME outer env `cenv` and group —
+// so a sibling, when later applied, reconstructs the group again (defunctionalized letrec; the
+// recipe holds ASTs, never closure values, so there is no cycle). A member is [name, params, body].
+fn bind_group(group: Dyn, cenv: Dyn, i: i64, env: Dyn) -> Dyn {
+    if i < len(group) {
+        let m = get(group, i)
+        let e2 = insert(env, get(m, 0), AVClosure(get(m, 1), get(m, 2), clos_pack(cenv, group)))
+        bind_group(group, cenv, i + 1, e2)
+    } else { env }
+}
+
+// ─── effects (tail-resumptive slice): a handler stack carried in the env under "$h" ──────
+
+fn get_h(env: Dyn) -> Dyn { if has(env, "$h") { get(env, "$h") } else { list() } }
+fn with_handler(env: Dyn, h: Str) -> Dyn { insert(dict_copy(env), "$h", push(get_h(env), h)) }
+fn clausekey(h: Str, op: Str) -> Str { "@h:${h}:${op}" }
+
+// ─── multi-shot delimited control (ADR-0045): POSITIONAL decision-trail replay ────────────────────
+// The self-hosted mirror of runtime.rs's positional-trail strategy (artex-zm9.1/4g7r), replacing the
+// old single-slot re-evaluation (which keyed the injection by op NAME, so every perform site of one
+// op saw the SAME value — silently collapsing multi-site programs). A `with H { body }` frame carries
+// a mutable TRAIL — a shared map handle ("n"=length, "c"=replay cursor, "<i>"=the value decided at
+// slot i). A perform of a multi-shot op consults the frame's trail: cursor < length REPLAYS the
+// recorded value (advancing the cursor, no handler re-entry — this is what lets MULTIPLE perform
+// sites coexist); at the frontier (cursor == length) it runs the clause with "$kont"=[frame_id, slot]
+// so `resume(v)` records v at that slot and re-executes the body from the top. Sound because maps are
+// mutable shared handles (insert mutates in place) and dict_copy is shallow (the trail handle is
+// shared across every re-execution). Note: like the mult-0 abort, a perform in a raw ARITHMETIC
+// operand isn't propagated — performs ride let/call/match positions (the common PPL/search shape).
+fn framekey(id: i64) -> Str { concat("$f:", int_to_str(id)) }
+fn tskey(id: i64) -> Str { concat("$ts:", int_to_str(id)) }
+fn mk_frame(body: AE, henv: Dyn) -> Dyn { push(push(list(), body), henv) }
+fn is_multishot(op: Str, ftable: Dyn) -> Bool { if has(ftable, concat("@m:", op)) { true } else { false } }
+
+// ─── threading the multi-shot trail across CALLS (ADR-0084; was artex-puxf.2) ──────────────────────
+// perform_ms/perform_capture read the frame's trail ("$ts:<id>") and frame ("$f:<id>") FROM THE ENV.
+// A user call (and a clause) seeds a fresh callee env with only the handler stack ("$h"), dropping the
+// trails — so a multi-shot perform INSIDE a called fn read a missing "$ts:<id>" and failed. Carry every
+// active "$ts:*"/"$f:*" binding into the callee env alongside "$h": the interpreter analog of threading
+// the native `$ms` frame across a call (ADR-0081). The trail is a shared mutable handle, so the callee's
+// performs mutate the SAME cursor/decisions — exactly the cross-region sharing the replay needs.
+fn is_eff_key(k: Str) -> Bool { if substr(k, 0, 4) == "$ts:" { true } else { substr(k, 0, 3) == "$f:" } }
+fn carry_ts(ks: Dyn, i: i64, env: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  if is_eff_key(k) { carry_ts(ks, i + 1, env, insert(acc, k, get(env, k))) } else { carry_ts(ks, i + 1, env, acc) } } else { acc }
+}
+// a fresh callee env = {"$h": hstack} + every active "$ts:*"/"$f:*" carried from `env`.
+fn seed_hstack(env: Dyn, hstack: Dyn) -> Dyn { carry_ts(keys(env), 0, env, insert(dict(), "$h", hstack)) }
+
+// the frame's mutable trail cell: "n"=length, "c"=replay cursor, "<i>"=slot i's decided value.
+fn ts_new() -> Dyn { insert(insert(dict(), "n", 0), "c", 0) }
+fn ts_len(ts: Dyn) -> i64 { get(ts, "n") }
+fn ts_cur(ts: Dyn) -> i64 { get(ts, "c") }
+fn ts_val(ts: Dyn, i: i64) -> AV { get(ts, int_to_str(i)) }
+fn ts_advance(ts: Dyn) -> Dyn { insert(ts, "c", get(ts, "c") + 1) }
+fn ts_truncate(ts: Dyn, slot: i64) -> Dyn { insert(ts, "n", slot) }
+// record `v` at `slot` (dropping deeper decisions), then reset the cursor for a fresh full replay.
+fn ts_record(ts: Dyn, slot: i64, v: AV) -> Dyn { insert(insert(insert(ts, int_to_str(slot), v), "n", slot + 1), "c", 0) }
+
+fn eval_with(h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
+    let id = len(get_h(env))                            // frame id = install depth = H's stack index
+    let henv = with_handler(env, h)                     // body env: H pushed on $h
+    let ts = ts_new()                                   // this frame's shared, mutable decision trail
+    let snap = insert(dict_copy(henv), tskey(id), ts)    // re-exec snapshot: handler stack + the trail
+    let frame = mk_frame(body, snap)                    // [body, snapshot]
+    insert(snap, framekey(id), frame)        // snap carries the frame too, so a frontier
+    // perform DURING a re-execution can find it
+    // (mutates the shared snap handle; the cycle is
+    // fine — dict_copy is shallow, no deep traversal).
+    let benv = insert(insert(henv, framekey(id), frame), tskey(id), ts)   // body sees the frame + trail
+    let r = eval(body, benv, ftable)
+    if is_mcap(r) { if mcap_id(r) == id { mcap_val(r) } else { r } } else { r }
+}
+
+// perform `op(argv)`: walk the handler stack from the top. The nearest entry that handles op's
+// effect wins: a `try` frame for op's effect ABORTS (mult-0) — an AVData("$abort", ..) signal that
+// unwinds to the try; a `with H` handler RESUMES tail (mult-1) or, for a multi-shot op, consults the
+// frame's decision trail (replay vs frontier — perform_ms).
+pub fn perform(op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    let stack = get_h(env)
+    perform_walk(op, argv, stack, len(stack) - 1, env, ftable)
+}
+
+fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
+    if i >= 0 {
+        let entry = get(stack, i)
+        if is_try_entry(entry) {
+            // a `try` for op's effect aborts to it; otherwise keep walking outward.
+            if try_effect(entry) == op_effect(op, ftable) { AVData("$abort", push(push(list(), AVInt(try_id(entry))), arg0(argv))) }
+            else { perform_walk(op, argv, stack, i - 1, env, ftable) }
+        } else if has(ftable, clausekey(entry, op)) {
+            let clause = get(ftable, clausekey(entry, op))
+            if is_multishot(op, ftable) { perform_ms(op, clause, argv, i, env, ftable) }
+            else { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_hstack(env, take_n(stack, i, 0, list()))), ftable) }
+        } else { perform_walk(op, argv, stack, i - 1, env, ftable) }
+    } else { AVInt(0) }   // unhandled
+}
+
+// a multi-shot perform reaching frame `id`: REPLAY the recorded decision if the cursor sits within
+// the trail (control is retracing an already-decided prefix — hand back the value, step the cursor,
+// no handler re-entry), else open a fresh FRONTIER.
+fn perform_ms(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: Dyn) -> AV {
+    let ts = get(env, tskey(id))
+    if ts_cur(ts) < ts_len(ts) { let v = ts_val(ts, ts_cur(ts))  let adv = ts_advance(ts)  v }
+    else { perform_capture(op, clause, argv, id, env, ftable) }
+}
+
+// the FRONTIER (ADR-0045): the first not-yet-decided perform. Run the clause with "$kont"=[id, slot]
+// so its `resume` records at this slot and re-executes the body; when the clause returns (all its
+// resumes done), truncate the trail back to this decision and unwind the clause value as $mcap(id)
+// to the installing with-frame — the continuation is consumed, so it is the region's value.
+fn perform_capture(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: Dyn) -> AV {
+    let frame = get(env, framekey(id))                                  // [body, snapshot]
+    let ts = get(env, tskey(id))
+    let slot = ts_cur(ts)
+    let below = take_n(get_h(env), id, 0, list())                       // outer handler stack (clause's own performs)
+    let base = insert(bind_params(get(clause, 0), argv, 0, seed_hstack(env, below)), framekey(id), frame)
+    let cenv = insert(insert(base, tskey(id), ts), "$kont", push(push(list(), AVInt(id)), AVInt(slot)))
+    let value = eval(get(clause, 1), cenv, ftable)
+    ts_truncate(ts, slot)
+    AVData("$mcap", push(push(list(), AVInt(id)), value))
+}
+
+// resume(v) inside a multi-shot clause (env carries "$kont"=[frame_id, slot]): record v at the
+// perform's slot and RE-EXECUTE the delimited body from the top — the trail replays the decided
+// prefix positionally to the next undecided perform. A DEEPER frontier for this same frame unwinds
+// $mcap(frame_id): caught here, its value is this resume's result (that inner region IS this resume's
+// continuation), letting the outer clause keep combining across multiple perform sites.
+fn resume_ms(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
+    let frame = get(env, framekey(frame_id))
+    let ts = get(env, tskey(frame_id))
+    ts_record(ts, slot, v)
+    let r = eval(get(frame, 0), get(frame, 1), ftable)                  // re-exec body in its snapshot
+    if is_mcap(r) { if mcap_id(r) == frame_id { mcap_val(r) } else { r } } else { r }
+}
+
+// a DIRECTED perform `c.op(argv)`: run the clause of the specific handler that `c` carries
+// (tail-resume), regardless of the handler stack. `c` is the Capability value $cap(H).
+fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    let ab = arg_abort(argv, 0)
+    if is_signal(ab) { ab }
+    else {
+        let h = cap_handler(cap)
+        if has(ftable, clausekey(h, op)) {
+            let clause = get(ftable, clausekey(h, op))
+            eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_hstack(env, get_h(env))), ftable)
+        } else {
+            // a directed perform's receiver must CARRY the op's handler; a non-capability
+            // value (or a handler with no clause for `op`) used to fall through to a SILENT
+            // 0 — wrong answers, artex-vkj8. Name it loudly (the unknown-fn precedent): the
+            // caller's checks fail with the message on record instead of a plausible value.
+            let what = if len(h) == 0 { "a non-capability receiver" } else { "handler `${h}` (no clause for `${op}`)" }
+            print("error: interpreter: directed perform `.${op}(..)` on ${what} — the receiver must be a capability bound by `with c = H { .. }`")
+            AVInt(0)
+        }
+    }
+}
+
+// the handler name carried by a Capability value $cap(H).
+fn cap_handler(cap: AV) -> Str {
+    match cap { AVData(t, fs) => str_of(get(fs, 0)), AVInt(n) => "", AVStr(s) => "", AVList(l) => "", AVMap(m) => "", AVClosure(p, b, e) => "" }
+}
+
+// op's declaring effect (recorded by parse.ax's effect scan under "@op:op").
+fn op_effect(op: Str, ftable: Dyn) -> Str { if has(ftable, concat("@op:", op)) { get(ftable, concat("@op:", op)) } else { "" } }
+pub fn arg0(argv: Dyn) -> AV { if len(argv) > 0 { get(argv, 0) } else { AVInt(0) } }
+
+fn take_n(l: Dyn, upto: i64, i: i64, out: Dyn) -> Dyn {
+    if i < upto { take_n(l, upto, i + 1, push(out, get(l, i))) } else { out }
+}
+
+// ─── mult-0 abort: the unwind signal is the data value $abort(frame-id, value) ──────────
+
+fn is_abort(v: AV) -> Bool {
+    match v { AVData(t, fs) => t == "$abort", AVInt(n) => false, AVStr(s) => false, AVList(l) => false, AVMap(m) => false, AVClosure(p, b, e) => false }
+}
+
+// the multi-shot capture-unwind signal $mcap(frame-id, value): a capturing perform raises it
+// so the installing with-frame (eval_with) returns the clause's value (ADR-0045).
+fn is_mcap(v: AV) -> Bool {
+    match v { AVData(t, fs) => t == "$mcap", AVInt(n) => false, AVStr(s) => false, AVList(l) => false, AVMap(m) => false, AVClosure(p, b, e) => false }
+}
+fn mcap_id(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), AVInt(n) => 0, AVStr(s) => 0, AVList(l) => 0, AVMap(m) => 0, AVClosure(p, b, e) => 0 } }
+fn mcap_val(v: AV) -> AV { match v { AVData(t, fs) => get(fs, 1), AVInt(n) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) } }
+
+// an unwinding control signal — a mult-0 $abort OR a multi-shot $mcap — propagates through
+// sub-positions (let value, call/ctor arg, match scrutinee, field base) until its frame.
+fn is_signal(v: AV) -> Bool { is_abort(v) || is_mcap(v) }
+fn abort_id(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), AVInt(n) => 0, AVStr(s) => 0, AVList(l) => 0, AVMap(m) => 0, AVClosure(p, b, e) => 0 } }
+fn abort_val(v: AV) -> AV { match v { AVData(t, fs) => get(fs, 1), AVInt(n) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) } }
+
+// a `try` handler-stack entry encodes its effect + frame id as a string "$t:<effect>:<id>".
+// (substr(s, start, LENGTH) — the third arg is a char COUNT, clamped to the remainder.)
+fn try_entry(eff: Str, id: i64) -> Str { "$t:${eff}:${int_to_str(id)}" }
+fn is_try_entry(e: Str) -> Bool { substr(e, 0, 3) == "$t:" }
+fn find_colon(s: Str, i: i64) -> i64 { if i < len(s) { if char_at(s, i) == ":" { i } else { find_colon(s, i + 1) } } else { len(s) } }
+fn try_effect(e: Str) -> Str { substr(e, 3, find_colon(e, 3) - 3) }                       // chars [3 .. colon)
+fn try_id(e: Str) -> i64 { str_to_int(substr(e, find_colon(e, 3) + 1, len(e) - find_colon(e, 3) - 1)) }
+
+// `try { body } handle E(binder) => hbody`: install a try frame, run body; if it unwinds an
+// abort targeting THIS frame, run the handler with `binder` = the aborted value; else pass through.
+fn eval_try(body: AE, eff: Str, binder: Str, hbody: AE, env: Dyn, ftable: Dyn) -> AV {
+    let id = len(get_h(env))   // a fresh frame id: the install-time stack depth (unique per active frame)
+    let r = eval(body, insert(dict_copy(env), "$h", push(get_h(env), try_entry(eff, id))), ftable)
+    if is_abort(r) {
+        if abort_id(r) == id { eval(hbody, insert(dict_copy(env), binder, abort_val(r)), ftable) } else { r }
+    } else { r }
+}
+
+fn eval_args(args: Dyn, env: Dyn, ftable: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(args) { eval_args(args, env, ftable, i + 1, push(out, eval(get(args, i), env, ftable))) }
+    else { out }
+}
+
+fn bind_params(names: Dyn, argv: Dyn, i: i64, env: Dyn) -> Dyn {
+    if i < len(names) { bind_params(names, argv, i + 1, insert(env, get(names, i), get(argv, i))) }
+    else { env }
+}
+
+// evaluate a bare block expression (no function definitions).
+fn interp(src: Str) -> i64 {
+    as_i(eval(parse(lex(src)), dict(), dict()))
+}
+
+// parse a whole program of `fn`/`enum` definitions and evaluate the named `entry` to its AV.
+// `jit_on` seeds the adaptive JIT tier (ADR-0100 rung 3) onto the unit's ftable.
+fn run_unit_av_tier(src: Str, entry: Str, jit_on: Bool) -> AV {
+    let toks = read(lex(src))   // apply user-defined notation (artex-4xc.2); identity if none declared
+    let n = len(toks)
+    let ftable = dict()
+    parse_defs(toks, 0, n, ftable)
+    elaborate_run(ftable, macros_of(ftable, list()))   // macros (guarded) + elementwise arrays (artex-4v3h/ypp.4.2)
+    let js = if jit_on { jit_seed(src, ftable) } else { 0 }
+    eval(get(get(ftable, entry), 1), dict(), ftable)
+}
+pub fn run_unit_av(src: Str, entry: Str) -> AV { run_unit_av_tier(src, entry, jit_env_on()) }
+
+// the common case: evaluate `main()`.
+fn run_program_av(src: Str) -> AV { run_unit_av(src, "main") }
+
+// run main() and project the result: as an integer, or (for a Str-typed main) a string.
+pub fn run_program(src: Str) -> i64 { as_i(run_program_av(src)) }
+pub fn run_program_str(src: Str) -> Str { str_of(run_program_av(src)) }
+// run main() with the JIT tier FORCED on (the test seam — env-independent differential runs).
+pub fn run_program_jit(src: Str) -> i64 { as_i(run_unit_av_tier(src, "main", true)) }
+
+// ─── the `axc test` runner (artex-m24g): run `test_*` fns natively, no Rust ──────────────────────
+// Test convention: a `fn test_NAME() -> i64` returns 0 = PASS, else the count of failed checks (the
+// `chk`/`chk_i` helpers in tests/prelude.ax accumulate). The runner parses the resolved unit ONCE, then
+// evaluates each test_* fn's body in an empty env via the interpreter — the Artex analogue of the Rust
+// host's eval_fn harness that the self_hosted_* tests use, now driven by axc itself.
+fn tst_each(ks: Dyn, ft: Dyn, i: i64, pass: i64, fail: i64) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 5) == "test_" {
+            let r = as_i(eval(get(get(ft, k), 1), dict(), ft))
+            print(concat(if r == 0 { "  PASS " } else { "  FAIL " }, k))
+            if r == 0 { tst_each(ks, ft, i + 1, pass + 1, fail) } else { tst_each(ks, ft, i + 1, pass, fail + 1) }
+        } else { tst_each(ks, ft, i + 1, pass, fail) }
+    } else { push(push(list(), pass), fail) }
+}
+// parse the unit once, run every test_* fn, print a per-test line + summary; 0 iff all passed.
+pub fn run_tests(src: Str) -> i64 {
+    let toks = read(lex(src))
+    let ft = dict()
+    parse_defs(toks, 0, len(toks), ft)
+    elaborate_run(ft, macros_of(ft, list()))
+    let js = if jit_env_on() { jit_seed(src, ft) } else { 0 }   // AX_JIT=1 soaks the tier under axc test
+    let res = tst_each(keys(ft), ft, 0, 0, 0)
+    print("  ${int_to_str(get(res, 0))} passed, ${int_to_str(get(res, 1))} failed")
+    if get(res, 1) == 0 { 0 } else { 1 }
+}

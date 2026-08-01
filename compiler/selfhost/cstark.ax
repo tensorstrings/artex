@@ -1,0 +1,291 @@
+// selfhost/cstark.ax — the GENERAL circuit STARK for the native .ax proving system (epic
+// artex-3p7v, slice 11b = artex-3p7v.5; the artex-whz arithmetization ported onto our from-scratch
+// STARK). Proves knowledge of a witness satisfying an ARBITRARY constraint set over BabyBear —
+// the exit path for the last Rust cluster (ADR-0099 step 4).
+//
+// THE ENCODING (whz's single-row design, simplified by owning the STARK): one trace column per
+// circuit variable, witness in row 0 (wire consistency is automatic — a variable IS a column),
+// padding row(s) fill the power-of-two trace domain. The Rust arc needed periodic selector columns
+// and distinct-nonzero padding because winterfell's degree model demands exact transition-degree
+// matching; our FRI tests deg < bound, so each constraint P_i(vars) = 0 binds at row 0 as a
+// BOUNDARY QUOTIENT — the (X − 1) division IS the selector:
+//     Q_i(x) = P_i(T_1(x), …, T_m(x)) / (X − 1)
+// is a polynomial iff P_i(witness) = 0 (row 0 sits at x = ω⁰ = 1). Public outputs (var, val) ride
+// the same shape: (T_var(x) − val)/(X − 1). The α-combination G = Σ αᵢ·Qᵢ + Σ βₖ·Bₖ is one
+// codeword; its low-degree-ness (coset FRI, stark.ax) implies every constraint and every pinned
+// output. Trace binding: the row-major commitment (mtrace.ax) opens whole rows, so the verifier
+// recomputes G at each query point from authenticated column values and demands equality with FRI
+// layer 0 — the same binding stark.ax's square-chain verifier does.
+//
+// DEGREES: deg Tⱼ ≤ n−1 with n = next-pow-2(nq+1), so deg Qᵢ ≤ dᵢ·(n−1) − 1 with dᵢ the
+// constraint's term degree (int 0, var 1, add/sub max, mul sum). The FRI degree bound is
+// D = next-pow-2(max dᵢ · (n−1)) (≥ 2 so the fold is nontrivial), the LDE domain is
+// cap = blowup·D — whz's "adaptive blowup" realized as an adaptive degree bound.
+//
+// HIDING (artex-3p7v.9, ADR-0104): rows 1..n−1 of every column are prover-random (seed-derived
+// PRF), so the nq row openings leave each column poly — hence each witness value Tⱼ(1) —
+// information-theoretically undetermined; a full-degree random BLINDING column R (committed with
+// the trace, weighted by the extra challenge γ: G' = G + γ·R) absorbs the FRI-side leakage and
+// salts every row-hash leaf. Standard blinding mechanics, honestly scoped: no formal simulator
+// argument is claimed.
+//
+// CIRCUIT FORM (acir.ax's ACX-IR): constraints = [["eq", lhs, rhs]…] with terms the VC-IR shape
+// ["int",n] | ["var",name] | ["add",a,b] | ["sub",a,b] | ["mul",a,b]. witness = a map name→value.
+// publics = [[name, value]…]. PROOF = [t_root, fri_proof, openings] (openings[k] = mt_open's
+// [row, path] at query k). The verifier re-derives vars/degrees/challenges deterministically; the
+// constraint set and publics are the agreed statement (absorbed: public values, then the trace
+// root — challenges bind both). Flat lib: bare refs to field.ax, poseidon.ax, merkle.ax,
+// mtrace.ax (mt_*), transcript.ax (ts_*), stark.ax (st_fri_prove_q/st_betas_go/st_queries/
+// st_fv_query), air_stark.ax via mtrace.
+
+use field::{f_add, f_exp, f_gen, f_inv, f_mul, f_norm, f_root_of_unity, f_sub}
+use poseidon::{poseidon_hash}
+use mtrace::{mt_ldes, mt_open, mt_root, mt_row, mt_verify}
+use transcript::{ts_absorb, ts_absorb_digest, ts_challenge, ts_init}
+use stark::{st_betas_go, st_fri_prove_q, st_fv_query, st_queries}
+
+// ─── the variable table: first-appearance order over the constraint list (deterministic) ────────
+// (membership + index-of are listops.ax's has_elem/elem_index — the one shared kernel module.)
+use listops::{elem_index, has_elem}
+
+fn cs_vars_term(t: Dyn, out: Dyn) -> Dyn {
+    let tag = get(t, 0)
+    if tag == "var" { if has_elem(out, get(t, 1)) { out } else { push(out, get(t, 1)) } }
+    else if tag == "int" { out } else { cs_vars_term(get(t, 2), cs_vars_term(get(t, 1), out)) }
+}
+fn cs_vars_go(constraints: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(constraints) {
+        let c = get(constraints, i)
+        cs_vars_go(constraints, i + 1, cs_vars_term(get(c, 2), cs_vars_term(get(c, 1), out)))
+    } else { out }
+}
+pub fn cs_vars(constraints: Dyn) -> Dyn { cs_vars_go(constraints, 0, list()) }
+
+// ─── term degree + the adaptive FRI degree bound ────────────────────────────────────────────────
+fn cs_max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn cs_deg(t: Dyn) -> i64 {
+    let tag = get(t, 0)
+    if tag == "int" { 0 } else if tag == "var" { 1 }
+    else if tag == "mul" { cs_deg(get(t, 1)) + cs_deg(get(t, 2)) } else { cs_max(cs_deg(get(t, 1)), cs_deg(get(t, 2))) }
+}
+fn cs_maxdeg(constraints: Dyn) -> i64 {
+    var acc := 1
+    for c in constraints {
+        acc := cs_max(acc, cs_max(cs_deg(get(c, 1)), cs_deg(get(c, 2))))
+    }
+    acc
+}
+fn cs_pow2(n: i64, k: i64) -> i64 { if k >= n { k } else { cs_pow2(n, k * 2) } }
+// HIDING (artex-3p7v.9): the trace has n = next-pow-2(nq+1) rows — witness in row 0, rows
+// 1..n-1 prover-random — so the nq row openings leave every column polynomial (hence every
+// witness value T_j(1)) information-theoretically undetermined.
+pub fn cs_n(nq: i64) -> i64 { cs_pow2(nq + 1, 2) }
+// D = next-pow-2(max constraint degree · (n-1)), floored at 2 so FRI has at least one fold.
+pub fn cs_dcap(constraints: Dyn, n: i64) -> i64 { cs_pow2(cs_maxdeg(constraints) * (n - 1), 2) }
+fn cs_log2(n: i64) -> i64 { if n <= 1 { 0 } else { 1 + cs_log2(n / 2) } }
+// prover randomness: a counter-keyed PRF over the sponge (deterministic given the secret seed).
+fn cs_rnd(seed: i64, k: i64) -> i64 { get(poseidon_hash(push(push(list(), seed), k)), 0) }
+
+// ─── term evaluation over an (opened or in-trace) row of column values ──────────────────────────
+pub fn cs_eval(t: Dyn, vars: Dyn, row: Dyn) -> i64 {
+    let tag = get(t, 0)
+    if tag == "int" { f_norm(get(t, 1)) }
+    else if tag == "var" { get(row, elem_index(vars, get(t, 1))) }
+    else if tag == "add" { f_add(cs_eval(get(t, 1), vars, row), cs_eval(get(t, 2), vars, row)) }
+    else if tag == "sub" { f_sub(cs_eval(get(t, 1), vars, row), cs_eval(get(t, 2), vars, row)) }
+    else { f_mul(cs_eval(get(t, 1), vars, row), cs_eval(get(t, 2), vars, row)) }
+}
+
+// G at one domain point: (Σ αᵢ·(lhsᵢ−rhsᵢ)(row) + Σ βₖ·(row[vₖ]−valₖ)) / (d − 1).
+fn cs_gcons(constraints: Dyn, vars: Dyn, row: Dyn, alphas: Dyn) -> i64 {
+    var acc := 0
+    for i in 0..len(constraints) {
+        let c = get(constraints, i)
+        let pv = f_sub(cs_eval(get(c, 1), vars, row), cs_eval(get(c, 2), vars, row))
+        acc := f_add(acc, f_mul(get(alphas, i), pv))
+    }
+    acc
+}
+fn cs_gpubs(publics: Dyn, vars: Dyn, row: Dyn, alphas: Dyn, base: i64) -> i64 {
+    var acc := 0
+    for k in 0..len(publics) {
+        let pk = get(publics, k)
+        let bv = f_sub(get(row, elem_index(vars, get(pk, 0))), f_norm(get(pk, 1)))
+        acc := f_add(acc, f_mul(get(alphas, base + k), bv))
+    }
+    acc
+}
+// G' at one point: the constraint/public quotient PLUS the blinding term γ·R(d) — R is the last
+// column of the opened row (index len(vars)), γ the last challenge (index nc+np). R absorbs the
+// FRI-side leakage: every revealed evaluation of G' carries R's uniform contribution.
+pub fn cs_gpoint(constraints: Dyn, publics: Dyn, vars: Dyn, row: Dyn, alphas: Dyn, d: i64) -> i64 {
+    let num = f_add(cs_gcons(constraints, vars, row, alphas), cs_gpubs(publics, vars, row, alphas, len(constraints)))
+    let gamma = get(alphas, len(constraints) + len(publics))
+    f_add(f_mul(num, f_inv(f_sub(d, 1))), f_mul(gamma, get(row, len(vars))))
+}
+fn cs_gword(ldes: Dyn, constraints: Dyn, publics: Dyn, vars: Dyn, alphas: Dyn, shift: i64, cap: i64) -> Dyn {
+    let wn = f_root_of_unity(cap)
+    var d := shift
+    var out := list()
+    for j in 0..cap {
+        out := push(out, cs_gpoint(constraints, publics, vars, mt_row(ldes, j), alphas, d))
+        d := f_mul(d, wn)
+    }
+    out
+}
+
+// ─── transcript: absorb public values, then the trace root; squeeze one α per constraint+public ──
+fn cs_absorb_pubs(st0: Dyn, publics: Dyn) -> Dyn {
+    var st := st0
+    for pk in publics {
+        st := ts_absorb(st, f_norm(get(pk, 1)))
+    }
+    st
+}
+// squeeze `k` challenges: [alphas, post-state].
+fn cs_alphas(st0: Dyn, k: i64) -> Dyn {
+    var st := st0
+    var out := list()
+    for i in 0..k {
+        let ch = ts_challenge(st)
+        out := push(out, get(ch, 0))
+        st := get(ch, 1)
+    }
+    push(push(list(), out), st)
+}
+
+// ─── the trace: one column per var — row 0 = witness, rows 1..n-1 = seed-derived randomness ─────
+fn cs_col_pad(w0: i64, seed: i64, base: i64, n: i64) -> Dyn {
+    var col := push(list(), w0)
+    for i in 1..n {
+        col := push(col, cs_rnd(seed, base + i - 1))
+    }
+    col
+}
+fn cs_cols(vars: Dyn, wmap: Dyn, n: i64, seed: i64) -> Dyn {
+    var out := list()
+    for i in 0..len(vars) {
+        out := push(out, cs_col_pad(f_norm(get(wmap, get(vars, i))), seed, i * (n - 1), n))
+    }
+    out
+}
+// the blinding column R: dcap seed-derived random values (a full-degree column; it also gives
+// every row-hash leaf fresh entropy — the per-row salt).
+fn cs_rcol(seed: i64, base: i64, dcap: i64) -> Dyn {
+    var out := list()
+    for j in 0..dcap {
+        out := push(out, cs_rnd(seed, base + j))
+    }
+    out
+}
+
+fn cs_open_all(ldes: Dyn, queries: Dyn) -> Dyn {
+    var out := list()
+    for q in queries {
+        out := push(out, mt_open(ldes, q))
+    }
+    out
+}
+
+// PROVE: a satisfying witness for `constraints` with `publics` pinned; `seed` is the prover's
+// secret hiding randomness (rows 1..n-1 + the blinding column derive from it — same seed, same
+// proof; fresh seed, fresh commitment). proof = [t_root, fri, opens].
+pub fn cs_prove(constraints: Dyn, wmap: Dyn, publics: Dyn, blowup: i64, nq: i64, seed: i64) -> Dyn {
+    let vars = cs_vars(constraints)
+    let n = cs_n(nq)
+    let dcap = cs_dcap(constraints, n)
+    let cap = dcap * blowup
+    let shift = f_gen()
+    let cols = cs_cols(vars, wmap, n, seed)
+    let ldes = mt_ldes(push(cols, cs_rcol(seed, len(vars) * (n - 1), dcap)), cap, shift)
+    let t_root = mt_root(ldes)
+    let ar = cs_alphas(ts_init() -> cs_absorb_pubs(publics) -> ts_absorb_digest(t_root), len(constraints) + len(publics) + 1)
+    let g = cs_gword(ldes, constraints, publics, vars, get(ar, 0), shift, cap)
+    let pq = st_fri_prove_q(g, get(ar, 1), shift, cs_log2(dcap), nq)
+    push(push(push(list(), t_root), get(pq, 0)), cs_open_all(ldes, get(pq, 1)))
+}
+
+// the binding check at one query: authenticate the opened row, recompute G at d_q from it, and
+// demand equality with FRI layer 0's opened value at q.
+fn cs_consist(open: Dyn, fopen0: Dyn, q: i64, constraints: Dyn, publics: Dyn, vars: Dyn, alphas: Dyn, t_root: Dyn, shift: i64, cap: i64) -> Bool {
+    let row = get(open, 0)
+    if mt_verify(row, q, get(open, 1), t_root) {
+        let d = f_mul(shift, f_exp(f_root_of_unity(cap), q))
+        let g = cs_gpoint(constraints, publics, vars, row, alphas, d)
+        let half = cap / 2
+        g == (if q < half { get(fopen0, 0) } else { get(fopen0, 1) })
+    } else { false }
+}
+// VERIFY: re-derive vars/degree bound/challenges/queries from the statement + proof, walk every
+// query's FRI fold chain, and bind each to the committed trace. Succinct: touches only openings.
+// (The per-query walk is the loop below — the 13-parameter cs_check_go state-threader it replaces
+// read its whole context from these locals anyway, artex-vglz.6.)
+pub fn cs_verify(proof: Dyn, constraints: Dyn, publics: Dyn, blowup: i64, nq: i64) -> Bool {
+    let vars = cs_vars(constraints)
+    let dcap = cs_dcap(constraints, cs_n(nq))
+    let cap = dcap * blowup
+    let shift = f_gen()
+    let t_root = get(proof, 0)
+    let fproof = get(proof, 1)
+    let nrounds = cs_log2(dcap)
+    let ar = cs_alphas(ts_init() -> cs_absorb_pubs(publics) -> ts_absorb_digest(t_root), len(constraints) + len(publics) + 1)
+    let alphas = get(ar, 0)
+    let bd = st_betas_go(get(fproof, 0), get(ar, 1), 0, nrounds, list())
+    let betas = get(bd, 0)
+    let queries = st_queries(get(bd, 1), get(fproof, 1), nq, cap)
+    var ok := true
+    for k in 0..len(queries) {
+        let q = get(queries, k)
+        let fq = get(get(fproof, 2), k)
+        if st_fv_query(fq, q, betas, get(fproof, 0), get(fproof, 1), shift, cap, nrounds)
+        && cs_consist(get(get(proof, 2), k), get(fq, 0), q, constraints, publics, vars, alphas, t_root, shift, cap) { 0 }
+        else {
+            ok := false
+            break
+        }
+    }
+    ok
+}
+
+// ─── the ACX-IR circuit bridge (artex-3p7v.6) ───────────────────────────────────────────────────
+// Lives HERE, not in acir.ax: acir sits inside the compiler unit (reached via verify), which must
+// not carry refs into the proving stack. Circuit = [p, constraints, aux] (acir.ax's shape); the
+// constraints run over BabyBear directly (small-p GF(p) semantics — the to_modular flatten — is
+// slice 11d). Aux kinds (completed in table order — an aux may reference earlier aux vars):
+//   ["inv",  name, t]     name = eval(t)^-1                  (the != gadget's inverse)
+//   ["eval", name, t]     name = eval(t)                     (a computed intermediate, e.g. p-1-x)
+//   ["modp", name, t, p]  name = eval(t) mod p  (INTEGER mod — sound while the flatten's bounds
+//   ["divp", name, t, p]  name = eval(t) div p   keep BabyBear evals exact, artex-3p7v.7)
+//   ["bit",  name, t, i]  name = bit i of eval(t)
+fn ac_eval_w(t: Dyn, w: Dyn) -> i64 {
+    let tag = get(t, 0)
+    if tag == "int" { f_norm(get(t, 1)) }
+    else if tag == "var" { f_norm(get(w, get(t, 1))) }
+    else if tag == "add" { f_add(ac_eval_w(get(t, 1), w), ac_eval_w(get(t, 2), w)) }
+    else if tag == "sub" { f_sub(ac_eval_w(get(t, 1), w), ac_eval_w(get(t, 2), w)) }
+    else { f_mul(ac_eval_w(get(t, 1), w), ac_eval_w(get(t, 2), w)) }
+}
+fn ac_pow2i(i: i64) -> i64 { if i <= 0 { 1 } else { 2 * ac_pow2i(i - 1) } }
+fn ac_aux_val(a: Dyn, w: Dyn) -> i64 {
+    let kind = get(a, 0)
+    let v = ac_eval_w(get(a, 2), w)
+    if kind == "inv" { f_inv(v) }
+    else if kind == "eval" { v }
+    else if kind == "modp" { v % get(a, 3) }
+    else if kind == "divp" { v / get(a, 3) }
+    else { (v / ac_pow2i(get(a, 3))) % 2 }              // "bit": bit i of the value
+}
+// complete a base witness with every aux value, in table order (aux may reference earlier aux).
+fn ac_complete_go(w: Dyn, aux: Dyn, i: i64) -> Dyn {
+    if i < len(aux) {
+        let a = get(aux, i)
+        ac_complete_go(insert(w, get(a, 1), ac_aux_val(a, w)), aux, i + 1)
+    } else { w }
+}
+pub fn ac_complete(w: Dyn, circuit: Dyn) -> Dyn { ac_complete_go(w, get(circuit, 2), 0) }
+pub fn ac_prove(circuit: Dyn, w: Dyn, publics: Dyn, blowup: i64, nq: i64, seed: i64) -> Dyn {
+    cs_prove(get(circuit, 1), ac_complete(w, circuit), publics, blowup, nq, seed)
+}
+pub fn ac_verify(proof: Dyn, circuit: Dyn, publics: Dyn, blowup: i64, nq: i64) -> Bool {
+    cs_verify(proof, get(circuit, 1), publics, blowup, nq)
+}

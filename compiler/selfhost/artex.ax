@@ -1,0 +1,148 @@
+// selfhost/artex.ax — a self-hosted parser for REAL ARTEX block syntax (artex-7gi).
+// The earlier self-hosted languages used a toy surface (let..in, if..then..else,
+// fn..=..;). This one parses the *actual* Artex surface — braced blocks, `let`
+// statements (no `in`), `if cond { .. } else { .. }`, arithmetic — the same syntax the
+// Rust host parser accepts. It builds a sum-type AST and evaluates it: the step from a
+// toy grammar toward the self-hosted compiler parsing Artex itself.
+// `axr selfhost/artex.ax` evaluates main(): { let x = 2+3  let y = x*4  y } = 20.
+//
+// Grammar (a subset of real Artex):
+//   block  := '{' (let-stmt)* expr '}'
+//   stmt   := 'let' NAME '=' expr
+//   expr   := add ('<' add)?
+//   add    := mul (('+' | '-') mul)*
+//   mul    := factor ('*' factor)*
+//   factor := INT | NAME ('(' args ')')? | '(' expr ')' | block | 'if' expr block 'else' block
+
+
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use visibility
+use resolve
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+use smt
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{is_digit, lex}
+use parse::{elaborate, macros_of, parse, parse_defs, read}
+use eval::{as_i, eval, run_program, run_program_str, run_unit_av, str_of}
+use emit::{emit}
+use llvm::{dep_modules_of, unit_src, unit_src_entry_first}
+use visibility::{vis_lint_modules}
+use typeck::{scan_enums, tc_ok, tc_ok_ftable}
+use grade::{gd_ok}
+
+// ─── self-hosted module resolution (artex-55a) ──────────────────────────────────
+// The unit resolver (module_src / unit_root / unit_src / dep_modules_of …) lives in
+// llvm.ax's "axc owns its own use graph" section: the axc drivers there are its main
+// consumers, and a unit that includes llvm without this driver module must still emit
+// it fully defined (artex-th6x). The run_file* drivers below reach it via `use llvm`.
+
+// resolve `dir`/`name`.ax with its `use`d modules and run its main() (int / Str result).
+fn run_file(dir: Str, name: Str) -> i64 { run_program(unit_src(dir, name)) }
+fn run_file_str(dir: Str, name: Str) -> Str { run_program_str(unit_src(dir, name)) }
+
+// SELF-HOSTED `ax check` visibility pass: resolve the unit's modules and count findings (0 = clean).
+fn vis_check_unit(dir: Str, name: Str) -> i64 { vis_lint_modules(dep_modules_of(dir, name)) }
+
+// like run_file, but COMPILE the resolved unit and run its main() as native code instead
+// of tree-walking it (artex-bj6.4). The module system (read_file, dep resolution) stays
+// interpreted; only the final program execution climbs the gradient to the host JIT. So
+// through the tower, the inner program runs compiled — no deep interpreted recursion.
+fn run_file_native(dir: Str, name: Str) -> i64 {
+    native_run_program(unit_src_entry_first(dir, name))
+}
+
+// like run_file_native, but the inner program runs on the PORTABLE bytecode VM (ADR-0029)
+// instead of the MLIR JIT — the meta-circular climb with no MLIR (artex-bj6.6).
+fn run_file_vm(dir: Str, name: Str) -> i64 {
+    vm_run_program(unit_src_entry_first(dir, name))
+}
+
+// run a resolved unit's *named* entry, projecting a string — lets a driver target an
+// entry other than main (e.g. the tower runs the inner interpreter's `main_fmt`/`main_tc`,
+// exercising the boxed-string path at interpretation depth).
+fn run_file_entry_str(dir: Str, name: Str, entry: Str) -> Str {
+    str_of(run_unit_av(unit_src(dir, name), entry))
+}
+fn run_file_entry(dir: Str, name: Str, entry: Str) -> i64 {
+    as_i(run_unit_av(unit_src(dir, name), entry))
+}
+
+// run an inline program (no file IO): a digit classifier exercising `>=`/`<=`/`&&`.
+fn demo_inline() -> i64 {
+    run_program("fn is_digit(o: i64) -> i64 { if o >= 48 && o <= 57 { 1 } else { 0 } } \
+                 fn main() -> i64 { is_digit(50) + is_digit(100) }")
+}
+
+// string-returning self-application entries: each reads a real Str-typed-main file off
+// disk and interprets it. Driven through the tower so the interpreted interpreter returns
+// a STRING, not an integer — fmt.ax -> "(2 + 3) * 4", tc.ax -> "Data".
+fn main_fmt() -> Str { run_file_str("selfhost/", "fmt") }
+fn main_tc() -> Str { run_file_str("selfhost/", "tc") }
+
+// like main, but the inner program CLIMBS THE GRADIENT: run_file_native compiles parser.ax
+// and runs it as native code (via the host codegen surface) instead of tree-walking it.
+// Through the tower this means the inner program is compiled, not interpreted (artex-bj6.4).
+fn main_native() -> i64 { run_file_native("selfhost/", "parser") }
+
+// like main_native, but the inner program runs on the portable bytecode VM (artex-bj6.6).
+fn main_vm() -> i64 { run_file_vm("selfhost/", "parser") }
+
+// ─── the self-hosted FRONT-END PILLARS in the pipeline (artex-2aq/ns4.2, artex-noo) ──
+// Until now the .ax compiler lexed/parsed/evaluated/emitted but did NOT typecheck or
+// grade-check — the host typeck.rs/grade.rs checked every .ax file. typeck.ax + grade.ax
+// (use'd above) close that: the front end now checks its own input. check_program runs the
+// full check pass (lex -> parse -> TYPECHECK -> GRADE-CHECK, the host's order), agreeing
+// with `ax check` on accept/reject; run_checked puts it IN FRONT of evaluation so a program
+// that fails either pillar is REFUSED rather than run. NOTE: the checks are deeply
+// recursive, so large inputs need the compiled tier / interpreter TCO (artex-f1o) — fine
+// for the programs the .ax compiler drives here.
+
+// 1 if the program is well-typed AND satisfies its parameter grades, else 0 (= `ax check`).
+fn check_program(src: Str) -> i64 { if tc_ok(src) == 1 { gd_ok(src) } else { 0 } }
+
+// evaluate main() only if the program passes both front-end pillars; else the sentinel -1.
+fn run_checked(src: Str) -> i64 {
+    if check_program(src) == 1 { run_program(src) } else { 0 - 1 }
+}
+
+// ─── the trusted-kernel / open-elaborator RUN PATH (artex-4xc.7, ADR-0063) ────────────────────────
+// The unit's active elaboration hacks. Empty here (the compiler applies none to itself — the fixpoint
+// anchor); a caller/embedder overrides it, or a scoped region installs its own, to hack elaboration.
+fn elab_rules() -> Dyn { list() }
+
+// parse -> ELABORATE (the open, hackable pass) -> RE-CHECK the ELABORATED CORE with the fixed typeck
+// kernel -> grade-check -> eval. This closes the gap run_checked leaves: run_checked checks the
+// SURFACE (check_program re-parses src) while elaboration rewrites the AST afterward, so a hacked
+// elaborator's output goes unchecked. Here the kernel (which the hack cannot modify) validates the
+// core the elaborator actually produced — the safety law's (c). Returns main()'s value, or -1 if the
+// elaborated core is refused. scan_enums must populate the ftable first or ctor/match checks go
+// permissive; elab_rules() = list() makes elaborate an identity, so this agrees with run_checked.
+pub fn run_checked_elab(src: Str) -> i64 {
+    let toks = read(lex(src))   // apply user-defined notation (artex-4xc.2); identity if none declared
+    let ftable = dict()
+    parse_defs(toks, 0, len(toks), ftable)
+    scan_enums(toks, 0, len(toks), ftable)
+    let elaborated = elaborate(ftable, macros_of(ftable, elab_rules()))
+    if tc_ok_ftable(elaborated) == 1 {
+        if gd_ok(src) == 1 { as_i(eval(get(get(elaborated, "main"), 1), dict(), elaborated)) } else { 0 - 1 }
+    } else { 0 - 1 }
+}
+
+fn main() -> i64 {
+    // TRUE SELF-APPLICATION: don't just run an inline string — read a REAL sibling .ax
+    // file from disk (via read_file) and interpret it. `parser.ax` (which itself `use`s
+    // lexer.ax) lexes, parses, and evaluates "2 + 3 * 4" with precedence -> 14. So this
+    // interpreter, interpreted by itself, ingests and runs a third real program.
+    run_file("selfhost/", "parser")
+}

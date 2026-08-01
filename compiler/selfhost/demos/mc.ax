@@ -1,0 +1,201 @@
+// mc.ax — explicit-state BFS model checker (safety) in Artex (artex-s7c.5, ADR-0055).
+//
+// TRACER BULLET. ADR-0055 decided a native model-checking TIER: state = data, an
+// explicit-state explorer, safety-as-invariant, and a replayable counterexample
+// TRACE. This file implements the *logic* of that explorer directly in .ax — the
+// self-hostable half of ADR-0055 §7 ("the search can be Artex; the substrate stays
+// native"). It walks the reachable state graph breadth-first from an initial state,
+// dedups via a visited SET (a string-keyed map over each state's canonical key),
+// and either reports "holds" or the shortest BFS path to the first invariant
+// violation (the counterexample).
+//
+// WHY A WORKLIST, NOT `choice`. ADR-0055 §2 sketches the fan-out as multi-shot
+// `choice` resumptions, but ADR-0045's multi-shot resumption cliff is NOT cleared,
+// so we do NOT rely on mult-ω effects to enumerate successors. Instead the transition
+// function returns an explicit LIST of successors — `next: State -> [State]` — and the
+// frontier is an explicit FIFO worklist (BFS). This is the honest, deterministic core.
+//
+// STATE ENCODING. A State is a Dyn value (here a list of i64 slots — a tuple of the
+// state variables). Every State has a canonical string KEY (ADR-0055 §3, "canonical
+// value encoding IS the state fingerprint"): the slots joined with a separator. The
+// visited set is a map from key -> 1; membership is tested with `has`.
+//
+// SYSTEM DISPATCH. Closures exist in eval.ax, but to keep the tracer robust we don't
+// thread `next`/`inv` as first-class closures; instead a system is an integer id and
+// `sys_next`/`sys_inv`/`sys_init` dispatch on it. Two systems ship: a bounded counter
+// and a two-process mutex toy.
+//
+// `axr mc.ax` evaluates main(): a status code — 0 = every checked property matched its
+// expectation (both a PASS and a COUNTEREXAMPLE case verified). Non-zero names the
+// first surprise, so a regression in the explorer is a nonzero exit.
+
+// ─── State helpers: a State is a Dyn list of i64 slots ──────────────────────────
+
+fn slot(s: Dyn, i: i64) -> i64 { get(s, i) }
+fn with_slot1(a: i64) -> Dyn { push(list(), a) }
+fn with_slot2(a: i64, b: i64) -> Dyn { push(push(list(), a), b) }
+
+// the canonical key of a state: its slots joined by "|" (deterministic → the visited
+// fingerprint, per ADR-0055 §3). Uses only int_to_str/concat (both host builtins).
+fn key_of(s: Dyn) -> Str {
+    var acc := ""
+    for i in 0..len(s) {
+        acc := concat(acc, concat("|", int_to_str(slot(s, i))))
+    }
+    acc
+}
+
+// ─── System dispatch (avoids first-class closures for the tracer) ─────────────────
+// A `sys` is an integer id. Each id fixes an init state, a `next` (list of successors),
+// and an `inv` (Bool). `bad` picks a deliberately-false invariant to force a
+// counterexample, so one system exercises both the PASS and the FAIL path.
+//
+// system 0: a bounded counter mod N. next increments (wrapping); state is [c].
+//   true invariant  (bad=0): 0 <= c < N   → HOLDS (BFS visits all N states)
+//   false invariant (bad=1): c != 3        → VIOLATED once c reaches 3
+//
+// system 1: a two-process mutex toy. state = [pc0, pc1] where a pc is
+//   0 = idle, 1 = trying, 2 = in critical section.
+// A BROKEN lock: entry (trying → critical) is UNGUARDED — the code never checks the
+// other process. So the interleaving
+//   [0,0] → [1,0] → [1,1] → [2,1] → [2,2]
+// drives BOTH processes into the critical section. Mutual exclusion FAILS and BFS
+// surfaces exactly that interleaving as the counterexample trace. The HOLDS case
+// checks a trivially-true structural invariant (each pc in [0,2]) which the graph
+// respects, so the same system exercises both directions.
+
+fn sys_init(sys: i64) -> Dyn {
+    if sys == 0 { with_slot1(0) } else { with_slot2(0, 0) }
+}
+
+fn counter_n() -> i64 { 5 }
+
+// successors as an explicit list (NO choice effect — ADR-0045 cliff).
+fn sys_next(sys: i64, s: Dyn) -> Dyn {
+    if sys == 0 {
+        let c = slot(s, 0)
+        push(list(), with_slot1((c + 1) % counter_n()))   // one successor: c := (c+1) mod N
+    } else {
+        mutex_next(s)
+    }
+}
+
+// the mutex transition relation: the union of every enabled process step.
+fn mutex_next(s: Dyn) -> Dyn {
+    let p0 = slot(s, 0)
+    let p1 = slot(s, 1)
+    let acc0 = proc_steps(p0, p1, 0, list())   // process 0's enabled steps
+    proc_steps(p1, p0, 1, acc0)                 // + process 1's enabled steps
+}
+
+// steps for the process whose pc is `me`, given the other's pc `other`, writing slot
+// `who` (0 or 1). Appends each resulting full state to `acc`.
+//   idle(0)     -> trying(1)     always enabled
+//   trying(1)   -> critical(2)   UNGUARDED (the bug: never checks the other process)
+//   critical(2) -> idle(0)       always enabled (release)
+fn proc_steps(me: i64, other: i64, who: i64, acc: Dyn) -> Dyn {
+    if me == 0 { push(acc, mk_state(who, 1, other)) }
+    else if me == 1 { push(acc, mk_state(who, 2, other)) }
+    else { push(acc, mk_state(who, 0, other)) }
+}
+
+// rebuild a 2-slot state placing `val` at slot `who`, `other` at the other slot.
+fn mk_state(who: i64, val: i64, other: i64) -> Dyn {
+    if who == 0 { with_slot2(val, other) } else { with_slot2(other, val) }
+}
+
+// the invariant. `bad=0` → the property that HOLDS; `bad=1` → one that is VIOLATED.
+fn sys_inv(sys: i64, bad: i64, s: Dyn) -> Bool {
+    if sys == 0 {
+        let c = slot(s, 0)
+        if bad == 0 {
+            if c >= 0 { c < counter_n() } else { false }   // 0 <= c < N
+        } else {
+            c != 3                                                                          // "c is never 3"
+        }
+    } else {
+        let p0 = slot(s, 0)
+        let p1 = slot(s, 1)
+        if bad == 0 {
+            if in_range(p0) { in_range(p1) } else { false }                                // structural: pc in [0,2]
+        } else {
+            // MUTUAL EXCLUSION: not both critical. The naive lock violates it.
+            !(p0 == 2 && p1 == 2)
+        }
+    }
+}
+
+fn in_range(x: i64) -> Bool { if x >= 0 { x <= 2 } else { false } }
+
+// ─── The BFS explorer core ────────────────────────────────────────────────────────
+//
+// A worklist item is a PATH: the list of states from init to a frontier state (so a
+// violation yields a replayable trace, ADR-0055 §4). The frontier is a list of such
+// paths used FIFO (dequeue via a head cursor; enqueue by push at the tail).
+// `visited` is a key->1 map. The invariant is checked at each DEQUEUED state.
+
+fn last_state(path: Dyn) -> Dyn { get(path, len(path) - 1) }
+fn as_bool(b: Bool) -> i64 { if b { 1 } else { 0 } }
+
+// BFS. Returns the counterexample PATH (a nonempty [State]) at the first violation,
+// or the empty list when the invariant HOLDS over every reachable state.
+fn bfs(sys: i64, bad: i64, frontier: Dyn, head: i64, visited: Dyn) -> Dyn {
+    if head >= len(frontier) { list() }   // frontier drained → property HOLDS (empty trace)
+    else {
+        let path = get(frontier, head)
+        let s = last_state(path)
+        if as_bool(sys_inv(sys, bad, s)) == 0 {
+            path                            // VIOLATION: `path` is the shortest counterexample
+        } else {
+            let succ = sys_next(sys, s)     // s is safe: expand its unvisited successors
+            let f2v = expand(path, succ, 0, frontier, visited)
+            bfs(sys, bad, get(f2v, 0), head + 1, get(f2v, 1))
+        }
+    }
+}
+
+// enqueue every not-yet-visited successor of `path`'s tail. Returns [frontier', visited']
+// as a 2-list, marking each newly-enqueued state visited (dedup, ADR-0055 §3).
+fn expand(path: Dyn, succ: Dyn, i: i64, frontier: Dyn, visited: Dyn) -> Dyn {
+    if i < len(succ) {
+        let ns = get(succ, i)
+        let k = key_of(ns)
+        if has(visited, k) {
+            expand(path, succ, i + 1, frontier, visited)
+        } else {
+            let v2 = insert(dict_copy(visited), k, 1)
+            let f2 = push(frontier, push(path, ns))   // extend the path by ns
+            expand(path, succ, i + 1, f2, v2)
+        }
+    } else { push(push(list(), frontier), visited) }
+}
+
+// run BFS for a system+property, returning the counterexample TRACE (empty = holds).
+fn explore_trace(sys: i64, bad: i64) -> Dyn {
+    let init = sys_init(sys)
+    let v0 = insert(dict(), key_of(init), 1)
+    bfs(sys, bad, push(list(), push(list(), init)), 0, v0)
+}
+
+// project to a status: 0 = holds, else the counterexample length (>0).
+fn check(sys: i64, bad: i64) -> i64 { len(explore_trace(sys, bad)) }
+
+// ─── Worked driver: assert each property matches its expectation ────────────────────
+// Returns 0 iff every check behaved as designed; a nonzero code names the first surprise.
+
+fn main() -> i64 {
+    let a = check(0, 0)                     // counter, true invariant: must HOLD
+    if a != 0 { 1 }
+    else {
+        let b = check(0, 1)                 // counter, "c != 3": FAIL. BFS c=0,1,2,3 → trace len 4
+        if b != 4 { 2 }
+        else {
+            let c = check(1, 0)             // mutex, structural invariant: must HOLD
+            if c != 0 { 3 }
+            else {
+                let d = check(1, 1)         // mutex, mutual exclusion: naive lock VIOLATES → trace
+                if d == 0 { 4 } else { 0 }
+            }
+        }
+    }
+}

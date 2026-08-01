@@ -1,0 +1,364 @@
+// selfhost/tests/lspdiag_tests.ax — ADR-0123 S5 (bead artex-0tb.5): diagnostics through the
+// `axc lsp` server — document store, didOpen/didChange/didSave/didClose, the sys_poll
+// debounce, child-per-check via the S3 overlay contract, byte-col → UTF-16 positions, and
+// publishDiagnostics with the dep-URI clearing lifecycle. Two layers:
+//   * lsp_range16 DIRECTLY (it is pub) — the byte→UTF-16 contract that cannot be quietly
+//     retrofitted once editors depend on it;
+//   * scripted sessions against the REAL rebuilt binary (located the lsp_tests way), each
+//     guarded by `timeout` inside system() so a hang is a FAIL (124), never a stuck suite.
+//     The server is single-threaded and order-preserving, so almost every session is a
+//     whole-stream BYTE DIFF; the one timing-tolerant case is the didChange burst (test d),
+//     which asserts byte-exact PREFIX + SUFFIX instead (intermediate debounce publishes are
+//     acceptable there — only the final coalesced state is contractual). Timed sessions
+//     feed the pipe in parts via `sh -c '( cat a; sleep 1; cat b ) | axc lsp'` — the sleep
+//     is the silence that proves the 300ms debounce path fires without a save.
+// AUTHORING FACTS pinned: literals cook only \" \\ \n \t \$ (CR is chr(13)); non-ASCII
+// fixture bytes are built with chr() so this source stays ASCII.
+//   scripts/ax test compiler/selfhost/tests/lspdiag_tests.ax
+
+use tests::prelude
+use json
+use lsp::{lsp_range16, ls_uri_path, ls_path_uri}
+
+// ─── the child driver: the rebuilt axc binary, located via scripts/ax's AX_RT_SRC ────────
+fn ld_axc() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf {
+        "${substr(r, 0, len(r) - len(suf))}target/native/axc"
+    } else { "compiler/target/native/axc" }
+}
+
+// ─── non-ASCII bytes (chr-built): é = C3 A9, 😀 = F0 9F 98 80, em dash = E2 80 94 ────────
+fn ld_e() -> Str { "${chr(195)}${chr(169)}" }
+fn ld_emoji() -> Str { "${chr(240)}${chr(159)}${chr(152)}${chr(128)}" }
+fn ld_dash() -> Str { "${chr(226)}${chr(128)}${chr(148)}" }
+
+// ─── session builders (CR is chr(13)) ────────────────────────────────────────────────────
+fn ld_cr() -> Str { chr(13) }
+fn ld_frame(b: Str) -> Str { "Content-Length: ${int_to_str(len(b))}${ld_cr()}\n${ld_cr()}\n${b}" }
+fn ld_init() -> Str { ld_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}") }
+fn ld_shutdown() -> Str { ld_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") }
+fn ld_exit() -> Str { ld_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}") }
+// the minimal JSON string escaper for canned payload text (fixtures carry " \ \n only).
+fn ld_jesc_go(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) {
+        let c = char_at(s, i)
+        let piece = if c == "\"" { "\\\"" }
+        else if c == "\\" { "\\\\" }
+        else if ord(c) == 10 { "\\n" }
+        else if ord(c) == 9 { "\\t" }
+        else if ord(c) == 13 { "\\r" }
+        else { c }
+        ld_jesc_go(s, i + 1, concat(acc, piece))
+    } else { acc }
+}
+fn ld_jesc(s: Str) -> Str { ld_jesc_go(s, 0, "") }
+fn ld_open(uri: Str, ver: i64, text: Str) -> Str {
+    ld_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"languageId\":\"artex\",\"version\":${int_to_str(ver)},\"text\":\"${ld_jesc(text)}\"}}}")
+}
+fn ld_change(uri: Str, ver: i64, text: Str) -> Str {
+    ld_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\",\"version\":${int_to_str(ver)}},\"contentChanges\":[{\"text\":\"${ld_jesc(text)}\"}]}}")
+}
+fn ld_save(uri: Str) -> Str {
+    ld_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didSave\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}")
+}
+fn ld_close(uri: Str) -> Str {
+    ld_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"${uri}\"}}}")
+}
+
+// ─── expected frames (mirror lsp.ax's serialization byte for byte) ───────────────────────
+fn ld_r_init() -> Str {
+    ld_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true}},\"serverInfo\":{\"name\":\"axc-lsp\"}}}")
+}
+fn ld_r_shut() -> Str { ld_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":null}") }
+fn ld_ver(n: i64) -> Str { "\"version\":${int_to_str(n)}," }
+fn ld_pub(uri: Str, vertag: Str, diags: Str) -> Str {
+    ld_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${uri}\",${vertag}\"diagnostics\":[${diags}]}}")
+}
+fn ld_diag(l: i64, a: i64, b: i64, code: Str, msg: Str) -> Str {
+    let ls = int_to_str(l)
+    "{\"range\":{\"start\":{\"line\":${ls},\"character\":${int_to_str(a)}},\"end\":{\"line\":${ls},\"character\":${int_to_str(b)}}},\"severity\":1,\"code\":\"${code}\",\"source\":\"axc\",\"message\":\"${msg}\"}"
+}
+
+// ─── runners (every session timeout-guarded) ─────────────────────────────────────────────
+fn ld_run(name: Str, sess: Str) -> i64 {
+    let w = write_file("/tmp/ax_s5_${name}.in", sess)
+    system("timeout 20 ${ld_axc()} lsp < /tmp/ax_s5_${name}.in > /tmp/ax_s5_${name}.out 2>/dev/null")
+}
+// a two-part session: part a, ~1s of silence (the debounce window), part b.
+fn ld_run2(name: Str, a: Str, b: Str) -> i64 {
+    let w1 = write_file("/tmp/ax_s5_${name}.a", a)
+    let w2 = write_file("/tmp/ax_s5_${name}.b", b)
+    system("timeout 30 sh -c '( cat /tmp/ax_s5_${name}.a; sleep 1; cat /tmp/ax_s5_${name}.b ) | ${ld_axc()} lsp > /tmp/ax_s5_${name}.out' 2>/dev/null")
+}
+// three parts, two silences.
+fn ld_run3(name: Str, a: Str, b: Str, c: Str) -> i64 {
+    let w1 = write_file("/tmp/ax_s5_${name}.a", a)
+    let w2 = write_file("/tmp/ax_s5_${name}.b", b)
+    let w3 = write_file("/tmp/ax_s5_${name}.c", c)
+    system("timeout 40 sh -c '( cat /tmp/ax_s5_${name}.a; sleep 1; cat /tmp/ax_s5_${name}.b; sleep 1; cat /tmp/ax_s5_${name}.c ) | ${ld_axc()} lsp > /tmp/ax_s5_${name}.out' 2>/dev/null")
+}
+fn ld_out(name: Str) -> Str { read_file("/tmp/ax_s5_${name}.out") }
+fn ld_prefix(hay: Str, p: Str) -> Bool { len(hay) >= len(p) && substr(hay, 0, len(p)) == p }
+fn ld_suffix(hay: Str, s: Str) -> Bool {
+    len(hay) >= len(s) && substr(hay, len(hay) - len(s), len(s)) == s
+}
+
+// ─── lsp_range16 directly: the byte→UTF-16 contract ──────────────────────────────────────
+
+fn test_range16_ascii_and_word_extent() -> i64 {
+    let r = lsp_range16("ab cd\n", 1, 4)
+    chk_i("ascii: line 0", get(r, 0), 0)
+    + chk_i("ascii: start char is the byte col", get(r, 1), 3)
+    + chk_i("ascii: end spans the word `cd`", get(r, 2), 5)
+}
+
+fn test_range16_two_byte_scalar() -> i64 {
+    // "a<e-acute> b": the é is 2 bytes / 1 UTF-16 unit; col1 5 points at `b` (byte 4).
+    let r = lsp_range16("a${ld_e()} b\n", 1, 5)
+    chk_i("e-acute counts 1 utf-16 unit: start", get(r, 1), 3)
+    + chk_i("word `b` extent", get(r, 2), 4)
+}
+
+fn test_range16_astral_two_units() -> i64 {
+    // "<emoji>x": the emoji is 4 bytes / 2 UTF-16 units; col1 5 points at `x` (byte 4).
+    let r = lsp_range16("${ld_emoji()}x\n", 1, 5)
+    chk_i("astral counts 2 utf-16 units: start", get(r, 1), 2)
+    + chk_i("word `x` extent", get(r, 2), 3)
+}
+
+fn test_range16_mid_sequence_clamp() -> i64 {
+    // col1 2 points at the SECOND byte of the é — clamp down to the sequence start; é is
+    // not a word byte, so the end is start + 1 unit.
+    let r = lsp_range16("${ld_e()}z\n", 1, 2)
+    chk_i("mid-sequence clamps to the scalar start", get(r, 1), 0)
+    + chk_i("no word at start: end is start + 1 unit", get(r, 2), 1)
+}
+
+fn test_range16_col_past_eol() -> i64 {
+    let r = lsp_range16("ab\ncd\n", 1, 10)
+    chk_i("col past line end clamps to line end", get(r, 1), 2)
+    + chk_i("at line end the range is zero-width", get(r, 2), 2)
+}
+
+fn test_range16_unpositioned() -> i64 {
+    let r = lsp_range16("anything\n", 0, 0)
+    chk_i("unpositioned: line 0", get(r, 0), 0)
+    + chk_i("unpositioned: char 0", get(r, 1), 0)
+    + chk_i("unpositioned: zero-width", get(r, 2), 0)
+}
+
+fn test_range16_operator_start_plus_one() -> i64 {
+    // col1 2 in "a+b" is the `+`: no word extent → start + 1 UTF-16 unit; and the second
+    // line of a multi-line text indexes correctly.
+    let r = lsp_range16("a+b\n", 1, 2)
+    let r2 = lsp_range16("x\nyz\n", 2, 1)
+    chk_i("operator: start", get(r, 1), 1)
+    + chk_i("operator: end is start + 1", get(r, 2), 2)
+    + chk_i("second line: line index 1", get(r2, 0), 1)
+    + chk_i("second line: word `yz` extent", get(r2, 2), 2)
+}
+
+// ─── uri round-trip (the codec the sessions lean on) ─────────────────────────────────────
+
+fn test_uri_roundtrip() -> i64 {
+    let p = "/tmp/ax dir/${ld_e()} file.ax"
+    chk_s("decode strips scheme + percent-decodes", ls_uri_path("file:///tmp/a%20b.ax"), "/tmp/a b.ax")
+    + chk_s("path with spaces + non-ASCII round-trips", ls_uri_path(ls_path_uri(p)), p)
+    + chk_s("encode uses uppercase hex + file:// prefix", ls_path_uri("/tmp/a b.ax"), "file:///tmp/a%20b.ax")
+    + chk_s("non-file scheme is rejected", ls_uri_path("untitled:Untitled-1"), "")
+    + chk_s("a NUL after decode is rejected", ls_uri_path("file:///tmp/a%00b.ax"), "")
+    + chk_s("a non-empty authority is rejected", ls_uri_path("file://host/x.ax"), "")
+}
+
+// ─── sessions ────────────────────────────────────────────────────────────────────────────
+
+// (a) didOpen with a known error on a line carrying é + an astral emoji BEFORE the error
+// col: the published range must be 0-based UTF-16 (byte col 38 → character 34), with code,
+// source, and the doc's version. Whole-stream byte diff.
+fn test_open_error_utf16_range() -> i64 {
+    let t = "fn main() -> i64 { let s = \"${ld_e()}${ld_emoji()}\"  \"x\" + 1 }\n"
+    let f = "/tmp/ax_s5_a.ax"
+    let u = "file:///tmp/ax_s5_a.ax"
+    write_file(f, t)
+    let rc = ld_run("a", concat(ld_init(), concat(ld_open(u, 1, t), concat(ld_shutdown(), ld_exit()))))
+    chk_s("the diagnostic frame is byte-exact (utf-16 range, code, source, version)",
+        ld_out("a"),
+        concat(ld_r_init(),
+            concat(ld_pub(u, ld_ver(1), ld_diag(0, 34, 35, "AX0005", "type error in `main`: Str + Int")),
+                ld_r_shut())))
+    + chk_i("clean close", rc, 0)
+}
+
+// (b) didOpen clean → EMPTY diagnostics published (stamped with the version).
+fn test_open_clean_publishes_empty() -> i64 {
+    let t = "fn main() -> i64 { 42 }\n"
+    let f = "/tmp/ax_s5_b.ax"
+    let u = "file:///tmp/ax_s5_b.ax"
+    write_file(f, t)
+    let rc = ld_run("b", concat(ld_init(), concat(ld_open(u, 1, t), concat(ld_shutdown(), ld_exit()))))
+    chk_s("the empty publish frame", ld_out("b"),
+        concat(ld_r_init(), concat(ld_pub(u, ld_ver(1), ""), ld_r_shut())))
+    + chk_i("clean close", rc, 0)
+}
+
+// (c) the debounce path: didChange introduces the error, then ~1s of SILENCE — the publish
+// must arrive without any save (the 300ms sys_poll timeout fires), stamped with the
+// didChange version. Whole-stream byte diff (order is deterministic: the debounced publish
+// is written before the post-sleep shutdown is even read).
+fn test_didchange_debounce_publishes() -> i64 {
+    let clean = "fn main() -> i64 { 42 }\n"
+    let bad = "fn main() -> i64 { \"x\" + 1 }\n"
+    let f = "/tmp/ax_s5_c.ax"
+    let u = "file:///tmp/ax_s5_c.ax"
+    write_file(f, clean)
+    let rc = ld_run2("c",
+        concat(ld_init(), concat(ld_open(u, 1, clean), ld_change(u, 2, bad))),
+        concat(ld_shutdown(), ld_exit()))
+    chk_s("clean open publish, then the DEBOUNCED error publish at v2 — no save involved",
+        ld_out("c"),
+        concat(ld_r_init(),
+            concat(ld_pub(u, ld_ver(1), ""),
+                concat(ld_pub(u, ld_ver(2), ld_diag(0, 19, 20, "AX0005", "type error in `main`: Str + Int")),
+                    ld_r_shut()))))
+    + chk_i("clean close", rc, 0)
+}
+
+// (d) a didChange burst (three rapid versions, last one clean): the final publish is CLEAN
+// and stamped with the LAST version. Prefix + suffix byte assertions instead of the whole
+// stream — coalescing normally yields exactly one publish, but an intermediate debounce
+// publish under slow scheduling is acceptable; only the final state is contractual.
+fn test_didchange_burst_coalesces() -> i64 {
+    let clean = "fn main() -> i64 { 42 }\n"
+    let bad1 = "fn main() -> i64 { \"x\" + 1 }\n"
+    let bad2 = "fn main() -> i64 { \"y\" + 2 }\n"
+    let fin = "fn main() -> i64 { 44 }\n"
+    let f = "/tmp/ax_s5_d.ax"
+    let u = "file:///tmp/ax_s5_d.ax"
+    write_file(f, clean)
+    let rc = ld_run2("d",
+        concat(ld_init(), concat(ld_open(u, 1, clean),
+            concat(ld_change(u, 2, bad1), concat(ld_change(u, 3, bad2), ld_change(u, 4, fin))))),
+        concat(ld_shutdown(), ld_exit()))
+    let out = ld_out("d")
+    chk("the stream starts with init + the clean v1 publish",
+        ld_prefix(out, concat(ld_r_init(), ld_pub(u, ld_ver(1), ""))))
+    + chk("the stream ends with ONE final publish: clean, stamped v4 (the last version)",
+        ld_suffix(out, concat(ld_pub(u, ld_ver(4), ""), ld_r_shut())))
+    + chk_i("clean close", rc, 0)
+}
+
+// (e) the unsaved-buffer proof: the DISK file is clean; the didChange text has the error,
+// on a line that only exists in the buffer — the diagnostic must sit at the BUFFER
+// position (the overlay working through the server), debounced, no save.
+fn test_unsaved_buffer_position() -> i64 {
+    let clean = "fn main() -> i64 { 42 }\n"
+    let bad = "// padding: longer than the entire disk text before the error line\nfn main() -> i64 {\n    \"x\" + 1\n}\n"
+    let f = "/tmp/ax_s5_e.ax"
+    let u = "file:///tmp/ax_s5_e.ax"
+    write_file(f, clean)
+    let rc = ld_run2("e",
+        concat(ld_init(), concat(ld_open(u, 1, clean), ld_change(u, 2, bad))),
+        concat(ld_shutdown(), ld_exit()))
+    chk_s("the diagnostic is at the BUFFER's line 3 (0-based 2) while disk is clean",
+        ld_out("e"),
+        concat(ld_r_init(),
+            concat(ld_pub(u, ld_ver(1), ""),
+                concat(ld_pub(u, ld_ver(2), ld_diag(2, 4, 5, "AX0005", "type error in `main`: Str + Int")),
+                    ld_r_shut()))))
+    + chk_i("clean close", rc, 0)
+}
+
+// (f) the dep-URI lifecycle: the entry is open, the DEP on disk has the error → the
+// diagnostic publishes to the dep's uri (no version — it is not the checked doc). A
+// didChange that moves the error into the entry clears the dep uri ([]) first. didClose
+// clears the entry's uri; a re-open lands the dep squiggle again, and the second didClose
+// clears BOTH uris. Whole-stream byte diff.
+fn test_dep_error_lifecycle() -> i64 {
+    let dep = "/tmp/ax_s5_dep.ax"
+    let du = "file:///tmp/ax_s5_dep.ax"
+    let entry1 = "use ax_s5_dep::{good}\nfn main() -> i64 { good(1) }\n"
+    let entry2 = "fn main() -> i64 { \"x\" + 1 }\n"
+    let f = "/tmp/ax_s5_f.ax"
+    let u = "file:///tmp/ax_s5_f.ax"
+    write_file(dep, "pub fn good(x: i64) -> i64 {\n    \"a\" + x\n}\n")
+    write_file(f, entry1)
+    let ddiag = ld_diag(1, 4, 5, "AX0005", "type error in `good`: Str + Int")
+    let rc = ld_run3("f",
+        concat(ld_init(), ld_open(u, 1, entry1)),
+        ld_change(u, 2, entry2),
+        concat(ld_close(u),
+            concat(ld_open(u, 1, entry1),
+                concat(ld_close(u), concat(ld_shutdown(), ld_exit())))))
+    chk_s("dep publish (no version) -> dep cleared + entry diag -> close -> reopen -> dual clear",
+        ld_out("f"),
+        concat(ld_r_init(),
+            concat(ld_pub(du, "", ddiag),                                       // open: error in the dep
+                concat(ld_pub(du, "", ""),                                          // the squiggle moved: dep cleared first
+                    concat(ld_pub(u, ld_ver(2), ld_diag(0, 19, 20, "AX0005", "type error in `main`: Str + Int")),
+                        concat(ld_pub(u, "", ""),                                           // didClose clears the entry
+                            concat(ld_pub(du, "", ddiag),                                       // reopen: dep squiggle again
+                                concat(ld_pub(u, "", ""),                                           // second didClose: entry...
+                                    concat(ld_pub(du, "", ""),                                          // ...AND the dep uri
+                                        ld_r_shut())))))))))
+    + chk_i("clean close", rc, 0)
+}
+
+// (g) a uri with a space (%20) round-trips: the error publish targets the CLIENT's exact
+// uri string, and the child spawn survives the space-bearing path (the quoting contract).
+fn test_uri_with_space_roundtrips() -> i64 {
+    let t = "fn main() -> i64 { \"x\" + 1 }\n"
+    let f = "/tmp/ax s5 sp/a b.ax"
+    let u = "file:///tmp/ax%20s5%20sp/a%20b.ax"
+    let mk = system("mkdir -p '/tmp/ax s5 sp'")
+    write_file(f, t)
+    let rc = ld_run("g", concat(ld_init(), concat(ld_open(u, 1, t), concat(ld_shutdown(), ld_exit()))))
+    chk_s("the diagnostic lands on the byte-identical percent-encoded uri",
+        ld_out("g"),
+        concat(ld_r_init(),
+            concat(ld_pub(u, ld_ver(1), ld_diag(0, 19, 20, "AX0005", "type error in `main`: Str + Int")),
+                ld_r_shut())))
+    + chk_i("clean close", rc, 0)
+}
+
+// (h) an empty-text didChange: no crash — the spawner writes the cleared buffer as "\n"
+// (the S3 empty-buffer fact), the check is clean, the publish is empty at the new version.
+fn test_empty_didchange_is_clean() -> i64 {
+    let clean = "fn main() -> i64 { 42 }\n"
+    let f = "/tmp/ax_s5_h.ax"
+    let u = "file:///tmp/ax_s5_h.ax"
+    write_file(f, clean)
+    let rc = ld_run2("h",
+        concat(ld_init(), concat(ld_open(u, 1, clean), ld_change(u, 2, ""))),
+        concat(ld_shutdown(), ld_exit()))
+    chk_s("the emptied buffer checks clean at v2, no crash",
+        ld_out("h"),
+        concat(ld_r_init(),
+            concat(ld_pub(u, ld_ver(1), ""), concat(ld_pub(u, ld_ver(2), ""), ld_r_shut()))))
+    + chk_i("clean close", rc, 0)
+}
+
+// (i) didSave triggers an IMMEDIATE check (no debounce window), and a diagnostic with a
+// non-empty `help` appends it to the message after a newline.
+fn test_didsave_immediate_and_help_appended() -> i64 {
+    let t = "fn main() -> i64 {\n    let zz = 1\n    zzq\n}\n"
+    let f = "/tmp/ax_s5_i.ax"
+    let u = "file:///tmp/ax_s5_i.ax"
+    write_file(f, t)
+    // didChange marks dirty, didSave lands in the SAME pipe burst — the save's immediate
+    // check must publish (v2) with the dirty mark consumed (no later debounce duplicate).
+    let msg = "type error in `main`: unbound variable `zzq`\\na variable `zz` is in scope ${ld_dash()} did you mean that?"
+    let rc = ld_run("i",
+        concat(ld_init(), concat(ld_open(u, 1, t),
+            concat(ld_change(u, 2, t), concat(ld_save(u), concat(ld_shutdown(), ld_exit()))))))
+    chk_s("open publish + the save's immediate publish, help appended after \\n",
+        ld_out("i"),
+        concat(ld_r_init(),
+            concat(ld_pub(u, ld_ver(1), ld_diag(2, 4, 7, "AX0003", msg)),
+                concat(ld_pub(u, ld_ver(2), ld_diag(2, 4, 7, "AX0003", msg)),
+                    ld_r_shut()))))
+    + chk_i("clean close", rc, 0)
+}
+
+fn main() -> i64 { 0 }

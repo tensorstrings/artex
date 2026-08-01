@@ -1,0 +1,256 @@
+// selfhost/tc.ax — a TYPECHECKER WRITTEN IN ARTEX with ARROW TYPES (artex-jv8).
+// `use lang` reuses that module's AST (Node), parser, program structure, and the `Ty`
+// type representation. tc infers a structural type for every expression and now handles
+// HIGHER-ORDER code — function-valued parameters and closure-returning functions —
+// which the previous flat-tag checker could only run, not type.
+//
+// Types are `Ty` (from lang): TInt, TBool, TFun(param-types, return-type), TErr. A
+// parameter's type comes from its annotation (default TInt); a function's return type is
+// INFERRED from its body. Recursion is broken by a seeded return-type pass (every fn is
+// assumed to return Int, then bodies are re-inferred once). The checker is structural:
+// calling a non-function, an arity mismatch, or an argument whose type ≠ the parameter's
+// is rejected. `axr selfhost/tc.ax` -> "Int" (a higher-order program checks).
+//
+// Rules:  Num : Int    Var x : tenv(x) | a top-level fn's type | TErr
+//         a (+|-|*) b : Int if a,b : Int      a < b : Bool if a,b : Int
+//         let x = v in body : type(body) with x : type(v)
+//         if c then t else e : T if c : Bool and t,e : T
+//         fn(ps) = body : (types(ps)) -> type(body)         (lambda; captures tenv)
+//         f(args) : R  if f : (P1..Pn) -> R, arity matches, and each arg : Pi
+
+use lang
+
+// ─── structural type predicates / equality ─────────────────────────────────────
+
+// TAny (dynamically-typed sum-type data) is compatible with every type.
+fn is_int(t: Ty) -> Bool { match t { TInt => true, TAny => true, TBool => false, TStr => false, TFun(p, r) => false, TErr => false } }
+fn is_bool(t: Ty) -> Bool { match t { TBool => true, TAny => true, TInt => false, TStr => false, TFun(p, r) => false, TErr => false } }
+fn is_str(t: Ty) -> Bool { match t { TStr => true, TAny => true, TInt => false, TBool => false, TFun(p, r) => false, TErr => false } }
+fn not_err(t: Ty) -> Bool { match t { TErr => false, TInt => true, TBool => true, TStr => true, TAny => true, TFun(p, r) => true } }
+
+fn ty_eq(a: Ty, b: Ty) -> Bool {
+    match a {
+        TInt => is_int(b),
+        TBool => is_bool(b),
+        TStr => is_str(b),
+        TAny => true,
+        TErr => match b { TErr => true, TAny => true, TInt => false, TBool => false, TStr => false, TFun(p, r) => false },
+        TFun(pa, ra) => match b {
+            TFun(pb, rb) => tylist_eq(pa, pb) && ty_eq(ra, rb),
+            TAny => true,
+            TInt => false, TBool => false, TStr => false, TErr => false,
+        },
+    }
+}
+
+fn tylist_eq(a: Dyn, b: Dyn) -> Bool {
+    if len(a) == len(b) { tylist_eq_go(a, b, 0) } else { false }
+}
+
+fn tylist_eq_go(a: Dyn, b: Dyn, i: i64) -> Bool {
+    if i < len(a) {
+        if ty_eq(get(a, i), get(b, i)) { tylist_eq_go(a, b, i + 1) } else { false }
+    } else { true }
+}
+
+// ─── the inferencer: AST -> Ty, over a type env + ftable + return-type table ────
+
+fn tc(e: Node, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    match e {
+        Num(_) => TInt,
+        Str(_) => TStr,
+        Var(x) => tc_var(x, tenv, ftable, rettypes),
+        Add(a, b) => tc_arith(a, b, tenv, ftable, rettypes),
+        Sub(a, b) => tc_arith(a, b, tenv, ftable, rettypes),
+        Mul(a, b) => tc_arith(a, b, tenv, ftable, rettypes),
+        Lt(a, b) => if is_int(tc(a, tenv, ftable, rettypes)) && is_int(tc(b, tenv, ftable, rettypes)) { TBool } else { TErr },
+        Let(x, v, body) => tc_let(x, v, body, tenv, ftable, rettypes),
+        If(c, t, el) => tc_if(c, t, el, tenv, ftable, rettypes),
+        // a lambda's type: (annotated param types) -> (inferred body type); captures tenv.
+        Lam(names, types, body) => TFun(types, tc(body, param_tenv(names, types, 0, dict_copy(tenv)), ftable, rettypes)),
+        Call(callee, args) => tc_call(callee, args, tenv, ftable, rettypes),
+        // a constructor builds a dynamically-typed sum value (TAny); its args must be
+        // well-typed. `match` checks each arm body (pattern vars bound TAny) -> TAny.
+        Ctor(tag, args) => tc_ctor(args, 0, tenv, ftable, rettypes),
+        Match(scrut, arms) => tc_match(scrut, arms, tenv, ftable, rettypes),
+    }
+}
+
+fn tc_ctor(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    if i < len(args) {
+        if not_err(tc(get(args, i), tenv, ftable, rettypes)) { tc_ctor(args, i + 1, tenv, ftable, rettypes) }
+        else { TErr }
+    } else { TAny }
+}
+
+fn tc_match(scrut: Node, arms: Dyn, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    if not_err(tc(scrut, tenv, ftable, rettypes)) { tc_arms(arms, 0, tenv, ftable, rettypes) }
+    else { TErr }
+}
+
+fn tc_arms(arms: Dyn, i: i64, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    if i < len(arms) {
+        match get(arms, i) {
+            MArm(pat, body) =>
+            if not_err(tc(body, bind_pat_tys(pat, dict_copy(tenv)), ftable, rettypes)) {
+                tc_arms(arms, i + 1, tenv, ftable, rettypes)
+            } else { TErr }
+        }
+    } else { TAny }   // a match yields a dynamically-typed value
+}
+
+// bind each pattern variable to TAny (sum-type fields are dynamically typed).
+fn bind_pat_tys(pat: Pat, tenv: Dyn) -> Dyn {
+    match pat {
+        PWild => tenv,
+        PVar(x) => insert(tenv, x, TAny),
+        PCtor(tag, subs) => bind_subpats(subs, 0, tenv),
+    }
+}
+
+fn bind_subpats(subs: Dyn, i: i64, tenv: Dyn) -> Dyn {
+    if i < len(subs) { bind_subpats(subs, i + 1, bind_pat_tys(get(subs, i), tenv)) } else { tenv }
+}
+
+// a variable is a string primitive, else a local, else a top-level function, else unbound.
+fn tc_var(x: Str, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    if is_prim(x) { prim_type(x) }
+    else if has(tenv, x) { get(tenv, x) }
+    else if has(ftable, x) { fn_type(x, ftable, rettypes) } else { TErr }
+}
+
+// the string primitives' arrow types: cat:(Str,Str)->Str, slen:(Str)->Int, seq:(Str,Str)->Bool.
+fn is_prim(name: Str) -> Bool { name == "cat" || name == "slen" || name == "seq" }
+
+fn prim_type(name: Str) -> Ty {
+    if name == "cat" { TFun(push(push(list(), TStr), TStr), TStr) }
+    else {
+        if name == "slen" { TFun(push(list(), TStr), TInt) }
+        else { TFun(push(push(list(), TStr), TStr), TBool) }   // seq
+    }
+}
+
+// a top-level function's type: its annotated parameter types -> its inferred return type.
+fn fn_type(name: Str, ftable: Dyn, rettypes: Dyn) -> Ty {
+    TFun(get(get(ftable, name), 1), lookup_rt(rettypes, name))
+}
+
+fn lookup_rt(rettypes: Dyn, name: Str) -> Ty {
+    if has(rettypes, name) { get(rettypes, name) } else { TInt }   // seed/fallback: Int
+}
+
+fn tc_arith(a: Node, b: Node, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    if is_int(tc(a, tenv, ftable, rettypes)) && is_int(tc(b, tenv, ftable, rettypes)) { TInt } else { TErr }
+}
+
+fn tc_let(x: Str, v: Node, body: Node, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    let vt = tc(v, tenv, ftable, rettypes)
+    if not_err(vt) { tc(body, insert(dict_copy(tenv), x, vt), ftable, rettypes) } else { TErr }
+}
+
+fn tc_if(c: Node, t: Node, el: Node, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    let ct = tc(c, tenv, ftable, rettypes)
+    let tt = tc(t, tenv, ftable, rettypes)
+    let et = tc(el, tenv, ftable, rettypes)
+    if is_bool(ct) && ty_eq(tt, et) && not_err(tt) { tt } else { TErr }
+}
+
+// a call: the callee must have a function type; arity must match; each argument's type
+// must equal the corresponding parameter type. The result is the function's return type.
+fn tc_call(callee: Node, args: Dyn, tenv: Dyn, ftable: Dyn, rettypes: Dyn) -> Ty {
+    match tc(callee, tenv, ftable, rettypes) {
+        TFun(ptypes, ret) =>
+        if len(args) == len(ptypes) && check_args(args, ptypes, tenv, ftable, rettypes, 0) { ret } else { TErr },
+        TAny => TAny,    // calling a dynamically-typed value yields a dynamic value
+        TInt => TErr,    // calling a non-function
+        TBool => TErr,
+        TStr => TErr,
+        TErr => TErr,
+    }
+}
+
+fn check_args(args: Dyn, ptypes: Dyn, tenv: Dyn, ftable: Dyn, rettypes: Dyn, i: i64) -> Bool {
+    if i < len(args) {
+        if ty_eq(tc(get(args, i), tenv, ftable, rettypes), get(ptypes, i)) {
+            check_args(args, ptypes, tenv, ftable, rettypes, i + 1)
+        } else { false }
+    } else { true }
+}
+
+// build a type env binding each parameter name to its annotated type.
+fn param_tenv(names: Dyn, types: Dyn, i: i64, env: Dyn) -> Dyn {
+    if i < len(names) { param_tenv(names, types, i + 1, insert(env, get(names, i), get(types, i))) }
+    else { env }
+}
+
+// ─── whole-program checking ─────────────────────────────────────────────────────
+
+// seed every function's return type to Int, so a recursive call has something to read.
+fn seed_rt(names: Dyn, i: i64, rt: Dyn) -> Dyn {
+    if i < len(names) { seed_rt(names, i + 1, insert(rt, get(names, i), TInt)) } else { rt }
+}
+
+// iterate the refinement pass to a fixpoint. `k` passes propagate return types across
+// up to `k`-deep call chains; calling with k = (number of functions) is a safe bound,
+// since the longest return-type dependency chain cannot exceed the function count.
+fn iterate_rt(names: Dyn, ftable: Dyn, k: i64, rt: Dyn) -> Dyn {
+    if k <= 0 { rt } else { iterate_rt(names, ftable, k - 1, infer_rt(names, ftable, 0, rt)) }
+}
+
+// one refinement pass: infer each function's actual return type from its body (using the
+// current table for any calls), so closure-returning functions get a TFun return type.
+fn infer_rt(names: Dyn, ftable: Dyn, i: i64, rt: Dyn) -> Dyn {
+    if i < len(names) {
+        let fdef = get(ftable, get(names, i))
+        let bt = tc(get(fdef, 2), param_tenv(get(fdef, 0), get(fdef, 1), 0, dict()), ftable, rt)
+        infer_rt(names, ftable, i + 1, insert(rt, get(names, i), bt))
+    } else { rt }
+}
+
+// every function body must be well-typed (non-error) with its parameters in scope.
+fn check_defs(names: Dyn, ftable: Dyn, i: i64, rt: Dyn) -> Bool {
+    if i < len(names) {
+        let fdef = get(ftable, get(names, i))
+        if not_err(tc(get(fdef, 2), param_tenv(get(fdef, 0), get(fdef, 1), 0, dict()), ftable, rt)) {
+            check_defs(names, ftable, i + 1, rt)
+        } else { false }
+    } else { true }
+}
+
+// ─── drivers ────────────────────────────────────────────────────────────────────
+
+fn check(src: Str) -> Ty {
+    let toks = lex(src)
+    let n = len(toks)
+    let ftable = dict()
+    match parse_expr(toks, parse_defs(toks, 0, n, ftable), n) {
+        R(main, j) => check_with(main, ftable)
+    }
+}
+
+fn check_with(main: Node, ftable: Dyn) -> Ty {
+    let names = keys(ftable)
+    let rt = iterate_rt(names, ftable, len(names), seed_rt(names, 0, dict()))
+    if check_defs(names, ftable, 0, rt) { tc(main, dict(), ftable, rt) } else { TErr }
+}
+
+fn type_name(t: Ty) -> Str {
+    match t {
+        TInt => "Int",
+        TBool => "Bool",
+        TStr => "Str",
+        TFun(p, r) => "Fn",
+        TAny => "Data",
+        TErr => "ill-typed",
+    }
+}
+
+fn check_str(src: Str) -> Str {
+    type_name(check(src))
+}
+
+fn main() -> Str {
+    // a sum-type program typechecks: a tree-walker over Num/Add constructors. A `match`
+    // yields a dynamically-typed value, so the program's type is "Data".
+    check_str("fn evl(e) = match e { Num(n) => n, Add(a, b) => evl(a) + evl(b) }; evl(Add(Num(1), Num(2)))")
+}

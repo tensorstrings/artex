@@ -1,0 +1,122 @@
+// selfhost/smt.ax — the native Z3 discharge driver (ADR-0099 step 3, artex-s7c). Escalates a
+// lia-UNKNOWN obligation to the Z3 SOLVER as an EXTERNAL SUBPROCESS (ADR-0046/0068: the solver stays
+// native/external — like clang — the DRIVER becomes Artex). Serializes the prover-neutral VC IR
+// (verify.ax: ["cmp"/"and"/"or"] preds over ["int"/"var"/"add"/"sub"/"mul"] terms) to SMT-LIB v2,
+// writes a temp file, runs `z3 -smt2`, and parses sat/unsat. No z3 on PATH -> UNKNOWN, so `axc verify`
+// stays Z3-free where the solver is absent. This genuinely fills the nonlinear gap: a `var*var` product
+// makes lia return UNKNOWN, and QF_NIA lets z3 decide it.
+//
+// FIXPOINT-NEUTRAL by construction: only the `axc verify` REPORT reaches here (fail_verdict_smt/
+// verify_all_smt). `check`/`emit` — and therefore rebuild-native's fixpoint — use lia.ax's Z3-free
+// discharge_lia unchanged; nothing here runs during compilation.
+
+use lia::{discharge_lia}
+use verify::{parse_unit, vcgen_failures_for, vcgen_fn_vcs}
+
+// ─── SMT-LIB v2 serialization of the VC IR ────────────────────────────────────────────────────────
+// a negative literal is `(- n)` in SMT-LIB, not `-n`.
+fn smt_int(n: i64) -> Str { if n < 0 { concat("(- ", concat(int_to_str(0 - n), ")")) } else { int_to_str(n) } }
+fn smt_term(t: Dyn) -> Str {
+    let g = get(t, 0)
+    if g == "int" { smt_int(get(t, 1)) }
+    else if g == "var" { get(t, 1) }
+    else if g == "add" { concat("(+ ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
+    else if g == "sub" { concat("(- ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
+    else if g == "mul" { concat("(* ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
+    else { "0" }
+}
+fn smt_op(op: Str) -> Str { if op == "==" { "=" } else { op } }   // <,<=,>,>= identical; != handled below
+fn smt_pred(p: Dyn) -> Str {
+    let g = get(p, 0)
+    if g == "cmp" {
+        let a = smt_term(get(p, 2))
+        let b = smt_term(get(p, 3))
+        if get(p, 1) == "!=" { concat("(not (= ", concat(a, concat(" ", concat(b, ")))")))) }
+        else { concat("(", concat(smt_op(get(p, 1)), concat(" ", concat(a, concat(" ", concat(b, ")")))))) }
+    }
+    else if g == "and" { concat("(and ", concat(smt_pred(get(p, 1)), concat(" ", concat(smt_pred(get(p, 2)), ")")))) }
+    else if g == "or" { concat("(or ", concat(smt_pred(get(p, 1)), concat(" ", concat(smt_pred(get(p, 2)), ")")))) }
+    else { "true" }   // "unsupported" -> true (lia already returned UNKNOWN; z3 sees a weaker VC, still sound)
+}
+// free-variable collection (a set map name->1) over the terms/preds.
+fn smt_vars_term(t: Dyn, acc: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "var" { insert(acc, get(t, 1), 1) }
+    else if g == "add" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
+    else if g == "sub" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
+    else if g == "mul" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
+    else { acc }
+}
+fn smt_vars_pred(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { smt_vars_term(get(p, 3), smt_vars_term(get(p, 2), acc)) }
+    else if g == "and" { smt_vars_pred(get(p, 2), smt_vars_pred(get(p, 1), acc)) }
+    else if g == "or" { smt_vars_pred(get(p, 2), smt_vars_pred(get(p, 1), acc)) }
+    else { acc }
+}
+fn smt_vars_hyps(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(hyps) { smt_vars_hyps(hyps, i + 1, smt_vars_pred(get(hyps, i), acc)) } else { acc }
+}
+fn smt_decls(vars: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(vars) { smt_decls(vars, i + 1, concat(acc, concat("(declare-const ", concat(get(vars, i), " Int)\n")))) } else { acc }
+}
+fn smt_asserts(hyps: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(hyps) { smt_asserts(hyps, i + 1, concat(acc, concat("(assert ", concat(smt_pred(get(hyps, i)), ")\n")))) } else { acc }
+}
+// the full SMT-LIB query for a universal VC: VALID iff `hyps ∧ ¬goal` is UNSAT (check-sat -> unsat).
+pub fn vc_to_smt(vc: Dyn) -> Str {
+    let hyps = get(vc, 0)
+    let goal = get(vc, 1)
+    let vs = keys(smt_vars_pred(goal, smt_vars_hyps(hyps, 0, dict())))
+    concat("(set-logic QF_NIA)\n",
+        concat(smt_decls(vs, 0, ""),
+            concat(smt_asserts(hyps, 0, ""),
+                concat("(assert (not ", concat(smt_pred(goal), "))\n(check-sat)\n")))))
+}
+
+// ─── the subprocess discharge ─────────────────────────────────────────────────────────────────────
+fn smt_starts(s: Str, p: Str) -> Bool { if len(s) < len(p) { false } else { substr(s, 0, len(p)) == p } }
+// z3's first token: "unsat" -> 2 VALID, "sat" -> 0 INVALID, anything else ("unknown", an error, or an
+// empty file when z3 is absent) -> 1 UNKNOWN.
+pub fn smt_verdict(res: Str) -> i64 {
+    if smt_starts(res, "unsat") { 2 } else if smt_starts(res, "sat") { 0 } else { 1 }
+}
+// discharge one VC by shelling out to z3 (2 = VALID / 0 = INVALID / 1 = UNKNOWN|no-z3).
+pub fn discharge_z3(vc: Dyn) -> i64 {
+    if len(vc) < 4 { 1 } else {
+        write_file("/tmp/axc_vc.smt2", vc_to_smt(vc))
+        system("z3 -smt2 /tmp/axc_vc.smt2 > /tmp/axc_vc.out 2>&1")
+        smt_verdict(read_file("/tmp/axc_vc.out"))
+    }
+}
+// lia first (fast, Z3-free); escalate only its UNKNOWN (1) to the z3 subprocess. The one discharge the
+// report uses; the check path keeps calling discharge_lia directly (fixpoint-neutral).
+pub fn discharge_smt(vc: Dyn) -> i64 {
+    let l = discharge_lia(vc)
+    if l == 1 { discharge_z3(vc) } else { l }
+}
+
+// ─── z3-escalating REPORT aggregators (the .ax mirrors of lia.ax fail_verdict/verify_all, but via
+// discharge_smt). Used ONLY by `axc verify`'s report — never by check/emit. ──────────────────────────
+fn fail_agg_smt(vcs: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(vcs) { let v = discharge_smt(get(vcs, i))  fail_agg_smt(vcs, i + 1, if v < acc { v } else { acc }) } else { acc }
+}
+pub fn fail_verdict_smt(src: Str, fname: Str) -> i64 { fail_agg_smt(vcgen_failures_for(src, fname), 0, 2) }
+// vcgen_fn_vcs (ADR-0116 slice 3): the SSA/let-chain VC list — a tail past a hoisted loop
+// discharges via the loop invariant ∧ ¬cond. "$"-keys (loop helpers) are skipped: their
+// obligations are loop-invariant vocabulary (loopinv_reason), not fn refinements.
+fn verify_vcs_ok_smt(vcs: Dyn, i: i64) -> Bool {
+    if i < len(vcs) { if discharge_smt(get(vcs, i)) == 2 { verify_vcs_ok_smt(vcs, i + 1) } else { false } } else { true }
+}
+fn verify_proved_smt(ft: Dyn, names: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { verify_proved_smt(ft, names, i + 1, acc) }
+        else {
+            let vcs = vcgen_fn_vcs(get(ft, k), ft)
+            if len(vcs) > 0 && verify_vcs_ok_smt(vcs, 0) { verify_proved_smt(ft, names, i + 1, acc + 1) }
+            else { verify_proved_smt(ft, names, i + 1, acc) }
+        }
+    } else { acc }
+}
+pub fn verify_all_smt(src: Str) -> i64 { let ft = parse_unit(src)  verify_proved_smt(ft, keys(ft), 0, 0) }

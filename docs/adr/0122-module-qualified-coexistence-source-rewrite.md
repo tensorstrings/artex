@@ -1,0 +1,76 @@
+<!-- fable-5 · 2026-07-31 · context: bead artex-cr8r (follow-up to artex-a1t3). Produced by a
+     design draft + one adversarial code-verification review that broke the draft's
+     architecture twice (no shared ftable — the pipeline is string-typed and every pass
+     re-parses; span-keyed parse metadata fails on interpolation holes, parser arity, and
+     measured dict cost) and confirmed the salvage below. Design ACCEPTED; implementation is
+     sliced and queued — no slice has landed yet. -->
+---
+status: accepted (implementation pending)
+---
+
+# Module-qualified coexistence: collision-only mangling as a source-to-source resolve
+
+A unit cannot hold two modules' same-named fns: assembly is text concat (`unit_src`), one
+flat parse, last definition wins. artex-a1t3 made every reference that means a LOSING
+module's definition a hard AX0023 — nothing misbinds silently, but `std/list`'s `fold` and
+`std/dict`'s `fold` cannot coexist even qualified.
+
+## Decision
+
+**Collision-only mangling, applied as a source-to-source rewrite at the assembly
+chokepoint** (`dep_modules_of` pairs → rewritten sources → concat; one place feeding every
+consumer — native build, eval fallback, VM, JIT, `ax test`, the GC interp children, doc).
+
+- Names defined in exactly one module keep bare keys — **zero change**; the compiler's own
+  unit is collision-free (a1t3's detector enforces it), so the pass is a no-op on the
+  bootstrap and the fixpoint is safe by construction.
+- For each colliding name, the dep-order winner stays bare; each LOSING module's def is
+  textually renamed to a **lexable reserved-pattern mangle** — `<mod with '/'→'__'>__<name>`
+  (e.g. `std__list__fold`) — with a lint rejecting user defs that match the pattern. The
+  mangle must be lexable (`$` is not an identifier char) precisely so the rewrite can happen
+  before any parse and everything downstream (the hoist's `$loop$<fn>$` helper names, TCE's
+  key equality, `@row:`/`@fpre:`/`@s:` per-name metadata, both tiers) inherits correctness.
+- Refs rewrite per **module-local token coordinates** (each module parsed standalone, AST
+  spans = module-local indexes; token→byte splice): qualified `m::f` chains that resolve to
+  a loser; selector-imported bare refs meaning a loser (shadow-aware — the walk tracks
+  binders exactly as eval/emit's scope-first lookup does); a losing module's own internal
+  refs to its renamed defs, transitively (a recovered def's private colliding helpers
+  recover too). Full-stem selector/alias maps (today's maps hold final segments only —
+  `list`, not `std/list` — and must be rebuilt on `use_path_at` stems).
+- **AX0023 stays** for genuinely ambiguous bare refs (two selector imports of one name).
+  **New hard errors**: type-level collisions (struct/enum/effect-op/handler names — today
+  undetected, and lethal under recovery since field elaboration would use the winner's slot
+  order), and qualified refs to colliding names inside string-interpolation holes (spans
+  cannot identify them — the a1t3-era hole misclassification is a filed bug).
+- Visibility: the existing `res_selectors`/`res_quals` pub checks run before rewriting; the
+  rewrite cannot bypass pub because every rewritten target is a validated selector, a
+  validated qual, or the module's own def.
+
+## Implementation order (each behind the self-host gate; from the review)
+
+1. Full-stem selmap/alias/qual maps + type-collision detection (extends resolve.ax, no
+   behavior flip).
+2. The source rewriter for QUALIFIED refs only (syntactically explicit, no shadowing) +
+   loser-def rename with transitive internal-ref rewrite — flips
+   `test_qualified_misbind_refused`; adds the acceptance test: qualified `std::list::fold`
+   and `std::dict::fold` side by side compile and run. First gen2-perturbing slice.
+3. Selector-import bare-ref case — flips `test_cross_module_misbind_refused` and the std
+   fold coexistence test.
+4. Wire the chokepoint into `ax test` + the artex.ax `run_file*` drivers; kill or
+   winmap-correct ENTRY-FIRST assembly (`unit_src_entry_first` makes the last-wins winner
+   the opposite module from dep-order — any dep-order winmap is wrong on those drivers
+   today).
+5. Diagnostics demangle + delete the a1t3 `$loop$` exemption with a behavioral
+   loser-loop test (the exemption's "losers are dead code" justification dies when losers
+   become live).
+
+## Consequences
+
+- `run_program`/lenient `ax test` inherit the rewrite through the chokepoint — colliding
+  test units stop silently last-winning (they do today; the suite's `tst_pick` must match
+  test names by surface suffix so a mangled loser's `test_*` still runs, or test-name
+  collisions are forbidden).
+- Losers' recovered defs carry their `performs` rows/`@fpre:`/bounds automatically (textual
+  rename precedes parse — the metadata keys follow the mangled name).
+- Out of scope, documented: eval's `is_local_closure` non-closure-local divergence from the
+  native scope-first rule (pre-existing tier divergence, not widened by this design).

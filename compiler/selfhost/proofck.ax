@@ -1,0 +1,184 @@
+// selfhost/proofck.ax — the self-hosted PROOF-TERM CHECKER: a tiny, total LCF / de-Bruijn kernel
+// that re-checks a CERTIFICATE emitted by a native searcher over the ADR-0039 VC IR (artex-s7c.2,
+// ADR-0054). This is the *check* half of the Proof tier folded into Artex: Z3/Lean stay the
+// untrusted *searchers* (they FIND the proof); this kernel is the trusted TCB member that
+// RE-DERIVES the proposition a `Pf` term proves and compares it, α-syntactically, to the VC's goal.
+// It never trusts the searcher's claim — it recomputes. Arithmetic leaves reuse lia.ax (already
+// TCB-eligible, ADR-0046) as the trusted decidable leaf, exactly per ADR-0054 §1.
+//
+// Relation to lia.ax: lia.ax already hosts CERTIFICATE checkers for the pure-arithmetic fragment
+// (Farkas / cutting-plane / witness). This file adds the strictly-larger thing ADR-0054 §1 pins:
+// the LCF CONNECTIVE skeleton (⇒-intro/elim, ∧, ∨) *on top of* that arithmetic leaf, so an
+// obligation whose top structure is logical (an implication of conjunctions) — not a bare
+// conjunction of inequalities lia decides directly — can still be discharged by a checked proof.
+//
+// Everything is Artex data (tagged lists), the bytecode-ABI tradition of the rest of selfhost.
+// The Pf term language (ADR-0054 §1, encoded as tagged lists over verify.ax's VPred vocabulary):
+//   Pf ::= ["hyp", i]                  de-Bruijn index into the hyp context: 0 = innermost
+//        | ["impI", pf]                ⇒-intro over the antecedent already bound in ctx (see impE note)
+//        | ["impE", pf_imp, pf_arg]    ⇒-elim (modus ponens); the major premise is a proved `and`
+//        | ["andI", pf_l, pf_r]        ∧-intro
+//        | ["andE1", pf] | ["andE2", pf]   ∧-elim (left / right)
+//        | ["orI1", vpred_r, pf] | ["orI2", vpred_l, pf]   ∨-intro (carries the OTHER disjunct)
+//        | ["lia", vpred, farkas-lambdas]   arithmetic LEAF: `vpred` holds under ctx by a Farkas
+//                                            certificate, re-CHECKED by lia.ax (the trusted leaf)
+//        | ["axiom", name, vpred]      the honesty valve (ADR-0054 §Consequences): an *asserted*
+//                                            named fact the kernel cannot reconstruct — every one is
+//                                            a named, auditable residual native-trust dependency.
+//
+// check(ctx, pf) re-derives what pf proves under the de-Bruijn hyp context ctx, returning
+// ["ok", vpred] or ["fail", reason]; the kernel is total (structural recursion over the finite
+// term, no search). kernel_checks(vc, pf) is the entry: it loads the VC's hyps as ctx and accepts
+// iff the re-derived proposition α-equals the VC goal. This is a NEW self-hosted TCB member.
+
+// ─── VPred α-equality (VPreds here are ground, so structural) ─────────────────────────────────────
+// The kernel compares the proposition it RE-DERIVED against the goal it must discharge. Structural
+// equality over the VPred grammar; delegates term equality to vterm_eq.
+// streq is used for EVERY tag/op comparison: a bare `==` on a Dyn Str pulled from `get` compiles
+// to a handle compare (verify.ax's note) and fails at runtime too — streq compares contents.
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use ast::{streq}
+use emit::{bc2}
+use lia::{farkas_check}
+
+fn vterm_eq(a: Dyn, b: Dyn) -> Bool {
+    let ta = get(a, 0)
+    let tb = get(b, 0)
+    if streq(ta, tb) > 0 {
+        if streq(ta, "int") > 0 { get(a, 1) == get(b, 1) }
+        else if streq(ta, "var") > 0 { streq(get(a, 1), get(b, 1)) > 0 }
+        else if streq(ta, "add") > 0 || streq(ta, "sub") > 0 || streq(ta, "mul") > 0 {
+            if vterm_eq(get(a, 1), get(b, 1)) { vterm_eq(get(a, 2), get(b, 2)) } else { false }
+        } else { false }
+    } else { false }
+}
+fn vpred_eq(a: Dyn, b: Dyn) -> Bool {
+    let ta = get(a, 0)
+    let tb = get(b, 0)
+    if streq(ta, tb) > 0 {
+        if streq(ta, "cmp") > 0 {
+            if streq(get(a, 1), get(b, 1)) > 0 { if vterm_eq(get(a, 2), get(b, 2)) { vterm_eq(get(a, 3), get(b, 3)) } else { false } } else { false }
+        }
+        else if streq(ta, "and") > 0 || streq(ta, "or") > 0 {
+            if vpred_eq(get(a, 1), get(b, 1)) { vpred_eq(get(a, 2), get(b, 2)) } else { false }
+        } else { false }
+    } else { false }
+}
+
+// ─── the hypothesis context: a de-Bruijn stack of VPreds, innermost (most recently bound) at 0 ───
+// ⇒-intro pushes; ["hyp", i] reads. Represented as a list with index 0 = innermost, so push-front.
+fn ctx_shift(acc: Dyn, ctx: Dyn, i: i64) -> Dyn {
+    if i < len(ctx) { ctx_shift(push(acc, get(ctx, i)), ctx, i + 1) } else { acc }
+}
+fn ctx_push(ctx: Dyn, p: Dyn) -> Dyn { ctx_shift(push(list(), p), ctx, 0) }
+fn ctx_get(ctx: Dyn, i: i64) -> Dyn { get(ctx, i) }
+
+// results: ["ok", vpred] | ["fail", reason]. helpers keep the kernel readable.
+fn pf_ok(p: Dyn) -> Dyn { push(push(list(), "ok"), p) }
+fn pf_fail(why: Str) -> Dyn { push(push(list(), "fail"), why) }
+fn is_ok(r: Dyn) -> Bool { streq(get(r, 0), "ok") > 0 }
+fn r_pred(r: Dyn) -> Dyn { get(r, 1) }
+
+// ─── the LEAF: re-check a linear-arithmetic step via lia.ax (the trusted decidable leaf) ──────────
+// A ["lia", vpred, lambdas] node claims `ctx ⊢ vpred`, provable from the comparison hyps in ctx by
+// the Farkas multipliers `lambdas`. The kernel does NOT re-search: it synthesizes the exact VC the
+// leaf proves — [ctx-comparison-hyps, vpred, "universal", "L1"] — and re-checks that `lambdas`
+// refutes `hyps ∧ ¬vpred` via lia.ax's farkas_check (which re-lowers the system itself).
+fn ctx_comparisons(ctx: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ctx) {
+        let p = get(ctx, i)
+        if streq(get(p, 0), "cmp") > 0 { ctx_comparisons(ctx, i + 1, push(acc, p)) } else { ctx_comparisons(ctx, i + 1, acc) }
+    } else { acc }
+}
+fn leaf_vc(ctx: Dyn, goal: Dyn) -> Dyn {
+    push(push(push(push(list(), ctx_comparisons(ctx, 0, list())), goal), "universal"), "L1")
+}
+fn check_lia(ctx: Dyn, goal: Dyn, lambdas: Dyn) -> Dyn {
+    if streq(get(goal, 0), "cmp") > 0 {
+        if farkas_check(leaf_vc(ctx, goal), lambdas) == 1 { pf_ok(goal) } else { pf_fail("lia: farkas certificate rejected") }
+    } else { pf_fail("lia: leaf goal is not a comparison") }
+}
+
+// ─── the KERNEL: re-derive the proposition `pf` proves under `ctx`. total, structural. ────────────
+fn check(ctx: Dyn, pf: Dyn) -> Dyn {
+    let tag = get(pf, 0)
+    if tag == "hyp" {
+        let i = get(pf, 1)
+        if i >= 0 && i < len(ctx) { pf_ok(ctx_get(ctx, i)) } else { pf_fail("hyp: de-Bruijn index out of range") }
+    }
+    else if tag == "impI" {
+        // ⇒-intro: the ground VPred grammar has no PImp, so the outer obligation's antecedent lives
+        // in ctx (loaded by kernel_checks); impI re-derives the consequent under the current ctx and
+        // reports it. Chains transparently for consequents built above an already-bound antecedent.
+        check(ctx, get(pf, 1))
+    }
+    else if tag == "impE" {
+        // modus ponens with implication modeled as a proved `and(A, C)` witness: pf_imp proves
+        // `and(A, C)`, pf_arg proves A, so C follows. Keeps MP inside the ground VPred grammar.
+        let ri = check(ctx, get(pf, 1))
+        if is_ok(ri) {
+            let imp = r_pred(ri)
+            if streq(get(imp, 0), "and") > 0 {
+                let ra = check(ctx, get(pf, 2))
+                if is_ok(ra) { if vpred_eq(r_pred(ra), get(imp, 1)) { pf_ok(get(imp, 2)) } else { pf_fail("impE: antecedent mismatch") } }
+                else { ra }
+            } else { pf_fail("impE: major premise is not an implication witness") }
+        } else { ri }
+    }
+    else if tag == "andI" {
+        let rl = check(ctx, get(pf, 1))
+        if is_ok(rl) { let rr = check(ctx, get(pf, 2))  if is_ok(rr) { pf_ok(bc2("and", r_pred(rl), r_pred(rr))) } else { rr } } else { rl }
+    }
+    else if tag == "andE1" {
+        let r = check(ctx, get(pf, 1))
+        if is_ok(r) { let p = r_pred(r)  if streq(get(p, 0), "and") > 0 { pf_ok(get(p, 1)) } else { pf_fail("andE1: not a conjunction") } } else { r }
+    }
+    else if tag == "andE2" {
+        let r = check(ctx, get(pf, 1))
+        if is_ok(r) { let p = r_pred(r)  if streq(get(p, 0), "and") > 0 { pf_ok(get(p, 2)) } else { pf_fail("andE2: not a conjunction") } } else { r }
+    }
+    else if tag == "orI1" {
+        let r = check(ctx, get(pf, 2))
+        if is_ok(r) { pf_ok(bc2("or", r_pred(r), get(pf, 1))) } else { r }
+    }
+    else if tag == "orI2" {
+        let r = check(ctx, get(pf, 2))
+        if is_ok(r) { pf_ok(bc2("or", get(pf, 1), r_pred(r))) } else { r }
+    }
+    else if tag == "lia" {
+        check_lia(ctx, get(pf, 1), get(pf, 2))
+    }
+    else if tag == "axiom" {
+        // the honesty valve: an asserted named fact. Accepted, but recorded (pf_axioms reports it).
+        pf_ok(get(pf, 2))
+    }
+    else { pf_fail("unknown proof-term constructor") }
+}
+
+// ─── the ENTRY: does this certificate discharge exactly this VC? (ADR-0054 §2 kernel_checks) ──────
+// The VC IR is [ [hyps..], goal, modality, grade ]. The kernel loads the hyps as the de-Bruijn
+// context (index 0 = LAST hyp), re-derives what `pf` proves, and accepts iff it α-equals the goal.
+// 1 = ACCEPTED (certificate discharges the VC), 0 = REJECTED. Never trusts pf's claim — recomputes.
+fn ctx_of_hyps(hyps: Dyn, i: i64, ctx: Dyn) -> Dyn {
+    if i < len(hyps) { ctx_of_hyps(hyps, i + 1, ctx_push(ctx, get(hyps, i))) } else { ctx }
+}
+pub fn kernel_checks(vc: Dyn, pf: Dyn) -> i64 {
+    if len(vc) < 4 { 0 }
+    else {
+        let ctx = ctx_of_hyps(get(vc, 0), 0, list())
+        let r = check(ctx, pf)
+        if is_ok(r) { if vpred_eq(r_pred(r), get(vc, 1)) { 1 } else { 0 } } else { 0 }
+    }
+}
+
+// ─── the axiom footprint (ADR-0054 §Consequences: "report the axiom set") ─────────────────────────
+// Walk the proof term and collect every ["axiom", name, _] leaf's name. Zero axioms = fully
+// Artex-checked; a nonempty set = the precise ledger of what still rides Z3/Lean. Returns a list.
+fn pf_axioms(pf: Dyn, acc: Dyn) -> Dyn {
+    let tag = get(pf, 0)
+    if tag == "axiom" { push(acc, get(pf, 1)) }
+    else if tag == "impI" || tag == "andE1" || tag == "andE2" { pf_axioms(get(pf, 1), acc) }
+    else if tag == "orI1" || tag == "orI2" { pf_axioms(get(pf, 2), acc) }
+    else if tag == "impE" || tag == "andI" { pf_axioms(get(pf, 2), pf_axioms(get(pf, 1), acc)) }
+    else { acc }
+}

@@ -1,0 +1,505 @@
+// selfhost/lang.ax — the self-hosted language with a RICHER VALUE MODEL (artex-r6d).
+// Values are no longer just i64: an object value is `VInt(i64)` or `VClos(params,
+// body, env)`, so functions are first-class. This rung yields, at the dynamic pole:
+//   * function references — a top-level `fn` used as a value (a capture-free closure),
+//   * lambdas `fn(x) = body` — anonymous functions, and
+//   * true closures — a lambda capturing its defining environment (Rc/GC'd; the
+//     OCaml/Lisp dynamic-pole behavior — ADR-0010's box/scope-tag soundness is the
+//     *typed*-Artex story, not needed for this interpreter).
+// Calls are first-class: any primary may be applied, so `adder(5)(10)` and `mk(3)(4)`
+// work. `use lexer` for tokenization; everything reduces to a VInt at the top.
+// `axr selfhost/lang.ax` -> 15 (a closure: `let add5 = adder(5) in add5(10)`).
+//
+// Grammar:
+//   program := def* expr
+//   def     := 'fn' NAME '(' params ')' '=' expr ';'
+//   expr    := 'let' NAME '=' expr 'in' expr | 'if' expr 'then' expr 'else' expr | cmp
+//   cmp     := add ('<' add)?      add := mul (('+'|'-') mul)*    mul := factor ('*' factor)*
+//   factor  := primary ('(' args ')')*                            // first-class application
+//   primary := INT | 'fn' '(' params ')' '=' expr | NAME | '(' expr ')'
+
+use lexer
+
+// ─── the AST ──────────────────────────────────────────────────────────────────
+
+enum Node {
+    Num(i64),
+    Var(Str),
+    Add(Node, Node),
+    Sub(Node, Node),
+    Mul(Node, Node),
+    Lt(Node, Node),
+    Let(Str, Node, Node),
+    If(Node, Node, Node),
+    Str(Str),             // a string literal
+    Lam(Dyn, Dyn, Node),  // fn(params) = body   — param-name list, param-type list, body
+    Call(Node, Dyn),      // callee(args)        — callee is any expr, args a list of Node
+    Ctor(Str, Dyn),       // Tag(args)           — a constructor: tag + arg Nodes (sum types)
+    Match(Node, Dyn),     // match scrut { arms } — scrutinee + a list of Arm
+}
+
+// a match arm and pattern (dynamic sum types: uppercase names are constructors).
+enum Pat {
+    PWild,                // _
+    PVar(Str),            // a variable binding
+    PCtor(Str, Dyn),      // Tag(subpats) — match a constructor and bind its fields
+}
+
+enum Arm { MArm(Pat, Node) }    // pattern => body
+enum Pq  { PQ(Pat, i64) }       // a parsed pattern + next-token index
+
+// object-language types, parsed from optional parameter annotations (artex-jv8). A
+// parameter with no annotation defaults to TInt; only function-typed params need one.
+// eval ignores types entirely; they exist for tc.ax. TErr is tc's "ill-typed" verdict.
+enum Ty {
+    TInt,
+    TBool,
+    TStr,
+    TFun(Dyn, Ty),        // (param types) -> return type
+    TAny,                 // a dynamically-typed value (constructed sum-type data); compatible with all
+    TErr,
+}
+
+// the runtime value model: an integer, or a closure (params + body + captured env).
+enum Val {
+    VInt(i64),
+    VStr(Str),
+    VClos(Dyn, Node, Dyn),   // params (list of Str), body (Node), captured env (name -> Val)
+    VData(Str, Dyn),         // a constructed value: tag + a list of field Vals (sum types)
+}
+
+enum P   { R(Node, i64) }     // a parsed node + next-token index (a tuple stand-in)
+enum Pp  { PR(Dyn, i64) }     // a parsed arg list + next-token index
+enum Pp3 { PR3(Dyn, Dyn, i64) } // parsed param-name list + param-type list + index
+enum Tp  { TR(Ty, i64) }      // a parsed type + next-token index
+enum Tl  { TLR(Dyn, i64) }    // a parsed type list + next-token index
+
+// ─── tree-walk evaluator: a local env (name -> Val) + the global function table ─
+
+fn as_int(v: Val) -> i64 {
+    match v {
+        VInt(n) => n,
+        VStr(s) => 0,            // a string used as a number — typechecker should prevent
+        VClos(p, b, e) => 0,     // a closure used as a number — typechecker should prevent
+        VData(t, fs) => 0,       // a data value used as a number
+    }
+}
+
+fn str_of(v: Val) -> Str {
+    match v {
+        VStr(s) => s,
+        VInt(n) => "",
+        VClos(p, b, e) => "",
+        VData(t, fs) => "",
+    }
+}
+
+// the string primitives: cat (concat -> Str), slen (length -> Int), seq (equal -> 1/0).
+fn is_prim(name: Str) -> Bool { name == "cat" || name == "slen" || name == "seq" }
+
+fn eval_prim(name: Str, argv: Dyn) -> Val {
+    if name == "cat" { VStr(concat(str_of(get(argv, 0)), str_of(get(argv, 1)))) }
+    else {
+        if name == "slen" { VInt(len(str_of(get(argv, 0)))) }
+        else if str_of(get(argv, 0)) == str_of(get(argv, 1)) { VInt(1) } else { VInt(0) }   // seq
+    }
+}
+
+fn eval(e: Node, env: Dyn, ftable: Dyn) -> Val {
+    match e {
+        Num(n) => VInt(n),
+        Str(s) => VStr(s),
+        Var(x) => eval_var(x, env, ftable),
+        Add(a, b) => VInt(as_int(eval(a, env, ftable)) + as_int(eval(b, env, ftable))),
+        Sub(a, b) => VInt(as_int(eval(a, env, ftable)) - as_int(eval(b, env, ftable))),
+        Mul(a, b) => VInt(as_int(eval(a, env, ftable)) * as_int(eval(b, env, ftable))),
+        Lt(a, b) => if as_int(eval(a, env, ftable)) < as_int(eval(b, env, ftable)) { VInt(1) } else { VInt(0) },
+        Let(x, v, body) => eval(body, insert(dict_copy(env), x, eval(v, env, ftable)), ftable),
+        If(c, thn, els) => if as_int(eval(c, env, ftable)) == 0 { eval(els, env, ftable) } else { eval(thn, env, ftable) },
+        Lam(names, types, body) => VClos(names, body, env),   // capture env; types are tc's, ignored here
+        Call(callee, args) => eval_call(callee, args, env, ftable),
+        Ctor(tag, args) => VData(tag, eval_args(args, env, ftable, 0, list())),
+        Match(scrut, arms) => try_arm(eval(scrut, env, ftable), arms, 0, env, ftable),
+    }
+}
+
+// try each arm in order against the scrutinee value, in a fresh copy of the env so a
+// partial match's bindings don't leak; evaluate the first matching arm's body.
+fn try_arm(v: Val, arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Val {
+    if i < len(arms) {
+        match get(arms, i) {
+            MArm(pat, body) => {
+                let benv = dict_copy(env)
+                if match_pat(pat, v, benv) { eval(body, benv, ftable) }
+                else { try_arm(v, arms, i + 1, env, ftable) }
+            }
+        }
+    } else { VInt(0) }   // no arm matched (should be exhaustive)
+}
+
+fn match_pat(pat: Pat, v: Val, env: Dyn) -> Bool {
+    match pat {
+        PWild => true,
+        PVar(x) => bind_one(env, x, v),
+        PCtor(tag, subs) => match_data(tag, subs, v, env),
+    }
+}
+
+fn bind_one(env: Dyn, x: Str, v: Val) -> Bool {
+    insert(env, x, v)
+    true
+}
+
+fn match_data(tag: Str, subs: Dyn, v: Val, env: Dyn) -> Bool {
+    match v {
+        VData(vtag, fields) => if vtag == tag && len(subs) == len(fields) { match_all(subs, fields, 0, env) } else { false },
+        VInt(n) => false,
+        VStr(s) => false,
+        VClos(p, b, e) => false,
+    }
+}
+
+fn match_all(subs: Dyn, fields: Dyn, i: i64, env: Dyn) -> Bool {
+    if i < len(subs) {
+        if match_pat(get(subs, i), get(fields, i), env) { match_all(subs, fields, i + 1, env) } else { false }
+    } else { true }
+}
+
+// a variable: a local binding, else a top-level function (as a capture-free closure).
+fn eval_var(x: Str, env: Dyn, ftable: Dyn) -> Val {
+    if has(env, x) { get(env, x) }
+    else {
+        // a top-level fn: table entry is [names, types, body]; body is at index 2.
+        if has(ftable, x) { VClos(get(get(ftable, x), 0), get(get(ftable, x), 2), dict()) }
+        else { VInt(0) }   // unbound — typechecker should prevent
+    }
+}
+
+// a call: a string primitive (cat/slen/seq), else apply a closure value. Apply runs the
+// closure body in its *captured* env extended with the bound parameters (a child scope).
+fn eval_call(callee: Node, args: Dyn, env: Dyn, ftable: Dyn) -> Val {
+    match callee {
+        Var(name) =>
+        if is_prim(name) { eval_prim(name, eval_args(args, env, ftable, 0, list())) }
+        else { apply(eval_var(name, env, ftable), args, env, ftable) },
+        _ => apply(eval(callee, env, ftable), args, env, ftable),
+    }
+}
+
+fn apply(fv: Val, args: Dyn, env: Dyn, ftable: Dyn) -> Val {
+    match fv {
+        VClos(params, body, capenv) =>
+        eval(body, bind_params(params, eval_args(args, env, ftable, 0, list()), 0, dict_copy(capenv)), ftable),
+        VInt(n) => VInt(0),   // calling a non-function — typechecker should prevent
+        VStr(s) => VInt(0),
+        VData(t, fs) => VInt(0),
+    }
+}
+
+fn eval_args(args: Dyn, env: Dyn, ftable: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(args) {
+        eval_args(args, env, ftable, i + 1, push(out, eval(get(args, i), env, ftable)))
+    } else { out }
+}
+
+fn bind_params(params: Dyn, argv: Dyn, i: i64, env: Dyn) -> Dyn {
+    if i < len(params) {
+        bind_params(params, argv, i + 1, insert(env, get(params, i), get(argv, i)))
+    } else { env }
+}
+
+// ─── token helpers ──────────────────────────────────────────────────────────────
+
+fn is_int_tok(t: Str) -> Bool { substr(t, 0, 4) == "int:" }
+fn is_str_tok(t: Str) -> Bool { substr(t, 0, 4) == "str:" }
+fn is_id_tok(t: Str) -> Bool { substr(t, 0, 3) == "id:" }
+fn int_value(t: Str) -> i64 { str_to_int(substr(t, 4, len(t))) }
+fn str_text(t: Str) -> Str { substr(t, 4, len(t)) }   // contents after the "str:" prefix
+fn name_of(t: Str) -> Str { substr(t, 3, len(t)) }
+fn is_upper(s: Str) -> Bool { let o = ord(char_at(s, 0))  o >= 65 && o <= 90 }   // 'A'..'Z'
+fn skip_comma(toks: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && get(toks, i) == "punct:," { i + 1 } else { i }
+}
+
+// ─── primary, then zero or more postfix call suffixes (first-class application) ──
+
+fn parse_primary(toks: Dyn, i: i64, n: i64) -> P {
+    let t = get(toks, i)
+    if is_int_tok(t) { R(Num(int_value(t)), i + 1) }
+    else if is_str_tok(t) { R(Str(str_text(t)), i + 1) }
+    else if t == "id:fn" { parse_lam(toks, i + 1, n) }   // a lambda in expression position
+    else if is_id_tok(t) {
+        // an uppercase name is a constructor: `Tag(args)` or nullary `Tag`.
+        if is_upper(name_of(t)) {
+            if i + 1 < n && get(toks, i + 1) == "punct:(" {
+                match parse_arglist(toks, i + 2, n, list()) {
+                    PR(args, j) => R(Ctor(name_of(t), args), j)
+                }
+            } else { R(Ctor(name_of(t), list()), i + 1) }
+        } else { R(Var(name_of(t)), i + 1) }
+    }
+    else {
+        match parse_expr(toks, i + 1, n) { R(e, j) => R(e, j + 1) }   // '(' expr ')'
+    }
+}
+
+fn parse_lam(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_params(toks, i + 1, n, list(), list()) {   // i at '('; collect params to ')'
+        PR3(names, types, j) => parse_lam_body(toks, j, n, names, types)
+    }
+}
+
+fn parse_lam_body(toks: Dyn, i: i64, n: i64, names: Dyn, types: Dyn) -> P {
+    match parse_expr(toks, i + 1, n) {   // skip '='; parse the body
+        R(body, k) => R(Lam(names, types, body), k)
+    }
+}
+
+fn parse_factor(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_primary(toks, i, n) {
+        R(base, j) => parse_calls(toks, j, n, base)
+    }
+}
+
+fn parse_calls(toks: Dyn, i: i64, n: i64, base: Node) -> P {
+    if i < n && get(toks, i) == "punct:(" {
+        match parse_arglist(toks, i + 1, n, list()) {
+            PR(args, j) => parse_calls(toks, j, n, Call(base, args))
+        }
+    } else { R(base, i) }
+}
+
+fn parse_arglist(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pp {
+    if i < n && get(toks, i) == "punct:)" { PR(acc, i + 1) }
+    else {
+        match parse_expr(toks, i, n) {
+            R(arg, j) => parse_arglist(toks, skip_comma(toks, j, n), n, push(acc, arg))
+        }
+    }
+}
+
+// ─── mul / add / cmp ──────────────────────────────────────────────────────────
+
+fn parse_mul(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_factor(toks, i, n) {
+        R(left, j) => parse_mul_tail(toks, j, n, left)
+    }
+}
+
+fn parse_mul_tail(toks: Dyn, i: i64, n: i64, left: Node) -> P {
+    if i < n && get(toks, i) == "punct:*" {
+        match parse_factor(toks, i + 1, n) {
+            R(right, j) => parse_mul_tail(toks, j, n, Mul(left, right))
+        }
+    } else { R(left, i) }
+}
+
+fn parse_add(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_mul(toks, i, n) {
+        R(left, j) => parse_add_tail(toks, j, n, left)
+    }
+}
+
+fn parse_add_tail(toks: Dyn, i: i64, n: i64, left: Node) -> P {
+    if i < n && get(toks, i) == "punct:+" {
+        match parse_mul(toks, i + 1, n) {
+            R(right, j) => parse_add_tail(toks, j, n, Add(left, right))
+        }
+    } else if i < n && get(toks, i) == "punct:-" {
+        match parse_mul(toks, i + 1, n) {
+            R(right, j) => parse_add_tail(toks, j, n, Sub(left, right))
+        }
+    } else { R(left, i) }
+}
+
+fn parse_cmp(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_add(toks, i, n) {
+        R(left, j) => if j < n && get(toks, j) == "punct:<" {
+            match parse_add(toks, j + 1, n) {
+                R(right, k) => R(Lt(left, right), k)
+            }
+        } else { R(left, j) }
+    }
+}
+
+// ─── let / if / expr ────────────────────────────────────────────────────────────
+
+fn parse_let(toks: Dyn, i: i64, n: i64) -> P {
+    let name = name_of(get(toks, i))
+    match parse_expr(toks, i + 2, n) {
+        R(val, j) => parse_let_body(toks, j, n, name, val)
+    }
+}
+
+fn parse_let_body(toks: Dyn, i: i64, n: i64, name: Str, val: Node) -> P {
+    match parse_expr(toks, i + 1, n) {
+        R(body, k) => R(Let(name, val, body), k)
+    }
+}
+
+fn parse_if(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_expr(toks, i, n) {
+        R(c, j) => parse_if_then(toks, j, n, c)
+    }
+}
+
+fn parse_if_then(toks: Dyn, i: i64, n: i64, c: Node) -> P {
+    match parse_expr(toks, i + 1, n) {
+        R(thn, j) => parse_if_else(toks, j, n, c, thn)
+    }
+}
+
+fn parse_if_else(toks: Dyn, i: i64, n: i64, c: Node, thn: Node) -> P {
+    match parse_expr(toks, i + 1, n) {
+        R(els, k) => R(If(c, thn, els), k)
+    }
+}
+
+fn parse_expr(toks: Dyn, i: i64, n: i64) -> P {
+    let t = get(toks, i)
+    if t == "id:let" { parse_let(toks, i + 1, n) }
+    else if t == "id:if" { parse_if(toks, i + 1, n) }
+    else if t == "id:match" { parse_match(toks, i + 1, n) }
+    else { parse_cmp(toks, i, n) }
+}
+
+// match scrut { pat => body , ... }
+fn parse_match(toks: Dyn, i: i64, n: i64) -> P {
+    match parse_expr(toks, i, n) {                 // the scrutinee
+        R(scrut, j) => parse_arms(toks, j + 1, n, scrut, list())   // toks[j] is '{'
+    }
+}
+
+fn parse_arms(toks: Dyn, i: i64, n: i64, scrut: Node, acc: Dyn) -> P {
+    if i < n && get(toks, i) == "punct:}" {
+        R(Match(scrut, acc), i + 1)
+    } else {
+        match parse_pat(toks, i, n) {
+            PQ(pat, j) => parse_arm_body(toks, j, n, scrut, acc, pat)   // toks[j],[j+1] = '=' '>'
+        }
+    }
+}
+
+fn parse_arm_body(toks: Dyn, i: i64, n: i64, scrut: Node, acc: Dyn, pat: Pat) -> P {
+    match parse_expr(toks, i + 2, n) {             // skip '=' '>'; the arm body
+        R(body, j) => parse_arms(toks, skip_comma(toks, j, n), n, scrut, push(acc, MArm(pat, body)))
+    }
+}
+
+// a pattern: `_`, a lowercase variable, or `Tag(subpats)` / nullary `Tag`.
+fn parse_pat(toks: Dyn, i: i64, n: i64) -> Pq {
+    let nm = name_of(get(toks, i))
+    if nm == "_" { PQ(PWild, i + 1) }
+    else if is_upper(nm) {
+        if i + 1 < n && get(toks, i + 1) == "punct:(" {
+            parse_subpats(nm, toks, i + 2, n, list())
+        } else { PQ(PCtor(nm, list()), i + 1) }
+    } else { PQ(PVar(nm), i + 1) }
+}
+
+fn parse_subpats(tag: Str, toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
+    if i < n && get(toks, i) == "punct:)" {
+        PQ(PCtor(tag, acc), i + 1)
+    } else {
+        match parse_pat(toks, i, n) {
+            PQ(p, j) => parse_subpats(tag, toks, skip_comma(toks, j, n), n, push(acc, p))
+        }
+    }
+}
+
+// ─── definitions ────────────────────────────────────────────────────────────────
+
+// a parameter is `NAME` or `NAME : TYPE`; an un-annotated parameter defaults to Int.
+// Names and parsed types are collected into two parallel lists.
+fn parse_params(toks: Dyn, i: i64, n: i64, names: Dyn, types: Dyn) -> Pp3 {
+    if i < n && get(toks, i) == "punct:)" {
+        PR3(names, types, i + 1)
+    } else {
+        match parse_param_type(toks, i + 1, n) {
+            TR(ty, j) =>
+            parse_params(toks, skip_comma(toks, j, n), n, push(names, name_of(get(toks, i))), push(types, ty))
+        }
+    }
+}
+
+fn parse_param_type(toks: Dyn, i: i64, n: i64) -> Tp {
+    if i < n && get(toks, i) == "punct::" { parse_type(toks, i + 1, n) }   // ': TYPE'
+    else { TR(TInt, i) }   // no annotation -> default Int, no token consumed
+}
+
+// type := 'Int' | 'Bool' | '(' (type (',' type)*)? ')' '->' type
+fn parse_type(toks: Dyn, i: i64, n: i64) -> Tp {
+    let t = get(toks, i)
+    if t == "id:Int" { TR(TInt, i + 1) }
+    else if t == "id:Bool" { TR(TBool, i + 1) }
+    else if t == "id:Str" { TR(TStr, i + 1) }
+    else {
+        match parse_type_list(toks, i + 1, n, list()) {   // '(' types ')'
+            TLR(params, j) => parse_arrow(toks, j, n, params)
+        }
+    }
+}
+
+fn parse_type_list(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Tl {
+    if i < n && get(toks, i) == "punct:)" { TLR(acc, i + 1) }
+    else {
+        match parse_type(toks, i, n) {
+            TR(ty, j) => parse_type_list(toks, skip_comma(toks, j, n), n, push(acc, ty))
+        }
+    }
+}
+
+fn parse_arrow(toks: Dyn, i: i64, n: i64, params: Dyn) -> Tp {
+    match parse_type(toks, i + 2, n) {   // toks[i], toks[i+1] are '-' '>'; return type at i+2
+        TR(ret, j) => TR(TFun(params, ret), j)
+    }
+}
+
+fn parse_def(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
+    let name = name_of(get(toks, i + 1))
+    match parse_params(toks, i + 3, n, list(), list()) {
+        PR3(names, types, j) => parse_def_body(toks, j, n, ftable, name, names, types)
+    }
+}
+
+fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn, types: Dyn) -> i64 {
+    match parse_expr(toks, i + 1, n) {
+        R(body, j) => finish_def(toks, j, n, ftable, name, names, types, body)
+    }
+}
+
+// store the function as a [names, types, body] triple in the table.
+fn finish_def(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn, types: Dyn, body: Node) -> i64 {
+    insert(ftable, name, push(push(push(list(), names), types), body))
+    if i < n && get(toks, i) == "punct:;" { i + 1 } else { i }
+}
+
+// a `fn` starts a definition only when followed by a NAME; `fn (` is a lambda (main expr).
+fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
+    if i + 1 < n && get(toks, i) == "id:fn" && is_id_tok(get(toks, i + 1)) {
+        parse_defs(toks, parse_def(toks, i, n, ftable), n, ftable)
+    } else { i }
+}
+
+// ─── the pipeline ──────────────────────────────────────────────────────────────
+
+fn parse(toks: Dyn) -> Node {
+    match parse_expr(toks, 0, len(toks)) {
+        R(e, j) => e
+    }
+}
+
+fn interp(src: Str) -> i64 {
+    let toks = lex(src)
+    let n = len(toks)
+    let ftable = dict()
+    match parse_expr(toks, parse_defs(toks, 0, n, ftable), n) {
+        R(main, j) => as_int(eval(main, dict(), ftable))
+    }
+}
+
+fn main() -> i64 {
+    // sum types: an arithmetic AST built from constructors (Num/Add) and a tree-walking
+    // evaluator written with `match` — a tiny interpreter expressed IN the toy language.
+    interp("fn evl(e) = match e { Num(n) => n, Add(a, b) => evl(a) + evl(b) }; evl(Add(Num(1), Add(Num(2), Num(3))))")
+}

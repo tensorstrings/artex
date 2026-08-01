@@ -1,0 +1,561 @@
+// selfhost/lsp.ax — `axc lsp`: the LSP stdio server (ADR-0123, bead artex-0tb.5).
+// S4 laid the protocol surface — framing reader, JSON-RPC dispatch, lifecycle state,
+// response writer. S5 adds diagnostics: the document store, didOpen/didChange/didSave/
+// didClose, the sys_poll debounce/coalesce loop, child-per-check via the S3 env-contract
+// overlay, byte-col → UTF-16 position conversion, and publishDiagnostics (incl. the
+// dep-URI clearing lifecycle).
+//
+// Contracts pinned here (per the ADR):
+//   * fd DISCIPLINE: protocol frames go out fd 1 via ONE sys_write per message (build the
+//     whole `Content-Length: N\r\n\r\n<body>` string first, then a single syscall — frames
+//     stay atomic on the pipe); logs go to fd 2 via sys_fwrite; nothing else ever touches
+//     fd 1 (never `print` on the protocol channel).
+//   * FRAMING: headers via read_line (drops \n, RETAINS \r — stripped here; `Content-Type`
+//     et al. tolerated and ignored; headers end at an empty/\r-only line); the body via one
+//     read_n(untag(0), N) call (rt.ax loops short reads internally). Content-Length is
+//     capped at 16777216 (16MB): over-cap or a malformed header is a CORRUPT stream — a
+//     framed protocol cannot be resynced safely — log to fd 2 and exit 1.
+//   * EOF: read_line's 1-byte NUL sentinel at line start (the repl_is_eof protocol,
+//     rt.ax::ax_read_line), or a short read_n mid-body = the client died / closed the pipe
+//     → exit 0 if shutdown was seen, else 1.
+//   * LIFECYCLE: initialize → InitializeResult (positionEncoding utf-16, full-text sync);
+//     initialized → no-op; shutdown → null result + flag; exit → exit(shutdown ? 0 : 1).
+//     Unknown REQUEST → -32601; a request before initialize (other than exit) → -32002;
+//     a request after shutdown → -32600. Unknown NOTIFICATIONS (incl. $/... and the
+//     textDocument/* family) are silently ignored in S4 — S5 hooks the textDocument ones
+//     in ls_dispatch's notification arm below. An unparseable body is logged + skipped
+//     (never a crash — the json.ax JErr contract).
+//   * ID ECHO: the response `id` keeps the request id's JSON TYPE — a JNum re-encodes via
+//     int_to_str, a JStr re-quotes through ls_esc (valid by construction: json.ax rejects
+//     lone surrogates, so a decoded payload is well-formed UTF-8 and only control bytes
+//     need \u00XX), JNull stays `null`. No id (absent) = a notification.
+//   * GC: arming is WRAPPER-level — `scripts/ax lsp` exports AX_GC=1 for the server process
+//     (ADR-0123 spawn contract; an explicit caller AX_GC, incl. =0, wins). No re-exec child
+//     (the repl's move) is allowed here: the server itself must keep fd 0/1. S5's check
+//     children must strip/override this (children run un-GC'd — AX_GC=0 on the spawn line).
+//
+// State threads through the loop as two flags (init, shut) plus one Dyn store — the flags
+// stay immutable tail-recursion params with the S4 verdict encoding (a dispatch verdict is
+// one i64: < 10 is a process exit code; 10 + init + 2*shut means "continue with this
+// state" — the ls_cont/ls_loop decode pair). The S5 store `st` is a 2-slot holder list
+// [docs, gen] mutated IN PLACE (push/set), so the same reference threads through every
+// tail call: docs = the document list, gen = the monotonic temp-file counter.
+
+use json::{index_of, json_parse, jv_at, jv_err_msg, jv_get, jv_int_or, jv_is_err, jv_str_or}
+
+// ─── the local JSON string escaper (kept module-local so llvm.ax stays untouched beyond
+// the verb wiring; llvm.ax::js_esc is module-private by design). S4 emits only fixed
+// messages and client-sent string ids (valid UTF-8 by json.ax construction), so this
+// covers \" \\ \n \t \r + \u00XX for the remaining control bytes — S5 payloads built from
+// arbitrary child output must keep flowing through js_esc-sanitized `check --json` JSON. ──
+fn ls_hex1(n: i64) -> Str { substr("0123456789abcdef", n, 1) }
+fn ls_esc_go(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) {
+        let c = char_at(s, i)
+        let o = ord(c)
+        let piece = if c == "\"" { "\\\"" }
+        else if c == "\\" { "\\\\" }
+        else if o == 10 { "\\n" }
+        else if o == 9 { "\\t" }
+        else if o == 13 { "\\r" }
+        else if o < 32 { "\\u00${ls_hex1(o / 16)}${ls_hex1(o % 16)}" }
+        else { c }
+        ls_esc_go(s, i + 1, concat(acc, piece))
+    } else { acc }
+}
+pub fn ls_esc(s: Str) -> Str { ls_esc_go(s, 0, "") }
+
+// ─── raw-fd writers: Str bytes → a malloc'd buffer → one write syscall ───────────────────
+// (sys_write/sys_fwrite take a RAW pointer + tagged count; a Str's bytes aren't reachable
+// as a raw pointer from the surface, so each write copies once — frames are small.)
+fn ls_buf_go(p: i64, s: Str, i: i64) -> i64 {
+    if i < len(s) { let w = store8(p, i, ord(char_at(s, i)))  ls_buf_go(p, s, i + 1) } else { p }
+}
+// the ONE protocol writer: a whole frame, one sys_write to fd 1.
+fn ls_write1(s: Str) -> i64 {
+    let p = ls_buf_go(mem_alloc(len(s)), s, 0)
+    let w = sys_write(p, len(s))
+    let f = mem_free(p)
+    0
+}
+// the log channel: fd 2 only (sys_fwrite; fd is RAW — untag). Corrupt-stream/skip events.
+fn ls_log(m: Str) -> i64 {
+    let s = "axc lsp: ${m}\n"
+    let p = ls_buf_go(mem_alloc(len(s)), s, 0)
+    let w = sys_fwrite(untag(2), p, len(s))
+    let f = mem_free(p)
+    0
+}
+
+// ─── framing: CR handling + the Content-Length header ────────────────────────────────────
+// literals do NOT cook \r (only \" \\ \n \t \$ — lexer.ax) — CR is chr(13), everywhere.
+fn ls_cr() -> Str { chr(13) }
+// read_line's EOF sentinel: a 1-byte NUL at line start (rt.ax::ax_read_line, repl_is_eof).
+fn ls_is_eof(s: Str) -> Bool { if len(s) == 1 { ord(s) == 0 } else { false } }
+fn ls_strip_cr(s: Str) -> Str {
+    if len(s) > 0 && ord(char_at(s, len(s) - 1)) == 13 { substr(s, 0, len(s) - 1) } else { s }
+}
+fn ls_sp_end(s: Str, i: i64) -> i64 {
+    if i < len(s) {
+        let c = ord(char_at(s, i))
+        if c == 32 || c == 9 { ls_sp_end(s, i + 1) } else { i }
+    } else { i }
+}
+fn ls_sp_start(s: Str, i: i64) -> i64 {
+    if i > 0 {
+        let c = ord(char_at(s, i - 1))
+        if c == 32 || c == 9 { ls_sp_start(s, i - 1) } else { i }
+    } else { i }
+}
+fn ls_trim(s: Str) -> Str {
+    let a = ls_sp_end(s, 0)
+    let b = ls_sp_start(s, len(s))
+    if a < b { substr(s, a, b - a) } else { "" }
+}
+fn ls_digits(s: Str, i: i64) -> Bool {
+    if i < len(s) {
+        let c = ord(char_at(s, i))
+        if 48 <= c && c <= 57 { ls_digits(s, i + 1) } else { false }
+    } else { len(s) > 0 }
+}
+// classify one (CR-stripped) header line: N >= 0 is a Content-Length value; -1 = some other
+// header; -2 = malformed or over-cap. Header-name case is exact in practice (per spec every
+// client sends `Content-Length`); the VALUE is space-lenient both sides. The 16MB cap fences
+// allocation from a corrupt header; > 8 digits is over-cap before str_to_int can overflow.
+fn ls_cl_of(h: Str) -> i64 {
+    let p = "Content-Length:"
+    if len(h) >= len(p) && substr(h, 0, len(p)) == p {
+        let v = ls_trim(substr(h, len(p), len(h) - len(p)))
+        if ls_digits(v, 0) {
+            if len(v) > 8 { -2 } else {
+                let n = str_to_int(v)
+                if n > 16777216 { -2 } else { n }
+            }
+        } else { -2 }
+    } else { -1 }
+}
+// log a corrupt-stream event, verdict -2. (NB the shape: `let e = ls_log(..)  -2` inline
+// would PARSE as `ls_log(..) - 2` — a negative literal cannot be a block tail after an
+// expression — so the corrupt paths all route through here, where `0 - 2` is unambiguous.)
+fn ls_corrupt(m: Str) -> i64 {
+    let e = ls_log(m)
+    0 - 2
+}
+// the header loop: returns the announced body length (>= 0), -1 on EOF, -2 on a corrupt
+// stream. `cl` carries the Content-Length seen so far (-1 = none yet).
+fn ls_read_hdrs(cl: i64) -> i64 {
+    let raw = read_line()
+    if ls_is_eof(raw) { -1 }
+    else {
+        let h = ls_strip_cr(raw)
+        if len(h) == 0 {
+            if cl >= 0 { cl } else { ls_corrupt("headers ended without Content-Length — corrupt stream") }
+        } else {
+            let c = ls_cl_of(h)
+            if c == -2 { ls_corrupt("malformed or over-cap Content-Length — corrupt stream") }
+            else if c >= 0 { ls_read_hdrs(c) }
+            else if index_of(h, ":", 0) >= 0 { ls_read_hdrs(cl) }   // Content-Type et al.: ignored
+            else { ls_corrupt("malformed header line — corrupt stream") }
+        }
+    }
+}
+
+// ─── responses ───────────────────────────────────────────────────────────────────────────
+fn ls_frame(body: Str) -> Str {
+    "Content-Length: ${int_to_str(len(body))}${ls_cr()}\n${ls_cr()}\n${body}"
+}
+fn ls_resp_ok(idr: Str, result: Str) -> Str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${idr},\"result\":${result}}"
+}
+fn ls_resp_err(idr: Str, code: i64, msg: Str) -> Str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${idr},\"error\":{\"code\":${int_to_str(code)},\"message\":\"${ls_esc(msg)}\"}}"
+}
+// the S4 capability surface (ADR-0123 protocol scope): utf-16 positions, full-text sync.
+fn ls_init_result() -> Str {
+    "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true}},\"serverInfo\":{\"name\":\"axc-lsp\"}}"
+}
+// the request id as raw JSON text for the response — type-preserving re-encode ("" = no id
+// = a notification). JSON-RPC allows number | string | null.
+fn ls_id_raw(idv: JV) -> Str {
+    match idv {
+        JNum(n) => int_to_str(n),
+        JStr(s) => "\"${ls_esc(s)}\"",
+        JNull => "null",
+        _ => "",
+    }
+}
+
+// ─── S5: the document store ──────────────────────────────────────────────────────────────
+// st = [docs, gen]; a doc record is [uri, version, text, dirty, lastPublishedUri] — uri is
+// the CLIENT's string verbatim (publishes for the doc itself echo it back byte-exactly),
+// text is jv_str_or's decoded UTF-8 (NUL-safe Str; only the PATH is NUL-fenced, below).
+fn ls_docs(st: Dyn) -> Dyn { get(st, 0) }
+fn ls_find_go(docs: Dyn, uri: Str, i: i64) -> i64 {
+    if i < len(docs) {
+        if get(get(docs, i), 0) == uri { i } else { ls_find_go(docs, uri, i + 1) }
+    } else { 0 - 1 }
+}
+fn ls_drop_go(docs: Dyn, i: i64, di: i64, acc: Dyn) -> Dyn {
+    if i < len(docs) {
+        let a = if i == di { acc } else { push(acc, get(docs, i)) }
+        ls_drop_go(docs, i + 1, di, acc)
+    } else { acc }
+}
+fn ls_any_dirty(docs: Dyn, i: i64) -> Bool {
+    if i < len(docs) {
+        if get(get(docs, i), 3) == 1 { true } else { ls_any_dirty(docs, i + 1) }
+    } else { false }
+}
+
+// ─── S5: URI ↔ path ──────────────────────────────────────────────────────────────────────
+// decode: strip `file://`, percent-decode %XX byte-level (either hex case; a malformed %
+// passes through literally); "" = REJECT — non-file scheme, a non-empty authority (the
+// remainder must start with `/`), or a NUL after decode (NUL-bearing strings must NEVER
+// reach ax_cstr consumers: paths, system() — NUL truncates there while Str is NUL-safe).
+fn ls_hexv(c: i64) -> i64 {
+    if 48 <= c && c <= 57 { c - 48 }
+    else if 65 <= c && c <= 70 { c - 55 }
+    else if 97 <= c && c <= 102 { c - 87 }
+    else { 0 - 1 }
+}
+fn ls_pct_go(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) {
+        let c = char_at(s, i)
+        if c == "%" && i + 2 < len(s) {
+            let h = ls_hexv(ord(char_at(s, i + 1)))
+            let l = ls_hexv(ord(char_at(s, i + 2)))
+            if h >= 0 && l >= 0 { ls_pct_go(s, i + 3, concat(acc, chr(h * 16 + l))) }
+            else { ls_pct_go(s, i + 1, concat(acc, c)) }
+        } else { ls_pct_go(s, i + 1, concat(acc, c)) }
+    } else { acc }
+}
+fn ls_has_nul(s: Str, i: i64) -> Bool {
+    if i < len(s) { if ord(char_at(s, i)) == 0 { true } else { ls_has_nul(s, i + 1) } } else { false }
+}
+pub fn ls_uri_path(uri: Str) -> Str {
+    let p = "file://"
+    if len(uri) > len(p) && substr(uri, 0, len(p)) == p {
+        let rest = ls_pct_go(substr(uri, len(p), len(uri) - len(p)), 0, "")
+        if len(rest) > 0 && char_at(rest, 0) == "/" && !ls_has_nul(rest, 0) { rest } else { "" }
+    } else { "" }
+}
+// encode the reverse (for dep-file publishes): percent-encode every byte outside
+// unreserved (A–Z a–z 0–9 - . _ ~) + `/` (the conservative set), UPPERCASE hex, prefix
+// `file://`. Round-trips the common case: absolute path, spaces, non-ASCII UTF-8.
+fn ls_hexu(n: i64) -> Str { substr("0123456789ABCDEF", n, 1) }
+fn ls_unres(c: i64) -> Bool {
+    (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122)
+    || c == 45 || c == 46 || c == 95 || c == 126 || c == 47
+}
+fn ls_enc_go(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) {
+        let c = ord(char_at(s, i))
+        let piece = if ls_unres(c) { char_at(s, i) } else { "%${ls_hexu(c / 16)}${ls_hexu(c % 16)}" }
+        ls_enc_go(s, i + 1, concat(acc, piece))
+    } else { acc }
+}
+pub fn ls_path_uri(path: Str) -> Str { "file://${ls_enc_go(path, 0, "")}" }
+
+// ─── S5: shell quoting for the child spawn ───────────────────────────────────────────────
+// single-quote-wrap: every byte is verbatim inside '...' in sh; an embedded single quote
+// becomes '\'' (close, escaped quote, reopen) — so spaces, $, backticks, and double quotes
+// in paths all work; NUL cannot arrive (ls_uri_path fences it before a record exists).
+fn ls_shq_go(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) {
+        let c = char_at(s, i)
+        let piece = if c == "'" { "'\\''" } else { c }
+        ls_shq_go(s, i + 1, concat(acc, piece))
+    } else { acc }
+}
+fn ls_shq(s: Str) -> Str { "'${ls_shq_go(s, 0, "")}'" }
+
+// ─── S5: byte col → UTF-16 position conversion ───────────────────────────────────────────
+// dg_json is 1-based line + 1-based BYTE col (line 0 / col 0 = unpositioned). LSP wants
+// 0-based line + UTF-16 code units (positionEncoding utf-16). Walk the line's bytes
+// decoding UTF-8 by lead-byte class (a 4-byte scalar is astral → 2 units, else 1),
+// clamping a mid-sequence col DOWN to the sequence start and a past-EOL col to line end.
+fn ls_seqn(b: i64) -> i64 {
+    if b < 192 { 1 } else if b < 224 { 2 } else if b < 240 { 3 } else if b < 248 { 4 } else { 1 }
+}
+fn ls_u16n(n: i64) -> i64 { if n == 4 { 2 } else { 1 } }
+fn ls_line_start(text: Str, i: i64, ln: i64) -> i64 {
+    if ln == 0 { i }
+    else if i < len(text) {
+        if ord(char_at(text, i)) == 10 { ls_line_start(text, i + 1, ln - 1) }
+        else { ls_line_start(text, i + 1, ln) }
+    } else { len(text) }
+}
+fn ls_line_end(text: Str, i: i64) -> i64 {
+    if i < len(text) { if ord(char_at(text, i)) == 10 { i } else { ls_line_end(text, i + 1) } } else { i }
+}
+fn ls_line_at(text: Str, ln: i64) -> Str {
+    let a = ls_line_start(text, 0, ln)
+    substr(text, a, ls_line_end(text, a) - a)
+}
+// walk to byte `target`: [sequence-start byte, UTF-16 units before it].
+fn ls_walk16(line: Str, target: i64, b: i64, u: i64) -> Dyn {
+    if b >= len(line) || target <= b { push(push(list(), b), u) }
+    else {
+        let n = ls_seqn(ord(char_at(line, b)))
+        if target < b + n { push(push(list(), b), u) }
+        else { ls_walk16(line, target, b + n, u + ls_u16n(n)) }
+    }
+}
+fn ls_wordb(c: i64) -> Bool {
+    (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122) || c == 95
+}
+fn ls_word_end(line: Str, i: i64) -> i64 {
+    if i < len(line) && ls_wordb(ord(char_at(line, i))) { ls_word_end(line, i + 1) } else { i }
+}
+// THE converter (the ADR's one tested function): [line0, startChar, endChar]. Range end:
+// the [A-Za-z0-9_] word extent from the start byte; none → start + 1 UTF-16 unit of the
+// scalar there; at line end → zero-width. Unpositioned → zero-width at (0,0).
+pub fn lsp_range16(text: Str, line1: i64, col1: i64) -> Dyn {
+    if line1 < 1 || col1 < 1 { push(push(push(list(), 0), 0), 0) }
+    else {
+        let line = ls_line_at(text, line1 - 1)
+        let w = ls_walk16(line, col1 - 1, 0, 0)
+        let sb = get(w, 0)
+        let sc = get(w, 1)
+        let we = ls_word_end(line, sb)
+        let ec = if we > sb { sc + (we - sb) }
+        else if sb < len(line) { sc + ls_u16n(ls_seqn(ord(char_at(line, sb)))) }
+        else { sc }
+        push(push(push(list(), line1 - 1), sc), ec)
+    }
+}
+// a dep file that cannot be read back: zero-width at the raw converted point.
+fn ls_zero_at(line1: i64, col1: i64) -> Dyn {
+    let l = if line1 < 1 { 0 } else { line1 - 1 }
+    let c = if col1 < 1 { 0 } else { col1 - 1 }
+    push(push(push(list(), l), c), c)
+}
+
+// ─── S5: publish ─────────────────────────────────────────────────────────────────────────
+fn ls_range_json(r: Dyn) -> Str {
+    let l = int_to_str(get(r, 0))
+    "{\"start\":{\"line\":${l},\"character\":${int_to_str(get(r, 1))}},\"end\":{\"line\":${l},\"character\":${int_to_str(get(r, 2))}}}"
+}
+fn ls_diag1(r: Dyn, code: Str, msg: Str) -> Str {
+    "{\"range\":${ls_range_json(r)},\"severity\":1,\"code\":\"${ls_esc(code)}\",\"source\":\"axc\",\"message\":\"${ls_esc(msg)}\"}"
+}
+// vertag is "" or `"version":N,` — version rides ONLY on publishes for the checked doc
+// itself (dep-file and didClose publishes omit it).
+fn ls_vertag(withv: i64, ver: i64) -> Str {
+    if withv == 1 { "\"version\":${int_to_str(ver)}," } else { "" }
+}
+fn ls_publish(uri: Str, vertag: Str, diags: Str) -> i64 {
+    ls_write1(ls_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${ls_esc(uri)}\",${vertag}\"diagnostics\":[${diags}]}}"))
+}
+// dep-URI clearing: when this check's diagnostic lands on a different uri than the
+// previous one for this doc, publish [] to the previous one FIRST (no stranded squiggle).
+fn ls_clear_prev(rec: Dyn, target: Str) -> i64 {
+    let lp = get(rec, 4)
+    if len(lp) > 0 && lp != target {
+        let withv = if lp == get(rec, 0) { 1 } else { 0 }
+        ls_publish(lp, ls_vertag(withv, get(rec, 1)), "")
+    } else { 0 }
+}
+
+// ─── S5: child-per-check ─────────────────────────────────────────────────────────────────
+// the S3 env contract: the child gets the IDENTICAL .ax-suffixed entry string as both argv
+// and AX_LSP_OVERLAY_PATH; the temp buffer file stays unchanged for the child's whole life
+// (fresh temp per check via the monotonic counter, deleted after exit); an empty buffer is
+// written as "\n" (the S3 empty-buffer fact); children run un-GC'd (AX_GC=0 — the wrapper's
+// AX_GC=1 is server-process-only). argv(0) is how the server locates the running binary.
+fn ls_check_doc(st: Dyn, di: i64) -> i64 {
+    let rec = get(ls_docs(st), di)
+    let uri = get(rec, 0)
+    let ver = get(rec, 1)
+    let text = get(rec, 2)
+    let cd = set(rec, 3, 0)                       // the check consumes the dirty mark
+    let path = ls_uri_path(uri)
+    let g = get(st, 1) + 1
+    let sg = set(st, 1, g)
+    let tmp = "/tmp/axc_lsp_${int_to_str(g)}.ax"
+    let out = "/tmp/axc_lsp_${int_to_str(g)}.out"
+    let wf = write_file(tmp, if len(text) == 0 { "\n" } else { text })
+    let rc = system("AX_GC=0 AX_LSP_OVERLAY_PATH=${ls_shq(path)} AX_LSP_OVERLAY_FILE=${ls_shq(tmp)} ${ls_shq(argv(0))} check --json ${ls_shq(path)} > ${ls_shq(out)} 2>/dev/null")
+    let j = read_file(out)
+    let rm = system("rm -f ${ls_shq(tmp)} ${ls_shq(out)}")
+    if rc == 0 {
+        // clean: publish EMPTY diagnostics (and clear a dep squiggle that moved home).
+        let c = ls_clear_prev(rec, uri)
+        let p = ls_publish(uri, ls_vertag(1, ver), "")
+        let u = set(rec, 4, uri)
+        0
+    } else {
+        let v = json_parse(j)
+        let dgfile = jv_str_or(jv_get(v, "file"), "")
+        if jv_is_err(v) || len(dgfile) == 0 {
+            // front-end crash / corrupt verdict (artex-3lrk exists): log, publish NOTHING —
+            // the previous diagnostics stay put, the server lives on.
+            ls_log("check child (exit ${int_to_str(rc)}) produced no parseable verdict — diagnostics unchanged")
+        } else {
+            let line = jv_int_or(jv_get(v, "line"), 0)
+            let col = jv_int_or(jv_get(v, "col"), 0)
+            let code = jv_str_or(jv_get(v, "code"), "AX0000")
+            let m0 = jv_str_or(jv_get(v, "message"), "")
+            let help = jv_str_or(jv_get(v, "help"), "")
+            let msg = if len(help) > 0 { "${m0}\n${help}" } else { m0 }
+            let own = if dgfile == path { 1 } else { 0 }
+            // positions map against the CHECKED BUFFER for the entry; a dep diagnostic maps
+            // against that file's disk text (best effort — unreadable → raw zero-width).
+            let r = if own == 1 { lsp_range16(text, line, col) }
+            else {
+                let dsrc = read_file(dgfile)
+                if len(dsrc) > 0 { lsp_range16(dsrc, line, col) } else { ls_zero_at(line, col) }
+            }
+            let target = if own == 1 { uri } else { ls_path_uri(dgfile) }
+            let c = ls_clear_prev(rec, target)
+            let p = ls_publish(target, ls_vertag(own, ver), ls_diag1(r, code, msg))
+            let u = set(rec, 4, target)
+            0
+        }
+    }
+}
+fn ls_check_dirty(st: Dyn, i: i64) -> i64 {
+    if i < len(ls_docs(st)) {
+        let c = if get(get(ls_docs(st), i), 3) == 1 { ls_check_doc(st, i) } else { 0 }
+        ls_check_dirty(st, i + 1)
+    } else { 0 }
+}
+
+// ─── S5: the textDocument notifications ──────────────────────────────────────────────────
+fn ls_note_uri(v: JV) -> Str {
+    jv_str_or(jv_get(jv_get(jv_get(v, "params"), "textDocument"), "uri"), "")
+}
+fn ls_note_ver(v: JV) -> i64 {
+    jv_int_or(jv_get(jv_get(jv_get(v, "params"), "textDocument"), "version"), 0)
+}
+// didOpen: store (or refresh) the record + an IMMEDIATE check.
+fn ls_did_open(v: JV, st: Dyn) -> i64 {
+    let uri = ls_note_uri(v)
+    if len(ls_uri_path(uri)) == 0 { ls_log("didOpen ignored: not a decodable file:// uri") }
+    else {
+        let text = jv_str_or(jv_get(jv_get(jv_get(v, "params"), "textDocument"), "text"), "")
+        let docs = ls_docs(st)
+        let di = ls_find_go(docs, uri, 0)
+        let ix = if di >= 0 {
+            let a = set(get(docs, di), 1, ls_note_ver(v))
+            let b = set(get(docs, di), 2, text)
+            di
+        } else {
+            let p = push(docs, push(push(push(push(push(list(), uri), ls_note_ver(v)), text), 0), ""))
+            len(docs) - 1
+        }
+        ls_check_doc(st, ix)
+    }
+}
+// didChange (Full sync): replace text (contentChanges[0].text) + version, mark dirty —
+// NO immediate check; the debounce loop below runs it after 300ms of quiet.
+fn ls_did_change(v: JV, st: Dyn) -> i64 {
+    let di = ls_find_go(ls_docs(st), ls_note_uri(v), 0)
+    if di < 0 { ls_log("didChange for an unopened document ignored") }
+    else {
+        let rec = get(ls_docs(st), di)
+        let text = jv_str_or(jv_get(jv_at(jv_get(jv_get(v, "params"), "contentChanges"), 0), "text"), "")
+        let a = set(rec, 1, ls_note_ver(v))
+        let b = set(rec, 2, text)
+        let c = set(rec, 3, 1)
+        0
+    }
+}
+// didSave: an immediate check of the CURRENT stored text.
+fn ls_did_save(v: JV, st: Dyn) -> i64 {
+    let di = ls_find_go(ls_docs(st), ls_note_uri(v), 0)
+    if di < 0 { 0 } else { ls_check_doc(st, di) }
+}
+// didClose: clear the doc's uri, then its lastPublishedUri if different (no version on
+// either — a closed doc's text is no longer synced), then drop the record.
+fn ls_did_close(v: JV, st: Dyn) -> i64 {
+    let uri = ls_note_uri(v)
+    let docs = ls_docs(st)
+    let di = ls_find_go(docs, uri, 0)
+    if di < 0 { 0 }
+    else {
+        let lp = get(get(docs, di), 4)
+        let p = ls_publish(uri, "", "")
+        let q = if len(lp) > 0 && lp != uri { ls_publish(lp, "", "") } else { 0 }
+        let nd = set(st, 0, ls_drop_go(docs, 0, di, list()))
+        0
+    }
+}
+
+// ─── dispatch ────────────────────────────────────────────────────────────────────────────
+// verdict encoding: < 10 = exit the process with this code; else 10 + init + 2*shut.
+fn ls_cont(init: i64, shut: i64) -> i64 { 10 + init + 2 * shut }
+fn ls_dispatch(body: Str, init: i64, shut: i64, st: Dyn) -> i64 {
+    let v = json_parse(body)
+    if jv_is_err(v) {
+        // no parse → no id → notification-equivalent: log + skip, never crash (the ADR's
+        // "a body that fails to parse" rule).
+        let e = ls_log("unparseable body skipped (${jv_err_msg(v)})")
+        ls_cont(init, shut)
+    } else {
+        let m = jv_str_or(jv_get(v, "method"), "")
+        let idr = ls_id_raw(jv_get(v, "id"))
+        if m == "exit" { if shut == 1 { 0 } else { 1 } }
+        else if len(idr) == 0 {
+            // notifications: the S5 textDocument family dispatches on the store; everything
+            // else (initialized, $/...) stays a no-op.
+            let h = if m == "textDocument/didOpen" { ls_did_open(v, st) }
+            else if m == "textDocument/didChange" { ls_did_change(v, st) }
+            else if m == "textDocument/didSave" { ls_did_save(v, st) }
+            else if m == "textDocument/didClose" { ls_did_close(v, st) }
+            else { 0 }
+            ls_cont(init, shut)
+        }
+        else if shut == 1 {
+            let w = ls_write1(ls_frame(ls_resp_err(idr, -32600, "invalid request")))
+            ls_cont(init, shut)
+        }
+        else if m == "initialize" {
+            let w = ls_write1(ls_frame(ls_resp_ok(idr, ls_init_result())))
+            ls_cont(1, shut)
+        }
+        else if init == 0 {
+            let w = ls_write1(ls_frame(ls_resp_err(idr, -32002, "server not initialized")))
+            ls_cont(init, shut)
+        }
+        else if m == "shutdown" {
+            let w = ls_write1(ls_frame(ls_resp_ok(idr, "null")))
+            ls_cont(init, 1)
+        }
+        else {
+            let w = ls_write1(ls_frame(ls_resp_err(idr, -32601, "method not found")))
+            ls_cont(init, shut)
+        }
+    }
+}
+
+// ─── the loop ────────────────────────────────────────────────────────────────────────────
+// S5 debounce placement: when any doc is dirty the loop POLLS stdin (300ms) instead of
+// blocking on the next header — ready (1) → process the next message first (coalescing a
+// didChange burst; a closed pipe also polls ready and the subsequent read_line hits the
+// EOF sentinel = client death); timeout (0) → run the pending check(s) on the CURRENT
+// stored text, then continue; poll error (negative) → fall through to the read, whose EOF
+// handling owns it. No dirty doc → block normally, exactly as S4 did.
+fn ls_loop(init: i64, shut: i64, st: Dyn) -> i64 {
+    let act = if ls_any_dirty(ls_docs(st), 0) { sys_poll(untag(0), 300) } else { 1 }
+    if act == 0 {
+        let c = ls_check_dirty(st, 0)
+        ls_loop(init, shut, st)
+    } else {
+        let cl = ls_read_hdrs(-1)
+        if cl == -1 { if shut == 1 { 0 } else { let e = ls_log("eof — client closed the pipe")  1 } }
+        else if cl == -2 { 1 }
+        else {
+            let body = read_n(untag(0), cl)                // raw fd 0; rt.ax loops short reads
+            if len(body) < cl {
+                let e = ls_log("eof mid-body")
+                if shut == 1 { 0 } else { 1 }
+            } else {
+                let r = ls_dispatch(body, init, shut, st)
+                if r < 10 { r } else { ls_loop((r - 10) % 2, (r - 10) / 2, st) }
+            }
+        }
+    }
+}
+// the `axc lsp` verb (llvm.ax::axc_main): fresh state, loop until exit/EOF/corruption.
+pub fn axc_lsp() -> i64 { ls_loop(0, 0, push(push(list(), list()), 0)) }

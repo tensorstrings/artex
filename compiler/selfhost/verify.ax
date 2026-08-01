@@ -1,0 +1,1058 @@
+// selfhost/verify.ax — VC GENERATION, self-hosted (artex-vvr, ADR-0039).
+//
+// The compiler builds the Promotion VC IR in Artex itself: a refinement's AST (AE) lowers to a
+// prover-neutral verification condition, as Artex data (tagged lists, the bytecode-ABI tradition
+// of ADR-0030 — the encoding of ADR-0039's VSort/VTerm/VPred/VC sketch). This is the GENERATION
+// half of verification; DISCHARGE stays a native backend (Z3, reached by a runtime call), exactly
+// as `emit.ax` generates bytecode that a native VM/clang runs. The host's src/vc.rs is the mirror.
+//
+// VC IR encoding (Artex data):
+//   VTerm ::= ["int", n] | ["var", name] | ["add"|"sub"|"mul", t, t]
+//   VPred ::= ["cmp", op, t, t] | ["and"|"or", p, p]        (op: "<","<=",">",">=","==","!=")
+//   VC    ::= [ [VPred..]            // hyps
+//            , VPred                 // goal (result replaced by the body)
+//            , "universal"           // modality (SMT/Lean); existential -> a ZK-Schema
+//            , "L1" ]                // strength grade (selects strength, never the backend)
+
+// lower an arithmetic term (AE) to a VTerm. Non-fragment terms mark themselves "unsupported".
+// ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
+use lexer::{lex}
+use ast::{call_site_span, dym_best, is_upper, pos_at, rs_names, rs_walk, streq, surface_fn}
+use parse::{nlit_err, parse_defs, parse_expr}
+use eval::{is_builtin}
+use emit::{bc1, bc2}
+use visibility::{vis_setall}
+use lia::{discharge_lia}
+use listops::{has_elem}
+
+fn vterm(e: AE) -> Dyn {
+    match e {
+        ANum(n, sp) => bc1("int", n),
+        AVar(x, sp) => bc1("var", x),
+        AAdd(a, b) => bc2("add", vterm(a), vterm(b)),
+        ASub(a, b) => bc2("sub", vterm(a), vterm(b)),
+        AMul(a, b) => bc2("mul", vterm(a), vterm(b)),
+        _ => bc1("unsupported", "term"),
+    }
+}
+
+// a comparison VPred: ["cmp", op, vterm a, vterm b].
+fn vcmp(op: Str, a: AE, b: AE) -> Dyn {
+    push(push(push(push(list(), "cmp"), op), vterm(a)), vterm(b))
+}
+
+// lower a predicate (AE) to a VPred.
+pub fn vpred(e: AE) -> Dyn {
+    match e {
+        ALt(a, b) => vcmp("<", a, b),
+        ALe(a, b) => vcmp("<=", a, b),
+        AGt(a, b) => vcmp(">", a, b),
+        AGe(a, b) => vcmp(">=", a, b),
+        AEq(a, b) => vcmp("==", a, b),
+        ANe(a, b) => vcmp("!=", a, b),
+        AAnd(a, b) => bc2("and", vpred(a), vpred(b)),
+        AOr(a, b) => bc2("or", vpred(a), vpred(b)),
+        _ => bc1("unsupported", "pred"),
+    }
+}
+
+// substitute `repl` for AVar(name) throughout a refinement AE (plugs the body in for `result`).
+// streq, not ==: a bare == on the bound Str would compile to integer handle comparison.
+fn subst_ae(e: AE, name: Str, repl: AE) -> AE {
+    match e {
+        ANum(n, sp) => ANum(n, sp),
+        AVar(x, sp) => if streq(x, name) > 0 { repl } else { AVar(x, sp) },
+        AAdd(a, b) => AAdd(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        ASub(a, b) => ASub(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AMul(a, b) => AMul(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        ADiv(a, b) => ADiv(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AMod(a, b) => AMod(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        ALt(a, b) => ALt(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AGt(a, b) => AGt(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        ALe(a, b) => ALe(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AGe(a, b) => AGe(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AEq(a, b) => AEq(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        ANe(a, b) => ANe(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AAnd(a, b) => AAnd(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        AOr(a, b) => AOr(subst_ae(a, name, repl), subst_ae(b, name, repl)),
+        _ => e,
+    }
+}
+
+// map vpred over a list of hypothesis AEs.
+fn vpreds(hyps: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(hyps) { vpreds(hyps, i + 1, push(out, vpred(get(hyps, i)))) } else { out }
+}
+
+// generate the VC for a refinement obligation: param refinements (hyps) imply the return
+// refinement with `result` replaced by the body. The universal SMT/Lean shape (ADR-0039).
+fn vcgen(hyps: Dyn, ret: AE, body: AE) -> Dyn {
+    let goal = vpred(subst_ae(ret, "result", body))
+    let hps = vpreds(hyps, 0, list())
+    push(push(push(push(list(), hps), goal), "universal"), "L1")
+}
+
+// drive vcgen from source: parse one hypothesis predicate, the return refinement, and the body
+// expression (the self-hosted parser already produces AE for these). Returns the VC IR as data.
+// Parsing `where`-clauses off real function defs (vs these strings) is the next rung.
+pub fn parse_e(src: Str) -> AE {
+    let toks = lex(src)
+    match parse_expr(toks, 0, len(toks)) { AR(e, j) => e }   // parse a BARE expression to AE
+}
+pub fn vcgen_demo(hyp: Str, ret: Str, body: Str) -> Dyn {
+    vcgen(push(list(), parse_e(hyp)), parse_e(ret), parse_e(body))
+}
+
+// is the body a `let`-block? (out of the L1 fragment — verify.rs skips these too.)
+fn is_let(e: AE) -> Bool { match e { ALet(x, v, b) => true, _ => false } }
+
+// the implicit range hypotheses of any ZK `Field[p]` parameters, as refinement AEs prepended to
+// `acc` (artex-6eq.1): a field element is its representative in [0, p), so `0 <= x` and `x < p` hold
+// for free. The host injects these in src/lia.rs from vc.prov.vocab; the .ax VC IR carries no sorts,
+// so we emit them here from the parsed param type-names ("Field:<p>", slot 4, parallel to names slot
+// 0). lia.ax then FM-decides them like any other hyp — field-range proofs fall out with no lia change.
+fn field_hyps(names: Dyn, ptypes: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ptypes) {
+        let ty = get(ptypes, i)
+        if substr(ty, 0, 6) == "Field:" {
+            let p = str_to_int(substr(ty, 6, len(ty) - 6))
+            let x = get(names, i)
+            field_hyps(names, ptypes, i + 1, push(push(acc, ALe(ANum(0, 0 - 1), AVar(x, 0 - 1))), ALt(AVar(x, 0 - 1), ANum(p, 0 - 1))))
+        } else { field_hyps(names, ptypes, i + 1, acc) }
+    } else { acc }
+}
+
+// generate the VC for a stored function record [names, body, prefs, rref, ptypes, ..] (parse.ax).
+// Returns ["none"] (no return refinement), ["skip", reason], or the VC IR.
+pub fn vcgen_fn(fd: Dyn) -> Dyn {
+    let body = get(fd, 1)
+    let prefs = get(fd, 2)
+    let rref = get(fd, 3)
+    if len(rref) == 0 { push(list(), "none") }
+    else if is_let(body) { push(push(list(), "skip"), "let-body") }
+    else { vcgen(field_hyps(get(fd, 0), get(fd, 4), 0, prefs), get(rref, 0), body) }
+}
+
+// ─── Move Prover spec export (ADR-0041/0099): render a fn's refinements as a `spec` block ──────────
+// The .ax port of src/vc.rs::move_spec, for the native `axc spec`. Renders refinement AEs to the same
+// Artex-ish infix as vc.rs render_pred/render_term (`a + b`, `l <= r`, `a && b`); unsupported forms
+// (div/mod terms, non-arithmetic preds) are skipped exactly as move_spec's pred_of skip does.
+fn ae_term_ok(t: AE) -> Bool {
+    match t { ANum(n, sp) => true, AVar(x, sp) => true,
+        AAdd(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        ASub(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        AMul(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        _ => false }
+}
+fn ae_term_str(t: AE) -> Str {
+    match t { ANum(n, sp) => int_to_str(n), AVar(x, sp) => x,
+        AAdd(a, b) => "${ae_term_str(a)} + ${ae_term_str(b)}",
+        ASub(a, b) => "${ae_term_str(a)} - ${ae_term_str(b)}",
+        AMul(a, b) => "${ae_term_str(a)} * ${ae_term_str(b)}",
+        _ => "?" }
+}
+fn ae_pred_ok(p: AE) -> Bool {
+    match p { ALt(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        ALe(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        AGt(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        AGe(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        AEq(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        ANe(a, b) => if ae_term_ok(a) { ae_term_ok(b) } else { false },
+        AAnd(a, b) => if ae_pred_ok(a) { ae_pred_ok(b) } else { false },
+        AOr(a, b) => if ae_pred_ok(a) { ae_pred_ok(b) } else { false },
+        _ => false }
+}
+fn ae_pred_str(p: AE) -> Str {
+    match p { ALt(a, b) => "${ae_term_str(a)} < ${ae_term_str(b)}",
+        ALe(a, b) => "${ae_term_str(a)} <= ${ae_term_str(b)}",
+        AGt(a, b) => "${ae_term_str(a)} > ${ae_term_str(b)}",
+        AGe(a, b) => "${ae_term_str(a)} >= ${ae_term_str(b)}",
+        AEq(a, b) => "${ae_term_str(a)} == ${ae_term_str(b)}",
+        ANe(a, b) => "${ae_term_str(a)} != ${ae_term_str(b)}",
+        AAnd(a, b) => "${ae_pred_str(a)} && ${ae_pred_str(b)}",
+        AOr(a, b) => "${ae_pred_str(a)} || ${ae_pred_str(b)}",
+        _ => "?" }
+}
+// `requires <pred>;` for each param refinement that renders (move_spec's param loop).
+fn spec_reqs(prefs: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(prefs) {
+        let p = get(prefs, i)
+        let line = if ae_pred_ok(p) { "    requires ${ae_pred_str(p)};\n" } else { "" }
+        spec_reqs(prefs, i + 1, concat(acc, line))
+    } else { acc }
+}
+// one fn's spec block ("" if it has no return refinement — move_spec's early `?`).
+fn spec_block(name: Str, rec: Dyn) -> Str {
+    let rref = get(rec, 3)
+    if len(rref) == 0 { "" } else {
+        let head = "spec ${name} {\n"
+        let reqs = spec_reqs(get(rec, 2), 0, "")
+        let ens = if ae_pred_ok(get(rref, 0)) { "    ensures ${ae_pred_str(get(rref, 0))};\n" } else { "" }
+        "${head}${reqs}${ens}}\n"
+    }
+}
+fn spec_scan(ft: Dyn, ks: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        // "$"-keys are synthesized loop helpers (ADR-0116): their contract is the loop's
+        // invariant, spoken in loop vocabulary elsewhere — never as a `$loop$` spec block.
+        let block = if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { "" } else { spec_block(k, get(ft, k)) }
+        let sep = if len(block) > 0 && len(acc) > 0 { "\n" } else { "" }
+        spec_scan(ft, ks, i + 1, "${acc}${sep}${block}")
+    } else { acc }
+}
+// export every refined fn's obligation as a Move Prover `spec` block (ADR-0041). "" if none.
+pub fn spec_render(src: Str) -> Str {
+    let ft = parse_unit(src)
+    let body = spec_scan(ft, keys(ft), 0, "")
+    if len(body) == 0 { "(no `where`-refinements to export)\n" } else { body }
+}
+
+// ─── FAILURE-surface obligations (artex-r3ui, ADR-0003/0008/0073) ────────────────────────────────
+// A mult-0 operation (`-> Never`, recorded @mz:) is a Failure — the fn's ERROR SURFACE. A Failure the
+// fn does NOT declare in its row becomes a CHECKED obligation: prove its perform site is UNREACHABLE
+// under the preconditions. The VC is [ hyps ∪ path-guards, `1 <= 0` ]: since ¬(1<=0) is trivially
+// true, discharge_lia checks only sat(hyps ∪ path) — VALID iff that is UNSAT (the guard can't hold
+// given the pre, so the Failure never fires) and INVALID iff SAT (the fn really can fail). This is the
+// "Failure surface as a checked pre-obligation": proof can discharge an un-declared Failure (the fn is
+// provably fail-free without listing it), the first rung of ADR-0003's temporal horizon.
+fn vcmp_is(g: AE) -> Bool { match g { ALt(a, b) => true, ALe(a, b) => true, AGt(a, b) => true, AGe(a, b) => true, AEq(a, b) => true, ANe(a, b) => true, _ => false } }
+fn vcmp_neg(g: AE) -> AE { match g { ALt(a, b) => AGe(a, b), ALe(a, b) => AGt(a, b), AGt(a, b) => ALe(a, b), AGe(a, b) => ALt(a, b), AEq(a, b) => ANe(a, b), ANe(a, b) => AEq(a, b), _ => g } }
+// `op` is an OBLIGATION site iff it is a Failure (@mz:) that is NEITHER handled by an enclosing
+// `with`/`try` (`hset`) NOR declared in the fn's row.
+fn is_failop(op: Str, hset: Dyn, declrow: Dyn, ft: Dyn) -> Bool {
+    if has(ft, concat("@mz:", op)) { !has(hset, op) && !has_elem(declrow, op) } else { false }
+}
+// local handled-set binders (kept in-module for the visibility lint — the ugrade analogues are not
+// pub): a `with H` discharges every op H handles (@h:H:op keys); a `try` discharges every op of the
+// caught effect (@op:op == effect). Mirrors ugrade.ax's ug_h_handler / ug_h_effect.
+fn vh_scan(ks: Dyn, pre: Str, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  if substr(k, 0, len(pre)) == pre { vh_scan(ks, pre, i + 1, insert(out, substr(k, len(pre), len(k) - len(pre)), 1)) } else { vh_scan(ks, pre, i + 1, out) } } else { out }
+}
+fn vh_handler(h: Str, ft: Dyn, hset: Dyn) -> Dyn { vh_scan(keys(ft), "@h:${h}:", 0, dict_copy(hset)) }
+fn veff_scan(ks: Dyn, ename: Str, ft: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  if substr(k, 0, 4) == "@op:" { if get(ft, k) == ename { veff_scan(ks, ename, ft, i + 1, insert(out, substr(k, 4, len(k) - 4), 1)) } else { veff_scan(ks, ename, ft, i + 1, out) } } else { veff_scan(ks, ename, ft, i + 1, out) } } else { out }
+}
+fn vh_effect(ename: Str, ft: Dyn, hset: Dyn) -> Dyn { veff_scan(keys(ft), ename, ft, 0, dict_copy(hset)) }
+fn fail_args(args: Dyn, path: Dyn, hset: Dyn, declrow: Dyn, ft: Dyn, acc: Dyn, i: i64) -> Dyn {
+    if i < len(args) { fail_args(args, path, hset, declrow, ft, fail_sites(get(args, i), path, hset, declrow, ft, acc), i + 1) } else { acc }
+}
+// the arm's `if`-GUARD contributes to the path when it is a comparison (artex-872l): the arm body runs
+// only if the guard holds, so `match x { n if n < 0 => raise } ` under a precondition `x >= 0` proves
+// the raise unreachable. A non-comparison guard adds nothing (conservative → reachable), mirroring AIf.
+fn arm_guard(guards: Dyn, path: Dyn) -> Dyn {
+    if len(guards) > 0 { let g = get(guards, 0)  if vcmp_is(g) { vpath_add(path, g) } else { path } } else { path }
+}
+// the path an arm body runs under: the arm's reachability condition (pattern ∧ guard). An integer
+// pattern `n` gives `scrut == n`; a binding pattern `n` gives `n == scrut` (so a guard/body referencing
+// the bound name links to the scrutinee — the linear solver relates `n` and the precondition's vars);
+// then the `if`-guard is conjoined. Other patterns add nothing. Only the arm's OWN condition is added —
+// not prior arms' negations (`!=` is outside the L1 conjunctive fragment) — sound for unreachability
+// (each conjunct is a necessary condition of the arm, so a strictly-tighter path discharges only truly
+// unreachable raises).
+fn arm_path(scrut: AE, pat: APat, guards: Dyn, path: Dyn) -> Dyn {
+    let p1 = match pat { PInt(n) => vpath_add(path, AEq(scrut, ANum(n, 0 - 1))), PVar(x) => vpath_add(path, AEq(AVar(x, 0 - 1), scrut)), _ => path }
+    arm_guard(guards, p1)
+}
+fn fail_arms(arms: Dyn, scrut: AE, path: Dyn, hset: Dyn, declrow: Dyn, ft: Dyn, acc: Dyn, i: i64) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(pat, guards, b) => fail_arms(arms, scrut, path, hset, declrow, ft, fail_sites(b, arm_path(scrut, pat, guards, path), hset, declrow, ft, acc), i + 1) } } else { acc }
+}
+// a declared callee's row `crow`: emit a [op, path] site for each op that is an un-handled un-declared
+// Failure (@mz:) — the caller's obligation to prove that callee-raise unreachable, or account for it.
+fn callee_fail_sites(crow: Dyn, i: i64, path: Dyn, hset: Dyn, declrow: Dyn, ft: Dyn, acc: Dyn) -> Dyn {
+    if i < len(crow) {
+        let op = get(crow, i)
+        let acc2 = if is_failop(op, hset, declrow, ft) { push(acc, push(push(list(), op), path)) } else { acc }
+        callee_fail_sites(crow, i + 1, path, hset, declrow, ft, acc2)
+    } else { acc }
+}
+// append guard `g` to a FRESH copy of `path` — `push` mutates in place, so the then/else branches
+// must not share one list (else the else-guard leaks into the then-path; a real bug hit here).
+fn vpath_copy(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { vpath_copy(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn vpath_add(path: Dyn, g: AE) -> Dyn { push(vpath_copy(path, 0, list()), g) }
+// is loop helper `f` already being walked? (the ADR-0116 loop-transparency recursion guard,
+// mirroring ugrade.ax::ug_lseen — the shared "@lseen:" flag makes the helper's self-tail-call
+// contribute nothing on re-encounter). Kept local — ug_lseen is not pub, and the visibility lint
+// flags a cross-module ref.
+fn v_lseen(ft: Dyn, f: Str) -> Bool { if has(ft, concat("@lseen:", f)) { get(ft, concat("@lseen:", f)) == 1 } else { false } }
+// the loop invariant (the helper's prefs, ADR-0116 slice 3) as a FRESH path base for the
+// transparent recursion: split conjunctions into atomic comparisons and drop out-of-fragment
+// preds (lia takes atomic-comparison hyps — an AAnd hyp would not decompose). The invariant is
+// the sound loop frame across iterations (loopinv_reason discharges it separately); the CALLER's
+// pre-loop path is NOT carried in — it need not survive an iteration.
+fn lh_conj(e: AE, acc: Dyn) -> Dyn {
+    match e { AAnd(a, b) => lh_conj(b, lh_conj(a, acc)), _ => if ae_pred_ok(e) { push(acc, e) } else { acc } }
+}
+fn loop_hyps(prefs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(prefs) { loop_hyps(prefs, i + 1, lh_conj(get(prefs, i), acc)) } else { acc }
+}
+// collect each un-handled un-declared Failure perform with its accumulated linear path guards. An
+// `if` guard is added to the then-path and its negation to the else-path (a non-comparison guard adds
+// nothing — conservative → reachable); `with`/`try` extend the handled set; `match` arm bodies keep
+// the current path (a pattern is not a linear guard). Covers EVERY node so no Failure site is missed.
+fn fail_sites(e: AE, path: Dyn, hset: Dyn, declrow: Dyn, ft: Dyn, acc: Dyn) -> Dyn {
+    match e {
+        ANum(n, sp) => acc,
+        AStr(s, sp) => acc,
+        AVar(x, sp) => acc,
+        AAdd(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        ASub(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AMul(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        ADiv(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AMod(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        ALt(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AGt(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        ALe(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AGe(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AEq(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        ANe(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AAnd(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        AOr(a, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(a, path, hset, declrow, ft, acc)),
+        ALet(x, v, b) => fail_sites(b, path, hset, declrow, ft, fail_sites(v, path, hset, declrow, ft, acc)),
+        AIf(c, t, el) => {
+            let a0 = fail_sites(c, path, hset, declrow, ft, acc)
+            let a1 = if vcmp_is(c) { fail_sites(t, vpath_add(path, c), hset, declrow, ft, a0) } else { fail_sites(t, path, hset, declrow, ft, a0) }
+            if vcmp_is(c) { fail_sites(el, vpath_add(path, vcmp_neg(c)), hset, declrow, ft, a1) } else { fail_sites(el, path, hset, declrow, ft, a1) }
+        },
+        ACall(f, args, sp) => {
+            let a = fail_args(args, path, hset, declrow, ft, acc, 0)
+            let a1 = if is_failop(f, hset, declrow, ft) { push(a, push(push(list(), f), path)) } else { a }
+            // a DECLARED callee contributes its un-handled un-declared Failures AT THIS call's path, so
+            // a callee raise is subject to the same reachability discharge as a direct one.
+            if has(ft, concat("@row:", f)) { callee_fail_sites(get(ft, concat("@row:", f)), 0, path, hset, declrow, ft, a1) }
+            // a SYNTHESIZED LOOP HELPER (ADR-0116) is TRANSPARENT, not a gradual hole: the user wrote its
+            // body inline, so a Failure that raises inside the loop is the ENCLOSING fn's obligation. Mirror
+            // slice 2's row-enforcement recursion (ugrade.ax): walk the helper body under the same hset +
+            // declrow (a with/try around the loop still discharges), guarded by @lseen for the self-tail
+            // call. The path RESETS to the loop invariant (loop_hyps) — the caller's pre-loop path does not
+            // survive across iterations, but the invariant does — so a raise proved unreachable by the
+            // invariant + in-loop guards discharges, while every other loop raise now surfaces (was: zero
+            // sites → provably-fail-free for code that raises every iteration — the artex-hq2q soundness hole).
+            else if substr(f, 0, 6) == "$loop$" && has(ft, f) && !v_lseen(ft, f) {
+                insert(ft, concat("@lseen:", f), 1)
+                let r = fail_sites(get(get(ft, f), 1), loop_hyps(get(get(ft, f), 2), 0, list()), hset, declrow, ft, a1)
+                insert(ft, concat("@lseen:", f), 0)
+                r
+            } else { a1 }
+        },
+        ACtor(tag, args, sp) => fail_args(args, path, hset, declrow, ft, acc, 0),
+        AMatch(scrut, arms) => fail_arms(arms, scrut, path, hset, declrow, ft, fail_sites(scrut, path, hset, declrow, ft, acc), 0),
+        AField(base, fld) => fail_sites(base, path, hset, declrow, ft, acc),
+        AWith(h, body) => fail_sites(body, path, vh_handler(h, ft, hset), declrow, ft, acc),
+        ALam(params, body) => fail_sites(body, path, hset, declrow, ft, acc),
+        ATry(body, meta, hbody) => fail_sites(hbody, path, hset, declrow, ft, fail_sites(body, path, vh_effect(get(meta, 0), ft, hset), declrow, ft, acc)),
+        AWithCap(c, h, body) => fail_sites(body, path, vh_handler(h, ft, hset), declrow, ft, acc),
+        APerform(cx, op, args) => { let a0 = fail_sites(cx, path, hset, declrow, ft, acc)  let a = fail_args(args, path, hset, declrow, ft, a0, 0)  if is_failop(op, hset, declrow, ft) { push(a, push(push(list(), op), path)) } else { a } },
+    }
+}
+// each site is [op, path]; the VC uses the path.
+fn fail_vcs(sites: Dyn, hyps0: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(sites) {
+        let hp = vpreds(get(get(sites, i), 1), 0, vpreds(hyps0, 0, list()))
+        let vc = push(push(push(push(list(), hp), vpred(ALe(ANum(1, 0 - 1), ANum(0, 0 - 1)))), "universal"), "L1")
+        fail_vcs(sites, hyps0, i + 1, push(acc, vc))
+    } else { acc }
+}
+// the list of Failure-reachability VCs for fn `fname` in `src` (one per un-handled un-declared Failure).
+pub fn vcgen_failures_for(src: Str, fname: Str) -> Dyn {
+    let ft = parse_unit(src)
+    let fd = get(ft, fname)
+    let declrow = if has(ft, concat("@row:", fname)) { get(ft, concat("@row:", fname)) } else { list() }
+    let hyps0 = field_hyps(get(fd, 0), get(fd, 4), 0, get(fd, 2))
+    fail_vcs(fail_sites(get(fd, 1), list(), dict(), declrow, ft, list()), hyps0, 0, list())
+}
+
+// ─── proof DISCHARGE of the row check (artex-r3ui) ────────────────────────────────────────────────
+// The Failure ops a declared fn CANNOT omit from its row: those with a REACHABLE site (direct perform
+// or declared-callee call whose path is satisfiable given the preconditions). A Failure NOT in this set
+// is provably fail-free (every site unreachable) and is DISCHARGED by proof — the row check accepts the
+// fn without declaring it (typeck.ax::row_reason). Sound under the gradual model: an UNDECLARED callee's
+// op is not in the escaping row (ADR-0089), so only direct + declared-callee sites can carry a Failure.
+fn undis_scan(sites: Dyn, hyps0: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(sites) {
+        let s = get(sites, i)
+        let vc = push(push(push(push(list(), vpreds(get(s, 1), 0, vpreds(hyps0, 0, list()))), vpred(ALe(ANum(1, 0 - 1), ANum(0, 0 - 1)))), "universal"), "L1")
+        let acc2 = if discharge_lia(vc) == 2 { acc } else { insert(acc, get(s, 0), 1) }
+        undis_scan(sites, hyps0, i + 1, acc2)
+    } else { acc }
+}
+pub fn undischarged_failops(fname: Str, ftable: Dyn) -> Dyn {
+    let fd = get(ftable, fname)
+    let declrow = if has(ftable, concat("@row:", fname)) { get(ftable, concat("@row:", fname)) } else { list() }
+    let hyps0 = field_hyps(get(fd, 0), get(fd, 4), 0, get(fd, 2))
+    undis_scan(fail_sites(get(fd, 1), list(), dict(), declrow, ftable, list()), hyps0, 0, dict())
+}
+
+// ─── declared-Failure PRECONDITIONS (artex-872l, ADR-0096) ────────────────────────────────────────
+// `fn f(..) performs raise where P` DECLARES raise (so f may fail) AND asserts it fires ONLY when P.
+// The obligation: every raise SITE's path implies P — hyps ∧ path ⇒ P (VC goal = P, not the trivial
+// 1<=0). A site is surfaced by fail_sites with the op REMOVED from the declared row (so is_failop treats
+// it as an obligation and records its path), then filtered to the op. "" if every site respects P, else
+// the diagnostic. Unlike the unreachable obligation (ADR-0091) the op STAYS in the row — the fn admits
+// it can fail; the precondition bounds WHEN. Sound under the gradual model (only direct + declared-callee
+// sites carry the op; an undeclared callee's op is not in the escaping row, ADR-0089).
+fn row_without(row: Dyn, op: Str, i: i64, acc: Dyn) -> Dyn {
+    if i < len(row) { if get(row, i) == op { row_without(row, op, i + 1, acc) } else { row_without(row, op, i + 1, push(acc, get(row, i))) } } else { acc }
+}
+// does some SITE of `op` fail to prove P (hyps ∧ path ⇒ P)? true = the precondition can be violated.
+fn pre_op_bad(sites: Dyn, op: Str, pred: AE, hyps0: Dyn, i: i64) -> Bool {
+    if i < len(sites) {
+        let s = get(sites, i)
+        if get(s, 0) == op {
+            let vc = push(push(push(push(list(), vpreds(get(s, 1), 0, vpreds(hyps0, 0, list()))), vpred(pred)), "universal"), "L1")
+            if discharge_lia(vc) == 2 { pre_op_bad(sites, op, pred, hyps0, i + 1) } else { true }
+        } else { pre_op_bad(sites, op, pred, hyps0, i + 1) }
+    } else { false }
+}
+fn pre_scan(fpre: Dyn, body: AE, declrow: Dyn, hyps0: Dyn, ft: Dyn, i: i64) -> Str {
+    if i < len(fpre) {
+        let pr = get(fpre, i)
+        let op = get(pr, 0)
+        let sites = fail_sites(body, list(), dict(), row_without(declrow, op, 0, list()), ft, list())
+        // POSITIONED at the op's first raise site in the body (rung 3, artex-y0yw.14) — best
+        // effort: the VC sites carry paths, not tokens, so a multi-site fn blames the first.
+        if pre_op_bad(sites, op, get(pr, 1), hyps0, 0) { pos_at(call_site_span(body, insert(dict(), op, 1)), "failure precondition of `${op}` may be violated (a raise site's path does not imply it)") }
+        else { pre_scan(fpre, body, declrow, hyps0, ft, i + 1) }
+    } else { "" }
+}
+// "" if every declared-Failure precondition holds at all its raise sites, else the first violation.
+pub fn fail_pre_reason(fname: Str, ftable: Dyn) -> Str {
+    if has(ftable, concat("@fpre:", fname)) {
+        let fd = get(ftable, fname)
+        let declrow = if has(ftable, concat("@row:", fname)) { get(ftable, concat("@row:", fname)) } else { list() }
+        let hyps0 = field_hyps(get(fd, 0), get(fd, 4), 0, get(fd, 2))
+        pre_scan(get(ftable, concat("@fpre:", fname)), get(fd, 1), declrow, hyps0, ftable, 0)
+    } else { "" }
+}
+
+// ─── LOOP INVARIANTS (ADR-0116 slice 3, artex-vglz.3): induction on the hoisted helper ────────────
+// `while cond where inv` hoists to `$loop$<fn>$<k>` with `inv` as its param+return `where`-
+// refinements (parse.ax). Soundness is the loop-as-recursion shape, discharged HERE as three
+// obligations over an SSA walk of the (already-hoisted) bodies:
+//   (a) INDUCTION HYPOTHESIS — inv rides the helper's prefs, so every body-side obligation
+//       (failure reachability, its own preservation goal) assumes it at iteration entry;
+//   (b) POSTCONDITION — at the loop's JOIN in the enclosing fn, the rebound state satisfies
+//       inv ∧ ¬cond (the return-refinement read of the helper's contract), feeding the
+//       enclosing fn's own return-refinement VCs (vcgen_fn_vcs);
+//   (c) ESTABLISHMENT + PRESERVATION — the entry call site (mirroring ADR-0096's fpre call-
+//       site discharge) and the self-call site must imply inv over the state args.
+// The SSA walk: each `let` gets a versioned name ("x$k", unspellable) and — when its value is
+// in the linear-term fragment — an equality hypothesis; `if` comparisons guard their branches;
+// out-of-fragment values become fresh unconstrained names (sound: weaker hypotheses only).
+fn sw_fresh(x: Str, ctr: Dyn) -> Str { push(ctr, "")  "${x}$${int_to_str(len(ctr))}" }
+fn sw_seed(names: Dyn, i: i64, env: Dyn) -> i64 {
+    if i < len(names) { let u = insert(env, get(names, i), get(names, i))  sw_seed(names, i + 1, env) } else { 0 }
+}
+fn sw_ref(env: Dyn, x: Str) -> Str { if has(env, x) { get(env, x) } else { x } }
+// substitute the CURRENT SSA version of every var into a fragment term/pred (non-fragment
+// nodes pass through; callers gate on ae_term_ok/ae_pred_ok before using the result).
+fn sw_sub(e: AE, env: Dyn) -> AE {
+    match e {
+        AVar(x, sp) => AVar(sw_ref(env, x), sp),
+        AAdd(a, b) => AAdd(sw_sub(a, env), sw_sub(b, env)),
+        ASub(a, b) => ASub(sw_sub(a, env), sw_sub(b, env)),
+        AMul(a, b) => AMul(sw_sub(a, env), sw_sub(b, env)),
+        ADiv(a, b) => ADiv(sw_sub(a, env), sw_sub(b, env)),
+        AMod(a, b) => AMod(sw_sub(a, env), sw_sub(b, env)),
+        ALt(a, b) => ALt(sw_sub(a, env), sw_sub(b, env)),
+        AGt(a, b) => AGt(sw_sub(a, env), sw_sub(b, env)),
+        ALe(a, b) => ALe(sw_sub(a, env), sw_sub(b, env)),
+        AGe(a, b) => AGe(sw_sub(a, env), sw_sub(b, env)),
+        AEq(a, b) => AEq(sw_sub(a, env), sw_sub(b, env)),
+        ANe(a, b) => ANe(sw_sub(a, env), sw_sub(b, env)),
+        AAnd(a, b) => AAnd(sw_sub(a, env), sw_sub(b, env)),
+        AOr(a, b) => AOr(sw_sub(a, env), sw_sub(b, env)),
+        _ => e,
+    }
+}
+fn sw_cmp_ok(c: AE) -> Bool { if vcmp_is(c) { ae_pred_ok(c) } else { false } }
+// an SSA'd call argument: the renamed term, or a fresh unconstrained name when out of fragment.
+fn sw_arg1(e: AE, env: Dyn, ctr: Dyn) -> AE { if ae_term_ok(e) { sw_sub(e, env) } else { AVar(sw_fresh("$o", ctr), 0 - 1) } }
+fn sw_args2(args: Dyn, i: i64, env: Dyn, ctr: Dyn, acc: Dyn) -> Dyn {
+    if i < len(args) { sw_args2(args, i + 1, env, ctr, push(acc, sw_arg1(get(args, i), env, ctr))) } else { acc }
+}
+// substitute name list `ns` -> term list `ts` (position-wise) through `e`. Sequential is safe
+// here: replacement terms carry only SSA/"$"-versioned or same-variable names.
+fn sw_subst_names(e: AE, ns: Dyn, ts: Dyn, i: i64) -> AE {
+    if i < len(ns) && i < len(ts) { sw_subst_names(subst_ae(e, get(ns, i), get(ts, i)), ns, ts, i + 1) } else { e }
+}
+fn sw_avlist(fr: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(fr) { sw_avlist(fr, i + 1, push(acc, AVar(get(fr, i), 0 - 1))) } else { acc }
+}
+fn sw_bind_names(names: Dyn, i: i64, env: Dyn, ctr: Dyn) -> i64 {
+    if i < len(names) { let u = insert(env, get(names, i), sw_fresh(get(names, i), ctr))  sw_bind_names(names, i + 1, env, ctr) } else { 0 }
+}
+fn sw_pat_bind(p: APat, env: Dyn, ctr: Dyn) -> i64 {
+    match p {
+        PWild => 0,
+        PVar(x) => { let u = insert(env, x, sw_fresh(x, ctr))  0 },
+        PCtor(t, subs) => sw_pats_bind(subs, 0, env, ctr),
+        PInt(k) => 0,
+        POr(ps) => sw_pats_bind(ps, 0, env, ctr),
+    }
+}
+fn sw_pats_bind(ps: Dyn, i: i64, env: Dyn, ctr: Dyn) -> i64 {
+    if i < len(ps) { let u = sw_pat_bind(get(ps, i), env, ctr)  sw_pats_bind(ps, i + 1, env, ctr) } else { 0 }
+}
+// VALUE-position scan: record an obligation [path, ssa-args] for every call to `tgt` inside
+// `e` (a loop can sit under a lambda/let value); no leaves, no env leaks outward.
+fn sw_val_list(xs: Dyn, i: i64, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    if i < len(xs) { let u = sw_val(get(xs, i), env, path, tgt, obs, ft, ctr)  sw_val_list(xs, i + 1, env, path, tgt, obs, ft, ctr) } else { 0 }
+}
+fn sw_val_arms(arms: Dyn, i: i64, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let env2 = dict_copy(env)
+                let u = sw_pat_bind(p, env2, ctr)
+                let u2 = sw_val_list(g, 0, env2, path, tgt, obs, ft, ctr)
+                let u3 = sw_val(b, env2, path, tgt, obs, ft, ctr)
+                sw_val_arms(arms, i + 1, env, path, tgt, obs, ft, ctr)
+            }
+        }
+    } else { 0 }
+}
+fn sw_val2(a: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    let u = sw_val(a, env, path, tgt, obs, ft, ctr)  sw_val(b, env, path, tgt, obs, ft, ctr)
+}
+fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    match e {
+        ANum(n, sp) => 0,
+        AStr(s, sp) => 0,
+        AVar(x, sp) => 0,
+        AAdd(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        ASub(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AMul(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        ADiv(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AMod(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        ALt(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AGt(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        ALe(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AGe(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AEq(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        ANe(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AAnd(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        AOr(a, b) => sw_val2(a, b, env, path, tgt, obs, ft, ctr),
+        ALet(x, v, b) => {
+            let u = sw_val(v, env, path, tgt, obs, ft, ctr)
+            let nm = if has(env, x) { sw_fresh(x, ctr) } else { x }
+            let p2 = if ae_term_ok(v) { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(v, env))) } else { path }
+            let env2 = dict_copy(env)
+            let u2 = insert(env2, x, nm)
+            sw_val(b, env2, p2, tgt, obs, ft, ctr)
+        },
+        AIf(c, t, el) => {
+            let u = sw_val(c, env, path, tgt, obs, ft, ctr)
+            let g = sw_cmp_ok(c)
+            let u1 = sw_val(t, env, if g { vpath_add(path, sw_sub(c, env)) } else { path }, tgt, obs, ft, ctr)
+            sw_val(el, env, if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { path }, tgt, obs, ft, ctr)
+        },
+        ACall(f, args, sp) => {
+            let u = sw_val_list(args, 0, env, path, tgt, obs, ft, ctr)
+            if streq(f, tgt) > 0 { let w = push(obs, push(push(list(), vpath_copy(path, 0, list())), sw_args2(args, 0, env, ctr, list())))  0 } else { 0 }
+        },
+        ACtor(t, args, sp) => sw_val_list(args, 0, env, path, tgt, obs, ft, ctr),
+        AMatch(s, arms) => { let u = sw_val(s, env, path, tgt, obs, ft, ctr)  sw_val_arms(arms, 0, env, path, tgt, obs, ft, ctr) },
+        AField(b, f) => sw_val(b, env, path, tgt, obs, ft, ctr),
+        AWith(h, b) => sw_val(b, env, path, tgt, obs, ft, ctr),
+        ALam(p, b) => {
+            let env2 = dict_copy(env)
+            let u = sw_bind_names(p, 0, env2, ctr)
+            sw_val(b, env2, path, tgt, obs, ft, ctr)
+        },
+        ATry(b, m, h) => {
+            let u = sw_val(b, env, path, tgt, obs, ft, ctr)
+            let env2 = dict_copy(env)
+            let u2 = insert(env2, get(m, 1), sw_fresh(get(m, 1), ctr))
+            sw_val(h, env2, path, tgt, obs, ft, ctr)
+        },
+        AWithCap(c, h, b) => {
+            let env2 = dict_copy(env)
+            let u = insert(env2, c, sw_fresh(c, ctr))
+            sw_val(b, env2, path, tgt, obs, ft, ctr)
+        },
+        APerform(cx, o, ar) => { let u = sw_val(cx, env, path, tgt, obs, ft, ctr)  sw_val_list(ar, 0, env, path, tgt, obs, ft, ctr) },
+    }
+}
+// is this let value a hoisted-loop JOIN call? (kind-0 helpers carry "@loopst:"; their state
+// params lead the param list, so invariant names map to args by position.)
+fn sw_join_p(v: AE, ft: Dyn) -> Bool { match v { ACall(f, a, sp) => has(ft, concat("@loopst:", f)), _ => false } }
+fn sw_freshes(s: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
+    if i < len(s) { sw_freshes(s, i + 1, ctr, push(acc, sw_fresh(get(s, i), ctr))) } else { acc }
+}
+// post-loop hypothesis 1: inv over the fresh (post-loop) state names.
+fn sw_post_inv(f: Str, s: Dyn, fr: Dyn, path: Dyn, ft: Dyn) -> Dyn {
+    if has(ft, concat("@loopinv:", f)) {
+        let inv = get(ft, concat("@loopinv:", f))
+        if ae_pred_ok(inv) && len(sw_inv_bad(inv, s)) == 0 { vpath_add(path, sw_subst_names(inv, s, sw_avlist(fr, 0, list()), 0)) }
+        else { path }
+    } else { path }
+}
+fn sw_condterms(ps: Dyn, i: i64, m: i64, fr: Dyn, ao: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ps) { sw_condterms(ps, i + 1, m, fr, ao, push(acc, if i < m { AVar(get(fr, i), 0 - 1) } else { get(ao, i) })) } else { acc }
+}
+// post-loop hypothesis 2: ¬cond — the loop exited, so its guard is false for the final state.
+fn sw_post_cond(f: Str, s: Dyn, fr: Dyn, ao: Dyn, path: Dyn, ft: Dyn) -> Dyn {
+    match get(get(ft, f), 1) {
+        AIf(c, t, el) =>
+        if sw_cmp_ok(c) && len(get(get(ft, f), 0)) == len(ao) {
+            let ps = get(get(ft, f), 0)
+            vpath_add(path, vcmp_neg(sw_subst_names(c, ps, sw_condterms(ps, 0, len(s), fr, ao, list()), 0)))
+        } else { path },
+        _ => path,
+    }
+}
+// peel the join's rebind lets (hz_rebinds: `let s_j = get(lv, j)` in state order), binding
+// each surface state name to its fresh post-loop SSA name; stops on any shape mismatch.
+fn sw_peel(b: AE, s: Dyn, j: i64, fr: Dyn, env2: Dyn) -> AE {
+    if j < len(s) {
+        match b {
+            ALet(y, v2, b2) => if streq(y, get(s, j)) > 0 { let u = insert(env2, y, get(fr, j))  sw_peel(b2, s, j + 1, fr, env2) } else { b },
+            _ => b,
+        }
+    } else { b }
+}
+fn sw_join(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    match v {
+        ACall(f, args, sp) => {
+            let u0 = sw_val_list(args, 0, env, path, tgt, obs, ft, ctr)
+            let ao = sw_args2(args, 0, env, ctr, list())
+            // the establishment obligation rides the PRE-loop path (before the join adds
+            // its post-loop knowledge) — the fpre shape at a call site (ADR-0096).
+            let u1 = if streq(f, tgt) > 0 { let w = push(obs, push(push(list(), vpath_copy(path, 0, list())), ao))  0 } else { 0 }
+            let s = get(ft, concat("@loopst:", f))
+            let fr = sw_freshes(s, 0, ctr, list())
+            // a loop containing break/continue ("@loopbc:") can exit mid-iteration: cond may
+            // still hold and inv may be unestablished — BOTH post-loop hypotheses would be
+            // false claims (the artex-w4qi soundness fix; break-site obligations are the
+            // future lift that restores them).
+            let p2 = if has(ft, concat("@loopbc:", f)) { path }
+            else { sw_post_cond(f, s, fr, ao, sw_post_inv(f, s, fr, path, ft), ft) }
+            let env2 = dict_copy(env)
+            // "@loopsc:" = the m==1 scalar convention: the join binder IS the surface state
+            // var, bound identity to its post-loop fresh (no rebind chain to peel).
+            if has(ft, concat("@loopsc:", f)) {
+                let u2 = insert(env2, x, get(fr, 0))
+                sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
+            } else {
+                let u2 = insert(env2, x, sw_fresh(x, ctr))
+                sw_go(sw_peel(b, s, 0, fr, env2), env2, p2, tgt, obs, lvs, ft, ctr)
+            }
+        },
+        _ => 0,
+    }
+}
+fn sw_let(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    if sw_join_p(v, ft) { sw_join(x, v, b, env, path, tgt, obs, lvs, ft, ctr) }
+    else {
+        let u = sw_val(v, env, path, tgt, obs, ft, ctr)
+        let nm = if has(env, x) { sw_fresh(x, ctr) } else { x }
+        let p2 = if ae_term_ok(v) { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(v, env))) } else { path }
+        let env2 = dict_copy(env)
+        let u2 = insert(env2, x, nm)
+        sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
+    }
+}
+fn sw_go_arms(arms: Dyn, i: i64, scrut: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let env2 = dict_copy(env)
+                let sok = ae_term_ok(scrut)
+                let p1 = match p {
+                    PInt(n) => if sok { vpath_add(path, AEq(sw_sub(scrut, env), ANum(n, 0 - 1))) } else { path },
+                    PVar(x) => {
+                        let nm = sw_fresh(x, ctr)
+                        let u = insert(env2, x, nm)
+                        if sok { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(scrut, env))) } else { path }
+                    },
+                    _ => { let u = sw_pat_bind(p, env2, ctr)  path },
+                }
+                let p2 = if len(g) > 0 { if sw_cmp_ok(get(g, 0)) { vpath_add(p1, sw_sub(get(g, 0), env2)) } else { p1 } } else { p1 }
+                let u2 = sw_val_list(g, 0, env2, p2, tgt, obs, ft, ctr)
+                let u3 = sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
+                sw_go_arms(arms, i + 1, scrut, env, path, tgt, obs, lvs, ft, ctr)
+            }
+        }
+    } else { 0 }
+}
+// SPINE walk: thread env/path down the let-chain, branch on if/match, and record (a) every
+// call to `tgt` as an obligation [path, ssa-args], (b) every tail LEAF as [path, ssa-term].
+fn sw_go(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => sw_let(x, v, b, env, path, tgt, obs, lvs, ft, ctr),
+        AIf(c, t, el) => {
+            let u = sw_val(c, env, path, tgt, obs, ft, ctr)
+            let g = sw_cmp_ok(c)
+            let u1 = sw_go(t, dict_copy(env), if g { vpath_add(path, sw_sub(c, env)) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
+            sw_go(el, dict_copy(env), if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
+        },
+        AMatch(s, arms) => { let u = sw_val(s, env, path, tgt, obs, ft, ctr)  sw_go_arms(arms, 0, s, env, path, tgt, obs, lvs, ft, ctr) },
+        AWith(h, b) => sw_go(b, env, path, tgt, obs, lvs, ft, ctr),
+        AWithCap(c, h, b) => {
+            let env2 = dict_copy(env)
+            let u = insert(env2, c, sw_fresh(c, ctr))
+            sw_go(b, env2, path, tgt, obs, lvs, ft, ctr)
+        },
+        ATry(b, m, h) => {
+            let u = sw_go(b, dict_copy(env), vpath_copy(path, 0, list()), tgt, obs, lvs, ft, ctr)
+            let env2 = dict_copy(env)
+            let u2 = insert(env2, get(m, 1), sw_fresh(get(m, 1), ctr))
+            sw_go(h, env2, vpath_copy(path, 0, list()), tgt, obs, lvs, ft, ctr)
+        },
+        _ => {
+            let u = sw_val(e, env, path, tgt, obs, ft, ctr)
+            let u2 = push(lvs, push(push(list(), vpath_copy(path, 0, list())), sw_arg1(e, env, ctr)))
+            0
+        },
+    }
+}
+// keep only fragment prefs as hypotheses (one unsupported hyp poisons constraints_all).
+fn sw_prefs_ok(acc: Dyn, prefs: Dyn, i: i64) -> Dyn {
+    if i < len(prefs) { sw_prefs_ok(if ae_pred_ok(get(prefs, i)) { push(acc, get(prefs, i)) } else { acc }, prefs, i + 1) } else { acc }
+}
+fn sw_path0(fd: Dyn) -> Dyn { sw_prefs_ok(field_hyps(get(fd, 0), get(fd, 4), 0, list()), get(fd, 2), 0) }
+// all obligations a call of `hn` inside `k`'s body incurs (k == hn: the self-call sites —
+// preservation; k != hn: the entry call site — establishment).
+fn sw_scan(k: Str, hn: Str, ft: Dyn, obs: Dyn) -> i64 {
+    let fd = get(ft, k)
+    let env = dict()
+    let u = sw_seed(get(fd, 0), 0, env)
+    let lvs = list()
+    sw_go(get(fd, 1), env, sw_path0(fd), hn, obs, lvs, ft, list())
+}
+fn sw_scan_all(ks: Dyn, i: i64, hn: Str, ft: Dyn, obs: Dyn) -> i64 {
+    if i < len(ks) {
+        let k2 = get(ks, i)
+        if substr(k2, 0, 1) == "@" { sw_scan_all(ks, i + 1, hn, ft, obs) }
+        else if streq(k2, hn) > 0 { sw_scan_all(ks, i + 1, hn, ft, obs) }
+        else { let u = sw_scan(k2, hn, ft, obs)  sw_scan_all(ks, i + 1, hn, ft, obs) }
+    } else { 0 }
+}
+// split a conjunctive invariant into its conjuncts: an ∧-goal discharges conjunct-by-
+// conjunct (¬(A∧B) is a disjunction — outside lia's conjunctive fragment — but proving
+// each of A and B separately is sound AND complete for a universal ∧-goal).
+fn sw_conj(e: AE, acc: Dyn) -> i64 {
+    match e {
+        AAnd(a, b) => { let u = sw_conj(a, acc)  sw_conj(b, acc) },
+        _ => { let u = push(acc, e)  0 },
+    }
+}
+fn sw_goal_bad(hyps: Dyn, goals: Dyn, j: i64) -> Bool {
+    if j < len(goals) {
+        let vc = push(push(push(push(list(), hyps), vpred(get(goals, j))), "universal"), "L1")
+        if discharge_lia(vc) == 2 { sw_goal_bad(hyps, goals, j + 1) } else { true }
+    } else { false }
+}
+// does some obligation fail to prove inv over its state args? (L1 lia; state args lead.)
+fn sw_ob_bad(obs: Dyn, i: i64, inv: AE, s: Dyn) -> Bool {
+    if i < len(obs) {
+        let ob = get(obs, i)
+        let goals = list()
+        let u = sw_conj(sw_subst_names(inv, s, get(ob, 1), 0), goals)
+        if sw_goal_bad(vpreds(get(ob, 0), 0, list()), goals, 0) { true } else { sw_ob_bad(obs, i + 1, inv, s) }
+    } else { false }
+}
+// the first name `inv` speaks that is NOT in the loop's state set ("" if none): the
+// invariant's vocabulary is the state set at the loop head (ADR-0116) — any call is out.
+fn sw_out1(ks: Dyn, i: i64, s: Dyn) -> Str {
+    if i < len(ks) { if has_elem(s, get(ks, i)) { sw_out1(ks, i + 1, s) } else { get(ks, i) } } else { "" }
+}
+fn sw_inv_bad(inv: AE, s: Dyn) -> Str {
+    let bound = dict()
+    let calls = dict()
+    let vars = dict()
+    let u = rs_walk(inv, bound, calls, vars)
+    let cv = sw_out1(keys(vars), 0, s)
+    if len(cv) > 0 { cv } else { if len(keys(calls)) > 0 { get(keys(calls), 0) } else { "" } }
+}
+// "" if helper `k`'s loop invariant is well-scoped, established on entry, and preserved by
+// the iteration — else the loop-vocabulary reason (positioned at the loop head by def_wrap's
+// record anchor; AX0022). Inert for every non-loop key (no "@loopinv:").
+pub fn loopinv_reason(k: Str, ftable: Dyn) -> Str {
+    if has(ftable, concat("@loopinv:", k)) {
+        let inv = get(ftable, concat("@loopinv:", k))
+        let s = get(ftable, concat("@loopst:", k))
+        let bad = sw_inv_bad(inv, s)
+        if len(bad) > 0 { "loop invariant names `${bad}`, which is not in the loop's state set — an invariant speaks over the `var`s the loop body updates" }
+        else {
+            let eobs = list()
+            let u1 = sw_scan_all(keys(ftable), 0, k, ftable, eobs)
+            if sw_ob_bad(eobs, 0, inv, s) { "loop invariant not established on entry: the state reaching the loop may not satisfy `${ae_pred_str(inv)}`" }
+            else {
+                let pobs = list()
+                let u2 = sw_scan(k, k, ftable, pobs)
+                if sw_ob_bad(pobs, 0, inv, s) { "loop invariant not preserved by the iteration: the loop body may finish an iteration with `${ae_pred_str(inv)}` broken" }
+                else { "" }
+            }
+        }
+    } else { "" }
+}
+// the return-refinement VCs of a stored fn record, THROUGH let-chains and hoisted loops (the
+// successor of vcgen_fn for whole-unit counting): one VC per tail leaf, hyps = field hyps +
+// fragment prefs + the leaf's SSA path (a loop join contributes inv ∧ ¬cond — the invariant
+// USED). [] = no return refinement to discharge.
+fn sw_leaf_vcs(lvs: Dyn, i: i64, ret: AE, acc: Dyn) -> Dyn {
+    if i < len(lvs) {
+        let lf = get(lvs, i)
+        let vc = push(push(push(push(list(), vpreds(get(lf, 0), 0, list())), vpred(subst_ae(ret, "result", get(lf, 1)))), "universal"), "L1")
+        sw_leaf_vcs(lvs, i + 1, ret, push(acc, vc))
+    } else { acc }
+}
+pub fn vcgen_fn_vcs(fd: Dyn, ft: Dyn) -> Dyn {
+    let rref = get(fd, 3)
+    if len(rref) == 0 { list() }
+    else {
+        let env = dict()
+        let u = sw_seed(get(fd, 0), 0, env)
+        let obs = list()
+        let lvs = list()
+        let u2 = sw_go(get(fd, 1), env, sw_path0(fd), "", obs, lvs, ft, list())
+        sw_leaf_vcs(lvs, 0, get(rref, 0), list())
+    }
+}
+
+// parse `src` into an ftable. Kept its own (compilable) function so the 4-arg parse_defs call
+// runs native→native — an interpreted eval_fn entry can only marshal ≤3 args across the scalar
+// boundary, so the entry must reach this via a ≤3-arg call.
+pub fn parse_unit(src: Str) -> Dyn {
+    let toks = lex(src)
+    let ftable = dict()
+    parse_defs(toks, 0, len(toks), ftable)
+    ftable
+}
+fn lookup_fn(src: Str, fname: Str) -> Dyn { get(parse_unit(src), fname) }
+
+// ─── unbound-callee diagnostics (artex-jg4t) ──────────────────────────────────────────────────────
+// Resolution tolerates ABSENT MODULES by design (a stale seed must compile a pre-assembled unit,
+// ADR-0064) — but a call to a NAME no module defines is a guaranteed downstream failure: an
+// undefined `@ax_*` at clang time for reachable code, a dead-code landmine otherwise (artex-th6x's
+// three instances all passed `check` and died at link). unbound_err walks the RESOLVED unit's fn
+// (and handler-clause) bodies via ast.ax::rs_walk and names the first callee that is not a unit
+// fn, an effect op, a macro, a local binding, or a builtin. A pre-resolved concatenated unit has
+// all its names defined, so this stays "" exactly where the absent-module tolerance is needed.
+
+// the builtin surface as a LIST + membership scan: mirror of the host's runtime.rs::is_builtin
+// + the IO ops + llvm.ax's systems-layer intrinsics + the native-runtime entries (argv) +
+// `resume`. (This shape briefly worked around artex-hddu — `||` over mixed truth widths
+// emitted ill-typed arith.ori and zeroed the scalar tier; the lowering now coerces to i1,
+// and ub_defined below is the living regression: its `||` chain IS the original repro.)
+fn ub_names1(a: Dyn) -> Dyn {
+    push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(a,
+        "len"), "char_at"), "substr"), "int_to_str"), "concat"), "ord"), "chr"), "str_to_int"),
+        "str_to_f64_bits"), "list"), "push"), "get"), "dict"), "insert"), "has"), "dict_copy"),
+        "keys"), "set")
+}
+fn ub_names2(a: Dyn) -> Dyn {
+    push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(a,
+        "fadd_bits"), "fsub_bits"), "fmul_bits"), "fdiv_bits"), "flt_bits"), "fle_bits"),
+        "feq_bits"), "ftoi_bits"), "itof_bits"), "rat"), "num"), "den"), "rat_to_str"), "floor"),
+        "ceil"), "round"), "is_integer"), "abs_rat"), "zk_verify")
+}
+fn ub_names3(a: Dyn) -> Dyn {
+    push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(a,
+        "print"), "read_file"), "read_line"), "write_file"), "system"), "getenv"), "argv"), "native_run"),
+        "native_run_program"), "vm_run_program"), "run_bytecode"), "resume"),
+        "dlopen"), "dlsym"), "call3"), "call6")   // the JIT floor (ADR-0100): native-only, like native_run
+}
+fn ub_names4(a: Dyn) -> Dyn {
+    push(push(push(push(push(push(push(push(push(push(push(push(push(a,
+        "mem_alloc"), "mem_realloc"), "mem_free"), "load64"), "store64"), "load8"), "store8"),
+        "load_f32"), "store_f32"), "tag"), "untag"), "isfix"), "memcopy")
+}
+// the sys_* syscall intrinsics (llvm.ax::is_mem_intrinsic's IO class) + the fixed-byte reader
+// `read_n` (ADR-0123 S2, artex-0tb.5): resolvable from unit source like the mem_* class above.
+// Before this only rt.ax could name them (lib-mode emit skips the resolve pass), so `sys_open_r`
+// in a unit died AX0004 while `mem_alloc` resolved; program-mode ll_declares carries the matching
+// libc externs now. Native-only like read_line: the interpreter names them loudly if reached.
+fn ub_names5(a: Dyn) -> Dyn {
+    push(push(push(push(push(push(push(push(push(push(push(push(push(push(a,
+        "sys_write"), "sys_getenv"), "sys_strlen"), "sys_system"), "sys_open_r"), "sys_open_w"),
+        "sys_read"), "sys_fwrite"), "sys_close"), "sys_fsize"), "sys_dlopen"), "sys_dlsym"),
+        "sys_poll"), "read_n")
+}
+fn ub_builtins() -> Dyn { ub_names5(ub_names4(ub_names3(ub_names2(ub_names1(list()))))) }
+// the list as a SET MAP, built once per unbound_err run (per-callee rebuilds were ~60 pushes
+// x every callee of every fn in the unit — the front-end hot path; review finding).
+fn ub_biset() -> Dyn { vis_setall(ub_builtins(), 0, dict()) }
+
+fn ub_defined(ft: Dyn, f: Str, bound: Dyn, bis: Dyn) -> Bool {
+    has(ft, f) || has(ft, concat("@op:", f)) || has(ft, concat("@macro:", f))
+    || has(bound, f) || has(bis, f)
+    // defer to eval.ax's authoritative interpreter-builtin set (artex-t5ey): `bis`/ub_names is a
+    // hand-list that only covered the low-level *_bits/mem/sys intrinsics and missed the float/rat
+    // SURFACE ops (fval/fadd/…/rat_add/…). is_builtin is the same predicate eval_call dispatches on,
+    // so a builtin the interpreter honours can never again read as an unbound fn to the resolver.
+    || is_builtin(f)
+    // the f32-buffer prelude fns (artex-e5hb): `[1.0, ..]` parses to arrf_lit(..), and the
+    // `+`/`*` array rewrite emits arrf_add/arrf_mul — all DEFINED by elaborate_arrays' injected
+    // prelude (parse.ax), but the resolver runs BEFORE elaboration so it must know they resolve.
+    || f == "arrf_lit" || f == "arrf_add" || f == "arrf_mul"
+}
+// candidates for an unbound-fn suggestion: the unit's fn names (non-"@" ftable keys, which
+// dym_best skips itself) + the builtin surface (a typo'd `pritn` should suggest `print`).
+fn ub_cands(ft: Dyn, bis: Dyn) -> Dyn { ub_app(keys(ft), 0, ub_app(keys(bis), 0, list())) }
+fn ub_app(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { ub_app(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn ub_help(f: Str, ft: Dyn, bis: Dyn) -> Str {
+    let s = dym_best(f, ub_cands(ft, bis))
+    if len(s) == 0 { "" } else { "\nhelp: a function `${s}` exists — did you mean that?" }
+}
+fn ub_diff(ft: Dyn, k: Str, calls: Dyn, cs: Dyn, i: i64, bound: Dyn, bis: Dyn) -> Str {
+    if i < len(cs) {
+        let f = get(cs, i)
+        if ub_defined(ft, f, bound, bis) { ub_diff(ft, k, calls, cs, i + 1, bound, bis) }
+        else {
+            // a `@perr:<tokidx>:<msg>` call is parse_factor's expected-expression sentinel
+            // (artex-v68u), not a real callee — surface it as a POSITIONED parse error
+            // "@pos:<tokidx>:<msg>" (ADR-0111); the driver renders file:line:col + excerpt.
+            if substr(f, 0, 6) == "@perr:" { concat("@pos:", substr(f, 6, len(f))) }
+            else {
+                // the calls map's VALUE is the first use's token index (ast.ax::rs_note,
+                // ADR-0113) — the unbound fn renders with file:line:col + a did-you-mean.
+                let sp = get(calls, f)
+                let m = "unbound fn `${f}` in `${surface_fn(k)}`: no module in this unit defines it${ub_help(f, ft, bis)}"
+                if sp >= 0 { "@pos:${int_to_str(sp)}:${m}" } else { m }
+            }
+        }
+    } else { "" }
+}
+// a CAPITALIZED binder can never be read back: a bare capitalized name in expression position is a
+// nullary-constructor reference (parse_id_factor), so every use of the "variable" silently builds an
+// enum cell instead — the artex-nnsg miscompile (`let T = coset_ntt(..)` then `len(T)` reading the
+// ctor cell's name pointer). Reject the BINDING by name, everywhere a unit is front-ended.
+fn ub_upper(k: Str, bs: Dyn, i: i64) -> Str {
+    if i < len(bs) {
+        let b = get(bs, i)
+        if is_upper(b) {
+            let h = "cannot bind capitalized name `${b}` in `${surface_fn(k)}`"
+            concat(h, ": a capitalized name is a constructor reference, so the binding could never be read — use a lowercase name")
+        } else { ub_upper(k, bs, i + 1) }
+    } else { "" }
+}
+
+// scan every fn row and handler-clause row ("@h:H:op" -> [binders, body]); other "@"-prefixed
+// keys are metadata (ops, pub marks, structs, macro descriptors), not bodies.
+fn ub_scan(ft: Dyn, ks: Dyn, i: i64, bis: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" && substr(k, 0, 3) != "@h:" { ub_scan(ft, ks, i + 1, bis) }
+        else {
+            let row = get(ft, k)
+            let bound = dict()
+            rs_names(get(row, 0), 0, bound)   // params (fn) / binders (handler clause)
+            let calls = dict()
+            rs_walk(get(row, 1), bound, calls, dict())   // vars unused here (tc owns unbound VARS)
+            let d = ub_diff(ft, k, calls, keys(calls), 0, bound, bis)
+            let u = if len(d) > 0 { d } else { ub_upper(k, keys(bound), 0) }
+            // named-literal faults (ADR-0112) surface here — POSITIONED ("@pos:..") like the
+            // @perr sentinel, with the full unit's struct table in hand — before typeck.
+            let w = if len(u) > 0 { u } else { nlit_err(get(row, 1), ft) }
+            if len(w) > 0 { w } else { ub_scan(ft, ks, i + 1, bis) }
+        }
+    } else { "" }
+}
+pub fn unbound_err(src: Str) -> Str {
+    let ft = parse_unit(src)
+    ub_scan(ft, keys(ft), 0, ub_biset())
+}
+// the `@perr:` sentinels ALONE, as an early gate (ADR-0111): the parser's expected-expression
+// sentinel carries the exact offending TOKEN INDEX, so it beats the coarse stranded-token gate
+// (parse_tail_err) at pointing at the fault — a partial parse strands tokens far downstream
+// (even in the NEXT module of a concatenated unit). Same body walk as ub_scan, restricted to
+// the sentinel callees; runs before resolution, so no unbound-fn judgements here.
+fn perr_pick(cs: Dyn, i: i64) -> Str {
+    if i < len(cs) {
+        let f = get(cs, i)
+        if substr(f, 0, 6) == "@perr:" { concat("@pos:", substr(f, 6, len(f))) } else { perr_pick(cs, i + 1) }
+    } else { "" }
+}
+fn perr_scan(ft: Dyn, ks: Dyn, i: i64) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" && substr(k, 0, 3) != "@h:" { perr_scan(ft, ks, i + 1) }
+        else {
+            let row = get(ft, k)
+            let bound = dict()
+            rs_names(get(row, 0), 0, bound)
+            let calls = dict()
+            rs_walk(get(row, 1), bound, calls, dict())
+            let p = perr_pick(keys(calls), 0)
+            if len(p) > 0 { p } else { perr_scan(ft, ks, i + 1) }
+        }
+    } else { "" }
+}
+pub fn parse_sentinel_err(src: Str) -> Str {
+    let ft = parse_unit(src)
+    perr_scan(ft, keys(ft), 0)
+}
+// an unbound VARIABLE is wrong on every path too (artex-jrq7): natively it is a tc reject, and
+// the interpreter reads a MISSING env slot — a segfault, not a diagnostic (the fmt_tests
+// `\${ x }` hole died SIGSEGV). Scoping is rs_walk's over-approximation (bound anywhere counts
+// everywhere), so this only ever fires on a genuinely unbound name: vars are fn-local by
+// construction (params + binders — modules contribute fns, never vars), which is what makes the
+// scan sound on the lenient flat-concatenation path. An uppercase ref is a ctor reference
+// (typeck's domain); ub_defined covers locals, unit fns (fn-as-value), ops, macros, builtins.
+fn ub_help_var(x: Str, ft: Dyn, bound: Dyn, bis: Dyn) -> Str {
+    let s = dym_best(x, keys(bound))
+    if len(s) > 0 { "\nhelp: a variable `${s}` is in scope — did you mean that?" }
+    else { ub_help(x, ft, bis) }
+}
+fn ub_vars(ft: Dyn, k: Str, vars: Dyn, vs: Dyn, i: i64, bound: Dyn, bis: Dyn) -> Str {
+    if i < len(vs) {
+        let x = get(vs, i)
+        if is_upper(x) || ub_defined(ft, x, bound, bis) { ub_vars(ft, k, vars, vs, i + 1, bound, bis) }
+        else {
+            // the vars map's VALUE is the first use's token index (ast.ax::rs_note, ADR-0113);
+            // a hole's vars carry the outer istr token (parse.ax::istr_expr respans), so the
+            // caret lands on the literal's opening quote (ADR-0111).
+            let sp = get(vars, x)
+            let m = "unbound variable `${x}` in `${surface_fn(k)}`${ub_help_var(x, ft, bound, bis)}"
+            if sp >= 0 { "@pos:${int_to_str(sp)}:${m}" } else { m }
+        }
+    } else { "" }
+}
+// the binder check ALONE, for `axc test`'s lenient front gate: test units resolve by flat
+// concatenation (no strict unbound scan there by design), but a capitalized binder is wrong on
+// every path — the interpreter builds the ctor too, it just fails checks instead of segfaulting.
+fn ub_bind_scan(ft: Dyn, ks: Dyn, i: i64, bis: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" && substr(k, 0, 3) != "@h:" { ub_bind_scan(ft, ks, i + 1, bis) }
+        else {
+            let row = get(ft, k)
+            let bound = dict()
+            rs_names(get(row, 0), 0, bound)
+            let vars = dict()
+            rs_walk(get(row, 1), bound, dict(), vars)
+            let u = ub_upper(k, keys(bound), 0)
+            // the lenient `axc test` gate checks named literals too (ADR-0112): both tiers
+            // (native + interpreter fallback) would otherwise hit the fault uninformatively.
+            let w = if len(u) > 0 { u } else { nlit_err(get(row, 1), ft) }
+            // and unbound variables (artex-jrq7): the interpreter fallback would segfault.
+            let v = if len(w) > 0 { w } else { ub_vars(ft, k, vars, keys(vars), 0, bound, bis) }
+            if len(v) > 0 { v } else { ub_bind_scan(ft, ks, i + 1, bis) }
+        }
+    } else { "" }
+}
+pub fn bind_err(src: Str) -> Str {
+    let ft = parse_unit(src)
+    ub_bind_scan(ft, keys(ft), 0, ub_biset())
+}
+
+// the obligation for function `fname` in `src`: parse the unit, look it up, generate its VC —
+// VC generation now driven by REAL function defs (the `where`-clauses parse.ax captures), in Artex.
+pub fn vc_for(src: Str, fname: Str) -> Dyn { vcgen_fn(lookup_fn(src, fname)) }
+
+// SELF-HOSTED `ax check` (generation side): for every function in the unit, emit [name, VC-or-status].
+// Discharge stays a native backend (ADR-0039) — this is the self-hosted compiler doing the
+// obligation-GENERATION half of `ax check`, in Artex. check_fns is its own (compilable) fn so its
+// 4-arg recursion runs native→native; the entry reaches it via the ≤3-arg check_all/parse_unit.
+fn check_fns(ft: Dyn, names: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(names) {
+        let nm = get(names, i)
+        let rep = push(push(list(), nm), vcgen_fn(get(ft, nm)))
+        check_fns(ft, names, i + 1, push(out, rep))
+    } else { out }
+}
+fn check_all(ft: Dyn) -> Dyn { check_fns(ft, keys(ft), 0, list()) }
+fn check_src(src: Str) -> Dyn { check_all(parse_unit(src)) }

@@ -1,0 +1,143 @@
+// selfhost/fri_prover.ax — the FRI PROVER + succinct proof verifier for the native .ax proving system
+// (epic artex-3p7v, slice 7). Slice 6's fri_query checks fold-consistency while holding the WHOLE
+// layer list — which is exactly what a real verifier must NOT need. This slice closes that: the prover
+// emits a compact PROOF (a Merkle root per layer + the final constant + a handful of authenticated
+// query openings), and fri_check verifies it touching only O(log n) field elements per query — the
+// property that makes FRI succinct. Everything is Fiat-Shamir non-interactive: the fold challenges AND
+// the query positions are squeezed from the transcript (transcript.ax) over the layer roots, so the
+// verifier re-derives both from the proof. Flat lib: bare refs to fri.ax (fri_fold/fri_fold_value),
+// merkle.ax, transcript.ax, field.ax.
+//
+// PROOF LAYOUT (nested Dyn):  proof = [roots, final, openings]
+//   roots    : the nrounds Merkle roots (8-element digests, artex-3p7v.2), layer 0 .. nrounds-1
+//   final    : the final folded constant (layer nrounds, size 1)
+//   openings : one per query; a query opening is one layer-opening per round;
+//              a layer-opening is [a_val, b_val, a_path, b_path] (the pair + their Merkle paths).
+// betas and query positions are NOT carried — the verifier re-derives them from roots+final.
+
+use field::{f_exp, f_root_of_unity}
+use fri::{fri_fold, fri_fold_value}
+use merkle::{mk_proof, mk_root, mk_verify}
+use transcript::{ts_absorb, ts_absorb_digest, ts_challenge, ts_init}
+
+// ---- prover: commit phase -------------------------------------------------------------------------
+// fold `cw` `nrounds` times, drawing each beta by absorbing the layer's Merkle root (identical to
+// fri_commit_ts). Returns [layers, roots, betas, post_state] — the transcript state after the last
+// round, from which query positions are squeezed.
+fn fp_commit_go(cw: Dyn, st: Dyn, i: i64, nrounds: i64, layers: Dyn, roots: Dyn, betas: Dyn) -> Dyn {
+    if i < nrounds {
+        let root = mk_root(cw)
+        let st2 = ts_absorb_digest(st, root)
+        let ch = ts_challenge(st2)
+        let beta = get(ch, 0)
+        let folded = fri_fold(cw, beta)
+        fp_commit_go(folded, get(ch, 1), i + 1, nrounds, push(layers, folded), push(roots, root), push(betas, beta))
+    } else { push(push(push(push(list(), layers), roots), betas), st) }
+}
+
+// squeeze `nq` query positions in [0, n) from the transcript state, after binding the final constant.
+fn fp_squeeze(st: Dyn, nq: i64, n: i64, i: i64, out: Dyn) -> Dyn {
+    if i < nq {
+        let ch = ts_challenge(st)
+        fp_squeeze(get(ch, 1), nq, n, i + 1, push(out, get(ch, 0) % n))
+    } else { out }
+}
+fn fp_queries(post_state: Dyn, final: i64, nq: i64, n: i64) -> Dyn {
+    fp_squeeze(ts_absorb(post_state, final), nq, n, 0, list())
+}
+
+// open a single layer at query position `q`: the (a, sibling) pair + their Merkle authentication paths.
+fn fp_open_layer(cw: Dyn, q: i64) -> Dyn {
+    let half = len(cw) / 2
+    let a_idx = q % half
+    let b_idx = a_idx + half
+    push(push(push(push(list(), get(cw, a_idx)), get(cw, b_idx)), mk_proof(cw, a_idx)), mk_proof(cw, b_idx))
+}
+// open every round for one query, threading q -> q % half down the layers (mirrors the fold walk).
+fn fp_open_query(layers: Dyn, q: i64, i: i64, nrounds: i64, out: Dyn) -> Dyn {
+    if i < nrounds {
+        let cw = get(layers, i)
+        fp_open_query(layers, q % (len(cw) / 2), i + 1, nrounds, push(out, fp_open_layer(cw, q)))
+    } else { out }
+}
+fn fp_open_all(layers: Dyn, queries: Dyn, nrounds: i64, k: i64, out: Dyn) -> Dyn {
+    if k < len(queries) {
+        fp_open_all(layers, queries, nrounds, k + 1, push(out, fp_open_query(layers, get(queries, k), 0, nrounds, list())))
+    } else { out }
+}
+
+// PROVE: produce a compact FRI proof that `cw` is low-degree, with `nrounds` folds and `nq` queries.
+pub fn fri_prove(cw: Dyn, nrounds: i64, nq: i64) -> Dyn {
+    let c = fp_commit_go(cw, ts_init(), 0, nrounds, push(list(), cw), list(), list())
+    let layers = get(c, 0)
+    let roots = get(c, 1)
+    let post = get(c, 3)
+    let final = get(get(layers, len(layers) - 1), 0)
+    let queries = fp_queries(post, final, nq, len(cw))
+    let openings = fp_open_all(layers, queries, nrounds, 0, list())
+    push(push(push(list(), roots), final), openings)
+}
+
+// ---- verifier: check the compact proof ------------------------------------------------------------
+// re-derive the betas + post-commit transcript state from the roots alone (mirrors fp_commit_go).
+fn fv_betas_go(roots: Dyn, st: Dyn, i: i64, nrounds: i64, betas: Dyn) -> Dyn {
+    if i < nrounds {
+        let st2 = ts_absorb_digest(st, get(roots, i))
+        let ch = ts_challenge(st2)
+        fv_betas_go(roots, get(ch, 1), i + 1, nrounds, push(betas, get(ch, 0)))
+    } else { push(push(list(), betas), st) }
+}
+
+// verify one query from its opening alone: at each round Merkle-authenticate the opened pair against
+// that layer's root, check the value carried from the previous fold matches the opened value at q,
+// then fold to the next round. After the last round the carried value must equal the final constant.
+// A loop over rounds — (q, ncur, prev) are the fold-chain state (artex-vglz.6).
+fn fv_query(qopen: Dyn, q0: i64, betas: Dyn, roots: Dyn, final: i64, n: i64, nrounds: i64) -> Bool {
+    var q := q0
+    var ncur := n
+    var prev := 0
+    var ok := true
+    for i in 0..nrounds {
+        let lo = get(qopen, i)
+        let a_val = get(lo, 0)
+        let b_val = get(lo, 1)
+        let half = ncur / 2
+        let a_idx = q % half
+        let root = get(roots, i)
+        let cur = if q < half { a_val } else { b_val }               // the opened value at position q
+        if mk_verify(a_val, a_idx, get(lo, 2), root) && mk_verify(b_val, a_idx + half, get(lo, 3), root)
+        && (i == 0 || prev == cur) {
+            let x = f_exp(f_root_of_unity(ncur), a_idx)
+            prev := fri_fold_value(a_val, b_val, x, get(betas, i))
+            q := a_idx
+            ncur := half
+        } else {
+            ok := false
+            break
+        }
+    }
+    ok && prev == final
+}
+fn fv_all(openings: Dyn, queries: Dyn, betas: Dyn, roots: Dyn, final: i64, n: i64, nrounds: i64) -> Bool {
+    var ok := true
+    for k in 0..len(queries) {
+        if fv_query(get(openings, k), get(queries, k), betas, roots, final, n, nrounds) { 0 } else {
+            ok := false
+            break
+        }
+    }
+    ok
+}
+
+// CHECK: verify a compact FRI proof over an original domain of size `n`, with `nrounds` folds and `nq`
+// queries. Re-derives betas and query positions from the proof's roots+final (Fiat-Shamir), then runs
+// every query's authentication + fold-consistency walk. Never touches a full layer.
+pub fn fri_check(proof: Dyn, n: i64, nrounds: i64, nq: i64) -> Bool {
+    let roots = get(proof, 0)
+    let final = get(proof, 1)
+    let openings = get(proof, 2)
+    let bd = fv_betas_go(roots, ts_init(), 0, nrounds, list())
+    let betas = get(bd, 0)
+    let queries = fp_queries(get(bd, 1), final, nq, n)
+    fv_all(openings, queries, betas, roots, final, n, nrounds)
+}

@@ -1,0 +1,226 @@
+# Artex
+
+Artex is a from-scratch programming language whose identity is a single *gradient* between traditionally-opposed poles (dynamic↔typed, boxed↔unboxed, interpreted↔compiled, unverified↔proven, CPU↔exotic hardware), reached through one mechanism rather than separate modes. This glossary fixes the project's load-bearing vocabulary so every later artifact (issues, ADRs, specs, tests) uses the same words.
+
+> This file is the **language** glossary. For the **implementation** — the two compilers (the
+> Rust stage-0 seed and the self-hosted Artex compiler), the migration map, and the off-Rust
+> path — see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+## Language
+
+### Core thesis
+
+**Gradient**:
+The continuum a program can slide along between two poles (e.g. dynamic→typed, unverified→proven) via one mechanism, not a set of discrete modes.
+_Avoid_: mode, level, tier (when you mean the continuum itself)
+
+> **The compilation gradient (target).** One named axis runs **Dynamic ↔ AOT**, a single
+> gradient through one mechanism, not four separate engines: **pure interpretation**
+> (AST-walk — the dynamic **Pole**) → **bytecode/VM** (portable intermediate) →
+> **JIT** (interpret cold, compile hot at runtime) → **AOT** (whole program → machine code
+> before run — the compiled **Pole**). A second, long-horizon axis is the **differentiable**
+> gradient (automatic differentiation: a program → a representation of its own derivatives,
+> static à la Enzyme or traced à la JAX/Julia). Current position: interpretation ✓,
+> bytecode/VM ✓ (ADR-0029/0030, the VM itself in Artex), JIT ✓ (ADR-0022), AOT ✓ — the
+> self-hosted compiler emits LLVM IR and rebuilds itself with no Rust (ADR-0034/0036);
+> differentiability is aspirational. The substrate endgame is **full Artex over
+> LLVM-IR/MLIR only — no Rust, no C** (ADR-0068). See `bd memories compilation-spectrum-target`.
+
+**Pole**:
+An endpoint of a gradient (e.g. fully-dynamic, fully-compiled, fully-proven).
+_Avoid_: extreme, end
+
+**Boundary**:
+The place where two regions at different points on a gradient meet, and where a **Cast** is inserted.
+_Avoid_: barrier, interface, edge
+
+**Cast**:
+The explicit coercion inserted at a **Boundary** that mediates between regions (Siek–Taha consistency); load-bearing — it localizes unsoundness to the boundary so adjacent regions keep their guarantees. Surface: `x as T` (sugar) over `x as T via s` where `s` is a **Schema** (ADR-0007).
+_Avoid_: coercion, conversion, check
+
+**Schema**:
+The bidirectional boundary check (parse / validate / coerce) a **Cast** applies — *Schema-as-Cast*: the Cast's canonical mechanism. A Schema is first-class and *is* the effectful boundary check; a climbing Cast performs a mult-0 `CastFail` **Effect** if the Schema rejects. `x as T` uses the derived `schema_of[T]`.
+_Avoid_: validator, parser, codec (when you specifically mean the Cast's Schema)
+
+**Region**:
+A contiguous span of code sitting at one point on a gradient (e.g. a typed region, a verified region).
+_Avoid_: zone, block, scope
+
+### Type & grade system
+
+**Grade**:
+The annotation a type carries from the grade semiring; the single channel through which quantitative information (resource usage, **Defect** bound, and — under evaluation — verification strength) rides on a type.
+_Avoid_: annotation, tag, qualifier
+
+**Quantale**:
+The algebraic structure the grade semiring forms, which doubles as the **Defect** calculus.
+_Avoid_: lattice, monoid (when you specifically mean the quantale)
+
+**Defect**:
+The coherence-defect quantity (an ε, differentiable) measuring how far a composition departs from exact coherence; the thing **Grade**s bound. From prior work on coherence-defect calculi (learning = defect minimization on an ε-monoidal structure).
+_Avoid_: error, loss, deviation
+
+**Defect bound**:
+A refinement on a type asserting a ceiling on accumulated **Defect** (e.g. `defect ≤ 2nε`), intended to be a machine-checked invariant rather than a paper lemma.
+_Avoid_: error bound, tolerance
+
+**Enriching category V**:
+The swappable category the type system is enriched over; instantiated per concern (e.g. a cost structure per hardware target). Supplied as a **first-class structure** (carrier + operations + law-evidence) and resolved scope-wise from the **Effect row** as a (static-identity) capability — many V coexist over the same types; resolution is *not* globally coherent. See ADR-0005.
+_Avoid_: base category, semantic domain, typeclass instance
+
+### Functions
+
+**Function reference**:
+A value that names a top-level `fn` — passed, stored, returned. It captures **nothing** beyond top-level scope, so it never escapes and lowers to a plain code pointer (always first-class, zero machinery). The capture-free half of what other languages blur together as "first-class functions".
+_Avoid_: closure (a Function reference captures nothing), lambda, function pointer (informal)
+
+**Closure**:
+A function value that **captures local bindings** from its defining scope. The third face — with **Capability** and **Resumption** — of one *reified, graded, scope-tagged* behavior: **second-class by default** (scoped, non-escaping, compiled away), **first-class only by boxing** (opt-in, paid-for), its escape governed by the same grade-selected layered stack as a **Capability** (**Escape soundness**, ADR-0010). Its arrow carries a **Grade** (call-multiplicity, from the **Continuation multiplicity** semiring → once / at-most-once / many) and an **Effect row**. Uncurried (multi-argument); currying is not a surface default (ADR-0015).
+_Avoid_: lambda / anonymous function (informal surface), first-class function (ambiguous — split into Function reference vs Closure)
+
+### Effects
+
+**Effect**:
+A named grouping of **Operation**s declared together and interpreted by one **Handler**; the keystone mechanism unifying impure runtime, defect-tracking, probabilistic programming, and fuzzy logic. An Effect is *not* itself a row label — its **Operation**s are (ADR-0008).
+_Avoid_: side effect (when you mean the tracked, algebraic notion)
+
+**Operation**:
+A single effectful primitive declared inside an **Effect** (`op(args) -> Ret`); the unit the **Effect row** labels and the bearer of a **Continuation multiplicity** grade. `-> Ret` is the **Resumption**'s value type (default `()`); a `Never` resume-type forces multiplicity `0`.
+_Avoid_: effect (the grouping), method, message
+
+**Handler**:
+The construct that interprets an **Effect**, giving it meaning (e.g. an inference handler for `sample`/`observe`).
+_Avoid_: interpreter, callback
+
+**Effect row**:
+The single scoped-label row in a type's signature carrying *all* required **Operation**s — recoverable errors, required capabilities, and ordinary effects alike — with deterministic unification (no separate error/requirement channels). Labels are **Operation**s, not Effects (ADR-0008), so each label's **Continuation multiplicity** is single-valued and classifies its kind: `0` = error (never resumes), `1` = ordinary effect, `ω` = multi-shot (PPL, backtracking). On a function signature the row is spelled with `performs` (`-> T performs op, op`; empty `performs` = declared pure — ADR-0110); a row alias (`type Parse = <peek, fail, choice>`) names a group and is the only surviving angle-bracket row form. The row filtered to multiplicity `0` is the error surface.
+_Avoid_: effect set, effect list, error channel / requirements channel (there is one row)
+
+**Resumption**:
+The captured continuation a **Handler** may invoke to resume the suspended computation after an **Effect** operation.
+_Avoid_: continuation (reserve "Resumption" for the handler-captured one), callback
+
+**Continuation multiplicity**:
+How many times a **Resumption** may be invoked, **declared as a ceiling** on the **Operation** (grade keywords `ghost`/`aff`/`lin` ≡ `0`/`0..1`/`1`, omission ⇒ one-shot; canonical `gr[*]` for multi-shot `ω`) and **inferred** within that ceiling per **Handler** for conformance and lowering (ADR-0008). Carried as a **Grade** on the same semiring used for usage.
+_Avoid_: linearity (reserve for value usage), arity
+
+**Failure**:
+A *recoverable* error — a multiplicity-`0` **Effect** in the **Effect row** (tracked, catchable); the row filtered to multiplicity `0` is a function's error surface.
+_Avoid_: exception, error (too broad)
+
+**Panic**:
+An *unrecoverable* abort (cf. Rust `panic!`); **not** a row label and **not** separately graded. Freedom from partial-operation panics (bounds/overflow/div-zero/exhaustiveness) is delivered by climbing the **Verification** gradient (L1 refinements), not by tracking. Resource-exhaustion (OOM/stack) and explicit panic remain honest untracked aborts.
+_Avoid_: defect (that is the coherence-defect quantity), fault, exception
+
+**Interruption**:
+Structured-concurrency cancellation of a running computation — a separate pathway, neither a **Failure** nor a **Panic**, with resource-safe unwinding.
+_Avoid_: error, cancellation error
+
+### Capabilities
+
+**Capability**:
+A first-class **handle to an installed Handler instance** — the reified form of an effect, which can be named, passed, stored, and returned (ADR-0009). Second-class/anonymous by default (ambient `with H { }`, evidence-passed, compiled away); first-class/named on opt-in (`with h = H { }`, performed instance-directed as `h.op(args)`). Under the **Object-capability discipline** it is *sealed* (unforgeable) and **Grade**d (`lin`/`aff`/`ghost` = single-use / revocable / static-erased authority).
+_Avoid_: permission, token, handle (alone)
+
+**Object-capability discipline**:
+The opt-in mode where authority flows *only* through **Capability** values — no ambient performing; capabilities sealed (unforgeable: no public constructor, obtained by grant or authorized install) and **Grade**d for least-privilege. The **Grade** selects the enforcement point (`ghost` = static, erased; runtime grades = a dynamic unforgeable token). Ambient-authority ↔ object-capability is itself a **Gradient**, spanned by sealing + grade.
+_Avoid_: ocap security (informal), sandbox, permission system
+
+**Escape soundness**:
+The guarantee that a first-class **Capability** (or reified **Resumption**) is never used after its **Handler**'s scope has ended (use-after-handler-exit). Delivered by a **Grade**-selected layered stack (ADR-0010): the **Grade** carries *multiplicity* (how many times — "E2"), a static **scope-tag** carries *frame-liveness* (when/where — "E1") in the typed region, and a runtime trap at the **Cast** **Boundary** covers the dynamic edge — where an out-of-scope use surfaces as a recoverable **Failure**, not a **Panic**. At the Cast the trap enforces frame-liveness **only** (it is the `Unhandled` trap, fired at the *use* site); multiplicity **does not transport** across a Cast — a graded capability's use-count guarantee is typed-region-local and degrades at the Boundary (ADR-0069).
+_Avoid_: leak, lifetime error, dangling capability
+
+### Verification
+
+**Verification**:
+The gradual fourth pillar — where a type's **Grade** additionally carries a proof obligation and the evidence discharging it. Opt-in, never mandatory. Note: it is *not* literally the most-precise end of one uniform gradual sort — see **Proof tier** for why.
+_Avoid_: proof (when you mean the activity/pillar), checking
+
+**Core**:
+Artex's decidable bottom type system: values appear in types only as decidable **Index**es plus SMT-checked refinement predicates; it contains *no* full dependent types. Graduality and the everyday gradient live here.
+_Avoid_: kernel (reserve for the trusted checker), base types, dependent core
+
+**Index**:
+A value permitted to appear in a type from a restricted decidable domain (e.g. a `Nat` tensor dimension, a **Quantale** grade element) — the lightweight dependency the **Core** allows without becoming undecidable.
+_Avoid_: type parameter, type-level value (too broad)
+
+**Proof tier**:
+The pure, non-gradual, *external* dependent-proof layer (Lean) reached by **Promotion**, where deep obligations SMT can't discharge are proved. Kept separate from the **Core**'s gradual sort because a gradual dependent theory is logically unsound as a proof assistant (error/unknown terms would prove anything).
+_Avoid_: dependent core, Layer 2 (informal only)
+
+**Promotion**:
+The one-way handoff that escalates an obligation from SMT-refinement in the **Core** to the **Proof tier**, via shared term vocabulary (a shared-VC handoff, *not* a **Cast** across a gradual boundary).
+_Avoid_: cast (a Cast mediates values at a Boundary; Promotion escalates an obligation), lifting
+
+### The substrate & toolchain (shipped mechanism, post-ADR-0044)
+
+**Systems layer**:
+The tagged-i64 memory intrinsics (`mem_alloc`/`load64`/`store64`/`load8`/`store8`/`tag`/`untag`/`isfix`) the self-hosted **value model** (`rt.ax`) builds heap cells with — Artex writing its own runtime off C (ADR-0050). Runtime-internal and *unsafe by construction*; the safe surface is the refinement-bounded, grade-owned layer (ADR-0053).
+_Avoid_: FFI (nothing foreign — it is the runtime), unsafe Rust analogy (there is no Rust below it)
+
+**Unit**:
+The compilation unit: an entry file plus the transitive closure of its `use` graph, resolved from the **unit root** — the nearest ancestor directory holding a non-empty `artex.pkg` marker (ADR-0064, Rung 1 shipped). One unit, one flat-or-module dialect: *path syntax anywhere flips the whole unit* to the module dialect (private-by-default, `pub` exports); a unit with zero path syntax stays flat. Absent modules are tolerated by design (the stale-**Seed** re-anchor compiles pre-assembled units); unbound *names* are diagnosed at `check`/`build`.
+_Avoid_: crate/package (the registry notion is ADR-0061, not this), project
+
+**Seed** / **Fixpoint**:
+The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the role rustc's prebuilt beta plays: clang + seed + current source rebuilds `axc` with no Rust (ADR-0036). The chain re-anchors on a byte-for-byte **fixpoint** — the compiler re-emits its own source and must reproduce itself exactly (gen2 == gen3). A change to the compiler's *own output* (codegen, or even its stdout formatting) stabilizes one generation later: verify gen3 == gen4 and bless that generation as the new seed. The native-seed-chain is the *only* migration vehicle for self-hosting changes (ADR-0064).
+_Avoid_: bootstrap binary (it is IR, not a binary), snapshot
+
+**Kernel checker**:
+The trusted core of the native **Proof tier** residue (ADR-0054): a small self-hosted checker (`proofck.ax`) that accepts or rejects proof *certificates* — the search may be untrusted and native, the check is the soundness floor (ADR-0046's honest-floor split: the search stays native, the check can be Artex). Runs natively end-to-end (a valid certificate accepts; a tampered certificate or a right-certificate-wrong-theorem rejects).
+_Avoid_: prover (the kernel checks; search is elsewhere), verifier (overloaded with the ZK sense)
+
+**Model-checking tier**:
+Temporal-property checking as shipped native mechanism (ADR-0055, `mc.ax`): reachability/safety over explicit state spaces — invariant violations found or exhausted, naive-mutex violation traces produced — an Artex program checking Artex-shaped models with no external checker.
+_Avoid_: verification (the pillar; this is one tier of it), TLA (inspiration, not the mechanism)
+
+**Hackability ladder**:
+The graded ladder of user extension power (ADR-0063), each rung sound-by-construction rather than by trust: notation (`read`-rewrites) → elaboration (`macro` rules re-checked by the fixed kernel) → **user constraint domains that participate in inference** (Rung 3, ADR-0065 — `units.ax` derives units through arithmetic and reports dimension mismatches as first-class errors, shipping a kernel-discharged soundness obligation) → up to quarantined metatheory (ADR-0066). The safety law: no rung can forge a judgment the kernel would not re-derive.
+_Avoid_: macros (one rung, not the ladder), plugins
+
+**Fiber**:
+The concurrency Effect (ADR-0060): `spawn`/`join` are ordinary **Operation**s and the scheduler is an ordinary **Handler**, so there is *no async color* — a spawning function's concurrency requirement is just its **Effect row**. Shipped surface: the deterministic-eager tracer (`examples/fibers.ax`, all tiers). The full design — parked schedulers, `yield`, the `nursery` scope as a non-poppable Handler frame, **Interruption** unwinding — waits on first-class storable **Resumption**s (the multi-shot reification rung, ADR-0045).
+_Avoid_: async/await (the coloring Artex refuses), thread (an implementation a scheduler Handler may or may not use)
+
+## Relationships
+
+- A **Gradient** runs between two **Pole**s; a program occupies points along it.
+- Two **Region**s at different points meet at a **Boundary**, where a **Cast** is inserted.
+- A type carries a **Grade**; the grade lives in a **Quantale** that is also the **Defect** calculus.
+- A **Grade** can carry a **Defect bound** and (under the verification thesis) a **Verification** obligation.
+- The **Core** types values with **Index**es + refinements and stays decidable; obligations it can't discharge are **Promotion**-escalated to the **Proof tier**.
+- A computation's type carries an **Effect row** of **Operation**s; **Operation**s are grouped into named **Effect**s for declaration, and an **Effect** is given meaning by a **Handler**, which may invoke the **Resumption**.
+- A **Closure**, a **Capability**, and a **Resumption** are three faces of one *boxed, graded, scope-tagged* reified behavior: second-class and compiled-away by default, first-class by boxing, each carrying a multiplicity **Grade** and riding the one **Escape soundness** stack (ADR-0010/0015). A **Function reference** is the degenerate capture-free case — always first-class, never escaping, no machinery.
+- A **Resumption** has a **Continuation multiplicity** (a **Grade**): one-shot by default, multi-shot opt-in. Declared as a ceiling on the **Operation**, it classifies that operation-label's kind in the **Effect row** (`0`=error, `1`=ordinary, `ω`=multi-shot); the error surface is the row filtered to multiplicity `0`.
+- Installing a **Handler** with `with h = H { }` reifies the instance as a first-class **Capability** `h`; under the **Object-capability discipline** authority flows only through such (sealed, **Grade**d) **Capability** values. **Enriching category V** is precisely a static-identity **Capability** (ADR-0005/0009).
+- A **Capability**'s **Escape soundness** rides the **Gradient**: the **Grade** selects the safety layer — static **scope-tag** at the typed **Pole**, a runtime trap at the **Cast** **Boundary** (ADR-0010) — the same *grade-as-selector* pattern used for effect lowering, V, multiplicity, and verification strength.
+- The type system is enriched over **Enriching category V**; V is supplied as a first-class structure and resolved from the **Effect row** as a static-identity capability (a `with V {…}` region installs a **Handler** providing it). Many V coexist over the same types.
+
+## Example dialogue
+
+> **Dev:** "If I pass a `Tensor` from an untyped **Region** into a typed one, who guarantees the **Defect bound**?"
+> **Designer:** "Nobody, until it crosses the **Boundary** — there a **Cast** checks it. Inside the typed **Region** the **Grade** carries the bound and it's an invariant; outside, it's just a value. The **Cast** is where the two guarantees are reconciled."
+> **Dev:** "And if SMT can't discharge that bound?"
+> **Designer:** "Then it's a **Verification** obligation that has to climb the **Gradient** — same idea as a value climbing from dynamic to typed, one notch further."
+
+> **Glossary horizon.** Core-language entries are settled through roughly ADR-0044; the
+> "substrate & toolchain" section folds in post-0044 vocabulary whose mechanism has SHIPPED
+> — the **systems layer** (0050/0053), the **Unit**/**unit root** (0064 Rung 1), the
+> **Seed**/**Fixpoint** chain (0036/0064), the **kernel checker** (0054), the
+> **model-checking tier** (0055), the **hackability ladder** (0063/0065), and the **Fiber**
+> surface (0060, tracer only). Still ADR-only until their mechanism ships:
+> **gospel-style specs** (0056), the **NL→code gradient** (0057), the full nursery/
+> Interruption design (0060), owned-memory's safe layer (0053), and the **substrate
+> endgame** (0068, a direction not a mechanism). Fold each in as it crystallises.
+
+## Flagged ambiguities
+
+- "tier" / "level" / "mode" were all being used for points on the continuum — canonical: the continuum is a **Gradient**, its endpoints are **Pole**s. Reserve "tier" for informal talk about verification strength only.
+- "defect" vs "error" — **Defect** is the specific coherence-ε quantity, not a runtime error or an ML loss; keep them distinct.
+- core-type-system naming — RESOLVED: the decidable bottom is the **Core** (indexed + refinement); full dependency is the external **Proof tier** reached by **Promotion**, not part of the Core. See ADR-0001.
+- **Cast** vs **Promotion** — a **Cast** mediates *values* at a **Boundary** between gradient points; **Promotion** escalates a *proof obligation* from the Core to the Proof tier. Different mechanisms; don't conflate.
+- **V-parameterization (functors vs typeclasses) — RESOLVED:** first-class structures + scoped implicit resolution drawn from the **Effect row**, *not* global-coherence typeclasses (which would forbid coexisting per-hardware cost quantales over one type). The implicit surface desugars into explicit functor application; `using V; …` is always reachable. See ADR-0005.
+- **"defect" collision (Effect-TS) — RESOLVED:** Effect-TS/ZIO use "defect"/"Die" for an *unrecoverable* error; Artex's **Defect** is the coherence-ε quantity. Artex names the unrecoverable notion **Panic** (ADR-0004), keeping `Defect` for the coherence quantity. Artex's error taxonomy: **Failure** (recoverable, in row) / **Panic** (unrecoverable, out of row) / **Interruption** (concurrency).
+- **"capability" sense — RESOLVED (ADR-0008/0009):** earlier docs used "capability" loosely for *a mult-1 effect required from context*. Reserve **Capability** for the *reified first-class handle to a Handler instance* (the object-capability token). The "required from context" notion is just the **Effect row** demanding an **Operation** — no separate marker on the row. ADR-0005's "static-identity capability" (V) is literally a **Capability** in this precise sense.
+- **effect vs operation labels — RESOLVED (ADR-0008):** the **Effect row** is labelled by **Operation**s, not **Effect**s, so every label has a single **Continuation multiplicity**; **Effect**s remain the unit of *declaration* and *handling*, and row aliases recover terse names.
+- **"first-class function" — RESOLVED (ADR-0015):** split into **Function reference** (names a top-level `fn`, captures nothing, always first-class and free) and **Closure** (captures locals; second-class-by-default, first-class-by-box, unified with **Capability**/**Resumption** under the **Escape soundness** stack). Unqualified "first-class function" is ambiguous — say which.

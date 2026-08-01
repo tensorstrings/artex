@@ -1,0 +1,1077 @@
+// selfhost/rt.ax — the Artex value model, ported off runtime.c (artex-9j2, ADR-0050).
+//
+// This is the self-hosted runtime: the value-model primitives the emitted LLVM IR calls into,
+// written in Artex over the ypp.3 systems-layer intrinsics (load8/load64/tag/untag/isfix) instead
+// of C. Compiled by `compile_ll_lib` as a C-ABI LIBRARY (bare `@ax_*` symbols, no `@main`) and
+// linked in place of runtime.c's definitions, which are guarded out with `-DAX_<NAME>_PORTED`.
+//
+// REPRESENTATION (ADR-0035). A value is a tagged i64: low bit 1 => a fixnum (int = v>>1); low bit 0
+// => a heap pointer (malloc is ≥2-aligned). `load64` returns the RAW word at a field (e.g. a Str's
+// `len`, a stored pointer, or an already-tagged element); `tag`/`untag` bridge raw<->fixnum;
+// `load8` returns a byte already tagged. Cell layouts mirror runtime.c byte-for-byte:
+//   Str  { i64 tag@0; i64 len@8;  i8* bytes@16 }
+//   List { i64 tag@0; i64 len@8;  i64 cap@16; val* items@24 }
+//   Map  { i64 tag@0; i64 len@8;  i64 cap@16; val* keys@24; val* vals@32 }   (tags: STR 1, LIST 2, MAP 3)
+//
+// IDIOM. `==`/`!=` are NOT usable here (they emit polymorphic `@ax_eq`/`@ax_ne` calls — circular).
+// Instead: `<` lowers to an inline `icmp` that preserves order on raw or tagged operands; and the
+// tagged difference `a - b` is `T(a-b)`, which is `T(0)` iff equal — so `if a - b { .. } else { .. }`
+// is the raw-equality test (the else arm is the equal case). `if c { .. }` treats `c` as a TAGGED
+// bool (true unless `T(0)`), so field reads are tagged before being tested.
+//
+// PHASE 1 (artex-9j2.1): the non-allocating readers — ord/str_eq/eq/ne/get/has (+ the map_find and
+// byte-loop helpers). All calls are intra-module or intrinsics, so the port is self-contained (no
+// declares for un-ported C helpers needed). Phases 2-4 add int<->str, allocating string ops, and
+// the containers, growing this module until runtime.c shrinks to the ~50-line runtime_min.c.
+
+// ─── strings: readers ──────────────────────────────────────────────────────────────────────────
+// ord(s): the first byte as a fixnum, or 0 for the empty string.
+fn ax_ord(p: i64) -> i64 {
+    if tag(load64(p, 8)) { load8(load64(p, 16), 0) } else { 0 }
+}
+
+// str_eq(a, b): tagged bool — equal length and equal bytes (the C memcmp==0, open-coded).
+fn ax_streq_bytes(pa: i64, pb: i64, i: i64, n: i64) -> i64 {
+    if i < n {
+        if load8(pa, i) - load8(pb, i) { 0 } else { ax_streq_bytes(pa, pb, i + 1, n) }
+    } else { 1 }
+}
+fn ax_str_eq(a: i64, b: i64) -> i64 {
+    let la = tag(load64(a, 8))
+    let lb = tag(load64(b, 8))
+    if la - lb { 0 } else { ax_streq_bytes(load64(a, 16), load64(b, 16), 0, la) }
+}
+
+// ─── polymorphic == / != ─────────────────────────────────────────────────────────────────────────
+// eq(a, b): two fixnums compare by value; two heap cells dispatch on the CELL TAG — unlike tags are
+// unequal, Float (6) compares by IEEE oeq (`feq` -> @ax_feq, defined in this same emitted module;
+// NaN != NaN even against the same box), Str (1) by contents, and any other same-tag pair (list/
+// map/enum/closure/raw address) by CELL IDENTITY (`a - b`) — reflexivity the old self-str_eq gave
+// by accident, which the jit cache tests (address ==) rely on. A mixed fixnum/cell pair is unequal.
+// (artex-7o5l: the old cell path assumed Str unconditionally, so a boxed float's double@8 was read
+// as the Str len and its out-of-cell word@16 as the bytes pointer. Any |x| < 2 — all of [1,2) —
+// has f64 bit 62 clear, so the fake tagged len came out positive and huge and the garbage bytes
+// pointer was dereferenced => SIGSEGV; |x| >= 2 only "worked" because bit 62 set made the fake
+// len negative, so the byte loop never ran.)
+fn ax_eq(a: i64, b: i64) -> i64 {
+    if isfix(a) {
+        if isfix(b) { if a - b { 0 } else { 1 } } else { 0 }
+    } else if isfix(b) { 0 } else {
+        let ta = tag(load64(a, 0))
+        if ta - tag(load64(b, 0)) { 0 }                       // unlike cell tags: unequal
+        else if ta - 6 {                                      // not floats:
+            if a - b {                                        //   distinct cells:
+                if ta - 1 { 0 } else { ax_str_eq(a, b) }      //     Str by contents; other tags unequal
+            } else { 1 }                                      //   the same cell equals itself
+        } else { feq(a, b) }                                  // floats: IEEE oeq
+    }
+}
+fn ax_ne(a: i64, b: i64) -> i64 { if ax_eq(a, b) { 0 } else { 1 } }
+
+// ─── polymorphic ordering `<` `<=` `>` `>=` (artex-x1ds) ─────────────────────────────────────────
+// The float-ordering dispatch the typed rewrite lowers to: llvm.ax emits @ax_ord_lt/@ax_ord_le/
+// @ax_ord_gt/@ax_ord_ge for an ordered comparison iff an operand is STATICALLY float-shaped (fs_float evidence);
+// every other comparison keeps the inline tagged icmp fast path (order-preserving on raw or tagged
+// ints — the load-bearing idiom above). Dispatch: two fixnums by value (what the inline icmp would
+// do); a Float cell (tag 6) against a Float compares IEEE f64 (flt/fle -> @ax_flt/@ax_fle, fcmp
+// olt/ole in this same emitted module, NaN-false); a fixnum against a Float widens via itof, so
+// mixed `1 < 1.5` is numeric; any other pairing falls back to the raw signed word compare — the
+// old inline behavior (address order) for non-float cells. `>`/`>=` are the swapped forms, so all
+// four share the two fcmp shapes.
+fn ax_isflt(v: i64) -> i64 {
+    if isfix(v) { 0 } else if tag(load64(v, 0)) - 6 { 0 } else { 1 }
+}
+fn ax_ord_lt(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { flt(a, b) } else if isfix(b) { flt(a, itof(b)) } else { a < b }
+    } else if ax_isflt(b) {
+        if isfix(a) { flt(itof(a), b) } else { a < b }
+    } else { a < b }
+}
+fn ax_ord_le(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { fle(a, b) } else if isfix(b) { fle(a, itof(b)) } else { a <= b }
+    } else if ax_isflt(b) {
+        if isfix(a) { fle(itof(a), b) } else { a <= b }
+    } else { a <= b }
+}
+fn ax_ord_gt(a: i64, b: i64) -> i64 { ax_ord_lt(b, a) }
+fn ax_ord_ge(a: i64, b: i64) -> i64 { ax_ord_le(b, a) }
+
+// ─── polymorphic arithmetic `+` `-` `*` `/` `%` (artex-28j6) ─────────────────────────────────────
+// The float-arithmetic dispatch: llvm.ax emits @ax_arith_add/../@ax_arith_mod for an arithmetic
+// operator iff an operand is STATICALLY float-shaped (fs_float evidence, which arithmetic itself
+// now propagates); every other arithmetic keeps the inline tagged fast path — including `/`,
+// which stays integer sdiv for int/int. Dispatch mirrors ax_ord_*: Float cell (tag 6) against
+// Float does the IEEE f64 op (fadd/fsub/fmul/fdiv — fcmp-family inline defs in this same emitted
+// module); a fixnum against a Float widens via itof (so `1 + 1.5` and `5 / 2.0` are IEEE); any
+// other pairing falls back to the plain Artex operator — which compiles to EXACTLY the old inline
+// tagged op (T-arith on the raw words), so spurious evidence is harmless and non-numeric operands
+// behave as before. `%` with a float computes fmod (truncated-quotient remainder, LLVM frem
+// semantics: sign of the dividend) as a - itof(ftoi(a/b))*b over the existing builtins; the
+// quotient crosses an i64 (ftoi), so |a/b| >= 2^63 is out of range — as documented.
+fn ax_fmod(a: i64, b: i64) -> i64 { fsub(a, fmul(itof(ftoi(fdiv(a, b))), b)) }
+// is `v` a Str cell (tag 1)? Same shape as ax_isflt (the raw-equality `- 1` idiom above).
+fn ax_isstr(v: i64) -> i64 {
+    if isfix(v) { 0 } else if tag(load64(v, 0)) - 1 { 0 } else { 1 }
+}
+// is `v` a List cell (tag 2)? Same raw-equality shape as ax_isflt/ax_isstr.
+fn ax_islist(v: i64) -> i64 {
+    if isfix(v) { 0 } else if tag(load64(v, 0)) - 2 { 0 } else { 1 }
+}
+// `+` additionally dispatches Str/Str to concatenation (artex-x243) and List/List to list
+// concatenation (artex-eqc5 — the nondet.ax promise: "`+` on lists is concatenation"): llvm.ax
+// routes `+` here on STRING/LIST evidence too, and the interpreter's av_add mirrors both arms.
+// Any mixed pairing (Str/non-Str, List/non-List) keeps the fallback plain tagged op — the old
+// (documented) dynamic behavior.
+fn ax_arith_add(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { fadd(a, b) } else if isfix(b) { fadd(a, itof(b)) } else { a + b }
+    } else if ax_isflt(b) {
+        if isfix(a) { fadd(itof(a), b) } else { a + b }
+    } else if ax_isstr(a) {
+        if ax_isstr(b) { ax_concat(a, b) } else { a + b }
+    } else if ax_islist(a) {
+        if ax_islist(b) { ax_list_cat(a, b) } else { a + b }
+    } else { a + b }
+}
+fn ax_arith_sub(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { fsub(a, b) } else if isfix(b) { fsub(a, itof(b)) } else { a - b }
+    } else if ax_isflt(b) {
+        if isfix(a) { fsub(itof(a), b) } else { a - b }
+    } else { a - b }
+}
+fn ax_arith_mul(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { fmul(a, b) } else if isfix(b) { fmul(a, itof(b)) } else { a * b }
+    } else if ax_isflt(b) {
+        if isfix(a) { fmul(itof(a), b) } else { a * b }
+    } else { a * b }
+}
+fn ax_arith_div(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { fdiv(a, b) } else if isfix(b) { fdiv(a, itof(b)) } else { a / b }
+    } else if ax_isflt(b) {
+        if isfix(a) { fdiv(itof(a), b) } else { a / b }
+    } else { a / b }
+}
+fn ax_arith_mod(a: i64, b: i64) -> i64 {
+    if ax_isflt(a) {
+        if ax_isflt(b) { ax_fmod(a, b) } else if isfix(b) { ax_fmod(a, itof(b)) } else { a % b }
+    } else if ax_isflt(b) {
+        if isfix(a) { ax_fmod(itof(a), b) } else { a % b }
+    } else { a % b }
+}
+
+// ─── containers: readers ─────────────────────────────────────────────────────────────────────────
+// map_find(m, k): the index of key `k` (string-compared), or -1. Linear scan (the tables are small).
+fn ax_mf_loop(kp: i64, k: i64, i: i64, n: i64) -> i64 {
+    if i < n {
+        if ax_str_eq(load64(kp, i * 8), k) { i } else { ax_mf_loop(kp, k, i + 1, n) }
+    } else { 0 - 1 }
+}
+fn ax_map_find(m: i64, k: i64) -> i64 {
+    ax_mf_loop(load64(m, 24), k, 0, tag(load64(m, 8)))
+}
+// has(m, k): tagged bool — is `k` a key of map `m`?
+fn ax_has(m: i64, k: i64) -> i64 { if ax_map_find(m, k) < 0 { 0 } else { 1 } }
+
+// get(c, k): list index (k a fixnum) or map key (k a string); out-of-range / other tag => 0.
+fn ax_list_get(c: i64, k: i64) -> i64 {
+    let n = tag(load64(c, 8))
+    if k < 0 { 0 } else if k < n { load64(load64(c, 24), k * 8) } else { 0 }
+}
+fn ax_map_get(c: i64, k: i64) -> i64 {
+    let i = ax_map_find(c, k)
+    if i < 0 { 0 } else { load64(load64(c, 32), i * 8) }
+}
+fn ax_get(c: i64, k: i64) -> i64 {
+    let tg = tag(load64(c, 0))
+    if tg - 2 {
+        if tg - 3 { 0 } else { ax_map_get(c, k) }
+    } else { ax_list_get(c, k) }
+}
+
+// ─── allocating string ops (artex-9j2.3) ─────────────────────────────────────────────────────────
+// The systems layer needs no raw-arith increment even here: sizes/offsets are literal constants
+// (0/8/16/24) or tagged fixnum indices, and `untag` writes a tagged value into a RAW cell field. The
+// exported literal constructor ax_str_new (ported, artex-lse9 below) + these string ops build Str cells
+// via the intra-module ax_str_alloc, which mirrors str_make's layout { tag@0=T_STR(1), len@8, bytes@16 }.
+
+// allocate a Str with an n-byte (>=1) UNINITIALISED buffer; the caller fills the bytes. `n` tagged.
+fn ax_str_alloc(n: i64) -> i64 {
+    let cell = mem_alloc(24)
+    store64(cell, 0, untag(1))                    // tag = T_STR (raw 1)
+    store64(cell, 8, untag(n))                    // len = n (raw)
+    let cap = if n < 1 { 1 } else { n }
+    let buf = mem_alloc(cap)
+    store64(cell, 16, buf)                        // bytes pointer (raw)
+    cell
+}
+// copy `n` bytes from src@so to dst@doo — bulk libc memcpy (the memcopy intrinsic). A per-byte Artex
+// loop recurses per byte, which is fatal on the compiler's own ~MB IR strings, so copy is a floor op.
+fn ax_copy(src: i64, so: i64, dst: i64, doo: i64, n: i64) -> i64 {
+    memcopy(dst, doo, src, so, n)
+}
+
+// the string-LITERAL constructor, ported off C (artex-lse9 / puxf.1, ADR-0068). Codegen (llvm.ax)
+// calls this with a RAW byte pointer `src` (the literal's address, ptrtoint'd) and a RAW length `n` —
+// the same raw ABI the C str_make/ax_str_new had — so tag `n` up to the value-model ABI, build a fresh
+// Str cell via ax_str_alloc, and bulk-copy the bytes in with the same memcopy floor op the rest of the
+// value model uses. No C str_make is linked once runtime_min.c defines AX_STR_NEW_PORTED.
+fn ax_str_new(src: i64, n: i64) -> i64 {
+    let nt = tag(n)
+    let cell = ax_str_alloc(nt)
+    let cp = if nt > 0 { ax_copy(src, 0, load64(cell, 16), 0, nt) } else { 0 }
+    cell
+}
+
+fn ax_concat(a: i64, b: i64) -> i64 {
+    let la = tag(load64(a, 8))
+    let lb = tag(load64(b, 8))
+    let out = ax_str_alloc(la + lb)
+    let obuf = load64(out, 16)
+    ax_copy(load64(a, 16), 0, obuf, 0, la)
+    ax_copy(load64(b, 16), 0, obuf, la, lb)
+    out
+}
+fn ax_chr(n: i64) -> i64 {
+    let out = ax_str_alloc(1)
+    store8(load64(out, 16), 0, n)                  // store8 untags n to the low byte
+    out
+}
+fn ax_char_at(h: i64, i: i64) -> i64 {
+    let n = tag(load64(h, 8))
+    if i < 0 { ax_str_alloc(0) } else {
+        if i < n {
+            let out = ax_str_alloc(1)
+            store8(load64(out, 16), 0, load8(load64(h, 16), i))
+            out
+        } else { ax_str_alloc(0) }                         // out of range -> empty string (matches C)
+    }
+}
+// clamp a start index into [0, len] (C: st<0 -> 0; st>len -> len).
+fn ax_clampstart(s: i64, len: i64) -> i64 {
+    if s < 0 { 0 } else if len < s { len } else { s }
+}
+fn ax_substr(h: i64, s: i64, l: i64) -> i64 {
+    let len = tag(load64(h, 8))
+    let st = ax_clampstart(s, len)
+    let ln0 = if l < 0 { 0 } else { l }
+    let ln = if len < st + ln0 { len - st } else { ln0 }   // if st+ln>len: clamp to len-st
+    let out = ax_str_alloc(ln)
+    ax_copy(load64(h, 16), st, load64(out, 16), 0, ln)
+    out
+}
+
+// ─── int <-> string (artex-9j2.2) ────────────────────────────────────────────────────────────────
+// Open-coded, dropping libc sprintf/atol. All arithmetic (% / *) is tagged; the byte codes are the
+// tagged '0'..'9' range, which store8 untags. int_to_str fills the buffer right-to-left.
+
+// number of decimal digits of a non-negative v (>=0).
+fn ax_ndigits(v: i64) -> i64 { if v < 10 { 1 } else { 1 + ax_ndigits(v / 10) } }
+// write v's decimal digits into buf, rightmost at `pos`, moving left (v>=0).
+fn ax_wdigits(buf: i64, v: i64, pos: i64) -> i64 {
+    store8(buf, pos, 48 + v % 10)                  // '0' + last digit
+    if v < 10 { 0 } else { ax_wdigits(buf, v / 10, pos - 1) }
+}
+fn ax_int_to_str(n: i64) -> i64 {
+    if n < 0 {
+        let v = 0 - n
+        let k = ax_ndigits(v)
+        let out = ax_str_alloc(k + 1)                      // room for '-'
+        let buf = load64(out, 16)
+        store8(buf, 0, 45)                         // '-'
+        ax_wdigits(buf, v, k)                      // digits at 1..k
+        out
+    } else if n < 1 {                                         // n == 0
+        let out = ax_str_alloc(1)
+        store8(load64(out, 16), 0, 48)         // '0'
+        out
+    } else {
+        let k = ax_ndigits(n)
+        let out = ax_str_alloc(k)
+        ax_wdigits(load64(out, 16), n, k - 1)  // rightmost digit at k-1
+        out
+    }
+}
+
+// accumulate decimal digits from byte offset i (stop at the first non-digit), matching atol.
+fn ax_digits(bp: i64, i: i64, n: i64, acc: i64) -> i64 {
+    if i < n {
+        let c = load8(bp, i)
+        if c < 48 { acc } else if 57 < c { acc } else { ax_digits(bp, i + 1, n, acc * 10 + (c - 48)) }
+    } else { acc }
+}
+fn ax_str_to_int(h: i64) -> i64 {
+    let n = tag(load64(h, 8))
+    let bp = load64(h, 16)
+    if n < 1 { 0 } else {
+        if load8(bp, 0) - 45 { ax_digits(bp, 0, n, 0) }    // not '-': parse from 0
+        else { 0 - ax_digits(bp, 1, n, 0) }                // leading '-': negate the rest
+    }
+}
+
+// ─── containers (artex-9j2.4) ────────────────────────────────────────────────────────────────────
+// list/map/enum/closure over the same cell layouts as runtime.c (tags: LIST 2, MAP 3, ENUM 4, CLOS 5):
+//   List  { tag@0; len@8; cap@16; items@24 }        Map { tag@0; len@8; cap@16; keys@24; vals@32 }
+//   Enum  { tag@0; name@8; arity@16; f@24,32,40 }    Clos { tag@0; fn@8; ncap@16; caps@24 }
+// Growth is mem_realloc in place (ADR-0067 Rung A — parity with the C oracle; the old array is
+// never orphaned); nc*8 / i*8 are tagged arithmetic — still no raw-arith increment. Element/key/val/field slots hold tagged vals (store64 verbatim); the
+// closure `fn` is a RAW code address (verbatim, inttoptr'd by the caller); tag/len/cap/arity/ncap are
+// RAW fields written with untag(...). Stored null pointers are untag(0) (a raw 0). keys() sorts by the
+// runtime.rs String Ord (bytes, then shorter-prefix-first — ADR-5dg) via an in-place insertion sort.
+
+// copy `n` 8-byte words from src to dst (element/key arrays) — n*8 bytes via the memcopy floor op.
+fn ax_wcopy(src: i64, dst: i64, n: i64) -> i64 {
+    memcopy(dst, 0, src, 0, n * 8)
+}
+
+// ── lists ──
+fn ax_list() -> i64 {
+    let cell = mem_alloc(32)
+    store64(cell, 0, untag(2))                     // T_LIST
+    store64(cell, 8, untag(0))
+    store64(cell, 16, untag(0))
+    store64(cell, 24, untag(0))                    // items = null
+    cell
+}
+// double the items array in place (cap 0 -> 4, else cap*2) — realloc extends/moves and frees the
+// old array itself (ADR-0067 Rung A; parity with the C oracle). realloc(null, n) = malloc(n).
+fn ax_grow_list(l: i64) -> i64 {
+    let cap = tag(load64(l, 16))
+    let nc = if cap < 1 { 4 } else { cap * 2 }
+    let new = mem_realloc(load64(l, 24), nc * 8)
+    store64(l, 24, new)
+    store64(l, 16, untag(nc))
+    0
+}
+fn ax_push(l: i64, x: i64) -> i64 {
+    let len = tag(load64(l, 8))
+    let g = if len < tag(load64(l, 16)) { 0 } else { ax_grow_list(l) }
+    store64(load64(l, 24), len * 8, x)             // items[len] = x
+    store64(l, 8, untag(len + 1))                 // len++
+    l
+}
+fn ax_set(l: i64, i: i64, x: i64) -> i64 {
+    let len = tag(load64(l, 8))
+    let g = if i < 0 { 0 } else if i < len { store64(load64(l, 24), i * 8, x) } else { 0 }
+    l
+}
+// list concatenation (artex-eqc5): a FRESH list, push-walking a's items then b's — neither
+// operand is mutated (the ax_concat shape for lists; ax_arith_add's List/List arm calls this).
+fn ax_lcat_walk(dst: i64, src: i64, i: i64, n: i64) -> i64 {
+    if i < n {
+        let p = ax_push(dst, load64(load64(src, 24), i * 8))
+        ax_lcat_walk(dst, src, i + 1, n)
+    } else { 0 }
+}
+fn ax_list_cat(a: i64, b: i64) -> i64 {
+    let out = ax_list()
+    let wa = ax_lcat_walk(out, a, 0, tag(load64(a, 8)))
+    let wb = ax_lcat_walk(out, b, 0, tag(load64(b, 8)))
+    out
+}
+
+// ── maps ──  (ax_map_find/ax_has/ax_get already ported in phase 1)
+fn ax_dict() -> i64 {
+    let cell = mem_alloc(40)
+    store64(cell, 0, untag(3))                     // T_MAP
+    store64(cell, 8, untag(0))
+    store64(cell, 16, untag(0))
+    store64(cell, 24, untag(0))                    // keys = null
+    store64(cell, 32, untag(0))                    // vals = null
+    cell
+}
+fn ax_grow_map(m: i64) -> i64 {
+    let cap = tag(load64(m, 16))
+    let nc = if cap < 1 { 4 } else { cap * 2 }
+    let nk = mem_realloc(load64(m, 24), nc * 8)
+    let nv = mem_realloc(load64(m, 32), nc * 8)
+    store64(m, 24, nk)
+    store64(m, 32, nv)
+    store64(m, 16, untag(nc))
+    0
+}
+fn ax_insert(m: i64, k: i64, v: i64) -> i64 {
+    let i = ax_map_find(m, k)
+    if i < 0 {
+        let len = tag(load64(m, 8))
+        let g = if len < tag(load64(m, 16)) { 0 } else { ax_grow_map(m) }
+        store64(load64(m, 24), len * 8, k)        // keys[len] = k
+        store64(load64(m, 32), len * 8, v)        // vals[len] = v
+        store64(m, 8, untag(len + 1))
+        m
+    } else {
+        store64(load64(m, 32), i * 8, v)           // update vals[i]
+        m
+    }
+}
+fn ax_dict_copy(m: i64) -> i64 {
+    let n = tag(load64(m, 8))
+    let cell = mem_alloc(40)
+    store64(cell, 0, untag(3))
+    store64(cell, 8, untag(n))
+    store64(cell, 16, untag(n))
+    let sz = if n < 1 { 8 } else { n * 8 }
+    let nk = mem_alloc(sz)
+    let nv = mem_alloc(sz)
+    ax_wcopy(load64(m, 24), nk, n)
+    ax_wcopy(load64(m, 32), nv, n)
+    store64(cell, 24, nk)
+    store64(cell, 32, nv)
+    cell
+}
+
+// keys(): a fresh list of the map's keys, SORTED (runtime.rs Ord) for reproducible emission (ADR-5dg).
+// lexicographic byte compare of the first m bytes: tagged -1 / 0 / 1.
+fn ax_kl_cmp(pa: i64, pb: i64, i: i64, m: i64) -> i64 {
+    if i < m {
+        let ca = load8(pa, i)
+        let cb = load8(pb, i)
+        if ca - cb { if ca < cb { 0 - 1 } else { 1 } } else { ax_kl_cmp(pa, pb, i + 1, m) }
+    } else { 0 }
+}
+fn ax_key_less(a: i64, b: i64) -> i64 {
+    let la = tag(load64(a, 8))
+    let lb = tag(load64(b, 8))
+    let m = if la < lb { la } else { lb }
+    let c = ax_kl_cmp(load64(a, 16), load64(b, 16), 0, m)
+    if c { if c < 0 { 1 } else { 0 } } else if la < lb { 1 } else { 0 }  // prefix eq -> shorter first
+}
+// insertion sort of the n-word key array `arr` (ascending), in place.
+fn ax_ksort_j(arr: i64, j: i64) -> i64 {
+    if j < 1 { 0 } else {
+        let a = load64(arr, (j - 1) * 8)
+        let b = load64(arr, j * 8)
+        if ax_key_less(b, a) {
+            store64(arr, (j - 1) * 8, b)
+            store64(arr, j * 8, a)
+            ax_ksort_j(arr, j - 1)
+        } else { 0 }
+    }
+}
+fn ax_ksort(arr: i64, i: i64, n: i64) -> i64 {
+    if i < n { let d = ax_ksort_j(arr, i)  ax_ksort(arr, i + 1, n) } else { 0 }
+}
+fn ax_build_list(arr: i64, i: i64, n: i64, acc: i64) -> i64 {
+    if i < n { ax_build_list(arr, i + 1, n, ax_push(acc, load64(arr, i * 8))) } else { acc }
+}
+fn ax_keys(m: i64) -> i64 {
+    let n = tag(load64(m, 8))
+    let tmp = mem_alloc(if n < 1 { 8 } else { n * 8 })
+    ax_wcopy(load64(m, 24), tmp, n)
+    ax_ksort(tmp, 1, n)
+    let r = ax_build_list(tmp, 0, n, ax_list())
+    mem_free(tmp)                                      // sort scratch (ADR-0067 Rung A)
+    r
+}
+
+// ── enums ──
+fn ax_ctor(name: i64, arity: i64, f0: i64, f1: i64, f2: i64) -> i64 {
+    let cell = mem_alloc(48)
+    store64(cell, 0, untag(4))                     // T_ENUM
+    store64(cell, 8, name)                        // variant name (tagged Str), verbatim
+    store64(cell, 16, untag(arity))
+    store64(cell, 24, f0)
+    store64(cell, 32, f1)
+    store64(cell, 40, f2)
+    cell
+}
+fn ax_is_variant(h: i64, name: i64, arity: i64) -> i64 {
+    if isfix(h) { 0 } else if tag(load64(h, 0)) - 4 { 0 } else {              // not an Enum cell
+        if tag(load64(h, 16)) - arity { 0 } else {     // arity mismatch
+            ax_str_eq(load64(h, 8), name)
+        }
+    }
+}
+fn ax_field(h: i64, i: i64) -> i64 {
+    if i < 0 { 0 } else if i < 3 { load64(h, 24 + i * 8) } else { 0 }
+}
+
+// ── closures ──  (fn is a raw code address; ncap/i tagged; caps hold tagged vals)
+fn ax_make_closure(fp: i64, ncap: i64) -> i64 {
+    let cell = mem_alloc(32)
+    store64(cell, 0, untag(5))                     // T_CLOS
+    store64(cell, 8, fp)                           // raw fn pointer, verbatim
+    store64(cell, 16, untag(ncap))
+    let caps = if ncap < 1 { untag(0) } else { mem_alloc(ncap * 8) }
+    store64(cell, 24, caps)
+    cell
+}
+fn ax_closure_set(h: i64, i: i64, v: i64) -> i64 {
+    let ncap = tag(load64(h, 16))
+    let g = if i < 0 { 0 } else if i < ncap { store64(load64(h, 24), i * 8, v) } else { 0 }
+    h
+}
+fn ax_closure_fn(h: i64) -> i64 { load64(h, 8) }           // raw code address (caller inttoptr's it)
+fn ax_closure_cap(h: i64, i: i64) -> i64 {
+    let ncap = tag(load64(h, 16))
+    if i < 0 { 0 } else if i < ncap { load64(load64(h, 24), i * 8) } else { 0 }
+}
+
+// ─── display (artex-zqxv): native print parity with the host tier ────────────────────────────────
+// render(v): the display Str for a tagged value, agreeing with the host's runtime.rs::render for
+// everything the native tier can distinguish — fixnum -> digits (Bools are fixnums here, so they
+// print as 1/0), Str -> itself, List -> "[a, b]", Map -> "{N keys}", Enum -> "V" / "V(a, b)";
+// closures and other cells are abbreviated. ax_display appends the println newline: emitted
+// `print(x)` lowers to ax_print(ax_display(x)), and the `@main` wrapper displays a non-fixnum
+// main result. NO STRING LITERALS in this module — a literal lowers to @ax_str_new (the C
+// raw-ABI constructor), and rt.ll must stay SELF-CONTAINED (intrinsics + malloc only): the GC
+// harness links gc.c + rt.ll with no C runtime at all. Constants are byte-packed via ax_spack.
+fn ax_sb_go(buf: i64, p: i64, i: i64, n: i64) -> i64 {
+    if i < n { let s = store8(buf, i, p % 256)  ax_sb_go(buf, p / 256, i + 1, n) } else { 0 }
+}
+// a fresh n-byte Str from ASCII bytes base-256-packed in a fixnum, low byte first (n <= 7).
+fn ax_spack(p: i64, n: i64) -> i64 {
+    let out = ax_str_alloc(n)
+    ax_sb_go(load64(out, 16), p, 0, n)
+    out
+}
+
+// ─── float -> string, `fstr` / the render arm for tag 6 (artex-pqpl) ─────────────────────────────
+// The native original of eval.ax::av_fstr — one algorithm on two tiers, keep them in sync.
+// CONTRACT: deterministic; up to 17 significant digits (round-half-up at the 17th, trailing
+// zeros trimmed); fixed notation when the leading digit's decimal exponent e is in [-4, 16]
+// (a whole-number float keeps a ".0": `2.0`), else scientific `d[.ddd]e<exp>` (`1.5e300`,
+// `1e-5`); specials render `nan`, `inf`, `-inf`, and signed zero keeps its sign (`-0.0`).
+// NOT shortest-round-trip dtoa: digits come from scaling by powers of ten in f64 arithmetic,
+// so the last digit or two can wobble at extreme magnitudes — the documented honest floor
+// until a ryu/grisu port (ADR-0068). Pure Artex over the boxed float ops in this module —
+// no C, no string literals (ax_spack constants keep rt.ll self-contained).
+fn ax_fs_p10(k: i64) -> i64 { if k < 1 { itof(1) } else { fmul(itof(10), ax_fs_p10(k - 1)) } }
+fn ax_fs_zeros(k: i64) -> i64 { if k < 1 { ax_spack(0, 0) } else { ax_concat(ax_spack(48, 1), ax_fs_zeros(k - 1)) } }
+// d = the nd significant digits (a Str); the value is d[0].d[1..] * 10^e.
+fn ax_fs_fmt(d: i64, e: i64, nd: i64) -> i64 {
+    if e < 17 {
+        if e < 0 - 4 {
+            // scientific, small: d[.rest]e-k
+            ax_fs_sci(d, e, nd)
+        } else if e < 0 {
+            // 0.<zeros>d
+            ax_concat(ax_concat(ax_spack(48 + 256 * 46, 2), ax_fs_zeros(0 - 1 - e)), d)
+        } else if nd > e + 1 {
+            // dd.dd
+            ax_concat(ax_concat(ax_substr(d, 0, e + 1), ax_spack(46, 1)), ax_substr(d, e + 1, nd - e - 1))
+        } else {
+            // d<zeros>.0
+            ax_concat(ax_concat(d, ax_fs_zeros(e + 1 - nd)), ax_spack(46 + 256 * 48, 2))
+        }
+    } else { ax_fs_sci(d, e, nd) }
+}
+fn ax_fs_sci(d: i64, e: i64, nd: i64) -> i64 {
+    let m = if nd < 2 { d } else { ax_concat(ax_concat(ax_substr(d, 0, 1), ax_spack(46, 1)), ax_substr(d, 1, nd - 1)) }
+    ax_concat(ax_concat(m, ax_spack(101, 1)), ax_int_to_str(e))
+}
+fn ax_fs_trim(mi: i64, e: i64, nd: i64) -> i64 {
+    if nd > 1 {
+        if mi % 10 { ax_fs_fmt(ax_int_to_str(mi), e, nd) } else { ax_fs_trim(mi / 10, e, nd - 1) }
+    } else { ax_fs_fmt(ax_int_to_str(mi), e, nd) }
+}
+// round-half-up overflowed into an 18th digit -> renormalize; then trim trailing zeros.
+fn ax_fs_round(mi: i64, e: i64) -> i64 {
+    if mi < 100000000000000000 { ax_fs_trim(mi, e, 17) } else { ax_fs_trim(mi / 10, e + 1, 17) }
+}
+// estimate the leading-digit exponent e by walking s toward [1e16, 1e17) (invariant: the value
+// is s * 10^(e-16)): chunk steps of 1e16 first (finite across the whole f64 range), then digit
+// steps. The walk's accumulated rounding only perturbs the ESTIMATE (fixed up in ax_fs_fin);
+// the digits come from the near-exact ax_fs_scale below.
+fn ax_fs_e(s: i64, e: i64, p16: i64, p17: i64, p33: i64) -> i64 {
+    if fle(p33, s) { ax_fs_e(fdiv(s, p16), e + 16, p16, p17, p33) }
+    else if fle(p17, s) { ax_fs_e(fdiv(s, itof(10)), e + 1, p16, p17, p33) }
+    else if flt(s, itof(1)) { ax_fs_e(fmul(s, p16), e - 16, p16, p17, p33) }
+    else if flt(s, p16) { ax_fs_e(fmul(s, itof(10)), e - 1, p16, p17, p33) }
+    else { e }
+}
+// x * 10^k with the fewest roundings: every 10^j with j <= 22 is EXACT in f64, so within
+// [-22, 22] this is one multiply/divide (one rounding); beyond, chunks of 10^22.
+fn ax_fs_scale(x: i64, k: i64) -> i64 {
+    if k > 22 { ax_fs_scale(fmul(x, ax_fs_p10(22)), k - 22) }
+    else if k < 0 - 22 { ax_fs_scale(fdiv(x, ax_fs_p10(22)), k + 22) }
+    else if k < 0 { fdiv(x, ax_fs_p10(0 - k)) }
+    else { fmul(x, ax_fs_p10(k)) }
+}
+// re-anchor after scaling (the estimate can be off by one at a power boundary), then round.
+fn ax_fs_fin(s: i64, e: i64, p16: i64, p17: i64) -> i64 {
+    if fle(p17, s) { ax_fs_fin(fdiv(s, itof(10)), e + 1, p16, p17) }
+    else if flt(s, p16) { ax_fs_fin(fmul(s, itof(10)), e - 1, p16, p17) }
+    else { ax_fs_round(ftoi(fadd(s, fdiv(itof(1), itof(2)))), e) }
+}
+// sign of a nonzero-or-signed-zero float without bit tricks: x < 0, or 1/x = -inf for -0.0.
+fn ax_fs_isneg(v: i64, zero: i64, one: i64) -> i64 {
+    if flt(v, zero) { 1 } else {
+        if feq(v, zero) { if flt(fdiv(one, v), zero) { 1 } else { 0 } } else { 0 }
+    }
+}
+fn ax_fs_mag(mag: i64) -> i64 {
+    let p16 = ax_fs_p10(16)
+    let p17 = fmul(itof(10), p16)
+    let e = ax_fs_e(mag, 16, p16, p17, fmul(p16, p17))
+    ax_fs_fin(ax_fs_scale(mag, 16 - e), e, p16, p17)
+}
+fn ax_fstr(v: i64) -> i64 {
+    let zero = itof(0)
+    let one = itof(1)
+    if feq(v, v) {
+        let inf = fdiv(one, zero)
+        if feq(v, inf) { ax_spack(105 + 256 * (110 + 256 * 102), 3) }                        // "inf"
+        else {
+            if feq(v, fsub(zero, inf)) { ax_spack(45 + 256 * (105 + 256 * (110 + 256 * 102)), 4) }   // "-inf"
+            else {
+                let neg = ax_fs_isneg(v, zero, one)
+                let mag = if neg { fsub(zero, v) } else { v }
+                if feq(mag, zero) {
+                    if neg { ax_spack(45 + 256 * (48 + 256 * (46 + 256 * 48)), 4) }          // "-0.0"
+                    else { ax_spack(48 + 256 * (46 + 256 * 48), 3) }                         // "0.0"
+                } else {
+                    if neg { ax_concat(ax_spack(45, 1), ax_fs_mag(mag)) } else { ax_fs_mag(mag) }
+                }
+            }
+        }
+    } else { ax_spack(110 + 256 * (97 + 256 * 110), 3) }                                     // "nan"
+}
+fn ax_rd_items(p: i64, off: i64, i: i64, n: i64, acc: i64) -> i64 {
+    if i < n {
+        let a2 = ax_concat(acc, ax_render(load64(p, off + i * 8)))
+        if i + 1 < n { ax_rd_items(p, off, i + 1, n, ax_concat(a2, ax_spack(44 + 256 * 32, 2))) }   // ", "
+        else { a2 }
+    } else { acc }
+}
+fn ax_rd_enum(v: i64) -> i64 {
+    let name = load64(v, 8)                                // the variant name, a Str handle
+    let ar = tag(load64(v, 16))
+    if ar {
+        let inner = ax_rd_items(v, 24, 0, ar, ax_spack(0, 0))
+        ax_concat(ax_concat(ax_concat(name, ax_spack(40, 1)), inner), ax_spack(41, 1))   // ( .. )
+    } else { name }
+}
+fn ax_render(v: i64) -> i64 {
+    if isfix(v) { ax_int_to_str(v) }
+    else {
+        let t = tag(load64(v, 0))
+        if t - 1 {
+            if t - 2 {
+                if t - 3 {
+                    if t - 4 {
+                        if t - 5 {
+                            // a float (tag 6) renders numerically (artex-pqpl);
+                            // "<value>" — anything unrecognized
+                            if t - 6 { ax_spack(60 + 256 * (118 + 256 * (97 + 256 * (108 + 256 * (117 + 256 * (101 + 256 * 62))))), 7) }
+                            else { ax_fstr(v) }
+                        } else {
+                            // "<closu" ++ "re>"
+                            ax_concat(ax_spack(60 + 256 * (99 + 256 * (108 + 256 * (111 + 256 * (115 + 256 * 117)))), 6),
+                                ax_spack(114 + 256 * (101 + 256 * 62), 3))
+                        }
+                    } else { ax_rd_enum(v) }
+                } else {
+                    // "{" ++ N ++ " keys}"
+                    let ks = ax_spack(32 + 256 * (107 + 256 * (101 + 256 * (121 + 256 * (115 + 256 * 125)))), 6)
+                    ax_concat(ax_concat(ax_spack(123, 1), ax_int_to_str(tag(load64(v, 8)))), ks)
+                }
+            } else {
+                // "[" ++ items ++ "]"
+                let inner = ax_rd_items(load64(v, 24), 0, 0, tag(load64(v, 8)), ax_spack(0, 0))
+                ax_concat(ax_concat(ax_spack(91, 1), inner), ax_spack(93, 1))
+            }
+        } else { v }
+    }
+}
+fn ax_display(v: i64) -> i64 { ax_concat(ax_render(v), ax_spack(10, 1)) }   // + "\n"
+
+// ax_print(s): write the Str's bytes to stdout, return s. Ported off C (artex-3c9g / puxf.3): the
+// libc write syscall (fd 1) via the sys_write intrinsic — no C fwrite. Str layout { len@8, bytes@16 }.
+fn ax_print(s: i64) -> i64 {
+    sys_write(load64(s, 16), tag(load64(s, 8)))
+    s
+}
+
+// ─── the IO shim, ported off C (artex-3c9g / puxf.3, ADR-0068): thin wrappers over the libc/OS
+// syscalls (via the sys_* intrinsics). ax_cstr copies a Str to a fresh NUL-terminated C string the
+// syscalls need. A raw pointer/fd `< 0` (0 for a NULL getenv/malloc, -1 for a failed open) is the
+// error case. argv (ax_set_args/ax_argv) + ax_fval's strtod stay the honest libc floor (the entry).
+fn ax_cstr(s: i64) -> i64 {
+    let n = tag(load64(s, 8))
+    let buf = mem_alloc(n + 1)
+    ax_copy(load64(s, 16), 0, buf, 0, n)
+    store8(buf, n, 0)          // NUL terminator at offset len
+    buf
+}
+fn ax_getenv(name: i64) -> i64 {
+    let cs = ax_cstr(name)
+    let r = sys_getenv(cs)
+    mem_free(cs)
+    if r < 0 { ax_str_alloc(0) } else { ax_str_new(r, untag(sys_strlen(r))) }
+}
+fn ax_system(cmd: i64) -> i64 {
+    let cs = ax_cstr(cmd)
+    let r = sys_system(cs)
+    mem_free(cs)
+    r
+}
+fn ax_read_file(path: i64) -> i64 {
+    let pcs = ax_cstr(path)
+    let fd = sys_open_r(pcs)
+    mem_free(pcs)
+    if fd < 0 { ax_str_alloc(0) }
+    else {
+        let sz = sys_fsize(fd)
+        let cell = ax_str_alloc(sz)                       // a Str with an sz-byte buffer (>=1)
+        let got = sys_read(fd, load64(cell, 16), sz)      // read straight into the buffer
+        store64(cell, 8, untag(got))             // len = actual bytes read (short-read safe)
+        sys_close(fd)
+        cell
+    }
+}
+fn ax_write_file(path: i64, contents: i64) -> i64 {
+    let pcs = ax_cstr(path)
+    let fd = sys_open_w(pcs)
+    mem_free(pcs)
+    if fd < 0 { 0 }
+    else {
+        let w = sys_fwrite(fd, load64(contents, 16), tag(load64(contents, 8)))
+        sys_close(fd)
+        w
+    }
+}
+
+// ─── the JIT floor (ADR-0100 rung 1, artex-wk0.10): runtime loading of a compiled shared object.
+// Both return RAW values (a handle / fn address, 0 = failure), like the raw fds above — the
+// consumers are sys-level (dlsym takes the raw handle; call3 invokes the raw address). A loaded
+// object is process-lifetime: the JIT never dlcloses (installed code must stay valid).
+fn ax_dlopen(path: i64) -> i64 {
+    let cs = ax_cstr(path)
+    let h = sys_dlopen(cs)
+    mem_free(cs)
+    h
+}
+fn ax_dlsym(h: i64, name: i64) -> i64 {
+    let cs = ax_cstr(name)
+    let a = sys_dlsym(h, cs)
+    mem_free(cs)
+    a
+}
+
+// ax_read_line(): read one line from stdin (fd 0) up to '\n' (dropped), as a Str (artex-0tb / ADR-0099
+// step 2 — the systems-layer stdin reader the native REPL loops on). sys_read one byte at a time into a
+// 1-byte scratch buffer, accumulating with ax_concat. EOF at the START of a line returns a 1-byte NUL
+// sentinel {byte 0} (unenterable), which the REPL distinguishes from an empty line (len 0). fd 0 must be
+// RAW (untag(0)); sys_read's count is tagged (0 = EOF). Tail-recursive → TCO, so a long line is flat-stack.
+fn ax_read_line_go(buf: i64, acc: i64) -> i64 {
+    let got = sys_read(untag(0), buf, 1)                   // fd 0 (raw), 1 byte; tagged count (0 = EOF)
+    if got {
+        let c = load8(buf, 0)                              // the byte, tagged
+        if c - 10 { ax_read_line_go(buf, ax_concat(acc, ax_chr(c))) }   // not '\n' -> accumulate, continue
+        else { acc }                                        // '\n' -> line complete (newline dropped)
+    } else {
+        if tag(load64(acc, 8)) { acc } else { ax_chr(0) }   // EOF: a partial line, else the NUL sentinel
+    }
+}
+fn ax_read_line() -> i64 {
+    let scratch = ax_str_alloc(1)
+    ax_read_line_go(load64(scratch, 16), ax_str_alloc(0))
+}
+
+// ax_read_n(fd, n): read EXACTLY `n` bytes from raw fd `fd` into a Str — shorter only on EOF (or a
+// read error) — LOOPING on short reads (ADR-0123 S2, artex-0tb.5: pipes deliver partial chunks, so
+// the one-shot ax_read_file pattern is wrong for the LSP's Content-Length bodies). One pre-allocated
+// n-byte buffer, each chunk read straight in at offset `got` (no per-chunk concat); the final len is
+// the byte count actually read. `fd` is RAW (a sys_open_r fd; stdin = untag(0)); `n` is a tagged
+// fixnum. Tail-recursive -> TCO, so any n and any chunking stay flat-stack.
+fn ax_read_n_go(fd: i64, cell: i64, got: i64, want: i64) -> i64 {
+    if got < want {
+        let r = sys_read(fd, untag(tag(load64(cell, 16)) + got), want - got)   // buffer base + got, raw
+        if 0 < r { ax_read_n_go(fd, cell, got + r, want) }
+        else { let s = store64(cell, 8, untag(got))  cell }    // EOF (0) or error (<0): stop short
+    } else { let s = store64(cell, 8, untag(got))  cell }
+}
+fn ax_read_n(fd: i64, n: i64) -> i64 {
+    if n < 1 { ax_str_alloc(0) } else { ax_read_n_go(fd, ax_str_alloc(n), 0, n) }
+}
+
+// ─── GC registry + mark-sweep (puxf.4/4b, ADR-0067 §5-6 / ADR-0068 §5d; artex-zyqi) ────────────────
+// The mark-sweep collector's registry and tag-directed walk — ported off gc.c over the systems
+// layer. gc.c keeps only what can't be Artex: the interposed malloc/free/realloc (the interposition
+// point), the HEADER back-pointer protocol (each tracked cell's word[-1] holds its raw registry
+// index, so free/realloc reach their entry in O(1) — the artex-zyqi cut that retired the
+// per-allocation hash), the allocation-threshold trigger (getenv), the conservative machine-stack
+// scan (glibc, §5d debt), and the address-sorted snapshot the mark walk's ptr->entry lookup
+// binary-searches (ax_gc_snapb/ax_gc_snapfind — built once per collect; the walk allocates
+// nothing, so the registry cannot move under it). State is a single heap struct, untracked-
+// allocated and persisted by C in ax_gcs/ax_gcs_set:
+//   GcState @ ax_gcs(): reg@0 reg_len@8 reg_cap@16 (24/32/40 unused, the retired hash) freed@48 gc_in@56 since@64
+//   entry i @ reg + i*24: p@0  n@8 (bytes)  mark@16
+// Every struct/entry field is a RAW word (store64 stores verbatim, load64 reads verbatim); tag/untag
+// is confined to where a field feeds the tagged `<`/`if` idioms. Storage grows via ax_raw_alloc/realloc
+// — the UNtracked allocator (bypasses the interposed malloc, so the registry never registers itself).
+// The whole section emits unconditionally but is DEAD unless gc.c's interposed allocator drives it: in
+// a non-GC binary ax_gcs() is null and nothing here is reached. Loops are recursion; depth is bounded
+// by registry size, which the threshold keeps small.
+
+// state-field access: f is a literal byte offset (tagged); struct slots hold RAW words.
+fn ax_gcf(st: i64, f: i64) -> i64 { tag(load64(st, f)) }                  // read a count field -> tagged
+fn ax_gcp(st: i64, f: i64) -> i64 { load64(st, f) }                      // read a pointer field -> raw
+fn ax_gcw(st: i64, f: i64, v: i64) -> i64 { store64(st, f, untag(v)) }   // write a tagged count field
+fn ax_gcwp(st: i64, f: i64, p: i64) -> i64 { store64(st, f, p) }         // write a raw pointer field
+
+// entry accessors: reg raw base, i tagged index; p/mark raw, n raw bytes.
+fn ax_ent_p(reg: i64, i: i64) -> i64 { load64(reg, i * 24) }
+fn ax_ent_n(reg: i64, i: i64) -> i64 { load64(reg, i * 24 + 8) }
+fn ax_ent_m(reg: i64, i: i64) -> i64 { load64(reg, i * 24 + 16) }
+fn ax_ent_setp(reg: i64, i: i64, p: i64) -> i64 { store64(reg, i * 24, p) }
+fn ax_ent_setn(reg: i64, i: i64, n: i64) -> i64 { store64(reg, i * 24 + 8, n) }
+fn ax_ent_setm(reg: i64, i: i64, m: i64) -> i64 { store64(reg, i * 24 + 16, m) }
+
+// raw-pointer non-null: a heap address is > 0; null is 0 (untag(0) is the raw 0 word — the `0` literal
+// is tagged, i.e. raw 1, unusable as a bare word). Returns a tagged bool.
+fn ax_nn(p: i64) -> i64 { if untag(0) < p { 1 } else { 0 } }
+// raw-pointer identity: tag(a)-tag(b) is T(0) iff a==b, so the else arm is the equal case. (A bare
+// `if a - b` inverts on raw operands — raw 0 reads as true — so tag both first to restore the idiom.)
+fn ax_ptreq(a: i64, b: i64) -> i64 { if tag(a) - tag(b) { 0 } else { 1 } }
+
+// lazily create the zeroed state (+ initial reg) and persist its pointer in C; return it.
+fn ax_gc_state_new() -> i64 {
+    let st = ax_raw_alloc(80)                          // 10 zeroed i64 fields
+    ax_gcs_set(st)
+    let reg = ax_raw_alloc(256 * 24)                    // 256 entries
+    ax_gcwp(st, 0, reg)
+    ax_gcw(st, 16, 256)                        // reg_cap = 256
+    st
+}
+fn ax_gc_state() -> i64 { let e = ax_gcs()  if ax_nn(e) { e } else { ax_gc_state_new() } }
+
+// ── registry: track / untrack / find, over the state struct ──
+fn ax_gc_grow(st: i64, cap: i64) -> i64 {
+    let newcap = if cap { cap * 2 } else { 256 }
+    let nreg = ax_raw_realloc(ax_gcp(st, 0), newcap * 24)
+    ax_gcwp(st, 0, nreg)
+    ax_gcw(st, 16, newcap)
+}
+// track a fresh cell p (raw) of n bytes (tagged); returns the new entry's TAGGED index (the
+// interposed malloc writes it into the cell's header word). New entries are born marked iff
+// mid-collect (gc_in), so a cell allocated during the stack scan survives the cycle.
+fn ax_gc_track(p: i64, n: i64) -> i64 {
+    if ax_nn(p) {
+        let st = ax_gc_state()
+        let len = ax_gcf(st, 8)
+        let cap = ax_gcf(st, 16)
+        let g0 = if len - cap { st } else { ax_gc_grow(st, cap) }
+        let reg = ax_gcp(st, 0)
+        ax_ent_setp(reg, len, p)
+        ax_ent_setn(reg, len, untag(n))
+        ax_ent_setm(reg, len, untag(ax_gcf(st, 56)))    // mark = gc_in
+        ax_gcw(st, 8, len + 1)
+        len
+    } else { 0 - 1 }
+}
+// remove entry i (tagged): account its bytes freed, swap the last entry into its slot, and
+// re-point the moved cell's HEADER at i (artex-zyqi — the header replaces the hash key).
+// The dense array stays gap-free so the sweep can walk it linearly.
+fn ax_gc_untrack(i: i64) -> i64 {
+    let st = ax_gc_state()
+    let reg = ax_gcp(st, 0)
+    ax_gcw(st, 48, ax_gcf(st, 48) + tag(ax_ent_n(reg, i)))
+    let last = ax_gcf(st, 8) - 1
+    ax_gcw(st, 8, last)
+    if i - last {
+        let lp = ax_ent_p(reg, last)
+        ax_ent_setp(reg, i, lp)
+        ax_ent_setn(reg, i, ax_ent_n(reg, last))
+        ax_ent_setm(reg, i, ax_ent_m(reg, last))
+        ax_hdr_set(lp, i)
+    } else { st }
+}
+// repoint an entry after realloc moved its cell (old p -> q, new size n); the header at q was
+// already written by the interposed realloc.
+fn ax_gc_repoint(i: i64, q: i64, n: i64) -> i64 {
+    let st = ax_gc_state()
+    let reg = ax_gcp(st, 0)
+    ax_ent_setp(reg, i, q)
+    ax_ent_setn(reg, i, untag(n))
+}
+
+// ── the four mark-walk accessors, now reading the ported registry directly ──
+// ptr -> T(idx) | T(-1): a binary search of the address-sorted snapshot (gc.c) the collect
+// builds — valid exactly during mark, the only caller (artex-zyqi: the hash is retired).
+fn ax_gc_find(p: i64) -> i64 { ax_gc_snapfind(p) }
+fn ax_gc_marked(i: i64) -> i64 { if tag(ax_ent_m(ax_gcp(ax_gc_state(), 0), i)) { 1 } else { 0 } }
+fn ax_gc_mark(i: i64) -> i64 { let s = ax_ent_setm(ax_gcp(ax_gc_state(), 0), i, untag(1))  0 }
+fn ax_gc_ptr(i: i64) -> i64 { ax_ent_p(ax_gcp(ax_gc_state(), 0), i) }     // T(idx) -> raw cell pointer
+
+// ── collect: reset marks, mark, sweep ──
+fn ax_gc_reset(reg: i64, i: i64, len: i64) -> i64 {
+    if i < len { let z = ax_ent_setm(reg, i, untag(0))  ax_gc_reset(reg, i + 1, len) } else { 0 }
+}
+fn ax_gc_reset_all() -> i64 { let st = ax_gc_state()  ax_gc_reset(ax_gcp(st, 0), 0, ax_gcf(st, 8)) }
+// free every unmarked cell (via the UNtracked free — the entry is untracked first, so the interposed
+// free won't double-handle it) and clear the survivors' marks. Untrack swaps the last entry down into
+// i, so a swept slot is retried; a survivor advances. reg_len shrinks as we go, so reload len each step.
+fn ax_gc_sweep_loop(st: i64, i: i64) -> i64 {
+    if i < ax_gcf(st, 8) {
+        let reg = ax_gcp(st, 0)
+        if tag(ax_ent_m(reg, i)) {
+            ax_ent_setm(reg, i, untag(0))
+            ax_gc_sweep_loop(st, i + 1)
+        } else {
+            let p = ax_ent_p(reg, i)
+            ax_gc_untrack(i)
+            ax_hdr_free(p)                     // the cell's base is one header word below p
+            ax_gc_sweep_loop(st, i)
+        }
+    } else { 0 }
+}
+fn ax_gc_sweep() -> i64 { let st = ax_gc_state()  let s = ax_gc_sweep_loop(st, 0)  ax_gcw(st, 64, 0) }
+fn ax_gc_mark_roots(roots: i64, i: i64, n: i64) -> i64 {
+    if i < n { let mv = ax_gc_mark_val(load64(roots, i * 8))  ax_gc_mark_roots(roots, i + 1, n) } else { 0 }
+}
+// collect with EXPLICIT roots (B-step-1): the deterministic tests' entry. C ABI: (long *roots, long
+// nroots) — roots a raw i64 array, nroots a RAW count, so tag it up to the value-model loop.
+fn ax_gc_collect(roots: i64, nroots: i64) -> i64 {
+    let st = ax_gc_state()
+    ax_gcw(st, 56, 1)                          // gc_in = 1
+    ax_gc_reset_all()
+    ax_gc_snapb()                              // the mark walk's lookup index (artex-zyqi)
+    ax_gc_mark_roots(roots, 0, tag(nroots))
+    ax_gc_sweep()
+    ax_gcw(st, 56, 0)                                   // gc_in = 0
+}
+
+// ─── mark walk (the tag-directed structural mark, §6) ──────────────────────────────────────────────
+// mark one value slot `v` (a RAW value-model word): skip null and fixnums; else find its cell and walk.
+fn ax_gc_mark_val(v: i64) -> i64 {
+    if v {
+        if isfix(v) { 0 } else {
+            let i = ax_gc_find(v)                          // T(idx) or T(-1)
+            if i < 0 { 0 } else { ax_gc_mark_cell(i) }
+        }
+    } else { 0 }
+}
+// walk value slots [k, cnt) of the buffer at raw pointer `w` (k/cnt tagged).
+fn ax_gc_mark_vals(w: i64, k: i64, cnt: i64) -> i64 {
+    if k < cnt {
+        ax_gc_mark_val(load64(w, k * 8))
+        ax_gc_mark_vals(w, k + 1, cnt)
+    } else { 0 }
+}
+// mark the owned buffer at raw pointer `buf` live (find + set), then walk its `cnt` value slots.
+// A still-unregistered buffer (a cell mid-construction) is skipped, never dereferenced (the §6 guard).
+fn ax_gc_mark_buf(buf: i64, cnt: i64) -> i64 {
+    let bi = ax_gc_find(buf)
+    if bi < 0 { 0 } else { let mk = ax_gc_mark(bi)  ax_gc_mark_vals(buf, 0, cnt) }
+}
+// mark a Str's opaque bytes buffer live — no content walk.
+fn ax_gc_mark_bytes(buf: i64) -> i64 {
+    let bi = ax_gc_find(buf)
+    if bi < 0 { 0 } else { ax_gc_mark(bi) }
+}
+// mark cell at (tagged) registry index `i`, then walk its children by tag (mirrors gc_mark_cell §6).
+fn ax_gc_mark_cell(i: i64) -> i64 {
+    if ax_gc_marked(i) { 0 } else {                        // already marked -> done
+        ax_gc_mark(i)
+        let cell = ax_gc_ptr(i)
+        let t = tag(load64(cell, 0))
+        if t - 1 {
+            if t - 2 {
+                if t - 3 {
+                    if t - 4 {
+                        if t - 5 { 0 } else {                       // Clos(5): caps buffer @24, ncap @16
+                            ax_gc_mark_buf(load64(cell, 24), tag(load64(cell, 16)))
+                        }
+                    } else {                                     // Enum(4): name @8 (a value) + 3 field slots @24..40
+                        ax_gc_mark_val(load64(cell, 8))
+                        ax_gc_mark_vals(cell, 3, 6)
+                    }
+                } else {                                       // Map(3): keys @24, vals @32, len entries each
+                    let n = tag(load64(cell, 8))
+                    ax_gc_mark_buf(load64(cell, 24), n)
+                    ax_gc_mark_buf(load64(cell, 32), n)
+                }
+            } else {                                         // List(2): items @24, len values
+                ax_gc_mark_buf(load64(cell, 24), tag(load64(cell, 8)))
+            }
+        } else {                                           // Str(1): bytes @16, opaque
+            ax_gc_mark_bytes(load64(cell, 16))
+        }
+    }
+}
+
+// ─── multi-shot replay driver (puxf.5.3a, ADR-0045 / ADR-0077) ─────────────────────────────────────
+// The positional decision-trail replay of ADR-0045 (eval.ax's perform_ms is the executable spec),
+// written in Artex so the native path can drop the C ax_eff_* engine. NO longjmp: the body is a
+// re-runnable fn that returns at the frontier (increment 5.2's br-out technique) and the driver loops;
+// the resumption is reified as the (body fn-pointer, trace) pair. A FRAME cell holds the mutable
+// per-region state: bodyptr@0  clauseptr@8  trace@16  cursor@24  frontier@32. The trace is a value-
+// model List of the decided prefix; cursor is how far this run has replayed; frontier is set when a
+// perform reaches an undecided slot, at which point the body returns and the driver runs the clause
+// (whose resume(v) records v and re-drives). Sound for pure/idempotent bodies (the PPL/search shape) —
+// re-execution repeats side effects, the ADR-0045 accepted limit. The lowering (5.3b) emits the body
+// as a fn calling ax_ms_perform + a frontier br; here is the driver those emitted programs call into.
+
+// FRAME layout: bodyptr@0 clauseptr@8 trace@16 cursor@24 frontier@32 capsptr@40 ncap@48 [.. frop@72].
+// `capsptr` points at the body's captured enclosing locals as an i64 array (on the caller's stack, alive
+// for the whole ax_ms_start call); the body reads cap i via load64(load64(frame,40), i*8) in a load
+// prologue the lowering prepends — no closure, and arbitrarily many captures (puxf.5.4c: was 3 inline
+// slots). Set once at build. (frop@72 unchanged — the frontier op index is written by ax_ms_perform_op.)
+fn ax_ms_frame(bodyp: i64, clausep: i64, capsp: i64, nc: i64) -> i64 {
+    let f = mem_alloc(80)
+    let a = store64(f, 0, bodyp)                           // body fn pointer (raw)
+    store64(f, 8, clausep)                         // clause fn pointer (raw)
+    store64(f, 16, ax_list())                      // trace = the empty decided prefix
+    store64(f, 24, untag(0))                       // cursor = 0
+    store64(f, 32, untag(0))                       // frontier = 0
+    store64(f, 40, capsp)                          // captured-locals array pointer (raw; 0 if none)
+    store64(f, 48, nc)                            // capture count (record; the body knows it statically)
+    f
+}
+// a FRESH List = trace's elements followed by `w` — never mutates trace, so a sibling resume still
+// sees the unextended prefix (the C engine's eff_trace_extend).
+fn ax_ms_copy(src: i64, dst: i64, i: i64, n: i64) -> i64 {
+    if i < n { let p = ax_push(dst, ax_get(src, i))  ax_ms_copy(src, p, i + 1, n) } else { dst }
+}
+fn ax_ms_extend(trace: i64, w: i64) -> i64 {
+    let base = ax_ms_copy(trace, ax_list(), 0, tag(load64(trace, 8)))
+    ax_push(base, w)
+}
+// run the body once under `trace`: reset cursor/frontier (saving the caller's for sibling resumes),
+// call the body; if it raised the frontier, run the clause (whose resume re-drives) and that is the
+// region value, else the body's own value is. Restore the saved per-run state on the way out.
+fn ax_ms_run(frame: i64, trace: i64) -> i64 {
+    let st = load64(frame, 16)
+    let sc = load64(frame, 24)
+    store64(frame, 16, trace)
+    store64(frame, 24, untag(0))
+    store64(frame, 32, untag(0))
+    let v = call3(load64(frame, 0), frame, 0, 0)
+    let r = if tag(load64(frame, 32)) { call3(load64(frame, 8), frame, 0, 0) } else { v }
+    store64(frame, 16, st)
+    store64(frame, 24, sc)
+    r
+}
+// a multi-shot perform of op index `opid`: REPLAY the decided value if the cursor sits within the trail
+// (advance it), else raise the FRONTIER — recording opid@72 so a multi-op dispatcher (puxf.5.4) can
+// pick the right clause; the body then checks ax_ms_frontier and returns, handing control to the driver.
+fn ax_ms_perform_op(frame: i64, opid: i64) -> i64 {
+    let cur = tag(load64(frame, 24))
+    let trace = load64(frame, 16)
+    if cur < tag(load64(trace, 8)) {
+        let v = ax_get(trace, cur)
+        store64(frame, 24, untag(cur + 1))
+        v
+    } else {
+        // the FRONTIER — but only the FIRST undecided op sticks: the body runs on (no br), and a later
+        // perform of a DIFFERENT op must not overwrite which clause the driver will dispatch to.
+        if tag(load64(frame, 32)) { 1 } else {
+            store64(frame, 32, untag(1))
+            store64(frame, 72, untag(opid))          // remember which op reached the frontier
+            1
+        }
+    }
+}
+fn ax_ms_perform(frame: i64) -> i64 { ax_ms_perform_op(frame, 0) }   // single-op: opid 0
+fn ax_ms_frop(frame: i64) -> i64 { tag(load64(frame, 72)) }  // the frontier op index (tagged), for dispatch
+fn ax_ms_frontier(frame: i64) -> i64 { load64(frame, 32) }   // raw 0/1: the body's early-return test
+// resume(w): extend the frontier trace by w and re-drive from the top (a fresh full replay).
+fn ax_ms_resume(frame: i64, w: i64) -> i64 { ax_ms_run(frame, ax_ms_extend(load64(frame, 16), w)) }
+// the entry a lowered `with H` (multi-shot) / a harness calls: drive from the empty initial trace.
+fn ax_ms_start(frame: i64) -> i64 { ax_ms_run(frame, load64(frame, 16)) }

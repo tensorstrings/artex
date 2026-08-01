@@ -1,0 +1,139 @@
+# Artex Style & Naming Conventions
+
+The conventions the corpus (`compiler/selfhost/*.ax`, `compiler/examples/*.ax`) already
+follows, codified before the stdlib grows — retroactive consistency is unfixable. Where the
+corpus drifts, this guide names the winner; the losers are marked **avoid**. Vocabulary in
+prose and identifiers must follow `CONTEXT.md` (the locked glossary): say **Grade**, **Effect
+row**, **Operation**, **Handler**, **Failure**/**Panic**, **Cast**/**Schema** — and respect its
+_Avoid_ lists (no "exception", no "side effect" for the tracked notion, no "coercion" for a Cast).
+
+## Files & modules
+
+- Filenames are lowercase `snake_case`, `.ax`, and short — one domain word when possible:
+  `lexer.ax`, `parse.ax`, `field.ax`, `fri_prover.ax`. The file name *is* the module name
+  (`use lexer`), so pick a name you'd want at a `use` site.
+- A unit root is marked by `artex.pkg` (ADR-0064). `use module` imports; `use module::{a, b}`
+  selects. Path syntax anywhere flips the unit to the module dialect (private-by-default, `pub`
+  exports) — new multi-file code should be in the module dialect and export deliberately.
+- Test files live in `tests/` and are named `<module>_tests.ax` (`field_tests.ax`,
+  `grade_tests.ax`). Demos end in `_demo.ax`.
+- Library modules that share a namespace prefix their fns with a short module tag:
+  `f_add`/`f_mul` (field), `rat_add` (rationals), `ax_*` (runtime internals, `rt.ax` only).
+
+## Casing
+
+| Kind | Case | Corpus examples |
+|---|---|---|
+| Types, enums, structs | `UpperCamel` | `Opt`, `Expr`, `APat`, `Ty` |
+| Enum variants / constructors | `UpperCamel` | `Some`, `None`, `AVInt`, `CStep`, `PWild` |
+| Effects, Handlers | `UpperCamel` | `effect Cost`, `handler Cpu for Cost` |
+| Operations | `snake_case` | `ask()`, `fail(code)`, `spawn`, `join` |
+| Functions, values, params | `snake_case` | `unwrap_or`, `char_at`, `run_program` |
+| Builtin scalar types | as spelled | `i64`, `f64`, `Str`, `Bool`, `Dyn` |
+| Constants | nullary `pub fn` | `pub fn f_p() -> i64 { 2013265921 }` |
+
+There is no `const` keyword; a named constant is a nullary function (see `field.ax`).
+**Avoid**: all-caps terse variant names (`SR`, `PQ`, `TR3` in the legacy `lang.ax`/`ast.ax`
+tuple stand-ins) — new variants get descriptive `UpperCamel` names.
+
+## One concept, one name — the builtin vocabulary
+
+The authoritative builtin list is `eval.ax::is_builtin` (one source of truth by design —
+the resolver defers to it). The names below are canonical; do not introduce synonyms.
+
+| Concept | Name | Notes |
+|---|---|---|
+| length of a string or list | `len` | **avoid** `size`, `length`; `_count` only for tallies of occurrences (`dup_count`), never for container length |
+| string concatenation | `concat` | `+` also works on `Str` in surface code |
+| one-char string at index | `char_at` | returns a `Str`, not a code point |
+| substring | `substr(s, start, len)` | start + length, not start + end |
+| char ↔ code point | `ord` / `chr` | |
+| int ↔ string | `int_to_str` / `str_to_int` | the `X_to_Y` pattern — see Conversions |
+| empty list / append / index | `list()` / `push` / `get` | `push` returns the list |
+| empty dict / insert / lookup / test / keys / copy | `dict()` / `insert` / `get` / `has` / `keys` / `dict_copy` | `get` is the one lookup name for lists *and* dicts |
+| string equality | `==` | `streq` (returns `i64`) exists only for `Dyn`-fetched strings, where `==` compares handles — **avoid** in typed code |
+| I/O | `print`, `read_file`, `write_file`, `getenv`, `system` | |
+| floats / rationals | `fadd`, `fmul`, `flt`, `ftoi`, `itof`… / `rat`, `rat_add`, `rat_num`… | prefixed families |
+
+The collision is resolved (artex-vglz): `dict()` constructs the empty **dict** (the dictionary
+structure; `dict_copy` is its shallow copy), and the name `map` is **reserved** for the future
+higher-order list transform. A bare `map()` call is an unbound fn by design — do not reintroduce
+it as a constructor.
+
+## Conversions and casts
+
+The **Cast** (`x as T`, sugar over `x as T via schema` — ADR-0007) is the language mechanism at
+a Boundary: descending casts are free, climbing casts run the Schema and can perform `CastFail`.
+Function-level conversion *names* follow the same asymmetry:
+
+- **`as_x`** — a free view or extraction that cannot fail (it defaults on mismatch): `as_i`,
+  `as_list`, `as_map`. Descending / cheap. Never name something `as_` if it can reject.
+- **`x_to_y`** — a total conversion that computes a new value: `int_to_str`, `str_to_int`,
+  `dec_to_rat`, `vc_to_smt`. May be lossy, never fails.
+- **`x_of`** — a projection or accessor reading a component: `str_of`, `name_of`, `tag_of`,
+  `len_of`.
+- A conversion that can *reject* is a climbing Cast: express it as `as T` with a Schema (so the
+  failure is a tracked mult-0 Operation), or name the partiality honestly (`parse_x`) —
+  **avoid** an innocent-looking `to_x` that panics. There is no `into_` family; don't start one.
+
+## Boolean predicates
+
+`is_x` for classification (`is_digit`, `is_builtin`, `is_multishot`), `has`/`has_x` for
+containment (`has(m, k)`, `str_has`). Predicates return `Bool` (`true`/`false` are surface —
+ADR-0014); legacy `i64` 0/1 predicates are pre-0014 residue, don't write new ones.
+**Avoid**: the Lisp `_p` suffix (`row_undeclared_p` is the corpus's one stray).
+
+## API design maxims
+
+Swift-guidelines-derived; each is one sentence because each is a tiebreaker, not a theory.
+
+- **Clarity at the point of use** — design the call site first; the declaration is written once.
+- **Omit needless words** — every word at the call site must carry information (`f_add(a, b)`,
+  not `f_add_field_elements(a, b)`).
+- **Name by role, not type** — `unwrap_or(o, d)`'s `d` is a default, so a longer API would call
+  it `default`, not `the_i64`.
+- **Partiality is part of the name** — a fn that can fail or reject says so (`try_`, `parse_`,
+  or a `performs` row); one that can't, doesn't.
+- **One concept, one name** — before adding a fn, grep for the concept; extend the existing
+  vocabulary rather than coining a synonym.
+
+## Doc comments
+
+Rust's comment grammar (ADR-0016): `//` line, nestable `/* */`. The outer doc form `///`
+(not `////`) is **load-bearing**: a run of consecutive `///` lines attaches to the next
+`fn NAME` and is emitted by `ax doc` in source order. Use `///` for anything `pub`; use `//`
+for the file header and internal notes. First doc line: a sentence fragment saying what the fn
+*does*, as the corpus headers already do ("reduce any i64 into the canonical range [0, p)").
+
+## Tests
+
+ADR-0097: `ax test <unit.ax>` runs every `fn test_NAME() -> i64` in the unit — `0` = pass,
+else the count of failed checks. Discovery is by the `test_` prefix; a test sums its checks:
+
+```
+use tests/prelude   // chk, chk_i, chk_s, chk_has
+
+fn test_norm_wraps_negatives() -> i64 {
+    chk("f_norm(-1) lands in [0, p)", f_norm(0 - 1) == f_p() - 1)
+    + chk_i("f_add wraps", f_add(f_p() - 1, 2), 1)
+}
+```
+
+Name the behavior, not the fn under test: `test_rejects_tampered_root`, not `test_verify_2`.
+`tests/prelude.ax` is the whole support surface (`chk`/`chk_i`/`chk_s`/`chk_has`) — keep it
+tiny and dependency-free.
+
+## Formatting (enforced by `ax fmt`, ADR-0114)
+
+As observed across the corpus:
+
+- **4-space indent**, spaces only.
+- **Braces on the same line** (`fn f(x: i64) -> i64 {`, `} else {`); a genuinely small body may
+  sit on one line (`pub fn f_gen() -> i64 { 31 }`).
+- One declaration per line; enum variants one per line with trailing commas when multi-line.
+- Signatures read: params `->` return type, then `performs` row, then `where` refinement
+  (ADR-0014/0110). `performs` is the only row spelling on signatures; `<...>` is legal only in
+  a row alias (`type Parse = <peek, fail, choice>`).
+- `~100`-col lines; comment rules (`// ─── section ───`) are fine for long files.
+- **Avoid** imitating `eval.ax`'s dense `else { if ... } }`-chain style — it exists because
+  `match` has no string patterns yet; it is a workaround, not a pattern to copy.
