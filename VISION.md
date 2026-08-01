@@ -96,8 +96,7 @@ carries" is not yet literally true; that fusion is now the critical path (§4, A
 is per-binding usage, not yet a general coeffect semiring. Multi-shot rides the replay driver;
 native delimited capture is designed, unbuilt (ADR-0087 — a performance rung, and the gate on
 real schedulers). Loop invariants don't yet survive `break`/`continue`, and termination
-variants are unbuilt. Two modules' same-named fns cannot coexist yet (ADR-0122, accepted,
-queued). Deep proofs have no native authoring surface — the external-Lean posture is being
+variants are unbuilt. Deep proofs have no native authoring surface — the external-Lean posture is being
 reversed (`artex-s7c`), not yet replaced. Concurrency is a tracer (`artex-zm9`); wasm is
 parked awaiting the rt.ll path (`artex-cu2`); hardware reach is one cost-quantale demo
 (`artex-6p8`). The coherence-ε story is real as grade arithmetic and still a research program

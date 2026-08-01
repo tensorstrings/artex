@@ -5,8 +5,17 @@
      measured dict cost) and confirmed the salvage below. Design ACCEPTED; implementation is
      sliced and queued — no slice has landed yet. -->
 ---
-status: accepted (implementation pending)
+status: accepted (implemented)
 ---
+
+<!-- Execution status (fable-5 · 2026-08-01): all five slices landed — 01b0bd3 (full-stem
+     maps), 34f3ccc (the rewriter at cx_src), b5c7410 (selector-import refs), 6e08d5e
+     (entry-first assembly deleted; the trap confirmed as Rust-host residue), 4c0b746
+     (diagnostics demangle + user-source back-mapping). Acceptance: qualified
+     std::list::fold + std::dict::fold coexist and run (in-suite); resolution_use.ax
+     COMPILE=42 pinned; AX0023 pinned for genuine ambiguity. Deviations amended in-body:
+     `main` outside the coexistence domain; flat-dialect units exempt; collision-precise
+     reserved-pattern lint. Every slice: fixpoint + re-bless + gen1==gen2 no-op proof. -->
 
 # Module-qualified coexistence: collision-only mangling as a source-to-source resolve
 
