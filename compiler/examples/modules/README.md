@@ -35,8 +35,10 @@ pass they double as runnable (`axr`) checks, not just `axc` (parse/typecheck) ch
   *visibility* (b) / *duplicate-definition* (e) error.
 - Cross-module same-name is legitimate: case (c) is the positive control that in-module
   duplication (case e) is what gets rejected, not name reuse across modules.
-- **Halfway state (artex-a1t3):** the unit namespace is still flat (last definition wins),
-  but a reference that MEANS a losing module's definition is now a hard positioned
-  `AX0023` ambiguity — case (c) REJECTS today instead of silently misbinding. Its full
-  COMPILE outcome (distinct per-module bindings) is the module-qualified ftable rework,
-  artex-cr8r.
+- **Coexistence landed (ADR-0122, artex-cr8r):** case (c) **COMPILES to 42** — the
+  collision-only source rewrite at unit assembly renames the LOSING module's def to the
+  reserved mangle (`resolution_lib__id`) and splices every qualified chain that means it;
+  the dep-order winner stays bare. `AX0023` remains for genuinely ambiguous bare refs
+  (one name selector-imported from two modules, an import colliding with a local def) and
+  for refs inside `${..}` interpolation holes that mean a loser (holes cannot be
+  rewritten). The a1t3 halfway state (every loser-meaning ref a hard error) is history.

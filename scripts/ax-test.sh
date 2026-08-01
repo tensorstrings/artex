@@ -97,6 +97,21 @@ for f in "$root"/compiler/examples/*.ax; do
 done
 echo "==> ax run examples: swept $ex_n pinned examples"
 
+# Modules corpus pins (ADR-0122, artex-cr8r): case (c) — qualified coexistence — RUNS to 42
+# through the native driver (the collision-only rewrite at unit assembly), and case (b) stays
+# refused with the visibility reason (AX0007), proving the rewrite cannot bypass `pub`.
+( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" run "$root/compiler/examples/modules/resolution_use.ax" >/dev/null 2>&1 )
+if [[ $? -ne 42 ]]; then
+  echo "==> FAIL: ax run compiler/examples/modules/resolution_use.ax (expected 42 — ADR-0122 coexistence)"
+  fail=1
+fi
+priv_out=$( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" check "$root/compiler/examples/modules/private_access_use.ax" 2>&1 || true )
+if grep -q 'error\[AX0007\]' <<<"$priv_out"; then :; else
+  echo "==> FAIL: ax check compiler/examples/modules/private_access_use.ax (expected AX0007 refusal)"
+  fail=1
+fi
+echo "==> modules corpus: coexistence + visibility pins OK-checked"
+
 # fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
 # FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
 # sweep blows memory; per-file subprocesses under a vmem cap + timeout keep any regression

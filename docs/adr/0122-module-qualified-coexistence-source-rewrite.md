@@ -74,3 +74,27 @@ consumer — native build, eval fallback, VM, JIT, `ax test`, the GC interp chil
   rename precedes parse — the metadata keys follow the mangled name).
 - Out of scope, documented: eval's `is_local_closure` non-closure-local divergence from the
   native scope-first rule (pre-existing tier divergence, not widened by this design).
+
+## Amendments (implementation, artex-cr8r slice 2)
+
+- **`main` is outside the coexistence domain.** The "compiler unit is collision-free"
+  premise was false in reality: every standalone-runnable module deliberately carries a
+  `fn main` (lexer.ax, fmt.ax ride the axc unit; every test unit's deps likewise), so
+  `main` collisions are endemic and *positional* — the entry owns `main` by assembly
+  order. Renaming dep mains would emit dead entries into every binary and could flip a
+  unit's effect-shape tier (`ir_uses_runtime_effects` scans the whole IR). The rewrite
+  skips `main`; refs meaning a losing `main` keep the a1t3 AX0023. With that exclusion
+  the pass is a verified no-op on the whole existing corpus (probe: only `main` collides
+  in any gated unit), so the fixpoint premise holds as designed.
+- **The rewrite honors the ADR-0064 dialect gate.** Flat units (no pathy `use`, no
+  alias, no visible `::` chain) keep their exact last-wins bytes — "flat units resolve
+  as today" is a standing promise, and a deliberate override-by-redefinition in the flat
+  world must not change meaning. Module-dialect units get coexistence.
+- **The reserved-pattern lint is collision-precise, not spelling-broad.** `__` appears in
+  legitimate names (`__ax_tr`, dunder idioms); rejecting the pattern wholesale would
+  break them. Instead, a unit that already defines a name equal to a mangle the rewrite
+  *introduces* is refused, positioned at that def.
+- Residual (documented, not implemented): refinement/law predicate ASTs (`@fpre:`,
+  param/return refinements, `@slaws:`/`@iops:`) are not walked for internal-ref rewrite —
+  a losing module's `where` predicate naming a colliding fn re-parses against the winner.
+  Filed as a follow-up bead.

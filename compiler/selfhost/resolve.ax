@@ -8,10 +8,11 @@
 // `qual_end`). Called by llvm.ax::unit_resolve_err.
 
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
-use lexer::{lex}
-use ast::{dym_best, is_id_tok, name_of}
-use parse::{qual_end}
-use visibility::{mi_ft, mi_name, mi_pub, mi_qual, mi_refs, qualified_of, vis_infos}
+use lexer::{interp_hole_end, lex, lex_pos, scan_string}
+use ast::{dym_best, is_id_tok, is_istr_tok, istr_text, name_of, rs_names}
+use parse::{qual_end, skip_use}
+use verify::{parse_unit}
+use visibility::{mi_ft, mi_name, mi_pub, mi_qual, mi_refs, qual_stem, qualified_of, vis_infos}
 
 // resolution diagnostics are POSITIONED where the token index is derivable (ADR-0113):
 // "@mpos:<module>:<tokidx>:<msg>" — a MODULE-LOCAL token index the driver (llvm.ax dg_format)
@@ -312,7 +313,11 @@ fn res_ref_one(m: Dyn, selmap: Dyn, declmap: Dyn, winmap: Dyn, r: Str) -> Str {
     if substr(r, 0, 6) == "$loop$" { "" }
     else if has(mi_ft(m), r) {
         if has(selmap, r) && get(selmap, r) != mname { res_pos(mname, get(mi_refs(m), r), res_msg_amb_local(mname, r, get(selmap, r))) }
-        else if win != mname { res_pos(mname, get(mi_refs(m), r), res_msg_misbind(mname, r, res_short(mname), win)) }
+        // a module's ref to its OWN losing def is no longer a misbind: the coexistence rewrite
+        // (cx_plan, ADR-0122 slice 2) renames the def and rewrites the internal refs with it.
+        // `main` stays refused — the entry owns `main` (every standalone-runnable module carries
+        // one; it is outside the coexistence domain, cx_skip_name).
+        else if win != mname && r == "main" { res_pos(mname, get(mi_refs(m), r), res_msg_misbind(mname, r, res_short(mname), win)) }
         else { "" }
     } else if has(selmap, r) {
         // selmap values are FULL stems (ADR-0122 slice 1), as are winmap's module names —
@@ -393,8 +398,11 @@ fn res_quals(mname: Str, pairs: Dyn, i: i64, pubmap: Dyn, aliases: Dyn, usemap: 
         if target == "*" { res_pos(mname, res_qual_tok(toks, 0, len(toks), res_short(q), r), res_msg_amb_qual(mname, q, r)) }
         else if has(pubmap, target) {
             if has(get(pubmap, target), r) {
+                // a qualified ref meaning the LOSING module is no longer a misbind: the
+                // coexistence rewrite (cx_plan, ADR-0122 slice 2) splices the chain to the
+                // loser's renamed def. `main` stays refused (outside the domain, cx_skip_name).
                 let win = if has(winmap, r) { get(winmap, r) } else { "" }
-                if len(win) > 0 && win != target && res_short(win) != target { res_pos(mname, res_qual_tok(toks, 0, len(toks), res_short(q), r), res_msg_misbind(mname, r, target, win)) }
+                if len(win) > 0 && win != target && res_short(win) != target && r == "main" { res_pos(mname, res_qual_tok(toks, 0, len(toks), res_short(q), r), res_msg_misbind(mname, r, target, win)) }
                 else { res_quals(mname, pairs, i + 1, pubmap, aliases, usemap, toks, winmap) }
             }
             else { res_pos(mname, res_qual_tok(toks, 0, len(toks), res_short(q), r), concat(res_msg_vis(mname, r, target), res_help_pub(r, get(pubmap, target)))) }
@@ -423,6 +431,415 @@ fn res_mod_i(mods: Dyn, i: i64, infos: Dyn, pubmap: Dyn, declmap: Dyn, winmap: D
     } else { "" }
 }
 
+// ─── ADR-0122 slice 2 (artex-cr8r): collision-only mangling — the source-to-source resolve ──
+// The unit's flat parse keeps the LAST definition of a name (unit_src order, deps first,
+// entry last). For each fn name TWO modules define, the dep-order winner stays bare and each
+// LOSING module's def is textually renamed to the lexable reserved mangle
+// `<mod with '/'→'__'>__<name>` (std/list's fold -> std__list__fold), with the refs that MEAN
+// the loser rewritten per module-local token coordinates: qualified `m::f` chains resolved
+// through the slice-1 alias/use maps, and a losing module's own internal refs, transitively
+// (its hoisted `$loop$` helpers, `performs` rows and `@fpre:` keys follow the renamed name on
+// re-parse — textual rename precedes parse). Names defined once rewrite NOTHING, so the pass
+// is a no-op on a collision-free unit and the bootstrap fixpoint is safe by construction.
+// `main` is OUTSIDE the coexistence domain (cx_skip_name): the entry owns `main`, and every
+// standalone-runnable module deliberately carries one — renaming dep mains would emit dead
+// entries (and could flip a unit's effect-shape tier), so they keep today's last-wins clobber.
+// Refs inside `${..}` interpolation holes respan to the istr token (parse.ax::ae_respan) and
+// cannot be spliced — a hole ref that MEANS a loser is a hard positioned AX0023 instead.
+
+fn cx_skip_name(n: Str) -> Bool { n == "main" }
+fn cx_mangle_seg(m: Str, i: i64, acc: Str) -> Str {
+    if i < len(m) { cx_mangle_seg(m, i + 1, concat(acc, if char_at(m, i) == "/" { "__" } else { char_at(m, i) })) } else { acc }
+}
+fn cx_mangle(m: Str, name: Str) -> Str { "${cx_mangle_seg(m, 0, "")}__${name}" }
+
+// the top-level `fn NAME` def names of one module's tokens (the res_dup_name discovery scan;
+// a lambda's `fn` is followed by `(`, so only real defs land).
+fn cx_defscan(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i + 1 < n {
+        if get(toks, i) == "id:fn" && is_id_tok(get(toks, i + 1)) {
+            insert(acc, name_of(get(toks, i + 1)), 1)
+            cx_defscan(toks, i + 2, n, acc)
+        } else { cx_defscan(toks, i + 1, n, acc) }
+    } else { acc }
+}
+fn cx_toks(mods: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(mods) { cx_toks(mods, i + 1, push(acc, lex(get(get(mods, i), 1)))) } else { acc }
+}
+fn cx_mdefs(tokss: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(tokss) { cx_mdefs(tokss, i + 1, push(acc, cx_defscan(get(tokss, i), 0, len(get(tokss, i)), dict()))) } else { acc }
+}
+// win: name -> its LAST defining module (the flat winner); cnt: name -> defining-module count.
+fn cx_wc_names(mname: Str, ks: Dyn, j: i64, win: Dyn, cnt: Dyn) -> i64 {
+    if j < len(ks) {
+        let k = get(ks, j)
+        if cx_skip_name(k) { cx_wc_names(mname, ks, j + 1, win, cnt) }
+        else {
+            insert(win, k, mname)
+            insert(cnt, k, if has(cnt, k) { get(cnt, k) + 1 } else { 1 })
+            cx_wc_names(mname, ks, j + 1, win, cnt)
+        }
+    } else { 0 }
+}
+fn cx_wincount(mods: Dyn, mdefs: Dyn, i: i64, win: Dyn, cnt: Dyn) -> i64 {
+    if i < len(mods) {
+        cx_wc_names(get(get(mods, i), 0), keys(get(mdefs, i)), 0, win, cnt)
+        cx_wincount(mods, mdefs, i + 1, win, cnt)
+    } else { 0 }
+}
+fn cx_any_coll(cnt: Dyn, ks: Dyn, i: i64) -> Bool {
+    if i < len(ks) { if get(cnt, get(ks, i)) > 1 { true } else { cx_any_coll(cnt, ks, i + 1) } } else { false }
+}
+
+// a splice: [start-token, end-token, end-token's id, replacement] — bytes pos[start] ..
+// pos[end]+len(id) are replaced. Splices never overlap (defs, whole qual chains, and
+// non-chain refs are disjoint token ranges); cx_sort orders them for the one-pass apply.
+fn cx_sp(s: i64, e: i64, nm: Str, text: Str) -> Dyn { push(push(push(push(list(), s), e), nm), text) }
+fn cx_sins(xs: Dyn, s: Dyn, i: i64, acc: Dyn, done: i64) -> Dyn {
+    if i < len(xs) {
+        let x = get(xs, i)
+        if done == 0 && get(s, 0) < get(x, 0) { cx_sins(xs, s, i + 1, push(push(acc, s), x), 1) }
+        else { cx_sins(xs, s, i + 1, push(acc, x), done) }
+    } else { if done == 0 { push(acc, s) } else { acc } }
+}
+fn cx_sort(xs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { cx_sort(xs, i + 1, cx_sins(acc, get(xs, i), 0, list(), 0)) } else { acc }
+}
+fn cx_apply(src: Str, ps: Dyn, sps: Dyn, i: i64, cur: i64, acc: Str) -> Str {
+    if i < len(sps) {
+        let s = get(sps, i)
+        let a = get(ps, get(s, 0))
+        let e = get(ps, get(s, 1)) + len(get(s, 2))
+        cx_apply(src, ps, sps, i + 1, e, "${acc}${substr(src, cur, a - cur)}${get(s, 3)}")
+    } else { "${acc}${substr(src, cur, len(src) - cur)}" }
+}
+
+// the losing defs' rename splices: every top-level `fn N` where this module loses N.
+fn cx_defsplices(toks: Dyn, i: i64, n: i64, names: Dyn, out: Dyn) -> i64 {
+    if i + 1 < n {
+        if get(toks, i) == "id:fn" && is_id_tok(get(toks, i + 1)) {
+            let nm = name_of(get(toks, i + 1))
+            let u = if has(names, nm) { let z = push(out, cx_sp(i + 1, i + 1, nm, get(names, nm)))  0 } else { 0 }
+            cx_defsplices(toks, i + 2, n, names, out)
+        } else { cx_defsplices(toks, i + 1, n, names, out) }
+    } else { 0 }
+}
+// qualified-chain splices: every `q::..::N` chain (use lines skipped) whose alias/use-map
+// resolved target LOSES N — the whole chain becomes the loser's mangle. A chain meaning the
+// winner is left for parse.ax's final-segment rewrite (which binds the winner correctly).
+fn cx_qualsplices(toks: Dyn, i: i64, n: i64, aliases: Dyn, usemap: Dyn, lk: Dyn, out: Dyn) -> i64 {
+    if i < n {
+        if get(toks, i) == "id:use" { cx_qualsplices(toks, skip_use(toks, i, n), n, aliases, usemap, lk, out) }
+        else if is_id_tok(get(toks, i)) && i + 2 < n && get(toks, i + 1) == "punct::" && get(toks, i + 2) == "punct::" {
+            let e = qual_end(toks, i, n)
+            if e > i {
+                let q = qual_stem(toks, i, e, "")
+                let target = if has(aliases, q) { get(aliases, q) } else if has(usemap, q) { get(usemap, q) } else { q }
+                let nm = name_of(get(toks, e))
+                let u = if has(lk, "${target}:${nm}") { let z = push(out, cx_sp(i, e, nm, get(lk, "${target}:${nm}")))  0 } else { 0 }
+                cx_qualsplices(toks, e + 1, n, aliases, usemap, lk, out)
+            } else { cx_qualsplices(toks, i + 1, n, aliases, usemap, lk, out) }
+        } else { cx_qualsplices(toks, i + 1, n, aliases, usemap, lk, out) }
+    } else { 0 }
+}
+
+fn cx_msg_hole(mname: Str, x: Str) -> Str {
+    "ambiguous name in `${mname}`: `${x}` is referenced inside a `\${..}` interpolation hole, but coexistence renames this module's `${x}` (ADR-0122) — a hole cannot be rewritten\nhelp: bind the value outside the string (`let v = ...`), or rename one `${x}`"
+}
+fn cx_msg_hole_qual(mname: Str, q: Str, x: Str) -> Str {
+    "ambiguous name in `${mname}`: `${q}::${x}` inside a `\${..}` interpolation hole means the losing module's definition — a hole cannot be rewritten (ADR-0122)\nhelp: bind the value outside the string (`let v = ${q}::${x}(..)`), or reference the winning module's `${x}`"
+}
+fn cx_msg_reserved(other: Str, mname: Str, nm: Str, mangled: Str) -> Str {
+    "ambiguous name in `${other}`: `${mangled}` matches the reserved coexistence mangle for `${mname}`'s `${nm}` (ADR-0122)\nhelp: rename `${mangled}` — `<module>__<name>` is reserved for renamed colliding definitions"
+}
+
+// ── the shadow-aware internal-ref walk: every AVar/ACall occurrence of a renamed name that
+// is NOT locally bound (the native tier's scope-first rule, llvm.ax::ll_call) splices to the
+// mangle. Binders thread FUNCTIONALLY (dict_copy per extension) so scope is positional, not
+// the visibility lint's body-wide over-approximation. ctx = [toks, names, out, errs, seen, mname].
+fn cx_bind1(bound: Dyn, x: Str) -> Dyn { insert(dict_copy(bound), x, 1) }
+fn cx_bindall(bound: Dyn, xs: Dyn) -> Dyn { let b = dict_copy(bound)  rs_names(xs, 0, b)  b }
+fn cx_note(x: Str, sp: i64, ctx: Dyn) -> i64 {
+    let toks = get(ctx, 0)
+    let seen = get(ctx, 4)
+    let key = int_to_str(sp)
+    if has(seen, key) { 0 }
+    else {
+        insert(seen, key, 1)
+        if sp >= 0 && sp < len(toks) && is_id_tok(get(toks, sp)) && name_of(get(toks, sp)) == x {
+            // a `m::x` chain final belongs to the qual pass (cx_qualsplices), not this walk.
+            if sp >= 2 && get(toks, sp - 1) == "punct::" && get(toks, sp - 2) == "punct::" { 0 }
+            else { let u = push(get(ctx, 2), cx_sp(sp, sp, x, get(get(ctx, 1), x)))  0 }
+        } else {
+            // the span is not this id's token: an interpolation-hole ref (respanned to the
+            // istr token) or a synthesized node — unspliceable, a hard positioned error.
+            let u = push(get(ctx, 3), res_pos(get(ctx, 5), if sp >= 0 { sp } else { 0 }, cx_msg_hole(get(ctx, 5), x)))
+            0
+        }
+    }
+}
+fn cx_hit(x: Str, sp: i64, bound: Dyn, ctx: Dyn) -> i64 {
+    if has(bound, x) { 0 } else if has(get(ctx, 1), x) { cx_note(x, sp, ctx) } else { 0 }
+}
+fn cx_args(args: Dyn, i: i64, bound: Dyn, ctx: Dyn) -> i64 {
+    if i < len(args) { let c = cx_walk(get(args, i), bound, ctx)  cx_args(args, i + 1, bound, ctx) } else { 0 }
+}
+fn cx_pat_binds(p: APat, bound: Dyn) -> i64 {
+    match p {
+        PWild => 0,
+        PVar(x) => { let u = insert(bound, x, 1)  0 },
+        PCtor(t, subs) => cx_pats_binds(subs, 0, bound),
+        PInt(n) => 0,
+        POr(ps) => cx_pats_binds(ps, 0, bound),
+    }
+}
+fn cx_pats_binds(ps: Dyn, i: i64, bound: Dyn) -> i64 {
+    if i < len(ps) { let c = cx_pat_binds(get(ps, i), bound)  cx_pats_binds(ps, i + 1, bound) } else { 0 }
+}
+fn cx_arms(arms: Dyn, i: i64, bound: Dyn, ctx: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let b2 = dict_copy(bound)
+                cx_pat_binds(p, b2)
+                cx_args(g, 0, b2, ctx)
+                cx_walk(b, b2, ctx)
+                cx_arms(arms, i + 1, bound, ctx)
+            }
+        }
+    } else { 0 }
+}
+// the loop markers' bound iteration var: "@for:x:0|1" / "@forl:x" (ADR-0116 encoding) —
+// bound in the BODY argument (the last), not the header expressions.
+fn cx_colon(t: Str, i: i64) -> i64 { if i < len(t) && char_at(t, i) != ":" { cx_colon(t, i + 1) } else { i } }
+fn cx_ctor_bind(t: Str) -> Str {
+    if substr(t, 0, 5) == "@for:" { substr(t, 5, cx_colon(t, 5) - 5) }
+    else if substr(t, 0, 6) == "@forl:" { substr(t, 6, len(t) - 6) }
+    else { "" }
+}
+fn cx_ctor(t: Str, args: Dyn, bound: Dyn, ctx: Dyn) -> i64 {
+    let x = cx_ctor_bind(t)
+    if len(x) == 0 { cx_args(args, 0, bound, ctx) }
+    else {
+        cx_args_upto(args, 0, len(args) - 1, bound, ctx)
+        cx_walk(get(args, len(args) - 1), cx_bind1(bound, x), ctx)
+    }
+}
+fn cx_args_upto(args: Dyn, i: i64, n: i64, bound: Dyn, ctx: Dyn) -> i64 {
+    if i < n { let c = cx_walk(get(args, i), bound, ctx)  cx_args_upto(args, i + 1, n, bound, ctx) } else { 0 }
+}
+fn cx_walk2(a: AE, b: AE, bound: Dyn, ctx: Dyn) -> i64 { let c = cx_walk(a, bound, ctx)  cx_walk(b, bound, ctx) }
+fn cx_walk(e: AE, bound: Dyn, ctx: Dyn) -> i64 {
+    match e {
+        ANum(v, sp) => 0,
+        AStr(s, sp) => 0,
+        AVar(x, sp) => cx_hit(x, sp, bound, ctx),
+        AAdd(a, b) => cx_walk2(a, b, bound, ctx),
+        ASub(a, b) => cx_walk2(a, b, bound, ctx),
+        AMul(a, b) => cx_walk2(a, b, bound, ctx),
+        ADiv(a, b) => cx_walk2(a, b, bound, ctx),
+        AMod(a, b) => cx_walk2(a, b, bound, ctx),
+        ALt(a, b) => cx_walk2(a, b, bound, ctx),
+        AGt(a, b) => cx_walk2(a, b, bound, ctx),
+        ALe(a, b) => cx_walk2(a, b, bound, ctx),
+        AGe(a, b) => cx_walk2(a, b, bound, ctx),
+        AEq(a, b) => cx_walk2(a, b, bound, ctx),
+        ANe(a, b) => cx_walk2(a, b, bound, ctx),
+        AAnd(a, b) => cx_walk2(a, b, bound, ctx),
+        AOr(a, b) => cx_walk2(a, b, bound, ctx),
+        ALet(x, v, b) => { let c = cx_walk(v, bound, ctx)  cx_walk(b, cx_bind1(bound, x), ctx) },
+        AIf(c, t, el) => { let x1 = cx_walk(c, bound, ctx)  let x2 = cx_walk(t, bound, ctx)  cx_walk(el, bound, ctx) },
+        ACall(f, args, sp) => { let u = cx_hit(f, sp, bound, ctx)  cx_args(args, 0, bound, ctx) },
+        ACtor(t, args, sp) => cx_ctor(t, args, bound, ctx),
+        AMatch(s, arms) => { let c = cx_walk(s, bound, ctx)  cx_arms(arms, 0, bound, ctx) },
+        AField(b, f) => cx_walk(b, bound, ctx),
+        AWith(h, b) => cx_walk(b, bound, ctx),
+        ALam(p, b) => cx_walk(b, cx_bindall(bound, p), ctx),
+        ATry(b, m, h) => { let c = cx_walk(b, bound, ctx)  cx_walk(h, cx_bind1(bound, get(m, 1)), ctx) },
+        AWithCap(c, h, b) => cx_walk(b, cx_bind1(bound, c), ctx),
+        APerform(cx, o, ar) => { let c = cx_walk(cx, bound, ctx)  cx_args(ar, 0, bound, ctx) },
+    }
+}
+// every AST-bearing row of a losing module: plain fn rows [params, body, ..] (the hoisted
+// `$loop$` helper rows included — their bodies carry the surface refs) and `@h:H:op`
+// handler-clause rows [binders, body]. Refinement/law predicate rows are out of scope
+// (documented residual: a loser's `where` predicate naming a colliding fn is not rewritten).
+fn cx_rows(ft: Dyn, ks: Dyn, i: i64, ctx: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 1) == "@" {
+            if substr(k, 0, 3) == "@h:" {
+                let row = get(ft, k)
+                cx_walk(get(row, 1), cx_bindall(dict(), get(row, 0)), ctx)
+            } else { 0 }
+        } else {
+            let row = get(ft, k)
+            cx_walk(get(row, 1), cx_bindall(dict(), get(row, 0)), ctx)
+        }
+        cx_rows(ft, ks, i + 1, ctx)
+    } else { 0 }
+}
+
+// ── interpolation-hole qualified refs (the ADR-0122 hard error): a `q::N` chain inside a
+// `\${..}` hole parses in a PRIVATE re-lexed stream (respanned to the istr token), so the
+// splicer cannot reach it — when its target LOSES N, refuse, positioned at the istr token.
+fn cx_hole_chk(mname: Str, htoks: Dyn, j: i64, hn: i64, ti: i64, aliases: Dyn, usemap: Dyn, lk: Dyn) -> Str {
+    if j < hn {
+        if is_id_tok(get(htoks, j)) && j + 2 < hn && get(htoks, j + 1) == "punct::" && get(htoks, j + 2) == "punct::" {
+            let e = qual_end(htoks, j, hn)
+            if e > j {
+                let q = qual_stem(htoks, j, e, "")
+                let target = if has(aliases, q) { get(aliases, q) } else if has(usemap, q) { get(usemap, q) } else { q }
+                let nm = name_of(get(htoks, e))
+                if has(lk, "${target}:${nm}") { res_pos(mname, ti, cx_msg_hole_qual(mname, q, nm)) }
+                else { cx_hole_chk(mname, htoks, e + 1, hn, ti, aliases, usemap, lk) }
+            } else { cx_hole_chk(mname, htoks, j + 1, hn, ti, aliases, usemap, lk) }
+        } else { cx_hole_chk(mname, htoks, j + 1, hn, ti, aliases, usemap, lk) }
+    } else { "" }
+}
+fn cx_holes(mname: Str, raw: Str, pos: i64, ti: i64, aliases: Dyn, usemap: Dyn, lk: Dyn) -> Str {
+    if pos >= len(raw) { "" }
+    else {
+        match scan_string(raw, pos, len(raw), "") {
+            SR(text, j) => "",
+            SRI(text, k) => {
+                let close = interp_hole_end(raw, k + 2, len(raw), 1)
+                let htoks = lex(substr(raw, k + 2, close - (k + 2)))
+                let e = cx_hole_chk(mname, htoks, 0, len(htoks), ti, aliases, usemap, lk)
+                if len(e) > 0 { e } else { cx_holes(mname, raw, close + 1, ti, aliases, usemap, lk) }
+            }
+        }
+    }
+}
+fn cx_istr_errs(mname: Str, toks: Dyn, i: i64, n: i64, aliases: Dyn, usemap: Dyn, lk: Dyn, errs: Dyn) -> i64 {
+    if i < n {
+        let t = get(toks, i)
+        let u = if is_istr_tok(t) {
+            let e = cx_holes(mname, istr_text(t), 0, i, aliases, usemap, lk)
+            if len(e) > 0 { let z = push(errs, e)  0 } else { 0 }
+        } else { 0 }
+        cx_istr_errs(mname, toks, i + 1, n, aliases, usemap, lk, errs)
+    } else { 0 }
+}
+
+// ── the plan: [err, srcs] — err = the first positioned diagnostic ("" clean), srcs = each
+// module's rewritten source, parallel to `mods` (byte-identical when collision-free).
+fn cx_pairs_src(mods: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(mods) { cx_pairs_src(mods, i + 1, push(acc, get(get(mods, i), 1))) } else { acc }
+}
+fn cx_mod_idx(mods: Dyn, i: i64, m: Str) -> i64 {
+    if i < len(mods) { if get(get(mods, i), 0) == m { i } else { cx_mod_idx(mods, i + 1, m) } } else { 0 - 1 }
+}
+// this module's renamed names (N -> mangle) + the unit-wide loser key map ("mod:N" -> mangle);
+// a unit already defining a name equal to a mangle it introduces is refused (reserved pattern).
+fn cx_loses_of(mname: Str, ks: Dyn, j: i64, win: Dyn, cnt: Dyn, acc: Dyn) -> Dyn {
+    if j < len(ks) {
+        let k = get(ks, j)
+        let u = if !cx_skip_name(k) && get(cnt, k) > 1 && get(win, k) != mname { let z = insert(acc, k, cx_mangle(mname, k))  0 } else { 0 }
+        cx_loses_of(mname, ks, j + 1, win, cnt, acc)
+    } else { acc }
+}
+fn cx_lk_names(mname: Str, loses: Dyn, ks: Dyn, j: i64, mods: Dyn, tokss: Dyn, win: Dyn, errs: Dyn, lk: Dyn) -> i64 {
+    if j < len(ks) {
+        let k = get(ks, j)
+        let mangled = get(loses, k)
+        insert(lk, "${mname}:${k}", mangled)
+        let u = if has(win, mangled) {
+            let other = get(win, mangled)
+            let oi = cx_mod_idx(mods, 0, other)
+            let otoks = get(tokss, oi)
+            let z = push(errs, res_pos(other, res_ty_tok(otoks, 0, len(otoks), "id:fn", mangled), cx_msg_reserved(other, mname, k, mangled)))
+            0
+        } else { 0 }
+        cx_lk_names(mname, loses, ks, j + 1, mods, tokss, win, errs, lk)
+    } else { 0 }
+}
+fn cx_losers(mods: Dyn, mdefs: Dyn, tokss: Dyn, win: Dyn, cnt: Dyn, i: i64, errs: Dyn, lk: Dyn) -> i64 {
+    if i < len(mods) {
+        let mname = get(get(mods, i), 0)
+        let loses = cx_loses_of(mname, keys(get(mdefs, i)), 0, win, cnt, dict())
+        cx_lk_names(mname, loses, keys(loses), 0, mods, tokss, win, errs, lk)
+        cx_losers(mods, mdefs, tokss, win, cnt, i + 1, errs, lk)
+    } else { 0 }
+}
+fn cx_mod_srcs(mods: Dyn, tokss: Dyn, mdefs: Dyn, win: Dyn, cnt: Dyn, lk: Dyn, i: i64, errs: Dyn, acc: Dyn) -> Dyn {
+    if i < len(mods) {
+        let mname = get(get(mods, i), 0)
+        let src = get(get(mods, i), 1)
+        let toks = get(tokss, i)
+        let n = len(toks)
+        let names = cx_loses_of(mname, keys(get(mdefs, i)), 0, win, cnt, dict())
+        let aliases = res_alias_map(toks, 0, n, dict())
+        let usemap = res_usemap(toks, 0, n, dict())
+        let out = list()
+        cx_defsplices(toks, 0, n, names, out)
+        cx_qualsplices(toks, 0, n, aliases, usemap, lk, out)
+        cx_istr_errs(mname, toks, 0, n, aliases, usemap, lk, errs)
+        let u = if len(keys(names)) > 0 {
+            let ft = parse_unit(src)
+            let ctx = push(push(push(push(push(push(list(), toks), names), out), errs), dict()), mname)
+            cx_rows(ft, keys(ft), 0, ctx)
+        } else { 0 }
+        let ns = if len(out) == 0 { src } else { cx_apply(src, lex_pos(src), cx_sort(out, 0, list()), 0, 0, "") }
+        cx_mod_srcs(mods, tokss, mdefs, win, cnt, lk, i + 1, errs, push(acc, ns))
+    } else { acc }
+}
+fn cx_plan_go(mods: Dyn, tokss: Dyn, mdefs: Dyn, win: Dyn, cnt: Dyn) -> Dyn {
+    let errs = list()
+    let lk = dict()
+    cx_losers(mods, mdefs, tokss, win, cnt, 0, errs, lk)
+    let srcs = cx_mod_srcs(mods, tokss, mdefs, win, cnt, lk, 0, errs, list())
+    push(push(list(), if len(errs) > 0 { get(errs, 0) } else { "" }), srcs)
+}
+// the ADR-0064 dialect gate, over pre-lexed token lists: coexistence applies to MODULE-dialect
+// units only (a pathy `use`, an alias, or a visible `m::name` chain) — flat units keep their
+// exact last-wins bytes ("flat units resolve as today"). An istr-hole chain is one opaque
+// token here, exactly as it is to the flat parse.
+fn cx_chainy(toks: Dyn, i: i64, n: i64) -> Bool {
+    if i + 3 < n {
+        if is_id_tok(get(toks, i)) && get(toks, i + 1) == "punct::" && get(toks, i + 2) == "punct::" && is_id_tok(get(toks, i + 3)) { true }
+        else { cx_chainy(toks, i + 1, n) }
+    } else { false }
+}
+fn cx_dialect(tokss: Dyn, i: i64) -> Bool {
+    if i < len(tokss) {
+        let toks = get(tokss, i)
+        if res_use_pathy(toks, 0, len(toks)) == 1 { true }
+        else if cx_chainy(toks, 0, len(toks)) { true }
+        else { cx_dialect(tokss, i + 1) }
+    } else { false }
+}
+fn cx_plan(mods: Dyn) -> Dyn {
+    if len(mods) < 2 { push(push(list(), ""), cx_pairs_src(mods, 0, list())) }
+    else {
+        let tokss = cx_toks(mods, 0, list())
+        if cx_dialect(tokss, 0) {
+            let mdefs = cx_mdefs(tokss, 0, list())
+            let win = dict()
+            let cnt = dict()
+            cx_wincount(mods, mdefs, 0, win, cnt)
+            if cx_any_coll(cnt, keys(cnt), 0) { cx_plan_go(mods, tokss, mdefs, win, cnt) }
+            else { push(push(list(), ""), cx_pairs_src(mods, 0, list())) }
+        } else { push(push(list(), ""), cx_pairs_src(mods, 0, list())) }
+    }
+}
+
+// the resolved unit SOURCE — each module's (possibly rewritten) src + "\n", dep order, the
+// dep_sources layout byte for byte. llvm.ax::unit_src assembles every consumer through this.
+pub fn cx_src(mods: Dyn) -> Str { cx_cat(get(cx_plan(mods), 1), 0, "") }
+fn cx_cat(srcs: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(srcs) { cx_cat(srcs, i + 1, "${acc}${get(srcs, i)}\n") } else { acc }
+}
+// the rewritten [name, src] pairs — the byte layout dg_pos_locate maps assembled-unit
+// offsets against (it must agree with cx_src's concat, module by module).
+pub fn cx_mods(mods: Dyn) -> Dyn {
+    let srcs = get(cx_plan(mods), 1)
+    cx_zip(mods, srcs, 0, list())
+}
+fn cx_zip(mods: Dyn, srcs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(mods) { cx_zip(mods, srcs, i + 1, push(acc, push(push(list(), get(get(mods, i), 0)), get(srcs, i)))) } else { acc }
+}
+
 // the resolution verdict over a unit's modules (`mods` = [name, src] pairs, dep_modules_of
 // order): "" = clean, else the first diagnostic. Flat units are always clean here.
 pub fn resolve_err(mods: Dyn) -> Str {
@@ -430,6 +847,11 @@ pub fn resolve_err(mods: Dyn) -> Str {
         let infos = vis_infos(mods, 0, list())
         let ty = res_ty_mods(mods, infos, 0, dict())
         if len(ty) > 0 { ty }
-        else { res_mod_i(mods, 0, infos, res_pubmap(infos, 0, dict()), res_declmap(infos, 0, dict()), res_winmap(infos, 0, dict())) }
+        else {
+            let e = res_mod_i(mods, 0, infos, res_pubmap(infos, 0, dict()), res_declmap(infos, 0, dict()), res_winmap(infos, 0, dict()))
+            // the coexistence plan's own refusals (ADR-0122 slice 2): interpolation-hole refs
+            // meaning a loser, and user defs matching a reserved mangle the unit introduces.
+            if len(e) > 0 { e } else { get(cx_plan(mods), 0) }
+        }
     } else { "" }
 }
