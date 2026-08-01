@@ -7,6 +7,10 @@
   (intent + pathway), sibling to CONTEXT.md (vocabulary) and ARCHITECTURE.md (implementation); it
   points AT the ADRs/beads rather than deciding anything itself. Additions by other authors should
   carry their own provenance line in the same form (author · ISO-8601 datetime · context).
+
+  fable-5 · 2026-08-01 · context: §3 re-mapped and §4 arc statuses refreshed against ADR-0089–0124
+  (row typing, native verify, the Rust deletion, the DX/ergonomics wave, the C-floor retirement);
+  §5 tense updated — the row fork resolved as this section predicted. §1–§2 untouched.
 -->
 
 # VISION — the core intent and the pathway to realize it
@@ -62,21 +66,42 @@ These are load-bearing. A design that violates one has failed the thesis, howeve
    self-host fixpoint (ADR-0033/0036) is not a stunt — it is the proof that the tool and the thing
    are one.
 
-## 3. Where we stand (honest map — 2026-07-12)
+## 3. Where we stand (honest map — 2026-08-01)
 
-**The spine is built.** The gradient runs end-to-end (interpreter → bytecode VM → JIT/LLVM native,
-bidirectional — ADR-0019/0029); it self-hosts to a byte-for-byte fixpoint with **no Rust needed to
-build** (ADR-0036) and **no C in the effect floor** (the substrate endgame — ADR-0068 / 0080–0086);
-the **keystone effect system both runs and type-checks** (native replay driver + interpreter gradient +
-opt-in row typing — ADR-0045/0073/0087/0088); and **the fused binder is real in the checker** — one
-walk computes `(effect-row, defect)` (ADR-0076).
+**The spine is built, and it moves itself.** The gradient runs end-to-end and is
+self-shifting: interpreter → bytecode VM → adaptive JIT → AOT native, bidirectional
+(ADR-0019/0029/0100 — the compiler *is* the JIT, profiling itself and monotonically widening
+its own compiled coverage; epic `artex-wk0` closed), with the interpreter as the permanent
+fallback wherever a shape can't lower yet (ADR-0085/0102 — the degrade *is* the gradient, not
+a failure of it). It self-hosts to a byte-for-byte fixpoint with **no Rust anywhere** — the
+crate is deleted, the seed refresh is clang-only (ADR-0098/0099, epic `artex-3p7v`) — and the
+last `.c` file has left the toolchain (ADR-0124): the lasting substrate is Artex + LLVM/clang,
+full stop. The **keystone effect system both runs and type-checks through higher-order code**:
+row inference, row polymorphism, and opt-in `performs <=` strict contracts (ADR-0089/0090/0093
+— the rh1a frontier this map once named closed within a day of naming it), gradual everywhere,
+per §5. The **fused binder is real in the checker** — one walk yields `(effect-row, ε)`
+(`ugrade.ax`, ADR-0076) — and the usage grades `lin`/`aff`/`ghost` check on ordinary
+parameters, not just continuations. **Verification is native**: `ax verify` discharges `where`
+refinements, the failure surface, and loop invariants over a Z3-free decidable floor,
+escalating to Z3 only as an external subprocess (ADR-0091/0094/0096/0099); the proof-certificate
+kernel and the model-checking tier are themselves Artex programs (`artex-s7c`, 7/10). And the
+language grew a body worth climbing with: loops and rebindable locals, records, generics with
+bounds, richer patterns, string interpolation, the `->` pipe, a row-polymorphic stdlib, modules,
+positioned diagnostics with stable codes, `ax fmt`/`ax test`, a REPL, an LSP live in an editor,
+default-on GC for the dynamic tier (ADR-0105–0123, epic `artex-jv9`).
 
-**Partial or aspirational.** Effect rows don't yet infer/compose through higher-order code (`rh1a`);
-the dependency/refinement grade isn't fused into the binder yet (the open fork:
-refinements-decidable-core vs native-dependent-bottom); quantity/linearity exists for continuations but
-not as a general resource grade; verification is three separate layers, not yet folded native as one
-gradient (`artex-s7c`); adaptive self-tiering is stubbed (ADR-0022 / `artex-wk0`); and the *reach*
-(ship/DX, wasm, concurrency, hardware) is mostly epics.
+**Partial or aspirational.** The dependency/refinement grade is still *beside* the binder, not
+*in* it — `where` obligations live in the verify walk, so "proof is one more thing a grade
+carries" is not yet literally true; that fusion is now the critical path (§4, Arc 1). Quantity
+is per-binding usage, not yet a general coeffect semiring. Multi-shot rides the replay driver;
+native delimited capture is designed, unbuilt (ADR-0087 — a performance rung, and the gate on
+real schedulers). Loop invariants don't yet survive `break`/`continue`, and termination
+variants are unbuilt. Two modules' same-named fns cannot coexist yet (ADR-0122, accepted,
+queued). Deep proofs have no native authoring surface — the external-Lean posture is being
+reversed (`artex-s7c`), not yet replaced. Concurrency is a tracer (`artex-zm9`); wasm is
+parked awaiting the rt.ll path (`artex-cu2`); hardware reach is one cost-quantale demo
+(`artex-6p8`). The coherence-ε story is real as grade arithmetic and still a research program
+as self-modeling (`artex-kig`).
 
 ## 4. The pathway — five arcs, and the critical path
 
@@ -84,49 +109,59 @@ These are not five projects. They are the same wall dissolved in five places.
 
 ### Arc 1 — Complete the one binder *(the heart; highest leverage — the critical path)*
 Fuse all four facets into the single graded binder, and make specialization read off it.
-- Effects: inference + **row polymorphism**, so effects compose through higher-order code (`rh1a`) —
-  the immediate frontier.
-- Dependency: land **refinements as a grade the binder carries**, resolving the open fork. This is
-  what makes "proof is one more thing a grade carries" literally true.
+- Effects: **done** — inference + row polymorphism shipped (ADR-0089/0090/0092/0093); effects
+  compose through higher-order code today, gradual with a strict opt-in.
+- Dependency: land **refinements as a grade the binder carries** — fold the `where` obligation
+  into the `ugrade.ax` walk so verify reads a projection of Q, resolving the open fork
+  (`artex-ubp5`). **This is now the frontier**: the one facet still outside the binder.
 - Quantity: generalize multiplicity into a real resource / coeffect grade.
 - Coherence: keep `ε` as the slack that makes totalization tractable.
 - *Payoff:* one annotation surface; evidence-passing / monomorphization specialize by reading the
   grade (ADR-0006). **Everything else is easier once the binder is whole.**
 
 ### Arc 2 — Complete the gradient *(the spectrum you climb)*
-Make tier movement automatic and cliff-free: profiler-driven adaptive tiering
-(interpret → bytecode → JIT → AOT) that the compiler *steers* (`artex-wk0`), and close the last known
-control cliff (the ADR-0087 continuation ceiling — already given a correct home by the gradient).
+Tier movement is automatic: the compiler is the JIT, profiling itself and widening its own
+compiled coverage with a cross-run cache (ADR-0100; `artex-wk0` closed — opt-in until the owner
+flips the default). What remains of this arc is the last control cliff: native
+delimited-continuation capture (ADR-0087, designed, unbuilt), which is also what real
+schedulers wait on.
 *Payoff:* the same program is a REPL at the bottom and a verified binary at the top, and it moves
 itself.
 
 ### Arc 3 — Complete the reflexive seam (`O ≃_ε [O→O]`)
-Finish retiring the Rust residue (prover drivers, oracles, IO shim, GC Rung B) and make the compiler
-**self-verify** rather than lean on the Rust differential oracle (`artex-s7c`, `artex-kig`).
+The Rust residue is fully retired (ADR-0098/0099, `artex-3p7v`) and the C floor with it
+(ADR-0124). What remains is the *positive* half: make the compiler **self-verify** rather than
+merely self-compile (`artex-s7c`, `artex-kig`) — correctness carried in-language, up to ε.
 *Payoff:* the tool/thing wall is fully gone; correctness is carried in-language, up to ε.
 
 ### Arc 4 — Verification folded native *(proof as gradient)*
+The fold is well underway — native verify, the kernel checker, the model-checking tier, and an
+NL→spec tracer are Artex (`artex-s7c`, 7/10); what remains is proof *authoring* in .ax,
+multi-prover dispatch on the VC IR, and temporal liveness.
 Fold SMT/refinement, deductive (Why3/Cameleer-style), and model-checking into one Artex layer over the
 VC IR, provers as external tools (`artex-s7c`); then extend the gradient *below* code into an
 **NL ↔ code** rung — intent as the dynamic-most pole. *Payoff:* proving is climbing, not a separate
 world.
 
 ### Arc 5 — Reach *(land it in the world)*
-Single static binary + LSP + REPL + linter (`artex-0tb`), wasm / browser (`artex-cu2`), structured
-concurrency & data-parallelism *on the effect substrate* (`artex-zm9`), portable cost model +
-accelerators (`artex-6p8`). *Payoff:* the vision is usable — and concurrency in particular is the
-proof that effects were the right keystone.
+The DX half landed (LSP, REPL, fmt, test, diagnostics, tree-sitter — `artex-0tb`, ongoing);
+wasm re-lands on the rt.ll path (`artex-cu2`); structured concurrency & data-parallelism *on
+the effect substrate* (`artex-zm9`) still carries the proof-burden that effects were the right
+keystone; portable cost model + accelerators (`artex-6p8`) has its first quantale end-to-end.
+*Payoff:* the vision is usable.
 
-**Critical path:** Arc 1. Once effects, quantities, and proofs are all "grades on one thing," Arcs 2–4
-are largely *reading* that binder in different consumers, and Arc 5 is exposure.
+**Critical path:** Arc 1's remaining facets — refinement-as-grade (`artex-ubp5`) and the
+quantity semiring (`artex-l5me`). Effects are done; once proofs and quantities are also "grades
+on one thing," Arcs 2–4 are largely *reading* that binder in different consumers, and Arc 5 is
+exposure.
 
 ## 5. The touchstone test
 
-When a design decision is hard, check it against §2.1 (**no cliffs**) first. The current row-typing
-fork is the canonical example: enforcing an undeclared helper's inferred effects onto its declared
+When a design decision is hard, check it against §2.1 (**no cliffs**) first. The row-typing
+fork was the canonical example: enforcing an undeclared helper's inferred effects onto its declared
 callers buys static soundness at the cost of a *cliff* (declare one function → retype its whole callee
 tree); the gradual reading keeps the climb continuous and pushes the last mile of soundness *up* the
 gradient (declare the helper when ready), with `ε` / runtime-`Unhandled` as the tracked slack.
-No-cliff is load-bearing, so the fork resolves gradual — with a `strict` opt-in at the top for those
-who want the wall back on purpose. Resolving local questions the way the whole language is built *is*
+No-cliff is load-bearing, so the fork resolved gradual — with a `strict` opt-in at the top for those
+who want the wall back on purpose (ADR-0089/0093, decided against this very section). Resolving local questions the way the whole language is built *is*
 the discipline that realizes Artex.
