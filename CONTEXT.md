@@ -2,9 +2,10 @@
 
 Artex is a from-scratch programming language whose identity is a single *gradient* between traditionally-opposed poles (dynamic↔typed, boxed↔unboxed, interpreted↔compiled, unverified↔proven, CPU↔exotic hardware), reached through one mechanism rather than separate modes. This glossary fixes the project's load-bearing vocabulary so every later artifact (issues, ADRs, specs, tests) uses the same words.
 
-> This file is the **language** glossary. For the **implementation** — the two compilers (the
-> Rust stage-0 seed and the self-hosted Artex compiler), the migration map, and the off-Rust
-> path — see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+> This file is the **language** glossary. For the **implementation** — the one compiler (the
+> self-hosted Artex compiler, reborn each build from the checked-in **Seed** with clang alone;
+> no Rust anywhere, ADR-0098/0099, and no C either, ADR-0124 — the substrate is Artex +
+> LLVM/clang) — see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Language
 
@@ -21,10 +22,14 @@ _Avoid_: mode, level, tier (when you mean the continuum itself)
 > before run — the compiled **Pole**). A second, long-horizon axis is the **differentiable**
 > gradient (automatic differentiation: a program → a representation of its own derivatives,
 > static à la Enzyme or traced à la JAX/Julia). Current position: interpretation ✓,
-> bytecode/VM ✓ (ADR-0029/0030, the VM itself in Artex), JIT ✓ (ADR-0022), AOT ✓ — the
-> self-hosted compiler emits LLVM IR and rebuilds itself with no Rust (ADR-0034/0036);
-> differentiability is aspirational. The substrate endgame is **full Artex over
-> LLVM-IR/MLIR only — no Rust, no C** (ADR-0068). See `bd memories compilation-spectrum-target`.
+> bytecode/VM ✓ (ADR-0029/0030, the VM itself in Artex), JIT ✓ (ADR-0100 — **the compiler
+> is the JIT**: a running program profiles itself, emits LLVM IR for hot functions
+> in-process, shells clang, and monotonically widens its own compiled coverage, with a
+> cross-run cache; opt-in via `AX_JIT`), AOT ✓ — the self-hosted compiler emits LLVM IR and
+> rebuilds itself with no Rust (ADR-0034/0036); differentiability is aspirational. The
+> substrate endgame — **full Artex over LLVM-IR/MLIR only, no Rust, no C** (ADR-0068) — is
+> realized: the last Rust left with ADR-0099, the last C with ADR-0124. See
+> `bd memories compilation-spectrum-target`.
 
 **Pole**:
 An endpoint of a gradient (e.g. fully-dynamic, fully-compiled, fully-proven).
@@ -77,6 +82,24 @@ _Avoid_: closure (a Function reference captures nothing), lambda, function point
 **Closure**:
 A function value that **captures local bindings** from its defining scope. The third face — with **Capability** and **Resumption** — of one *reified, graded, scope-tagged* behavior: **second-class by default** (scoped, non-escaping, compiled away), **first-class only by boxing** (opt-in, paid-for), its escape governed by the same grade-selected layered stack as a **Capability** (**Escape soundness**, ADR-0010). Its arrow carries a **Grade** (call-multiplicity, from the **Continuation multiplicity** semiring → once / at-most-once / many) and an **Effect row**. Uncurried (multi-argument); currying is not a surface default (ADR-0015).
 _Avoid_: lambda / anonymous function (informal surface), first-class function (ambiguous — split into Function reference vs Closure)
+
+### Iteration & the stdlib
+
+**Rebindable local**:
+`var x := e` declares a local that `x := e` may rebind; `let` stays single-assignment forever (`=` is definition, `:=` is update). Rung 0 of the state gradient (ADR-0116) — the rebinding account of loop state (a stack slot; an SSA φ); shared/aliased heap state remains ADR-0053's deferred rung.
+_Avoid_: mutable variable (heap connotation), assignment (ambiguous between `=` and `:=`)
+
+**Loop**:
+`while`/`for` as *statements*, desugared at parse to core recursion so every tier sees only the core language; full `break`/`continue` ride the abort-thread break protocol, and the lowering is **scalarized** (carrier-free φ, single-state loops) wherever a carrier provably carries one value (ADR-0116/0120).
+_Avoid_: expression loop (loops are statements), iterator (there is no iterator protocol)
+
+**Pipe**:
+`x -> f(a)`, desugaring to `f(x, a)` — the pipeline spelling over the subject-first stdlib; pure parse-time sugar. Chosen over `|>` (keyboard-hostile) and UFCS (the `Dyn`-receiver ambiguity) — ADR-0118.
+_Avoid_: `|>`, method call / UFCS
+
+**Stdlib**:
+`std/list.ax` / `std/dict.ax` / `std/str.ax` — written in Artex, source-shipped, subject-first (`map(xs, f)`), with row-polymorphic higher-order fns (`fn map[E](xs: Dyn, f: (Dyn) -> Dyn performs E) -> Dyn performs E`) so a raising lambda instantiates the **Effect row** per call site (ADR-0117). Naming: `dict` is the structure, `map` is the operation.
+_Avoid_: prelude, builtins
 
 ### Effects
 
@@ -145,7 +168,7 @@ A value permitted to appear in a type from a restricted decidable domain (e.g. a
 _Avoid_: type parameter, type-level value (too broad)
 
 **Proof tier**:
-The pure, non-gradual, *external* dependent-proof layer (Lean) reached by **Promotion**, where deep obligations SMT can't discharge are proved. Kept separate from the **Core**'s gradual sort because a gradual dependent theory is logically unsound as a proof assistant (error/unknown terms would prove anything).
+The pure, non-gradual proof layer reached by **Promotion**, where obligations the decidable floor can't discharge are proved. Now *native*, not external Lean (epic `artex-s7c` reversed ADR-0001/0046's external posture): the L1 Fourier–Motzkin decidable floor (`lia.ax`, Z3-free), Z3 as an external *subprocess* with the driver in Artex (`smt.ax`, ADR-0099 step 3), the self-hosted **Kernel checker** (`proofck.ax`), and the **Model-checking tier**; proof *authoring* in `.ax` is open work (`artex-s7c.3`). Kept separate from the **Core**'s gradual sort because a gradual dependent theory is logically unsound as a proof assistant (error/unknown terms would prove anything).
 _Avoid_: dependent core, Layer 2 (informal only)
 
 **Promotion**:
@@ -182,6 +205,26 @@ _Avoid_: macros (one rung, not the ladder), plugins
 The concurrency Effect (ADR-0060): `spawn`/`join` are ordinary **Operation**s and the scheduler is an ordinary **Handler**, so there is *no async color* — a spawning function's concurrency requirement is just its **Effect row**. Shipped surface: the deterministic-eager tracer (`examples/fibers.ax`, all tiers). The full design — parked schedulers, `yield`, the `nursery` scope as a non-poppable Handler frame, **Interruption** unwinding — waits on first-class storable **Resumption**s (the multi-shot reification rung, ADR-0045).
 _Avoid_: async/await (the coloring Artex refuses), thread (an implementation a scheduler Handler may or may not use)
 
+**`ax fmt`**:
+The zero-config formatter — a line-preserving, source-byte normalizer in the gofmt posture: zero options, shipped pre-1.0, `ax fmt [--check] <file|dir>` (ADR-0114).
+_Avoid_: pretty-printer (v1 preserves lines), style option (there are none)
+
+**Diagnostic code**:
+The stable `error[AXnnnn]` code every diagnostic carries, with op-site positions and the machine stream `ax check --json` (ADR-0115) — the surface editors and the **LSP** consume.
+_Avoid_: error number (informal)
+
+**LSP**:
+`axc lsp` — the diagnostics-only v1 language server, child-per-check on change, publishing ADR-0115's codes and positions into editors (ADR-0123). Hover/go-to-def and the VS Code extension are later riders on this skeleton.
+_Avoid_: IDE plugin (the server is editor-agnostic)
+
+**GC**:
+The conservative mark-sweep collector — **default-on wherever the interpreter runs** (the dynamic tier), opt-in (`AX_GC=1`) for pure AOT-native builds (ADR-0119); O(1) header back-pointers and an adaptive threshold (ADR-0121); itself written in Artex (`gc.ax`, ADR-0124).
+_Avoid_: "the runtime frees nothing" (pre-0119 stance; now tier-dependent)
+
+**Lib-unit pragma**:
+`ax:lib-unit` in a unit's header comment marks a library unit whose real build path is the lib-mode pipeline (no entry point; externs resolve at link) — `check` mirrors the lib-mode gate so `rt.ax`/`gc.ax` check clean (artex-hzbn, ADR-0124 follow-up).
+_Avoid_: attribute (it is a comment pragma, not surface syntax)
+
 ## Relationships
 
 - A **Gradient** runs between two **Pole**s; a program occupies points along it.
@@ -208,7 +251,10 @@ _Avoid_: async/await (the coloring Artex refuses), thread (an implementation a s
 > — the **systems layer** (0050/0053), the **Unit**/**unit root** (0064 Rung 1), the
 > **Seed**/**Fixpoint** chain (0036/0064), the **kernel checker** (0054), the
 > **model-checking tier** (0055), the **hackability ladder** (0063/0065), and the **Fiber**
-> surface (0060, tracer only). Still ADR-only until their mechanism ships:
+> surface (0060, tracer only) — plus the shipped 0114–0124 wave: loops and rebindable
+> locals (0116/0120), the **Pipe** (0118), the **Stdlib** (0117), `ax fmt` (0114),
+> **Diagnostic code**s (0115), the **LSP** (0123), tier-scoped **GC** (0119/0121), and the
+> **lib-unit pragma** (0124). Still ADR-only until their mechanism ships:
 > **gospel-style specs** (0056), the **NL→code gradient** (0057), the full nursery/
 > Interruption design (0060), owned-memory's safe layer (0053), and the **substrate
 > endgame** (0068, a direction not a mechanism). Fold each in as it crystallises.
@@ -217,7 +263,7 @@ _Avoid_: async/await (the coloring Artex refuses), thread (an implementation a s
 
 - "tier" / "level" / "mode" were all being used for points on the continuum — canonical: the continuum is a **Gradient**, its endpoints are **Pole**s. Reserve "tier" for informal talk about verification strength only.
 - "defect" vs "error" — **Defect** is the specific coherence-ε quantity, not a runtime error or an ML loss; keep them distinct.
-- core-type-system naming — RESOLVED: the decidable bottom is the **Core** (indexed + refinement); full dependency is the external **Proof tier** reached by **Promotion**, not part of the Core. See ADR-0001.
+- core-type-system naming — RESOLVED: the decidable bottom is the **Core** (indexed + refinement); full dependency is the **Proof tier** reached by **Promotion** (native since epic `artex-s7c`), not part of the Core. See ADR-0001.
 - **Cast** vs **Promotion** — a **Cast** mediates *values* at a **Boundary** between gradient points; **Promotion** escalates a *proof obligation* from the Core to the Proof tier. Different mechanisms; don't conflate.
 - **V-parameterization (functors vs typeclasses) — RESOLVED:** first-class structures + scoped implicit resolution drawn from the **Effect row**, *not* global-coherence typeclasses (which would forbid coexisting per-hardware cost quantales over one type). The implicit surface desugars into explicit functor application; `using V; …` is always reachable. See ADR-0005.
 - **"defect" collision (Effect-TS) — RESOLVED:** Effect-TS/ZIO use "defect"/"Die" for an *unrecoverable* error; Artex's **Defect** is the coherence-ε quantity. Artex names the unrecoverable notion **Panic** (ADR-0004), keeping `Defect` for the coherence quantity. Artex's error taxonomy: **Failure** (recoverable, in row) / **Panic** (unrecoverable, out of row) / **Interruption** (concurrency).
