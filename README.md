@@ -7,7 +7,7 @@ verified native binary at the other; you move along the gradient by adding annot
 never by rewriting. Algebraic effects are the keystone: recoverable errors, capabilities,
 and ordinary effects travel in a single effect row on a function's type, given meaning by
 handlers. The compiler is written in Artex itself and rebuilds from a checked-in LLVM IR
-seed using clang alone — no Rust, no cargo, no other compiler in the loop.
+seed using clang alone — no Rust, no C runtime, no cargo, no other compiler in the loop.
 
 ## A taste
 
