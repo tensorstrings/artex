@@ -34,13 +34,12 @@ in `scripts/rebuild-native.sh` — keep all three in lockstep until ADR-0064):
 
 | file | role |
 |------|------|
-| `rt.ax`     | **the value model in Artex** (ADR-0050/artex-9j2) — emitted as `rt.ll`, linked into every binary |
-| `runtime_min.c` | the C floor actually linked: OS/alloc/IO shim + raw-ABI `str_make` + boxed floats + the effect runtime (all `AX_*_PORTED` guards set) |
-| `runtime.c` | the full C runtime, kept **as the differential-test oracle** for `rt.ax` — never linked by `axc` |
-| `gc.c`      | the ADR-0067 mark-sweep core (explicit roots, interposed allocator) — **GC build only**, never in the default link; transitional per ADR-0068 |
+| `rt.ax`     | **the value model in Artex** (ADR-0050/artex-9j2) — emitted as `rt.ll` (`axc emit-lib`): the value model, the strtod bridge, and the weak non-GC floor; linked into every binary |
+| `gc.ax`     | **the ADR-0067 collector in Artex** (ADR-0124) — emitted as `gc.ll` (`axc emit-gc`): registry glue, adaptive threshold, snapshot, conservative scan + the hand-IR interposed allocator floor; linked into GC-tier binaries |
 
-Per ADR-0068 the C floor is transitional: each residue piece has an exit path to
-Artex/LLVM-IR (see the "Retire the C floor" epic).
+The C floor is **retired** (ADR-0068 realized by ADR-0124, epic `artex-puxf`): every link is
+emitted IR; `extern` decls against libc/OS symbols remain — linking, not source. The former
+`runtime.c`/`runtime_min.c`/`gc.c` live in git history.
 
 ## History (pre-unit self-hosting rungs — standalone, each with its own `main`)
 

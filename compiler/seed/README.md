@@ -3,18 +3,18 @@
 Two gzipped **LLVM IR** seeds let `axc` be built **without the Rust host** — the role `rustc`'s
 prebuilt beta compiler plays:
 
-- **`axc.ll.gz`** — the Artex compiler's own IR (from `ax emit-self` over `selfhost/*.ax`).
-- **`rt.ll.gz`** — the Artex **value model** as a C-ABI library (from `ax emit-lib selfhost/rt.ax`,
-  artex-9j2.5). Since the value model now lives in Artex (`rt.ax`), not C, a built binary links
-  `rt.ll` + the floor-only `selfhost/runtime_min.c` (which is `runtime.c` with the C value model
-  compiled out). `runtime.c` itself is kept as the differential-test oracle.
+- **`axc.ll.gz`** — the Artex compiler's own IR (from `axc emit` over `selfhost/*.ax`).
+- **`rt.ll.gz`** — the Artex **runtime** as a C-ABI library (from `axc emit-lib selfhost/rt.ax`,
+  artex-9j2.5): the value model + the weak non-GC floor (ADR-0124). The whole runtime lives in
+  Artex now — a built binary links only emitted IR (`rt.ll`, plus `gc.ll` from `selfhost/gc.ax`
+  for a GC link; the collector needs no seed — the chain re-emits it at stage C2b).
 
 `scripts/rebuild-native.sh` uses only **clang + these seeds + the current `selfhost/*.ax` source**
 to rebuild `axc`:
 
 ```
-clang seed.ll + rt.ll + runtime_min.c -> axc_seed
-  ->(emit compiler + re-emit rt.ax)->  gen1 -> gen2 -> axc     [no Rust, no cargo]
+clang seed.ll + rt.ll -> axc_seed
+  ->(emit compiler + re-emit rt.ax + gc.ax)->  gen1 -> gen2 -> axc     [no Rust, no cargo, no C]
 ```
 
 The seeds may be **stale** — they only have to *run* `axc_seed`, which then re-emits both the

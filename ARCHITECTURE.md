@@ -29,7 +29,7 @@ One unit split into modules (`artex-9iz.2`), wired by `use`, sharing one flat na
 | `acir.ax` | refinement → ACX-IR circuit lowering + the GF(p) flatten/range gadgets (ADR-0101 era) |
 | `artex.ax` | the entry: `use` list, self-hosted module resolution, drivers, `main` |
 | `rt.ax` | **the value model in Artex** (ADR-0050, `artex-9j2`) — emitted as `rt.ll`, linked into every binary |
-| `runtime_min.c` | the C floor actually linked: OS/IO shim + `str_make` + floats + effect runtime (exit path: `artex-puxf`) |
+| `gc.ax` | **the collector in Artex** (ADR-0067/0124) — emitted as `gc.ll` (interposed allocator + conservative scan), linked into GC-tier binaries |
 
 **The native proving stack** (epic `artex-3p7v` — a from-scratch ZK stack, no Rust prover):
 `field.ax` (BabyBear), `poseidon.ax` (t=16 sponge, ADR-0101), `merkle.ax` (digest trees),
@@ -86,10 +86,11 @@ own beads (`artex-uok`, recursion) rather than kept as unreachable Rust.
 
 Self-hosting never reaches *zero* native dependencies: something compiled must exist first,
 and LLVM/clang is the deliberate hook into the native world. The target substrate is
-**full Artex over LLVM-IR/MLIR only — no Rust, no C** (ADR-0068). No Rust remains; the C
-floor is `runtime_min.c` (OS/alloc/IO + effect runtime), transitional with a named exit path
-(epic `artex-puxf`; the delimited-continuation design `artex-puxf.3` is done-design).
-`extern` decls against libc/OS symbols remain — that is linking, not source.
+**full Artex over LLVM-IR/MLIR only — no Rust, no C** (ADR-0068). No Rust remains, and **no C
+remains in the toolchain** (ADR-0124, epic `artex-puxf`): every link is emitted IR — the
+program module (which carries its own entry floor), `rt.ll`, and `gc.ll` for GC links.
+`extern` decls against libc/OS symbols remain — that is linking, not source. (The vendored
+tree-sitter `parser.c` is editor-side, carved out at `artex-qe47`.)
 
 ## Pointers
 
@@ -97,6 +98,7 @@ floor is `runtime_min.c` (OS/alloc/IO + effect runtime), transitional with a nam
   0033 (bootstrap fixpoint), 0034 (native via textual LLVM IR), 0036 (stage-1 native binary),
   0050 (systems layer / rt.ax), 0067 (GC-honest runtime), 0068 (substrate endgame — no Rust,
   no C), 0097/0102 (native `ax test`, interpreted → compiled tier), 0098 (the ilt3 flip),
-  0099 (deleting the crate), 0100 (native JIT), 0101 (the widened Poseidon sponge).
+  0099 (deleting the crate), 0100 (native JIT), 0101 (the widened Poseidon sponge),
+  0124 (retiring the C floor — the last `.c` leaves the toolchain).
 - **Beads:** `artex-bj6` (self-host epic, closed), `artex-3p7v` (native proving stack),
   `artex-puxf` (the C floor), `artex-xnd` (runtime-in-Artex + self-verification).
