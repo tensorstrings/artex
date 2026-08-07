@@ -1,6 +1,6 @@
 # Surface ergonomics v1 — the decision brief
 
-*A pre-ADR options document for epic `artex-v4dh`. Each open question below gets the
+*SUPERSEDED: every decision below is resolved in ADR-0128 (2026-08-07) after a 1-by-1 owner walkthrough; kept as the trade-off record. Originally: a pre-ADR options document for epic `artex-v4dh`. Each open question below gets the
 honest case for every option, not a sales pitch for one. When the owner decides, the
 decisions become an ADR and this brief is superseded. Facts come from the 2026-08-07
 research dossier (recorded on the epic bead); file:line citations are current at that
