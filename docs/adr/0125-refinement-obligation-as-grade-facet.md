@@ -4,9 +4,10 @@
      verified the merge equivalence arm-by-arm, broke the S1 differential's order contract,
      probe-proved a LIVE soundness bug both walks share (artex-d4hs, filed + sequenced), and
      ratified the two owner forks (soundness fix post-S2; site-sp blame adopted). Seventh
-     critic-shaped design of this project. Design ACCEPTED; implementation pending. -->
+     critic-shaped design of this project. Design ACCEPTED; implemented 2026-08-06 (S0–S3,
+     see the Execution note). -->
 ---
-status: accepted (implementation pending)
+status: implemented
 ---
 
 # The refinement obligation as a grade facet: one walk yields (R, ε, V)
@@ -127,3 +128,23 @@ One walk computes (R, ε, V); `fail_sites` and its re-walks no longer exist; che
 Z3-free on grade projections; `ax verify` is ~linear in fns; every differential-corpus
 verdict identical (except the three owner-ratified diagnostic re-pins, each pinned);
 fixpoint byte-for-byte throughout; suite + demos + GC smoke + tree-sitter green.
+
+## Execution note (2026-08-06, artex-ubp5)
+
+Implemented as specified, S0–S3, per-slice commits with re-blessed seeds, fixpoint
+byte-for-byte at every slice. S1's parallel-run compared [op, path] on the enumerated corpus
+plus the full suite with ZERO mismatches; it retired into `tests/adr0125_tests.ax` (14 pinned
+regressions, including the claim-demonstration test: one `body_grade` value, three
+projections). The measured O(n²) died as predicted: `ax verify` on synthetic units of
+50/100/200/400 fns went 0.30/1.00/3.50/14.6 s (the 400-fn run also segfaulted) →
+0.10/0.10/0.20/0.30 s (linear, 400 clean). The three diagnostic re-pins landed exactly as
+ratified (`@pos:` pins in the test unit); ordinary-effect row blame keeps its op-site scan —
+V never carries non-`@mz:` ops, so that scan is a position *source*, not a re-derivation
+(documented at `row_reason`). One boundary sharpened during S1: on a *notation-declared* unit
+the report tier's `parse_unit` (no reader pass) yields an EMPTY table — per-fn failure
+queries are out of domain there (the old walk segfaulted on the missing key); pinned as the
+tier divergence, with the report tier's notation blindness filed as its own bead. The `vh_*`
+twins died with the merge; `ug_h_handler`/`ug_h_effect` went pub; the path fragments
+(`vcmp_*`, `ae_*_ok`, `vpath_*`, `arm_path`, `loop_hyps`) moved to `ugrade.ax`. Post-campaign
+next: artex-d4hs on the fused walk — the pinned expected-both-blind case in the test unit is
+the seam, and `ug_crow_sites` (ugrade.ax) is where V deliberately reads the raw declared row.

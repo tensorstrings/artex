@@ -90,9 +90,11 @@ bounds, richer patterns, string interpolation, the `->` pipe, a row-polymorphic 
 positioned diagnostics with stable codes, `ax fmt`/`ax test`, a REPL, an LSP live in an editor,
 default-on GC for the dynamic tier (ADR-0105–0123, epic `artex-jv9`).
 
-**Partial or aspirational.** The dependency/refinement grade is still *beside* the binder, not
-*in* it — `where` obligations live in the verify walk, so "proof is one more thing a grade
-carries" is not yet literally true; that fusion is now the critical path (§4, Arc 1). Quantity
+**Partial or aspirational.** The refinement fusion is DONE — the failure/refinement obligation
+is the third facet of the body grade (`body_grade` yields (R, ε, V); the row check, defect
+check, and failure discharge read projections of one walk, ADR-0125) — with one ratified
+soundness residue still open: a raising fn passed *by name* through a row-polymorphic callee is
+invisible to V (`artex-d4hs`, sequenced as the next fix on the fused walk). Quantity
 is per-binding usage, not yet a general coeffect semiring. Multi-shot rides the replay driver;
 native delimited capture is designed, unbuilt (ADR-0087 — a performance rung, and the gate on
 real schedulers). Loop invariants don't yet survive `break`/`continue`, and termination
@@ -110,9 +112,10 @@ These are not five projects. They are the same wall dissolved in five places.
 Fuse all four facets into the single graded binder, and make specialization read off it.
 - Effects: **done** — inference + row polymorphism shipped (ADR-0089/0090/0092/0093); effects
   compose through higher-order code today, gradual with a strict opt-in.
-- Dependency: land **refinements as a grade the binder carries** — fold the `where` obligation
-  into the `ugrade.ax` walk so verify reads a projection of Q, resolving the open fork
-  (`artex-ubp5`). **This is now the frontier**: the one facet still outside the binder.
+- Dependency: **done** — the refinement obligation rides the binder (ADR-0125, `artex-ubp5`):
+  `body_grade` yields (R, ε, V) in one walk; the row check, failure discharge, precondition
+  check, and the verify report all read projections (verify went ~linear with the fusion). The
+  ratified `artex-d4hs` asymmetry fix is the sequenced follow-up on the fused walk.
 - Quantity: generalize multiplicity into a real resource / coeffect grade.
 - Coherence: keep `ε` as the slack that makes totalization tractable.
 - *Payoff:* one annotation surface; evidence-passing / monomorphization specialize by reading the
@@ -149,10 +152,10 @@ the effect substrate* (`artex-zm9`) still carries the proof-burden that effects 
 keystone; portable cost model + accelerators (`artex-6p8`) has its first quantale end-to-end.
 *Payoff:* the vision is usable.
 
-**Critical path:** Arc 1's remaining facets — refinement-as-grade (`artex-ubp5`) and the
-quantity semiring (`artex-l5me`). Effects are done; once proofs and quantities are also "grades
-on one thing," Arcs 2–4 are largely *reading* that binder in different consumers, and Arc 5 is
-exposure.
+**Critical path:** Arc 1's remaining facet — the quantity semiring (`artex-l5me`). Effects and
+refinements are done ("proof is one more thing a grade carries" is literally true now,
+ADR-0125); once quantities are also a grade on the one binder, Arcs 2–4 are largely *reading*
+that binder in different consumers, and Arc 5 is exposure.
 
 ## 5. The touchstone test
 
