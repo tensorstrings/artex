@@ -11,9 +11,14 @@
      The five owner forks were walked 1-by-1 on 2026-08-07; the decisions are recorded on
      bead artex-0znw. Design ACCEPTED. -->
 ---
-status: accepted (owner forks decided 2026-08-07, recorded on bead artex-0znw; slices a1–a2
-  pending — sequenced after the artex-wr0n fix currently in flight, behind the gate-holder's
-  toolchain rebuild)
+status: accepted; IMPLEMENTED 2026-08-07 — wr0n landed first as decided (98949b4); a1
+  (87b46c5): TyApp + the real type-expression reader + two-site @tp: capture + reserved-head
+  diagnostics behind a total freeze, artex-ba1f closed; a2 (3335f18): ctor inference with the
+  hard flip, field flow, first[T] headline (the ipua p9 shape dies at check for typed code),
+  pointwise unify, pattern substitution, as-cast surface, il1r teaching text — plus an
+  a1-shipped chain-channel regression caught and fixed pre-commit (sname_of_ty). 20 pins in
+  polydata_tests.ax + polydatadyn_tests.ax; dynamic-pole freeze held; fixpoint byte-for-byte
+  per slice. Rung (a) COMPLETE — quantum S4's dependency satisfied.
 ---
 
 # Polymorphic data types: TyApp over real Ty, canonical text at the boundaries
