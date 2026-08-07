@@ -42,8 +42,8 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_span, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
-use parse::{dim_gate, hz_pat_names, named_fix, nat_set, parse, parse_defs, read, skip_to_brace, skip_type}
+use ast::{ae_dt, ae_span, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use parse::{dim_gate, hz_pat_names, named_fix, nat_order, nat_set, parse, parse_defs, read, skip_to_brace, skip_type}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
 use ugrade::{ae_pred_ok, body_grade, body_row_deep, strict_walk, ug_row, ug_vfirst_sp, ug_vundis}
@@ -243,11 +243,20 @@ fn field_ty_go(fields: Dyn, fld: Str, i: i64, ftable: Dyn) -> Ty {
     } else { TyErr }   // struct has no such field
 }
 
+// is fn `k` dim-generic (a nonempty natset)? — its true arity includes the appended
+// evidence params, which a fn-ref value cannot see (ADR-0129 N3; artex-wnuk-adjacent).
+fn fn_dim_generic(k: Str, ftable: Dyn) -> Bool {
+    let rec = get(ftable, k)
+    let tps = get(rec, 7)
+    if len(tps) > 0 { len(keys(nat_set(get(rec, 4), get(rec, 5), tps))) > 0 } else { false }
+}
 // a variable: a local binding, else a top-level function used as a value (a function
 // reference — dynamic, like host `prog.function(n) => Dyn`), else unbound (an error).
+// A DIM-GENERIC fn referenced by name is refused (ADR-0129 N3): the fn-ref wrapper bakes
+// the declared arity, and evidence makes the value's true arity invisible (artex-wnuk).
 fn tc_var(x: Str, tenv: Dyn, ftable: Dyn) -> Ty {
     if has(tenv, x) { get(tenv, x) }
-    else if has(ftable, x) { TyAny } else { TyErr }
+    else if has(ftable, x) { if fn_dim_generic(x, ftable) { TyErr } else { TyAny } } else { TyErr }
 }
 
 // arithmetic `a (+|-|*|/|%) b`: both operands int-compatible -> Int; else a same-shape
@@ -369,6 +378,20 @@ fn args_ok2(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Bool { not_err(tc(a, tenv, 
 // (slot 5). Builtins / unknown names are dynamic (TyAny) — args must still be well-typed.
 fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     if is_index(f, args) { tc_index(f, get(args, 0), get(args, 1), tenv, ftable) }
+    // the two-shadow-systems fix (ADR-0129 N2): an f32-array LITERAL (parse's arrf_lit
+    // wrap) types with its SHAPE, so literal-fed calls carry dim facts. Checked BEFORE the
+    // ftable branch: post-elaboration tables carry the injected arrf prelude (typed Dyn),
+    // and the evidence pass must see the same shape the check gate saw.
+    else if streq(f, "arrf_lit") > 0 && len(args) == 1 {
+        if args_ok(args, 0, tenv, ftable) { TyArray("f32", int_to_str(lit_count(get(args, 0)))) } else { TyErr }
+    }
+    // an arrf kernel call (post-elaboration tables): its dim rides the third arg as a TERM.
+    else if (streq(f, "arrf_add") > 0 || streq(f, "arrf_mul") > 0) && len(args) == 3 {
+        if args_ok(args, 0, tenv, ftable) {
+            let d = ae_dt(get(args, 2))
+            if len(d) == 0 { TyAny } else { TyArray("f32", d) }
+        } else { TyErr }
+    }
     else if has(ftable, f) {
         let fdef = get(ftable, f)
         if len(args) == len(get(fdef, 0)) {
@@ -381,16 +404,20 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
             let nats = if len(tps) > 0 { nat_set(get(fdef, 4), get(fdef, 5), tps) } else { dict() }
             let subst = infer_args(args, get(fdef, 4), tps, nats, 0, tenv, ftable, dict())
             if has(subst, "@bad") { TyErr }
+            // EVERY nat must be inferable (ADR-0129 N3): evidence is a real i64 argument at
+            // run time, so a call that leaves a nat unbound (a Dyn arg carries no dim) has
+            // nothing to pass — refused at check, named in call_diag.
+            else if len(nat_missing(nat_order(tps, nats), subst, 0)) > 0 { TyErr }
             else if len(membership_reason(f, subst, ftable)) > 0 { TyErr } else { ret_ty(get(fdef, 5), tps, nats, subst, ftable) }
         } else { TyErr }
     }
-    // the two-shadow-systems fix (ADR-0129 N2): an f32-array LITERAL (parse's arrf_lit wrap)
-    // types with its SHAPE — the arrset inference mirrored into tc — so literal-fed calls
-    // carry dim facts and `take8([1.0, 2.0])` is caught at check.
-    else if streq(f, "arrf_lit") > 0 && len(args) == 1 {
-        if args_ok(args, 0, tenv, ftable) { TyArray("f32", int_to_str(lit_count(get(args, 0)))) } else { TyErr }
-    }
     else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+}
+// the first nat with no "@dim:" binding after inference, or "" (the N3 inferability gate).
+fn nat_missing(order: Dyn, subst: Dyn, i: i64) -> Str {
+    if i < len(order) {
+        if has(subst, concat("@dim:", get(order, i))) { nat_missing(order, subst, i + 1) } else { get(order, i) }
+    } else { "" }
 }
 // the element count of a parse-time array literal (the push chain arrf_lit wraps).
 fn lit_count(e: AE) -> i64 { match e { ACall(f, a, sp) => if streq(f, "push") > 0 { 1 + lit_count(get(a, 0)) } else { 0 }, _ => 0 } }
@@ -460,25 +487,26 @@ fn dim_fail(subst: Dyn, at: Ty, msg: Str) -> Dyn {
 // one axis: a bare callee nat BINDS (first sight) or must agree with its binding; any other
 // expected axis GROUNDS through the bindings and becomes an obligation once fully resolved.
 fn dim_axis(subst: Dyn, ax: Str, bx: Str, at: Ty, argi: i64, tenv: Dyn, nats: Dyn) -> Dyn {
-    if ax == bx { subst }
+    // the bare-nat branch comes FIRST: even a syntactically equal axis must BIND (a
+    // self-call's `N` axis meets the fn's own `N` — the evidence pass reads the binding).
+    let v = dt_bare_var(ax)
+    if len(v) > 0 && has(nats, v) {
+        let key = concat("@dim:", v)
+        if has(subst, key) {
+            let bound = get(subst, key)
+            if dim_eq_ok(bound, bx, tenv) { subst }
+            else { dim_fail(subst, at, "dim mismatch: `${v}` = ${bound} from an earlier argument, but argument ${int_to_str(argi + 1)} has dim ${bx}") }
+        } else { let u = insert(subst, key, bx)  subst }
+    }
+    else if ax == bx { subst }
     else {
-        let v = dt_bare_var(ax)
-        if len(v) > 0 && has(nats, v) {
-            let key = concat("@dim:", v)
-            if has(subst, key) {
-                let bound = get(subst, key)
-                if dim_eq_ok(bound, bx, tenv) { subst }
-                else { dim_fail(subst, at, "dim mismatch: `${v}` = ${bound} from an earlier argument, but argument ${int_to_str(argi + 1)} has dim ${bx}") }
-            } else { let u = insert(subst, key, bx)  subst }
-        } else {
-            let binds = dim_binds_view(subst)
-            let ax2 = dt_subst(ax, binds)
-            if len(ax2) == 0 { subst }
-            else if dt_mentions(ax2, nats_unbound(nats, binds)) { subst }   // an unresolved compound: v1 infers bare vars only (documented)
-            else if dim_eq_ok(ax2, bx, tenv) { subst }
-            else if dt_is_lit(ax2) && dt_is_lit(bx) { dim_fail(subst, at, "dim mismatch: argument ${int_to_str(argi + 1)} has dim ${bx}, expected ${ax2}") }
-            else { dim_fail(subst, at, "cannot prove dim equality: argument ${int_to_str(argi + 1)} has dim ${bx}, expected ${ax2} — add a `where` relating the dims") }
-        }
+        let binds = dim_binds_view(subst)
+        let ax2 = dt_subst(ax, binds)
+        if len(ax2) == 0 { subst }
+        else if dt_mentions(ax2, nats_unbound(nats, binds)) { subst }   // an unresolved compound: v1 infers bare vars only (documented)
+        else if dim_eq_ok(ax2, bx, tenv) { subst }
+        else if dt_is_lit(ax2) && dt_is_lit(bx) { dim_fail(subst, at, "dim mismatch: argument ${int_to_str(argi + 1)} has dim ${bx}, expected ${ax2}") }
+        else { dim_fail(subst, at, "cannot prove dim equality: argument ${int_to_str(argi + 1)} has dim ${bx}, expected ${ax2} — add a `where` relating the dims") }
     }
 }
 fn dim_axes(subst: Dyn, xs: Dyn, ys: Dyn, at: Ty, i: i64, argi: i64, tenv: Dyn, nats: Dyn) -> Dyn {
@@ -812,10 +840,16 @@ fn param_tenv(names: Dyn, ptypes: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Dyn {
 }
 
 // the def-checking tenv: the params, plus the fn's slot-2 `where` predicates under the
-// reserved "@hyps" key — the v1 hypotheses of the symbolic-dim VC channel (ADR-0129).
+// reserved "@hyps" key — the v1 hypotheses of the symbolic-dim VC channel (ADR-0129) —
+// plus the fn's NAT params bound TyInt (they are ordinary i64 evidence at run time, N3).
+fn nat_tenv(ks: Dyn, i: i64, tenv: Dyn) -> i64 {
+    if i < len(ks) { let u = insert(tenv, get(ks, i), TyInt)  nat_tenv(ks, i + 1, tenv) } else { 0 }
+}
 fn def_tenv(fdef: Dyn, ftable: Dyn) -> Dyn {
     let tenv = param_tenv(get(fdef, 0), get(fdef, 4), 0, dict(), ftable)
     let u = insert(tenv, "@hyps", get(fdef, 2))
+    let tps = get(fdef, 7)
+    let n = if len(tps) > 0 { nat_tenv(keys(nat_set(get(fdef, 4), get(fdef, 5), tps)), 0, tenv) } else { 0 }
     tenv
 }
 
@@ -1278,8 +1312,10 @@ fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
         let nats = if len(tps) > 0 { nat_set(get(fdef, 4), get(fdef, 5), tps) } else { dict() }
         let subst = if len(args) == len(get(fdef, 0)) { infer_args(args, get(fdef, 4), tps, nats, 0, tenv, ftable, dict()) } else { dict() }
         let mr = membership_reason(f, subst, ftable)
+        let miss = nat_missing(nat_order(tps, nats), subst, 0)
         if len(mr) > 0 { pos_at(sp, mr) }
         else if has(subst, "@dimbad") { pos_at(sp, "in call to `${f}`: ${get(subst, "@dimbad")}") }
+        else if len(miss) > 0 && !has(subst, "@bad") { pos_at(sp, "cannot infer nat `${miss}` in call to `${f}`: no argument carries its dim (a Dyn argument has no shape) — pass a shape-typed array (ADR-0129)") }
         else { pos_at(sp, "bad call to `${f}` (wrong argument count or types)") }
     }
     else { pos_at(sp, concat("unknown function `${f}`", dym_help_fn(f, ftable))) }
@@ -1358,7 +1394,9 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
         match e {
             ANum(n, sp) => "type error",
             AStr(s, sp) => "type error",
-            AVar(x, sp) => pos_at(sp, concat("unbound variable `${x}`", dym_help_var(x, tenv, ftable))),
+            AVar(x, sp) =>
+            if has(ftable, x) && !has(tenv, x) { pos_at(sp, "a dim-generic fn cannot be referenced by name: `${x}` takes appended nat-evidence arguments at run time, and a fn-ref value bakes the declared arity (ADR-0129; artex-wnuk)\nhelp: call `${x}(..)` directly, or wrap it in a lambda") }
+            else { pos_at(sp, concat("unbound variable `${x}`", dym_help_var(x, tenv, ftable))) },
             AAdd(a, b) => bin_diag(a, b, "+", tenv, ftable),
             ASub(a, b) => bin_diag(a, b, "-", tenv, ftable),
             AMul(a, b) => bin_diag(a, b, "*", tenv, ftable),
@@ -1579,6 +1617,136 @@ fn def_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
         }
     } else { "" }
 }
+// ─── EVIDENCE MATERIALIZATION (ADR-0129 N3) ───────────────────────────────────────────────
+// Nat evidence = ordinary i64 params APPENDED at elaboration (record slots 0/4/6), with
+// dim-term arguments appended at every call site (the arrf rewrite's precedent). Runs from
+// parse::elaborate / elaborate_run — between the array rewrite and the field pass — so
+// EVERY tier (eval / vm / llvm / JIT) sees the same records: tier parity by construction.
+// The JIT's ar<7 install gate and the call6 ceiling apply unchanged — an over-ceiling
+// evidence arity falls back to interpretation (documented). Recursion threads evidence as
+// an ordinary argument (a self-call's dim axes are terms over the fn's own nats, so the
+// appended args are its own evidence params). A unit with no dim-generic fn — the whole
+// selfhost unit — is untouched: ev_collect finds nothing and the pass is the identity (the
+// fixpoint anchor). Call-site binding REUSES infer_args (the N2 channel), so the evidence
+// the elaborator passes is exactly the binding the check gate proved inferable; the "0"
+// fallback below is unreachable behind that gate.
+fn ev_collect(ks: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 1) == "@" { 0 } else {
+            let rec = get(ftable, k)
+            let tps = get(rec, 7)
+            if len(tps) > 0 {
+                let nats = nat_set(get(rec, 4), get(rec, 5), tps)
+                if len(keys(nats)) > 0 { let w = insert(acc, k, push(push(list(), nat_order(tps, nats)), nats))  0 } else { 0 }
+            } else { 0 }
+        }
+        ev_collect(ks, ftable, i + 1, acc)
+    } else { acc }
+}
+fn ev_args(args2: Dyn, order: Dyn, subst: Dyn, sp: i64, i: i64) -> Dyn {
+    if i < len(order) {
+        let key = concat("@dim:", get(order, i))
+        let t = if has(subst, key) { get(subst, key) } else { "0" }   // unreachable behind the N3 inferability gate
+        ev_args(push(args2, dt_ae(t, sp)), order, subst, sp, i + 1)
+    } else { args2 }
+}
+fn ev_list(xs: Dyn, tenv: Dyn, evmap: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { ev_list(xs, tenv, evmap, ftable, i + 1, push(acc, ev_walk(get(xs, i), tenv, evmap, ftable))) } else { acc }
+}
+fn ev_arms(arms: Dyn, st: Ty, tenv: Dyn, evmap: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let benv = bind_pat(p, st, dict_copy(tenv), ftable)
+                ev_arms(arms, st, tenv, evmap, ftable, i + 1, push(acc, Arm(p, ev_list(g, benv, evmap, ftable, 0, list()), ev_walk(b, benv, evmap, ftable))))
+            }
+        }
+    } else { acc }
+}
+fn ev_walk(e: AE, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        ASub(a, b) => ASub(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AMul(a, b) => AMul(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        ADiv(a, b) => ADiv(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AMod(a, b) => AMod(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        ALt(a, b) => ALt(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AGt(a, b) => AGt(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        ALe(a, b) => ALe(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AGe(a, b) => AGe(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AEq(a, b) => AEq(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        ANe(a, b) => ANe(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AAnd(a, b) => AAnd(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AOr(a, b) => AOr(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        // the value types under the PRE-rewrite node (the inference world is pre-evidence;
+        // rewritten callee arities only exist after ev_extend).
+        ALet(x, v, b) => { let vt = tc(v, tenv, ftable)  ALet(x, ev_walk(v, tenv, evmap, ftable), ev_walk(b, insert(dict_copy(tenv), x, vt), evmap, ftable)) },
+        AIf(c, t, el) => AIf(ev_walk(c, tenv, evmap, ftable), ev_walk(t, tenv, evmap, ftable), ev_walk(el, tenv, evmap, ftable)),
+        ACall(f, args, sp) => {
+            let args2 = ev_list(args, tenv, evmap, ftable, 0, list())
+            if has(evmap, f) {
+                let info = get(evmap, f)
+                let fdef = get(ftable, f)
+                let subst = infer_args(args, get(fdef, 4), get(fdef, 7), get(info, 1), 0, tenv, ftable, dict())
+                ACall(f, ev_args(args2, get(info, 0), subst, sp, 0), sp)
+            } else { ACall(f, args2, sp) }
+        },
+        ACtor(t, args, sp) => ACtor(t, ev_list(args, tenv, evmap, ftable, 0, list()), sp),
+        AMatch(s, arms) => { let st = tc(s, tenv, ftable)  AMatch(ev_walk(s, tenv, evmap, ftable), ev_arms(arms, st, tenv, evmap, ftable, 0, list())) },
+        AField(b, f) => AField(ev_walk(b, tenv, evmap, ftable), f),
+        AWith(h, b) => AWith(h, ev_walk(b, tenv, evmap, ftable)),
+        ALam(p, b) => ALam(p, ev_walk(b, lam_params(p, 0, dict_copy(tenv)), evmap, ftable)),
+        ATry(b, m, h) => ATry(ev_walk(b, tenv, evmap, ftable), m, ev_walk(h, insert(dict_copy(tenv), get(m, 1), TyAny), evmap, ftable)),
+        AWithCap(c, h, b) => AWithCap(c, h, ev_walk(b, insert(dict_copy(tenv), c, TyAny), evmap, ftable)),
+        APerform(cx, o, ar) => APerform(ev_walk(cx, tenv, evmap, ftable), o, ev_list(ar, tenv, evmap, ftable, 0, list())),
+        _ => e,
+    }
+}
+fn ev_set_body(rec: Dyn, body: AE) -> Dyn {
+    push(push(push(push(push(push(push(push(push(list(), get(rec, 0)), body), get(rec, 2)), get(rec, 3)), get(rec, 4)), get(rec, 5)), get(rec, 6)), get(rec, 7)), get(rec, 8))
+}
+fn ev_defs(ks: Dyn, ftable: Dyn, evmap: Dyn, i: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 3) == "@h:" {
+            // a handler clause row [binders, body]: binders are dynamic.
+            let row = get(ftable, k)
+            let w = insert(ftable, k, push(push(list(), get(row, 0)), ev_walk(get(row, 1), lam_params(get(row, 0), 0, dict()), evmap, ftable)))
+            0
+        } else if substr(k, 0, 1) == "@" { 0 } else {
+            let rec = get(ftable, k)
+            let w = insert(ftable, k, ev_set_body(rec, ev_walk(get(rec, 1), def_tenv(rec, ftable), evmap, ftable)))
+            0
+        }
+        ev_defs(ks, ftable, evmap, i + 1)
+    } else { 0 }
+}
+fn ev_copy(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { ev_copy(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn ev_strs(k: i64, s: Str, acc: Dyn) -> Dyn { if k > 0 { ev_strs(k - 1, s, push(acc, s)) } else { acc } }
+fn ev_ungraded(k: i64, acc: Dyn) -> Dyn { if k > 0 { ev_ungraded(k - 1, push(acc, list())) } else { acc } }
+fn ev_extend(ks: Dyn, ftable: Dyn, evmap: Dyn, i: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let rec = get(ftable, k)
+        let order = get(get(evmap, k), 0)
+        let names2 = ev_copy(order, 0, ev_copy(get(rec, 0), 0, list()))
+        let ptypes2 = ev_strs(len(order), "i64", ev_copy(get(rec, 4), 0, list()))
+        let grades2 = ev_ungraded(len(order), ev_copy(get(rec, 6), 0, list()))
+        insert(ftable, k, push(push(push(push(push(push(push(push(push(list(), names2), get(rec, 1)), get(rec, 2)), get(rec, 3)), ptypes2), get(rec, 5)), grades2), get(rec, 7)), get(rec, 8)))
+        ev_extend(ks, ftable, evmap, i + 1)
+    } else { 0 }
+}
+pub fn elaborate_evidence(ftable: Dyn) -> Dyn {
+    let evmap = ev_collect(keys(ftable), ftable, 0, dict())
+    if len(keys(evmap)) == 0 { ftable }
+    else {
+        ev_defs(keys(ftable), ftable, evmap, 0)
+        ev_extend(keys(evmap), ftable, evmap, 0)
+        ftable
+    }
+}
+
 // tc_ok's message-returning twin: "" if well-typed, else "in `fn`: <reason>".
 pub fn tc_err(src: Str) -> Str {
     let toks = read(lex(src))

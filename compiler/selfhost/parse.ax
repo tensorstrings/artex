@@ -13,7 +13,8 @@
 // is never counted. (Finer parse errors — missing `=>`, bad params — remain future work.)
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{interp_hole_end, lex, scan_string}
-use ast::{ae_dt, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_render, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
+use typeck::{elaborate_evidence}
+use ast::{ae_dt, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
 
 // each open delimiter's TOKEN INDEX rides a parallel string stack `istk` (8-digit zero-padded
 // entries — a string is the only stack we have, ADR-0111), so `unclosed delimiter` can point
@@ -1553,14 +1554,29 @@ pub fn nat_fix(e: AE, nats: Dyn) -> AE {
 // the [8] diagnostic anchor (ADR-0113); grade.ax reads [0]/[1]/[6]. Every slot is ADDITIVE, so
 // the emitted bytecode — and the bootstrap fixpoint — are unchanged. `tp` bundles
 // [type-params, name-token-index] (parse_def keeps its arity).
+// the ORDERED nat list: the slot-7 header order filtered to the natset (the deterministic
+// evidence-param order every tier and every call site shares, ADR-0129 N3).
+pub fn nat_order(tps: Dyn, nats: Dyn) -> Dyn { nat_order_go(tps, 0, nats, list()) }
+fn nat_order_go(tps: Dyn, i: i64, nats: Dyn, acc: Dyn) -> Dyn {
+    if i < len(tps) {
+        if has(nats, get(tps, i)) { nat_order_go(tps, i + 1, nats, push(acc, get(tps, i))) }
+        else { nat_order_go(tps, i + 1, nats, acc) }
+    } else { acc }
+}
+
 fn finish_def(ftable: Dyn, name: Str, names: Dyn, body: AE, prefs: Dyn, rref: Dyn, sig: Dyn, tp: Dyn, k: i64) -> i64 {
+    // the NAT normalization (ADR-0129): a dim-generic fn's body and refinement predicates
+    // read its nat params as VARIABLES, not nullary ctors — applied BEFORE the hoist so a
+    // loop over N captures AVar(N) as a free local and threads it as an ordinary helper
+    // param (evidence rides loops for free). The hoist's scope includes the nats (they
+    // become real params at elaboration, ADR-0129 N3). Empty natset (no symbolic dims —
+    // the whole selfhost unit) passes everything through untouched — fixpoint-neutral.
+    let nats = nat_set(get(sig, 0), get(sig, 1), get(tp, 0))
+    let body1 = if len(keys(nats)) > 0 { nat_fix(body, nats) } else { body }
+    let hscope = if len(keys(nats)) > 0 { hz_cat(hz_cat(list(), names, 0), nat_order(get(tp, 0), nats), 0) } else { names }
     // the ITERATION HOIST (ADR-0116) rewrites var/:=/loop markers before the record lands;
     // marker-free bodies (the whole selfhost unit) pass through untouched — fixpoint-neutral.
-    let body2 = hoist_body(name, names, body, ftable)
-    // the NAT normalization (ADR-0129): a dim-generic fn's refinement predicates read its
-    // nat params as VARIABLES, not nullary ctors. Empty natset (no symbolic dims — the
-    // whole selfhost unit) passes both slots through untouched — fixpoint-neutral.
-    let nats = nat_set(get(sig, 0), get(sig, 1), get(tp, 0))
+    let body2 = hoist_body(name, hscope, body1, ftable)
     let prefs2 = if len(keys(nats)) > 0 { nat_fix_list(prefs, nats, 0, list()) } else { prefs }
     let rref2 = if len(keys(nats)) > 0 { nat_fix_list(rref, nats, 0, list()) } else { rref }
     let rec = push(push(push(push(push(push(push(push(push(list(), names), body2), prefs2), rref2), get(sig, 0)), get(sig, 1)), get(sig, 2)), get(tp, 0)), get(tp, 1))
@@ -2348,18 +2364,46 @@ fn f32_ty_str(n: i64) -> Str { concat("Array:f32:", int_to_str(n)) }
 // TERM string since ADR-0129 ("1024", or "N" / "2*N" on a dim-generic param).
 fn f32_dims(t: Str) -> Str { if len(t) > 10 { substr(t, 10, len(t) - 10) } else { "0" } }
 fn f32_lit_count(e: AE) -> i64 { match e { ACall(f, a, sp) => if f == "push" { 1 + f32_lit_count(get(a, 0)) } else { 0 }, _ => 0 } }
-fn f32_call_ty(f: Str, a: Dyn, ftable: Dyn) -> Str {
+// a SYMBOLIC-dim declared return ("Array:f32:N") re-grounds in the CALLER's vocabulary
+// (ADR-0129 N3): bind each bare-nat param axis from the argument's own f32 type, then
+// substitute into the return dims; unresolved -> "" (the value goes untracked — the check
+// gate has already required inferability, so this is the rw mirror of typeck's ret_arr).
+fn f32_ret_bind(ptypes: Dyn, a: Dyn, i: i64, arrset: Dyn, ftable: Dyn, binds: Dyn) -> Dyn {
+    if i < len(ptypes) && i < len(a) {
+        let pn = get(ptypes, i)
+        let u = if substr(pn, 0, 6) == "Array:" {
+            let v = dt_bare_var(f32_dims(pn))
+            if len(v) > 0 && !has(binds, v) {
+                let at = f32_ty_of(get(a, i), arrset, ftable)
+                if len(at) > 0 { insert(binds, v, f32_dims(at)) } else { 0 }
+            } else { 0 }
+        } else { 0 }
+        f32_ret_bind(ptypes, a, i + 1, arrset, ftable, binds)
+    } else { binds }
+}
+fn f32_call_ty(f: Str, a: Dyn, arrset: Dyn, ftable: Dyn) -> Str {
     // an arrf result's dim rides its third arg as an AE TERM (ADR-0129 — was a baked ANum);
     // re-encode it canonically so nested elementwise self-describes symbolic dims too.
     if f == "arrf_add" || f == "arrf_mul" { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
     else if f == "arrf_lit" { f32_ty_str(f32_lit_count(get(a, 0))) }
-    else if has(ftable, f) { let rt = get(get(ftable, f), 5)  if substr(rt, 0, 10) == "Array:f32:" { rt } else { "" } }
+    else if has(ftable, f) {
+        let rec = get(ftable, f)
+        let rt = get(rec, 5)
+        if substr(rt, 0, 10) == "Array:f32:" {
+            if dt_is_lit(f32_dims(rt)) { rt }
+            else {
+                let binds = f32_ret_bind(get(rec, 4), a, 0, arrset, ftable, dict())
+                let d = dt_subst(f32_dims(rt), binds)
+                if len(d) == 0 { "" } else if dt_is_lit(d) || !dt_mentions(d, dgt_set(get(rec, 7), 0, dict())) { concat("Array:f32:", d) } else { "" }
+            }
+        } else { "" }
+    }
     else { "" }
 }
 fn f32_ty_of(e: AE, arrset: Dyn, ftable: Dyn) -> Str {
     match e {
         AVar(x, sp) => if arrset_is_f32(x, arrset) { get(arrset, x) } else { "" },
-        ACall(f, a, sp) => f32_call_ty(f, a, ftable),
+        ACall(f, a, sp) => f32_call_ty(f, a, arrset, ftable),
         _ => "",
     }
 }
@@ -2647,6 +2691,7 @@ pub fn apply_rules(ftable: Dyn, rules: Dyn) -> Dyn { mac_defs(keys(ftable), ftab
 pub fn elaborate(ftable: Dyn, rules: Dyn) -> Dyn {
     let f0 = if len(rules) > 0 { apply_rules(ftable, rules) } else { ftable }
     elaborate_arrays(ftable)
+    let fe = elaborate_evidence(ftable)   // ADR-0129 N3: nat evidence (identity when no dim-generic fn)
     let f2 = if uses_rat(ftable) { inject_rat_prelude(ftable) } else { ftable }   // artex-seh1
     elaborate_fields(ftable)
 }
@@ -2657,6 +2702,7 @@ pub fn elaborate(ftable: Dyn, rules: Dyn) -> Dyn {
 pub fn elaborate_run(ftable: Dyn, rules: Dyn) -> Dyn {
     let f0 = if len(rules) > 0 { apply_rules(ftable, rules) } else { ftable }
     elaborate_arrays(ftable)
+    elaborate_evidence(ftable)   // ADR-0129 N3: the interpreter tier sees the same records (tier parity)
 }
 
 // ─── extension LEGIBILITY (ADR-0063 / artex-4xc.9): the auditable ledger of active hacks ───────────
@@ -3066,7 +3112,9 @@ fn dims_at(toks: Dyn, i: i64, n: i64, acc: Str) -> Str {
 // ADR-0035/0039) as "Field:<p>" so verify.ax can inject its 0<=x<p range (artex-6eq.1); any
 // other type yields its bare head name (the types typeck already understands).
 fn type_name_at(toks: Dyn, h: i64, n: i64) -> Str {
-    if h + 5 < n && name_of(get(toks, h)) == "Array" && get(toks, h + 1) == "punct:[" {
+    if h + 5 < n && (name_of(get(toks, h)) == "Array" || name_of(get(toks, h)) == "Vec") && get(toks, h + 1) == "punct:[" {
+        // `Vec[T, N]` is a surface ALIAS of the Array machinery (ADR-0129 N3): same raw
+        // f32-buffer floor, same encoding — vec.ax's N-typed signatures spell it.
         "Array:${name_of(get(toks, h + 2))}:${dims_at(toks, h + 4, n, "")}"
     } else if h + 3 < n && name_of(get(toks, h)) == "Field" && get(toks, h + 1) == "punct:[" {
         concat("Field:", int_to_str(int_value(get(toks, h + 2))))
@@ -3128,7 +3176,7 @@ fn dgt_walk(toks: Dyn, i: i64, n: i64, hdr: Dyn, dimuse: Dyn, typeuse: Dyn, insi
             dgt_walk(toks, i + 1, n, dict(), dict(), dict(), 0)
         }
         else if insig == 1 && t == "punct:{" { dgt_walk(toks, i + 1, n, hdr, dimuse, typeuse, 0) }
-        else if is_id_tok(t) && i + 1 < n && get(toks, i + 1) == "punct:[" && name_of(t) == "Array" {
+        else if is_id_tok(t) && i + 1 < n && get(toks, i + 1) == "punct:[" && (name_of(t) == "Array" || name_of(t) == "Vec") {
             let d = dgt_arr(toks, i, n, hdr, dimuse, typeuse)
             if len(d) > 0 { d } else { dgt_walk(toks, i + 4, n, hdr, dimuse, typeuse, insig) }
         }
