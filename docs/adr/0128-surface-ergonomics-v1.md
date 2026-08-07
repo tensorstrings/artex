@@ -7,7 +7,7 @@
      deferred to their own ADR, which must cite and scope ADR-0118's UFCS rejection.
      Design ACCEPTED. This ADR supersedes the options brief. -->
 ---
-status: accepted (implementation pending)
+status: accepted (campaigns A+B+C implemented; the tour/examples teaching pass rides artex-2y9e)
 ---
 
 # Surface ergonomics v1: slicing, indexing, breadth, and holes that render
@@ -89,3 +89,29 @@ lesson); `s[i]`/slices behave per the clamp/one-char decisions with verify-tight
 demonstrated on a refined index; `${}` renders every tag with pinned output; the
 silent-0 and hole-corruption defects have regression pins; fixpoint byte-for-byte per
 slice; suite + corpus-check green throughout.
+
+## Execution note (2026-08-07, epic artex-v4dh)
+
+- **A (breadth) LANDED** — commits 6c636c1 / 67e635a / a7b4485: the 22 libm bridges +
+  polymorphic `abs/min/max/clamp` on every tier (one name each, tag-dispatched); the
+  21-fn `lib/std/str.ax` breadth + `slice` kernel; `vec.ax`'s Newton `vsqrt` retired.
+- **B (indexing/slicing) LANDED** — commits a4c2524 / aa5ef15: parse-time type-blind
+  desugar to `index_at`/`slice_of`/`slice_from` (clamp kernel inlined); the silent-0
+  `get`-on-Str dies loud on both tiers; ADR-0059 Array checks untouched; the refined-
+  index verify demonstration in failure_tests.
+- **C (interpolation) LANDED** — commit 89d9efa (slice 1: the builtin + re-bless) and
+  the slice-2 commit carrying this note (the desugar + arms): every `${expr}` hole
+  desugars to `to_str(expr)`, the new builtin that IS the existing total display
+  machinery (`rt.ax::ax_to_str = ax_render`; `eval.ax`'s arm = `av_show` — what
+  `print` shows, never a second renderer). Identity on Str (both renderers return the
+  string bare), so the pre-C corpus is byte-unchanged and `${int_to_str(n)}` still
+  works; the live defect (silent `""` interpreted / native fixnum deref in
+  `ax_concat`) is closed with regression pins on both tiers (tostr_tests /
+  tostrdyn_tests). Pinned public surface: `${i64}`, `${float}` (fstr's non-shortest
+  renders), `${list}` (`[a, b]`), `${enum}` (tag), Dyn-held everything, nesting,
+  slices-in-holes. Inherited, pre-existing, NOT introduced: the print tier divergence
+  on payload enums (`Tag(args)` native vs `Tag` interp) and maps (`{N keys}` vs
+  `N keys`) — pinned explicitly per tier in the C units, reconciliation deferred to
+  its own decision.
+- **D (methods)** remains deferred to its own ADR (per the header note); the full
+  tour/examples teaching pass runs as bead artex-2y9e against the landed language.
