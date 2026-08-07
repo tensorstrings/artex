@@ -7,7 +7,16 @@
      does not exist at all — pos(-5) passes check AND verify). Probes /tmp/natcrit.
      Design ACCEPTED. -->
 ---
-status: accepted (implementation pending)
+status: implemented (slices N1–N5, 2026-08-07; commits d27f59d, 733e543, b579ec7, e5366f2 + the N5
+  Mat/matmul landing. Deviations from the letter, none from the spirit: the obligation channel
+  rides the tc walk inline (the probed-cheaper route — zero new walks, zero new keys, measured
+  zero check-time cost on no-dims code); the cast's wrapper-witness rides list packing (a bare
+  [int, ptr] pair is runtime-indistinguishable from a 2-list, so wrapper conversion stays a
+  vec.ax concern); vec_new/mat_new take their dim as an ordinary TERM argument that is
+  simultaneously the type index and the allocation size (sound by construction — no explicit
+  nat-application surface needed for v1); matmul's triple loop is spelled as the core recursion
+  loops desugar to (a for-statement's hoisted helper drops param types — the documented v1
+  limit, filed as a side-find).)
 ---
 
 # Type-level nat parameters with LIA unification
