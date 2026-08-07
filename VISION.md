@@ -8,6 +8,10 @@
   points AT the ADRs/beads rather than deciding anything itself. Additions by other authors should
   carry their own provenance line in the same form (author · ISO-8601 datetime · context).
 
+  fable-5 · 2026-08-07 · context: §4 grows to seven arcs (owner decision, A+B combined:
+  quantum unto its own arc; biological/molecular unto its own in another way; photonic and
+  neuromorphic ride Arc 5 as near-classical). Grounded in the artex-3pai research dossier.
+
   fable-5 · 2026-08-01 · context: §3 re-mapped and §4 arc statuses refreshed against ADR-0089–0124
   (row typing, native verify, the Rust deletion, the DX/ergonomics wave, the C-floor retirement);
   §5 tense updated — the row fork resolved as this section predicted. §1–§2 untouched.
@@ -104,9 +108,13 @@ parked awaiting the rt.ll path (`artex-cu2`); hardware reach is one cost-quantal
 (`artex-6p8`). The coherence-ε story is real as grade arithmetic and still a research program
 as self-modeling (`artex-kig`).
 
-## 4. The pathway — five arcs, and the critical path
+## 4. The pathway — seven arcs, and the critical path
 
-These are not five projects. They are the same wall dissolved in five places.
+These are not seven projects. They are the same wall dissolved in five places at home —
+and then, in Arcs 6–7, the same frame carried across physics: every exotic substrate is
+the one graded-effect semantics read by a new device. (The frame, stated once per
+substrate: its linear resource, its ops-as-effects, its handler-device, its cost
+quantale, its ε meaning, its simulate↔deploy gradient — the `artex-3pai` table.)
 
 ### Arc 1 — Complete the one binder *(the heart; highest leverage — the critical path)*
 Fuse all four facets into the single graded binder, and make specialization read off it.
@@ -150,7 +158,42 @@ The DX half landed (LSP, REPL, fmt, test, diagnostics, tree-sitter — `artex-0t
 wasm re-lands on the rt.ll path (`artex-cu2`); structured concurrency & data-parallelism *on
 the effect substrate* (`artex-zm9`) still carries the proof-burden that effects were the right
 keystone; portable cost model + accelerators (`artex-6p8`) has its first quantale end-to-end.
-*Payoff:* the vision is usable.
+The near-classical substrates ride this arc: **photonic** (loss-in-dB is a Lawvere
+quantale; engine-swap is handler-swap; the deploy compiler's inserted loss ops are the ε
+delta made visible) and **neuromorphic** (spikes are literally message effects; energy is
+an additive cost quantale; fixed-point models make the sim↔chip ε measurable before
+deployment) — the handler/cost frame on unusual silicon, not new semantics.
+*Payoff:* the vision is usable — on more than one kind of machine.
+
+### Arc 6 — The quantum bridge *(one language across the classical↔quantum boundary)*
+The deepest law of quantum information is already a grade: **no-cloning is linearity** —
+`lin Qubit`, gate applications bounded by the checked multiplicity ceilings (ADR-0126/0127),
+measurement an effect op whose resumption carries the classical result. The device is a
+**handler**: `with Simulator { … }` in development, `with QPU { … }` in deployment — and
+because the region's remaining code is ordinary Artex, *dynamic circuits are the default*,
+not an extension (the literature arrived at the same conclusion from the other side: the
+boundary is monadic). Circuits become **data** via a tracing handler — the same program
+under three handlers is generation, simulation, and execution. Fidelity rides the ε grade
+(diamond-norm additivity is the Lawvere quantale, a theorem; gate synthesis makes cost a
+function of demanded ε), and ε-graded circuit *types* are unoccupied territory. The
+two-language pattern — a host language steering an embedded circuit DSL — dissolves into
+one gradient. (`artex-3pai`; the tracer: a checked-linearity Bell circuit on an
+Artex-written statevector simulator.)
+*Payoff:* the classical↔quantum bridge is a `with` block.
+
+### Arc 7 — Computation as substrate *(molecular and beyond — the frame under stress)*
+Biological/molecular computation fits the frame **in another way**, and stresses it
+hardest: copy number literally *is* `gr[n]` (the strongest linearity of any substrate —
+physics counts the tokens), catalysts are the used-and-returned borrow, fuel is the affine
+budget — but **reactions fire spontaneously**: the handler does not execute an op
+sequence, it owns a probability law over firings (stochastic ↔ ODE — a second gradient
+*inside* the simulator, whose validity is itself grade-conditional). This is where the
+multi-shot/PPL machinery is load-bearing rather than optional, where ε is leak and yield
+and time, and where the deploy pole is a wet lab rather than a job queue. The arc is
+deliberately the thesis at its most falsifiable: if the one-frame claim breaks, it breaks
+here first — and knowing where a thesis breaks is what makes it one. (`artex-3pai`,
+molecular half.)
+*Payoff:* the same wall, dissolved even where the computer is a beaker.
 
 **Critical path:** Arc 1's remaining facet — the quantity semiring (`artex-l5me`). Effects and
 refinements are done ("proof is one more thing a grade carries" is literally true now,
