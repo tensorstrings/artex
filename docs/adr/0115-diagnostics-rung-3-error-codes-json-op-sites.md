@@ -68,6 +68,8 @@ class-prefix catch-alls (`"grade error "`, `"type error "`). The registry:
 | AX0024 | pipe misuse (ADR-0118)                  | `must be a call or a function name` (the RHS restriction) / ``at most one `_` hole`` | `parse.ax::pipe_desugar` |
 | AX0025 | directed-perform receiver (artex-vkj8)  | `must be a capability` (a `recv.op(..)` whose receiver has definite non-capability evidence — literal/arith/lambda/ctor/list-builtin/let-bound thereof; Dyn receivers stay gradual and fail loudly at the interpreter instead of the former silent 0) | `typeck.ax::dperf_reason` |
 | AX0026 | cross-module TYPE collision (artex-zhok, ADR-0122 slice 1) | `is defined in both` (a struct/enum/ctor/effect/effect-op/handler name declared in two DIFFERENT modules of one unit — the flat parse's last decl wins and field elaboration bakes the winner's positional slot order into every module's reads, a memory-level misbind) | `resolve.ax::res_ty_mods` |
+| AX0028 | ceiling/resume-type incoherence (ADR-0126) | `a mult-0 op never resumes` (gr[0]/ghost with a non-`Never` resume type) / ``a `Never` op cannot resume`` (`-> Never` with ceiling hi > 0) | `grade.ax::mc_reason` |
+| AX0029 | driver-path op-argument ceiling (artex-caql) | `marshals at most 3 op arguments` (a >3-arity op the replay driver can reach — multi-shot, or handled by a non-tail-resumptive clause) | `grade.ax::ms_arity_reason` |
 
 **`ax check --json <file>`.** One JSON object per diagnostic on stdout, newline-delimited
 (today's front end reports the first error, so at most one line), replacing the human
