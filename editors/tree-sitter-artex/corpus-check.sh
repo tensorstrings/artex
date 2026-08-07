@@ -15,6 +15,7 @@ total=${#files[@]}
 # contains ERROR/MISSING nodes (and exits nonzero). cwd must be the grammar
 # dir for the CLI to find grammar.js / src.
 cd "$GRAMMAR_DIR"
+npx --yes tree-sitter-cli@latest generate 2>/dev/null   # src/ is generated, not vendored
 abs=()
 for f in "${files[@]}"; do abs+=("$REPO_ROOT/$f"); done
 
