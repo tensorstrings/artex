@@ -1,0 +1,323 @@
+// std/vec — the vector module of the standard library: the FIRST numeric std module and
+// the tracer bullet of the linalg pack (epic artex-tizg, slice S1).
+//
+// PACK CHARTER (in brief): Vec today over the existing `Array[f32,N]` machinery (ADR-0051:
+// a raw f32 buffer, length carried in the TYPE, no runtime header); S2 brings type-level
+// nat parameters so same-N moves to CHECK time and the runtime wrapper below dissolves;
+// S3 brings Mat + the shape-refined matmul headline. NO broadcast of any kind, at any
+// slice — elementwise combinators are explicit (`vzip`), scalar ops are named (`vscale`).
+//
+// REPRESENTATION (the honest v1 wrapper): a vec is the pair `[n, buf]` — slot 0 the
+// length (i64), slot 1 the ADR-0051 raw f32 buffer. The raw buffer carries NO runtime
+// length (its N lives in the type, and today's generics have no type-level nat variables
+// to abstract it), so a runtime-checkable vec must carry its own n. `vof(a, n)` adapts an
+// `Array[f32,N]` literal into the wrapper; the n you pass is TRUSTED (nothing at runtime
+// can recheck it against the lengthless buffer) — S2's nat params retire both the wrapper
+// and that trust. The buffer ops (`mem_alloc`/`load_f32`/`store_f32`) are NATIVE-ONLY
+// (ADR-0050/0051): std/vec does not run at the interpreter tier.
+//
+// LENGTH DISCIPLINE & ERRORS: same-N across two vec params cannot be expressed in today's
+// types (TyArray equality checks fns with CONCRETE dims, not Dyn-riding std fns), so the
+// two-subject ops (`vdot`, `vaxpy`, `vzip`) enforce it at RUNTIME: a mismatch prints a
+// LOUD `std/vec: <op>: ...` line (op-named; true source positions are not expressible
+// from library code) and returns an IEEE-nan POISON (a nan scalar, or a nan-filled vec of
+// the subject's length) that propagates through all further float arithmetic. Same
+// posture for `vget` out of bounds, `vmin`/`vmax` on the empty vec, and `vsqrt` of a
+// negative (where nan is exactly libm's answer). Check-time same-N arrives with tizg S2.
+//
+// RECORDED FINDING (S1 → S2 design input): the effect-spelled error (`performs vec_fail`,
+// the ADR-0091 declared-Failure posture) is UNUSABLE over this module today, measured
+// both ways: (1) an unhandled declared op keeps every transitive caller off the native
+// tier (the ADR-0088 purity gate emits no native body), and (2) a `try { .. } handle`
+// over any vec op cannot compile away — the abort/driver gate (llvm.ax ms_drivable)
+// conservatively rejects bodies that call the mem intrinsics, `print`, or `push` — so the
+// region lowers to the runtime effect prompt, whose IR demotes the whole unit to the
+// interpreter tier... where this module's native-only floor does not exist. Until the
+// abort path learns the mem intrinsics (or the interpreter learns f32 buffers), std/vec
+// signals errors out-of-band (print) + in-band (nan). The same cliff means an EFFECTFUL
+// lambda through `vmap`/`vzip` (row-polymorphic below, and it typechecks) demotes its
+// unit the same way — usable only when a handler-free native lowering for it exists.
+//
+// FLOAT MODEL & COSTS (measured, ADR-0051/0052): storage is f32; every SCALAR is the
+// boxed f64 float (`load_f32` widens f32→f64 and boxes; `store_f32` unboxes and narrows
+// f64→f32). So `vdot`/`vsum`/`vnorm2` accumulate in f64 BY CONSTRUCTION — the accumulator
+// choice is the value model itself; results only narrow back to f32 when stored into a
+// vec. The combinators (`vmap`/`vzip`) pay one heap-boxed f64 per element load plus a
+// closure call per element — the honest per-element cost until an unboxed kernel path
+// exists. All ops allocate a FRESH buffer; nothing mutates its inputs; no in-place
+// variants in v1.
+//
+// `vsqrt` is INTERIM Newton's method over the float builtins — there is no libm yet
+// (the libm/extern floor belongs to the ergonomics epic, artex-v4dh scope item 4; do not
+// add builtins here). It converges to the f64 fixpoint (exact on perfect squares: 25.0
+// yields exactly 5.0), with an iteration cap covering the full exponent range.
+//
+// NAMING (provisional, pending the methods campaign): every fn is v-prefixed and
+// subject-first (pipe-friendly, ADR-0117/0118). Bare `sum`/`min`/`max`/`map` would sit on
+// coexistence pressure (ADR-0122) and on names future numeric builtins may want — the
+// v-prefix sidesteps both. `vaxpy(alpha, x, y)` keeps the BLAS argument order (result =
+// alpha*x + y); pipe it with the hole: `x -> vaxpy(2.0, _, y)`.
+
+// ─── internals ───────────────────────────────────────────────────────────────────────────
+
+// the wrapper pair [n, buf].
+fn vmk(n: i64, buf: Dyn) -> Dyn {
+    push(push(list(), n), buf)
+}
+
+// a fresh raw f32 buffer for n elements (a minimal cell for n = 0: mem_alloc(0) is avoided).
+fn vnewbuf(n: i64) -> Dyn {
+    mem_alloc(if n < 1 { 4 } else { n * 4 })
+}
+
+// the raw `Array[f32,N]`-machinery buffer inside `v` (the escape hatch back to ADR-0051
+// land; the static f32-array tracking cannot see its dim — pair it with `vlen`).
+pub fn vbuf(v: Dyn) -> Dyn {
+    get(v, 1)
+}
+
+/// the IEEE nan poison every std/vec error path returns (see the header) — nan compares
+/// unordered (`flt`/`fle`/`feq` all false against anything) and propagates through
+/// `fadd`/`fmul`/..; `fstr` renders it "nan".
+pub fn vnan() -> f32 {
+    fdiv(0.0, 0.0)
+}
+
+// a nan-filled vec of length n — the poison result of a vec-valued error path.
+fn vnanvec(n: i64) -> Dyn {
+    let buf = vnewbuf(n)
+    for i in 0..n {
+        store_f32(buf, i * 4, vnan())
+    }
+    vmk(n, buf)
+}
+
+// the loud line every error path prints before poisoning.
+fn vwarn(msg: Str) -> i64 {
+    print(concat("std/vec: ", msg))
+}
+
+// ─── constructors / adapters ─────────────────────────────────────────────────────────────
+
+/// wrap an `Array[f32,N]` raw buffer (e.g. the literal `[3.0, 4.0]`) with its length `n`:
+/// `vof([3.0, 4.0], 2)`. The n is TRUSTED (see the header) until S2's nat params.
+pub fn vof(a: Dyn, n: i64) -> Dyn {
+    vmk(n, a)
+}
+
+/// a vec from a list of i64s (`vints([1, 2, 3])`) — the exact-fixture constructor: the
+/// list knows its own length, so nothing is trusted. Each element crosses via `itof`.
+pub fn vints(xs: Dyn) -> Dyn {
+    let n = len(xs)
+    let buf = vnewbuf(n)
+    for i in 0..n {
+        store_f32(buf, i * 4, itof(get(xs, i)))
+    }
+    vmk(n, buf)
+}
+
+/// a vec of `n` copies of `x`. A negative `n` is a loud error (the empty vec results).
+pub fn vfill(n: i64, x: f32) -> Dyn {
+    if n < 0 {
+        let w = vwarn(concat("vfill: negative length ", int_to_str(n)))
+        vmk(0, vnewbuf(0))
+    } else {
+        let buf = vnewbuf(n)
+        for i in 0..n {
+            store_f32(buf, i * 4, x)
+        }
+        vmk(n, buf)
+    }
+}
+
+// ─── accessors ───────────────────────────────────────────────────────────────────────────
+
+/// the length of `v`.
+pub fn vlen(v: Dyn) -> i64 {
+    get(v, 0)
+}
+
+/// the element at `i` (a boxed f64 scalar, widened from the f32 cell). Out of bounds is
+/// a loud error (nan) — the runtime mirror of ADR-0051's check-time literal bounds.
+pub fn vget(v: Dyn, i: i64) -> f32 {
+    if i < 0 || i >= vlen(v) {
+        let w = vwarn(concat("vget: index ", concat(int_to_str(i), concat(" out of bounds for length ", int_to_str(vlen(v))))))
+        vnan()
+    } else {
+        load_f32(vbuf(v), i * 4)
+    }
+}
+
+/// the elements of `v` as a List of boxed floats (each element pays the box).
+pub fn vlist(v: Dyn) -> Dyn {
+    var out := list()
+    for i in 0..vlen(v) {
+        out := push(out, load_f32(vbuf(v), i * 4))
+    }
+    out
+}
+
+/// render `v` as `[3.0, 4.0]` (each element through `fstr` — the exact float render).
+pub fn vstr(v: Dyn) -> Str {
+    var out := "["
+    for i in 0..vlen(v) {
+        out := if i == 0 { concat(out, fstr(load_f32(vbuf(v), i * 4))) } else { concat(out, concat(", ", fstr(load_f32(vbuf(v), i * 4)))) }
+    }
+    concat(out, "]")
+}
+
+// ─── elementwise combinators (explicit — the no-broadcast stance) ────────────────────────
+
+/// a fresh vec of `f(x)` for each element of `a`, in order. Row-polymorphic (ADR-0090,
+/// the ADR-0117 map[E] pattern) — but see the header: an effectful `f` demotes the unit
+/// to the interpreter tier today, where this module cannot run. Cost: one boxed f64 +
+/// one closure call per element.
+pub fn vmap[E](a: Dyn, f: (Dyn) -> Dyn performs E) -> Dyn performs E {
+    let n = vlen(a)
+    let buf = vnewbuf(n)
+    for i in 0..n {
+        store_f32(buf, i * 4, f(load_f32(vbuf(a), i * 4)))
+    }
+    vmk(n, buf)
+}
+
+/// a fresh vec of `f(a[i], b[i])` — the explicit two-subject combinator. Same-N is
+/// runtime-enforced (a nan vec of `a`'s length on mismatch); row-polymorphic like `vmap`.
+pub fn vzip[E](a: Dyn, b: Dyn, f: (Dyn, Dyn) -> Dyn performs E) -> Dyn performs E {
+    if vlen(a) != vlen(b) {
+        let w = vwarn(concat("vzip: length mismatch (", concat(int_to_str(vlen(a)), concat(" vs ", concat(int_to_str(vlen(b)), ")")))))
+        vnanvec(vlen(a))
+    } else {
+        let n = vlen(a)
+        let buf = vnewbuf(n)
+        for i in 0..n {
+            store_f32(buf, i * 4, f(load_f32(vbuf(a), i * 4), load_f32(vbuf(b), i * 4)))
+        }
+        vmk(n, buf)
+    }
+}
+
+// ─── core ops ────────────────────────────────────────────────────────────────────────────
+
+/// the dot product of `a` and `b` (f64 accumulator — the scalar float model itself; see
+/// the header). Same-N runtime-enforced (nan on mismatch); the empty dot is 0.0.
+pub fn vdot(a: Dyn, b: Dyn) -> f32 {
+    if vlen(a) != vlen(b) {
+        let w = vwarn(concat("vdot: length mismatch (", concat(int_to_str(vlen(a)), concat(" vs ", concat(int_to_str(vlen(b)), ")")))))
+        vnan()
+    } else {
+        var acc := 0.0
+        for i in 0..vlen(a) {
+            acc := fadd(acc, fmul(load_f32(vbuf(a), i * 4), load_f32(vbuf(b), i * 4)))
+        }
+        acc
+    }
+}
+
+/// `alpha*x + y` into a FRESH vec (neither input is mutated — see the header; no
+/// in-place variant in v1). BLAS argument order; pipe with `x -> vaxpy(2.0, _, y)`.
+/// Same-N runtime-enforced (a nan vec of `x`'s length on mismatch).
+pub fn vaxpy(alpha: f32, x: Dyn, y: Dyn) -> Dyn {
+    if vlen(x) != vlen(y) {
+        let w = vwarn(concat("vaxpy: length mismatch (", concat(int_to_str(vlen(x)), concat(" vs ", concat(int_to_str(vlen(y)), ")")))))
+        vnanvec(vlen(x))
+    } else {
+        let n = vlen(x)
+        let buf = vnewbuf(n)
+        for i in 0..n {
+            store_f32(buf, i * 4, fadd(fmul(alpha, load_f32(vbuf(x), i * 4)), load_f32(vbuf(y), i * 4)))
+        }
+        vmk(n, buf)
+    }
+}
+
+/// a fresh vec of `s * a[i]` (a named scalar op, not a broadcast).
+pub fn vscale(a: Dyn, s: f32) -> Dyn {
+    let n = vlen(a)
+    let buf = vnewbuf(n)
+    for i in 0..n {
+        store_f32(buf, i * 4, fmul(s, load_f32(vbuf(a), i * 4)))
+    }
+    vmk(n, buf)
+}
+
+/// the sum of `a`'s elements (f64 accumulator; 0.0 on the empty vec).
+pub fn vsum(a: Dyn) -> f32 {
+    var acc := 0.0
+    for i in 0..vlen(a) {
+        acc := fadd(acc, load_f32(vbuf(a), i * 4))
+    }
+    acc
+}
+
+/// the smallest element of `a`; the empty vec is a loud error (nan).
+pub fn vmin(a: Dyn) -> f32 {
+    if vlen(a) == 0 {
+        let w = vwarn("vmin: empty vec")
+        vnan()
+    } else {
+        var m := load_f32(vbuf(a), 0)
+        for i in 1..vlen(a) {
+            let x = load_f32(vbuf(a), i * 4)
+            if flt(x, m) { m := x } else { 0 }
+        }
+        m
+    }
+}
+
+/// the largest element of `a`; the empty vec is a loud error (nan).
+pub fn vmax(a: Dyn) -> f32 {
+    if vlen(a) == 0 {
+        let w = vwarn("vmax: empty vec")
+        vnan()
+    } else {
+        var m := load_f32(vbuf(a), 0)
+        for i in 1..vlen(a) {
+            let x = load_f32(vbuf(a), i * 4)
+            if flt(m, x) { m := x } else { 0 }
+        }
+        m
+    }
+}
+
+/// INTERIM square root — Newton's method over the float builtins (no libm exists yet;
+/// the extern/libm floor is the ergonomics epic's bead, artex-v4dh scope item 4 — this
+/// fn retires onto it). Monotone from x0 >= sqrt(s), early-exit on the f64 fixpoint or
+/// a two-cycle (adjacent-ulp oscillation); the 1200-iteration cap covers the exponent
+/// walk of the full f64 range. Exact on perfect squares (25.0 -> 5.0). A negative `s`
+/// is a loud error (nan — libm's own answer).
+pub fn vsqrt(s: f32) -> f32 {
+    if flt(s, 0.0) {
+        let w = vwarn(concat("vsqrt: negative argument ", fstr(s)))
+        vnan()
+    } else if feq(s, 0.0) {
+        0.0
+    } else {
+        var x := if flt(s, 1.0) { 1.0 } else { s }
+        var px := 0.0
+        var k := 0
+        while k < 1200 {
+            let nx = fmul(0.5, fadd(x, fdiv(s, x)))
+            if feq(nx, x) || feq(nx, px) {
+                px := x
+                x := nx
+                break
+            } else { 0 }
+            px := x
+            x := nx
+            k := k + 1
+        }
+        x
+    }
+}
+
+/// the Euclidean norm `sqrt(sum of squares)` — f64 accumulation, then the interim
+/// Newton `vsqrt` (whose negative-argument path cannot fire on a sum of squares).
+pub fn vnorm2(a: Dyn) -> f32 {
+    var acc := 0.0
+    for i in 0..vlen(a) {
+        let x = load_f32(vbuf(a), i * 4)
+        acc := fadd(acc, fmul(x, x))
+    }
+    vsqrt(acc)
+}
