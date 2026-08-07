@@ -8,9 +8,9 @@
 status: accepted (implemented)
 ---
 
-<!-- Execution status (fable-5 · 2026-08-01): all five slices landed — 01b0bd3 (full-stem
-     maps), 34f3ccc (the rewriter at cx_src), b5c7410 (selector-import refs), 6e08d5e
-     (entry-first assembly deleted; the trap confirmed as Rust-host residue), 4c0b746
+<!-- Execution status (fable-5 · 2026-08-01): all five slices landed — f82aebd (full-stem
+     maps), 8e6a330 (the rewriter at cx_src), 433c288 (selector-import refs), 1215a71
+     (entry-first assembly deleted; the trap confirmed as Rust-host residue), 3c453e9
      (diagnostics demangle + user-source back-mapping). Acceptance: qualified
      std::list::fold + std::dict::fold coexist and run (in-suite); resolution_use.ax
      COMPILE=42 pinned; AX0023 pinned for genuine ambiguity. Deviations amended in-body:

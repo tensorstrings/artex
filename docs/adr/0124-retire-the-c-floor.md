@@ -4,7 +4,7 @@
      gen1 link site), replaced two ill-typed port destinations (Artex has no module globals),
      and caught a latent root-loss bug (heap jmp_buf leaves callee-saved registers unscanned)
      — all with clang probes (/tmp/cfloor at review time). Design ACCEPTED and EXECUTED
-     same-session: commits 33859aa (port + product cutover) and 63c37c8 (deletion). All
+     same-session: commits 5a1a442 (port + product cutover) and 5894058 (deletion). All
      gates green; GC stress 39% FASTER (snapshot as sorted (addr,idx) pairs — a perf-forced
      tune, private to gc.ax as layout owner). Execution deviations, recorded: (1) link()'s
      C-branch drop belonged in commit 1, not 2 — the commit-1 re-bless makes the seed rt.ll
