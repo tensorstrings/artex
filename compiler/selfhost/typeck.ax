@@ -46,7 +46,7 @@ use ast::{ae_span, ae_span2, ae_tail_span, call_site_span, dym_best, fv_collect,
 use parse::{hz_pat_names, named_fix, parse, parse_defs, read, skip_to_brace, skip_type}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops}
-use ugrade::{body_grade, body_row_deep, strict_walk, ug_row}
+use ugrade::{body_grade, body_row_deep, strict_walk, ug_row, ug_vfirst_sp, ug_vundis}
 use listops::{has_elem, join_sep}
 
 // the checked type. TyAny is the dynamic pole (compatible with everything, like host Dyn);
@@ -862,11 +862,10 @@ fn check_instances(names: Dyn, ftable: Dyn, i: i64) -> Str {
 // scoped labels, no subtyping. The row filtered to multiplicity-0 ops (parse.ax @mz:, a `-> Never`
 // resume type) is the fn's ERROR SURFACE, read here to classify a violation (Failure vs ordinary).
 
-// The R factor's body-walk now lives in ugrade.ax::body_grade (the unified grade); `fn_escaping`
-// reads its `ug_row` projection. The old standalone row_walk was deleted with the fusion (artex-s0o1).
-// the escaping row of fn `fdef`'s body — the R PROJECTION of the unified body-grade (ugrade.ax),
-// no longer a standalone row_walk (artex-s0o1, ADR-0076: the fusion made real in the checker).
-fn fn_escaping(fdef: Dyn, ftable: Dyn) -> Dyn { ug_row(body_grade(get(fdef, 1), dict(), ftable)) }
+// The R factor's body-walk lives in ugrade.ax::body_grade (the unified grade); the row check
+// reads its `ug_row` projection off the ONE grade value the caller computed (the ADR-0125 grade
+// cache: def_err/check_defs compute `body_grade` once per fn and pass it to every consumer —
+// row check, failure discharge, and precondition check all read projections of the same walk).
 // the COMPLETE inferred row (rh1a slice a, ADR-0089): like fn_escaping but recurses through
 // UNDECLARED callees (ug body_grade_deep), so it surfaces every op the fn can actually perform —
 // including those reached via an unchecked helper. ADVISORY: this is for SURFACING / climbing
@@ -922,18 +921,25 @@ fn row_blame_set(op: Str, ftable: Dyn) -> Dyn { row_blame_add(keys(ftable), op, 
 // unchecked (opt-in), so this returns "" immediately — and never invokes the prover. The violation is
 // POSITIONED at the offending OP SITE (the perform/raise/call token — rung 3, artex-y0yw.14); a body
 // with no findable site (a synthetic subtree) falls back to the fn-name anchor via def_wrap.
-fn row_reason(name: Str, fdef: Dyn, ftable: Dyn) -> Str {
+fn row_reason(name: Str, fdef: Dyn, ftable: Dyn, g: Dyn) -> Str {
     if has(ftable, concat("@row:", name)) {
-        let bad = row_undeclared_p(fn_escaping(fdef, ftable), get(ftable, concat("@row:", name)), undischarged_failops(name, ftable), ftable, 0)
+        let declrow = get(ftable, concat("@row:", name))
+        let bad = row_undeclared_p(ug_row(g), declrow, undischarged_failops(name, ftable, g), ftable, 0)
         if len(bad) == 0 { "" }
-        else {
-            let site = call_site_span(get(fdef, 1), row_blame_set(bad, ftable))
-            if has(ftable, concat("@mz:", bad)) { pos_at(site, "unhandled failure `${bad}` not in declared effect row (mult-0 error surface)") }
-            else { pos_at(site, "unhandled effect `${bad}` not in declared effect row") }
+        else if has(ftable, concat("@mz:", bad)) {
+            // SITE-SP BLAME (ADR-0125, owner fork 2): a Failure violation's position comes off the
+            // grade's V facet — the textually-first undischarged site of the op. A raise inside a
+            // hoisted `$loop$` body now gets its real position (it was fn-name-anchored: the old
+            // call_site_span re-scan could not see through the helper — that re-scan died here).
+            pos_at(ug_vfirst_sp(ug_vundis(g, declrow), bad, 0), "unhandled failure `${bad}` not in declared effect row (mult-0 error surface)")
         }
+        // an ORDINARY effect never carries a V site (V collects `@mz:` leaves only, by the
+        // ADR-0125 pin), so its blame keeps the op-site scan — this is a position SOURCE, not a
+        // re-derivation of anything the grade carries.
+        else { pos_at(call_site_span(get(fdef, 1), row_blame_set(bad, ftable)), "unhandled effect `${bad}` not in declared effect row") }
     } else { "" }
 }
-fn row_ok(name: Str, fdef: Dyn, ftable: Dyn) -> Bool { len(row_reason(name, fdef, ftable)) == 0 }
+fn row_ok(name: Str, fdef: Dyn, ftable: Dyn, g: Dyn) -> Bool { len(row_reason(name, fdef, ftable, g)) == 0 }
 // opt-in STRICT param-row check (ADR-0093): "" (ok) if every `performs <=` hard-contract fn-param is
 // respected at this fn's call sites, else the first violation. ugrade.ax::strict_walk walks the body
 // (hset empty at entry; with/try extend it). A fn that calls no @pstrict callee returns "" — so the
@@ -942,14 +948,27 @@ fn strict_ok(fdef: Dyn, ftable: Dyn) -> Bool { len(strict_walk(get(fdef, 1), dic
 // declared-Failure PRECONDITION check (ADR-0096): "" (ok) if every `performs raise where P` op's raise
 // sites prove `path => P`, else the violation. verify.ax::fail_pre_reason discharges the L1 VCs. A fn
 // with no @fpre key returns "" — the selfhost unit (no `performs .. where`) is unaffected, fixpoint kept.
-fn fail_pre_ok(name: Str, ftable: Dyn) -> Bool { len(fail_pre_reason(name, ftable)) == 0 }
+fn fail_pre_ok(name: Str, ftable: Dyn, g: Dyn) -> Bool { len(fail_pre_reason(name, ftable, g)) == 0 }
+
+// THE GRADE CACHE (ADR-0125, owner-ratified): one `body_grade` walk per fn, computed lazily —
+// only when a consumer's gate key (@row:/@fpre:) is present — and passed to every consumer.
+// Safe: the gate keys are parse-time, "@lseen:" is set/restored by the walk, and entry hset is
+// empty in every consumer; the transparent `$loop$` recursion never reuses the cache (its V is
+// hset-context-dependent and it is re-walked inside its enclosing fn's own grade).
+fn grade_needed(k: Str, ftable: Dyn) -> Bool { has(ftable, concat("@row:", k)) || has(ftable, concat("@fpre:", k)) }
+fn grade_of(k: Str, ftable: Dyn) -> Dyn {
+    if grade_needed(k, ftable) { body_grade(get(get(ftable, k), 1), dict(), ftable) } else { list() }
+}
 
 // check every function; the reserved "@t:"/"@e:" enum-declaration keys (not functions) are skipped.
 fn check_defs(names: Dyn, ftable: Dyn, i: i64) -> Bool {
     if i < len(names) {
         let k = get(names, i)
         if substr(k, 0, 1) == "@" { check_defs(names, ftable, i + 1) }
-        else if bounds_ok(k, ftable) && def_ok(get(ftable, k), ftable) && row_ok(k, get(ftable, k), ftable) && strict_ok(get(ftable, k), ftable) && fail_pre_ok(k, ftable) { check_defs(names, ftable, i + 1) } else { false }
+        else if bounds_ok(k, ftable) && def_ok(get(ftable, k), ftable) {
+            let g = grade_of(k, ftable)
+            if row_ok(k, get(ftable, k), ftable, g) && strict_ok(get(ftable, k), ftable) && fail_pre_ok(k, ftable, g) { check_defs(names, ftable, i + 1) } else { false }
+        } else { false }
     } else { true }
 }
 
@@ -1280,13 +1299,16 @@ fn def_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
                 let r = def_reason(get(ftable, k), ftable)
                 if len(r) > 0 { def_wrap(k, r, ftable) }
                 else {
-                    let rr = row_reason(k, get(ftable, k), ftable)
+                    // the ADR-0125 grade cache: ONE body_grade walk (lazy — only when @row:/@fpre:
+                    // gates a consumer), its projections read by the row check AND the fpre check.
+                    let g = grade_of(k, ftable)
+                    let rr = row_reason(k, get(ftable, k), ftable, g)
                     if len(rr) > 0 { def_wrap(k, rr, ftable) }
                     else {
                         let sr = strict_walk(get(get(ftable, k), 1), dict(), ftable)
                         if len(sr) > 0 { def_wrap(k, sr, ftable) }
                         else {
-                            let fp = fail_pre_reason(k, ftable)
+                            let fp = fail_pre_reason(k, ftable, g)
                             if len(fp) > 0 { def_wrap(k, fp, ftable) }
                             else {
                                 // artex-vkj8: a directed perform on a provably-non-capability
