@@ -8,7 +8,11 @@
      combined schedule (fix 8y8i → caql → land S1 → fix jo27 PROPERLY, no defer — owner:
      "we are trying to make this thing cracked" — → S2/S3). Design ACCEPTED. -->
 ---
-status: accepted (implementation pending)
+status: implemented (F1–F3 landed with the floor campaign; S1 c25f7aa, S2 786cd9b — incl. the
+  artex-xru8 directed-tail-gate rider — S3 with this commit. One amendment discovered by the
+  corpus: the resume-type bit is a TRI-STATE — a mult-0 op with an OMITTED resume type is
+  coherent (effects.ax's `ghost fail(code: i64)`); only a declared non-`Never` type is the lie
+  AX0028 rejects.)
 ---
 
 # Operation multiplicity ceilings: declared, checked, single-sourced
