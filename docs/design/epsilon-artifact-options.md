@@ -462,3 +462,98 @@ bound. Each slice report-tier-only past the parse, each gated on `rebuild-native
 *Decision needed: the four forks — engine (1A/1B/1C/1D, recommended 1D+1C), declared vs
 inferred ε (recommended 2C), attachment + ε shape (recommended 3A, constant ε with declared
 B), D.ε landing (recommended 4A now / 4B filed) — walked 1-by-1 with the probe outputs.*
+
+---
+
+## 7. The critic's findings (2026-08-07, probes `/tmp/criteps/*`) — VERDICT: accept-with-amendments
+
+Where this section contradicts §§0–6, this section wins.
+
+**F1 — the math checked, and the true worst case is EXACTLY 4uB.** §2b's derivation is
+sound; the declared `12uB` is sound (valid iff `u ≤ 1/3`, trivially true). But the TRUE
+worst case of the assoc defect is exactly `4uB`: empirical max `0.000244140625` =
+`4.000·uB` at B = 1024 (witness triple `a = -130.60675048828125`,
+`b = -931.0770263671875`, `c = -690.1576538085938`), exhaustively confirmed in toy binary
+formats p=5 and p=6 (worst exactly `4uB` in both); a parity argument shows ~`6uB` is
+unattainable. Consequence: the band `(4uB, ~10Bu]` is **true but floor-unprovable** — it
+defines exactly which declared ε's escalate.
+
+**F2 — the side conditions all verified.** Hauser: zero violations over 200k subnormal-sum
+pairs. The overflow fence is sound (conservative). `fl(0.0 + a) = a` bit-identical for all
+finite `a` including subnormals, sole exception `0.0 + (−0.0) = +0.0` (|diff| = 0, absorbed
+by the metric exactly as §2b claimed). f32 `max` IS associative — **given** the box
+excludes NaN; that dependency must be attached to any ε = 0 claim for `max`.
+
+**F3 — LIVE BRIEF BUG in §2d.** The example
+`fn add2(a: f32, b: f32) -> f32 defect 1 { a + b }` does NOT typecheck (AX0005: f32 + f32)
+— scalar f32 arithmetic is not in the typed surface; runtime float scalars are boxed F64
+everywhere; the composition example actually probed in §0 was i64. §2d must state the
+model/execution gap: the binary32 certificate upper-bounds F64 execution of ± expressions
+a fortiori (more accurate roundings), so no unsoundness — but **no writable f32 customer
+exists today**.
+
+**F4 — DESIGN BUG: the "machine-checked 2nε statement" over constant ε(B) is UNSOUND.**
+An n-fold fold's partial sums reach `nB`, outside the proved box; the true sequential
+error is ~`n²uB`. The first artifact is honest as **per-application certification only**;
+§2d's dream sentence needs `ε(B) = c·u·B` linear forms plus per-call box obligations
+(rung c). This opens a **new owner fork**: keep constant ε and delete the `2nε` sentence
+until rung (c), or pull linear `ε(B)` into this slice.
+
+**F5 — the floor's spec, corrected.** Per-node recursion alone cannot bound a defect
+(a defect is a *difference of two expressions*); the floor = LNF equality/difference
+(reusing `lk_lnf`, typeck.ax:1055-1073) + the forward-error recursion
+`E(fl(x±y)) = E(x) + E(y) + u·(M̃(x) + M̃(y))`. Walked on assoc it derives
+`10Bu + 4Bu² < 12uB` — so the declared 12 IS provable by the floor (no self-refutation).
+Hazard: exact-rational denominators reach `2⁴⁸` at depth 2 (~1.7e18, just under i64) —
+deeper rung-(c) expressions overflow i64 rationals; the fence is named now.
+
+**F6 — the verdict structure is three-regime.** Declared ≥ `10Bu` + slack → `proved
+(native fp-floor)`. Declared in `(4uB, 10Bu + slack)` → `undecided`, escalate (Gappa also
+shrinks only from above). Declared ≤ `4uB` → **REFUTED via a SAMPLING witness** — a 4uB
+witness triple is cheap (found in the first 300k random triples). Algebraically-false laws
+refute via LNF-difference, no float search needed. 1B/QF_FP stays the only *complete*
+refuter, but the pin corpus doesn't need it.
+
+**F7 — anchors and environment.** All file:line anchors in §§1–6 verified zero-drift. CI
+installs neither z3 nor gappa (ci.yml grep) — strengthens Q9. Minor: `combine` being
+uncallable manifests as AX0004 "unbound fn", not an `ub_defined` spelling.
+
+**F8 — probes reproduce §1e byte-exact.** Caveat: the "linear twin proves" claim is
+body-shape-dependent — bare-expression refined bodies report 0 proved (filed as bead
+artex-gjg2).
+
+**F9 — Q5 SETTLED: single decimal literal via `dec_to_rat`.** Exponent forms don't lex
+(`7.324e-4` → AX0003); float-literal constant expressions type as Int → AX0006
+(corroborated on bead artex-s6rm). `ax fmt` preserves spellings verbatim including
+non-normalized trailing zeros — pin-relevant.
+
+**F10 — fork-2C pin discipline.** Advisory figures in PINNED report bytes must come from
+the floor only — a Gappa-derived advisory makes pinned bytes machine-state-dependent.
+D.ε binds the *declared* value; 2B's drift objection does not resurrect through the
+advisory line.
+
+**F11 — fork-1 reasoning REWRITTEN.** "z3 absent on the dev box" is contingent (one apt
+install) and must not drive architecture. The load-bearing grounds for 1D: (i) the native
+decidable floor is the ADR-0046/0094 pattern and the fragment IS decidable; (ii) only a
+bound-PRODUCING engine gives fork 2C its advisory for free; (iii) 1A's trust base is
+identical to 1D's while adding a serializer + an external dependency for zero coverage.
+1B's reserve-refuter role stands as drafted.
+
+**F12 — fork-4A collision fixed by wording.** The unit line is per-instance advisory with
+NO claim about any fn's ticks: "the proven ε of this instance-law is X; fn-level defect
+ticks carry no unit until fork 4B's reference lands" — replacing §2d's unqualified "one
+D.ε tick ≡ the proven ε(B)".
+
+**Settled by evidence (no walkthrough time needed):** fork 1 = 1D+1C (on F11's
+architectural grounds, not dev-box contingency); fork 2 = 2C (+ F10's pin discipline);
+fork 4 = 4A (+ F12's wording); Q1 refutation = floor + sampler (F6); Q2 = pin the
+fragment refusal both directions; Q3 = pinned incl. `−0.0`; Q5 = decimal literal (F9);
+Q8 = verbatim the lia/z3 pattern; Q9 = floor-only is THE supported posture (F7).
+
+**Genuinely the owner's:** Q4 (the `laws` family inside `fail_report` vs a sibling
+section — the critic leans inside); Q6 (the `laws.ax` demo's fate); Q7 timing
+(advisory-only now, reference at 4B); and the NEW F4 fork (constant-ε honest scope vs
+linear-`ε(B)` headline).
+
+*Amended decision line: the four original forks are resolved by evidence; decision needed
+= the F4 fork + Q4/Q6/Q7, walked with the owner.*

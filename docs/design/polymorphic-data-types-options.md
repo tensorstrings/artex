@@ -382,3 +382,26 @@ today is silent garbage) but staging is a taste call; (2) reserved heads — for
 document the accidental refusal; (3) wr0n sequencing — fix the native mixed-arith divergence
 before / parallel to / quarantined-under the rung (a) slice; (4) the il1r teaching text
 (taste); (5) `as <DataHead>[args]` in this slice's type grammar or deferred with general-`as`.
+
+---
+
+## DECIDED (2026-08-07, owner 1-by-1 walkthrough) → ADR-0130
+
+The five owner forks above are closed; the decisions are recorded on bead `artex-0znw` and
+ratified in **`docs/adr/0130-polymorphic-data-types.md`** (encoding = Option C per §6's
+probe evidence, with B's canonical text as the boundary serializer and the recursive
+pointwise `unify` arm part of the C spec):
+
+1. **HARD FLIP** — `Pair(1,"x")`-class programs (check-clean today, silent garbage natively)
+   are newly rejected at check with a positioned error; no warning cycle.
+2. **Reserved heads FORMALIZED** — `Array`/`Vec`/`Mat`/`Field` become un-declarable
+   generic-data heads with a real positioned diagnostic (not the accidental fn-flavored one).
+3. **artex-wr0n FIXED FIRST** — the native mixed-arith divergence lands before the rung (a)
+   slice (fix in flight); the Str-element dyn-twin pins sequence after it.
+4. **il1r teaching text ADOPTED** — the bare-`T` field refusal learns "a bound on `T`
+   (rung c) is how fields arrive on type parameters."
+5. **`as <DataHead>[args]` IN THIS SLICE** — cast position joins the real type-expression
+   grammar now; general `as` stays artex-guv4.
+
+Slice shape, acceptance, and the freeze live in ADR-0130 (a1: representation + surface
+behind a total freeze; a2: instantiation semantics with the `first[T]` headline).
