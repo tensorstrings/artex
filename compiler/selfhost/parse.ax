@@ -490,12 +490,30 @@ fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
     if i < n && get(toks, i) == "punct:[" {
         parse_index(toks, i, n, e)
     }
-    // `e as Type` — a Schema-as-Cast (artex-0tb.14.7). The self-hosted checker treats it as
-    // type-transparent: consume the target type (skip_type handles `Array[..]`) and keep `e`, whose
-    // Dyn/dynamic operand reconciles with the cast target (parity with the host on boundary.ax). The
-    // full runtime Cast/CastFail semantics remain the host's (the honest floor).
+    // `e as Vec[f32, D]` — THE ONE COERCION (ADR-0129 N4): a REAL type-expression parse for
+    // this shape, not skip_type — killing artex-guv4's silent no-op AND its statement-position
+    // block-swallowing for this path (the general `as` surface stays open, guv4 partial).
+    // Desugars to `as_vec(e, <dim term AE>)`: typeck gives it the target type (all-literal
+    // casts CONSTANT-FOLD to a check-time verdict), and the array rewrite specializes it to
+    // the runtime kernel — vcast_chk on a typed source (the reshape path: EVIDENCE values
+    // compared) or vcast_list on a length-witnessed list (a bare buffer has no witness and
+    // poisons loud+nan, the S1 posture until the effect-cliff fix).
     else if i < n && get(toks, i) == "id:as" {
-        parse_postfix_tail(toks, skip_type(toks, i + 1, n, 0), n, e)
+        if i + 4 < n && (get(toks, i + 1) == "id:Vec" || get(toks, i + 1) == "id:Array") && get(toks, i + 2) == "punct:[" {
+            if get(toks, i + 3) == "id:f32" && get(toks, i + 4) == "punct:," {
+                let r = dtr_item(toks, i + 5, n, 1, 0, list())
+                if get(r, 0) == 1 && get(r, 3) < n && get(toks, get(r, 3)) == "punct:]" {
+                    parse_postfix_tail(toks, get(r, 3) + 1, n, ACall("as_vec", push(push(list(), e), dt_ae(dt_render(get(r, 1), get(r, 2)), i)), i))
+                } else {
+                    AR(ACall("@perr:${int_to_str(i)}:malformed cast dim: `as Vec[f32, <dim>]` takes one linear dim term (ADR-0129 v1)", list(), i), skip_type(toks, i + 1, n, 0))
+                }
+            } else {
+                AR(ACall("@perr:${int_to_str(i + 3)}:the v1 coercion is `as Vec[f32, N]` — other element shapes are not yet castable (ADR-0129)", list(), i), skip_type(toks, i + 1, n, 0))
+            }
+        }
+        // any other target: the pre-0129 type-transparent skip (the general Cast surface —
+        // artex-guv4 — is its own campaign).
+        else { parse_postfix_tail(toks, skip_type(toks, i + 1, n, 0), n, e) }
     }
     // `a..b` — a RANGE, not a field access (ADR-0116): stop the postfix chain so the range
     // lands with the caller (the for-header, or parse_expr_guard's positioned error). Before
@@ -2386,6 +2404,12 @@ fn f32_call_ty(f: Str, a: Dyn, arrset: Dyn, ftable: Dyn) -> Str {
     // re-encode it canonically so nested elementwise self-describes symbolic dims too.
     if f == "arrf_add" || f == "arrf_mul" { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
     else if f == "arrf_lit" { f32_ty_str(f32_lit_count(get(a, 0))) }
+    // the coercion/birth results (ADR-0129 N4): the target dim rides the LAST arg as a term.
+    else if (f == "as_vec" || f == "vcast_list" || f == "vec_new") && len(a) >= 1 {
+        let d = ae_dt(get(a, len(a) - 1))
+        if len(d) == 0 { "" } else { concat("Array:f32:", d) }
+    }
+    else if f == "vcast_chk" && len(a) == 3 { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
     else if has(ftable, f) {
         let rec = get(ftable, f)
         let rt = get(rec, 5)
@@ -2418,7 +2442,12 @@ fn is_arr(e: AE, arrset: Dyn) -> Bool {
 }
 // an arrf_lit call (an f32-buffer literal, emitted at parse time) means the f32 prelude is needed
 // even when no elementwise op fired — flag it so elaborate_arrays injects arrf_lit/arrf_add/…
-fn mark_arrf(f: Str, used: Dyn) -> i64 { if f == "arrf_lit" { let uf = insert(used, "yf", 1)  0 } else { 0 } }
+// `vec_new` (the ADR-0129 N4 birth primitive) flags the vcast prelude the same way.
+fn mark_arrf(f: Str, used: Dyn) -> i64 {
+    if f == "arrf_lit" { let uf = insert(used, "yf", 1)  0 }
+    else if f == "vec_new" { let uv = insert(used, "yv", 1)  0 }
+    else { 0 }
+}
 fn rw_args(args: Dyn, arrset: Dyn, used: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> Dyn {
     if i < len(args) { rw_args(args, arrset, used, i + 1, push(acc, rw_arr(get(args, i), arrset, used, ftable)), ftable) } else { acc }
 }
@@ -2455,6 +2484,14 @@ fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
     } else if f == "len" && len(ra) == 1 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
         // the len-fold emits the dim TERM (ADR-0129) — a literal dim stays the exact ANum.
         dt_ae(f32_dims(f32_ty_of(get(ra, 0), arrset, ftable)), sp)
+    } else if f == "as_vec" && len(ra) == 2 {
+        // the ONE coercion specializes type-directed (ADR-0129 N4): a TYPED f32 source keeps
+        // its buffer and compares EVIDENCE values (the reshape path); anything else needs a
+        // length WITNESS at run time (a list; a bare buffer poisons loud+nan).
+        insert(used, "yv", 1)
+        let st = f32_ty_of(get(ra, 0), arrset, ftable)
+        if len(st) > 0 { ACall("vcast_chk", push(push(push(list(), get(ra, 0)), dt_ae(f32_dims(st), sp)), get(ra, 1)), sp) }
+        else { ACall("vcast_list", push(push(list(), get(ra, 0)), get(ra, 1)), sp) }
     } else { ACall(f, ra, sp) }
 }
 // a `let`: rewrite the value, then extend arrset with x -> its f32-array type (if any) for the body,
@@ -2546,13 +2583,27 @@ fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
         }
     } else { ftable }
 }
+// the vcast/birth prelude (ADR-0129 N4): vcast_chk compares EVIDENCE values (the reshape
+// path — a mismatch is the S1 loud+nan posture, no performs until the effect cliff falls);
+// vcast_list packs a LENGTH-WITNESSED list (fixnums via itof, boxed floats narrowed) — a
+// bare buffer misreads its "length" and poisons; vec_new is the birth primitive (the dim
+// is simultaneously the type index and the allocation size — sound by construction), its
+// cells zeroed. Native-only (mem intrinsics), like the arrf prelude.
+fn inject_vcast_prelude(ftable: Dyn) -> Dyn {
+    let src = "fn vcast_nan(n: i64) -> Dyn { vcast_nanz(mem_alloc(if n < 1 { 4 } else { n * 4 }), 0, n) } fn vcast_nanz(p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, fdiv(0.0, 0.0)) vcast_nanz(p, i + 1, n) } else { p } } fn vcast_chk(a: Dyn, s: i64, d: i64) -> Dyn { if s == d { a } else { let w = print(concat(\"cast: dim \", concat(int_to_str(s), concat(\" does not match \", concat(int_to_str(d), \" — poisoning (nan)\"))))) vcast_nan(d) } } fn vcast_list(xs: Dyn, d: i64) -> Dyn { if len(xs) == d { vcast_pack(xs, mem_alloc(if d < 1 { 4 } else { d * 4 }), 0, d) } else { let w = print(concat(\"cast: length \", concat(int_to_str(len(xs)), concat(\" does not witness dim \", concat(int_to_str(d), \" — poisoning (nan)\"))))) vcast_nan(d) } } fn vcast_pack(xs: Dyn, p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let v = get(xs, i) let s = store_f32(p, i * 4, if isfix(v) { itof(v) } else { v }) vcast_pack(xs, p, i + 1, n) } else { p } } fn vec_new(n: i64) -> Dyn { vcast_zero(mem_alloc(if n < 1 { 4 } else { n * 4 }), 0, n) } fn vcast_zero(p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, 0.0) vcast_zero(p, i + 1, n) } else { p } }"
+    parse_defs(lex(src), 0, len(lex(src)), ftable)
+    ftable
+}
+
 pub fn elaborate_arrays(ftable: Dyn) -> Dyn {
     let used = dict()
     elab_arr_defs(keys(ftable), ftable, 0, used)
     // inject each value-model's helpers only when it fired: "y" = List arrays (ypp.4.2),
-    // "yf" = f32 buffers (ypp.4.3). Both mutate the shared ftable in place; either/both/neither.
+    // "yf" = f32 buffers (ypp.4.3), "yv" = the coercion/birth kernels (ADR-0129 N4). All
+    // mutate the shared ftable in place; any subset.
     let d1 = if has(used, "y") { inject_arr_prelude(ftable) } else { ftable }
-    if has(used, "yf") { inject_arrf_prelude(ftable) } else { ftable }
+    let d2 = if has(used, "yf") { inject_arrf_prelude(ftable) } else { ftable }
+    if has(used, "yv") { inject_vcast_prelude(ftable) } else { ftable }
 }
 
 // walk an expression, resolving every struct field access; structurally identity on field-free
