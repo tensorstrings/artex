@@ -148,3 +148,21 @@ twins died with the merge; `ug_h_handler`/`ug_h_effect` went pub; the path fragm
 (`vcmp_*`, `ae_*_ok`, `vpath_*`, `arm_path`, `loop_hyps`) moved to `ugrade.ax`. Post-campaign
 next: artex-d4hs on the fused walk — the pinned expected-both-blind case in the test unit is
 the seam, and `ug_crow_sites` (ugrade.ax) is where V deliberately reads the raw declared row.
+
+## Execution note (2026-08-06, artex-d4hs — the asymmetry dies)
+
+The post-campaign fix landed as promised, V-side only. `ug_call_leaf`'s `@row:` branch now
+instantiates row variables for V as it always did for R: `ug_pvar_sites` mirrors
+`ug_row_inst`'s iteration exactly, and for each `@prow` binding whose argument is a BARE FN
+NAME (AVar) emits the argument's `@mz:` ops — `keys(ug_arg_row(arg, hset))`, the identical
+instantiation (and depth limits) the row half uses, so V sees neither more nor less than
+`fn_escaping` puts in the row — as callee-row-convention sites (caller-side path, caller hset,
+the ACall token; the argument fn's internal guards stay invisible, the same coarseness as
+declared-callee-row sites). Lambda/expression arguments are excluded: `ug_args` already walks
+them directly (V as-if-executed), so instantiating them too would double-count. `twice(risky)`
+is now AX0010 at check, positioned at the call; the handled (`try` around the call), declared
+(`performs raise` at the caller), and non-raising by-name cases all stay accepted — pinned as
+`test_d4hs_rejected` + `test_d4hs_guard_rails` (the S1 expected-both-blind pin retired). The
+row half (`ug_row_inst`/`ug_arg_row`) is untouched; every other ADR-0125 pin is unchanged.
+Sibling artex-wnuk stays open: the check-time rejection MASKS its link error for undeclared
+rows, but a caller *declaring* the op still dies at clang (`undefined @ax_risky`).
