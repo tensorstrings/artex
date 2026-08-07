@@ -117,7 +117,14 @@ module.exports = grammar({
       optional(seq(':', optional($.grade), field('type', $._type))),
       optional($.where_clause),
     ),
-    grade: $ => choice('lin', 'aff', 'ghost'),
+    // lin/aff/ghost, plus the counted intervals gr[n] / gr[a..b] / gr[*] (ADR-0127 L2 —
+    // keywords are normalization points of the one interval form).
+    grade: $ => choice('lin', 'aff', 'ghost', $.grade_interval),
+    grade_interval: $ => seq(
+      'gr', '[',
+      choice('*', $.integer, seq($.integer, '..', $.integer)),
+      ']',
+    ),
 
     // ─── types (skip_type territory: shapes the corpus writes) ─────────────
     _type: $ => choice(
@@ -164,13 +171,16 @@ module.exports = grammar({
     ),
 
     // ─── effects & handlers ────────────────────────────────────────────────
+    // `strict effect E { .. }` (ADR-0126): the bare-op default flips to gr[1] inside.
     effect_declaration: $ => seq(
       optional($.visibility),
+      optional('strict'),
       'effect',
       field('name', alias($.identifier, $.type_identifier)),
       '{', repeat(seq($.operation_signature, optional(','))), '}',
     ),
-    // `ask() -> i64` / `ghost fail(e: T)` / `gr[*] sample(d: Dist) -> f64`
+    // `ask() -> i64` / `ghost fail(e: T)` / `gr[*] sample(d: Dist) -> f64` /
+    // `gr[2] flip2() -> i64` / `gr[1..3] pick() -> i64` (the full ADR-0008 set, ADR-0126 S1)
     operation_signature: $ => seq(
       optional($.operation_grade),
       field('name', $.identifier),
@@ -178,8 +188,8 @@ module.exports = grammar({
       optional(seq('->', field('return_type', $._type))),
     ),
     operation_grade: $ => choice(
-      'ghost',
-      seq('gr', '[', choice('*', $.integer), ']'),
+      'ghost', 'aff', 'lin',
+      $.grade_interval,
     ),
 
     handler_declaration: $ => seq(
