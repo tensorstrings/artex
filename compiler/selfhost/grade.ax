@@ -35,18 +35,33 @@ use ast::{ae_span, is_tail_resume, pos_at, pos_wrap, surface_fn, var_site_span}
 use parse::{parse, parse_defs}
 use ugrade::{body_grade, ug_eps}
 
-// ─── (min, max) use-count algebra (Uu = U(min, max); max saturates at 2 = "many") ──
+// ─── the counted-interval use algebra (ADR-0127): Uu = U(lo, hi), hi ∈ ℕ ∪ {ω} ──────
+// ω is the -1 sentinel (the ε-quantale precedent), only ever on `hi` — `lo` stays finite.
+// ⊗ (seq) adds componentwise with ω absorbing on hi; ⊕ (alt) is the interval HULL; the
+// scalar product · (uscale, the u·m law) is 0-ABSORBING and ω-SATURATING: 0·ω = 0 (a
+// computation that never runs uses nothing, however many times it COULD have run — pinned).
+// No star primitive: unbounded re-execution is `uscale(U(0, ω), u)`. The old saturate-at-2
+// ("many") ceiling died with this lift; the verdict predicates generalize below.
 
-fn umin(u: Uu) -> i64 { match u { U(a, b) => a } }
-fn umax(u: Uu) -> i64 { match u { U(a, b) => b } }
+pub fn umin(u: Uu) -> i64 { match u { U(a, b) => a } }
+pub fn umax(u: Uu) -> i64 { match u { U(a, b) => b } }
 fn imin(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
 fn imax(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
-fn sat2(x: i64) -> i64 { if x > 2 { 2 } else { x } }
+// hi arithmetic under the ω sentinel: add absorbs ω; max treats ω as the top; the product
+// is 0-absorbing FIRST, then ω-saturating; `hi ≤ n` is false at ω; `hi > 0` is true at ω.
+fn whi_add(a: i64, b: i64) -> i64 { if a < 0 || b < 0 { 0 - 1 } else { a + b } }
+fn whi_max(a: i64, b: i64) -> i64 { if a < 0 || b < 0 { 0 - 1 } else { imax(a, b) } }
+fn whi_mul(a: i64, b: i64) -> i64 { if a == 0 || b == 0 { 0 } else if a < 0 || b < 0 { 0 - 1 } else { a * b } }
+fn whi_le(hi: i64, n: i64) -> Bool { hi >= 0 && hi <= n }
+fn whi_pos(hi: i64) -> Bool { hi != 0 }
 
-// sequential composition — both run, so the counts add (max saturates at 2).
-fn seq(a: Uu, b: Uu) -> Uu { U(umin(a) + umin(b), sat2(umax(a) + umax(b))) }
-// alternative branches — exactly one runs: min over lower bounds, max over upper bounds.
-fn alt(a: Uu, b: Uu) -> Uu { U(imin(umin(a), umin(b)), imax(umax(a), umax(b))) }
+// sequential composition — both run, so the counts add (ω-absorbing on hi).
+fn seq(a: Uu, b: Uu) -> Uu { U(umin(a) + umin(b), whi_add(umax(a), umax(b))) }
+// alternative branches — exactly one runs: the interval hull (min lo, max hi; ω = top).
+fn alt(a: Uu, b: Uu) -> Uu { U(imin(umin(a), umin(b)), whi_max(umax(a), umax(b))) }
+// the u·m scalar product (ADR-0008's composition clause): a computation of multiplicity `m`
+// scales the usage `u` of every variable it mentions — lo·lo, hi⊠hi (0-absorbing/ω-saturating).
+pub fn uscale(m: Uu, u: Uu) -> Uu { U(umin(m) * umin(u), whi_mul(umax(m), umax(u))) }
 
 // ─── usage(vars, e): the (min,max) uses of the graded resource (aliased by the name SET
 //     `vars`) along any path through `e`. `vars` is a string set (name -> 1). ───────────
@@ -77,10 +92,11 @@ pub fn usage(vars: Dyn, e: AE) -> Uu {
         AMatch(scrut, arms) => seq(usage(vars, scrut), usage_arms(vars, arms, 0, U(0, 0), false)),
         AField(base, fld) => usage(vars, base),   // a field access uses its base
         AWith(h, body) => usage(vars, body),      // `with H { body }` — usage flows through the body
-        // a graded var captured by a closure is UNBOUNDED — the closure may run 0..ω times (host rule).
-        ALam(params, body) => if umax(usage(vars, body)) > 0 { U(0, 2) } else { U(0, 0) },
+        // a graded var captured by a closure is UNBOUNDED — the closure may run 0..ω times
+        // (host rule); the blanket is the real interval U(0, ω) since the ADR-0127 lift.
+        ALam(params, body) => if whi_pos(umax(usage(vars, body))) { U(0, 0 - 1) } else { U(0, 0) },
         // `try { body } handle .. => h` — the body may abort before a use (min 0); body or handler may use it.
-        ATry(body, meta, hbody) => U(0, sat2(umax(usage(vars, body)) + umax(usage(vars, hbody)))),
+        ATry(body, meta, hbody) => U(0, whi_add(umax(usage(vars, body)), umax(usage(vars, hbody)))),
         AWithCap(c, h, body) => usage(vars, body),                    // `with c = H { body }`
         APerform(capx, op, args) => usage_args(vars, args, 0, usage(vars, capx)),   // `c.op(args)`: uses c + args
     }
@@ -149,12 +165,14 @@ fn set_del_go(ks: Dyn, m: Dyn, k: Str, i: i64, out: Dyn) -> Dyn {
 
 // ─── per-parameter grade discipline (the host check_program inner loop) ─────────────
 
-// a grade is satisfied by its (lo, hi) use bounds: ghost => hi==0, aff => hi<=1,
-// lin => hi<=1 AND lo>=1 (exactly once on every path). An unknown grade is permissive.
+// a grade is satisfied by its (lo, hi) use bounds: ghost => hi==0, aff => hi≤1,
+// lin => hi≤1 AND lo>=1 (exactly once on every path). The `hi ≤ n` predicate rides
+// whi_le, so hi = ω fails every finite ceiling (ADR-0127's generalized predicates).
+// An unknown grade is permissive.
 fn grade_bound_ok(g: Str, lo: i64, hi: i64) -> Bool {
     if g == "ghost" { hi == 0 }
-    else if g == "aff" { hi <= 1 }
-    else if g == "lin" { hi <= 1 && lo >= 1 }
+    else if g == "aff" { whi_le(hi, 1) }
+    else if g == "lin" { whi_le(hi, 1) && lo >= 1 }
     else { true }
 }
 
@@ -268,11 +286,12 @@ pub fn gd_ok(src: Str) -> i64 {
 // and the (lo,hi) use bounds, so the reason is exact and cheap — no re-walk needed. ───────────
 
 // why a graded parameter's (lo,hi) usage violates its grade — "" if it satisfies it.
+// (hi = ω reads as "more than once" for aff/lin — whi_le mirrors grade_bound_ok.)
 fn grade_reason(g: Str, lo: i64, hi: i64, p: Str) -> Str {
     if g == "ghost" { if hi == 0 { "" } else { concat("ghost `", concat(p, "` not erased")) } }
-    else if g == "aff" { if hi <= 1 { "" } else { concat("affine `", concat(p, "` used more than once")) } }
+    else if g == "aff" { if whi_le(hi, 1) { "" } else { concat("affine `", concat(p, "` used more than once")) } }
     else if g == "lin" {
-        if hi > 1 { concat("linear `", concat(p, "` used more than once")) }
+        if !whi_le(hi, 1) { concat("linear `", concat(p, "` used more than once")) }
         else if lo < 1 { concat("linear `", concat(p, "` may be dropped on a path")) } else { "" }
     } else { "" }
 }
