@@ -10,9 +10,11 @@ status: accepted; L1 (5dc5c72), L2 (fcd3df3), L3a implemented — L3b's critic p
   the AMENDED per-clause m-rule (see the L3b bullet below; full probe evidence in
   docs/design/awith-scaling-decision.md) was signed by the owner 2026-08-07 after a 1-by-1
   probe walkthrough with the table re-measured live at HEAD cfff49c (1/2/3/7/41/2/1,
-  unchanged). Implementation of L3b + riders (AWithCap, rz_walk mirror arms, artex-do34)
-  in flight. Post-L1 note stands: grade.ax's AWith arm is the pass-through
-  (`usage(vars, body, ftable)`); `uscale` and the op ceilings (`@mc:`) are both live.
+  unchanged). L3b + riders IMPLEMENTED 2026-08-07 (artex-52o6 + artex-do34): grade.ax's
+  usage() AWith/AWithCap arms scale the whole body by `awm(H)` (the per-clause m off
+  mr_of's facts, ⊕-hulled; unknown handler = [1,1]); rz_walk gained the two mirror arms;
+  usage_call gained the `$loop$` ω-scale arm (do34). Pins in tests/mult_tests.ax; the
+  freeze string held byte-identical; fixpoint re-blessed. Arc-1 quantity facet complete.
 ---
 
 # The counted-interval usage semiring: gr[n] on binders, u·m under ceilings

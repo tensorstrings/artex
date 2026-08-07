@@ -93,13 +93,18 @@ pub fn usage(vars: Dyn, e: AE, ftable: Dyn) -> Uu {
         ACtor(tag, args, sp) => usage_args(vars, args, ftable, 0, U(0, 0)),
         AMatch(scrut, arms) => seq(usage(vars, scrut, ftable), usage_arms(vars, arms, ftable, 0, U(0, 0), false)),
         AField(base, fld) => usage(vars, base, ftable),   // a field access uses its base
-        AWith(h, body) => usage(vars, body, ftable),      // `with H { body }` — usage flows through the body
+        // `with H { body }` — the WHOLE body's usage scales by m = awm(H) (ADR-0127 L3b as
+        // amended: replay re-executes the region from the top, so a use before a multi-shot
+        // perform replays like one after; m derives per installed clause from mr_of's facts).
+        AWith(h, body) => uscale(awm(h, ftable), usage(vars, body, ftable)),
         // a graded var captured by a closure is UNBOUNDED — the closure may run 0..ω times
         // (host rule); the blanket is the real interval U(0, ω) since the ADR-0127 lift.
         ALam(params, body) => if whi_pos(umax(usage(vars, body, ftable))) { U(0, 0 - 1) } else { U(0, 0) },
         // `try { body } handle .. => h` — the body may abort before a use (min 0); body or handler may use it.
         ATry(body, meta, hbody) => U(0, whi_add(umax(usage(vars, body, ftable)), umax(usage(vars, hbody, ftable)))),
-        AWithCap(c, h, body) => usage(vars, body, ftable),                    // `with c = H { body }`
+        // `with c = H { body }` — the IDENTICAL L3b rule: directed performs (`c.op(..)`)
+        // drive the same replay machinery, so the capability spelling must not bypass m.
+        AWithCap(c, h, body) => uscale(awm(h, ftable), usage(vars, body, ftable)),
         APerform(capx, op, args) => usage_args(vars, args, ftable, 0, usage(vars, capx, ftable)),   // `c.op(args)`: uses c + args
     }
 }
@@ -122,7 +127,26 @@ fn usage_args(vars: Dyn, args: Dyn, ftable: Dyn, i: i64, acc: Uu) -> Uu {
 fn usage_call(vars: Dyn, f: Str, args: Dyn, ftable: Dyn) -> Uu {
     let base = if has(vars, f) { U(1, 1) } else { U(0, 0) }
     let grades = if has(ftable, f) && substr(f, 0, 1) != "@" && len(f) > 0 { get(get(ftable, f), 6) } else { list() }
-    usage_call_args(vars, args, grades, ftable, 0, base)
+    let direct = usage_call_args(vars, args, grades, ftable, 0, base)
+    // artex-do34: a hoisted `$loop$` helper call recurses into the helper body ω-SCALED —
+    // the loop realizes its body's uses PER ITERATION (the helper's params keep the surface
+    // names, so the same alias set walks it). Mirrors rz_call's ADR-0126 S2 arm exactly:
+    // seen-guarded ("@uls:") so the helper's self-tail-call terminates — the outer ω already
+    // covers the iteration count. Also the loop-inside-with plug: a loop in a with-body
+    // contributes ω BEFORE the region's m scales it, so m·1 cannot launder the iteration.
+    if substr(f, 0, 6) == "$loop$" && has(ftable, f) { seq(direct, uls_body(vars, f, ftable)) } else { direct }
+}
+fn uls_seen(ftable: Dyn, f: Str) -> Bool {
+    if has(ftable, concat("@uls:", f)) { get(ftable, concat("@uls:", f)) == 1 } else { false }
+}
+fn uls_body(vars: Dyn, f: Str, ftable: Dyn) -> Uu {
+    if uls_seen(ftable, f) { U(0, 0) }
+    else {
+        insert(ftable, concat("@uls:", f), 1)
+        let u = usage(vars, get(get(ftable, f), 1), ftable)
+        insert(ftable, concat("@uls:", f), 0)
+        uscale(U(0, 0 - 1), u)
+    }
 }
 fn usage_call_args(vars: Dyn, args: Dyn, grades: Dyn, ftable: Dyn, i: i64, acc: Uu) -> Uu {
     if i < len(args) {
@@ -351,10 +375,12 @@ fn rz_walk(e: AE, ftable: Dyn) -> Uu {
         ACtor(tag, args, sp) => rz_args(args, ftable, 0, U(0, 0)),
         AMatch(scrut, arms) => seq(rz_walk(scrut, ftable), rz_arms(arms, ftable, 0, U(0, 0), false)),
         AField(base, fld) => rz_walk(base, ftable),
-        AWith(h, body) => rz_walk(body, ftable),
+        // the L3b mirror arms: a `resume` inside a NESTED replayable region replays per
+        // re-drive of that region (measured; the brief's §5) — the same awm(H) scale.
+        AWith(h, body) => uscale(awm(h, ftable), rz_walk(body, ftable)),
         ALam(params, body) => if whi_pos(umax(rz_walk(body, ftable))) { U(0, 0 - 1) } else { U(0, 0) },
         ATry(body, meta, hbody) => U(0, whi_add(umax(rz_walk(body, ftable)), umax(rz_walk(hbody, ftable)))),
-        AWithCap(c, h, body) => rz_walk(body, ftable),
+        AWithCap(c, h, body) => uscale(awm(h, ftable), rz_walk(body, ftable)),
         APerform(capx, op, args) => seq(rz_walk(capx, ftable), rz_args(args, ftable, 0, U(0, 0))),
     }
 }
@@ -394,6 +420,52 @@ pub fn mr_of(hname: Str, op: Str, ftable: Dyn) -> Dyn {
         let u = rz_walk(get(get(ftable, k), 1), ftable)
         push(push(push(list(), umin(u)), umax(u)), if is_tail_resume(get(get(ftable, k), 1)) { 1 } else { 0 })
     } else { list() }
+}
+
+// ─── ADR-0127 L3b (AMENDED): m — the with-body execution multiplicity of handler H ───────
+// The scaled quantity is BODY EXECUTIONS (1 + resumes, COMPOUNDING under trail-replay:
+// multiplicative in perform sites, exponential in nesting — measured 7 where a ceilings-join
+// claimed ≤2, 41 nested), NOT resumes-per-clause — so m is NOT the ⊕-join of `@mc:` ceilings
+// (probe-proved broken both directions; docs/design/awith-scaling-decision.md). m derives PER
+// INSTALLED CLAUSE from checked landed facts (mr_of's realized [lo, hi, tail-bit], ≤ ceiling
+// by AX0027; `$`-synthetic ops skipped):
+//   not driver-reachable (no `@m:`, tail-bit = 1)  → [1,1]  (compile-away fast path: perform
+//                                                    = call, resume = return — the body runs
+//                                                    exactly once, `lin` stays legal there)
+//   driver-reachable, realized hi = 0 (pure drop)  → [0,1]  (one possibly-abandoned run —
+//                                                    the ATry shape the algebra has)
+//   driver-reachable, realized hi ≥ 1              → [realized-lo ≥ 1 ? 1 : 0, ω]  (replay
+//                                                    compounds; any finite hi is a lie)
+// m = the ⊕-hull over H's clauses; an UNKNOWN handler is the [1,1] gradual pass-through.
+// A SELF-NESTED install (H's own clause re-installing H, mid-derivation) reads ω — the
+// replay-honest bound, seen-guarded ("@aws:") so the awm ↔ rz_walk recursion terminates.
+fn awm_clause(hname: Str, op: Str, ftable: Dyn) -> Uu {
+    let mr = mr_of(hname, op, ftable)
+    if !has(ftable, concat("@m:", op)) && get(mr, 2) == 1 { U(1, 1) }
+    else if get(mr, 1) == 0 { U(0, 1) }
+    else { U(if get(mr, 0) >= 1 { 1 } else { 0 }, 0 - 1) }
+}
+fn awm_go(ks: Dyn, pre: Str, hname: Str, ftable: Dyn, i: i64, acc: Uu, seen: Bool) -> Uu {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, len(pre)) == pre && substr(k, len(pre), 1) != "$" {
+            let m = awm_clause(hname, substr(k, len(pre), len(k) - len(pre)), ftable)
+            if seen { awm_go(ks, pre, hname, ftable, i + 1, alt(acc, m), true) }
+            else { awm_go(ks, pre, hname, ftable, i + 1, m, true) }
+        } else { awm_go(ks, pre, hname, ftable, i + 1, acc, seen) }
+    } else if seen { acc } else { U(1, 1) }
+}
+fn aws_seen(ftable: Dyn, hname: Str) -> Bool {
+    if has(ftable, concat("@aws:", hname)) { get(ftable, concat("@aws:", hname)) == 1 } else { false }
+}
+fn awm(hname: Str, ftable: Dyn) -> Uu {
+    if aws_seen(ftable, hname) { U(1, 0 - 1) }
+    else {
+        insert(ftable, concat("@aws:", hname), 1)
+        let m = awm_go(keys(ftable), "@h:${hname}:", hname, ftable, 0, U(0, 0), false)
+        insert(ftable, concat("@aws:", hname), 0)
+        m
+    }
 }
 
 fn check_grades(names: Dyn, ftable: Dyn, i: i64) -> Bool {
@@ -443,18 +515,80 @@ fn grade_reason(glo: i64, ghi: i64, lo: i64, hi: i64, p: Str) -> Str {
         else { "" }
     }
 }
+// ─── the L3b teaching hint: is a graded resource used inside a REPLAYING with-region? ────
+// When a usage violation involves a with-body whose m has hi = ω (a driver-reachable
+// resuming clause — the region prefix is a copy context, ADR-0070's law), the diagnostic
+// teaches the escape hatch: consume before the region (`let y = use(x)  with H { y .. }`).
+// A perform-nothing body still scales by decision 3 — this hint is exactly what makes that
+// rejection teach its way out. Best-effort walk (no alias/move tracking — the hint, not the
+// verdict); guards are skipped like usage_arms'.
+fn awh_list(vars: Dyn, xs: Dyn, ftable: Dyn, i: i64) -> Bool {
+    if i < len(xs) { if awh(vars, get(xs, i), ftable) { true } else { awh_list(vars, xs, ftable, i + 1) } } else { false }
+}
+fn awh_arms(vars: Dyn, arms: Dyn, ftable: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(pat, guards, body) => if awh(vars, body, ftable) { true } else { awh_arms(vars, arms, ftable, i + 1) }
+        }
+    } else { false }
+}
+fn awh2(vars: Dyn, a: AE, b: AE, ftable: Dyn) -> Bool { if awh(vars, a, ftable) { true } else { awh(vars, b, ftable) } }
+fn awh_with(vars: Dyn, h: Str, body: AE, ftable: Dyn) -> Bool {
+    if umax(awm(h, ftable)) < 0 && whi_pos(umax(usage(vars, body, ftable))) { true } else { awh(vars, body, ftable) }
+}
+fn awh(vars: Dyn, e: AE, ftable: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => false,
+        AStr(s, sp) => false,
+        AVar(x, sp) => false,
+        AAdd(a, b) => awh2(vars, a, b, ftable),
+        ASub(a, b) => awh2(vars, a, b, ftable),
+        AMul(a, b) => awh2(vars, a, b, ftable),
+        ADiv(a, b) => awh2(vars, a, b, ftable),
+        AMod(a, b) => awh2(vars, a, b, ftable),
+        ALt(a, b) => awh2(vars, a, b, ftable),
+        AGt(a, b) => awh2(vars, a, b, ftable),
+        ALe(a, b) => awh2(vars, a, b, ftable),
+        AGe(a, b) => awh2(vars, a, b, ftable),
+        AEq(a, b) => awh2(vars, a, b, ftable),
+        ANe(a, b) => awh2(vars, a, b, ftable),
+        AAnd(a, b) => awh2(vars, a, b, ftable),
+        AOr(a, b) => awh2(vars, a, b, ftable),
+        ALet(x, v, body) => awh2(vars, v, body, ftable),
+        AIf(c, t, el) => if awh(vars, c, ftable) { true } else { awh2(vars, t, el, ftable) },
+        ACall(f, args, sp) => awh_list(vars, args, ftable, 0),
+        ACtor(tag, args, sp) => awh_list(vars, args, ftable, 0),
+        AMatch(scrut, arms) => if awh(vars, scrut, ftable) { true } else { awh_arms(vars, arms, ftable, 0) },
+        AField(base, fld) => awh(vars, base, ftable),
+        AWith(h, body) => awh_with(vars, h, body, ftable),
+        ALam(params, body) => awh(vars, body, ftable),
+        ATry(body, meta, hbody) => awh2(vars, body, hbody, ftable),
+        AWithCap(c, h, body) => awh_with(vars, h, body, ftable),
+        APerform(capx, op, args) => if awh(vars, capx, ftable) { true } else { awh_list(vars, args, ftable, 0) },
+    }
+}
+
 // the first parameter whose grade the body violates, described — "" if all satisfy their grades.
 // POSITIONED at the offending parameter's first USE site in the body (rung 3, artex-y0yw.14);
 // a violation with no use site (a dropped linear) stays unpositioned and anchors at the fn
-// name via gd_wrap. Best effort: an over-use blames the FIRST use, not the second.
+// name via gd_wrap. Best effort: an over-use blames the FIRST use, not the second. A violation
+// whose resource sits inside a replaying with-region carries the consume-before-the-region
+// teaching (awh above).
 fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ftable: Dyn, i: i64) -> Str {
     if i < len(names) {
         let g = get(grades, i)
         if len(g) == 0 { grade_param_err(names, grades, body, ftable, i + 1) }
         else {
-            let u = usage(insert(dict(), get(names, i), 1), body, ftable)
-            let r = grade_reason(get(g, 0), get(g, 1), umin(u), umax(u), get(names, i))
-            if len(r) == 0 { grade_param_err(names, grades, body, ftable, i + 1) } else { pos_at(var_site_span(body, get(names, i)), r) }
+            let p = get(names, i)
+            let u = usage(insert(dict(), p, 1), body, ftable)
+            let r = grade_reason(get(g, 0), get(g, 1), umin(u), umax(u), p)
+            if len(r) == 0 { grade_param_err(names, grades, body, ftable, i + 1) }
+            else {
+                let r2 = if awh(insert(dict(), p, 1), body, ftable) {
+                    concat(r, " — the with-region may replay its whole body; consume the resource before the region (`let y = use(${p})  with H { y .. }`)")
+                } else { r }
+                pos_at(var_site_span(body, p), r2)
+            }
         }
     } else { "" }
 }
