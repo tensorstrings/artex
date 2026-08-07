@@ -5,11 +5,14 @@
      corrected the 52o6 scaling scope (whole body, not suffix — replay re-executes from the
      top). Design ACCEPTED. -->
 ---
-status: accepted; L1 (5dc5c72), L2 (fcd3df3), L3a implemented — L3b (artex-52o6, the AWith
-  verdict-changing half) pending its own critic pass after ADR-0126 S2 (which has landed, so
-  L3b is unblocked). Post-L1 note for L3b's critic: grade.ax's AWith arm is still the
-  pass-through (`usage(vars, body, ftable)`); the scaling primitive it needs (`uscale`) and
-  the op ceilings (`@mc:`) are both live.
+status: accepted; L1 (5dc5c72), L2 (fcd3df3), L3a implemented — L3b's critic pass ran
+  (2026-08-07) and probe-proved the ratified ceilings-join m-rule broken both directions;
+  the AMENDED per-clause m-rule (see the L3b bullet below; full probe evidence in
+  docs/design/awith-scaling-decision.md) was signed by the owner 2026-08-07 after a 1-by-1
+  probe walkthrough with the table re-measured live at HEAD cfff49c (1/2/3/7/41/2/1,
+  unchanged). Implementation of L3b + riders (AWithCap, rz_walk mirror arms, artex-do34)
+  in flight. Post-L1 note stands: grade.ax's AWith arm is the pass-through
+  (`usage(vars, body, ftable)`); `uscale` and the op ceilings (`@mc:`) are both live.
 ---
 
 # The counted-interval usage semiring: gr[n] on binders, u·m under ceilings
@@ -57,11 +60,32 @@ slice surface (different bracket contexts, different interior tokens — verifie
   has zero graded usage under lambdas; scaling multiplies zero). Worked examples
   pinned: lin-in-gr[1]-lambda OK; same under gr[*] rejected.
 - **The verdict-changing half = artex-52o6** (its own slice + critic + re-pins):
-  AWith scaling with `m` = the ⊕-join of installed ops' `@mc:` ceilings over the
-  **whole with-body** (not a suffix — the replay driver re-executes the region from
-  the top, so a use *before* a multi-shot perform replays like one after). Closes
-  the live `lin × ω` under-count. Hard-depends on ADR-0126 **S2** (ceilings bound
-  nothing until realized ≤ ceiling is checked — probe p2b).
+  AWith scaling over the **whole with-body** (not a suffix — the replay driver
+  re-executes the region from the top, so a use *before* a multi-shot perform
+  replays like one after). Closes the live `lin × ω` under-count. Hard-depends on
+  ADR-0126 **S2** (ceilings bound nothing until realized ≤ ceiling is checked —
+  probe p2b).
+
+  **AMENDED 2026-08-07 (owner-signed; evidence in
+  `docs/design/awith-scaling-decision.md`)**: m is NOT the ⊕-join of `@mc:`
+  ceilings — the critic probe-proved that rule broken both directions. Ceilings
+  bound *resumes per clause activation*; the scaled quantity is *body executions*,
+  which equal 1 + resumes and **compound** under trail-replay (multiplicative in
+  perform sites, exponential in nesting: measured 7 where the join claimed ≤2, 41
+  nested); and the join scales `lin` lo to 0 on the bare-op tail fast path,
+  rejecting linearity across the whole default gradient. The signed rule derives
+  m **per installed clause** from checked, landed facts (`mr_of`'s realized
+  `[lo, hi, tail-bit]`, ≤ ceiling by AX0027; skipping `$`-synthetic ops):
+  not driver-reachable (no `@m:`, tail-bit = 1) → `[1,1]`; driver-reachable,
+  realized hi = 0 (pure drop) → `[0,1]`; driver-reachable, realized hi ≥ 1 →
+  `[realized-lo ≥ 1 ? 1 : 0, ω]`. m = the ⊕-hull over the handler's clauses;
+  unknown handler → `[1,1]` gradual pass-through; perform-nothing bodies still
+  scale (escape hatch: consume before the region; the diagnostic teaches it;
+  refinement = artex-ds4e). ω is the trail-replay-honest bound — revisitable if
+  first-class capture ever lands (the recorded continuation cliff). Riders on the
+  slice: `AWithCap` gets the identical rule (directed performs drive the same
+  replay), `rz_walk`'s two mirror arms, and artex-do34 (usage() blindness through
+  `$loop$` helpers — same file, same algebra).
 
 ### The boundary, settled in writing
 

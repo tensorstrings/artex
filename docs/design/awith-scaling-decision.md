@@ -1,5 +1,10 @@
 # The AWith scaling rule — the probe writeup behind the proposed amendment
 
+**SIGNED 2026-08-07** — the §4 rule adopted as written, after a 1-by-1 probe
+walkthrough with the table re-measured live at HEAD `cfff49c` (1/2/3/7/41/2/1 —
+unchanged from the values below). ADR-0127's L3b clause carries the amendment;
+implementation = artex-52o6 + riders.
+
 *Decision brief for `artex-52o6` (the final Arc-1 slice). ADR-0127's L3b clause as
 ratified says: scale a with-body's usage by **m = the ⊕-join of the installed ops'
 `@mc:` ceilings**. The adversarial critique probe-proved that rule unshippable in
@@ -129,3 +134,6 @@ ADR-0070's law doing its job: the region prefix is a copy context.
 
 *Decision needed: adopt the §4 rule (amending ADR-0127's L3b clause), or an
 alternative reading of the probes.*
+
+**DECIDED 2026-08-07: the §4 rule adopted as written (owner signature after the
+probe walkthrough). See ADR-0127's amended L3b clause for the normative text.**
