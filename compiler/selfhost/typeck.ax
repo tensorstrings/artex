@@ -42,8 +42,8 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_span, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_is_lit, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
-use parse::{dim_gate, hz_pat_names, named_fix, parse, parse_defs, read, skip_to_brace, skip_type}
+use ast::{ae_span, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use parse::{dim_gate, hz_pat_names, named_fix, nat_set, parse, parse_defs, read, skip_to_brace, skip_type}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
 use ugrade::{ae_pred_ok, body_grade, body_row_deep, strict_walk, ug_row, ug_vfirst_sp, ug_vundis}
@@ -375,25 +375,154 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
             // INFER each type-param's binding from the args (slot 7 = the `[T,..]` header) and
             // require it consistent (jv9.7); a non-type-param arg checks against its declared
             // type, exactly as before (a non-generic fn has an empty header -> the old path).
+            // A header name used in a dim position is a NAT param (ADR-0129 N2): its binding
+            // domain is DIM TERMS, inferred + obligation-checked by the same walk.
             let tps = get(fdef, 7)
-            let subst = infer_args(args, get(fdef, 4), tps, 0, tenv, ftable, dict())
+            let nats = if len(tps) > 0 { nat_set(get(fdef, 4), get(fdef, 5), tps) } else { dict() }
+            let subst = infer_args(args, get(fdef, 4), tps, nats, 0, tenv, ftable, dict())
             if has(subst, "@bad") { TyErr }
-            else if len(membership_reason(f, subst, ftable)) > 0 { TyErr } else { ret_ty(get(fdef, 5), tps, subst, ftable) }
+            else if len(membership_reason(f, subst, ftable)) > 0 { TyErr } else { ret_ty(get(fdef, 5), tps, nats, subst, ftable) }
         } else { TyErr }
-    } else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+    }
+    // the two-shadow-systems fix (ADR-0129 N2): an f32-array LITERAL (parse's arrf_lit wrap)
+    // types with its SHAPE — the arrset inference mirrored into tc — so literal-fed calls
+    // carry dim facts and `take8([1.0, 2.0])` is caught at check.
+    else if streq(f, "arrf_lit") > 0 && len(args) == 1 {
+        if args_ok(args, 0, tenv, ftable) { TyArray("f32", int_to_str(lit_count(get(args, 0)))) } else { TyErr }
+    }
+    else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+}
+// the element count of a parse-time array literal (the push chain arrf_lit wraps).
+fn lit_count(e: AE) -> i64 { match e { ACall(f, a, sp) => if streq(f, "push") > 0 { 1 + lit_count(get(a, 0)) } else { 0 }, _ => 0 } }
+
+// ─── the call-site dim OBLIGATION channel (ADR-0129 N2) ───────────────────────────────────
+// The language's FIRST call-site refinement discharge (artex-ct6w generalizes it later). It
+// rides the tc walk def_err ALREADY pays for — the critic's inline route: tc_call visits
+// every call site with the caller's tenv (and so its "@hyps") in hand, so dim binding and
+// LIA discharge happen with NO new body walk and NO new ftable key (the fused-facet route
+// was probed and declined: the grade walk carries no hyps context, so it would need its own
+// hyps threading PLUS a sparse "@dims:" key — strictly more machinery for the same v1
+// hypotheses; the measured +45% per-fn-key tax is avoided outright). The only added cost on
+// no-dims code is one "Array:" prefix test on ptypes the walk already reads.
+// INCOMPLETENESS POSTURE (documented, not a bug): v1 hyps are the caller's slot-2 param
+// `where`s (+ a $loop$ helper's invariant, same slot) — a dynamically-guarded call
+// (`if n == m { g(a, b) }`) is rejected until path conditions land.
+fn arr_elem_of(pn: Str) -> Str { let c2 = find_colon_from(pn, 6)  substr(pn, 6, c2 - 6) }
+fn arr_dims_of(pn: Str) -> Str { let c2 = find_colon_from(pn, 6)  substr(pn, c2 + 1, len(pn) - c2 - 1) }
+fn dims_all_lit(axes: Dyn, i: i64) -> Bool {
+    if i < len(axes) { if dt_is_lit(get(axes, i)) { dims_all_lit(axes, i + 1) } else { false } } else { true }
+}
+// does this Array param need the dim channel? Only when something symbolic or generic is
+// involved — an all-literal, concrete-elem param keeps the pre-0129 ty_compat path (freeze).
+fn dim_param_needs(pn: Str, at: Ty, tps: Dyn, nats: Dyn) -> Bool {
+    if substr(pn, 0, 6) == "Array:" {
+        if has_elem(tps, arr_elem_of(pn)) { true }
+        else if !dims_all_lit(dims_split(arr_dims_of(pn)), 0) { true }
+        else { match at { TyArray(e2, d2) => !dims_all_lit(dims_split(d2), 0), _ => false } }
+    } else { false }
+}
+// a and b PROVABLY equal under the caller's hyps: syntactic equality, literal equality, or
+// the two-sided LIA discharge (== cannot be negated in one VC — emit <= both ways).
+fn dim_eq_ok(a: Str, b: Str, tenv: Dyn) -> Bool {
+    if a == b { true }
+    else if dt_is_lit(a) && dt_is_lit(b) { false }
+    else {
+        dim_vc_ok(ALe(dt_ae(a, 0 - 1), dt_ae(b, 0 - 1)), tenv)
+        && dim_vc_ok(ALe(dt_ae(b, 0 - 1), dt_ae(a, 0 - 1)), tenv)
+    }
+}
+// the current dim bindings ("@dim:<nat>" keys) as a plain name -> term map for dt_subst.
+fn dbv_go(ks: Dyn, i: i64, subst: Dyn, out: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 5) == "@dim:" { insert(out, substr(k, 5, len(k) - 5), get(subst, k)) } else { 0 }
+        dbv_go(ks, i + 1, subst, out)
+    } else { 0 }
+}
+fn dim_binds_view(subst: Dyn) -> Dyn {
+    let out = dict()
+    dbv_go(keys(subst), 0, subst, out)
+    out
+}
+// the callee nats still UNBOUND (their appearance in a grounded axis leaves it unresolved).
+fn nats_unbound(nats: Dyn, binds: Dyn) -> Dyn {
+    let out = dict()
+    nub_go(keys(nats), 0, binds, out)
+    out
+}
+fn nub_go(ks: Dyn, i: i64, binds: Dyn, out: Dyn) -> i64 {
+    if i < len(ks) { let u = if has(binds, get(ks, i)) { 0 } else { insert(out, get(ks, i), 1)  0 }  nub_go(ks, i + 1, binds, out) } else { 0 }
+}
+fn dim_fail(subst: Dyn, at: Ty, msg: Str) -> Dyn {
+    let u = insert(subst, "@dimbad", msg)
+    insert(subst, "@bad", at)
+}
+// one axis: a bare callee nat BINDS (first sight) or must agree with its binding; any other
+// expected axis GROUNDS through the bindings and becomes an obligation once fully resolved.
+fn dim_axis(subst: Dyn, ax: Str, bx: Str, at: Ty, argi: i64, tenv: Dyn, nats: Dyn) -> Dyn {
+    if ax == bx { subst }
+    else {
+        let v = dt_bare_var(ax)
+        if len(v) > 0 && has(nats, v) {
+            let key = concat("@dim:", v)
+            if has(subst, key) {
+                let bound = get(subst, key)
+                if dim_eq_ok(bound, bx, tenv) { subst }
+                else { dim_fail(subst, at, "dim mismatch: `${v}` = ${bound} from an earlier argument, but argument ${int_to_str(argi + 1)} has dim ${bx}") }
+            } else { let u = insert(subst, key, bx)  subst }
+        } else {
+            let binds = dim_binds_view(subst)
+            let ax2 = dt_subst(ax, binds)
+            if len(ax2) == 0 { subst }
+            else if dt_mentions(ax2, nats_unbound(nats, binds)) { subst }   // an unresolved compound: v1 infers bare vars only (documented)
+            else if dim_eq_ok(ax2, bx, tenv) { subst }
+            else if dt_is_lit(ax2) && dt_is_lit(bx) { dim_fail(subst, at, "dim mismatch: argument ${int_to_str(argi + 1)} has dim ${bx}, expected ${ax2}") }
+            else { dim_fail(subst, at, "cannot prove dim equality: argument ${int_to_str(argi + 1)} has dim ${bx}, expected ${ax2} — add a `where` relating the dims") }
+        }
+    }
+}
+fn dim_axes(subst: Dyn, xs: Dyn, ys: Dyn, at: Ty, i: i64, argi: i64, tenv: Dyn, nats: Dyn) -> Dyn {
+    if i < len(xs) {
+        if has(subst, "@bad") { subst }
+        else { dim_axes(dim_axis(subst, get(xs, i), get(ys, i), at, argi, tenv, nats), xs, ys, at, i + 1, argi, tenv, nats) }
+    } else { subst }
+}
+// bind/check one Array-typed argument through the dim channel. A TyAny arg constrains
+// nothing (the gradual Boundary); a generic elem binds through bind_tp like any type param.
+fn dim_bind(subst: Dyn, pn: Str, at: Ty, argi: i64, tenv: Dyn, ftable: Dyn, tps: Dyn, nats: Dyn) -> Dyn {
+    match at {
+        TyAny => subst,
+        TyArray(el2, d2) => {
+            let e = arr_elem_of(pn)
+            let s1 = if has_elem(tps, e) { bind_tp(subst, e, ty_of_name(el2, ftable)) }
+            else if streq(e, el2) > 0 { subst }
+            else { insert(subst, "@bad", at) }
+            if has(s1, "@bad") { s1 }
+            else {
+                let xs = dims_split(arr_dims_of(pn))
+                let ys = dims_split(d2)
+                if len(xs) == len(ys) { dim_axes(s1, xs, ys, at, 0, argi, tenv, nats) }
+                else { dim_fail(s1, at, "dim mismatch: argument ${int_to_str(argi + 1)} has ${int_to_str(len(ys))} dim(s), expected ${int_to_str(len(xs))}") }
+            }
+        },
+        _ => insert(subst, "@bad", at),
+    }
 }
 
-// walk the args: a type-param param binds/constrains the type-param (bind_tp); any other param's
-// arg must reconcile with its declared type. A reserved "@bad" key in the returned map marks an
-// inconsistency (a type-param at two concrete types, an arg vs declared mismatch, an ill arg).
-fn infer_args(args: Dyn, ptypes: Dyn, tps: Dyn, i: i64, tenv: Dyn, ftable: Dyn, subst: Dyn) -> Dyn {
+// walk the args: a type-param param binds/constrains the type-param (bind_tp); an Array
+// param with a symbolic/generic shape rides the dim channel; any other param's arg must
+// reconcile with its declared type. A reserved "@bad" key in the returned map marks an
+// inconsistency (a type-param at two concrete types, an arg vs declared mismatch, an ill
+// arg); "@dimbad" carries the dim channel's named reason for diagnostics.
+fn infer_args(args: Dyn, ptypes: Dyn, tps: Dyn, nats: Dyn, i: i64, tenv: Dyn, ftable: Dyn, subst: Dyn) -> Dyn {
     if has(subst, "@bad") { subst }
     else if i < len(args) {
         let at = tc(get(args, i), tenv, ftable)
         let pn = get(ptypes, i)
         if not_err(at) {
-            if has_elem(tps, pn) { infer_args(args, ptypes, tps, i + 1, tenv, ftable, bind_tp(subst, pn, at)) }
-            else if ty_compat(at, ty_of_name(pn, ftable)) { infer_args(args, ptypes, tps, i + 1, tenv, ftable, subst) } else { insert(subst, "@bad", at) }
+            if has_elem(tps, pn) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, bind_tp(subst, pn, at)) }
+            else if dim_param_needs(pn, at, tps, nats) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, dim_bind(subst, pn, at, i, tenv, ftable, tps, nats)) }
+            else if ty_compat(at, ty_of_name(pn, ftable)) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, subst) } else { insert(subst, "@bad", at) }
         } else { insert(subst, "@bad", at) }
     } else { subst }
 }
@@ -405,10 +534,37 @@ fn bind_tp(subst: Dyn, pn: Str, at: Ty) -> Dyn {
     else if has(subst, pn) { if ty_compat(get(subst, pn), at) { subst } else { insert(subst, "@bad", at) } } else { insert(subst, pn, at) }
 }
 
+// a concrete Ty's type-NAME (the reverse of ty_of_name, for rebuilding an Array elem).
+fn ty_str_name(t: Ty) -> Str {
+    match t { TyInt => "i64", TyStr => "Str", TyF32 => "f32", TyEnum(e) => e, TyArray(el, k) => "", TyAny => "", TyErr => "" }
+}
+// an Array return with generic elem/dims: substitute the inferred bindings; an unresolved
+// piece sends the whole return to the dynamic pole (the un-inferred tps posture).
+fn ret_axes(axes: Dyn, i: i64, binds: Dyn, unb: Dyn, acc: Str) -> Str {
+    if i < len(axes) {
+        let ax2 = dt_subst(get(axes, i), binds)
+        if len(ax2) == 0 { "" }
+        else if dt_mentions(ax2, unb) { "" }
+        else { ret_axes(axes, i + 1, binds, unb, if len(acc) == 0 { ax2 } else { "${acc}:${ax2}" }) }
+    } else { acc }
+}
+fn ret_arr(rn: Str, tps: Dyn, nats: Dyn, subst: Dyn, ftable: Dyn) -> Ty {
+    let e = arr_elem_of(rn)
+    let e2 = if has_elem(tps, e) { if has(subst, e) { ty_str_name(get(subst, e)) } else { "" } } else { e }
+    if len(e2) == 0 { TyAny }
+    else {
+        let binds = dim_binds_view(subst)
+        let ds = ret_axes(dims_split(arr_dims_of(rn)), 0, binds, nats_unbound(nats, binds), "")
+        if len(ds) == 0 { TyAny } else { TyArray(e2, ds) }
+    }
+}
 // the call's result type: a type-param return resolves to its inferred binding (TyAny if the
-// param was never constrained by a concrete arg); else the declared return type-name.
-fn ret_ty(rn: Str, tps: Dyn, subst: Dyn, ftable: Dyn) -> Ty {
-    if has_elem(tps, rn) { if has(subst, rn) { get(subst, rn) } else { TyAny } } else { ty_of_name(rn, ftable) }
+// param was never constrained by a concrete arg); an Array return substitutes the dim/elem
+// bindings (ADR-0129 N2 — return-typed sources carry dim facts); else the declared name.
+fn ret_ty(rn: Str, tps: Dyn, nats: Dyn, subst: Dyn, ftable: Dyn) -> Ty {
+    if has_elem(tps, rn) { if has(subst, rn) { get(subst, rn) } else { TyAny } }
+    else if substr(rn, 0, 6) == "Array:" && (len(keys(nats)) > 0 || has_elem(tps, arr_elem_of(rn))) { ret_arr(rn, tps, nats, subst, ftable) }
+    else { ty_of_name(rn, ftable) }
 }
 
 // each argument must merely be well-typed (for a dynamic/builtin callee with no declared params).
@@ -1114,11 +1270,17 @@ fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
     let d = args_diag(args, 0, tenv, ftable)
     if len(d) > 0 { d }
     else if has(ftable, f) {
-        // re-derive inference to name a MEMBERSHIP failure (no instance for the inferred carrier)
-        // before falling back to the generic arity/type message (artex-poup).
+        // re-derive inference to name a MEMBERSHIP failure (no instance for the inferred
+        // carrier, artex-poup) or a DIM-obligation failure (ADR-0129 N2 — the "@dimbad"
+        // reason names the mismatched nat) before the generic arity/type message.
         let fdef = get(ftable, f)
-        let mr = if len(args) == len(get(fdef, 0)) { membership_reason(f, infer_args(args, get(fdef, 4), get(fdef, 7), 0, tenv, ftable, dict()), ftable) } else { "" }
-        if len(mr) > 0 { pos_at(sp, mr) } else { pos_at(sp, "bad call to `${f}` (wrong argument count or types)") }
+        let tps = get(fdef, 7)
+        let nats = if len(tps) > 0 { nat_set(get(fdef, 4), get(fdef, 5), tps) } else { dict() }
+        let subst = if len(args) == len(get(fdef, 0)) { infer_args(args, get(fdef, 4), tps, nats, 0, tenv, ftable, dict()) } else { dict() }
+        let mr = membership_reason(f, subst, ftable)
+        if len(mr) > 0 { pos_at(sp, mr) }
+        else if has(subst, "@dimbad") { pos_at(sp, "in call to `${f}`: ${get(subst, "@dimbad")}") }
+        else { pos_at(sp, "bad call to `${f}` (wrong argument count or types)") }
     }
     else { pos_at(sp, concat("unknown function `${f}`", dym_help_fn(f, ftable))) }
 }
