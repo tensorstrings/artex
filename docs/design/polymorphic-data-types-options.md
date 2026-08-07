@@ -316,3 +316,69 @@ and the fixpoint gate per slice with the re-bless rule.
 
 *Decision needed: the encoding shape — A, B, C (recommended), or D — walked with the critic's
 probe results once the toolchain settles.*
+
+---
+
+## 6. The critic's findings (2026-08-07, probes /tmp/crit0znw/p1–p14 at HEAD 9dcfbb9) — VERDICT: accept-with-amendments
+
+Where this section contradicts §§0–5, this section wins.
+
+**Settled by evidence (no walkthrough time needed):**
+- **Encoding = C.** A measured worse than §2 says (probe p9: `first[T](p: Pair[T]) -> T` over a
+  Str pair returns silent tagged-pointer garbage natively, 1 interpreted — A's ctor walk passes
+  it and fixes nothing); B's flat form is unreadable against the *existing* reader
+  (`array_of_name` splits at the first colon — `Array[Pair[i64,Str], 3]` is undecidable
+  without brackets); C's representation shape was probed WORKING on both tiers (recursive enum
+  with a (Str, Dyn-list-of-same-enum) payload constructs/matches/renders identically; 2 fields
+  → stays in the 48-byte cell; the compiler's own `ACall(Str, Dyn, i64)` is the self-compile
+  precedent).
+- **Q1/Q2/Q3 closed:** bare `Pair` stays legal (a tracked fixture pins it — see census fix);
+  `ty_compat` is already TyAny-symmetric, but **`unify` is left-biased per-constructor and
+  needs a recursive pointwise arm in the C spec** (typeck.ax:168-170 — an implementation
+  requirement, not a fork); ctor inference infers (there is no let-ascription surface to lean
+  on — probe: `let x: Pair[i64] =` is AX0002 today; the annotation surface is exactly params,
+  returns, fields, cast targets).
+- **Q6 closed:** `named_fix` resolves before `tc_ctor` recurses (typeck.ax:689-696) and the
+  `@named:` marker carries field names only.
+- **Q8 closed (the skip_type enumeration):** remaining users parse.ax:535 (general `as` tail —
+  the ONE live hazard: statement-position `let y = e as Pair[i64]` swallows to a wrong-cause
+  wrong-position AX0002; expression-tail `e as Pair[Str]` is the silent no-op), 1376 (struct
+  fields, safe), 3305 (params, safe), 3332 (frow, bounded), typeck.ax:96 (`scan_ptypes` — see
+  bug artex-ba1f). Whether `as <DataHead>[args]` joins the real type grammar in this slice is
+  owner fork 5.
+
+**Corrections to the facts (§§1, 5):**
+- §Motivation misquote: vec.ax:12 says "no type-level **nat** variables" (about N, stale since
+  ADR-0129), not "[element]"; vec's elements are f32 — the Dyn-element evidence is the
+  `-> Dyn` wrapper values and list.ax. Motivation stands; citation corrected.
+- §1f.3 precision: grounding `Buf[3]` is `dims_split` first, then per-axis `dt_subst` (dt_subst
+  parses a dim term, not the whole encoded string).
+- Header capture is a TWO-site change: parse.ax `parse_defs` AND typeck.ax's independent
+  re-scan (`scan_enums`/`scan_variants`/`scan_ptypes`, typeck.ax:63-97) — the latter missing
+  from §5's could-flip list; `scan_ptypes` records bare heads today (bug artex-ba1f) and must
+  adopt the type-expression reader in this slice.
+- Blast radius restated honestly: the *Ty walk* is one file (mention counts verified exact:
+  TyEnum=30, TyArray=42); the *encoding* half is not — `struct_param_env` exact-matches
+  `"@s:" + ptype` on raw slot-4 (parse.ax:2368-2374), the elementwise-rewrite readers key on
+  `Array:`/`Array:f32:` prefixes (parse.ax:2385-2458), verify.ax:118 keys on `Field:`. New
+  encoded forms must keep head-extraction working and **never collide with the reserved
+  `Array:`/`Field:` prefixes**.
+- **Reserved heads (new fact, probe p10):** a generic data decl named `Vec`/`Mat`/`Array`
+  trips `dgt_walk`'s bracket-head arm today (refused with a fn-flavored diagnostic); `Field`
+  is prefix-special in verify.ax. Owner fork 2 below.
+- Census: add `compiler/selfhost/demos/typeck_demo.ax:74` (`p_gen_enum` pins bare-`Box`-legal
+  as "ok" — the Q1 hostage) to the freeze set; freeze-set test paths are
+  `compiler/selfhost/tests/…`.
+- Pin planning: two live bugs found by the critique — artex-wr0n (P2: native Str/list·int
+  mixed arithmetic is raw pointer arithmetic, tier-divergent, INCLUDING through rt.ax's own
+  dispatcher fall-through; the rung's flagship demo trips it on Str instantiations) and
+  artex-aw1k (P3: ~152 rt.ax-derived reserved user fn names break the native link raw). The
+  slice's Str-element dyn-twin pins must route around or land after wr0n.
+
+**The owner forks (genuinely open):** (1) the Q9 flip posture — `Pair(1,"x")`-class programs
+check clean today and will be newly rejected; evidence favors the hard flip (what they do
+today is silent garbage) but staging is a taste call; (2) reserved heads — formalize
+`Array`/`Vec`/`Mat`/`Field` as un-declarable generic data heads with a real diagnostic, or
+document the accidental refusal; (3) wr0n sequencing — fix the native mixed-arith divergence
+before / parallel to / quarantined-under the rung (a) slice; (4) the il1r teaching text
+(taste); (5) `as <DataHead>[args]` in this slice's type grammar or deferred with general-`as`.
