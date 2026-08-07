@@ -397,10 +397,18 @@ module.exports = grammar({
       field('field', $.identifier),
     )),
 
+    // `e[i]` index, or an ADR-0128 slice: `e[a:b]` / `e[:b]` / `e[a:]` / `e[:]`.
     index_expression: $ => prec(PREC.postfix, seq(
       field('receiver', $._expression),
       '[',
-      field('index', $._expression),
+      choice(
+        field('index', $._expression),
+        seq(
+          optional(field('start', $._expression)),
+          ':',
+          optional(field('end', $._expression)),
+        ),
+      ),
       ']',
     )),
 

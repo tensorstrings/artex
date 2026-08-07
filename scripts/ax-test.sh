@@ -81,7 +81,7 @@ declare -A example_exit=(
   [be_something_else]=255 [capability]=14 [closures]=17 [collections]=5 [control]=121
   [defect_grade]=4 [dependent_index]=40 [effect_rows]=15 [effects]=13 [elaboration]=12
   [fibers]=42 [fold]=6 [io]=8 [native_scalar]=181 [nondet]=12 [notation]=92 [ocap]=14
-  [option]=42 [scalar]=42 [string]=0 [tree]=6 [unified_laws]=0
+  [option]=42 [scalar]=42 [slicing]=43 [string]=0 [tree]=6 [unified_laws]=0
 )
 ex_n=0
 for f in "$root"/compiler/examples/*.ax; do
@@ -111,6 +111,22 @@ if grep -q 'error\[AX0007\]' <<<"$priv_out"; then :; else
   fail=1
 fi
 echo "==> modules corpus: coexistence + visibility pins OK-checked"
+
+# The silent-0 get-on-Str death is LOUD on BOTH runtime tiers (ADR-0128 campaign B): re-run
+# the slicing units capturing output and pin the message. slicing_tests runs NATIVE (selector
+# imports); slicingdyn_tests interprets wholesale (its un-native try shape), so the same grep
+# pins eval.ax's do_get arm. Both runs must also stay green (tier parity).
+sl_native=$( ulimit -s unlimited 2>/dev/null; ulimit -v 8388608 2>/dev/null; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicing_tests.ax" 2>&1 )
+if [[ $? -ne 0 ]] || ! grep -q 'no index semantics' <<<"$sl_native"; then
+  echo "==> FAIL: the native-tier get-on-Str death is not loud (ADR-0128 regression)"
+  fail=1
+fi
+sl_dyn=$( ulimit -s unlimited 2>/dev/null; ulimit -v 8388608 2>/dev/null; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicingdyn_tests.ax" 2>&1 )
+if [[ $? -ne 0 ]] || ! grep -q 'error: interpreter: get on Str: no index semantics' <<<"$sl_dyn"; then
+  echo "==> FAIL: the interpreter-tier get-on-Str death is not loud (ADR-0128 regression)"
+  fail=1
+fi
+echo "==> ADR-0128: the get-on-Str death pinned LOUD on both tiers"
 
 # fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
 # FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
