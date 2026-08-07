@@ -309,8 +309,17 @@ pub fn is_builtin(f: Str) -> Bool {
     f == "concat" || f == "len" || f == "char_at" || f == "substr" || f == "ord" || f == "str_to_int"
     || f == "int_to_str" || f == "chr" || f == "list" || f == "push" || f == "get" || f == "dict"
     || f == "insert" || f == "has" || f == "keys" || f == "dict_copy" || is_rat_builtin(f) || is_float_builtin(f)
-    || is_math_builtin(f) || is_minmax_builtin(f)
+    || is_math_builtin(f) || is_minmax_builtin(f) || is_index_builtin(f)
 }
+
+// ─── indexing/slicing kernels (ADR-0128 campaign B) ──────────────────────────────────────────────
+// The `e[i]` / `e[a:b]` desugar targets (parse.ax::parse_index): ONE polymorphic name each,
+// tag-dispatched at runtime (the campaign-A precedent — parse is type-blind), PURE and total
+// except the no-semantics arms, which are LOUD (never the silent 0 ADR-0128 kills). Bounds
+// clamp into [0, len] (crossed -> empty), the lib/std/str.ax::slice kernel semantics inlined
+// so the desugar needs no std import. Native defs live in rt.ax (ax_index_at/ax_slice_of/
+// ax_slice_from); these names are RESERVED builtin surface like every builtin.
+pub fn is_index_builtin(f: Str) -> Bool { f == "index_at" || f == "slice_of" || f == "slice_from" }
 
 // ─── the numeric floor (ADR-0128 campaign A) ─────────────────────────────────────────────────────
 // The libm bridges: ONE polymorphic name per fn (no f-prefix — floats already dispatch by tag
@@ -512,6 +521,10 @@ fn eval_builtin(f: Str, argv: Dyn) -> AV {
     else if f == "list" { AVList(argv) }                                     // the evaluated args ARE the list
     else if f == "push" { AVList(push(as_list(get(argv, 0)), get(argv, 1))) }
     else if f == "get" { do_get(get(argv, 0), get(argv, 1)) }                // list[i] or map[k]
+    // the ADR-0128 index/slice kernels (`e[i]` / `e[a:b]` desugars): tag dispatch on the receiver.
+    else if f == "index_at" { av_index_at(get(argv, 0), get(argv, 1)) }
+    else if f == "slice_of" { av_slice(get(argv, 0), as_i(get(argv, 1)), as_i(get(argv, 2))) }
+    else if f == "slice_from" { av_slice_from(get(argv, 0), as_i(get(argv, 1))) }
     else if f == "dict" { AVMap(dict()) }
     else if f == "insert" { AVMap(insert(as_map(get(argv, 0)), str_of(get(argv, 1)), get(argv, 2))) }
     else if f == "has" { if has(as_map(get(argv, 0)), str_of(get(argv, 1))) { AVInt(1) } else { AVInt(0) } }
@@ -553,15 +566,66 @@ fn eval_rat(f: Str, argv: Dyn) -> AV {
     }
 }
 
-// list[i] (Int index) or map[k] (string key).
+// list[i] (Int index) or map[k] (string key). A Str receiver is the DEAD silent-0 shape
+// (ADR-0128): loud, then the old 0 — never silent. (Surface `s[i]` reaches av_index_at's
+// Str arm instead and never lands here.)
 fn do_get(c: AV, k: AV) -> AV {
     match c {
         AVList(l) => get(l, as_i(k)),
         AVMap(m) => get(m, str_of(k)),
         AVInt(n) => AVInt(0),
-        AVStr(s) => AVInt(0),
+        AVStr(s) => { let p = print("error: interpreter: get on Str: no index semantics (ADR-0128) - use s[i] / std::str")  AVInt(0) },
         AVData(t, fs) => AVInt(0),
         AVClosure(p, b, e) => AVInt(0),
+    }
+}
+
+// ─── the ADR-0128 index/slice kernel arms (campaign B) ───────────────────────────────────
+// `e[i]`: a Str receiver is the one-char Str (char_at's contract — OOB is ""); every other
+// receiver is exactly `get` (list index / map key, unchanged permissiveness).
+fn av_index_at(c: AV, k: AV) -> AV {
+    match c {
+        AVStr(s) => AVStr(char_at(s, as_i(k))),
+        AVList(l) => do_get(c, k),
+        AVMap(m) => do_get(c, k),
+        AVInt(n) => do_get(c, k),
+        AVData(t, fs) => do_get(c, k),
+        AVClosure(p, b, e) => do_get(c, k),
+    }
+}
+// a bound clamped into [0, n] (negatives clamp to 0 — no negative indices in v1).
+fn av_slc(x: i64, n: i64) -> i64 { if x < 0 { 0 } else if x > n { n } else { x } }
+fn av_sublist(l: Dyn, i: i64, hi: i64, acc: Dyn) -> Dyn {
+    if i < hi { av_sublist(l, i + 1, hi, push(acc, get(l, i))) } else { acc }
+}
+fn av_slice_die() -> AV {
+    let p = print("error: interpreter: slice on a non-Str/non-list value: no slice semantics (ADR-0128)")
+    AVInt(0)
+}
+// `e[a:b]`: the campaign-A clamp kernel — each bound clamps into [0, len], crossed -> empty.
+fn av_slice(c: AV, a: i64, b: i64) -> AV {
+    match c {
+        AVStr(s) => {
+            let lo = av_slc(a, len(s))
+            let hi = av_slc(b, len(s))
+            if hi > lo { AVStr(substr(s, lo, hi - lo)) } else { AVStr("") }
+        },
+        AVList(l) => AVList(av_sublist(l, av_slc(a, len(l)), av_slc(b, len(l)), list())),
+        AVInt(n) => av_slice_die(),
+        AVMap(m) => av_slice_die(),
+        AVData(t, fs) => av_slice_die(),
+        AVClosure(p, b2, e) => av_slice_die(),
+    }
+}
+// `e[a:]` — the open end reads len(e) inside the kernel (no double-eval of e at the desugar).
+fn av_slice_from(c: AV, a: i64) -> AV {
+    match c {
+        AVStr(s) => av_slice(c, a, len(s)),
+        AVList(l) => av_slice(c, a, len(l)),
+        AVInt(n) => av_slice_die(),
+        AVMap(m) => av_slice_die(),
+        AVData(t, fs) => av_slice_die(),
+        AVClosure(p, b, e) => av_slice_die(),
     }
 }
 

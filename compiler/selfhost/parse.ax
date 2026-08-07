@@ -411,11 +411,83 @@ fn parse_postfix(toks: Dyn, i: i64, n: i64) -> AP {
     match parse_factor(toks, i, n) { AR(e, j) => parse_postfix_tail(toks, j, n, e) }
 }
 
+// ─── `e[..]` — indexing + slicing (ADR-0128 campaign B; was artex-ypp.4.1's bare `get`) ─────
+// TYPE-BLIND desugars to the polymorphic kernels — parse has no receiver types, so the kernels
+// tag-dispatch at runtime (the campaign-A precedent) and typeck adds the static evidence where
+// a type is known (is_index matches index_at, so an Array base keeps the ADR-0059 dependent
+// bounds check; a Str base types as the one-char Str):
+//   e[i]   -> index_at(e, i)      Str -> one-char Str (char_at contract); list/map -> `get`
+//   e[a:b] -> slice_of(e, a, b)   each bound clamps into [0, len]; crossed -> empty — the
+//   e[:b]  -> slice_of(e, 0, b)   campaign-A slice-kernel semantics (lib/std/str.ax::slice),
+//   e[a:]  -> slice_from(e, a)    inlined in the builtins so no std import is required
+//   e[:]   -> slice_from(e, 0)    (slice_from computes len(e) itself — no double-eval of e)
+// A NEGATIVE LITERAL index/bound refuses here, positioned (ADR-0128: no negative indices in
+// v1 — the statically decidable spelling rejects; runtime negatives clamp to 0). The old
+// silent-0 `get`-on-Str shape dies in typeck (positioned) and eval/rt (loud), not here.
+
+// a literal-negative index/bound: `-k` parses as `ASub(ANum 0, ANum k)` (parse_factor's unary
+// minus), so match that shape plus a raw negative ANum.
+fn idx_neg_lit(x: AE) -> Bool {
+    match x {
+        ANum(k, sp) => k < 0,
+        ASub(a, b) => idx_neg_zero(a) && idx_neg_pos(b),
+        _ => false,
+    }
+}
+fn idx_neg_zero(a: AE) -> Bool { match a { ANum(z, sp) => z == 0, _ => false } }
+fn idx_neg_pos(b: AE) -> Bool { match b { ANum(k, sp) => k > 0, _ => false } }
+
+fn idx_perr(ti: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(ti)}:${msg}", list(), ti) }
+
+// a bound that is a literal negative replaces the desugared node with a positioned refusal.
+fn idx_guard(x: AE, node: AE, ti: i64) -> AE {
+    if idx_neg_lit(x) { idx_perr(ti, "negative index: no negative indices in v1 (ADR-0128); runtime slice bounds clamp to [0, len]") } else { node }
+}
+
+// past the index/slice body: require `]`, then continue the postfix chain with `node`. (The old
+// arm skipped a token blindly, so `e[a b]` silently indexed at `a` — now a positioned error.)
+fn parse_idx_close(toks: Dyn, j: i64, n: i64, node: AE, ti: i64) -> AP {
+    if j < n && get(toks, j) == "punct:]" { parse_postfix_tail(toks, j + 1, n, node) }
+    else { AR(idx_perr(if j < n { j } else { ti }, "expected `]` or `:` in index"), j + 1) }
+}
+
+// `i` is at the `[`. The lone `:` is unambiguous inside `[]` (ADR-0128: annotation colons live
+// in binder positions); `::` qualification is consumed whole by parse_expr's qual_end, so a `:`
+// seen here is always a slice separator.
+fn parse_index(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
+    if i + 1 < n && get(toks, i + 1) == "punct::" {
+        // open start: `e[:]` / `e[:b]`
+        if i + 2 < n && get(toks, i + 2) == "punct:]" {
+            parse_postfix_tail(toks, i + 3, n, ACall("slice_from", push(push(list(), e), ANum(0, i)), i))
+        } else {
+            match parse_expr(toks, i + 2, n) {
+                AR(b, j) => parse_idx_close(toks, j, n, idx_guard(b, ACall("slice_of", push(push(push(list(), e), ANum(0, i)), b), i), i), i)
+            }
+        }
+    } else {
+        match parse_expr(toks, i + 1, n) {
+            AR(a, j) =>
+            if j < n && get(toks, j) == "punct::" {
+                if j + 1 < n && get(toks, j + 1) == "punct:]" {
+                    // rest: `e[a:]`
+                    parse_postfix_tail(toks, j + 2, n, idx_guard(a, ACall("slice_from", push(push(list(), e), a), i), i))
+                } else {
+                    match parse_expr(toks, j + 1, n) {
+                        AR(b, j2) => parse_idx_close(toks, j2, n, idx_guard(a, idx_guard(b, ACall("slice_of", push(push(push(list(), e), a), b), i), i), i), i)
+                    }
+                }
+            } else {
+                // plain `e[i]`; chains like `a[i][j]` / `a[i].f` fall out of the postfix recursion.
+                parse_idx_close(toks, j, n, idx_guard(a, ACall("index_at", push(push(list(), e), a), i), i), i)
+            }
+        }
+    }
+}
+
 fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
-    // `e[idx]` — array/list indexing (artex-ypp.4.1), desugared to get(e, idx) over the List value
-    // model; chains like `a[i][j]` / `a[i].f` fall out of the postfix recursion.
+    // `e[..]` — index or slice (ADR-0128), desugared type-blind by parse_index above.
     if i < n && get(toks, i) == "punct:[" {
-        match parse_expr(toks, i + 1, n) { AR(idx, j) => parse_postfix_tail(toks, j + 1, n, ACall("get", push(push(list(), e), idx), i)) }
+        parse_index(toks, i, n, e)
     }
     // `e as Type` — a Schema-as-Cast (artex-0tb.14.7). The self-hosted checker treats it as
     // type-transparent: consume the target type (skip_type handles `Array[..]`) and keep `e`, whose
@@ -2241,7 +2313,8 @@ fn rw_bin(a: AE, b: AE, arrset: Dyn, used: Dyn, kind: i64, ftable: Dyn) -> AE {
 fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
     mark_arrf(f, used)
     let ra = rw_args(a, arrset, used, 0, list(), ftable)
-    if f == "get" && len(ra) == 2 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
+    // surface `z[i]` desugars to index_at now (ADR-0128); a direct `get(z, i)` keeps working.
+    if (f == "get" || f == "index_at") && len(ra) == 2 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
         ACall("load_f32", push(push(list(), get(ra, 0)), AMul(get(ra, 1), ANum(4, 0 - 1))), sp)
     } else if f == "len" && len(ra) == 1 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
         ANum(f32_ty_dim(f32_ty_of(get(ra, 0), arrset, ftable)), sp)
