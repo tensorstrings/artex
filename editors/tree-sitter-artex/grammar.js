@@ -135,9 +135,20 @@ module.exports = grammar({
     generic_type: $ => prec(1, seq(
       field('name', alias($.identifier, $.type_identifier)),
       '[',
-      commaSep1(choice($._type, $.integer)),
+      commaSep1($.generic_argument),
       ']',
     )),
+    // a generic argument is a type or a type-level DIM TERM (ADR-0129): a linear
+    // `+`/`-`/`*` combination over nat params and integers (`N - 1`, `2 * N + 1`).
+    // The arithmetic tail is flat (no precedence — the compiler normalizes), which
+    // keeps a lone `N`/`4` parsing exactly as before.
+    generic_argument: $ => seq(
+      choice($._type, $.integer),
+      repeat(seq(
+        choice('+', '-', '*'),
+        choice($.integer, alias($.identifier, $.type_identifier)),
+      )),
+    ),
     // `(Dyn, Dyn) -> Dyn performs E` — a function-typed param, with an
     // optional row variable / strict row (rh1a, ADR-0093).
     function_type: $ => prec.right(seq(

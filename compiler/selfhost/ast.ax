@@ -485,6 +485,199 @@ fn dym_scan(nm: Str, cands: Dyn, i: i64, best: Str, bd: i64) -> Str {
 // the closest candidate within the budget, or "" (strict improvement keeps the FIRST of ties).
 pub fn dym_best(nm: Str, cands: Dyn) -> Str { dym_scan(nm, cands, 0, "", dym_cap(nm) + 1) }
 
+// ─── type-level dim terms (ADR-0129 N1) ─────────────────────────────────────────
+// A dim in `Array[T, <dim>]` is a linear TERM over capitalized nat parameters —
+// int | var | const·var, joined by +/- — serialized canonically into the
+// "Array:<elem>:<dim>[:<dim>..]" ptype encoding. A literal dim renders exactly as
+// the pre-0129 encoding ("Array:f32:1024" is byte-identical — the freeze). The
+// canonical string carries no colons or spaces; terms sort by variable name and the
+// constant rides last: "4", "N", "2*N", "N-1", "M+N". The LINEAR FORM these helpers
+// share is [ok, konst, terms] with terms = [[var, coeff]..] (vars sorted ascending,
+// coeffs nonzero) — the same vocabulary lia.ax's lin_of consumes once lowered to an
+// AE (dt_ae) and through verify.ax's vterm.
+
+fn dt_digit(c: Str) -> Bool { let o = ord(c)  o >= 48 && o <= 57 }
+fn dt_alpha(c: Str) -> Bool { let o = ord(c)  (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o == 95 }
+// lexicographic Str compare (the term sort order).
+fn dt_slt_go(a: Str, b: Str, i: i64) -> Bool {
+    if i >= len(a) { i < len(b) }
+    else if i >= len(b) { false }
+    else {
+        let x = ord(char_at(a, i))
+        let y = ord(char_at(b, i))
+        if x < y { true } else if x > y { false } else { dt_slt_go(a, b, i + 1) }
+    }
+}
+fn dt_slt(a: Str, b: Str) -> Bool { dt_slt_go(a, b, 0) }
+// insert coeff `c` for var `v` into the sorted term list (merging; zero terms drop).
+fn dt_tadd_go(terms: Dyn, i: i64, v: Str, c: i64, placed: i64, acc: Dyn) -> Dyn {
+    if i < len(terms) {
+        let t = get(terms, i)
+        let tv = get(t, 0)
+        if streq(tv, v) > 0 {
+            let nc = get(t, 1) + c
+            if nc == 0 { dt_tadd_go(terms, i + 1, v, c, 1, acc) }
+            else { dt_tadd_go(terms, i + 1, v, c, 1, push(acc, push(push(list(), v), nc))) }
+        } else if placed == 0 && dt_slt(v, tv) {
+            dt_tadd_go(terms, i + 1, v, c, 1, push(push(acc, push(push(list(), v), c)), t))
+        } else { dt_tadd_go(terms, i + 1, v, c, placed, push(acc, t)) }
+    } else if placed == 0 { push(acc, push(push(list(), v), c)) } else { acc }
+}
+pub fn dt_tadd(terms: Dyn, v: Str, c: i64) -> Dyn {
+    if c == 0 { terms } else { dt_tadd_go(terms, 0, v, c, 0, list()) }
+}
+// the linear-form triple [ok, konst, terms] (helpers keep the shape in one place).
+fn dt_lin(ok: i64, konst: i64, terms: Dyn) -> Dyn { push(push(push(list(), ok), konst), terms) }
+
+// ─── the canonical-string parser: "2*N-1" -> [ok, konst, terms] ─────────────────
+fn dt_num(s: Str, i: i64, acc: i64) -> Dyn {
+    if i < len(s) && dt_digit(char_at(s, i)) { dt_num(s, i + 1, acc * 10 + (ord(char_at(s, i)) - 48)) }
+    else { push(push(list(), acc), i) }
+}
+fn dt_name(s: Str, i: i64, acc: Str) -> Dyn {
+    if i < len(s) && dt_alpha(char_at(s, i)) { dt_name(s, i + 1, concat(acc, char_at(s, i))) }
+    else { push(push(list(), acc), i) }
+}
+fn dt_pgo(s: Str, i: i64, sign: i64, konst: i64, terms: Dyn) -> Dyn {
+    if i >= len(s) { dt_lin(0, 0, list()) }
+    else {
+        let c = char_at(s, i)
+        if dt_digit(c) {
+            let r = dt_num(s, i, 0)
+            let j = get(r, 1)
+            if j < len(s) && ord(char_at(s, j)) == 42 {   // '*': const·var
+                if j + 1 < len(s) && dt_alpha(char_at(s, j + 1)) {
+                    let rn = dt_name(s, j + 1, "")
+                    dt_pnext(s, get(rn, 1), konst, dt_tadd(terms, get(rn, 0), sign * get(r, 0)))
+                } else { dt_lin(0, 0, list()) }
+            } else { dt_pnext(s, j, konst + sign * get(r, 0), terms) }
+        } else if dt_alpha(c) {
+            let rn = dt_name(s, i, "")
+            dt_pnext(s, get(rn, 1), konst, dt_tadd(terms, get(rn, 0), sign))
+        } else { dt_lin(0, 0, list()) }
+    }
+}
+fn dt_pnext(s: Str, i: i64, konst: i64, terms: Dyn) -> Dyn {
+    if i >= len(s) { dt_lin(1, konst, terms) }
+    else if ord(char_at(s, i)) == 43 { dt_pgo(s, i + 1, 1, konst, terms) }        // '+'
+    else if ord(char_at(s, i)) == 45 { dt_pgo(s, i + 1, 0 - 1, konst, terms) }   // '-'
+    else { dt_lin(0, 0, list()) }
+}
+pub fn dt_parse(s: Str) -> Dyn { dt_pgo(s, 0, 1, 0, list()) }
+
+// ─── the canonical renderer: [konst, terms] -> "2*N-1" ──────────────────────────
+fn dt_rterm1(v: Str, c: i64) -> Str { if c == 1 { v } else { "${int_to_str(c)}*${v}" } }   // c > 0
+fn dt_rterms(terms: Dyn, i: i64, acc: Str) -> Str {
+    if i >= len(terms) { acc }
+    else {
+        let t = get(terms, i)
+        let v = get(t, 0)
+        let c = get(t, 1)
+        let piece = if c > 0 {
+            if len(acc) == 0 { dt_rterm1(v, c) } else { "+${dt_rterm1(v, c)}" }
+        } else {
+            if len(acc) == 0 { "0-${dt_rterm1(v, 0 - c)}" } else { "-${dt_rterm1(v, 0 - c)}" }
+        }
+        dt_rterms(terms, i + 1, concat(acc, piece))
+    }
+}
+pub fn dt_render(konst: i64, terms: Dyn) -> Str {
+    if len(terms) == 0 { int_to_str(konst) }
+    else {
+        let s = dt_rterms(terms, 0, "")
+        if konst > 0 { "${s}+${int_to_str(konst)}" }
+        else if konst < 0 { "${s}-${int_to_str(0 - konst)}" }
+        else { s }
+    }
+}
+
+// ─── dim string -> AE (the rewrite's dim-arg emitter + the VC channel's term) ───
+fn dt_term_ae(v: Str, c: i64, sp: i64) -> AE {
+    if c == 1 { AVar(v, sp) } else { AMul(ANum(c, sp), AVar(v, sp)) }   // c > 0
+}
+fn dt_ae_go(terms: Dyn, i: i64, konst: i64, sp: i64, acc: AE) -> AE {
+    if i < len(terms) {
+        let t = get(terms, i)
+        let v = get(t, 0)
+        let c = get(t, 1)
+        if c > 0 { dt_ae_go(terms, i + 1, konst, sp, AAdd(acc, dt_term_ae(v, c, sp))) }
+        else { dt_ae_go(terms, i + 1, konst, sp, ASub(acc, dt_term_ae(v, 0 - c, sp))) }
+    } else {
+        if konst > 0 { AAdd(acc, ANum(konst, sp)) }
+        else if konst < 0 { ASub(acc, ANum(0 - konst, sp)) }
+        else { acc }
+    }
+}
+fn dt_ae_first(terms: Dyn, konst: i64, sp: i64) -> AE {
+    let t = get(terms, 0)
+    let v = get(t, 0)
+    let c = get(t, 1)
+    let head = if c > 0 { dt_term_ae(v, c, sp) } else { ASub(ANum(0, sp), dt_term_ae(v, 0 - c, sp)) }
+    dt_ae_go(terms, 1, konst, sp, head)
+}
+// a LITERAL dim stays the exact ANum the pre-0129 rewrite emitted (the freeze); a
+// malformed string degrades to ANum(0) — unreachable behind the dim gate.
+pub fn dt_ae(s: Str, sp: i64) -> AE {
+    let r = dt_parse(s)
+    if get(r, 0) == 0 { ANum(0, sp) }
+    else if len(get(r, 2)) == 0 { ANum(get(r, 1), sp) }
+    else { dt_ae_first(get(r, 2), get(r, 1), sp) }
+}
+
+// ─── AE -> canonical dim string ("" if not linear) — the rw-result encoder ──────
+fn ae_lin2(a: Dyn, b: Dyn, sign: i64) -> Dyn {
+    if get(a, 0) == 0 || get(b, 0) == 0 { dt_lin(0, 0, list()) }
+    else { dt_lin(1, get(a, 1) + sign * get(b, 1), ae_lin_merge(get(a, 2), get(b, 2), 0, sign)) }
+}
+fn ae_lin_merge(dst: Dyn, src: Dyn, i: i64, sign: i64) -> Dyn {
+    if i < len(src) { let t = get(src, i)  ae_lin_merge(dt_tadd(dst, get(t, 0), sign * get(t, 1)), src, i + 1, sign) } else { dst }
+}
+fn ae_lin_scale(terms: Dyn, k: i64, i: i64, acc: Dyn) -> Dyn {
+    if i < len(terms) { let t = get(terms, i)  ae_lin_scale(terms, k, i + 1, dt_tadd(acc, get(t, 0), k * get(t, 1))) } else { acc }
+}
+fn ae_lin_mul(a: Dyn, b: Dyn) -> Dyn {
+    if get(a, 0) == 0 || get(b, 0) == 0 { dt_lin(0, 0, list()) }
+    else if len(get(a, 2)) == 0 { dt_lin(1, get(a, 1) * get(b, 1), ae_lin_scale(get(b, 2), get(a, 1), 0, list())) }
+    else if len(get(b, 2)) == 0 { dt_lin(1, get(a, 1) * get(b, 1), ae_lin_scale(get(a, 2), get(b, 1), 0, list())) }
+    else { dt_lin(0, 0, list()) }
+}
+fn ae_lin(e: AE) -> Dyn {
+    match e {
+        ANum(k, sp) => dt_lin(1, k, list()),
+        AVar(x, sp) => dt_lin(1, 0, dt_tadd(list(), x, 1)),
+        AAdd(a, b) => ae_lin2(ae_lin(a), ae_lin(b), 1),
+        ASub(a, b) => ae_lin2(ae_lin(a), ae_lin(b), 0 - 1),
+        AMul(a, b) => ae_lin_mul(ae_lin(a), ae_lin(b)),
+        _ => dt_lin(0, 0, list()),
+    }
+}
+pub fn ae_dt(e: AE) -> Str {
+    let r = ae_lin(e)
+    if get(r, 0) == 0 { "" } else { dt_render(get(r, 1), get(r, 2)) }
+}
+
+// ─── dim-string predicates + the multi-axis section ─────────────────────────────
+fn dt_lit_go(s: Str, i: i64) -> Bool {
+    if i < len(s) { if dt_digit(char_at(s, i)) { dt_lit_go(s, i + 1) } else { false } } else { len(s) > 0 }
+}
+pub fn dt_is_lit(s: Str) -> Bool { dt_lit_go(s, 0) }
+// split a colon-joined dims section ("M:N") into per-axis strings.
+fn dims_split_go(d: Str, i: i64, start: i64, acc: Dyn) -> Dyn {
+    if i < len(d) {
+        if ord(char_at(d, i)) == 58 { dims_split_go(d, i + 1, i + 1, push(acc, substr(d, start, i - start))) }
+        else { dims_split_go(d, i + 1, start, acc) }
+    } else { push(acc, substr(d, start, i - start)) }
+}
+pub fn dims_split(d: Str) -> Dyn { dims_split_go(d, 0, 0, list()) }
+// collect a dim string's term VARIABLES into the set `acc`.
+fn dt_vars_go(terms: Dyn, i: i64, acc: Dyn) -> i64 {
+    if i < len(terms) { let u = insert(acc, get(get(terms, i), 0), 1)  dt_vars_go(terms, i + 1, acc) } else { 0 }
+}
+pub fn dt_vars(s: Str, acc: Dyn) -> i64 {
+    let r = dt_parse(s)
+    if get(r, 0) == 0 { 0 } else { dt_vars_go(get(r, 2), 0, acc) }
+}
+
 // ─── token helpers ──────────────────────────────────────────────────────────────
 
 pub fn is_int_tok(t: Str) -> Bool { substr(t, 0, 4) == "int:" }
