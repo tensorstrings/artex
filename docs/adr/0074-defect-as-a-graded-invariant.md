@@ -1,5 +1,7 @@
 ---
-status: proposed
+status: proposed; corrective note appended 2026-08-07 (owner-directed, the ADR-0131 F4
+  rider) — the `2nε` sentences below stand as written but are annotated, not rewritten:
+  see "Corrective note (2026-08-07)" at the end
 ---
 
 # Defect as a graded invariant: the ε-quantale doing real metatheoretic work
@@ -93,3 +95,21 @@ violation fails `ax check` exactly as a usage-grade violation does.
   (rational/float distance) instead of an integer count; fold the SMT `where defect(..)` path and
   this grade into one story (grade decides the linear/quantale fragment, SMT the residue — the
   Meta-F* division of labor); and the `L × [0,∞]` product quantale that fuses strength with ε.
+
+## Corrective note (2026-08-07, owner-directed — the F4 rider from ADR-0131's critique)
+
+**AMENDED 2026-08-07 (owner-signed; evidence in `docs/design/epsilon-artifact-options.md` §7,
+finding F4).** This ADR's `2nε` sentences — "a bound like *composition defect ≤ 2nε* becomes a
+*checked invariant*" (The gap this closes) and "the `2nε`-as-checked-invariant dream, in
+miniature" (Consequences, first bullet) — are annotated, not rewritten: **the sentence as
+written is unsound over a constant ε(B) certificate.** An n-fold fold's partial sums reach
+`nB`, escaping the box the per-application ε was proved on; the true growth is
+order-dependent — sequential accumulation is ~`n²uB`, tree-shaped is ~`n·log n·uB` — so no
+constant-ε certificate licenses a `2nε` composition claim. What IS sound, and lands with
+**ADR-0131** (rung (e) of epic `artex-0znw`): the honest **per-application** reading — a
+proven constant-ε-within-B certificate per instance-law, per single application of the op
+bodies. The fold statement this ADR dreamed of is **rung-(c)-gated**: it needs linear
+`ε(B) = c·u·B` forms as first-class bound terms plus per-call box obligations at the call
+sites the dispatch rung creates. The quantale arithmetic of this ADR (`+`/`max`/`≤` over
+integer ticks) is untouched by this note — what is corrected is only the claim that those
+ticks, multiplied out, constitute a proved `2nε` numerical bound.

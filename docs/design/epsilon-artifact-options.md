@@ -557,3 +557,49 @@ linear-`ε(B)` headline).
 
 *Amended decision line: the four original forks are resolved by evidence; decision needed
 = the F4 fork + Q4/Q6/Q7, walked with the owner.*
+
+---
+
+## DECIDED (2026-08-07, owner walkthroughs done; ratified as ADR-0131) — append-only
+
+All forks closed, owner-signed today; recorded on bead `artex-0znw` ("RUNG (e) FORKS ALL
+DECIDED (2026-08-07)"). Ratifying ADR: `docs/adr/0131-first-epsilon-law-artifact.md`.
+
+- **Fork 1 (engine) = 1D + 1C**: the native forward-error floor with the Gappa subprocess
+  escalation — the `lia → smt` shape one gradient over — on **F11's architectural
+  grounds** (native decidable floor is the ADR-0046/0094 pattern; only a bound-producing
+  engine feeds the 2C advisory; 1A adds a dependency for zero fragment coverage), NOT
+  dev-box solver absence. **1B/QF_FP is the named reserve complete-refuter**; the floor +
+  sampling witness covers the pin corpus (F6). The floor's spec is F5's: LNF
+  equality/difference (reusing `lk_lnf`) + the forward-error recursion
+  `E(fl(x±y)) = E(x) + E(y) + u·(M̃(x) + M̃(y))`; the ±-fragment gate pinned both
+  directions; the i64-rational 2⁴⁸-denominator fence named; three-regime verdicts
+  anchored on the exactly-4uB true worst case (F1).
+- **Fork 2 (provenance) = 2C**: declared ε normative (D.ε binds the declared value), the
+  floor's computed bound printed as advisory — with **F10's pin discipline**: advisory
+  figures in pinned report bytes come from the floor only.
+- **Fork 3 (attachment) = 3A**: per-law-per-instance `defect <= ε within B`, **constant
+  ε + declared box B**, sparse `@ldefect:S:Carrier` keys; ε spelled as a **single decimal
+  literal** via `dec_to_rat` (Q5 per F9).
+- **Fork 4 (D.ε landing) = 4A with F12's wording**: the ε-unit line is per-instance
+  advisory only — "the proven ε of this instance-law is X; fn-level defect ticks carry no
+  unit until the 4B reference lands"; no unqualified tick≡ε claim anywhere. 4B stays the
+  filed check-tier follow-up.
+- **The F4 fork = constant-ε per-application certification ONLY, with riders**: §2d's
+  "machine-checked 2nε" fold sentence is **deleted from the artifact's claims** (unsound
+  over constant ε(B): fold partials reach nB outside the box; true growth ~n²uB
+  sequential, ~n·log n·uB tree); linear `ε(B) = c·u·B` forms + per-call box obligations
+  are the named rung-(c) follow-on. Report wording stays per-application. **ADR-0074
+  received its dated corrective note today** (the owner-directed rider annotating its own
+  2nε sentences).
+- **Q4**: the `laws` line family lands **inside `fail_report`**, between `failures` and
+  `refine`.
+- **Q6**: `laws.ax` is **kept and re-pointed** as the interpreter-tier illustration.
+- **Q7**: ε-unit **advisory-only** until 4B.
+- (Settled-by-evidence items stand as §7 recorded them: Q1 = floor + sampler refutation;
+  Q2 = fragment refusal pinned both ways; Q3 = `−0.0` pinned; Q8 = the lia/z3 engine-name
+  pattern verbatim; Q9 = floor-only is THE supported posture.)
+
+Slices e1/e2/e3 and the acceptance pin-set are as ADR-0131 states them (this brief's §4/§6
+as amended by §7). Implementation is queued behind the rung (a) slices (gate-holder
+conflict noted on the bead).
