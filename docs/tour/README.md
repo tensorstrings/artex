@@ -30,11 +30,11 @@ scripts/ax verify file.ax     # prove `where` refinements + the failure surface 
 | [01_hello.ax](01_hello.ax) | functions, `let`, blocks as expressions, statements, `main` and exit codes |
 | [02_control.ax](02_control.ax) | `if`/`else if` as expressions, `match` with guards and or-patterns, prefix `!` |
 | [03_data.ax](03_data.ax) | enums, structs with named construction `P(x: 3, y: 4)`, arrays, patterns |
-| [04_strings.ax](04_strings.ax) | `${..}` interpolation, escapes (incl. `\${`), the text builtins |
+| [04_strings.ax](04_strings.ax) | `${..}` interpolation (holes render any value), `s[i]` indexing, `s[a:b]` slices, escapes (incl. `\${`), the `std::str` vocabulary |
 | [05_numbers.ax](05_numbers.ax) | `1_000_000`, `0xFF`, floats and their arithmetic/compare, `itof`/`ftoi` |
-| [06_effects.ax](06_effects.ax) | `effect`/`handler`/`with`/`resume`, `performs` rows, `try`/`handle` |
-| [07_grades.ax](07_grades.ax) | `lin`/`aff`/`ghost`, `where` refinements, the `defect` grade |
-| [08_modules/](08_modules/main.ax) | `use`, selector imports, `pub`, private-by-default, qualified paths |
+| [06_effects.ax](06_effects.ax) | `effect`/`handler`/`with`/`resume`, `performs` rows, `try`/`handle`, checked `gr[n]` op ceilings, `strict effect` |
+| [07_grades.ax](07_grades.ax) | `lin`/`aff`/`ghost`, counted `gr[n]`/`gr[a..b]`, `where` refinements, the `defect` grade |
+| [08_modules/](08_modules/main.ax) | `use`, selector imports, `pub`, private-by-default, qualified paths, same-name coexistence |
 | [09_loops.ax](09_loops.ax) | `var`/`:=` rebindable locals, `while`/`for`/ranges, `break`/`continue` |
 | [10_collections.ax](10_collections.ax) | the standard library (`use std::list`/`dict`/`str`, ADR-0117), shipped as source in `lib/std/` |
 

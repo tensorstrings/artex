@@ -64,11 +64,12 @@ promises yet. What works today:
 - Native compilation: the self-hosted compiler emits LLVM IR and drives clang itself.
 - The dynamic end of the gradient: a tree-walking interpreter, a bytecode VM (written in
   Artex), and an adaptive JIT tier.
-- Effects and handlers with opt-in, gradual `performs` row checking.
+- Effects and handlers with opt-in, gradual `performs` row checking, and checked handler
+  multiplicity: `gr[n]` operation ceilings and the `strict effect` exactly-once default.
 - Verification: `where` refinements and the failure surface, discharged by a built-in
   decidable linear-arithmetic solver first, escalating to Z3 (as an external subprocess)
   for the rest.
-- Usage grades (`lin`/`aff`/`ghost`) and the `defect` grade.
+- Usage grades (`lin`/`aff`/`ghost`, counted `gr[n]`/`gr[a..b]`) and the `defect` grade.
 - Garbage collection, default-on for the dynamic tier.
 - Tooling: positioned diagnostics with stable `error[AXnnnn]` codes, a language server
   (`axc lsp`, diagnostics), a tree-sitter grammar, a zero-config formatter (`ax fmt`),
