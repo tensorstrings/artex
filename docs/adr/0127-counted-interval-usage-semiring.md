@@ -5,7 +5,11 @@
      corrected the 52o6 scaling scope (whole body, not suffix — replay re-executes from the
      top). Design ACCEPTED. -->
 ---
-status: accepted (implementation pending)
+status: accepted; L1 (5dc5c72), L2 (fcd3df3), L3a implemented — L3b (artex-52o6, the AWith
+  verdict-changing half) pending its own critic pass after ADR-0126 S2 (which has landed, so
+  L3b is unblocked). Post-L1 note for L3b's critic: grade.ax's AWith arm is still the
+  pass-through (`usage(vars, body, ftable)`); the scaling primitive it needs (`uscale`) and
+  the op ceilings (`@mc:`) are both live.
 ---
 
 # The counted-interval usage semiring: gr[n] on binders, u·m under ceilings
