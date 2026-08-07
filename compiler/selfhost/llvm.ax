@@ -1471,14 +1471,19 @@ fn ll_ms_frame_load_op(op: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let t = lltmp(ctr)  let l = push(buf, "${t} = load i64, i64* ${ptr}")  t
 }
 // a multi-shot perform inside a driver body: consult the frame's trail (ax_ms_perform_op replays a
-// decided value or raises the frontier, recording this op's index @msop for a multi-op dispatcher).
-// The body runs on either way; the driver discards a frontier run's value and runs the clause. Op
-// args are unused on the current surface (the 0-arg pick/flip/choose ops) — the trail decides.
+// decided value or raises the frontier, recording this op's index @msop for a multi-op dispatcher
+// AND the op's argument values in the frame's a0..a2 slots, artex-caql — the clause's binder
+// prologue reads them back). The body runs on either way; the driver discards a frontier run's
+// value and runs the clause. Args pad to 3 with the tagged 0 — the runtime's marshalling surface;
+// a >3-arity op that can reach the driver is rejected by the front end (grade.ax::ms_arity_reason).
 fn ll_perform_ms(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let fr = ll_ms_frame_load_op(op, buf, ctr, scope)
     let opid = if has(ctr, "$ft") && has(get(ctr, "$ft"), concat("@msop:", op)) { get(get(ctr, "$ft"), concat("@msop:", op)) } else { "1" }
+    let a0 = if 0 < len(args) { emit_ll(get(args, 0), buf, ctr, scope) } else { "1" }
+    let a1 = if 1 < len(args) { emit_ll(get(args, 1), buf, ctr, scope) } else { "1" }
+    let a2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
     let t = lltmp(ctr)
-    push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid})")
+    push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid}, i64 ${a0}, i64 ${a1}, i64 ${a2})")
     t
 }
 // a lexical try/abort perform (puxf.5.2): the op is Never, so it diverts. Bind the handler's binder to
@@ -1535,8 +1540,11 @@ fn ll_perform_directed(cx: AE, op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dy
     if has(scope, "$ms") && has(get(ctr, "$ft"), concat("@msop:", op)) {
         let fr = emit_ll(cx, buf, ctr, scope)
         let opid = get(get(ctr, "$ft"), concat("@msop:", op))
+        let a0 = if 0 < len(args) { emit_ll(get(args, 0), buf, ctr, scope) } else { "1" }
+        let a1 = if 1 < len(args) { emit_ll(get(args, 1), buf, ctr, scope) } else { "1" }
+        let a2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
         let t = lltmp(ctr)
-        push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid})")
+        push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid}, i64 ${a0}, i64 ${a1}, i64 ${a2})")
         t
     } else { ll_perform_directed_runtime(cx, op, args, buf, ctr, scope) }
 }
@@ -2063,8 +2071,16 @@ fn ll_all_resumptive(ops: Dyn, i: i64, ctr: Dyn) -> Bool {
 fn ll_ms_ok(h: Str, ops: Dyn, body: AE, ctr: Dyn, scope: Dyn) -> Bool {
     0 < len(ops) && ll_all_resumptive(ops, 0, ctr) && ms_drivable(body, ctr, list(), list())   // captures unbounded (caps array)
 }
-fn ms_params(binders: Dyn, i: i64, acc: Dyn) -> Dyn {   // ["$ms"] ++ the clause binders
-    if i < len(binders) { ms_params(binders, i + 1, push(acc, get(binders, i))) } else { acc }
+// wrap a driver clause's body with a load prologue binding each op binder to the frame's
+// argument slot i (@80/88/96 — written by ax_ms_perform_op at the frontier, artex-caql):
+// `let <binder> = load64($ms, 80 + i*8)`. The clause fn itself takes ONLY `$ms`, so the
+// driver's fixed clause call (ax_ms_run) and the multi-op dispatcher need no per-arity ABI.
+fn ms_wrap_args(binders: Dyn, i: i64, inner: AE) -> AE {
+    if i < len(binders) {
+        ALet(get(binders, i),
+            ACall("load64", push(push(list(), AVar("$ms", 0 - 1)), ANum(80 + i * 8, 0 - 1)), 0 - 1),
+            ms_wrap_args(binders, i + 1, inner))
+    } else { inner }
 }
 // wrap `inner` with a load prologue binding each captured enclosing local to `caps[i]`, read through
 // the frame's caps-ARRAY pointer (frame@40): `load64(load64($ms, 40), i*8)`. The array lives on the
@@ -2137,14 +2153,15 @@ fn ms_wrap_opframes(ops: Dyn, i: i64, inner: AE) -> AE {
 fn ms_set_ops(ops: Dyn, i: i64, ctr: Dyn) -> i64 {
     if i < len(ops) { let s = insert(get(ctr, "$ft"), concat("@msop:", get(ops, i)), int_to_str(i * 2 + 1))  ms_set_ops(ops, i + 1, ctr) } else { 0 }
 }
-// emit one op's clause @ax_msclause$K($ms, binders..) (resume re-drives via has(scope,"$ms")); return its name.
+// emit one op's clause @ax_msclause$K($ms) — the op binders bind via the frame-slot load
+// prologue (ms_wrap_args; resume re-drives via has(scope,"$ms")); return its name.
 fn ms_emit_clause(h: Str, op: Str, ctr: Dyn) -> Str {
     let cdef = get(get(ctr, "$ft"), "@h:${h}:${op}")
     let ck = ll_uid(ctr)
     let cname = "msclause$${h}$${op}$${ck}"
-    let cparams = ms_params(get(cdef, 0), 0, push(list(), "$ms"))
+    let cbody = ms_wrap_args(get(cdef, 0), 0, get(cdef, 1))
     let cbuf = list()
-    ll_func(cname, push(push(list(), cparams), get(cdef, 1)), cbuf, get(ctr, "g"), get(ctr, "$fns"), get(ctr, "$ft"), cabi_of(ctr), get(ctr, "$syn"))
+    ll_func(cname, push(push(list(), push(list(), "$ms")), cbody), cbuf, get(ctr, "g"), get(ctr, "$fns"), get(ctr, "$ft"), cabi_of(ctr), get(ctr, "$syn"))
     cat(get(ctr, "$fns"), cbuf)
     cname
 }
@@ -2744,7 +2761,7 @@ fn ll_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_ms_start(i64)")
     push(buf, "declare i64 @ax_ms_perform(i64)")
     push(buf, "declare i64 @ax_ms_resume(i64, i64)")
-    push(buf, "declare i64 @ax_ms_perform_op(i64, i64)")   // multi-op: perform of op index (puxf.5.4)
+    push(buf, "declare i64 @ax_ms_perform_op(i64, i64, i64, i64, i64)")   // multi-op: perform of op index + its ≤3 args (puxf.5.4, artex-caql)
     push(buf, "declare i64 @ax_ms_frop(i64)")              // the frontier op index, for the dispatcher
     // IO + entry helpers (stage-1, artex-bj6.11.3.5). The entry floor (@ax_set_args + the four
     // host-only abort stubs) is NOT declared here: a PROGRAM module defines it at the @main site
@@ -3642,6 +3659,7 @@ fn dg_code(e: Str) -> Str {
     else if dg_has(e, "outside its strict param row", 0) { "AX0011" }          // performs <=
     else if dg_has(e, "failure precondition", 0) { "AX0012" }                  // performs .. where
     else if dg_has(e, "defect bound exceeded", 0) { "AX0014" }
+    else if dg_has(e, "marshals at most 3 op arguments", 0) { "AX0029" }       // driver arg ceiling (artex-caql; before the grade catch-all)
     else if dg_has(e, "grade error ", 0) { "AX0013" }                          // usage grades
     // ADR-0116 (iteration): rebinding faults, loop-control faults, range placement, escape ban.
     else if dg_has(e, "cannot rebind ", 0) { "AX0018" }                        // := on let/cursor
