@@ -793,7 +793,7 @@ fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
 // the tree-walk of a user fn: bind params in a fresh env seeded with the caller's handler stack.
 fn eval_user(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
     let fdef = get(ftable, f)
-    eval_tce(f, get(fdef, 0), get(fdef, 1), get(fdef, 1), bind_params(get(fdef, 0), argv, 0, seed_hstack(env, get_h(env))), ftable)
+    eval_tce(f, get(fdef, 0), get(fdef, 1), get(fdef, 1), bind_params(get(fdef, 0), argv, 0, seed_call(env, get_h(env))), ftable)
 }
 
 // ─── SELF-TAIL-CALL frame reuse (ADR-0116 feasibility gate 2) ────────────────────────────────
@@ -831,7 +831,7 @@ fn eval_tce(f: Str, params: Dyn, body0: AE, e: AE, env: Dyn, ftable: Dyn) -> AV 
             let argv = eval_args(args, env, ftable, 0, list())
             let ab = arg_abort(argv, 0)
             if is_signal(ab) { ab }
-            else { eval_tce(f, params, body0, body0, bind_params(params, argv, 0, seed_hstack(env, get_h(env))), ftable) }
+            else { eval_tce(f, params, body0, body0, bind_params(params, argv, 0, seed_call(env, get_h(env))), ftable) }
         } else { eval(e, env, ftable) },
         _ => eval(e, env, ftable),
     }
@@ -969,12 +969,33 @@ fn is_multishot(op: Str, ftable: Dyn) -> Bool { if has(ftable, concat("@m:", op)
 // active "$ts:*"/"$f:*" binding into the callee env alongside "$h": the interpreter analog of threading
 // the native `$ms` frame across a call (ADR-0081). The trail is a shared mutable handle, so the callee's
 // performs mutate the SAME cursor/decisions — exactly the cross-region sharing the replay needs.
+//
+// ─── the SEEDING PROTOCOL invariant (artex-jo27) — two contexts, not one ───────────────────────────
+// A callee's effect context is seeded by WHO calls it:
+//   * seed_call — a USER call (eval_user / eval_tce's self-call): the callee runs in the caller's
+//     DYNAMIC EXTENT, so it carries the whole effect context — "$h", every "$ts:*"/"$f:*", AND the
+//     pending continuation binding "$kont". `resume`'s meaning is delimited by the CLAUSE'S DYNAMIC
+//     EXTENT, not its lexical body: a `$loop$` hoist helper (or any named helper a clause calls) that
+//     resumes must reach the same [frame, slot] the clause holds. Dropping "$kont" here is what made
+//     resume-inside-a-hoisted-loop silently degrade to the identity (p5: 3 for 18). This mirrors the
+//     native tier, which threads the `$ms` frame into every helper that transitively performs/resumes.
+//   * seed_clause — a HANDLER-CLAUSE application (perform_walk's tail fast path, perform_capture,
+//     perform_directed): the clause gets a FRESH continuation context — its `resume` is its OWN
+//     continuation, never an enclosing clause's. perform_capture installs the clause's "$kont"
+//     itself; the tail fast path's resume-is-identity is only sound because no "$kont" is in scope.
+//     Seeding "$kont" across a clause application would re-drive the WRONG frame (an outer clause's
+//     pending decision) from an inner tail-resumptive clause.
 fn is_eff_key(k: Str) -> Bool { if substr(k, 0, 4) == "$ts:" { true } else { substr(k, 0, 3) == "$f:" } }
 fn carry_ts(ks: Dyn, i: i64, env: Dyn, acc: Dyn) -> Dyn {
     if i < len(ks) { let k = get(ks, i)  if is_eff_key(k) { carry_ts(ks, i + 1, env, insert(acc, k, get(env, k))) } else { carry_ts(ks, i + 1, env, acc) } } else { acc }
 }
-// a fresh callee env = {"$h": hstack} + every active "$ts:*"/"$f:*" carried from `env`.
-fn seed_hstack(env: Dyn, hstack: Dyn) -> Dyn { carry_ts(keys(env), 0, env, insert(dict(), "$h", hstack)) }
+// a fresh CLAUSE env = {"$h": hstack} + every active "$ts:*"/"$f:*" carried from `env` — no "$kont".
+fn seed_clause(env: Dyn, hstack: Dyn) -> Dyn { carry_ts(keys(env), 0, env, insert(dict(), "$h", hstack)) }
+// a fresh CALLEE env = seed_clause + the pending "$kont" (the caller's dynamic extent), when present.
+fn seed_call(env: Dyn, hstack: Dyn) -> Dyn {
+    let base = seed_clause(env, hstack)
+    if has(env, "$kont") { insert(base, "$kont", get(env, "$kont")) } else { base }
+}
 
 // the frame's mutable trail cell: "n"=length, "c"=replay cursor, "<i>"=slot i's decided value.
 fn ts_new() -> Dyn { insert(insert(dict(), "n", 0), "c", 0) }
@@ -1026,7 +1047,7 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
             // the REGION's value, drop = abort-to-handler) takes the trail-replay driver, which
             // eval_with seeds for every frame.
             if is_multishot(op, ftable) { perform_ms(op, clause, argv, i, env, ftable) }
-            else if is_tail_resume(get(clause, 1)) { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_hstack(env, take_n(stack, i, 0, list()))), ftable) }
+            else if is_tail_resume(get(clause, 1)) { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, take_n(stack, i, 0, list()))), ftable) }
             else { perform_ms(op, clause, argv, i, env, ftable) }
         } else { perform_walk(op, argv, stack, i - 1, env, ftable) }
     } else { AVInt(0) }   // unhandled
@@ -1050,7 +1071,7 @@ fn perform_capture(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: D
     let ts = get(env, tskey(id))
     let slot = ts_cur(ts)
     let below = take_n(get_h(env), id, 0, list())                       // outer handler stack (clause's own performs)
-    let base = insert(bind_params(get(clause, 0), argv, 0, seed_hstack(env, below)), framekey(id), frame)
+    let base = insert(bind_params(get(clause, 0), argv, 0, seed_clause(env, below)), framekey(id), frame)
     let cenv = insert(insert(base, tskey(id), ts), "$kont", push(push(list(), AVInt(id)), AVInt(slot)))
     let value = eval(get(clause, 1), cenv, ftable)
     ts_truncate(ts, slot)
@@ -1079,7 +1100,7 @@ fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
         let h = cap_handler(cap)
         if has(ftable, clausekey(h, op)) {
             let clause = get(ftable, clausekey(h, op))
-            eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_hstack(env, get_h(env))), ftable)
+            eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, get_h(env))), ftable)
         } else {
             // a directed perform's receiver must CARRY the op's handler; a non-capability
             // value (or a handler with no clause for `op`) used to fall through to a SILENT
