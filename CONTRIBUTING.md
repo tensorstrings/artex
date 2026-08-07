@@ -72,7 +72,7 @@ many "obvious" alternatives were already tried and written down.
 
 ## Finding work
 
-Check the issue tracker at `https://github.com/OWNER/artex/issues`. Good first
+Check the issue tracker at `https://github.com/tensorstrings/artex/issues`. Good first
 contributions are tour chapters, diagnostics polish, standard-library functions
 (`lib/std/`), and grammar/editor support; the deep end is the compiler itself
 (`compiler/selfhost/`) — effect-row inference, verification, and codegen. If you want to

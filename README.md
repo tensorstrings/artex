@@ -82,7 +82,7 @@ The only prerequisite is `clang` — that is the point. The compiler is reborn f
 checked-in seed (`compiler/seed/axc.ll.gz`, the compiler's own LLVM IR) every build:
 
 ```bash
-git clone https://github.com/OWNER/artex
+git clone https://github.com/tensorstrings/artex
 cd artex
 scripts/rebuild-native.sh     # clang + seed + source -> the native compiler `axc`
 ```
