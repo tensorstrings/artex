@@ -14,7 +14,7 @@
 use lexer::{lex, lex_err, lex_pos}
 use ast::{fv_collect, is_id_tok, is_tail_resume, is_test_name, name_of, pos_wrap, streq, surface_fn}
 use parse::{elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
-use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, run_program, run_tests, run_unit_av}
+use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
 use verify::{bind_err, parse_sentinel_err, parse_unit, spec_render, unbound_err, vcgen_failures_for}
 use resolve::{resolve_err, cx_back, cx_demangle, cx_locs, cx_src}
@@ -81,6 +81,12 @@ fn ll_muldivmod(a: AE, b: AE, op: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 // tag and compute the right answer for ANY operands (raw signed compare when no float is involved).
 fn fs_fbuiltin(f: Str) -> Bool {
     f == "fval" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" || f == "itof" || f == "load_f32"
+    // the ADR-0128 numeric floor: every libm bridge returns a boxed float; abs/min/max/clamp are
+    // polymorphic (int in -> int out), so their evidence can be SPURIOUS — harmless by design:
+    // spurious evidence routes to the total @ax_arith_*/@ax_ord_* dispatchers, which compute the
+    // right answer for any operands. MISSING evidence on a float result would inline-icmp boxed
+    // cell addresses, so conservative-inclusive is the safe side.
+    || is_math_builtin(f) || is_minmax_builtin(f)
 }
 fn fs_ret_f32(f: Str, ctr: Dyn) -> Bool {
     if has(ctr, "$ft") && has(get(ctr, "$ft"), f) {
@@ -2705,6 +2711,97 @@ fn ll_boxed_float_defs(buf: Dyn) -> i64 {
     push(buf, "}")
 }
 
+// ─── the libm numeric floor as INLINE LLVM IR (ADR-0128 campaign A) ──────────────────────────────
+// One `@ax_<name>` per libm fn, in rt.ll beside the boxed-float ops (the ll_boxed_float_defs /
+// @ax_strtod_bits precedent): TAG-DISPATCH each argument — a fixnum (low bit 1) widens via
+// sitofp, a boxed Flt cell (tag 6) loads its double at offset 8 — call the libm `double` symbol
+// (an extern decl in rt.ll: linking, not source — the ADR-0068 honest floor, now `-lm`), and box
+// the result. One polymorphic surface name each (`sqrt(25)` == `sqrt(25.0)` == boxed `5.0`); the
+// classifier is eval.ax::is_math_builtin. Any other heap value takes the boxed-load path and
+// yields garbage-in-garbage-out, like the ax_arith_* fallbacks.
+// widen the tagged-or-boxed numeric named `pn` into the double `%d<sfx>` (blocks suffixed).
+fn ll_mwiden(buf: Dyn, pn: Str, sfx: Str) -> i64 {
+    push(buf, "  %t${sfx} = and i64 %${pn}, 1")
+    push(buf, "  %isfx${sfx} = icmp eq i64 %t${sfx}, 1")
+    push(buf, "  br i1 %isfx${sfx}, label %fix${sfx}, label %box${sfx}")
+    push(buf, "fix${sfx}:")
+    push(buf, "  %u${sfx} = ashr i64 %${pn}, 1")
+    push(buf, "  %df${sfx} = sitofp i64 %u${sfx} to double")
+    push(buf, "  br label %j${sfx}")
+    push(buf, "box${sfx}:")
+    push(buf, "  %pv${sfx} = inttoptr i64 %${pn} to i8*")
+    push(buf, "  %pd${sfx} = getelementptr i8, i8* %pv${sfx}, i64 8")
+    push(buf, "  %pp${sfx} = bitcast i8* %pd${sfx} to double*")
+    push(buf, "  %db${sfx} = load double, double* %pp${sfx}")
+    push(buf, "  br label %j${sfx}")
+    push(buf, "j${sfx}:")
+    push(buf, "  %d${sfx} = phi double [ %df${sfx}, %fix${sfx} ], [ %db${sfx}, %box${sfx} ]")
+}
+fn ll_libm1(buf: Dyn, name: Str) -> i64 {
+    push(buf, "define i64 @ax_${name}(i64 %a) {")
+    ll_mwiden(buf, "a", "a")
+    let r = push(buf, "  %r = call double @${name}(double %da)")
+    ll_box_ret(buf, "r")
+    push(buf, "}")
+}
+fn ll_libm2(buf: Dyn, name: Str) -> i64 {
+    push(buf, "define i64 @ax_${name}(i64 %a, i64 %b) {")
+    ll_mwiden(buf, "a", "a")
+    ll_mwiden(buf, "b", "b")
+    let r = push(buf, "  %r = call double @${name}(double %da, double %db)")
+    ll_box_ret(buf, "r")
+    push(buf, "}")
+}
+fn ll_math_defs(buf: Dyn) -> i64 {
+    let a = ll_libm1(buf, "sqrt")
+    ll_libm1(buf, "cbrt")
+    ll_libm1(buf, "exp")
+    ll_libm1(buf, "log")
+    ll_libm1(buf, "log2")
+    ll_libm1(buf, "log10")
+    ll_libm1(buf, "sin")
+    ll_libm1(buf, "cos")
+    ll_libm1(buf, "tan")
+    ll_libm1(buf, "asin")
+    ll_libm1(buf, "acos")
+    ll_libm1(buf, "atan")
+    ll_libm1(buf, "sinh")
+    ll_libm1(buf, "cosh")
+    ll_libm1(buf, "tanh")
+    ll_libm1(buf, "floor")
+    ll_libm1(buf, "ceil")
+    ll_libm1(buf, "round")
+    ll_libm1(buf, "trunc")
+    let b = ll_libm2(buf, "pow")
+    ll_libm2(buf, "atan2")
+    ll_libm2(buf, "hypot")
+}
+// the libm extern decls the defs above call — rt.ll only (programs reach math via @ax_* declares).
+fn ll_math_externs(buf: Dyn) -> i64 {
+    let a = push(buf, "declare double @sqrt(double)")
+    push(buf, "declare double @cbrt(double)")
+    push(buf, "declare double @exp(double)")
+    push(buf, "declare double @log(double)")
+    push(buf, "declare double @log2(double)")
+    push(buf, "declare double @log10(double)")
+    push(buf, "declare double @sin(double)")
+    push(buf, "declare double @cos(double)")
+    push(buf, "declare double @tan(double)")
+    push(buf, "declare double @asin(double)")
+    push(buf, "declare double @acos(double)")
+    push(buf, "declare double @atan(double)")
+    push(buf, "declare double @sinh(double)")
+    push(buf, "declare double @cosh(double)")
+    push(buf, "declare double @tanh(double)")
+    push(buf, "declare double @floor(double)")
+    push(buf, "declare double @ceil(double)")
+    push(buf, "declare double @round(double)")
+    push(buf, "declare double @trunc(double)")
+    push(buf, "declare double @pow(double, double)")
+    push(buf, "declare double @atan2(double, double)")
+    push(buf, "declare double @hypot(double, double)")
+}
+
 // the `declare`s for the native runtime helpers (selfhost/runtime.c), pushed onto `buf`.
 fn ll_declares(buf: Dyn) -> i64 {
     let a = push(buf, "declare i64 @ax_str_new(i64, i64)")
@@ -2829,6 +2926,35 @@ fn ll_declares(buf: Dyn) -> i64 {
     ll_float_defs(buf)          // the f64-BITS arithmetic/compare ops (eval.ax model), inline
     push(buf, "declare i64 @ax_boxf(double)")
     push(buf, "declare double @ax_unboxf(i64)")
+    // the ADR-0128 numeric floor: the libm bridges are DEFINED in rt.ll (ll_math_defs, hand IR
+    // over the libm externs) and the polymorphic abs/min/max/clamp in rt.ax (the ax_arith_*
+    // home); every name is a reserved builtin surface (eval.ax::is_math_builtin/is_minmax_builtin).
+    push(buf, "declare i64 @ax_sqrt(i64)")
+    push(buf, "declare i64 @ax_cbrt(i64)")
+    push(buf, "declare i64 @ax_exp(i64)")
+    push(buf, "declare i64 @ax_log(i64)")
+    push(buf, "declare i64 @ax_log2(i64)")
+    push(buf, "declare i64 @ax_log10(i64)")
+    push(buf, "declare i64 @ax_sin(i64)")
+    push(buf, "declare i64 @ax_cos(i64)")
+    push(buf, "declare i64 @ax_tan(i64)")
+    push(buf, "declare i64 @ax_asin(i64)")
+    push(buf, "declare i64 @ax_acos(i64)")
+    push(buf, "declare i64 @ax_atan(i64)")
+    push(buf, "declare i64 @ax_sinh(i64)")
+    push(buf, "declare i64 @ax_cosh(i64)")
+    push(buf, "declare i64 @ax_tanh(i64)")
+    push(buf, "declare i64 @ax_floor(i64)")
+    push(buf, "declare i64 @ax_ceil(i64)")
+    push(buf, "declare i64 @ax_round(i64)")
+    push(buf, "declare i64 @ax_trunc(i64)")
+    push(buf, "declare i64 @ax_pow(i64, i64)")
+    push(buf, "declare i64 @ax_atan2(i64, i64)")
+    push(buf, "declare i64 @ax_hypot(i64, i64)")
+    push(buf, "declare i64 @ax_abs(i64)")
+    push(buf, "declare i64 @ax_min(i64, i64)")
+    push(buf, "declare i64 @ax_max(i64, i64)")
+    push(buf, "declare i64 @ax_clamp(i64, i64, i64)")
 }
 
 // ─── the entry floor (ADR-0124): what used to be runtime_min.c's last C lines, emitted ───────────
@@ -2947,6 +3073,9 @@ fn ll_lib_declares(buf: Dyn) -> i64 {
     push(buf, "declare double @strtod(i8*, i8*)")
     push(buf, "declare i64 @ax_args_n()")
     push(buf, "declare i64 @ax_args_p()")
+    // the libm floor (ADR-0128): the double-ABI externs ll_math_defs' bridges call — linking
+    // (`-lm`), not source, like @strtod above.
+    ll_math_externs(buf)
     // ax_boxf/ax_unboxf are DEFINED in this same lib by ll_boxed_float_defs (artex-ffbn/puxf.2), so no
     // declare is needed (a declare + define of the same symbol trips LLVM). Likewise the GC floor
     // (ax_gcs/ax_raw_*/ax_hdr_*/ax_gc_snap*) is now DEFINED here as `define weak` stubs
@@ -3046,6 +3175,7 @@ fn emit_ll_lib(ftable: Dyn) -> Str {
     ll_lib_declares(buf)
     ll_boxed_float_defs(buf)   // the BOXED-f64 value-model ops (ax_fadd..boxf/unboxf) live in
     // rt.ll alongside the rest of the value model (artex-ffbn/puxf.2)
+    ll_math_defs(buf)          // the libm numeric floor (ADR-0128): @ax_sqrt..@ax_hypot, hand IR
     ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 1, list(), prog_has_effects(ftable))   // cabi 1: bare C symbols
     ll_lib_floor_defs(buf)     // the strtod bridge + the weak non-GC floor (ADR-0124)
     "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
@@ -4199,7 +4329,9 @@ fn build_ll_gc_at(stem: Str, ir: Str, gc: i64) -> i64 {
     // -O2 (ADR-0116 gate 2): LLVM's tail-call elimination is the loop-helper floor — the old
     // ADR-0038 evidence was the retired MLIR tier's -O3; the clang path had NO -O, so nothing
     // was eliminated and deep recursion (and every hoisted loop) leaned on `ulimit -s unlimited`.
-    let cmd = "clang -O2 -Wl,--export-dynamic ${ll} ${rtll}${gc_link_ll(stem, gc)} -o ${stem}"
+    // -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) reference the libm doubles;
+    // glibc keeps them in libm.so, so every program link names it (--as-needed keeps it honest).
+    let cmd = "clang -O2 -Wl,--export-dynamic ${ll} ${rtll}${gc_link_ll(stem, gc)} -o ${stem} -lm"
     system(cmd)
 }
 fn build_ll_at(stem: Str, ir: Str) -> i64 { build_ll_gc_at(stem, ir, gc_link_arg()) }
@@ -4216,7 +4348,7 @@ fn build_interp_at(stem: Str, wir: Str, interp_o: Str) -> i64 {
     } else { prebuilt }
     let inputs = "${ll} ${interp_o} ${rtll}"     // <stem>.ll <interp.o> <rt.ll>
     // an embedded-interpreter binary is the dynamic tier: the collector links by default (ADR-0119)
-    let cmd = "clang -O2 -Wl,--export-dynamic ${inputs}${gc_link_ll(stem, gc_link_arg_dyn())} -o ${stem}"
+    let cmd = "clang -O2 -Wl,--export-dynamic ${inputs}${gc_link_ll(stem, gc_link_arg_dyn())} -o ${stem} -lm"
     system(cmd)
 }
 

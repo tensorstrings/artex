@@ -54,7 +54,8 @@ gcoff="$out/gcoff.ll"
 # -O2: LLVM tail-call elimination is the compiler's own O(1)-stack floor (ADR-0116 gate 2).
 link() {
   local log
-  if ! log=$(clang -O2 -Wl,--export-dynamic "$@" 2>&1); then
+  # -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) resolve from libm at link.
+  if ! log=$(clang -O2 -Wl,--export-dynamic "$@" -lm 2>&1); then
     printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
     echo "rebuild-native: FAIL — clang link failed for ${*: -1}"; exit 1
   fi
