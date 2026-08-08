@@ -1,0 +1,580 @@
+// selfhost/eps.ax — the native forward-error floor (ADR-0131, slice e2): the ε-law discharge
+// engine behind `ax verify`'s `laws` report lines. For each `@ldefect:S:Carrier` clause the
+// floor answers the per-law obligation  ∀ vars ∈ box(B): |fl(lhs) − fl(rhs)| ≤ ε  with the
+// three-regime verdict of the ADR (F1/F5/F6):
+//   - LNF equality/difference first: the law's two sides, op bodies INLINED, are normalized
+//     to rational-coefficient linear forms. Algebraically-equal sides go to the forward-error
+//     recursion  E(fl(x±y)) = E(x) + E(y) + u·(M̃(x) + M̃(y)),  M̃(fl(x±y)) = (M̃(x)+M̃(y))(1+u)
+//     with u = 2⁻²⁴ exact-rational; the whole-law bound is E_lhs + E_rhs (exact values agree),
+//     and `computed ≤ declared` is the proof. An operand that is identically zero (E = M̃ = 0)
+//     makes the operation EXACT (fl(x ± 0) = x; Hauser's subnormal-exactness is the same
+//     per-operation-shape lemma) — this is what proves `lunit`/`runit` at ε = 0, `−0.0` incl.
+//   - Algebraically-UNEQUAL sides are refuted through the LNF difference: a witness triple is
+//     taken from the box corners {−2^e, 0, 2^e} (2^e the largest power of two ≤ B, so corners
+//     are exact binary32 values inside the box) and VERIFIED by the exact binary32 simulator
+//     below; REFUTED prints the concrete triple.
+//   - A declared ε under the recursion's bound but above refutation escalates to the SAMPLER:
+//     a fixed-seed LCG (the laws.ax/typeck.ax family — deterministic, no wall-clock entropy)
+//     draws box-quantized triples (24-bit significands, so every draw is an exact f32 value)
+//     and the simulator computes each triple's true defect; the first defect > ε is the
+//     printed counterexample. No witness within the budget → `undecided`, honestly.
+// The ±-fragment gate: the recursion refuses any inlined body outside +/− over vars and
+// literals (×/÷ included) — verdict `undecided (outside the ± fragment)`, both directions
+// pinned (the units.ax/ADR-0072 rule). The i64-rational fence is named in code: every
+// rational op here is overflow-GUARDED (er_* / fb_*); a tripped guard poisons to `undecided
+// (i64-rational fence)` rather than wrapping silently (the 2⁴⁸-denominator class, critique
+// F5). The overflow fence B ≤ 2¹²⁵ rides fb_ofl (values ≥ 2¹²⁸-scale poison; an i64-read B
+// can never exceed 2⁶³ anyway). NaN exclusion is the box precondition |v| ≤ B (§2b).
+//
+// CENSUS (the smt.ax fixpoint-neutrality argument, restated): every fn in this module is
+// reachable ONLY from `eps_laws_lines`, whose ONLY caller is llvm.ax::fail_report — the
+// `axc verify` report builder. No check/emit/eval/run path calls into this module, and a unit
+// with no `@ldefect:` key returns "" from the one keys() scan before any engine work: every
+// existing `ax verify` output is byte-identical (the report freeze). The floor computes over
+// exact rationals and an exact integer binary32 simulation — no IEEE builtin is touched, so
+// the module adds nothing machine-dependent to pinned report bytes (critique F10: advisory
+// figures here are floor-derived only; the gappa escalation of slice e3 rides BEHIND this).
+
+use ast
+use ast::{fv_collect, streq}
+
+// ─── guarded i64 helpers: the overflow fence's floor ─────────────────────────────────────
+fn ei_abs(x: i64) -> i64 { if x < 0 { 0 - x } else { x } }
+// the guard bound: 10¹⁸, safely under i64::MAX (the literal reader wraps above ~2⁶⁰, and hex
+// literals take no separators) — guards are conservative, never unsound. The arithmetic below
+// gcd-normalizes BEFORE multiplying, so the u²-denominator class (2⁴⁸ and beyond, critique F5)
+// stays representable and the guard only trips where the exact value genuinely leaves i64.
+fn ei_big() -> i64 { 1_000_000_000_000_000_000 }
+// would a·b overflow i64? (operands here never reach i64::MIN, so |·| is safe)
+fn ei_mov(a: i64, b: i64) -> Bool { if a == 0 || b == 0 { false } else { ei_abs(a) > ei_big() / ei_abs(b) } }
+
+// ─── overflow-guarded exact rationals [num, den] (den > 0, reduced; den == 0 = POISON) ───
+// The local twin of typeck.ax's rational kit with the i64-rational fence made explicit:
+// typeck's sampler never leaves tiny denominators, the floor's u²-terms reach the 2⁴⁸ class
+// (critique F5), so every product/cross-multiply here is ei_mov-guarded and poisons on trip.
+fn er_pois() -> Dyn { push(push(list(), 0), 0) }
+fn er_n(r: Dyn) -> i64 { get(r, 0) }
+fn er_d(r: Dyn) -> i64 { get(r, 1) }
+fn er_bad(r: Dyn) -> Bool { er_d(r) == 0 }
+fn er_gcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { er_gcd(b, a % b) } }   // a,b ≥ 0
+fn er_mk(n: i64, d: i64) -> Dyn {
+    if d == 0 { er_pois() }
+    else {
+        let s = if d < 0 { 0 - 1 } else { 1 }
+        let nn = n * s
+        let dd = d * s
+        if nn == 0 { push(push(list(), 0), 1) }
+        else { let g = er_gcd(ei_abs(nn), dd)  push(push(list(), nn / g), dd / g) }
+    }
+}
+fn er_add2(a: Dyn, b: Dyn, sg: i64) -> Dyn {
+    if er_bad(a) || er_bad(b) { er_pois() }
+    else {
+        let g = er_gcd(er_d(a), er_d(b))   // lcm denominator: da·(db/g) — never da·db blind
+        let db2 = er_d(b) / g
+        let da2 = er_d(a) / g
+        if ei_mov(er_n(a), db2) || ei_mov(er_n(b), da2) || ei_mov(er_d(a), db2) { er_pois() }
+        else {
+            let x = er_n(a) * db2
+            let y = er_n(b) * da2
+            if ei_abs(x) > ei_big() - ei_abs(y) { er_pois() } else { er_mk(x + sg * y, er_d(a) * db2) }
+        }
+    }
+}
+fn er_add(a: Dyn, b: Dyn) -> Dyn { er_add2(a, b, 1) }
+fn er_sub(a: Dyn, b: Dyn) -> Dyn { er_add2(a, b, 0 - 1) }
+fn er_mul(a: Dyn, b: Dyn) -> Dyn {
+    if er_bad(a) || er_bad(b) { er_pois() }
+    else {
+        let g1 = er_gcd(ei_abs(er_n(a)), er_d(b))   // cross-reduce before multiplying
+        let g2 = er_gcd(ei_abs(er_n(b)), er_d(a))
+        let n1 = er_n(a) / g1
+        let d2 = er_d(b) / g1
+        let n2 = er_n(b) / g2
+        let d1 = er_d(a) / g2
+        if ei_mov(n1, n2) || ei_mov(d1, d2) { er_pois() } else { er_mk(n1 * n2, d1 * d2) }
+    }
+}
+fn er_inv(r: Dyn) -> Dyn { if er_bad(r) || er_n(r) == 0 { er_pois() } else { er_mk(er_d(r), er_n(r)) } }
+fn er_abs(r: Dyn) -> Dyn { if er_bad(r) { r } else { push(push(list(), ei_abs(er_n(r))), er_d(r)) } }
+// guarded comparisons: a tripped guard answers FALSE (never a false proof, never a false witness)
+fn er_le(a: Dyn, b: Dyn) -> Bool {
+    if er_bad(a) || er_bad(b) { false }
+    else {
+        let g = er_gcd(er_d(a), er_d(b))
+        if ei_mov(er_n(a), er_d(b) / g) || ei_mov(er_n(b), er_d(a) / g) { false }
+        else { er_n(a) * (er_d(b) / g) <= er_n(b) * (er_d(a) / g) }
+    }
+}
+fn er_gt(a: Dyn, b: Dyn) -> Bool {
+    if er_bad(a) || er_bad(b) { false }
+    else {
+        let g = er_gcd(er_d(a), er_d(b))
+        if ei_mov(er_n(a), er_d(b) / g) || ei_mov(er_n(b), er_d(a) / g) { false }
+        else { er_n(a) * (er_d(b) / g) > er_n(b) * (er_d(a) / g) }
+    }
+}
+fn er_str(r: Dyn) -> Str {
+    if er_bad(r) { "?" } else if er_d(r) == 1 { int_to_str(er_n(r)) } else { "${int_to_str(er_n(r))}/${int_to_str(er_d(r))}" }
+}
+
+// a decimal literal text → guarded rational (the dec_to_rat read of the @ldefect ε/B texts and
+// `fval` literals, with the length fence: > 18 digits either side would overflow the i64 read).
+fn ed_p10(k: i64, acc: i64) -> i64 { if k <= 0 { acc } else { ed_p10(k - 1, acc * 10) } }
+fn ed_dot(s: Str, i: i64, n: i64) -> i64 { if i < n { if ord(char_at(s, i)) == 46 { i } else { ed_dot(s, i + 1, n) } } else { n } }
+fn ed_rat(s0: Str) -> Dyn {
+    let neg = len(s0) > 0 && ord(char_at(s0, 0)) == 45
+    let s = if neg { substr(s0, 1, len(s0)) } else { s0 }
+    let n = len(s)
+    let dot = ed_dot(s, 0, n)
+    let ilen = if dot >= n { n } else { dot }
+    let flen = if dot >= n { 0 } else { n - dot - 1 }
+    if ilen > 18 || flen > 18 { er_pois() }
+    else {
+        let iv = if ilen > 0 { str_to_int(substr(s, 0, ilen)) } else { 0 }
+        let fv = if flen > 0 { str_to_int(substr(s, dot + 1, n)) } else { 0 }
+        let scale = ed_p10(flen, 1)
+        if ei_mov(iv, scale) { er_pois() }
+        else { let b = er_mk(iv * scale + fv, scale)  if neg { er_mk(0 - er_n(b), er_d(b)) } else { b } }
+    }
+}
+
+// ─── the op-body INLINER: a law side as one tree over the law's free vars ────────────────
+// subst-first, then inline (arguments are inlined before substitution, so an op param can
+// shadow a law var without capture — the lk_bind discipline, typeck.ax:1314). The depth
+// fence stops a (self-)recursive op body cycle at 32 frames; the leftover call then reads
+// as out-of-fragment downstream, never a hang.
+fn ep_iop(iops: Dyn, op: Str, i: i64) -> Dyn {
+    if i < len(iops) { let e = get(iops, i)  if streq(get(e, 0), op) > 0 { push(push(list(), get(e, 1)), get(e, 2)) } else { ep_iop(iops, op, i + 1) } } else { list() }
+}
+fn ep_sargs(args: Dyn, env: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(args) { ep_sargs(args, env, i + 1, push(out, ep_subst(get(args, i), env))) } else { out }
+}
+fn ep_subst(ae: AE, env: Dyn) -> AE {
+    match ae {
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { ae },
+        AAdd(a, b) => AAdd(ep_subst(a, env), ep_subst(b, env)),
+        ASub(a, b) => ASub(ep_subst(a, env), ep_subst(b, env)),
+        AMul(a, b) => AMul(ep_subst(a, env), ep_subst(b, env)),
+        ADiv(a, b) => ADiv(ep_subst(a, env), ep_subst(b, env)),
+        ACall(f, args, sp) => ACall(f, ep_sargs(args, env, 0, list()), sp),
+        _ => ae
+    }
+}
+fn ep_iargs(args: Dyn, iops: Dyn, d: i64, i: i64, out: Dyn) -> Dyn {
+    if i < len(args) { ep_iargs(args, iops, d, i + 1, push(out, ep_inline(get(args, i), iops, d))) } else { out }
+}
+fn ep_benv(params: Dyn, iargs: Dyn, i: i64, env: Dyn) -> Dyn {
+    if i < len(params) && i < len(iargs) { ep_benv(params, iargs, i + 1, insert(env, get(params, i), get(iargs, i))) } else { env }
+}
+fn ep_inline(ae: AE, iops: Dyn, d: i64) -> AE {
+    if d > 32 { ae }
+    else {
+        match ae {
+            AAdd(a, b) => AAdd(ep_inline(a, iops, d), ep_inline(b, iops, d)),
+            ASub(a, b) => ASub(ep_inline(a, iops, d), ep_inline(b, iops, d)),
+            AMul(a, b) => AMul(ep_inline(a, iops, d), ep_inline(b, iops, d)),
+            ADiv(a, b) => ADiv(ep_inline(a, iops, d), ep_inline(b, iops, d)),
+            ACall(f, args, sp) => {
+                if streq(f, "fval") > 0 { ae }
+                else {
+                    let ob = ep_iop(iops, f, 0)
+                    if len(ob) == 0 { ACall(f, ep_iargs(args, iops, d, 0, list()), sp) }
+                    else {
+                        let ia = ep_iargs(args, iops, d, 0, list())
+                        ep_inline(ep_subst(get(ob, 1), ep_benv(get(ob, 0), ia, 0, dict())), iops, d + 1)
+                    }
+                }
+            },
+            _ => ae
+        }
+    }
+}
+
+// ─── rational-coefficient LNF over the inlined tree (the lk_lnf orbit, typeck.ax:1320, with
+// rational constants so `fval` literals and division by a constant normalize too) ─────────
+// form: ["lin", const-rat, [[var, coeff-rat]..]] | ["nl"]
+fn el_nl() -> Dyn { push(list(), "nl") }
+fn el_mk(c: Dyn, ts: Dyn) -> Dyn { push(push(push(list(), "lin"), c), ts) }
+fn el_islin(l: Dyn) -> Bool { streq(get(l, 0), "lin") > 0 }
+fn el_c(l: Dyn) -> Dyn { get(l, 1) }
+fn el_ts(l: Dyn) -> Dyn { get(l, 2) }
+fn el_isc(l: Dyn) -> Bool { len(el_ts(l)) == 0 }
+fn el_bump(ts: Dyn, v: Str, dc: Dyn, i: i64, out: Dyn, seen: i64) -> Dyn {
+    if i < len(ts) {
+        let pr = get(ts, i)
+        if streq(get(pr, 0), v) > 0 { el_bump(ts, v, dc, i + 1, push(out, push(push(list(), v), er_add(get(pr, 1), dc))), 1) }
+        else { el_bump(ts, v, dc, i + 1, push(out, pr), seen) }
+    }
+    else if seen > 0 { out } else { push(out, push(push(list(), v), dc)) }
+}
+fn el_fold(dst: Dyn, src: Dyn, i: i64, k: Dyn) -> Dyn {
+    if i < len(src) { let pr = get(src, i)  el_fold(el_bump(dst, get(pr, 0), er_mul(k, get(pr, 1)), 0, list(), 0), src, i + 1, k) } else { dst }
+}
+fn el_scale_t(ts: Dyn, k: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(ts) { let pr = get(ts, i)  el_scale_t(ts, k, i + 1, push(out, push(push(list(), get(pr, 0)), er_mul(get(pr, 1), k)))) } else { out }
+}
+fn el_scale(a: Dyn, k: Dyn) -> Dyn { el_mk(er_mul(el_c(a), k), el_scale_t(el_ts(a), k, 0, list())) }
+fn el_j(a: Dyn, b: Dyn, k: Dyn) -> Dyn {
+    if el_islin(a) && el_islin(b) { el_mk(er_add(el_c(a), er_mul(k, el_c(b))), el_fold(el_ts(a), el_ts(b), 0, k)) } else { el_nl() }
+}
+fn el_m(a: Dyn, b: Dyn) -> Dyn {
+    if el_islin(a) && el_islin(b) { if el_isc(a) { el_scale(b, el_c(a)) } else if el_isc(b) { el_scale(a, el_c(b)) } else { el_nl() } } else { el_nl() }
+}
+fn el_d(a: Dyn, b: Dyn) -> Dyn {
+    if el_islin(a) && el_islin(b) && el_isc(b) && !er_bad(el_c(b)) && er_n(el_c(b)) != 0 { el_scale(a, er_inv(el_c(b))) } else { el_nl() }
+}
+fn el_lnf(ae: AE) -> Dyn {
+    match ae {
+        ANum(k, sp) => el_mk(er_mk(k, 1), list()),
+        AVar(x, sp) => el_mk(er_mk(0, 1), push(list(), push(push(list(), x), er_mk(1, 1)))),
+        AAdd(a, b) => el_j(el_lnf(a), el_lnf(b), er_mk(1, 1)),
+        ASub(a, b) => el_j(el_lnf(a), el_lnf(b), er_mk(0 - 1, 1)),
+        AMul(a, b) => el_m(el_lnf(a), el_lnf(b)),
+        ADiv(a, b) => el_d(el_lnf(a), el_lnf(b)),
+        ACall(f, args, sp) => {
+            if streq(f, "fval") > 0 {
+                match get(args, 0) { AStr(t, s2) => { let r = ed_rat(t)  if er_bad(r) { el_nl() } else { el_mk(r, list()) } }, _ => el_nl() }
+            } else { el_nl() }
+        },
+        _ => el_nl()
+    }
+}
+fn el_tz(ts: Dyn, i: i64) -> Bool {
+    if i < len(ts) { let c = get(get(ts, i), 1)  if er_bad(c) { false } else if er_n(c) == 0 { el_tz(ts, i + 1) } else { false } } else { true }
+}
+fn el_zero(l: Dyn) -> Bool { !er_bad(el_c(l)) && er_n(el_c(l)) == 0 && el_tz(el_ts(l), 0) }
+fn el_tp(ts: Dyn, i: i64) -> Bool { if i < len(ts) { if er_bad(get(get(ts, i), 1)) { true } else { el_tp(ts, i + 1) } } else { false } }
+fn el_haspois(l: Dyn) -> Bool { er_bad(el_c(l)) || el_tp(el_ts(l), 0) }
+
+// ─── the forward-error recursion (critique F5) over the ± fragment ───────────────────────
+// per-node [tag, E, M̃]: tag "ok" | "frag" (outside ±) | "fence" (i64-rational fence).
+// u = 2⁻²⁴ binary32's unit roundoff; the identically-zero operand rule (E = M̃ = 0) makes the
+// operation exact — fl(x ± 0) = x for every finite x — which is the lunit/runit ε = 0 proof
+// and absorbs the `−0.0` spelling (parse desugars it to `0 - 0.0`, still E = M̃ = 0).
+fn ep_u() -> Dyn { er_mk(1, 16777216) }
+fn ep_u1() -> Dyn { er_mk(16777217, 16777216) }
+fn em_mk(t: Str, e: Dyn, m: Dyn) -> Dyn { push(push(push(list(), t), e), m) }
+fn em_tag(r: Dyn) -> Str { get(r, 0) }
+fn em_e(r: Dyn) -> Dyn { get(r, 1) }
+fn em_m(r: Dyn) -> Dyn { get(r, 2) }
+fn em_frag() -> Dyn { em_mk("frag", er_mk(0, 1), er_mk(0, 1)) }
+fn em_fence() -> Dyn { em_mk("fence", er_mk(0, 1), er_mk(0, 1)) }
+fn em_isok(r: Dyn) -> Bool { streq(em_tag(r), "ok") > 0 }
+fn em_isz(r: Dyn) -> Bool { er_n(em_e(r)) == 0 && er_n(em_m(r)) == 0 && !er_bad(em_e(r)) && !er_bad(em_m(r)) }
+fn em_ck(e: Dyn, m: Dyn) -> Dyn { if er_bad(e) || er_bad(m) { em_fence() } else { em_mk("ok", e, m) } }
+fn ep_em2(a: Dyn, b: Dyn) -> Dyn {
+    if !em_isok(a) { a }
+    else if !em_isok(b) { b }
+    else if em_isz(a) || em_isz(b) { em_ck(er_add(em_e(a), em_e(b)), er_add(em_m(a), em_m(b))) }
+    else {
+        let ms = er_add(em_m(a), em_m(b))
+        em_ck(er_add(er_add(em_e(a), em_e(b)), er_mul(ep_u(), ms)), er_mul(ms, ep_u1()))
+    }
+}
+fn ep_em(ae: AE, b: Dyn) -> Dyn {
+    match ae {
+        AVar(x, sp) => em_mk("ok", er_mk(0, 1), b),
+        ANum(k, sp) => em_mk("ok", er_mk(0, 1), er_mk(ei_abs(k), 1)),
+        AAdd(x, y) => ep_em2(ep_em(x, b), ep_em(y, b)),
+        ASub(x, y) => ep_em2(ep_em(x, b), ep_em(y, b)),
+        ACall(f, args, sp) => {
+            if streq(f, "fval") > 0 {
+                match get(args, 0) { AStr(t, s2) => { let r = ed_rat(t)  if er_bad(r) { em_fence() } else { em_mk("ok", er_mk(0, 1), er_abs(r)) } }, _ => em_frag() }
+            } else { em_frag() }
+        },
+        _ => em_frag()
+    }
+}
+
+// ─── the exact binary32 simulator: values m·2⁻ᵏ (m i64, normalized odd), poison = [] ─────
+// ROUND24 is round-to-nearest-even to a 24-bit significand — for a binary-rational input this
+// IS binary32's RN (no subnormals arise at box scale: exact sums that small are exact, Hauser).
+fn fb_mk2(m: i64, k: i64) -> Dyn { push(push(list(), m), k) }
+fn fb_m(v: Dyn) -> i64 { get(v, 0) }
+fn fb_k(v: Dyn) -> i64 { get(v, 1) }
+fn fb_bad(v: Dyn) -> Bool { len(v) == 0 }
+fn fb_norm(m: i64, k: i64) -> Dyn { if m == 0 { fb_mk2(0, 0) } else if m % 2 == 0 { fb_norm(m / 2, k - 1) } else { fb_mk2(m, k) } }
+fn fb_ofl(v: Dyn) -> Dyn { if fb_bad(v) { v } else if 0 - fb_k(v) > 104 { list() } else { v } }   // the 2¹²⁸ overflow fence
+fn fb_us(a: i64, u: i64, c: i64) -> Dyn { if a / u >= 16777216 { fb_us(a, u * 2, c + 1) } else { fb_mk2(u, c) } }
+fn fb_round(m: i64, k: i64) -> Dyn {
+    if m == 0 { fb_mk2(0, 0) }
+    else {
+        let s = if m < 0 { 0 - 1 } else { 1 }
+        let a = ei_abs(m)
+        if a < 16777216 { fb_ofl(fb_norm(m, k)) }
+        else {
+            let uc = fb_us(a, 1, 0)
+            let u = get(uc, 0)
+            let c = get(uc, 1)
+            let q = a / u
+            let r = a % u
+            let q2 = if r * 2 > u || (r * 2 == u && q % 2 == 1) { q + 1 } else { q }
+            fb_ofl(fb_norm(s * q2, k - c))
+        }
+    }
+}
+fn fb_shl(m: i64, s: i64) -> Dyn { if s <= 0 { push(list(), m) } else if ei_mov(m, 2) { list() } else { fb_shl(m * 2, s - 1) } }
+fn fb_addx(x: Dyn, y: Dyn, sg: i64) -> Dyn {   // the EXACT sum/difference (no rounding)
+    if fb_bad(x) || fb_bad(y) { list() }
+    else {
+        let kc = if fb_k(x) > fb_k(y) { fb_k(x) } else { fb_k(y) }
+        let mx = fb_shl(fb_m(x), kc - fb_k(x))
+        let my = fb_shl(fb_m(y), kc - fb_k(y))
+        if len(mx) == 0 || len(my) == 0 { list() }
+        else {
+            let a = get(mx, 0)
+            let b = get(my, 0)
+            if ei_abs(a) > ei_big() - ei_abs(b) { list() } else { fb_norm(a + sg * b, kc) }
+        }
+    }
+}
+fn fb_addr(x: Dyn, y: Dyn) -> Dyn { let e = fb_addx(x, y, 1)  if fb_bad(e) { e } else { fb_round(fb_m(e), fb_k(e)) } }
+fn fb_subr(x: Dyn, y: Dyn) -> Dyn { let e = fb_addx(x, y, 0 - 1)  if fb_bad(e) { e } else { fb_round(fb_m(e), fb_k(e)) } }
+fn fb_xsub(x: Dyn, y: Dyn) -> Dyn { fb_addx(x, y, 0 - 1) }
+fn fb_mulr(x: Dyn, y: Dyn) -> Dyn {
+    if fb_bad(x) || fb_bad(y) { list() }
+    else if ei_mov(fb_m(x), fb_m(y)) { list() }
+    else { fb_round(fb_m(x) * fb_m(y), fb_k(x) + fb_k(y)) }
+}
+fn fb_p2(v: i64, c: i64) -> i64 { if v == 1 { c } else if v % 2 == 0 { fb_p2(v / 2, c + 1) } else { 0 - 1 } }
+fn fb_divx(x: Dyn, y: Dyn) -> Dyn {   // division whose exact quotient is binary-rational; else poison
+    if fb_bad(x) || fb_bad(y) || fb_m(y) == 0 { list() }
+    else {
+        let s = if (fb_m(x) < 0 && fb_m(y) > 0) || (fb_m(x) > 0 && fb_m(y) < 0) { 0 - 1 } else { 1 }
+        let ax = ei_abs(fb_m(x))
+        let ay = ei_abs(fb_m(y))
+        let g = er_gcd(ax, ay)
+        let t = fb_p2(ay / g, 0)
+        if t < 0 { list() } else { fb_round(s * (ax / g), fb_k(x) - fb_k(y) + t) }
+    }
+}
+fn fb_of_rat(r: Dyn) -> Dyn {   // a rational with a power-of-two denominator, correctly rounded
+    if er_bad(r) { list() }
+    else if er_n(r) == 0 { fb_mk2(0, 0) }
+    else { let t = fb_p2(er_d(r), 0)  if t < 0 { list() } else { fb_round(er_n(r), t) } }
+}
+fn fb_abs(v: Dyn) -> Dyn { if fb_bad(v) { v } else { fb_mk2(ei_abs(fb_m(v)), fb_k(v)) } }
+fn fb_gtv(a: Dyn, b: Dyn) -> Bool { let d = fb_addx(fb_abs(a), fb_abs(b), 0 - 1)  if fb_bad(d) { false } else { fb_m(d) > 0 } }
+fn fb_gtr(v: Dyn, r: Dyn) -> Bool {   // |v| > rational r, guard-false
+    if fb_bad(v) || er_bad(r) { false }
+    else {
+        let m = ei_abs(fb_m(v))
+        let k = fb_k(v)
+        if er_n(r) == 0 { m > 0 }
+        else if k > 62 || 0 - k > 62 { false }
+        else if k >= 0 { er_gt(er_mk(m, get(fb_shl(1, k), 0)), r) }
+        else { let p = fb_shl(1, 0 - k)  if len(p) == 0 { false } else if ei_mov(m, get(p, 0)) { false } else { er_gt(er_mk(m * get(p, 0), 1), r) } }
+    }
+}
+
+// the fl32 evaluation of an inlined law side under a var → value env
+fn fe_eval(ae: AE, env: Dyn) -> Dyn {
+    match ae {
+        ANum(k, sp) => fb_round(k, 0),
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { list() },
+        AAdd(a, b) => fb_addr(fe_eval(a, env), fe_eval(b, env)),
+        ASub(a, b) => fb_subr(fe_eval(a, env), fe_eval(b, env)),
+        AMul(a, b) => fb_mulr(fe_eval(a, env), fe_eval(b, env)),
+        ADiv(a, b) => fb_divx(fe_eval(a, env), fe_eval(b, env)),
+        ACall(f, args, sp) => {
+            if streq(f, "fval") > 0 { match get(args, 0) { AStr(t, s2) => fb_of_rat(ed_rat(t)), _ => list() } } else { list() }
+        },
+        _ => list()
+    }
+}
+
+// ─── witness rendering: exact decimal for the binary values the engine draws ─────────────
+fn wr_p2(k: i64, acc: i64) -> i64 { if k <= 0 { acc } else { wr_p2(k - 1, acc * 2) } }
+fn wr_p5(k: i64, acc: i64) -> i64 { if k <= 0 { acc } else { wr_p5(k - 1, acc * 5) } }
+fn wr_pad(s: Str, k: i64) -> Str { if len(s) < k { wr_pad(concat("0", s), k) } else { s } }
+fn wr_val(v: Dyn) -> Str {
+    if fb_bad(v) { "?" }
+    else {
+        let m = fb_m(v)
+        let k = fb_k(v)
+        if k <= 0 { "${int_to_str(m * wr_p2(0 - k, 1))}.0" }
+        else if k <= 18 {
+            let sg = if m < 0 { "-" } else { "" }
+            let a = ei_abs(m)
+            let p2 = wr_p2(k, 1)
+            "${sg}${int_to_str(a / p2)}.${wr_pad(int_to_str((a % p2) * wr_p5(k, 1)), k)}"
+        } else { "${int_to_str(m)}/2^${int_to_str(k)}" }
+    }
+}
+
+// ─── the law's sample basis: free vars of the inlined sides (`fval` is the literal intrinsic,
+// not a var; inlined trees carry no other calls by the time a sampling lane runs) ─────────
+fn ex_vfilter(ks: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  ex_vfilter(ks, i + 1, if streq(k, "fval") > 0 { out } else { push(out, k) }) } else { out }
+}
+fn ex_vars(il: AE, ir: AE) -> Dyn {
+    let fvs = dict()
+    let c1 = fv_collect(il, fvs)
+    let c2 = fv_collect(ir, fvs)
+    ex_vfilter(keys(fvs), 0, list())
+}
+
+// the largest e with 2^e ≤ B (the box's binary floor; corners and sample quanta live on it)
+fn sp_up(p: Dyn, b: Dyn, e: i64) -> i64 { if e > 130 { 200 } else { let p2 = er_mul(p, er_mk(2, 1))  if er_le(p2, b) { sp_up(p2, b, e + 1) } else { e } } }
+fn sp_dn(p: Dyn, b: Dyn, e: i64) -> i64 { if e < 0 - 140 { 0 - 200 } else if er_le(p, b) { e } else { sp_dn(er_mul(p, er_mk(1, 2)), b, e - 1) } }
+fn sp_e(b: Dyn) -> i64 { if er_le(er_mk(1, 1), b) { sp_up(er_mk(1, 1), b, 0) } else { sp_dn(er_mk(1, 1), b, 0) } }
+
+// ─── the deterministic sampler (the laws.ax/typeck.ax LCG family; fixed seed, no clock) ──
+// each draw is k·2^(e−t−23), k ∈ [−2²³, 2²³], t ∈ [0, 3]: an exact binary32 value inside the
+// box with a full 24-bit significand AT ITS OWN SCALE — the varied exponents are what make
+// two draws misalign, so genuine rounding events (and the 4uB-class defects) are reachable.
+fn sp_lcg(s: i64) -> i64 { (s * 1_103_515_245 + 12345) % 2_147_483_647 }
+fn sp_seed0(j: i64, i: i64) -> i64 { sp_lcg(sp_lcg(20260807 + j * 97 + i * 7)) }
+fn sp_val(r: i64, e: i64) -> Dyn { fb_norm((r % 16777217) - 8388608, 23 + (sp_lcg(r) % 4) - e) }
+fn sp_env(vars: Dyn, j: i64, i: i64, e: i64, env: Dyn) -> Dyn {
+    if i < len(vars) { sp_env(vars, j, i + 1, e, insert(env, get(vars, i), sp_val(sp_seed0(j, i), e))) } else { env }
+}
+fn sp_wit(vars: Dyn, env: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(vars) {
+        let x = get(vars, i)
+        let s = "${x}=${wr_val(get(env, x))}"
+        sp_wit(vars, env, i + 1, if len(acc) == 0 { s } else { "${acc}, ${s}" })
+    } else { acc }
+}
+fn sp_search(il: AE, ir: AE, vars: Dyn, e: i64, eps: Dyn, j: i64, n: i64) -> Str {
+    if j >= n { "" }
+    else {
+        let env = sp_env(vars, j, 0, e, dict())
+        let dl = fe_eval(il, env)
+        let dr = fe_eval(ir, env)
+        if fb_bad(dl) || fb_bad(dr) { "" }
+        else {
+            let d = fb_xsub(dl, dr)
+            if fb_bad(d) { "" }
+            else if fb_gtr(d, eps) { sp_wit(vars, env, 0, "") } else { sp_search(il, ir, vars, e, eps, j + 1, n) }
+        }
+    }
+}
+
+// ─── the LNF-difference witness: box corners {−2^e, 0, 2^e}, fl-verified, best defect kept ─
+fn cn_p3(n: i64) -> i64 { if n <= 0 { 1 } else { 3 * cn_p3(n - 1) } }
+fn cn_env(vars: Dyn, idx: i64, i: i64, e: i64, env: Dyn) -> Dyn {
+    if i < len(vars) {
+        let d = (idx / cn_p3(i)) % 3
+        let v = if d == 0 { fb_mk2(0 - 1, 0 - e) } else if d == 1 { fb_mk2(0, 0) } else { fb_mk2(1, 0 - e) }
+        cn_env(vars, idx, i + 1, e, insert(env, get(vars, i), v))
+    } else { env }
+}
+fn cn_best(il: AE, ir: AE, vars: Dyn, e: i64, eps: Dyn, idx: i64, n: i64, bd: Dyn, bw: Str) -> Str {
+    if idx >= n { bw }
+    else {
+        let env = cn_env(vars, idx, 0, e, dict())
+        let dl = fe_eval(il, env)
+        let dr = fe_eval(ir, env)
+        if fb_bad(dl) || fb_bad(dr) { cn_best(il, ir, vars, e, eps, idx + 1, n, bd, bw) }
+        else {
+            let d = fb_abs(fb_xsub(dl, dr))
+            if !fb_bad(d) && fb_gtr(d, eps) && (len(bw) == 0 || fb_gtv(d, bd)) { cn_best(il, ir, vars, e, eps, idx + 1, n, d, sp_wit(vars, env, 0, "")) }
+            else { cn_best(il, ir, vars, e, eps, idx + 1, n, bd, bw) }
+        }
+    }
+}
+
+// ─── the per-law verdict: ["p", advisory] | ["r", witness] | ["u", reason] ───────────────
+fn lw_find(slaws: Dyn, name: Str, i: i64) -> Dyn {
+    if i < len(slaws) {
+        let e = get(slaws, i)
+        if streq(get(e, 0), name) > 0 { match get(e, 1) { AEq(l, r) => push(push(list(), l), r), _ => lw_find(slaws, name, i + 1) } }
+        else { lw_find(slaws, name, i + 1) }
+    } else { list() }
+}
+fn ev_mk(t: Str, x: Str) -> Dyn { push(push(list(), t), x) }
+fn ep_sample_lane(il: AE, ir: AE, b: Dyn, eps: Dyn, bound: Dyn) -> Dyn {
+    let vars = ex_vars(il, ir)
+    let e = sp_e(b)
+    if e < 0 - 126 || e > 127 { ev_mk("u", "the box B is outside binary32 range") }
+    else {
+        let w = sp_search(il, ir, vars, e, eps, 0, 200000)
+        if len(w) > 0 { ev_mk("r", w) }
+        else { ev_mk("u", "declared ε is below the floor's provable bound ${er_str(bound)}, and no counterexample surfaced in 200000 samples") }
+    }
+}
+fn ep_corner_lane(il: AE, ir: AE, b: Dyn, eps: Dyn) -> Dyn {
+    let vars = ex_vars(il, ir)
+    let e = sp_e(b)
+    if e < 0 - 126 || e > 127 || len(vars) > 4 { ev_mk("u", "algebraically unequal (LNF difference ≠ 0), but the corner witness lane does not cover this shape") }
+    else {
+        let w = cn_best(il, ir, vars, e, eps, 0, cn_p3(len(vars)), list(), "")
+        if len(w) > 0 { ev_mk("r", w) }
+        else { ev_mk("u", "algebraically unequal (LNF difference ≠ 0), but no counterexample verified at the box corners") }
+    }
+}
+fn ep_verdict(lawname: Str, et: Str, bt: Str, slaws: Dyn, iops: Dyn) -> Dyn {
+    let eps = ed_rat(et)
+    let b = ed_rat(bt)
+    if er_bad(eps) || er_bad(b) { ev_mk("u", "i64-rational fence (the ε/B literal overflows the exact reader)") }
+    else {
+        let lr = lw_find(slaws, lawname, 0)
+        if len(lr) == 0 { ev_mk("u", "`${lawname}` names no law of this structure") }
+        else {
+            let il = ep_inline(get(lr, 0), iops, 0)
+            let ir = ep_inline(get(lr, 1), iops, 0)
+            let la = el_lnf(il)
+            let lb = el_lnf(ir)
+            if !(el_islin(la) && el_islin(lb)) { ev_mk("u", "outside the ± fragment") }
+            else {
+                let d = el_j(la, lb, er_mk(0 - 1, 1))
+                if el_haspois(d) { ev_mk("u", "i64-rational fence") }
+                else if el_zero(d) {
+                    let ea = ep_em(il, b)
+                    let eb = ep_em(ir, b)
+                    if streq(em_tag(ea), "frag") > 0 || streq(em_tag(eb), "frag") > 0 { ev_mk("u", "outside the ± fragment") }
+                    else if !em_isok(ea) || !em_isok(eb) { ev_mk("u", "i64-rational fence") }
+                    else {
+                        let bound = er_add(em_e(ea), em_e(eb))
+                        if er_bad(bound) { ev_mk("u", "i64-rational fence") }
+                        else if er_le(bound, eps) { ev_mk("p", er_str(bound)) }
+                        else { ep_sample_lane(il, ir, b, eps, bound) }
+                    }
+                } else { ep_corner_lane(il, ir, b, eps) }
+            }
+        }
+    }
+}
+
+// ─── the report lines (fr_line's three-verdict discipline, llvm.ax:4062; Q4 placement is the
+// caller's — fail_report inserts this between `failures` and `refine`) ────────────────────
+fn ep_lawline(sn: Str, cr: Str, lawname: Str, et: Str, bt: Str, slaws: Dyn, iops: Dyn) -> Str {
+    let v = ep_verdict(lawname, et, bt, slaws, iops)
+    let tag = get(v, 0)
+    let tx = get(v, 1)
+    let verdict = if streq(tag, "p") > 0 { "proved (native fp-floor; tightest computed: ${tx})" }
+    else if streq(tag, "r") > 0 { "REFUTED (counterexample: ${tx})" }
+    else { "undecided (native fp-floor: ${tx})" }
+    let line = "  laws       instance ${sn}[${cr}]: `${lawname}` defect <= ${et} within ${bt} — ${verdict}\n"
+    if streq(tag, "p") > 0 {
+        // the ε-unit advisory, F12's wording discipline: per-instance-law only, NO fn-tick claim
+        concat(line, "  laws       ε-unit: the proven ε of instance ${sn}[${cr}] law `${lawname}` is ${et} (within ${bt}); fn-level defect ticks carry no unit until the 4B reference lands\n")
+    } else { line }
+}
+fn ep_entries(sn: Str, cr: Str, es: Dyn, slaws: Dyn, iops: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(es) {
+        let e = get(es, i)
+        ep_entries(sn, cr, es, slaws, iops, i + 1, concat(acc, ep_lawline(sn, cr, get(e, 0), get(e, 1), get(e, 2), slaws, iops)))
+    } else { acc }
+}
+fn ek_colon(s: Str, i: i64) -> i64 { if i < len(s) && char_at(s, i) != ":" { ek_colon(s, i + 1) } else { i } }
+fn eps_key_lines(ft: Dyn, k: Str) -> Str {
+    let rest = substr(k, 9, len(k))
+    let c = ek_colon(rest, 0)
+    let sn = substr(rest, 0, c)
+    let cr = substr(rest, c + 1, len(rest))
+    let slaws = if has(ft, concat("@slaws:", sn)) { get(ft, concat("@slaws:", sn)) } else { list() }
+    let iops = if has(ft, "@iops:${sn}:${cr}") { get(ft, "@iops:${sn}:${cr}") } else { list() }
+    ep_entries(sn, cr, get(ft, k), slaws, iops, 0, "")
+}
+fn eps_scan(ft: Dyn, ks: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        eps_scan(ft, ks, i + 1, if substr(k, 0, 9) == "@ldefect:" { concat(acc, eps_key_lines(ft, k)) } else { acc })
+    } else { acc }
+}
+// THE module entry — fail_report's laws block: "" when the unit carries no @ldefect: key,
+// so every existing verify report is byte-identical (the report freeze, ADR-0131 §6).
+pub fn eps_laws_lines(ft: Dyn) -> Str { eps_scan(ft, keys(ft), 0, "") }
