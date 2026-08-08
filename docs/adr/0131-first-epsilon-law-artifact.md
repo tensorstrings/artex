@@ -14,10 +14,18 @@
      all decisions recorded on bead artex-0znw ("RUNG (e) FORKS ALL DECIDED").
      Design ACCEPTED. -->
 ---
-status: accepted (owner forks decided 2026-08-07, recorded on bead artex-0znw; slices
-  e1–e3 pending — REPORT-TIER ONLY by charter; implementation queued behind the rung (a)
-  slices, behind the gate-holder's toolchain rebuild. ADR-0074 carries the paired F4
-  corrective note, dated today)
+status: accepted; IMPLEMENTED 2026-08-07 — e1 (ebd0ddd): the @ldefect: clause parse behind
+  a total census freeze; e2 (ce13ba3): eps.ax — the native fp-floor (LNF + F5 error
+  recursion, guarded i64 rationals with the 2^48 fence, exact binary32 RNE simulator,
+  fixed-seed sampler + corner witness lanes) + the laws/ε-unit lines in fail_report; the
+  floor derives assoc's 10uB+4u²B mechanically and proves the declared 12uB, too-tight
+  declarations REFUTE with numpy-verified witnesses; e3 (b6d855f): gappa escalation
+  absent-tolerant, serialization byte-pinned, floor bytes machine-state-independent
+  (mock-validated both ways). Report-tier-only held: every check/emit byte frozen across
+  all three slices. Rung (e) COMPLETE — the first grade-carried machine-checked ε-law.
+  Known follow-ons on the bead: corner-lane (LNF-unequal) escalation; real-gappa grammar
+  confirmation on a solver-bearing machine; fork 4B (rational D.ε) filed. ADR-0074
+  carries the paired F4 corrective note, dated today.
 ---
 
 # The first ε-law artifact: a proven `Monoid[f32]`-up-to-ε at the report tier
