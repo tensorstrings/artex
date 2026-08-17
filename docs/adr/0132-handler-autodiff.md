@@ -13,11 +13,22 @@
      1-by-1 with the owner on 2026-08-08; the decisions are recorded on bead artex-v9ch and
      in the brief's §8. Design ACCEPTED. -->
 ---
-status: accepted — implementation not started at ADR time. T0 (the artex-v81g + artex-sd0l
-  fix pair, owner decision 4) is IN FLIGHT with a concurrent gate-holder as its own commits,
-  outside this ADR's slice ledger; T1 (forward-dual) starts only after that gate reports.
-  u6py rides T3; puxf.3's narrowed question is decided at T5. Slice ledger to be appended
-  per landing, ADR-0130-style.
+status: accepted; T0–T4 IMPLEMENTED 2026-08-17 — T0 (fb2c56c): v81g both-tier same-op
+  leak fixed (interp shared-handle push; native mixed one-shot-in-driver shape) + sd0l
+  boxed-resume frontier guards; the fold-reverse class opened NATIVE. T1 (a4cd51d):
+  forward-dual — 10/7 both tiers, directed canonical, float duals native; artex-j8g4
+  filed (fn-value grad broken, named circuits until fixed). T2 (b703226): reverse twice —
+  backprop canonical + resume-then-fold spec, ALL EIGHT implementation×tier cells equal;
+  the P–S fan-out odometer pinned (4 vs 2, T5's seed). u6py fixed en route (4118192 —
+  the interp parent-cursor reset, op-independent). T3 (67f2b46): nesting = higher order;
+  THE PERTURBATION-CONFUSION PIN PASSES (10, not 15-class) — the novelty claim is a test;
+  HVP works. jgnj fixed (b339c88): nesting-mode installs take the loud ADR-0085 degrade
+  (the scalar-baseline trail model can't serve clause-side parent performs — the per-slot
+  parent-cursor rung is the recorded 0082 follow-up); frontier-guard enumeration complete.
+  T4 (66cb094): the jet handler — x⁴+x³ at 2 → 24/44/60/54/24 in ONE pass, DRIVER-NATIVE;
+  jets == nesting pinned equal; jets-over-reverse green. REMAINING: T5 (the economics
+  workload — puxf.3's narrowed tape/DAG decision) and T6 (tensor AD, rides artex-tizg
+  behind artex-vrdb) are decision-gated, not build-next.
 ---
 
 # Autodiff as effect handlers: one derivative construct, nesting = higher order
