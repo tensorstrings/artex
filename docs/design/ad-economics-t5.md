@@ -91,3 +91,17 @@ trigger condition is observable (a workload that is BOTH deep-fan-out AND
 backprop-bound). `puxf.3`'s capture machinery has no evidence pulling for it in any
 measured cell; T6's tensor lane (artex-tizg/vrdb) is likelier to change the economics than
 scalar capture is.
+
+---
+
+## DECIDED (2026-08-17, owner walkthrough)
+
+**Option 3 ships now**: the shape rule (fan-out ⇒ fold, chain ⇒ backprop) documented as
+the discipline; the tables above are the record. **Option 2 (the tape-memoized backprop
+variant) is the named follow-up** — filed as a bead with its trigger stated: the first
+DAG-bound customer, or T6's tensor-granularity verdict, whichever arrives first (T2-scale,
+library-tier, replay-safe by construction: all-tail = no driver = no replay). **puxf.3
+stays shelved** with the finding recorded: no measured cell pulls for capture; its
+remaining customers are the simultaneously-deep+shared+loop-shaped workload (none exists)
+and non-AD non-tail handlers (quantum S6, generators — their campaigns re-open it if
+they need it).

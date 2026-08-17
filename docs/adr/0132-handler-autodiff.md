@@ -26,9 +26,12 @@ status: accepted; T0–T4 IMPLEMENTED 2026-08-17 — T0 (fb2c56c): v81g both-tie
   (the scalar-baseline trail model can't serve clause-side parent performs — the per-slot
   parent-cursor rung is the recorded 0082 follow-up); frontier-guard enumeration complete.
   T4 (66cb094): the jet handler — x⁴+x³ at 2 → 24/44/60/54/24 in ONE pass, DRIVER-NATIVE;
-  jets == nesting pinned equal; jets-over-reverse green. REMAINING: T5 (the economics
-  workload — puxf.3's narrowed tape/DAG decision) and T6 (tensor AD, rides artex-tizg
-  behind artex-vrdb) are decision-gated, not build-next.
+  jets == nesting pinned equal; jets-over-reverse green. T5 (52259ab) MEASURED AND
+  DECIDED 2026-08-17: chains→backprop (~4 orders native), fan-out→fold (2d vs 3^d exact,
+  P–S to the digit); owner shipped the SHAPE RULE now, the tape-memoized backprop variant
+  filed as the triggered follow-up, puxf.3 SHELVED (no measured cell pulls for capture) —
+  docs/design/ad-economics-t5.md carries the tables + DECIDED block. REMAINING: T6
+  (tensor AD, rides artex-tizg behind artex-vrdb) is decision-gated, not build-next.
 ---
 
 # Autodiff as effect handlers: one derivative construct, nesting = higher order
