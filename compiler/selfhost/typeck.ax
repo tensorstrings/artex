@@ -341,8 +341,16 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         ATry(body, meta, hbody) => tc_try(body, get(meta, 1), hbody, tenv, ftable),
         // `with c = H { body }`: c is a Capability (dynamic); body has the body's type.
         AWithCap(c, h, body) => tc(body, insert(dict_copy(tenv), c, TyAny), ftable),
-        // `c.op(args)` — a directed perform; arguments checked, result dynamic (TyAny).
-        APerform(capx, op, args) => if not_err(tc(capx, tenv, ftable)) && args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr },
+        // `x.f(args)` — the method/perform slot (ADR-0134 M2). A DATA-TYPED receiver
+        // resolves as a method through the ordered callee set (tc_method — instance op /
+        // subject-first fn / builtin map) and the call types as the resolved callee; the
+        // TyAny residue keeps the directed-perform meaning UNCHANGED: arguments checked,
+        // result dynamic (decision 1 — capabilities are TyAny by construction).
+        APerform(capx, op, args) => {
+            let ct = tc(capx, tenv, ftable)
+            if mth_recv(ct) { tc_method(ct, capx, op, args, tenv, ftable) }
+            else { if not_err(ct) && args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr } }
+        },
     }
 }
 
@@ -1526,7 +1534,13 @@ fn iop_tenv(params: Dyn, ptypes: Dyn, ct: Ty, ftable: Dyn, i: i64, env: Dyn) -> 
     if i < len(params) {
         let u = insert(env, get(params, i), if i < len(ptypes) { sops_ty(get(ptypes, i), ct, ftable) } else { ct })
         iop_tenv(params, ptypes, ct, ftable, i + 1, env)
-    } else { env }
+    } else {
+        // the reserved cycle guard (M2): inside an op body, an UNSIGNED nested method's
+        // return types TyAny instead of re-inferring through op bodies — a self-recursive
+        // unsigned op would otherwise loop the checker. Signed returns are unaffected.
+        let g = insert(env, "@mret", 1)
+        env
+    }
 }
 fn iop_body_err(ops: Dyn, sops: Dyn, s: Str, c: Str, ct: Ty, ftable: Dyn, i: i64) -> Str {
     if i < len(ops) {
@@ -1561,14 +1575,30 @@ fn iops_body_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
             let ct = ty_of_name(c, ftable)
             if is_any(ct) { iops_body_err(names, ftable, i + 1) }   // unresolved carrier: unchecked (the boundary)
             else {
-                let sops = if has(ftable, concat("@sops:", s)) { get(ftable, concat("@sops:", s)) } else { list() }
-                let m = iop_body_err(get(ftable, k), sops, s, c, ct, ftable, 0)
-                if len(m) > 0 { m } else { iops_body_err(names, ftable, i + 1) }
+                // M2 (ADR-0134, the parens-rule refusal): a struct carrier's field names and
+                // the instance's op names must be DISJOINT — refused at the declaration, not
+                // resolved by a precedence rule (precedence is where this rots).
+                let fc = if has(ftable, concat("@s:", c)) { iop_field_collision(get(ftable, k), field_names(get(ftable, concat("@s:", c)), 0, list()), s, c, 0) } else { "" }
+                if len(fc) > 0 { fc }
+                else {
+                    let sops = if has(ftable, concat("@sops:", s)) { get(ftable, concat("@sops:", s)) } else { list() }
+                    let m = iop_body_err(get(ftable, k), sops, s, c, ct, ftable, 0)
+                    if len(m) > 0 { m } else { iops_body_err(names, ftable, i + 1) }
+                }
             }
         } else { iops_body_err(names, ftable, i + 1) }
     } else { "" }
 }
 fn iops_bodies_ok(names: Dyn, ftable: Dyn) -> Bool { len(iops_body_err(names, ftable, 0)) == 0 }
+// the declaration-site field-vs-op collision (M2): `x.f` must stay the field read and
+// `x.f(..)` the method — a name in both worlds is refused where it is declared.
+fn iop_field_collision(ops: Dyn, fnames: Dyn, s: Str, c: Str, i: i64) -> Str {
+    if i < len(ops) {
+        let op = get(get(ops, i), 0)
+        if has_elem(fnames, op) { "in instance `${s}[${c}]`: op `${op}` collides with field `${op}` of struct carrier `${c}` — `x.${op}` is the field read and `x.${op}(..)` would be the method; rename one (ADR-0134)" }
+        else { iop_field_collision(ops, fnames, s, c, i + 1) }
+    } else { "" }
+}
 
 // discharge every declared integer-carrier instance's laws; "" = all lawful, else the first violation.
 fn check_instances(names: Dyn, ftable: Dyn, i: i64) -> Str {
@@ -1976,7 +2006,15 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
             ALam(params, body) => "type error in lambda",
             ATry(body, meta, hbody) => { let d = tc_diag(body, tenv, ftable)  if len(d) > 0 { d } else { "type error in try" } },
             AWithCap(c, h, body) => tc_diag(body, tenv, ftable),
-            APerform(capx, op, args) => "ill-typed perform"
+            // a data-typed receiver's method fault is named (M2): unresolved / ambiguous /
+            // a resolved route's argument mismatch; the TyAny residue keeps the flat text.
+            APerform(capx, op, args) => {
+                let ct = tc(capx, tenv, ftable)
+                if mth_recv(ct) {
+                    let d = mth_diag(ct, capx, op, args, tenv, ftable)
+                    if len(d) > 0 { d } else { "ill-typed perform" }
+                } else { "ill-typed perform" }
+            }
         }
     }
 }
@@ -2037,6 +2075,202 @@ fn def_wrap(k: Str, r: Str, ftable: Dyn) -> Str {
         if len(fd) > 8 { "@pos:${int_to_str(get(fd, 8))}:${m}" } else { m }
     }
 }
+// ─── METHOD RESOLUTION (ADR-0134 M2, F1-B/F2): `recv.f(args)` on a data-typed receiver ────
+// `x.f(args)` parses as a directed perform (the parens rule: `x.f` stays AField; the paren
+// splits the namespaces). On a receiver with DATA-TYPE static evidence the ordered callee
+// set resolves it as a method: (1) an instance op of the receiver's carrier key (@iops-
+// backed — a body must exist); (2) an in-scope fn whose declared FIRST param type is
+// non-Any and reconciles with the receiver (subject-first, arity 1+args; type-param-free —
+// bounded and dim-generic fns are M3's rung, artex-wnuk); (3) the typeck-INTERNAL builtin
+// signature map (decision 3 — builtins are compiler-known, no new user surface; the
+// substr-class Str builtins). The TyAny residue keeps gradual perform semantics UNCHANGED
+// (decision 1 — capability receivers are TyAny by construction: AWithCap binds TyAny, so
+// `c.ask()` keeps its effect meaning even when a fn `ask` exists). Route encoding:
+// "i:<S>" | "f" | "b:<sig>" | "amb:<S1>:<S2>" | "" (no resolution).
+fn mth_recv(t: Ty) -> Bool { match t { TyAny => false, TyErr => false, _ => true } }
+// the builtin signature map, "<p0>,<p1>,..:<ret>" (no colons inside these types) or "".
+fn bsig(op: Str) -> Str {
+    if op == "substr" { "Str,i64,i64:Str" }
+    else if op == "char_at" { "Str,i64:Str" }
+    else if op == "concat" { "Str,Str:Str" }
+    else if op == "len" { "Str:i64" }
+    else if op == "ord" { "Str:i64" }
+    else if op == "str_to_int" { "Str:i64" }
+    else { "" }
+}
+fn bsig_ps(sig: Str) -> Dyn { split_commas(substr(sig, 0, find_colon_from(sig, 0)), 0, "", list()) }
+fn bsig_ret(sig: Str) -> Str { substr(sig, find_colon_from(sig, 0) + 1, len(sig)) }
+fn split_commas(s: Str, i: i64, cur: Str, acc: Dyn) -> Dyn {
+    if i >= len(s) { if len(cur) > 0 { push(acc, cur) } else { acc } }
+    else if char_at(s, i) == "," { split_commas(s, i + 1, "", push(acc, cur)) }
+    else { split_commas(s, i + 1, concat(cur, char_at(s, i)), acc) }
+}
+fn iop_get(iops: Dyn, op: Str, i: i64) -> Dyn {
+    if i < len(iops) { if get(get(iops, i), 0) == op { get(iops, i) } else { iop_get(iops, op, i + 1) } } else { list() }
+}
+fn iops_has_op(iops: Dyn, op: Str, nparams: i64, i: i64) -> Bool {
+    if i < len(iops) {
+        let ob = get(iops, i)
+        if get(ob, 0) == op && len(get(ob, 1)) == nparams { true } else { iops_has_op(iops, op, nparams, i + 1) }
+    } else { false }
+}
+// scan the @instance: keys for structures declaring op over this carrier; two hits = ambiguous.
+fn mres_scan(names: Dyn, ck: Str, op: Str, argc: i64, ftable: Dyn, i: i64, found: Str) -> Str {
+    if i < len(names) {
+        let k = get(names, i)
+        if substr(k, 0, 10) == "@instance:" {
+            let iv = get(ftable, k)
+            let s = get(iv, 0)
+            if get(iv, 1) == ck && has(ftable, "@iops:${s}:${ck}") && iops_has_op(get(ftable, "@iops:${s}:${ck}"), op, argc + 1, 0) {
+                if len(found) > 0 { "amb:${found}:${s}" } else { mres_scan(names, ck, op, argc, ftable, i + 1, s) }
+            } else { mres_scan(names, ck, op, argc, ftable, i + 1, found) }
+        } else { mres_scan(names, ck, op, argc, ftable, i + 1, found) }
+    } else { if len(found) > 0 { concat("i:", found) } else { "" } }
+}
+fn mth_p0(ct: Ty, ptypes: Dyn, ftable: Dyn) -> Bool {
+    if len(ptypes) > 0 {
+        let pt = ty_of_name(get(ptypes, 0), ftable)
+        if is_any(pt) { false } else { ty_compat(ct, pt) }
+    } else { false }
+}
+fn mres_b(ct: Ty, op: Str, argc: i64, ftable: Dyn) -> Str {
+    let s = bsig(op)
+    if len(s) > 0 {
+        let ps = bsig_ps(s)
+        if len(ps) == argc + 1 && ty_compat(ct, ty_of_name(get(ps, 0), ftable)) { concat("b:", s) } else { "" }
+    } else { "" }
+}
+fn mres(ct: Ty, op: Str, argc: i64, ftable: Dyn) -> Str {
+    let ck = carrier_key(ct)
+    let im = if len(ck) > 0 { mres_scan(keys(ftable), ck, op, argc, ftable, 0, "") } else { "" }
+    if len(im) > 0 { im }
+    else if has(ftable, op) && substr(op, 0, 1) != "@" {
+        let fdef = get(ftable, op)
+        if len(get(fdef, 7)) == 0 && len(get(fdef, 0)) == argc + 1 && mth_p0(ct, get(fdef, 4), ftable) { "f" }
+        else { mres_b(ct, op, argc, ftable) }
+    }
+    else { mres_b(ct, op, argc, ftable) }
+}
+// the receiver-first argument list of the rewritten/virtual call.
+fn mth_args(recv: AE, args: Dyn) -> Dyn {
+    let a2 = push(list(), recv)
+    mth_args_go(a2, args, 0)
+}
+fn mth_args_go(a2: Dyn, args: Dyn, i: i64) -> Dyn {
+    if i < len(args) { let u = push(a2, get(args, i))  mth_args_go(a2, args, i + 1) } else { a2 }
+}
+// the instance op's signature entry ([] if the structure is unsigned for this op).
+fn mth_sig(s: Str, op: Str, ftable: Dyn) -> Dyn {
+    if has(ftable, concat("@sops:", s)) { sops_find(get(ftable, concat("@sops:", s)), op, 0) } else { list() }
+}
+// the resolved instance op's RESULT type: the signed return under the carrier, else the
+// body's inferred type under M1's tenv (one tc — check-tier and rewrite-tier agree by
+// construction, both read this).
+fn mth_iop_ret(s: Str, ck: Str, op: Str, ct: Ty, ftable: Dyn) -> Ty {
+    let ob = iop_get(get(ftable, "@iops:${s}:${ck}"), op, 0)
+    let sig = mth_sig(s, op, ftable)
+    if len(sig) > 0 && len(get(sig, 2)) > 0 { sops_ty(get(sig, 2), ct, ftable) }
+    else { tc(get(ob, 2), iop_tenv(get(ob, 1), if len(sig) > 0 { get(sig, 1) } else { list() }, ct, ftable, 0, dict()), ftable) }
+}
+// each argument against the op's param i+1 (signed: the sig type under the carrier;
+// unsigned: the carrier — M1's convention). "" = ok, else the first mismatch, positioned.
+fn mth_iop_arg_err(s: Str, op: Str, ct: Ty, args: Dyn, ptypes: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    if i < len(args) {
+        let at = tc(get(args, i), tenv, ftable)
+        let exp = if i + 1 < len(ptypes) { sops_ty(get(ptypes, i + 1), ct, ftable) } else { ct }
+        if not_err(at) {
+            if ty_compat(at, exp) { mth_iop_arg_err(s, op, ct, args, ptypes, i + 1, tenv, ftable) }
+            else { pos_at(ae_span(get(args, i)), "method `${op}` of `${s}`: argument ${int_to_str(i + 1)} is `${ty_name(at)}`, expected `${ty_name(exp)}`") }
+        } else { tc_diag(get(args, i), tenv, ftable) }
+    } else { "" }
+}
+fn mth_iop_args_ok(s: Str, op: Str, ct: Ty, args: Dyn, tenv: Dyn, ftable: Dyn) -> Bool {
+    let sig = mth_sig(s, op, ftable)
+    len(mth_iop_arg_err(s, op, ct, args, if len(sig) > 0 { get(sig, 1) } else { list() }, 0, tenv, ftable)) == 0
+}
+// the builtin route's arg check + typing against the map's signature.
+fn mth_b_arg_err(op: Str, args: Dyn, ps: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    if i < len(args) {
+        let at = tc(get(args, i), tenv, ftable)
+        let exp = ty_of_name(get(ps, i + 1), ftable)
+        if not_err(at) {
+            if ty_compat(at, exp) { mth_b_arg_err(op, args, ps, i + 1, tenv, ftable) }
+            else { pos_at(ae_span(get(args, i)), "method `${op}`: argument ${int_to_str(i + 1)} is `${ty_name(at)}`, expected `${ty_name(exp)}`") }
+        } else { tc_diag(get(args, i), tenv, ftable) }
+    } else { "" }
+}
+// the check-tier typing of a data-typed method call (mirrored by mth_diag on the reject path).
+fn tc_method(ct: Ty, capx: AE, op: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
+    let r = mres(ct, op, len(args), ftable)
+    if substr(r, 0, 2) == "i:" {
+        let s = substr(r, 2, len(r))
+        if mth_iop_args_ok(s, op, ct, args, tenv, ftable) {
+            let sig = mth_sig(s, op, ftable)
+            if len(sig) > 0 && len(get(sig, 2)) > 0 { sops_ty(get(sig, 2), ct, ftable) }
+            else if has(tenv, "@mret") { TyAny }   // the cycle guard: no unsigned re-inference inside op bodies
+            else { mth_iop_ret(s, carrier_key(ct), op, ct, ftable) }
+        } else { TyErr }
+    }
+    else if r == "f" { tc_call(op, mth_args(capx, args), tenv, ftable) }
+    else if substr(r, 0, 2) == "b:" {
+        let sig = substr(r, 2, len(r))
+        if len(mth_b_arg_err(op, args, bsig_ps(sig), 0, tenv, ftable)) == 0 { ty_of_name(bsig_ret(sig), ftable) } else { TyErr }
+    }
+    else { TyErr }
+}
+// the reject-path reasons: unresolved, ambiguous, or a resolved route's argument fault.
+fn mth_diag(ct: Ty, capx: AE, op: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
+    let r = mres(ct, op, len(args), ftable)
+    if substr(r, 0, 2) == "i:" {
+        let s = substr(r, 2, len(r))
+        let sig = mth_sig(s, op, ftable)
+        mth_iop_arg_err(s, op, ct, args, if len(sig) > 0 { get(sig, 1) } else { list() }, 0, tenv, ftable)
+    }
+    else if r == "f" { call_diag(op, mth_args(capx, args), ae_span(capx), tenv, ftable) }
+    else if substr(r, 0, 2) == "b:" { mth_b_arg_err(op, args, bsig_ps(substr(r, 2, len(r))), 0, tenv, ftable) }
+    else if substr(r, 0, 4) == "amb:" {
+        pos_at(ae_span(capx), "method `${op}` on `${ty_name(ct)}` is ambiguous: ${substr(r, 4, len(r))} both declare an instance op `${op}` for this carrier — rename one op, or call the intended instance's op through a fn")
+    }
+    else {
+        pos_at(ae_span(capx), "no method `${op}` on `${ty_name(ct)}`: `x.${op}(..)` resolves an instance op of the receiver's type, a fn whose first parameter type matches the receiver, or a known builtin — none matches\nhelp: an effect perform needs a capability receiver (`with c = H { .. }` binds one)")
+    }
+}
+// does this body contain a directed-perform/method-call node at all? The cheap pre-gate:
+// perform-free fns (the whole selfhost unit — the fixpoint anchor) skip the typed walks.
+fn ae_has_mcall(e: AE) -> Bool {
+    match e {
+        APerform(cx, o, ar) => true,
+        AAdd(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        ASub(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AMul(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        ADiv(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AMod(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        ALt(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AGt(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        ALe(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AGe(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AEq(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        ANe(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AAnd(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        AOr(a, b) => ae_has_mcall(a) || ae_has_mcall(b),
+        ALet(x, v, b) => ae_has_mcall(v) || ae_has_mcall(b),
+        AIf(c, t, el) => ae_has_mcall(c) || ae_has_mcall(t) || ae_has_mcall(el),
+        ACall(f, a, sp) => mcall_list(a, 0),
+        ACtor(t, a, sp) => mcall_list(a, 0),
+        AMatch(s, arms) => ae_has_mcall(s) || mcall_arms(arms, 0),
+        AField(b, f) => ae_has_mcall(b),
+        AWith(h, b) => ae_has_mcall(b),
+        ALam(p, b) => ae_has_mcall(b),
+        ATry(b, m, h) => ae_has_mcall(b) || ae_has_mcall(h),
+        AWithCap(c, h, b) => ae_has_mcall(b),
+        _ => false,
+    }
+}
+fn mcall_list(xs: Dyn, i: i64) -> Bool { if i < len(xs) { if ae_has_mcall(get(xs, i)) { true } else { mcall_list(xs, i + 1) } } else { false } }
+fn mcall_arms(arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => if mcall_list(g, 0) || ae_has_mcall(b) { true } else { mcall_arms(arms, i + 1) } } } else { false }
+}
+
 // ─── directed-perform receiver check (artex-vkj8) ──────────────────────────────────────────
 // `recv.op(..)` needs a CAPABILITY receiver — one is born only at `with c = H { .. }`. A
 // receiver with definite non-capability evidence (a literal, arithmetic/comparison result,
@@ -2087,71 +2321,80 @@ fn dp_mark0(env: Dyn, names: Dyn, i: i64) -> Dyn {
     if i < len(names) { let u = insert(env, get(names, i), 0)  dp_mark0(env, names, i + 1) } else { env }
 }
 fn dp_msg(op: Str, sp: i64) -> Str {
-    pos_at(sp, "directed perform `.${op}(..)` — the receiver must be a capability (`with c = H { .. }` binds one); to call the function `${op}`, write `${op}(<receiver>, ..)` or pipe: `<receiver> -> ${op}(..)`")
+    pos_at(sp, "directed perform `.${op}(..)` — the receiver must be a capability (`with c = H { .. }` binds one); to call the function `${op}`, write `${op}(<receiver>, ..)` or pipe: `<receiver> -> ${op}(..)` (a method `x.${op}(..)` resolves only on a statically-typed receiver — ADR-0134)")
 }
-fn dperf_list(xs: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Str {
-    if i < len(xs) { let d = dperf_walk(get(xs, i), env, ftable)  if len(d) > 0 { d } else { dperf_list(xs, i + 1, env, ftable) } } else { "" }
+fn dperf_list(xs: Dyn, i: i64, env: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
+    if i < len(xs) { let d = dperf_walk(get(xs, i), env, tenv, ftable)  if len(d) > 0 { d } else { dperf_list(xs, i + 1, env, tenv, ftable) } } else { "" }
 }
-fn dperf_arms(arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Str {
+fn dperf_arms(arms: Dyn, st: Ty, i: i64, env: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
     if i < len(arms) {
         match get(arms, i) {
             Arm(p, g, b) => {
                 let pn = dict()
                 hz_pat_names(p, pn)
-                let d = dperf_walk(b, dp_mark0(dict_copy(env), keys(pn), 0), ftable)
-                if len(d) > 0 { d } else { dperf_arms(arms, i + 1, env, ftable) }
+                let d = dperf_walk(b, dp_mark0(dict_copy(env), keys(pn), 0), bind_pat(p, st, dict_copy(tenv), ftable), ftable)
+                if len(d) > 0 { d } else { dperf_arms(arms, st, i + 1, env, tenv, ftable) }
             }
         }
     } else { "" }
 }
-fn dperf_2(a: AE, b: AE, env: Dyn, ftable: Dyn) -> Str {
-    let d = dperf_walk(a, env, ftable)
-    if len(d) > 0 { d } else { dperf_walk(b, env, ftable) }
+fn dperf_2(a: AE, b: AE, env: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
+    let d = dperf_walk(a, env, tenv, ftable)
+    if len(d) > 0 { d } else { dperf_walk(b, env, tenv, ftable) }
 }
-fn dperf_walk(e: AE, env: Dyn, ftable: Dyn) -> Str {
+// the walk carries BOTH envs (M2): `env` is the nocap-evidence account (unchanged), `tenv`
+// the type env — a dp_nocap receiver whose static type is DATA-typed was already resolved
+// (or refused) by tc's method arm, so the AX0025 rail fires only on the TyAny residue
+// (`list().filter(f)` — the pinned teaching shape), never on a resolvable method receiver.
+fn dperf_walk(e: AE, env: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
     match e {
         ANum(n, sp) => "",
         AStr(s, sp) => "",
         AVar(x, sp) => "",
-        AAdd(a, b) => dperf_2(a, b, env, ftable),
-        ASub(a, b) => dperf_2(a, b, env, ftable),
-        AMul(a, b) => dperf_2(a, b, env, ftable),
-        ADiv(a, b) => dperf_2(a, b, env, ftable),
-        AMod(a, b) => dperf_2(a, b, env, ftable),
-        ALt(a, b) => dperf_2(a, b, env, ftable),
-        AGt(a, b) => dperf_2(a, b, env, ftable),
-        ALe(a, b) => dperf_2(a, b, env, ftable),
-        AGe(a, b) => dperf_2(a, b, env, ftable),
-        AEq(a, b) => dperf_2(a, b, env, ftable),
-        ANe(a, b) => dperf_2(a, b, env, ftable),
-        AAnd(a, b) => dperf_2(a, b, env, ftable),
-        AOr(a, b) => dperf_2(a, b, env, ftable),
+        AAdd(a, b) => dperf_2(a, b, env, tenv, ftable),
+        ASub(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AMul(a, b) => dperf_2(a, b, env, tenv, ftable),
+        ADiv(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AMod(a, b) => dperf_2(a, b, env, tenv, ftable),
+        ALt(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AGt(a, b) => dperf_2(a, b, env, tenv, ftable),
+        ALe(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AGe(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AEq(a, b) => dperf_2(a, b, env, tenv, ftable),
+        ANe(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AAnd(a, b) => dperf_2(a, b, env, tenv, ftable),
+        AOr(a, b) => dperf_2(a, b, env, tenv, ftable),
         ALet(x, v, b) => {
-            let d = dperf_walk(v, env, ftable)
-            if len(d) > 0 { d } else { dperf_walk(b, dp_bind(env, x, v), ftable) }
+            let d = dperf_walk(v, env, tenv, ftable)
+            if len(d) > 0 { d } else { dperf_walk(b, dp_bind(env, x, v), insert(dict_copy(tenv), x, tc(v, tenv, ftable)), ftable) }
         },
-        AIf(c, t, el) => { let d = dperf_walk(c, env, ftable)  if len(d) > 0 { d } else { dperf_2(t, el, env, ftable) } },
-        ACall(f, args, sp) => dperf_list(args, 0, env, ftable),
-        ACtor(t, args, sp) => dperf_list(args, 0, env, ftable),
-        AMatch(s, arms) => { let d = dperf_walk(s, env, ftable)  if len(d) > 0 { d } else { dperf_arms(arms, 0, env, ftable) } },
-        AField(b, f) => dperf_walk(b, env, ftable),
-        AWith(h, b) => dperf_walk(b, env, ftable),
-        ALam(p, b) => dperf_walk(b, dp_mark0(dict_copy(env), p, 0), ftable),
+        AIf(c, t, el) => { let d = dperf_walk(c, env, tenv, ftable)  if len(d) > 0 { d } else { dperf_2(t, el, env, tenv, ftable) } },
+        ACall(f, args, sp) => dperf_list(args, 0, env, tenv, ftable),
+        ACtor(t, args, sp) => dperf_list(args, 0, env, tenv, ftable),
+        AMatch(s, arms) => { let d = dperf_walk(s, env, tenv, ftable)  if len(d) > 0 { d } else { dperf_arms(arms, tc(s, tenv, ftable), 0, env, tenv, ftable) } },
+        AField(b, f) => dperf_walk(b, env, tenv, ftable),
+        AWith(h, b) => dperf_walk(b, env, tenv, ftable),
+        ALam(p, b) => dperf_walk(b, dp_mark0(dict_copy(env), p, 0), lam_params(p, 0, dict_copy(tenv)), ftable),
         ATry(b, m, h) => {
-            let d = dperf_walk(b, env, ftable)
-            if len(d) > 0 { d } else { dperf_walk(h, dp_mark0(dict_copy(env), push(list(), get(m, 1)), 0), ftable) }
+            let d = dperf_walk(b, env, tenv, ftable)
+            if len(d) > 0 { d } else { dperf_walk(h, dp_mark0(dict_copy(env), push(list(), get(m, 1)), 0), insert(dict_copy(tenv), get(m, 1), TyAny), ftable) }
         },
-        AWithCap(c, h, b) => dperf_walk(b, dp_mark0(dict_copy(env), push(list(), c), 0), ftable),
+        AWithCap(c, h, b) => dperf_walk(b, dp_mark0(dict_copy(env), push(list(), c), 0), insert(dict_copy(tenv), c, TyAny), ftable),
         APerform(capx, op, args) => {
-            if dp_nocap(capx, env) { dp_msg(op, ae_span(capx)) }
+            if dp_nocap(capx, env) && is_any(tc(capx, tenv, ftable)) { dp_msg(op, ae_span(capx)) }
             else {
-                let d = dperf_walk(capx, env, ftable)
-                if len(d) > 0 { d } else { dperf_list(args, 0, env, ftable) }
+                let d = dperf_walk(capx, env, tenv, ftable)
+                if len(d) > 0 { d } else { dperf_list(args, 0, env, tenv, ftable) }
             }
         },
     }
 }
-fn dperf_reason(k: Str, ftable: Dyn) -> Str { dperf_walk(get(get(ftable, k), 1), dict(), ftable) }
+// gated on the cheap perform-presence scan: a perform-free body (the whole selfhost unit)
+// pays one boolean walk and no type threading.
+fn dperf_reason(k: Str, ftable: Dyn) -> Str {
+    let fdef = get(ftable, k)
+    if ae_has_mcall(get(fdef, 1)) { dperf_walk(get(fdef, 1), dict(), def_tenv(fdef, ftable), ftable) } else { "" }
+}
 
 fn def_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
     if i < len(names) {
@@ -2277,9 +2520,63 @@ fn ev_walk(e: AE, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
         ALam(p, b) => ALam(p, ev_walk(b, lam_params(p, 0, dict_copy(tenv)), evmap, ftable)),
         ATry(b, m, h) => ATry(ev_walk(b, tenv, evmap, ftable), m, ev_walk(h, insert(dict_copy(tenv), get(m, 1), TyAny), evmap, ftable)),
         AWithCap(c, h, b) => AWithCap(c, h, ev_walk(b, insert(dict_copy(tenv), c, TyAny), evmap, ftable)),
-        APerform(cx, o, ar) => APerform(ev_walk(cx, tenv, evmap, ftable), o, ev_list(ar, tenv, evmap, ftable, 0, list())),
+        // the METHOD REWRITE (ADR-0134 M2, F1-B on this seam): a data-typed receiver's
+        // resolved method call becomes an ordinary ACall every backend already lowers — an
+        // instance op rewrites to its lazily-synthesized `$im$S$Carrier$op` fn (receiver
+        // first, the subject-first convention), a first-param-matching fn or a mapped
+        // builtin to the plain call. Resolution is the SAME mres the check tier typed the
+        // site with (tier coherence by construction; post-inference — the receiver's type
+        // is inferred here, N3's ordering discipline). The TyAny residue keeps its perform
+        // node untouched (decision 1); an unresolved data-typed receiver on an unchecked
+        // entry path also stays a perform — the loud runtime death, never a silent value.
+        APerform(cx, o, ar) => {
+            let ct = tc(cx, tenv, ftable)
+            let r = if mth_recv(ct) { mres(ct, o, len(ar), ftable) } else { "" }
+            if substr(r, 0, 2) == "i:" {
+                let fname = mth_ensure(substr(r, 2, len(r)), carrier_key(ct), o, ftable)
+                ACall(fname, ev_list(ar, tenv, evmap, ftable, 0, push(list(), ev_walk(cx, tenv, evmap, ftable))), ae_span(cx))
+            }
+            else if r == "f" || substr(r, 0, 2) == "b:" {
+                ACall(o, ev_list(ar, tenv, evmap, ftable, 0, push(list(), ev_walk(cx, tenv, evmap, ftable))), ae_span(cx))
+            }
+            else { APerform(ev_walk(cx, tenv, evmap, ftable), o, ev_list(ar, tenv, evmap, ftable, 0, list())) }
+        },
         _ => e,
     }
+}
+// synthesize the instance op's `$`-keyed fn on first resolution (LAZY — an uncalled op adds
+// no record, the sparse discipline; a user program cannot spell a `$` name). The record is
+// an ORDINARY fn: params = the op's binders, ptypes = the @sops signature under the carrier
+// (`T`/unannotated -> the carrier name; unsigned ops carrier-typed throughout — exactly the
+// tenv M1's body-checking validated), return the signed name or Dyn, no grades/bounds/nats.
+// Every engine (eval/vm/llvm/jit) sees a plain fn — zero lowering anywhere.
+fn sops_tn(t: Str, ck: Str) -> Str { if len(t) == 0 || t == "T" { ck } else { t } }
+fn mth_ptn(params: Dyn, ptypes: Dyn, ck: Str, i: i64, acc: Dyn) -> Dyn {
+    if i < len(params) { mth_ptn(params, ptypes, ck, i + 1, push(acc, if i < len(ptypes) { sops_tn(get(ptypes, i), ck) } else { ck })) } else { acc }
+}
+fn mth_ensure(s: Str, ck: Str, op: Str, ftable: Dyn) -> Str {
+    let fname = concat("$im$", concat(s, concat("$", concat(ck, concat("$", op)))))
+    if has(ftable, fname) { fname }
+    else {
+        let ob = iop_get(get(ftable, "@iops:${s}:${ck}"), op, 0)
+        let sig = mth_sig(s, op, ftable)
+        let ptypes = mth_ptn(get(ob, 1), if len(sig) > 0 { get(sig, 1) } else { list() }, ck, 0, list())
+        let ret = if len(sig) > 0 && len(get(sig, 2)) > 0 { sops_tn(get(sig, 2), ck) } else { "Dyn" }
+        let rec = push(push(push(push(push(push(push(push(push(list(), get(ob, 1)), get(ob, 2)), list()), list()), ptypes), ret), ev_ungraded(len(get(ob, 1)), list())), list()), 0)
+        let u = insert(ftable, fname, rec)
+        fname
+    }
+}
+// is there any method/perform node in the unit at all? The §9 caveat's gate: the method
+// pass must not be skipped by the empty-evmap early exit — but a perform-free unit (the
+// whole selfhost compiler, the fixpoint anchor) pays only this boolean scan.
+fn mth_work(ks: Dyn, ftable: Dyn, i: i64) -> Bool {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 3) == "@h:" { if ae_has_mcall(get(get(ftable, k), 1)) { true } else { mth_work(ks, ftable, i + 1) } }
+        else if substr(k, 0, 1) == "@" { mth_work(ks, ftable, i + 1) }
+        else { if ae_has_mcall(get(get(ftable, k), 1)) { true } else { mth_work(ks, ftable, i + 1) } }
+    } else { false }
 }
 fn ev_set_body(rec: Dyn, body: AE) -> Dyn {
     push(push(push(push(push(push(push(push(push(list(), get(rec, 0)), body), get(rec, 2)), get(rec, 3)), get(rec, 4)), get(rec, 5)), get(rec, 6)), get(rec, 7)), get(rec, 8))
@@ -2288,13 +2585,20 @@ fn ev_defs(ks: Dyn, ftable: Dyn, evmap: Dyn, i: i64) -> i64 {
     if i < len(ks) {
         let k = get(ks, i)
         let u = if substr(k, 0, 3) == "@h:" {
-            // a handler clause row [binders, body]: binders are dynamic.
+            // a handler clause row [binders, body]: binders are dynamic. M2: walked when
+            // evidence work exists OR the clause contains a perform/method node.
             let row = get(ftable, k)
-            let w = insert(ftable, k, push(push(list(), get(row, 0)), ev_walk(get(row, 1), lam_params(get(row, 0), 0, dict()), evmap, ftable)))
+            let w = if len(keys(evmap)) > 0 || ae_has_mcall(get(row, 1)) {
+                insert(ftable, k, push(push(list(), get(row, 0)), ev_walk(get(row, 1), lam_params(get(row, 0), 0, dict()), evmap, ftable)))
+            } else { ftable }
             0
         } else if substr(k, 0, 1) == "@" { 0 } else {
+            // M2 per-fn gate: perform-free bodies skip the typed walk entirely (identity),
+            // so an evidence-free, method-bearing unit only rebuilds the fns with performs.
             let rec = get(ftable, k)
-            let w = insert(ftable, k, ev_set_body(rec, ev_walk(get(rec, 1), def_tenv(rec, ftable), evmap, ftable)))
+            let w = if len(keys(evmap)) > 0 || ae_has_mcall(get(rec, 1)) {
+                insert(ftable, k, ev_set_body(rec, ev_walk(get(rec, 1), def_tenv(rec, ftable), evmap, ftable)))
+            } else { ftable }
             0
         }
         ev_defs(ks, ftable, evmap, i + 1)
@@ -2317,10 +2621,13 @@ fn ev_extend(ks: Dyn, ftable: Dyn, evmap: Dyn, i: i64) -> i64 {
 }
 pub fn elaborate_evidence(ftable: Dyn) -> Dyn {
     let evmap = ev_collect(keys(ftable), ftable, 0, dict())
-    if len(keys(evmap)) == 0 { ftable }
+    // the §9 caveat (ADR-0134 M2): the empty-evmap early exit must NOT skip the method
+    // pass — ev_defs runs whenever evidence OR method work exists; a unit with neither
+    // (the selfhost compiler — zero performs, the fixpoint anchor) exits untouched.
+    if len(keys(evmap)) == 0 && !mth_work(keys(ftable), ftable, 0) { ftable }
     else {
         ev_defs(keys(ftable), ftable, evmap, 0)
-        ev_extend(keys(evmap), ftable, evmap, 0)
+        let w = if len(keys(evmap)) > 0 { ev_extend(keys(evmap), ftable, evmap, 0) } else { 0 }
         ftable
     }
 }

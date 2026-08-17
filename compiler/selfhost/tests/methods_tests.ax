@@ -1,0 +1,137 @@
+// selfhost/tests/methods_tests.ax — ADR-0134 M2: the method rewrite. `x.f(args)` (the
+// directed-perform slot — the parens rule: `x.f` stays AField, the paren splits the
+// namespaces) resolves on a DATA-TYPED receiver through the ordered callee set — (1) an
+// instance op of the receiver's carrier (rewritten to the lazily-synthesized
+// `$im$S$Carrier$op` fn, receiver first), (2) an in-scope fn whose declared first param
+// type matches (subject-first), (3) the typeck-internal builtin signature map (the
+// substr-class Str builtins) — typed at check (tc_method) and rewritten on the ev_walk
+// seam (elaborate_evidence; the §9 caveats: the empty-evmap exit no longer skips the
+// method pass, per-fn gated on perform presence), so every engine sees ordinary calls.
+// The TyAny residue keeps gradual perform semantics UNCHANGED (decision 1): capability
+// receivers (AWithCap binds TyAny) keep their effect meaning even against a same-named fn;
+// the diag_tests Dyn-param leniency pin is the protected canary. These are the
+// /tmp/critmeth collision-matrix cells as seed pins. Interpreter twins: methodsdyn_tests.ax.
+//   scripts/ax test compiler/selfhost/tests/methods_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ─── run-level cells (this unit compiles NATIVE — the rewrite feeds real codegen) ─────────
+struct MPt { x: i64, y: i64 }
+structure MGeo { norm2(a: T) -> i64  scaled(a: T, k: i64) -> i64 }
+instance MGeo[MPt] { norm2(a) = a.x * a.x + a.y * a.y  scaled(a, k) = a.x * k }
+
+struct MC2 { re: f64, im: f64 }
+fn mc2add(a: MC2, b: MC2) -> MC2 { MC2(a.re + b.re, a.im + b.im) }
+fn mc2scale(a: MC2, k: f64) -> MC2 { MC2(a.re * k, a.im * k) }
+
+fn mk_pt(k: i64) -> MPt { MPt(k, k + 1) }
+
+// cell: field read stays the field (the parens rule's other half).
+fn test_field_read_stays_field() -> i64 {
+    let p = MPt(3, 4)
+    chk_i("p.x + p.y is field access, untouched", p.x + p.y, 7)
+}
+
+// cell: instance-op method calls — ctor receiver, let-bound receiver, call-result receiver
+// (post-inference resolution), multi-op signatures (the sig_ty_end regression pin).
+fn test_instance_op_methods() -> i64 {
+    let p = MPt(3, 4)
+    chk_i("ctor receiver resolves the instance op", MPt(3, 4).norm2(), 25)
+    + chk_i("let-bound receiver resolves", p.norm2(), 25)
+    + chk_i("the second signed op of the structure resolves (multi-sig parse)", p.scaled(10), 30)
+    + chk_i("a call-result receiver resolves (generic-return class)", mk_pt(3).norm2(), 25)
+}
+
+// cell: the flagship consumer shape — Complex-style free fns as methods, CHAINED with
+// types flowing (mc2add: MC2 -> .mc2scale resolves on the returned MC2).
+fn test_freefn_first_param_methods() -> i64 {
+    let a = MC2(1.0, 2.0)
+    let b = MC2(3.0, 4.0)
+    let s = a.mc2add(b).mc2scale(2.0)
+    chk_s("chained free-fn methods compute (re)", fstr(s.re), "8.0")
+    + chk_s("chained free-fn methods compute (im)", fstr(s.im), "12.0")
+}
+
+// cell: the builtin signature map — s.substr(0,3) the headline, chained, plus len.
+fn test_builtin_map_methods() -> i64 {
+    let s = "hello"
+    chk_s("s.substr(0, 3) resolves the builtin", s.substr(0, 3), "hel")
+    + chk_s("builtin methods chain (types flow through the map's returns)", s.substr(0, 3).substr(1, 2), "el")
+    + chk_i("s.len() resolves on a Str receiver", s.len(), 5)
+    + chk_s("a typed Str param is a receiver too", mhead3("worlds"), "wor")
+}
+fn mhead3(s: Str) -> Str { s.substr(0, 3) }
+
+// cell: a capability receiver KEEPS perform semantics — even against a same-named in-scope
+// fn (TyAny receiver ⇒ the method set is never consulted; the namespaces stay disjoint).
+effect MCost { mask(x: i64) -> i64 }
+handler MCpu: MCost { mask(x) => resume(x + 1) }
+fn mask(a: Dyn, b: i64) -> i64 { 999 }
+fn test_capability_perform_preserved() -> i64 {
+    let r = with c = MCpu { c.mask(41) }
+    chk_i("c.mask(41) performs (the fn `mask` does not capture it)", r, 42)
+}
+
+// ─── check-tier cells (tc_ok/tc_err over probe sources) ───────────────────────────────────
+fn mgeo() -> Str { "struct P { x: i64, y: i64 } structure Geo { norm2(a: T) -> i64 } instance Geo[P] { norm2(a) = a.x * a.x + a.y * a.y } " }
+
+// cell: field-vs-op collision refuses AT THE INSTANCE DECL — a refusal, not precedence.
+fn test_field_op_collision_refused() -> i64 {
+    let bad = "struct P { norm: i64, y: i64 } structure Geo { norm(a: T) -> i64 } instance Geo[P] { norm(a) = a.y } fn main() -> i64 { 0 }"
+    chk("a field/op name collision is refused", tc_ok(bad) == 0)
+    + chk_has("naming the op, the field, and the carrier", tc_err(bad), "op `norm` collides with field `norm` of struct carrier `P`")
+}
+
+// cell: a data-typed receiver with NO resolution refuses with the method-aware teaching
+// (today-broken surface: was AX0025 or runtime death — the sanctioned class (i) move).
+fn test_unresolved_typed_receiver_refused() -> i64 {
+    let bad = "fn main() -> i64 { let n = 5.foo(1)  0 }"
+    let badp = "struct P { x: i64, y: i64 } fn f(p: P) -> i64 { p.gone() } fn main() -> i64 { 0 }"
+    chk("an Int receiver with no method refuses", tc_ok(bad) == 0)
+    + chk_has("the refusal names the receiver type and the resolution routes", tc_err(bad), "no method `foo` on `Int`")
+    + chk("a typed-param receiver with no method refuses (was a runtime death)", tc_ok(badp) == 0)
+    + chk_has("named on the struct type", tc_err(badp), "no method `gone` on `P`")
+}
+
+// cell: two structures declaring the same op for one carrier — ambiguous, refused.
+fn test_ambiguous_method_refused() -> i64 {
+    let amb = "struct P { x: i64, y: i64 } structure A1 { size(a: T) -> i64 } structure A2 { size(a: T) -> i64 } instance A1[P] { size(a) = a.x } instance A2[P] { size(a) = a.y } fn main() -> i64 { P(3, 4).size() }"
+    chk("an ambiguous method refuses", tc_ok(amb) == 0)
+    + chk_has("naming the ambiguity", tc_err(amb), "method `size` on `P` is ambiguous")
+}
+
+// cell: argument typing flows through the resolved route (the signed i64 param).
+fn test_method_args_typed() -> i64 {
+    let bad = concat(mgeo(), "fn main() -> i64 { P(3, 4).norm2(1) }")   // arity: norm2 takes no args
+    let ok = concat(mgeo(), "fn main() -> i64 { P(3, 4).norm2() }")
+    let chain_bad = concat(mgeo(), "fn f(s: Str) -> i64 { 0 } fn main() -> i64 { P(3, 4).norm2().substr(0, 1)  0 }")
+    chk("the resolvable shape checks", tc_ok(ok) == 1)
+    + chk("a wrong-arity method call refuses (no matching op)", tc_ok(bad) == 0)
+    + chk("a chain breaks where the intermediate type stops resolving (Int has no substr)", tc_ok(chain_bad) == 0)
+    + chk_has("naming the intermediate type", tc_err(chain_bad), "no method `substr` on `Int`")
+}
+
+// cell: the TyAny residue is UNTOUCHED — a lambda-param receiver stays gradual (residue by
+// construction: lambda params type TyAny), and the provably-non-capability TyAny receiver
+// keeps the AX0025 teaching rail with BOTH spellings taught (dp_msg as amended — the
+// diag_tests pins on this rail are the protected canaries and stay green unmoved).
+fn test_residue_unchanged() -> i64 {
+    let lam = "fn main() -> i64 { let f = fn(x) => x.foo(1)  0 }"
+    let xs = "fn main() -> i64 { let xs = push(push(list(), 1), 2)  let n = xs.filter(fn(x) => x > 1)  n }"
+    chk("a lambda-param receiver stays lenient (TyAny residue)", tc_ok(lam) == 1)
+    + chk_has("the TyAny nocap rail still teaches the fn/pipe spellings", tc_err(xs), "-> filter(..)")
+    + chk_has("and now names the typed-method condition (Q4 amendment)", tc_err(xs), "resolves only on a statically-typed receiver")
+}
