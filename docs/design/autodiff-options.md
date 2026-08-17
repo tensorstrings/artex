@@ -462,3 +462,129 @@ premise, but the *measured* cost class that makes it a go is deliberately left t
 no number in this brief is pre-committed. (4) `ax_ms_perform_op`'s 3 payload slots
 (rt.ax:1242) is a concrete op-arity ceiling on AD op signatures the dossier does not
 mention — designed around in T1 (state cell + 2 operands fits exactly).*
+
+---
+
+## 7. The critic's findings (2026-08-08, probes /tmp/critv9ch at b3d3f25) — VERDICT: accept-with-amendments
+
+Where this section contradicts §§0–6, this section wins.
+
+**F-1 — T1 CONFIRMED: forward-dual handler-AD runs TODAY, both tiers.** The critic wrote
+it: d/dx of x²+3x at 2 → primal 10, tangent 7, exit 0, interpreted (p1) AND AOT-native via
+the compile-away (p1b); the cross-fn perform performs work; a `while`-loop in the region
+works natively (p16: x⁴ → 16/32); float duals interpreted (p17: 2.25/3.0).
+
+**F-2 (amendment 2) — T2 pure-fold reverse is INTERP-ONLY at HEAD.** grad = 7 interpreted
+(p2); natively, any `insert`/`push`/`print` in region bodies silently degrades to the
+interpreter (`ms_builtin_pure`, llvm.ax:1985; the gate, llvm.ax:2137), and driver-accepted
+shapes with boxed resume answers SEGFAULT (bug **artex-sd0l**: p11f_min4 — one non-tail
+op, `resume(list(x+1,5))` → SIGSEGV native, correct interpreted). F3-A's "both tiers,
+now" is struck.
+
+**F-3 — the cost curve (the mandatory numbers).** n-op non-tail chains, single-resume:
+body entries **n+1**, op-site arrivals **n(n+1)/2 + n**, EXACT at n = 4/8/16/32
+(5/14, 9/44, 17/152, 33/560) — **quadratic-class CONFIRMED, not exponential**
+(compounding needs multi-resume). Wall time interpreted: n = 64 → 73 ms, 128 → 262,
+256 → 1146, 512 → 5830, 1024 → **29,982 ms** (~5×/doubling). Native driver i64:
+1024 → 8 ms, 2048 → 25, 4096 → 96, 8192 → 472 (~60× cheaper constant). At the brief's
+own n ≥ 10³ bar, interpreted replay reverse = **30 s/gradient — unusable**.
+
+**F-4 (amendment 3, bug artex-v81g) — ambient same-op nesting is BROKEN BOTH TIERS.**
+The inner handler leaks past its own region close (p4c: expected 200100, got 200200 both
+tiers; the perform AFTER the inner region still routes to H2). Interpreted mechanism
+found: eval.ax:1084 `with_handler`'s in-place `push(get_h(env), h)` through the shallow
+`dict_copy` — the install is never popped. Native mirror: `$msf$<op>` never restored.
+Masked for distinct-op nesting. §1e's "the interpreter has a *semantics* question" is
+replaced by: the interpreter is WRONG after the inner extent, today. F1-A is a two-tier
+bugfix owed regardless of the fork outcome.
+
+**F-5 — capability-directed same-op nesting works both tiers FOR TAIL CLAUSES** (p5:
+`c1.ask()` from inside c2's region + after the inner close → 100200100 exactly, both
+tiers — F1-B confirmed); with NON-TAIL clauses the tiers diverge in the ANSWER (bug
+**artex-u6py**: p14 → native 1422 the correct deep-handler fold, interpreted 1522 — the
+outer clause's combine applied twice, the second consuming the first's output). T3
+(nesting = higher order) is blocked on this fix under EITHER F1 mechanism.
+
+**F-6 — clause forwarding is real, both tiers** (p13: an inner clause performing the same
+op routes to the OUTER handler → 101 both tiers).
+
+**F-7 (amendment 5, bug artex-17n0) — escaped performs.** Bare escaped performs are
+caught at check (AX0010 — better than §1e feared); the live hazard is `performs <op>`
+declared on `main`: check passes, interpreted silent 0 (eval.ax:1192), native raw clang
+"use of undefined value @ax_main". Pin both.
+
+**F-8 (amendment 4) — the 3-slot op-payload ceiling is ENFORCED as check-tier AX0029**
+for driver-reachable clauses only ("the effect runtime marshals at most 3 op arguments;
+make the clause tail-resumptive or reduce the op's arity"); tail clauses take any arity
+(p7b: 4-arg native 4321). artex-oyr9 should be re-scoped to cite AX0029 (no silent
+truncation exists).
+
+**F-9 — F5's grade table confirmed verbatim on the live checker** (lin all-tail ok, p8;
+lin non-tail AX0013 + the hatch text, p8b).
+
+**F-10 (amendment 7) — `Dual[T]` through op payloads + resume works both tiers** (p9b:
+10/7 native) BUT direct field access on a region's Dyn result is refused (AX0005
+statically-unknown receiver, p9) — typed projections/struct-typed params are required at
+every Dyn boundary crossing; F4-C elaboration needs types at bindings for the same
+reason.
+
+**F-11 (amendment 6) — the cvgn hazard is SCOPED.** Mutable-cell accumulation in
+ANF-shaped (let-sequenced) code is tier-stable (p10/p10b: 1/1 both tiers); the divergence
+trigger is performs in call-ARGUMENT position (p10c/p10d: native 1/1, interpreted 1/2).
+An ANF-emitting elaboration would neutralize most of it. But B4 (u6py) means even
+pure-fold answers tier-diverge under same-op nested caps — the Q8 tier-identity pin must
+include a nested case.
+
+**F-12 — placement fact confirmed** (pub effect op import → AX0007, p15).
+
+**THE BIG AMENDMENT (ranked 1) — F3 gains the missing option: closure-carrier
+("backpropagator") reverse with ALL-TAIL clauses.** Built and measured (p12): reverse
+gradient of x²+3x at 2 → primal 10, grad 7, **NATIVE via the compile-away** (no driver,
+no replay, no ω), tier-identical interpreted (p12b). §1b's "the forward/reverse asymmetry
+is already in the algebra" is REFUTED — the asymmetry is a property of the
+resume-then-combine *carrier*, not the algebra. Honest cons: fan-out sharing duplicates
+backward work without a tape (Pearlmutter–Siskind), and ALam capture makes graded vars
+[0,ω] — the F5 story *shifts* (a reverse region need not be ω — DEMONSTRATED, not
+revisitable-on-puxf.3) rather than vanishes. Consequence: "efficient native reverse
+REQUIRES one-shot non-tail capture" is dropped; puxf.3's customer narrows to
+DAG-sharing/tape workloads.
+
+**Settled by evidence (no walkthrough time needed):** F1 mechanism-B is the only same-op
+door not broken today (tail shapes); ambient-A is a bugfix owed regardless; F2-B works
+with the typed-projection caveat; the F5 table stands; F6-A stands with narrowed scope;
+the placement fact.
+
+**Genuinely the owner's:** (1) the T2 canonical reverse — resume-then-fold
+(literature-portable, interp-only, quadratic) vs backprop-closures (native today, linear
+on trees, weaker sharing) — a fork the brief didn't have; (2) whether puxf.3 stays the
+named go/no-go or narrows to the tape/DAG customer; (3) whether ambient-A remains the
+endgame surface once fixed, or capability-directed becomes canonical; (4) the F4 surface
+(unprobed; D stands); (5) bug sequencing — sd0l/v81g/u6py fix-first vs interleaved with
+T1.
+
+New beads filed off this critique: **artex-sd0l** (P2), **artex-v81g** (P2),
+**artex-u6py** (P2), **artex-17n0** (P3).
+
+*Amended decision line: forks F1/F2/F5/F6 are evidence-settled as amended; decision
+needed = the five owner items above, walked 1-by-1.*
+
+---
+
+## 8. DECIDED (2026-08-08, owner walkthrough — the five §7 items)
+
+1. **T2 canonical reverse = BACKPROP-FIRST, fold as spec.** Closure-carrier reverse is T2
+   (native now via the compile-away, linear on trees); the resume-then-fold driver shape
+   stays as the executable spec / test oracle interpreted — the two pinned equal on shared
+   workloads as they land. Tape/sharing machinery arrives when a workload demands it.
+2. **puxf.3 NARROWED to the tape/DAG customer** — no longer the campaign go/no-go; decided
+   when T5's economics workload exists.
+3. **Routing: CAPABILITY-CANONICAL for AD** (`with c = AD`, directed performs) — the only
+   door that works today AND the freshness discipline as surface (the flagship
+   perturbation-confusion claim made explicit). Ambient stays for single-instance
+   ergonomics; the v81g/0082 fix is owed regardless.
+4. **Bug sequencing: v81g + sd0l FIX-FIRST** (the wr0n precedent) before T1; u6py rides
+   with T3 (its only consumer).
+5. **F4 surface confirmed as recommended** (both-on-the-gradient: explicit ops + grad-as-
+   library now, elaboration rewrite later).
+
+ADR follows; T1 (forward-dual) starts after the two bug fixes gate.
