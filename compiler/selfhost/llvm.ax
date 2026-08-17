@@ -1535,12 +1535,33 @@ fn ll_ms_frame_load_op(op: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ptr = if has(scope, key) { get(scope, key) } else { get(scope, "$ms") }
     let t = lltmp(ctr)  let l = push(buf, "${t} = load i64, i64* ${ptr}")  t
 }
+// the frontier EARLY-RETURN (artex-sd0l): after any call that may have raised frame `fr`'s
+// frontier, bail out of the enclosing body/variant fn with the placeholder instead of running
+// past. Run-past was survivable for i64 answers (garbage arithmetic, value discarded by the
+// driver) but SEGFAULTED for boxed ones: the placeholder T(0)=1 reached a dereferencing builtin
+// (`get`/field on the "answer") and address 3 was loaded. rt.ax's driver contract always said
+// "the body then checks ax_ms_frontier and returns" — this emits that check. The `ret i64 1` is
+// the discarded frontier-run value (ax_ms_run runs the clause instead); the dead label keeps the
+// block well-formed, like ll_perform_abort's.
+fn ll_ms_guard_fr(fr: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    let f = lltmp(ctr)
+    push(buf, "${f} = call i64 @ax_ms_frontier(i64 ${fr})")
+    let c = lltmp(ctr)
+    push(buf, "${c} = icmp ne i64 ${f}, 0")
+    let k = int_to_str(alloc(ctr))
+    push(buf, "br i1 ${c}, label %msfr${k}, label %msok${k}")
+    push(buf, "msfr${k}:")
+    push(buf, "ret i64 1")
+    push(buf, "msok${k}:")
+    0
+}
 // a multi-shot perform inside a driver body: consult the frame's trail (ax_ms_perform_op replays a
 // decided value or raises the frontier, recording this op's index @msop for a multi-op dispatcher
 // AND the op's argument values in the frame's a0..a2 slots, artex-caql — the clause's binder
-// prologue reads them back). The body runs on either way; the driver discards a frontier run's
-// value and runs the clause. Args pad to 3 with the tagged 0 — the runtime's marshalling surface;
-// a >3-arity op that can reach the driver is rejected by the front end (grade.ax::ms_arity_reason).
+// prologue reads them back). A frontier raise EARLY-RETURNS the body fn (ll_ms_guard_fr,
+// artex-sd0l); the driver discards that run's value and runs the clause. Args pad to 3 with the
+// tagged 0 — the runtime's marshalling surface; a >3-arity op that can reach the driver is
+// rejected by the front end (grade.ax::ms_arity_reason).
 fn ll_perform_ms(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let fr = ll_ms_frame_load_op(op, buf, ctr, scope)
     let opid = if has(ctr, "$ft") && has(get(ctr, "$ft"), concat("@msop:", op)) { get(get(ctr, "$ft"), concat("@msop:", op)) } else { "1" }
@@ -1549,6 +1570,7 @@ fn ll_perform_ms(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let a2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
     let t = lltmp(ctr)
     push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid}, i64 ${a0}, i64 ${a1}, i64 ${a2})")
+    let g = ll_ms_guard_fr(fr, buf, ctr)
     t
 }
 // a lexical try/abort perform (puxf.5.2): the op is Never, so it diverts. Bind the handler's binder to
@@ -1610,6 +1632,7 @@ fn ll_perform_directed(cx: AE, op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dy
         let a2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
         let t = lltmp(ctr)
         push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid}, i64 ${a0}, i64 ${a1}, i64 ${a2})")
+        let g = ll_ms_guard_fr(fr, buf, ctr)               // frontier early-return (artex-sd0l)
         t
     } else { ll_perform_directed_runtime(cx, op, args, buf, ctr, scope) }
 }
@@ -2121,6 +2144,9 @@ fn ll_call_threaded(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let allargs = if len(args) == 0 { concat("i64 ", fr) } else { "${base}, i64 ${fr}" }
     let t = lltmp(ctr)
     push(buf, "${t} = call i64 @${vname}(${allargs})")
+    // the helper may have raised this frame's frontier (its own guard early-returned it) —
+    // propagate the bail-out through the caller too (artex-sd0l).
+    let g = ll_ms_guard_fr(fr, buf, ctr)
     t
 }
 
@@ -2307,10 +2333,22 @@ fn ll_with_ms(h: Str, ops: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str
 fn ll_with_cap_ms(cname: Str, h: Str, ops: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     ll_ms_build(h, ops, ALet(cname, AVar("$ms", 0 - 1), body), buf, ctr, scope)
 }
+// does an ENCLOSING driver already handle one of this handler's ops? (`$msf$<op>` in scope — set by
+// ms_wrap_opframes for every driven op.) Same-op nesting (ADR-0082's punted rung, artex-v81g): the
+// one-shot compile-away emits the inner body INLINE in the driver body, where ll_perform prefers the
+// `$ms` trail route — so the inner perform would consult the OUTER frame's `$msf$<op>` binding and
+// silently route to the outer handler. Diverting the inner handler to the driver path makes
+// ms_wrap_opframes rebind `$msf$<op>` to the INNER frame for the inner extent (an ALet — lexically
+// scoped, so the outer binding is restored at region close by construction).
+fn osh_shadows_ms(ops: Dyn, i: i64, scope: Dyn) -> Bool {
+    if i < len(ops) {
+        if has(scope, concat("$msf$", get(ops, i))) { true } else { osh_shadows_ms(ops, i + 1, scope) }
+    } else { false }
+}
 // `with H { body }` -> one-shot compile-away (5.1), else the multi-shot driver (5.3b), else runtime.
 fn ll_with(h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops0 = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
-    if ll_ops_oneshot(h, ops0, 0, ctr) { ll_with_oneshot(h, body, buf, ctr, scope) }
+    if ll_ops_oneshot(h, ops0, 0, ctr) && osh_shadows_ms(ops0, 0, scope) == false { ll_with_oneshot(h, body, buf, ctr, scope) }
     else if ll_ms_ok(h, ops0, body, ctr, scope) { ll_with_ms(h, ops0, body, buf, ctr, scope) }
     else { ll_with_runtime(h, body, buf, ctr, scope) }
 }
@@ -2930,6 +2968,7 @@ fn ll_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_ms_resume(i64, i64)")
     push(buf, "declare i64 @ax_ms_perform_op(i64, i64, i64, i64, i64)")   // multi-op: perform of op index + its ≤3 args (puxf.5.4, artex-caql)
     push(buf, "declare i64 @ax_ms_frop(i64)")              // the frontier op index, for the dispatcher
+    push(buf, "declare i64 @ax_ms_frontier(i64)")          // raw 0/1: the frontier early-return test (artex-sd0l)
     // IO + entry helpers (stage-1, artex-bj6.11.3.5). The entry floor (@ax_set_args + the four
     // host-only abort stubs) is NOT declared here: a PROGRAM module defines it at the @main site
     // (ll_entry_defs, ADR-0124 — declare+define of one symbol trips LLVM), and only the

@@ -167,4 +167,85 @@ fn test_resume_in_loop_with_arg() -> i64 {
     chk_i("resume-in-loop with an op argument", run_program(src), 48)
 }
 
+// ─── artex-v81g: same-op nesting — the inner handler must not leak past its region close ─
+// (ADR-0082's punted rung, closed.) Interp mechanism was eval.ax::with_handler's in-place
+// `push` through the shallow dict_copy (the outer env's $h grew — the perform AFTER the inner
+// region routed to the INNER handler, 200200 for 200100; the non-tail twin segfaulted on
+// unbounded replay stack growth). Native mechanism was the one-shot compile-away emitting the
+// inner body INLINE in an enclosing driver body, where ll_perform's `$ms` route consulted the
+// OUTER `$msf$<op>` binding (the inner perform routed to the OUTER handler, 100100) —
+// llvm.ax::osh_shadows_ms now diverts that shape to the nested driver. Both tiers pinned.
+effect EflNest { efl_nask() -> i64 }
+handler EflNestOuter for EflNest { efl_nask() => resume(100) }
+handler EflNestInner for EflNest { efl_nask() => resume(200) }
+handler EflNestOuterNT for EflNest { efl_nask() => { let v = resume(100)  v } }
+handler EflNestInnerNT for EflNest { efl_nask() => { let v = resume(200)  v } }
+handler EflNestFwd for EflNest { efl_nask() => resume(efl_nask() + 1) }
+
+fn test_sameop_nest_tail() -> i64 {
+    // both one-shot: inner answers 200 inside its extent; the second perform is the OUTER's 100.
+    chk_i("v81g: same-op nesting, tail/tail", with EflNestOuter { let a = with EflNestInner { efl_nask() }  let b = efl_nask()  a * 1000 + b }, 200100)
+}
+fn test_sameop_nest_driver_outer() -> i64 {
+    // non-tail outer (the ms driver) + one-shot inner: the osh_shadows_ms divert (was 100100).
+    chk_i("v81g: same-op nesting, driver outer + one-shot inner", with EflNestOuterNT { let a = with EflNestInner { efl_nask() }  let b = efl_nask()  a * 1000 + b }, 200100)
+}
+fn test_sameop_nest_driver_both() -> i64 {
+    // both non-tail: nested driver-in-driver, per-op frame rebinding (ADR-0082's mechanism).
+    chk_i("v81g: same-op nesting, driver/driver", with EflNestOuterNT { let a = with EflNestInnerNT { efl_nask() }  let b = efl_nask()  a * 1000 + b }, 200100)
+}
+fn test_sameop_clause_forwarding() -> i64 {
+    // F-6: an inner clause performing the same op routes to the OUTER handler (100 + 1).
+    chk_i("v81g: inner clause forwards the same op outward", with EflNestOuter { with EflNestFwd { efl_nask() } }, 101)
+}
+fn test_sameop_directed_tail() -> i64 {
+    // F-5's 100200100 tail shape: capability-directed same-op nesting, unchanged by the fix.
+    chk_i("v81g: directed same-op nesting, tail", with c1 = EflNestOuter { let x = with c2 = EflNestInner { c1.efl_nask() * 1000 + c2.efl_nask() }  x * 1000 + c1.efl_nask() }, 100200100)
+}
+fn nest_src(h1: Str, h2: Str) -> Str {
+    "effect E { ask() -> i64 } handler H1 for E { ${h1} } handler H2 for E { ${h2} } fn main() -> i64 { with H1 { let a = with H2 { ask() }  let b = ask()  a * 1000 + b } }"
+}
+fn test_interp_sameop_nesting() -> i64 {
+    chk_i("interp v81g: same-op nesting, tail/tail", run_program(nest_src("ask() => resume(100)", "ask() => resume(200)")), 200100)
+    + chk_i("interp v81g: same-op nesting, non-tail/non-tail", run_program(nest_src("ask() => { let v = resume(100)  v }", "ask() => { let v = resume(200)  v }")), 200100)
+    + chk_i("interp v81g: clause forwarding", run_program("effect E { ask() -> i64 } handler H1 for E { ask() => resume(100) } handler HF for E { ask() => resume(ask() + 1) } fn main() -> i64 { with H1 { with HF { ask() } } }"), 101)
+    + chk_i("interp v81g: directed same-op nesting, tail", run_program("effect E { ask() -> i64 } handler H1 for E { ask() => resume(100) } handler H2 for E { ask() => resume(200) } fn main() -> i64 { with c1 = H1 { let x = with c2 = H2 { c1.ask() * 1000 + c2.ask() }  x * 1000 + c1.ask() } }"), 100200100)
+}
+
+// ─── artex-sd0l: the native ms driver round-trips BOXED (heap) resume answers ────────────
+// The frontier placeholder T(0)=1 used to flow past the raising perform (run-past) into the
+// body's projections — `get`/field on address 3, SIGSEGV on any boxed answer (i64 answers
+// survived by luck: garbage arithmetic, value discarded). ll_ms_guard_fr now emits the
+// frontier early-return rt.ax's driver contract always described. Native must equal interp.
+struct EflPair { a: i64, b: i64 }
+effect EflBox { efl_box(x: i64) -> Dyn }
+handler EflBoxList for EflBox { efl_box(x) => { let v = resume(list(x + 1, 5))  v } }
+handler EflBoxDict for EflBox { efl_box(x) => { let v = resume(insert(insert(dict(), "a", x + 1), "b", 5))  v } }
+effect EflBoxP { efl_boxp(x: i64) -> EflPair }
+handler EflBoxPair for EflBoxP { efl_boxp(x) => { let v = resume(EflPair(x + 1, 5))  v } }
+effect EflBox2 { gr[2] efl_box2(x: i64) -> Dyn }
+handler EflBoxTwice for EflBox2 { efl_box2(x) => resume(list(x + 1, 5)) + resume(list(x + 2, 7)) }
+fn efl_pairproj(p: EflPair) -> i64 { p.a + p.b }
+
+fn test_boxed_answer_list() -> i64 {
+    chk_i("sd0l: a list resume answer projects (was SIGSEGV)", with EflBoxList { let a = efl_box(3)  get(a, 0) + get(a, 1) }, 9)
+}
+fn test_boxed_answer_dict() -> i64 {
+    chk_i("sd0l: a dict resume answer projects", with EflBoxDict { let m = efl_box(3)  get(m, "a") + get(m, "b") }, 9)
+}
+fn test_boxed_answer_struct() -> i64 {
+    // typed projection at the Dyn boundary (F-10: direct field access on a region result is AX0005).
+    chk_i("sd0l: a struct resume answer projects via a typed helper", with EflBoxPair { efl_pairproj(efl_boxp(3)) }, 9)
+}
+fn test_boxed_answer_multi_resume() -> i64 {
+    // gr[2] double resume, each answer a fresh list: (4*10+5) + (5*10+7).
+    chk_i("sd0l: multi-resume boxed answers", with EflBoxTwice { let a = efl_box2(3)  get(a, 0) * 10 + get(a, 1) }, 102)
+}
+fn test_interp_boxed_answers() -> i64 {
+    chk_i("interp sd0l: list answer", run_program("effect E { ask(x: i64) -> Dyn } handler H for E { ask(x) => { let v = resume(list(x + 1, 5))  v } } fn main() -> i64 { with H { let a = ask(3)  get(a, 0) + get(a, 1) } }"), 9)
+    + chk_i("interp sd0l: dict answer", run_program("effect E { ask(x: i64) -> Dyn } handler H for E { ask(x) => { let v = resume(insert(insert(dict(), \"a\", x + 1), \"b\", 5))  v } } fn main() -> i64 { with H { let m = ask(3)  get(m, \"a\") + get(m, \"b\") } }"), 9)
+    + chk_i("interp sd0l: struct answer", run_program("struct Pair { a: i64, b: i64 } effect E { ask(x: i64) -> Pair } handler H for E { ask(x) => { let v = resume(Pair(x + 1, 5))  v } } fn proj(p: Pair) -> i64 { p.a + p.b } fn main() -> i64 { with H { proj(ask(3)) } }"), 9)
+    + chk_i("interp sd0l: multi-resume boxed", run_program("effect E { gr[2] ask(x: i64) -> Dyn } handler H for E { ask(x) => resume(list(x + 1, 5)) + resume(list(x + 2, 7)) } fn main() -> i64 { with H { let a = ask(3)  get(a, 0) * 10 + get(a, 1) } }"), 102)
+}
+
 fn main() -> i64 { 0 }
