@@ -518,3 +518,29 @@ selfhost).
 capability-type rung); (2) F6 scope vs the f32 corpus (the three-way); (3) the builtin-
 signature surface / list-methods deferral; (4) applied-carrier refusal in-rung vs
 deferred; (5) F5 sequencing (F6-first + the :1833 extension).
+
+---
+
+## 10. DECIDED (2026-08-17, owner walkthrough — the §9 forks, synthesized)
+
+1. **Dyn residue: the amended rule NOW + capability types LATER, sequenced.** Provably-
+   non-capability receivers refuse with the teaching rail; the TyAny residue keeps
+   gradual perform semantics (the pinned leniency protected). Capability-ness becomes
+   type-visible on the already-named tail-capability-object rung (evidence-passing §8.4's
+   grade-carried escape annotation) — the residue shrinks monotonically as it lands.
+2. **F6 = the beeline: artex-s6rm is a PREREQUISITE SLICE (scalar float typing — the
+   root defect), with carrier-conditional checking as the MECHANISM** — where the
+   carrier's types resolve, bodies typecheck; post-s6rm that is full checking everywhere,
+   automatically, no exemption clause ever written. The methods rung gates on the s6rm
+   slice.
+3. **Builtin signatures: a typeck-INTERNAL name→signature map lands in-rung** (no new
+   user surface — builtins are compiler-known); s.substr-class resolves directly; std
+   wrappers only where renames are wanted; list methods explicitly deferred until lists
+   are typed.
+4. **Applied-carrier refusal (4fuz) lands in-rung** — instance identity trustworthy
+   before dispatch keys on it; real applied-carrier keys via ty_render stay the named
+   follow-on. F5 sequencing settled by probe: F6-first + the typeck.ax:1833 refusal
+   extension are prerequisites for fn-reference evidence args.
+
+ADR follows. Slice order across both campaigns: byaf gate slice + s6rm slice (the two
+prerequisites) → evidence-passing rung 1 → the methods rung.
