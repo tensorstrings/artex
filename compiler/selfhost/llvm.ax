@@ -12,7 +12,7 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_err, lex_pos}
-use ast::{fv_collect, is_id_tok, is_tail_resume, is_test_name, name_of, pos_wrap, streq, surface_fn}
+use ast::{cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, name_of, op_direct_eligible, pos_wrap, streq, surface_fn}
 use parse::{elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
@@ -2037,7 +2037,8 @@ fn ms_drivable_call(f: Str, args: Dyn, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool 
         // a REPLAY-SAFE builtin (ADR-0087 step 1): a pure, non-mutating, IO-free builtin may ride the
         // driver — replaying it is invisible. Its args must themselves be drivable. Everything else (the
         // mutators push/insert, IO builtins, and any unknown symbol) stays un-native -> the gradient.
-    } else if ms_builtin_pure(f) { ms_drivable_args(args, 0, ctr, seen, bound) } else { false }
+    } else if has(get(ctr, "$ft"), concat("@dok:", f)) { ms_drivable_args(args, 0, ctr, seen, bound) }   // an E1 direct-clause wrapper (ADR-0133): a plain call, replay-convergent with the interp fast path
+    else if ms_builtin_pure(f) { ms_drivable_args(args, 0, ctr, seen, bound) } else { false }
 }
 // the variable names a pattern BINDS (PVar, recursively through PCtor subpatterns / POr alternatives) —
 // added to `bound` when checking an arm body so its references resolve as locals.
@@ -2497,25 +2498,211 @@ fn ae_arms_nesting(arms: Dyn, i: i64, ctr: Dyn) -> Bool {
 }
 // `with c = H { body }` -> like `with`, but the body's LAST param is the capability `c`, passed
 // the prompt id `pi`; `c.op()` then performs instance-directed against that prompt (D3 fu 2).
+// ─── the DIRECTED COMPILE-AWAY (ADR-0133 E1, artex-udct): @cap: evidence as a rewrite ────
+// An evidence-passed `with c = H` install (ast.ax::cap_evpassed — c used only as a perform
+// receiver, a `let` alias, or an argument to a helper whose param is itself evidence-passed)
+// whose ops are ALL direct-eligible (ast.ax::op_direct_eligible — non-multi-shot, tail
+// clause) needs no runtime capability at all: the binding is a compile-time fact, and every
+// `c.op(args)` REWRITES to a plain call of the op's stripped clause (full arity, no 3-slot
+// frame, resume-is-identity — ll_osh_clause_reg verbatim). Capability-receiving helpers are
+// specialized per handler (the osh_variant mechanism one level up). Anything the evidence
+// can't prove keeps the (probe-confirmed correct) driver path — decision 2, no refusals.
+// Mixed handlers get the PER-OP arm (decision 3): the same rewrite fires for eligible ops'
+// lexical receiver sites while driver-needing siblings keep the frame — mirroring the
+// interpreter's per-op fast path (eval.ax::perform_directed) so execution counts converge.
+fn dc_has(names: Dyn, x: Str) -> Bool {
+    var i := 0
+    var hit := false
+    while i < len(names) {
+        hit := if streq(get(names, i), x) == 1 { true } else { hit }
+        i := i + 1
+    }
+    hit
+}
+fn dc_del(names: Dyn, x: Str) -> Dyn {
+    var out := list()
+    var i := 0
+    while i < len(names) {
+        out := if streq(get(names, i), x) == 1 { out } else { push(out, get(names, i)) }
+        i := i + 1
+    }
+    out
+}
+fn dc_all_elig(h: Str, ops: Dyn, i: i64, ctr: Dyn) -> Bool {
+    if i < len(ops) {
+        if op_direct_eligible(h, get(ops, i), get(ctr, "$ft")) { dc_all_elig(h, ops, i + 1, ctr) } else { false }
+    } else { true }
+}
+// the stripped direct clause for (h, op): emitted once module-wide, cached "@dcw:<h>:<op>";
+// "@dok:" marks it replay-safe for ms_drivable (a per-op rewrite inside a driver body).
+fn dc_wrapper(h: Str, op: Str, ctr: Dyn) -> Str {
+    let ft = get(ctr, "$ft")
+    let key = "@dcw:${h}:${op}"
+    if has(ft, key) { get(ft, key) }
+    else {
+        let cdef = get(ft, "@h:${h}:${op}")
+        let k = ll_uid(ctr)
+        let name = "dclause$${h}$${op}$${k}"
+        insert(ft, key, name)
+        insert(ft, concat("@dok:", name), "1")
+        ll_osh_clause_reg(name, cdef, list(), ctr)
+        name
+    }
+}
+// a capability-receiving helper specialized per handler: same params (the cap slots take a
+// dead dummy), body rewritten with the params-at-idxs as evidence. Cached per (f, h, idxs);
+// cached BEFORE emission so self/mutual recursion resolves (the ms_variant discipline).
+fn dc_idxstr(idxs: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(idxs) { dc_idxstr(idxs, i + 1, "${acc}_${int_to_str(get(idxs, i))}") } else { acc }
+}
+fn dc_variant(f: Str, h: Str, idxs: Dyn, ctr: Dyn) -> Str {
+    let ft = get(ctr, "$ft")
+    let key = "@dcv:${f}:${h}:${dc_idxstr(idxs, 0, "")}"
+    if has(ft, key) { get(ft, key) }
+    else {
+        let fd = get(ft, f)
+        let vk = ll_uid(ctr)
+        let vname = "${f}$dc$${vk}"
+        insert(ft, key, vname)
+        insert(ft, concat("@dok:", vname), "1")
+        var names := list()
+        var i := 0
+        while i < len(idxs) {
+            names := push(names, get(get(fd, 0), get(idxs, i)))
+            i := i + 1
+        }
+        let rwbody = dc_rw(get(fd, 1), names, h, ctr, 1)
+        let vbuf = list()
+        ll_func(vname, push(push(list(), ms_pcopy(get(fd, 0), 0, list())), rwbody), vbuf, get(ctr, "g"), get(ctr, "$fns"), ft, cabi_of(ctr), get(ctr, "$syn"))
+        cat(get(ctr, "$fns"), vbuf)
+        vname
+    }
+}
+// the rewrite itself. `full` = 1 inside an evidence-passed compile-away (alias lets drop,
+// cap-receiving calls specialize); `full` = 0 is the per-op arm (aliases keep their runtime
+// value, calls keep the driver threading — only lexical receiver sites of eligible ops go
+// direct). Structural recursion everywhere else.
+fn dc_rw_list(xs: Dyn, names: Dyn, h: Str, ctr: Dyn, full: i64) -> Dyn {
+    var out := list()
+    var i := 0
+    while i < len(xs) {
+        out := push(out, dc_rw(get(xs, i), names, h, ctr, full))
+        i := i + 1
+    }
+    out
+}
+fn dc_rw_arms(arms: Dyn, names: Dyn, h: Str, ctr: Dyn, full: i64) -> Dyn {
+    var out := list()
+    var i := 0
+    while i < len(arms) {
+        out := push(out, match get(arms, i) {
+            Arm(p, g, b) => Arm(p, g, dc_rw(b, names, h, ctr, full))
+        })
+        i := i + 1
+    }
+    out
+}
+fn dc_rw_call(f: Str, args: Dyn, sp: i64, names: Dyn, h: Str, ctr: Dyn, full: i64) -> AE {
+    var idxs := list()
+    var i := 0
+    while i < len(args) {
+        let isname = match get(args, i) {
+            AVar(y, sp2) => dc_has(names, y),
+            _ => false
+        }
+        idxs := if isname { push(idxs, i) } else { idxs }
+        i := i + 1
+    }
+    if len(idxs) == 0 || full == 0 {
+        // per-op arm: cap args keep their runtime value (the helper stays driver-threaded)
+        ACall(f, dc_rw_list(args, names, h, ctr, full), sp)
+    } else {
+        let vname = dc_variant(f, h, idxs, ctr)
+        var nargs := list()
+        var j := 0
+        while j < len(args) {
+            let isname = match get(args, j) {
+                AVar(y, sp2) => dc_has(names, y),
+                _ => false
+            }
+            nargs := push(nargs, if isname { ANum(0, 0 - 1) } else { dc_rw(get(args, j), names, h, ctr, full) })
+            j := j + 1
+        }
+        ACall(vname, nargs, sp)
+    }
+}
+fn dc_rw(e: AE, names: Dyn, h: Str, ctr: Dyn, full: i64) -> AE {
+    match e {
+        APerform(cx, o, ar) => {
+            let recv = match cx {
+                AVar(y, sp) => dc_has(names, y),
+                _ => false
+            }
+            if recv && op_direct_eligible(h, o, get(ctr, "$ft")) {
+                ACall(dc_wrapper(h, o, ctr), dc_rw_list(ar, names, h, ctr, full), 0 - 1)
+            } else { APerform(dc_rw(cx, names, h, ctr, full), o, dc_rw_list(ar, names, h, ctr, full)) }
+        },
+        ALet(x, v, b) => {
+            let alias = match v {
+                AVar(y, sp) => dc_has(names, y),
+                _ => false
+            }
+            if alias {
+                if full == 1 { dc_rw(b, push(dc_del(names, x), x), h, ctr, full) }
+                else { ALet(x, v, dc_rw(b, push(dc_del(names, x), x), h, ctr, full)) }
+            } else { ALet(x, dc_rw(v, names, h, ctr, full), dc_rw(b, dc_del(names, x), h, ctr, full)) }
+        },
+        ACall(f, args, sp) => dc_rw_call(f, args, sp, names, h, ctr, full),
+        AAdd(a, b) => AAdd(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        ASub(a, b) => ASub(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AMul(a, b) => AMul(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        ADiv(a, b) => ADiv(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AMod(a, b) => AMod(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        ALt(a, b) => ALt(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AGt(a, b) => AGt(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        ALe(a, b) => ALe(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AGe(a, b) => AGe(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AEq(a, b) => AEq(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        ANe(a, b) => ANe(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AAnd(a, b) => AAnd(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AOr(a, b) => AOr(dc_rw(a, names, h, ctr, full), dc_rw(b, names, h, ctr, full)),
+        AIf(c, t, el) => AIf(dc_rw(c, names, h, ctr, full), dc_rw(t, names, h, ctr, full), dc_rw(el, names, h, ctr, full)),
+        ACtor(t, a, sp) => ACtor(t, dc_rw_list(a, names, h, ctr, full), sp),
+        AField(b, f) => AField(dc_rw(b, names, h, ctr, full), f),
+        ALam(p, b) => ALam(p, dc_rw(b, names, h, ctr, full)),
+        AWith(hh, b) => AWith(hh, dc_rw(b, names, h, ctr, full)),
+        AWithCap(c2, hh, b) => if dc_has(names, c2) { AWithCap(c2, hh, dc_rw(b, dc_del(names, c2), h, ctr, full)) } else { AWithCap(c2, hh, dc_rw(b, names, h, ctr, full)) },
+        ATry(b, m, hb) => ATry(dc_rw(b, names, h, ctr, full), m, dc_rw(hb, names, h, ctr, full)),
+        AMatch(s, arms) => AMatch(dc_rw(s, names, h, ctr, full), dc_rw_arms(arms, names, h, ctr, full)),
+        _ => e
+    }
+}
+
 fn ll_with_cap(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
-    // the NESTING-mode skim (artex-jgnj): an all-tail directed handler whose CLAUSES
-    // perform against other instances (T3's higher-order class) must not take the replay
-    // driver — its choreography is unsound for clause-side parent performs: a nested
-    // clause consumes parent-trail decisions the body's replays never re-consume, so the
-    // build-time cursor baseline (ms_reset_parents) left later clauses replaying stale
-    // slots (the second nested op answered the first's; an after-region perform replayed
-    // slot 0; the closure-pull HVP shape ran past to a SIGSEGV). The interpreter runs
-    // this class on the tail fast path (no trail at all); routing it to the runtime
-    // engine makes the AOT artifact take the honest ADR-0085 dynamic-tier degrade —
-    // correct values, loud note — until a per-slot parent-cursor driver lands (the
-    // ADR-0082 punted rung, recorded on the bead). Handlers with perform-free clauses
-    // (every pre-T3 pinned shape) keep the driver lowering unchanged. Top level only:
-    // inside a driver body the runtime region fn would lose the outer frame.
-    if ll_ops_oneshot(h, ops, 0, ctr) && has(scope, "$ms") == false && (h_clauses_dperform(h, ops, 0, ctr) || ae_has_nesting_install(body, ctr)) {
-        ll_with_cap_runtime(cname, h, body, buf, ctr, scope)
-    } else if ll_ms_ok(h, ops, body, ctr, scope) { ll_with_cap_ms(cname, h, ops, body, buf, ctr, scope) }   // 5.3c: directed driver
-    else { ll_with_cap_runtime(cname, h, body, buf, ctr, scope) }
+    // E1 (ADR-0133): the FULL directed compile-away — every op direct-eligible and the
+    // binder evidence-passed ⇒ no runtime capability, no frame, no driver: the rewritten
+    // body emits inline, its performs already plain clause calls with full arity.
+    if 0 < len(ops) && dc_all_elig(h, ops, 0, ctr) && cap_evpassed(body, cap_names_add(list(), cname), get(ctr, "$ft"), list()) {
+        emit_ll(dc_rw(body, cap_names_add(list(), cname), h, ctr, 1), buf, ctr, scope)
+    } else {
+        // the PER-OP arm (decision 3): rewrite eligible ops' lexical receiver sites to
+        // direct calls even when the install keeps a driver/runtime lowering — the
+        // interpreter's per-op fast path mirrored, counts converging. The binder keeps its
+        // runtime value for everything the rewrite leaves behind.
+        let rb = dc_rw(body, cap_names_add(list(), cname), h, ctr, 0)
+        // the NESTING-mode skim (artex-jgnj): an all-tail directed handler whose CLAUSES
+        // perform against other instances (T3's higher-order class) must not take the
+        // replay driver — clause-side parent-trail consumption breaks the single-baseline
+        // reset (stale-slot replays; the closure-pull SIGSEGV). The runtime route makes
+        // the AOT artifact take the honest ADR-0085 dynamic-tier degrade until a per-slot
+        // parent-cursor driver lands. Top level only: inside a driver body the runtime
+        // region fn would lose the outer frame.
+        if ll_ops_oneshot(h, ops, 0, ctr) && has(scope, "$ms") == false && (h_clauses_dperform(h, ops, 0, ctr) || ae_has_nesting_install(body, ctr)) {
+            ll_with_cap_runtime(cname, h, rb, buf, ctr, scope)
+        } else if ll_ms_ok(h, ops, rb, ctr, scope) { ll_with_cap_ms(cname, h, ops, rb, buf, ctr, scope) }   // 5.3c: directed driver
+        else { ll_with_cap_runtime(cname, h, rb, buf, ctr, scope) }
+    }
 }
 fn ll_with_cap_runtime(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())

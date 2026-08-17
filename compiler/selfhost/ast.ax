@@ -351,6 +351,193 @@ pub fn is_tail_resume(e: AE) -> Bool {
     }
 }
 
+// ─── the rung-1 eligibility predicate + capability evidence walker (ADR-0133 E1) ────────
+// SHARED FLOOR by design (the is_tail_resume precedent): the native directed compile-away
+// gate (llvm.ax), the interpreter's directed fast path (eval.ax::perform_directed), and the
+// AX0029 arity gate (grade.ax::ms_arity_reason) all read these two, so the tiers and the
+// checker cannot drift.
+
+/// is op `op` of handler `h` DIRECT-eligible — non-multi-shot with a provably
+/// tail-resumptive clause (definitionally awm_clause's [1,1] row)? Direct-eligible ops
+/// lower to a plain clause call (full arity, resume-is-identity) under an evidence-passed
+/// directed install; everything else keeps the replay driver.
+pub fn op_direct_eligible(h: Str, op: Str, ftable: Dyn) -> Bool {
+    has(ftable, "@h:${h}:${op}") && !has(ftable, concat("@m:", op)) && is_tail_resume(get(get(ftable, "@h:${h}:${op}"), 1))
+}
+
+fn cap_has_name(names: Dyn, x: Str) -> Bool {
+    var i := 0
+    var hit := false
+    while i < len(names) {
+        hit := if streq(get(names, i), x) == 1 { true } else { hit }
+        i := i + 1
+    }
+    hit
+}
+pub fn cap_names_add(names: Dyn, x: Str) -> Dyn {
+    var out := list()
+    var i := 0
+    while i < len(names) {
+        out := push(out, get(names, i))
+        i := i + 1
+    }
+    push(out, x)
+}
+fn cap_names_del(names: Dyn, x: Str) -> Dyn {
+    var out := list()
+    var i := 0
+    while i < len(names) {
+        out := if streq(get(names, i), x) == 1 { out } else { push(out, get(names, i)) }
+        i := i + 1
+    }
+    out
+}
+// does any tracked name OCCUR anywhere in `e`? (shadow-blind — over-reporting only makes
+// the evidence walker conservative, which is the safe direction: escape ⇒ driver.)
+fn cap_names_occur(e: AE, names: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => cap_has_name(names, x),
+        AAdd(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        ASub(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AMul(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        ADiv(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AMod(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        ALt(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AGt(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        ALe(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AGe(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AEq(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        ANe(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AAnd(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        AOr(a, b) => cap_names_occur(a, names) || cap_names_occur(b, names),
+        ALet(x, v, b) => cap_names_occur(v, names) || cap_names_occur(b, names),
+        AIf(c, t, el) => cap_names_occur(c, names) || cap_names_occur(t, names) || cap_names_occur(el, names),
+        ACall(f, args, sp) => cap_has_name(names, f) || cno_list(args, names, 0),
+        ACtor(t, a, sp) => cno_list(a, names, 0),
+        AField(b, f) => cap_names_occur(b, names),
+        ALam(p, b) => cap_names_occur(b, names),
+        AWith(h, b) => cap_names_occur(b, names),
+        AWithCap(c, h, b) => cap_names_occur(b, names),
+        ATry(b, m, hb) => cap_names_occur(b, names) || cap_names_occur(hb, names),
+        AMatch(s, arms) => cap_names_occur(s, names) || cno_arms(arms, names, 0),
+        APerform(cx, o, ar) => cap_names_occur(cx, names) || cno_list(ar, names, 0),
+        _ => false
+    }
+}
+fn cno_list(xs: Dyn, names: Dyn, i: i64) -> Bool {
+    if i < len(xs) { if cap_names_occur(get(xs, i), names) { true } else { cno_list(xs, names, i + 1) } } else { false }
+}
+fn cno_arms(arms: Dyn, names: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => if cap_names_occur(b, names) { true } else { cno_arms(arms, names, i + 1) }
+        }
+    } else { false }
+}
+
+/// is the capability EVIDENCE-PASSED in `e`? `names` is the binder + its `let`-alias set.
+/// Allowed uses: a directed-perform RECEIVER; a `let` alias (the alias joins the set); an
+/// argument to a user fn whose corresponding param is itself evidence-passed in that fn's
+/// body (transitive — the cross-fn specialization class; `seen` breaks recursion
+/// coinductively, the ms_drivable precedent). ANY other appearance — bare value position,
+/// op payload, ctor/builtin argument, lambda capture, handler position, tail escape —
+/// fails the walk, and the install keeps the (probe-confirmed correct) driver path.
+pub fn cap_evpassed(e: AE, names: Dyn, ftable: Dyn, seen: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => !cap_has_name(names, x),
+        AAdd(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        ASub(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AMul(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        ADiv(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AMod(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        ALt(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AGt(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        ALe(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AGe(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AEq(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        ANe(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AAnd(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        AOr(a, b) => cap_evpassed(a, names, ftable, seen) && cap_evpassed(b, names, ftable, seen),
+        ALet(x, v, b) => cap_let_ev(x, v, b, names, ftable, seen),
+        AIf(c, t, el) => cap_evpassed(c, names, ftable, seen) && cap_evpassed(t, names, ftable, seen) && cap_evpassed(el, names, ftable, seen),
+        ACall(f, args, sp) => cap_call_ev(f, args, names, ftable, seen),
+        ACtor(t, a, sp) => cev_list(a, names, ftable, seen, 0),
+        AField(b, f) => cap_evpassed(b, names, ftable, seen),
+        ALam(p, b) => !cap_names_occur(b, names),
+        AWith(h, b) => cap_evpassed(b, names, ftable, seen),
+        AWithCap(c, h, b) => if cap_has_name(names, c) { cap_evpassed(b, cap_names_del(names, c), ftable, seen) } else { cap_evpassed(b, names, ftable, seen) },
+        ATry(b, m, hb) => cap_evpassed(b, names, ftable, seen) && cap_evpassed(hb, names, ftable, seen),
+        AMatch(s, arms) => cap_evpassed(s, names, ftable, seen) && cev_arms(arms, names, ftable, seen, 0),
+        APerform(cx, o, ar) => cap_perform_ev(cx, ar, names, ftable, seen),
+        _ => !cap_names_occur(e, names)
+    }
+}
+fn cev_list(xs: Dyn, names: Dyn, ftable: Dyn, seen: Dyn, i: i64) -> Bool {
+    if i < len(xs) { if cap_evpassed(get(xs, i), names, ftable, seen) { cev_list(xs, names, ftable, seen, i + 1) } else { false } } else { true }
+}
+fn cev_arms(arms: Dyn, names: Dyn, ftable: Dyn, seen: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => if cap_evpassed(b, names, ftable, seen) { cev_arms(arms, names, ftable, seen, i + 1) } else { false }
+        }
+    } else { true }
+}
+fn cap_let_ev(x: Str, v: AE, b: AE, names: Dyn, ftable: Dyn, seen: Dyn) -> Bool {
+    match v {
+        AVar(y, sp) =>
+        if cap_has_name(names, y) { cap_evpassed(b, cap_names_add(cap_names_del(names, x), x), ftable, seen) }
+        else { cap_evpassed(b, cap_names_del(names, x), ftable, seen) },
+        _ => cap_evpassed(v, names, ftable, seen) && cap_evpassed(b, cap_names_del(names, x), ftable, seen)
+    }
+}
+fn cap_perform_ev(cx: AE, ar: Dyn, names: Dyn, ftable: Dyn, seen: Dyn) -> Bool {
+    match cx {
+        AVar(y, sp) => cev_list(ar, names, ftable, seen, 0),
+        _ => cap_evpassed(cx, names, ftable, seen) && cev_list(ar, names, ftable, seen, 0)
+    }
+}
+fn cap_seen(seen: Dyn, f: Str) -> Bool {
+    var i := 0
+    var hit := false
+    while i < len(seen) {
+        hit := if streq(get(seen, i), f) == 1 { true } else { hit }
+        i := i + 1
+    }
+    hit
+}
+fn cap_call_ev(f: Str, args: Dyn, names: Dyn, ftable: Dyn, seen: Dyn) -> Bool {
+    var i := 0
+    var ok := true
+    while i < len(args) {
+        let a = get(args, i)
+        let isname = match a {
+            AVar(y, sp) => cap_has_name(names, y),
+            _ => false
+        }
+        ok := if isname {
+            if ok { cap_param_ev(f, i, ftable, seen) } else { false }
+        } else {
+            if ok { cap_evpassed(a, names, ftable, seen) } else { false }
+        }
+        i := i + 1
+    }
+    ok
+}
+/// is param `i` of user fn `f` evidence-passed within f's own body (the specialization
+/// precondition for a capability-receiving helper)?
+pub fn cap_param_ev(f: Str, i: i64, ftable: Dyn, seen: Dyn) -> Bool {
+    if has(ftable, concat("@op:", f)) { false }                       // op payload — escapes
+    else if !has(ftable, f) { false }                                 // builtin/unknown/closure — escapes
+    else if substr(f, 0, 1) == "@" { false }
+    else if cap_seen(seen, f) { true }                                // coinductive (recursion)
+    else {
+        let fd = get(ftable, f)
+        if len(fd) > 1 && i < len(get(fd, 0)) {
+            cap_evpassed(get(fd, 1), cap_names_add(list(), get(get(fd, 0), i)), ftable, cap_names_add(seen, f))
+        } else { false }
+    }
+}
+
 // ─── positioned-message plumbing ("@pos:<tokidx>:<msg>", ADR-0111/0113) ─────────
 fn pw_colon(s: Str, i: i64) -> i64 { if i < len(s) && substr(s, i, 1) != ":" { pw_colon(s, i + 1) } else { i } }
 pub fn is_pos_msg(e: Str) -> Bool { substr(e, 0, 5) == "@pos:" }
