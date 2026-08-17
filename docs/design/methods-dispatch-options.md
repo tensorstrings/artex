@@ -480,3 +480,41 @@ The rung inherits three freeze disciplines, all active simultaneously:
 
 *When the owner decides, the decisions become an ADR (citing and scoping ADR-0118 per
 the ADR-0128 header note) and this brief is superseded.*
+
+---
+
+## 9. The critic's findings (2026-08-17, probes /tmp/critmeth at 52259ab) — VERDICT: architecture survives, two recommendations broken as written
+
+Where this section contradicts §§0–8, this section wins. Probe artifacts /tmp/critmeth/.
+
+**Confirmed:** F1-B's seam + post-inference resolution (generic-return receivers resolve);
+@sops: genuinely additive (op signatures parse-and-ignore today); F6's never-typechecked
+fact + the poison-path mechanism (ill-typed/undefined-fn/perform-shaped op bodies all
+silently accepted — "poison never witnesses"); the parens rule survives every collision-
+matrix cell grammatically; fixpoint invisibility (zero method-shaped receivers in
+selfhost).
+
+**Broken as written:**
+- **F2-B's Dyn-refusal rail is unimplementable**: capability-ness is type-invisible
+  (AWithCap binds TyAny), and diag_tests PINS the Dyn-param capability as lenient — the
+  rail contradicts a pinned test and a live example. Amended rule: dp_nocap-PROVABLE
+  receivers refuse; the TyAny residue keeps gradual perform semantics.
+- **F6's "garbage-only flip" census is FALSE**: scalar f32 arithmetic is a check ERROR
+  today (artex-s6rm), so typed carrier-substituted signatures detonate 18+ pinned lawful
+  f32 instances incl. the ADR-0131 byte-pinned ε chain, plus trait_tests' pinned Str
+  instance (unit() = a, unbound). The F6 decision must pick: scalar-f32 typing first /
+  carrier-conditional checking / an explicit exemption.
+- **F5's blockers unnamed**: artex-wnuk is live (rowed fn-refs die at clang) — F5 works
+  only if $im$ fns are provably effect-free, which requires F6's checking FIRST; and
+  typeck.ax:1833's dim-generic fn-ref refusal must extend to bounded fns.
+- **A4**: substr has NO declared signature anywhere (builtins are name-sets) — the
+  s.substr promise needs a builtin-signature surface or std wrappers, a new surface; and
+  xs.map is UNSERVABLE (Dyn lists, Dyn-first-param std fns) — stop citing it.
+- **A5**: applied carriers are NOT unparseable — they silently head-truncate and
+  overwrite (**artex-4fuz** filed). The refusal is a new sanctioned flip for the census.
+- Also filed: **artex-1x3e** (interp perform-death exits 0).
+
+**Owner forks:** (1) Dyn-residue semantics (gradual-perform, pin-protecting, vs a
+capability-type rung); (2) F6 scope vs the f32 corpus (the three-way); (3) the builtin-
+signature surface / list-methods deferral; (4) applied-carrier refusal in-rung vs
+deferred; (5) F5 sequencing (F6-first + the :1833 extension).

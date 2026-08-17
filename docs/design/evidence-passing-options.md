@@ -454,3 +454,42 @@ ad3dyn's degrade pins retired in the same commit.
 4. The bead's SEQUENCING note ("LAST of the campaign — after ytea") is satisfied: ytea
    closed 2026-08-07 (ADR-0126 implemented; `mr_of` is the landed selector), and llvm.ax
    has since absorbed the ADR-0124/jgnj waves — the settling condition the bead asked for.
+
+---
+
+## 7. The critic's findings (2026-08-17, probes /tmp/critudct at 52259ab) — VERDICT: accept-with-amendments
+
+Where this section contradicts §§0–6, this section wins. Full probe record in the session
+transcript; probe artifacts /tmp/critudct/.
+
+**Confirmed:** the core gap (directed emit = ms driver, zero direct clause calls; ambient
+twin = direct calls, zero runtime calls — IR-verified); the cost split MEASURED: directed
+n=16384 → 1.77 s / 1.07 GB vs ambient ~0 s / 1.9 MB (quadratic factor ≈16 per 4× n) — and
+the TIER INVERSION: the interpreter beats the native driver ~7× on the rung-1 class
+(0.26 s at n=16384); value convergence green across every AD example (byte-identical
+output both tiers); F5 selector unification safe (same ast.ax classifier by construction);
+F6 specialization machinery shipped; fixpoint exposure nil.
+
+**Corrections (supersede the named sections):**
+- §1d: the arity hole is WORSE than "drops arg 4" — arg 4 is NEVER EVALUATED (side
+  effects vanish, IR-verified dead) and the 4th binder is an OUT-OF-BOUNDS frame read
+  (offset 104 past mem_alloc(104)) — live P2, filed as **artex-byaf**.
+- §3-F3(ii): the escape census was wrong in kind — binder-aliasing, store-retrieve, and
+  lambda-capture all WORK today with correct values via the driver. The gate's fallback
+  must be the DRIVER, not refusal (refusal would regress native-correct shapes). Only
+  fn-value indirection (j8g4) and post-extent performs (**artex-r23a**: native guts every
+  user define, the degrade classifier reads the corrupted IR) are broken. `let`-aliasing
+  joins the census a @cap: binder fact must handle.
+- §3-F4: "the surface keeps H a static name" is aspiration — lowercase let-binders in
+  handler position pass check today, and `with c = <call>` SEGFAULTS the front end
+  (**artex-2bz7**). Move from "cheap insurance pin" to "pre-existing hole rung 1 closes
+  or explicitly inherits".
+- F5 granularity named as a fork: interp fast-paths per-OP, native gates per-HANDLER —
+  values converge, execution counts don't, for mixed handlers.
+
+**Settled by probes:** F1(a) static resolution; F2 directed-only; F3 native-only
+(convergence posture); F5(b) thin shared predicate; F6(a) specialization.
+**Owner forks:** (1) byaf canonical behavior BEFORE rung 1 vs fix-by-bypass; (2) escape
+fallback = driver (probe-mandated) — confirm; (3) the granularity divergence: pin as
+accepted vs unify per-op; (4) post-extent capability semantics (r23a's hidden question);
+(5) the T3 re-nativization stretch slice in/out of rung 1.
