@@ -1,8 +1,10 @@
-// autodiff.ax — forward-mode AD AS AN EFFECT HANDLER (ADR-0132 T1, the tracer bullet of
-// epic artex-v9ch): the differentiable primitives are effect OPS, the mode is a HANDLER,
-// and the derivative falls out of running the circuit under `Forward` — one language, no
-// tracer machinery, no rule tables. Reverse (T2), nesting = higher order (T3), and the jet
-// handler (T4) are the ladder above this file; the pure Dual algebra lives in std/ad (the
+// autodiff.ax — AD AS EFFECT HANDLERS (ADR-0132 T1 forward + T2 reverse, epic artex-v9ch):
+// the differentiable primitives are effect OPS, each MODE is a HANDLER, and the derivative
+// falls out of running the circuit under it — one language, no tracer machinery, no rule
+// tables. T2 (decision 1) ships reverse twice: `Backprop` (closure-carrier, all-tail — the
+// canonical implementation) and `FoldRev` (resume-then-fold, non-tail — the executable
+// spec), PINNED EQUAL in tests/ad_tests.ax. Nesting = higher order (T3) and the jet
+// handler (T4) are the ladder above this file; the pure algebras live in std/ad (the
 // placement law: effect ops have no pub/import story — AX0007 — so the effect + handlers
 // are colocated with the circuits, the quantum.ax precedent exactly).
 //
@@ -23,9 +25,9 @@
 //     closure-called performs have no honest story on either engine today, so the circuit
 //     rides by NAME here; the elaboration rewrite is the named ergonomics follow-on.
 //
-// `scripts/ax run compiler/examples/autodiff.ax` → exit 0, printing the four results.
+// `scripts/ax run compiler/examples/autodiff.ax` → exit 0, printing the results.
 
-use std::ad::{Dual, DualF, dadd, dconst, dfmul, dfprimal, dftangent, dfvar, dmul, dprimal, dscale, dtangent, dvar}
+use std::ad::{BDual, Dual, DualF, RNode, badd, bmul, bprimal, bpull, bscale, bvar, dadd, dconst, dfmul, dfprimal, dftangent, dfvar, dmul, dprimal, dscale, dtangent, dvar, radj_bump, radj_get, radj_ret, rid_cell, rid_next, rn_new, rnid, rnp}
 
 // The Diff effect: ops are the differentiable primitives. All clauses below are
 // tail-resumptive (`resume(answer)` in tail position), so the region scales m=[1,1] —
@@ -98,6 +100,97 @@ fn grad_fwd(x: i64) -> i64 {
     }
 }
 
+// ─── T2 reverse, implementation 1: BACKPROP (closure-carrier — decision 1's canonical) ──
+// Every clause is tail-resumptive; the reverse structure lives in the BDual value's
+// backpropagator closure, composed by std/ad's badd/bmul/bscale. No driver machinery is
+// semantically required — the backward sweep is bpull AFTER the region. The honest cost:
+// fan-out DUPLICATES backward work (see the odometer in main; T5's tape decision).
+effect RDiff {
+    r_add(a: BDual, b: BDual) -> BDual
+    r_mul(a: BDual, b: BDual) -> BDual
+    r_scale(k: i64, a: BDual) -> BDual
+}
+handler Backprop for RDiff {
+    r_add(a, b) => resume(badd(a, b))
+    r_mul(a, b) => resume(bmul(a, b))
+    r_scale(k, a) => resume(bscale(k, a))
+}
+// the same x² + 3x, reverse: capability-canonical, ANF. Seeds are built OUTSIDE the
+// region (bvar's closure-building loop is not drivable in a region body; a captured
+// local rides the frame's caps array instead).
+fn rpoly(c: Dyn, x: BDual) -> BDual {
+    let x2 = c.r_mul(x, x)
+    let x3 = c.r_scale(3, x)
+    c.r_add(x2, x3)
+}
+// fan-out: s = x + y used TWICE — the shape whose backward work backprop duplicates.
+fn rsq_shared(c: Dyn, x: BDual, y: BDual) -> BDual {
+    let s = c.r_add(x, y)
+    c.r_mul(s, s)
+}
+
+// ─── T2 reverse, implementation 2: the FOLD (resume-then-fold — the executable spec) ────
+// NON-tail clauses: each resumes with its output node, receives [final, adjoint-list]
+// back from the continuation (every consumer has already folded on the unwind path, so
+// this node's adjoint is complete — the backward sweep IS the fold), and folds its
+// operands' contributions in (std/ad's radj_*, the pure cons-list discipline of F6).
+// Node ids ride a CALLER-OWNED cell (the quantum device pattern) as each op's first
+// argument — state cell + 2 operands is exactly the AX0029 driver-marshalling ceiling.
+effect RSpec {
+    f_add(dev: Dyn, a: RNode, b: RNode) -> RNode
+    f_mul(dev: Dyn, a: RNode, b: RNode) -> RNode
+    f_scale(dev: Dyn, k: i64, a: RNode) -> RNode
+}
+handler FoldRev for RSpec {
+    f_add(dev, a, b) => {
+        let out = rn_new(rnp(a) + rnp(b), rid_next(dev))
+        let r = resume(out)
+        let ak = radj_get(get(r, 1), rnid(out))
+        let m2 = radj_bump(get(r, 1), rnid(a), ak)
+        let m3 = radj_bump(m2, rnid(b), ak)
+        list(get(r, 0), m3)
+    }
+    f_mul(dev, a, b) => {
+        let out = rn_new(rnp(a) * rnp(b), rid_next(dev))
+        let r = resume(out)
+        let ak = radj_get(get(r, 1), rnid(out))
+        let m2 = radj_bump(get(r, 1), rnid(a), ak * rnp(b))
+        let m3 = radj_bump(m2, rnid(b), ak * rnp(a))
+        list(get(r, 0), m3)
+    }
+    f_scale(dev, k, a) => {
+        let out = rn_new(k * rnp(a), rid_next(dev))
+        let r = resume(out)
+        let ak = radj_get(get(r, 1), rnid(out))
+        let m2 = radj_bump(get(r, 1), rnid(a), ak * k)
+        list(get(r, 0), m2)
+    }
+}
+// the same circuits, fold-spec spelling (capability-canonical).
+fn fpoly(c: Dyn, dev: Dyn, x: RNode) -> RNode {
+    let x2 = c.f_mul(dev, x, x)
+    let x3 = c.f_scale(dev, 3, x)
+    c.f_add(dev, x2, x3)
+}
+fn fsq_shared(c: Dyn, dev: Dyn, x: RNode, y: RNode) -> RNode {
+    let s = c.f_add(dev, x, y)
+    c.f_mul(dev, s, s)
+}
+// an odometer-carrying seed (example-local): counts backpropagator LEAF pulls, making
+// the Pearlmutter–Siskind fan-out duplication a printed number (seeds T5's economics).
+fn bvar_odo(odo: Dyn, x: i64, i: i64, n: i64) -> BDual {
+    BDual(x, fn(d) => {
+        insert(odo, "n", get(odo, "n") + 1)
+        var out := list()
+        var j := 0
+        while j < n {
+            out := push(out, if j == i { d } else { 0 })
+            j := j + 1
+        }
+        out
+    })
+}
+
 fn main() -> i64 {
     // canonical: d/dx(x² + 3x) at 2 under a capability install → primal 10, tangent 7.
     let a = with c = Forward {
@@ -125,5 +218,40 @@ fn main() -> i64 {
     // grad-as-library: tangent only.
     let g = grad_fwd(2)
     print(concat("grad_fwd  x^2+3x at 2 -> ", int_to_str(g)))
-    if a == 1007 && b == 1007 && q == 16032 && g == 7 { 0 } else { 1 }
+    // ── T2 reverse: the same derivative, twice more — backprop, then the fold spec. ──
+    let x0 = bvar(2, 0, 1)
+    let rb = with cr = Backprop { rpoly(cr, x0) }
+    let gb = bpull(rb, 1)
+    let rbv = bprimal(rb) * 100 + get(gb, 0)
+    print(concat("backprop  x^2+3x at 2 -> ", int_to_str(rbv)))
+    let dev = rid_cell()
+    let fx = rn_new(2, rid_next(dev))
+    let rf = with cf2 = FoldRev {
+        let out = fpoly(cf2, dev, fx)
+        radj_ret(out)
+    }
+    let rfv = get(rf, 0) * 100 + radj_get(get(rf, 1), 0)
+    print(concat("foldspec  x^2+3x at 2 -> ", int_to_str(rfv)))
+    // ── the fan-out odometer: (x+y)² at (2,3), ∂x = ∂y = 10 both ways — but backprop
+    // pulls each leaf TWICE (s's subtree walked once per use) while the fold folds each
+    // node ONCE. That duplication-vs-replay trade IS the T5 tape/DAG question.
+    let odo = dict()
+    insert(odo, "n", 0)
+    let sx = bvar_odo(odo, 2, 0, 2)
+    let sy = bvar_odo(odo, 3, 1, 2)
+    let rs = with cs = Backprop { rsq_shared(cs, sx, sy) }
+    let gs = bpull(rs, 1)
+    print(concat("fanout backprop (x+y)^2 -> dx=", concat(int_to_str(get(gs, 0)), concat(" leaf-pulls=", int_to_str(get(odo, "n"))))))
+    let dev2 = rid_cell()
+    let fx2 = rn_new(2, rid_next(dev2))
+    let fy2 = rn_new(3, rid_next(dev2))
+    insert(dev2, "odo", 0)
+    let rs2 = with cs2 = FoldRev {
+        let out = fsq_shared(cs2, dev2, fx2, fy2)
+        radj_ret(out)
+    }
+    print(concat("fanout foldspec (x+y)^2 -> dx=", concat(int_to_str(radj_get(get(rs2, 1), 0)), concat(" clause-folds=", int_to_str(get(dev2, "odo"))))))
+    let ok_fwd = a == 1007 && b == 1007 && q == 16032 && g == 7
+    let ok_rev = rbv == 1007 && rfv == 1007 && get(gs, 0) == 10 && radj_get(get(rs2, 1), 0) == 10
+    if ok_fwd && ok_rev { 0 } else { 1 }
 }

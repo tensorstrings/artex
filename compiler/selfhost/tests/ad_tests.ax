@@ -12,7 +12,7 @@
 //   scripts/ax test compiler/selfhost/tests/ad_tests.ax
 
 use tests::prelude
-use std::ad::{Dual, DualF, dadd, dconst, dfmul, dfprimal, dftangent, dfvar, dmul, dprimal, dscale, dtangent, dvar}
+use std::ad::{BDual, Dual, DualF, RNode, badd, bmul, bprimal, bpull, bscale, bvar, dadd, dconst, dfmul, dfprimal, dftangent, dfvar, dmul, dprimal, dscale, dtangent, dvar, radj_bump, radj_get, radj_ret, rid_cell, rid_next, rn_new, rnid, rnp}
 use lexer
 use ast
 use parse
@@ -181,6 +181,202 @@ fn test_17n0_performs_on_main_quarantine() -> i64 {
     // "use of undefined value" downstream — the loud-but-unpositioned failure).
     + chk_has("17n0: the IR calls @ax_main", compile_ll(src), "call i64 @ax_main()")
     + chk("17n0: ...but never defines it", str_has(compile_ll(src), "define i64 @ax_main") == false)
+}
+
+// ═══ ADR-0132 T2: reverse mode — backprop (canonical) + the fold (executable spec), ═════
+// PINNED EQUAL on the shared workloads (decision 1): the grad = 7 headline, the multi-var
+// case f(x,y) = x·y + x² at (2,3) → (∂x, ∂y) = (7, 2), and the fan-out case (x+y)² at
+// (2,3) → ∂x = ∂y = 10 — same gradients from both implementations on both tiers. The
+// fan-out odometers make the Pearlmutter–Siskind trade visible (T5's economics seed):
+// backprop pulls each leaf backpropagator TWICE (the shared subtree walks once per use),
+// the fold folds each op node ONCE (adjoints summed in the cons-list before the fold).
+
+effect RDiff {
+    r_add(a: BDual, b: BDual) -> BDual
+    r_mul(a: BDual, b: BDual) -> BDual
+    r_scale(k: i64, a: BDual) -> BDual
+}
+handler Backprop for RDiff {
+    r_add(a, b) => resume(badd(a, b))
+    r_mul(a, b) => resume(bmul(a, b))
+    r_scale(k, a) => resume(bscale(k, a))
+}
+effect RSpec {
+    f_add(dev: Dyn, a: RNode, b: RNode) -> RNode
+    f_mul(dev: Dyn, a: RNode, b: RNode) -> RNode
+    f_scale(dev: Dyn, k: i64, a: RNode) -> RNode
+}
+handler FoldRev for RSpec {
+    f_add(dev, a, b) => {
+        let out = rn_new(rnp(a) + rnp(b), rid_next(dev))
+        let r = resume(out)
+        let ak = radj_get(get(r, 1), rnid(out))
+        let m2 = radj_bump(get(r, 1), rnid(a), ak)
+        let m3 = radj_bump(m2, rnid(b), ak)
+        list(get(r, 0), m3)
+    }
+    f_mul(dev, a, b) => {
+        let out = rn_new(rnp(a) * rnp(b), rid_next(dev))
+        let r = resume(out)
+        let ak = radj_get(get(r, 1), rnid(out))
+        let m2 = radj_bump(get(r, 1), rnid(a), ak * rnp(b))
+        let m3 = radj_bump(m2, rnid(b), ak * rnp(a))
+        list(get(r, 0), m3)
+    }
+    f_scale(dev, k, a) => {
+        let out = rn_new(k * rnp(a), rid_next(dev))
+        let r = resume(out)
+        let ak = radj_get(get(r, 1), rnid(out))
+        let m2 = radj_bump(get(r, 1), rnid(a), ak * k)
+        list(get(r, 0), m2)
+    }
+}
+
+// the shared circuits, capability-canonical (+ one ambient twin per implementation).
+fn rev_poly(c: Dyn, x: BDual) -> BDual {
+    let x2 = c.r_mul(x, x)
+    let x3 = c.r_scale(3, x)
+    c.r_add(x2, x3)
+}
+fn rev_poly_amb(x: BDual) -> BDual performs r_add, r_mul, r_scale {
+    let x2 = r_mul(x, x)
+    let x3 = r_scale(3, x)
+    r_add(x2, x3)
+}
+fn rev_muladd(c: Dyn, x: BDual, y: BDual) -> BDual {
+    let xy = c.r_mul(x, y)
+    let xx = c.r_mul(x, x)
+    c.r_add(xy, xx)
+}
+fn rev_sq_shared(c: Dyn, x: BDual, y: BDual) -> BDual {
+    let s = c.r_add(x, y)
+    c.r_mul(s, s)
+}
+fn fold_poly(c: Dyn, dev: Dyn, x: RNode) -> RNode {
+    let x2 = c.f_mul(dev, x, x)
+    let x3 = c.f_scale(dev, 3, x)
+    c.f_add(dev, x2, x3)
+}
+fn fold_poly_amb(dev: Dyn, x: RNode) -> RNode performs f_add, f_mul, f_scale {
+    let x2 = f_mul(dev, x, x)
+    let x3 = f_scale(dev, 3, x)
+    f_add(dev, x2, x3)
+}
+fn fold_muladd(c: Dyn, dev: Dyn, x: RNode, y: RNode) -> RNode {
+    let xy = c.f_mul(dev, x, y)
+    let xx = c.f_mul(dev, x, x)
+    c.f_add(dev, xy, xx)
+}
+fn fold_sq_shared(c: Dyn, dev: Dyn, x: RNode, y: RNode) -> RNode {
+    let s = c.f_add(dev, x, y)
+    c.f_mul(dev, s, s)
+}
+// odometer-carrying leaf seed (counts backpropagator pulls through the shared cell).
+fn bvar_odo(odo: Dyn, x: i64, i: i64, n: i64) -> BDual {
+    BDual(x, fn(d) => {
+        insert(odo, "n", get(odo, "n") + 1)
+        var out := list()
+        var j := 0
+        while j < n {
+            out := push(out, if j == i { d } else { 0 })
+            j := j + 1
+        }
+        out
+    })
+}
+
+fn test_rev_backprop_headline() -> i64 {
+    let x = bvar(2, 0, 1)
+    let yd = with c = Backprop { rev_poly(c, x) }
+    let gd = bpull(yd, 1)
+    let ya = with Backprop { rev_poly_amb(x) }
+    let ga = bpull(ya, 1)
+    chk_i("T2: backprop directed 10/7", bprimal(yd) * 100 + get(gd, 0), 1007)
+    + chk_i("T2: backprop ambient 10/7", bprimal(ya) * 100 + get(ga, 0), 1007)
+}
+fn test_rev_fold_headline() -> i64 {
+    let dev = rid_cell()
+    let x = rn_new(2, rid_next(dev))
+    let rd = with c = FoldRev {
+        let out = fold_poly(c, dev, x)
+        radj_ret(out)
+    }
+    let ra = with FoldRev {
+        let out = fold_poly_amb(dev, x)
+        radj_ret(out)
+    }
+    chk_i("T2: fold directed 10/7", get(rd, 0) * 100 + radj_get(get(rd, 1), 0), 1007)
+    + chk_i("T2: fold ambient 10/7", get(ra, 0) * 100 + radj_get(get(ra, 1), 0), 1007)
+}
+fn test_rev_equal_multivar() -> i64 {
+    // f(x,y) = x·y + x² at (2,3): primal 10, ∂x = 7, ∂y = 2 — BOTH implementations.
+    let bx = bvar(2, 0, 2)
+    let by = bvar(3, 1, 2)
+    let m = with c = Backprop { rev_muladd(c, bx, by) }
+    let gm = bpull(m, 1)
+    let dev = rid_cell()
+    let fx = rn_new(2, rid_next(dev))
+    let fy = rn_new(3, rid_next(dev))
+    let r = with c2 = FoldRev {
+        let out = fold_muladd(c2, dev, fx, fy)
+        radj_ret(out)
+    }
+    chk_i("T2 equal: backprop multivar primal", bprimal(m), 10)
+    + chk_i("T2 equal: backprop dx", get(gm, 0), 7)
+    + chk_i("T2 equal: backprop dy", get(gm, 1), 2)
+    + chk_i("T2 equal: fold multivar primal", get(r, 0), 10)
+    + chk_i("T2 equal: fold dx", radj_get(get(r, 1), 0), 7)
+    + chk_i("T2 equal: fold dy", radj_get(get(r, 1), 1), 2)
+}
+fn test_rev_equal_fanout_with_odometers() -> i64 {
+    // (x+y)² at (2,3): ∂x = ∂y = 2(x+y) = 10 both ways; the odometers differ — that IS
+    // the Pearlmutter–Siskind duplication (backprop) vs the summed fold (spec).
+    let odo = dict()
+    insert(odo, "n", 0)
+    let bx = bvar_odo(odo, 2, 0, 2)
+    let by = bvar_odo(odo, 3, 1, 2)
+    let s = with c = Backprop { rev_sq_shared(c, bx, by) }
+    let gs = bpull(s, 1)
+    let dev = rid_cell()
+    let fx = rn_new(2, rid_next(dev))
+    let fy = rn_new(3, rid_next(dev))
+    insert(dev, "odo", 0)
+    let r = with c2 = FoldRev {
+        let out = fold_sq_shared(c2, dev, fx, fy)
+        radj_ret(out)
+    }
+    chk_i("T2 equal: backprop fanout primal", bprimal(s), 25)
+    + chk_i("T2 equal: backprop fanout dx", get(gs, 0), 10)
+    + chk_i("T2 equal: backprop fanout dy", get(gs, 1), 10)
+    + chk_i("T2 equal: fold fanout primal", get(r, 0), 25)
+    + chk_i("T2 equal: fold fanout dx", radj_get(get(r, 1), 0), 10)
+    + chk_i("T2 equal: fold fanout dy", radj_get(get(r, 1), 1), 10)
+    + chk_i("T2 odometer: backprop pulls each leaf TWICE (4 pulls, 2 leaves)", get(odo, "n"), 4)
+    + chk_i("T2 odometer: the fold enters each op clause once (2 ops)", get(dev, "odo"), 2)
+}
+
+// ─── the interpreter twins (inline algebra — run_program has no `use` resolution) ────────
+fn bp_defs() -> Str {
+    "struct BDual { p: i64, bp: Dyn } fn bvadd2(u: Dyn, v: Dyn) -> Dyn { list(get(u, 0) + get(v, 0), get(u, 1) + get(v, 1)) } fn bprimal(a: BDual) -> i64 { a.p } fn bpull(a: BDual, d: i64) -> Dyn { let f = a.bp  f(d) } fn badd(a: BDual, b: BDual) -> BDual { let fa = a.bp  let fb = b.bp  BDual(a.p + b.p, fn(d) => bvadd2(fa(d), fb(d))) } fn bmul(a: BDual, b: BDual) -> BDual { let pa = a.p  let pb = b.p  let fa = a.bp  let fb = b.bp  BDual(pa * pb, fn(d) => bvadd2(fa(d * pb), fb(d * pa))) } fn bscale(k: i64, a: BDual) -> BDual { let fa = a.bp  BDual(k * a.p, fn(d) => fa(k * d)) } fn bvx(x: i64) -> BDual { BDual(x, fn(d) => list(d, 0)) } fn bvy(y: i64) -> BDual { BDual(y, fn(d) => list(0, d)) } effect RDiff { r_add(a: BDual, b: BDual) -> BDual  r_mul(a: BDual, b: BDual) -> BDual  r_scale(k: i64, a: BDual) -> BDual } handler Backprop for RDiff { r_add(a, b) => resume(badd(a, b))  r_mul(a, b) => resume(bmul(a, b))  r_scale(k, a) => resume(bscale(k, a)) } "
+}
+fn fold_defs() -> Str {
+    "struct RNode { p: i64, id: i64 } fn rnp(a: RNode) -> i64 { a.p } fn rnid(a: RNode) -> i64 { a.id } fn devnew() -> Dyn { let dev = dict()  insert(dev, \"n\", 0)  insert(dev, \"odo\", 0)  dev } fn rid_next(dev: Dyn) -> i64 { let k = get(dev, \"n\")  insert(dev, \"n\", k + 1)  insert(dev, \"odo\", get(dev, \"odo\") + 1)  k } fn rjcopy(m: Dyn, i: i64, out: Dyn) -> Dyn { if i < len(m) { rjcopy(m, i + 1, push(out, get(m, i))) } else { out } } fn radj_bump(m: Dyn, id: i64, d: i64) -> Dyn { push(rjcopy(m, 0, list()), list(id, d)) } fn radj_get(m: Dyn, id: i64, i: i64) -> i64 { if i < len(m) { let e = get(m, i)  let h = if get(e, 0) == id { get(e, 1) } else { 0 }  h + radj_get(m, id, i + 1) } else { 0 } } fn radj_ret(out: RNode) -> Dyn { list(rnp(out), list(list(rnid(out), 1))) } effect RSpec { f_add(dev: Dyn, a: RNode, b: RNode) -> RNode  f_mul(dev: Dyn, a: RNode, b: RNode) -> RNode  f_scale(dev: Dyn, k: i64, a: RNode) -> RNode } handler FoldRev for RSpec { f_add(dev, a, b) => { let out = RNode(rnp(a) + rnp(b), rid_next(dev))  let r = resume(out)  let ak = radj_get(get(r, 1), rnid(out), 0)  let m2 = radj_bump(get(r, 1), rnid(a), ak)  let m3 = radj_bump(m2, rnid(b), ak)  list(get(r, 0), m3) }  f_mul(dev, a, b) => { let out = RNode(rnp(a) * rnp(b), rid_next(dev))  let r = resume(out)  let ak = radj_get(get(r, 1), rnid(out), 0)  let m2 = radj_bump(get(r, 1), rnid(a), ak * rnp(b))  let m3 = radj_bump(m2, rnid(b), ak * rnp(a))  list(get(r, 0), m3) }  f_scale(dev, k, a) => { let out = RNode(k * rnp(a), rid_next(dev))  let r = resume(out)  let ak = radj_get(get(r, 1), rnid(out), 0)  let m2 = radj_bump(get(r, 1), rnid(a), ak * k)  list(get(r, 0), m2) } } "
+}
+fn test_interp_rev_backprop() -> i64 {
+    let headline = concat(bp_defs(), "fn rev_poly(c: Dyn, x: BDual) -> BDual { let x2 = c.r_mul(x, x)  let x3 = c.r_scale(3, x)  c.r_add(x2, x3) } fn main() -> i64 { let x = bvx(2)  let y = with c = Backprop { rev_poly(c, x) }  let g = bpull(y, 1)  bprimal(y) * 100 + get(g, 0) }")
+    let multivar = concat(bp_defs(), "fn mv(c: Dyn, x: BDual, y: BDual) -> BDual { let xy = c.r_mul(x, y)  let xx = c.r_mul(x, x)  c.r_add(xy, xx) } fn main() -> i64 { let x = bvx(2)  let y = bvy(3)  let m = with c = Backprop { mv(c, x, y) }  let g = bpull(m, 1)  bprimal(m) * 10000 + get(g, 0) * 100 + get(g, 1) }")
+    let fanout = concat(bp_defs(), "fn sq(c: Dyn, x: BDual, y: BDual) -> BDual { let s = c.r_add(x, y)  c.r_mul(s, s) } fn main() -> i64 { let x = bvx(2)  let y = bvy(3)  let m = with c = Backprop { sq(c, x, y) }  let g = bpull(m, 1)  bprimal(m) * 10000 + get(g, 0) * 100 + get(g, 1) }")
+    chk_i("interp T2: backprop 10/7", run_program(headline), 1007)
+    + chk_i("interp T2: backprop multivar 10/7/2", run_program(multivar), 100702)
+    + chk_i("interp T2: backprop fanout 25/10/10", run_program(fanout), 251010)
+}
+fn test_interp_rev_fold() -> i64 {
+    let headline = concat(fold_defs(), "fn fp(c: Dyn, dev: Dyn, x: RNode) -> RNode { let x2 = c.f_mul(dev, x, x)  let x3 = c.f_scale(dev, 3, x)  c.f_add(dev, x2, x3) } fn main() -> i64 { let dev = devnew()  let x = RNode(2, rid_next(dev))  let r = with c = FoldRev { let out = fp(c, dev, x)  radj_ret(out) }  get(r, 0) * 100 + radj_get(get(r, 1), 0, 0) }")
+    let multivar = concat(fold_defs(), "fn mv(c: Dyn, dev: Dyn, x: RNode, y: RNode) -> RNode { let xy = c.f_mul(dev, x, y)  let xx = c.f_mul(dev, x, x)  c.f_add(dev, xy, xx) } fn main() -> i64 { let dev = devnew()  let x = RNode(2, rid_next(dev))  let y = RNode(3, rid_next(dev))  let r = with c = FoldRev { let out = mv(c, dev, x, y)  radj_ret(out) }  get(r, 0) * 10000 + radj_get(get(r, 1), 0, 0) * 100 + radj_get(get(r, 1), 1, 0) }")
+    let fanout = concat(fold_defs(), "fn sq(c: Dyn, dev: Dyn, x: RNode, y: RNode) -> RNode { let s = c.f_add(dev, x, y)  c.f_mul(dev, s, s) } fn main() -> i64 { let dev = devnew()  let x = RNode(2, rid_next(dev))  let y = RNode(3, rid_next(dev))  let r = with c = FoldRev { let out = sq(c, dev, x, y)  radj_ret(out) }  get(r, 0) * 10000 + radj_get(get(r, 1), 0, 0) * 100 + radj_get(get(r, 1), 1, 0) }")
+    chk_i("interp T2: fold 10/7", run_program(headline), 1007)
+    + chk_i("interp T2: fold multivar 10/7/2", run_program(multivar), 100702)
+    + chk_i("interp T2: fold fanout 25/10/10", run_program(fanout), 251010)
 }
 
 fn main() -> i64 {
