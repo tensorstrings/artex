@@ -17,13 +17,21 @@
      The §9 forks were walked with the owner on 2026-08-17 and synthesized as the brief's
      §10. Design ACCEPTED. -->
 ---
-status: accepted 2026-08-17 — NOT YET IMPLEMENTED; gated on M0 (artex-s6rm, the
-  prerequisite slice per §10 decision 2). Slice order M0 (s6rm scalar-float typing) →
-  M1 (@sops + carrier-conditional checking + the 4fuz refusal) → M2 (the method rewrite) →
-  M3 (bounds cashing). Cross-campaign sequencing per the two 2026-08-17 walkthroughs:
-  the byaf gate + s6rm are the prerequisite pair → evidence-passing rung 1 (ADR-0133) →
-  this rung. Beads: artex-v4dh + artex-0znw (the epics), artex-s6rm (M0), artex-4fuz +
-  artex-1x3e (M1), artex-wnuk (M3's gate).
+status: accepted; IMPLEMENTED 2026-08-17, M0–M3 all landed — M0 (7839c05): TyF64 scalar
+  float typing, artex-s6rm closed, zero unsanctioned flips; M1 (91cf27a): @sops signatures
+  + carrier-conditional body-checking wired before law discharge (the beeline cashed: the
+  ε-chain's bodies CHECKED with report bytes identical), applied-carrier refusal
+  (artex-4fuz closed), interp perform-death exits nonzero (artex-1x3e closed); M2
+  (65aa3d9): the method rewrite — instance ops → subject-first fns → the builtin map,
+  \$im\$ synthesized fns on the ev_walk seam, all four engines see plain calls, AX0025
+  narrowed to TyAny receivers, the collision matrix fully pinned (+ the scan_sig
+  multi-signature parser fix); M3: bounds license ops on bare-T receivers, call-site
+  membership discharge pinned, dispatch via cached rewrite-tier \$sp\$ specialization —
+  the two-carrier proof (i64 42 / f32 3.75 through one generic body), il1r's teaching
+  text cashed. Named limits: native \$sp\$/\$im\$ execution awaits F5 (artex-wnuk +
+  typeck.ax:1833); let-aliased bare-T receivers stay gradual; float carrier keys exact
+  (f64 literal ↛ f32 instance). Rung (c)'s static half recorded on artex-0znw. Campaign
+  complete.
 ---
 
 # Methods on core types + static dispatch: one resolution engine, typeck-rewritten to `$`-keyed fns
