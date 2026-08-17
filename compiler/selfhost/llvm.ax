@@ -405,6 +405,11 @@ fn ll_callclosure(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let tail = if len(args) > 0 { ", ${argstr})" } else { ")" }
     let t = lltmp(ctr)
     let call = push(buf, "${t} = call i64 ${fp}(i64 ${cl}${tail}")
+    // frontier guard site (d) (artex-jgnj closing artex-sd0l's recorded residue): a closure
+    // may capture the frame and raise its frontier — the BODY must bail, not run past into
+    // a dereference of the placeholder (the HVP SIGSEGV). Suppressed inside CLAUSE emission
+    // (@msclause): a clause legitimately runs while its frame's flag is raised.
+    let g = if has(scope, "$ms") && ms_in_clause(ctr) == false { ll_ms_guard_fr(ll_ms_frame_load(buf, ctr, scope), buf, ctr) } else { 0 }
     t
 }
 
@@ -2244,6 +2249,12 @@ fn ms_wrap_opframes(ops: Dyn, i: i64, inner: AE) -> AE {
 fn ms_set_ops(ops: Dyn, i: i64, ctr: Dyn) -> i64 {
     if i < len(ops) { let s = insert(get(ctr, "$ft"), concat("@msop:", get(ops, i)), int_to_str(i * 2 + 1))  ms_set_ops(ops, i + 1, ctr) } else { 0 }
 }
+// is emission currently inside a DRIVER CLAUSE body? (set by ms_emit_clause around its
+// ll_func) — the frontier-guard sites (d)/(e) are suppressed there: a clause runs while
+// its own frame's flag is legitimately raised, so an own-$ms guard would spuriously bail.
+fn ms_in_clause(ctr: Dyn) -> Bool {
+    has(get(ctr, "$ft"), "@msclause") && streq(get(get(ctr, "$ft"), "@msclause"), "") == 0
+}
 // emit one op's clause @ax_msclause$K($ms) — the op binders bind via the frame-slot load
 // prologue (ms_wrap_args; resume re-drives via has(scope,"$ms")); return its name.
 fn ms_emit_clause(h: Str, op: Str, ctr: Dyn) -> Str {
@@ -2252,7 +2263,11 @@ fn ms_emit_clause(h: Str, op: Str, ctr: Dyn) -> Str {
     let cname = "msclause$${h}$${op}$${ck}"
     let cbody = ms_wrap_args(get(cdef, 0), 0, get(cdef, 1))
     let cbuf = list()
+    // mark "inside a driver clause" for the guard suppression (save/restore for nesting).
+    let had = if has(get(ctr, "$ft"), "@msclause") { get(get(ctr, "$ft"), "@msclause") } else { "" }
+    insert(get(ctr, "$ft"), "@msclause", "1")
     ll_func(cname, push(push(list(), push(list(), "$ms")), cbody), cbuf, get(ctr, "g"), get(ctr, "$fns"), get(ctr, "$ft"), cabi_of(ctr), get(ctr, "$syn"))
+    insert(get(ctr, "$ft"), "@msclause", had)
     cat(get(ctr, "$fns"), cbuf)
     cname
 }
@@ -2305,7 +2320,26 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) ->
     push(buf, "${fr} = call i64 @ax_ms_frame(${fargs})")
     let r = lltmp(ctr)
     push(buf, "${r} = call i64 @ax_ms_start(i64 ${fr})")
+    // frontier guard site (e) (artex-jgnj): a NESTED drive may have raised an ENCLOSING
+    // frame's frontier (an inner body performing a parent op at the parent's frontier
+    // early-returns through the inner driver, whose region value is then the placeholder)
+    // — the enclosing body must bail, not project the placeholder. Guard the enclosing
+    // fn's own frame and every captured parent op-frame in scope; suppressed inside
+    // clause emission (stale-flag semantics, see ms_in_clause).
+    let ge = if has(scope, "$ms") && ms_in_clause(ctr) == false {
+        let g0 = ll_ms_guard_fr(ll_ms_frame_load(buf, ctr, scope), buf, ctr)
+        ms_guard_parent_keys(ms_parent_keys(keys(scope), 0, list()), 0, buf, ctr, scope)
+    } else { 0 }
     r
+}
+// guard each captured parent op-frame (`$msf$<op>` in scope) after a nested drive.
+fn ms_guard_parent_keys(pks: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+    if i < len(pks) {
+        let t = lltmp(ctr)
+        let l = push(buf, "${t} = load i64, i64* ${get(scope, get(pks, i))}")
+        let g = ll_ms_guard_fr(t, buf, ctr)
+        ms_guard_parent_keys(pks, i + 1, buf, ctr, scope)
+    } else { 0 }
 }
 // the captured enclosing locals as a stack array `[ncap x i64]` (alloca in the enclosing fn, alive for
 // the whole ax_ms_start call); returns its pointer as an i64, or "0" (null) when there are no captures.
@@ -2366,11 +2400,121 @@ fn ll_with_runtime(h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     ll_region_call(pi, "ax_eff_with_run", caps, o0, o1, o2, body, concat("with$", h), buf, ctr)
 }
 
+// does `e` contain a DIRECTED perform (APerform) anywhere? The clause-side-perform
+// detector for the artex-jgnj skim below — a handler whose clauses perform against other
+// capability instances is a NESTING-mode handler (T3's higher-order class), the exact
+// class the driver's replay choreography cannot carry.
+fn ae_has_dperform(e: AE) -> Bool {
+    match e {
+        APerform(cx, o, ar) => true,
+        AAdd(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        ASub(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AMul(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        ADiv(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AMod(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        ALt(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AGt(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        ALe(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AGe(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AEq(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        ANe(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AAnd(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        AOr(a, b) => ae_has_dperform(a) || ae_has_dperform(b),
+        ALet(x, v, b) => ae_has_dperform(v) || ae_has_dperform(b),
+        AIf(c, t, el) => ae_has_dperform(c) || ae_has_dperform(t) || ae_has_dperform(el),
+        ACall(f, args, sp) => ae_list_dperform(args, 0),
+        ACtor(t, a, sp) => ae_list_dperform(a, 0),
+        AField(b, f) => ae_has_dperform(b),
+        ALam(p, b) => ae_has_dperform(b),
+        AWith(h, b) => ae_has_dperform(b),
+        AWithCap(c, h, b) => ae_has_dperform(b),
+        ATry(b, m, hb) => ae_has_dperform(b) || ae_has_dperform(hb),
+        AMatch(s, arms) => ae_has_dperform(s) || ae_arms_dperform(arms, 0),
+        _ => false
+    }
+}
+fn ae_list_dperform(args: Dyn, i: i64) -> Bool {
+    if i < len(args) { if ae_has_dperform(get(args, i)) { true } else { ae_list_dperform(args, i + 1) } } else { false }
+}
+fn ae_arms_dperform(arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => if ae_has_dperform(b) { true } else { ae_arms_dperform(arms, i + 1) }
+        }
+    } else { false }
+}
+// does any clause of handler `h` perform a directed op?
+fn h_clauses_dperform(h: Str, ops: Dyn, i: i64, ctr: Dyn) -> Bool {
+    if i < len(ops) {
+        let cdef = get(get(ctr, "$ft"), "@h:${h}:${get(ops, i)}")
+        if ae_has_dperform(get(cdef, 1)) { true } else { h_clauses_dperform(h, ops, i + 1, ctr) }
+    } else { false }
+}
+// is handler `h` NESTING-MODE (any clause performs a directed op)?
+fn h_nesting_mode(h: Str, ctr: Dyn) -> Bool {
+    h_clauses_dperform(h, handler_ops(h, keys(get(ctr, "$ft")), 0, list()), 0, ctr)
+}
+// does `e` contain an INSTALL of a nesting-mode handler anywhere? An outer region whose
+// body hosts one must skim off the driver too (engine coherence: the inner skims, and a
+// runtime-prompt capability must never reach a driver frame slot or vice versa).
+fn ae_has_nesting_install(e: AE, ctr: Dyn) -> Bool {
+    match e {
+        AWithCap(c, h, b) => if h_nesting_mode(h, ctr) { true } else { ae_has_nesting_install(b, ctr) },
+        AWith(h, b) => if h_nesting_mode(h, ctr) { true } else { ae_has_nesting_install(b, ctr) },
+        AAdd(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        ASub(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AMul(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        ADiv(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AMod(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        ALt(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AGt(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        ALe(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AGe(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AEq(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        ANe(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AAnd(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        AOr(a, b) => ae_has_nesting_install(a, ctr) || ae_has_nesting_install(b, ctr),
+        ALet(x, v, b) => ae_has_nesting_install(v, ctr) || ae_has_nesting_install(b, ctr),
+        AIf(c, t, el) => ae_has_nesting_install(c, ctr) || ae_has_nesting_install(t, ctr) || ae_has_nesting_install(el, ctr),
+        ACall(f, args, sp) => ae_list_nesting(args, 0, ctr),
+        ACtor(t, a, sp) => ae_list_nesting(a, 0, ctr),
+        AField(b, f) => ae_has_nesting_install(b, ctr),
+        ALam(p, b) => ae_has_nesting_install(b, ctr),
+        ATry(b, m, hb) => ae_has_nesting_install(b, ctr) || ae_has_nesting_install(hb, ctr),
+        AMatch(s, arms) => ae_has_nesting_install(s, ctr) || ae_arms_nesting(arms, 0, ctr),
+        _ => false
+    }
+}
+fn ae_list_nesting(args: Dyn, i: i64, ctr: Dyn) -> Bool {
+    if i < len(args) { if ae_has_nesting_install(get(args, i), ctr) { true } else { ae_list_nesting(args, i + 1, ctr) } } else { false }
+}
+fn ae_arms_nesting(arms: Dyn, i: i64, ctr: Dyn) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => if ae_has_nesting_install(b, ctr) { true } else { ae_arms_nesting(arms, i + 1, ctr) }
+        }
+    } else { false }
+}
 // `with c = H { body }` -> like `with`, but the body's LAST param is the capability `c`, passed
 // the prompt id `pi`; `c.op()` then performs instance-directed against that prompt (D3 fu 2).
 fn ll_with_cap(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
-    if ll_ms_ok(h, ops, body, ctr, scope) { ll_with_cap_ms(cname, h, ops, body, buf, ctr, scope) }   // 5.3c: directed driver
+    // the NESTING-mode skim (artex-jgnj): an all-tail directed handler whose CLAUSES
+    // perform against other instances (T3's higher-order class) must not take the replay
+    // driver — its choreography is unsound for clause-side parent performs: a nested
+    // clause consumes parent-trail decisions the body's replays never re-consume, so the
+    // build-time cursor baseline (ms_reset_parents) left later clauses replaying stale
+    // slots (the second nested op answered the first's; an after-region perform replayed
+    // slot 0; the closure-pull HVP shape ran past to a SIGSEGV). The interpreter runs
+    // this class on the tail fast path (no trail at all); routing it to the runtime
+    // engine makes the AOT artifact take the honest ADR-0085 dynamic-tier degrade —
+    // correct values, loud note — until a per-slot parent-cursor driver lands (the
+    // ADR-0082 punted rung, recorded on the bead). Handlers with perform-free clauses
+    // (every pre-T3 pinned shape) keep the driver lowering unchanged. Top level only:
+    // inside a driver body the runtime region fn would lose the outer frame.
+    if ll_ops_oneshot(h, ops, 0, ctr) && has(scope, "$ms") == false && (h_clauses_dperform(h, ops, 0, ctr) || ae_has_nesting_install(body, ctr)) {
+        ll_with_cap_runtime(cname, h, body, buf, ctr, scope)
+    } else if ll_ms_ok(h, ops, body, ctr, scope) { ll_with_cap_ms(cname, h, ops, body, buf, ctr, scope) }   // 5.3c: directed driver
     else { ll_with_cap_runtime(cname, h, body, buf, ctr, scope) }
 }
 fn ll_with_cap_runtime(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
