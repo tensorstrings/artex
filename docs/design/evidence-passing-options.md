@@ -493,3 +493,22 @@ F6 specialization machinery shipped; fixpoint exposure nil.
 fallback = driver (probe-mandated) — confirm; (3) the granularity divergence: pin as
 accepted vs unify per-op; (4) post-extent capability semantics (r23a's hidden question);
 (5) the T3 re-nativization stretch slice in/out of rung 1.
+
+## 8. DECIDED (2026-08-17, owner walkthrough — the §7 forks)
+
+1. **byaf: GATE-FIRST.** ms_arity_reason learns directed-drives-tail as its own small
+   slice (loud refusal of the silent-wrong shape), rung 1 then dissolves the refusal for
+   the evidence-passed class. Two clean pins, no silent answer change.
+2. **Escape fallback = the DRIVER.** Static resolution where provable; aliased/stored/
+   captured capabilities keep their (probe-confirmed correct) driver path. Refusal only
+   for the genuinely broken shapes (j8g4 fn-values, post-extent).
+3. **Granularity: UNIFY PER-OP.** Native learns per-op skimming inside mixed handlers —
+   the owner took tier coherence over lowering economy; rung 1 grows the per-op arm.
+4. **Post-extent capabilities: REGION-SCOPED NOW, ESCAPE AS A DESIGNED RUNG (option C).**
+   Post-extent perform = positioned defect on BOTH tiers (the interp's tail allowance is
+   declared a bug, fixed with r23a); first-class tail-capability objects named as a
+   future rung to be designed with the methods/dispatch work + a grade-carried escape
+   annotation — the factory pattern arrives designed, not inherited from an accident.
+
+ADR follows; the slice order: byaf gate slice → rung 1 (directed compile-away, per-op,
+driver fallback) → r23a + the post-extent defect.
