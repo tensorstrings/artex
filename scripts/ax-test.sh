@@ -128,6 +128,21 @@ if [[ $? -ne 0 ]] || ! grep -q 'error: interpreter: get on Str: no index semanti
 fi
 echo "==> ADR-0128: the get-on-Str death pinned LOUD on both tiers"
 
+# The interpreter-tier runtime perform-death EXITS NONZERO (ADR-0134 M1, artex-1x3e): a
+# directed perform on a Dyn-parameter receiver is check-lenient (the pinned gradual residue,
+# decision 1), runs on the dynamic tier, prints the loud death — and the PROCESS must fail.
+# Pre-M1 it printed `error:` and exited 0 (CI/shell-invisible failure).
+px_tmp="$(mktemp -d)"
+printf 'fn use_it(x: Dyn) -> i64 { x.norm(1) }\nfn main() -> i64 { use_it(7) }\n' > "$px_tmp/pdeath.ax"
+px_out=$( ulimit -v 8388608 2>/dev/null; timeout 300 "$root/scripts/ax" run "$px_tmp/pdeath.ax" 2>&1 )
+px_rc=$?
+rm -rf "$px_tmp"
+if [[ $px_rc -eq 0 ]] || ! grep -q 'error: interpreter: directed perform' <<<"$px_out"; then
+  echo "==> FAIL: the interp perform-death must print the loud error AND exit nonzero (artex-1x3e; got rc=$px_rc)"
+  fail=1
+fi
+echo "==> ADR-0134 M1: the interp perform-death exits nonzero (artex-1x3e)"
+
 # fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
 # FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
 # sweep blows memory; per-file subprocesses under a vmem cap + timeout keep any regression

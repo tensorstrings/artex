@@ -1101,15 +1101,36 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
 
 // scan a `structure` body (i just past '{'), extracting each `law NAME: EXPR` into
 // "@slaws:Sname" = [[lawname, equation-AE], ..] (the equation is an AEq the discharge splits at
-// check time). Non-law clauses (bare operation signatures) are skipped — an instance supplies the
-// op BODIES discharge inlines into the laws (artex-g57m, ADR-0072). Returns the index past '}'.
+// check time). Bare operation signatures (`combine(a, b)` — no types) are skipped exactly as
+// before — an instance supplies the op BODIES discharge inlines into the laws (artex-g57m,
+// ADR-0072). TYPED signature clauses (`combine(a: T, b: T) -> T` — ADR-0134 M1, the F3
+// surface) record into SPARSE "@sops:Sname" = [[opname, [ptype..], rettype], ..], with `T`
+// the implicit carrier variable and "" an unannotated slot (read as the carrier). No typed
+// clause ⇒ no key ⇒ every existing path is byte-identical (the e1 sparsity discipline).
+// Returns the index past '}'.
 fn scan_slaws(toks: Dyn, i: i64, n: i64, sname: Str, acc: Dyn, ftable: Dyn) -> i64 {
-    if i >= n || get(toks, i) == "punct:}" { let m = insert(ftable, concat("@slaws:", sname), acc)  i + 1 }
+    scan_slaws_go(toks, i, n, sname, acc, list(), ftable)
+}
+fn scan_slaws_go(toks: Dyn, i: i64, n: i64, sname: Str, acc: Dyn, ops: Dyn, ftable: Dyn) -> i64 {
+    if i >= n || get(toks, i) == "punct:}" {
+        let m = insert(ftable, concat("@slaws:", sname), acc)
+        let m2 = if len(ops) > 0 { insert(ftable, concat("@sops:", sname), ops) } else { ftable }
+        i + 1
+    }
     else if get(toks, i) == "id:law" {
         match parse_expr(toks, i + 3, n) {   // i+1: law NAME, i+2: ':', i+3: the equation EXPR
-            AR(eq, k) => scan_slaws(toks, k, n, sname, push(acc, push(push(list(), name_of(get(toks, i + 1))), eq)), ftable)
+            AR(eq, k) => scan_slaws_go(toks, k, n, sname, push(acc, push(push(list(), name_of(get(toks, i + 1))), eq)), ops, ftable)
         }
-    } else { scan_slaws(toks, i + 1, n, sname, acc, ftable) }
+    }
+    else if is_id_tok(get(toks, i)) && i + 1 < n && get(toks, i + 1) == "punct:(" {
+        // an op signature clause: read it through the real type reader; TYPED ⇒ recorded.
+        match scan_sig(toks, i + 2, n, list(), 0) {
+            ET(sig, j) =>
+            if len(sig) > 0 { scan_slaws_go(toks, j, n, sname, acc, push(ops, push(push(push(list(), name_of(get(toks, i))), get(sig, 0)), get(sig, 1))), ftable) }
+            else { scan_slaws_go(toks, j, n, sname, acc, ops, ftable) }
+        }
+    }
+    else { scan_slaws_go(toks, i + 1, n, sname, acc, ops, ftable) }
 }
 
 // scan an `instance` body (i just past '{'), extracting each `op(params) = EXPR` into
@@ -1300,6 +1321,26 @@ fn scan_handler(toks: Dyn, i: i64, n: i64, hname: Str, ftable: Dyn) -> i64 {
             }
         }
     }
+}
+
+// read one structure op SIGNATURE from just past its '(' (ADR-0134 M1): params `a` (bare,
+// ptype "") or `a: T` (the real type reader — `T` is the carrier variable by convention),
+// then an optional `-> R`. Yields ET([ptypes, ret], j) when the clause is TYPED (any `:`
+// annotation or a `->`), ET([], j) when wholly bare — the caller records only typed
+// clauses, keeping "@sops:" sparse and the bare-signature corpus byte-identical.
+fn scan_sig(toks: Dyn, i: i64, n: i64, ptypes: Dyn, typed: i64) -> Et {
+    if i < n && get(toks, i) == "punct:)" {
+        if i + 2 < n && get(toks, i + 1) == "punct:-" && get(toks, i + 2) == "punct:>" {
+            ET(push(push(list(), ptypes), type_name_at(toks, i + 3, n)), skip_type(toks, i + 3, n, 0))
+        }
+        else if typed == 1 { ET(push(push(list(), ptypes), ""), i + 1) }
+        else { ET(list(), i + 1) }
+    }
+    else if i + 1 < n && is_id_tok(get(toks, i)) && get(toks, i + 1) == "punct::" {
+        scan_sig(toks, skip_comma(toks, skip_type(toks, i + 2, n, 0), n), n, push(ptypes, type_name_at(toks, i + 2, n)), 1)
+    }
+    else if i < n && is_id_tok(get(toks, i)) { scan_sig(toks, skip_comma(toks, i + 1, n), n, push(ptypes, ""), typed) }
+    else { ET(list(), i + 1) }   // not a signature shape: skip a token, stay unrecorded
 }
 
 // clause binder names until ')'.
@@ -3467,6 +3508,23 @@ fn ldg_walk(toks: Dyn, i: i64, n: i64, inst: i64) -> Str {
     }
 }
 pub fn ldefect_gate(toks: Dyn) -> Str { ldg_walk(toks, 0, len(toks), 0) }
+
+// ─── the applied-carrier GATE (ADR-0134 M1, artex-4fuz): positioned instance-head refusal ──
+// `instance S[Pair[i64]]` used to read ONE bare token as the carrier and silently register
+// "@instance:S:Pair" — head-truncation, with contradictory applied instances last-wins
+// overwriting each other (wrong law-discharge identity today, wrong dispatch identity the
+// moment resolution keys on it). An applied carrier spelling is refused HERE, positioned at
+// the carrier token, until real applied-carrier keys land via the canonical ty_render text
+// (the named follow-on). A bare carrier (`instance S[i64]`) is untouched. Run by tc_ok/
+// tc_err with dim_gate/ldefect_gate, before any def check.
+fn icg_walk(toks: Dyn, i: i64, n: i64) -> Str {
+    if i >= n { "" }
+    else if get(toks, i) == "id:instance" && i + 4 < n && get(toks, i + 2) == "punct:[" && is_id_tok(get(toks, i + 3)) && get(toks, i + 4) == "punct:[" {
+        "@pos:${int_to_str(i + 3)}:in instance `${name_of(get(toks, i + 1))}`: the carrier `${name_of(get(toks, i + 3))}[..]` is APPLIED — an instance carrier is a bare type name at this rung (the applied spelling silently head-truncated to `${name_of(get(toks, i + 3))}`, and colliding applied instances overwrote each other last-wins; artex-4fuz). Applied-carrier instance keys via the canonical rendered type text are the named follow-on (ADR-0134)"
+    }
+    else { icg_walk(toks, i + 1, n) }
+}
+pub fn instcarrier_gate(toks: Dyn) -> Str { icg_walk(toks, 0, len(toks)) }
 
 // the param's grade as the ENCODED INTERVAL [lo, hi] (ω = -1) — [] when ungraded (slot 6's
 // value shape since ADR-0127 L2; grade.ax reads intervals, never keyword strings).
