@@ -14,11 +14,17 @@
      were walked 1-by-1 with the owner on 2026-08-17; the decisions are the brief's §8.
      Design ACCEPTED. -->
 ---
-status: accepted 2026-08-17 — NOT YET IMPLEMENTED; slice order E0 (the byaf gate) →
-  E1 (the directed compile-away) → E2 (r23a + the post-extent defect + 2bz7). Cross-campaign
-  sequencing per the two 2026-08-17 walkthroughs: the byaf gate slice and ADR-0134's s6rm
-  slice are the prerequisite pair; evidence-passing rung 1 lands before the methods rung.
-  Beads: artex-udct (the rung), artex-byaf (E0), artex-r23a + artex-2bz7 (E2).
+status: accepted; IMPLEMENTED 2026-08-17 — E0 (bf8ef8a): the byaf gate, directed-drives-tail
+  loud; E1 (8656599): the directed compile-away — shared eligibility floor in ast.ax read by
+  native gate + interp fast path + AX0029 (drift-proof), per-op granularity delivered
+  without frame surgery, byaf dissolved to full-arity acceptance and CLOSED; HEADLINE: the
+  directed n=16384 chain dropped 1.77s/1.07GB → 0.00s/4MB, T1 IR carries zero ax_ms_*
+  calls; E2: region-scoped capabilities — the r23a emission skip narrowed + entry-define
+  guard (named errors, never raw clang), the post-extent defect both tiers, provable-escape
+  + static-handler-name check refusals with teaching text naming the capability-object
+  rung; r23a + 2bz7 CLOSED. Campaign complete. Named residue: mixed+cross-fn count
+  convergence (interp delta), frame-id-reuse/stale-closure edges (the capability rung's
+  problem), compile-memory headroom (artex-1fn5).
 ---
 
 # Evidence-passing lowering rung 1: directed one-shot installs compile to direct clause calls
