@@ -1,0 +1,108 @@
+<!-- fable-5 · 2026-08-17 · context: bead artex-vrdb (the effect-regions-over-f32-buffers
+     cliff), the DL-framework beeline's first move (2026-08-17 handoff) — gates T6 (tensor
+     AD) and 3pai S5 (native statevector sim), and tizg's effect-spelled error surface.
+     Produced by the options brief docs/design/effect-buffer-floor-options.md (probes
+     /tmp/vrdb-probes p0–p5 at fe74339) and one adversarial probe critic (/tmp/vrdb-critic
+     c1–c6; §6 of the brief is the fold): every anchor CONFIRMED; two LIVE bugs found on
+     the cross-fn abort path (artex-lxdr: last-abort-wins tier divergence, native
+     nontermination past an abort — probes c1/c1b); R2a confirmed sound (dead-block
+     emission); R1 confirmed feasible (float = AVData("F64",[handle]) riding the native
+     boxed cell; malloc'd pointers GC-safe by the registry-skip precedent); the directed
+     spelling confirmed native over buffers (c4/c4b) with the NESTING re-closure caveat
+     (c5). The brief's five forks were walked with the owner 2026-08-17 and signed in its
+     §8; F3's original drawn-not-crossed posture was REJECTED by the owner ("not deferring
+     stuff") and revised to spec-plus-mechanism-now. Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-17
+bead: artex-vrdb (carrier); artex-lxdr (V3's bug); artex-afvm (V2 absorbs)
+---
+
+# ADR-0135 — Effect regions over the buffer floor: the three cliffs, birth-locality, and the degrade ladder's honesty
+
+## Context
+
+The numerics floor (raw f32 buffers, ADR-0050/0051) and the effect system are mutually
+exclusive today: an effect region whose dynamic extent touches
+`mem_alloc`/`load_f32`/`store_f32` falls off the native tier into an interpreter that
+does not implement the intrinsics — loud per-call `unknown fn` errors, `AVInt(0)` per
+call (eval.ax:1031), and a **plausible-wrong clean process exit** (probe p3: `try` over
+`vdot` exits 0; the true answer is 32). ADR-0133 already closed the largest face
+unnoticed: tail-resumptive `with` (ambient AND directed, cross-fn capability passing
+included) compiles fully away over buffers (probes p1/c4/c4b — correct answers, zero
+surviving `ax_eff`). There is NO native `ax_eff` runtime (link probe: undefined symbols;
+the "runtime prompt" IR is a demotion marker) — so what remains is exactly: widen the
+compile-away gates soundly, and make the degrade tier honest. Three distinct cliffs:
+
+- **C1 abort**: `try_lexical_ok` admits only effect-op calls (llvm.ax:2819); the
+  cross-fn path runs the POST-ABORT REMAINDER with a placeholder (llvm.ax:2013-2019
+  store-and-return; single flag check at region end 2886-2889) — which is not only the
+  blocker for intrinsic acceptance but two live bugs TODAY on intrinsic-free code
+  (artex-lxdr): a second perform overwrites the abort cell (native 22 vs interp 11),
+  and a nonterminating remainder hangs natively where the interpreter answers.
+- **C2 replay**: the ms driver re-executes bodies; stores through pre-existing pointers
+  double-apply — the rejection was partly load-bearing.
+- **C3 degrade**: no interpreter buffer floor; unknown-fn never sets `@rtdeath`, so the
+  ladder lies at the exit-code level.
+
+## Decision (the five signed forks, brief §8)
+
+1. **The degrade tier becomes honest and the floor exists (V1).** `eval_builtin` learns
+   the measured family — `mem_alloc`, `load_f32`, `store_f32` as native passthrough
+   (`mkf`/`fbox` bridge the AVData("F64") model), `isfix`/`tag`/`untag` as AV-tag
+   dispatch (a passthrough would answer about the unwrapped word). Unknown-fn sets
+   `@rtdeath` (eval.ax:1030 → the ADR-0134 M1 hard-exit plumbing): anything outside
+   the floor dies at exit 1 instead of returning garbage as a clean exit.
+2. **The abort cliff falls in two slices (V2, V3).** V2: `try_lexical_ok` admits
+   mem-intrinsic and `ms_builtin_pure` calls (arg-position aborts land trailing code in
+   the perform's dead block — critic-confirmed sound), and restores the leaked handler
+   binder (artex-afvm). V3: the REMAINDER-KILL — after each `$ab`-threaded call, check
+   the abort flag and `br` to the region exit — fixing artex-lxdr's two bugs, THEN
+   cross-fn intrinsic acceptance rides free (post-abort nothing executes). Pins: c1,
+   c1b, store-after-fail.
+3. **Replay semantics + birth-locality are SPEC (V5 is the mechanism).** The language's
+   driven regions have REPLAY semantics — a body may re-execute per resume; there is no
+   continuation-capture tier and none is planned. Under replay, mutation is licensed by
+   BIRTH-LOCALITY: a store is replay-transparent iff its target buffer was born in the
+   current replay extent; escape-via-return of a region-born buffer is harmless (fresh
+   cell per replay — the fresh-allocating-builtin precedent, llvm.ax:2069-2070); a
+   store through a pre-existing pointer (param, capture, outer read) is never silently
+   run by any tier. V5 ships the v1 mechanism: the per-fn FRESH-STORE analysis in
+   `ms_drivable` — loads and `mem_alloc` unconditional; a store licensed iff its
+   pointer arg is a local transitively bound to a birth (`mem_alloc` or a
+   fresh-writing call) within the walked body; everything else → the (now honest)
+   interpreter tier. The capability-object rung's grade-carried escape annotation
+   later upgrades the syntactic under-approximation to a typed fact and opens in-place
+   variants under lin ownership — an upgrade path, not a prerequisite. Recorded
+   aligning fact: std/vec v1's "fresh buffer, never mutate inputs" discipline IS the
+   fresh-store condition; the whole surface qualifies.
+4. **std/vec's error surface migrates (V4): contract→effect, nan stays.** Contract
+   violations (`vget`/`vzip`/`vmin`/`vmax` class) become `performs vec_fail`
+   (ADR-0091 declared-Failure posture) — natively, via V3. IEEE-nan results remain
+   nan: poison-where-IEEE-says-poison is the float model, not an error. The vec.ax
+   header's recorded S1 finding ("the effect-spelled error is UNUSABLE") is reversed
+   and the header rewritten.
+5. **Ladder V1→V2→V3→V4→V5** (V4 before V5 — it needs only V3; banks the tizg
+   handshake early). Stop-per-slice dispatch, one gate-holder, pathspec-scoped
+   coordinator commits, gate + re-bless per slice.
+
+## Consequences
+
+- The degrade ladder stops lying: demoted numerics run slow-but-CORRECT; everything
+  outside the floor dies named at exit 1. (ADR-0085's doctrine, made true again.)
+- tizg's error-surface blocker dies at V3/V4; 3pai S5's gate is open NOW for
+  top-level/evidence-passed shapes and fully open post-V5 (the c5 nesting re-closure
+  is repaired automatically when `ms_nested_ok`'s `ms_drivable` widens — no slice).
+- T6 stands on the birth-locality spec with the mechanism already present; its design
+  session decides granularity, not soundness.
+- NOT done here: native `ax_eff` runtime (compile-away remains the strategy);
+  in-place buffer ops (grade-carried ownership, the capability-object rung); effect
+  placement semantics (`with GPU {}` — L3).
+
+## Execution ledger
+
+- V1 (interpreter floor + @rtdeath honesty): —
+- V2 (lexical widening + binder restore): —
+- V3 (remainder-kill + cross-fn acceptance; artex-lxdr): —
+- V4 (std/vec contract→effect migration): —
+- V5 (fresh-store analysis; birth-locality mechanism): —
