@@ -13,7 +13,15 @@
      §8; F3's original drawn-not-crossed posture was REJECTED by the owner ("not deferring
      stuff") and revised to spec-plus-mechanism-now. Design ACCEPTED. -->
 ---
-status: accepted
+status: accepted; IMPLEMENTED 2026-08-18, V1–V5 all landed — V1 (0acb386) interpreter
+  floor + exit-honest ladder; V2 (6f04f2e) lexical widening + afvm closed; V3 (1e845a9)
+  remainder-kill + ab_drivable, lxdr closed, try-over-vdot NATIVE; V4 (f7b4aea) std/vec
+  contract→effect, S1 reversed, AX0007 narrowed on 0vlh; V5 (28932bb) fresh-store
+  analysis, replay differential tier-exact, std/vec driver-native. Suite 63/63 in the
+  carrier unit, fixpoint byte-for-byte throughout. Follow-ups filed: artex-hkga (interp
+  driver lacks the born check — the "never silently run by ANY tier" sentence holds
+  native-only until then), artex-5ccu (undriven mult-0 in driver regions: native garbage
+  clean-exit, the 17n0 with-region hole, P2).
 date: 2026-08-17
 bead: artex-vrdb (carrier); artex-lxdr (V3's bug); artex-afvm (V2 absorbs)
 ---
@@ -135,4 +143,16 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
   the wall is only selector-imported perform spellings. std_vec_tests migrated
   (10/10), the one nan-path pin (vsqrt) unchanged, no non-vec pin shifted; no
   selfhost source touched, fixpoint no-op.
-- V5 (fresh-store analysis; birth-locality mechanism): —
+- V5 (fresh-store analysis; birth-locality mechanism): 28932bb — born-set threading in
+  the strict msw walk (fr_pure_mem/fr_birth/fr_fresh/fr_returning); p5 NATIVE 8; gr[2]
+  replay differential tier-exact 16/16; store-through-param and RMW-outer both still
+  demote (the line holds where it must); real std::vec under a non-tail driver NATIVE
+  (the aligning fact cashed — the tizg/T6 handshake); sanctioned c5g flip. DEVIATION
+  LEDGER (acceptance-forced, ADR-grounded): the birth/mutator sets extended beyond the
+  mem family — list/dict are births, push/insert are born-target mutators (the
+  fresh-allocating precedent's own argument), and $loop$ hoisted helpers inherit
+  born-ness positionally (they ARE the source body; ordinary fns stay born-empty).
+  STAY-REJECTED line as dispatched: mem_realloc/mem_free/memcopy/hashslot/call3/call6/
+  sys_*. Two pre-existing findings beaded: artex-hkga (interp replay double-applies
+  outer stores silently — r3 measured 33 both tiers), artex-5ccu (undriven mult-0 in a
+  driver region: native garbage, clean exit, pre-V5-verified).
