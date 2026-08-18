@@ -368,6 +368,38 @@ fn eval_float(f: Str, argv: Dyn) -> AV {
     else { mkf(itof(as_i(get(argv, 0)))) }   // itof: i64 -> float
 }
 
+// ─── the interpreter buffer floor (ADR-0135 V1, artex-vrdb) ──────────────────────────────────────
+// The measured mem-intrinsic family for DEMOTED numerics: an effect region over f32 buffers that
+// falls off the native tier lands on this tier, and before this floor every intrinsic call was an
+// unknown-fn 0 — plausible-wrong answers under a clean exit (a `try` over vdot exited 0; the true
+// answer is 32). Inside eval.ax the intrinsics are ordinary native calls (this file is compiled
+// into axc), so mem_alloc/load_f32/store_f32 are native PASSTHROUGH: the malloc'd pointer rides an
+// AVInt payload slot unchanged and is GC-safe (ax_gc_mark_val skips unregistered pointers — the
+// F64-handle precedent above); load_f32 answers the native BOXED f64 cell, wrapped by mkf as the
+// interpreter float; store_f32 unboxes its value arg via fbox. isfix/tag/untag are AV-TAG
+// dispatch, NOT passthrough (a passthrough would answer about eval.ax's own machine word, not the
+// interpreted value): isfix answers the fixnum-class question at the AV level (an AVInt is the
+// fixnum; everything else is heap — exactly what the `as Vec` pack kernel branches on); tag/untag
+// mirror the native intrinsics at the VALUE level (tag(n) = 2n+1; untag(n) = n asr 1), spelled as
+// the native ops composed on the tagged word so the tiers cannot drift. DELIBERATELY a SEPARATE
+// predicate from is_builtin: llvm.ax's ms_builtin_pure allowlists replay-safe builtins off
+// is_builtin, and a store must NOT become native-driver-replay-safe here — that line is drawn at
+// V5 (birth-locality's fresh-store analysis), not this slice. Everything outside this family
+// still dies at the unknown-fn arm — now exit-honest via "@rtdeath".
+fn is_mem_builtin(f: Str) -> Bool {
+    f == "mem_alloc" || f == "load_f32" || f == "store_f32" || f == "isfix" || f == "tag" || f == "untag"
+}
+fn eval_mem(f: Str, argv: Dyn) -> AV {
+    if f == "mem_alloc" { AVInt(mem_alloc(as_i(get(argv, 0)))) }
+    else if f == "load_f32" { mkf(load_f32(as_i(get(argv, 0)), as_i(get(argv, 1)))) }
+    else if f == "store_f32" { AVInt(store_f32(as_i(get(argv, 0)), as_i(get(argv, 1)), fbox(get(argv, 2)))) }
+    else if f == "isfix" {
+        match get(argv, 0) { AVInt(n) => AVInt(1), AVData(t, fs) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) }
+    }
+    else if f == "tag" { AVInt(tag(as_i(get(argv, 0)))) }                     // value-level: 2n+1
+    else { AVInt(tag(untag(untag(as_i(get(argv, 0)))))) }                     // untag, value-level: n asr 1
+}
+
 // ─── float -> string (artex-pqpl): the interpreter mirror of rt.ax::ax_fstr ──────────────────────
 // One algorithm on two tiers, so `print(1.5)`, av_show, and the REPL render identically compiled
 // and interpreted. CONTRACT (both copies, keep in sync): deterministic; up to 17 significant
@@ -976,12 +1008,14 @@ fn eval_tce(f: Str, params: Dyn, body0: AE, e: AE, env: Dyn, ftable: Dyn) -> AV 
     }
 }
 // is the call `g` (in fn `f`'s tail) a plain user self-call? Mirrors eval_call's dispatch
-// order as nested ifs (a resume, local closure, builtin, io op, or effect op is NOT ours).
+// order as nested ifs (a resume, local closure, builtin, mem builtin, io op, or effect op is
+// NOT ours).
 fn tce_selfcall(f: Str, g: Str, env: Dyn, ftable: Dyn) -> Bool {
     if streq(g, f) == 0 { false }
     else if streq(g, "resume") > 0 { false }
     else if is_local_closure(env, g) { false }
     else if is_builtin(g) { false }
+    else if is_mem_builtin(g) { false }
     else if is_io(g) { false }
     else if has(ftable, concat("@op:", g)) { false }
     else { has(ftable, g) }
@@ -1016,6 +1050,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
         if is_signal(ab) { ab }
         else if is_local_closure(env, f) { apply_local(get(env, f), argv, ftable) }   // a local closure
         else if is_builtin(f) { eval_builtin(f, argv) }
+        else if is_mem_builtin(f) { eval_mem(f, argv) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
         else if is_io(f) { eval_io(f, argv) }
         else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
         else if has(ftable, f) {
@@ -1028,6 +1063,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
             // `tag()` reaching the interpreter from jit.ax was the third hit). Name it and yield 0:
             // the caller's checks fail loudly with the message on record instead of the process dying.
             print("error: interpreter: unknown fn `${f}` (not a builtin, io op, effect op, or unit fn)")
+            let dd = insert(ftable, "@rtdeath", 1)   // ADR-0135 V1: the degrade ladder is exit-honest — outside the floor the PROCESS dies at 1, never a garbage clean exit
             AVInt(0)
         }
     }
