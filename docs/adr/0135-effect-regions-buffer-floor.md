@@ -125,5 +125,14 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
   bead's headline reversed. artex-lxdr CLOSED. Five pins (58/58); fixpoint, re-blessed.
   Note: V1's p6 honesty probe now runs native (its load64/store64 shape was consumed
   by the widening) — the honesty pin itself rides run_program_exit, unaffected.
-- V4 (std/vec contract→effect migration): —
+- V4 (std/vec contract→effect migration): f7b4aea — VecFail (ghost, codes 1-4) declared
+  in the library; vfill/vget/vmin/vmax/vzip contract paths → performs vec_fail (vzip's
+  row mixed `vec_fail, E`); vsqrt nan kept; vnanvec dead+deleted. Headline: importing
+  unit's try{vget(v,9)}handle VecFail NATIVE exit 255 zero ax_eff — the S1 finding
+  reversed end-to-end; unhandled = named artex-17n0 error. STEP-0 FINDING (recorded on
+  artex-0vlh): the AX0007 pub-effect wall does NOT fire for handle-position effect
+  names — ops/effects resolve over the assembled unit (dep_modules_of flat ftable);
+  the wall is only selector-imported perform spellings. std_vec_tests migrated
+  (10/10), the one nan-path pin (vsqrt) unchanged, no non-vec pin shifted; no
+  selfhost source touched, fixpoint no-op.
 - V5 (fresh-store analysis; birth-locality mechanism): —
