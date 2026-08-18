@@ -16,27 +16,36 @@
 // and that trust. The buffer ops (`mem_alloc`/`load_f32`/`store_f32`) are NATIVE-ONLY
 // (ADR-0050/0051): std/vec does not run at the interpreter tier.
 //
-// LENGTH DISCIPLINE & ERRORS (ADR-0129 N3): the five core kernels (`vdot`, `vaxpy`,
-// `vscale`, `vsum`, `vnorm2` — plus `vshow`) are N-TYPED over `Vec[f32, N]` (the raw typed
-// buffer; the wrapper dissolved there): same-N is a CHECK-TIME fact — a mismatched call is
-// a positioned check error naming N — so their runtime length checks are gone. The
-// remaining wrapper ops (`vzip`, `vget`, `vmin`, `vmax`, ..) keep the runtime posture: a
-// mismatch prints a LOUD `std/vec: <op>: ...` line and returns an IEEE-nan POISON (a nan
-// scalar, or a nan-filled vec of the subject's length) that propagates through all further
-// float arithmetic. Same posture for `vsqrt` of a negative (nan is libm's answer).
+// LENGTH DISCIPLINE & ERRORS (ADR-0129 N3; ADR-0135 V4): the five core kernels (`vdot`,
+// `vaxpy`, `vscale`, `vsum`, `vnorm2` — plus `vshow`) are N-TYPED over `Vec[f32, N]` (the
+// raw typed buffer; the wrapper dissolved there): same-N is a CHECK-TIME fact — a
+// mismatched call is a positioned check error naming N — so their runtime length checks
+// are gone. The remaining wrapper ops (`vzip`, `vget`, `vmin`, `vmax`, `vfill`) spell a
+// CONTRACT violation as the declared effect (`performs vec_fail`, the ADR-0091
+// declared-Failure posture): a bad index, a length mismatch, an empty subject, or a
+// negative length performs `vec_fail(code)` (the code table sits on the effect below) —
+// handle it with `try { .. } handle VecFail(e) => ..`, which compiles away NATIVE over
+// the buffer floor (ADR-0135 V3); unhandled, the program dies NAMED (the artex-17n0
+// no-native-form error). IEEE-nan stays exactly where IEEE defines it: `vsqrt` of a
+// negative is nan (the float model's answer, not an error) — the loud warn + nan
+// posture remains on that path only.
 //
-// RECORDED FINDING (S1 → S2 design input): the effect-spelled error (`performs vec_fail`,
-// the ADR-0091 declared-Failure posture) is UNUSABLE over this module today, measured
-// both ways: (1) an unhandled declared op keeps every transitive caller off the native
-// tier (the ADR-0088 purity gate emits no native body), and (2) a `try { .. } handle`
-// over any vec op cannot compile away — the abort/driver gate (llvm.ax ms_drivable)
-// conservatively rejects bodies that call the mem intrinsics, `print`, or `push` — so the
-// region lowers to the runtime effect prompt, whose IR demotes the whole unit to the
-// interpreter tier... where this module's native-only floor does not exist. Until the
-// abort path learns the mem intrinsics (or the interpreter learns f32 buffers), std/vec
-// signals errors out-of-band (print) + in-band (nan). The same cliff means an EFFECTFUL
-// lambda through `vmap`/`vzip` (row-polymorphic below, and it typechecks) demotes its
-// unit the same way — usable only when a handler-free native lowering for it exists.
+// THE S1 FINDING, REVERSED (ADR-0135; this block once read "the effect-spelled error is
+// UNUSABLE over this module"): the original measurement stood on two cliffs — the
+// abort/driver gates rejected the mem intrinsics, and the demoted interpreter had no
+// buffer floor. Both fell in ADR-0135: V1 gave the interpreter the intrinsic floor
+// (demoted shapes run slow-but-correct; anything outside the floor exit-poisons), V3
+// killed the abort remainder (artex-lxdr) and admitted the intrinsics into the cross-fn
+// abort gate (`ab_drivable`), so `try { vget(..) } handle VecFail(..)` compiles away to
+// native code — measured at V4: zero surviving `ax_eff` in an importing unit's IR.
+// Resolution note (probed at V4): the library-declared effect works from importing
+// units because effect/op names resolve over the ASSEMBLED unit (flat deps-first
+// concatenation), not through the pub/selector visibility layer — a consumer names
+// `VecFail` only in handle position, never as an import (the artex-0vlh pub-effect
+// surface stays open for selector-imported op spellings). The remaining cliff: a try
+// nested INSIDE a driver body (replay — V5's birth-locality line) still demotes, so an
+// EFFECTFUL lambda through `vmap`/`vzip` demotes its unit — usable, correct on the V1
+// floor.
 //
 // FLOAT MODEL & COSTS (measured, ADR-0051/0052): storage is f32; every SCALAR is the
 // boxed f64 float (`load_f32` widens f32→f64 and boxes; `store_f32` unboxes and narrows
@@ -58,6 +67,16 @@
 // v-prefix sidesteps both. `vaxpy(alpha, x, y)` keeps the BLAS argument order (result =
 // alpha*x + y); pipe it with the hole: `x -> vaxpy(2.0, _, y)`.
 
+// ─── the error surface (ADR-0135 V4; ADR-0091 declared-Failure) ──────────────────────────
+
+/// the contract-violation effect: `ghost` (mult-0) — a violation never resumes; the
+/// region aborts to the handler. The code table (one code per contract class):
+///   1 = vget:  index out of bounds
+///   2 = vzip:  length mismatch
+///   3 = vmin/vmax: empty vec
+///   4 = vfill: negative length
+effect VecFail { ghost vec_fail(code: i64) }
+
 // ─── internals ───────────────────────────────────────────────────────────────────────────
 
 // the wrapper pair [n, buf].
@@ -76,23 +95,16 @@ pub fn vbuf(v: Dyn) -> Dyn {
     get(v, 1)
 }
 
-/// the IEEE nan poison every std/vec error path returns (see the header) — nan compares
+/// the IEEE nan poison of the one remaining nan path (`vsqrt` of a negative — see the
+/// header; contract violations perform `vec_fail` instead, ADR-0135 V4) — nan compares
 /// unordered (`flt`/`fle`/`feq` all false against anything) and propagates through
 /// `fadd`/`fmul`/..; `fstr` renders it "nan".
 pub fn vnan() -> f32 {
     fdiv(0.0, 0.0)
 }
 
-// a nan-filled vec of length n — the poison result of a vec-valued error path.
-fn vnanvec(n: i64) -> Dyn {
-    let buf = vnewbuf(n)
-    for i in 0..n {
-        store_f32(buf, i * 4, vnan())
-    }
-    vmk(n, buf)
-}
-
-// the loud line every error path prints before poisoning.
+// the loud line the vsqrt nan path prints before poisoning (the contract paths perform
+// `vec_fail` and print nothing — the handler decides).
 fn vwarn(msg: Str) -> i64 {
     print(concat("std/vec: ", msg))
 }
@@ -118,11 +130,10 @@ pub fn vints(xs: Dyn) -> Dyn {
     vmk(n, buf)
 }
 
-/// a vec of `n` copies of `x`. A negative `n` is a loud error (the empty vec results).
-pub fn vfill(n: i64, x: f32) -> Dyn {
+/// a vec of `n` copies of `x`. A negative `n` is a contract violation — `vec_fail(4)`.
+pub fn vfill(n: i64, x: f32) -> Dyn performs vec_fail {
     if n < 0 {
-        let w = vwarn(concat("vfill: negative length ", int_to_str(n)))
-        vmk(0, vnewbuf(0))
+        vec_fail(4)
     } else {
         let buf = vnewbuf(n)
         for i in 0..n {
@@ -140,11 +151,11 @@ pub fn vlen(v: Dyn) -> i64 {
 }
 
 /// the element at `i` (a boxed f64 scalar, widened from the f32 cell). Out of bounds is
-/// a loud error (nan) — the runtime mirror of ADR-0051's check-time literal bounds.
-pub fn vget(v: Dyn, i: i64) -> f32 {
+/// a contract violation — `vec_fail(1)`, the runtime mirror of ADR-0051's check-time
+/// literal bounds.
+pub fn vget(v: Dyn, i: i64) -> f32 performs vec_fail {
     if i < 0 || i >= vlen(v) {
-        let w = vwarn(concat("vget: index ", concat(int_to_str(i), concat(" out of bounds for length ", int_to_str(vlen(v))))))
-        vnan()
+        vec_fail(1)
     } else {
         load_f32(vbuf(v), i * 4)
     }
@@ -184,11 +195,10 @@ pub fn vmap[E](a: Dyn, f: (Dyn) -> Dyn performs E) -> Dyn performs E {
 }
 
 /// a fresh vec of `f(a[i], b[i])` — the explicit two-subject combinator. Same-N is
-/// runtime-enforced (a nan vec of `a`'s length on mismatch); row-polymorphic like `vmap`.
-pub fn vzip[E](a: Dyn, b: Dyn, f: (Dyn, Dyn) -> Dyn performs E) -> Dyn performs E {
+/// runtime-enforced (a mismatch is `vec_fail(2)`); row-polymorphic like `vmap`.
+pub fn vzip[E](a: Dyn, b: Dyn, f: (Dyn, Dyn) -> Dyn performs E) -> Dyn performs vec_fail, E {
     if vlen(a) != vlen(b) {
-        let w = vwarn(concat("vzip: length mismatch (", concat(int_to_str(vlen(a)), concat(" vs ", concat(int_to_str(vlen(b)), ")")))))
-        vnanvec(vlen(a))
+        vec_fail(2)
     } else {
         let n = vlen(a)
         let buf = vnewbuf(n)
@@ -256,11 +266,10 @@ pub fn vshow[N](a: Vec[f32, N]) -> Str {
     concat(out, "]")
 }
 
-/// the smallest element of `a`; the empty vec is a loud error (nan).
-pub fn vmin(a: Dyn) -> f32 {
+/// the smallest element of `a`; the empty vec is a contract violation — `vec_fail(3)`.
+pub fn vmin(a: Dyn) -> f32 performs vec_fail {
     if vlen(a) == 0 {
-        let w = vwarn("vmin: empty vec")
-        vnan()
+        vec_fail(3)
     } else {
         var m := load_f32(vbuf(a), 0)
         for i in 1..vlen(a) {
@@ -271,11 +280,10 @@ pub fn vmin(a: Dyn) -> f32 {
     }
 }
 
-/// the largest element of `a`; the empty vec is a loud error (nan).
-pub fn vmax(a: Dyn) -> f32 {
+/// the largest element of `a`; the empty vec is a contract violation — `vec_fail(3)`.
+pub fn vmax(a: Dyn) -> f32 performs vec_fail {
     if vlen(a) == 0 {
-        let w = vwarn("vmax: empty vec")
-        vnan()
+        vec_fail(3)
     } else {
         var m := load_f32(vbuf(a), 0)
         for i in 1..vlen(a) {
