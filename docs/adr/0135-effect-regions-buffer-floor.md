@@ -108,7 +108,14 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
   effectfloor_tests (50/50); fixpoint held, seed re-blessed. DEVIATION LEDGER: the
   brief's p5 "true answer 9" was an arithmetic slip — the tier-coherent answer is 8
   (verified differentially, intrinsic-free analogue equal on both engines); 8 pinned.
-- V2 (lexical widening + binder restore): —
+- V2 (lexical widening + binder restore): 6f04f2e — try_lexical_ok's ACall arm admits
+  is_mem_intrinsic + ms_builtin_pure (args lexically ok); user fns/ALam stay rejected
+  (V3's line). p4 demote→native (exit 255, zero ax_eff); arg-position-abort store shape
+  tier-agree (97/4); artex-afvm CLOSED via dict_copy-scoped handler emission (leak probe
+  96 vs leaked 181). Three pins (53/53); fixpoint held, seed re-blessed. NOTE for later:
+  the unit's native pins are IR-property pins (compile_ll ax_eff scan) + run_program
+  value pins — the unit itself rides the fallback tier; native-exit pinning machinery
+  would live in ax-test.sh's example-exit sweep if ever needed.
 - V3 (remainder-kill + cross-fn acceptance; artex-lxdr): —
 - V4 (std/vec contract→effect migration): —
 - V5 (fresh-store analysis; birth-locality mechanism): —
