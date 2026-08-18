@@ -101,7 +101,13 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
 
 ## Execution ledger
 
-- V1 (interpreter floor + @rtdeath honesty): —
+- V1 (interpreter floor + @rtdeath honesty): 0acb386 — is_mem_builtin/eval_mem (floor
+  family as native passthrough + AV-tag dispatch, kept OUT of is_builtin: the
+  ms_builtin_pure replay allowlist stays V5's line); @rtdeath at unknown-fn; demoted
+  probes p2/p3/p4 flip to true answers (255/32/255), unknown-fn exits 1; six pins in
+  effectfloor_tests (50/50); fixpoint held, seed re-blessed. DEVIATION LEDGER: the
+  brief's p5 "true answer 9" was an arithmetic slip — the tier-coherent answer is 8
+  (verified differentially, intrinsic-free analogue equal on both engines); 8 pinned.
 - V2 (lexical widening + binder restore): —
 - V3 (remainder-kill + cross-fn acceptance; artex-lxdr): —
 - V4 (std/vec contract→effect migration): —

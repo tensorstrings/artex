@@ -66,7 +66,7 @@ effect-region *placement* semantics (`with GPU {}` — the L3 design, not this b
 | p2 | `try`/abort, cross-fn body over intrinsics | demote; loud unknown-fn × 4; exit 255 (coincidentally right — the garbage was discarded by the abort path) | broken |
 | p3 | `try` over real `std/vec` `vdot` (typed Vec surface) | demote; unknown-fn flood (incl. `isfix` from the coercion kernel); **exit 0, true answer 32** | **plausible-wrong exit** |
 | p4 | `try`/abort, fully LEXICAL body over intrinsics | demote; loud; **exit 0, true answer 255** | broken even lexically |
-| p5 | non-tail resume (`resume(2) + 1`) over intrinsics | demote; loud; exit 1, true answer 9 | broken (ms shape) |
+| p5 | non-tail resume (`resume(2) + 1`) over intrinsics | demote; loud; exit 1, true answer 8 [was misprinted 9 — V1 gate-holder's differential check; see ADR-0135 ledger] | broken (ms shape) |
 
 Re-drawn: the bead's one cliff is now **three smaller cliffs**, and they are different
 problems with different soundness profiles:
