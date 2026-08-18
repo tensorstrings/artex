@@ -2010,13 +2010,25 @@ fn ll_ab_word(ab: Str, toff: Str, buf: Dyn, ctr: Dyn) -> Str {
     let v = lltmp(ctr)   let u2 = push(buf, "${v} = load i64, i64* ${ec}")
     v
 }
-// an abort perform where the $ab cell is in scope: cell[8] = raised value, cell[0] = 1 (raised); the
-// expression value is a placeholder (T(0)) — the run-past remainder is discarded by the try's check.
+// an abort perform where the $ab cell is in scope: cell[8] = raised value, cell[0] = 1 (raised) — and
+// then the REMAINDER-KILL (ADR-0135 V3, artex-lxdr): the old model returned a placeholder and let the
+// remainder run to the region's single end-check, which was two live bugs — a second perform OVERWROTE
+// the cell (last-abort-wins; the interpreter is first-abort-wins — tier divergence, critic c1) and a
+// nonterminating remainder hung natively where the interpreter answered (c1b). Now the abort transfers
+// control at the store site: at REGION level (the "@abx" key in the LOCAL ctr names the region's
+// abort-hit label — installed by ll_try_abort_xfn for exactly its body's extent; a threaded variant's
+// ll_func gets a fresh ctr and never sees it) `br` straight to the handler; inside a THREADED VARIANT,
+// early-`ret` the placeholder — the caller's post-call check (ll_call_ab) propagates the kill. A fresh
+// dead label keeps the enclosing emission well-formed (the ll_perform_abort pattern). First abort WINS
+// on both tiers: no code past an abort store is reachable, so no second store can ever land.
 fn ll_perform_abort_thread(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ev = if 0 < len(args) { emit_ll(get(args, 0), buf, ctr, scope) } else { "1" }
     let ab = ll_ab_load(buf, ctr, scope)
     ll_ab_store(ab, "17", ev, buf, ctr)    // value @ byte 8 (tagged offset T(8)=17)
     ll_ab_store(ab, "1", "3", buf, ctr)    // flag  @ byte 0 (tagged offset T(0)=1) = raw 3 (nonzero)
+    let x = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }
+    if streq(x, "") == 0 { push(buf, concat("br label %", x)) } else { push(buf, "ret i64 1") }
+    push(buf, "abtdead${int_to_str(alloc(ctr))}:")
     "1"
 }
 // emit (once, cached @abv:<f>) a variant @ax_<f>$ab$K(params.., $ab) taking the abort cell as an extra
@@ -2045,6 +2057,24 @@ fn ll_call_ab(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let allargs = if len(args) == 0 { concat("i64 ", ab) } else { "${base}, i64 ${ab}" }
     let t = lltmp(ctr)
     push(buf, "${t} = call i64 @${vname}(${allargs})")
+    // the POST-CALL KILL (ADR-0135 V3, artex-lxdr): if the callee (or anything it threaded through)
+    // aborted, nothing after this call may run — the old placeholder model let the remainder execute
+    // to the region's end-check (c1's overwrite, c1b's hang, and any remainder store would have fired
+    // through a REAL pointer). Region level ("@abx" in the LOCAL ctr): `br` to the abort-hit label;
+    // inside a threaded variant: early-`ret` the placeholder, and OUR caller's check propagates.
+    let flag = ll_ab_word(ab, "1", buf, ctr)
+    let isab = lltmp(ctr)  let cmp = push(buf, "${isab} = icmp ne i64 ${flag}, 0")
+    let kk = int_to_str(alloc(ctr))
+    let cont = concat("abcont", kk)
+    let x = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }
+    if streq(x, "") == 0 { push(buf, "br i1 ${isab}, label %${x}, label %${cont}") }
+    else {
+        let abr = concat("abret", kk)
+        push(buf, "br i1 ${isab}, label %${abr}, label %${cont}")
+        push(buf, concat(abr, ":"))
+        push(buf, "ret i64 1")
+    }
+    push(buf, concat(cont, ":"))
     t
 }
 // install/restore "@abop:<op>" = "1" for each of the try's abort ops (the routing signal fn_performs_ab
@@ -2073,32 +2103,46 @@ fn ll_abop_restore(saves: Dyn, i: i64, ctr: Dyn) -> i64 {
 fn ms_builtin_pure(f: Str) -> Bool { is_builtin(f) && f != "push" && f != "insert" }
 
 // can a driver body drive `e` — try_lexical_ok's shape, but a call to a user fn whose OWN body is
-// drivable is allowed (its performs thread through the frame). try/abort keeps the stricter
-// try_lexical_ok (its compile-away `br` can't cross a fn boundary); only the ms driver widens here.
-fn ms_drivable_args(args: Dyn, i: i64, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool {
-    if i < len(args) { if ms_drivable(get(args, i), ctr, seen, bound) { ms_drivable_args(args, i + 1, ctr, seen, bound) } else { false } } else { true }
+// drivable is allowed (its performs thread through the frame). The walk is SHARED between two gates
+// with different rails (ADR-0135 V3), distinguished by `wide` (0/1) threaded through the msw_*
+// worker cluster:
+//   wide = 0 (ms_drivable): the ms DRIVER's gate — ll_ms_ok / ms_nested_ok / a driver body's own
+//     walk. A driven body REPLAYS, so a mem intrinsic (a store through a pre-existing pointer would
+//     double-apply) stays REJECTED here until V5's birth-locality fresh-store analysis widens it.
+//   wide = 1 (ab_drivable): ll_try's cross-fn ABORT gate ONLY — one-shot, no replay, and the V3
+//     remainder-kill guarantees nothing past an abort executes, so the mem intrinsics are admitted.
+//     print/push/insert stay rejected exactly as in the driver walk (not this slice's charter).
+// A nested `with` (ms_nested_ok) ALWAYS re-enters strict — its body is driver-lowered and replayed,
+// whatever gate the walk started from.
+fn msw_drivable_args(args: Dyn, i: i64, ctr: Dyn, seen: Dyn, bound: Dyn, wide: i64) -> Bool {
+    if i < len(args) { if msw_drivable(get(args, i), ctr, seen, bound, wide) { msw_drivable_args(args, i + 1, ctr, seen, bound, wide) } else { false } } else { true }
 }
 // a call is drivable if `f` is a bound local/param (a CLOSURE value — its performs ride its own captured
 // frame, ll_callclosure), an effect op, or a user fn whose own body is drivable (seeded with its params
 // as `bound` so THAT body's closure/param calls resolve).
-fn ms_drivable_call(f: Str, args: Dyn, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool {
-    if has_elem(bound, f) { ms_drivable_args(args, 0, ctr, seen, bound) }
-    else if has(get(ctr, "$ft"), concat("@op:", f)) { ms_drivable_args(args, 0, ctr, seen, bound) }
+fn msw_drivable_call(f: Str, args: Dyn, ctr: Dyn, seen: Dyn, bound: Dyn, wide: i64) -> Bool {
+    if has_elem(bound, f) { msw_drivable_args(args, 0, ctr, seen, bound, wide) }
+    else if has(get(ctr, "$ft"), concat("@op:", f)) { msw_drivable_args(args, 0, ctr, seen, bound, wide) }
     else if has(get(ctr, "$ft"), f) && substr(f, 0, 1) != "@" {
         // COINDUCTIVE: a recursive re-encounter of `f` (already in `seen`) is drivable — `ms_variant`
         // caches the threaded variant name BEFORE emitting the body, so a self/mutually-recursive
         // threaded call resolves. Assume `f` drivable (the hypothesis being checked) and only verify
         // THIS call's args; returning false here needlessly rejected recursive performing helpers.
-        if has_elem(seen, f) { ms_drivable_args(args, 0, ctr, seen, bound) }
+        if has_elem(seen, f) { msw_drivable_args(args, 0, ctr, seen, bound, wide) }
         // seed the callee's body with a COPY of its params (push/cat below mutate the list in place —
         // passing the ftable's own params list would append the body's locals to it, corrupting the fn's
         // real arity and every variant's signature; the source of a nasty segfault).
-        else { ms_drivable(get(get(get(ctr, "$ft"), f), 1), ctr, push(seen, f), ms_pcopy(get(get(get(ctr, "$ft"), f), 0), 0, list())) && ms_drivable_args(args, 0, ctr, seen, bound) }
+        else { msw_drivable(get(get(get(ctr, "$ft"), f), 1), ctr, push(seen, f), ms_pcopy(get(get(get(ctr, "$ft"), f), 0), 0, list()), wide) && msw_drivable_args(args, 0, ctr, seen, bound, wide) }
         // a REPLAY-SAFE builtin (ADR-0087 step 1): a pure, non-mutating, IO-free builtin may ride the
         // driver — replaying it is invisible. Its args must themselves be drivable. Everything else (the
         // mutators push/insert, IO builtins, and any unknown symbol) stays un-native -> the gradient.
-    } else if has(get(ctr, "$ft"), concat("@dok:", f)) { ms_drivable_args(args, 0, ctr, seen, bound) }   // an E1 direct-clause wrapper (ADR-0133): a plain call, replay-convergent with the interp fast path
-    else if ms_builtin_pure(f) { ms_drivable_args(args, 0, ctr, seen, bound) } else { false }
+    } else if has(get(ctr, "$ft"), concat("@dok:", f)) { msw_drivable_args(args, 0, ctr, seen, bound, wide) }   // an E1 direct-clause wrapper (ADR-0133): a plain call, replay-convergent with the interp fast path
+    else if ms_builtin_pure(f) { msw_drivable_args(args, 0, ctr, seen, bound, wide) }
+    // the ABORT gate's widening (ADR-0135 V3): one-shot + remainder-kill makes a mem intrinsic safe
+    // here — it runs at most once and never past an abort. The DRIVER gate (wide = 0) must not see
+    // this arm: replay-over-stores is V5's birth-locality line.
+    else if wide == 1 && is_mem_intrinsic(f) { msw_drivable_args(args, 0, ctr, seen, bound, wide) }
+    else { false }
 }
 // the variable names a pattern BINDS (PVar, recursively through PCtor subpatterns / POr alternatives) —
 // added to `bound` when checking an arm body so its references resolve as locals.
@@ -2116,66 +2160,77 @@ fn pat_bound(p: APat, acc: Dyn) -> Dyn {
     }
 }
 // every match arm drivable: its guard(s) and body drivable, with the pattern's bound vars added to a
-// COPY of `bound` (push/cat mutate in place — see ms_drivable_call).
-fn ms_arms_drivable(arms: Dyn, i: i64, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool {
+// COPY of `bound` (push/cat mutate in place — see msw_drivable_call).
+fn msw_arms_drivable(arms: Dyn, i: i64, ctr: Dyn, seen: Dyn, bound: Dyn, wide: i64) -> Bool {
     if i < len(arms) {
         match get(arms, i) {
             Arm(p, g, b) => {
                 let ab = cat(ms_pcopy(bound, 0, list()), pat_bound(p, list()))
-                if ms_drivable_args(g, 0, ctr, seen, ab) { if ms_drivable(b, ctr, seen, ab) { ms_arms_drivable(arms, i + 1, ctr, seen, bound) } else { false } } else { false }
+                if msw_drivable_args(g, 0, ctr, seen, ab, wide) { if msw_drivable(b, ctr, seen, ab, wide) { msw_arms_drivable(arms, i + 1, ctr, seen, bound, wide) } else { false } } else { false }
             }
         }
     } else { true }
 }
-fn ms_drivable(e: AE, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool {
+fn msw_drivable(e: AE, ctr: Dyn, seen: Dyn, bound: Dyn, wide: i64) -> Bool {
     match e {
         ANum(n, sp) => true,
         AVar(x, sp) => true,
         AStr(s, sp) => true,
-        AAdd(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        ASub(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AMul(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        ADiv(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AMod(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        ALt(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AGt(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        ALe(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AGe(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AEq(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        ANe(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AAnd(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        AOr(a, b) => ms_drivable(a, ctr, seen, bound) && ms_drivable(b, ctr, seen, bound),
-        ALet(x, v, b) => ms_drivable(v, ctr, seen, bound) && ms_drivable(b, ctr, seen, push(ms_pcopy(bound, 0, list()), x)),
-        AIf(c, t, el) => ms_drivable(c, ctr, seen, bound) && ms_drivable(t, ctr, seen, bound) && ms_drivable(el, ctr, seen, bound),
+        AAdd(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        ASub(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AMul(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        ADiv(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AMod(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        ALt(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AGt(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        ALe(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AGe(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AEq(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        ANe(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AAnd(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        AOr(a, b) => msw_drivable(a, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, bound, wide),
+        ALet(x, v, b) => msw_drivable(v, ctr, seen, bound, wide) && msw_drivable(b, ctr, seen, push(ms_pcopy(bound, 0, list()), x), wide),
+        AIf(c, t, el) => msw_drivable(c, ctr, seen, bound, wide) && msw_drivable(t, ctr, seen, bound, wide) && msw_drivable(el, ctr, seen, bound, wide),
         // a lambda is drivable if its body is: it becomes a closure that CAPTURES the frame ($ms) when it
         // performs a driven op (ll_lam), so its performs consult the same trail (puxf.5.4c lambda bodies).
-        // `bound` is COPIED before adding the params — push/cat mutate in place (see ms_drivable_call).
-        ALam(p, b) => ms_drivable(b, ctr, seen, cat(ms_pcopy(bound, 0, list()), p)),
-        ACall(f, args, sp) => ms_drivable_call(f, args, ctr, seen, bound),
-        APerform(cx, o, ar) => has(get(ctr, "$ft"), concat("@op:", o)) && ms_drivable(cx, ctr, seen, bound) && ms_drivable_args(ar, 0, ctr, seen, bound),
+        // `bound` is COPIED before adding the params — push/cat mutate in place (see msw_drivable_call).
+        ALam(p, b) => msw_drivable(b, ctr, seen, cat(ms_pcopy(bound, 0, list()), p), wide),
+        ACall(f, args, sp) => msw_drivable_call(f, args, ctr, seen, bound, wide),
+        APerform(cx, o, ar) => has(get(ctr, "$ft"), concat("@op:", o)) && msw_drivable(cx, ctr, seen, bound, wide) && msw_drivable_args(ar, 0, ctr, seen, bound, wide),
         // data shapes (puxf.5.4c widening): a constructor, field access, or match in an effect body —
         // performs inside them route via `$ms` in scope exactly as anywhere else. A match arm binds its
-        // pattern's vars. (A `try`/abort nested region — ATry — stays conservative -> runtime.)
-        ACtor(t, a, sp) => ms_drivable_args(a, 0, ctr, seen, bound),
-        AField(b, fld) => ms_drivable(b, ctr, seen, bound),
-        AMatch(s, arms) => ms_drivable(s, ctr, seen, bound) && ms_arms_drivable(arms, 0, ctr, seen, bound),
+        // pattern's vars.
+        ACtor(t, a, sp) => msw_drivable_args(a, 0, ctr, seen, bound, wide),
+        AField(b, fld) => msw_drivable(b, ctr, seen, bound, wide),
+        AMatch(s, arms) => msw_drivable(s, ctr, seen, bound, wide) && msw_arms_drivable(arms, 0, ctr, seen, bound, wide),
         // a NESTED effect region (ADR-0082): drivable iff the inner `with` is ITSELF driver-lowerable
         // (all ops resumptive + its body drivable). Its performs route by op via `$msf$<op>` and its
         // frame's cursor is reset each replay — see ll_ms_build. Directed (`with c = H`) works the same
         // way: `c.op()` performs against the capability's frame value, and the reset anchors on the same
         // frame cell via `$msf$<op>`. The bound capability name is added to `bound` for the inner body.
+        // ms_nested_ok re-enters STRICT regardless of `wide` — the inner body is replayed (V5's line).
         AWith(ih, ib) => ms_nested_ok(ih, ib, ctr, seen, bound),
         AWithCap(ic, ih, ib) => ms_nested_ok(ih, ib, ctr, seen, push(ms_pcopy(bound, 0, list()), ic)),
         // a `try`/abort region inside a driver body (ADR-0082): drivable iff both the try body and the
         // handler body are drivable. The try compiles away independently (ll_try — a lexical abort `br`
         // or the abort cell), while a driven op in the try body routes to its frame via `$msf$<op>`; the
-        // abort `br` and the frontier-return coexist in the one function, and a frontier run that trips
-        // the abort with a placeholder is discarded by the driver like any other frontier run.
-        ATry(tb, meta, hb) => ms_drivable(tb, ctr, seen, bound) && ms_drivable(hb, ctr, seen, bound),
+        // abort `br` (now the V3 remainder-kill's br/ret) and the frontier-return coexist in the one
+        // function, and a frontier run that trips the abort is discarded by the driver like any other
+        // frontier run. `wide` threads through: a nested try is one-shot like its parent gate.
+        ATry(tb, meta, hb) => msw_drivable(tb, ctr, seen, bound, wide) && msw_drivable(hb, ctr, seen, bound, wide),
         _ => false
     }
 }
+// the ms DRIVER's gate (STRICT): replay semantics — no mem intrinsics until V5's birth-locality
+// fresh-store analysis. Consumers: ll_ms_ok, ms_nested_ok, driver-body walks.
+fn ms_drivable(e: AE, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool { msw_drivable(e, ctr, seen, bound, 0) }
+// ll_try's cross-fn ABORT gate (WIDE, ADR-0135 V3): the same walk plus mem-intrinsic calls — sound
+// one-shot because the remainder-kill leaves nothing executable past the first abort. V5's widening
+// of the DRIVER gate happens in msw_drivable_call's wide arm, not here.
+fn ab_drivable(body: AE, ctr: Dyn) -> Bool { msw_drivable(body, ctr, list(), list(), 1) }
 // mirror ll_ms_ok, but as a drivability predicate for a `with` sitting inside another driver body.
+// ALWAYS strict (wide = 0 via the ms_drivable wrapper): the inner region is driver-lowered and its
+// body REPLAYS per resume — intrinsic acceptance there is V5's birth-locality line, not V3's.
 fn ms_nested_ok(ih: Str, ib: AE, ctr: Dyn, seen: Dyn, bound: Dyn) -> Bool {
     let iops = handler_ops(ih, keys(get(ctr, "$ft")), 0, list())
     0 < len(iops) && ll_all_resumptive(iops, 0, ctr) && ms_drivable(ib, ctr, seen, bound)
@@ -2865,9 +2920,14 @@ fn ll_try_oneshot(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn
 }
 // `try { body } handle E(e) => hbody` where the abort is CROSS-FUNCTION (puxf.5.4c-abort): the body
 // isn't lexical but is drivable (helper calls whose bodies are abortable). Own a 2-word abort cell,
-// bind it as `$ab` so the body's performs (and threaded helpers') store into it, then check the cell:
-// aborted -> the handler (e = the raised value); else the body's value. The remainder past an abort ran
-// with a placeholder and is discarded here — no unwind, no runtime.
+// bind it as `$ab` so the body's performs (and threaded helpers') store into it. The REMAINDER-KILL
+// (ADR-0135 V3, artex-lxdr): the region installs its abort-hit label under "@abx" in the LOCAL ctr
+// (the @tryab precedent — a threaded variant's ll_func builds a fresh ctr, so only THIS fn's body
+// extent sees it); a region-level abort store or aborted threaded call `br`s straight there, so no
+// remainder instruction past the first abort ever executes (first abort WINS, the interpreter's
+// semantics). The end-of-body flag check stays as the fall-through seam for the normal completion
+// path (and as defense in depth). rslot is alloca'd BEFORE the body: a mid-body `br` to the hit
+// label must not skip its allocation. No unwind, no runtime.
 fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let effect = get(meta, 0)
     let binder = get(meta, 1)
@@ -2881,18 +2941,21 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
     let abslot = concat("%$ab.a", k)                                   // $ab = the cell pointer, in a slot
     push(buf, concat(abslot, " = alloca i64"))
     push(buf, "store i64 ${cp}, i64* ${abslot}")
+    let rslot = concat("%tryr", k)
+    push(buf, concat(rslot, " = alloca i64"))
+    let miss = concat("abmiss", k)  let hit = concat("abhit", k)  let end = concat("abend", k)
     let scope2 = insert(dict_copy(scope), "$ab", abslot)
     let saves = ll_abop_install(ops, 0, ctr)                           // routing signal for the abort ops
     let hadon = if has(get(ctr, "$ft"), "@ab_on") { get(get(ctr, "$ft"), "@ab_on") } else { "" }
     insert(get(ctr, "$ft"), "@ab_on", "1")                    // cheap ll_call gate (shared $ft)
+    let hadx = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }    // save the enclosing region's kill target
+    insert(ctr, "@abx", hit)                                           // the kill target for THIS body's extent
     let bv = emit_ll(body, buf, ctr, scope2)
+    insert(ctr, "@abx", hadx)
     insert(get(ctr, "$ft"), "@ab_on", hadon)
     ll_abop_restore(saves, 0, ctr)
-    let rslot = concat("%tryr", k)
-    push(buf, concat(rslot, " = alloca i64"))
     let flag = ll_ab_word(cp, "1", buf, ctr)                           // cell[0]: 0 or raw-3
     let isab = lltmp(ctr)  let cmp = push(buf, "${isab} = icmp ne i64 ${flag}, 0")
-    let miss = concat("abmiss", k)  let hit = concat("abhit", k)  let end = concat("abend", k)
     push(buf, "br i1 ${isab}, label %${hit}, label %${miss}")
     push(buf, concat(miss, ":"))
     push(buf, "store i64 ${bv}, i64* ${rslot}")
@@ -2920,7 +2983,7 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
 fn ll_try(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     if substr(get(meta, 0), 0, 1) == "$" { ll_try_oneshot(body, meta, hbody, buf, ctr, scope) }
     else if try_lexical_ok(body, ctr) { ll_try_oneshot(body, meta, hbody, buf, ctr, scope) }
-    else if ms_drivable(body, ctr, list(), list()) { ll_try_abort_xfn(body, meta, hbody, buf, ctr, scope) }
+    else if ab_drivable(body, ctr) { ll_try_abort_xfn(body, meta, hbody, buf, ctr, scope) }   // ADR-0135 V3: the WIDE abort gate (mem intrinsics admitted; one-shot + remainder-kill)
     else { ll_try_runtime(body, meta, hbody, buf, ctr, scope) }
 }
 // push an ABORT prompt, register E's ops to the shared handler body, then ax_eff_try_run(prompt,
