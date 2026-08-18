@@ -116,6 +116,14 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
   the unit's native pins are IR-property pins (compile_ll ax_eff scan) + run_program
   value pins — the unit itself rides the fallback tier; native-exit pinning machinery
   would live in ax-test.sh's example-exit sweep if ever needed.
-- V3 (remainder-kill + cross-fn acceptance; artex-lxdr): —
+- V3 (remainder-kill + cross-fn acceptance; artex-lxdr): 1e845a9 — perform sites
+  transfer at the store (@abx region label / variant early-ret); post-call flag checks
+  on every threaded call; first-abort-wins STRUCTURAL and tier-coherent (c1 22→11,
+  c1b hang→42, store-after-fail survives). msw_* walk with strict (ms_drivable) and
+  wide (ab_drivable, +is_mem_intrinsic) wrappers — the driver gate byte-identical, V5
+  line held (nesting guard demotes). try-over-vdot NATIVE exit 32, zero ax_eff — the
+  bead's headline reversed. artex-lxdr CLOSED. Five pins (58/58); fixpoint, re-blessed.
+  Note: V1's p6 honesty probe now runs native (its load64/store64 shape was consumed
+  by the widening) — the honesty pin itself rides run_program_exit, unaffected.
 - V4 (std/vec contract→effect migration): —
 - V5 (fresh-store analysis; birth-locality mechanism): —
