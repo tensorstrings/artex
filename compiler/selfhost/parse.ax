@@ -2546,7 +2546,7 @@ fn f32_ret_bind(ptypes: Dyn, a: Dyn, i: i64, arrset: Dyn, ftable: Dyn, binds: Dy
 fn f32_call_ty(f: Str, a: Dyn, arrset: Dyn, ftable: Dyn) -> Str {
     // an arrf result's dim rides its third arg as an AE TERM (ADR-0129 — was a baked ANum);
     // re-encode it canonically so nested elementwise self-describes symbolic dims too.
-    if f == "arrf_add" || f == "arrf_mul" { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
+    if f == "arrf_add" || f == "arrf_mul" || f == "arrf_sub" || f == "arrf_div" || f == "arrf_mod" { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
     else if f == "arrf_lit" { f32_ty_str(f32_lit_count(get(a, 0))) }
     // the coercion/birth results (ADR-0129 N4): the target dim rides the LAST arg as a term.
     else if (f == "as_vec" || f == "vcast_list" || f == "vec_new") && len(a) >= 1 {
@@ -2605,9 +2605,18 @@ fn rw_args(args: Dyn, arrset: Dyn, used: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> 
 fn rw_arms(arms: Dyn, arrset: Dyn, used: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> Dyn {
     if i < len(arms) { match get(arms, i) { Arm(p, g, b) => rw_arms(arms, arrset, used, i + 1, push(acc, Arm(p, g, rw_arr(b, arrset, used, ftable))), ftable) } } else { acc }
 }
-// rewrite a `+`(kind 0) / `*`(kind 1). f32-array operands (RAW BUFFERS) dispatch to arrf_add/arrf_mul
-// (dim N recovered by f32_ty_of, so NESTED `(a+b)+c` works — the inner result self-describes its dim);
-// List-array operands to arr_add/arr_mul (ypp.4.2); otherwise a scalar op stays inline.
+// rewrite a `+`(0) / `*`(1) / `-`(2) / `/`(3) / `%`(4). f32-array operands (RAW BUFFERS) dispatch to
+// the arrf_* elementwise family (dim N recovered by f32_ty_of, so NESTED `(a+b)+c` works — the inner
+// result self-describes its dim). All FIVE arithmetic kinds rewrite (ADR-0136 L1, artex-h3u2: sub/div
+// used to fall through to the SCALAR arm — tagged pointer arithmetic on the two buffer handles,
+// check-clean SIGSEGV on both tiers; `%` was the same hole, and the float-mod formula both tiers
+// share makes it elementwise like the rest). List-array operands to arr_add/arr_mul (ypp.4.2 — that
+// machinery still has only the two kernels, so sub/div/mod on LIST arrays keep their pre-L1 scalar
+// lowering, unchanged); otherwise a scalar op stays inline.
+fn arrf_ew_kernel(kind: i64) -> Str {
+    if kind == 0 { "arrf_add" } else if kind == 1 { "arrf_mul" } else if kind == 2 { "arrf_sub" }
+    else if kind == 3 { "arrf_div" } else { "arrf_mod" }
+}
 fn rw_bin(a: AE, b: AE, arrset: Dyn, used: Dyn, kind: i64, ftable: Dyn) -> AE {
     let ra = rw_arr(a, arrset, used, ftable)
     let rb = rw_arr(b, arrset, used, ftable)
@@ -2617,11 +2626,12 @@ fn rw_bin(a: AE, b: AE, arrset: Dyn, used: Dyn, kind: i64, ftable: Dyn) -> AE {
         insert(used, "yf", 1)
         // the dim arg is the dim TERM (ADR-0129: `AVar(N)` on a dim-generic param — the
         // evidence value once N3 materializes it), not a baked literal (artex-584h's ANum(0)).
-        ACall(if kind == 0 { "arrf_add" } else { "arrf_mul" }, push(push(push(list(), ra), rb), f32_count_ae(f32_dims(ta), 0 - 1)), ae_span2(ra, rb))
-    } else if is_arr(ra, arrset) && is_arr(rb, arrset) {
+        ACall(arrf_ew_kernel(kind), push(push(push(list(), ra), rb), f32_count_ae(f32_dims(ta), 0 - 1)), ae_span2(ra, rb))
+    } else if kind <= 1 && is_arr(ra, arrset) && is_arr(rb, arrset) {
         insert(used, "y", 1)
         ACall(if kind == 0 { "arr_add" } else { "arr_mul" }, push(push(list(), ra), rb), ae_span2(ra, rb))
-    } else if kind == 0 { AAdd(ra, rb) } else { AMul(ra, rb) }
+    } else if kind == 0 { AAdd(ra, rb) } else if kind == 1 { AMul(ra, rb) }
+    else if kind == 2 { ASub(ra, rb) } else if kind == 3 { ADiv(ra, rb) } else { AMod(ra, rb) }
 }
 // a call, with type-directed f32-buffer access folded in (artex-bic): on an f32-array operand,
 // `get(z, i)` (the desugaring of surface `z[i]`) becomes `load_f32(z, i * 4)`, and `len(z)` becomes
@@ -2672,9 +2682,10 @@ fn rw_arr(e: AE, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
     match e {
         AAdd(a, b) => rw_bin(a, b, arrset, used, 0, ftable),
         AMul(a, b) => rw_bin(a, b, arrset, used, 1, ftable),
-        ASub(a, b) => ASub(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
-        ADiv(a, b) => ADiv(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
-        AMod(a, b) => AMod(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
+        ASub(a, b) => rw_bin(a, b, arrset, used, 2, ftable),   // ADR-0136 L1 (artex-h3u2): sub/div/mod
+        ADiv(a, b) => rw_bin(a, b, arrset, used, 3, ftable),   //   rewrite like add/mul — the scalar
+        AMod(a, b) => rw_bin(a, b, arrset, used, 4, ftable),   //   fallthrough was pointer arithmetic
+
         ALt(a, b) => ALt(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
         AGt(a, b) => AGt(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
         ALe(a, b) => ALe(rw_arr(a, arrset, used, ftable), rw_arr(b, arrset, used, ftable)),
@@ -2699,11 +2710,15 @@ fn inject_arr_prelude(ftable: Dyn) -> Dyn {
     ftable
 }
 // inject the f32-BUFFER helpers (artex-ypp.4.3): arrf_lit packs a List of boxed floats into a raw
-// f32 buffer (mem_alloc + store_f32); arrf_add/arrf_mul are elementwise over two buffers of dim n
-// (load_f32/store_f32 + fadd/fmul into a fresh buffer). Uses the ypp.3 systems layer, so native
-// only — injected solely when an f32-array feature fired, keeping the bootstrap fixpoint untouched.
+// f32 buffer (mem_alloc + store_f32); arrf_add/arrf_mul/arrf_sub/arrf_div/arrf_mod are elementwise
+// over two buffers of dim n (load_f32/store_f32 + the float op into a fresh buffer; ADR-0136 L1 —
+// the sub/div/mod kinds close artex-h3u2). arrf_fmod is the ONE float-mod formula both tiers
+// already share for scalar `%` (rt.ax::ax_fmod == eval.ax::av_mod's float arm), spelled from the
+// existing builtins so elementwise `%` is tier-exact by construction. Uses the ypp.3 systems
+// layer, so native only — injected solely when an f32-array feature fired, keeping the bootstrap
+// fixpoint untouched.
 fn inject_arrf_prelude(ftable: Dyn) -> Dyn {
-    let src = "fn arrf_lit(vs: Dyn) -> Dyn { arrf_litz(vs, mem_alloc(len(vs) * 4), 0, len(vs)) } fn arrf_litz(vs: Dyn, p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, get(vs, i)) arrf_litz(vs, p, i + 1, n) } else { p } } fn arrf_add(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_addz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_addz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fadd(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_addz(a, b, d, i + 1, n) } else { d } } fn arrf_mul(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_mulz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_mulz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fmul(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_mulz(a, b, d, i + 1, n) } else { d } }"
+    let src = "fn arrf_lit(vs: Dyn) -> Dyn { arrf_litz(vs, mem_alloc(len(vs) * 4), 0, len(vs)) } fn arrf_litz(vs: Dyn, p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, get(vs, i)) arrf_litz(vs, p, i + 1, n) } else { p } } fn arrf_add(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_addz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_addz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fadd(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_addz(a, b, d, i + 1, n) } else { d } } fn arrf_mul(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_mulz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_mulz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fmul(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_mulz(a, b, d, i + 1, n) } else { d } } fn arrf_sub(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_subz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_subz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fsub(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_subz(a, b, d, i + 1, n) } else { d } } fn arrf_div(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_divz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_divz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, fdiv(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_divz(a, b, d, i + 1, n) } else { d } } fn arrf_fmod(x: Dyn, y: Dyn) -> Dyn { fsub(x, fmul(itof(ftoi(fdiv(x, y))), y)) } fn arrf_mod(a: Dyn, b: Dyn, n: i64) -> Dyn { arrf_modz(a, b, mem_alloc(n * 4), 0, n) } fn arrf_modz(a: Dyn, b: Dyn, d: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(d, i * 4, arrf_fmod(load_f32(a, i * 4), load_f32(b, i * 4))) arrf_modz(a, b, d, i + 1, n) } else { d } }"
     parse_defs(lex(src), 0, len(lex(src)), ftable)
     ftable
 }
