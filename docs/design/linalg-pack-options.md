@@ -313,3 +313,45 @@ and new constraints below supersede the fork sections where they conflict.
 - **F1**: reinforced — no FP-capable indirect call exists (llvm.ax:737/:752 are the
   only fn-ptr types); ll_libm1/2 + `-lm` is the honest extern precedent; nothing
   probed argues for building BLAS now.
+
+## 11. DECIDED (owner walkthrough, 2026-08-18 — all seven forks signed)
+
+- **F1 = BOTH, sequenced** (owner widened the recommendation): native-loop kernels are
+  the pack's floor now, AND the campaign builds the extern seam — an FP-capable callN
+  bridge (the llvm.ax:737/:752 all-i64 wall falls) + opt-in dlopen-BLAS in std/mat —
+  as its own late slice, documented as demoting under driver regions (the V5
+  stay-rejected line is unchanged; extern-under-replay is a later design).
+- **F2 = fixed ladder Vec/Mat/T3 WITH per-head arity gating** — `Vec[f32,2,3]` becomes
+  a named check error (NEW-1's accident closed); `Array` stays the rank-generic
+  spelling. Rank-generic Tensor deferred, not foreclosed.
+- **F3 = fn-first + the method slice IN this campaign**: route-f gate lift
+  (typeck.ax:2228) + the one-arm evidence fix (ev_walk APerform route-"f") so
+  `x.vdot(y)`/`x.matmul(w)` work on the alias; `instance S[Vec]` refused named
+  (the accepted-but-dead trap closed). Wrapper structs stay out (they forfeit dims).
+- **F4 = broadcast out, AND the bounds hole closes NOW** (owner widened): symbolic-index
+  reads/writes over dim-carrying arrays get runtime guards against the carried
+  evidence; failure = ADR-0128-style loud positioned death, both tiers (language-level
+  memory safety — distinct from library-level MathFail). Explicit reshape coercions
+  only; disjunctive broadcast obligations stay off the Z3-free floor.
+- **F5 = BOTH, layered** (owner asked "both?"; the synthesis): the builtin elementwise
+  rewrite is the correctness floor for typed arrays — rw_bin learns sub/div,
+  f32_call_ty learns arrf_sub/arrf_div (h3u2 dies), NEW-4's element typing folded —
+  and instance-route operators ship as their own slice for USER carriers (the
+  ADR-0134 follow-on). Disjoint dispatch domains: typed-array operands → the rewrite;
+  nominal carriers → instance resolution. No overlap, no conflict.
+- **F6 = one shared MathFail, 6c7t FIRST**: extend rw_arr through region/lambda bodies
+  (artex-6c7t) before the migration ships — no trap window. Then: shared
+  MathFail(code) effect, vec's four codes folded (named re-pins), cast-kernel
+  loud+nan → performs, the stale vec.ax:46-48 header fixed in the same migration.
+- **F7 = construction WITH nested literals** (owner widened): births per rank
+  (t3_new), tabulate/fill generators, flat-list casts carrying axes, AND
+  `[[..],[..]] as Mat[..]` nested-literal elaboration.
+
+**The ladder (each slice gated):** L1 operators floor (h3u2 + NEW-4) → L2 region-aware
+rewrite (6c7t) → L3 runtime bounds guards → L4 rank ladder + arity gate + construction
+(births, generators, nested literals) → L5 methods (gate lift + evidence arm + S[Vec]
+refusal) → L6 MathFail migration (after L2) → L7 instance operators (user carriers) →
+L8 the extern seam (FP callN + dlopen-BLAS opt-in) → L9 pack fill-out + the acceptance
+demo (`x.matmul(w).relu()` + try/handle MathFail + a training-loop-shaped example).
+
+Design ACCEPTED → ADR-0136.

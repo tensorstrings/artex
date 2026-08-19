@@ -1,0 +1,115 @@
+<!-- fable-5 · 2026-08-18 · context: epic artex-tizg phase 2 — the linalg pack, the DL
+     beeline's L1 layer (vrdb/ADR-0135 complete). Produced by the options brief
+     docs/design/linalg-pack-options.md (source-reading, written while the 5ccu
+     gate-holder held the toolchain) and one adversarial probe critic (/tmp/tizg-critic
+     at ebec4c4, §10 fold): all seven fork recommendations SURVIVED; two live bugs found
+     and filed (artex-h3u2 — a-b/a÷b on typed arrays is check-clean tagged POINTER
+     ARITHMETIC, SIGSEGV both tiers; artex-6c7t — rw_arr is region-blind, array surface
+     syntax inside effect regions is silent-wrong, colliding with the MathFail plan);
+     key critic facts: instance-on-Array works end-to-end today, instance S[Vec] is an
+     accepted-but-dead trap, the route-f lift needs gate + one evidence arm, try-in-driver
+     is NATIVE for ghost effects (vec.ax:46-48 stale), reserved heads carry no arity
+     gate, flat symbolic reads are bounds-unchecked at BOTH tiers. The §11 forks were
+     walked with the owner 2026-08-18; the owner WIDENED three (F1 both-sequenced, F4
+     bounds-now, F7 nested-literals) and synthesized F5 as both-layered. Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-18
+bead: artex-tizg (epic carrier); artex-h3u2 (L1's bug); artex-6c7t (L2's bug)
+---
+
+# ADR-0136 — The linalg pack: Vec/Mat/T3 on the math floor, operators layered, the seam designed and built
+
+## Context
+
+Everything the epic waited for exists: dims as terms (ADR-0129), generic containers
+(0130), the ε-law lane (0131), handler AD T0-T5 (0132), methods + bounds (0134), and
+effect regions over the buffer floor (0135 — contract errors effect-spelled, buffer
+code driver-native under birth-locality). The pack is the DL frame's L1: shape errors
+at check time is the unfair advantage; torch-grade ergonomics (methods, operators,
+literals) is the adoption surface; the kernel floor is the honest gap (L0) whose seam
+this campaign now BUILDS (owner widening). Two live bugs the critic surfaced shape the
+ladder's front: `a - b` on typed arrays segfaults both tiers (artex-h3u2) and array
+surface syntax inside effect regions is silent-wrong (artex-6c7t) — the latter
+colliding with the error-surface plan, forcing its sequence.
+
+## Decision (the seven signed forks, brief §11)
+
+1. **Kernels: BOTH, sequenced (F1).** Native-loop kernels are the pack's floor. The
+   extern seam ships late in the campaign: an FP-capable callN bridge (the all-i64
+   fn-pointer wall at llvm.ax:737/:752 falls) + opt-in dlopen-BLAS in std/mat.
+   Extern calls demote under driver regions (the ADR-0135 stay-rejected line is
+   unchanged; extern-under-replay is a later design). Subprocess rejected.
+2. **Rank: the fixed ladder Vec/Mat/T3 with per-head arity gating (F2).**
+   `Vec[f32,2,3]` becomes a named check error (the heads-as-accidental-aliases hole
+   closed); `Array` stays the rank-generic spelling. Rank-generic Tensor deferred,
+   not foreclosed (the dim-list encoding is already rank-generic; variadic nat
+   binders are the missing machinery).
+3. **Methods on the alias, this campaign (F3).** Route-f's empty-slot-7 gate
+   (typeck.ax:2228) lifts WITH the evidence fix in ev_walk's APerform route-"f" arm
+   (it bypasses the evmap append — a bare lift emits evidence-less calls);
+   `x.vdot(y)`/`x.matmul(w)` work on the alias. `instance S[Vec]` (accepted, keyed
+   dead as "Array") is refused named. Wrapper structs stay out — they forfeit dims.
+4. **Broadcast out; the bounds hole closes NOW (F4, owner widening).** Same-shape
+   elementwise + explicit reshape coercions only (disjunctive obligations exceed the
+   Z3-free floor — lia drops "or" whole). Symbolic-index reads/writes over
+   dim-carrying arrays gain RUNTIME GUARDS against the carried evidence; failure =
+   ADR-0128-style loud positioned death on BOTH tiers. Language-level memory safety,
+   distinct from library-level MathFail.
+5. **Operators: BOTH, layered (F5, owner synthesis).** The builtin elementwise
+   rewrite is the correctness floor for typed arrays — rw_bin learns sub/div,
+   f32_call_ty learns arrf_sub/arrf_div (h3u2 dies), indexed-element typing fixed
+   (the int-arm-first claim). Instance-route operators ship separately for USER
+   carriers (the ADR-0134 follow-on). Disjoint dispatch domains: typed-array
+   operands → the rewrite; nominal carriers → instance resolution.
+6. **Errors: one shared MathFail, region-rewrite first (F6).** artex-6c7t (rw_arr
+   gains ATry/AWith/ALam arms) lands BEFORE the migration — no window where the
+   error surface pushes users into regions where array syntax dies. Then: shared
+   `MathFail(code)` ghost effect, vec's four codes folded (named re-pins),
+   cast-kernel loud+nan → performs, and the stale vec.ax:46-48 header (try-in-driver
+   "still demotes" — false for ghost effects since 0135) fixed in the same pass.
+7. **Construction: births + generators + nested literals (F7, owner widening).**
+   t3_new birth, mat/t3 tabulate+fill, flat-list casts carrying axes, AND
+   `[[..],[..]] as Mat[..]` nested-literal elaboration. Reductions stay named fns
+   (the ε-lane's obligation surface).
+
+## The ladder (each slice its own gate; stop-per-slice dispatch)
+
+- **L1 operators floor** — h3u2 + element typing (compiler: parse/typeck).
+- **L2 region-aware rewrite** — 6c7t: rw_arr through ATry/AWith/ALam (compiler).
+- **L3 runtime bounds guards** — evidence-checked symbolic indexing, loud death,
+  tier parity (compiler + interp).
+- **L4 rank ladder + construction** — T3 head + arity gate + t3_new + coercion arms +
+  nested literals + generators (compiler + lib).
+- **L5 methods** — gate lift + evidence arm + S[Vec] named refusal (compiler).
+- **L6 MathFail migration** — after L2 (lib + pins; vec header fixed).
+- **L7 instance operators** — user carriers, layering rule pinned (compiler).
+- **L8 the extern seam** — FP callN + dlopen-BLAS opt-in, demote-under-drivers
+  documented (compiler + lib).
+- **L9 pack fill-out + acceptance demo** — transpose/matvec/reductions,
+  `x.matmul(w).relu()` + try/handle MathFail + a training-loop-shaped example.
+
+## Consequences
+
+- Wrong-shape dies at check; wrong-index dies loud at run; wrong-op (sub/div) stops
+  segfaulting — the L1 layer's honesty claims become true statements.
+- The MathFail surface and driver-native buffer code compose (0135's V3/V5 + L2/L6
+  here); T6 tensor AD starts on a pack whose kernels are one-op-one-adjoint-shaped.
+- The extern seam exists but is not the default: native loops remain the story under
+  drivers and for the self-backend endgame (artex-afz0); BLAS is an opt-in
+  performance door, not a dependency.
+- NOT done here: rank-generic Tensor (variadic nats), broadcast obligations,
+  in-place ops (lin ownership), device placement (L3 of the DL frame), cost grades
+  (6p8), extern-under-replay.
+
+## Execution ledger
+
+- L1 (operators floor; artex-h3u2): —
+- L2 (region-aware rewrite; artex-6c7t): —
+- L3 (runtime bounds guards): —
+- L4 (rank ladder + construction): —
+- L5 (methods on the alias): —
+- L6 (MathFail migration): —
+- L7 (instance operators): —
+- L8 (the extern seam): —
+- L9 (fill-out + acceptance demo): —
