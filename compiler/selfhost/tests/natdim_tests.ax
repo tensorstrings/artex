@@ -282,12 +282,51 @@ fn test_l1_wrong_shape_still_refused() -> i64 {
     chk("a - b with mismatched N is refused at check", tc_ok("fn main() -> i64 { let a = [1.0, 2.0] as Vec[f32, 2]  let b = [1.0, 2.0, 3.0] as Vec[f32, 3]  let c = a - b  0 }") == 0)
     + chk_has("...as a positioned arithmetic type error", tc_err("fn main() -> i64 { let a = [1.0, 2.0] as Vec[f32, 2]  let b = [1.0, 2.0, 3.0] as Vec[f32, 3]  let c = a - b  0 }"), "Array - Array")
 }
-fn test_l1_region_blind_rewrite_unchanged() -> i64 {
-    // the L2 tripwire (artex-6c7t, NOT L1's scope): rw_arr has no ATry arm, so `a - b`
-    // INSIDE a try body does not rewrite — the interp lowers it scalar and answers
-    // garbage 0 (native segfaults). L1 must not silently change this; L2 flips this pin
-    // to the correct 10 when the rewrite learns region bodies. Pinning the measured
-    // wrong value documents the hole without blessing it.
+fn test_l2_region_rewrite_flips_the_tripwire() -> i64 {
+    // the SANCTIONED L2 pin flip (artex-6c7t closed): at L1 this pinned the region-blind
+    // garbage (interp 0 / native SIGSEGV) as a tripwire; rw_arr descends into ATry now,
+    // so `a - b` inside a try rewrites elementwise like top level — 10 on both tiers.
     let src = "effect Fail { ghost fail(code: i64) } fn main() -> i64 { let a = [9.0, 6.0] as Vec[f32, 2]  let b = [4.0, 1.0] as Vec[f32, 2]  try { let c = a - b  ftoi(fadd(c[0], c[1])) } handle Fail(e) => 0 - 1 }"
-    chk_i("a - b inside a try is STILL region-blind (L2's bug, unchanged by L1)", run_program(src), 0)
+    chk_i("a - b inside a try rewrites elementwise (the L1 tripwire, flipped)", run_program(src), 10)
+}
+
+// ── ADR-0136 L2 (artex-6c7t): the region-aware rewrite ───────────────────────────────────
+// rw_arr descends into ATry (body + handler body), AWith/AWithCap, ALam, and APerform
+// args now — typed-array surface ops inside effect regions and lambdas rewrite exactly
+// as at top level (they used to lower generic/scalar: check-clean native SIGSEGV, silent
+// wrong interp). Binders a shape introduces (try's handler binder, with-cap's capability,
+// lambda params) shadow outer tracked arrays (rw_unset). The arrf kernels are for-loop
+// born-local since L2 (let-alloc + $loop$ store), so a MULTI-SHOT driver region calling
+// the operators stays NATIVE under ADR-0135 V5's fresh-store line — the L1 x V5
+// composition, pinned as IR data below. Values ride run_program (interp); the native
+// tier was differential-verified at L2 (same values, exit truncation aside).
+fn test_l2_ops_inside_try() -> i64 {
+    // c=[5,5], d=[2.25,6], m=[1,0], a[1]*b[1]=6 -> 10*100 + 13 + ftoi(1+6) = 1020.
+    let src = "effect Fail { ghost fail(code: i64) } fn main() -> i64 { let a = [9.0, 6.0] as Vec[f32, 2]  let b = [4.0, 1.0] as Vec[f32, 2]  try { let c = a - b  let d = a / b  let m = a % b  ftoi(fadd(c[0], c[1])) * 100 + ftoi(fmul(d[0], d[1])) + ftoi(fadd(m[0], a[1] * b[1])) } handle Fail(e) => 0 - 1 }"
+    chk_i("sub/div/mod + NEW-4 element ops inside a try", run_program(src), 1020)
+}
+fn test_l2_ops_inside_oneshot_with() -> i64 {
+    // c=[13,7]=20, s=[5,5]=10 -> 20*10 + 10 + ask()=2 -> 212.
+    let src = "effect Cost { lin ask() -> i64 } handler Cpu for Cost { ask() => resume(2) } fn main() -> i64 { let a = [9.0, 6.0] as Vec[f32, 2]  let b = [4.0, 1.0] as Vec[f32, 2]  with Cpu { let c = a + b  let s = a - b  ftoi(fadd(c[0], c[1])) * 10 + ftoi(fadd(s[0], s[1])) + ask() } }"
+    chk_i("array ops inside a one-shot with region", run_program(src), 212)
+}
+fn nl2_driver_src() -> Str {
+    "effect Cost { lin ask() -> i64 } handler Cpu for Cost { ask() => resume(2) + 1 } fn main() -> i64 { let a = [9.0, 6.0] as Vec[f32, 2]  let b = [4.0, 1.0] as Vec[f32, 2]  with Cpu { let c = a - b  let d = a * b  ftoi(fadd(c[0], c[1])) * 100 + ftoi(fadd(d[0], d[1])) + ask() } }"
+}
+fn test_l2_driver_region_native_headline() -> i64 {
+    // c=[5,5]=10, d=[36,6]=42 -> body 10*100+42+2 = 1044; non-tail clause +1 -> 1045.
+    // The IR pin is the slice headline: the for-loop kernels are born-local, so the V5
+    // fresh-store gate drives the region NATIVE — zero surviving runtime-effect calls.
+    chk_i("array operators inside a MULTI-SHOT driver region (value)", run_program(nl2_driver_src()), 1045)
+    + chk("...and the driven region compiles away (L1 kernels x V5 birth-locality)", str_has(compile_ll(nl2_driver_src()), "call i64 @ax_eff") == false)
+}
+fn test_l2_lambda_over_captured_array() -> i64 {
+    // a lambda reading a CAPTURED typed array rewrites; params carry no type (gradual).
+    let src = "fn main() -> i64 { let a = [3.0, 4.0] as Vec[f32, 2]  let f = fn(i) => a[0] * a[1]  ftoi(f(0)) * 10 + ftoi(a[0] + a[1]) }"
+    chk_i("element arithmetic over a captured array inside a lambda", run_program(src), 127)
+}
+fn test_l2_wrong_shape_in_region_still_refused() -> i64 {
+    // the obligation channel reaches region bodies: wrong-N inside a try dies at check.
+    chk("a - b with mismatched N inside a try is refused",
+        tc_ok("effect Fail { ghost fail(code: i64) } fn main() -> i64 { let a = [1.0, 2.0] as Vec[f32, 2]  let b = [1.0, 2.0, 3.0] as Vec[f32, 3]  try { let c = a - b  0 } handle Fail(e) => 0 - 1 }") == 0)
 }
