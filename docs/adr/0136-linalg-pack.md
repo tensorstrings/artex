@@ -120,7 +120,15 @@ colliding with the error-surface plan, forcing its sequence.
   binder shadowing, pre-existing), and the vcast/coercion prelude still stores through
   params — `as Vec` INSIDE a driven region demotes; L4 (construction) absorbs the
   born-local restructure for the cast kernels. natdim 32/32; fixpoint, re-blessed.
-- L3 (runtime bounds guards): —
+- L3 (runtime bounds guards): 7bde54e — the one seam (rw_call's index rewrite) splits
+  literal-discharged (raw, guard-free, IR-pinned) vs symbolic/multi-axis (the new
+  arrf_at INTRINSIC: inline compare+branch, die at IR level only — drivability held,
+  guarded reads in driver regions NATIVE). sys_exit floor added (native hard-exit;
+  rt.ll changed → BOTH seeds re-blessed); interp mirrors the message + @rtdeath.
+  Silent 0.0 → exit 1 named both tiers; negative dies; ~1% guard cost. Deviations:
+  deaths are position-free (the 0128 family precedent — no runtime source map);
+  post-death semantics differ by design (native hard-exit vs interp poison-continue,
+  both exit 1, pinned). natdim 36/36; fixpoint.
 - L4 (rank ladder + construction): —
 - L5 (methods on the alias): —
 - L6 (MathFail migration): —
