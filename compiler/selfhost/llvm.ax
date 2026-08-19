@@ -428,6 +428,7 @@ fn ll_callclosure(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 fn is_mem_intrinsic(f: Str) -> Bool {
     f == "mem_alloc" || f == "load64" || f == "store64" || f == "load8" || f == "store8"
     || f == "tag" || f == "untag" || f == "load_f32" || f == "store_f32" || f == "isfix"
+    || f == "arrf_at" || f == "sys_exit"   // ADR-0136 L3: the guarded dim-carried read; the hard-exit floor
     || f == "memcopy" || f == "mem_realloc" || f == "mem_free" || f == "sys_write"
     || f == "sys_getenv" || f == "sys_strlen" || f == "sys_system"
     || f == "sys_open_r" || f == "sys_open_w" || f == "sys_read" || f == "sys_fwrite" || f == "sys_close" || f == "sys_fsize"
@@ -531,6 +532,51 @@ fn ll_mem(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         let fp = lltmp(ctr)  let u3 = push(buf, "${fp} = bitcast i8* ${ep} to float*")
         let u4 = push(buf, "store float ${f}, float* ${fp}")
         p
+    }
+    // arrf_at(p, i, n) (ADR-0136 L3): the GUARDED dim-carried read — the runtime bounds guard
+    // the rewrite emits for every SYMBOLIC index over a typed f32 array (and every flat index
+    // over a multi-axis dim, the check's documented gradual edge). i and n are tagged fixnums
+    // (the ELEMENT index and the carried element COUNT — the evidence term); p is the raw
+    // buffer. 0 <= i < n or control transfers to the loud death (@ax_arrf_oob, the injected
+    // prelude fn: prints index + bound, then sys_exit(1)) — never the silent heap read the
+    // critic measured (at_sym(m,5,5) on a 2x2 returning 0.0). The die-call lives at the IR
+    // level, so the driver gates never see it: arrf_at rides fr_pure_mem/is_mem_intrinsic as
+    // a read (drivable, replay-safe — a replayed read dies identically).
+    else if f == "arrf_at" {
+        let p = emit_ll(get(args, 0), buf, ctr, scope)
+        let iv = emit_ll(get(args, 1), buf, ctr, scope)
+        let nv = emit_ll(get(args, 2), buf, ctr, scope)
+        let ir = lltmp(ctr)  let u1 = push(buf, "${ir} = ashr i64 ${iv}, 1")
+        let nr = lltmp(ctr)  let u2 = push(buf, "${nr} = ashr i64 ${nv}, 1")
+        let ng = lltmp(ctr)  let u3 = push(buf, "${ng} = icmp slt i64 ${ir}, 0")
+        let ge = lltmp(ctr)  let u4 = push(buf, "${ge} = icmp sge i64 ${ir}, ${nr}")
+        let bad = lltmp(ctr) let u5 = push(buf, "${bad} = or i1 ${ng}, ${ge}")
+        let k = int_to_str(alloc(ctr))
+        push(buf, "br i1 ${bad}, label %oobdie${k}, label %oobok${k}")
+        push(buf, "oobdie${k}:")
+        let dd = lltmp(ctr)  let u6 = push(buf, "${dd} = call i64 @${ll_sym("arrf_oob", cabi_of(ctr))}(i64 ${iv}, i64 ${nv})")
+        push(buf, "unreachable")
+        push(buf, "oobok${k}:")
+        let off = lltmp(ctr) let u7 = push(buf, "${off} = mul i64 ${ir}, 4")
+        let pp = lltmp(ctr)  let u8 = push(buf, "${pp} = inttoptr i64 ${p} to i8*")
+        let ep = lltmp(ctr)  let u9 = push(buf, "${ep} = getelementptr i8, i8* ${pp}, i64 ${off}")
+        let fp = lltmp(ctr)  let ua = push(buf, "${fp} = bitcast i8* ${ep} to float*")
+        let fv = lltmp(ctr)  let ub = push(buf, "${fv} = load float, float* ${fp}")
+        let d = lltmp(ctr)   let uc = push(buf, "${d} = fpext float ${fv} to double")
+        let r = lltmp(ctr)   let ud = push(buf, "${r} = call i64 @ax_boxf(double ${d})")
+        r
+    }
+    // sys_exit(code) (ADR-0136 L3): the hard-exit floor — libc exit with the untagged code;
+    // diverging, so a fresh dead label keeps the emission well-formed. Native-only (the
+    // interpreter names it loudly if ever reached; the L3 death path there is eval_arrf_at).
+    else if f == "sys_exit" {
+        let c = emit_ll(get(args, 0), buf, ctr, scope)
+        let u = lltmp(ctr)   let u1 = push(buf, "${u} = ashr i64 ${c}, 1")
+        let t3 = lltmp(ctr)  let u2 = push(buf, "${t3} = trunc i64 ${u} to i32")
+        push(buf, "call void @exit(i32 ${t3})")
+        push(buf, "unreachable")
+        push(buf, "sxd${int_to_str(alloc(ctr))}:")
+        "1"
     }
     // isfix(v) (artex-9j2.1): the ADR-0035 tag test — `T(v & 1)`, a tagged bool (fixnum => 1,
     // heap pointer => 0). The minimal raw op the runtime port needs beyond tagged arithmetic +
@@ -2155,6 +2201,7 @@ fn ms_builtin_pure(f: Str) -> Bool { is_builtin(f) && f != "push" && f != "inser
 // relative to the inner replays — a store there would double-apply).
 fn fr_pure_mem(f: Str) -> Bool {
     f == "load_f32" || f == "load64" || f == "load8" || f == "isfix" || f == "tag" || f == "untag"
+    || f == "arrf_at"   // ADR-0136 L3: the guarded read — a pure load whose failure is a deterministic death (replay-identical)
 }
 fn fr_mut(f: Str) -> Bool {
     f == "store_f32" || f == "store64" || f == "store8" || f == "push" || f == "insert"
@@ -3582,6 +3629,7 @@ fn ll_declares(buf: Dyn) -> i64 {
     // the systems-layer allocator (artex-ypp.3): raw malloc, used by the mem_alloc intrinsic so a
     // self-hosted runtime (rt.ax) can build heap cells. The irreducible libc floor (ADR-0050).
     push(buf, "declare i8* @malloc(i64)")
+    push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
     // IEEE float ops. `fval` is rt.ax over the @ax_strtod_bits bridge (libc strtod stays the
     // ADR-0068 honest floor — an extern decl in rt.ll, linking not source; ADR-0124). The boxed
     // arithmetic/compare/box ops are DECLARED here (extern) and DEFINED as inline LLVM IR in the
@@ -3733,6 +3781,7 @@ fn emit_ll_program(ftable: Dyn, entry: Str) -> Str {
 // un-ported helpers are a follow-up rung as the value model is ported wholesale.
 fn ll_lib_declares(buf: Dyn) -> i64 {
     push(buf, "declare i8* @malloc(i64)")
+    push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
     push(buf, "declare i8* @memcpy(i8*, i8*, i64)")   // bulk copy (the memcopy intrinsic), floor libc
     push(buf, "declare i8* @realloc(i8*, i64)")       // in-place growth (ADR-0067 Rung A)
     push(buf, "declare void @free(i8*)")              // transient-scratch release (ADR-0067 Rung A)
