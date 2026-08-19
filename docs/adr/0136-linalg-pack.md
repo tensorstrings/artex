@@ -104,7 +104,14 @@ colliding with the error-surface plan, forcing its sequence.
 
 ## Execution ledger
 
-- L1 (operators floor; artex-h3u2): —
+- L1 (operators floor; artex-h3u2): adeea4d — rw_bin all five kinds via arrf_ew_kernel;
+  arrf_sub/div/mod prelude kernels; f32_call_ty/tc_call coverage (the nested-result
+  trap closed); AMod ELEMENTWISE tier-exact (arrf_fmod spells rt/eval's shared
+  formula — no refusal needed); NEW-4 folded (tc_index_elem: f32-element indexing
+  types TyF64, zero cascade in census + full suite). SIGSEGV 139 → 10 both tiers;
+  wrong-N still positioned; the L2 tripwire pin records region-blind behavior
+  unchanged. h3u2 CLOSED; residual List-array class filed (artex-gfbh). natdim
+  27/27; fixpoint, re-blessed.
 - L2 (region-aware rewrite; artex-6c7t): —
 - L3 (runtime bounds guards): —
 - L4 (rank ladder + construction): —
