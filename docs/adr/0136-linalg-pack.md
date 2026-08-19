@@ -112,7 +112,14 @@ colliding with the error-surface plan, forcing its sequence.
   wrong-N still positioned; the L2 tripwire pin records region-blind behavior
   unchanged. h3u2 CLOSED; residual List-array class filed (artex-gfbh). natdim
   27/27; fixpoint, re-blessed.
-- L2 (region-aware rewrite; artex-6c7t): —
+- L2 (region-aware rewrite; artex-6c7t): 16cd4a8 — five census-found arms (ATry/AWith/
+  AWithCap/ALam/APerform) + the rw_unset shadow discipline; kernels restructured
+  z-recursion → born-local for-loops so driver regions stay NATIVE (the L1×V5
+  composition headline: q3 zero-ax_eff pin); elaborate_arrays first on all engines.
+  Tripwire flipped (sanctioned). 6c7t CLOSED; residuals: artex-2oqv (rw_arms pattern-
+  binder shadowing, pre-existing), and the vcast/coercion prelude still stores through
+  params — `as Vec` INSIDE a driven region demotes; L4 (construction) absorbs the
+  born-local restructure for the cast kernels. natdim 32/32; fixpoint, re-blessed.
 - L3 (runtime bounds guards): —
 - L4 (rank ladder + construction): —
 - L5 (methods on the alias): —
