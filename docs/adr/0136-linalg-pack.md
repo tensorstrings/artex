@@ -170,5 +170,13 @@ colliding with the error-surface plan, forcing its sequence.
   Operators driver-native + method-chaining. v1 lines: no % surface, no mixed
   carrier/scalar (did not fall out free), ambiguity → the existing named refusal.
   methods_tests 14/14; fixpoint, re-blessed.
-- L8 (the extern seam): —
+- L8 (the extern seam): 2bcae8d — Route A: the sgemm-shaped bridge (call_sgemm, one
+  exact FP indirect-call signature; row-major as immediates; explicit narrowings;
+  the general FP callN family = the recorded follow-on with this template).
+  matmul_blas opt-in in std/mat (AX_BLAS_LIB override; dlopen failure = named loud
+  death). sgemm == native EXACT (2x2/4x4/64x64); ~40x measured (0.957s→0.023s,
+  50×64×64, multithreaded openblas). Tier lines pinned untouched: extern demotes
+  under drivers (V5), interp posture = named unknown-fn honesty. Suite BLAS-absence-
+  safe (skip guard). sys_exit became surface-resolvable (std/mat's death needs it —
+  documented). std_mat 5/5, natdim 53/53; fixpoint, re-blessed.
 - L9 (fill-out + acceptance demo): —
