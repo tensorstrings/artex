@@ -151,7 +151,17 @@ colliding with the error-surface plan, forcing its sequence.
   regions native; instance S[Vec|Mat|T3] refused named → S[Array] (untouched, control
   pinned). Pure type-generic fns stay refused (the M3 lane, out of charter). natdim
   47/47, std_vec 11/11, std_mat 4/4; fixpoint, re-blessed.
-- L6 (MathFail migration): —
+- L6 (MathFail migration): 2ed1f32 — VecFail → the shared MathFail (10-code table,
+  vec.ax canonical; conditional prelude injection resolves dual-declaration — all four
+  matrix cells pinned); cast poison → performs (vcast_nan deleted; vcast_lit keeps
+  check-discharged literal casts effect-free); THE FLIP: witnessed casts in multi-shot
+  drivers NATIVE (the L4 (e) residual closed). DEVIATION LEDGER: eval.ax gained the
+  unhandled-ambient-mult-0 loud death (acceptance-forced — the silent 0 became an
+  address-0 segfault post-0135-V1; NARROWED to ghost ops after the first suite run
+  tripped ad_tests' 17n0 quarantine pin — resumable escapes stay quarantined, artex-y219
+  updated); nat_dims.ax recast try-wrapped (the one census consumer, sweep pin
+  unchanged); vec.ax header rewritten to post-0135 truth (critic NEW-3). natdim 51/51,
+  std_vec 12/12; fixpoint, re-blessed (twice — post-narrow re-gated).
 - L7 (instance operators): —
 - L8 (the extern seam): —
 - L9 (fill-out + acceptance demo): —
