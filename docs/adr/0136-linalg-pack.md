@@ -144,7 +144,13 @@ colliding with the error-surface plan, forcing its sequence.
   artex-v6g3 (missing-file error misleads). natdim 42/42, std_t3 4/4, fmt 213,
   corpus 206/214 (dirt pre-existing); fixpoint, seed re-blessed. Survived two
   interruptions with the partial tree verified rather than trusted.
-- L5 (methods on the alias): —
+- L5 (methods on the alias): 28fda53 — mres_gen_ok lifts route-f for dim-generic fns
+  (the ev_defs-before-ev_extend ordering VERIFIED, not assumed); ev_walk's route-f arm
+  learns the evmap append; the IR-IDENTITY pin (method emit == plain emit, zero-line
+  diff) through Vec/Mat/T3 arities; x.vscale(2.0).vsum() chained; methods in driver
+  regions native; instance S[Vec|Mat|T3] refused named → S[Array] (untouched, control
+  pinned). Pure type-generic fns stay refused (the M3 lane, out of charter). natdim
+  47/47, std_vec 11/11, std_mat 4/4; fixpoint, re-blessed.
 - L6 (MathFail migration): —
 - L7 (instance operators): —
 - L8 (the extern seam): —
