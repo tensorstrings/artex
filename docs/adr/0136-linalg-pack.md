@@ -129,7 +129,21 @@ colliding with the error-surface plan, forcing its sequence.
   deaths are position-free (the 0128 family precedent — no runtime source map);
   post-death semantics differ by design (native hard-exit vs interp poison-continue,
   both exit 1, pinned). natdim 36/36; fixpoint.
-- L4 (rank ladder + construction): —
+- L4 (rank ladder + construction): 409a76d — per-head arity gates (census clean); T3
+  end-to-end + minimal lib/std/t3.ax (guarded t3_at, evidence-threaded t3_show);
+  nested literals (flatten + rectangularity/shape-lie named refusals + all-literal
+  fold); six generators born-local; the vcast prelude born-local with the FOLD/ID-
+  CARRIER split (matched as_vec folds; Mat/T3 emit pure mat_id/t3_id — the evidence
+  pass's axes contract kept) — folded casts + tabulates in driver regions NATIVE.
+  DEVIATION LEDGER: id-carriers extend the "fold" wording (evidence-contract-forced);
+  symbolic/unfoldable casts in drivers still demote (poison-PRINT × the V5 IO line) —
+  the L6 handshake, closed naturally when poison→perform; rw_idx_free tightened L3's
+  guard-free predicate in passing (the single-char-dims accident, pre-unsound under
+  the fold); wrong-count casts keep the loud+nan family posture until L6 (divergence
+  would be worse). Side-findings beaded: artex-y3h8 (grammar corpus lag, 8 files),
+  artex-v6g3 (missing-file error misleads). natdim 42/42, std_t3 4/4, fmt 213,
+  corpus 206/214 (dirt pre-existing); fixpoint, seed re-blessed. Survived two
+  interruptions with the partial tree verified rather than trusted.
 - L5 (methods on the alias): —
 - L6 (MathFail migration): —
 - L7 (instance operators): —
