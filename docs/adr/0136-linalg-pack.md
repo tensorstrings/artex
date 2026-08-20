@@ -162,6 +162,13 @@ colliding with the error-surface plan, forcing its sequence.
   updated); nat_dims.ax recast try-wrapped (the one census consumer, sweep pin
   unchanged); vec.ax header rewritten to post-0135 truth (critic NEW-3). natdim 51/51,
   std_vec 12/12; fixpoint, re-blessed (twice — post-narrow re-gated).
-- L7 (instance operators): —
+- L7 (instance operators): de3ad0b — operator-named instance ops (add/sub/mul/div) on
+  the 0134 seams, nothing new built: ev_walk arithmetic arms rewrite same-nominal-
+  carrier operands to the $im$ fn, instance-route-only; one resolver both tiers; the
+  @opinst activation gate keeps operator-free units byte-identical (fixpoint anchor).
+  Five-class collision census airtight (array-path IR pin: zero instance artifacts).
+  Operators driver-native + method-chaining. v1 lines: no % surface, no mixed
+  carrier/scalar (did not fall out free), ambiguity → the existing named refusal.
+  methods_tests 14/14; fixpoint, re-blessed.
 - L8 (the extern seam): —
 - L9 (fill-out + acceptance demo): —
