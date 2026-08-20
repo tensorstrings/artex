@@ -485,6 +485,130 @@ fn parse_index(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
     }
 }
 
+// ─── NESTED array literals (ADR-0136 L4, owner-widened F7) ───────────────────────────────
+// `[[1.0, 2.0], [3.0, 4.0]] as Mat[f32, 2, 2]` (and the triply-nested T3 form): the nested
+// literal FLATTENS row-major at parse time and rides the existing flat-cast machinery — an
+// all-float nested literal re-wraps as one arrf_lit (the TYPED source: the count is static,
+// so the N4 constant-fold path applies); int/mixed leaves stay a flat list (vcast_list's
+// isfix widening, the vints precedent). Ragged rows — or a literal-target SHAPE mismatch
+// (2 rows of 1 cast to Mat[f32,2,2] passes the flat COUNT but lies about the axes) — are
+// NAMED positioned check errors via the @perr sentinel, never a runtime surprise. A
+// non-literal operand (a var, a call, a flat literal) passes through untouched.
+// nl_elems_go: unwind a literal list chain (push-chain over `list()`, transparently through
+// an arrf_lit wrap) into `out`; 1 = literal, 0 = not a literal list.
+fn nl_elems_go(e: AE, out: Dyn) -> i64 {
+    match e {
+        ACall(f, a, sp) =>
+            if streq(f, "list") > 0 && len(a) == 0 { 1 }
+            else if streq(f, "push") > 0 && len(a) == 2 {
+                if nl_elems_go(get(a, 0), out) == 1 { let u = push(out, get(a, 1))  1 } else { 0 }
+            }
+            else if streq(f, "arrf_lit") > 0 && len(a) == 1 { nl_elems_go(get(a, 0), out) }
+            else { 0 },
+        _ => 0,
+    }
+}
+fn nl_is_flit(e: AE) -> Bool { match e { ACall(f, a, sp) => streq(f, "arrf_lit") > 0, _ => false } }
+fn nl_all_flit(rows: Dyn, i: i64) -> Bool {
+    if i < len(rows) { if nl_is_flit(get(rows, i)) { nl_all_flit(rows, i + 1) } else { false } } else { true }
+}
+fn nl_append(xs: Dyn, i: i64, out: Dyn) -> i64 {
+    if i < len(xs) { let u = push(out, get(xs, i))  nl_append(xs, i + 1, out) } else { 0 }
+}
+// is any element itself a literal list (a DEEPER nest than the target rank — refused)?
+fn nl_any_list(xs: Dyn, i: i64) -> Bool {
+    if i < len(xs) {
+        let p = list()
+        if nl_elems_go(get(xs, i), p) == 1 { true } else { nl_any_list(xs, i + 1) }
+    } else { false }
+}
+// flatten one level of leaf rows: every row a literal list of exactly `want` SCALAR elems
+// (want < 0 adopts row 0's length); returns the column count, 0-1 = ragged/non-literal/
+// depth-mismatched.
+fn nl_flat2(rows: Dyn, i: i64, want: i64, leaves: Dyn) -> i64 {
+    if i < len(rows) {
+        let es = list()
+        if nl_elems_go(get(rows, i), es) == 0 { 0 - 1 }
+        else if nl_any_list(es, 0) { 0 - 1 }
+        else {
+            let w = if want < 0 { len(es) } else { want }
+            if len(es) != w { 0 - 1 } else { let u = nl_append(es, 0, leaves)  nl_flat2(rows, i + 1, w, leaves) }
+        }
+    } else { want }
+}
+// rebuild a flat push-chain from the leaves (arrf_lit-wrapped when every source row was).
+fn nl_chain(leaves: Dyn, i: i64, acc: AE, sp: i64) -> AE {
+    if i < len(leaves) { nl_chain(leaves, i + 1, ACall("push", push(push(list(), acc), get(leaves, i)), sp), sp) } else { acc }
+}
+fn nl_ragged(sp: i64) -> AE {
+    ACall("@perr:${int_to_str(sp)}:ragged nested literal — every row (and plane) of a nested array literal must be a literal list of the same length (ADR-0136 L4)", list(), sp)
+}
+fn nl_shape_err(sp: i64, what: Str) -> AE {
+    ACall("@perr:${int_to_str(sp)}:nested literal shape does not match the cast target: ${what} (ADR-0136 L4)", list(), sp)
+}
+// does the literal-shape [sizes..] agree with the literal target dims? "" ok, else the mismatch text.
+fn nl_shape_ok(sizes: Dyn, dstrs: Dyn, i: i64) -> Str {
+    if i < len(sizes) {
+        let d = get(dstrs, i)
+        if dt_is_lit(d) && str_to_int(d) != get(sizes, i) {
+            "axis ${int_to_str(i)} has ${int_to_str(get(sizes, i))} literal entries, the target says ${d}"
+        } else { nl_shape_ok(sizes, dstrs, i + 1) }
+    } else { "" }
+}
+fn nl_done(leaves: Dyn, allf: Bool, sizes: Dyn, dstrs: Dyn, sp: i64) -> AE {
+    let se = nl_shape_ok(sizes, dstrs, 0)
+    if len(se) > 0 { nl_shape_err(sp, se) }
+    else {
+        let flat = nl_chain(leaves, 0, ACall("list", list(), sp), sp)
+        if allf { ACall("arrf_lit", push(list(), flat), sp) } else { flat }
+    }
+}
+fn nl_cast(e: AE, dstrs: Dyn, sp: i64) -> AE {
+    let outer = list()
+    if nl_elems_go(e, outer) == 0 { e }        // not a literal — the flat/dynamic machinery
+    else if len(outer) == 0 { e }              // the empty literal — flat machinery
+    else {
+        let probe = list()
+        if nl_elems_go(get(outer, 0), probe) == 0 { e }   // flat literal — untouched
+        else if len(dstrs) == 2 {
+            let leaves = list()
+            let cols = nl_flat2(outer, 0, 0 - 1, leaves)
+            if cols < 0 { nl_ragged(sp) }
+            else { nl_done(leaves, nl_all_flit(outer, 0), push(push(list(), len(outer)), cols), dstrs, sp) }
+        } else {
+            // rank 3: each outer element is a plane — itself a rectangular nest; rows and
+            // cols must agree ACROSS planes too.
+            let leaves = list()
+            let rc = nl_flat3(outer, 0, 0 - 1, 0 - 1, leaves)
+            if get(rc, 0) < 0 { nl_ragged(sp) }
+            else { nl_done(leaves, nl_all3_flit(outer, 0), push(push(push(list(), len(outer)), get(rc, 0)), get(rc, 1)), dstrs, sp) }
+        }
+    }
+}
+// rank-3: flatten each plane (a list of rows); returns [rows, cols] or [-1, -1].
+fn nl_flat3(planes: Dyn, i: i64, wrows: i64, wcols: i64, leaves: Dyn) -> Dyn {
+    if i < len(planes) {
+        let rows = list()
+        if nl_elems_go(get(planes, i), rows) == 0 { push(push(list(), 0 - 1), 0 - 1) }
+        else {
+            let r = if wrows < 0 { len(rows) } else { wrows }
+            if len(rows) != r { push(push(list(), 0 - 1), 0 - 1) }
+            else {
+                let c = nl_flat2(rows, 0, wcols, leaves)
+                if c < 0 { push(push(list(), 0 - 1), 0 - 1) } else { nl_flat3(planes, i + 1, r, c, leaves) }
+            }
+        }
+    } else { push(push(list(), wrows), wcols) }
+}
+// all-float at rank 3: every row of every plane arrf_lit-wrapped.
+fn nl_all3_flit(planes: Dyn, i: i64) -> Bool {
+    if i < len(planes) {
+        let rows = list()
+        if nl_elems_go(get(planes, i), rows) == 0 { false }
+        else if nl_all_flit(rows, 0) { nl_all3_flit(planes, i + 1) } else { false }
+    } else { true }
+}
+
 fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
     // `e[..]` — index or slice (ADR-0128), desugared type-blind by parse_index above.
     if i < n && get(toks, i) == "punct:[" {
@@ -513,13 +637,16 @@ fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
         }
         // `e as Mat[f32, M, N]` — the coercion's TWO-AXIS form (ADR-0129 N5): row-major over
         // the same buffer floor; the runtime witness/evidence check compares element COUNTS.
+        // A NESTED literal operand flattens first (nl_cast, ADR-0136 L4).
         else if i + 4 < n && get(toks, i + 1) == "id:Mat" && get(toks, i + 2) == "punct:[" {
             if get(toks, i + 3) == "id:f32" && get(toks, i + 4) == "punct:," {
                 let r1 = dtr_item(toks, i + 5, n, 1, 0, list())
                 if get(r1, 0) == 1 && get(r1, 3) < n && get(toks, get(r1, 3)) == "punct:," {
                     let r2 = dtr_item(toks, get(r1, 3) + 1, n, 1, 0, list())
                     if get(r2, 0) == 1 && get(r2, 3) < n && get(toks, get(r2, 3)) == "punct:]" {
-                        parse_postfix_tail(toks, get(r2, 3) + 1, n, ACall("as_mat", push(push(push(list(), e), dt_ae(dt_render(get(r1, 1), get(r1, 2)), i)), dt_ae(dt_render(get(r2, 1), get(r2, 2)), i)), i))
+                        let d1s = dt_render(get(r1, 1), get(r1, 2))
+                        let d2s = dt_render(get(r2, 1), get(r2, 2))
+                        parse_postfix_tail(toks, get(r2, 3) + 1, n, ACall("as_mat", push(push(push(list(), nl_cast(e, push(push(list(), d1s), d2s), i)), dt_ae(d1s, i)), dt_ae(d2s, i)), i))
                     } else {
                         AR(ACall("@perr:${int_to_str(i)}:malformed cast dims: `as Mat[f32, <M>, <N>]` takes two linear dim terms (ADR-0129 v1)", list(), i), skip_type(toks, i + 1, n, 0))
                     }
@@ -528,6 +655,34 @@ fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
                 }
             } else {
                 AR(ACall("@perr:${int_to_str(i + 3)}:the v1 coercion is `as Mat[f32, M, N]` — other element shapes are not yet castable (ADR-0129)", list(), i), skip_type(toks, i + 1, n, 0))
+            }
+        }
+        // `e as T3[f32, A, B, C]` — the THREE-axis coercion (ADR-0136 L4): row-major over the
+        // same buffer floor (flat index i*B*C + j*C + k); the runtime witness/evidence check
+        // compares element COUNTS like the Mat form. Nested literals flatten first (nl_cast).
+        else if i + 4 < n && get(toks, i + 1) == "id:T3" && get(toks, i + 2) == "punct:[" {
+            if get(toks, i + 3) == "id:f32" && get(toks, i + 4) == "punct:," {
+                let r1 = dtr_item(toks, i + 5, n, 1, 0, list())
+                if get(r1, 0) == 1 && get(r1, 3) < n && get(toks, get(r1, 3)) == "punct:," {
+                    let r2 = dtr_item(toks, get(r1, 3) + 1, n, 1, 0, list())
+                    if get(r2, 0) == 1 && get(r2, 3) < n && get(toks, get(r2, 3)) == "punct:," {
+                        let r3 = dtr_item(toks, get(r2, 3) + 1, n, 1, 0, list())
+                        if get(r3, 0) == 1 && get(r3, 3) < n && get(toks, get(r3, 3)) == "punct:]" {
+                            let d1s = dt_render(get(r1, 1), get(r1, 2))
+                            let d2s = dt_render(get(r2, 1), get(r2, 2))
+                            let d3s = dt_render(get(r3, 1), get(r3, 2))
+                            parse_postfix_tail(toks, get(r3, 3) + 1, n, ACall("as_t3", push(push(push(push(list(), nl_cast(e, push(push(push(list(), d1s), d2s), d3s), i)), dt_ae(d1s, i)), dt_ae(d2s, i)), dt_ae(d3s, i)), i))
+                        } else {
+                            AR(ACall("@perr:${int_to_str(i)}:malformed cast dims: `as T3[f32, <A>, <B>, <C>]` takes three linear dim terms (ADR-0136 L4)", list(), i), skip_type(toks, i + 1, n, 0))
+                        }
+                    } else {
+                        AR(ACall("@perr:${int_to_str(i)}:malformed cast dims: `as T3[f32, <A>, <B>, <C>]` takes three linear dim terms (ADR-0136 L4)", list(), i), skip_type(toks, i + 1, n, 0))
+                    }
+                } else {
+                    AR(ACall("@perr:${int_to_str(i)}:malformed cast dims: `as T3[f32, <A>, <B>, <C>]` takes three linear dim terms (ADR-0136 L4)", list(), i), skip_type(toks, i + 1, n, 0))
+                }
+            } else {
+                AR(ACall("@perr:${int_to_str(i + 3)}:the v1 coercion is `as T3[f32, A, B, C]` — other element shapes are not yet castable (ADR-0136)", list(), i), skip_type(toks, i + 1, n, 0))
             }
         }
         // `e as Head[args]` — a DATA-HEAD cast (ADR-0130 a2, owner decision 5): the real
@@ -2548,17 +2703,42 @@ fn f32_call_ty(f: Str, a: Dyn, arrset: Dyn, ftable: Dyn) -> Str {
     // re-encode it canonically so nested elementwise self-describes symbolic dims too.
     if f == "arrf_add" || f == "arrf_mul" || f == "arrf_sub" || f == "arrf_div" || f == "arrf_mod" { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
     else if f == "arrf_lit" { f32_ty_str(f32_lit_count(get(a, 0))) }
-    // the coercion/birth results (ADR-0129 N4): the target dim rides the LAST arg as a term.
+    // the coercion/birth/generator results (ADR-0129 N4; ADR-0136 L4 — vec_fill's dim rides
+    // arg 0, vec_tabulate's too; the others keep the LAST-arg convention).
     else if (f == "as_vec" || f == "vcast_list" || f == "vec_new") && len(a) >= 1 {
         let d = ae_dt(get(a, len(a) - 1))
         if len(d) == 0 { "" } else { concat("Array:f32:", d) }
     }
-    // the two-axis birth/coercion results (ADR-0129 N5): both axes ride as terms
-    // (mat_chk/mat_list are the rewritten kernels; the axes are their last two args).
-    else if (f == "mat_new" && len(a) == 2) || (f == "as_mat" && len(a) == 3) || (f == "mat_list" && len(a) == 3) || (f == "mat_chk" && len(a) == 4) {
+    else if (f == "vec_fill" || f == "vec_tabulate") && len(a) == 2 {
+        let d = ae_dt(get(a, 0))
+        if len(d) == 0 { "" } else { concat("Array:f32:", d) }
+    }
+    // the two-axis birth/coercion/generator results (ADR-0129 N5; L4): both axes as terms
+    // (mat_chk/mat_list/mat_id are the rewritten kernels; the axes are their last two args
+    // — the generators carry them FIRST).
+    else if (f == "mat_new" && len(a) == 2) || (f == "as_mat" && len(a) == 3) || (f == "mat_list" && len(a) == 3) || (f == "mat_chk" && len(a) == 4) || (f == "mat_id" && len(a) == 3) {
         let d1 = ae_dt(get(a, len(a) - 2))
         let d2 = ae_dt(get(a, len(a) - 1))
         if len(d1) == 0 || len(d2) == 0 { "" } else { "Array:f32:${d1}:${d2}" }
+    }
+    else if (f == "mat_fill" || f == "mat_tabulate") && len(a) == 3 {
+        let d1 = ae_dt(get(a, 0))
+        let d2 = ae_dt(get(a, 1))
+        if len(d1) == 0 || len(d2) == 0 { "" } else { "Array:f32:${d1}:${d2}" }
+    }
+    // the three-axis rung (ADR-0136 L4): as_t3/t3_list/t3_chk/t3_id carry the axes LAST;
+    // t3_new and the generators carry them FIRST.
+    else if (f == "as_t3" && len(a) == 4) || (f == "t3_list" && len(a) == 4) || (f == "t3_chk" && len(a) == 5) || (f == "t3_id" && len(a) == 4) {
+        let d1 = ae_dt(get(a, len(a) - 3))
+        let d2 = ae_dt(get(a, len(a) - 2))
+        let d3 = ae_dt(get(a, len(a) - 1))
+        if len(d1) == 0 || len(d2) == 0 || len(d3) == 0 { "" } else { "Array:f32:${d1}:${d2}:${d3}" }
+    }
+    else if (f == "t3_new" && len(a) == 3) || (f == "t3_fill" && len(a) == 4) || (f == "t3_tabulate" && len(a) == 4) {
+        let d1 = ae_dt(get(a, 0))
+        let d2 = ae_dt(get(a, 1))
+        let d3 = ae_dt(get(a, 2))
+        if len(d1) == 0 || len(d2) == 0 || len(d3) == 0 { "" } else { "Array:f32:${d1}:${d2}:${d3}" }
     }
     else if f == "vcast_chk" && len(a) == 3 { let d = ae_dt(get(a, 2))  if len(d) == 0 { "" } else { concat("Array:f32:", d) } }
     else if has(ftable, f) {
@@ -2596,9 +2776,39 @@ fn is_arr(e: AE, arrset: Dyn) -> Bool {
 // `vec_new` (the ADR-0129 N4 birth primitive) flags the vcast prelude the same way.
 // is the index expression a LITERAL (the check-discharged shape — guard-free, ADR-0136 L3)?
 fn rw_idx_lit(e: AE) -> Bool { match e { ANum(k, sp) => true, _ => false } }
+// the literal value of an ANum, or -1 (the L4 fold tests; dims/counts are nonnegative).
+fn nl_num(e: AE) -> i64 { match e { ANum(k, sp) => k, _ => 0 - 1 } }
+fn nl_num2(a: AE, b: AE) -> i64 { if nl_num(a) < 0 || nl_num(b) < 0 { 0 - 1 } else { nl_num(a) * nl_num(b) } }
+fn nl_num3(a: AE, b: AE, c: AE) -> i64 { if nl_num2(a, b) < 0 || nl_num(c) < 0 { 0 - 1 } else { nl_num2(a, b) * nl_num(c) } }
+// the literal element-count product of a dims string, or -1 when any axis is symbolic.
+fn nl_dims_prod_go(axes: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(axes) {
+        let d = get(axes, i)
+        if dt_is_lit(d) { nl_dims_prod_go(axes, i + 1, acc * str_to_int(d)) } else { 0 - 1 }
+    } else { acc }
+}
+fn nl_dims_prod(dims: Str) -> i64 { nl_dims_prod_go(dims_split(dims), 0, 1) }
+// GUARD-FREE index test (ADR-0136 L4, tightening the L3 seam): a literal index is raw-load
+// safe iff the dims are SINGLE-axis and either symbolic (the L1 VC proved it — an unproved
+// literal never reaches emission) or a literal bound the index actually satisfies. The
+// in-range re-check matters because the L4 as-Vec fold can hand a single-axis LITERAL type
+// to code the CHECK typed multi-axis-permissively.
+fn rw_idx_free(idx: AE, ds: Str) -> Bool {
+    match idx {
+        ANum(k, sp) => {
+            let axes = dims_split(ds)
+            if len(axes) == 1 {
+                if dt_is_lit(ds) { k >= 0 && k < str_to_int(ds) } else { true }
+            } else { false }
+        },
+        _ => false,
+    }
+}
 fn mark_arrf(f: Str, used: Dyn) -> i64 {
     if f == "arrf_lit" { let uf = insert(used, "yf", 1)  0 }
-    else if f == "vec_new" || f == "mat_new" { let uv = insert(used, "yv", 1)  0 }
+    else if f == "vec_new" || f == "mat_new" || f == "t3_new"
+        || f == "vec_fill" || f == "vec_tabulate" || f == "mat_fill" || f == "mat_tabulate"
+        || f == "t3_fill" || f == "t3_tabulate" { let uv = insert(used, "yv", 1)  0 }   // ADR-0136 L4: births + generators
     else { 0 }
 }
 fn rw_args(args: Dyn, arrset: Dyn, used: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> Dyn {
@@ -2651,7 +2861,7 @@ fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
     // (native @ax_arrf_oob + sys_exit(1); interp eval_arrf_at + the "@rtdeath" exit poison).
     if (f == "get" || f == "index_at") && len(ra) == 2 && len(f32_ty_of(get(ra, 0), arrset, ftable)) > 0 {
         let ds = f32_dims(f32_ty_of(get(ra, 0), arrset, ftable))
-        if rw_idx_lit(get(ra, 1)) && len(ds) == 1 {
+        if rw_idx_free(get(ra, 1), ds) {
             ACall("load_f32", push(push(list(), get(ra, 0)), AMul(get(ra, 1), ANum(4, 0 - 1))), sp)
         } else {
             insert(used, "yf", 1)   // the guard's death fn (arrf_oob) rides the arrf prelude
@@ -2665,19 +2875,41 @@ fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
         // the ONE coercion specializes type-directed (ADR-0129 N4): a TYPED f32 source keeps
         // its buffer and compares EVIDENCE values (the reshape path — a Mat source compares
         // its element COUNT); anything else needs a length WITNESS at run time (a list; a
-        // bare buffer poisons loud+nan).
+        // bare buffer poisons loud+nan). ALL-LITERAL matches FOLD (ADR-0136 L4): the check
+        // already proved the count, and the single-axis source IS the target encoding — the
+        // cast erases to its operand, no runtime shape work (and no vcast_chk call to demote
+        // a driven region).
         insert(used, "yv", 1)
         let st = f32_ty_of(get(ra, 0), arrset, ftable)
-        if len(st) > 0 { ACall("vcast_chk", push(push(push(list(), get(ra, 0)), f32_count_ae(f32_dims(st), sp)), get(ra, 1)), sp) }
+        if len(st) > 0 {
+            if nl_dims_prod(f32_dims(st)) >= 0 && nl_dims_prod(f32_dims(st)) == nl_num(get(ra, 1)) { get(ra, 0) }
+            else { ACall("vcast_chk", push(push(push(list(), get(ra, 0)), f32_count_ae(f32_dims(st), sp)), get(ra, 1)), sp) }
+        }
         else { ACall("vcast_list", push(push(list(), get(ra, 0)), get(ra, 1)), sp) }
     } else if f == "as_mat" && len(ra) == 3 {
         // the two-axis coercion (ADR-0129 N5): the runtime check is over element COUNTS,
         // but the kernels CARRY THE AXES (mat_chk/mat_list) so the evidence pass — which
         // types the POST-rewrite body — still sees Mat[f32, M, N], not a collapsed count.
+        // An ALL-LITERAL match takes mat_id (ADR-0136 L4): the pure identity carrier — the
+        // axes still ride the call for the evidence pass, but no compare and no poison arm
+        // (so the cast is driver-drivable); a fold-to-operand would strand the axes.
         insert(used, "yv", 1)
         let st = f32_ty_of(get(ra, 0), arrset, ftable)
-        if len(st) > 0 { ACall("mat_chk", push(push(push(push(list(), get(ra, 0)), f32_count_ae(f32_dims(st), sp)), get(ra, 1)), get(ra, 2)), sp) }
+        if len(st) > 0 {
+            if nl_dims_prod(f32_dims(st)) >= 0 && nl_dims_prod(f32_dims(st)) == nl_num2(get(ra, 1), get(ra, 2)) { ACall("mat_id", push(push(push(list(), get(ra, 0)), get(ra, 1)), get(ra, 2)), sp) }
+            else { ACall("mat_chk", push(push(push(push(list(), get(ra, 0)), f32_count_ae(f32_dims(st), sp)), get(ra, 1)), get(ra, 2)), sp) }
+        }
         else { ACall("mat_list", push(push(push(list(), get(ra, 0)), get(ra, 1)), get(ra, 2)), sp) }
+    } else if f == "as_t3" && len(ra) == 4 {
+        // the THREE-axis coercion (ADR-0136 L4): the Mat pattern one rank up — t3_id on an
+        // all-literal match, t3_chk on the evidence compare, t3_list on a witnessed list.
+        insert(used, "yv", 1)
+        let st = f32_ty_of(get(ra, 0), arrset, ftable)
+        if len(st) > 0 {
+            if nl_dims_prod(f32_dims(st)) >= 0 && nl_dims_prod(f32_dims(st)) == nl_num3(get(ra, 1), get(ra, 2), get(ra, 3)) { ACall("t3_id", push(push(push(push(list(), get(ra, 0)), get(ra, 1)), get(ra, 2)), get(ra, 3)), sp) }
+            else { ACall("t3_chk", push(push(push(push(push(list(), get(ra, 0)), f32_count_ae(f32_dims(st), sp)), get(ra, 1)), get(ra, 2)), get(ra, 3)), sp) }
+        }
+        else { ACall("t3_list", push(push(push(push(list(), get(ra, 0)), get(ra, 1)), get(ra, 2)), get(ra, 3)), sp) }
     } else if f == "as_data" && len(ra) == 2 {
         // the DATA-HEAD cast (ADR-0130 a2) is CHECK-ONLY: the tagged value model is
         // element-blind, so the cast erases to its operand here — every tier (eval, vm,
@@ -2813,14 +3045,25 @@ fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
         }
     } else { ftable }
 }
-// the vcast/birth prelude (ADR-0129 N4): vcast_chk compares EVIDENCE values (the reshape
-// path — a mismatch is the S1 loud+nan posture, no performs until the effect cliff falls);
-// vcast_list packs a LENGTH-WITNESSED list (fixnums via itof, boxed floats narrowed) — a
-// bare buffer misreads its "length" and poisons; vec_new is the birth primitive (the dim
-// is simultaneously the type index and the allocation size — sound by construction), its
-// cells zeroed. Native-only (mem intrinsics), like the arrf prelude.
+// the vcast/birth prelude (ADR-0129 N4; ADR-0136 L4): vcast_chk compares EVIDENCE values
+// (the reshape path — a mismatch is the S1 loud+nan posture, no performs until L6's
+// MathFail migration); vcast_list packs a LENGTH-WITNESSED list (fixnums via itof, boxed
+// floats narrowed) — a bare buffer misreads its "length" and poisons; vec_new is the birth
+// primitive (the dim is simultaneously the type index and the allocation size — sound by
+// construction), its cells zeroed. L4 additions: the T3 rung (t3_new/t3_list/t3_chk — the
+// Mat delegation one rank up), the ID CARRIERS mat_id/t3_id (an all-literal-matched cast's
+// pure axis carrier: the evidence pass reads the axes off the call, no compare, no poison
+// arm — driver-drivable), and the GENERATORS vec_fill/vec_tabulate/mat_fill/mat_tabulate/
+// t3_fill/t3_tabulate (dims-as-value-args, the vec_new birth pattern; tabulate calls its
+// lambda per cell — row-major index splits via div/mod at rank 2/3). SHAPE (the L2
+// discipline): every storing kernel BIRTHS its buffer with a let and loops with `for`, so
+// the hoisted $loop$ helper inherits born-ness under ADR-0135 V5 and driven regions using
+// these kernels stay native — EXCEPT the poison arms (vcast_chk/vcast_list mismatch):
+// their `print` is IO the driver walk correctly rejects, so a POSSIBLY-MISMATCHING cast in
+// a driven region still demotes until L6 turns the poison into a perform. Native-only
+// (mem intrinsics), like the arrf prelude.
 fn inject_vcast_prelude(ftable: Dyn) -> Dyn {
-    let src = "fn vcast_nan(n: i64) -> Dyn { vcast_nanz(mem_alloc(if n < 1 { 4 } else { n * 4 }), 0, n) } fn vcast_nanz(p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, fdiv(0.0, 0.0)) vcast_nanz(p, i + 1, n) } else { p } } fn vcast_chk(a: Dyn, s: i64, d: i64) -> Dyn { if s == d { a } else { let w = print(concat(\"cast: dim \", concat(int_to_str(s), concat(\" does not match \", concat(int_to_str(d), \" — poisoning (nan)\"))))) vcast_nan(d) } } fn vcast_list(xs: Dyn, d: i64) -> Dyn { if len(xs) == d { vcast_pack(xs, mem_alloc(if d < 1 { 4 } else { d * 4 }), 0, d) } else { let w = print(concat(\"cast: length \", concat(int_to_str(len(xs)), concat(\" does not witness dim \", concat(int_to_str(d), \" — poisoning (nan)\"))))) vcast_nan(d) } } fn vcast_pack(xs: Dyn, p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let v = get(xs, i) let s = store_f32(p, i * 4, if isfix(v) { itof(v) } else { v }) vcast_pack(xs, p, i + 1, n) } else { p } } fn vec_new(n: i64) -> Dyn { vcast_zero(mem_alloc(if n < 1 { 4 } else { n * 4 }), 0, n) } fn mat_new(m: i64, n: i64) -> Dyn { vec_new(m * n) } fn mat_list(xs: Dyn, m: i64, n: i64) -> Dyn { vcast_list(xs, m * n) } fn mat_chk(a: Dyn, s: i64, m: i64, n: i64) -> Dyn { vcast_chk(a, s, m * n) } fn vcast_zero(p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let s = store_f32(p, i * 4, 0.0) vcast_zero(p, i + 1, n) } else { p } }"
+    let src = "fn vcast_nan(n: i64) -> Dyn { let p = mem_alloc(if n < 1 { 4 } else { n * 4 }) for i in 0..n { store_f32(p, i * 4, fdiv(0.0, 0.0)) } p } fn vcast_chk(a: Dyn, s: i64, d: i64) -> Dyn { if s == d { a } else { let w = print(concat(\"cast: dim \", concat(int_to_str(s), concat(\" does not match \", concat(int_to_str(d), \" — poisoning (nan)\"))))) vcast_nan(d) } } fn vcast_list(xs: Dyn, d: i64) -> Dyn { if len(xs) == d { let p = mem_alloc(if d < 1 { 4 } else { d * 4 }) for i in 0..d { let v = get(xs, i) store_f32(p, i * 4, if isfix(v) { itof(v) } else { v }) } p } else { let w = print(concat(\"cast: length \", concat(int_to_str(len(xs)), concat(\" does not witness dim \", concat(int_to_str(d), \" — poisoning (nan)\"))))) vcast_nan(d) } } fn vec_new(n: i64) -> Dyn { let p = mem_alloc(if n < 1 { 4 } else { n * 4 }) for i in 0..n { store_f32(p, i * 4, 0.0) } p } fn mat_new(m: i64, n: i64) -> Dyn { vec_new(m * n) } fn mat_list(xs: Dyn, m: i64, n: i64) -> Dyn { vcast_list(xs, m * n) } fn mat_chk(a: Dyn, s: i64, m: i64, n: i64) -> Dyn { vcast_chk(a, s, m * n) } fn mat_id(a: Dyn, m: i64, n: i64) -> Dyn { a } fn t3_new(a: i64, b: i64, c: i64) -> Dyn { vec_new(a * b * c) } fn t3_list(xs: Dyn, a: i64, b: i64, c: i64) -> Dyn { vcast_list(xs, a * b * c) } fn t3_chk(v: Dyn, s: i64, a: i64, b: i64, c: i64) -> Dyn { vcast_chk(v, s, a * b * c) } fn t3_id(v: Dyn, a: i64, b: i64, c: i64) -> Dyn { v } fn vec_fill(n: i64, x: f32) -> Dyn { let p = mem_alloc(if n < 1 { 4 } else { n * 4 }) for i in 0..n { store_f32(p, i * 4, x) } p } fn vec_tabulate(n: i64, f: Dyn) -> Dyn { let p = mem_alloc(if n < 1 { 4 } else { n * 4 }) for i in 0..n { store_f32(p, i * 4, f(i)) } p } fn mat_fill(m: i64, n: i64, x: f32) -> Dyn { vec_fill(m * n, x) } fn mat_tabulate(m: i64, n: i64, f: Dyn) -> Dyn { let p = mem_alloc(if m * n < 1 { 4 } else { m * n * 4 }) for i in 0..m * n { store_f32(p, i * 4, f(i / n, i % n)) } p } fn t3_fill(a: i64, b: i64, c: i64, x: f32) -> Dyn { vec_fill(a * b * c, x) } fn t3_tabulate(a: i64, b: i64, c: i64, f: Dyn) -> Dyn { let p = mem_alloc(if a * b * c < 1 { 4 } else { a * b * c * 4 }) for i in 0..a * b * c { store_f32(p, i * 4, f(i / (b * c), (i / c) % b, i % c)) } p }"
     parse_defs(lex(src), 0, len(lex(src)), ftable)
     ftable
 }
@@ -3411,10 +3654,12 @@ fn dims_at(toks: Dyn, i: i64, n: i64, acc: Str) -> Str {
 // yields its head name (the types typeck already understands). `pub` since ADR-0130 a1:
 // typeck.ax's enum-payload scanner adopts this reader (artex-ba1f).
 pub fn type_name_at(toks: Dyn, h: i64, n: i64) -> Str {
-    if h + 5 < n && (name_of(get(toks, h)) == "Array" || name_of(get(toks, h)) == "Vec" || name_of(get(toks, h)) == "Mat") && get(toks, h + 1) == "punct:[" {
-        // `Vec[T, N]` / `Mat[T, M, N]` are surface ALIASES of the Array machinery
-        // (ADR-0129 N3/N5): same raw f32-buffer floor (Mat row-major), same encoding —
-        // the dims reader handles any axis count ("Array:f32:M:N").
+    if h + 5 < n && (name_of(get(toks, h)) == "Array" || name_of(get(toks, h)) == "Vec" || name_of(get(toks, h)) == "Mat" || name_of(get(toks, h)) == "T3") && get(toks, h + 1) == "punct:[" {
+        // `Vec[T, N]` / `Mat[T, M, N]` / `T3[T, A, B, C]` (ADR-0136 L4) are surface ALIASES
+        // of the Array machinery (ADR-0129 N3/N5): same raw f32-buffer floor (row-major),
+        // same encoding — the dims reader handles any axis count ("Array:f32:A:B:C"). The
+        // per-head AXIS-COUNT gate lives in dim_gate (dgt_arity — a wrong-arity head is a
+        // named positioned refusal, not an accidental alias; ADR-0136 decision 2).
         "Array:${name_of(get(toks, h + 2))}:${dims_at(toks, h + 4, n, "")}"
     } else if h + 3 < n && name_of(get(toks, h)) == "Field" && get(toks, h + 1) == "punct:[" {
         concat("Field:", int_to_str(int_value(get(toks, h + 2))))
@@ -3424,7 +3669,7 @@ pub fn type_name_at(toks: Dyn, h: i64, n: i64) -> Str {
 }
 // the reserved generic-data heads (ADR-0130): their applied forms are read by the arms above
 // (or refused as declarations by the dim gate) — the general bracketed form never claims them.
-fn tn_reserved(x: Str) -> Bool { x == "Array" || x == "Vec" || x == "Mat" || x == "Field" }
+fn tn_reserved(x: Str) -> Bool { x == "Array" || x == "Vec" || x == "Mat" || x == "T3" || x == "Field" }
 // the index PAST the matching ']' of the '[' at index i (the whole applied form's end).
 fn tn_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
     if i >= n { i }
@@ -3511,7 +3756,33 @@ fn dgt_tyuse(x: Str, j: i64, dimuse: Dyn, typeuse: Dyn) -> Str {
 // generic-data heads (Array/Vec/Mat/Field, owner decision 2) are refused HERE, positioned at
 // the declared name — a real diagnostic replacing the accidental fn-flavored refusal the
 // bracket-head arm used to trip (probe p10).
-fn dgt_reserved_head(x: Str) -> Bool { x == "Array" || x == "Vec" || x == "Mat" || x == "Field" }
+fn dgt_reserved_head(x: Str) -> Bool { x == "Array" || x == "Vec" || x == "Mat" || x == "T3" || x == "Field" }
+// ─── the per-head AXIS-COUNT gate (ADR-0136 L4, decision 2 — the NEW-1 closure) ──────────
+// The reserved heads were pure aliases over one dims list, so `Vec[f32, 2, 3]` checked
+// clean as a 2-axis array — an accidental spelling with no meaning. The fixed ladder is
+// Vec = 1 axis, Mat = 2, T3 = 3; `Array` stays the rank-generic spelling. Count = the
+// top-level commas after the elem slot + 1 (dim terms are linear `+`/`-`/`*` combinations,
+// never bracketed, so a flat comma scan is exact).
+fn dgt_axes(toks: Dyn, j: i64, n: i64, acc: i64) -> i64 {
+    if j >= n { acc }
+    else {
+        let t = get(toks, j)
+        if t == "punct:]" { acc }
+        else if t == "punct:," { dgt_axes(toks, j + 1, n, acc + 1) }
+        else { dgt_axes(toks, j + 1, n, acc) }
+    }
+}
+fn dgt_arity_want(head: Str) -> i64 { if head == "Vec" { 1 } else if head == "Mat" { 2 } else if head == "T3" { 3 } else { 0 - 1 } }
+fn dgt_arity(head: Str, toks: Dyn, i: i64, n: i64) -> Str {
+    let want = dgt_arity_want(head)
+    if want < 0 { "" }   // Array: rank-generic
+    else {
+        let got = if i + 4 < n && get(toks, i + 4) == "punct:]" { 0 } else { dgt_axes(toks, i + 4, n, 1) }
+        let noun = if want == 1 { "axis" } else { "axes" }
+        if got == want { "" }
+        else { "@pos:${int_to_str(i)}:`${head}` takes exactly ${int_to_str(want)} ${noun} — got ${int_to_str(got)}; the rank ladder is `Vec[T, N]` / `Mat[T, M, N]` / `T3[T, A, B, C]`, and `Array[T, dims..]` is the rank-generic spelling (ADR-0136)" }
+    }
+}
 fn dgt_walk(toks: Dyn, i: i64, n: i64, hdr: Dyn, dimuse: Dyn, typeuse: Dyn, insig: i64, dctx: i64) -> Str {
     if i >= n { "" }
     else {
@@ -3529,9 +3800,12 @@ fn dgt_walk(toks: Dyn, i: i64, n: i64, hdr: Dyn, dimuse: Dyn, typeuse: Dyn, insi
             dgt_walk(toks, i + 1, n, dict(), dict(), dict(), 0, 0)
         }
         else if insig == 1 && t == "punct:{" { dgt_walk(toks, i + 1, n, hdr, dimuse, typeuse, 0, dctx) }
-        else if is_id_tok(t) && i + 1 < n && get(toks, i + 1) == "punct:[" && (name_of(t) == "Array" || name_of(t) == "Vec" || name_of(t) == "Mat") {
-            let d = dgt_arr(toks, i, n, hdr, dimuse, typeuse, dctx)
-            if len(d) > 0 { d } else { dgt_walk(toks, i + 4, n, hdr, dimuse, typeuse, insig, dctx) }
+        else if is_id_tok(t) && i + 1 < n && get(toks, i + 1) == "punct:[" && (name_of(t) == "Array" || name_of(t) == "Vec" || name_of(t) == "Mat" || name_of(t) == "T3") {
+            let ar = dgt_arity(name_of(t), toks, i, n)   // ADR-0136 L4: the per-head axis-count gate
+            if len(ar) > 0 { ar } else {
+                let d = dgt_arr(toks, i, n, hdr, dimuse, typeuse, dctx)
+                if len(d) > 0 { d } else { dgt_walk(toks, i + 4, n, hdr, dimuse, typeuse, insig, dctx) }
+            }
         }
         else if insig == 1 && t == "punct::" && i + 1 < n && is_id_tok(get(toks, i + 1)) && has(hdr, name_of(get(toks, i + 1))) {
             let d = dgt_tyuse(name_of(get(toks, i + 1)), i + 1, dimuse, typeuse)
