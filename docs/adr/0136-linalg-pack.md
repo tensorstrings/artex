@@ -13,7 +13,17 @@
      walked with the owner 2026-08-18; the owner WIDENED three (F1 both-sequenced, F4
      bounds-now, F7 nested-literals) and synthesized F5 as both-layered. Design ACCEPTED. -->
 ---
-status: accepted
+status: accepted; IMPLEMENTED 2026-08-19, L1–L9 all landed — L1 (adeea4d) operators
+  floor, h3u2 closed; L2 (16cd4a8) region-aware rewrite, 6c7t closed, the L1×V5
+  driver-native composition; L3 (7bde54e) bounds guards, arrf_at intrinsic, sys_exit
+  floor; L4 (409a76d) rank ladder + construction, T3 + nested literals + generators +
+  the fold/id-carrier split; L5 (28fda53) methods on the alias, the IR-identity proof;
+  L6 (2ed1f32) one MathFail, cast poison→perform, the driver-cast flip, y219
+  half-closed; L7 (de3ad0b) instance operators, @opinst-gated; L8 (2bcae8d) the
+  extern seam, sgemm bridge, ~40× measured; L9 (1e803f4) fill-out + the linalg demo,
+  the fallthrough family's last members fixed. Fixpoint byte-for-byte at every gate.
+  Close-out beads: artex-gfbh, artex-2oqv, artex-y3h8, artex-v6g3, artex-c44q,
+  artex-0xgm, artex-4r2x.
 date: 2026-08-18
 bead: artex-tizg (epic carrier); artex-h3u2 (L1's bug); artex-6c7t (L2's bug)
 ---
@@ -179,4 +189,21 @@ colliding with the error-surface plan, forcing its sequence.
   under drivers (V5), interp posture = named unknown-fn honesty. Suite BLAS-absence-
   safe (skip guard). sys_exit became surface-resolvable (std/mat's death needs it —
   documented). std_mat 5/5, natdim 53/53; fixpoint, re-blessed.
-- L9 (fill-out + acceptance demo): —
+- L9 (fill-out + acceptance demo): 1e803f4 — transpose (dim swap in the TYPE)/matvec/
+  relu, generator-shaped born-local driver-native; the demo examples/linalg.ax (sweep
+  exit 171): the x.matmul(w).relu() chain (IR == plain spelling, 0-line diff), native
+  try/handle MathFail, relu∘transpose in a multi-shot driver NATIVE, the hand-gradient
+  training loop (loss 56 → 1e-7, w → 1.9999994), tier output byte-IDENTICAL. TWO
+  forced compiler fixes — the '_ => e' fallthrough family's last members: nat_fix
+  lambda/region/perform arms (nats-in-closures were garbage ctors) and per-axis
+  return re-grounding (multi-axis symbolic returns untracked → indexing a matvec
+  result segfaulted). BLAS left to the skip-guarded tests (the null-test idiom is
+  tier-divergent — beaded). Close-out beads: artex-c44q (the family audit),
+  artex-0xgm (method-chain-result indexing), artex-4r2x (null-test divergence).
+  natdim 55/55, std_mat 8/8, examples 26, fmt 214; fixpoint, re-blessed.
+
+**Consequences corrections (the L9 reality sweep):** the sub/div honesty claim extends
+to `%` (L1) and to the two L9-fixed segfault classes; MathFail×driver composition is
+STRONGER than written — runtime-witnessed casts are driver-native too (the L6 flip);
+the extern seam consequence adds: sys_exit surface-resolvable, BLAS equality EXACT,
+~40× measured at 64×64. The NOT-done list stands, plus the three close-out beads.
