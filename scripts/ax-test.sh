@@ -80,7 +80,7 @@ echo "==> ax run tour: swept $tour_n chapters"
 declare -A example_exit=(
   [be_something_else]=255 [capability]=14 [closures]=17 [collections]=5 [control]=121
   [defect_grade]=4 [dependent_index]=40 [effect_rows]=15 [effects]=13 [elaboration]=12
-  [fibers]=42 [fold]=6 [io]=8 [nat_dims]=30 [native_scalar]=181 [nondet]=12 [notation]=92
+  [fibers]=42 [fold]=6 [io]=8 [linalg]=171 [nat_dims]=30 [native_scalar]=181 [nondet]=12 [notation]=92
   [ocap]=14 [option]=42 [quantum]=0 [scalar]=42 [slicing]=43 [string]=0 [tree]=6 [unified_laws]=0
 )
 ex_n=0
