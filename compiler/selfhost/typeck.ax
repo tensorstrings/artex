@@ -314,9 +314,9 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         AStr(s, sp) => TyStr,
         AVar(x, sp) => tc_var(x, tenv, ftable),
         AAdd(a, b) => tc_add(a, b, tenv, ftable),
-        ASub(a, b) => tc_arith(a, b, tenv, ftable),
-        AMul(a, b) => tc_arith(a, b, tenv, ftable),
-        ADiv(a, b) => tc_arith(a, b, tenv, ftable),
+        ASub(a, b) => tc_arith_k(a, b, 2, tenv, ftable),   // ADR-0136 L7: kinds carry the
+        AMul(a, b) => tc_arith_k(a, b, 1, tenv, ftable),   //   operator-instance op names
+        ADiv(a, b) => tc_arith_k(a, b, 3, tenv, ftable),
         AMod(a, b) => tc_arith(a, b, tenv, ftable),
         ALt(a, b) => tc_cmp(a, b, tenv, ftable),
         AGt(a, b) => tc_cmp(a, b, tenv, ftable),
@@ -424,11 +424,38 @@ fn tc_var(x: Str, tenv: Dyn, ftable: Dyn) -> Ty {
 // (host elementwise) -> that array; anything else (shape mismatch, Array op Int, float op
 // Str) is an error. The int/int arm runs FIRST, so Any + Any stays Int exactly as before.
 fn tc_arith(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    tc_arith_k(a, b, 0 - 1, tenv, ftable)
+}
+// the kinded core (ADR-0136 L7): kind 0/1/2/3 = + * - / (the operator-instance names);
+// kind -1 = `%` (no operator-instance surface in v1 — report says so). The instance arm
+// sits AFTER the int/float arms (their behavior is frozen) and BEFORE arith_array, firing
+// only on same-nominal-carrier operands whose carrier declares the op — everything else
+// (typed arrays, mismatches, undeclared ops, instanceless structs) keeps the pre-L7 path
+// and its named refusals.
+fn tc_arith_k(a: AE, b: AE, kind: i64, tenv: Dyn, ftable: Dyn) -> Ty {
     let ta = tc(a, tenv, ftable)
     let tb = tc(b, tenv, ftable)
     if is_int(ta) && is_int(tb) { TyInt }
     else if fmix(ta, tb) { fjoin(ta, tb) }
-    else { arith_array(ta, tb) }
+    else {
+        let it = if kind >= 0 { tc_op_inst(ta, tb, op_iname(kind), b, tenv, ftable) } else { TyErr }
+        match it { TyErr => arith_array(ta, tb), _ => it }
+    }
+}
+// the operator-instance typing (the tc_method "i:" branch, operator-shaped): both operands
+// the SAME nominal carrier + a declared instance op -> the op's signed return (or the
+// carrier via the unsigned-inference path); anything else TyErr (the caller falls through).
+fn tc_op_inst(ta: Ty, tb: Ty, op: Str, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let r = op_inst_res(ta, tb, op, ftable)
+    if substr(r, 0, 2) == "i:" {
+        let s = substr(r, 2, len(r))
+        if mth_iop_args_ok(s, op, ta, push(list(), b), tenv, ftable) {
+            let sig = mth_sig(s, op, ftable)
+            if len(sig) > 0 && len(get(sig, 2)) > 0 { sops_ty(get(sig, 2), ta, ftable) }
+            else if has(tenv, "@mret") { TyAny }   // the cycle guard, as tc_method
+            else { mth_iop_ret(s, carrier_key(ta), op, ta, ftable) }
+        } else { TyErr }
+    } else { TyErr }
 }
 
 // `+` alone also CONCATENATES: Str + Str = Str (artex-x243 — the style guide's promise).
@@ -446,7 +473,13 @@ fn tc_add(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     // disjoint (fmix requires both sides numeric), so Str + float still falls through to
     // arith_array -> TyErr ("f64 + Str", positioned) — matching the typed-f32 refusal.
     else if fmix(ta, tb) { fjoin(ta, tb) }
-    else { arith_array(ta, tb) }
+    else {
+        // the operator-instance arm (ADR-0136 L7): nominal same-carrier `+` with a
+        // declared instance `add` — after the frozen int/Str/float arms, before the
+        // array/refusal path.
+        let it = tc_op_inst(ta, tb, "add", b, tenv, ftable)
+        match it { TyErr => arith_array(ta, tb), _ => it }
+    }
 }
 
 // the array case of arithmetic: a shaped array against a matching shape (or a dynamic operand)
@@ -2636,12 +2669,47 @@ fn ev_arms(arms: Dyn, st: Ty, tenv: Dyn, evmap: Dyn, ftable: Dyn, i: i64, acc: D
         }
     } else { acc }
 }
+// ─── OPERATOR-INSTANCE dispatch (ADR-0136 L7; the ADR-0134 named follow-on) ──────────────
+// `a + b` on NOMINAL same-carrier operands resolves like `a.add(b)` restricted to the
+// INSTANCE route: the op names add/sub/mul/div are the reserved operator surface of the
+// structure/instance machinery, resolution is the SAME mres_scan over "@instance:" keys
+// (never the fn/builtin routes — a plain 2-arg fn named `add` is not hijacked by `+`),
+// and the rewrite synthesizes the SAME `$im$S$Carrier$op` fn the method rewrite uses
+// (mth_ensure, receiver-first) — every engine sees an ordinary call. The arm fires ONLY
+// when the "@opinst" evmap marker is set (the unit declares operator instances) AND both
+// operands type as the SAME nominal carrier — typed arrays (the L1 elementwise layer),
+// scalars, strings, and lists are untouched by construction (disjoint dispatch domains,
+// decision 5). Mixed carrier/scalar operands are NOT resolved (out of v1 scope): they
+// fall through to the ordinary arithmetic typing and its refusal.
+fn op_nominal(t: Ty) -> Bool {
+    match t { TyEnum(e) => true, TyApp(h, a) => true, _ => false }
+}
+fn op_iname(kind: i64) -> Str { if kind == 0 { "add" } else if kind == 1 { "mul" } else if kind == 2 { "sub" } else { "div" } }
+fn op_inst_res(ta: Ty, tb: Ty, op: Str, ftable: Dyn) -> Str {
+    if op_nominal(ta) && streq(carrier_key(ta), carrier_key(tb)) > 0 {
+        mres_scan(keys(ftable), carrier_key(ta), op, 1, ftable, 0, "")
+    } else { "" }
+}
+fn ev_arith_default(a2: AE, b2: AE, kind: i64) -> AE {
+    if kind == 0 { AAdd(a2, b2) } else if kind == 1 { AMul(a2, b2) } else if kind == 2 { ASub(a2, b2) } else { ADiv(a2, b2) }
+}
+fn ev_arith(a: AE, b: AE, kind: i64, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
+    let a2 = ev_walk(a, tenv, evmap, ftable)
+    let b2 = ev_walk(b, tenv, evmap, ftable)
+    if has(evmap, "@opinst") {
+        let r = op_inst_res(tc(a, tenv, ftable), tc(b, tenv, ftable), op_iname(kind), ftable)
+        if substr(r, 0, 2) == "i:" {
+            let ct = tc(a, tenv, ftable)
+            ACall(mth_ensure(substr(r, 2, len(r)), carrier_key(ct), op_iname(kind), ftable), push(push(list(), a2), b2), ae_span(a))
+        } else { ev_arith_default(a2, b2, kind) }
+    } else { ev_arith_default(a2, b2, kind) }
+}
 fn ev_walk(e: AE, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
     match e {
-        AAdd(a, b) => AAdd(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
-        ASub(a, b) => ASub(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
-        AMul(a, b) => AMul(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
-        ADiv(a, b) => ADiv(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AAdd(a, b) => ev_arith(a, b, 0, tenv, evmap, ftable),   // ADR-0136 L7: the operator-instance arm
+        ASub(a, b) => ev_arith(a, b, 2, tenv, evmap, ftable),   //   (identity recursion unless "@opinst"
+        AMul(a, b) => ev_arith(a, b, 1, tenv, evmap, ftable),   //   is set and both operands are the
+        ADiv(a, b) => ev_arith(a, b, 3, tenv, evmap, ftable),   //   same nominal carrier)
         AMod(a, b) => AMod(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
         ALt(a, b) => ALt(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
         AGt(a, b) => AGt(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
@@ -2888,15 +2956,38 @@ fn ev_extend(ks: Dyn, ftable: Dyn, evmap: Dyn, i: i64) -> i64 {
         ev_extend(ks, ftable, evmap, i + 1)
     } else { 0 }
 }
+// does the unit declare any OPERATOR-named instance op (ADR-0136 L7 — add/sub/mul/div,
+// 2 params)? One boolean ftable scan; its verdict rides the reserved "@opinst" evmap key
+// (no fn name starts with "@"), so the ev_walk arithmetic arms tc-probe their operands
+// ONLY in units that opted into operator instances — the selfhost unit (zero instances,
+// the fixpoint anchor) pays this scan and nothing else.
+fn opinst_any(ks: Dyn, ftable: Dyn, i: i64) -> Bool {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 6) == "@iops:" {
+            let iops = get(ftable, k)
+            if iops_has_op(iops, "add", 2, 0) || iops_has_op(iops, "sub", 2, 0) || iops_has_op(iops, "mul", 2, 0) || iops_has_op(iops, "div", 2, 0) { true }
+            else { opinst_any(ks, ftable, i + 1) }
+        } else { opinst_any(ks, ftable, i + 1) }
+    } else { false }
+}
+// evmap keys minus the reserved "@opinst" marker (ev_extend must only extend real fns).
+fn ev_real_keys(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) { ev_real_keys(ks, i + 1, if substr(get(ks, i), 0, 1) == "@" { acc } else { push(acc, get(ks, i)) }) } else { acc }
+}
 pub fn elaborate_evidence(ftable: Dyn) -> Dyn {
     let evmap = ev_collect(keys(ftable), ftable, 0, dict())
+    let opinst = opinst_any(keys(ftable), ftable, 0)
     // the §9 caveat (ADR-0134 M2): the empty-evmap early exit must NOT skip the method
-    // pass — ev_defs runs whenever evidence OR method work exists; a unit with neither
-    // (the selfhost compiler — zero performs, the fixpoint anchor) exits untouched.
-    if len(keys(evmap)) == 0 && !mth_work(keys(ftable), ftable, 0) { ftable }
+    // pass — ev_defs runs whenever evidence OR method OR operator-instance work (L7)
+    // exists; a unit with none (the selfhost compiler — zero performs, zero instances,
+    // the fixpoint anchor) exits untouched.
+    if len(keys(evmap)) == 0 && !opinst && !mth_work(keys(ftable), ftable, 0) { ftable }
     else {
+        let om = if opinst { let u = insert(evmap, "@opinst", list())  0 } else { 0 }
         ev_defs(keys(ftable), ftable, evmap, 0)
-        let w = if len(keys(evmap)) > 0 { ev_extend(keys(evmap), ftable, evmap, 0) } else { 0 }
+        let real = ev_real_keys(keys(evmap), 0, list())
+        let w = if len(real) > 0 { ev_extend(real, ftable, evmap, 0) } else { 0 }
         ftable
     }
 }
