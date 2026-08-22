@@ -27,7 +27,7 @@
 //
 // `scripts/ax run compiler/examples/autodiff_tensor.ax` → exit 0, printing the results.
 
-use std::ad::{DualF, TDual, TLoss, TRev, VDual, VRev, dfprimal, dftangent, tlpull, tlprimal, tmadd, tmdot, tmrelu_grad, tmscale, tmsqsum, tmsub, touter, tvadd}
+use std::ad::{DualF, FNode, TDual, TLoss, TNode, TRev, VDual, VRev, dfprimal, dftangent, fnid, fnp, tape_adj, tape_cell, tape_id, tape_leaf, tape_odo, tape_pull, tape_put, tlpull, tlprimal, tmadd, tmdot, tmrelu_grad, tmscale, tmsqsum, tmsub, touter, tvadd}
 use std::mat::{mat_show, matmul, matvec, relu, transpose}
 
 // ─── the forward effect: kernel ops on TDual[2, 2] (all clauses tail-resumptive) ────────
@@ -147,6 +147,57 @@ fn rconst(x: Mat[f32, 2, 2], n: i64) -> TRev[2, 2] {
     TRev(x, fn(d) => zg_put(0 - 1, n, d))
 }
 
+// ─── the TAPE effect (ADR-0137 X5, artex-52fy): memoized reverse, two passes ────────────
+// The third reverse discipline: every clause is ALL-TAIL and RECORDS its node's local
+// VJP edges in the CALLER-OWNED tape cell (threaded as the op's first argument — the
+// FoldRev cell discipline; cell + two operands = exactly the 3-slot ceiling, AX0029).
+// The backward sweep is std/ad's tape_pull AFTER the region: one visit per node, so the
+// fan-out tower's 3^d duplicate pulls (the Backprop cost, printed below) collapse to
+// O(edges) = 4d. REPLAY-SAFETY NOTE (cvgn non-applicability): all-tail clauses take the
+// one-shot compile-away — there is no driver and no replay, so the cell writes inside
+// clauses execute exactly once by construction.
+effect MDiff {
+    tm_matmul(dev: Dyn, a: TNode[2, 2], b: TNode[2, 2]) -> TNode[2, 2]
+    tm_add(dev: Dyn, a: TNode[2, 2], b: TNode[2, 2]) -> TNode[2, 2]
+    tm_sub(dev: Dyn, a: TNode[2, 2], b: TNode[2, 2]) -> TNode[2, 2]
+    tm_relu(dev: Dyn, a: TNode[2, 2]) -> TNode[2, 2]
+    tm_sqloss(dev: Dyn, a: TNode[2, 2]) -> FNode
+}
+handler TMemo for MDiff {
+    tm_matmul(dev, a, b) => {
+        let ap = a.p
+        let bp2 = b.p
+        let k = tape_id(dev)
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => mm22(d, transpose(bp2))), list(b.id, fn(d) => mm22(transpose(ap), d))))
+        resume(TNode(matmul(ap, bp2), k))
+    }
+    tm_add(dev, a, b) => {
+        let k = tape_id(dev)
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => d), list(b.id, fn(d) => d)))
+        resume(TNode(a.p + b.p, k))
+    }
+    tm_sub(dev, a, b) => {
+        let k = tape_id(dev)
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => d), list(b.id, fn(d) => neg22(d))))
+        resume(TNode(a.p - b.p, k))
+    }
+    tm_relu(dev, a) => {
+        let ap = a.p
+        let k = tape_id(dev)
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => tmrelu_grad(d, ap))))
+        resume(TNode(relu(ap), k))
+    }
+    tm_sqloss(dev, a) => {
+        let ap = a.p
+        let k = tape_id(dev)
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => tmscale(fmul(2.0, d), ap))))
+        resume(FNode(tmsqsum(ap), k))
+    }
+}
+// the tape adder (caller-injected into tape_pull — the same lambda-Dyn boundary).
+fn taddf() -> Dyn { fn(u, v) => ma22(u, v) }
+fn tnid(y: TNode[2, 2]) -> i64 { y.id }
+
 // ─── typed projections for region results (the F-10 boundary crossings) ─────────────────
 fn tdp(y: TDual[2, 2]) -> Mat[f32, 2, 2] { y.p }
 fn tdt(y: TDual[2, 2]) -> Mat[f32, 2, 2] { y.t }
@@ -167,6 +218,55 @@ fn train_rev(c: Dyn, x: TRev[2, 2], w: TRev[2, 2], y: TRev[2, 2]) -> Dyn {
     let h = c.rt_relu(p)
     let d = c.rt_sub(h, y)
     c.rt_sqloss(d)
+}
+
+fn mtrain(c: Dyn, dev: Dyn, x: TNode[2, 2], w: TNode[2, 2], y: TNode[2, 2]) -> Dyn {
+    let p = c.tm_matmul(dev, x, w)
+    let h = c.tm_relu(dev, p)
+    let d = c.tm_sub(dev, h, y)
+    c.tm_sqloss(dev, d)
+}
+// the fan-out TOWER y' = y·y + y (each level uses y THREE times across two ops): the
+// shape whose Backprop pull count is 3^d — and the tape's is 4d.
+fn mtower(c: Dyn, dev: Dyn, y: Dyn, k: i64) -> Dyn {
+    if k == 0 { y } else {
+        let m = c.tm_matmul(dev, y, y)
+        let s = c.tm_add(dev, m, y)
+        mtower(c, dev, s, k - 1)
+    }
+}
+fn rtower(c: Dyn, y: Dyn, k: i64) -> Dyn {
+    if k == 0 { y } else {
+        let m = c.rt_matmul(y, y)
+        let s = c.rt_add(m, y)
+        rtower(c, s, k - 1)
+    }
+}
+// the control's odometer leaf (the T2 bvar_odo pattern): counts LEAF pulls — the tower
+// has one leaf, so the count IS the duplication factor.
+fn rleaf_odo(odo: Dyn, x: Mat[f32, 2, 2]) -> TRev[2, 2] {
+    TRev(x, fn(d) => {
+        insert(odo, "n", get(odo, "n") + 1)
+        list(d)
+    })
+}
+// run the memoized tower at depth k: [edge-pulls, <dW,V> dot] (fresh cell per run).
+fn mtower_run(xw: Mat[f32, 2, 2], vv: Mat[f32, 2, 2], ones: Mat[f32, 2, 2], k: i64) -> Dyn {
+    let dev = tape_cell()
+    let t0 = tape_leaf(dev, xw)
+    let wid = tnid(t0)
+    let tw = with c = TMemo { mtower(c, dev, t0, k) }
+    let u = tape_pull(dev, tnid(tw), ones, taddf())
+    list(tape_odo(dev), tmdot(tape_adj(dev, wid), vv))
+}
+// run the Backprop control at depth k: [leaf-pulls, <dW,V> dot].
+fn rtower_run(xw: Mat[f32, 2, 2], vv: Mat[f32, 2, 2], ones: Mat[f32, 2, 2], k: i64) -> Dyn {
+    let odo = dict()
+    insert(odo, "n", 0)
+    let t0 = rleaf_odo(odo, xw)
+    let r = with c = TBackprop { rtower(c, t0, k) }
+    let g = trpull(r, ones)
+    list(get(odo, "n"), tmdot(get(g, 0), vv))
 }
 
 // the hand-gradient control: dW = Xᵀ·(relu-mask ∘ 2(h − Y)) — plain kernels, no effects.
@@ -218,6 +318,26 @@ fn main() -> i64 {
     let db = get(gm, 1)
     print(concat("matmul adjoint  dA ", concat(show22(da), concat("  dB ", show22(db)))))
 
+    // ── X5: the TAPE — the same training-step gradient, memoized two-pass. ──
+    let dev = tape_cell()
+    let nx = tape_leaf(dev, xv)
+    let nw = tape_leaf(dev, wv)
+    let ny = tape_leaf(dev, yv)
+    let nwid = tnid(nw)
+    let lm = with c5 = TMemo { mtrain(c5, dev, nx, nw, ny) }
+    let u5 = tape_pull(dev, fnid(lm), 1.0, taddf())
+    let md = tmdot(tape_adj(dev, nwid), vv)
+    print(concat("tape        d<L,V>  memo ", concat(to_str(md), concat("  loss ", to_str(fnp(lm))))))
+    // ── the fan-out tower: tape vs Backprop — equal gradients, collapsed pulls. ──
+    let mt3 = mtower_run(wv, vv, ones, 3)
+    let rt3 = rtower_run(wv, vv, ones, 3)
+    let m4 = mtower_run(wv, vv, ones, 4)
+    let r4 = rtower_run(wv, vv, ones, 4)
+    let m8 = mtower_run(wv, vv, ones, 8)
+    let r8 = rtower_run(wv, vv, ones, 8)
+    print(concat("tower d=4  pulls  tape ", concat(int_to_str(get(m4, 0)), concat("  backprop ", int_to_str(get(r4, 0))))))
+    print(concat("tower d=8  pulls  tape ", concat(int_to_str(get(m8, 0)), concat("  backprop ", int_to_str(get(r8, 0))))))
+
     // one gradient step: the loss goes DOWN (the converging-config witness).
     let w2 = tmsub(wv, sc22(0.01, dwr))
     let l0 = hand_loss(xv, wv, yv)
@@ -232,5 +352,13 @@ fn main() -> i64 {
         && ftoi(at22(db, 0, 0)) == 4 && ftoi(at22(db, 0, 1)) == 4
         && ftoi(at22(db, 1, 0)) == 6 && ftoi(at22(db, 1, 1)) == 6
     let ok_gd = flt(l1, l0) > 0
-    if ok_dir && ok_adj && ok_gd { 0 } else { 1 }
+    let ok_memo = feq(md, rd) > 0 && feq(fnp(lm), tlprimal(lr)) > 0
+    // tower equality is pinned at d=3, where every intermediate is exactly
+    // representable (dyadic, ≤24-bit): the two routes sum adjoint contributions in
+    // DIFFERENT orders (tape: descending-id sweep; backprop: gjoin per clause), so at
+    // depths where f32 rounds, last-bit divergence is float non-associativity — not a
+    // memo-keying bug. The d=4/8 runs pin the ECONOMICS (pull counts), value-unchecked.
+    let ok_tower = feq(get(mt3, 1), get(rt3, 1)) > 0
+    let ok_odo = get(m4, 0) == 16 && get(m8, 0) == 32 && get(r4, 0) == 81 && get(r8, 0) == 6561
+    if ok_dir && ok_adj && ok_gd && ok_memo && ok_tower && ok_odo { 0 } else { 1 }
 }
