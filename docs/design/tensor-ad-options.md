@@ -311,3 +311,41 @@ until oyr9 lands.
 **Minor**: NEW-3 — the demoted-region extern death exits 3 with a doubled message vs
 mat.ax:73's documented exit-1 posture; BDual's p is i64, not Dyn (the brief's
 "precedent" wording); F7 timing reproduced ×3 (1.61-1.69, ≈5/3 by kernel count).
+
+## 11. DECIDED (owner walkthrough, 2026-08-20 — all seven forks signed)
+
+- **F1 = the 0130 nat-field gap closes FIRST** (owner widened): nat params in struct
+  headers land as slice X3, so the tensor-AD carriers are TYPED FROM BIRTH
+  (TDual[M,N]{p,t: Mat[f32,M,N]}-class). The Dyn-field route's silent-OOB cost and its
+  clause-binder-family exposure never ship. (The critic's c8 cost table motivated the
+  widening.)
+- **F2 = kernel-granularity ops + X1 confirmed**: one effect op per kernel, one adjoint
+  clause each; X1 types clause binders from the op's DECLARED payload types — killing
+  artex-adyc, artex-yn4c, and NEW-1 in one motion (three pins, one slice).
+- **F3 = both modes confirmed**, backprop-canonical; the T2 routing discipline stated
+  to cover operators until X1 makes violations safe (post-X1 they become typed and
+  correct).
+- **F4 = FULL MARSHALLING NOW** (owner overrode the refuse-loudly recommendation; the
+  no-deferral pattern): X6 builds value marshalling at the ADR-0085 embedding boundary
+  — scoping note recorded: cjtb is the EMBEDDING-boundary problem, not jgnj's frame
+  model, so this does not improvise into the jgnj P1 space. Data carriers (structs,
+  buffers) marshal mechanically; CLOSURES are the hard corner — marshal-if-tractable
+  with an ARMED STOP-HATCH whose fallback is a named refusal for the closure case
+  only. Born-inside documented as the discipline meanwhile.
+- **F5 = BUILD THE TAPE** (owner widened): the measured 2^d residual-tower cell is the
+  trigger; X5 ships the memoizing third reverse handler (all-tail, caller-owned cell,
+  the 52fy spec), odometer-pinned 2^d → linear against the critic's c12 counts.
+  **artex-52fy closes as BUILT at X7.**
+- **F6 = confirmed**: linalg.ax's hand gradient replaced by handler-AD with a
+  CONVERGING config (the critic's §1 correction); algebra → lib/std/ad.ax, handlers +
+  teaching surface → compiler/examples/autodiff_tensor.ax.
+- **F7 = confirmed**: the measured economics (1.65 ≈ 5/3 by kernel count, ×3
+  reproduced) + the 2^d law pinned; the BLAS-inside-adjoint-clauses headline cited on
+  the critic's driver-engaged c2 evidence, not the hollow p7-dir.
+
+**The ladder (each slice gated, stop-per-slice):** X1 clause-binder typing → X2 seam
+residue (14bj + oyr9's ambient door + b7lu) → X3 nat-fields in structs → X4 typed
+carriers + kernel ops + Forward/Backprop → X5 the tape handler → X6 boundary
+marshalling (closure stop-hatch armed) → X7 demo swap + econ/BLAS pins + 52fy closes.
+
+Design ACCEPTED → ADR-0137.
