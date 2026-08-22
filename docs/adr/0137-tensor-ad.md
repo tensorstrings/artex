@@ -97,7 +97,15 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
 
 ## Execution ledger
 
-- X1 (clause-binder typing; adyc, yn4c, NEW-1): —
+- X1 (clause-binder typing; adyc, yn4c, NEW-1): aec486d — the @opt: payload-type key
+  family (types were parsed-and-discarded); FOUR consumer arms wired (ev_defs dim
+  evidence, elab_defs fields, elab_arr_defs array ops — the fourth arm, found when the
+  fit probe segfaulted: array operators in clauses were both-tier scalar pointer
+  arithmetic — and check_defs: clause bodies TYPE-CHECK now, a new checking surface).
+  adyc + yn4c CLOSED; NEW-1 resolves-or-refuses named. Handler census completely
+  clean; selfhost fixpoint untouched by construction. Residue flagged: the emitter's
+  str_to_int un-elaborated-AField arm (X2-adjacent); fields on untyped with-results
+  stay the pre-existing refusal (X4 API context). ad_tests 31/31; re-blessed.
 - X2 (seam residue; 14bj, oyr9, b7lu): —
 - X3 (nat-fields in structs; the 0130 follow-on): —
 - X4 (typed carriers + kernel ops + handlers): —
