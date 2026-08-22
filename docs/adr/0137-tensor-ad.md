@@ -115,7 +115,16 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
   comment updated. All three beads CLOSED. Residue: one-side-untracked operands stay
   the documented L2 gradual edge (no pre-rewrite refusal channel). Eight pins; fixpoint
   ×4, re-blessed.
-- X3 (nat-fields in structs; the 0130 follow-on): —
+- X3 (nat-fields in structs; the 0130 follow-on): 84d595b — nat instance args as
+  TyEnum dim-term atoms in TyApp (no new variant/domain); declaration via 0130's own
+  dgt_walk route; ctor inference freeze-guarded on the infer_args precedent; projection
+  substitutes to REAL evidence (IR-pinned). Evidence decision: CHECK-ONLY v1 (zero
+  layout change — literal instances + fn-nat threading cover X4; struct-only-inferable
+  nats are the named boundary). Mid-slice TyAny-degrade experiment probed → opened a
+  silent native segfault → REVERTED, posture pinned. One sanctioned pin flip (the 0130
+  refusal → acceptance). Follow-ons recorded: enum headers, runtime evidence words,
+  4fuz applied-carrier instances — all refuse named today. natdim 66/66, polydata
+  15/15; fixpoint ×5, re-blessed.
 - X4 (typed carriers + kernel ops + handlers): —
 - X5 (the tape handler; 52fy): —
 - X6 (boundary marshalling; cjtb): —
