@@ -106,7 +106,15 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
   clean; selfhost fixpoint untouched by construction. Residue flagged: the emitter's
   str_to_int un-elaborated-AField arm (X2-adjacent); fields on untyped with-results
   stay the pre-existing refusal (X4 API context). ad_tests 31/31; re-blessed.
-- X2 (seam residue; 14bj, oyr9, b7lu): —
+- X2 (seam residue; 14bj, oyr9, b7lu): 20c0a7a — %st: struct tracking + the f32_ty_of
+  AField arm (field-read kernel args rewrite elementwise, p9b SIGSEGV→6); the SECOND
+  family member FIXED not documented (multi-axis results ride mat_id/t3_id — the L3
+  guard stops killing correct programs); the AX0029 ambient door closed named at
+  emission (the 5ccu marker discipline; 5-arg all-tail stays green); b7lu resolved
+  (exit already 1; structural double-print documented + pinned); the emitter AField
+  comment updated. All three beads CLOSED. Residue: one-side-untracked operands stay
+  the documented L2 gradual edge (no pre-rewrite refusal channel). Eight pins; fixpoint
+  ×4, re-blessed.
 - X3 (nat-fields in structs; the 0130 follow-on): —
 - X4 (typed carriers + kernel ops + handlers): —
 - X5 (the tape handler; 52fy): —
