@@ -42,7 +42,7 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_dt, ae_span, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use ast::{ae_dt, ae_span, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_order, nat_set, parse, parse_defs, read, skip_to_brace, skip_type, type_name_at, type_params_at}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
@@ -376,6 +376,22 @@ fn tc_lam(params: Dyn, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 
 fn lam_params(params: Dyn, i: i64, env: Dyn) -> Dyn {
     if i < len(params) { lam_params(params, i + 1, insert(env, get(params, i), TyAny)) } else { env }
+}
+// the CLAUSE tenv (ADR-0137 X1): handler binders type from the op's DECLARED payload
+// types (clause_ptypes over "@opt:<op>" — padded with "" -> TyAny for the loop-synthesized
+// ops and any arity slack). This is the one seam that killed three silent-wrong arms:
+// TyAny binders grounded payload dims to 0 (artex-adyc), left struct field reads
+// unelaborated (artex-yn4c, tier-divergent slot 0), and skipped the operator-instance
+// rewrite AND its refusals (NEW-1). Payload types are always literal — dim-generic op
+// declarations are refused at the effect scan (the p3h boundary).
+fn clause_tenv(k: Str, binders: Dyn, ftable: Dyn) -> Dyn {
+    ct_go(binders, clause_ptypes(k, len(binders), ftable), 0, dict(), ftable)
+}
+fn ct_go(binders: Dyn, pts: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(binders) {
+        let t = get(pts, i)
+        ct_go(binders, pts, i + 1, insert(env, get(binders, i), if len(t) == 0 { TyAny } else { ty_of_name(t, ftable) }), ftable)
+    } else { env }
 }
 
 // `base.field`: if base is a known struct, yield the field's declared type; anything else is
@@ -1841,7 +1857,15 @@ fn grade_of(k: Str, ftable: Dyn) -> Dyn {
 fn check_defs(names: Dyn, ftable: Dyn, i: i64) -> Bool {
     if i < len(names) {
         let k = get(names, i)
-        if substr(k, 0, 1) == "@" { check_defs(names, ftable, i + 1) }
+        // handler clause bodies CHECK now (ADR-0137 X1): binders carry the op's declared
+        // payload types, so a clause body types like any fn body (NEW-1's operator arm
+        // resolves through the instance machinery or refuses NAMED — never the silent 0
+        // the TyAny binders allowed). Clause rows were previously skipped entirely.
+        if substr(k, 0, 3) == "@h:" {
+            let row = get(ftable, k)
+            if not_err(tc(get(row, 1), clause_tenv(k, get(row, 0), ftable), ftable)) { check_defs(names, ftable, i + 1) } else { false }
+        }
+        else if substr(k, 0, 1) == "@" { check_defs(names, ftable, i + 1) }
         else if bounds_ok(k, ftable) && def_ok_b(k, get(ftable, k), ftable) {
             let g = grade_of(k, ftable)
             if row_ok(k, get(ftable, k), ftable, g) && strict_ok(get(ftable, k), ftable) && fail_pre_ok(k, ftable, g) { check_defs(names, ftable, i + 1) } else { false }
@@ -2583,7 +2607,19 @@ fn dperf_reason(k: Str, ftable: Dyn) -> Str {
 fn def_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
     if i < len(names) {
         let k = get(names, i)
-        if substr(k, 0, 1) == "@" { def_err(names, ftable, i + 1) }
+        // the check_defs @h: arm's message twin (ADR-0137 X1): a clause body that fails
+        // under its typed binders names the handler.op and the reason.
+        if substr(k, 0, 3) == "@h:" {
+            let row = get(ftable, k)
+            let ct = clause_tenv(k, get(row, 0), ftable)
+            if not_err(tc(get(row, 1), ct, ftable)) { def_err(names, ftable, i + 1) }
+            else {
+                let d = tc_diag(get(row, 1), ct, ftable)
+                let why = if len(d) > 0 { d } else { "clause body does not typecheck under the op's declared payload types" }
+                pos_wrap("in handler clause `${substr(k, 3, len(k) - 3)}`: ", why)
+            }
+        }
+        else if substr(k, 0, 1) == "@" { def_err(names, ftable, i + 1) }
         else {
             let br = bounds_reason(k, ftable)
             if len(br) > 0 { def_wrap(k, br, ftable) }
@@ -2652,7 +2688,12 @@ fn ev_collect(ks: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
 fn ev_args(args2: Dyn, order: Dyn, subst: Dyn, sp: i64, i: i64) -> Dyn {
     if i < len(order) {
         let key = concat("@dim:", get(order, i))
-        let t = if has(subst, key) { get(subst, key) } else { "0" }   // unreachable behind the N3 inferability gate
+        // the "0" fallback: unreachable for FN bodies (the N3 inferability gate), and —
+        // since ADR-0137 X1 typed clause binders from the declared payload types —
+        // unreachable for HANDLER CLAUSE bodies too (pre-X1 the TyAny binders bound no
+        // @dim: keys and every dim-generic kernel on a clause payload ran on length 0,
+        // artex-adyc; the old "unreachable" claim here was falsified by exactly that).
+        let t = if has(subst, key) { get(subst, key) } else { "0" }
         ev_args(push(args2, dt_ae(t, sp)), order, subst, sp, i + 1)
     } else { args2 }
 }
@@ -2922,11 +2963,14 @@ fn ev_defs(ks: Dyn, ftable: Dyn, evmap: Dyn, i: i64) -> i64 {
     if i < len(ks) {
         let k = get(ks, i)
         let u = if substr(k, 0, 3) == "@h:" {
-            // a handler clause row [binders, body]: binders are dynamic. M2: walked when
+            // a handler clause row [binders, body]: the binders type from the op's
+            // DECLARED payload types (ADR-0137 X1, "@opt:" — clause_tenv), so infer_args
+            // binds real @dim: keys and the evidence append is correct (artex-adyc: the
+            // old TyAny binders grounded every payload dim to 0). M2: walked when
             // evidence work exists OR the clause contains a perform/method node.
             let row = get(ftable, k)
             let w = if len(keys(evmap)) > 0 || mth_scan(get(row, 1), ftable) {
-                insert(ftable, k, push(push(list(), get(row, 0)), ev_walk(get(row, 1), lam_params(get(row, 0), 0, dict()), evmap, ftable)))
+                insert(ftable, k, push(push(list(), get(row, 0)), ev_walk(get(row, 1), clause_tenv(k, get(row, 0), ftable), evmap, ftable)))
             } else { ftable }
             0
         } else if substr(k, 0, 1) == "@" { 0 } else {
