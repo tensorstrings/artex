@@ -137,6 +137,15 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
   second face); float ==/< on Dyn = the ipua class confirmed under load. Example
   exit-pinned in the sweep (stable exact-valued checks — improves on the autodiff.ax
   precedent). ad_tests 38/38; fixpoint, re-blessed.
-- X5 (the tape handler; 52fy): —
+- X5 (the tape handler; 52fy): 4efef7c — TNode/FNode + the caller-owned dict cell
+  (rid_cell lineage, first-arg threading); shape-agnostic, so the SCALAR TWIN FELL OUT
+  FREE (T2's RNode rides the same cell fns). Economics pinned: 4d vs 3^d (48 vs
+  531441 pulls at d=12; 0.89s → 0.00s); correctness memo==backprop==hand, tiers
+  bit-identical; compile-away held (cvgn non-applicable by construction, stated).
+  The float non-associativity boundary DOCUMENTED not papered (summation-order
+  divergence at deep towers — equality pinned at dyadic-exact depths; the ADR-0131
+  ε-lane's territory, noted). AX0029 exactly fits (cell+2). artex-52fy CLOSED as
+  BUILT (early vs the X7 plan — the charter is fully discharged). Shape rule updated.
+  ad_tests 41/41; selfhost untouched, seed byte-identical.
 - X6 (boundary marshalling; cjtb): —
 - X7 (demo + econ pins; 52fy closes): —
