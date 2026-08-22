@@ -1,0 +1,236 @@
+// autodiff_tensor.ax — TENSOR AD AS EFFECT HANDLERS (ADR-0137 X4, epic artex-9dqe): the
+// autodiff.ax story lifted from scalars to the Mat/Vec floor. The differentiable
+// primitives are KERNEL-granularity effect ops on SHAPE-TYPED carriers (std/ad's
+// TDual[M, N] / TRev[M, N] — nat-param struct headers, ADR-0137 X3), each mode is a
+// handler, and the kernel RULES are ordinary code in the clauses: matmul's adjoint IS
+// `dA = dC·Bᵀ, dB = Aᵀ·dC` spelled with transpose/matmul — no tape, no tracer, no rule
+// tables. Shape errors die at CHECK (the X3 instance typing + the 0129 dim machinery),
+// before any region runs — where JAX learns of them at trace time.
+//
+// DISCIPLINE NOTES (normative — the autodiff.ax rules, plus the tensor-specific ones):
+//   * ANF: performs stay in `let` position (the cvgn hazard; tier-stable).
+//   * Typed projections at every Dyn boundary (§7 F-10): a perform's result is Dyn —
+//     field access on it refuses by design; cross through the typed helpers below.
+//   * Op payload types are LITERAL-applied (`TDual[2, 2]` — X1's clause typing binds the
+//     binders, so clauses read fields and call kernels DIRECTLY). A dim-generic op
+//     declaration is refused (the p3h fence); this demo's config is 2x2 throughout.
+//   * LAMBDA PARAMS ARE Dyn (the X4 finding): a backpropagator's incoming adjoint `d`
+//     has no declared shape, so kernels whose dims are inferable ONLY from `d` ride
+//     literal-typed wrappers (mm22/sc22/neg22 below — a Dyn argument absorbs into a
+//     shape-typed param, and literal dims need no inference). Kernels with a typed
+//     SIBLING arg (tmrelu_grad, matvec, tmscale-by-primal) need no wrapper.
+//   * Reverse seeds are built OUTSIDE regions (the T2 discipline) and carry FULL-SHAPE
+//     zero buffers (mat_new, born-local). A fixnum-0 zero-gradient sentinel is UNSOUND:
+//     `isfix` on a buffer is tier-divergent (measured at X4).
+//   * The honest cost is unchanged from T2: fan-out duplicates backward work (the
+//     Pearlmutter–Siskind line); the tape/DAG customer is still T5's question.
+//
+// `scripts/ax run compiler/examples/autodiff_tensor.ax` → exit 0, printing the results.
+
+use std::ad::{DualF, TDual, TLoss, TRev, VDual, VRev, dfprimal, dftangent, tlpull, tlprimal, tmadd, tmdot, tmrelu_grad, tmscale, tmsqsum, tmsub, touter, tvadd}
+use std::mat::{mat_show, matmul, matvec, relu, transpose}
+
+// ─── the forward effect: kernel ops on TDual[2, 2] (all clauses tail-resumptive) ────────
+effect TDiff {
+    t_matmul(a: TDual[2, 2], b: TDual[2, 2]) -> TDual[2, 2]
+    t_add(a: TDual[2, 2], b: TDual[2, 2]) -> TDual[2, 2]
+    t_sub(a: TDual[2, 2], b: TDual[2, 2]) -> TDual[2, 2]
+    t_scale(k: f64, a: TDual[2, 2]) -> TDual[2, 2]
+    t_relu(a: TDual[2, 2]) -> TDual[2, 2]
+    t_matvec(a: TDual[2, 2], x: VDual[2]) -> VDual[2]
+    t_sqloss(a: TDual[2, 2]) -> DualF
+}
+
+// Forward mode: each clause is the kernel's JVP — the tangent rides along. The clause
+// binders are TYPED from the declared payloads (X1), so `a.p`/`a.t` are Mat[f32, 2, 2]
+// and every kernel call below carries real dim evidence. No shims, no projections.
+handler TForward for TDiff {
+    t_matmul(a, b) => resume(TDual(matmul(a.p, b.p), matmul(a.t, b.p) + matmul(a.p, b.t)))
+    t_add(a, b) => resume(TDual(a.p + b.p, a.t + b.t))
+    t_sub(a, b) => resume(TDual(a.p - b.p, a.t - b.t))
+    t_scale(k, a) => resume(TDual(tmscale(k, a.p), tmscale(k, a.t)))
+    t_relu(a) => resume(TDual(relu(a.p), tmrelu_grad(a.t, a.p)))
+    t_matvec(a, x) => resume(VDual(matvec(a.p, x.p), tvadd(matvec(a.t, x.p), matvec(a.p, x.t))))
+    t_sqloss(a) => resume(DualF(tmsqsum(a.p), fmul(2.0, tmdot(a.p, a.t))))
+}
+
+// ─── the reverse effect: the same kernels, closure-carrier (all clauses tail) ───────────
+effect RTDiff {
+    rt_matmul(a: TRev[2, 2], b: TRev[2, 2]) -> TRev[2, 2]
+    rt_add(a: TRev[2, 2], b: TRev[2, 2]) -> TRev[2, 2]
+    rt_sub(a: TRev[2, 2], b: TRev[2, 2]) -> TRev[2, 2]
+    rt_scale(k: f64, a: TRev[2, 2]) -> TRev[2, 2]
+    rt_relu(a: TRev[2, 2]) -> TRev[2, 2]
+    rt_matvec(a: TRev[2, 2], x: VRev[2]) -> VRev[2]
+    rt_sqloss(a: TRev[2, 2]) -> TLoss
+}
+
+// the literal-typed wrappers for adjoint-side kernels (the lambda-Dyn boundary — see the
+// header note): the Dyn adjoint absorbs into the shape-typed param, dims stay literal.
+fn mm22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { matmul(a, b) }
+fn sc22(k: Dyn, d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmscale(k, d) }
+fn neg22(d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmscale(0.0 - 1.0, d) }
+fn ov22(d: Vec[f32, 2], v: Vec[f32, 2]) -> Mat[f32, 2, 2] { touter(d, v) }
+fn ma22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmadd(a, b) }
+// the per-leaf gradient merge: slot i holds leaf i's adjoint — same-slot contributions
+// are same-shaped by construction (this demo's leaves are all 2x2).
+fn gjoin(u: Dyn, v: Dyn) -> Dyn {
+    var out := list()
+    var i := 0
+    while i < len(u) {
+        out := push(out, ma22(get(u, i), get(v, i)))
+        i := i + 1
+    }
+    out
+}
+
+// Backprop: each clause is the kernel's VJP in ordinary code. The matmul clause is the
+// ADR headline — dA = dC·Bᵀ, dB = Aᵀ·dC, spelled with transpose/matmul, nothing else.
+handler TBackprop for RTDiff {
+    rt_matmul(a, b) => {
+        let ap = a.p
+        let bp2 = b.p
+        let fa = a.bp
+        let fb = b.bp
+        resume(TRev(matmul(ap, bp2), fn(d) => gjoin(fa(mm22(d, transpose(bp2))), fb(mm22(transpose(ap), d)))))
+    }
+    rt_add(a, b) => {
+        let fa = a.bp
+        let fb = b.bp
+        resume(TRev(a.p + b.p, fn(d) => gjoin(fa(d), fb(d))))
+    }
+    rt_sub(a, b) => {
+        let fa = a.bp
+        let fb = b.bp
+        resume(TRev(a.p - b.p, fn(d) => gjoin(fa(d), fb(neg22(d)))))
+    }
+    rt_scale(k, a) => {
+        let fa = a.bp
+        resume(TRev(tmscale(k, a.p), fn(d) => fa(sc22(k, d))))
+    }
+    rt_relu(a) => {
+        let ap = a.p
+        let fa = a.bp
+        resume(TRev(relu(ap), fn(d) => fa(tmrelu_grad(d, ap))))
+    }
+    rt_matvec(a, x) => {
+        let ap = a.p
+        let xp = x.p
+        let fa = a.bp
+        let fx = x.bp
+        resume(VRev(matvec(ap, xp), fn(d) => gjoin(fa(ov22(d, xp)), fx(matvec(transpose(ap), d)))))
+    }
+    rt_sqloss(a) => {
+        let ap = a.p
+        let fa = a.bp
+        resume(TLoss(tmsqsum(ap), fn(d) => fa(tmscale(fmul(2.0, d), ap))))
+    }
+}
+
+// ─── reverse seeds (built OUTSIDE regions; full-shape zero buffers) ─────────────────────
+fn z22() -> Mat[f32, 2, 2] { mat_new(2, 2) }
+fn zg_put(i: i64, n: i64, d: Dyn) -> Dyn {
+    var out := list()
+    var j := 0
+    while j < n {
+        out := push(out, if j == i { d } else { z22() })
+        j := j + 1
+    }
+    out
+}
+/// seed leaf i of n: the backpropagator answers d at slot i, zero mats elsewhere.
+fn rleaf(x: Mat[f32, 2, 2], i: i64, n: i64) -> TRev[2, 2] {
+    TRev(x, fn(d) => zg_put(i, n, d))
+}
+/// a reverse constant over n leaves: all-zero gradient.
+fn rconst(x: Mat[f32, 2, 2], n: i64) -> TRev[2, 2] {
+    TRev(x, fn(d) => zg_put(0 - 1, n, d))
+}
+
+// ─── typed projections for region results (the F-10 boundary crossings) ─────────────────
+fn tdp(y: TDual[2, 2]) -> Mat[f32, 2, 2] { y.p }
+fn tdt(y: TDual[2, 2]) -> Mat[f32, 2, 2] { y.t }
+fn trpull(r: TRev[2, 2], d: Dyn) -> Dyn {
+    let f = r.bp
+    f(d)
+}
+
+// ─── the circuits: the linalg training-step shape (predict → loss), one per mode ────────
+fn train_fwd(c: Dyn, x: TDual[2, 2], w: TDual[2, 2], y: TDual[2, 2]) -> Dyn {
+    let p = c.t_matmul(x, w)
+    let h = c.t_relu(p)
+    let d = c.t_sub(h, y)
+    c.t_sqloss(d)
+}
+fn train_rev(c: Dyn, x: TRev[2, 2], w: TRev[2, 2], y: TRev[2, 2]) -> Dyn {
+    let p = c.rt_matmul(x, w)
+    let h = c.rt_relu(p)
+    let d = c.rt_sub(h, y)
+    c.rt_sqloss(d)
+}
+
+// the hand-gradient control: dW = Xᵀ·(relu-mask ∘ 2(h − Y)) — plain kernels, no effects.
+fn hand_dw(xv: Mat[f32, 2, 2], wv: Mat[f32, 2, 2], yv: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] {
+    let p = matmul(xv, wv)
+    let h = relu(p)
+    let df = h - yv
+    let g = tmrelu_grad(tmscale(2.0, df), p)
+    matmul(transpose(xv), g)
+}
+fn hand_loss(xv: Mat[f32, 2, 2], wv: Mat[f32, 2, 2], yv: Mat[f32, 2, 2]) -> Dyn {
+    let d = relu(matmul(xv, wv)) - yv
+    tmsqsum(d)
+}
+fn at22(m: Mat[f32, 2, 2], i: i64, j: i64) -> f32 { m[i * 2 + j] }
+fn show22(m: Mat[f32, 2, 2]) -> Str { mat_show(m) }
+
+fn main() -> i64 {
+    let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]
+    let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]
+    let yv = [1.0, 1.0, 1.0, 1.0] as Mat[f32, 2, 2]
+    let vv = [1.0, 0.0, 0.0, 1.0] as Mat[f32, 2, 2]   // the direction V for the fwd seed
+
+    // hand: the analytic gradient, and its directional dot with V.
+    let dwh = hand_dw(xv, wv, yv)
+    let hd = tmdot(dwh, vv)
+    // forward: seed W with tangent V; the loss tangent IS <dL/dW, V>.
+    let lf = with c = TForward {
+        train_fwd(c, TDual(xv, z22()), TDual(wv, vv), TDual(yv, z22()))
+    }
+    let fd = dftangent(lf)
+    // reverse: pull the loss node with seed 1.0; slot 1 is dW (leaves: 0 = X, 1 = W).
+    let lr = with c2 = TBackprop {
+        train_rev(c2, rleaf(xv, 0, 2), rleaf(wv, 1, 2), rconst(yv, 2))
+    }
+    let g = tlpull(lr, 1.0)
+    let dwr = get(g, 1)
+    let rd = tmdot(dwr, vv)
+    print(concat("train-step  d<L,V>  hand ", concat(to_str(hd), concat("  fwd ", concat(to_str(fd), concat("  rev ", to_str(rd)))))))
+    print(concat("loss ", concat(to_str(tlprimal(lr)), concat(" == ", to_str(dfprimal(lf))))))
+
+    // the matmul-adjoint headline at known values: dC = ones → dA = dC·Bᵀ, dB = Aᵀ·dC.
+    let av = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]
+    let bv = [5.0, 6.0, 7.0, 8.0] as Mat[f32, 2, 2]
+    let ones = [1.0, 1.0, 1.0, 1.0] as Mat[f32, 2, 2]
+    let rm = with c3 = TBackprop { c3.rt_matmul(rleaf(av, 0, 2), rleaf(bv, 1, 2)) }
+    let gm = trpull(rm, ones)
+    let da = get(gm, 0)
+    let db = get(gm, 1)
+    print(concat("matmul adjoint  dA ", concat(show22(da), concat("  dB ", show22(db)))))
+
+    // one gradient step: the loss goes DOWN (the converging-config witness).
+    let w2 = tmsub(wv, sc22(0.01, dwr))
+    let l0 = hand_loss(xv, wv, yv)
+    let l1 = hand_loss(xv, w2, yv)
+    print(concat("gd step  loss ", concat(to_str(l0), concat(" -> ", to_str(l1)))))
+
+    // float agreement via feq/flt (a bare `==`/`<` on Dyn floats compares HANDLES on
+    // the native tier — the STR_EQ lesson, float edition).
+    let ok_dir = feq(hd, fd) > 0 && feq(fd, rd) > 0 && ftoi(hd) == 10
+    let ok_adj = ftoi(at22(da, 0, 0)) == 11 && ftoi(at22(da, 0, 1)) == 15
+        && ftoi(at22(da, 1, 0)) == 11 && ftoi(at22(da, 1, 1)) == 15
+        && ftoi(at22(db, 0, 0)) == 4 && ftoi(at22(db, 0, 1)) == 4
+        && ftoi(at22(db, 1, 0)) == 6 && ftoi(at22(db, 1, 1)) == 6
+    let ok_gd = flt(l1, l0) > 0
+    if ok_dir && ok_adj && ok_gd { 0 } else { 1 }
+}
