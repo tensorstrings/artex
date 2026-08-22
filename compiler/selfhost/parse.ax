@@ -2701,6 +2701,33 @@ fn arr_param_set(names: Dyn, ptypes: Dyn, i: i64, acc: Dyn) -> Dyn {
 fn arrset_is_f32(x: Str, arrset: Dyn) -> Bool {
     if has(arrset, x) { substr(get(arrset, x), 0, 10) == "Array:f32:" } else { false }
 }
+// STRUCT-typed params ride the same arrset under a "%st:" prefix (ADR-0137 X2, artex-14bj):
+// "%st:<param>" -> struct-name, so f32_ty_of can ground a FIELD READ (`a.p`) through the
+// "@s:" record — before this, an operator whose array operand was a field read fell to the
+// SCALAR arm (raw pointer arithmetic on the buffer handle, a check-clean SIGSEGV). The "%"
+// prefix cannot collide with variable names (is_arr/arrset_is_f32 look up bare names only).
+// Mirrors struct_param_env's resolution: exact "@s:" match first, then the applied head.
+fn arr_struct_set(names: Dyn, ptypes: Dyn, i: i64, acc: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(names) {
+        let pt = get(ptypes, i)
+        if has(ftable, concat("@s:", pt)) { arr_struct_set(names, ptypes, i + 1, insert(acc, concat("%st:", get(names, i)), pt), ftable) }
+        else {
+            let he = ty_head_end(pt, 0)
+            if he < len(pt) && has(ftable, concat("@s:", substr(pt, 0, he))) { arr_struct_set(names, ptypes, i + 1, insert(acc, concat("%st:", get(names, i)), substr(pt, 0, he)), ftable) }
+            else { arr_struct_set(names, ptypes, i + 1, acc, ftable) }
+        }
+    } else { acc }
+}
+// the declared type of struct field `fld` when it is an f32 array ("" otherwise) — struct
+// dims are LITERAL by the dim gate (no header to name a nat), so the type self-describes.
+fn f32_field_ty(fields: Dyn, fld: Str, i: i64) -> Str {
+    if i < len(fields) {
+        let rec = get(fields, i)
+        if get(rec, 0) == fld {
+            if substr(get(rec, 1), 0, 10) == "Array:f32:" { get(rec, 1) } else { "" }
+        } else { f32_field_ty(fields, fld, i + 1) }
+    } else { "" }
+}
 // ─── f32-array type inference (artex-bic) ─────────────────────────────────────────────────────
 // The "Array:f32:<dim>" type of an f32-array-VALUED expression (or "" if it isn't one). arrset maps
 // each in-scope f32-array NAME (param or let-binding) to its type; the other shapes are self-describing:
@@ -2829,6 +2856,16 @@ fn f32_ty_of(e: AE, arrset: Dyn, ftable: Dyn) -> Str {
     match e {
         AVar(x, sp) => if arrset_is_f32(x, arrset) { get(arrset, x) } else { "" },
         ACall(f, a, sp) => f32_call_ty(f, a, arrset, ftable),
+        // a FIELD READ on a struct-typed param (ADR-0137 X2, artex-14bj): the array rewrite
+        // runs BEFORE field elaboration, so `fld` is still the NAME — resolve the base's
+        // struct via its "%st:" arrset entry, then the field's declared type via "@s:". An
+        // f32-array field grounds like a param; anything else stays untracked ("").
+        AField(b, fld) => match b {
+            AVar(x, sp2) => if has(arrset, concat("%st:", x)) {
+                f32_field_ty(get(ftable, concat("@s:", get(arrset, concat("%st:", x)))), fld, 0)
+            } else { "" },
+            _ => "",
+        },
         _ => "",
     }
 }
@@ -2913,7 +2950,30 @@ fn rw_bin(a: AE, b: AE, arrset: Dyn, used: Dyn, kind: i64, ftable: Dyn) -> AE {
         insert(used, "yf", 1)
         // the dim arg is the dim TERM (ADR-0129: `AVar(N)` on a dim-generic param — the
         // evidence value once N3 materializes it), not a baked literal (artex-584h's ANum(0)).
-        ACall(arrf_ew_kernel(kind), push(push(push(list(), ra), rb), f32_count_ae(f32_dims(ta), 0 - 1)), ae_span2(ra, rb))
+        let ker = ACall(arrf_ew_kernel(kind), push(push(push(list(), ra), rb), f32_count_ae(f32_dims(ta), 0 - 1)), ae_span2(ra, rb))
+        // a MULTI-AXIS result keeps its axes through the pure identity carrier (ADR-0137
+        // X2, the artex-14bj second member): f32_call_ty recovers an arrf result's type
+        // from its COUNT term, which collapses "2:2" to the single compound axis "2*2" —
+        // a dims-generic callee (mat_at-class) then grounds its second axis to 0 and the
+        // L3 guard kills a correct program. mat_id/t3_id carry the axes for the type
+        // walk and erase to their operand (the L4 fold discipline: "a fold-to-operand
+        // would strand the axes"). Single-axis results emit byte-identically to pre-X2.
+        let axes = dims_split(f32_dims(ta))
+        if len(axes) == 2 {
+            insert(used, "yv", 1)
+            ACall("mat_id", push(push(push(list(), ker), dt_ae(get(axes, 0), 0 - 1)), dt_ae(get(axes, 1), 0 - 1)), ae_span2(ra, rb))
+        } else if len(axes) == 3 {
+            insert(used, "yv", 1)
+            ACall("t3_id", push(push(push(push(list(), ker), dt_ae(get(axes, 0), 0 - 1)), dt_ae(get(axes, 1), 0 - 1)), dt_ae(get(axes, 2), 0 - 1)), ae_span2(ra, rb))
+        } else { ker }
+    // KNOWN RESIDUE (ADR-0137 X2, artex-14bj): when exactly ONE side tracks (the other is a
+    // Dyn, an untyped lambda param, or a callee whose return dims cannot ground), this falls
+    // to the SCALAR arm below — pointer arithmetic if the untracked side is really a buffer.
+    // There is no refusal channel here: tc runs PRE-rewrite (arith_array deliberately accepts
+    // the surface shape) and a planted `@perr:` would go unseen (unbound_err re-parses the
+    // raw src). The 14bj FIELD-READ member is fixed above (the "%st:"/AField grounding); the
+    // grounds-to-0 member dies the loud L3 guard; the Dyn member remains the documented
+    // gradual edge (same class as an untyped param at top level, the L2 note).
     } else if kind <= 1 && is_arr(ra, arrset) && is_arr(rb, arrset) {
         insert(used, "y", 1)
         ACall(if kind == 0 { "arr_add" } else { "arr_mul" }, push(push(list(), ra), rb), ae_span2(ra, rb))
@@ -3009,7 +3069,16 @@ fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
 fn rw_let(x: Str, v: AE, b: AE, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
     let rv = rw_arr(v, arrset, used, ftable)
     let t = f32_ty_of(rv, arrset, ftable)
-    let arrset2 = if len(t) > 0 { insert(dict_copy(arrset), x, t) } else { arrset }
+    let arrset2 = if len(t) > 0 { insert(dict_copy(arrset), x, t) }
+        else {
+            // a let-bound struct BIRTH tracks its struct under "%st:" (ADR-0137 X2,
+            // artex-14bj — the param seeding's let twin), so `a.p` grounds when
+            // `let a = Lay(..)`. A named-literal marker refs its struct (ADR-0112).
+            match rv {
+                ACtor(tag, args, sp) => if has(ftable, concat("@s:", nlit_ref(tag))) { insert(dict_copy(arrset), concat("%st:", x), nlit_ref(tag)) } else { arrset },
+                _ => arrset,
+            }
+        }
     ALet(x, rv, rw_arr(b, arrset2, used, ftable))
 }
 fn rw_arr(e: AE, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
@@ -3132,14 +3201,18 @@ fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
         // artex-h3u2 class one seam over.
         if substr(k, 0, 3) == "@h:" {
             let row = get(ftable, k)
-            let arrset = arr_param_set(get(row, 0), clause_ptypes(k, len(get(row, 0)), ftable), 0, dict())
+            let cpt = clause_ptypes(k, len(get(row, 0)), ftable)
+            let arrset = arr_struct_set(get(row, 0), cpt, 0, arr_param_set(get(row, 0), cpt, 0, dict()), ftable)
             insert(ftable, k, push(push(list(), get(row, 0)), rw_arr(get(row, 1), arrset, used, ftable)))
             elab_arr_defs(names, ftable, i + 1, used)
         }
         else if substr(k, 0, 1) == "@" { elab_arr_defs(names, ftable, i + 1, used) }
         else {
             let rec = get(ftable, k)
-            let arrset = arr_param_set(get(rec, 0), get(rec, 4), 0, dict())
+            // struct-typed params seed "%st:" entries too (ADR-0137 X2, artex-14bj), so an
+            // f32-array FIELD READ grounds in the elementwise rewrite instead of falling
+            // to scalar pointer arithmetic.
+            let arrset = arr_struct_set(get(rec, 0), get(rec, 4), 0, arr_param_set(get(rec, 0), get(rec, 4), 0, dict()), ftable)
             insert(ftable, k, set_body(rec, rw_arr(get(rec, 1), arrset, used, ftable)))
             elab_arr_defs(names, ftable, i + 1, used)
         }
