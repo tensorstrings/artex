@@ -14,7 +14,19 @@
      §11 forks walked with the owner 2026-08-20; the owner WIDENED three (F1 nat-fields-
      first, F4 full-marshalling-now, F5 build-the-tape). Design ACCEPTED. -->
 ---
-status: accepted
+status: accepted; IMPLEMENTED 2026-08-20, X1–X7 all landed — X1 (aec486d) clause
+  binders typed from @opt: declared payload types, four silent-wrong arms dead, clause
+  bodies type-check for the first time; X2 (20c0a7a) field-read operands + the AX0029
+  ambient door + the axis-carrier fix; X3 (84d595b) nat params in struct headers,
+  check-only, the 0130 follow-on; X4 (fb347d6) typed tensor AD — the matmul adjoint is
+  SEVEN LINES, three-way bit-identical, wrong shapes die at check, BLAS-in-clause
+  pinned; X5 (4efef7c) the tape — 3^d→4d measured (0.89s→0.00s at d=12), scalar twin
+  free, 52fy closed as built; X6 (bb18138) the boundary that wasn't — the stop-hatch
+  fired, F4 re-grounded (no representation boundary exists; the fold-coercion hazard
+  dies named; cjtb closed re-grounded); X7 (a075054) the linalg gradient by handler,
+  the 3/5/5 pin, the coherent map. Fixpoint byte-for-byte at every gated slice.
+  Closed: adyc, yn4c, 14bj, oyr9, b7lu, cjtb, 52fy. Follow-ons: kohc, ukcj, vti6;
+  jgnj (P1) and j8g4 remain the epic's open lanes.
 date: 2026-08-20
 bead: artex-v9ch (epic carrier); artex-adyc/yn4c (X1); artex-14bj + artex-oyr9 (X2);
   artex-cjtb (X6); artex-52fy (X5, closes at X7)
@@ -161,4 +173,24 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
   violations die named. cjtb CLOSED re-grounded; follow-on artex-kohc (check-time
   fold answer-type gate, jgnj-adjacent). effectfloor 67/67, ad_tests 44/44; fixpoint,
   re-blessed.
-- X7 (demo + econ pins; 52fy closes): —
+- X7 (demo + econ pins; 52fy closes): a075054 — linalg.ax §3's gradient computed BY
+  HANDLER (LFit/LForward, clauses = the JVP rules, X1 binders direct); trajectory
+  identical by construction (w = 1.9999994476636252, exit pin unchanged 171, zero
+  ax_eff, tiers bit-identical); the hand formula kept as the printed agreement line.
+  The 5/3 kernel-count claim pinned (3/5/5 both tiers, mask-materialization
+  accounting stated); ad.ax's header = the one coherent map; the teaching path
+  cross-referenced. Close-out beads: artex-ukcj (lambda param types — the wrapper
+  tax), artex-vti6 (the X3 fence bundle); artex-avyu noted (the ax-check-on-tests
+  footgun, chased twice this campaign). ad_tests 46/46; selfhost untouched.
+
+**Corrections (the X7 reality sweep):** decision 4's "born-inside stays the
+discipline" is OBSOLETE — X6 measured born-outside safe for every carrier class; the
+mandate moved to fold-clause spelling (artex-kohc). Decision 5's timing: 52fy closed
+at X5, not X7. Decision 7's BLAS citation: the composition that holds is BLAS in
+ALL-TAIL adjoint clauses (X4-pinned); under a DRIVER region it demotes loud (the
+V5/L8 line) — "driver-engaged c2" described the clause's own non-tail shape, not the
+region's. The NOT-done list gains: lambda parameter types (artex-ukcj — the visible
+wrapper tax), the X3 v1 fences (artex-vti6). Consequences gain the X5 honesty note
+(tape vs Backprop summation order — last-bit float divergence at rounding depths is
+non-associativity, not keying; the ADR-0131 ε-lane's territory) and the now-pinned
+"fan-out is structural" claim (3/5/5 + 4d-vs-3^d cite the pins).
