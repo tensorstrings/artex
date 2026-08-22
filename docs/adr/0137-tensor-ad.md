@@ -147,5 +147,18 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
   ε-lane's territory, noted). AX0029 exactly fits (cell+2). artex-52fy CLOSED as
   BUILT (early vs the X7 plan — the charter is fully discharged). Shape rule updated.
   ad_tests 41/41; selfhost untouched, seed byte-identical.
-- X6 (boundary marshalling; cjtb): —
+- X6 (boundary marshalling; cjtb): bb18138 — **the architecture stop-hatch FIRED as
+  armed and re-grounded the decision**: there is NO native↔interp value boundary (the
+  0085 embedding is whole-program-from-source; ax_eff_with_run declared-never-defined
+  is the proof) — the full-marshalling decision is satisfied VACUOUSLY (per-class map:
+  everything FREE; structs, closures, buffers all cross driver regions correctly both
+  directions, pinned; NO born-inside mandate — the T2 build-outside discipline is safe
+  as-is). The REAL c14/c11b bug: fold-clause post-resume arithmetic silently coercing
+  carrier region-values (the signed wr0n Dyn spec). Fixed: field-read-on-non-struct +
+  call-of-non-closure die named+poisoned+abort-unwound; the V1 unknown-fn posture
+  identified as pinned and left untouched. DOCTRINE (supersedes decision 4's wording):
+  carrier-valued regions keep non-tail folds value-preserving or clauses tail;
+  violations die named. cjtb CLOSED re-grounded; follow-on artex-kohc (check-time
+  fold answer-type gate, jgnj-adjacent). effectfloor 67/67, ad_tests 44/44; fixpoint,
+  re-blessed.
 - X7 (demo + econ pins; 52fy closes): —
