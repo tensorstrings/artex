@@ -125,7 +125,18 @@ f32_ty_of AField gap, the AX0029 ambient door, and the embedding-boundary corrup
   refusal → acceptance). Follow-ons recorded: enum headers, runtime evidence words,
   4fuz applied-carrier instances — all refuse named today. natdim 66/66, polydata
   15/15; fixpoint ×5, re-blessed.
-- X4 (typed carriers + kernel ops + handlers): —
+- X4 (typed carriers + kernel ops + handlers): fb347d6 — the t-family (TDual/VDual
+  forward, TRev/VRev/TLoss closure-carrier reverse); TDiff/TForward + RTDiff/TBackprop
+  with X1's typed binders under load (every adjoint clause direct — no shims); THE
+  HEADLINE AS CODE: matmul's VJP = 7 lines. Typed three-way bit-identical both tiers;
+  adjoint hand-exact; wrong-shape dies POSITIONED at check; BLAS-in-adjoint-clause
+  permanently pinned; zero live ax_eff (one-shot everywhere). One compiler rider: the
+  X3 reader gap (literal nat args in param position gradualized via name_of ':3') —
+  fixed, gated. Findings: lambda-param Dyn gap (adjoint-side dims need literal-typed
+  wrappers — the named gap, j8g4-adjacent); isfix-on-buffer tier divergence (→ 4r2x's
+  second face); float ==/< on Dyn = the ipua class confirmed under load. Example
+  exit-pinned in the sweep (stable exact-valued checks — improves on the autodiff.ax
+  precedent). ad_tests 38/38; fixpoint, re-blessed.
 - X5 (the tape handler; 52fy): —
 - X6 (boundary marshalling; cjtb): —
 - X7 (demo + econ pins; 52fy closes): —
