@@ -9,20 +9,24 @@ use ast::{fv_collect, is_tail_resume, is_test_name, nlit_is, op_direct_eligible,
 use parse::{elaborate_run, macros_of, named_fix, parse, parse_defs, read}
 use jit::{jit_compile}
 
-// the AVar-miss death (ADR-0139 V1, artex-j8g4): a name missing from the env used to
-// hit the raw map get — a segfault (artex-cfbs; p1/p3/p9's interp SIGSEGVs). The hit
-// path pays one has() and keeps byte-identical results; the miss classifies: a unit fn
-// read as a VALUE (V2's seeding makes it work; call by NAME meanwhile) vs a genuine
-// unbound (incl. wrong-arity's unbound params). Both die loud + abort-unwound.
+// the AVar miss (ADR-0139 V1 death floor + the V2 0-CAPTURE RUNG): a name missing from
+// the env used to hit the raw map get — a segfault (artex-cfbs; p1/p3/p9's interp
+// SIGSEGVs). The hit path pays one has(). A unit fn read as a VALUE now builds a
+// 0-CAPTURE closure over the fn's row (V2): its captured env is EMPTY, so fill_gaps
+// overlays the caller's FULL effect context at application — exactly seed_call's
+// semantics, converging fn values with named calls on this tier. (The native tier keeps
+// the V1 named refusal/degrade until V4's specialization — the honest capability
+// gradient: interp-correct vs native-named, never silent.) A genuine unbound (incl.
+// wrong-arity's unbound params) keeps the V1 loud abort-unwound death.
 fn avar_miss(x: Str, ftable: Dyn) -> AV {
-    let m = if has(ftable, x) && substr(x, 0, 1) != "@" {
-        "error: interpreter: `${x}` is a unit fn used as a VALUE — fn-value indirection is not carried on this tier yet (artex-j8g4; call the circuit by NAME — the grad_fwd spelling)"
+    if has(ftable, x) && substr(x, 0, 1) != "@" {
+        let rec = get(ftable, x)
+        AVClosure(get(rec, 0), get(rec, 1), clos_pack(dict(), list()))
     } else {
-        "error: interpreter: `${x}` is unbound here (a wrong-arity fn value leaves its extra params unbound — artex-j8g4; or a genuinely missing binding)"
+        print("error: interpreter: `${x}` is unbound here (a wrong-arity fn value leaves its extra params unbound — artex-j8g4; or a genuinely missing binding)")
+        let dd = insert(ftable, "@rtdeath", 1)
+        AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
     }
-    print(m)
-    let dd = insert(ftable, "@rtdeath", 1)
-    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
 pub fn eval(e: AE, env: Dyn, ftable: Dyn) -> AV {
     match e {
@@ -1095,7 +1099,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
         let argv = eval_args(args, env, ftable, 0, list())
         let ab = arg_abort(argv, 0)                                              // a mult-0 abort or multi-shot capture in an argument propagates
         if is_signal(ab) { ab }
-        else if is_local_closure(env, f) { apply_local(get(env, f), argv, ftable) }   // a local closure
+        else if is_local_closure(env, f) { apply_local(get(env, f), argv, env, ftable) }   // a local closure (V2: the caller env feeds fill_gaps)
         else if is_builtin(f) { eval_builtin(f, argv) }
         else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
         else if is_mem_builtin(f) { eval_mem(f, argv) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
@@ -1149,17 +1153,42 @@ fn clos_pack(env: Dyn, grp: Dyn) -> Dyn { push(push(list(), env), grp) }
 fn clos_env(eg: Dyn) -> Dyn { get(eg, 0) }
 fn clos_grp(eg: Dyn) -> Dyn { get(eg, 1) }
 
-fn apply_local(c: AV, argv: Dyn, ftable: Dyn) -> AV {
+// ─── FILL-GAPS seeding (ADR-0139 V2, the signed closure-effect semantics) ────────────────
+// "Lexical where captured, dynamic where absent": a closure evaluates in its CAPTURED env
+// overlaid with ONLY the effect-context keys it LACKS, taken from the CALLER — "$h" (the
+// ambient handler stack; an EMPTY captured stack counts as a gap: every fn env carries
+// "$h", [] at the top level, and nothing legitimate relies on empty-wins), every
+// "$ts:*"/"$f:*" frame key (presence-based — captured stale frames win, the p7/p5b
+// capture semantics; V3 owns the liveness flip), and "$kont" (absence-based — a
+// clause-born closure captures its clause's pending continuation and keeps it). Ordinary
+// VARIABLES never cross: only the "$"-prefixed effect families are scanned — lexical
+// scoping for values is untouched. Cost: one caller-env key scan per closure call, on
+// top of the dict_copy the application already paid.
+fn fg_keys(ks: Dyn, i: i64, caller: Dyn, cenv: Dyn, out: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if is_eff_key(k) && !has(cenv, k) { let w = insert(out, k, get(caller, k))  0 } else { 0 }
+        fg_keys(ks, i + 1, caller, cenv, out)
+    } else { 0 }
+}
+fn fill_gaps(cenv: Dyn, caller: Dyn) -> Dyn {
+    let out = dict_copy(cenv)
+    let u1 = if len(get_h(cenv)) == 0 && len(get_h(caller)) > 0 { let w = insert(out, "$h", get_h(caller))  0 } else { 0 }
+    let u2 = fg_keys(keys(caller), 0, caller, cenv, out)
+    let u3 = if has(caller, "$kont") && !has(cenv, "$kont") { let w = insert(out, "$kont", get(caller, "$kont"))  0 } else { 0 }
+    out
+}
+fn apply_local(c: AV, argv: Dyn, caller: Dyn, ftable: Dyn) -> AV {
     match c {
         // bind the recursive GROUP (ADR-0049) into the captured outer env so self/sibling
-        // references resolve, then bind the args. group=[] (an ordinary closure) reconstructs
-        // nothing -> identical to a plain captured-env application.
+        // references resolve, then bind the args over the FILL-GAPS overlay (V2). group=[]
+        // (an ordinary closure) reconstructs nothing.
         // WRONG ARITY dies NAMED first (ADR-0139 V1, artex-j8g4's p9): an under-arity
         // call used to OOB-read the argv list inside bind_params (a raw segfault); the
         // native tier's closure-arity guard is the twin.
         AVClosure(params, body, eg) => {
             if len(argv) == len(params) {
-                eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, dict_copy(clos_env(eg)))), ftable)
+                eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, fill_gaps(clos_env(eg), caller))), ftable)
             } else {
                 print("error: interpreter: a fn value called with the wrong arity — expected ${int_to_str(len(params))} argument(s), got ${int_to_str(len(argv))} (artex-j8g4)")
                 let dd = insert(ftable, "@rtdeath", 1)
