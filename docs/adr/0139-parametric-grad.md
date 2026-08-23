@@ -113,6 +113,14 @@ false-dead for crossings and false-live for escapes.
   gradient (V4's charter); the p7 signature pin (captured-wins, tier-divergence
   pinned against); $kont boundary pinned (jo27 held). Two sanctioned V1→V2 pin flips.
   ad_tests 55/55; fixpoint, axc seed re-blessed (rt untouched).
-- V3 (invalidation; sal9): —
+- V3 (invalidation; sal9): f5b52b1 — interp: the frame's slot-3 liveness flag
+  (mutation visible THROUGH captures; ambient frames never flag — the capture rule
+  intact); native: the uniform ll_with_cap entry wrapper (the drafted E1-only
+  attachment was WRONG — caught by probe) + per-site cg_rw guards + the cap_dead
+  intrinsic (the AST-level death demoted the working class — caught by the V1
+  protection pin; the L3 walk-invisible posture). Zero cost unguarded; one wording
+  both tiers naming R4 as the future spelling. p5b/p5c flip named; discrimination
+  + in-extent protection pinned; E2 untouched. sal9 CLOSED. rt.ll changed — both
+  seeds re-blessed. ad_tests 58/58; fixpoint throughout.
 - V4 (specialization, visible class): —
 - V5 (transitive + lifting): —
