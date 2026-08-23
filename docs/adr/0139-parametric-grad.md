@@ -104,7 +104,15 @@ false-dead for crossings and false-live for escapes.
   into a child, peak 25.1GB → 23.2GB (artex-1fn5 updated; the emit-phase memory diet
   remains the standing follow-on). rt.ll changed — both seeds re-blessed. effectfloor
   69/69, ad_tests 49/49; fixpoint throughout.
-- V2 (fill-gaps seeding): —
+- V2 (fill-gaps seeding): 52811b4 — fill_gaps at apply_local (three fills, captured-
+  wins; ordinary variables never cross) + the 0-capture rung (fn values ≡ named calls
+  on the interp). SEMANTICS ADDENDUM to decision 2 (absorbed): the handler stack fills
+  when absent OR EMPTY — seed_call plants an empty $h in every fn env, so outside-born
+  closures capture emptiness; empty-wins has no legitimate customer (its performs are
+  the 17n0 hazard). Interp correct on p1/p2/p3/p4/p6/p10; native keeps the named
+  gradient (V4's charter); the p7 signature pin (captured-wins, tier-divergence
+  pinned against); $kont boundary pinned (jo27 held). Two sanctioned V1→V2 pin flips.
+  ad_tests 55/55; fixpoint, axc seed re-blessed (rt untouched).
 - V3 (invalidation; sal9): —
 - V4 (specialization, visible class): —
 - V5 (transitive + lifting): —
