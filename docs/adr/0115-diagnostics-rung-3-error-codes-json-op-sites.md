@@ -71,6 +71,7 @@ class-prefix catch-alls (`"grade error "`, `"type error "`). The registry:
 | AX0027 | realized-resume ceiling violation (ADR-0126 S2) | `exceeds the multiplicity ceiling` (a clause's realized resume interval above the op's `@mc:`) / `may drop the resumption` (realized lo below a floor >= 1 — gr[1]/lin/strict-bare) | `grade.ax::resume_reason` |
 | AX0028 | ceiling/resume-type incoherence (ADR-0126) | `a mult-0 op never resumes` (gr[0]/ghost with a non-`Never` resume type) / ``a `Never` op cannot resume`` (`-> Never` with ceiling hi > 0) | `grade.ax::mc_reason` |
 | AX0029 | driver-path op-argument ceiling (artex-caql) | `marshals at most 3 op arguments` (a >3-arity op the replay driver can reach — multi-shot, or handled by a non-tail-resumptive clause) | `grade.ax::ms_arity_reason` |
+| AX0030 | integer-literal fixnum ceiling (artex-0fe0, ADR-0138) | `exceeds the fixnum ceiling 4611686018427387903` (a decimal or hex literal above 2^62-1 — ints are tagged 63-bit fixnums; was a silent wrap in both bases) | `lexer.ax` (`dec_over`/`hex_over` → `interr:` → `scan_punct_err`) |
 
 **`ax check --json <file>`.** One JSON object per diagnostic on stdout, newline-delimited
 (today's front end reports the first error, so at most one line), replacing the human
