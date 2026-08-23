@@ -158,21 +158,27 @@ module.exports = grammar({
     )),
 
     // ─── data declarations ─────────────────────────────────────────────────
+    // `enum List[T] { Nil, Cons(T, List[T]) }` — polymorphic data (ADR-0130 era);
+    // variants may name their payload fields: `W2(a: i64, b: i64)` (widector).
     enum_declaration: $ => seq(
       optional($.visibility),
       'enum',
       field('name', alias($.identifier, $.type_identifier)),
+      optional(field('type_parameters', $.type_parameters)),
       '{', commaSep($.enum_variant), '}',
     ),
     enum_variant: $ => seq(
       field('name', alias($.identifier, $.constructor_identifier)),
-      optional(seq('(', commaSep1($._type), ')')),
+      optional(seq('(', commaSep1(choice($.field_declaration, $._type)), ')')),
     ),
 
+    // `struct Pair[T] { a: T, b: T }` — generic params ride the same
+    // type_parameters as fn (ADR-0130 era polymorphic data).
     struct_declaration: $ => seq(
       optional($.visibility),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
+      optional(field('type_parameters', $.type_parameters)),
       '{', commaSep($.field_declaration), '}',
     ),
     field_declaration: $ => seq(
@@ -203,11 +209,13 @@ module.exports = grammar({
       $.grade_interval,
     ),
 
+    // `handler H for E { .. }` / `handler H: E { .. }` — parse.ax skips the head
+    // to the brace, so both spellings are surface (the `:` form is ADR-0134-era).
     handler_declaration: $ => seq(
       optional($.visibility),
       'handler',
       field('name', alias($.identifier, $.type_identifier)),
-      'for',
+      choice('for', ':'),
       field('effect', alias($.identifier, $.type_identifier)),
       '{', repeat(seq($.handler_arm, optional(','))), '}',
     ),
