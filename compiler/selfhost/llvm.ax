@@ -12,7 +12,7 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_err, lex_pos}
-use ast::{cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, name_of, op_direct_eligible, pos_wrap, streq, surface_fn}
+use ast::{cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_program_exit, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
@@ -366,7 +366,9 @@ fn ll_build_define(params: Dyn, body: AE, free: Dyn, ctr: Dyn) -> Str {
 fn ll_make_closure_val(free: Dyn, bname: Str, np: i64, buf: Dyn, ctr: Dyn) -> Str {
     let fp = ll_fnptr(bname, np)
     let t = lltmp(ctr)
-    push(buf, "${t} = call i64 @ax_make_closure(i64 ${fp}, i64 ${int_to_str(len(free) * 2 + 1)})")
+    // the third arg is the declared arity (TAGGED, incl. the env slot) — the p9
+    // wrong-arity guard's datum (ADR-0139 V1; ll_callclosure checks at every call).
+    push(buf, "${t} = call i64 @ax_make_closure(i64 ${fp}, i64 ${int_to_str(len(free) * 2 + 1)}, i64 ${int_to_str(np * 2 + 1)})")
     t
 }
 fn ll_lam(params: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
@@ -398,6 +400,12 @@ fn ll_callclosure(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     push(buf, "${cl} = load i64, i64* ${get(scope, f)}")
     let fnr = lltmp(ctr)
     push(buf, "${fnr} = call i64 @ax_closure_fn(i64 ${cl})")
+    // the wrong-arity guard (ADR-0139 V1, artex-j8g4's p9): one rt call — the closure's
+    // recorded arity vs this call's; mismatch is the loud rt death (ax_closure_chk),
+    // never the garbage-param silent 0. -1 (unset) stays permissive. ONE line per site
+    // by design (the embedded-compiler units carry thousands of closure-call sites).
+    let ag = lltmp(ctr)
+    push(buf, "${ag} = call i64 @ax_closure_chk(i64 ${cl}, i64 ${int_to_str((len(args) + 1) * 2 + 1)})")
     let fp = lltmp(ctr)
     let sig = "i64 (${ll_i64s(len(args) + 1, 0, "")})*"
     push(buf, "${fp} = inttoptr i64 ${fnr} to ${sig}")
@@ -1419,6 +1427,15 @@ fn ll_fnref_fwd(n: i64, i: i64, acc: Str) -> Str {   // "i64 %p1, i64 %p2, .." (
 }
 fn ll_fnref(name: Str, buf: Dyn, ctr: Dyn) -> Str {
     let ft = get(ctr, "$ft")
+    // artex-j8g4 (ADR-0139 V1): a fn-VALUE reference to a fn the r23a walker SUPPRESSED
+    // (row-declared/performing — no standalone define exists) synthesizes a forwarder to
+    // an UNDEFINED symbol: raw clang death (p1's rc 255). Plant the marker line (the
+    // 5ccu discipline; the sibling CALL arm is already covered) — the native-path
+    // drivers refuse NAMED on it (j8g4_err via marker_err).
+    let g4 = if has(ft, concat("@sup5:", name)) {
+        let p4 = push(buf, "; artex-j8g4: `${name}` (a fn that performs effect ops) is referenced as a VALUE")
+        0
+    } else { 0 }
     let arity = len(get(get(ft, name), 0))
     let mark = concat("@fnref:", name)
     let made = if has(ft, mark) { 0 } else {
@@ -3027,6 +3044,55 @@ fn dc_rw(e: AE, names: Dyn, h: Str, ctr: Dyn, full: i64) -> AE {
     }
 }
 
+// does any LAMBDA inside `e` mention `c` (free — its own params shadow)? The p11 gate's
+// predicate (ADR-0139 V1): a cap-capturing closure under the directed ms driver.
+fn lam_mentions_cap(ps: Dyn, b: AE, c: Str) -> Bool {
+    let bound = dict()
+    let u = rs_names(ps, 0, bound)
+    if has(bound, c) { false }
+    else {
+        let vars = dict()
+        let w = rs_walk(b, bound, dict(), vars)
+        has(vars, c)
+    }
+}
+fn ae_lam_caps_list(xs: Dyn, i: i64, c: Str) -> Bool {
+    if i < len(xs) { if ae_lam_caps(get(xs, i), c) { true } else { ae_lam_caps_list(xs, i + 1, c) } } else { false }
+}
+fn ae_lam_caps_arms(arms: Dyn, i: i64, c: Str) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => if ae_lam_caps(b, c) || ae_lam_caps_list(g, 0, c) { true } else { ae_lam_caps_arms(arms, i + 1, c) } }
+    } else { false }
+}
+fn ae_lam_caps(e: AE, c: Str) -> Bool {
+    match e {
+        ALam(p, b) => lam_mentions_cap(p, b, c) || ae_lam_caps(b, c),
+        AAdd(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        ASub(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AMul(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        ADiv(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AMod(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        ALt(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AGt(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        ALe(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AGe(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AEq(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        ANe(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AAnd(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        AOr(a, b) => ae_lam_caps(a, c) || ae_lam_caps(b, c),
+        ALet(x, v, b) => ae_lam_caps(v, c) || ae_lam_caps(b, c),
+        AIf(cc, t, el) => ae_lam_caps(cc, c) || ae_lam_caps(t, c) || ae_lam_caps(el, c),
+        ACall(f, a, sp) => ae_lam_caps_list(a, 0, c),
+        ACtor(t, a, sp) => ae_lam_caps_list(a, 0, c),
+        AField(b, f) => ae_lam_caps(b, c),
+        AMatch(sc, arms) => ae_lam_caps(sc, c) || ae_lam_caps_arms(arms, 0, c),
+        AWith(hh, b) => ae_lam_caps(b, c),
+        AWithCap(c2, hh, b) => if streq(c2, c) > 0 { false } else { ae_lam_caps(b, c) },
+        ATry(b, m, hb) => ae_lam_caps(b, c) || ae_lam_caps(hb, c),
+        APerform(cx, o, ar) => ae_lam_caps(cx, c) || ae_lam_caps_list(ar, 0, c),
+        _ => false,
+    }
+}
 fn ll_with_cap(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
     // E1 (ADR-0133): the FULL directed compile-away — every op direct-eligible and the
@@ -3049,7 +3115,13 @@ fn ll_with_cap(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> 
         // region fn would lose the outer frame.
         if ll_ops_oneshot(h, ops, 0, ctr) && has(scope, "$ms") == false && (h_clauses_dperform(h, ops, 0, ctr) || ae_has_nesting_install(body, ctr)) {
             ll_with_cap_runtime(cname, h, rb, buf, ctr, scope)
-        } else if ll_ms_ok(h, ops, rb, ctr, scope) { ll_with_cap_ms(cname, h, ops, rb, buf, ctr, scope) }   // 5.3c: directed driver
+        // artex-j8g4 p11 (ADR-0139 V1): a LAMBDA capturing the capability inside a
+        // DRIVER-bound directed region (the fn-value-crossing-a-helper shape) corrupts
+        // the ms lowering — a raw native SIGSEGV where the interpreter is correct.
+        // Route it to the runtime marker instead: ax_eff survives, the drivers take the
+        // honest ADR-0085 degrade (note + correct values on the dynamic tier). The
+        // compile-away classes (p5-family) never reach this arm.
+        } else if ll_ms_ok(h, ops, rb, ctr, scope) && !ae_lam_caps(rb, cname) { ll_with_cap_ms(cname, h, ops, rb, buf, ctr, scope) }   // 5.3c: directed driver
         else { ll_with_cap_runtime(cname, h, rb, buf, ctr, scope) }
     }
 }
@@ -3667,7 +3739,8 @@ fn ll_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_field(i64, i64)")
     push(buf, "declare i64 @ax_set(i64, i64, i64)")   // list slot set (the VM's mutable stack)
     // closures (artex-1qi; unbounded captures artex-7jo.3): a heap closure cell {fnptr, caps[]}.
-    push(buf, "declare i64 @ax_make_closure(i64, i64)")
+    push(buf, "declare i64 @ax_make_closure(i64, i64, i64)")
+    push(buf, "declare i64 @ax_closure_chk(i64, i64)")
     push(buf, "declare i64 @ax_closure_fn(i64)")
     push(buf, "declare i64 @ax_closure_cap(i64, i64)")
     push(buf, "declare i64 @ax_closure_set(i64, i64, i64)")
@@ -4485,10 +4558,31 @@ fn oyr9_err(ir: Str) -> Str {
         "error: ${m}, so every clause — tail included — rides the replay driver, and the effect runtime marshals at most 3 op arguments (AX0029); split the >3-arity op into its own all-tail handler or reduce its arity. See artex-oyr9."
     }
 }
-// the native-path marker refusals, checked in one place: 5ccu first (the older posture), then oyr9.
+// ─── the artex-j8g4 refusal (ADR-0139 V1): a performing fn referenced as a VALUE ───────────────────
+// ll_fnref plants `; artex-j8g4: ..` when a fn-value reference targets an emission-skipped
+// (row-declared) fn — the forwarder would call an undefined symbol. Same marker discipline
+// as 5ccu/oyr9 (constant-line hits skipped; drivers refuse named before clang runs).
+fn j8g4_hit(ir: Str, i: i64) -> i64 {
+    let hit = ir_scan_eff(ir, "; artex-j8g4: ", i, len("; artex-j8g4: "), len(ir))
+    if hit < 0 { 0 - 1 }
+    else if ir_const_before(ir, ir_line_start(ir, hit), hit) { j8g4_hit(ir, hit + 1) }
+    else { hit }
+}
+fn j8g4_err(ir: Str) -> Str {
+    let mk = "; artex-j8g4: "
+    let hit = j8g4_hit(ir, 0)
+    if hit < 0 { "" }
+    else {
+        let s = hit + len(mk)
+        let m = substr(ir, s, ccu_eol(ir, s) - s)
+        "error: ${m} — a performing fn has no standalone native form (the row-specialization discipline), so a fn-value reference cannot compile; call the circuit by NAME (the grad_fwd spelling) — parametric fn values are artex-j8g4's ladder. See artex-5ccu."
+    }
+}
+// the native-path marker refusals, checked in one place: 5ccu first (the older posture),
+// then oyr9, then j8g4.
 fn marker_err(ir: Str) -> Str {
     let c = ccu_err(ir)
-    if len(c) > 0 { c } else { oyr9_err(ir) }
+    if len(c) > 0 { c } else { let o = oyr9_err(ir)  if len(o) > 0 { o } else { j8g4_err(ir) } }
 }
 // run `src` on the gradient: native when every effect region lowers away, else the interpreter tier.
 fn run_gradient(src: Str) -> i64 {
@@ -4981,9 +5075,13 @@ fn axc_test(file: Str) -> i64 {
         let tfile = concat(strip_ax(file), "__ntest.ax")
         write_file(tfile, concat(read_file(file), tst_runner(names)))
         let src2 = unit_of_file(tfile)
-        let fe = front_err(src2)
-        let ir = if len(fe) > 0 { "" } else { compile_ll(src2) }
-        if len(fe) > 0 || ir_uses_runtime_effects(ir) {
+        // the front verdict runs in a CHILD (ADR-0139 V1 rider): its text is unused here
+        // (a failing front routes to the interp fallback, which re-diagnoses), and the
+        // checker's peak must not accumulate with the emit phase under AX_GC=0 — the
+        // suite's cap sat within 1% before this fork.
+        let fe = system("${argv(0)} front-check ${tfile}")
+        let ir = if fe != 0 { "" } else { compile_ll(src2) }
+        if fe != 0 || ir_uses_runtime_effects(ir) {
             // the dynamic-tier fallback: an un-native effect shape, or a unit the front end can't
             // yet type on the lenient path — run through the interpreter in a GC-armed child
             // (ADR-0119; the child re-resolves the unit and run_tests it, exactly as before).
@@ -5272,7 +5370,7 @@ fn axc_build(file: Str) -> i64 {
         // second defect): an un-emittable entry (an ambient perform with no enclosing handler)
         // dies here with a NAMED error instead of a raw clang `undefined @ax_main`.
         if dg_has(ir, "define i64 @ax_main", 0) == false {
-            let e2 = print("error: `main` has no native form — it performs an effect op with no enclosing handler (an ambient perform has no standalone lowering; wrap it in `with H { .. }`). See artex-17n0.")
+            let e2 = print("error: `main` has no native form — it performs an effect op with no enclosing handler (an ambient perform has no standalone lowering; wrap it in `with H { .. }` — artex-17n0), or it passes a PERFORMING fn/lambda as a VALUE (fn-value indirection has no native lowering yet; call the circuit by NAME — artex-j8g4).")
             1
         } else {
         // effect gradient (ADR-0085): if the program has an un-native effect shape (an ax_eff call
@@ -5310,7 +5408,7 @@ fn axc_run(file: Str) -> i64 {
         // the r23a classifier guard (mirrors axc_build): a suppressed entry is a NAMED
         // error, never a raw clang failure from a gutted module.
         if dg_has(ir, "define i64 @ax_main", 0) == false {
-            let e2 = print("error: `main` has no native form — it performs an effect op with no enclosing handler (an ambient perform has no standalone lowering; wrap it in `with H { .. }`). See artex-17n0.")
+            let e2 = print("error: `main` has no native form — it performs an effect op with no enclosing handler (an ambient perform has no standalone lowering; wrap it in `with H { .. }` — artex-17n0), or it passes a PERFORMING fn/lambda as a VALUE (fn-value indirection has no native lowering yet; call the circuit by NAME — artex-j8g4).")
             1
         } else if ir_uses_runtime_effects(ir) {
             print("note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)")
@@ -5465,7 +5563,7 @@ fn axc_src_arg(cmd: Str) -> Str {
     else if cmd == "verify" || cmd == "test" || cmd == "build" || cmd == "run"
         || cmd == "emit" || cmd == "emit-lib" || cmd == "emit-gc" || cmd == "emit-applib"
         || cmd == "doc" || cmd == "spec"
-        || cmd == "interp-run" || cmd == "interp-test" { argv(2) }
+        || cmd == "interp-run" || cmd == "interp-test" || cmd == "front-check" { argv(2) }
     else { "" }
 }
 
@@ -5503,6 +5601,11 @@ fn axc_main() -> i64 {
     // process exit 1 even when main() answers 0 — CI/shell-visible failure, not silent success.
     else if cmd == "interp-run" { run_program_exit(unit_of_file(argv(2))) }
     else if cmd == "interp-test" { run_tests(unit_of_file(argv(2))) }
+    // internal (ADR-0139 V1 rider): the FRONT-END verdict as a CHILD — axc_test forks
+    // this so the checker's multi-GB peak does not ACCUMULATE with the emit phase in one
+    // AX_GC=0 process (the suite's memory budget sat at 99%+ before the fork; any
+    // compiler growth tipped it). Verdict-only: exit 0 = front_err empty.
+    else if cmd == "front-check" { if len(front_err(unit_of_file(argv(2)))) == 0 { 0 } else { 1 } }
     else {
         print("usage: axc <check|verify|test|build|run|emit|emit-lib|emit-gc|emit-applib|doc|spec|fmt|repl|lsp> <file.ax>")
         2
