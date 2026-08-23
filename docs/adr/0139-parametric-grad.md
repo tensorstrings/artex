@@ -1,0 +1,99 @@
+<!-- fable-5 · 2026-08-20 · context: bug artex-j8g4 (P2), epic artex-v9ch's open lane —
+     parametric grad(f) over fn values, broken in every combination since the T1
+     discovery. Produced by the options brief docs/design/parametric-grad-options.md
+     (probe-backed, /tmp/j8g4-probes p1-p6 + twins) and one adversarial probe critic
+     (/tmp/j8g4-critic; §10 fold): all nine probe rows confirmed; THE RULE CORRECTED
+     PRE-SHIP (fill-gaps/captured-wins — the drafted caller-wins would have
+     tier-diverged the working p7 capture shape); the FIFTH face found (p11:
+     fn-values under driver regions — native SIGSEGV, interp correct); the closure
+     cap-LAUNDERING hole exposed and beaded (artex-sal9 — the E2 violation class,
+     check-clean, the liveness witness broken both directions); wrong-arity joins the
+     floor; the ukcj separation SUSTAINED (typed lambda params fix zero faces — this
+     ADR overrides the epic ledger's looser 'shared root' wording); the jgnj
+     convergence verified (the per-slot parent-cursor driver is never built — a
+     trail-free capability object serves jgnj-perf, dynamic circuits, AND p11: three
+     customers, one future seam). The §11 forks walked with the owner 2026-08-20;
+     F4 WIDENED (transitive + lambda-lifting in-campaign). Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-20
+bead: artex-j8g4 (carrier); artex-sal9 (V3's doctrine bug); artex-wnuk (the p1/p4
+  face — p4's effect-free half already holds); artex-ukcj (separated, not coupled)
+---
+
+# ADR-0139 — Parametric grad(f): closures meet effects honestly; fill-gaps semantics, invalidation, and the specializing rewrite
+
+## Context
+
+grad over a fn VALUE fails in every combination: rowed-fn value → native raw clang
+`undefined @ax_<fn>` + interp SIGSEGV (the emission-skip: r23a suppresses the define,
+ll_fnref still references it — the missing 5ccu marker plant); outside-born lambda →
+interp silent-0 wearing X6's wr0n diagnosis (apply_local runs closures in the captured
+env ONLY — no seeding analog); directed + fn value → degrade then dynamic SIGSEGV;
+plus the critic's two: p11 (fn-values under DRIVER regions: native SIGSEGV, interp
+correct — tier-divergent crash) and p9 (wrong-arity: native silent 0, interp SIGSEGV).
+The load-bearing probe: p5 — closures born INSIDE a region, passed out and called
+back, are fully native-correct; the broken direction is exclusively crossing IN. And
+the doctrine hole: a closure CAPTURING a cap silently outlives its region on both
+tiers (artex-sal9) — the liveness witness (env-key presence, eval.ax:1386-1404) is
+false-dead for crossings and false-live for escapes.
+
+## Decision (the four signed forks, brief §11)
+
+1. **The honesty floor first (V1)** — five-plus faces die named before any
+   correctness rung: the full AVar-miss death (not just the ftable-fallback case);
+   the p6 witness reword; the p1 refusal riding the existing 5ccu marker discipline
+   (ll_fnref is the one missing plant — the sibling call arm is already covered);
+   the p2 wording union; p11 demote-or-refuse at the skim gate (the predicates are
+   already computed there); and the NEW-4 attribution fix (the upstream zeros become
+   abort-shaped so faces stop dying wearing the wr0n fold-coercion diagnosis).
+2. **The semantics: FILL-GAPS / CAPTURED-WINS (V2)** — "lexical where captured,
+   dynamic where absent." apply_local overlays only the caller keys the captured env
+   LACKS. Fixes all four original faces on the honest tier; preserves every working
+   capture shape (p7, the HVP carrier); the id-reuse collision dissolves; tier-
+   consistent by construction. The CL/dynamic-wind framing is dropped — this is the
+   language's closure-effect semantics, stated.
+3. **Caps INVALIDATE at region close (V3; artex-sal9)** — post-extent closure
+   performs die named on both tiers (consistent with the E2 defect precedent; the
+   silent-wrong doctrine holds). The native liveness cell (baked clauses must check a
+   region-close flag) is the slice's design point. R4's capability objects become the
+   sanctioned FUTURE spelling for values that legally carry an effect world.
+4. **The specializing rewrite, full-width (V4+V5; owner-widened)** — V4: call-site
+   specialization for the visible class (capture-free literal + let-alias fn args,
+   direct calls) makes grad(f) fully native — the flagship; specialization also makes
+   wrong-arity check-time for visible shapes. V5: transitive specialization (fn
+   values passed onward) + capturing-lambda LIFTING (captures become params — the
+   rewrite is an inliner+lifter). R4 stays unbuilt, trigger-armed, three customers
+   (jgnj-perf, dynamic circuit selection, p11-native).
+
+## The ladder (each slice gated; stop-per-slice dispatch)
+
+- **V1** the honesty floor — eval.ax + llvm.ax marker/skim seams.
+- **V2** fill-gaps seeding — apply_local's overlay (interp) + the compile-away
+  convergence note (native already specializes named calls; the 0-capture closure
+  rung converges with seed_call).
+- **V3** cap invalidation at region close — both tiers; the native liveness cell.
+- **V4** call-site specialization, visible class — the elaborate_run-precedent
+  clone-per-argument pass; grad(f) native.
+- **V5** transitive + lambda-lifting — the inliner+lifter.
+
+## Consequences
+
+- grad(f) becomes a first-class library value over visible circuits, natively; every
+  invisible shape dies named instead of silently wrong or crashing.
+- The closure-effect semantics is STATED for the first time (fill-gaps), and the cap
+  lifecycle is honest (invalidation) — the effect system's value-capture story stops
+  being folklore.
+- ukcj (lambda param types) is SEPARATE — typed params fix zero faces here; the
+  shared horizon is effect-rowed fn types as V4's future check-time key.
+- The jgnj per-slot parent-cursor driver is NEVER BUILT: R4's trail-free capability
+  object is the one future seam for all three customers, trigger-armed.
+- NOT done here: R4 itself; effect-rowed fn types; the -2^62 spelling nit; bignum.
+
+## Execution ledger
+
+- V1 (honesty floor): —
+- V2 (fill-gaps seeding): —
+- V3 (invalidation; sal9): —
+- V4 (specialization, visible class): —
+- V5 (transitive + lifting): —

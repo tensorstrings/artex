@@ -293,3 +293,27 @@ Bonus: specialization makes wrong-arity check-time for visible shapes.
 should override the epic ledger's looser "shared root" wording); the jgnj convergence
 (verified end-to-end, now THREE R4 customers; nothing waiting — leave R4
 trigger-armed). X1 changes no face; markers ready-made.
+
+## 11. DECIDED (owner walkthrough, 2026-08-20 — all four forks signed)
+
+- **F1 = the ladder confirmed**: the five-plus-face honesty floor first; every silent
+  path dies named before any correctness rung ships.
+- **F2 = fill-gaps/captured-wins SIGNED** — "lexical where captured, dynamic where
+  absent" is the language's closure-effect semantics.
+- **F3 = INVALIDATE + R4-future**: caps invalidate at region close (post-extent
+  closure performs die named — p5b/c flip; consistent with the E2 defect precedent);
+  R4's capability objects become the sanctioned future spelling for
+  closures-carrying-effect-worlds. artex-sal9 is the carrier.
+- **F4 = PUSH R3 WIDER (owner widened over flagship-adequate)**: transitive
+  specialization (fn values passed onward) AND capturing-lambda lifting (captures
+  lifted into params — the rewrite becomes an inliner+lifter) land IN this campaign,
+  as their own slice after the visible-class rung. R4 stays unbuilt, trigger-armed,
+  three customers.
+
+**The ladder:** V1 honesty floor (AVar-miss full death; p6 witness reword; p1 refusal
+via the ll_fnref marker plant; p2 wording union; p11 demote-or-refuse at the skim
+gate; the NEW-4 attribution fix) → V2 fill-gaps seeding (apply_local's overlay) →
+V3 cap invalidation at region close (sal9; both tiers — the native liveness cell is
+the design point) → V4 call-site specialization, visible class (literal + let-alias
+args, direct calls; grad(f) native — the flagship) → V5 the wider rewrite (transitive
++ lambda-lifting). Design ACCEPTED → ADR-0139.
