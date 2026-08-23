@@ -438,6 +438,7 @@ fn is_mem_intrinsic(f: Str) -> Bool {
     || f == "tag" || f == "untag" || f == "load_f32" || f == "store_f32" || f == "isfix"
     || f == "arrf_at" || f == "sys_exit"   // ADR-0136 L3: the guarded dim-carried read; the hard-exit floor
     || f == "call_sgemm"                   // ADR-0136 L8: the sgemm-shaped FP extern bridge (dlsym'd cblas_sgemm)
+    || f == "cap_dead"                     // ADR-0139 V3: the cap-liveness death (msg + sys_exit — IR-level, walk-invisible like arrf_oob)
     || f == "memcopy" || f == "mem_realloc" || f == "mem_free" || f == "sys_write"
     || f == "sys_getenv" || f == "sys_strlen" || f == "sys_system"
     || f == "sys_open_r" || f == "sys_open_w" || f == "sys_read" || f == "sys_fwrite" || f == "sys_close" || f == "sys_fsize"
@@ -551,6 +552,14 @@ fn ll_mem(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // critic measured (at_sym(m,5,5) on a 2x2 returning 0.0). The die-call lives at the IR
     // level, so the driver gates never see it: arrf_at rides fr_pure_mem/is_mem_intrinsic as
     // a read (drivable, replay-safe — a replayed read dies identically).
+    else if f == "cap_dead" {
+        // ADR-0139 V3: print the constant message, then die — the call never returns
+        // (sys_exit inside @ax_cap_dead). Same IR-level posture as the L3 arrf_oob path.
+        let m = emit_ll(get(args, 0), buf, ctr, scope)
+        let t9 = lltmp(ctr)
+        push(buf, "${t9} = call i64 @ax_cap_dead(i64 ${m})")
+        t9
+    }
     else if f == "arrf_at" {
         let p = emit_ll(get(args, 0), buf, ctr, scope)
         let iv = emit_ll(get(args, 1), buf, ctr, scope)
@@ -2268,6 +2277,7 @@ fn ms_builtin_pure(f: Str) -> Bool { is_builtin(f) && f != "push" && f != "inser
 fn fr_pure_mem(f: Str) -> Bool {
     f == "load_f32" || f == "load64" || f == "load8" || f == "isfix" || f == "tag" || f == "untag"
     || f == "arrf_at"   // ADR-0136 L3: the guarded read — a pure load whose failure is a deterministic death (replay-identical)
+    || f == "cap_dead"  // ADR-0139 V3: the liveness death — deterministic, replay-identical (never returns)
 }
 fn fr_mut(f: Str) -> Bool {
     f == "store_f32" || f == "store64" || f == "store8" || f == "push" || f == "insert"
@@ -3093,7 +3103,84 @@ fn ae_lam_caps(e: AE, c: Str) -> Bool {
         _ => false,
     }
 }
+// ─── the NATIVE liveness word (ADR-0139 V3, artex-sal9) ─────────────────────────────────
+// The E1 compile-away bakes clauses into cap-capturing closures — no runtime frame exists
+// to invalidate, so the REGION allocates a heap liveness word (born-local; the closure
+// captures it like any free var) and every directed-perform SITE inside a lambda checks
+// it before the (rewritten) clause call: open -> one load+compare; closed -> the loud
+// death (print + sys_exit(1) — the L3 arrf_oob discipline), one wording with the interp's
+// frame-flag death. PER-SITE, not per-closure-entry: a captured-cap closure's
+// NON-performing paths stay callable post-close (the acceptance's discrimination).
+// Gated on ae_lam_caps: regions without cap-capturing lambdas emit byte-identically.
+fn cg_die(op: Str, h: Str) -> AE {
+    ACall("cap_dead", push(list(), AStr("error: directed perform `.${op}(..)` on a capability of handler `${h}` after its region closed — capabilities are region-scoped (artex-sal9; the ADR-0133 E2 escape lineage dies loud); a value that must legally carry an effect world is the capability-object rung (planned)", 0 - 1)), 0 - 1)
+}
+fn cg_wrap(p: AE, op: Str, h: Str, lw: Str) -> AE {
+    AIf(AEq(ACall("load64", push(push(list(), AVar(lw, 0 - 1)), ANum(0, 0 - 1)), 0 - 1), ANum(1, 0 - 1)), cg_die(op, h), p)
+}
+fn cg_list(xs: Dyn, i: i64, c: Str, h: Str, lw: Str, inlam: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { cg_list(xs, i + 1, c, h, lw, inlam, push(acc, cg_rw(get(xs, i), c, h, lw, inlam))) } else { acc }
+}
+fn cg_arms(arms: Dyn, i: i64, c: Str, h: Str, lw: Str, inlam: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => cg_arms(arms, i + 1, c, h, lw, inlam, push(acc, Arm(p, cg_list(g, 0, c, h, lw, inlam, list()), cg_rw(b, c, h, lw, inlam)))) }
+    } else { acc }
+}
+fn cg_rw(e: AE, c: Str, h: Str, lw: Str, inlam: i64) -> AE {
+    match e {
+        APerform(cx, o, ar) => {
+            let p2 = APerform(cg_rw(cx, c, h, lw, inlam), o, cg_list(ar, 0, c, h, lw, inlam, list()))
+            match cx { AVar(x, sp) => if inlam == 1 && streq(x, c) > 0 { cg_wrap(p2, o, h, lw) } else { p2 }, _ => p2 }
+        },
+        ALam(p, b) => ALam(p, cg_rw(b, c, h, lw, 1)),
+        AAdd(a, b) => AAdd(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        ASub(a, b) => ASub(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AMul(a, b) => AMul(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        ADiv(a, b) => ADiv(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AMod(a, b) => AMod(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        ALt(a, b) => ALt(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AGt(a, b) => AGt(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        ALe(a, b) => ALe(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AGe(a, b) => AGe(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AEq(a, b) => AEq(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        ANe(a, b) => ANe(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AAnd(a, b) => AAnd(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AOr(a, b) => AOr(cg_rw(a, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        ALet(x, v, b) => ALet(x, cg_rw(v, c, h, lw, inlam), cg_rw(b, c, h, lw, inlam)),
+        AIf(cc, t, el) => AIf(cg_rw(cc, c, h, lw, inlam), cg_rw(t, c, h, lw, inlam), cg_rw(el, c, h, lw, inlam)),
+        ACall(f, a, sp) => ACall(f, cg_list(a, 0, c, h, lw, inlam, list()), sp),
+        ACtor(t, a, sp) => ACtor(t, cg_list(a, 0, c, h, lw, inlam, list()), sp),
+        AField(b, f) => AField(cg_rw(b, c, h, lw, inlam), f),
+        AMatch(sc, arms) => AMatch(cg_rw(sc, c, h, lw, inlam), cg_arms(arms, 0, c, h, lw, inlam, list())),
+        AWith(hh, b) => AWith(hh, cg_rw(b, c, h, lw, inlam)),
+        AWithCap(c2, hh, b) => if streq(c2, c) > 0 { e } else { AWithCap(c2, hh, cg_rw(b, c, h, lw, inlam)) },
+        ATry(b, m, hb) => ATry(cg_rw(b, c, h, lw, inlam), m, cg_rw(hb, c, h, lw, inlam)),
+        _ => e,
+    }
+}
+// the V3 ENTRY WRAPPER (ADR-0139, artex-sal9): when a lambda in the body captures the
+// capability (ae_lam_caps — the V1 detector; checked PRE-rewrite, so tail-eligible
+// performs the per-op pass later bakes away still count), the region allocates the heap
+// LIVENESS WORD, binds it as an ordinary local (the ms body/closures capture it like any
+// free var — one shared cell across replays), guards every directed-perform site inside
+// lambdas (cg_rw — per SITE, so non-performing paths of an escaped closure stay
+// callable), and stores CLOSED at region exit. Regions without cap-capturing lambdas
+// take ll_with_cap_go untouched — byte-identical emission (the zero-cost rail).
 fn ll_with_cap(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    if ae_lam_caps(body, cname) {
+        let lw = concat("$capliv$", int_to_str(alloc(ctr)))
+        let av = emit_ll(ACall("mem_alloc", push(list(), ANum(8, 0 - 1)), 0 - 1), buf, ctr, scope)
+        let addr = "%${lw}.s${int_to_str(alloc(ctr))}"
+        push(buf, concat(addr, " = alloca i64"))
+        push(buf, "store i64 ${av}, i64* ${addr}")
+        let scope2 = insert(dict_copy(scope), lw, addr)
+        let o = emit_ll(ACall("store64", push(push(push(list(), AVar(lw, 0 - 1)), ANum(0, 0 - 1)), ANum(0, 0 - 1)), 0 - 1), buf, ctr, scope2)
+        let r = ll_with_cap_go(cname, h, cg_rw(body, cname, h, lw, 0), buf, ctr, scope2)
+        let cl = emit_ll(ACall("store64", push(push(push(list(), AVar(lw, 0 - 1)), ANum(0, 0 - 1)), ANum(1, 0 - 1)), 0 - 1), buf, ctr, scope2)
+        r
+    } else { ll_with_cap_go(cname, h, body, buf, ctr, scope) }
+}
+fn ll_with_cap_go(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
     // E1 (ADR-0133): the FULL directed compile-away — every op direct-eligible and the
     // binder evidence-passed ⇒ no runtime capability, no frame, no driver: the rewritten
@@ -3741,6 +3828,7 @@ fn ll_declares(buf: Dyn) -> i64 {
     // closures (artex-1qi; unbounded captures artex-7jo.3): a heap closure cell {fnptr, caps[]}.
     push(buf, "declare i64 @ax_make_closure(i64, i64, i64)")
     push(buf, "declare i64 @ax_closure_chk(i64, i64)")
+    push(buf, "declare i64 @ax_cap_dead(i64)")
     push(buf, "declare i64 @ax_closure_fn(i64)")
     push(buf, "declare i64 @ax_closure_cap(i64, i64)")
     push(buf, "declare i64 @ax_closure_set(i64, i64, i64)")
