@@ -92,7 +92,18 @@ false-dead for crossings and false-live for escapes.
 
 ## Execution ledger
 
-- V1 (honesty floor): —
+- V1 (honesty floor): 74bc2e4 — avar_miss classifies (fn-value vs unbound, both named
+  + @rtdeath + abort unwind; one has() on the hit path, results byte-identical); the
+  ARITY FLOOR rider (interp pre-bind check + the native 40-byte closure cell with
+  tagged arity and ax_closure_chk — a raw-comparison segfault found/fixed en route);
+  the ll_fnref j8g4 marker plant; both r23a wordings unioned; p6's witness stops
+  lying; p11 demotes honest (ae_lam_caps conjunct); the X6 death names all three
+  producers. FACE TABLE: nothing silently wrong or raw-crashing remains (p5b/c
+  laundering deliberately untouched — V3's flip). SECOND RIDER (gate-forced): the
+  suite's AX_GC=0 budget sat at 99.2% pre-V1 — front-check forks the checker verdict
+  into a child, peak 25.1GB → 23.2GB (artex-1fn5 updated; the emit-phase memory diet
+  remains the standing follow-on). rt.ll changed — both seeds re-blessed. effectfloor
+  69/69, ad_tests 49/49; fixpoint throughout.
 - V2 (fill-gaps seeding): —
 - V3 (invalidation; sal9): —
 - V4 (specialization, visible class): —
