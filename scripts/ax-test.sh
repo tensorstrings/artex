@@ -143,6 +143,28 @@ if [[ $px_rc -eq 0 ]] || ! grep -q 'error: interpreter: directed perform' <<<"$p
 fi
 echo "==> ADR-0134 M1: the interp perform-death exits nonzero (artex-1x3e)"
 
+# A NONEXISTENT source file is a NAMED driver-entry refusal (artex-v6g3): `error: no such
+# file: <path>`, exit 1, BEFORE lex/check — for every file-taking subcommand. Pre-fix,
+# read_file's ""-for-absent let the empty unit reach the pipeline and `run`/`build` died
+# with the unrelated artex-17n0 "main has no native form" message (it once cost a confused
+# regression sweep when /tmp probes were wiped). Pin `run` and `check`; the gate is shared
+# by all file-taking subcommands (llvm.ax::axc_src_arg).
+nf_path="/tmp/ax_no_such_file_$$.ax"
+rm -f "$nf_path"
+nf_out=$( timeout 60 "$root/scripts/ax" run "$nf_path" 2>&1 )
+nf_rc=$?
+if [[ $nf_rc -ne 1 ]] || ! grep -q "error: no such file: $nf_path" <<<"$nf_out"; then
+  echo "==> FAIL: ax run on a missing file must name it and exit 1 (artex-v6g3; got rc=$nf_rc)"
+  fail=1
+fi
+nf_out=$( timeout 60 "$root/scripts/ax" check "$nf_path" 2>&1 )
+nf_rc=$?
+if [[ $nf_rc -ne 1 ]] || ! grep -q "error: no such file: $nf_path" <<<"$nf_out"; then
+  echo "==> FAIL: ax check on a missing file must name it and exit 1 (artex-v6g3; got rc=$nf_rc)"
+  fail=1
+fi
+echo "==> artex-v6g3: the missing-file refusal is named and exits 1 (run + check)"
+
 # fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
 # FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
 # sweep blows memory; per-file subprocesses under a vmem cap + timeout keep any regression
