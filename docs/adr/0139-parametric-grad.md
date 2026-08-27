@@ -122,5 +122,15 @@ false-dead for crossings and false-live for escapes.
   both tiers naming R4 as the future spelling. p5b/p5c flip named; discrimination
   + in-extent protection pinned; E2 untouched. sal9 CLOSED. rt.ll changed — both
   seeds re-blessed. ad_tests 58/58; fixpoint throughout.
-- V4 (specialization, visible class): —
+- V4 (specialization, visible class): a9dfd4a — the spz_* pass (visibility walk with
+  let-alias lookthrough; CALLED-only side condition; clone-per-argument cached, chained
+  sites specialize through; consumed aliases drop via liveness). SOUNDNESS GATE found
+  by the original gate-holder: row-declared callees EXCLUDED (spz_callee_ok — cloning
+  would erase ADR-0125/d4hs's by-name undischarged-site accounting; pin green).
+  Flagship: gradf over fn values NATIVE zero-ax_eff, tiers agree; wrong-arity
+  check-time through visible shapes; invisible spellings keep the honest postures,
+  boundary pinned. PROCESS NOTE: the original gate-holder died at the final gate
+  (API limit); an independent Opus finisher re-verified every acceptance item from
+  the diff with zero divergence — the verify-don't-trust protocol held across a
+  model switch. 959 tests, fixpoint, seeds verified blessed.
 - V5 (transitive + lifting): —
