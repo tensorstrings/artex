@@ -72,6 +72,7 @@ class-prefix catch-alls (`"grade error "`, `"type error "`). The registry:
 | AX0028 | ceiling/resume-type incoherence (ADR-0126) | `a mult-0 op never resumes` (gr[0]/ghost with a non-`Never` resume type) / ``a `Never` op cannot resume`` (`-> Never` with ceiling hi > 0) | `grade.ax::mc_reason` |
 | AX0029 | driver-path op-argument ceiling (artex-caql) | `marshals at most 3 op arguments` (a >3-arity op the replay driver can reach — multi-shot, or handled by a non-tail-resumptive clause) | `grade.ax::ms_arity_reason` |
 | AX0030 | integer-literal fixnum ceiling (artex-0fe0, ADR-0138) | `exceeds the fixnum ceiling 4611686018427387903` (a decimal or hex literal above 2^62-1 — ints are tagged 63-bit fixnums; was a silent wrap in both bases) | `lexer.ax` (`dec_over`/`hex_over` → `interr:` → `scan_punct_err`) |
+| AX0031 | runtime-export name collision (artex-aw1k) | `collides with a runtime export` (a user fn whose `@ax_<name>` clashes with the rt/gc/floor symbol set — was a raw ld multiple-definition; the reserved set is DERIVED per check from rt.ax/gc.ax scans + empty-ftable emitter define-scans) | `llvm.ax::reserved_collision_err` (positioned at the fn name token) |
 
 **`ax check --json <file>`.** One JSON object per diagnostic on stdout, newline-delimited
 (today's front end reports the first error, so at most one line), replacing the human
