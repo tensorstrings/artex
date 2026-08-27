@@ -15,7 +15,16 @@
      customers, one future seam). The §11 forks walked with the owner 2026-08-20;
      F4 WIDENED (transitive + lambda-lifting in-campaign). Design ACCEPTED. -->
 ---
-status: accepted
+status: accepted; IMPLEMENTED 2026-08-27, V1–V5 all landed — V1 (74bc2e4) the honesty
+  floor + the arity-floor and front-check riders; V2 (52811b4) fill-gaps seeding, the
+  closure-effect semantics stated + the empty-$h addendum; V3 (f5b52b1) caps
+  region-scoped for real, sal9 closed; V4 (a9dfd4a) call-site specialization, grad(f)
+  native for the visible class, the d4hs soundness gate (verified by an independent
+  Opus finisher after an API-limit death — zero divergence); V5 (83f202c) transitive
+  + lambda-lifting, ambient-performing lambdas native, the ladder complete. Every
+  fn-value/closure shape specializes-native, falls back honest, or dies named — no
+  silent rows on any tier. Fixpoint byte-for-byte at every gate. Closed: j8g4, sal9.
+  R4 (the capability object) stays unbuilt, trigger-armed, three customers.
 date: 2026-08-20
 bead: artex-j8g4 (carrier); artex-sal9 (V3's doctrine bug); artex-wnuk (the p1/p4
   face — p4's effect-free half already holds); artex-ukcj (separated, not coupled)
@@ -133,4 +142,35 @@ false-dead for crossings and false-live for escapes.
   (API limit); an independent Opus finisher re-verified every acceptance item from
   the diff with zero divergence — the verify-don't-trust protocol held across a
   model switch. 959 tests, fixpoint, seeds verified blessed.
-- V5 (transitive + lifting): —
+- V5 (transitive + lifting): the wider rewrite, F4's owner-widened second half — two
+  extensions to V4's spz_* pass (parse.ax), both riding V4's clone-per-argument + cache
+  machinery. (1) TRANSITIVE: the V4 disqualifier `spz_no_var` (CALLED-only) is widened to
+  `spz_arg_ok` — a fn param may also be PASSED ONWARD to a fn-param slot of a callee that is
+  itself specializable at that slot; `spz_ren` gains an AVar arm so the clone's pass-on read
+  renames to the visible target, and V4's clone re-walk (already there) resolves the onward
+  site. The (callee#idx) `seen` set breaks prediction cycles; spz_clone's ftable-stub cache
+  breaks cloning cycles — a recursive/mutually-recursive pass-on terminates at ONE clone per
+  (callee, spec-set). For a V4 (no pass-on) shape spz_arg_ok ≡ spz_no_var and the AVar arm is
+  inert, so V4 clones are byte-identical. (2) LIFTING: a direct LAMBDA arg to a strictly
+  CALLED-only param becomes a synthesized `<callee>$lft$<i>$<span>` fn with its captures (free
+  value refs that are call-site locals; keys() is sorted → deterministic) appended as params;
+  the clone appends fresh `$cap$<i>$<name>` params, rewrites `p(a)` -> `L(a, caps..)`, and the
+  site threads the captured values. THE ROW LINE (probed, not improvised): the lifted fn is
+  unrowed + gradual — the checker accepts an ambient-performing unrowed fn exactly as it
+  accepts any undeclared fn (probe B green), and V4's compile-away specializes the ambient
+  perform under the clone's handler (probe A: native, identical to a named unrowed circuit) —
+  so an AMBIENT-performing lambda lifts honestly. A DIRECTED (cap-capturing) lambda — any
+  APerform node — or a lambda that CALLS a captured local does NOT lift: it keeps the V2/V3
+  closure semantics (the fill-gaps overlay + invalidation guards exist for it). The d4hs
+  soundness gate (spz_callee_ok — row-declared callees EXCLUDED) is unchanged and survives
+  every new seam, including mid-chain (a row-declared HOF reached transitively blocks the
+  chain — probed). Wrong arity through a lifted/transitive shape is CHECK-TIME (names the
+  clone/lifted fn). Flagships NATIVE, zero live ax_eff, tiers agree: transitive
+  outer(circ,x)->gradf (outer clone calls the inner clone, IR-pinned); recursive relay (ONE
+  clone, IR-pinned); capture-free + value-capturing lambda (capture threaded as a param);
+  ambient-performing lambda (was V2 interp-only). The full V1-V4 net unchanged (effectfloor
+  69/69, p7 signature, V3 invalidation, the X-series, the 0136 net, a7). ad_tests 68/68 (a
+  V5 section: transitive + recursive + lifted + no-lift boundary + the d4hs mid-chain probe);
+  966 tests suite-wide, 0 failures; fixpoint gen2==gen3 byte-for-byte; axc seed re-blessed
+  (rt.ll untouched — no rt.ax edit). j8g4's parametric-grad ladder complete — R4 stays
+  unbuilt, trigger-armed, three customers.
