@@ -4872,6 +4872,7 @@ fn dg_code(e: Str) -> Str {
     else if dg_has(e, "duplicate definition", 0) { "AX0009" }
     else if dg_has(e, "ambiguous name", 0) { "AX0023" }                        // cross-module collision (artex-a1t3)
     else if dg_has(e, "is defined in both", 0) { "AX0026" }                    // cross-module TYPE collision (artex-zhok)
+    else if dg_has(e, "collides with the runtime export", 0) { "AX0031" }      // user fn name clashes with an rt.ax ax_* export (artex-aw1k)
     else if dg_has(e, "not in declared effect row", 0) { "AX0010" }            // effect row
     else if dg_has(e, "outside its strict param row", 0) { "AX0011" }          // performs <=
     else if dg_has(e, "failure precondition", 0) { "AX0012" }                  // performs .. where
@@ -5338,13 +5339,87 @@ fn entry_stem(file: Str) -> Str {
     substr(s, len(d), len(s) - len(d))
 }
 fn unit_of_file(file: Str) -> Str { unit_src(dir_of(file), entry_stem(file)) }
+// ── runtime-export name collisions (artex-aw1k) ───────────────────────────────────────────────────
+// ll_sym prefixes EVERY user fn `foo` with `ax_` (NORMAL mode, cabi 0) — the compiled symbol is
+// `@ax_foo`. rt.ax's ~157 runtime fns emit their BARE C symbol (`fn ax_render` -> `@ax_render`,
+// cabi 1) into the linked rt.ll. So a user fn named `render`/`display`/`copy`/`eq`/`concat`/… emits
+// `@ax_render` too and collides with the runtime's — a raw `ld` "multiple definition of `ax_render`"
+// with no named diagnosis (0znw-critique). Refuse it here, POSITIONED at the fn's name token (record
+// slot 8), before emit: the honest floor (route (a)). The mangling route (ADR-0122's `<mod>__<name>`)
+// would keep the user's name but touches every call site — far bigger for a name a user should simply
+// not pick; the coexistence machinery is module-keyed, not a fit for the runtime floor.
+//
+// The reserved set is DERIVED, never hand-listed (drift is the failure mode) — from FOUR sources,
+// all generated at check time so a new runtime symbol reserves its name automatically:
+//   1. rt.ax `fn ax_<base>` — the value model (the ~157 exports; a newline-anchored `fn ax_` scan,
+//      exact because every one is a column-0 def).                                    [resv_scan_rt]
+//   2. gc.ax `fn ax_<base>` — the collector floor a GC link adds.                     [resv_scan_rt]
+//   3. the PROGRAM floor emit_ll_program builds beside `@main` — the `*_bits` float ops, the argv/
+//      native_run stubs (ll_entry_defs), the ll_declares defs.                       [resv_scan_defs]
+//   4. the rt.ll LIB floor emit_ll_lib appends — boxf/unboxf/itof/ftoi, the libm bridges
+//      (ll_math_defs), the strtod bridge.                                            [resv_scan_defs]
+// (3)/(4) run the real emitters on an EMPTY ftable — no user fns, so the only names are the floor's
+// own `define @ax_<name>`; the entry `call @ax_main` is not a define, so `main` never enters the set.
+fn resv_idc(o: i64) -> Bool { (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o == 95 }
+fn resv_ident_end(s: Str, i: i64) -> i64 { if i < len(s) && resv_idc(ord(char_at(s, i))) { resv_ident_end(s, i + 1) } else { i } }
+fn resv_scan_rt(s: Str, i: i64, out: Dyn) -> Dyn {
+    if i + 6 > len(s) { out }
+    else if (i == 0 || char_at(s, i - 1) == "\n") && substr(s, i, 6) == "fn ax_" {
+        let e = resv_ident_end(s, i + 6)
+        let u = insert(out, substr(s, i + 6, e - (i + 6)), 1)
+        resv_scan_rt(s, e, out)
+    } else { resv_scan_rt(s, i + 1, out) }
+}
+// the first `@ax_` on this line -> the index just past it, or -1 if the line ends (\n / EOF) first.
+fn resv_line_at(s: Str, i: i64) -> i64 {
+    if i >= len(s) || char_at(s, i) == "\n" { 0 - 1 }
+    else if i + 4 <= len(s) && substr(s, i, 4) == "@ax_" { i + 4 }
+    else { resv_line_at(s, i + 1) }
+}
+// harvest `define …@ax_<base>` heads out of emitted IR (the floor's own definitions).
+fn resv_scan_defs(s: Str, i: i64, out: Dyn) -> Dyn {
+    if i + 7 > len(s) { out }
+    else if (i == 0 || char_at(s, i - 1) == "\n") && substr(s, i, 7) == "define " {
+        let at = resv_line_at(s, i + 7)
+        if at < 0 { resv_scan_defs(s, i + 7, out) }
+        else {
+            let e = resv_ident_end(s, at)
+            let u = insert(out, substr(s, at, e - at), 1)
+            resv_scan_defs(s, e, out)
+        }
+    } else { resv_scan_defs(s, i + 1, out) }
+}
+fn rt_reserved_set() -> Dyn {
+    let a = resv_scan_rt(read_file(rt_src_path()), 0, dict())        // rt.ax value model
+    let b = resv_scan_rt(read_file(gc_src_path()), 0, a)             // gc.ax collector floor
+    let c = resv_scan_defs(emit_ll_program(dict(), "main"), 0, b)    // program floor (*_bits/args/stubs)
+    resv_scan_defs(emit_ll_lib(dict()), 0, c)                        // rt.ll floor (boxf/itof/libm/strtod)
+}
+fn resv_collide(ft: Dyn, ks: Dyn, i: i64, resv: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" || !has(resv, k) { resv_collide(ft, ks, i + 1, resv) }
+        else {
+            let fd = get(ft, k)
+            let m = "fn `${k}` collides with the runtime export `ax_${k}` — the compiled symbol `@ax_${k}` would clash at link (rename the fn)"
+            if len(fd) > 8 { "@pos:${int_to_str(get(fd, 8))}:${m}" } else { m }
+        }
+    } else { "" }
+}
+pub fn reserved_collision_err(src: Str) -> Str {
+    let ft = parse_unit(src)
+    resv_collide(ft, keys(ft), 0, rt_reserved_set())
+}
 // the unit's resolution verdict for an entry file ("" = clean) — resolve_err over the
 // per-module [name, src] pairs, then unbound_err over the resolved unit (a callee no module
 // defines is a guaranteed clang-time failure, artex-jg4t); runs BEFORE the type/grade front
 // end in check and build. `emit` stays unchecked — the seed chain compiles pre-assembled input.
 fn unit_resolve_err(file: Str, src: Str) -> Str {
     let r = resolve_err(dep_modules_of(dir_of(file), entry_stem(file)))
-    if len(r) > 0 { r } else { unbound_err(src) }
+    if len(r) > 0 { r } else {
+        let u = unbound_err(src)                       // artex-jg4t: unbound callees
+        if len(u) > 0 { u } else { reserved_collision_err(src) }   // artex-aw1k: runtime-export name clash
+    }
 }
 // The C floor is RETIRED (ADR-0124): a built program links only emitted IR — the program module
 // (with its ll_entry_defs floor) + rt.ll [+ gc.ll]. $AX_RUNTIME/runtime_path are gone with it.
