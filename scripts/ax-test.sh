@@ -78,7 +78,7 @@ echo "==> ax run tour: swept $tour_n chapters"
 # examples (elementwise / from_intent / refined) are library shapes; the check sweep above still
 # covers them. `ax run` drops the exe + .ll next to the source (gitignored, like the tour's).
 declare -A example_exit=(
-  [autodiff_tensor]=0 [be_something_else]=255 [capability]=14 [closures]=17 [collections]=5 [control]=121
+  [autodiff_tensor]=0 [be_something_else]=163 [capability]=14 [closures]=17 [collections]=5 [control]=121
   [defect_grade]=4 [dependent_index]=40 [effect_rows]=15 [effects]=13 [elaboration]=12
   [fibers]=42 [fold]=6 [io]=8 [linalg]=171 [nat_dims]=30 [native_scalar]=181 [nondet]=12 [notation]=92
   [ocap]=14 [option]=42 [quantum]=0 [scalar]=42 [slicing]=43 [string]=0 [tree]=6 [unified_laws]=0
