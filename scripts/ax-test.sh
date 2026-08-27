@@ -165,6 +165,48 @@ if [[ $nf_rc -ne 1 ]] || ! grep -q "error: no such file: $nf_path" <<<"$nf_out";
 fi
 echo "==> artex-v6g3: the missing-file refusal is named and exits 1 (run + check)"
 
+# An EMPTY src argument to a file-taking subcommand is a USAGE error, exit 1 (artex-kkz8). Pre-fix,
+# `ax check` with NO file skipped the v6g3 existence gate (argv(2) empty, by design) and axc_check("")
+# happily checked the empty unit — printing `ok`, exit 0. A typo'd shell variable ($SRC unset) thus
+# yielded a GREEN check. Sweep the whole file-taking set (llvm.ax::axc_takes_file): each must print a
+# usage line and exit 1 when handed no file.
+# the wrapper-exposed file-taking set (scripts/ax routes these; emit-lib/emit-gc/emit-applib are
+# axc-internal and rejected by the wrapper before axc sees them — axc_takes_file still covers them
+# for the direct-axc callers).
+kkz8_fail=0
+for sub in check build run emit verify test doc spec; do
+  eo=$( timeout 60 "$root/scripts/ax" "$sub" 2>&1 )
+  erc=$?
+  if [[ $erc -ne 1 ]] || ! grep -q "usage: axc $sub" <<<"$eo"; then
+    echo "==> FAIL: ax $sub with NO file must print usage and exit 1 (artex-kkz8; got rc=$erc)"
+    fail=1
+    kkz8_fail=1
+  fi
+done
+if [[ $kkz8_fail -eq 0 ]]; then
+  echo "==> artex-kkz8: empty-src for a file-taking subcommand is a named usage refusal, exit 1 (full sweep)"
+fi
+
+# A DIRECTORY passed where a file is expected dies NAMED too (artex-kkz8 fold-in): open(2) succeeds on
+# a dir, but read(2) answers EISDIR, so the empty source used to sail on and die downstream with the
+# unrelated artex-17n0 refusal. file_probe's read-a-byte check catches it.
+dir_out=$( timeout 60 "$root/scripts/ax" run "$root" 2>&1 )
+dir_rc=$?
+if [[ $dir_rc -ne 1 ]] || ! grep -q "error: not a readable file" <<<"$dir_out"; then
+  echo "==> FAIL: ax run on a directory must name it and exit 1 (artex-kkz8; got rc=$dir_rc)"
+  fail=1
+else
+  echo "==> artex-kkz8: a directory-for-a-file dies named (not-a-readable-file), exit 1"
+fi
+
+# A real file is UNAFFECTED by the hardened gate: effects.ax checks ok, and its `main` runs to 13.
+if timeout 120 "$root/scripts/ax" check "$root/compiler/examples/effects.ax" >/dev/null 2>&1; then
+  echo "==> artex-kkz8: a real file still checks clean (effects.ax)"
+else
+  echo "==> FAIL: ax check on a real file (effects.ax) regressed under the kkz8 gate"
+  fail=1
+fi
+
 # fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
 # FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
 # sweep blows memory; per-file subprocesses under a vmem cap + timeout keep any regression
