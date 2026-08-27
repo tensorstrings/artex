@@ -1,0 +1,99 @@
+<!-- fable-5 · 2026-08-27 · context: the DL framework's L3 first rung — graph capture as
+     a handler, the eager-vs-traced schism dissolved. Produced by the options brief
+     docs/design/graph-capture-options.md (probe-backed, /tmp/l3-probes) and one
+     adversarial probe critic (/tmp/l3-critic; §9 fold): the thesis MEASURED (one
+     circuit, two handlers, bit-identical eager vs trace-then-replay, fully native);
+     the Tracer proven to be the ADR-0137 X5 tape generalized (cell-sharing
+     collision-free); cross-module install works BOTH spellings (ambient AND directed
+     — the artex-0vlh residue narrowed to an import-spelling wart, NEW-4); DAG replay
+     memoizes (not chain-only); the jgnj boundary refined (directed-only trigger,
+     loud); the shipped fold replay is NON-differentiable as written (NEW-2 — answered
+     by building replay-as-circuit, not caveating); one new bead (artex-r50k —
+     struct_of_expr's missing AWith/AWithCap arms: silent slot-0 field reads on
+     region results, the il1r family at a new seam, tier-divergent). The §11
+     questions walked with the owner 2026-08-27; G0/F1 owner-synthesized
+     (discipline-AND-fix); artex-s580's loud-death flip rides G0 census-gated.
+     Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-27
+bead: artex-r50k (G0's bug); artex-s580 (G0's census-gated flip); artex-0vlh
+  (narrowed to the import wart — not a blocker); artex-6p8/artex-q54 (the named
+  horizon, assessed not built)
+---
+
+# ADR-0140 — Graph capture is a handler: the Tracer, two replays, and placement as selection
+
+## Context
+
+The DL frame's L3 thesis: devices are handlers, and the eager-vs-traced schism both
+major ecosystems fight is two handlers over one program. The probes say it is already
+true at HEAD: the same circuit under an Eager handler (executes kernels — ADR-0137's
+shape) and a Tracer handler (records a graph — the X5 tape machinery generalized:
+same caller-owned cell, same id allocation, op/in/val key families beside e:/a:)
+produces bit-identical results when the captured graph is replayed, fully native,
+zero live effect calls, on both tiers. Cross-module installation works TODAY in both
+spellings (ambient `with Tracer {}` and directed `with c = Tracer {}` — bare-name op
+resolution over the assembled ftable; only `use`-importing an op/handler name walls,
+an ergonomic wart, not a gap). Sequential handler swaps leak nothing (the ADR-0139 V3
+invalidation composing correctly); diamond fan-out replays memoized. The two carried
+hazards: raw field reads on region results silently read slot 0 natively (artex-r50k
+— struct_of_expr has no AWith/AWithCap arms; the id-first carrier layout makes the
+wrong pattern accidentally work), and the fold replay calls kernels directly, so an
+AD handler wrapping it intercepts nothing.
+
+## Decision (the four signed questions, brief §11)
+
+1. **Discipline AND fix (G0, owner-synthesized).** The typed-projection discipline —
+   region results project through typed accessors — becomes normative doctrine
+   (stated in lib headers and here: it is what makes dims and types FLOW, not just
+   bug avoidance), AND artex-r50k is fixed (the two struct_of_expr arms recursing
+   into the region body's tail, the ALet pattern) so the raw-read trap dies rather
+   than being documented around. G0 also carries the artex-s580 census + flip:
+   AVData-in-arithmetic dies named on both tiers (the 0128 lineage — the X6
+   confusions rode the quiet cell→0 spec in), GATED on a census finding no
+   legitimate quiet-0 customer; any hit returns to the walkthrough.
+2. **Two replays, layered (G1+G2).** The FOLD replay (G1): a plain walk over the
+   cell in id order — fast, DAG-capable, memoizing; the non-differentiability stated
+   in its header. REPLAY-AS-CIRCUIT (G2): a replay that PERFORMS the ops, so
+   installing an AD handler differentiates the captured graph and a future device
+   handler executes it elsewhere — capture→differentiate (the jit∘grad direction)
+   lands this campaign.
+3. **std/trace is a library (G1).** The Tracer effect + handler + cell machinery
+   ship as lib/std/trace.ax, installable cross-module in both spellings (proven —
+   no 0vlh resolver needed). The tape cell fns are shared with ad.ax (collision-free
+   by key-family disjointness; the shared "n" counter IS correct id allocation).
+4. **Placement is handler selection in v1 (G2).** `with Eager {}` / `with Tracer {}`
+   — selection, not device execution. The first real second device needs the
+   captured graph + the L8 extern seam + the q54/MLIR lane + the 6p8 cost frame —
+   all named, none built. vmap stays a design-compatibility obligation (the op set
+   stays rank-generic-ready), not a build.
+
+## The ladder (each slice gated; stop-per-slice; Opus gate-holders)
+
+- **G0** the r50k fix + the typed-projection doctrine + the s580 census/flip —
+  compiler + doctrine.
+- **G1** lib/std/trace.ax (the Tracer + the fold replay) + cross-module pins (both
+  spellings) — lib.
+- **G2** replay-as-circuit + placement-as-selection (Eager/Tracer swap pins;
+  capture→differentiate == direct-backprop pins) — lib.
+- **G3** the demo (the linalg/autodiff_tensor lineage: one circuit, eager and
+  captured, replayed and differentiated) + econ pins + the ADR close.
+
+## Consequences
+
+- The eager-vs-traced schism is structurally dissolved: one program, handler-selected
+  execution — the L3 claim becomes shipped fact at the first rung.
+- The captured graph is the substrate the L8/MLIR/q54 lane lowers later; the 6p8
+  cost quantale gets a concrete object to price.
+- The jgnj boundary holds refined: directed clause-cross-performs degrade loud;
+  ambient all-tail cross-performs compile away.
+- NOT done here: device execution, MLIR/SPIR-V lowering, graph optimization beyond
+  trivial, vmap's build, the import-spelling wart, R4.
+
+## Execution ledger
+
+- G0 (r50k + doctrine + s580 census/flip): —
+- G1 (std/trace: Tracer + fold replay): —
+- G2 (replay-as-circuit + placement): —
+- G3 (demo + pins + close): —

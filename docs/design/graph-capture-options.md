@@ -295,3 +295,27 @@ memoized (NOT chain-only); zero-op/single-leaf edges hold; spz sees through Trac
 regions. Anchor drift: none.
 
 ## 10. DECIDED — see §11 after the owner walkthrough.
+
+## 11. DECIDED (owner walkthrough, 2026-08-27 — all four questions signed)
+
+- **G0/F1 = BOTH, the owner's synthesis**: the typed-projection DISCIPLINE becomes
+  normative doctrine (region results project through typed accessors — stated in the
+  lib headers and the ADR) AND the artex-r50k fix ships with it (the two
+  struct_of_expr arms — the raw-read trap dies rather than being documented around).
+  The fix follows the discipline; the discipline outlives the fix (it is what makes
+  dims/types flow, not just what avoids the bug). Tracer = the tape generalized
+  (collision-free, proven).
+- **F2/F6 = BOTH REPLAYS, layered**: the fold (fast path — DAG-capable, proven) AND
+  replay-as-circuit (the replay PERFORMS the ops, so AD/device handlers compose —
+  the critic's NEW-2 answered by building the second replay, not caveating the
+  first). capture→differentiate lands this campaign.
+- **s580 = LOUD DEATH, census-gated**: AVData-in-arithmetic dies named both tiers
+  (the 0128 lineage; the X6 confusions rode the quiet spec in). The census runs
+  FIRST; any legitimate quiet-0 customer found returns to the walkthrough instead
+  of shipping.
+- **The G-ladder confirmed**: G0 (r50k + the discipline + the s580 census/flip) →
+  G1 (std/trace: the Tracer + fold replay, cross-module both spellings) → G2
+  (replay-as-circuit + placement-as-selection) → G3 (the demo + econ pins + ADR
+  close). Stop-per-slice, Opus gate-holders.
+
+Design ACCEPTED → ADR-0140.
