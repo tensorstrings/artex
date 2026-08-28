@@ -1,0 +1,302 @@
+// selfhost/tests/graph_capture_tests.ax — the ADR-0140 G2 pins (graph capture, the DL L3 layer):
+// REPLAY-AS-CIRCUIT (the differentiable replay — decision 2's second half, the §9 NEW-2 answer) +
+// PLACEMENT-AS-SELECTION (decision 4). The G1 floor (trace_tests.ax) pins the CAPTURE half — the
+// Tracer + the NON-differentiable fold. This unit pins the two G2 things:
+//
+//   * PLACEMENT = HANDLER SELECTION (decision 4, NATIVE both tiers): the SAME circuit under
+//     `with Eager` (executes now — the G1 test-local Eager graduated to lib/std/trace.ax) vs
+//     `with Tracer` (captures for later, fold-replayed) vs the two composed — three-way equal;
+//     Eager→Tracer→Eager sequential regions leak nothing; both install spellings. These are
+//     ALL-TAIL, so they take the one-shot compile-away and run NATIVE on both tiers.
+//
+//   * REPLAY-AS-CIRCUIT (decision 2 — the DIFFERENTIABLE replay): `replay_c` PERFORMS the captured
+//     ops, so the handler installed around it IS the semantics — `with Eager` executes (== the
+//     fold), a tape/backprop handler DIFFERENTIATES the captured graph (capture→differentiate, the
+//     three-way lineage: hand == direct-differentiate == captured-then-differentiate, bit-identical
+//     at the dyadic-exact config). replay_c is NATIVE on both tiers via AMBIENT install
+//     (`with Eager {}` / `with Grad {}`): the handler resolves statically, so each data-driven
+//     perform in the id-walk loop lowers to a direct all-tail clause call — zero live ax_eff.
+//     THE jgnj BOUNDARY (§9 NEW-3, measured + LOUD): DIRECTED install (`with c = Eager {}`) binds
+//     the handler to a runtime capability handle, which cannot resolve the data-driven performs at
+//     compile time → NO native form → the artex-5ccu NAMED refusal (loud, never a silent wrong).
+//     The ambient spelling is the native one; the directed one degrades named. Both are pinned.
+//
+// The library is lib/std/trace.ax (replay_c + the Eager handler); the ADR is 0140.
+//   scripts/ax test compiler/selfhost/tests/graph_capture_tests.ax
+
+use tests::prelude
+use std::trace::{TN, trace_cell, trace_leaf, replay, replay_c, tn_id}
+use std::ad::{tape_id, tape_put, tape_pull, tape_adj, tmsqsum, tmrelu_grad, tmscale}
+use std::mat::{matmul, relu, transpose}
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ─── native fixtures: literal-typed kernel wrappers (the lambda-Dyn boundary — a Dyn value from
+// val:{k} absorbs into a shape-typed param) + the pack. The library is dim-agnostic; the CALLER
+// supplies these 2x2 kernels, and the Eager handler dispatches the pack off the cell. ────────────
+fn mm22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { matmul(a, b) }
+fn rl22(a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { relu(a) }
+fn at(m: Mat[f32, 2, 2], i: i64) -> f32 { m[i] }
+fn valkey(k: i64) -> Str { concat("val:", int_to_str(k)) }
+fn cfg_x() -> Mat[f32, 2, 2] { [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2] }
+fn cfg_w() -> Mat[f32, 2, 2] { [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2] }
+fn pack22() -> Dyn {
+    let p = dict()
+    insert(p, "matmul", fn(vs, ims) => mm22(get(vs, 0), get(vs, 1)))
+    insert(p, "relu", fn(vs, ims) => rl22(get(vs, 0)))
+    p
+}
+fn tr_circ(c: Dyn, g: Dyn, x: TN, w: TN) -> TN {
+    let p = c.tr_matmul(g, x, w)
+    c.tr_relu(g, p)
+}
+fn tr_circ_amb(g: Dyn, x: TN, w: TN) -> TN performs tr_matmul, tr_relu {
+    let p = tr_matmul(g, x, w)
+    tr_relu(g, p)
+}
+fn m_eq(u: Mat[f32, 2, 2], v: Mat[f32, 2, 2]) -> Bool {
+    feq(at(u, 0), at(v, 0)) > 0 && feq(at(u, 1), at(v, 1)) > 0
+        && feq(at(u, 2), at(v, 2)) > 0 && feq(at(u, 3), at(v, 3)) > 0
+}
+
+// ─── the BACKPROP-class handler for the library TTrace (test-local, dim-specific — the AX0007
+// placement law: the VJP rules ride the consumer, not the dim-agnostic library). Each clause reads
+// operand primals from val:{id}, memoizes the result primal, and RECORDS the node's local VJP edges
+// (std/ad's tape_put) into the SAME cell — so after replay_c returns, std/ad's tape_pull
+// differentiates the CAPTURED graph. TMemo (autodiff_tensor.ax) keyed to the TN carrier. The
+// literal-typed wrappers are the lambda-Dyn boundary (a Dyn val:{k} buffer absorbs into a 2x2 param).
+fn tp22(m: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { transpose(m) }
+fn rg22(d: Mat[f32, 2, 2], a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmrelu_grad(d, a) }
+fn sub22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { a - b }
+fn neg22(d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmscale(0.0 - 1.0, d) }
+fn sc22(k: Dyn, d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmscale(k, d) }
+fn sqs22(a: Mat[f32, 2, 2]) -> Dyn { tmsqsum(a) }
+fn ma22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { a + b }
+fn taddf() -> Dyn { fn(u, v) => ma22(u, v) }
+handler Grad for TTrace {
+    tr_matmul(dev, a, b) => {
+        let ap = get(dev, valkey(a.id))
+        let bp = get(dev, valkey(b.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), mm22(ap, bp))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => mm22(d, tp22(bp))), list(b.id, fn(d) => mm22(tp22(ap), d))))
+        resume(TN(k, a.r, b.c))
+    }
+    tr_relu(dev, a) => {
+        let ap = get(dev, valkey(a.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), rl22(ap))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => rg22(d, ap))))
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sub(dev, a, b) => {
+        let ap = get(dev, valkey(a.id))
+        let bp = get(dev, valkey(b.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), sub22(ap, bp))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => d), list(b.id, fn(d) => neg22(d))))
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sqloss(dev, a) => {
+        let ap = get(dev, valkey(a.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), sqs22(ap))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => sc22(fmul(2.0, d), ap))))
+        resume(TN(k, 1, 1))
+    }
+    tr_matvec(dev, a, x) => resume(TN(tape_id(dev), a.r, 1))
+    tr_add(dev, a, b) => resume(TN(tape_id(dev), a.r, a.c))
+    tr_scale(dev, s, a) => resume(TN(tape_id(dev), a.r, a.c))
+}
+fn grad_circ(c: Dyn, g: Dyn, x: TN, w: TN, y: TN) -> TN {
+    let p = c.tr_matmul(g, x, w)
+    let h = c.tr_relu(g, p)
+    let d = c.tr_sub(g, h, y)
+    c.tr_sqloss(g, d)
+}
+fn cfg_y() -> Mat[f32, 2, 2] { [1.0, 1.0, 1.0, 1.0] as Mat[f32, 2, 2] }
+fn hand_dw(xv: Mat[f32, 2, 2], wv: Mat[f32, 2, 2], yv: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] {
+    let p = matmul(xv, wv)
+    let h = relu(p)
+    let df = h - yv
+    let g = tmrelu_grad(tmscale(2.0, df), p)
+    matmul(transpose(xv), g)
+}
+
+// ═══ placement = handler selection (NATIVE): Eager (now) vs Tracer (later) vs captured-replayed ═══
+fn test_placement_selection() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let e = relu(matmul(xv, wv))
+    // Eager: the library handler executes the kernels NOW (dispatching the cell's pack).
+    let ge = trace_cell()
+    let z = insert(ge, "pack", pack22())
+    let ex = trace_leaf(ge, xv, 2, 2)
+    let ew = trace_leaf(ge, wv, 2, 2)
+    let ye = with c = Eager { tr_circ(c, ge, ex, ew) }
+    let r_eager = get(ge, valkey(tn_id(ye)))
+    // Tracer: the SAME circuit fn captures a graph; the fold replays it.
+    let gt = trace_cell()
+    let tx = trace_leaf(gt, xv, 2, 2)
+    let tw = trace_leaf(gt, wv, 2, 2)
+    let yt = with c = Tracer { tr_circ(c, gt, tx, tw) }
+    let r_traced = replay(gt, tn_id(yt), pack22())
+    chk("placement: with Eager executes now == direct eager", m_eq(r_eager, e))
+    + chk("placement: with Tracer captures, fold-replay == direct eager", m_eq(r_traced, e))
+    + chk("placement: Eager-now == Tracer-then-replay (one program, handler-selected)", m_eq(r_eager, r_traced))
+}
+
+// ═══ sequential regions Eager→Tracer→Eager on ONE cell — no state leak (V3 invalidation) ══════════
+fn test_sequential_no_leak() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let e = relu(matmul(xv, wv))
+    let g = trace_cell()
+    let z = insert(g, "pack", pack22())
+    let x = trace_leaf(g, xv, 2, 2)
+    let w = trace_leaf(g, wv, 2, 2)
+    let y1 = with c = Eager { tr_circ(c, g, x, w) }
+    let r1 = get(g, valkey(tn_id(y1)))
+    let y2 = with c = Tracer { tr_circ(c, g, x, w) }
+    let r2 = replay(g, tn_id(y2), pack22())
+    let y3 = with c = Eager { tr_circ(c, g, x, w) }
+    let r3 = get(g, valkey(tn_id(y3)))
+    chk("sequential: Eager→Tracer→Eager all == direct (no cross-region leak)",
+        m_eq(r1, e) && m_eq(r2, e) && m_eq(r3, e))
+    + chk("sequential: the shared n counter advanced monotonically across the three regions", tn_id(y3) > tn_id(y1))
+}
+
+// ═══ both install spellings for the library Eager: directed (c.tr_*) + ambient (bare-name + row) ══
+fn test_both_spellings_eager() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let e = relu(matmul(xv, wv))
+    let gd = trace_cell()
+    let z = insert(gd, "pack", pack22())
+    let dx = trace_leaf(gd, xv, 2, 2)
+    let dw = trace_leaf(gd, wv, 2, 2)
+    let yd = with c = Eager { tr_circ(c, gd, dx, dw) }
+    let rd = get(gd, valkey(tn_id(yd)))
+    let ga = trace_cell()
+    let zz = insert(ga, "pack", pack22())
+    let ax = trace_leaf(ga, xv, 2, 2)
+    let aw = trace_leaf(ga, wv, 2, 2)
+    let ya = with Eager { tr_circ_amb(ga, ax, aw) }
+    let ra = get(ga, valkey(tn_id(ya)))
+    chk("spellings: directed with c = Eager executes == direct", m_eq(rd, e))
+    + chk("spellings: ambient with Eager + performs-row executes == direct", m_eq(ra, e))
+}
+
+// ─── the self-contained inline for replay_c (compile_ll / run_program parse a unit with NO `use`
+// resolution, so mirror the library shape here — kernels via mat_tabulate primitives, not the
+// std::mat fns). TTrace + Tracer + Eager + the PERFORMING replay_c, the loss circuit + a Grad tape
+// handler for the differentiate direction, and tape_pull/adj inlined. ────────────────────────────
+fn rc_defs() -> Str {
+    "struct TN { id: i64, r: i64, c: i64 } fn mm2(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => fadd(fmul(a[i * 2], b[j]), fmul(a[i * 2 + 1], b[2 + j]))) } fn rl2(a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => if a[i * 2 + j] > 0.0 { a[i * 2 + j] } else { 0.0 }) } fn tp2(m: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => m[j * 2 + i]) } fn rg2(d: Mat[f32, 2, 2], a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => if a[i * 2 + j] > 0.0 { d[i * 2 + j] } else { 0.0 }) } fn sb2(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => fsub(a[i * 2 + j], b[i * 2 + j])) } fn ng2(d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => fmul(0.0 - 1.0, d[i * 2 + j])) } fn sc2(k: Dyn, d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => fmul(k, d[i * 2 + j])) } fn sq2(a: Mat[f32, 2, 2]) -> Dyn { fadd(fadd(fmul(a[0], a[0]), fmul(a[1], a[1])), fadd(fmul(a[2], a[2]), fmul(a[3], a[3]))) } fn ma2(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => fadd(a[i * 2 + j], b[i * 2 + j])) } fn at(m: Mat[f32, 2, 2], i: i64) -> f32 { m[i] } fn cell() -> Dyn { let g = dict()  insert(g, \"n\", 0)  g } fn tid(g: Dyn) -> i64 { let k = get(g, \"n\")  insert(g, \"n\", k + 1)  k } fn vk(k: i64) -> Str { concat(\"val:\", int_to_str(k)) } fn tnode(g: Dyn, k: i64, op: Str, ins: Dyn) -> i64 { insert(g, concat(\"op:\", int_to_str(k)), op)  insert(g, concat(\"in:\", int_to_str(k)), ins)  0 } fn tleaf(g: Dyn, x: Dyn) -> TN { let k = tid(g)  insert(g, vk(k), x)  TN(k, 2, 2) } fn tnid(y: TN) -> i64 { y.id } fn tnof(s: Dyn, id: i64) -> TN { TN(id, 2, 2) } fn tput(g: Dyn, k: i64, e: Dyn) -> i64 { insert(g, concat(\"e:\", int_to_str(k)), e)  0 } fn tadj(g: Dyn, id: i64) -> Dyn { get(g, concat(\"a:\", int_to_str(id))) } fn tfold(g: Dyn, cur: Dyn, es: Dyn) -> i64 { var i := 0  while i < len(es) { let e = get(es, i)  let tk = concat(\"a:\", int_to_str(get(e, 0)))  let f = get(e, 1)  let c = f(cur)  let acc = if has(g, tk) { ma2(get(g, tk), c) } else { c }  insert(g, tk, acc)  i := i + 1 }  0 } fn tpull(g: Dyn, out: i64, seed: Dyn) -> i64 { insert(g, concat(\"a:\", int_to_str(out)), seed)  var k := out  while k >= 0 { let ek = concat(\"e:\", int_to_str(k))  let ak = concat(\"a:\", int_to_str(k))  let u = if has(g, ek) && has(g, ak) { tfold(g, get(g, ak), get(g, ek)) } else { 0 }  k := k - 1 }  0 } effect TT { tr_matmul(dev: Dyn, a: TN, b: TN) -> TN  tr_relu(dev: Dyn, a: TN) -> TN  tr_sub(dev: Dyn, a: TN, b: TN) -> TN  tr_sqloss(dev: Dyn, a: TN) -> TN } handler Tracer for TT { tr_matmul(dev, a, b) => { let k = tid(dev)  let w = tnode(dev, k, \"matmul\", list(a.id, b.id))  resume(TN(k, a.r, b.c)) }  tr_relu(dev, a) => { let k = tid(dev)  let w = tnode(dev, k, \"relu\", list(a.id))  resume(TN(k, a.r, a.c)) }  tr_sub(dev, a, b) => { let k = tid(dev)  let w = tnode(dev, k, \"sub\", list(a.id, b.id))  resume(TN(k, a.r, a.c)) }  tr_sqloss(dev, a) => { let k = tid(dev)  let w = tnode(dev, k, \"sqloss\", list(a.id))  resume(TN(k, 1, 1)) } } handler Eager for TT { tr_matmul(dev, a, b) => { let k = tid(dev)  insert(dev, vk(k), mm2(get(dev, vk(a.id)), get(dev, vk(b.id))))  resume(TN(k, a.r, b.c)) }  tr_relu(dev, a) => { let k = tid(dev)  insert(dev, vk(k), rl2(get(dev, vk(a.id))))  resume(TN(k, a.r, a.c)) }  tr_sub(dev, a, b) => { let k = tid(dev)  insert(dev, vk(k), sb2(get(dev, vk(a.id)), get(dev, vk(b.id))))  resume(TN(k, a.r, a.c)) }  tr_sqloss(dev, a) => { let k = tid(dev)  insert(dev, vk(k), sq2(get(dev, vk(a.id))))  resume(TN(k, 1, 1)) } } handler Grad for TT { tr_matmul(dev, a, b) => { let ap = get(dev, vk(a.id))  let bp = get(dev, vk(b.id))  let k = tid(dev)  insert(dev, vk(k), mm2(ap, bp))  let w = tput(dev, k, list(list(a.id, fn(d) => mm2(d, tp2(bp))), list(b.id, fn(d) => mm2(tp2(ap), d))))  resume(TN(k, a.r, b.c)) }  tr_relu(dev, a) => { let ap = get(dev, vk(a.id))  let k = tid(dev)  insert(dev, vk(k), rl2(ap))  let w = tput(dev, k, list(list(a.id, fn(d) => rg2(d, ap))))  resume(TN(k, a.r, a.c)) }  tr_sub(dev, a, b) => { let ap = get(dev, vk(a.id))  let bp = get(dev, vk(b.id))  let k = tid(dev)  insert(dev, vk(k), sb2(ap, bp))  let w = tput(dev, k, list(list(a.id, fn(d) => d), list(b.id, fn(d) => ng2(d))))  resume(TN(k, a.r, a.c)) }  tr_sqloss(dev, a) => { let ap = get(dev, vk(a.id))  let k = tid(dev)  insert(dev, vk(k), sq2(ap))  let w = tput(dev, k, list(list(a.id, fn(d) => sc2(fmul(2.0, d), ap))))  resume(TN(k, 1, 1)) } } fn circ(c: Dyn, g: Dyn, x: TN, w: TN) -> TN { let p = c.tr_matmul(g, x, w)  c.tr_relu(g, p) } fn gcirc(c: Dyn, g: Dyn, x: TN, w: TN, y: TN) -> TN { let p = c.tr_matmul(g, x, w)  let h = c.tr_relu(g, p)  let d = c.tr_sub(g, h, y)  c.tr_sqloss(g, d) } fn replay_c(src: Dyn, out: i64, dev: Dyn) -> i64 performs tr_matmul, tr_relu, tr_sub, tr_sqloss { var k := 0  while k <= out { let opk = concat(\"op:\", int_to_str(k))  let s = if has(src, opk) { let op = get(src, opk)  let ins = get(src, concat(\"in:\", int_to_str(k)))  let a = tnof(src, get(ins, 0))  let ny = if op == \"matmul\" { tr_matmul(dev, a, tnof(src, get(ins, 1))) } else if op == \"relu\" { tr_relu(dev, a) } else if op == \"sub\" { tr_sub(dev, a, tnof(src, get(ins, 1))) } else { tr_sqloss(dev, a) }  0 } else { let lf = tleaf(dev, get(src, vk(k)))  0 }  k := k + 1 }  out } fn hand_dw(xv: Mat[f32, 2, 2], wv: Mat[f32, 2, 2], yv: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { let p = mm2(xv, wv)  let h = rl2(p)  let df = sb2(h, yv)  let g = rg2(sc2(2.0, df), p)  mm2(tp2(xv), g) } "
+}
+// interp main: capture relu∘matmul, replay_c under Eager, == direct eager (returns 7 on success).
+fn rc_eager_main() -> Str {
+    concat(rc_defs(), "fn main() -> i64 { let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]  let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]  let g = cell()  let x = tleaf(g, xv)  let w = tleaf(g, wv)  let y = with c = Tracer { circ(c, g, x, w) }  let ge = cell()  let oe = with Eager { replay_c(g, tnid(y), ge) }  let r = get(ge, vk(oe))  let e = rl2(mm2(xv, wv))  if feq(at(r, 0), at(e, 0)) > 0 && feq(at(r, 1), at(e, 1)) > 0 && feq(at(r, 2), at(e, 2)) > 0 && feq(at(r, 3), at(e, 3)) > 0 { 7 } else { 0 } }")
+}
+// interp main: capture the loss circuit, replay_c under Grad, tape_pull → dW == hand dW (returns 9).
+fn rc_grad_main() -> Str {
+    concat(rc_defs(), "fn main() -> i64 { let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]  let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]  let yv = [1.0, 1.0, 1.0, 1.0] as Mat[f32, 2, 2]  let dwh = hand_dw(xv, wv, yv)  let gc = cell()  let cx = tleaf(gc, xv)  let cw = tleaf(gc, wv)  let cy = tleaf(gc, yv)  let yt = with c = Tracer { gcirc(c, gc, cx, cw, cy) }  let ge = cell()  let out = with Grad { replay_c(gc, tnid(yt), ge) }  let u = tpull(ge, out, 1.0)  let dwc = tadj(ge, tnid(cw))  if feq(at(dwc, 0), at(dwh, 0)) > 0 && feq(at(dwc, 1), at(dwh, 1)) > 0 && feq(at(dwc, 2), at(dwh, 2)) > 0 && feq(at(dwc, 3), at(dwh, 3)) > 0 { 9 } else { 0 } }")
+}
+
+// the DIRECTED-install variant — the jgnj boundary: a runtime capability handle cannot statically
+// resolve the data-driven performs, so this shape has no native form and takes the artex-5ccu NAMED
+// refusal (below). AMBIENT install (rc_eager_main) is the native spelling.
+fn rc_eager_directed_main() -> Str {
+    concat(rc_defs(), "fn main() -> i64 { let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]  let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]  let g = cell()  let x = tleaf(g, xv)  let w = tleaf(g, wv)  let y = with c = Tracer { circ(c, g, x, w) }  let ge = cell()  let oe = with c = Eager { replay_c(g, tnid(y), ge) }  let r = get(ge, vk(oe))  0 }")
+}
+
+// ═══ replay-as-circuit, EAGER-equivalence (INTERP tier — tier parity with the native pin above) ════
+fn test_replay_c_eager_interp() -> i64 {
+    chk_i("replay_c under Eager == direct eager (interp tier — performs the captured ops)", run_program(rc_eager_main()), 7)
+}
+
+// ═══ the jgnj boundary (§9 NEW-3), measured + LOUD: replay_c performs inside DATA-DRIVEN control
+// flow (the id-walk loop). AMBIENT install resolves the handler statically, so each perform lowers
+// to a direct all-tail clause call — NATIVE (test_replay_c_native_ambient above; zero ax_eff).
+// DIRECTED install binds the handler to a runtime capability handle, which cannot resolve the
+// data-driven performs at compile time → NO native form → the artex-5ccu NAMED refusal (LOUD, never
+// a silent wrong). The fold (native) is the fast path; replay_c native needs the ambient spelling. ─
+fn test_jgnj_boundary_named() -> i64 {
+    chk("jgnj: ambient-install replay_c compiles NATIVE — zero live ax_eff", str_has(compile_ll(rc_eager_main()), "call i64 @ax_eff") == false)
+    + chk("jgnj: ambient-install replay_c takes NO refusal marker (it has a native form)", str_has(compile_ll(rc_eager_main()), "artex-5ccu") == false)
+    + chk("jgnj: DIRECTED-install replay_c degrades LOUD — the artex-5ccu NAMED refusal (not silent)", str_has(compile_ll(rc_eager_directed_main()), "artex-5ccu"))
+}
+
+// ═══ capture→differentiate (INTERP tier): replay_c under a BACKPROP handler differentiates ════════
+// the captured graph — the gradient EQUALS the analytic hand gradient (== direct backprop), the X4
+// three-way lineage, bit-identical at the dyadic-exact config. This is NEW-2 answered: an AD handler
+// wrapping replay_c intercepts the performs (the fold could not).
+fn test_capture_differentiate_interp() -> i64 {
+    chk_i("captured-then-Grad dW == hand dW (replay_c differentiated by the installed AD handler)", run_program(rc_grad_main()), 9)
+}
+
+// ═══ the native-tier boundary (honest, LOUD): the performing replay_c does NOT compile away — its
+// data-driven perform has no native form, so the native path takes the artex-5ccu NAMED refusal
+// (not a silent wrong). This documents NEW-2's answer: the differentiable replay is a dynamic-tier
+// shape; the fold stays the native fast path. (compile_ll returns the IR string; this unit's own
+// main never calls replay_c, so the unit itself compiles clean and runs native.) ─────────────────
+// ═══ capture→differentiate (NATIVE): the X4 three-way — hand == direct-Grad == captured-then-Grad ══
+// (NEW-2 answered: an AD handler wrapping replay_c INTERCEPTS the performs — the fold could not.)
+fn test_capture_differentiate_native() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let yv = cfg_y()
+    let dwh = hand_dw(xv, wv, yv)
+    // direct: differentiate the LIVE circuit under Grad (no capture) — direct backprop.
+    let gd = trace_cell()
+    let dx = trace_leaf(gd, xv, 2, 2)
+    let dw = trace_leaf(gd, wv, 2, 2)
+    let dy = trace_leaf(gd, yv, 2, 2)
+    let yl = with c = Grad { grad_circ(c, gd, dx, dw, dy) }
+    let u1 = tape_pull(gd, tn_id(yl), 1.0, taddf())
+    let dw_direct = tape_adj(gd, tn_id(dw))
+    // captured: trace the circuit, then replay_c under Grad (AMBIENT install) — differentiate the
+    // CAPTURED graph. The W leaf's exec-id == its captured id (lockstep) — read the adjoint there.
+    let gc = trace_cell()
+    let cx = trace_leaf(gc, xv, 2, 2)
+    let cw = trace_leaf(gc, wv, 2, 2)
+    let cy = trace_leaf(gc, yv, 2, 2)
+    let yt = with c = Tracer { grad_circ(c, gc, cx, cw, cy) }
+    let ge = trace_cell()
+    let out = with Grad { replay_c(gc, tn_id(yt), ge) }
+    let u2 = tape_pull(ge, out, 1.0, taddf())
+    let dw_captured = tape_adj(ge, tn_id(cw))
+    chk("capture→diff: direct-Grad dW == hand dW (bit-identical)", m_eq(dw_direct, dwh))
+    + chk("capture→diff: captured-then-Grad dW == hand dW (bit-identical)", m_eq(dw_captured, dwh))
+    + chk("capture→diff: captured-then-Grad dW == direct-Grad dW (the AD handler saw the replay)", m_eq(dw_captured, dw_direct))
+}
+
+fn test_replay_c_native_ambient() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let g = trace_cell()
+    let tx = trace_leaf(g, xv, 2, 2)
+    let tw = trace_leaf(g, wv, 2, 2)
+    let ty = with c = Tracer { tr_circ(c, g, tx, tw) }
+    let out = tn_id(ty)
+    let ge = trace_cell()
+    let z = insert(ge, "pack", pack22())
+    // AMBIENT install (matching replay_c's ambient bare-name performs): the perform lowers to a
+    // direct call to the statically-resolved Eager clause even through the id-walk loop — native.
+    let oe = with Eager { replay_c(g, out, ge) }
+    let r = get(ge, valkey(oe))
+    let e = relu(matmul(xv, wv))
+    chk_i("replay_c native: exec-id tracks captured-id in lockstep", oe, out)
+    + chk("replay_c native (ambient install) under Eager == direct eager", m_eq(r, e))
+}

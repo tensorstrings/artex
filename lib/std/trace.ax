@@ -21,12 +21,15 @@
 // dims and types FLOW across the region boundary, not merely bug avoidance (a raw `.id`/`.r`
 // on the Dyn result is refused by AX0005, or — the r50k trap now fixed — would read slot 0).
 //
-// THE FOLD REPLAY IS NON-DIFFERENTIABLE (ADR-0140 §9 NEW-2, decision 2). `replay` walks the
-// cell in id order calling each node's kernel DIRECTLY through the caller-injected `pack` — so
-// an AD handler wrapping it intercepts NOTHING. That is by design: the fold is the fast,
-// DAG-capable, memoizing path (each id is visited exactly once — a fan-out node computes once,
-// its val:{k} reused). The differentiable REPLAY-AS-CIRCUIT (the replay PERFORMS the ops) is
-// G2's charter, not this file's.
+// TWO REPLAYS, LAYERED (ADR-0140 §9 NEW-2, decision 2). The FOLD `replay` walks the cell in id
+// order calling each node's kernel DIRECTLY through the caller-injected `pack` — so an AD handler
+// wrapping it intercepts NOTHING; it is NON-differentiable by design, the fast DAG-capable
+// memoizing path (each id visited once — a fan-out node computes once, val:{k} reused). REPLAY-AS-
+// CIRCUIT (`replay_c`, below — G2) instead PERFORMS the captured ops, so the installed handler IS
+// the semantics: `with Eager` executes (== the fold), a tape/backprop handler DIFFERENTIATES the
+// captured graph (capture→differentiate). PLACEMENT IS HANDLER SELECTION (decision 4): the `Eager`
+// handler below joins `Tracer` as a named library placement — one program, `with Eager {}` vs
+// `with Tracer {}` picks execute-now vs capture-for-later.
 //
 // THE PACK (the caller-injected kernel dispatch — the tape_pull `addf` discipline, X4's
 // lambda-Dyn boundary): `replay` is SHAPE-AGNOSTIC — operand values ride Dyn, and the caller
@@ -176,4 +179,123 @@ pub fn replay(dev: Dyn, out: i64, pack: Dyn) -> Dyn {
         k := k + 1
     }
     get(dev, concat("val:", int_to_str(out)))
+}
+
+// ─── REPLAY-AS-CIRCUIT (ADR-0140 G2, decision 2's second half — the §9 NEW-2 answer). The fold
+// above is NON-differentiable: it CALLS each kernel through `pack`, so an AD handler wrapping it
+// intercepts nothing. `replay_c` instead PERFORMS the captured op-tags (bare-name TTrace ops, an
+// ambient all-tail row), so WHICH handler is installed around it IS the execution semantics:
+//   with Eager { replay_c(..) }   -> executes the graph (== the fold)
+//   with <a tape/backprop handler> { replay_c(..) } then tape_pull(..) -> DIFFERENTIATES it
+// (capture→differentiate, the jit∘grad direction — F6). THE OP SURFACE IS THE SAME TTrace EFFECT:
+// no second effect, no marshalling of the val:{k} Dyn buffers through typed op payloads — operands
+// ride as TN carriers (id + shape) and their VALUES live in the cell keyed by id, exactly the
+// record discipline. replay_c re-performs `src`'s nodes into a FRESH exec cell `dev`, walking ids
+// 0..out in order and allocating exactly ONE id per node — so the exec ids track the captured ids
+// in LOCKSTEP (exec-id == captured-id), and a leaf's/output's value or adjoint reads back at its
+// original id. The handler (Eager / a differentiating handler) supplies the kernels — the library
+// still names no dim (F5): Eager dispatches a caller-injected pack, a backprop handler the VJP
+// rules, both DIM-SPECIFIC and living WITH the consumer (AX0007), replay_c dim-agnostic.
+
+// the operand carrier for a captured id: the id + its [r, c] shape read back from `src` (the typed
+// projection the clause binders need — a.r / b.c flow the result shape).
+fn tn_of(src: Dyn, id: i64) -> TN {
+    let sh = get(src, concat("sh:", int_to_str(id)))
+    TN(id, get(sh, 0), get(sh, 1))
+}
+/// THE DIFFERENTIABLE REPLAY (decision 2, G2 — NEW-2 answered): walk the captured graph `src` in
+/// id order and PERFORM each node's TTrace op into the fresh exec cell `dev`. The installed handler
+/// is the semantics — Eager executes, a tape/backprop handler differentiates. Leaves are re-seeded
+/// into `dev` (value + shape copied) so exec-id == captured-id in lockstep. Returns the output
+/// node's exec id: read `val:{out}` (Eager) or `tape_pull(dev, out, ..)` (a differentiating handler).
+/// INSTALL AMBIENT — `with Eager { replay_c(..) }` (NOT `with c = Eager {}`): the performs are
+/// bare-name (the row below), so the ambient install resolves the handler STATICALLY and every
+/// data-driven perform in the id-walk lowers to a direct all-tail clause call — native, zero live
+/// ax_eff, on both tiers. Directed install binds the handler to a runtime capability handle that
+/// can't resolve the data-driven performs → no native form → the artex-5ccu NAMED refusal (the jgnj
+/// boundary, §9 NEW-3 — loud, never a silent wrong). The fold `replay` stays the non-diff fast path.
+pub fn replay_c(src: Dyn, out: i64, dev: Dyn) -> i64
+    performs tr_matmul, tr_matvec, tr_add, tr_sub, tr_scale, tr_relu, tr_sqloss {
+    var k := 0
+    while k <= out {
+        let opk = concat("op:", int_to_str(k))
+        let step = if has(src, opk) {
+            let op = get(src, opk)
+            let ins = get(src, concat("in:", int_to_str(k)))
+            let a = tn_of(src, get(ins, 0))
+            let ny = if op == "matmul" { tr_matmul(dev, a, tn_of(src, get(ins, 1))) }
+                else if op == "matvec" { tr_matvec(dev, a, tn_of(src, get(ins, 1))) }
+                else if op == "add" { tr_add(dev, a, tn_of(src, get(ins, 1))) }
+                else if op == "sub" { tr_sub(dev, a, tn_of(src, get(ins, 1))) }
+                else if op == "relu" { tr_relu(dev, a) }
+                else if op == "sqloss" { tr_sqloss(dev, a) }
+                else { tr_scale(dev, get(get(src, concat("im:", int_to_str(k))), 0), a) }
+            0
+        } else {
+            let sh = get(src, concat("sh:", int_to_str(k)))
+            let lf = trace_leaf(dev, get(src, concat("val:", int_to_str(k))), get(sh, 0), get(sh, 1))
+            0
+        }
+        k := k + 1
+    }
+    out
+}
+
+// ─── PLACEMENT AS SELECTION (ADR-0140 G2, decision 4): the executable handler for TTrace — the G1
+// test-local Eager GRADUATED to the library, so `with Eager {}` is a NAMED placement to select
+// against `with Tracer {}`. One program, handler-picked: Eager EXECUTES the kernels now (reading
+// operands from val:{id}, memoizing val:{k}); Tracer RECORDS. Dim-agnostic like the fold — the
+// kernels ride a caller-injected PACK stored on the cell (`insert(dev, "pack", <op-tag -> fn>)`,
+// the same `fn(vals, ims) -> value` shape replay takes), so the library still names no dim. All-tail
+// ⇒ the one-shot compile-away (zero live ax_eff), the same native floor Tracer takes. Placement v1
+// IS this selection; DEVICE execution (a second real device) is the captured graph + the L8 extern
+// seam + the q54/MLIR lane + the 6p8 cost frame — all named in ADR-0140, none built here.
+fn exec_op(dev: Dyn, k: i64, op: Str, ins: Dyn, ims: Dyn) -> i64 {
+    let pack = get(dev, "pack")
+    var vals := list()
+    var i := 0
+    while i < len(ins) {
+        vals := push(vals, get(dev, concat("val:", int_to_str(get(ins, i)))))
+        i := i + 1
+    }
+    let f = get(pack, op)
+    insert(dev, concat("val:", int_to_str(k)), f(vals, ims))
+    0
+}
+handler Eager for TTrace {
+    tr_matmul(dev, a, b) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "matmul", list(a.id, b.id), list())
+        resume(TN(k, a.r, b.c))
+    }
+    tr_matvec(dev, a, x) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "matvec", list(a.id, x.id), list())
+        resume(TN(k, a.r, 1))
+    }
+    tr_add(dev, a, b) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "add", list(a.id, b.id), list())
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sub(dev, a, b) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "sub", list(a.id, b.id), list())
+        resume(TN(k, a.r, a.c))
+    }
+    tr_scale(dev, s, a) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "scale", list(a.id), list(s))
+        resume(TN(k, a.r, a.c))
+    }
+    tr_relu(dev, a) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "relu", list(a.id), list())
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sqloss(dev, a) => {
+        let k = tape_id(dev)
+        let u = exec_op(dev, k, "sqloss", list(a.id), list())
+        resume(TN(k, 1, 1))
+    }
 }
