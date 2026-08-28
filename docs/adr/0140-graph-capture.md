@@ -15,7 +15,17 @@
      (discipline-AND-fix); artex-s580's loud-death flip rides G0 census-gated.
      Design ACCEPTED. -->
 ---
-status: accepted
+status: accepted; IMPLEMENTED 2026-08-28, G0–G3 all landed — G0 (9f3ac9b) the r50k
+  struct_of_expr arms + the typed-projection doctrine normative; G0b (87e7398) the
+  s580 full flip owner-signed post-census, the quiet-0 spec retired both tiers; G1
+  (9173bdb) lib/std/trace.ax — the Tracer as the tape generalized, the two-handlers-
+  one-program thesis pinned; G2 (7a51b4f) replay_c performs the same ops (the
+  lockstep-id trick — no marshalling), capture→differentiate BIT-IDENTICAL to direct
+  backprop, the ambient/directed boundary refined; G3 (7004ba3) the demo — the
+  schism dissolved as teaching code, the handler-uniqueness boundary found (artex-
+  3hr4). One circuit: execute-now, capture, replay fast, replay differentiably —
+  handler-selected, native, tier-identical. Closed: r50k, s580. Filed: 3hr4.
+  Residuals: the 0vlh import wart, the ukcj wrapper tax.
 date: 2026-08-27
 bead: artex-r50k (G0's bug); artex-s580 (G0's census-gated flip); artex-0vlh
   (narrowed to the import wart — not a blocker); artex-6p8/artex-q54 (the named
@@ -136,4 +146,27 @@ AD handler wrapping it intercepts nothing.
   the ambient-install-for-native doctrine stated in the header.
   graph_capture_tests 8/8 both tiers; G1's pins untouched; lib-only, no re-bless;
   suite green.
-- G3 (demo + pins + close): —
+- G3 (demo + pins + close): 7004ba3 — graph_capture.ax (exit 0, sweep-integrated,
+  tiers byte-identical, zero live ax_eff): the four-way equality + the gradient
+  agreement as checked values; the boundary taught in prose; the teaching path
+  extended; trace.ax's final map. HEADLINE FINDING (beaded artex-3hr4): a native
+  binary monomorphizes a performing fn to ONE ambient handler — two distinct ambient
+  handlers over replay_c in one binary segfault SILENTLY (the suite's per-test interp
+  tier can never co-locate two; only a real binary does) — the demo routes all
+  replay_c sites through Grad (the primal falls out of the performed replay) with
+  the Eager combo pinned separately; fix forks recorded on the bead (per-with-site
+  specialization vs the named ≥2-handler refusal). Suite green at the 26GB cap
+  (86 units, 28 pinned examples).
+
+**Corrections (the G3 reality sweep):** the Consequences' boundary line is DOUBLY
+superseded — G2's install-spelling gate (ambient→native, directed→5ccu) AND G3's
+handler-uniqueness gate (one ambient handler per performing fn per binary,
+artex-3hr4). Decision 1's census-gate wording: the census was INFORMATIONAL, not
+blocking — it found the customer (the dynarith spec units) and the owner signed the
+full flip anyway (G0b); record the gate's real semantics as hit ⇒ walkthrough, not
+hit ⇒ abort. Decision 4's horizon framing is now understated: the captured graph is
+a LIVE, differentiable, native object — the L8/q54/6p8 lanes inherit a graph that
+already round-trips capture→execute AND capture→differentiate, not merely a lowering
+substrate. Residuals carried: the 0vlh import-spelling wart (un-narrowed since G1);
+the ukcj wrapper tax (paid as predicted at every Dyn→typed boundary in the demo);
+artex-3hr4 (the campaign's one new compiler defect).
