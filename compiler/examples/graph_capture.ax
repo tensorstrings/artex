@@ -1,0 +1,227 @@
+// graph_capture.ax — GRAPH CAPTURE AS A HANDLER (ADR-0140, the DL framework's L3 first rung;
+// epic artex-r50k lineage). The eager-vs-traced schism both major ecosystems fight is, here,
+// TWO handlers over ONE program: the same circuit runs under `with Eager` (executes now — the
+// torch feel), under `with Tracer` (records a graph — the jax feel), and the captured graph
+// replays two ways — a fast fold and, differentiably, as a re-performed circuit. Placement is
+// handler SELECTION (ADR-0140 decision 4): one program, the `with` clause picks execute-now vs
+// capture-for-later. The library under the demo is lib/std/trace.ax; the ADR is 0140.
+//
+// DISCIPLINE NOTES (normative — the autodiff.ax rules carry, plus the capture-specific ones):
+//   * ANF: performs stay in `let` position (the cvgn hazard; tier-stable).
+//   * TYPED PROJECTIONS at every Dyn boundary (ADR-0140 G0 doctrine, normative): a region
+//     result — the value of `with c = Tracer { .. }` — is Dyn, so it crosses through the TN
+//     typed accessors (tn_id / tn_r / tn_c), NEVER a raw `.field` read. This is what makes dims
+//     and types FLOW across the region boundary, not merely bug avoidance.
+//   * PLACEMENT IS SELECTION: `with Eager {}` / `with Tracer {}` pick the handler; DEVICE
+//     execution (a second real device) is the captured graph + the L8 extern seam + the q54/MLIR
+//     lane + the 6p8 cost frame — all named in ADR-0140, none built here.
+//   * LAMBDA PARAMS ARE Dyn (the X4 finding, ADR-0137): a backpropagator's incoming adjoint `d`
+//     has no declared shape, so adjoint-side kernels ride literal-typed wrappers (mm22/neg22/sc22
+//     below — a Dyn argument absorbs into a shape-typed param, literal dims need no inference).
+//   * TWO REPLAYS: the FOLD `replay` is fast, DAG-memoizing, and NON-differentiable (it calls
+//     kernels directly through the pack). `replay_c` PERFORMS the captured ops, so the installed
+//     handler IS the semantics — Eager executes it, an AD handler DIFFERENTIATES it.
+//
+// TEACHING PATH: compiler/examples/linalg.ax (the training loop by handler — start there) →
+// compiler/examples/autodiff.ax (scalar AD, every mode) → compiler/examples/autodiff_tensor.ax
+// (typed tensor carriers + the tape) → THIS FILE (graph capture: eager/traced, replayed and
+// differentiated). The pure library is lib/std/trace.ax; the ADR is 0140.
+// `scripts/ax run compiler/examples/graph_capture.ax` → exit 0, printing the results.
+
+use std::trace::{TN, trace_cell, trace_leaf, replay, replay_c, tn_id, tn_r, tn_c}
+use std::ad::{tape_id, tape_put, tape_pull, tape_adj, tmrelu_grad, tmscale, tmsqsum}
+use std::mat::{mat_show, matmul, relu, transpose}
+
+// ─── the caller-supplied kernels: literal-typed wrappers (the library is dim-agnostic; the
+// CALLER names the 2x2 dims — the lambda-Dyn boundary: a Dyn val:{k} buffer absorbs into a
+// shape-typed param). The fold + the Eager handler dispatch these through the pack. ────────────
+fn mm22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { matmul(a, b) }
+fn rl22(a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { relu(a) }
+fn tp22(m: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { transpose(m) }
+fn rg22(d: Mat[f32, 2, 2], a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmrelu_grad(d, a) }
+fn sub22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { a - b }
+fn neg22(d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmscale(0.0 - 1.0, d) }
+fn sc22(k: Dyn, d: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { tmscale(k, d) }
+fn sqs22(a: Mat[f32, 2, 2]) -> Dyn { tmsqsum(a) }
+fn ma22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { a + b }
+fn at(m: Mat[f32, 2, 2], i: i64) -> f32 { m[i] }
+// mat_show over the Dyn boundary: a Dyn val:{k}/adjoint buffer absorbs into the shape-typed
+// param, so the dim is literal (the lambda-Dyn boundary, print edition).
+fn show22(m: Mat[f32, 2, 2]) -> Str { mat_show(m) }
+// exec-id == captured-id lockstep: the Dyn region-result id absorbs into the typed i64 param.
+fn i_eq(a: i64, b: i64) -> Bool { a == b }
+fn valkey(k: i64) -> Str { concat("val:", int_to_str(k)) }
+fn cfg_x() -> Mat[f32, 2, 2] { [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2] }
+fn cfg_w() -> Mat[f32, 2, 2] { [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2] }
+fn cfg_y() -> Mat[f32, 2, 2] { [1.0, 1.0, 1.0, 1.0] as Mat[f32, 2, 2] }
+// the replay/Eager pack: op-tag NAME -> fn(operand-values, immediates) -> value.
+fn pack22() -> Dyn {
+    let p = dict()
+    insert(p, "matmul", fn(vs, ims) => mm22(get(vs, 0), get(vs, 1)))
+    insert(p, "relu", fn(vs, ims) => rl22(get(vs, 0)))
+    p
+}
+fn m_eq(u: Mat[f32, 2, 2], v: Mat[f32, 2, 2]) -> Bool {
+    feq(at(u, 0), at(v, 0)) > 0 && feq(at(u, 1), at(v, 1)) > 0
+    && feq(at(u, 2), at(v, 2)) > 0 && feq(at(u, 3), at(v, 3)) > 0
+}
+
+// ─── the ONE circuit — the schism's whole point is that this fn is written ONCE and the `with`
+// clause decides what running it MEANS. Directed `c.tr_*` performs; the binders a/b are TYPED
+// from the TTrace payloads so a.r/b.c flow the shape. ────────────────────────────────────────
+fn circuit(c: Dyn, g: Dyn, x: TN, w: TN) -> TN {
+    let p = c.tr_matmul(g, x, w)
+    c.tr_relu(g, p)
+}
+// the loss circuit (predict → residual → squared loss) — the capture→differentiate target.
+fn loss_circuit(c: Dyn, g: Dyn, x: TN, w: TN, y: TN) -> TN {
+    let p = c.tr_matmul(g, x, w)
+    let h = c.tr_relu(g, p)
+    let d = c.tr_sub(g, h, y)
+    c.tr_sqloss(g, d)
+}
+
+// ─── the BACKPROP-class handler for the library effect TTrace (dim-specific, consumer-side —
+// the AX0007 placement law: the VJP rules ride the consumer, the dim-agnostic library names no
+// dim). Each clause reads operand primals from val:{id}, memoizes the result primal, and RECORDS
+// the node's local VJP edges (std/ad's tape_put) into the SAME cell — so after replay_c returns,
+// std/ad's tape_pull differentiates the CAPTURED graph (capture→differentiate). ──────────────────
+fn taddf() -> Dyn { fn(u, v) => ma22(u, v) }
+handler Grad for TTrace {
+    tr_matmul(dev, a, b) => {
+        let ap = get(dev, valkey(a.id))
+        let bp = get(dev, valkey(b.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), mm22(ap, bp))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => mm22(d, tp22(bp))), list(b.id, fn(d) => mm22(tp22(ap), d))))
+        resume(TN(k, a.r, b.c))
+    }
+    tr_relu(dev, a) => {
+        let ap = get(dev, valkey(a.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), rl22(ap))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => rg22(d, ap))))
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sub(dev, a, b) => {
+        let ap = get(dev, valkey(a.id))
+        let bp = get(dev, valkey(b.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), sub22(ap, bp))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => d), list(b.id, fn(d) => neg22(d))))
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sqloss(dev, a) => {
+        let ap = get(dev, valkey(a.id))
+        let k = tape_id(dev)
+        let u = insert(dev, valkey(k), sqs22(ap))
+        let w = tape_put(dev, k, list(list(a.id, fn(d) => sc22(fmul(2.0, d), ap))))
+        resume(TN(k, 1, 1))
+    }
+    tr_matvec(dev, a, x) => resume(TN(tape_id(dev), a.r, 1))
+    tr_add(dev, a, b) => resume(TN(tape_id(dev), a.r, a.c))
+    tr_scale(dev, s, a) => resume(TN(tape_id(dev), a.r, a.c))
+}
+
+// the hand gradient (the control): dW = Xᵀ·(relu-mask ∘ 2(h − Y)) — plain kernels, no effects.
+fn hand_dw(xv: Mat[f32, 2, 2], wv: Mat[f32, 2, 2], yv: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] {
+    let p = matmul(xv, wv)
+    let h = relu(p)
+    let df = h - yv
+    let g = tmrelu_grad(tmscale(2.0, df), p)
+    matmul(transpose(xv), g)
+}
+
+fn main() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let yv = cfg_y()
+    let direct = relu(matmul(xv, wv))
+
+    // ── HALF 1: the schism dissolved — ONE circuit, four ways to run it, all equal. ──
+    // (a) `with Eager` — the library handler EXECUTES the kernels now (torch feel), reading
+    // operands from val:{id} and memoizing val:{k}; it dispatches the cell's pack.
+    let ge = trace_cell()
+    let ze = insert(ge, "pack", pack22())
+    let ex = trace_leaf(ge, xv, 2, 2)
+    let ew = trace_leaf(ge, wv, 2, 2)
+    let ye = with c = Eager { circuit(c, ge, ex, ew) }
+    let v_eager = get(ge, valkey(tn_id(ye)))
+    // (b) `with Tracer` — the SAME circuit RECORDS a graph (jax feel); nothing executes in the
+    // region (all-tail ⇒ the one-shot compile-away). The out-shape flows via the typed projection.
+    let gt = trace_cell()
+    let tx = trace_leaf(gt, xv, 2, 2)
+    let tw = trace_leaf(gt, wv, 2, 2)
+    let yt = with c = Tracer { circuit(c, gt, tx, tw) }
+    let out = tn_id(yt)
+    // (c) the captured graph, replayed by the FAST FOLD (DAG-memoizing, non-differentiable).
+    let v_fold = replay(gt, out, pack22())
+    // (d) the captured graph, replayed AS A CIRCUIT (`replay_c` PERFORMS the ops — the circuit
+    // form; exec-id == captured-id in lockstep). Installed ambient under the AD handler `Grad`,
+    // whose primal falls out of val:{out} — the same performing replay Half 2 differentiates.
+    // (A single native binary binds a performing fn to ONE ambient handler — the boundary noted
+    // in Half 3; `replay_c` under Eager is the primal-only spelling, pinned in graph_capture_tests.)
+    let gr = trace_cell()
+    let orc = with Grad { replay_c(gt, out, gr) }
+    let v_replay_c = get(gr, valkey(orc))
+    print(concat("capture   out-shape ", concat(int_to_str(tn_r(yt)), concat("x", int_to_str(tn_c(yt))))))
+    print(concat("eager      relu(x·w) = ", show22(v_eager)))
+    print(concat("traced+fold          = ", show22(v_fold)))
+    print(concat("traced+replay_c      = ", show22(v_replay_c)))   // performed, primal read-back
+    print(concat("direct               = ", show22(direct)))
+    let ok_fourway = m_eq(v_eager, direct) && m_eq(v_fold, direct) && m_eq(v_replay_c, direct)
+
+    // ── HALF 2: capture→differentiate — the captured graph DIFFERENTIATED (the jit∘grad
+    // direction). replay_c under an AD handler intercepts the performs the fold could not. ──
+    let dwh = hand_dw(xv, wv, yv)
+    // direct backprop: differentiate the LIVE loss circuit under Grad (no capture).
+    let gd = trace_cell()
+    let dx = trace_leaf(gd, xv, 2, 2)
+    let dw = trace_leaf(gd, wv, 2, 2)
+    let dy = trace_leaf(gd, yv, 2, 2)
+    let yl = with c = Grad { loss_circuit(c, gd, dx, dw, dy) }
+    let u1 = tape_pull(gd, tn_id(yl), 1.0, taddf())
+    let dw_direct = tape_adj(gd, tn_id(dw))
+    // captured then differentiated: TRACE the loss circuit, then replay_c under ambient Grad —
+    // the W leaf's exec-id == its captured id (lockstep), so read the adjoint there.
+    let gc = trace_cell()
+    let cx = trace_leaf(gc, xv, 2, 2)
+    let cw = trace_leaf(gc, wv, 2, 2)
+    let cy = trace_leaf(gc, yv, 2, 2)
+    let ytl = with c = Tracer { loss_circuit(c, gc, cx, cw, cy) }
+    let gg = trace_cell()
+    let outg = with Grad { replay_c(gc, tn_id(ytl), gg) }
+    let u2 = tape_pull(gg, outg, 1.0, taddf())
+    let dw_captured = tape_adj(gg, tn_id(cw))
+    print(concat("grad  dW  hand ", concat(show22(dwh), concat("  captured ", show22(dw_captured)))))
+    // the agreement IS the teaching (the linalg.ax precedent): hand == direct == captured.
+    let ok_grad = m_eq(dw_direct, dwh) && m_eq(dw_captured, dwh) && m_eq(dw_captured, dw_direct)
+
+    // ── HALF 3: the boundary, taught (NOT executed — the honest edges stated where a learner
+    // reads them; ADR-0140 G2's refined boundary + the §9 NEW-4 wart) ──
+    // AMBIENT-INSTALL-FOR-NATIVE: `replay_c` PERFORMS the captured ops inside a DATA-DRIVEN loop
+    // (the id-walk). Installed AMBIENT — `with Grad { replay_c(..) }` (or `with Eager { .. }`) — the
+    // handler resolves STATICALLY, so every data-driven perform lowers to a direct all-tail clause
+    // call: native, zero live ax_eff, both tiers. That is the spelling used in Half 1(d) and Half 2.
+    // THE DIRECTED SPELLING'S NAMED REFUSAL: `with c = Grad { replay_c(..) }` binds the handler to
+    // a runtime capability handle that CANNOT resolve the data-driven performs at compile time → no
+    // native form → the artex-5ccu NAMED refusal (the jgnj boundary — LOUD, never a silent wrong).
+    // The fold `replay` (Half 1(c)) is the native fast path; the performing replay needs ambient.
+    // ONE PERFORMING FN, ONE AMBIENT HANDLER PER BINARY (the codegen boundary this demo respects):
+    // a native binary monomorphizes a performing fn (like `replay_c`) to a SINGLE statically-resolved
+    // ambient handler, so every `replay_c` site here installs the SAME handler (`Grad`). Two sites
+    // under DIFFERENT ambient handlers (Eager + Grad) have no coherent native form — a follow-on for
+    // the campaign ledger (the `ax test` per-unit tier never co-locates them; a native `ax run` does).
+    // IMPORT-SPELLING WART (§9 NEW-4, the artex-0vlh remainder): `use std::trace::{Tracer}` or
+    // `{tr_matmul}` is refused (AX0007 — not pub). Import the STRUCT + helper fns (as above); name
+    // Tracer/Eager/Grad in `with` position; do NOT use-import the handler or op names.
+
+    // ── the exit encodes the demo's checked values: the four-way equality, the gradient
+    // agreement, and the exact dyadic-exact primals/gradient (config chosen so every value is an
+    // exact f32 integer — the autodiff_tensor precedent). Exit 0 iff every self-check holds. ──
+    let ok_primal = ftoi(at(direct, 1)) == 1 && ftoi(at(direct, 3)) == 2
+    let ok_dwval = ftoi(at(dwh, 0)) == 2 && ftoi(at(dwh, 1)) == 6
+    && ftoi(at(dwh, 2)) == 2 && ftoi(at(dwh, 3)) == 8
+    let ok_shape = tn_r(yt) == 2 && tn_c(yt) == 2 && i_eq(orc, out)
+    if ok_fourway && ok_grad && ok_primal && ok_dwval && ok_shape { 0 } else { 1 }
+}
