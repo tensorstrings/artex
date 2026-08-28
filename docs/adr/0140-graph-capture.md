@@ -93,7 +93,20 @@ AD handler wrapping it intercepts nothing.
 
 ## Execution ledger
 
-- G0 (r50k + doctrine + s580 census/flip): —
+- G0 (r50k + doctrine + s580 census/flip): 9f3ac9b — the two struct_of_expr arms
+  (seam 153→25 native, tier divergence dead, census clean); the typed-projection
+  doctrine NORMATIVE in ad.ax's header (a region result projects through TYPED
+  accessors — what makes dims/types FLOW across region boundaries; enforced by the
+  AX0005 Dyn refusal + the fixed struct-typed resolution). r50k CLOSED. **Part 3
+  STOP-HATCHED as designed**: the s580 census found dynarith_tests +
+  dynarithdyn_tests — two dedicated units pinning quiet-0 arithmetic as SPEC VALUES
+  (~40 pins) — the legitimate customer; returned to the walkthrough. Characterized
+  en route: the X6 exit-1 pins survive a flip either way (their death moves one step
+  earlier, exit unchanged); the 17n0 quarantine does NOT route through the coercion
+  (its silent 0 is a genuine AVInt) — untouched by any outcome. The coercion-site
+  map confirmed exactly two files (eval as_i/av_fwiden fallbacks; rt ax_ci/ax_cf
+  under the arith fns only). effectfloor 73/73; fixpoint, re-blessed, suite green
+  at the 26GB cap.
 - G1 (std/trace: Tracer + fold replay): —
 - G2 (replay-as-circuit + placement): —
 - G3 (demo + pins + close): —
