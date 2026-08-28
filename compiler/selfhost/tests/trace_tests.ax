@@ -1,0 +1,247 @@
+// selfhost/tests/trace_tests.ax — the ADR-0140 G1 pins (graph capture, the DL L3 first rung):
+// std/trace's Tracer + fold replay, on BOTH tiers (this unit's native tier via `ax test`'s
+// compiled run + run_program interp twins). The thesis, as checked values: ONE circuit fn under
+// TWO handlers (a test-local Eager that EXECUTES kernels / the library Tracer that RECORDS) with
+// replay == eager, bit-identical; the DAG diamond replays MEMOIZED (a fan-out node computed once);
+// cross-module install in BOTH spellings (ambient + directed, bare-name — no op/handler import,
+// the §9 NEW-4 wart); the X5 tape and the Tracer coexisting on ONE shared cell (disjoint key
+// families, the shared "n" counter correct); the identity/zero-op edge; and the native evidence
+// (the traced region compiles away — zero live ax_eff — and replay is ordinary code). The library
+// under test is lib/std/trace.ax; the ADR is 0140. The DIFFERENTIABLE replay-as-circuit is G2, the
+// demo is G3 — this unit pins the capture half only, and the fold replay is NON-differentiable by
+// design (it calls kernels directly through the pack).
+//   scripts/ax test compiler/selfhost/tests/trace_tests.ax
+
+use tests::prelude
+use std::trace::{TN, trace_cell, trace_leaf, replay, tn_id, tn_r, tn_c}
+use std::ad::{tape_id, tape_put}
+use std::mat::{matmul, relu, mat_show}
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ─── the native-tier fixtures: literal-typed kernel wrappers (the pack's ops — the X4
+// lambda-Dyn boundary: a Dyn operand value absorbs into a shape-typed param) + the circuits.
+// The library is dim-agnostic; the CALLER supplies these 2x2 wrappers. ───────────────────────
+fn mm22(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { matmul(a, b) }
+fn rl22(a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { relu(a) }
+fn at(m: Mat[f32, 2, 2], i: i64) -> f32 { m[i] }
+fn cfg_x() -> Mat[f32, 2, 2] { [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2] }
+fn cfg_w() -> Mat[f32, 2, 2] { [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2] }
+// the replay pack: op-tag NAME -> fn(operand-values, immediates) -> value.
+fn pack22() -> Dyn {
+    let p = dict()
+    insert(p, "matmul", fn(vs, ims) => mm22(get(vs, 0), get(vs, 1)))
+    insert(p, "relu", fn(vs, ims) => rl22(get(vs, 0)))
+    p
+}
+// the SAME circuit, directed (performs c.tr_*) — the one program both handlers run.
+fn tr_circ(c: Dyn, g: Dyn, x: TN, w: TN) -> TN {
+    let p = c.tr_matmul(g, x, w)
+    c.tr_relu(g, p)
+}
+// the ambient twin (bare-name performs over the LIBRARY ops + a `performs` row — no import).
+fn tr_circ_amb(g: Dyn, x: TN, w: TN) -> TN performs tr_matmul, tr_relu {
+    let p = tr_matmul(g, x, w)
+    tr_relu(g, p)
+}
+// a test-local EAGER handler for the LIBRARY effect TTrace (bare-name `for`, NOT imported —
+// the G2 device stand-in): clauses EXECUTE the kernel now and memoize into the shared cell's
+// val:{k} (the same slot the fold writes), so the eager result reads back exactly where replay
+// would put it. All-tail ⇒ compile-away, same as Tracer.
+fn valkey(k: i64) -> Str { concat("val:", int_to_str(k)) }
+handler Eager for TTrace {
+    tr_matmul(dev, a, b) => {
+        let k = tape_id(dev)
+        let r = mm22(get(dev, valkey(a.id)), get(dev, valkey(b.id)))
+        let u = insert(dev, valkey(k), r)
+        resume(TN(k, a.r, b.c))
+    }
+    tr_matvec(dev, a, x) => resume(TN(tape_id(dev), a.r, 1))
+    tr_add(dev, a, b) => resume(TN(tape_id(dev), a.r, a.c))
+    tr_sub(dev, a, b) => resume(TN(tape_id(dev), a.r, a.c))
+    tr_scale(dev, s, a) => resume(TN(tape_id(dev), a.r, a.c))
+    tr_relu(dev, a) => {
+        let k = tape_id(dev)
+        let r = rl22(get(dev, valkey(a.id)))
+        let u = insert(dev, valkey(k), r)
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sqloss(dev, a) => resume(TN(tape_id(dev), 1, 1))
+}
+
+// ═══ p1: record then replay == eager, zero kernels in the region (both tiers) ════════════════
+fn test_p1_record_replay_eager() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let g = trace_cell()
+    let tx = trace_leaf(g, xv, 2, 2)
+    let tw = trace_leaf(g, wv, 2, 2)
+    // TRACE (no kernel runs): the region records a 2-op graph and resumes the passthrough carrier.
+    let ty = with c = Tracer { tr_circ(c, g, tx, tw) }
+    let out = tn_id(ty)
+    // zero kernels executed in the region: the matmul node's value is ABSENT until replay
+    // (leaves hold values; op nodes do not) — the "no kernel executes" claim as a checked value.
+    let no_exec = if has(g, valkey(out)) { 0 } else { 1 }
+    // REPLAY the captured graph, and EAGER the same program directly.
+    let rout = replay(g, out, pack22())
+    let eout = relu(matmul(xv, wv))
+    chk_i("p1: zero kernels ran in the traced region (out node has no value pre-replay)", no_exec, 1)
+    + chk("p1: replay == eager, bit-identical (both cells)",
+        feq(at(rout, 0), at(eout, 0)) > 0 && feq(at(rout, 1), at(eout, 1)) > 0
+            && feq(at(rout, 2), at(eout, 2)) > 0 && feq(at(rout, 3), at(eout, 3)) > 0)
+    // shape flows through the clause binders (a.r/b.c) and the region result projects through
+    // the TYPED accessors (the G0 doctrine — tn_r/tn_c, never a raw `.field` on the Dyn result).
+    + chk_i("p1: the captured out-shape is 2x2 via the typed projection (doctrine)", tn_r(ty) * 10 + tn_c(ty), 22)
+}
+
+// ═══ f4: ONE circuit, TWO handlers — eager executes, Tracer captures, replay == eager ════════
+fn test_two_handlers_one_program() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    // handler #1: EAGER — the kernels execute inside the region, memoized into the cell.
+    let ge = trace_cell()
+    let ex = trace_leaf(ge, xv, 2, 2)
+    let ew = trace_leaf(ge, wv, 2, 2)
+    let ye = with c = Eager { tr_circ(c, ge, ex, ew) }
+    let eout = get(ge, valkey(tn_id(ye)))
+    // handler #2: TRACER — the SAME circuit fn, records a graph, replayed after.
+    let gt = trace_cell()
+    let tx = trace_leaf(gt, xv, 2, 2)
+    let tw = trace_leaf(gt, wv, 2, 2)
+    let yt = with c = Tracer { tr_circ(c, gt, tx, tw) }
+    let tout = replay(gt, tn_id(yt), pack22())
+    chk("f4: two handlers over one program — eager-execute == trace-then-replay, bit-identical",
+        feq(at(eout, 0), at(tout, 0)) > 0 && feq(at(eout, 1), at(tout, 1)) > 0
+            && feq(at(eout, 2), at(tout, 2)) > 0 && feq(at(eout, 3), at(tout, 3)) > 0)
+}
+
+// ═══ the DAG: a diamond (a shared subterm consumed twice) replays MEMOIZED ════════════════════
+fn dag_circ(c: Dyn, g: Dyn, x: TN, w: TN) -> TN {
+    let a = c.tr_matmul(g, x, w)
+    let b = c.tr_relu(g, a)
+    let d = c.tr_relu(g, a)         // `a` consumed a SECOND time — the fan-out
+    c.tr_matmul(g, b, d)
+}
+fn dag_pack(odo: Dyn) -> Dyn {
+    let p = dict()
+    insert(p, "matmul", fn(vs, ims) => { let u = insert(odo, "n", get(odo, "n") + 1)  mm22(get(vs, 0), get(vs, 1)) })
+    insert(p, "relu", fn(vs, ims) => { let u = insert(odo, "n", get(odo, "n") + 1)  rl22(get(vs, 0)) })
+    p
+}
+fn test_dag_memoizes() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let g = trace_cell()
+    let tx = trace_leaf(g, xv, 2, 2)
+    let tw = trace_leaf(g, wv, 2, 2)
+    let ty = with c = Tracer { dag_circ(c, g, tx, tw) }
+    let odo = dict()
+    let z = insert(odo, "n", 0)
+    let rout = replay(g, tn_id(ty), dag_pack(odo))
+    // eager-direct diamond: a used twice.
+    let a = matmul(xv, wv)
+    let b = relu(a)
+    let d = relu(a)
+    let e = matmul(b, d)
+    chk("DAG: the diamond replays == eager (shared subterm correct)",
+        feq(at(rout, 0), at(e, 0)) > 0 && feq(at(rout, 3), at(e, 3)) > 0)
+    // 2 leaves + 4 ops (mm, relu, relu, mm); the fold visits each id ONCE, so the shared
+    // matmul node computes exactly once — 4 kernel calls, not the 5+ a naive re-eval would make.
+    + chk_i("DAG: replay memoizes — 4 op-nodes, 4 kernel calls (the shared node computed once)", get(odo, "n"), 4)
+}
+
+// ═══ cross-module install: the library Tracer in BOTH spellings, bare-name (this unit IS the
+// importing consumer — the lib/consumer split is the module boundary) ════════════════════════
+fn test_cross_module_both_spellings() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let eout = relu(matmul(xv, wv))
+    // directed: `with c = Tracer` + c.tr_matmul (no handler/op import).
+    let gd = trace_cell()
+    let dx = trace_leaf(gd, xv, 2, 2)
+    let dw = trace_leaf(gd, wv, 2, 2)
+    let yd = with c = Tracer { tr_circ(c, gd, dx, dw) }
+    let rd = replay(gd, tn_id(yd), pack22())
+    // ambient: `with Tracer` + a bare-name `performs` circuit.
+    let ga = trace_cell()
+    let ax = trace_leaf(ga, xv, 2, 2)
+    let aw = trace_leaf(ga, wv, 2, 2)
+    let ya = with Tracer { tr_circ_amb(ga, ax, aw) }
+    let ra = replay(ga, tn_id(ya), pack22())
+    chk("cross-module: directed install replays == eager (bare-name @op resolution)",
+        feq(at(rd, 0), at(eout, 0)) > 0 && feq(at(rd, 3), at(eout, 3)) > 0)
+    + chk("cross-module: ambient install + performs-row replays == eager (both spellings green)",
+        feq(at(ra, 0), at(eout, 0)) > 0 && feq(at(ra, 3), at(eout, 3)) > 0)
+}
+
+// ═══ the X5 tape and the Tracer coexisting on ONE shared cell (disjoint key families) ═════════
+fn test_tape_coexistence_shared_cell() -> i64 {
+    let xv = cfg_x()
+    let wv = cfg_w()
+    let g = trace_cell()
+    // tracer family (op:/in:/val:): trace a 2-op circuit — ids 0..3.
+    let tx = trace_leaf(g, xv, 2, 2)
+    let tw = trace_leaf(g, wv, 2, 2)
+    let ty = with c = Tracer { tr_circ(c, g, tx, tw) }
+    // tape family (e:/a:) on the SAME cell: the shared "n" counter hands out the NEXT id (4),
+    // and std/ad's tape_put writes an edge beside the tracer records — no clobber.
+    let tk = tape_id(g)
+    let w = tape_put(g, tk, list(list(0, fn(d) => d)))
+    let u = insert(g, concat("a:", int_to_str(tk)), 42)
+    // both families read back intact.
+    let rout = replay(g, tn_id(ty), pack22())
+    let eout = relu(matmul(xv, wv))
+    chk_i("coexist: the shared n counter allocates the tape id AFTER the tracer ids (4)", tk, 4)
+    + chk("coexist: the tracer family (op:/in:/val:) drives replay correctly on the shared cell",
+        feq(at(rout, 0), at(eout, 0)) > 0 && feq(at(rout, 3), at(eout, 3)) > 0)
+    + chk("coexist: the tape edge family (e:{k}) survives beside op:/in:/val:", has(g, concat("e:", int_to_str(tk))))
+    + chk_i("coexist: the tape adjoint family (a:{k}) survives intact", get(g, concat("a:", int_to_str(tk))), 42)
+}
+
+// ═══ the edge: an identity circuit (ZERO ops captured) + single-leaf replay ═══════════════════
+fn test_edge_zero_op_identity() -> i64 {
+    let xv = cfg_x()
+    let g = trace_cell()
+    let leaf = trace_leaf(g, xv, 2, 2)   // ZERO ops: the output IS the leaf
+    let r = replay(g, tn_id(leaf), pack22())   // out == leaf id 0; the k <= out fold runs k=0 only
+    chk("edge: the zero-op identity replay returns the leaf value (the k<=out bound holds)",
+        feq(at(r, 0), 1.0) > 0 && feq(at(r, 3), 4.0) > 0)
+}
+
+// ═══ native evidence: the traced region compiles away (zero live ax_eff) ══════════════════════
+fn ntr_defs() -> Str {
+    "struct TN { id: i64, r: i64, c: i64 } fn mm2(a: Mat[f32, 2, 2], b: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => fadd(fmul(a[i * 2], b[j]), fmul(a[i * 2 + 1], b[2 + j]))) } fn rl2(a: Mat[f32, 2, 2]) -> Mat[f32, 2, 2] { mat_tabulate(2, 2, fn(i, j) => if a[i * 2 + j] > 0.0 { a[i * 2 + j] } else { 0.0 }) } fn cell() -> Dyn { let g = dict()  insert(g, \"n\", 0)  g } fn tid(g: Dyn) -> i64 { let k = get(g, \"n\")  insert(g, \"n\", k + 1)  k } fn tnode(g: Dyn, k: i64, op: Str, ins: Dyn) -> i64 { insert(g, concat(\"op:\", int_to_str(k)), op)  insert(g, concat(\"in:\", int_to_str(k)), ins)  0 } fn tleaf(g: Dyn, x: Dyn) -> TN { let k = tid(g)  insert(g, concat(\"val:\", int_to_str(k)), x)  TN(k, 2, 2) } fn tnid(y: TN) -> i64 { y.id } effect TTrace { tr_matmul(dev: Dyn, a: TN, b: TN) -> TN  tr_relu(dev: Dyn, a: TN) -> TN } handler Tracer for TTrace { tr_matmul(dev, a, b) => { let k = tid(dev)  let w = tnode(dev, k, \"matmul\", list(a.id, b.id))  resume(TN(k, a.r, b.c)) }  tr_relu(dev, a) => { let k = tid(dev)  let w = tnode(dev, k, \"relu\", list(a.id))  resume(TN(k, a.r, a.c)) } } fn pack() -> Dyn { let p = dict()  insert(p, \"matmul\", fn(vs, ims) => mm2(get(vs, 0), get(vs, 1)))  insert(p, \"relu\", fn(vs, ims) => rl2(get(vs, 0)))  p } fn replay(g: Dyn, out: i64, pk: Dyn) -> Dyn { var k := 0  while k <= out { let opk = concat(\"op:\", int_to_str(k))  let s = if has(g, opk) { let op = get(g, opk)  let ins = get(g, concat(\"in:\", int_to_str(k)))  var vals := list()  var i := 0  while i < len(ins) { vals := push(vals, get(g, concat(\"val:\", int_to_str(get(ins, i)))))  i := i + 1 }  let f = get(pk, op)  insert(g, concat(\"val:\", int_to_str(k)), f(vals, list()))  0 } else { 0 }  k := k + 1 }  get(g, concat(\"val:\", int_to_str(out))) } fn circ(c: Dyn, g: Dyn, x: TN, w: TN) -> TN { let p = c.tr_matmul(g, x, w)  c.tr_relu(g, p) } fn at(m: Mat[f32, 2, 2], i: i64) -> f32 { m[i] } "
+}
+fn ntr_p1_src() -> Str {
+    concat(ntr_defs(), "fn main() -> i64 { let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]  let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]  let g = cell()  let x = tleaf(g, xv)  let w = tleaf(g, wv)  let y = with c = Tracer { circ(c, g, x, w) }  let r = replay(g, tnid(y), pack())  let e = rl2(mm2(xv, wv))  if feq(at(r, 0), at(e, 0)) > 0 && feq(at(r, 1), at(e, 1)) > 0 && feq(at(r, 2), at(e, 2)) > 0 && feq(at(r, 3), at(e, 3)) > 0 { 1 } else { 0 } }")
+}
+fn test_native_traced_region_compiles_away() -> i64 {
+    chk("native: the traced region emits ZERO live ax_eff (all-tail ⇒ one-shot compile-away)",
+        str_has(compile_ll(ntr_p1_src()), "call i64 @ax_eff") == false)
+}
+
+// ═══ the interp twins (run_program — tier identity for the native pins above) ═════════════════
+fn test_interp_p1_record_replay() -> i64 {
+    // 1 on success (replay == eager, both cells), 0 on any mismatch.
+    chk_i("interp p1: record then replay == eager", run_program(ntr_p1_src()), 1)
+}
+fn test_interp_two_handlers() -> i64 {
+    // a local Eager (executes, memoizes into val:{k}) beside the Tracer, one circuit fn.
+    let src = concat(ntr_defs(), "handler Eager for TTrace { tr_matmul(dev, a, b) => { let k = tid(dev)  let r = mm2(get(dev, concat(\"val:\", int_to_str(a.id))), get(dev, concat(\"val:\", int_to_str(b.id))))  insert(dev, concat(\"val:\", int_to_str(k)), r)  resume(TN(k, a.r, b.c)) }  tr_relu(dev, a) => { let k = tid(dev)  let r = rl2(get(dev, concat(\"val:\", int_to_str(a.id))))  insert(dev, concat(\"val:\", int_to_str(k)), r)  resume(TN(k, a.r, a.c)) } } fn main() -> i64 { let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]  let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]  let ge = cell()  let ex = tleaf(ge, xv)  let ew = tleaf(ge, wv)  let ye = with c = Eager { circ(c, ge, ex, ew) }  let eout = get(ge, concat(\"val:\", int_to_str(tnid(ye))))  let gt = cell()  let tx = tleaf(gt, xv)  let tw = tleaf(gt, wv)  let yt = with c = Tracer { circ(c, gt, tx, tw) }  let tout = replay(gt, tnid(yt), pack())  if feq(at(eout, 0), at(tout, 0)) > 0 && feq(at(eout, 3), at(tout, 3)) > 0 { 1 } else { 0 } }")
+    chk_i("interp f4: eager-execute == trace-then-replay (two handlers, one program)", run_program(src), 1)
+}
+fn test_interp_dag_memoizes() -> i64 {
+    let src = concat(ntr_defs(), "fn dcirc(c: Dyn, g: Dyn, x: TN, w: TN) -> TN { let a = c.tr_matmul(g, x, w)  let b = c.tr_relu(g, a)  let d = c.tr_relu(g, a)  c.tr_matmul(g, b, d) } fn dpack(odo: Dyn) -> Dyn { let p = dict()  insert(p, \"matmul\", fn(vs, ims) => { insert(odo, \"n\", get(odo, \"n\") + 1)  mm2(get(vs, 0), get(vs, 1)) })  insert(p, \"relu\", fn(vs, ims) => { insert(odo, \"n\", get(odo, \"n\") + 1)  rl2(get(vs, 0)) })  p } fn main() -> i64 { let xv = [1.0, 2.0, 3.0, 4.0] as Mat[f32, 2, 2]  let wv = [0.5, 0.0, 0.0, 0.5] as Mat[f32, 2, 2]  let g = cell()  let x = tleaf(g, xv)  let w = tleaf(g, wv)  let y = with c = Tracer { dcirc(c, g, x, w) }  let odo = dict()  insert(odo, \"n\", 0)  let r = replay(g, tnid(y), dpack(odo))  let a = mm2(xv, wv)  let e = mm2(rl2(a), rl2(a))  let ok = feq(at(r, 0), at(e, 0)) > 0 && feq(at(r, 3), at(e, 3)) > 0  if ok { get(odo, \"n\") } else { 0 - 1 } }")
+    chk_i("interp DAG: diamond replays memoized (4 kernel calls, shared node once)", run_program(src), 4)
+}

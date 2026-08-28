@@ -1,0 +1,179 @@
+// std/trace — GRAPH CAPTURE AS A HANDLER (ADR-0140 G1, epic artex-r50k lineage): the DL
+// framework's L3 first rung. The eager-vs-traced schism both major ecosystems fight is, here,
+// two handlers over ONE program — ADR-0137's TForward runs the kernels immediately; the Tracer
+// below RECORDS the same circuit as a graph and a plain fold replays it, bit-identically.
+//
+// THE TRACER IS THE ADR-0137 X5 TAPE GENERALIZED. It REUSES std/ad's caller-owned cell
+// verbatim (tape_cell/tape_id) — forward-op node records live in DISJOINT key families beside
+// the tape's backward edges, so one cell carries both collision-free:
+//   op:{k}   the op-tag NAME (a leaf has NO op: key — that IS the leaf marker)
+//   in:{k}   the operand node ids
+//   sh:{k}   the [r, c] shape the X1 typed clause binders make available
+//   im:{k}   an op's immediates (only tr_scale — its f64 factor)
+//   val:{k}  a leaf/constant value, and, after replay, each node's memoized result
+// beside the tape's e:{k} (edges) / a:{k} (adjoints). The shared "n" counter IS correct id
+// allocation (creation order == topological order). This is proven collision-free (ADR-0140
+// §9: the tape/Tracer cell-sharing, disjoint families).
+//
+// TYPED-PROJECTION DISCIPLINE (ADR-0140 G0, normative — the ad.ax header states it as law):
+// a region result — the value of `with c = Tracer { .. }` — is Dyn, so it projects through the
+// TYPED accessors below (tn_id / tn_r / tn_c), NEVER a raw `.field` read. This is what makes
+// dims and types FLOW across the region boundary, not merely bug avoidance (a raw `.id`/`.r`
+// on the Dyn result is refused by AX0005, or — the r50k trap now fixed — would read slot 0).
+//
+// THE FOLD REPLAY IS NON-DIFFERENTIABLE (ADR-0140 §9 NEW-2, decision 2). `replay` walks the
+// cell in id order calling each node's kernel DIRECTLY through the caller-injected `pack` — so
+// an AD handler wrapping it intercepts NOTHING. That is by design: the fold is the fast,
+// DAG-capable, memoizing path (each id is visited exactly once — a fan-out node computes once,
+// its val:{k} reused). The differentiable REPLAY-AS-CIRCUIT (the replay PERFORMS the ops) is
+// G2's charter, not this file's.
+//
+// THE PACK (the caller-injected kernel dispatch — the tape_pull `addf` discipline, X4's
+// lambda-Dyn boundary): `replay` is SHAPE-AGNOSTIC — operand values ride Dyn, and the caller
+// supplies literal-typed kernel wrappers keyed by op-tag (`fn(vals, ims) -> value`). The
+// library never hard-codes a dim, so the op set stays rank-generic-ready (ADR-0140 F5 vmap
+// obligation): do NOT specialize a kernel into this module.
+//
+// CROSS-MODULE INSTALL (ADR-0140 §9 NEW-4, decision 3): a consumer installs this handler in
+// EITHER spelling — ambient `with Tracer { .. }` (with a `performs tr_matmul, ..` row) or
+// directed `with c = Tracer { .. }` (`c.tr_matmul(..)`) — by BARE-NAME resolution over the
+// assembled ftable, on both tiers. IMPORT-SPELLING WART: `use std::trace::{Tracer}` or
+// `use std::trace::{tr_matmul}` is REFUSED (AX0007 — not pub). Import the STRUCT + helper fns
+// (TN, trace_cell, trace_leaf, replay, tn_*); name Tracer in `with` position; do NOT
+// use-import the handler or op names.
+
+use std::ad::{tape_cell, tape_id}
+
+// ─── the passthrough carrier: an id + its shape, NO primal buffer (the tape's TNode, minus
+// the value — values are the replay's job). Cross every region boundary through tn_* below. ──
+pub struct TN {
+    id: i64,
+    r: i64,
+    c: i64,
+}
+/// the node id — the typed projection a region result crosses through (F-10 / G0 doctrine).
+pub fn tn_id(y: TN) -> i64 {
+    y.id
+}
+/// the row dim, typed-projected.
+pub fn tn_r(y: TN) -> i64 {
+    y.r
+}
+/// the col dim, typed-projected (a vector rides c = 1).
+pub fn tn_c(y: TN) -> i64 {
+    y.c
+}
+
+/// a fresh trace cell — std/ad's tape cell verbatim (the id counter + the odometer); the
+/// forward-op key families share it collision-free with the tape's edge families.
+pub fn trace_cell() -> Dyn {
+    tape_cell()
+}
+
+// record a node: op-tag NAME + operand ids + shape (leaves carry no op: key — see trace_leaf).
+fn trace_node(dev: Dyn, k: i64, op: Str, ins: Dyn, r: i64, c: i64) -> i64 {
+    insert(dev, concat("op:", int_to_str(k)), op)
+    insert(dev, concat("in:", int_to_str(k)), ins)
+    insert(dev, concat("sh:", int_to_str(k)), list(r, c))
+    0
+}
+// the immediate-bearing variant (tr_scale's f64 factor rides im:{k}).
+fn trace_node_im(dev: Dyn, k: i64, op: Str, ins: Dyn, r: i64, c: i64, ims: Dyn) -> i64 {
+    insert(dev, concat("im:", int_to_str(k)), ims)
+    trace_node(dev, k, op, ins, r, c)
+}
+
+/// seed a LEAF (built OUTSIDE the region — the T2 discipline): allocate an id, capture its
+/// value (val:{k}, x rides Dyn so the leaf is shape-generic) and shape; NO op: key, so replay
+/// treats it as a leaf and reuses the value. Returns the passthrough carrier.
+pub fn trace_leaf(dev: Dyn, x: Dyn, r: i64, c: i64) -> TN {
+    let k = tape_id(dev)
+    insert(dev, concat("val:", int_to_str(k)), x)
+    insert(dev, concat("sh:", int_to_str(k)), list(r, c))
+    TN(k, r, c)
+}
+
+// ─── the Trace effect: kernel-granularity ops mirroring the X4 set (autodiff_tensor's TDiff),
+// all ≤3 payload slots, the cell threaded as `dev` (the X5 tape's op-arg discipline). Every
+// clause is ALL-TAIL and RECORDS — allocate an id, store op/in/shape, resume the passthrough
+// carrier — NO kernel executes in the region (all-tail ⇒ the one-shot compile-away, zero live
+// ax_eff). The binders a/b/x are TYPED from the declared payloads (X1), so a.id/a.r/b.c read
+// positionally in the clause; the shape flows through the returned TN. ────────────────────────
+effect TTrace {
+    tr_matmul(dev: Dyn, a: TN, b: TN) -> TN
+    tr_matvec(dev: Dyn, a: TN, x: TN) -> TN
+    tr_add(dev: Dyn, a: TN, b: TN) -> TN
+    tr_sub(dev: Dyn, a: TN, b: TN) -> TN
+    tr_scale(dev: Dyn, s: f64, a: TN) -> TN
+    tr_relu(dev: Dyn, a: TN) -> TN
+    tr_sqloss(dev: Dyn, a: TN) -> TN
+}
+handler Tracer for TTrace {
+    tr_matmul(dev, a, b) => {
+        let k = tape_id(dev)
+        let w = trace_node(dev, k, "matmul", list(a.id, b.id), a.r, b.c)
+        resume(TN(k, a.r, b.c))
+    }
+    tr_matvec(dev, a, x) => {
+        let k = tape_id(dev)
+        let w = trace_node(dev, k, "matvec", list(a.id, x.id), a.r, 1)
+        resume(TN(k, a.r, 1))
+    }
+    tr_add(dev, a, b) => {
+        let k = tape_id(dev)
+        let w = trace_node(dev, k, "add", list(a.id, b.id), a.r, a.c)
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sub(dev, a, b) => {
+        let k = tape_id(dev)
+        let w = trace_node(dev, k, "sub", list(a.id, b.id), a.r, a.c)
+        resume(TN(k, a.r, a.c))
+    }
+    tr_scale(dev, s, a) => {
+        let k = tape_id(dev)
+        let w = trace_node_im(dev, k, "scale", list(a.id), a.r, a.c, list(s))
+        resume(TN(k, a.r, a.c))
+    }
+    tr_relu(dev, a) => {
+        let k = tape_id(dev)
+        let w = trace_node(dev, k, "relu", list(a.id), a.r, a.c)
+        resume(TN(k, a.r, a.c))
+    }
+    tr_sqloss(dev, a) => {
+        let k = tape_id(dev)
+        let w = trace_node(dev, k, "sqloss", list(a.id), 1, 1)
+        resume(TN(k, 1, 1))
+    }
+}
+
+/// THE FOLD REPLAY (non-differentiable — the header; decision 2): walk the cell in id order
+/// (creation == topological order, the tape_pull shape), execute each non-leaf node's kernel
+/// via `pack` (op-tag NAME -> `fn(operand-values, immediates) -> value`), memoizing the result
+/// into val:{k}. A leaf (no op: key) already holds its val:; each id is visited exactly once,
+/// so a fan-out node computes once and both consumers read the one val:{k} (the DAG
+/// memoization). Returns the output node's value.
+pub fn replay(dev: Dyn, out: i64, pack: Dyn) -> Dyn {
+    var k := 0
+    while k <= out {
+        let opk = concat("op:", int_to_str(k))
+        let step = if has(dev, opk) {
+            let op = get(dev, opk)
+            let ins = get(dev, concat("in:", int_to_str(k)))
+            var vals := list()
+            var i := 0
+            while i < len(ins) {
+                vals := push(vals, get(dev, concat("val:", int_to_str(get(ins, i)))))
+                i := i + 1
+            }
+            let imk = concat("im:", int_to_str(k))
+            let ims = if has(dev, imk) { get(dev, imk) } else { list() }
+            let f = get(pack, op)
+            insert(dev, concat("val:", int_to_str(k)), f(vals, ims))
+            0
+        } else {
+            0
+        }
+        k := k + 1
+    }
+    get(dev, concat("val:", int_to_str(out)))
+}
