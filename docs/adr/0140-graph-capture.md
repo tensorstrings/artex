@@ -124,5 +124,16 @@ AD handler wrapping it intercepts nothing.
   effect — un-probed by the critic, works), tape coexistence on one shared cell,
   zero live ax_eff. trace_tests 10/10 both tiers; no selfhost change — no re-bless;
   suite green.
-- G2 (replay-as-circuit + placement): —
+- G2 (replay-as-circuit + placement): 7a51b4f — replay_c performs the SAME TTrace ops
+  (the installed handler IS the execution semantics; the lockstep-id trick makes
+  exec-id == captured-id by construction — no remap, no marshalling; the X4-promotion
+  stop-hatch never fired). The library Eager graduates (pack-injected, dim-agnostic);
+  Grad lives with the consumer. capture→differentiate BIT-IDENTICAL to direct
+  backprop (the three-way pin, both tiers — NEW-2 answered by construction).
+  BOUNDARY REFINED (supersedes the Consequences wording where they differ): replay_c
+  is NATIVE under AMBIENT install (static handler resolution — zero ax_eff, pinned)
+  and the named 5ccu refusal under DIRECTED install (loud, never silent; pinned) —
+  the ambient-install-for-native doctrine stated in the header.
+  graph_capture_tests 8/8 both tiers; G1's pins untouched; lib-only, no re-bless;
+  suite green.
 - G3 (demo + pins + close): —
