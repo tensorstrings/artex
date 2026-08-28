@@ -115,6 +115,14 @@ AD handler wrapping it intercepts nothing.
   survivors; the ipua comparison pins untouched); X6 deaths moved one step earlier
   exit-unchanged; 17n0 untouched; the wr0n-era comments rewritten. s580 CLOSED as
   a deliberate spec change. Both seeds re-blessed; suite 980/980 at the 26GB cap.
-- G1 (std/trace: Tracer + fold replay): —
+- G1 (std/trace: Tracer + fold replay): 9173bdb — TN{id,r,c} + typed projections (the
+  doctrine's first customer); TTrace/Tracer (X4-mirror ops, all-tail record-only);
+  replay kernel-generic via the caller-injected pack (the library never names a dim —
+  the F5 obligation held); tape_cell/tape_id reused verbatim (zero ad.ax edits).
+  Pinned: the f4 thesis (one circuit, two handlers, bit-identical), DAG memoization,
+  cross-module BOTH spellings bare-name (+ a test-local Eager over the library
+  effect — un-probed by the critic, works), tape coexistence on one shared cell,
+  zero live ax_eff. trace_tests 10/10 both tiers; no selfhost change — no re-bless;
+  suite green.
 - G2 (replay-as-circuit + placement): —
 - G3 (demo + pins + close): —
