@@ -107,6 +107,14 @@ AD handler wrapping it intercepts nothing.
   map confirmed exactly two files (eval as_i/av_fwiden fallbacks; rt ax_ci/ax_cf
   under the arith fns only). effectfloor 73/73; fixpoint, re-blessed, suite green
   at the 26GB cap.
+- G0b (the s580 full flip; owner-signed post-census): 87e7398 — the quiet cell→0
+  spec RETIRED: av_arith_die (interp, the X6 idiom) + ax_arith_die (native, the
+  closure_arity_die precedent), one wording both tiers; numeric arms textually
+  unchanged (typed-int IR probe: zero dispatcher routing); the two spec units
+  rewritten as death-spec units (~40 value pins → ~60 death pins + concat
+  survivors; the ipua comparison pins untouched); X6 deaths moved one step earlier
+  exit-unchanged; 17n0 untouched; the wr0n-era comments rewritten. s580 CLOSED as
+  a deliberate spec change. Both seeds re-blessed; suite 980/980 at the 26GB cap.
 - G1 (std/trace: Tracer + fold replay): —
 - G2 (replay-as-circuit + placement): —
 - G3 (demo + pins + close): —
