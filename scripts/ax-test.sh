@@ -28,7 +28,14 @@ fi
 # AX_GC_SMOKE section, and rebuild-native.sh's gen3-under-AX_GC=1 fixpoint stage.
 for f in "${units[@]}"; do
   echo "==> ax test $(basename "$f")"
-  if AX_GC=0 "$root/scripts/ax" test "$f"; then :; else fail=1; fi
+  if AX_GC=0 "$root/scripts/ax" test "$f"; then :; else
+    # LOUD on any nonzero unit exit — a unit can die with ZERO output (a vmem-cap
+    # SIGKILL/segfault during its compile prints nothing), and the silent fail=1 cost
+    # two misdiagnosed full-suite runs (2026-08-27: ad_tests crossed the 24GB cap after
+    # cumulative compiler growth; see artex-1fn5). Name the unit and its exit here.
+    echo "==> FAIL: ax test $(basename "$f") exited nonzero (possibly with no output — memory-kill or compile crash; see artex-1fn5)"
+    fail=1
+  fi
 done
 
 # Dynamic-tier collector smoke (ADR-0119): the interpreter tier collects BY DEFAULT now — run
