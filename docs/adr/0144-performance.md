@@ -74,6 +74,24 @@ ADR-0129); bespoke BLAS (ADR-0068).
 - NOT done here: SIMD/vectorization (revisit after F1(a) — the pack lane becomes the
   natural vehicle); lto; interp-tier optimization.
 
+## Amendment (2026-08-29, the F1(a) lane's stop-hatch — owner-signed same day)
+
+The F1(a) lane STOPPED grounded (no half-change; worktree clean): the emitter has NO
+type channel (typeck's TyF64 never reaches codegen — float-ness is the syntactic $fsh
+approximation; every operand/param/return hardcodes i64), and the while-hoist erases
+loop-carried float-ness (`$loop$` helper params blanket-recorded "Dyn", parse.ax:2671)
+— so a confined lowering change (Scope A) removes only 1 of 2 mallocs per MAC
+(~15–20× C, misses the pin). **The owner signed SCOPE B, TYPECK-FED**: probe first
+whether typeck can STRENGTHEN the hoisted helper's recorded param types (the checker
+as source of truth — the E2/E3 pattern; the j8g4 row-specialization precedent),
+falling back to the lane's parse-tier float-shape inference if the probe fails; then
+the double ABI on `$loop$` params only + the `emit_ll_d` double channel + edge boxing
+(~350–450 lines, costed on artex-mk35 with the full boxing-edge map, tier-parity pins
+— fval stays runtime-strtod, no fptrunc, f32-is-storage-only — and the four baseline
+probes the integration gate must reproduce: mm 0.66s/exit 237 → target ~0.05s).
+Scope B executes as a MAIN gate-holder slice (the ABI change wants the rebuild loop;
+the worktree lesson). The `*_bits` helpers stay dead.
+
 ## Execution ledger
 
 - G1 (rt.o cache): —
