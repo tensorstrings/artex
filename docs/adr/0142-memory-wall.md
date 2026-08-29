@@ -117,6 +117,35 @@ path) and STOPPED on three verified shape divergences instead of improvising:
   keys over ftable inserts); `join_nl` appends `\n` per element and global names are
   stable under the temp-fd scheme (discovery order preserved).
 
+## Amendment 2 (2026-08-29, M1's measurement — THE COST MODEL IS FALSIFIED; F3-as-specified REJECTED)
+
+The M1 gate-holder built the specified mechanism exactly (declare-instead-of-define on
+the merged ftable + the pre-clang export-set fallback, which worked verbatim — pin 3
+PASS), measured it under the gate, and DISQUALIFIED it:
+1. **Memory no-op.** The twin declared 1607 compiler fns and cut emitted IR ~19MB →
+   546KB; peak was UNCHANGED (23,623,808 KB twin vs 23,622,244 KB full — noise).
+   Front-check (lex+parse+typeck+grade) on ad_tests is only **3.7GB**. The ~20GB wall
+   is the FRONT HALF of `compile_ll` — **parse + elaborate + ccu_prepass + dfe_live
+   over the merged ~2672-fn unit** — which both paths pay identically. The recorded
+   "emit ~19GB @ ~2.3KB/IR-byte" (artex-1fn5, the 0139-V1 rider) conflated
+   everything-after-the-front-check-fork with emit; emit strings are ~0.5GB. This
+   premise underlies F2's headline too — **F2's memory claims are equally falsified**
+   (streaming targets a ~0.5GB term). The critique fold verified the ARITHMETIC as
+   internally consistent but could not measure (gate busy) — the arithmetic was
+   consistent with a wrong attribution.
+2. **Unsound under lost provenance.** `unit_of_file` flat-concatenates; "names in
+   both → declare" relocated `std::str::is_digit(Str)` onto the lexer's
+   `is_digit(i64)` export — std_str_tests red. Declare-by-name is not provenance-safe
+   when a test/std fn shadows a compiler export.
+Reverted to clean HEAD (fixpoint re-verified; std_str 18/18). Also recorded: a
+`unified_tests` failure observed on BOTH paths, suspected pre-existing — verify on
+clean HEAD at the next gate. **The real F3 shape (design-level, not M1's seams): keep
+compiler deps OUT of the twin's front end entirely** — parse only test-own fns (+ type
+decls), declare compiler CALLS against interp.o — which attacks the actual
+parse/elaborate wall and needs a provenance story. M2(a–c) PARKS pending re-measurement.
+M1's fallback machinery (the export-set intersection + the loud pre-clang note) is
+proven and re-creatable from the bead's notes.
+
 ## Execution ledger
 
 - M2(d) (checker-fork, worktree lane): `a7c8abb` (worktree) — integrates with the next
