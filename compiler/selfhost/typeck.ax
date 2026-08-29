@@ -998,6 +998,26 @@ fn dim_binds_view(subst: Dyn) -> Dyn {
     dbv_go(keys(subst), 0, subst, out)
     out
 }
+// ADR-0141 E3: the subst augmented with each "@dim:<nat>" term reflected back as a nat-name
+// TyEnum ATOM (`@dim:I` = "2" -> also `I` -> TyEnum("2")). An APPLIED return over a nat-header
+// struct (`mk[I,O](..) -> Dense[I,O]`) binds its I/O in the @dim: EVIDENCE channel (Array
+// params, dim_bind), not as bare tp atoms — so ty_of_name_b, which substitutes tp-name keys,
+// could not resolve the header dims and sent the return to Dense[Dyn,Dyn]. This reflection
+// lets a literal-static return substitute to Dense[2,2], which the callee's struct_ev_mirror
+// then rides (the c1b cure). Additive: tp bindings and reserved "@" keys are untouched, and a
+// subst with no @dim: key (every non-dim-generic call) copies to itself — byte-identical.
+fn dim_atoms_go(ks: Dyn, i: i64, subst: Dyn, out: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 5) == "@dim:" { insert(out, substr(k, 5, len(k) - 5), TyEnum(get(subst, k))) } else { 0 }
+        dim_atoms_go(ks, i + 1, subst, out)
+    } else { 0 }
+}
+fn subst_dim_atoms(subst: Dyn) -> Dyn {
+    let out = dict_copy(subst)
+    dim_atoms_go(keys(subst), 0, subst, out)
+    out
+}
 // the callee nats still UNBOUND (their appearance in a grounded axis leaves it unresolved).
 fn nats_unbound(nats: Dyn, binds: Dyn) -> Dyn {
     let out = dict()
@@ -1064,6 +1084,36 @@ fn dim_bind(subst: Dyn, pn: Str, at: Ty, argi: i64, tenv: Dyn, ftable: Dyn, tps:
     }
 }
 
+// ─── the struct evidence mirror (ADR-0141 E3) ─────────────────────────────────────────────
+// A struct-typed argument at a nat-param-struct param binds the struct's header NATS as
+// TyEnum atoms through tyx_bind (the ctor-inference direction — `s: QState[A]` meeting a
+// `QState[2]` instance binds `A -> TyEnum("2")`; a symbolic `s: Dense[I,O]` meeting the
+// caller's own `Dense[I,O]` binds `I -> TyEnum("I")`). E1 taught nat_dimvars to SEE such
+// header nats, so the fn's natset now names them and the N3 gate demands their @dim: evidence
+// — but tyx_bind never wrote that channel, so every inferable case REFUSED (roq9/c1b). This
+// mirror closes the gap: reflect each nat's bound atom into "@dim:<nat>" (a literal atom is a
+// constant word; a caller-nat atom threads the caller's evidence param, exactly the Array
+// path's term-passing). NO layout change — the words are computed from TYPES at the call
+// site. Only-if-absent: an Array sibling (dim_bind) stays the authoritative source (the E1
+// "one evidence source suffices" posture — mixed carriers byte-identical). The Dyn hole binds
+// no atom (tyx_bind_app's TyAny arm), so its nat stays unmirrored and the E1 refusal stands.
+// Runs at the walk's base case over EVERY inferred subst; a unit with no nat-header struct
+// binds no such atom, so the mirror is the identity (the fixpoint anchor).
+fn struct_ev_mirror(subst: Dyn, ks: Dyn, i: i64) -> Dyn {
+    if has(subst, "@bad") { subst }
+    else if i < len(ks) {
+        let nm = get(ks, i)
+        let key = concat("@dim:", nm)
+        let s2 = if has(subst, key) { subst }
+            else if has(subst, nm) {
+                match get(subst, nm) {
+                    TyEnum(t) => insert(subst, key, t),   // the bound nat atom -> a dim term
+                    _ => subst,
+                }
+            } else { subst }
+        struct_ev_mirror(s2, ks, i + 1)
+    } else { subst }
+}
 // walk the args: a type-param param binds/constrains the type-param (bind_tp); an Array
 // param with a symbolic/generic shape rides the dim channel; any other param's arg must
 // reconcile with its declared type. A reserved "@bad" key in the returned map marks an
@@ -1084,7 +1134,7 @@ fn infer_args(args: Dyn, ptypes: Dyn, tps: Dyn, nats: Dyn, i: i64, tenv: Dyn, ft
             else if ty_brk_at(pn, 0) < len(pn) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, tyx_bind(subst, pn, at, "argument ${int_to_str(i + 1)}", tps, ftable)) }
             else if ty_compat(at, ty_of_name(pn, ftable)) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, subst) } else { insert(subst, "@bad", at) }
         } else { insert(subst, "@bad", at) }
-    } else { subst }
+    } else { struct_ev_mirror(subst, keys(nats), 0) }
 }
 
 // bind a type-param to a CONCRETE arg type; conflict with a prior binding flags "@bad". A
@@ -1227,7 +1277,7 @@ fn ret_ty(rn: Str, tps: Dyn, nats: Dyn, subst: Dyn, ftable: Dyn) -> Ty {
     // an APPLIED return (ADR-0130 a2): substitute the inferred bindings into the text — the
     // subst IS a binds dict on its tp keys (reserved "@" keys never look like type texts);
     // an unbound tp inside resolves TyAny (the un-inferred posture).
-    else if ty_brk_at(rn, 0) < len(rn) { ty_of_name_b(rn, subst, ftable) }
+    else if ty_brk_at(rn, 0) < len(rn) { ty_of_name_b(rn, subst_dim_atoms(subst), ftable) }
     else { ty_of_name(rn, ftable) }
 }
 
@@ -1521,9 +1571,19 @@ fn bind_subs_any(subs: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
 
 // ─── whole-program checking ─────────────────────────────────────────────────────
 
+// each fn nat as a self-atom binding (`I` -> TyEnum("I")) — the vocabulary that resolves a
+// nat-HEADER STRUCT param's type to carry its dims (ADR-0141 E3; see param_tenv).
+fn nat_atoms(ks: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(ks) { let u = insert(out, get(ks, i), TyEnum(get(ks, i)))  nat_atoms(ks, i + 1, out) } else { out }
+}
 // bind a function's parameters (record slot 0) to their declared types (slot 4) in a fresh env.
-fn param_tenv(names: Dyn, ptypes: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Dyn {
-    if i < len(names) { param_tenv(names, ptypes, i + 1, insert(env, get(names, i), ty_of_name(get(ptypes, i), ftable)), ftable) }
+// The `natb` binding (ADR-0141 E3) resolves a nat-header struct param (`d: Dense[I,O]`) to
+// TyApp("Dense",[TyEnum("I"),TyEnum("O")]) — the header nats ride as atoms so a downstream
+// call `rows(d)` (tyx_bind) and a field projection `d.w` (arr_name_subst) recover the caller's
+// own nat as evidence (the symbolic arm — the same term-passing the Array param path does).
+// natb EMPTY (every non-nat-generic fn) is exactly ty_of_name — byte-identical (the a1 posture).
+fn param_tenv(names: Dyn, ptypes: Dyn, i: i64, env: Dyn, natb: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(names) { param_tenv(names, ptypes, i + 1, insert(env, get(names, i), ty_of_name_b(get(ptypes, i), natb, ftable)), natb, ftable) }
     else { env }
 }
 
@@ -1534,10 +1594,11 @@ fn nat_tenv(ks: Dyn, i: i64, tenv: Dyn) -> i64 {
     if i < len(ks) { let u = insert(tenv, get(ks, i), TyInt)  nat_tenv(ks, i + 1, tenv) } else { 0 }
 }
 fn def_tenv(fdef: Dyn, ftable: Dyn) -> Dyn {
-    let tenv = param_tenv(get(fdef, 0), get(fdef, 4), 0, dict(), ftable)
-    let u = insert(tenv, "@hyps", get(fdef, 2))
     let tps = get(fdef, 7)
     let nats = if len(tps) > 0 { nat_set(get(fdef, 4), get(fdef, 5), tps, ftable) } else { dict() }
+    let natb = if len(keys(nats)) > 0 { nat_atoms(keys(nats), 0, dict()) } else { dict() }
+    let tenv = param_tenv(get(fdef, 0), get(fdef, 4), 0, dict(), natb, ftable)
+    let u = insert(tenv, "@hyps", get(fdef, 2))
     let n = nat_tenv(keys(nats), 0, tenv)
     // the fn's nat SET rides "@nats" — the terms-only guard of the coercion/birth dims
     // (ADR-0129 N4: a runtime-value dim would be an existential by the back door).
