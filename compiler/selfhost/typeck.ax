@@ -42,7 +42,7 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_dt, ae_span, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use ast::{ae_dt, ae_span, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_tail_resume, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{elaborate_spec, dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_order, nat_set, parse, parse_defs, read, skip_to_brace, skip_type, type_name_at, type_params_at}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
@@ -377,7 +377,9 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         AMatch(scrut, arms) => tc_match(scrut, arms, tenv, ftable),
         AField(base, fld) => tc_field(tc(base, tenv, ftable), fld, ftable),
         // `with H { body }` has the type of its body; an effect op call types as TyAny (dynamic).
-        AWith(h, body) => tc(body, tenv, ftable),
+        // The fold answer-type gate (ADR-0137 X6; artex-kohc): a carrier-valued region under a
+        // non-tail resume-arith clause refuses HERE — resume's dynamic value is the region's.
+        AWith(h, body) => { let bt = tc(body, tenv, ftable)  if len(with_fold_op(h, bt, ftable)) > 0 { TyErr } else { bt } },
         // a lambda is typed leniently as TyAny (host bm2: a function value at the dynamic pole);
         // its body is still checked, with the parameters bound at TyAny.
         ALam(params, body) => tc_lam(params, body, tenv, ftable),
@@ -436,6 +438,77 @@ fn ct_go(binders: Dyn, pts: Dyn, i: i64, env: Dyn, ftable: Dyn) -> Dyn {
         let t = get(pts, i)
         ct_go(binders, pts, i + 1, insert(env, get(binders, i), if len(t) == 0 { TyAny } else { ty_of_name(t, ftable) }), ftable)
     } else { env }
+}
+
+// ─── the fold answer-type gate (ADR-0137 X6 follow-on; artex-kohc) ───────────────────────
+// The X6 doctrine made the fold-coercion hazard die NAMED at runtime (first carrier use —
+// eval.ax's field-read/call-of-non-closure deaths). This is its check-time twin: a `with H { .. }`
+// installed over a CARRIER-valued region (a struct — the AD carriers' TDual/VRev class) whose
+// handler has a non-tail clause doing arithmetic on `resume(..)`'s result refuses HERE, at the
+// INSTALL, because only the install sees both facts at once. resume's STATIC type is the op's
+// declared ret, but its DYNAMIC value for a fold clause is the REGION's value (the continuation's
+// answer) — the region-value type is `tc(body)`, unknowable at the standalone handler decl but
+// plain at the with-site. Arithmetic on a struct-valued resume is always the wr0n Dyn coercion
+// (a carrier has no `+`), so the refusal is sound; a NUMERIC region (the FoldRev/EflLet class —
+// int/float folds) is left UNTOUCHED by the carrier gate below.
+//
+// `resume_arith`: does clause body `e` do arithmetic (+ - * / %) on a resume result — a direct
+// `resume(..)` operand, or a var let-aliased to one (the EflLet `let v = resume(..)  v + k`
+// spelling)? The tail-vs-nontail split is is_tail_resume's; this predicate is the arithmetic axis.
+fn resume_arith(e: AE) -> Bool { ra_go(e, dict()) }
+fn ra_is_resume(e: AE, al: Dyn) -> Bool {
+    match e {
+        ACall(f, args, sp) => streq(f, "resume") == 1,
+        AVar(x, sp) => has(al, x),
+        _ => false,
+    }
+}
+fn ra_arith(a: AE, b: AE, al: Dyn) -> Bool {
+    if ra_is_resume(a, al) { true } else if ra_is_resume(b, al) { true } else if ra_go(a, al) { true } else { ra_go(b, al) }
+}
+fn ra_go(e: AE, al: Dyn) -> Bool {
+    match e {
+        AAdd(a, b) => ra_arith(a, b, al),
+        ASub(a, b) => ra_arith(a, b, al),
+        AMul(a, b) => ra_arith(a, b, al),
+        ADiv(a, b) => ra_arith(a, b, al),
+        AMod(a, b) => ra_arith(a, b, al),
+        ALet(x, v, b) => if ra_is_resume(v, al) { ra_go(b, insert(dict_copy(al), x, 1)) } else if ra_go(v, al) { true } else { ra_go(b, al) },
+        AIf(c, t, el) => if ra_go(c, al) { true } else if ra_go(t, al) { true } else { ra_go(el, al) },
+        _ => false,
+    }
+}
+// is `t` a struct/carrier type (a nominal with an `@s:` record — plain `Point`, or an
+// instantiated `TDual[M,N]`)? plain enums, ints, floats, arrays, Dyn are NOT carriers here.
+fn is_carrier_ty(t: Ty, ftable: Dyn) -> Bool {
+    match t {
+        TyEnum(s) => has(ftable, concat("@s:", s)),
+        TyApp(h, ar) => has(ftable, concat("@s:", h)),
+        TyAny => false, TyInt => false, TyStr => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false,
+    }
+}
+// the with-site scan: over region-value type `bt`, return the FIRST non-tail resume-arith clause
+// op of handler `h` (naming it for the diagnostic), or "" — the gate fires only for carrier `bt`.
+fn with_fold_op(h: Str, bt: Ty, ftable: Dyn) -> Str {
+    if is_carrier_ty(bt, ftable) { wfo_scan(h, keys(ftable), 0, ftable) } else { "" }
+}
+fn wfo_scan(h: Str, ks: Dyn, i: i64, ftable: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let pre = concat("@h:", concat(h, ":"))
+        let pl = len(pre)
+        if len(k) > pl && substr(k, 0, pl) == pre {
+            let cl = get(ftable, k)
+            if !is_tail_resume(get(cl, 1)) && resume_arith(get(cl, 1)) { substr(k, pl, len(k) - pl) } else { wfo_scan(h, ks, i + 1, ftable) }
+        } else { wfo_scan(h, ks, i + 1, ftable) }
+    } else { "" }
+}
+// the positioned diagnostic (the tc + tc_diag twins share it) — names the handler, the offending
+// clause op, and the region-value carrier type; positioned at the region body (the install).
+fn with_fold_reason(h: Str, body: AE, bt: Ty, ftable: Dyn) -> Str {
+    let op = with_fold_op(h, bt, ftable)
+    if len(op) > 0 { pos_at(ae_span(body), "handler `${h}` is installed over a `${ty_name(bt)}`-valued region, but its non-tail clause `${op}` does arithmetic on `resume(..)` — for a fold clause resume's value IS the region's value (this carrier), so the arithmetic coerces the carrier (ADR-0137 X6; artex-kohc). Keep the fold value-preserving, or make the clause tail-resumptive.") }
+    else { "" }
 }
 
 // `base.field`: if base is a known struct, yield the field's declared type; anything else is
@@ -2253,7 +2326,7 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
             ACtor(tag, args, sp) => ctor_diag(tag, args, sp, tenv, ftable),
             AMatch(scrut, arms) => { let d = tc_diag(scrut, tenv, ftable)  if len(d) > 0 { d } else { "ill-typed match" } },
             AField(base, fld) => field_diag(base, fld, tenv, ftable),
-            AWith(h, body) => tc_diag(body, tenv, ftable),
+            AWith(h, body) => { let r = with_fold_reason(h, body, tc(body, tenv, ftable), ftable)  if len(r) > 0 { r } else { tc_diag(body, tenv, ftable) } },
             ALam(params, body) => "type error in lambda",
             ATry(body, meta, hbody) => { let d = tc_diag(body, tenv, ftable)  if len(d) > 0 { d } else { "type error in try" } },
             AWithCap(c, h, body) => tc_diag(body, tenv, ftable),
