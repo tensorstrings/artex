@@ -204,3 +204,38 @@ single-outcome, deterministic-by-seed, top-level — and hands the branching for
    (in-place `insert`). On a struct with immutable f32 buffers, where does the mutated seed live — a
    `var` field, a re-birthed QState, or a caller-owned i64 cell (the S4 handler-state answer)? Name it
    before S5.3.
+
+## CRITIQUE FOLD (probe critic, at 0441a00 — probes /tmp/s5-critic/; supersedes F1/F4 where they conflict)
+
+**F1 REOPENED — the recommendation inverts.** The author's nat-probes only ran `ax
+check`; the critic EXECUTED them and the picture flipped: the struct carrier
+(recommendation b) is broken at BOTH ends — field reads of Vec fields degrade to Dyn
+(s.re → a bare-A kernel: AX0005; and `let re: Vec[f32,A] = s.re` is a PARSE error —
+no rescue spelling), and a struct nat-param that CHECKS clean materializes GARBAGE
+runtime evidence (A = 51713282044648 where 2; segfault/hang — beaded artex-roq9,
+the X3/vti6 fence hole: check-inference succeeds via the struct type, runtime
+evidence never exists, codegen fabricates instead of refusing). MEANWHILE
+interleaved (a) is RESCUED: a sibling bare-A witness param (`fn k[A](src:
+Vec[f32,2*A], wit: Vec[f32,A], ..)`) checks ok AND runs with correct A. The struct
+was the poison, not the interleaving. THE HONEST v1 OPTIONS: explicit-i64 arity
+(p2's path — what actually ran) or witness/bare-Vec params for compile-time-constant
+sizes; and the deeper honesty followed to its conclusion: at REAL runtime scale
+(A = 2^n from runtime n) neither shape ties the type-level A to the buffer — the
+check-time arity discipline never guards the amplitude buffers; explicit-i64 +
+runtime checks are the truthful v1 spine, with artex-roq9's fix (the refusal floor)
+as the fence repair.
+
+**F4 corrected**: seed-as-struct-field is impossible (no in-place field mutation —
+AX0018); the S4 caller-owned mutable cell or re-birth-per-draw are the real options
+(the cell is the house pattern). The LCG anchor exact; p0 f64-accumulation sound.
+
+**Confirmed and strengthened**: the Bell sequence (H then CNOT, 2-qubit strided
+kernel) native, zero ax_eff, birth-licensed across the gate chain; parity deviation
+MEASURED 1.2e-8 (the ~1e-6 twin tolerance comfortable, no bit-parity as stated);
+n=20 measured 0.8s/476MB, recursion genuinely TCO'd at 2M depth; NEW-1: the kernel
+path pays ZERO bounds-guard cost (raw load/store — and therefore ZERO safety: an
+arity bug is a silent segfault; with roq9's garbage-evidence hole this is the
+cross-cut risk — the refusal floor is the backstop). Tier twins DON'T map for S5
+(the vec floor is native-only — the reference is CROSS-BACKEND parity vs the S4
+dict-interp path, stated for the ADR). The fresh-buffer 2A-copies-per-gate cost
+holds sub-millisecond at teaching scale.
