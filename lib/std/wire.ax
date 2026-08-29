@@ -1,0 +1,160 @@
+// std/wire — length-prefixed binary serialization of the tagged value model
+// (ADR-0143, C2 lane P2 = artex-hzdq). PURE ARTEX — no C serializer (ADR-0068 doctrine).
+//
+// WIRE LAYOUT (little-endian, native x86-64 word order):
+//   frame  := [u32 payload_len] [value]           -- the streamable frame; a reader pulls
+//                                                     exactly payload_len bytes then decodes
+//   value  := [u8 tag] [payload]
+//     tag 1  INT   := [i64]           -- the fixnum, untagged, 8 bytes LE (63-bit range)
+//     tag 2  FLOAT := [i64]           -- the boxed-f64 RAW BITS, 8 bytes LE (lossless)
+//     tag 3  STR   := [u32 len] [len bytes]
+//     tag 4  LIST  := [u32 count] [value x count]
+//     tag 5  DICT  := [u32 count] ([value(str key)] [value] x count)   -- keys sorted (keys())
+//
+// FLOAT WIDTH DECISION: f64, 8 bytes, the raw IEEE-754 bit pattern. The tagged value model's
+// scalar floats are BOXED f64 cells { i64 tag=6 @0, double @8 } (llvm.ax ll_box_ret /
+// ax_boxf/ax_unboxf; the interpreter's floats moved onto these boxed cells at artex-ttr8).
+// f32 storage exists only inside mat/vec buffers (store_f32), not in the scalar value a
+// program serializes. Writing the raw 8-byte f64 bits (load64(v, 8)) and reconstructing the
+// box from them is exact — no decimal round-trip, no lossy narrowing. f32 would truncate
+// every scalar double; f64 is the lossless choice, so f64 it is.
+//
+// The tag byte and every length is read back as a clean tagged fixnum (load8 tags the byte),
+// so all wire arithmetic is ordinary fixnum math — there is no surface `&`/`>>`, and none is
+// needed. Multi-byte words (INT/FLOAT payloads) never touch per-byte arithmetic: store64 lays
+// the raw i64 into scratch and load8 lifts its 8 bytes; decode reverses with memcopy+load64.
+
+// ── byte emit (into a growable byte-list; push is amortized O(1), so encode is O(n)) ──
+fn wire_u32(out: Dyn, n: i64) -> Dyn {
+    push(push(push(push(out, n % 256), (n / 256) % 256), (n / 65536) % 256), (n / 16777216) % 256)
+}
+// 8 LE bytes of a RAW i64 word — store64 into scratch, load8 lifts each byte tagged.
+fn wire_word(out: Dyn, raw: i64) -> Dyn {
+    let sc = mem_alloc(8)
+    store64(sc, 0, raw)
+    push(push(push(push(push(push(push(push(out,
+        load8(sc, 0)), load8(sc, 1)), load8(sc, 2)), load8(sc, 3)),
+        load8(sc, 4)), load8(sc, 5)), load8(sc, 6)), load8(sc, 7))
+}
+fn wire_str_bytes(out: Dyn, s: Str, i: i64, n: i64) -> Dyn {
+    if i < n { wire_str_bytes(push(out, load8(load64(s, 16), i)), s, i + 1, n) } else { out }
+}
+fn wire_enc_list(out: Dyn, xs: Dyn, i: i64, n: i64) -> Dyn {
+    if i < n { wire_enc_list(wire_enc(out, get(xs, i)), xs, i + 1, n) } else { out }
+}
+fn wire_enc_dict(out: Dyn, d: Dyn, ks: Dyn, i: i64, n: i64) -> Dyn {
+    if i < n {
+        let k = get(ks, i)
+        wire_enc_dict(wire_enc(wire_enc(out, k), get(d, k)), d, ks, i + 1, n)
+    } else { out }
+}
+// encode value `v` onto byte-list `out`, recursively. Dispatch: fixnum -> INT; else the cell
+// tag word (Str=1, List=2, Dict=3, Flt=6). Anything else REFUSES named (never a silent drop).
+fn wire_enc(out: Dyn, v: Dyn) -> Dyn {
+    if isfix(v) { wire_word(push(out, 1), untag(v)) }
+    else {
+        let tg = tag(load64(v, 0))
+        if tg == 6 { wire_word(push(out, 2), load64(v, 8)) }              // FLOAT: raw f64 bits
+        else if tg == 1 { let n = len(v)  wire_str_bytes(wire_u32(push(out, 3), n), v, 0, n) }
+        else if tg == 2 { let n = len(v)  wire_enc_list(wire_u32(push(out, 4), n), v, 0, n) }
+        else if tg == 3 { let ks = keys(v)  let n = len(ks)  wire_enc_dict(wire_u32(push(out, 5), n), v, ks, 0, n) }
+        else { print("std/wire: REFUSE — cannot encode an unknown cell tag")  sys_exit(72)  out }
+    }
+}
+
+// ── frame materialization (byte-list -> a Str carrying [u32 len][payload]) ──
+fn wire_fill(bl: Dyn, buf: i64, i: i64, n: i64) -> i64 {
+    if i < n { store8(buf, 4 + i, get(bl, i))  wire_fill(bl, buf, i + 1, n) } else { 0 }
+}
+/// encode `v` to a framed Str: [u32 payload_len][payload]. The Str's bytes are the wire frame.
+pub fn wire_frame(v: Dyn) -> Str {
+    let bl = wire_enc(list(), v)
+    let n = len(bl)
+    let cell = mem_alloc(24)                       // a Str cell: tag=1@0, len@8, buf@16
+    store64(cell, 0, untag(1))
+    store64(cell, 8, untag(4 + n))
+    let buf = mem_alloc(4 + n)
+    store64(cell, 16, buf)
+    store8(buf, 0, n % 256)
+    store8(buf, 1, (n / 256) % 256)
+    store8(buf, 2, (n / 65536) % 256)
+    store8(buf, 3, (n / 16777216) % 256)
+    let f = wire_fill(bl, buf, 0, n)
+    cell
+}
+
+// ── byte read (from a Str via an index cursor) ──
+fn wire_rb(s: Str, i: i64) -> i64 { load8(load64(s, 16), i) }
+fn wire_ru32(s: Str, i: i64) -> i64 {
+    wire_rb(s, i) + wire_rb(s, i + 1) * 256 + wire_rb(s, i + 2) * 65536 + wire_rb(s, i + 3) * 16777216
+}
+// the RAW i64 word at byte offset `off` of Str `s` (memcopy 8 bytes into scratch, load64).
+fn wire_word_at(s: Str, off: i64) -> i64 {
+    let sc = mem_alloc(8)
+    let c = memcopy(sc, 0, load64(s, 16), off, 8)
+    load64(sc, 0)
+}
+// decode one value from Str `s` at cursor `cur`; returns [value, next_cursor].
+fn wire_dec_list(s: Str, cur: i64, n: i64, acc: Dyn) -> Dyn {
+    if n == 0 { push(push(list(), acc), cur) }
+    else { let r = wire_dec(s, cur)  wire_dec_list(s, get(r, 1), n - 1, push(acc, get(r, 0))) }
+}
+fn wire_dec_dict(s: Str, cur: i64, n: i64, acc: Dyn) -> Dyn {
+    if n == 0 { push(push(list(), acc), cur) }
+    else {
+        let rk = wire_dec(s, cur)
+        let rv = wire_dec(s, get(rk, 1))
+        insert(acc, get(rk, 0), get(rv, 0))
+        wire_dec_dict(s, get(rv, 1), n - 1, acc)
+    }
+}
+fn wire_dec(s: Str, cur: i64) -> Dyn {
+    let t = wire_rb(s, cur)
+    if t == 1 { push(push(list(), tag(wire_word_at(s, cur + 1))), cur + 9) }          // INT
+    else if t == 2 {                                                                  // FLOAT
+        let cell = mem_alloc(16)
+        store64(cell, 0, untag(6))
+        store64(cell, 8, wire_word_at(s, cur + 1))
+        push(push(list(), cell), cur + 9)
+    }
+    else if t == 3 { let n = wire_ru32(s, cur + 1)  push(push(list(), substr(s, cur + 5, n)), cur + 5 + n) }   // STR
+    else if t == 4 { let n = wire_ru32(s, cur + 1)  wire_dec_list(s, cur + 5, n, list()) }                     // LIST
+    else if t == 5 { let n = wire_ru32(s, cur + 1)  wire_dec_dict(s, cur + 5, n, dict()) }                     // DICT
+    else { print("std/wire: REFUSE — unknown wire tag on decode")  sys_exit(73)  push(push(list(), 0), cur + 1) }
+}
+
+/// decode a value from a framed Str (as produced by wire_frame). Ignores the length prefix
+/// (the whole Str is the frame); returns the value.
+pub fn wire_unframe(frame: Str) -> Dyn {
+    get(wire_dec(frame, 4), 0)
+}
+
+// ── fd IO: encode via sys_fwrite; decode via the STREAMING read_n loop (rt.ax:1014 —
+//    read_file is fsize-gated and reads 0 from a pipe, so pipe IO MUST stream) ──
+/// write value `v` as a framed wire message to raw fd `fd`. Returns the tagged byte count.
+pub fn wire_write(fd: i64, v: Dyn) -> i64 {
+    let frame = wire_frame(v)
+    sys_fwrite(fd, load64(frame, 16), len(frame))
+}
+/// read one framed wire value from raw fd `fd`, STREAMING (read_n loops on short reads —
+/// pipe-safe). Returns [ok, value]: ok=1 with the value, or ok=0 on EOF / a truncated frame
+/// (e.g. a writer that crashed mid-message) — the caller distinguishes a good result from a
+/// lost child without ever seeing a silent zero.
+pub fn wire_read(fd: i64) -> Dyn {
+    let hdr = read_n(fd, 4)
+    if len(hdr) < 4 { push(push(list(), 0), 0) }
+    else {
+        let plen = wire_ru32(hdr, 0)
+        let payload = read_n(fd, plen)
+        if len(payload) < plen { push(push(list(), 0), 0) }
+        else {
+            let sc = mem_alloc(24)                 // re-frame payload as a Str whose decode starts at 4:
+            store64(sc, 0, untag(1))               // wrap [4 pad][payload] so wire_dec(_, 4) walks it
+            store64(sc, 8, untag(4 + plen))
+            let buf = mem_alloc(4 + plen)
+            store64(sc, 16, buf)
+            let c = memcopy(buf, 4, load64(payload, 16), 0, plen)
+            push(push(list(), 1), wire_unframe(sc))
+        }
+    }
+}

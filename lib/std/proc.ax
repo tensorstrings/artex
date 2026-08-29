@@ -1,0 +1,121 @@
+// std/proc — supervised multiprocessing (ADR-0143, C2 lane P1 = artex-iydt).
+//
+// The supervision SEAM: fork a child process, wait for it with an HONEST status
+// decode (a crash is reported crashed, never mapped to exit 0), kill a stuck child,
+// and wait-with-timeout so a hung child cannot wedge the parent. This retires every
+// blind spot of the `system(...)`/`& wait` shell seam the ADR-0143 critique fold names
+// (crash->exit 0 because WEXITSTATUS masks signals; hang->parent wedges forever;
+// `& wait`->always 0; exit codes truncate mod 256).
+//
+// PURE ARTEX over the L8 dlsym seam (ADR-0100/0136, the call_sgemm/call3 template):
+// posix `fork`/`waitpid`/`kill`/`poll` enter by `dlopen("libc.so.6")` + `dlsym` + `call3`,
+// exactly as `call_sgemm` enters cblas — NO new native-floor intrinsic. The waitpid
+// status is read back through a caller-owned `mem_alloc` buffer (the ADR-0135 buffer
+// floor) and decoded here, in-language.
+//
+// spawn-vs-posix_spawn (the recorded decision): FORK, not posix_spawn. posix_spawn is 6
+// args with a pointer OUT-param for the pid and needs the opaque posix_spawn_file_actions_t
+// API for any fd wiring — a shape the single-i64-return call3/L8 template cannot express
+// without extra machinery. fork() is 0-args -> pid and composes with this runtime's
+// per-process-heap model (ADR-0143 F8: "each process owns its whole heap"): a forked worker
+// runs the same program's Artex on its own copy-on-write heap, which IS the supervision
+// target. exec (launching a *different* binary) is orthogonal and deferred — no P1 pin needs
+// it (a forked worker + `proc_run` over the wire format covers the fan-out/pipeline story).
+//
+// The tier story is native by construction: dlopen/dlsym/call3 are AOT intrinsics
+// (is_mem_intrinsic, llvm.ax); a supervised program compiles and runs native, no interp
+// degrade. RAW/tagged discipline: fork/waitpid/kill return RAW i64 (call3 does not tag), so
+// a pid is a raw handle tested with `is_null` (raw == 0 => the child branch) and threaded
+// raw back into waitpid/kill; the decoded status crosses back as ordinary tagged fixnums.
+
+// waitpid status decode — the ONE honest place. `sbuf` is a raw >=2-byte buffer holding the
+// kernel wstatus int (little-endian): byte 0 = the low byte (WIFEXITED/WIFSIGNALED bits),
+// byte 1 = the exit code. termsig = low & 0x7f (we use `% 128`, there is no surface `&`):
+//   termsig == 0        -> WIFEXITED,   code = byte 1
+//   low == 0x7f (127)   -> WIFSTOPPED / an unknown shape -> REFUSE, die NAMED (never a silent 0)
+//   otherwise           -> WIFSIGNALED, signal = termsig  (a crashed child, reported crashed)
+// Returns a dict { "kind": "exited"|"signaled", "code": Int, "signal": Int }.
+fn proc_decode(sbuf: i64) -> Dyn {
+    let low = load8(sbuf, 0)
+    let code = load8(sbuf, 1)
+    let termsig = low % 128
+    if termsig == 0 {
+        let d = dict()
+        insert(d, "kind", "exited")
+        insert(d, "code", code)
+        insert(d, "signal", 0)
+        d
+    } else {
+        if low == 127 {
+            print("std/proc: REFUSE — unknown or stopped child wait status (not WIFEXITED/WIFSIGNALED)")
+            sys_exit(70)
+            dict()
+        } else {
+            let d = dict()
+            insert(d, "kind", "signaled")
+            insert(d, "code", 0 - 1)
+            insert(d, "signal", termsig)
+            d
+        }
+    }
+}
+
+/// open libc — the dlsym seam's shared object. dlopen caches, so re-opening is cheap;
+/// callers thread the handle to avoid re-resolving symbols.
+pub fn proc_libc() -> i64 {
+    let h = dlopen("libc.so.6")
+    if is_null(h) {
+        print("std/proc: REFUSE — dlopen(libc.so.6) failed")
+        sys_exit(71)
+        0
+    } else { h }
+}
+
+/// fork a child. Returns a RAW pid: 0 in the CHILD, the child's pid in the PARENT, negative
+/// on error. Branch with `is_null(pid)` for the child arm. Both arms return HERE — the child
+/// arm must do its work and then `sys_exit(code)`, never fall back into the parent's flow.
+pub fn proc_fork(libc: i64) -> i64 {
+    call3(dlsym(libc, "fork"), 0, 0, 0)
+}
+
+/// send signal `sig` to `pid` (raw pid). SIGKILL = 9, SIGTERM = 15, SIGSEGV = 11.
+pub fn proc_kill(libc: i64, pid: i64, sig: i64) -> i64 {
+    call3(dlsym(libc, "kill"), pid, untag(sig), 0)
+}
+
+/// BLOCKING wait for `pid`; returns the decoded status dict (see proc_decode).
+pub fn proc_wait(libc: i64, pid: i64) -> Dyn {
+    let sbuf = mem_alloc(16)
+    let w = call3(dlsym(libc, "waitpid"), pid, sbuf, untag(0))
+    proc_decode(sbuf)
+}
+
+// the timeout poll loop: WNOHANG-wait (opts = 1 => waitpid returns raw 0 while the child
+// still runs, so `is_null(w)` means "still running"); sleep ~100ms via poll(NULL, 0, 100)
+// between checks (no busy spin, no fd needed); on the last try SIGKILL then reap the zombie.
+fn proc_wt_go(libc: i64, pid: i64, sbuf: i64, tries: i64) -> Dyn {
+    let w = call3(dlsym(libc, "waitpid"), pid, sbuf, untag(1))
+    if is_null(w) {
+        if tries == 0 {
+            let k = call3(dlsym(libc, "kill"), pid, untag(9), 0)
+            let r = call3(dlsym(libc, "waitpid"), pid, sbuf, untag(0))
+            let d = proc_decode(sbuf)
+            insert(d, "timeout", 1)
+            d
+        } else {
+            let s = call3(dlsym(libc, "poll"), untag(0), untag(0), untag(100))
+            proc_wt_go(libc, pid, sbuf, tries - 1)
+        }
+    } else {
+        let d = proc_decode(sbuf)
+        insert(d, "timeout", 0)
+        d
+    }
+}
+
+/// wait for `pid` up to about `ms` milliseconds; if it is still running at the deadline,
+/// SIGKILL it and reap — so a hung child can never wedge the parent. Returns the decoded
+/// status dict with an extra "timeout" key (1 = we had to kill it, 0 = it finished on its own).
+pub fn proc_wait_timeout(libc: i64, pid: i64, ms: i64) -> Dyn {
+    proc_wt_go(libc, pid, mem_alloc(16), ms / 100)
+}

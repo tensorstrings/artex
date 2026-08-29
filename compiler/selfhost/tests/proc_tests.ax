@@ -1,0 +1,90 @@
+// selfhost/tests/proc_tests.ax — the supervised-multiprocessing seam (lib/std/proc) and the
+// length-prefixed binary wire format (lib/std/wire), ADR-0143 C2 lane (artex-iydt + artex-hzdq).
+//   scripts/ax test compiler/selfhost/tests/proc_tests.ax
+//
+// Selector imports (the std_str_tests native shape): dlopen/dlsym/call3/fork are AOT intrinsics,
+// so this unit compiles and runs NATIVE. The forked children each sys_exit / fault in their own
+// arm and NEVER return into the harness. To keep the child's exit-flush from duplicating the
+// harness's buffered PASS lines, the fork tests print NOTHING of their own before forking.
+
+use tests::prelude::{chk, chk_i, chk_s}
+use std::proc::{proc_libc, proc_fork, proc_wait, proc_wait_timeout}
+use std::wire::{wire_frame, wire_unframe}
+
+// ── wire: nested round-trip is byte-exact (artex-hzdq PIN1) ─────────────────────────────────
+// [42, -5, "hello world", {k:7, pi:3.14159265358979}, [1, -2]] — int/str/dict/float/nested-list.
+// encode -> decode -> re-encode; the two frames must be byte-identical (float lossless via raw
+// f64 bits), and the decoded scalars must match the originals.
+fn test_wire_nested_roundtrip_byte_exact() -> i64 {
+    let d = dict()
+    insert(d, "k", 7)
+    insert(d, "pi", 3.14159265358979)
+    let inner = push(push(list(), 1), 0 - 2)
+    let v = push(push(push(push(push(list(), 42), 0 - 5), "hello world"), d), inner)
+    let frame = wire_frame(v)
+    let back = wire_unframe(frame)
+    let frame2 = wire_frame(back)
+    chk("nested frame re-encodes byte-exact (float lossless)", frame == frame2)
+    + chk_i("int element round-trips", get(back, 0), 42)
+    + chk_i("negative int round-trips", get(back, 1), 0 - 5)
+    + chk_s("str element round-trips", get(back, 2), "hello world")
+    + chk_i("dict int value round-trips", get(get(back, 3), "k"), 7)
+    + chk_i("nested list element round-trips", get(get(back, 4), 1), 0 - 2)
+}
+
+// ── wire: a >255 payload and an >8-bit int both survive (artex-hzdq PIN2) ────────────────────
+// The retired exit-code data channel truncated mod 256; the wire carries a 400-byte string and a
+// 24-bit int intact.
+fn test_wire_big_payload_survives() -> i64 {
+    let big = str_repeat("0123456789", 40)     // 400 bytes, > 255
+    let bigint = 16777219                       // 0x1000003, far past an 8-bit code
+    let neg = 0 - 1234567
+    let v = push(push(push(list(), big), bigint), neg)
+    let back = wire_unframe(wire_frame(v))
+    chk_i("400-byte string length survives", len(get(back, 0)), 400)
+    + chk_s("400-byte string content survives byte-exact", get(back, 0), big)
+    + chk_i("a 24-bit int survives (no 8-bit truncation)", get(back, 1), bigint)
+    + chk_i("a large negative int survives", get(back, 2), neg)
+}
+fn str_repeat(s: Str, n: i64) -> Str { if n < 1 { "" } else { concat(s, str_repeat(s, n - 1)) } }
+
+// ── proc: a crash is REPORTED crashed, distinguishable from a clean exit (artex-iydt PIN1) ───
+// Fork a child that exits cleanly (code 7) and one that takes a real SIGSEGV (strlen(NULL) via
+// call3 — a deterministic fault; a null-store is elided by -O2). The parent decodes both honestly:
+// clean -> kind "exited" code 7; crash -> kind "signaled" signal 11 (SIGSEGV). The shell seam
+// masked the signal to exit 0 — here the two are distinguishable.
+fn test_crash_reported_crashed() -> i64 {
+    let libc = proc_libc()
+    let c = proc_fork(libc)
+    let clean = if is_null(c) { sys_exit(7)  dict() } else { proc_wait(libc, c) }
+    let g = proc_fork(libc)
+    let crash = if is_null(g) {
+        let x = call3(dlsym(libc, "strlen"), untag(0), 0, 0)   // real SIGSEGV before it returns
+        sys_exit(0)
+        dict()
+    } else { proc_wait(libc, g) }
+    chk_s("a clean child is reported exited", get(clean, "kind"), "exited")
+    + chk_i("...with its true exit code", get(clean, "code"), 7)
+    + chk_s("a crashing child is reported signaled (not exit 0)", get(crash, "kind"), "signaled")
+    + chk_i("...with the SIGSEGV signal number", get(crash, "signal"), 11)
+}
+
+// ── proc: a hung child is killed by an in-language timeout; the parent SURVIVES (PIN2) ───────
+// The child would hang ~100s in poll(); the parent waits 500ms, then SIGKILLs and reaps it. The
+// decoded status is signaled/9 (SIGKILL) with timeout=1, and control returns to the parent (the
+// chk after the wait runs at all == the parent survived; total wall < 1s, not 100s).
+fn test_timeout_kills_hung_child_parent_survives() -> i64 {
+    let libc = proc_libc()
+    let h = proc_fork(libc)
+    if is_null(h) {
+        let s = call3(dlsym(libc, "poll"), untag(0), untag(0), untag(100000))   // hang ~100s
+        sys_exit(0)
+        0
+    } else {
+        let st = proc_wait_timeout(libc, h, 500)
+        chk_i("the timeout fired (we had to kill it)", get(st, "timeout"), 1)
+        + chk_s("the killed child is reported signaled", get(st, "kind"), "signaled")
+        + chk_i("...with the SIGKILL signal number", get(st, "signal"), 9)
+        + chk("the parent survived the stuck child", true)
+    }
+}
