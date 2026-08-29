@@ -120,5 +120,25 @@ campaign builds on it.
   flip: the L2 lambda edge, typed params only. fn[N] stays AX0017; spz lifting
   type-erased (pre-E2, probed safe — the E4/v2 note). natdim 74/74, ad_tests 70/70;
   fixpoint twice, re-blessed.
-- E3 (struct @dim binding; vti6.2): —
-- Acceptance (the two customer pins): —
+- E3 (struct @dim binding; vti6.2): 1574b4a — three type-level seams in typeck.ax, no
+  layout change: (1) struct_ev_mirror at infer_args' base case reflects tyx_bind's
+  TyEnum nat atoms into the @dim: channel (only-if-absent — an Array sibling stays
+  authoritative; one mirror flips BOTH nat_missing's refusal and ev_args' emission);
+  (2) subst_dim_atoms in ret_ty's applied arm — literal-static generic-ctor returns
+  substitute (mk→Dense[2,2]), THE C1B CURE; (3) nat-aware param_tenv/def_tenv under a
+  self-atom natb — a nat-header struct param carries its header nats as atoms, so the
+  SYMBOLIC arm threads (rows(d), s.re; the one sanctioned extension, reported via the
+  stop-hatch: pure type-level, byte-identical for every non-nat-generic fn). The Dyn
+  hole keeps E1's refusal verbatim. roq9's three faces flip refused→CORRECT (2/2/102);
+  precision held (Pair[T], mixed carrier, all-literal byte-identical). natdim 78/78
+  (5 new E3 pins; the two sanctioned refusal tests re-pointed), ad_tests 70/70;
+  fixpoint twice, re-blessed.
+- Acceptance (the two customer pins): BOTH GREEN at 1574b4a — (a) the wrapperless
+  MONOMORPHIC adjoint (typed-lambda + real matmul/transpose over a struct carrier
+  TR[2,2]) composes at 111506 matching the wrapper version (inherited from E2,
+  unregressed under E3); (b) the S5 carrier flip pinned both ways (E1→refused on the
+  Dyn hole, E3→correct on field composition: vlen=3, vdot=140). The E4 boundary
+  re-confirmed: a nat-generic op DECLARATION checks OK; the clause body is where E4
+  bites. THE CAMPAIGN IS IMPLEMENTED — artex-roq9 closes; the nn ladder inherits a
+  real forward over nat-generic layers (E3) + the dead wrapper tax (E2); full backward
+  generality waits only on E4 (artex-vti6, its own design session).
