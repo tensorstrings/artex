@@ -109,6 +109,16 @@ campaign builds on it.
   newly refuses); the stale p3h comments corrected. Ordering note recorded: masks
   read from the ftable-under-construction — the same declare-before-use discipline
   @s:/@tp: carry. natdim 70/70; fixpoint, re-blessed.
-- E2 (typed lambda params; ukcj): —
+- E2 (typed lambda params; ukcj): dcbf4db — ALam widened (names, ptypes, body); THE
+  CORRECTED COST recorded: ~68 occurrences across 10 passes (~7 substantive;
+  exact-arity patterns force the cascade — the stop-hatch tripped at the ~7 estimate,
+  the coordinator authorized GO: quantitative overrun, design unchanged). The three
+  seed sites + rw_arr's arm; THE CAPTURE VERDICT: symbolic-in-enclosing-nat WORKS
+  with zero new closure machinery (the nat captures like any local, escaping
+  closures included — pinned). The wrapper-tax kill PROVEN (the mm22-class adjoint
+  wrapperless: native 111506 exact, interp equal, compiles away). The one sanctioned
+  flip: the L2 lambda edge, typed params only. fn[N] stays AX0017; spz lifting
+  type-erased (pre-E2, probed safe — the E4/v2 note). natdim 74/74, ad_tests 70/70;
+  fixpoint twice, re-blessed.
 - E3 (struct @dim binding; vti6.2): —
 - Acceptance (the two customer pins): —
