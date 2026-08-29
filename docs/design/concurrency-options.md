@@ -544,3 +544,21 @@ malloc + revents loop (still mechanical, different code shape); fr_fresh spans
 real; blocker = wire format + the waitpid seam (supervision is a correctness gap, not
 polish). C3/C4's blocker is puxf.3 with the driver-vs-VM fork. C5 = expose-two +
 design-a-third. C6 assess-only verdict and jzbq gating confirmed.
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-29 — ADR-0143)
+
+- **Entry: C1 + C2 PARALLEL LANES** (owner fork). The nursery and the supervised-multiproc
+  seam touch different surfaces (eval/typeck vs rt/dlsym); two lanes, two gates.
+- **Wire format: LENGTH-PREFIXED BINARY** (owner asked "fastest pure Artex?" — this is
+  it: the C route is doctrine-disqualified (ADR-0068), text pays O(n²) churn + lossy
+  floats + hand-scan decode; the tagged layout streams near-verbatim over
+  sys_fwrite/the streaming reader). `[u32 len][tag][payload…]`; recursive encode/decode
+  for lists/dicts; float width decided at the C2 slice.
+- **The storable-resumption route: ASSESS BOTH** — driver-scoped puxf.3 capture vs the
+  full ADR-0029 VM tier is the CENTRAL FORK of the C3 design session, probe-costed
+  before signing.
+- **Supervision: IN C2 v1** (recommended, signed). posix_spawn/waitpid/kill by dlsym
+  (the call_sgemm template) + the wire format. C2 v1 is supervised or it isn't real —
+  the shell seam's crash→0 / hang→wedge holes do not ship as the story.

@@ -311,3 +311,19 @@ missing mangled symbol → loud fallback). F2 remains right as doctrine (F6) but
 larger, subtler rebuild than this brief presented (NEW-2/3/4/5) and does far less for
 the gate's actual pain. **F2-vs-F3 order is the owner fork** — this fold changes the
 default recommendation from F2-first to F3-first.
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-29 — ADR-0142)
+
+- **Ladder order: BOTH AS PARALLEL LANES** (owner fork — widen, don't defer). F3 is the
+  next MAIN gate-holder (after ADR-0141 closes); F2 runs as a worktree lane concurrently.
+  Integration discipline: F3 lands on main first; the F2 lane rebases over it before its
+  own gate. Collision surface acknowledged (both touch llvm.ax's emit region) — the
+  rebase order is the mitigation.
+- **F2 scope: FULL** (recommended, signed). F2 = streaming (temp-fd + held-gbuf, byte
+  order preserved) + `mem_free`-of-emit-scratch (the localized single-ownership audit is
+  part of the slice) + the FIVE flags (eff×7 sites, 3 priority-ordered marker msgs,
+  main_emitted) + **fork-the-checker for `ax build`/`ax run`** (the F6 companion) — the
+  honest user-facing cap, not "halves at best."
+- F4 stays the valve with the corrected justification; F5 after F3; F1 stays rejected.
