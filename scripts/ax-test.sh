@@ -87,7 +87,7 @@ echo "==> ax run tour: swept $tour_n chapters"
 declare -A example_exit=(
   [autodiff_tensor]=0 [be_something_else]=163 [capability]=14 [closures]=17 [collections]=5 [control]=121
   [defect_grade]=4 [dependent_index]=40 [effect_rows]=15 [effects]=13 [elaboration]=12
-  [fibers]=42 [fold]=6 [graph_capture]=0 [io]=8 [linalg]=171 [nat_dims]=30 [native_scalar]=181 [nondet]=12 [notation]=92
+  [nursery]=42 [fold]=6 [graph_capture]=0 [io]=8 [linalg]=171 [nat_dims]=30 [native_scalar]=181 [nondet]=12 [notation]=92
   [ocap]=14 [option]=42 [quantum]=0 [scalar]=42 [slicing]=43 [string]=0 [tree]=6 [unified_laws]=0
 )
 ex_n=0
@@ -149,6 +149,23 @@ if [[ $px_rc -eq 0 ]] || ! grep -q 'error: interpreter: directed perform' <<<"$p
   fail=1
 fi
 echo "==> ADR-0134 M1: the interp perform-death exits nonzero (artex-1x3e)"
+
+# The NURSERY laundered-handle death is LOUD (ADR-0143 N1, artex-z0ym): a nursery capability
+# stashed in a list INSIDE its `with n = Crib { .. }` region and used AFTER the region closes
+# must die named at the directed perform — the V3 frame-liveness discipline's second customer
+# (the shared frame cell carries the region-close mark THROUGH capture; eval.ax:1308-1311).
+# This is the escape pin behind examples/nursery.ax's doctrine; it runs on the dynamic tier
+# (a post-close directed perform is not AOT-native) and, like ADR-0134 M1, must EXIT NONZERO.
+nz_tmp="$(mktemp -d)"
+printf 'effect Nursery { spawn(f: Dyn) -> i64  wait(h: i64) -> i64 }\nhandler Crib for Nursery { spawn(f) => resume(f())  wait(h) => resume(h) }\nfn work() -> i64 { 40 }\nfn main() -> i64 {\n  let box = list()\n  let u = with n = Crib { push(box, n)  n.spawn(fn() => work()) }\n  let leaked = get(box, 0)\n  leaked.spawn(fn() => work())\n}\n' > "$nz_tmp/nursery_escape.ax"
+nz_out=$( ulimit -v 8388608 2>/dev/null; timeout 300 "$root/scripts/ax" run "$nz_tmp/nursery_escape.ax" 2>&1 )
+nz_rc=$?
+rm -rf "$nz_tmp"
+if [[ $nz_rc -eq 0 ]] || ! grep -q 'directed perform `.spawn(..)` on a capability of handler `Crib`.*region CLOSED' <<<"$nz_out"; then
+  echo "==> FAIL: the nursery laundered-handle death must name the closed region AND exit nonzero (artex-z0ym; got rc=$nz_rc)"
+  fail=1
+fi
+echo "==> ADR-0143 N1: the nursery laundered-handle death is loud and exits nonzero (artex-z0ym)"
 
 # A NONEXISTENT source file is a NAMED driver-entry refusal (artex-v6g3): `error: no such
 # file: <path>`, exit 1, BEFORE lex/check — for every file-taking subcommand. Pre-fix,
