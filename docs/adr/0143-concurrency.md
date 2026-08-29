@@ -102,8 +102,32 @@ Artex-unique claim) needs fr_fresh + the empty row + a third read-stability leg.
 
 ## Execution ledger
 
-- N1 (C1 nursery): —
-- P1 (C2 seam): —
-- P2 (C2 wire): —
+- N1 (C1 nursery): 14ac2c7 — the Nursery shipped as a capability handler over the V3
+  machinery with ZERO compiler changes (with n = Crib { n.spawn(f); n.wait(h) };
+  directed performs on the nursery cap). All three pins: compile-away IR held (zero
+  ms-driver call sites, native 42); the laundered-handle escape dies named at the
+  directed perform (interp tier, exit 1, the region-CLOSED message — now a permanent
+  suite regression pin); the native tier degrades HONESTLY (pinned as degrade, not
+  death). One machinery-resolved delta recorded: ONE cap per region, not per-fiber
+  handles — under run-to-completion the handle IS the result; the escape-death story
+  rides the nursery cap. Found + filed artex-xsl7 (P2): the embedded-interp BUILD
+  prints the death but exits 0 while ax run exits 1 — a silent-wrong exit-code gap.
+  nursery.ax replaces fibers.ax as the doctrine example.
+- P1 (C2 seam): b94343a — supervised multiprocessing in PURE Artex over the dlsym
+  seam (call3; no new native floor, no compiler change). Decision recorded: FORK, not
+  posix_spawn (pointer out-params defeat the call3 template; fork is 0-args→pid and
+  composes with the per-process-heap model; exec deferred, no pin needs it). Pins: a
+  SIGSEGV child reports SIGNALED 11 distinguishable from clean exit (the shell seam's
+  crash→0 hole retired); a hung ~100s child SIGKILL'd by an in-language 500ms
+  proc_wait_timeout, parent survives at 0.89s; the fan-out reproduces on the seam
+  (~3.95×/~7.9× at 4/8 workers). lib/std/proc.ax.
+- P2 (C2 wire): b94343a — length-prefixed binary wire format (lib/std/wire.ax):
+  [u32 len][tag][payload…], tags int/float/str/list/dict, dict keys sorted, floats as
+  RAW f64 BITS (lossless — the scalar model's floats are boxed f64; decision
+  recorded); decode via the STREAMING read loop (read_file is fsize-gated — pinned).
+  Pins: nested round-trip byte-exact incl. float-over-pipe; 400-byte payload + 24-bit
+  int survive (the 8-bit exit channel retired); the P6-shaped pipeline runs SUPERVISED
+  end-to-end (crashed worker reported, good results delivered). Permanent unit:
+  compiler/selfhost/tests/proc_tests.ax (4 pins, fast, auto-wired by the suite glob).
 - C3 design session: —
 - Acceptance: —

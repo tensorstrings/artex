@@ -148,8 +148,13 @@ proven and re-creatable from the bead's notes.
 
 ## Execution ledger
 
-- M2(d) (checker-fork, worktree lane): `a7c8abb` (worktree) — integrates with the next
-  wave; validation (subcommand exercise + fixpoint) at the integration gate.
+- M2(d) (checker-fork, worktree lane): `a7c8abb` (worktree) → INTEGRATED at 025839c
+  (with the re-blessed seed): the unit-check subcommand exists post-rebuild;
+  diagnostic parity BYTE-IDENTICAL (pre-change ax build/run output diffs empty vs
+  post-fork, both equal ax check; exit codes preserved); clean files build/run
+  unchanged; fixpoint held twice; suite green. Honest measurement: the win is the
+  check-tier release on compiler-sized units (front-check ~3.7GB per amendment 2) —
+  modest on small units (unit-check child 41MB on a 311-line file).
 - M1 (F3): —
 - M2(a-c) (flags + stream + both reclaim floors; MAIN slice after M1): —
 - Acceptance: —
