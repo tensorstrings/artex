@@ -3542,20 +3542,101 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     push(buf, "}")
 }
 
-fn ll_funcs(names: Dyn, ftable: Dyn, i: i64, buf: Dyn, gbuf: Dyn, sbuf: Dyn, cabi: i64, syn: Dyn, effp: Bool) -> i64 {
+// ─── DEAD-FN ELIMINATION — the emit-phase memory diet (artex-1fn5) ────────────────────────────
+// The assembled unit of a test/program includes its WHOLE imported surface (std modules + the
+// tests prelude + the unit), and ll_funcs used to emit a `@ax_<fn>` for EVERY ftable key whether
+// or not the entry point can reach it. Under the no-free runtime the IR strings + per-fn emission
+// state accumulate unbounded (~2.3KB heap per IR byte); ad_tests peaked ~24GB, over the 26GB cap's
+// shoulder. Eliminating unreachable fns before emission cuts both the IR volume and the heap.
+//
+// LIVE = reachable from `entry` (main / axc_main / the synthesized test runner's main, which calls
+// every test_*) by: direct calls + fn-VALUES (fv_collect over-approximates both — every ACall
+// callee AND every AVar name, so a fn used as a value is kept) + ctor refs (not fns; harmless).
+// Two seams fv_collect does not expose are rooted explicitly:
+//   • handler clause bodies ("@h:<h>:<op>" = [binders, body]) — a `with H { .. }` site emits H's
+//     clauses as synthesized fns whose bodies CALL top-level fns; AWith's handler name is not a
+//     value reference, so we UNCONDITIONALLY root every "@h:" clause body (a tiny set; over-keeps
+//     only clauses of never-installed handlers). A live @sup5 fn (an ambient-perform fn with no
+//     standalone form) is walked THROUGH here too: its body's callees back its on-demand variant.
+//   • spz clones ("<f>$spz$<i>$<g>") are already reached — elaboration rewrites the call SITE to an
+//     ACall of the clone, so a live parent keeps them by construction. The ab/ms/osh/dok variants
+//     and handler-clause fns are synthesized DURING emission (never keys(ftable)), so they never
+//     appear here and the walk cannot drop them.
+// The over-approximation only ever KEEPS more, so a fn is never dropped in the "reachable"
+// direction — the doctrine is "when in doubt, keep." SCOPE: applied only to the normal program
+// build (compile_ll_entry, incl. the self-compile — the fixpoint is the proof it drops nothing the
+// compiler needs). The embedded-interpreter build (compile_interp_exe, whose runtime dispatches the
+// interpreter over a RUNTIME-parsed ftable) and the C-ABI library modes (emit_ll_applib/lib/gclib,
+// every symbol linkable) emit UNDIETED — they pass an empty live set.
+fn dfe_mark(live: Dyn, wl: Dyn, n: Str) -> i64 {
+    if has(live, n) { 0 } else { let u = insert(live, n, 1)  let p = push(wl, n)  0 }
+}
+fn dfe_mark_keys(ks: Dyn, i: i64, live: Dyn, wl: Dyn) -> i64 {
+    if i < len(ks) { let m = dfe_mark(live, wl, get(ks, i))  dfe_mark_keys(ks, i + 1, live, wl) } else { 0 }
+}
+// enqueue every name `body` references (ACall callees + AVar fn-values), via fv_collect's set.
+fn dfe_seed_refs(body: AE, live: Dyn, wl: Dyn) -> i64 {
+    let acc = dict()
+    fv_collect(body, acc)
+    dfe_mark_keys(keys(acc), 0, live, wl)
+}
+// root every handler clause body ("@h:<h>:<op>" = [binders, body-AE]).
+fn dfe_roots_h(ft: Dyn, ks: Dyn, i: i64, live: Dyn, wl: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let g = if len(k) > 3 { if substr(k, 0, 3) == "@h:" { let row = get(ft, k)  if len(row) > 1 { dfe_seed_refs(get(row, 1), live, wl) } else { 0 } } else { 0 } } else { 0 }
+        dfe_roots_h(ft, ks, i + 1, live, wl)
+    } else { 0 }
+}
+// the worklist to fixpoint: pop `wl[i]`; if it names a real fn (in ft, non-"@"), walk its body.
+fn dfe_walk(ft: Dyn, live: Dyn, wl: Dyn, i: i64) -> i64 {
+    if i < len(wl) {
+        let n = get(wl, i)
+        let g = if has(ft, n) { if substr(n, 0, 1) != "@" { let rec = get(ft, n)  if len(rec) > 1 { dfe_seed_refs(get(rec, 1), live, wl) } else { 0 } } else { 0 } } else { 0 }
+        dfe_walk(ft, live, wl, i + 1)
+    } else { 0 }
+}
+fn dfe_live(ft: Dyn, entry: Str) -> Dyn {
+    let live = dict()
+    let wl = list()
+    dfe_mark(live, wl, entry)
+    // the ONE codegen-injected, source-invisible root: `arrf_oob`, the f32-array bounds-guard
+    // death that ll_index_at emits as a raw IR call (`@ax_arrf_oob`, llvm.ax ~575) — no ACall
+    // carries it, so fv_collect cannot see it. Harmless when the arrf prelude was not injected
+    // (the name is simply absent from ft, and ll_funcs only emits ft keys). Every OTHER injected
+    // prelude member (arrf_add/vcast_*/vec_*/mat_*/rat_*/arr_*) reaches via a rewritten ACall.
+    // `cap_dead` needs no root — it is an rt.ll runtime symbol (@ax_cap_dead), not an ft fn.
+    dfe_mark(live, wl, "arrf_oob")
+    dfe_roots_h(ft, keys(ft), 0, live, wl)
+    dfe_walk(ft, live, wl, 0)
+    live
+}
+// count non-"@" ftable keys (the fns ll_funcs would iterate), for the AX_DFE_STATS report.
+fn dfe_count_fns(ks: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(ks) { dfe_count_fns(ks, i + 1, if substr(get(ks, i), 0, 1) != "@" { acc + 1 } else { acc }) } else { acc }
+}
+// count the fns that SURVIVE the diet (non-"@" keys that are live) — the true emitted count.
+fn dfe_count_emit(ks: Dyn, i: i64, live: Dyn, acc: i64) -> i64 {
+    if i < len(ks) { dfe_count_emit(ks, i + 1, live, if substr(get(ks, i), 0, 1) != "@" && has(live, get(ks, i)) { acc + 1 } else { acc }) } else { acc }
+}
+
+fn ll_funcs(names: Dyn, ftable: Dyn, i: i64, buf: Dyn, gbuf: Dyn, sbuf: Dyn, cabi: i64, syn: Dyn, effp: Bool, live: Dyn) -> i64 {
     if i < len(names) {
         // skip the reserved enum/struct/effect-decl keys (`@t:`/`@e:`/`@s:`/`@op:`/`@h:`) — they
         // are metadata, not functions; emitting one as a function would feed a field-list to emit_ll.
-        if substr(get(names, i), 0, 1) == "@" { ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp) }
+        if substr(get(names, i), 0, 1) == "@" { ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp, live) }
+        // the DIET (artex-1fn5): a non-empty `live` set means dead-fn elimination is on — skip any fn
+        // the entry point cannot reach. An EMPTY set means no diet (library modes / embedded interp).
+        else if len(live) > 0 && has(live, get(names, i)) == 0 { ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp, live) }
         // a top-level fn that (transitively) performs an effect op has no standalone form — an ambient
         // perform with no handler is an unhandled effect, not a runtime call (puxf.5.4c). It exists ONLY
         // as a handler-specialized variant (frame-threaded for multi-shot, clause-resolved for one-shot),
         // emitted on demand at its `with` call site; skip its normal emission (which would reach the
         // retired ax_eff runtime). Guarded by effp: effect-free input never scans, so the fixpoint holds.
-        else if effp && has(ftable, concat("@sup5:", get(names, i))) { ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp) }
+        else if effp && has(ftable, concat("@sup5:", get(names, i))) { ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp, live) }
         else {
             ll_func(get(names, i), get(ftable, get(names, i)), buf, gbuf, sbuf, ftable, cabi, syn)
-            ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp)
+            ll_funcs(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp, live)
         }
     } else { 0 }
 }
@@ -4004,7 +4085,7 @@ fn ll_entry_declares(buf: Dyn) -> i64 {
 // and UNTAGS a tagged-fixnum result to the exit code. A HEAP result (a `main() -> Str` demo,
 // or a returned list) can't be an exit code — display it like the interpreter's `run` does
 // and exit 0 (artex-zqxv; before this, the pointer's low bits leaked as a garbage exit code).
-fn emit_ll_program(ftable: Dyn, entry: Str) -> Str {
+fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     let buf = list()
     let gbuf = list()
     let sbuf = list()                                // module-level synthesized effect fns (artex-kxa.1)
@@ -4014,7 +4095,12 @@ fn emit_ll_program(ftable: Dyn, entry: Str) -> Str {
     // effect-free input — the self-compile — never pays the walk, and the fixpoint holds).
     let effp = prog_has_effects(ftable)
     let q = if effp { ccu_prepass(keys(ftable), ftable, 0) } else { 0 }
-    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 0, list(), effp)
+    // the emit-phase memory diet (artex-1fn5): compute the fns reachable from `entry` and pass
+    // them to ll_funcs, which skips the unreachable rest. `diet` is false for the embedded-interp
+    // build (compile_interp_exe) and the reserved-symbol floor scan — an empty live set = no diet.
+    let live = if diet { dfe_live(ftable, entry) } else { dict() }
+    let stat = if diet { if len(getenv("AX_DFE_STATS")) > 0 { let s = print("DFE ${entry}: fns=${int_to_str(dfe_count_fns(keys(ftable), 0, 0))} emitted=${int_to_str(dfe_count_emit(keys(ftable), 0, live, 0))} dropped=${int_to_str(dfe_count_fns(keys(ftable), 0, 0) - dfe_count_emit(keys(ftable), 0, live, 0))} keys=${int_to_str(len(keys(ftable)))}")  0 } else { 0 } } else { 0 }
+    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 0, list(), effp, live)
     ll_entry_defs(buf)                               // argv state + abort stubs, defined at the @main site
     push(buf, "define i32 @main(i32 %argc, i8** %argv) {")
     push(buf, "call void @ax_set_args(i32 %argc, i8** %argv)")
@@ -4094,7 +4180,7 @@ fn emit_ll_applib(ftable: Dyn) -> Str {
     ll_entry_declares(buf)                           // no @main here: the wrapper module defines the floor
     let effp = prog_has_effects(ftable)              // artex-5ccu: see emit_ll_program
     let q = if effp { ccu_prepass(keys(ftable), ftable, 0) } else { 0 }
-    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 0, list(), effp)
+    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 0, list(), effp, dict())
     "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
 }
 // pub: the JIT nucleus (ADR-0100 rung 1) emits a hot fn's compilation unit through this at runtime.
@@ -4181,7 +4267,7 @@ fn emit_ll_lib(ftable: Dyn) -> Str {
     ll_math_defs(buf)          // the libm numeric floor (ADR-0128): @ax_sqrt..@ax_hypot, hand IR
     let effp = prog_has_effects(ftable)              // artex-5ccu: see emit_ll_program
     let q = if effp { ccu_prepass(keys(ftable), ftable, 0) } else { 0 }
-    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 1, list(), effp)   // cabi 1: bare C symbols
+    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 1, list(), effp, dict())   // cabi 1: bare C symbols
     ll_lib_floor_defs(buf)     // the strtod bridge + the weak non-GC floor (ADR-0124)
     "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
 }
@@ -4453,7 +4539,7 @@ fn emit_ll_gclib(ftable: Dyn) -> Str {
     ll_gc_declares(buf)
     let effp = prog_has_effects(ftable)              // artex-5ccu: see emit_ll_program
     let q = if effp { ccu_prepass(keys(ftable), ftable, 0) } else { 0 }
-    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 1, list(), effp)   // cabi 1
+    ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 1, list(), effp, dict())   // cabi 1
     ll_gc_floor_defs(buf)
     "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
 }
@@ -4470,7 +4556,7 @@ fn compile_ll_entry(src: Str, entry: Str) -> Str {
     let ftable = dict()
     parse_defs(toks, 0, len(toks), ftable)
     elaborate(ftable, macros_of(ftable, list()))   // unified: macros (guarded) + arrays + fields (artex-4v3h)
-    emit_ll_program(ftable, entry)
+    emit_ll_program(ftable, entry, true)           // diet on: dead-fn elimination from `entry` (artex-1fn5)
 }
 // compile a program whose entry is `main`.
 pub fn compile_ll(src: Str) -> Str { compile_ll_entry(src, "main") }
@@ -4487,7 +4573,11 @@ fn compile_interp_exe(unit_src: Str, prog_src: Str) -> Str {
     parse_defs(toks, 0, len(toks), ft)
     elaborate(ft, macros_of(ft, list()))
     insert(ft, "main", push(push(list(), list()), ACall("run_program", push(list(), AStr(prog_src, 0 - 1)), 0 - 1)))
-    emit_ll_program(ft, "main")
+    // diet OFF (artex-1fn5): main is `run_program(<prog>)` and the embedded interpreter dispatches
+    // its OWN fns over a RUNTIME-parsed ftable — reachability from this main cannot see them, so the
+    // whole interpreter surface must emit. (The reachable-from-main subgraph would drop eval helpers
+    // the runtime reaches by name.)
+    emit_ll_program(ft, "main", false)
 }
 // the interpreter unit source `axc build` embeds for an un-native program (default: the compiler's own
 // unit, which includes eval.ax's run_program). $AX_INTERP_SRC overrides (e.g. a trimmed interp entry).
@@ -5392,7 +5482,7 @@ fn resv_scan_defs(s: Str, i: i64, out: Dyn) -> Dyn {
 fn rt_reserved_set() -> Dyn {
     let a = resv_scan_rt(read_file(rt_src_path()), 0, dict())        // rt.ax value model
     let b = resv_scan_rt(read_file(gc_src_path()), 0, a)             // gc.ax collector floor
-    let c = resv_scan_defs(emit_ll_program(dict(), "main"), 0, b)    // program floor (*_bits/args/stubs)
+    let c = resv_scan_defs(emit_ll_program(dict(), "main", false), 0, b)    // program floor (*_bits/args/stubs)
     resv_scan_defs(emit_ll_lib(dict()), 0, c)                        // rt.ll floor (boxf/itof/libm/strtod)
 }
 fn resv_collide(ft: Dyn, ks: Dyn, i: i64, resv: Dyn) -> Str {
