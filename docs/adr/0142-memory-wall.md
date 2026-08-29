@@ -84,8 +84,43 @@ recommended inverting the ladder.
 - NOT done here: whole-compiler arenas (F1); GC-as-primary (F4); splitting before F3
   (F5); any thread-safety story for the heap (that is ADR-0143/C6's gate on this epic).
 
+## Amendment (2026-08-29, the M2 lane's stop-hatch — owner-signed same day)
+
+The F2 worktree lane delivered (d) the build/run checker-fork (worktree commit
+`a7c8abb`: an internal `unit-check` subcommand forked by `axc_build`/`axc_run` — the
+exact mirror of `axc_test`'s front-check pattern; byte-output-neutral, off the fixpoint
+path) and STOPPED on three verified shape divergences instead of improvising:
+1. **`mem_free` is shape-wrong for emit scratch** — it is a raw-pointer free
+   (llvm.ax:489-493); the line strings are TAGGED Str handles, and the DOMINANT churn
+   term (the anonymous `${}`-concat intermediates) has no .ax-level handle at all — no
+   explicit free can reach it, only a collector.
+2. **Streaming needs two small new floors**: a list clear/truncate primitive and a
+   held-fd append surface (rt.ax + an rt.ll re-bless).
+3. **The (flags + free + stream) atom is only validatable at a main gate** — flag
+   inserts can perturb dict iteration order (a byte-shift risk only the fixpoint
+   proves), and no worktree can rebuild `axc` under the gate-budget rule.
+
+**The owner-signed resolution: BOTH reclaim mechanisms.**
+- **Streaming + GC synergy is the primary mechanism**: streaming + buffer-truncate makes
+  the churn DEAD, which makes `AX_GC=1` PRODUCTIVE for the first time on compile loads
+  (today it is cheap-but-useless because the live set is monotone) — the collector
+  reclaims everything including the anonymous intermediates. Collection cost under a
+  now-shrinking live set is measured at the gate.
+- **PLUS the Str-aware free floor** (`ax_str_free`: untag → free cell+buffer, with the
+  single-ownership audit) so the deterministic no-GC path reclaims the retained line
+  strings too.
+- M2's (a)+(b)+(c) therefore EXECUTES AS A MAIN GATE-HOLDER SLICE after M1 — not in a
+  worktree. Forensics handed to that slice: the 7 literal eff sites + the 8th dynamic
+  site (`ll_region_call`:1880) provably covered by unconditional co-emission with
+  `ax_eff_push`; marker flags record first-of-kind BY IR POSITION (buf before sbuf),
+  not emission time; flag storage must avoid iteration-order perturbation (prefer `ctr`
+  keys over ftable inserts); `join_nl` appends `\n` per element and global names are
+  stable under the temp-fd scheme (discovery order preserved).
+
 ## Execution ledger
 
+- M2(d) (checker-fork, worktree lane): `a7c8abb` (worktree) — integrates with the next
+  wave; validation (subcommand exercise + fixpoint) at the integration gate.
 - M1 (F3): —
-- M2 (F2 lane): —
+- M2(a-c) (flags + stream + both reclaim floors; MAIN slice after M1): —
 - Acceptance: —
