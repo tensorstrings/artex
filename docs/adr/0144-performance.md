@@ -1,0 +1,82 @@
+<!-- fable-5 · 2026-08-29 · context: the owner's performance directive ("in league with
+     C and Rust in terms of speed, and we want the compiler to be fast too" — epic
+     artex-hsa6, filed same day). Produced by the options brief
+     docs/design/performance-options.md (probe-backed, /tmp/perf-probes) and one
+     adversarial probe critic (/tmp/perf-critic; the fold binds): all six benchmark
+     ratios reproduced; the 26× float gap re-attributed (boxing vs unboxed SCALAR C —
+     no SIMD wall; the C side is scalar mulsd); the pack lane measured SLOWER than the
+     boxed-list spelling (re-boxes per read) so F1(b)-as-fallback REFUTED; the dead
+     *_bits helpers proven lossy-by-design (bit 63); the readnone-on-pure proposal
+     caught as a miscompile on allocating-pure fns and replaced by the attribute class
+     table; G1 confirmed ~10× and GC-config-safe; the 90× interp figure refuted (it
+     was compile time). Both forks owner-signed 2026-08-29. Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-29
+bead: artex-hsa6 (epic); artex-rw9l (G1); artex-mk35 (F1a); the attribute rungs ride
+  after F1(a); artex-jzbq (G2's -j sizing rides its measurement)
+---
+
+# ADR-0144 — Performance: the boxing cliff, the rt.o cache, and the purity-licence rung
+
+## Context
+
+Measured against C (clang -O2, the Rust proxy): fixnum integer code is already
+structural-parity (fib 1.07×, int loop 1.27× — unboxed register arithmetic, critic-
+survived); the ratio climbs exactly as the value model mediates (traversal 1.7×,
+alloc 2×, strings 4×) and floats are the cliff (~26–31×) because scalar-float
+arithmetic is boxed per op (`ax_fmul`/`ax_fadd` each malloc; the C side is NOT
+vectorized — the gap is pure boxing). The pack lane re-boxes on every `load_f32` and
+measured SLOWER than the boxed-list spelling. Compiler-side: clang re-compiles the
+byte-identical 258KB rt.ll on every build (0.25s of 0.37s, no cache) and the 82-unit
+suite runs serially on 32 cores. axc passes `-O2`, no lto, no self-run opt.
+
+## Decision (the two signed forks)
+
+1. **PARALLEL LANES** (owner). **G1 — the rt.o cache — is a main gate-holder slice**
+   (artex-rw9l): compile rt.ll to a cached rt.o once, link it per build, invalidate on
+   content change. Critic-confirmed ~10× end-to-end on small builds (0.37→~0.05s),
+   identical output, and safe across GC configs (GC on/off is a separate linked
+   module; one rt.o serves both). **F1(a) — unboxed full-width `double` SSA — runs as
+   a worktree lane concurrently** (artex-mk35): scalar-float locals/temps become
+   full-width double SSA (mem2reg-friendly allocas), `ax_boxf`/`ax_unboxf` only at
+   dynamic edges. The `*_bits` helpers stay dead (lossy — bit 63; artex-ttr8's move
+   off them was deliberate). The lane KNOWS it cannot validate without a rebuild (the
+   M2 lesson) — it develops + hands the atom to a main integration gate. Pin: the
+   256³ matmul from ~26× toward ~1–2× C; both tiers agree.
+2. **The attribute rungs (F2(b)/F6) ride AFTER F1(a)** (owner-signed as recommended),
+   re-specified by the fold's class table — `memory(none)` EXACTLY on F1(a)'s unboxed
+   no-alloc scalar kernels; `memory(read)` on non-allocating readers (ax_get,
+   ax_ord_*); allocating-pure gets `nounwind nosync willreturn` +
+   `memory(inaccessiblemem: readwrite, argmem: read)`, NEVER readnone/readonly
+   (fr_fresh is a replay-safety fact, not a memory(none) fact — an fr_returning fn
+   allocates and returns an observable cell). This is the Artex-unique rung: the
+   inferred empty row + fr_fresh as an LLVM optimization licence, correctly scoped.
+
+## The ladder
+
+G1 (main; ~10×, cheapest) → F1(a) (worktree lane → integration gate; the cliff) →
+F2(b)+F6 with the class table (after F1(a); attribute its kernels) → G2 (suite -j
+sized by artex-jzbq's per-unit peaks; the serial loop is ax-test.sh:29-38) → F1(b)
+pack-lane arithmetic unboxing (post-F1(a); today it re-boxes per read) → F5
+(default-on JIT) DEMOTED until the interpreter's real slowdown is honestly measured
+(the 90× figure was compile time; forcing the interp path needs a surviving effect
+shape). File-don't-build: an axc inliner; monomorphizing the hot kernel (reopens
+ADR-0129); bespoke BLAS (ADR-0068).
+
+## Consequences
+
+- The performance identity: fixnum parity is already real; one emitter change makes
+  float parity real; the purity-licence rung is the thesis-native claim (effects and
+  grades as optimization LICENCES, not just safety).
+- The compiler-speed story shares roots with artex-jzbq's L-ladder (the same phases
+  dominate time and space); G2 waits on its numbers deliberately.
+- NOT done here: SIMD/vectorization (revisit after F1(a) — the pack lane becomes the
+  natural vehicle); lto; interp-tier optimization.
+
+## Execution ledger
+
+- G1 (rt.o cache): —
+- F1(a) (unboxed double SSA): —
+- F2(b)/F6 (the attribute rungs): —
+- G2 (suite -j): —

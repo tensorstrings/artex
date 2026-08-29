@@ -146,6 +146,38 @@ parse/elaborate wall and needs a provenance story. M2(a–c) PARKS pending re-me
 M1's fallback machinery (the export-set intersection + the loud pre-clang note) is
 proven and re-creatable from the bead's notes.
 
+## Amendment 3 (2026-08-29, the measurement slice — THE WALL IS LOCATED; the L-ladder replaces F2/F3)
+
+`AX_PHASE_MEM=1` landed (afebc2a — env-gated per-phase peak-RSS markers via getrusage/
+dlsym, byte-silent unset, full gate green, re-blessed). The attribution, verbatim
+(ad_tests, MaxRSS 24.22GB):
+
+- parent parses BEFORE compile (error_scans + parse_unit + src2 re-read): **~4.7GB
+  (19%)** — axc_test parses the same unit ~5-6× in-process, none freed; on the
+  effect-free mid unit (jit_tier, 8.31GB) this is **49% of peak**.
+- compile_ll lex+parse_defs+elaborate: ~1.5GB combined.
+- **`ccu_prepass`: +14.81GB = 61% OF THE ENTIRE PEAK** — `fn_performs_effect_skip`
+  (llvm.ax:2057) has ZERO cross-fn memoization (`seen` only breaks cycles within one
+  walk; the `@sup5:` keys are written but never consulted to prune) → every fn
+  re-walked once per caller, O(N × transitive closure), minting `concat("@op:", f)`
+  per node visited + a seen-list + an ms_pcopy per entry per walk. On effect-free
+  units the phase is a no-op (+0.0003GB) — the isolating control.
+- dfe_live +0.05GB; **emit (ll_funcs + join_nl): ~0.55GB total** — F2/F3's premise is
+  now MEASURED dead, not inferred. The front-check child does re-parse but in a
+  serialized process (does not stack).
+
+**The corrected ladder (no design forks — measured, mechanical):**
+- **L1 — memoize `ccu_prepass`**: a per-fn verdict cache (positive AND negative),
+  stop minting the per-node `@op:` strings. O(N×closure) → O(N). Attacks 61% of the
+  canary; contained to the prepass cluster; off the parse/elaborate fixpoint hazard.
+- **L2 — parse once in `axc_test`**: fold the error-scan diagnostics + tst_pick names
+  into one parse (or lift into the front-check child that already parses); drop the
+  src2 re-read. Attacks 19-49%; provenance-safe; not on emitted-program output.
+- **L3 — make AX_GC productive on the compile path** (once L1/L2 make front-half
+  churn dead) — deferred, partly subsumed.
+M2(a-c) is formally RETIRED (its streaming premise measured at ~0.55GB); artex-5t11
+closes with (d) delivered. unified_tests re-confirmed green at this HEAD.
+
 ## Execution ledger
 
 - M2(d) (checker-fork, worktree lane): `a7c8abb` (worktree) → INTEGRATED at 025839c
@@ -155,6 +187,11 @@ proven and re-creatable from the bead's notes.
   unchanged; fixpoint held twice; suite green. Honest measurement: the win is the
   check-tier release on compiler-sized units (front-check ~3.7GB per amendment 2) —
   modest on small units (unit-check child 41MB on a 311-line file).
-- M1 (F3): —
-- M2(a-c) (flags + stream + both reclaim floors; MAIN slice after M1): —
-- Acceptance: —
+- M1 (F3): BUILT AND DISQUALIFIED BY MEASUREMENT (amendment 2) — reverted; the
+  fallback machinery re-creatable from artex-ud5g's notes.
+- M2(a-c): RETIRED (amendment 3 — the premise measured dead at ~0.55GB emit).
+- The measurement slice (AX_PHASE_MEM): afebc2a — the attribution in amendment 3;
+  numbers on artex-1fn5, the summary on artex-jzbq.
+- L1 (ccu_prepass memoization): —
+- L2 (axc_test parse-once): —
+- Acceptance: ad_tests inside the cap with ≥3× margin (unchanged goal, real levers).
