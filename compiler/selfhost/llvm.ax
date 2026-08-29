@@ -4115,6 +4115,42 @@ fn ll_entry_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_vm_run_program(i64)")
 }
 
+// ── AX_PHASE_MEM (env-gated, DEFAULT-SILENT): per-phase peak-RSS attribution (artex-1fn5) ──
+// The memory-wall campaign is measurement-first (ADR-0142 amendment 2 falsified the emit-cost
+// model — the wall is the FRONT HALF of compile_ll). This logs getrusage(RUSAGE_SELF).ru_maxrss
+// (peak resident KB — the SAME number /usr/bin/time -v reports as MaxRSS) to fd 2 at each phase
+// boundary. Under the no-free runtime (ADR-0067) RSS is monotone, so ru_maxrss at a boundary is
+// that phase's cumulative peak and consecutive deltas attribute the growth. It enters libc by
+// the sys_dlopen/sys_dlsym/call3 seam (ADR-0100/0136, the std/proc call3 template) — no new
+// native-floor intrinsic — with a caller-owned mem_alloc rusage buffer (144 B on linux x86-64;
+// ru_maxrss is at byte offset 32, past two 16-byte timevals). $AX_PHASE_MEM unset => the getenv
+// guard returns 0 before any syscall: byte-silent, cheap enough to leave in-tree permanently
+// (the AX_DFE_STATS precedent this diet already left in). fd 2 keeps `ax emit`'s stdout IR clean.
+fn pm_cstr_go(p: i64, s: Str, i: i64) -> i64 {
+    if i < len(s) { let w = store8(p, i, ord(char_at(s, i)))  pm_cstr_go(p, s, i + 1) }
+    else { let z = store8(p, i, 0)  p }
+}
+fn pm_cstr(s: Str) -> i64 { pm_cstr_go(mem_alloc(len(s) + 1), s, 0) }
+fn pm_maxrss_kb() -> i64 {
+    let libc = sys_dlopen(pm_cstr("libc.so.6"))
+    if is_null(libc) { 0 - 1 } else {
+        let buf = mem_alloc(144)                                  // sizeof(struct rusage), linux x86-64
+        let r = call3(sys_dlsym(libc, pm_cstr("getrusage")), untag(0), buf, 0)   // RUSAGE_SELF = 0
+        let kb = tag(load64(buf, 32))            // ru_maxrss (KB) — raw C long, tag it for int_to_str
+        let f = mem_free(buf)
+        kb
+    }
+}
+fn phase_mem(label: Str) -> i64 {
+    if len(getenv("AX_PHASE_MEM")) == 0 { 0 } else {
+        let s = "PHASEMEM ${label}: maxrss_kb=${int_to_str(pm_maxrss_kb())}\n"
+        let p = pm_cstr_go(mem_alloc(len(s) + 1), s, 0)
+        let w = sys_fwrite(untag(2), p, len(s))
+        let f = mem_free(p)
+        0
+    }
+}
+
 // a whole program -> LLVM IR text: runtime declares + string-literal globals + a `@ax_<fn>`
 // per function + an i32 `@main(argc, argv)` wrapper that records argv, calls `@ax_<entry>`,
 // and UNTAGS a tagged-fixnum result to the exit code. A HEAP result (a `main() -> Str` demo,
@@ -4130,12 +4166,15 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     // effect-free input — the self-compile — never pays the walk, and the fixpoint holds).
     let effp = prog_has_effects(ftable)
     let q = if effp { ccu_prepass(keys(ftable), ftable, 0) } else { 0 }
+    let mpa = phase_mem("emit:ccu_prepass(entry=${entry})")
     // the emit-phase memory diet (artex-1fn5): compute the fns reachable from `entry` and pass
     // them to ll_funcs, which skips the unreachable rest. `diet` is false for the embedded-interp
     // build (compile_interp_exe) and the reserved-symbol floor scan — an empty live set = no diet.
     let live = if diet { dfe_live(ftable, entry) } else { dict() }
+    let mpb = phase_mem("emit:dfe_live(entry=${entry})")
     let stat = if diet { if len(getenv("AX_DFE_STATS")) > 0 { let s = print("DFE ${entry}: fns=${int_to_str(dfe_count_fns(keys(ftable), 0, 0))} emitted=${int_to_str(dfe_count_emit(keys(ftable), 0, live, 0))} dropped=${int_to_str(dfe_count_fns(keys(ftable), 0, 0) - dfe_count_emit(keys(ftable), 0, live, 0))} keys=${int_to_str(len(keys(ftable)))}")  0 } else { 0 } } else { 0 }
     ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 0, list(), effp, live)
+    let mpc = phase_mem("emit:ll_funcs(entry=${entry})")
     ll_entry_defs(buf)                               // argv state + abort stubs, defined at the @main site
     push(buf, "define i32 @main(i32 %argc, i8** %argv) {")
     push(buf, "call void @ax_set_args(i32 %argc, i8** %argv)")
@@ -4157,7 +4196,9 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     push(buf, "}")
     // globals first, then declares + defines + main, then the synthesized clause/body fns (module
     // scope — order among defines is free in LLVM; empty for effect-free input, so the fixpoint holds).
-    "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
+    let out = "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
+    let mpd = phase_mem("emit:join_nl(entry=${entry})")
+    out
 }
 
 // ─── runtime LIBRARY mode (artex-ypp.6, ADR-0050 phases 2-4) ──────────────────────────────────────
@@ -4588,9 +4629,12 @@ fn compile_ll_gclib(src: Str) -> Str {
 // the self-hosted NATIVE pipeline: source -> lex -> parse -> EMIT LLVM IR text for `entry`.
 fn compile_ll_entry(src: Str, entry: Str) -> Str {
     let toks = read(lex(src))   // apply user-defined notation (artex-4xc.2); identity if none declared
+    let m0 = phase_mem("compile_ll:lex+read(entry=${entry})")
     let ftable = dict()
-    parse_defs(toks, 0, len(toks), ftable)
+    let np = parse_defs(toks, 0, len(toks), ftable)
+    let m1 = phase_mem("compile_ll:parse_defs(entry=${entry})")
     elaborate(ftable, macros_of(ftable, list()))   // unified: macros (guarded) + arrays + fields (artex-4v3h)
+    let m2 = phase_mem("compile_ll:elaborate(entry=${entry})")
     emit_ll_program(ftable, entry, true)           // diet on: dead-fn elimination from `entry` (artex-1fn5)
 }
 // compile a program whose entry is `main`.
@@ -5282,6 +5326,7 @@ fn axc_test(file: Str) -> i64 {
     // satisfy (ADR-0064 Rung 2 / artex-ilt3 is unfinished). Gate only on lex/parse; a missing module or
     // a typo'd test body then surfaces as a front-end error (native tier) or interpreter error (fallback).
     let src = unit_of_file(file)
+    let mt0 = phase_mem("axc_test:unit_of_file")
     let le = lex_err(src)
     let pe = if len(le) > 0 { le } else { parse_err(src) }
     let se = if len(pe) > 0 { pe } else { parse_sentinel_err(src) }
@@ -5289,9 +5334,14 @@ fn axc_test(file: Str) -> i64 {
     // a capitalized binder is wrong on the interpreter path too (the ctor shadows it) — gate it
     // here by name (artex-nnsg) even though the full unbound scan stays off this lenient path.
     let be = if len(te) > 0 { te } else { bind_err(src) }
+    // AX_PHASE_MEM (artex-1fn5): these lenient error scans each PARSE the whole unit in THIS
+    // (parent) process and the no-free runtime never reclaims the throwaway ASTs — measure their
+    // accumulated cost before the front-check fork and compile_ll's own parse.
+    let mt1 = phase_mem("axc_test:error_scans(lex/parse/sentinel/tail/bind)")
     if len(be) > 0 { let p = print(dg_format(file, src, be))  1 }
     else {
         let names = tst_pick(keys(parse_unit(src)), 0, list())
+        let mt2 = phase_mem("axc_test:parse_unit(names)")
         let tfile = concat(strip_ax(file), "__ntest.ax")
         write_file(tfile, concat(read_file(file), tst_runner(names)))
         let src2 = unit_of_file(tfile)
@@ -5300,7 +5350,9 @@ fn axc_test(file: Str) -> i64 {
         // checker's peak must not accumulate with the emit phase under AX_GC=0 — the
         // suite's cap sat within 1% before this fork.
         let fe = system("${argv(0)} front-check ${tfile}")
+        let mt3 = phase_mem("axc_test:after_front_check_child(child peak NOT in this RSS)")
         let ir = if fe != 0 { "" } else { compile_ll(src2) }
+        let mt4 = phase_mem("axc_test:after_compile_ll")
         if fe != 0 || ir_uses_runtime_effects(ir) {
             // the dynamic-tier fallback: an un-native effect shape, or a unit the front end can't
             // yet type on the lenient path — run through the interpreter in a GC-armed child
