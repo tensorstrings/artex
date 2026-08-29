@@ -92,6 +92,23 @@ probes the integration gate must reproduce: mm 0.66s/exit 237 → target ~0.05s)
 Scope B executes as a MAIN gate-holder slice (the ABI change wants the rebuild loop;
 the worktree lesson). The `*_bits` helpers stay dead.
 
+PROBE OUTCOME (same day; the fallback clause fires): typeck-fed is INFEASIBLE as
+stated — the native emit path (compile_ll_entry, llvm.ax:4630-4638) NEVER runs
+check_defs (tc runs only under ax check / the interp's run_checked_elab), so a
+check-time write-back is invisible to the emitter; and typeck's Ty is NARROWER than
+the emitter's fs_float (itof is not float-typed in tc_call — the matmul accumulator
+class is exactly what it would miss). **Scope B proceeds PARSE-TIER** (signed via the
+fallback clause): at hz_loop (parse.ax:2671), replace the blanket "Dyn" with a
+per-param fs_float-style scan of the loop body's assignments — matches the emitter's
+float notion exactly, self-contained, no ordering issue. Interp-safe CONFIRMED
+(eval binds by name, ignores slot-4; jt_ok_ty rejects "f64" so jit rows unaffected);
+spurious float evidence harmless (the artex-x1ds doctrine) so any-non-F64→Dyn gating
+is optional hygiene, not soundness. Known gap, accepted: forward references (a state
+var seeded from a later-defined ->f64 fn) — the same limitation fs_ret_f32 has today;
+the sanctioned alternative if it bites is emit-tier inference at the join (ctr[$fsh]
+already holds the state vars' shapes). Write-back precedent: ev_extend's slot-4
+rebuild (typeck.ax:3290-3300, runs in elaborate).
+
 ## Execution ledger
 
 - G1 (rt.o cache): —
