@@ -239,3 +239,75 @@ the thing that tips the cap first.
 *Beads to file on acceptance: F2 (streaming emit + marker→flag side-list), F3
 (`axc test` twins ride `AX_INTERP_LIB`), F5 (`ad_tests` split, blocked on F3). Under
 `artex-jzbq`.*
+
+---
+
+## CRITIQUE FOLD (2026-08-29, the adversarial critic — source-read only, gate live; THE FOLD BINDS)
+
+The critic verified the consumer enumeration COMPLETE (all six emit-consuming drivers,
+call-site counts exact; doc/spec/verify/repl/lsp never call `compile_ll`), the F3
+arithmetic SANE (backed by the diet's 2.4%-by-bytes fact — no new probe needed), the F1
+rejection CORRECT, and F4's "works today" real (rebuild-native.sh:91). Six findings
+correct this brief:
+
+- **NEW-1 (F2, minor).** `rn_hash` (llvm.ax:4684-4690) is an omitted PARTIAL consumer:
+  `run_native`/`run_gradient` hash a bounded 4096-byte prefix + `len(ir)` for the /tmp
+  stem. Not a whole-string scan; a streaming emit must still supply the prefix + length
+  (or a running hash) on those probe paths. Non-gate.
+- **NEW-2 (F2).** The flag conversion needs FIVE flags, not three: `$eff_seen` planted at
+  the SEVEN real `@ax_eff_*` call-emit sites (1771/1802/1818/1837/2805/3253/3424 — the
+  brief conflated them with the three MARKER planters), plus THREE priority-ordered
+  marker-message flags (`$ccu_msg`/`$oyr9_msg`/`$j8g4_msg`, read 5ccu > oyr9 > j8g4 per
+  `marker_err`:4802 — a single first-planted `$marker` returns the WRONG message when an
+  oyr9 marker lands before a 5ccu one), plus `$main_emitted`. The needle `"call i64
+  @ax_eff"` never matches `declare` lines, so the flag is correctly a CALL flag; the
+  flag-at-emit form is structurally immune to the `ir_const_before` false positive — that
+  subsumption claim stands.
+- **NEW-3 (F2, LOAD-BEARING).** Under no-free, streaming to an fd and dropping the
+  strings reclaims NOTHING — every byte stays mapped to the process peak. F2's heap win
+  comes from **`mem_free` of the emit-local scratch** (the line strings + concat churn),
+  not from the fd write. `mem_free` is callable from .ax (llvm.ax:5860/5873 precedent);
+  the soundness question is exactly F1's single-ownership audit, LOCALIZED to the emit
+  buffers — plausible there (`buf`/`gbuf` line strings are fresh and emit-local, not
+  aliased into `ftable`/`ctr`), but it is an audit F2 must carry, not a freebie.
+- **NEW-4 (F2, quantitative).** By this brief's own byte decomposition, streaming alone
+  removes only the MINORITY of the 2.3KB/byte pile: the resident joined string +
+  `join_nl` nodes (~O(S·17) ≈ ~136MB for an 8MB IR). The DOMINANT term — the per-line
+  `${}`-concat churn — is built regardless of streaming and stays resident without
+  NEW-3's frees. "F2 deletes the ~19GB dominant term" is unsupported without the
+  `mem_free` discipline.
+- **NEW-5 (F2, fixpoint).** "Same bytes, same order → gen2==gen3 by construction" is
+  overstated: string globals are trailing-discovered (`ll_str`:991-1003 pushes into
+  `ctr["g"]` as a side effect DURING define emission; the final join is gbuf THEN buf
+  THEN sbuf, :4160), so globals-first streaming is impossible directly. The workable
+  scheme: stream defines to a temp fd, hold the small `gbuf` in memory, write
+  gbuf + cat-temp at the end — preserving byte order but capping at
+  **O(gbuf + sbuf + largest define + surviving churn)**, NOT O(one fn). On the
+  self-compile path `sbuf` is empty, so the fixpoint survives — but via a real re-bless,
+  not "by construction."
+- **NEW-6 (F4, stale anchor).** The 7–25x cost figure predates ADR-0121 (artex-zyqi):
+  per-allocation tracking is **~1.6x on whole-compiler emits** (rebuild-native.sh:22's
+  own words); the 12x figure was the pathological 1e9-alloc interpreted loop, not a
+  compile load. The F4 verdict SURVIVES REINFORCED with the honest justification
+  inverted: AX_GC=1 is cheap on compile loads precisely BECAUSE it cannot move the wall
+  — the adaptive threshold (`max(base, 2·live)`) chases a monotonically-growing live set
+  that nothing can collect until the join completes. "Cheap because uncollectable," not
+  "prohibitive."
+- **F6 corrected.** `ax build`/`ax run` pay `unit_check_err` IN-PROCESS (5668/5708) before
+  the in-process `compile_ll` — only `ax test` forks the front-check. So F2 caps the emit
+  TERM but the build/run PROCESS peak retains the check-tier accumulation: "halves at
+  best" unless build/run also fork the checker (the natural companion, now named).
+- **F1 example sharpened.** The concrete aliasing instance: ONE mutable `ft` threads
+  parse→elaborate→emit (`elaborate(ft, …)` at 4609 mutates body nodes in place;
+  `emit_ll_program(ft, …)` reads the same cells) — "the AST after parse" has no referent
+  distinct from live emit input. Rejection unchanged.
+
+**The critic's ladder recommendation: INVERT to F3-first.** The owner priority is the
+gate's memory wall; F3 delivers the measured ~25→~6GB with shipped machinery and a
+pre-clang fallback the critic showed is implementable via the aw1k precedent
+(`reserved_collision_err`:5544 — intersect called-but-skipped symbols against
+`interp.o`'s export set BEFORE clang; this also catches the row-specialization risk as a
+missing mangled symbol → loud fallback). F2 remains right as doctrine (F6) but is a
+larger, subtler rebuild than this brief presented (NEW-2/3/4/5) and does far less for
+the gate's actual pain. **F2-vs-F3 order is the owner fork** — this fold changes the
+default recommendation from F2-first to F3-first.
