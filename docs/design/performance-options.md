@@ -492,3 +492,59 @@ compiler-sized-unit concern that belongs to the memory campaign. Reference, don'
 emitter?); a hand-`readnone`'d matmul `.ll` (critic 3 — boxing vs opacity split); a warm second-build
 timing (critic 5 — is rt secretly cached?); a bounded `xargs -P` suite run at measured peak-RSS
 (critic 6 — the real `-j`); the exact interp/native multiple at fib(36+) (critic 8).
+
+---
+
+## CRITIQUE FOLD (2026-08-29, the adversarial critic — probes re-fired in /tmp/perf-critic/; THE FOLD BINDS)
+
+All six benchmark ratios REPRODUCED within stated variance; the scalar-integer win
+(fib 1.07×, unboxed register add/mul/srem, no calls/malloc on the hot path) survived
+adversarial fire and is safe to sign. Complexity-fairness confirmed both directions
+(ax_get is O(1) direct load; the C matmul is real O(N³), no DCE). Corrections:
+
+- **The matmul framing is REFUTED: the 26× is boxed-scalar vs UNBOXED-SCALAR, not
+  scalar vs SIMD.** The C -O2 inner loop is scalar mulsd/addsd 4×-unrolled — zero AVX
+  packed, zero FMA (-O0≈-O2). This STRENGTHENS F1(a): there is no SIMD wall to climb;
+  unboxed Artex float arithmetic should approach ~1–2× C, better than the brief's pin.
+- **The float cliff is the EMITTER, not the spelling — F1(b) is REFUTED as a
+  fallback.** A native-pack 256³ matmul measured **1.16s — SLOWER than the boxed-list
+  spelling (0.63s), ~58× C**: load_f32 emits `call @ax_boxf` (a malloc) on EVERY read
+  and arithmetic stays boxed (llvm.ax:523-534). The pack lane unboxes STORAGE only.
+  Reframe F1(b) as a storage/SIMD enabler that pays off only AFTER F1(a) unboxes
+  arithmetic.
+- **The dead `*_bits` helpers are a LOSSY red herring.** They encode doubles as
+  `bits<<1|1` dropping bit 63 (llvm.ax:3680-3685) — eval's floats moved OFF them onto
+  boxed cells deliberately (artex-ttr8). F1(a) must NOT rewire them: the real lever is
+  full-width `double` SSA locals (clang mem2reg on a double alloca) with
+  ax_boxf/ax_unboxf only at dynamic edges.
+- **F6/F2(b) as written license MISCOMPILES — the attribute class table is now part of
+  the spec.** fr_fresh=true is a REPLAY-safety fact, not a memory(none) fact: a pure
+  fresh-RETURNING fn allocates and returns a cell (fr_fresh's own spec calls
+  escape-via-return harmless; fr_birth_builtin accepts mem_alloc/list/dict) — marking
+  it readnone lets LLVM CSE two list() calls into one aliased cell → silent wrong
+  answer. The sound mapping: (i) empty row + no heap read + NO alloc + scalar return
+  → `memory(none)` (exactly F1(a)'s unboxed kernels — scope F6's readnone THERE);
+  (ii) empty row + reads args + no alloc → `memory(read)` (ax_get, ax_ord_*);
+  (iii) allocating-pure (ax_fmul boxing, ax_push) → `nounwind nosync willreturn` +
+  `memory(inaccessiblemem: readwrite, argmem: read)` — NEVER readnone/readonly.
+  ugrade's deep row is ADVISORY (undeclared code is a gradual hole) — the pessimism
+  caveat is load-bearing.
+- **G1 CONFIRMED and de-risked**: cached-rt.o link = 0.04s vs 0.29s combined (~10×
+  end-to-end, 0.37→~0.05s), identical output; NEW finding — the cache is safe across
+  GC configs (GC on/off is a SEPARATE linked module selecting at link; rt.ll carries
+  weak stubs; one rt.o serves both). rt.ll byte-identity verified across probes (one
+  cosmetic blank-line diff vs the committed copy).
+- **The 90× interp figure is REFUTED as measured**: `ax test` compiles natively; the
+  cited 0.36s was COMPILE time, not interp time (native exec 0.004s; the ratio was
+  compile-over-runtime). The interpreter's true slowdown is UNMEASURED (a trivial
+  effect handler compiles away — forcing the interp path needs a surviving effect
+  shape or direct run_tests). F5 (default-on JIT) DEMOTES until re-measured.
+- Anchor drift: ax-test.sh serial loop is :29-38; the clang link cmd is llvm.ax:5697
+  (not 5645; no -flto/no opt confirmed); mm.ll :99/:121 are fadd/fmul respectively
+  (swapped in the brief). All other cites exact.
+
+**The corrected ladder: G1 (rt.o cache) → F1(a) (full-width unboxed double SSA — the
+cliff killer, upside now ~1–2× C) → F2(b)+F6 re-specified WITH the attribute class
+table and scoped to their sound classes → G2 (memory-sized suite -j, sized by the
+jzbq measurement) → F1(b) pack-lane arithmetic (post-F1(a)) → F5 (after an honest
+interp measurement).**
