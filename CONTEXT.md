@@ -202,7 +202,7 @@ The graded ladder of user extension power (ADR-0063), each rung sound-by-constru
 _Avoid_: macros (one rung, not the ladder), plugins
 
 **Fiber**:
-The concurrency Effect (ADR-0060): `spawn`/`join` are ordinary **Operation**s and the scheduler is an ordinary **Handler**, so there is *no async color* — a spawning function's concurrency requirement is just its **Effect row**. Shipped surface: the deterministic-eager tracer (`examples/fibers.ax`, all tiers). The full design — parked schedulers, `yield`, the `nursery` scope as a non-poppable Handler frame, **Interruption** unwinding — waits on first-class storable **Resumption**s (the multi-shot reification rung, ADR-0045).
+The concurrency Effect (ADR-0060): `spawn`/`join` are ordinary **Operation**s and the scheduler is an ordinary **Handler**, so there is *no async color* — a spawning function's concurrency requirement is just its **Effect row**. Shipped surface: the deterministic-eager, run-to-completion **nursery** — `with n = Crib { .. }` binds the nursery as a region-scoped **Capability**, `n.spawn`/`n.wait` are directed **Operation**s, and the whole scope compiles away (`examples/nursery.ax`, all tiers; it superseded the lone `fibers.ax` tracer). The full design — an interleaving scheduler with parked schedulers, `yield`, the `nursery` scope as a non-poppable Handler frame, **Interruption** unwinding — waits on first-class storable **Resumption**s (the multi-shot reification rung, ADR-0045).
 _Avoid_: async/await (the coloring Artex refuses), thread (an implementation a scheduler Handler may or may not use)
 
 **`ax fmt`**:
@@ -251,11 +251,11 @@ _Avoid_: attribute (it is a comment pragma, not surface syntax)
 > — the **systems layer** (0050/0053), the **Unit**/**unit root** (0064 Rung 1), the
 > **Seed**/**Fixpoint** chain (0036/0064), the **kernel checker** (0054), the
 > **model-checking tier** (0055), the **hackability ladder** (0063/0065), and the **Fiber**
-> surface (0060, tracer only) — plus the shipped 0114–0124 wave: loops and rebindable
+> surface (0060, the run-to-completion nursery) — plus the shipped 0114–0124 wave: loops and rebindable
 > locals (0116/0120), the **Pipe** (0118), the **Stdlib** (0117), `ax fmt` (0114),
 > **Diagnostic code**s (0115), the **LSP** (0123), tier-scoped **GC** (0119/0121), and the
 > **lib-unit pragma** (0124). Still ADR-only until their mechanism ships:
-> **gospel-style specs** (0056), the **NL→code gradient** (0057), the full nursery/
+> **gospel-style specs** (0056), the **NL→code gradient** (0057), the interleaving nursery +
 > Interruption design (0060), owned-memory's safe layer (0053), and the **substrate
 > endgame** (0068, a direction not a mechanism). Fold each in as it crystallises.
 

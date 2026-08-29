@@ -1,7 +1,8 @@
 # Bootstrap seeds — `axc.ll.gz` + `rt.ll.gz`
 
-Two gzipped **LLVM IR** seeds let `axc` be built **without the Rust host** — the role `rustc`'s
-prebuilt beta compiler plays:
+Two gzipped **LLVM IR** seeds let `axc` be built with **clang alone** — the role `rustc`'s
+prebuilt beta compiler plays. (There is no Rust host anymore — it was deleted once the
+self-hosted chain closed, ADR-0068/0099; these seeds are the only bootstrap anchor.)
 
 - **`axc.ll.gz`** — the Artex compiler's own IR (from `axc emit` over `selfhost/*.ax`).
 - **`rt.ll.gz`** — the Artex **runtime** as a C-ABI library (from `axc emit-lib selfhost/rt.ax`,
@@ -24,16 +25,16 @@ the seed's — defines the final `axc`.
 
 ## Refreshing the seeds — Rust-free (ADR-0064 b2)
 
-Refresh occasionally (e.g. after a codegen change, or if a seed can no longer parse new
-syntax). The blessed procedure uses **the chain itself** — gen2 is the current-source
-compiler's own IR, verified byte-identical to the host's `emit-self` when the flag-day
-landed, so the Rust host is out of the seed-maintenance loop:
+Refresh after any change to `selfhost/*.ax` or codegen (the re-bless rule in CLAUDE.md).
+The blessed procedure uses **the chain itself** — gen2 is the current-source compiler's own
+IR (it was verified byte-identical to the old Rust host's `emit-self` when the flag-day
+landed; the host has since been deleted):
 
 ```sh
 scripts/rebuild-native.sh
 gzip -c compiler/target/native/gen2.ll > compiler/seed/axc.ll.gz
-gzip -c compiler/target/native/rt.ll   > compiler/seed/rt.ll.gz
+gzip -c compiler/target/native/rt.ll   > compiler/seed/rt.ll.gz   # only if rt.ll changed
 ```
 
-(`ax emit-self` still exists on the host as the independent cross-check while the host
-remains the CI oracle — Rung 1 of ADR-0064.)
+Then re-run `scripts/rebuild-native.sh` from the blessed seeds — the fixpoint
+(`gen2 == gen3`, byte-for-byte) must hold again. CI runs the same gate.

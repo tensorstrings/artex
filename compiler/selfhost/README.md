@@ -3,16 +3,17 @@
 This is **the Artex compiler written in Artex** — not a demo. It lexes, parses, typechecks,
 grade-checks, and either interprets or **compiles** Artex source; it compiles its own source
 (the bootstrap fixpoint, ADR-0033) and rebuilds itself with no Rust from the checked-in seed
-(ADR-0036, `scripts/rebuild-native.sh`).
+(ADR-0036, `scripts/rebuild-native.sh`). The Rust host that birthed it is **deleted**
+(ADR-0068/0098/0099 — its history: `git log -- compiler/src`).
 
-This directory is flat because module resolution is sibling-based (ADR-0012) — every `use`d
-module must sit next to its importer. Until ADR-0064 (unified module system) allows
-subdirectories, the taxonomy below is the map; only the **live unit** is the compiler.
+Subdirectories exist under the unified module system (ADR-0064): `tests/` (the `.ax` suite),
+`demos/` (standalone entries over the live modules), `history/` (retired rungs). `axc`
+resolves the `use` graph itself from the entry (`artex.ax`) — there is no external module
+list to keep in lockstep (the old `mods=` lockstep is dead, ADR-0064 b2).
 
 ## The live compiler unit
 
-Transitively `use`d from `artex.ax` (order mirrors `SELFHOST_SRC` in `src/cli.rs` and `mods`
-in `scripts/rebuild-native.sh` — keep all three in lockstep until ADR-0064):
+Rooted at `artex.ax`'s `use` list (axc resolves the graph itself):
 
 | file | role |
 |------|------|
@@ -21,14 +22,25 @@ in `scripts/rebuild-native.sh` — keep all three in lockstep until ADR-0064):
 | `parse.ax`  | recursive-descent parser for real Artex block syntax |
 | `eval.ax`   | tree-walk evaluator + builtins (the dynamic pole) |
 | `emit.ax`   | the bytecode emitter (ADR-0031) |
-| `llvm.ax`   | the native backend — textual LLVM IR (`emit_ll`/`emit_self`/`axc_main`, ADR-0034) |
+| `llvm.ax`   | the native backend — textual LLVM IR + the `axc` drivers (`emit_ll`/`emit_self`/`axc_main`, ADR-0034) |
 | `vm.ax`     | the bytecode VM, itself in Artex (artex-bj6.12) |
 | `verify.ax` | VC generation in Artex (ADR-0039) |
+| `visibility.ax` | `pub`/visibility lint |
+| `resolve.ax` | module-unit resolution with diagnostics (ADR-0064 slice b) |
 | `acir.ax`   | refinement → ACX-IR circuit lowering |
-| `typeck.ax` | the typechecker (`tc_ok`/`tc_err`), differential-tested vs the host |
-| `grade.ax`  | grade/quantale checks (`gd_ok`/`gd_err`), differential-tested vs the host |
+| `typeck.ax` | the typechecker (`tc_ok`/`tc_err`) |
+| `grade.ax`  | grade/quantale checks (`gd_ok`/`gd_err`) |
+| `ugrade.ax` | the unified body-grade — one walk producing the effect row + determinism corner (ADR-0059/0076) |
 | `lia.ax`    | Fourier–Motzkin LIA discharge, Z3-free (artex-6eq) |
-| `artex.ax`  | the entry: `use` list, self-hosted module resolution, drivers, `main` |
+| `smt.ax`    | the native Z3 subprocess driver for nonlinear discharge (ADR-0099 step 3) |
+| `artex.ax`  | the entry: `use` list, drivers, `main` |
+
+Plus their transitive `use`s — among them `listops.ax` (list/str helpers), `unified.ax`
+(the product grade Q, ADR-0059), `fmt.ax` (`ax fmt`, the zero-config formatter, ADR-0114),
+`lsp.ax` (`ax lsp`, the stdio LSP server, ADR-0123), `jit.ax`, `eps.ax`, `json.ax`, and the
+**native proof stack** (`air.ax`/`air_fri.ax`/`air_stark.ax`/`stark.ax`/`cstark.ax`/
+`fri.ax`/`fri_prover.ax`/`field.ax`/`merkle.ax`/`ntt.ax`/`poseidon.ax`/`transcript.ax`/
+`mtrace.ax`/`laws.ax` — the circuit→AIR arithmetization gone native, ADR-0099 step 4).
 
 ## The runtime
 
@@ -41,29 +53,27 @@ The C floor is **retired** (ADR-0068 realized by ADR-0124, epic `artex-puxf`): e
 emitted IR; `extern` decls against libc/OS symbols remain — linking, not source. The former
 `runtime.c`/`runtime_min.c`/`gc.c` live in git history.
 
-## History (pre-unit self-hosting rungs — standalone, each with its own `main`)
+## History (pre-unit self-hosting rungs)
 
-**`history/`** — `bc_abi.ax` (dependency-free). The rest of the tier — `lang.ax`, `tc.ax`,
-`parser.ax`, `fmt.ax` — **stays top-level until Rung 2**: host-tier tests load them with the
-sibling-only host resolver and they (transitively) depend on the live `lexer.ax`.
-ARCHITECTURE.md §2 flags all five as kept history; the live `parse.ax`/`typeck.ax` replaced
-them.
+**`history/`** — `bc_abi.ax` (dependency-free). `lang.ax`, `tc.ax`, and `parser.ax` are kept
+history at top level (ARCHITECTURE.md §2 flags them; the live `parse.ax`/`typeck.ax`
+replaced them). Note `fmt.ax` is NOT history — the name now belongs to the live `ax fmt`
+formatter (ADR-0114), which superseded the Stage-2 toy pretty-printer that once lived there.
 
 ## Demos & tracer bullets (standalone entries over the live modules)
 
 **`demos/`** — `grade_demo.ax`, `typeck_demo.ax`, `effects_demo.ax`, `proofck_demo.ax`,
-`clos_probe.ax`, `mc.ax` (model-checking tracer), `emit_enum_ll.ax`, `emit_scalar_ll.ax`,
-`emit_ll_driver.ax`. Their `use lexer`-style imports resolve root-relative through
-`selfhost/artex.pkg` (ADR-0064 b2). **Still top-level, pinned by host-tier tests** (the
-frozen host is sibling-only and rejects path imports): `admit(_demo).ax`,
-`legible(_demo).ax`, `units(_demo).ax`, `proofck.ax`, `hack_elab_demo.ax`,
-`staging_demo.ax`. They move when the host tier retires (Rung 2 / artex-ypp).
+`clos_probe.ax`, `mc.ax` (model-checking tracer), `jit_probe.ax`, `jit_tier_demo.ax`,
+`stark_demo.ax`, `emit_enum_ll.ax`, `emit_scalar_ll.ax`, `emit_ll_driver.ax`. Their
+`use lexer`-style imports resolve root-relative through `selfhost/artex.pkg` (ADR-0064 b2).
+A few standalone entries remain top-level with their demos (`admit(_demo).ax`,
+`legible(_demo).ax`, `units(_demo).ax`, `laws_demo.ax`, `proofck.ax`, `hack_elab_demo.ax`,
+`staging_demo.ax`).
 
 ## Run it
 
 ```
-scripts/ax run <file.ax>          # the native self-hosted toolchain (no Rust)
-compiler/target/release/ax run …  # the Rust host (interpreter/JIT tiers)
+scripts/ax run <file.ax>          # the native self-hosted toolchain — no Rust, no cargo
 ```
 
-See `ARCHITECTURE.md` for the two-compiler map, `seed/README.md` for the no-Rust rebuild.
+See `ARCHITECTURE.md` for the compiler map, `seed/README.md` for the seed rebuild.
