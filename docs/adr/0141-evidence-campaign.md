@@ -99,7 +99,16 @@ campaign builds on it.
 
 ## Execution ledger
 
-- E1 (the nat-slot mask + floor; roq9): —
+- E1 (the nat-slot mask + floor; roq9): 179833d — the @nm: mask derived by REUSING
+  the fn-path classifier over @s: field encodings (the dgt_walk-persist plan was the
+  wrong phase — one primitive, one verdict; the stop-hatch reported and cleared);
+  ftable threaded through nat_set's 8 call sites (the evidence-order invariant held);
+  all three roq9 faces + the c1b poison flip to positioned refusals naming the
+  struct + citing E3; precision held (Pair[T] unchanged, the mixed carrier green,
+  literal IR byte-identical); the census confirmed by the suite (1011/0, nothing
+  newly refuses); the stale p3h comments corrected. Ordering note recorded: masks
+  read from the ftable-under-construction — the same declare-before-use discipline
+  @s:/@tp: carry. natdim 70/70; fixpoint, re-blessed.
 - E2 (typed lambda params; ukcj): —
 - E3 (struct @dim binding; vti6.2): —
 - Acceptance (the two customer pins): —
