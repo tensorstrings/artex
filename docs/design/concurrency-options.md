@@ -457,3 +457,90 @@ failure-detection; out of scope beyond the name.
 pinned (why 3 and 2 — is it O(yields²)?); a native pure-body two-perform to separate "interp replays"
 from "the driver replays"; a fiber-handle-stored-in-a-list escape probe for critic point 2; a fifo
 IPC probe (critic 7); a 4-child speedup probe to confirm P6 scales past 2 cores.
+
+---
+
+## CRITIQUE FOLD (2026-08-29, the adversarial critic — probes re-fired in /tmp/conc-critic/; THE FOLD BINDS)
+
+Every §-for-the-critic claim was re-fired from source. Verdicts: claims 1/4/5 CONFIRMED
+(claim 1 strengthened — see below), claim 2 confirmed WITH the brief's citation inverted,
+claim 3 substance-confirmed with one inaccuracy, claims 7/8/9 partially — the deltas are
+the fold. ADR-0060's stale-blocker characterization verified accurate.
+
+**The load-bearing correction (anchor inversion, F2/critic-2).** The brief cited "the
+ADR-0139 V3 'capture wins' note, eval.ax:1310" as a risk to the nursery headline. The
+comment says the OPPOSITE: the frame LIST is a shared mutable handle, so eval_withcap's
+close-mark is visible THROUGH every capture — it is KEY-REMOVAL (the abandoned design)
+that capture defeats. Re-fired (laund.ax): a cap stored in a list in-region and used
+after close dies at the directed perform. **Capture cannot defeat region-close death —
+F2's headline is STRONGER than the brief claimed.** Two caveats: the death fires only at
+directed-perform sites, and the laundered witness runs on the interp tier (degrades) —
+a dynamic-tier witness, not native.
+
+**Claim 1 strengthened — the native ms driver IS replay.** Pure twins run native with no
+degrade (amb3 = 606, two-perform enumeration re-running the body per branch); P4's
+degrade is caused by IO-in-a-replayed-body, not by multi-shot. Multi-shot-by-re-execution
+ships on BOTH tiers; the missing thing is one-shot STORABLE capture. Replay arithmetic
+pinned: for k yields the print after position p runs (k−p+1) times — O(k²) aggregate.
+C2/C3 gating holds.
+
+**The blocker has a name: `puxf.3`** (one-shot non-tail capture — "a handler could
+checkpoint instead of re-walking," ad-economics-t5.md:65), shelved at T5 with THIS
+campaign named as its re-opener ("generators … their campaigns re-open it"). The brief's
+"ADR-0029 VM stack-slice" conflates the expensive end with the cheap one: puxf.3 is
+DRIVER-scoped capture machinery, narrower than a bytecode-VM tier. **The walkthrough
+carries a new fork: driver-scoped one-shot capture (puxf.3) vs the full VM tier.**
+
+**C2 blocker retitled: wire format + the posix_spawn/waitpid/kill seam.** The P6 failure
+matrix (all re-fired, 32-core machine): fan-out is real and linear (par-4 = 0.11s at
+394%, par-8 at 787% — the shell seam does not serialize) but supervision is ABSENT:
+- `bash &… & wait` returns 0 always — child failure/crash invisible; even FOREGROUND,
+  Artex's `(status>>8)&255` maps SIGSEGV→0 (the signal lives in the low 7 bits):
+  **crashes are indistinguishable from clean exit 0**.
+- A hanging child **wedges the parent forever** — no pid, no kill, no timeout
+  in-language; the only bound is an external `timeout` wrapper. A liveness hole, not a
+  convenience gap.
+- P6's own `len>0` predicate reports SUCCESS for a print-then-crash child (13 partial
+  bytes → "21"); print flushes eagerly, so partial output survives crashes. **P6
+  measured throughput, not supervision** — "multiproc works today" is true for
+  fire-and-forget only.
+- Exit codes are 8-bit (1121 → 97): main's-return-as-data-channel is lossy past 255.
+- **`read_file` is fsize-gated (rt.ax:943) — reads 0 bytes from a fifo/pipe.** Pipe IPC
+  must use the streaming `sys_read` loop (the LSP Content-Length reader, rt.ax:1014).
+  File-based IPC is fine.
+
+**The wire-format fork, sketched (for the walkthrough):** (1) ad-hoc text via the render
+surface — probe-grade, REJECT as the design (no types/nesting, lossy floats); (2)
+**length-prefixed binary over the streaming reader** — `[u32 len][tag][payload…]` via
+sys_fwrite, the tagged layout is fixed, recursive encode/decode for lists/dicts + a
+float-width decision; the honest v1; (3) the L8-extern C serializer route
+(msgpack/cbor via dlopen) — over-built for v1, right for the distributed horizon (F10).
+Recommendation: option 2.
+
+**C5 corrected: three legs, not two.** fr_fresh computes store-locality (emit tier,
+fresh-allocating kernels only — in-place scatter refuses); the empty row computes the
+effect leg (check tier); but NOTHING supplies **input read-stability** — fr_pure_mem
+allows plain loads unconditionally on a within-one-replay argument, and across parallel
+fibers a shared input races iff grown mid-map (`mem_realloc` MOVES, rt.ax:492). The
+certificate needs "inputs un-grown/un-mutated for the map's extent" as a designed third
+leg, plus the surface composition point (which doesn't exist). "The compiler already
+computes both halves" → "expose two existing analyses + design a third."
+
+**F8's pid-nursery delta named.** The `$cap` carries `[handler-name, frame-id]`
+(eval.ax:1489) and liveness fires only at directed-perform sites — a bare pid i64
+participates in nothing. The frame-liveness MECHANISM is agnostic to what the frame
+represents (the discipline maps), but "just a pid instead of a frame id, machinery
+unchanged" is false: pids must be held by a real Nursery handler capability with pid ops
+as directed performs, or a new value-kind + use-site checks. A small rung, not zero.
+
+**Smaller anchor fixes:** allocation is malloc **+ calloc** (llvm.ax:4194/4257,
+cell():3754 — both libc-threadsafe; wall #1's conclusion unchanged); no value cell is
+ever freed (all mem_free sites are sort scratch/cstrings — confirmed); the N-fd
+sys_poll widening is NOT the packed-i64 trick generalizing — it's a real pollfd-array
+malloc + revents loop (still mechanical, different code shape); fr_fresh spans
+2310–2360 (2288 is the comment block).
+
+**Per-fork net:** C1 buildable today and STRONGER than written (the inversion). C2's 2×–8×
+real; blocker = wire format + the waitpid seam (supervision is a correctness gap, not
+polish). C3/C4's blocker is puxf.3 with the driver-vs-VM fork. C5 = expose-two +
+design-a-third. C6 assess-only verdict and jzbq gating confirmed.
