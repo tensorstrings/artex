@@ -1,0 +1,105 @@
+<!-- fable-5 · 2026-08-28 · context: the owner-decided COMPILER-FIRST campaign (beads
+     artex-ukcj + artex-vti6 clause 2 + artex-roq9) preceding both library campaigns
+     (std/nn, quantum S5). Produced by the options brief
+     docs/design/evidence-campaign-options.md (probe-backed, /tmp/ev-probes) and one
+     adversarial probe critic (/tmp/ev-critic; the fold binds): the roq9 root LOCATED
+     (nat_dimvars scans only Array: param texts — struct-header nats never enter the
+     fn nat set; the body's nat is a dangling nullary ctor with THREE garbage faces:
+     an ASLR-varying pointer word via print, a bare-return leaking the ctor name at
+     exit 0, SIGFPE on modulo); E1's hazard NAMED (the nat-vs-type-param header
+     classification — naive collection breaks Pair[T]; the fix is a decl-time
+     nat-slot mask); E2's v1 line BROADENED (literal + symbolic-in-enclosing-nat-
+     when-captured) and its cost corrected (the ALam AST widening); E3 verified
+     structurally (cures roq9 AND the c1b generic-ctor poison); the p3h comments
+     proven STALE (dim-generic effect declarations check OK at HEAD; the clause path
+     degrades honestly — E4 is "E3 for clause binders"); the census PURE (the only
+     struct-only-nat shapes in the tree are the two bugs). The four forks signed
+     as recommended 2026-08-28. Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-28
+bead: artex-roq9 (E1's bug); artex-ukcj (E2); artex-vti6 clause 2 (E3); the customers:
+  std/nn (nn-options.md — the backward gate), quantum S5 (quantum-s5-options.md —
+  the typed-carrier option)
+---
+
+# ADR-0141 — The evidence campaign: typed lambda params, struct evidence, and the honest floor
+
+## Context
+
+The X3 evidence law (ADR-0137): nats materialize runtime evidence only through Array
+params at typed call sites. Two independent critics measured what everything else
+costs: lambda params are Dyn (the types parse and are DISCARDED — parse_lambda), so
+every adjoint wrapper exists and the entire reverse-AD surface is monomorphic per
+shape; struct-typed params bind nats at CHECK but materialize no evidence — and
+instead of refusing, the compiler FABRICATES (roq9: the body's nat is a dangling
+nullary ctor — a pointer word, a leaked ctor name at exit 0, or SIGFPE, depending on
+use); the same fabrication reaches through generic ctor returns (the c1b poison).
+The owner signed compiler-first (2026-08-28): fix the root before either library
+campaign builds on it.
+
+## Decision (the four signed forks)
+
+1. **E1 — the refusal floor.** dgt_walk persists a per-struct NAT-SLOT MASK at decl
+   time (it already computes the dim/type dual-use classification and drops it);
+   nat_dimvars consults the mask, so struct-header nats enter the fn nat set and the
+   existing N3 gate refuses struct-only-nat fns NAMED. The hazard is the
+   classification itself: type-param headers (Pair[T]) must stay untouched — the
+   mask, not a naive capitalized-header scan. Census: pure floor (the only
+   struct-only-nat shapes in existence are the two bugs; every carrier in-tree is
+   literal-instantiated; the mixed carrier P2[N]+Vec[f32,N] proven green — one
+   evidence source suffices).
+2. **E2 — typed lambda params, the corrected v1 line.** The ALam node widens to
+   carry param texts (~7 match sites — the types stop being discarded); three
+   typeck sites seed from them (tc_lam, ev_walk's ALam arm, dperf_walk's ALam arm —
+   the X1 clause_tenv pattern, minus its persisted side-table). The v1 line:
+   literal-dim params work outright; symbolic dims bound by the ENCLOSING fn's nats
+   work when that nat is captured (the capture-set cost is real but light). A lambda
+   generic in its OWN nat (fn[N]) stays v2 — not syntax today. The wrapper tax
+   (mm22/sc22/neg22-class) dies at the body level.
+3. **E3 — struct-param @dim binding.** infer_args binds struct-header nats from
+   struct-typed args' TYPES at call sites (the X3 ctor-inference reversed; the
+   tyx_bind_arr atoms + ret_ty's static substitution are the existing mechanism; NO
+   layout change — runtime struct headers stay rejected). Cures roq9 (correct
+   evidence instead of the E1 refusal, where the type is known) AND the c1b poison
+   (literal-static returns substitute and bind). The Dyn hole refuses consistently
+   with the N3 posture. Strictly AFTER E1 (the binding is inert until the natset
+   sees struct nats). E2/E3 orthogonal.
+4. **E4 — the recorded stretch, not this campaign**: "E3 for clause binders" —
+   dim-generic effect payloads already DECLARE fine (the p3h comments are stale,
+   corrected here); a symbolic payload's field read refuses honestly at the clause;
+   threading the payload's header nats through clause_tenv makes generic adjoint
+   clauses real. The nn campaign's fully-generic backward waits on it; the v1
+   acceptance is the wrapperless MONOMORPHIC clause.
+
+## The ladder (each slice gated; stop-per-slice; Opus gate-holders)
+
+- **E1** the nat-slot mask + the refusal floor (roq9 flips to named; c1b flips to
+  named; Pair[T]/the mixed carrier/all literal uses byte-identical) — parse + the
+  natset seam.
+- **E2** the ALam widening + the three seed sites (the wrapper-tax kill; the L2
+  rw_arr lambda edge closes for typed params) — parse + typeck.
+- **E3** the @dim binding from struct-typed args (roq9's shapes flip to CORRECT;
+  the S5 carrier probe correct; c1b computes) — typeck's evidence seams.
+- **The campaign acceptance**: (a) a WRAPPERLESS monomorphic adjoint clause (the
+  X4 mm22-family dies in a probe rewritten without wrappers); (b) the S5 carrier
+  flip pinned both ways (E1→refused, E3→correct).
+
+## Consequences
+
+- The X3 law's holes become named refusals, then features: no path fabricates.
+- std/nn's ladder becomes cheap (the wrapper tax dead; the backward's full
+  generality waits only on E4); quantum S5's typed-carrier option reopens (its
+  signed explicit-arity spine does not depend on it).
+- The stale p3h comments (typeck.ax:432, parse.ax:1439) are corrected in E1's
+  slice; the roq9 three-face characterization recorded here supersedes the bead's.
+- NOT done here: E4; runtime struct headers (rejected unless forced); the typed-let
+  rescue spelling (unnecessary once E3 threads projection); vti6 clauses 1/3 (no
+  customer); lambda-own-nat generics (fn[N] syntax + closure-call evidence).
+
+## Execution ledger
+
+- E1 (the nat-slot mask + floor; roq9): —
+- E2 (typed lambda params; ukcj): —
+- E3 (struct @dim binding; vti6.2): —
+- Acceptance (the two customer pins): —

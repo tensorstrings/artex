@@ -297,3 +297,21 @@ flagged, not probed: spz clones × struct-arg @dim preservation.
 **The acceptance pins re-scoped**: (a) the nn proof at v1 = a WRAPPERLESS MONOMORPHIC
 adjoint clause (fully-generic needs E4); (b) the S5 carrier flip: E1→refused,
 E3→correct — both empirically pinnable.
+
+## DECIDED (owner walkthrough, 2026-08-28 — all four forks signed as recommended)
+
+- **E1 confirmed**: the refusal floor via the decl-time nat-slot mask (dgt_walk
+  persists the classification; nat_dimvars consults it) — struct-only-nat fns refuse
+  named; Pair[T]-class untouched; the mixed carrier stays green.
+- **E2 confirmed at the critic-corrected v1 line**: typed lambda params at literal
+  dims + symbolic-in-enclosing-nat-when-captured; the ALam widening (~7 sites) +
+  three typeck seed sites owned; lambda-own-nat generics stay v2.
+- **E3 confirmed**: struct-param @dim binding (infer_args from arg types; the X3
+  ctor-inference reversed; no layout change) — cures roq9 AND the ctor poison;
+  the Dyn hole refuses consistently; ordered after E1.
+- **The ladder confirmed**: E1 → E2 → E3, E4 ("E3 for clause binders") the recorded
+  stretch; the campaign acceptance = the two customer pins (a wrapperless
+  monomorphic adjoint clause; the S5 carrier flip E1→refused / E3→correct); the
+  stale p3h comments + the roq9 three-face characterization corrected in the ADR.
+
+Design ACCEPTED → ADR-0141.
