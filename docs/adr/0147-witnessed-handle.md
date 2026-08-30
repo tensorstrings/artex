@@ -1,0 +1,90 @@
+<!-- fable-5 · 2026-08-30 · context: the ysw5 gradual-boundary campaign — the owner-signed
+     policy (witness the Dyn handle) mechanized. Produced by the options brief
+     docs/design/witnessed-handle-options.md, one adversarial critic (the fold binds:
+     the ordinary-ctor form is FORGEABLE — Buf(0,3,0) passes the guard → SIGSEGV back —
+     and DESTRUCTURABLE — match extracts the raw ptr; the arith-death is
+     path-conditional; the boxing is a real elaborate-tier pass, not one insertion
+     rule), and one sealed-ctor probe (owner-sequenced "seal first, tag fallback"):
+     THE SEAL HOLDS — a $-prefixed ctor name is lexer-rejected in expr, enum-decl,
+     AND pattern position (AX0001; is_alpha lexer.ax:24-26 excludes $), while the
+     compiler synthesizes $-named values freely ($abort eval.ax:214/1076, the
+     $h/$kont namespace :1218-1238, the @whl parser markers; ax_ctor rt.ax:626-635
+     stores names verbatim, no enum lookup; render/eq/GC name-blind — the GC pin
+     probe-proven). F-rep-a (the dedicated leaf tag) is DEMOTED to a filed nicety —
+     no longer load-bearing for soundness. Signed 2026-08-30. Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-30
+bead: artex-ysw5 (the root — closes on acceptance); artex-bxnr (the census — resumes
+  at L2 after); the campaign bead filed on acceptance
+---
+
+# ADR-0147 — The witnessed Dyn handle: the sealed `$buf` box and the boundary guard
+
+## Context
+
+The gradual boundary over f32 buffers was unguardable (a buffer and an int share a
+tag — the ysw5 SIGSEGV) and unrefusable (the graph-replay idiom legitimately crosses
+Dyn into Mat params). The owner signed: witness the handle — box a buffer crossing
+INTO Dyn; guard the crossing OUT. The critic proved an ordinary ctor cannot carry the
+witness soundly (forgeable, destructurable); the sealed-ctor probe then proved a
+reserved name carries it at zero value-model change.
+
+## Decision
+
+1. **The representation: a sealed ctor value `$buf(ptr, count, elemtag)`** — an
+   ordinary tag-4 ctor cell whose NAME is `$`-reserved: unspellable in user source
+   (lexer AX0001 in expr/decl/pattern position), synthesized only by the compiler
+   (the `$abort`/`$kont`/`@whl` precedent). Forgery and destructuring are impossible
+   by construction; render (`$buf(…)`), eq, and the GC pin (probe-proven) are
+   inherited name-blind. ZERO rt.ax/gc.ax/value-model change. `$`, not `@` (clean
+   lexer rejection vs the messier parser-path `@`). F-rep-a (a dedicated leaf tag:
+   prettier render, free len@8) stays FILED as a nicety, not built.
+2. **The box (INTO seams): a materializing pass at the elaborate tier** — which has
+   the types — inserting `$buf` construction at every implicit
+   `TyArray("f32",..)→TyAny` crossing: infer_args-visible arg coercions, returns
+   into Dyn, stores into Dyn lists/dicts/struct fields (the builtin positions
+   list/push/insert/dict that bypass infer_args — the critic's correction), closure
+   captures into Dyn slots, perform/resume Dyn payloads. The interp mirrors with
+   `AVData("$buf",…)` at its equivalent seams. THE FIXPOINT ANCHOR: the insertion
+   gate keys PRECISELY on `TyArray("f32",..)` (never Dyn-crossing generally) — no
+   selfhost value has that type (probe-verified), so gen2==gen3 byte-identical.
+3. **The guard (OUT seams)**: at infer_args:1423 / struct_args_ok:1645 /
+   ctor_args_ok:1653 / get-then-typed / as_vec-on-Dyn — check name==`$buf` +
+   elemtag matches + count==prod(dims) (static dims folded; symbolic dims via the
+   in-scope evidence) → UNBOX the flat pointer (zero cost past the boundary; the
+   typed kernel sees exactly today's representation) — else die named (the
+   as_vec/MathFail template). Length-only rides the handle; per-axis shape stays
+   with dims-as-data (ADR-0145) — not duplicated.
+4. **Box and guard land ATOMICALLY in one gated slice** — boxing without unboxing
+   would break every working crossing; the guard without the box has no witness.
+5. **Known residual, filed not fixed here**: direct-path Dyn arithmetic (`h + 1` on
+   a let/param path) inline-fixnum-adds on ANY ctor cell address silently — the
+   fs_dyn gate (llvm.ax:3658) covers container-reader paths only. This predates the
+   handle, affects all ctor values equally, and goes to the census ladder as its own
+   rung.
+
+## Acceptance
+
+- The six ysw5 faces flip: the SIGSEGV class dies named (a non-buffer into a typed
+  kernel = guard refusal; a wrong-length buffer = guard refusal; a right-shaped
+  buffer = guarded-correct execution).
+- The AD/trace/graph suites green with ZERO source change (the replay idiom's
+  crossings pass the guard — probe-backed).
+- The fixpoint byte-identical (the empty-blast anchor); the full suite green.
+- The census (artex-bxnr) resumes at L2 with the L1 rung finally landed as designed.
+
+## Consequences
+
+- Gradual typing's boundary promise becomes REAL for buffers: checked crossings,
+  named deaths, zero cost inside typed code.
+- The sealed-name technique (`$`-reserved ctors as unforgeable compiler-only values)
+  is now a recorded pattern — future witnesses (other buffer elemtags, foreign
+  handles) reuse it rather than inventing tags.
+- NOT done here: F-rep-a; shape words on the handle; the direct-path arith rung;
+  list/dict-of-f32 floors (census L5).
+
+## Execution ledger
+
+- W (the box + guard, atomic): —
+- Acceptance: —
