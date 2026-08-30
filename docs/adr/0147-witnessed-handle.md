@@ -64,6 +64,22 @@ reserved name carries it at zero value-model change.
    handle, affects all ctor values equally, and goes to the census ladder as its own
    rung.
 
+## Amendment (2026-08-30, the W stop-hatch — owner-signed same day)
+
+The atomic slice hit the literal↔symbolic wall: the std library's readers are
+dim-GENERIC (Vec[f32,M,N]) — at a caller's guard site for a symbolic param there is
+NO count to compare (the callee accepts any N); comparing was the wrong semantics for
+symbolic targets. **The owner signed BIND-FROM-WITNESS**: literal targets COMPARE
+(count==prod(dims), die named); symbolic targets BIND — is-$buf + elemtag → unbox +
+the target nat binds from the handle's count, cross-checked against any other
+in-scope evidence (the dims-as-data posture), die named on conflict. **The witnessed
+handle joins by-length and by-value as the THIRD evidence source** (the E4b lineage) —
+the std library's generic readers gain checked crossings AND their dims from one
+mechanism. The W holder's literal-only WIP (elaborate_boundary in typeck.ax, wired
+pre-elaborate_arrays; the fixpoint anchor held; all six faces flipped; the failures
+were exclusively literal-boxed buffers reaching symbolic raw-readers) is the base the
+completion extends.
+
 ## Acceptance
 
 - The six ysw5 faces flip: the SIGSEGV class dies named (a non-buffer into a typed
