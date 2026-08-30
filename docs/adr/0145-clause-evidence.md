@@ -77,6 +77,23 @@ requires evidence that does not exist anywhere in the language yet: runtime.
   rather than reinvent.
 - NOT done here: F1-b; resume-typed nats; fn[N]; any change to the fn path.
 
+## Amendment (2026-08-30, the ax_dim stop-hatch — owner-signed same day)
+
+The axis>0 follow-on's premise was FALSE and the gate-holder stopped clean: native f32
+arrays carry NO runtime shape (a bare mem_alloc buffer — parse.ax:3505; mat_new
+discards its axes at allocation, :3590; len on typed f32 compile-time-folds to the
+axis PRODUCT, :3302-3306) — ADR-0136's dims-as-compile-time doctrine working as
+designed. "Read the extent off the header" cannot ship; a shape header is a
+value-model layout campaign standing doctrine rejects. **The owner signed
+DIMS-AS-DATA GROUNDING**: E4b's rule gains a BY-VALUE source — a carrier's explicit
+dims field grounds nats from its element VALUES (`let O = get(binder.shape, 0)`)
+alongside the by-length rule; same prelude carrier, same first-source-wins order,
+same die-named consistency guards where a second source exists. The flat f32 buffer
+(sgemm fidelity) and the no-header doctrine are both kept; the nn matrix carrier
+becomes Dense[I,O]{shape: Array[i64,2], w: Array[f32,...], ...}. The nested
+value-model carrier remains a zero-change alternative for non-performance shapes;
+the f32 shape-header route stays REJECTED.
+
 ## Execution ledger
 
 - E4a (the clause floor): 75a486e — clause_op_nats derives the op's payload header
