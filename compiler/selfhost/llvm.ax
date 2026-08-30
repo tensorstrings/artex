@@ -16,7 +16,7 @@ use ast::{cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is
 use parse::{elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_program_exit, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
-use verify::{bind_err, parse_sentinel_err, parse_unit, spec_render, unbound_err, vcgen_failures_for}
+use verify::{parse_sentinel_err, parse_unit, spec_render, tst_front_scan, unbound_err, vcgen_failures_for}
 use resolve::{resolve_err, cx_back, cx_demangle, cx_locs, cx_src}
 use typeck::{tc_err, tc_ok}
 use grade::{gd_err, gd_ok}
@@ -2018,65 +2018,121 @@ fn aperf_recv_param(cx: AE, params: Dyn) -> Bool {
         _ => false
     }
 }
-fn ae_perf_skip(e: AE, ft: Dyn, seen: Dyn, params: Dyn) -> Bool {
-    match e {
-        AAdd(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        ASub(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AMul(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        ADiv(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AMod(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        ALt(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AGt(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        ALe(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AGe(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AEq(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        ANe(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AAnd(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AOr(a, b) => ae_perf_skip(a, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        ALet(x, v, b) => ae_perf_skip(v, ft, seen, params) || ae_perf_skip(b, ft, seen, params),
-        AIf(c, t, el) => ae_perf_skip(c, ft, seen, params) || ae_perf_skip(t, ft, seen, params) || ae_perf_skip(el, ft, seen, params),
-        ACall(f, args, sp) => has(ft, concat("@op:", f)) || fn_performs_effect_skip(f, ft, seen) || ae_list_perf_skip(args, ft, seen, params, 0),
-        APerform(cx, o, ar) => (has(ft, concat("@op:", o)) && aperf_recv_param(cx, params)) || ae_perf_skip(cx, ft, seen, params) || ae_list_perf_skip(ar, ft, seen, params, 0),
-        ALam(p, pty, b) => ae_perf_skip(b, ft, seen, params),
-        ACtor(t, a, sp) => ae_list_perf_skip(a, ft, seen, params, 0),
-        AField(b, fld) => ae_perf_skip(b, ft, seen, params),
-        AMatch(s, arms) => ae_perf_skip(s, ft, seen, params) || ae_arms_perf_skip(arms, ft, seen, params, 0),
-        _ => false
-    }
+// ─── the effect-suppression PRE-PASS (artex-5ccu), recast as reverse-reachability ───────────────────
+// (ADR-0142 L1, artex-ha6g). The verdict "does fn f transitively reach an effect op?" is pure
+// call-graph reachability. The old fn_performs_effect_skip re-walked each fn's WHOLE transitive
+// closure ONCE PER CALLER (O(N×closure); on interp-twin units where run_program reaches ~all fns
+// this was the measured +14.81GB wall — a fresh concat("@op:",f) string minted at every node on
+// every re-walk, none freed under the no-free runtime). Recast: walk each fn body EXACTLY ONCE to
+// record (a) its DIRECT verdict — an @op-named call, or a receiver-param perform, in its OWN body,
+// ignoring transitive calls — and (b) its callee edges; then propagate "performs" BACKWARD over
+// those edges to a least fixpoint (a caller of a performing fn performs). The resulting @sup5 set
+// is the least fixpoint of the very OR-system the per-root DFS computed, so it is BYTE-IDENTICAL —
+// only the cost changes (one body-walk + O(edges) BFS, no per-caller re-walk, no per-caller string
+// minting). ae_collect mirrors the old ae_perf_skip arms exactly (same `_ => false`, same `||`
+// short-circuit: a direct hit still seeds the fn, so edges skipped under a true arm are provably
+// redundant — the fn is already in the set). Sound: reads only static inputs (@op: keys + fn
+// bodies), neither of which changes during emission (the effp idiom guards the whole pass).
+fn ccu_edge(f: Str, ft: Dyn, cset: Dyn) -> Bool {
+    // record the reverse-graph edge (this call target, if a real fn) into the enclosing fn's callee
+    // set, then return the DIRECT @op-named-call hit — the old ACall arm's `has(ft,"@op:"+f)` term.
+    let ed = if has(ft, f) && substr(f, 0, 1) != "@" { insert(cset, f, "1") } else { cset }
+    has(ft, concat("@op:", f))
 }
-fn ae_list_perf_skip(args: Dyn, ft: Dyn, seen: Dyn, params: Dyn, i: i64) -> Bool {
-    if i < len(args) { if ae_perf_skip(get(args, i), ft, seen, params) { true } else { ae_list_perf_skip(args, ft, seen, params, i + 1) } } else { false }
+fn ae_list_collect(args: Dyn, ft: Dyn, params: Dyn, cset: Dyn, i: i64) -> Bool {
+    if i < len(args) { if ae_collect(get(args, i), ft, params, cset) { true } else { ae_list_collect(args, ft, params, cset, i + 1) } } else { false }
 }
-fn ae_arms_perf_skip(arms: Dyn, ft: Dyn, seen: Dyn, params: Dyn, i: i64) -> Bool {
+fn ae_collect_arms(arms: Dyn, ft: Dyn, params: Dyn, cset: Dyn, i: i64) -> Bool {
     if i < len(arms) {
         match get(arms, i) {
-            Arm(pp, g, b) => if ae_perf_skip(b, ft, seen, params) { true } else { ae_arms_perf_skip(arms, ft, seen, params, i + 1) }
+            Arm(pp, g, b) => if ae_collect(b, ft, params, cset) { true } else { ae_collect_arms(arms, ft, params, cset, i + 1) }
         }
     } else { false }
 }
-fn fn_performs_effect_skip(name: Str, ft: Dyn, seen: Dyn) -> Bool {
-    if has_elem(seen, name) { false }
-    else if has(ft, name) && substr(name, 0, 1) != "@" {
-        let fd = get(ft, name)
-        ae_perf_skip(get(fd, 1), ft, push(seen, name), ms_pcopy(get(fd, 0), 0, list()))
-    } else { false }
+// one walk of a fn body: returns its DIRECT effect verdict, accumulating its distinct callee names
+// into `cset`. Arm-for-arm identical to the old ae_perf_skip except the ACall transitive-recursion
+// (fn_performs_effect_skip) is replaced by ccu_edge's edge record — the transitive answer now comes
+// from the backward fixpoint, not an inline re-walk.
+fn ae_collect(e: AE, ft: Dyn, params: Dyn, cset: Dyn) -> Bool {
+    match e {
+        AAdd(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        ASub(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AMul(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        ADiv(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AMod(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        ALt(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AGt(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        ALe(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AGe(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AEq(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        ANe(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AAnd(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AOr(a, b) => ae_collect(a, ft, params, cset) || ae_collect(b, ft, params, cset),
+        ALet(x, v, b) => ae_collect(v, ft, params, cset) || ae_collect(b, ft, params, cset),
+        AIf(c, t, el) => ae_collect(c, ft, params, cset) || ae_collect(t, ft, params, cset) || ae_collect(el, ft, params, cset),
+        ACall(f, args, sp) => ccu_edge(f, ft, cset) || ae_list_collect(args, ft, params, cset, 0),
+        APerform(cx, o, ar) => (has(ft, concat("@op:", o)) && aperf_recv_param(cx, params)) || ae_collect(cx, ft, params, cset) || ae_list_collect(ar, ft, params, cset, 0),
+        ALam(p, pty, b) => ae_collect(b, ft, params, cset),
+        ACtor(t, a, sp) => ae_list_collect(a, ft, params, cset, 0),
+        AField(b, fld) => ae_collect(b, ft, params, cset),
+        AMatch(s, arms) => ae_collect(s, ft, params, cset) || ae_collect_arms(arms, ft, params, cset, 0),
+        _ => false
+    }
 }
-// the suppression PRE-PASS (artex-5ccu): fn_performs_effect_skip is a transitive body walk, and
-// its verdict is now consulted per CALL SITE (ll_call's plain arm) as well as per fn (ll_funcs).
-// Compute it ONCE per emission, for every top-level fn, before ll_funcs runs — a POSITIVE-ONLY
-// key "@sup5:<f>" per suppressed fn — so both consumers are a single dict lookup. Sound: the
-// verdict reads only static inputs (`@op:` effect-decl keys + fn bodies), neither of which
-// changes during emission. Run only for effectful input (the effp idiom): the effect-free
-// self-compile never pays the walk, and its plain-call arm pays exactly one absent-key lookup.
-fn ccu_prepass(names: Dyn, ftable: Dyn, i: i64) -> i64 {
+// record reverse edges: for each distinct callee g of fn `n`, push n onto revadj[g] (the callers).
+fn ccu_add_edges(cks: Dyn, i: i64, revadj: Dyn, n: Str) -> i64 {
+    if i < len(cks) {
+        let g = get(cks, i)
+        let cur = if has(revadj, g) { get(revadj, g) } else { list() }
+        let s = insert(revadj, g, push(cur, n))
+        ccu_add_edges(cks, i + 1, revadj, n)
+    } else { 0 }
+}
+// pass 1: walk each real fn ONCE — build revadj, seed the worklist with the DIRECT performers, and
+// emit @sup5 for each seed. `wl` threads functionally (ax_push mutates in place, amortized O(1)).
+fn ccu_seed(names: Dyn, i: i64, ftable: Dyn, revadj: Dyn, inR: Dyn, wl: Dyn) -> Dyn {
     if i < len(names) {
         let n = get(names, i)
-        let u = if substr(n, 0, 1) != "@" && fn_performs_effect_skip(n, ftable, list()) {
-            let w = insert(ftable, concat("@sup5:", n), "1")
-            0
-        } else { 0 }
-        ccu_prepass(names, ftable, i + 1)
+        let wl2 = if substr(n, 0, 1) != "@" && has(ftable, n) {
+            let fd = get(ftable, n)
+            let cset = dict()
+            let d = ae_collect(get(fd, 1), ftable, ms_pcopy(get(fd, 0), 0, list()), cset)
+            let e = ccu_add_edges(keys(cset), 0, revadj, n)
+            if d {
+                let s = insert(inR, n, "1")
+                let s2 = insert(ftable, concat("@sup5:", n), "1")
+                push(wl, n)
+            } else { wl }
+        } else { wl }
+        ccu_seed(names, i + 1, ftable, revadj, inR, wl2)
+    } else { wl }
+}
+// pass 2 helper: every not-yet-seen caller of a performing fn now performs — mark it, emit @sup5,
+// and append it to the worklist (returning the grown list).
+fn ccu_prop(callers: Dyn, i: i64, wl: Dyn, inR: Dyn, ftable: Dyn) -> Dyn {
+    if i < len(callers) {
+        let f = get(callers, i)
+        let wl2 = if has(inR, f) { wl } else {
+            let s = insert(inR, f, "1")
+            let s2 = insert(ftable, concat("@sup5:", f), "1")
+            push(wl, f)
+        }
+        ccu_prop(callers, i + 1, wl2, inR, ftable)
+    } else { wl }
+}
+// pass 2: reverse BFS over the worklist (cursor `wi`; the list grows in place as callers are found).
+fn ccu_bfs(wl: Dyn, wi: i64, revadj: Dyn, inR: Dyn, ftable: Dyn) -> i64 {
+    if wi < len(wl) {
+        let g = get(wl, wi)
+        let wl2 = if has(revadj, g) { ccu_prop(get(revadj, g), 0, wl, inR, ftable) } else { wl }
+        ccu_bfs(wl2, wi + 1, revadj, inR, ftable)
     } else { 0 }
+}
+fn ccu_prepass(names: Dyn, ftable: Dyn, i: i64) -> i64 {
+    let revadj = dict()
+    let inR = dict()
+    let wl = ccu_seed(names, 0, ftable, revadj, inR, list())
+    ccu_bfs(wl, 0, revadj, inR, ftable)
 }
 fn fn_performs_ab(name: Str, ft: Dyn, seen: Dyn) -> Bool { fn_perf(name, ft, seen, "@abop:") }
 // any effect op declared in the program? (a cheap program-level guard so the perform-scan never runs on
@@ -5329,21 +5385,26 @@ fn axc_test(file: Str) -> i64 {
     let mt0 = phase_mem("axc_test:unit_of_file")
     let le = lex_err(src)
     let pe = if len(le) > 0 { le } else { parse_err(src) }
-    let se = if len(pe) > 0 { pe } else { parse_sentinel_err(src) }
-    let te = if len(se) > 0 { se } else { parse_tail_err(src) }
-    // a capitalized binder is wrong on the interpreter path too (the ctor shadows it) — gate it
-    // here by name (artex-nnsg) even though the full unbound scan stays off this lenient path.
-    let be = if len(te) > 0 { te } else { bind_err(src) }
-    // AX_PHASE_MEM (artex-1fn5): these lenient error scans each PARSE the whole unit in THIS
-    // (parent) process and the no-free runtime never reclaims the throwaway ASTs — measure their
-    // accumulated cost before the front-check fork and compile_ll's own parse.
+    // ADR-0142 L2 (artex-coxx): the sentinel/tail/bind scans AND the tst_pick names formerly ran
+    // FOUR separate parses of the SAME src (measured ~3.8GB of throwaway ASTs, none freed — 19% of
+    // the ad_tests peak, 49% on effect-free units). Fold to ONE parse (tst_front_scan), reached
+    // only when lex+bracket pass (pe == "") — the same guard the old chain's first parse sat behind,
+    // so byte-identical: [be, ft]. The ftable is reused for tst_pick, dropping the names re-parse.
+    // NB: the fn is `tst_front_scan`, NOT `test_front_scan` — a `test_` name would be harvested as a
+    // unit test (is_test_name) and demote every verify-using test unit to interp (artex-coxx).
+    let sc = if len(pe) > 0 { push(push(list(), pe), dict()) } else { tst_front_scan(src) }
+    let be = get(sc, 0)
     let mt1 = phase_mem("axc_test:error_scans(lex/parse/sentinel/tail/bind)")
     if len(be) > 0 { let p = print(dg_format(file, src, be))  1 }
     else {
-        let names = tst_pick(keys(parse_unit(src)), 0, list())
+        let names = tst_pick(keys(get(sc, 1)), 0, list())
         let mt2 = phase_mem("axc_test:parse_unit(names)")
         let tfile = concat(strip_ax(file), "__ntest.ax")
         write_file(tfile, concat(read_file(file), tst_runner(names)))
+        // src2 must be the tfile unit RE-RESOLVED, not src+runner: unit_of_file runs the ADR-0122
+        // coexistence-rewrite (cx_src) over the whole unit, and the runner's presence perturbs that
+        // mangling on collision-bearing units (ad_tests) — so concat(src, runner) diverges and flips
+        // the tier. The L2 win is the parse-fold above; this resolve stays (artex-coxx / ADR-0142 L2).
         let src2 = unit_of_file(tfile)
         // the front verdict runs in a CHILD (ADR-0139 V1 rider): its text is unused here
         // (a failing front routes to the interp fallback, which re-diagnoses), and the
