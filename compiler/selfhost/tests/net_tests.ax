@@ -1,0 +1,115 @@
+// selfhost/tests/net_tests.ax — async-lite v1 (lib/std/net, ADR-0146 decision 1, bead artex-cdjr):
+// TCP sockets over the dlsym/call3 seam, the REAL N-fd readiness poll, and the accept/dispatch loop.
+//   scripts/ax test compiler/selfhost/tests/net_tests.ax
+//
+// Selector imports (the proc_tests native shape): dlopen/dlsym/call3/poll are AOT intrinsics, so this
+// unit compiles and runs NATIVE. Every test runs on the LOOPBACK with FIXED byte counts and generous
+// timeouts (only where a hang would otherwise wedge the harness — the proc.ax timeout-kill pattern);
+// none depends on wall-clock RACING (test 2's silence is structural, not a timer). The forked client
+// children each sys_exit in their own arm and NEVER return into the harness, and print NOTHING before
+// forking (the proc_tests discipline: keep the child's exit-flush from duplicating buffered PASS lines).
+
+use tests::prelude::{chk, chk_i, chk_s}
+use std::net::{net_listen, net_accept, net_connect, net_close, net_read, net_echo_one, poll_ready, net_in, net_serve_echo}
+use std::proc::{proc_libc, proc_fork, proc_wait_timeout}
+use std::wire::{wire_write, wire_read}
+
+// ── a loopback round-trip through the REAL poll path (artex-cdjr PIN1) ────────────────────────────
+// Parent listens on 127.0.0.1:18091 and serves exactly one echo via net_serve_echo (poll_ready ->
+// accept -> read -> write). A forked child connects, sends a wire.ax frame ["ping", 7], reads the
+// echo back, verifies it byte-for-byte, and exits 0 (a distinct nonzero on any mismatch). The parent
+// pins served==1 (the real pollfd array fired), the child exited 0 (the frame survived the socket),
+// and no timeout-kill was needed.
+fn test_loopback_roundtrip_through_poll() -> i64 {
+    let libc = proc_libc()
+    let lfd = net_listen(libc, 18091, 8)
+    let child = proc_fork(libc)
+    if is_null(child) {
+        let c = net_connect(libc, 18091)
+        if get(c, "ok") == 0 { sys_exit(41) 0 } else {
+            let fd = get(c, "fd")
+            let msg = push(push(list(), "ping"), 7)
+            let w = wire_write(untag(fd), msg)
+            let back = wire_read(untag(fd))
+            let cl = net_close(libc, fd)
+            if get(back, 0) == 0 { sys_exit(42) 0 } else {
+                let v = get(back, 1)
+                if get(v, 0) == "ping" {
+                    if get(v, 1) == 7 { sys_exit(0) 0 } else { sys_exit(43) 0 }
+                } else { sys_exit(44) 0 }
+            }
+        }
+    } else {
+        let served = net_serve_echo(libc, lfd, 1, 5000)
+        let st = proc_wait_timeout(libc, child, 3000)
+        let lx = net_close(libc, lfd)
+        chk_i("the real poll path served exactly one echo", served, 1)
+        + chk_s("the client round-tripped cleanly (exited)", get(st, "kind"), "exited")
+        + chk_i("...verifying the echoed wire frame byte-for-byte (exit 0)", get(st, "code"), 0)
+        + chk_i("...and the parent never had to kill it", get(st, "timeout"), 0)
+    }
+}
+
+// ── two-client OUT-OF-ORDER dispatch: readiness drives dispatch, NOT accept order (PIN2) ──────────
+// The critic's probe shape, made DETERMINISTIC (no timer race): child0 connects FIRST (accepted
+// first) but stays SILENT — it blocks on a read and never sends — while child1 connects SECOND
+// (accepted second) and sends immediately. One poll over [c0, c1] therefore reports ONLY c1 ready:
+// the second-accepted client dispatches first, the first-accepted one is idle. Proven by asserting
+// c1 ∈ ready and c0 ∉ ready — dispatch follows revents, not the accept/array position. c0 is then
+// released by closing it (its blocking read returns EOF), and both children reap clean.
+fn test_two_client_out_of_order_dispatch() -> i64 {
+    let libc = proc_libc()
+    let lfd = net_listen(libc, 18092, 8)
+    let ch0 = proc_fork(libc)
+    if is_null(ch0) {
+        let c = net_connect(libc, 18092)
+        if get(c, "ok") == 0 { sys_exit(51) 0 } else {
+            let fd = get(c, "fd")
+            let buf = mem_alloc(512)
+            let n = net_read(libc, fd, buf, 512)   // blocks silent until the parent closes c0 -> EOF (0)
+            let cl = net_close(libc, fd)
+            sys_exit(0)
+            0
+        }
+    } else { 0 }
+    let c0 = net_accept(libc, lfd)                 // child0 forked first -> accepted first
+    let ch1 = proc_fork(libc)
+    if is_null(ch1) {
+        let c = net_connect(libc, 18092)
+        if get(c, "ok") == 0 { sys_exit(52) 0 } else {
+            let fd = get(c, "fd")
+            let w = wire_write(untag(fd), push(list(), "fast"))
+            let back = wire_read(untag(fd))
+            let cl = net_close(libc, fd)
+            if get(back, 0) == 0 { sys_exit(53) 0 } else { sys_exit(0) 0 }
+        }
+    } else { 0 }
+    let c1 = net_accept(libc, lfd)                 // child1 forked second -> accepted second
+    let ready = poll_ready(libc, push(push(list(), c0), c1), 2000)
+    let saw_c1 = net_in(ready, c1)
+    let saw_c0 = net_in(ready, c0)
+    let e1 = net_echo_one(libc, c1)                // serve the SECOND-accepted client first
+    let x0 = net_close(libc, c0)                   // release the silent child0 (its read now EOFs)
+    let st0 = proc_wait_timeout(libc, ch0, 3000)
+    let st1 = proc_wait_timeout(libc, ch1, 3000)
+    let x1 = net_close(libc, c1)
+    let lx = net_close(libc, lfd)
+    chk("the second-accepted client (c1) was READY", saw_c1)
+    + chk("the first-accepted client (c0) was NOT ready — dispatch follows readiness, not accept order", if saw_c0 { false } else { true })
+    + chk("serving c1 first echoed its bytes", e1 > 0)
+    + chk_s("the talking child round-tripped (exited)", get(st1, "kind"), "exited")
+    + chk_i("...exit 0 (its frame echoed back intact)", get(st1, "code"), 0)
+    + chk_s("the silent child was released by close (exited)", get(st0, "kind"), "exited")
+}
+
+// ── a named error: connecting to a closed port REFUSES named, never fd 0 (PIN3) ──────────────────
+// Nothing listens on 127.0.0.1:18099, so connect(2) refuses (ECONNREFUSED) synchronously on the
+// loopback. net_connect returns the NAMED error dict { ok:0, error:"connect refused", rc:<neg> } —
+// the caller distinguishes a refusal from a live peer without ever mistaking it for fd 0.
+fn test_connect_refused_is_named() -> i64 {
+    let libc = proc_libc()
+    let r = net_connect(libc, 18099)
+    chk_i("a refused connect returns ok=0 (a NAMED error, not fd 0)", get(r, "ok"), 0)
+    + chk_s("...with the named reason", get(r, "error"), "connect refused")
+    + chk("...carrying a negative errno-return", get(r, "rc") < 0)
+}

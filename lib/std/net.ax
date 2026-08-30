@@ -1,0 +1,217 @@
+// std/net — async-lite v1: TCP sockets over the dlsym/call3 seam, a REAL N-fd readiness poll, and
+// the accept/dispatch event-loop pattern (ADR-0146 decision 1, bead artex-cdjr). PURE ARTEX over
+// the L8 dlsym seam (ADR-0100/0136, the call_sgemm/call3 template) — NO new native-floor intrinsic;
+// hardened from the C3 critic's proven echo-server probe (multi-client echo + real fd readiness).
+//
+// THE SEAM (same as std/proc): posix socket/bind/listen/accept/connect/read/write/close/poll enter
+// by dlopen("libc.so.6") + dlsym + call3/call6, exactly as call_sgemm enters cblas. Callers thread
+// the libc handle (proc_libc from std/proc, or a bare dlopen) — net.ax opens nothing itself, so it
+// carries no cross-module dependency.
+//
+// RAW vs TAGGED (the ONE discipline that keeps this sound): call3/call6 take RAW i64 args and return
+// a RAW i64. A posix fd is a small int; net.ax lifts every fd to a TAGGED fixnum at the boundary
+// (tag(call3(...))) so an fd is an ordinary printable/comparable value the whole way through — fd
+// lists, readiness sets and == all run the normal fixnum path, NEVER a raw word smuggled into a Dyn
+// list. The conversion back to raw is confined to the syscall edge (untag(fd) into call3) and the
+// caller-owned buffer edge (mem_alloc'd RAW buffers, the ADR-0135 floor — no allocation is hidden
+// inside a read). Buffers and sockaddr blocks are the only raw pointers, and they never enter a list.
+//
+// ERROR DISCIPLINE (die named or return a named error — never a silent 0/fd-confusion): a hard
+// setup failure (socket/bind/listen/accept/poll returning < 0) is unrecoverable for a server, so it
+// dies NAMED with a distinct exit code (74..78). connect() is the one call a program is expected to
+// see FAIL in normal operation (a refused/closed port), so it returns a NAMED error dict {ok:0,...}
+// instead of dying — the caller distinguishes a live peer from a refusal without ever reading fd 0.
+
+// ── the sockaddr_in packer (16 bytes, network byte order) ──────────────────────────────────────
+// struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 pad[8]; } = 16 bytes.
+// sin_family = AF_INET (2) in host order (low byte 2, high byte 0 on x86-64 LE); sin_port and
+// sin_addr are NETWORK order (big-endian) — so the port high byte lands first and the address is
+// the dotted quad in order. a0.a1.a2.a3 = 0.0.0.0 is INADDR_ANY (bind); 127.0.0.1 is loopback.
+fn net_pack_sockaddr(sa: i64, port: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    let f0 = store8(sa, 0, 2)               // sin_family = AF_INET, low byte
+    let f1 = store8(sa, 1, 0)
+    let ph = store8(sa, 2, port / 256)      // sin_port high byte (network order)
+    let pl = store8(sa, 3, port % 256)      // sin_port low byte
+    let x0 = store8(sa, 4, a0)              // sin_addr, network order (dotted quad in order)
+    let x1 = store8(sa, 5, a1)
+    let x2 = store8(sa, 6, a2)
+    let x3 = store8(sa, 7, a3)
+    store64(sa, 8, untag(0))                // 8 bytes of zero padding
+}
+
+// ── the socket layer (tagged fds; hard failures die named) ─────────────────────────────────────
+/// Create an AF_INET SOCK_STREAM (TCP) socket. Returns a TAGGED fd (>= 0). Dies named if the kernel
+/// refuses (out of fds, etc.) — a server cannot proceed without its socket.
+pub fn net_socket(libc: i64) -> i64 {
+    let fd = tag(call3(dlsym(libc, "socket"), untag(2), untag(1), untag(0)))   // AF_INET, SOCK_STREAM
+    if fd < 0 { print("std/net: REFUSE — socket() failed") sys_exit(74) 0 } else { fd }
+}
+
+/// Create + bind + listen a TCP listener on loopback:`port` (INADDR_ANY, reachable as 127.0.0.1),
+/// with SO_REUSEADDR so a re-run does not EADDRINUSE on a lingering TIME_WAIT socket. `backlog` is
+/// the listen queue depth. Returns the TAGGED listener fd. Dies named on bind/listen failure.
+pub fn net_listen(libc: i64, port: i64, backlog: i64) -> i64 {
+    let fd = net_socket(libc)
+    let one = mem_alloc(4)
+    let so = store64(one, 0, untag(1))
+    let opt = call6(dlsym(libc, "setsockopt"), untag(fd), untag(1), untag(2), one, untag(4), untag(0))   // SOL_SOCKET=1, SO_REUSEADDR=2
+    let sa = mem_alloc(16)
+    let pk = net_pack_sockaddr(sa, port, 0, 0, 0, 0)   // INADDR_ANY
+    let br = tag(call3(dlsym(libc, "bind"), untag(fd), sa, untag(16)))
+    if br < 0 { print("std/net: REFUSE — bind() failed (port in use?)") sys_exit(75) 0 } else {
+        let lr = tag(call3(dlsym(libc, "listen"), untag(fd), untag(backlog), untag(0)))
+        if lr < 0 { print("std/net: REFUSE — listen() failed") sys_exit(76) 0 } else { fd }
+    }
+}
+
+/// Accept one pending connection on listener `lfd` (blocks unless a prior poll_ready reported it).
+/// Returns the TAGGED client fd. Dies named on accept failure.
+pub fn net_accept(libc: i64, lfd: i64) -> i64 {
+    let cfd = tag(call3(dlsym(libc, "accept"), untag(lfd), untag(0), untag(0)))
+    if cfd < 0 { print("std/net: REFUSE — accept() failed") sys_exit(77) 0 } else { cfd }
+}
+
+/// Connect a fresh socket to 127.0.0.1:`port`. This is the ONE call expected to fail in normal
+/// operation, so it returns a NAMED error dict rather than dying:
+///   success -> { "ok": 1, "fd": <tagged fd> }
+///   refused -> { "ok": 0, "error": "connect refused", "rc": <tagged errno-return> }
+/// The socket is closed on failure. A caller reads d["ok"] — never mistakes a refusal for fd 0.
+pub fn net_connect(libc: i64, port: i64) -> Dyn {
+    let fd = net_socket(libc)
+    let sa = mem_alloc(16)
+    let pk = net_pack_sockaddr(sa, port, 127, 0, 0, 1)   // 127.0.0.1
+    let cr = tag(call3(dlsym(libc, "connect"), untag(fd), sa, untag(16)))
+    if cr < 0 {
+        let cl = call3(dlsym(libc, "close"), untag(fd), untag(0), untag(0))
+        let d = dict()
+        insert(d, "ok", 0)
+        insert(d, "error", "connect refused")
+        insert(d, "rc", cr)
+        d
+    } else {
+        let d = dict()
+        insert(d, "ok", 1)
+        insert(d, "fd", fd)
+        d
+    }
+}
+
+/// Read up to `cap` bytes from tagged fd `fd` into the caller-owned RAW buffer `buf` (a mem_alloc'd
+/// block — the ADR-0135 buffer floor; no allocation hidden here). Returns the TAGGED byte count:
+/// > 0 bytes read, 0 = EOF (the peer closed), < 0 = a read error.
+pub fn net_read(libc: i64, fd: i64, buf: i64, cap: i64) -> i64 {
+    tag(call3(dlsym(libc, "read"), untag(fd), buf, untag(cap)))
+}
+
+/// Write the first `n` bytes of the caller-owned RAW buffer `buf` to tagged fd `fd`. Returns the
+/// TAGGED bytes written.
+pub fn net_write(libc: i64, fd: i64, buf: i64, n: i64) -> i64 {
+    tag(call3(dlsym(libc, "write"), untag(fd), buf, untag(n)))
+}
+
+/// Close tagged fd `fd`. Returns the TAGGED return of close(2).
+pub fn net_close(libc: i64, fd: i64) -> i64 {
+    tag(call3(dlsym(libc, "close"), untag(fd), untag(0), untag(0)))
+}
+
+// ── the N-fd readiness poll (a REAL pollfd array, NOT the packed-i64 single-fd trick) ──────────
+// struct pollfd { int fd; short events; short revents; } = 8 bytes. An N-fd poll is an N*8-byte
+// array; entry i lives at offset i*8: fd @ i*8 (4 bytes), events @ i*8+4 (2 bytes), revents @
+// i*8+6 (2 bytes). We request POLLIN (1) per entry — "readable": data waiting on a client, or a
+// pending connection on a listener (a ready listener means accept() will not block). The kernel
+// also reports POLLERR (8) / POLLHUP (16) / POLLNVAL (32) unconditionally in revents; all of those
+// fit in the revents LOW byte, so we read one byte and treat ANY nonzero revents as "ready" — a
+// hung-up peer is ready so its EOF read (0 bytes) is seen and the fd retired, never spun on.
+fn net_poll_fill(pa: i64, fds: Dyn, i: i64, n: i64) -> i64 {
+    if i < n {
+        let off = i * 8
+        let sf = store64(pa, off, untag(get(fds, i)))   // fd (raw) into the low 4 bytes (high bytes 0 for a small fd)
+        let e0 = store8(pa, off + 4, 1)                 // events = POLLIN
+        let e1 = store8(pa, off + 5, 0)
+        let r0 = store8(pa, off + 6, 0)                 // clear revents
+        let r1 = store8(pa, off + 7, 0)
+        net_poll_fill(pa, fds, i + 1, n)
+    } else { 0 }
+}
+fn net_poll_collect(pa: i64, fds: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i < n {
+        let rev = load8(pa, i * 8 + 6)                  // revents low byte (POLLIN|POLLERR|POLLHUP|POLLNVAL all fit)
+        let acc2 = if rev > 0 { push(acc, get(fds, i)) } else { acc }
+        net_poll_collect(pa, fds, i + 1, n, acc2)
+    } else { acc }
+}
+/// Poll every fd in the list `fds` (tagged fds) for readiness in ONE poll(2) call. `timeout_ms` is
+/// a tagged millisecond timeout: -1 blocks forever, 0 returns immediately. Returns the list of the
+/// tagged fds that are READY (revents nonzero: POLLIN, or a HUP/ERR that a following read will
+/// surface as EOF). An EMPTY list means the timeout elapsed with nothing ready. Dies named on a
+/// poll(2) error. Events subset supported: POLLIN (requested); POLLERR/POLLHUP/POLLNVAL (reported).
+pub fn poll_ready(libc: i64, fds: Dyn, timeout_ms: i64) -> Dyn {
+    let n = len(fds)
+    if n < 1 { list() } else {
+        let pa = mem_alloc(n * 8)
+        let fl = net_poll_fill(pa, fds, 0, n)
+        let pr = tag(call3(dlsym(libc, "poll"), pa, untag(n), untag(timeout_ms)))
+        if pr < 0 { print("std/net: REFUSE — poll() failed") sys_exit(78) list() }
+        else { net_poll_collect(pa, fds, 0, n, list()) }
+    }
+}
+
+// ── the accept/dispatch event-loop pattern (run-to-completion per dispatch, NO parking) ─────────
+// This is async-lite's v1 event loop (ADR-0146): an EXPLICIT dispatch over the readiness set — NOT
+// callbacks-as-closures (lambdas are dynamic-pole only, ADR-0010; this file compiles NATIVE over
+// the dlsym seam, so the dispatch is an inline match, not a stored closure). Each dispatch runs to
+// completion (read one buffer, echo it) and returns; nothing parks. To write a different server,
+// copy net_serve_go and swap net_echo_one for your per-fd handler.
+fn net_has(xs: Dyn, v: i64, i: i64, n: i64) -> Bool {
+    if i < n { if get(xs, i) == v { true } else { net_has(xs, v, i + 1, n) } } else { false }
+}
+/// Is tagged fd `v` in the list `xs` (e.g. a poll_ready readiness set)? A clean membership test for
+/// dispatching over the ready fds without hand-rolling the index walk.
+pub fn net_in(xs: Dyn, v: i64) -> Bool { net_has(xs, v, 0, len(xs)) }
+fn net_concat(a: Dyn, b: Dyn, i: i64, n: i64) -> Dyn {
+    if i < n { net_concat(push(a, get(b, i)), b, i + 1, n) } else { a }
+}
+/// Service one ready client: read up to 512 bytes and echo them straight back. Returns the byte
+/// count echoed (> 0), or 0 on EOF/hangup (the caller retires the fd). A byte echo is framing-blind
+/// — a wire.ax frame is echoed verbatim, so end-to-end framing survives without the server parsing.
+pub fn net_echo_one(libc: i64, cfd: i64) -> i64 {
+    let buf = mem_alloc(512)
+    let n = net_read(libc, cfd, buf, 512)
+    if n > 0 { let w = net_write(libc, cfd, buf, n) n } else { 0 }
+}
+// process every client that fired this round: echo a ready one (drop it on EOF, close its fd);
+// carry the not-ready ones forward untouched. Returns [survivors, served'].
+fn net_serve_step(libc: i64, ready: Dyn, clients: Dyn, i: i64, n: i64, acc: Dyn, served: i64) -> Dyn {
+    if i < n {
+        let cfd = get(clients, i)
+        if net_has(ready, cfd, 0, len(ready)) {
+            let e = net_echo_one(libc, cfd)
+            if e > 0 { net_serve_step(libc, ready, clients, i + 1, n, push(acc, cfd), served + 1) }
+            else { let c = net_close(libc, cfd) net_serve_step(libc, ready, clients, i + 1, n, acc, served) }
+        } else { net_serve_step(libc, ready, clients, i + 1, n, push(acc, cfd), served) }
+    } else { push(push(list(), acc), served) }
+}
+// the loop: poll [listener :: clients]; a ready listener accepts a new client into the set; ready
+// clients are echoed. Stops at `target` echoes, or if a poll times out with nothing ready (so a
+// stalled client can never wedge the loop — give `ms` generous headroom).
+fn net_serve_go(libc: i64, lfd: i64, clients: Dyn, served: i64, target: i64, ms: i64) -> i64 {
+    if served >= target { served } else {
+        let pollset = net_concat(push(list(), lfd), clients, 0, len(clients))
+        let ready = poll_ready(libc, pollset, ms)
+        if len(ready) < 1 { served } else {
+            let clients1 = if net_has(ready, lfd, 0, len(ready)) {
+                let nfd = net_accept(libc, lfd)
+                push(clients, nfd)
+            } else { clients }
+            let r = net_serve_step(libc, ready, clients1, 0, len(clients1), list(), served)
+            net_serve_go(libc, lfd, get(r, 0), get(r, 1), target, ms)
+        }
+    }
+}
+/// Run the accept/dispatch echo loop on listener `lfd` until `target` echoes have been served, then
+/// return the count. `ms` is the per-poll timeout (a stalled peer stops the loop rather than wedging
+/// it). This is the whole async-lite server in one call: accept clients as they arrive, echo each
+/// as it becomes readable, no parking, no storable resumption.
+pub fn net_serve_echo(libc: i64, lfd: i64, target: i64, ms: i64) -> i64 {
+    net_serve_go(libc, lfd, list(), 0, target, ms)
+}
