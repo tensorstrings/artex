@@ -26,17 +26,72 @@ fi
 # which passes the native front end and runs the tier the claim is about. The default-on
 # collector is still exercised every gate run: the loopdyn dynamic-tier smoke below, the
 # AX_GC_SMOKE section, and rebuild-native.sh's gen3-under-AX_GC=1 fixpoint stage.
+# ── ADR-0144 G2 (artex-cws5): the unit sweep runs in PARALLEL, memory- and race-aware. ──
+# The native `axc test` path is per-unit isolated already: it writes <unit>__ntest.{ax,ll,rt.ll}
+# + the exe NEXT TO the (unique) unit source (llvm.ax::axc_test), and the G1 rt.o cache publishes
+# ATOMICALLY (object-then-snapshot rename; concurrent misses write DISTINCT rt.o.tmp.<stem> temps,
+# rt_cached_object) — so pure units parallelize freely, never a corrupt link. The HAZARD is shared
+# FIXED-NAME /tmp state: ONLY a unit that reaches write_file/system (or the jit /tmp cache) can
+# create it, and those names are HARDCODED (they do NOT honor TMPDIR — rn_hash is /tmp/ax_rn_,
+# lsp is /tmp/axc_lsp_<g>, the diag/overlay/lsp fixtures are fixed), so such units run in a SERIAL
+# CLASS after the parallel batch. (native_run in dynarith/polydata is only a test-NAME suffix, not
+# a builtin call; smt/eps/verifybare only pin strings — no z3/gappa subprocess — so all three are
+# pure.) Post-L1 the biggest unit peaks ~7.8GB (ad_tests); at AX_TEST_J=8 worst-case concurrent RSS
+# ~62GB « the 122GB machine, each job under the standing 26GB per-process vmem cap. Override AX_TEST_J.
+J="${AX_TEST_J:-8}"
+resdir="$(mktemp -d)"
+# the serial class — every unit that writes shared /tmp state (write_file/system) or drives the jit
+# /tmp cache; their fixed /tmp names race under concurrency (lsp_tests + lspdiag_tests share the
+# /tmp/axc_lsp_<g> per-process counter; readn_poll_tests is fifo-timing-sensitive). NAMED so the set
+# is auditable — everything else is pure and parallelizes.
+serial_set=" diag_tests overlay_tests lsp_tests lspdiag_tests readn_poll_tests libunit_tests jit_tests jit_tier_tests "
+
+# run ONE unit: isolate its TMPDIR/AX_JIT_DIR, cap vmem, buffer ALL output to a per-unit log, and
+# record the exit code. LOUD contract preserved: the "==> ax test <u>" header is written BEFORE the
+# run (so a SILENT vmem-kill/segfault is still attributed), and a nonzero exit writes the named FAIL
+# line — the buffered log is replayed intact below (artex-1fn5's silent-fail lesson).
+run_unit() {
+  local f="$1" base t
+  base="$(basename "$f")"
+  t="$(mktemp -d)"
+  {
+    echo "==> ax test $base"
+    ( ulimit -v 27262976 2>/dev/null; export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=0; "$root/scripts/ax" test "$f" )
+    local rc=$?
+    if [[ $rc -ne 0 ]]; then
+      echo "==> FAIL: ax test $base exited nonzero (possibly with no output — memory-kill or compile crash; see artex-1fn5)"
+    fi
+    echo "$rc" > "$resdir/$base.rc"
+  } > "$resdir/$base.log" 2>&1
+  rm -rf "$t"
+}
+
+parallel_units=(); serial_units=()
 for f in "${units[@]}"; do
-  echo "==> ax test $(basename "$f")"
-  if AX_GC=0 "$root/scripts/ax" test "$f"; then :; else
-    # LOUD on any nonzero unit exit — a unit can die with ZERO output (a vmem-cap
-    # SIGKILL/segfault during its compile prints nothing), and the silent fail=1 cost
-    # two misdiagnosed full-suite runs (2026-08-27: ad_tests crossed the 24GB cap after
-    # cumulative compiler growth; see artex-1fn5). Name the unit and its exit here.
-    echo "==> FAIL: ax test $(basename "$f") exited nonzero (possibly with no output — memory-kill or compile crash; see artex-1fn5)"
-    fail=1
-  fi
+  b="$(basename "$f" .ax)"
+  if [[ "$serial_set" == *" ${b} "* ]]; then serial_units+=("$f"); else parallel_units+=("$f"); fi
 done
+
+# the parallel batch — a `wait -n` counting semaphore caps concurrency at $J (AX_TEST_J=1 => fully
+# serial through the SAME isolated path, the correctness reference).
+running=0
+for f in "${parallel_units[@]}"; do
+  run_unit "$f" &
+  running=$((running + 1))
+  if [[ $running -ge $J ]]; then wait -n; running=$((running - 1)); fi
+done
+wait
+# the serial class — one at a time, AFTER the pool has drained (no concurrency with anything).
+for f in "${serial_units[@]}"; do run_unit "$f"; done
+
+# replay every unit's buffered output IN ORDER (deterministic + diffable) and aggregate the verdict.
+for f in "${units[@]}"; do
+  base="$(basename "$f")"
+  cat "$resdir/$base.log"
+  rc="$(cat "$resdir/$base.rc" 2>/dev/null || echo 1)"
+  if [[ "$rc" -ne 0 ]]; then fail=1; fi
+done
+rm -rf "$resdir"
 
 # Dynamic-tier collector smoke (ADR-0119): the interpreter tier collects BY DEFAULT now — run
 # the known-leak unit (artex-8uye: 2.4GB RSS uncollected, ~30MB collected) under the default
