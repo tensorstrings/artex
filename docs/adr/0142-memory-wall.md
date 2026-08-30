@@ -192,6 +192,24 @@ closes with (d) delivered. unified_tests re-confirmed green at this HEAD.
 - M2(a-c): RETIRED (amendment 3 — the premise measured dead at ~0.55GB emit).
 - The measurement slice (AX_PHASE_MEM): afebc2a — the attribution in amendment 3;
   numbers on artex-1fn5, the summary on artex-jzbq.
-- L1 (ccu_prepass memoization): —
-- L2 (axc_test parse-once): —
+- L1 (ccu_prepass memoization): a229118 — recast as REVERSE-REACHABILITY (ae_collect:
+  one walk per fn yielding direct verdict + callee set; reverse-edge BFS to the least
+  fixpoint) rather than a verdict cache (sound memoization under the giant interp-twin
+  SCC would need Tarjan; reverse-reachability sidesteps cycles and is provably
+  output-equal). ccu_prepass on ad_tests emit: +15.46GB → +0.135GB (~114×); emitted IR
+  byte-identical both tiers; @sup5 unchanged.
+- L2 (axc_test parse-once): a229118 — tst_front_scan (verify.ax) parses once and feeds
+  perr/tail/bind scans + tst_pick; parent peak −2.3GB (ad_tests) / −2.1GB (jit_tier);
+  the src2 re-read stays (the spec's concat shortcut would perturb the ADR-0122
+  coexistence rewrite — caught pre-bless). THE ADJUDICATION STORY (process-law
+  material): the first gate-holder's suite ran red under concurrent-agent memory
+  pressure AND its "pre-existing at HEAD" claim was false (contaminated baseline);
+  the coordinator's clean-HEAD counterfactual (acir 5/5 vs changeset SEGV 139) forced
+  a fix slice, which found the real root: the fold's helper was named test_front_scan
+  and tst_pick HARVESTED it as a unit test → native front-check reject → verify-
+  importing units demoted onto the interp tier's PRE-EXISTING LATENT SEGFAULT
+  (clean-HEAD forced-interp also dies; AX_GC=1 masks it — the gate's AX_GC=0 exposes
+  it). Renamed tst_front_scan; zero win lost. New standing rules recorded (bd memory
+  gate-suite-isolation): capped suites run on a quiet machine; "pre-existing" claims
+  require a run counterfactual; the latent interp segfault filed for follow-up.
 - Acceptance: ad_tests inside the cap with ≥3× margin (unchanged goal, real levers).
