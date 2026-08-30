@@ -2135,6 +2135,107 @@ fn hz_asn(e: AE, sh: Dyn, acc: Dyn) -> i64 {
     }
 }
 
+// ── loop-carried FLOAT-SHAPE inference (artex-mk35, ADR-0144 F1a) ────────────────────────────
+// Per STATE var, record "f64" on the hoisted $loop$ helper's param-type slot when EVERY body
+// assignment to it is definitely-float, so the emitter carries it as an unboxed double across
+// iterations (the matmul/accumulator cliff). `hz_fsh` is a syntactic "definitely float" test
+// matching the emitter's fs_dfloat (llvm.ax): the core float builtins + the always-boxed-float
+// libm floor, PROPAGATED through arithmetic / let / if. EXCLUDES the polymorphic min/max/abs/
+// clamp (int-in -> int-out) — a spurious f64 would make the emitter double-slot a fixnum. AVar
+// is unresolved at hoist (no $fsh yet) => false: the accepted forward-ref gap, conservative-safe.
+// The core float builtins only (NO libm floor here, to stay import-free of `eval`): a state var
+// assigned a libm result the emitter would also double-slot just keeps the boxed param ABI — a
+// safe under-approximation (the value round-trips box<->unbox, never miscompiles), not the pin.
+fn hz_fbuiltin(f: Str) -> Bool {
+    f == "fval" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" || f == "itof" || f == "load_f32"
+}
+fn hz_fsh(e: AE) -> Bool {
+    match e {
+        ACall(f, args, sp) => hz_fbuiltin(f),
+        ALet(x, v, b) => hz_fsh(b),
+        AIf(c, t, el) => if hz_fsh(t) { hz_fsh(el) } else { false },
+        AAdd(a, b) => if hz_fsh(a) { true } else { hz_fsh(b) },
+        ASub(a, b) => if hz_fsh(a) { true } else { hz_fsh(b) },
+        AMul(a, b) => if hz_fsh(a) { true } else { hz_fsh(b) },
+        ADiv(a, b) => if hz_fsh(a) { true } else { hz_fsh(b) },
+        AMod(a, b) => if hz_fsh(a) { true } else { hz_fsh(b) },
+        _ => false,
+    }
+}
+// fm[y]: 1 = every seen assignment to y is float, 2 = some assignment is non-float (=> stays Dyn).
+// AND-combined so one integer/Dyn assignment sinks the var to the conservative boxed tier.
+fn hz_fmark(y: Str, rhs: AE, sh: Dyn, fm: Dyn) -> i64 {
+    if has(sh, y) { 0 }
+    else {
+        let f = if hz_fsh(rhs) { 1 } else { 2 }
+        let cur = if has(fm, y) { get(fm, y) } else { 0 }
+        let nv = if cur == 2 { 2 } else if f == 2 { 2 } else { 1 }
+        let u = insert(fm, y, nv)
+        0
+    }
+}
+// mirror hz_asn's structure (SAME shadow handling) so the marked names align with the state set S.
+fn hz_fasn_list(xs: Dyn, i: i64, sh: Dyn, fm: Dyn) -> i64 {
+    if i < len(xs) { let c = hz_fasn(get(xs, i), sh, fm)  hz_fasn_list(xs, i + 1, sh, fm) } else { 0 }
+}
+fn hz_fasn_arms(arms: Dyn, i: i64, sh: Dyn, fm: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => { hz_fasn_list(g, 0, sh, fm)  hz_fasn(b, sh, fm)  hz_fasn_arms(arms, i + 1, sh, fm) } }
+    } else { 0 }
+}
+fn hz_fasn2(a: AE, b: AE, sh: Dyn, fm: Dyn) -> i64 { let c = hz_fasn(a, sh, fm)  hz_fasn(b, sh, fm) }
+fn hz_fasn(e: AE, sh: Dyn, fm: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) =>
+        match v {
+            ACall(f, a, sp) =>
+            if f == "@vd" { let c = hz_fasn_list(a, 0, sh, fm)  hz_fasn(b, insert(dict_copy(sh), x, 1), fm) }
+            else if hz_is_as(f) {
+                let u = if len(a) > 0 { hz_fmark(hz_as_target(f), get(a, 0), sh, fm) } else { 0 }
+                let c = hz_fasn_list(a, 0, sh, fm)
+                hz_fasn(b, sh, fm)
+            }
+            else { hz_fasn2(v, b, sh, fm) },
+            _ => hz_fasn2(v, b, sh, fm),
+        },
+        AAdd(a, b) => hz_fasn2(a, b, sh, fm),
+        ASub(a, b) => hz_fasn2(a, b, sh, fm),
+        AMul(a, b) => hz_fasn2(a, b, sh, fm),
+        ADiv(a, b) => hz_fasn2(a, b, sh, fm),
+        AMod(a, b) => hz_fasn2(a, b, sh, fm),
+        ALt(a, b) => hz_fasn2(a, b, sh, fm),
+        AGt(a, b) => hz_fasn2(a, b, sh, fm),
+        ALe(a, b) => hz_fasn2(a, b, sh, fm),
+        AGe(a, b) => hz_fasn2(a, b, sh, fm),
+        AEq(a, b) => hz_fasn2(a, b, sh, fm),
+        ANe(a, b) => hz_fasn2(a, b, sh, fm),
+        AAnd(a, b) => hz_fasn2(a, b, sh, fm),
+        AOr(a, b) => hz_fasn2(a, b, sh, fm),
+        AIf(c, t, el) => { let x1 = hz_fasn(c, sh, fm)  hz_fasn2(t, el, sh, fm) },
+        ACall(f, args, sp) => {
+            let u = if hz_is_as(f) && len(args) > 0 { hz_fmark(hz_as_target(f), get(args, 0), sh, fm) } else { 0 }
+            hz_fasn_list(args, 0, sh, fm)
+        },
+        ACtor(t, args, sp) => hz_fasn_list(args, 0, sh, fm),
+        AMatch(s, arms) => { let c = hz_fasn(s, sh, fm)  hz_fasn_arms(arms, 0, sh, fm) },
+        AField(b, f) => hz_fasn(b, sh, fm),
+        AWith(h, b) => hz_fasn(b, sh, fm),
+        ALam(p, pty, b) => hz_fasn(b, sh, fm),
+        ATry(b, m, h) => hz_fasn2(b, h, sh, fm),
+        AWithCap(c, h, b) => hz_fasn(b, sh, fm),
+        APerform(cx, o, ar) => { let c = hz_fasn(cx, sh, fm)  hz_fasn_list(ar, 0, sh, fm) },
+        _ => 0,
+    }
+}
+// the per-param type slot for a $loop$ helper: "f64" for an all-float state var, else "Dyn".
+fn hz_ptypes(p: Dyn, fm: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(p) {
+        let nm = get(p, i)
+        let t = if has(fm, nm) && get(fm, nm) == 1 { "f64" } else { "Dyn" }
+        hz_ptypes(p, fm, i + 1, push(acc, t))
+    } else { acc }
+}
+
 // break/continue presence, NOT descending into a nested loop marker's body (those belong to
 // the inner loop) — but descending into lambdas (a marker there is an error either way).
 fn hz_bc_list(xs: Dyn, i: i64) -> Bool {
@@ -2666,9 +2767,14 @@ fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn
     else if kind == 1 { hz_forinv(hz_tag_cursor(tag), get(args, 0), get(args, 1), iN, bN, sset, csp) }
     else { list() }
     let rrefs = if kind == 0 && len(args) > 2 { push(list(), get(args, 2)) } else { list() }
+    // slot 4 = per-param TYPES. F1(a) (artex-mk35): a break/continue-free loop records "f64" on a
+    // state var whose every body assignment is definitely-float, so the emitter carries it as an
+    // unboxed double across iterations; every other param stays "Dyn". usebc loops keep the blanket
+    // "Dyn" (the abort/continue perform path threads args separately — out of the double ABI).
+    let ptys = if usebc { hz_reps(len(p), "Dyn", list()) } else { let fm = dict()  let w = hz_fasn(body, dict(), fm)  hz_ptypes(p, fm, 0, list()) }
     // slot 6 = the per-param grade INTERVALS ([] = ungraded, ADR-0127 L2 — the synthesized
     // helper's params are never graded; a "none" string here would read as a bogus interval).
-    let rec = push(push(push(push(push(push(push(push(push(list(), p), AIf(cond2, thenarm, exitc)), prefs), rrefs), hz_reps(len(p), "Dyn", list())), ""), hz_ungraded(len(p), list())), list()), csp)
+    let rec = push(push(push(push(push(push(push(push(push(list(), p), AIf(cond2, thenarm, exitc)), prefs), rrefs), ptys), ""), hz_ungraded(len(p), list())), list()), csp)
     insert(ft, hn, rec)
     // the state-name list rides "@loopst:" (kind 0: state params lead, so the invariant's
     // names map to helper params by position) — verify.ax reads it to build the induction

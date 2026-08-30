@@ -225,6 +225,77 @@ fn fs_params(params: Dyn, ptypes: Dyn, i: i64, fsh: Dyn) -> i64 {
     } else { 0 }
 }
 
+// ─── unboxed full-width double SSA — the F1(a) float-cliff killer (artex-mk35, ADR-0144) ─────
+// A "double slot" is a name bound to a `double` alloca (NOT the boxed i64 value model): a
+// $loop$ helper param the hoist recorded "f64" (parse.ax hz_ptypes), or a float-shaped `let`
+// inside such a helper. ctr["$dsl"] is the per-fn set (name -> 1 = double, 0 = shadowed); it is
+// populated ONLY when ctr["$dbl"] is set (ll_func gates it to $loop$ helpers), so every other
+// function stays byte-identical to before this rung.
+fn ds_env(ctr: Dyn) -> Dyn {
+    if has(ctr, "$dsl") { get(ctr, "$dsl") } else { let m = dict()  insert(ctr, "$dsl", m)  m }
+}
+fn ds_slot(x: Str, ctr: Dyn) -> Bool {
+    has(ctr, "$dsl") && has(get(ctr, "$dsl"), x) && get(get(ctr, "$dsl"), x) == 1
+}
+// the SOUND float notion for the physical-double representation — narrower than fs_float: the
+// core float builtins + the always-boxed-float libm floor (is_math_builtin), a double-slot var,
+// or an f64-returning call, PROPAGATED through arithmetic / let / if. EXCLUDES the polymorphic
+// min/max/abs/clamp (int-in -> int-out): a spurious double there would ax_unboxf a fixnum. The
+// boxed dispatcher still handles those via fs_float; this only gates the unboxed representation.
+fn fs_dbuiltin(f: Str) -> Bool {
+    f == "fval" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" || f == "itof" || f == "load_f32" || is_math_builtin(f)
+}
+fn fs_dfloat(e: AE, ctr: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => ds_slot(x, ctr),
+        ACall(f, args, sp) => fs_dbuiltin(f) || fs_ret_f32(f, ctr),
+        ALet(x, v, b) => fs_dfloat(b, ctr),
+        AIf(c, t, el) => fs_dfloat(t, ctr) && fs_dfloat(el, ctr),
+        AAdd(a, b) => fs_dfloat(a, ctr) || fs_dfloat(b, ctr),
+        ASub(a, b) => fs_dfloat(a, ctr) || fs_dfloat(b, ctr),
+        AMul(a, b) => fs_dfloat(a, ctr) || fs_dfloat(b, ctr),
+        ADiv(a, b) => fs_dfloat(a, ctr) || fs_dfloat(b, ctr),
+        AMod(a, b) => fs_dfloat(a, ctr) || fs_dfloat(b, ctr),
+        _ => false,
+    }
+}
+// the DOUBLE-operand channel: lower a definitely-float expr to an unboxed `double` SSA value.
+// A double slot loads directly; itof widens inline (sitofp); fadd/fsub/fmul/fdiv lower to the
+// native float op (the builtin names ARE the LLVM op names); every other float source (a boxed
+// float var, a container read, an f64 call, an `fval` literal) unboxes via @ax_unboxf. `fval`
+// stays RUNTIME (@ax_fval libc strtod) THEN unbox — the tier-parity pin; no compile-time strtod,
+// no fptrunc (f32 is storage-only; scalars are f64).
+fn ll_unboxf(v: Str, buf: Dyn, ctr: Dyn) -> Str {
+    let t = lltmp(ctr)  let i = push(buf, "${t} = call double @ax_unboxf(i64 ${v})")  t
+}
+fn emit_ll_d2(op: Str, a: AE, b: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let da = emit_ll_d(a, buf, ctr, scope)
+    let db = emit_ll_d(b, buf, ctr, scope)
+    let t = lltmp(ctr)  let i = push(buf, "${t} = ${op} double ${da}, ${db}")  t
+}
+fn emit_ll_d(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    match e {
+        AVar(x, sp) =>
+        if ds_slot(x, ctr) && has(scope, x) { let t = lltmp(ctr)  let i = push(buf, "${t} = load double, double* ${get(scope, x)}")  t }
+        else { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },
+        ACall(f, args, sp) =>
+        if f == "itof" && len(args) == 1 {
+            let iv = emit_ll(get(args, 0), buf, ctr, scope)
+            let u = lltmp(ctr)  let a = push(buf, "${u} = ashr i64 ${iv}, 1")
+            let d = lltmp(ctr)  let s = push(buf, "${d} = sitofp i64 ${u} to double")  d
+        } else if (f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv") && len(args) == 2 {
+            emit_ll_d2(f, get(args, 0), get(args, 1), buf, ctr, scope)
+        } else { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },
+        AAdd(a, b) => emit_ll_d2("fadd", a, b, buf, ctr, scope),
+        ASub(a, b) => emit_ll_d2("fsub", a, b, buf, ctr, scope),
+        AMul(a, b) => emit_ll_d2("fmul", a, b, buf, ctr, scope),
+        ADiv(a, b) => emit_ll_d2("fdiv", a, b, buf, ctr, scope),
+        AMod(a, b) => emit_ll_d2("frem", a, b, buf, ctr, scope),
+        ANum(n, sp) => { let d = lltmp(ctr)  let s = push(buf, "${d} = sitofp i64 ${int_to_str(n)} to double")  d },
+        _ => { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },
+    }
+}
+
 // an ordered comparison WITHOUT float evidence: tagged operands preserve order, so icmp directly,
 // then retag the i1. (With float evidence the icmp would compare boxed-cell ADDRESSES — those
 // comparisons route to the @ax_ord_lt family instead; see the emit_ll ALt/AGt/ALe/AGe arms.)
@@ -902,6 +973,32 @@ fn ll_list_args(args: Dyn, i: i64, cur: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> 
         ll_list_args(args, i + 1, t, buf, ctr, scope)
     } else { cur }
 }
+// a $loop$ helper the hoist recorded at least one "f64" (double-ABI) param on (artex-mk35).
+fn ll_has_f64(rec: Dyn) -> Bool {
+    if len(rec) > 4 { ll_has_f64_go(get(rec, 4), 0) } else { false }
+}
+fn ll_has_f64_go(ptypes: Dyn, i: i64) -> Bool {
+    if i < len(ptypes) { if get(ptypes, i) == "f64" { true } else { ll_has_f64_go(ptypes, i + 1) } } else { false }
+}
+// the call arg list for a double-ABI $loop$ helper: an f64 param takes an unboxed `double` arg
+// (emit_ll_d — a double-slot load, an inline widen, or an unbox), every other param stays i64.
+// This serves BOTH the enclosing entry call and the tail self-call (the loop-carried edge).
+fn ll_dargs(args: Dyn, ptypes: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn, acc: Str) -> Str {
+    if i < len(args) {
+        let sep = if i == 0 { "" } else { ", " }
+        let isd = i < len(ptypes) && get(ptypes, i) == "f64"
+        let a = if isd { emit_ll_d(get(args, i), buf, ctr, scope) } else { emit_ll(get(args, i), buf, ctr, scope) }
+        let ty = if isd { "double" } else { "i64" }
+        ll_dargs(args, ptypes, i + 1, buf, ctr, scope, "${acc}${sep}${ty} ${a}")
+    } else { acc }
+}
+fn ll_call_dbl(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let ptypes = get(get(get(ctr, "$ft"), f), 4)
+    let argstr = ll_dargs(args, ptypes, 0, buf, ctr, scope, "")
+    let t = lltmp(ctr)
+    push(buf, "${t} = call i64 @${ll_sym(f, cabi_of(ctr))}(${argstr})")
+    t
+}
 fn ll_call(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // systems-layer memory intrinsics lower inline (before the closure/perform/call dispatch).
     if is_mem_intrinsic(f) { ll_mem(f, args, buf, ctr, scope) }
@@ -909,6 +1006,13 @@ fn ll_call(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     else if has(scope, f) { ll_callclosure(f, args, buf, ctr, scope) }
     // `resume(e)` re-runs the with-body one choice deeper (replay multi-shot, see ll_with).
     else if f == "resume" { ll_resume(get(args, 0), buf, ctr, scope) }
+    // a double-ABI $loop$ helper (artex-mk35): pass its f64 params as unboxed double at BOTH the
+    // entry call and the tail self-call. Placed before the perform/threaded arms — a $loop$ name
+    // is never an effect op, and a float-accumulator loop lowered here is break/continue-free
+    // (hz_loop gates "f64" on !usebc) and reached as a plain recursive call.
+    else if substr(f, 0, 6) == "$loop$" && has(get(ctr, "$ft"), f) && ll_has_f64(get(get(ctr, "$ft"), f)) {
+        ll_call_dbl(f, args, buf, ctr, scope)
+    }
     // a scalarized loop-protocol read (ADR-0120): `get($lr$, k)` loads the slot directly.
     else if f == "get" && len(args) == 2 && len(ll_lpsc_read(args, ctr)) > 0 {
         let s = ll_lpsc_read(args, ctr)
@@ -1065,10 +1169,14 @@ fn ll_let(x: Str, v: AE, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     }
 }
 fn ll_seq_let(x: Str, v: AE, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
-    let vv = emit_ll(v, buf, ctr, scope)
+    // inside a $loop$ helper (ctr["$dbl"]), a definitely-float init lives in an UNBOXED double
+    // alloca — the loop-carried accumulator stays in a register across iterations (mem2reg on a
+    // double), boxing only at the i64 edges (artex-mk35). Everywhere else: the i64 value model.
+    let isd = has(ctr, "$dbl") && fs_dfloat(v, ctr)
+    let vv = if isd { emit_ll_d(v, buf, ctr, scope) } else { emit_ll(v, buf, ctr, scope) }
     let addr = "%${x}.s${int_to_str(alloc(ctr))}"   // unique slot name
-    push(buf, concat(addr, " = alloca i64"))
-    push(buf, "store i64 ${vv}, i64* ${addr}")
+    if isd { push(buf, concat(addr, " = alloca double"))  push(buf, "store double ${vv}, double* ${addr}") }
+    else { push(buf, concat(addr, " = alloca i64"))  push(buf, "store i64 ${vv}, i64* ${addr}") }
     // value-shape tracking (artex-x1ds floats, artex-x243 strings, artex-eqc5 lists): record
     // whether x's init is float-shaped (1), string-shaped (2) or list-shaped (3) for the body,
     // then restore the shadowed entry — the per-fn ctr["$fsh"] map is mutable, so the save/restore
@@ -1077,8 +1185,14 @@ fn ll_seq_let(x: Str, v: AE, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let fsh = fs_env(ctr)
     let prev = if has(fsh, x) { get(fsh, x) } else { 0 }
     insert(fsh, x, if fs_float(v, ctr) { 1 } else if fs_str(v, ctr) { 2 } else if fs_list(v, ctr) { 3 } else if fs_dyn(v, ctr) { 4 } else { 0 })
+    // the parallel double-slot set (lexical, same save/restore): a double init marks x a double
+    // slot for the body; a shadowing non-double let un-marks it (value 0).
+    let dsl = ds_env(ctr)
+    let dprev = if has(dsl, x) { get(dsl, x) } else { 0 }
+    insert(dsl, x, if isd { 1 } else { 0 })
     let r = emit_ll(body, buf, ctr, insert(dict_copy(scope), x, addr))
     insert(fsh, x, prev)
+    insert(dsl, x, dprev)
     r
 }
 
@@ -3514,7 +3628,15 @@ fn emit_ll(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // a local loads its slot; a TOP-LEVEL FN NAME in value position becomes a 0-capture
         // closure over a synthesized wrapper (artex-wk0.8; locals shadow fn names).
         AVar(x, sp) => {
-            if has(scope, x) { let t = lltmp(ctr)  let i = push(buf, "${t} = load i64, i64* ${get(scope, x)}")  t }
+            // a double-slot read (artex-mk35) boxes at the i64 boundary: load the unboxed double,
+            // then @ax_boxf so any i64 consumer (a container, the exit carrier, a boxed edge) sees
+            // the value model's boxed Flt cell. Non-double slots load the tagged word as before.
+            if has(scope, x) {
+                if ds_slot(x, ctr) {
+                    let d = lltmp(ctr)  let l = push(buf, "${d} = load double, double* ${get(scope, x)}")
+                    let t = lltmp(ctr)  let b = push(buf, "${t} = call i64 @ax_boxf(double ${d})")  t
+                } else { let t = lltmp(ctr)  let i = push(buf, "${t} = load i64, i64* ${get(scope, x)}")  t }
+            }
             else if has(ctr, "$ft") && has(get(ctr, "$ft"), x) { ll_fnref(x, buf, ctr) }
             else { let t = lltmp(ctr)  let i = push(buf, "${t} = load i64, i64* ${get(scope, x)}")  t }
         },
@@ -3583,22 +3705,31 @@ fn emit_ll(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     }
 }
 
-// the function signature `i64 %p0, i64 %p1, ...`.
-fn ll_sig(params: Dyn, i: i64, acc: Str) -> Str {
+// the function signature `i64 %p0, i64 %p1, ...` — a $loop$ helper's "f64" params (dbl>0) take
+// the unboxed `double %pN` ABI (artex-mk35); every other param, and every non-$loop$ fn, stays i64.
+fn ll_sig(params: Dyn, ptypes: Dyn, i: i64, dbl: i64, acc: Str) -> Str {
     if i < len(params) {
         let sep = if i == 0 { "" } else { ", " }
-        ll_sig(params, i + 1, "${acc}${sep}i64 %p${int_to_str(i)}")
+        let ty = if dbl > 0 && i < len(ptypes) && get(ptypes, i) == "f64" { "double" } else { "i64" }
+        ll_sig(params, ptypes, i + 1, dbl, "${acc}${sep}${ty} %p${int_to_str(i)}")
     } else { acc }
 }
-// entry: alloca + store each param, binding its name to %<name>.a in `scope`.
-fn ll_param_allocas(params: Dyn, i: i64, buf: Dyn, scope: Dyn) -> i64 {
+// entry: alloca + store each param, binding its name to %<name>.a in `scope`. A $loop$ "f64"
+// param gets a `double` alloca and joins the double-slot set (artex-mk35).
+fn ll_param_allocas(params: Dyn, ptypes: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
     if i < len(params) {
         let nm = get(params, i)
         let addr = "%${nm}.a"
         insert(scope, nm, addr)
-        push(buf, concat(addr, " = alloca i64"))
-        push(buf, "store i64 %p${int_to_str(i)}, i64* ${addr}")
-        ll_param_allocas(params, i + 1, buf, scope)
+        if has(ctr, "$dbl") && i < len(ptypes) && get(ptypes, i) == "f64" {
+            push(buf, concat(addr, " = alloca double"))
+            push(buf, "store double %p${int_to_str(i)}, double* ${addr}")
+            insert(ds_env(ctr), nm, 1)
+        } else {
+            push(buf, concat(addr, " = alloca i64"))
+            push(buf, "store i64 %p${int_to_str(i)}, i64* ${addr}")
+        }
+        ll_param_allocas(params, ptypes, i + 1, buf, ctr, scope)
     } else { 0 }
 }
 // emit one function: `define i64 @ax_NAME(sig) { entry: ... ret i64 BODY }`. `gbuf` collects
@@ -3620,14 +3751,20 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     // effect-clause/body fns ("$fns", a module-level buffer), the ftable ("$ft", so effect nodes
     // can resolve handler clauses), the C-ABI naming flag ("$cabi"), and the module-unique
     // name counter ("$syn") — threaded into emit_ll.
-    let ctr = insert(insert(insert(insert(insert(insert(dict(), "n", 0), "g", gbuf), "$fns", sbuf), "$ft", ft), "$cabi", cabi), "$syn", syn)
+    let ctr = insert(insert(insert(insert(insert(insert(insert(dict(), "n", 0), "g", gbuf), "$fns", sbuf), "$ft", ft), "$cabi", cabi), "$syn", syn), "$dsl", dict())
     let scope = dict()
+    // F1(a) unboxed double SSA (artex-mk35): a hoisted `$loop$` helper carries its float state in
+    // double slots + a double param ABI; "$dbl" gates the whole representation to those helpers so
+    // every other define stays byte-identical. ptypes = rec slot 4 (parallel to params).
+    let ptypes = if len(fdef) > 4 { get(fdef, 4) } else { list() }
+    let dbl = if substr(name, 0, 6) == "$loop$" { 1 } else { 0 }
+    let sd = if dbl > 0 { insert(ctr, "$dbl", 1)  0 } else { 0 }
     // seed the float-shape env from declared param types (rec slot 4, artex-x1ds); synthesized
     // records (effect bodies/dispatchers) are [params, body] only, so guard the slot read.
     if len(fdef) > 4 { fs_params(params, get(fdef, 4), 0, fs_env(ctr)) } else { 0 }
-    push(buf, "define i64 @${ll_sym(name, cabi)}(${ll_sig(params, 0, "")}) {")
+    push(buf, "define i64 @${ll_sym(name, cabi)}(${ll_sig(params, ptypes, 0, dbl, "")}) {")
     push(buf, "entry:")
-    ll_param_allocas(params, 0, buf, scope)
+    ll_param_allocas(params, ptypes, 0, buf, ctr, scope)
     let bv = emit_ll(body, buf, ctr, scope)
     push(buf, concat("ret i64 ", bv))
     push(buf, "}")
