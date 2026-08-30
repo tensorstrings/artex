@@ -148,3 +148,39 @@ the f32 shape-header route stays REJECTED.
   read axis-k extent off the array shape header) + extending `cg_field_nat`/`cg_lets` to emit it
   for axis > 0 — ~a half-day, no new evidence ABI (the same natb + prelude, a different length
   read). Filed as the E4b follow-on.
+- DIMS-AS-DATA (the by-VALUE source; the amendment realized): artex-sd7y — the ax_dim(arr,k)
+  follow-on hit its own stop-hatch (no runtime shape header on f32 arrays to read), and the owner
+  re-scoped to the amendment's BY-VALUE source. SETTLED CONVENTION (v1, TYPE-driven — no magic
+  field name): a payload field of type `Array[i64, K]` whose single axis is the LITERAL K == the
+  payload's header-nat COUNT is the DIMS FIELD; its K elements correspond IN ORDER to the header
+  nats (type-param declaration order), so nat at position p grounds `let nat_p = get(binder.field,
+  p)` (value-model `get` — works today, no layout change, no new primitive). Example: `Dense[I,O] {
+  shape: Array[i64,2], w: Mat[f32,O,I] }` grounds I = get(g.shape,0), O = get(g.shape,1); the real
+  f32 weight buffer carries no runtime dims and needs none. WHY THIS over a per-nat scalar `i: i64`
+  field name-matched to nat `I` (the "less magical?" probe): the scalar-name route was REJECTED as
+  MORE magical — every other evidence source binds a nat through a value's TYPE (by-length: the
+  Array axis; by-value: the Array shape + element positions); a field-SPELLING → type-parameter
+  binding exists nowhere else in the language and would need a second case-fold convention (nats
+  UPPER, fields lower). The positional dims field reuses the proven value-model `get` and matches
+  the owner's signed spelling. MECHANISM (compiler/selfhost/typeck.ax): `cg_dimnats` (the header
+  nats in type-param order — the position→nat map) + `cg_dims_nats` (the dims-field test: i64 array,
+  one literal axis == nat count) + `cg_dims_emit` (one by-value occurrence per position) at
+  ~:592–658; the by-length source now EXCLUDES f32 fields — `cg_field_nat` gained an `el == "i64"`
+  guard (~:576) because an f32 array's `len` compile-time-folds to the axis PRODUCT (the stop-hatch),
+  so it is never a runtime length source; occurrences gained a [kind, pos] pair and one `cg_read`
+  (~:697) dispatches `"len"` → `len(binder.field)` vs `"get"` → `get(binder.field, pos)`, so BOTH
+  grounding (`cg_lets`) and the consistency guard (`cg_guards`) serve either source — a by-value
+  source cross-checking a by-length source (or the reverse) is one AEq. COMPOSITION: by-value and
+  by-length occurrences land in field DECLARATION order, so `cg_pick` first-per-nat = global
+  FIRST-SOURCE-WINS across both kinds; a later source for a grounded nat becomes a die-named guard
+  (ADR-0139 doctrine). The natb (clause_tenv) and the shared `elaborate_evidence` seam are
+  unchanged — tier-parity by construction. THE MATRIX-CARRIER ACCEPTANCE CLOSED: the nn
+  Dense[I,O]-generic reverse clause over a REAL flat-f32 weight buffer — the linear-layer adjoint
+  contraction sum_{o<O} sum_{i<I} W[o*I+i]*g[o] over `w: Mat[f32,O,I]` / `g: Vec[f32,O]` (typed
+  indexing → native load_f32, the ad_tests `mmc` pattern), BOTH nats grounded BY VALUE from the i64
+  `shape` field — gradient BIT-IDENTICAL to a monomorphic-per-shape control (both call the same
+  generic `reduce`) AND to the hand value 360, BOTH tiers. The monomorphic-per-shape backward is now
+  deletable at the matrix form, not just the 1-D form. natdim 92/92 (5 permanent pins added:
+  by-value grounding, by-value multi-shape, the f32-only fieldless refusal, the by-value×by-length
+  cross-check guard, the flat-f32 matrix acceptance); fixpoint twice (rt.ax UNCHANGED — no rt
+  re-bless), seed re-blessed, suite green alone.
