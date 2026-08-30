@@ -72,4 +72,12 @@ readiness polling — proven by a live probe, not asserted.
 
 ## Execution ledger
 
-- Async-lite v1 (the lib/std surface): —
+- Async-lite v1 (the lib/std surface): f9c7f18 — lib/std/net.ax: TCP sockets by
+  dlsym/call3 (tagged fds at the Artex level, raw confined to the syscall edge),
+  the REAL N×8 pollfd-array readiness poll (POLLIN + HUP/ERR/NVAL decoded), the
+  explicit run-to-completion dispatch loop, named-error discipline (setup deaths
+  exit 74-78; connect returns {ok,error,rc}). net_tests.ax: 3 pins incl. the
+  deterministic out-of-order dispatch proof (readiness, not accept order — no timer
+  race) + connect-refused-named. echo_server.ax the doctrine example (2 supervised
+  clients, pinned exit 0, the 29th swept example). No compiler changes, no re-bless;
+  integrated with E4a under one suite gate (green, zero FAILs).

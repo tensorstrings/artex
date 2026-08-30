@@ -79,6 +79,15 @@ requires evidence that does not exist anywhere in the language yet: runtime.
 
 ## Execution ledger
 
-- E4a (the clause floor): —
+- E4a (the clause floor): 75a486e — clause_op_nats derives the op's payload header
+  nats via E1's @nm: mask over the @opt: payload strings (empty for every
+  non-nat-generic op — the && short-circuit keeps the selfhost unit byte-identical);
+  cnat_find walks the clause body for a bare ACtor of a payload nat (all four faces
+  surface); the refusal fires in check_defs' @h: arm BEFORE tc, twinned in def_err.
+  AX0005-class (no new code — the type-error marker, as E1's floor). All four probe
+  faces flip to positioned refusals, ONE check-time gate fencing both tiers; scope
+  fences held verbatim (decl ok; literal-dim clauses exit 2/exit 30 byte-identical;
+  pd's declaration floor and the field-path tc refusal untouched). natdim 80/80
+  (two permanent pins added); fixpoint twice, re-blessed, suite green alone.
 - E4b (natb + the runtime source): —
 - Acceptance (the nn generic clause): —
