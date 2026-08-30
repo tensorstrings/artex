@@ -5728,13 +5728,73 @@ fn run_path(stem: Str) -> Str {
     if len(stem) > 0 { if substr(stem, 0, 1) == "/" { stem } else { concat("./", stem) } } else { stem }
 }
 
+// ─── G1: the rt.o cache (ADR-0144, artex-rw9l) ───────────────────────────────────────────
+// clang -O2 on the 258KB rt.ll is ~0.25s of every ~0.37s small build, and rt.ll is BYTE-IDENTICAL
+// every build (it depends only on rt.ax, never on the program or the AX_GC setting — the collector
+// is a SEPARATE linked module and rt.ll carries weak GC stubs, so ONE rt.o serves both AX_GC tiers,
+// critic-confirmed). So we compile rt.ll -> rt.o ONCE and link the cached object; a content change
+// in the emitted rt.ll invalidates it. This is the interp.o precedent (ADR-0085) applied to rt.
+// The cache directory — the canonical native build dir (target/native, where interp.o already
+// lives). scripts/ax exports $AX_RT_CACHE as an ABSOLUTE path (user builds run from anywhere);
+// direct-axc callers (rebuild-native.sh's smoke stage runs from compiler/) fall back to the
+// relative dir, which exists there. The cache is disabled when the dir is absent (fall back to
+// linking rt.ll directly) — never break a build over a missing cache.
+fn rt_cache_dir() -> Str {
+    let e = getenv("AX_RT_CACHE")
+    if len(e) > 0 { e } else { "target/native" }
+}
+// a filesystem-safe token from the program stem, so concurrent builds of DIFFERENT targets write
+// to DISTINCT temp objects in the cache dir (same-target concurrency writes identical bytes — the
+// artifact is content-addressed — so last-writer-wins is safe there).
+fn rt_tok_go(s: Str, i: i64, out: Str) -> Str {
+    if i >= len(s) { out }
+    else {
+        let c = char_at(s, i)
+        let d = if c == "/" || c == "." || c == " " { "_" } else { c }
+        rt_tok_go(s, i + 1, concat(out, d))
+    }
+}
+// Return a path to an rt.o compiled from the rt.ll at `rtll_path`, using the content-addressed
+// cache in rt_cache_dir(); "" signals "cache unusable — link the .ll directly" (the old path).
+// Invalidation is a WHOLE-content byte-compare of the emitted rt.ll against the cached snapshot
+// (rn_hash's weak-prefix lesson: compare the whole thing, not a prefix). Publish order is object-
+// THEN-snapshot via atomic rename, and a hit demands BOTH the object present AND the snapshot
+// equal — so a matching snapshot proves a complete object (a crash between the two only forces one
+// more rebuild; a partial/stale object can never pass the check). Never links garbage.
+fn rt_cached_object(rtll_path: Str, stem: Str) -> Str {
+    let dir = rt_cache_dir()
+    if file_exists(dir) == false { "" }              // no cache dir -> fall back to linking rt.ll
+    else {
+        let ir = read_file(rtll_path)
+        if len(ir) == 0 { "" }                       // empty/absent rt.ll -> don't trust; fall back
+        else {
+            let obj = concat(dir, "/rt.o")
+            let snap = concat(dir, "/rt.cache.ll")
+            if file_exists(obj) && read_file(snap) == ir { obj }   // warm hit — link the cached object
+            else {
+                // MISS: compile rt.ll -> a temp object in the SAME dir, then atomic-rename it in
+                // (rename(2) within a dir is atomic — a reader never sees a partial rt.o).
+                let tmpo = "${dir}/rt.o.tmp.${rt_tok_go(stem, 0, "")}"
+                let rc = system("clang -O2 -c ${rtll_path} -o ${tmpo} 2>/dev/null")
+                if rc != 0 { let x = system("rm -f ${tmpo}")  "" }   // clang -c failed -> fall back
+                else {
+                    let mv = system("mv -f ${tmpo} ${obj}")          // publish the object (atomic)
+                    if mv != 0 { "" }
+                    else { let w = write_file(snap, ir)  obj }       // then the snapshot (hit key)
+                }
+            }
+        }
+    }
+}
+
 // `axc build <file.ax>` — compile to a NATIVE EXECUTABLE end to end, driven by Artex: front-end
-// check -> emit IR to <stem>.ll -> `clang <stem>.ll <rt.ll> [<gc.ll>] -o <stem>` — pure emitted
+// check -> emit IR to <stem>.ll -> `clang <stem>.ll <rt.o|rt.ll> [<gc.ll>] -o <stem>` — pure emitted
 // IR, no C source (ADR-0124). The self-hosted driver invokes clang itself (ax_system), so there
 // is no external build step. Returns 0 on success.
 // write `ir` to <stem>.ll and link it into the native exe <stem>. The value model is the Artex
 // rt.ll — a prebuilt $AX_RT_LIB if given, else emitted from rt.ax on the spot (a cheap
-// compile_ll_lib; the module is small) — so every built program ships the Artex value model.
+// compile_ll_lib; the module is small) — cached to rt.o (G1, ADR-0144) so a warm build skips the
+// ~0.25s rt recompile — so every built program ships the Artex value model.
 // Returns clang's exit code (0 = built).
 // Shared by axc_build (user artifacts) and run_native (/tmp probes) — artex-zqxv.
 // `gc` is the tier's GC link flag: gc_link_arg() for AOT output, gc_link_arg_dyn() for a binary
@@ -5755,7 +5815,11 @@ fn build_ll_gc_at(stem: Str, ir: Str, gc: i64) -> i64 {
     // was eliminated and deep recursion (and every hoisted loop) leaned on `ulimit -s unlimited`.
     // -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) reference the libm doubles;
     // glibc keeps them in libm.so, so every program link names it (--as-needed keeps it honest).
-    let cmd = "clang -O2 -Wl,--export-dynamic ${ll} ${rtll}${gc_link_ll(stem, gc)} -o ${stem} -lm"
+    // G1 (ADR-0144): link the CACHED rt.o instead of recompiling the byte-identical rt.ll every
+    // build; "" = cache unusable -> link the .ll (the old path, correct, just not cached).
+    let rto = rt_cached_object(rtll, stem)
+    let rtarg = if len(rto) == 0 { rtll } else { rto }
+    let cmd = "clang -O2 -Wl,--export-dynamic ${ll} ${rtarg}${gc_link_ll(stem, gc)} -o ${stem} -lm"
     system(cmd)
 }
 fn build_ll_at(stem: Str, ir: Str) -> i64 { build_ll_gc_at(stem, ir, gc_link_arg()) }
@@ -5770,7 +5834,10 @@ fn build_interp_at(stem: Str, wir: Str, interp_o: Str) -> i64 {
         write_file(r, compile_ll_lib(read_file(rt_src_path())))
         r
     } else { prebuilt }
-    let inputs = "${ll} ${interp_o} ${rtll}"     // <stem>.ll <interp.o> <rt.ll>
+    // G1 (ADR-0144): link the cached rt.o (interp.o precedent) instead of recompiling rt.ll.
+    let rto = rt_cached_object(rtll, stem)
+    let rtarg = if len(rto) == 0 { rtll } else { rto }
+    let inputs = "${ll} ${interp_o} ${rtarg}"    // <stem>.ll <interp.o> <rt.o|rt.ll>
     // an embedded-interpreter binary is the dynamic tier: the collector links by default (ADR-0119)
     let cmd = "clang -O2 -Wl,--export-dynamic ${inputs}${gc_link_ll(stem, gc_link_arg_dyn())} -o ${stem} -lm"
     system(cmd)
