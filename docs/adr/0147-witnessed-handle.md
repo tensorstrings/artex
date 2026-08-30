@@ -80,6 +80,28 @@ pre-elaborate_arrays; the fixpoint anchor held; all six faces flipped; the failu
 were exclusively literal-boxed buffers reaching symbolic raw-readers) is the base the
 completion extends.
 
+## Amendment 2 (2026-08-30, the completion stop-hatch — owner-signed same day)
+
+The bind-from-witness channel was VALIDATED reachable (dt_ae's AVar accepts runtime
+terms — E4b's cg_lets precedent), but one pattern sits outside any param-attached
+witness: std/vec STORES buffers inside Dyn lists and reads them through `load_f32` —
+a raw builtin over an i64 address, no f32 param on the path. A boxed handle reaching
+the raw floor read ctor bits as denormals; the same INTO seam must box for guarded
+paths and not-box for raw paths — no local rule satisfies both. **The owner signed
+BOTH defenses:**
+- **The transparent floor**: `load_f32`/`store_f32` (and the FFI/sgemm edge) accept a
+  `$buf` — one tag check, unbox, AND a free BOUNDS CHECK against the handle's count
+  (the raw floor gains safety it never had; out-of-bounds dies named). Typed-param
+  paths stay zero-tax (they hold the raw pointer post-guard). The floor tax is
+  MEASURED at the gate (the pack/mm probes must not regress meaningfully).
+- **Std adopts the witness**: std's buffer-accessor fns unbox explicitly ONCE
+  (witness-aware), so hot loops pay the tag check once per access sequence, not per
+  element.
+The completion = the WIP box + the literal COMPARE guard + the symbolic BIND guard
+(one-unknown binds =c; one-unknown-rest-known binds =c/product with a divisibility
+death; 2+ unknown REFUSES named — the shape-words future) + the transparent floor +
+the std unbox.
+
 ## Acceptance
 
 - The six ysw5 faces flip: the SIGSEGV class dies named (a non-buffer into a typed
