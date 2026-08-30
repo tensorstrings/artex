@@ -123,6 +123,20 @@ rebuild (typeck.ax:3290-3300, runs in elaborate).
   gc.ll/gcoff.ll left uncached (separate modules, noted). Fixpoint twice, re-blessed,
   suite green ALONE — and the suite wall is now 497.5s (~8.3min) vs the historical
   >50min: L1's ccu rewrite was a TIME win too, compounded by the cache.
-- F1(a) (unboxed double SSA): —
+- F1(a) (unboxed double SSA): 824fa55 — Scope B as amended, ~259 lines (under the
+  ~350-450 estimate; the AAdd-arm rewrite folded out — the double-slot let path
+  carried the pin). Parse-tier inference at hz_loop (hz_fsh cluster: slot-4 "f64"
+  only when EVERY body assignment is definitely-float, AND-combined, break/continue
+  loops excluded); double param ABI + $dsl slots (ll_sig/ll_param_allocas); the
+  emit_ll_d channel (inline sitofp for itof; native fop double; fval stays
+  runtime-strtod; no fptrunc); double args at entry AND tail self-call; the exit
+  carrier boxes at the AVar boundary. Everything gated on $dbl → all non-$loop$
+  defines byte-identical. RESULTS: scalar_kernel 0.71s→0.0096s (~74×, C-PARITY —
+  the mechanism proof: 0 boxed calls, 0 mallocs/op); mm 256³ 0.66s→0.081s (~8.1×,
+  ~3.2× C; the ~0.05s pin missed by 0.03s — the residual is the 2×ax_get+2×unboxf
+  per MAC container tax, F2/LTO territory, honestly out of scope); float_print/
+  float_effect/autodiff byte-unchanged; INTERP AGREES on all probes. libm-accumulator
+  loops stay boxed (safe under-approximation, noted). Fixpoint twice, re-blessed,
+  suite green alone. The float cliff: 26× → 3.2× container-bound, 1× pure-scalar.
 - F2(b)/F6 (the attribute rungs): —
 - G2 (suite -j): —
