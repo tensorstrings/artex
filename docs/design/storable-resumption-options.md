@@ -440,3 +440,41 @@ degrade target, one-shot-enforced. Native replay-free stays a named follow-up be
 env-snapshot spike on the interp driver (critic 2); the exact native storable/non-storable boundary (critic
 3); a real dlsym-socket echo server (critic 4); a matched-N VM-vs-native timing (critic 5); the mutable-cell-
 across-park probe (critic 6).
+
+---
+
+## CRITIQUE FOLD (2026-08-29, the adversarial critic — probes re-fired + hardened in /tmp/c3-critic/; THE FOLD BINDS)
+
+**The brief survives — every load-bearing claim held, several strengthened; all anchors
+clean.** The re-fires: the P-VM2 headline hardened with a two-increment prefix (VM runs
+it ONCE, n=2; interp 3×, n=6 — genuinely counting prefix executions, and Resume's read
+confirms no re-walk); nested handlers work (t4=23 both tiers); depth-500 capture scales
+linearly; O(k²) confirmed on BOTH tiers (interp 3×N → 9.0×; native ms 2×N → 4.5×); the
+convergence claim confirmed against the driver's actual recursion (resume_ms re-evals
+the WHOLE region body — a "cursor" dodge would itself be an explicit stack); async-lite
+PROVEN TODAY (a built multi-client echo server over dlsym sockets + REAL-fd readiness
+poll, out-of-accept-order dispatch — note the shipped proc.ax:106 poll was a SLEEP; the
+readiness primitive was un-exercised before this probe).
+
+**One correction + two under-sells (Route B's sizing amendments — these bind):**
+1. **Replay-free is a CONTROL property, not a data snapshot.** The captured slice
+   ALIASES live mutable cells (t2: VM 3002 == interp 3002 — a twice-resumed cont sees
+   accumulated mutation). The VM has NO consumed-flag: a second resume silently
+   re-runs. So one-shot enforcement is the ONLY thing standing between a stored cont
+   and interp-class mutable-state unsoundness — soundness, not ergonomics. Route B's
+   ADR must rule on the aliasing explicitly.
+2. **The VM has ZERO region-close machinery** — no cap_dead/frame_closed/consumed
+   anywhere in vm.ax (the prompt does carry an id, :403, but nothing kills a
+   closed-region resume). The V3 death must be BUILT for the VM tier, not "reused."
+3. **The dispatch number, pinned** (the brief couldn't): the same pure 2M-iteration
+   loop — native ~0.00s, VM 15.76s, interp 17.76s. The VM is ~1000–1500× slower than
+   native and only ~1.13× faster than the tree-walk. This demolishes any
+   VM-as-the-whole-effect-tier scenario and VINDICATES parking-only: the replay-safe
+   majority stays native/compile-away; routing PARKING to the VM is a correctness win
+   at ~no speed cost vs the interp it replaces.
+
+**The recommendation stands as amended**: async-lite v1 (it runs today); the fork
+stays shelved until a named coroutine-ergonomics customer; when forced, Route B —
+wire vm.ax's real mechanism — with the consumed-flag + the built V3 death + the
+aliasing ruling as first-class line items, and surface syntax + ax run/build wiring +
+suite coverage as the rest of the honest bill.
