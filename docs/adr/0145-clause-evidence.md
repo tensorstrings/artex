@@ -89,5 +89,45 @@ requires evidence that does not exist anywhere in the language yet: runtime.
   fences held verbatim (decl ok; literal-dim clauses exit 2/exit 30 byte-identical;
   pd's declaration floor and the field-path tc refusal untouched). natdim 80/80
   (two permanent pins added); fixpoint twice, re-blessed, suite green alone.
-- E4b (natb + the runtime source): —
-- Acceptance (the nn generic clause): —
+- E4b (natb + the runtime source): c38c8bb — the natb seam AND the language's first
+  runtime evidence. (1) CHECK: `clause_tenv` (typeck.ax:445-460) now threads a `natb =
+  nat_atoms(cg_ground_set(clause_grounds(..)))` via `ty_of_name_b` (`ct_go`), mirroring
+  `param_tenv` (typeck.ax:1664) — but scoped to the RUNTIME-GROUNDABLE nats only (a nat some
+  Array field's FIRST axis names, `clause_grounds`), so a nat-header clause body TYPECHECKS its
+  field projections + dim-dep kernels, while a nat NO len-read can reach (fieldless, or a matrix
+  inner dim at axis > 0) stays out of the natb → the kernel refuses NAMED "cannot infer nat"
+  (no fabrication). E4a's bare-payload-nat-as-value refusal (`cnat_find`) is unchanged — the
+  floor survives. (2) THE RUNTIME EVIDENCE CARRIER (record it — S5/vmap reuse): at the SHARED
+  `elaborate_evidence`/`ev_defs` `@h:` seam (typeck.ax:~3364), the ev-walked clause body is
+  wrapped by `cg_prelude` = `cg_lets` ∘ `cg_guards`: for each grounded nat, a `let N =
+  len(binder.field)` prologue (an ax_len-class read — interp `len_of`; native `@ax_len =
+  tag(load64@8)`; the field is an `AField` the emit path lowers to a positional load / the
+  interp resolves by name). The body's ev-inserted `AVar(N)` evidence references (the E3
+  convention — X3's `dt_ae`) then resolve to that runtime length. ONE seam serves BOTH tiers
+  (`elaborate` and `elaborate_run` both call `elaborate_evidence`), so tier-parity is by
+  construction. COST: per grounded nat, one `len` (a load) + one local binding at each clause
+  entry; zero when the op has no groundable payload nat (empty `clause_grounds` → no wrap →
+  byte-identical, the fixpoint anchor — held twice, seed re-blessed). MULTI-NAT: `cg_all`
+  collects every axis-0 field occurrence in binder→field order; `clause_grounds` = FIRST per nat
+  (the grounding source — first-field-wins, deterministic, documented). CONSISTENCY POSTURE
+  (the ADR-0139 die-named doctrine): each LATER field claiming an already-grounded nat gets a
+  `cg_guards` check — `len(field_k) == N` gates the body else a NAMED runtime death (print +
+  `sys_exit(1)` native; the interp's unknown-`sys_exit` @rtdeath unwind) in TAIL position so
+  BOTH tiers propagate the abort — a malformed value dies named, never silent-trusts. The guard
+  makes a multi-same-nat carrier non-tail-resume (replay path); the single-source customer
+  (TR[N], Dense[I,O] — distinct nats per field) has no check and keeps the direct one-shot path.
+  Files: typeck.ax (clause_tenv/ct_go, the cg_* block, ev_defs @h: arm, cnat_refusal wording);
+  natdim_tests.ax (7 permanent pins). natdim 87/87; fixpoint twice; suite green alone.
+- Acceptance (the nn generic clause): DEMONSTRATED at the 1-D-field form (test_e4b_acceptance) —
+  a SINGLE dim-generic reverse clause over a multi-nat carrier `Lin[I,O,K]`, built once, computes
+  a real matmul-transpose contraction `sum_{o<O} sum_{i<I} W[o*I+i]*g[o]` (the linear-layer
+  adjoint's core reduction); `reduce[I,O,K]` recovers all three dims from the carrier's 1-D fields
+  at run time; the gradient is BIT-IDENTICAL to a monomorphic-per-shape control clause (both call
+  the same `reduce`) AND to the hand value 360 — BOTH tiers. The monomorphic-per-shape backward is
+  thereby deletable. REMAINDER (the honest edge): a native f32 WEIGHT MATRIX carrier
+  (`w: Array[f32,O,I]`) grounds its INNER dim only at axis > 0, beyond this len-based (axis-0)
+  source — the flat-`K` encoding here is the 1-D-field form of the same contraction. The follow-on
+  that lifts the 2-D-weight carrier is a per-axis extent read `ax_dim(arr,k)` (a new rt primitive:
+  read axis-k extent off the array shape header) + extending `cg_field_nat`/`cg_lets` to emit it
+  for axis > 0 — ~a half-day, no new evidence ABI (the same natb + prelude, a different length
+  read). Filed as the E4b follow-on.
