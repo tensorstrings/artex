@@ -1,0 +1,84 @@
+<!-- fable-5 · 2026-08-30 · context: E4, the owner-promoted evidence keystone (ADR-0141's
+     recorded stretch; artex-vti6's remainder). Produced by the options brief
+     docs/design/e4-clause-evidence-options.md (probe-backed, /tmp/e4-probes) and one
+     adversarial probe critic (/tmp/e4-critic; the fold binds): the floor measured (a
+     dim-generic op DECLARES fine; the clause body refuses AX0005 on field/dim-dep use;
+     literal dims work); a NEW strictly-silent hole found and widened (a clause reading
+     a raw header nat FABRICATES through FOUR deterministic faces — render leak,
+     arithmetic exit 152 stable, silent branch, container leak — and NEVER crashes:
+     worse than roq9's fn path, which had a SIGFPE alarm; root: nat_fix is
+     natset-restricted, clauses have no natset); the root seam exact (clause_tenv
+     typeck.ax:445-452 lacks the natb E3 gave param_tenv:1585-1588); F1-a's cost
+     claim REFUTED by the critic (X3 evidence is COMPILE-TIME-CONSTANT — dt_ae emits
+     an AVar from the call site's static type; dc_wrapper emits the clause ONCE
+     module-wide with no binding point — mixed_clause proves an Array field's presence
+     does not help); the monomorphic bridge confirmed free. Both slices owner-signed
+     2026-08-30. Design ACCEPTED. -->
+---
+status: accepted
+date: 2026-08-30
+bead: artex-vti6 (E4 = the remainder); the slice beads filed on acceptance; the
+  customer: std/nn's fully-generic backward (nn-options.md)
+---
+
+# ADR-0145 — Clause evidence: the binder floor, then the first runtime evidence source
+
+## Context
+
+ADR-0141 fixed evidence for fns (E1 mask+floor, E2 typed lambdas, E3 struct @dim
+binding) and recorded E4 — "E3 for clause binders" — as the stretch. The brief measured
+the clause floor: declarations check, literal-dim clauses work with real kernels,
+symbolic clauses refuse at the body — and found the fn-path fabrication reproduced at
+clause binders as a STRICTLY SILENT hole (four deterministic wrong-value faces, no
+crash face at all). The critic then refuted the cheap version of the fix: a
+module-wide generic clause has no call site to bind compile-time evidence from, so
+the multi-shape customer (one adjoint clause serving Dense[2,2] AND Dense[2,1])
+requires evidence that does not exist anywhere in the language yet: runtime.
+
+## Decision (the two signed slices)
+
+1. **E4a — the clause-binder refusal floor (FIRST, strictly).** The four-face
+   fabrication dies named: a clause body using a header nat the clause cannot ground
+   refuses at check with a positioned AX0005-class error naming the nat, the payload
+   type, and this ADR (the E1 pattern applied via the clause path's missing natset).
+   Literal-dim clauses (the monomorphic bridge — confirmed free) are untouched;
+   byte-identity outside the refusing shapes.
+2. **E4b — natb threading + THE FIRST RUNTIME EVIDENCE SOURCE.** clause_tenv gains
+   the natb seam (mirroring param_tenv→ty_of_name_b, the E3 mechanism) so generic
+   clause bodies TYPECHECK; and the binder's nats MATERIALIZE at runtime from the
+   payload's dimensioned Array field (an ax_len-class read emitted at the clause
+   binder + the matching interp-env seed) — the first runtime evidence in a language
+   whose every prior source is compile-time-static. Scope: clause binders whose
+   payload type carries a field with the needed dim; shapes with NO such field KEEP
+   E4a's refusal (no fabrication, no guessing). F1-b (evidence through the effect
+   stack / the effect-ABI analog of runtime headers) stays REJECTED-unless-forced.
+3. Scope edges recorded: resume-typed nat evidence OUT (a distinct declaration-level
+   floor; does not block nn); fn[N] lambda own-nats OUT (the clause-RETURNED
+   backpropagator rides landed E2); multi-payload clauses IN (free under the
+   mechanism).
+
+## The ladder (each slice gated; stop-per-slice; Opus gate-holders; suites alone)
+
+- **E4a**: the floor. Pins: all four probe faces flip to the named refusal (both
+  tiers); literal-dim clause kernels byte-identical; the suite green.
+- **E4b**: the feature. Pins: the brief's (b)/(b′) shapes check AND run CORRECT on
+  both tiers (the mixed-carrier clause computes; the value comes from the field's
+  runtime length); the no-field shape still refuses; natdim-style permanent pins.
+- **Acceptance**: the nn Dense[I,O]-generic reverse clause built ONCE — a 2→2→1 MLP
+  trains end-to-end through a single generic adjoint clause, gradient bit-identical
+  to the monomorphic-per-shape control.
+
+## Consequences
+
+- The evidence law gains its final clause: no path fabricates — fn or clause, static
+  or runtime. The nn library campaign's full generality unblocks on acceptance.
+- Runtime evidence is a NEW KIND of thing in the language — E4b's ledger must record
+  its exact carrier and cost so later campaigns (S5's typed carrier, vmap) can reuse
+  rather than reinvent.
+- NOT done here: F1-b; resume-typed nats; fn[N]; any change to the fn path.
+
+## Execution ledger
+
+- E4a (the clause floor): —
+- E4b (natb + the runtime source): —
+- Acceptance (the nn generic clause): —

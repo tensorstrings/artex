@@ -478,3 +478,18 @@ stays shelved until a named coroutine-ergonomics customer; when forced, Route B 
 wire vm.ax's real mechanism — with the consumed-flag + the built V3 death + the
 aliasing ruling as first-class line items, and surface syntax + ax run/build wiring +
 suite coverage as the rest of the honest bill.
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-30 — ADR-0146)
+
+**Signed as recommended, with the fold's amendments binding.** (1) Async-lite is the
+v1 concurrency surface AND BUILDS NOW (the next concurrency slice): a lib/std
+networking + event-loop surface hardened from the critic's proven probe. (2) The
+storable-resumption fork stays SHELVED until a named coroutine-ergonomics customer
+forces it — the T5 posture, re-confirmed on measurement. (3) Route B is PRE-SIGNED
+for that day: wire vm.ax's replay-free mechanism as the dynamic-tier PARKING target
+only (the ~1000-1500× dispatch cliff keeps the replay-safe majority native), with
+the consumed-flag, the BUILT V3 region-close death, and the mutable-cell aliasing
+ruling as first-class line items. Route A (tree-walk capture) is dead — it converges
+on the VM's mechanism.

@@ -428,3 +428,15 @@ the E4a→E4b ladder, and F1-a's DIRECTION all survived. Two load-bearing correc
   floor (doesn't block nn); the fn[N]/closure disjointness consistent-but-unprobed
   (lower confidence, no contradiction). Minor anchor staleness only (eval.ax cites
   ~8-12 lines off; no inversions).
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-30 — ADR-0145)
+
+**Both slices signed at the corrected cost.** E4a first (the clause-binder refusal
+floor — the 4-face strictly-silent hole dies named; the E1 pattern). Then E4b: natb
+threading onto clause_tenv PLUS the language's FIRST RUNTIME EVIDENCE SOURCE —
+the binder's nats materialized from the payload field's runtime length (native
+emission + interp seed); shapes with no dimensioned field keep E4a's refusal; F1-b
+(the effect-stack channel) stays rejected. Acceptance: the nn Dense[I,O]-generic
+reverse clause built once, gradient bit-identical to the per-shape control.
