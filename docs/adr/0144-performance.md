@@ -111,7 +111,18 @@ rebuild (typeck.ax:3290-3300, runs in elaborate).
 
 ## Execution ledger
 
-- G1 (rt.o cache): —
+- G1 (rt.o cache): 2765864 — rt_cached_object in llvm.ax: whole-content byte-compare
+  vs a target/native/rt.cache.ll snapshot (the rn_hash weak-prefix lesson honored),
+  clang -c to a temp + atomic mv, OBJECT-THEN-SNAPSHOT publish order (a matching
+  snapshot proves a complete object), "" → link-the-.ll fallback (never garbage).
+  AX_RT_CACHE exported absolute by scripts/ax. Pins: small build 0.37s→0.11s warm
+  (the ≤0.10s pin missed by 0.01s — the residual is process-spawn + the check-fork,
+  outside this slice); the link cost itself 0.29s→0.04s (the target, exactly);
+  cached-vs-uncached binaries BYTE-IDENTICAL; invalidation proven both directions;
+  one rt.o serves AX_GC=0/default/AX_GC=1 (mtime unchanged across all three).
+  gc.ll/gcoff.ll left uncached (separate modules, noted). Fixpoint twice, re-blessed,
+  suite green ALONE — and the suite wall is now 497.5s (~8.3min) vs the historical
+  >50min: L1's ccu rewrite was a TIME win too, compounded by the cache.
 - F1(a) (unboxed double SSA): —
 - F2(b)/F6 (the attribute rungs): —
 - G2 (suite -j): —
