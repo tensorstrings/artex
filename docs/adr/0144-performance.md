@@ -153,4 +153,14 @@ rebuild (typeck.ax:3290-3300, runs in elaborate).
   optimizer-licence expression. The permanent CSE-trap pin: cse_tests.ax (two list()/
   dict() cells independent; native tier) — a future wrong attribute fails the suite.
   Fixpoint twice, re-blessed, suite green alone (90 units).
-- G2 (suite -j): —
+- G2 (suite -j): committed above — the six-hazard audit settled FIRST (the rn_hash
+  stem proven unreachable from the unit loop — axc_test builds next to the source;
+  the rt.o cache proven safe-concurrent by construction; post-L1 peaks measured all
+  ≤8GB → one size class). wait -n semaphore at AX_TEST_J (default 8), per-unit
+  TMPDIR+AX_JIT_DIR mktemp isolation, per-unit buffered logs replayed in order
+  (headers written pre-run so silent kills stay attributed), an 8-unit serial class
+  for hardcoded /tmp fixture namespaces (diag/overlay/lsp/lspdiag/readn_poll/
+  libunit/jit/jit_tier — named for their fixtures, NONE for memory). 498s → 167s
+  (~3.0×); 89 per-unit verdict lines byte-identical across the serial baseline and
+  BOTH parallel runs (the no-race proof). ax-test.sh only — no selfhost change, no
+  re-bless.
