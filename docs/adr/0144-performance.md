@@ -138,5 +138,19 @@ rebuild (typeck.ax:3290-3300, runs in elaborate).
   float_effect/autodiff byte-unchanged; INTERP AGREES on all probes. libm-accumulator
   loops stay boxed (safe under-approximation, noted). Fixpoint twice, re-blessed,
   suite green alone. The float cliff: 26× → 3.2× container-bound, 1× pure-scalar.
-- F2(b)/F6 (the attribute rungs): —
+- F2(b)/F6 (the attribute rungs): committed with the slice above — declares-only in
+  ll_declares (program modules; rt.ll byte-identical, the G1 cache untouched).
+  Class (ii) memory(read): ax_len/ord/str_to_int/eq/ne/has/is_variant/field/flt/fle/
+  feq/ftoi/unboxf (each body-verified no-store-no-alloc). Class (iii)
+  inaccessiblemem+argmem-read: ax_fadd/fsub/fmul/fdiv/itof/boxf. EXCLUDED on body
+  evidence (the in-code comments carry the why): ax_get (the Str-arm die path
+  allocates + prints — impure; this IS the mm residual, so no reader win was ever
+  available), ax_ord_lt/le/gt/ge (the mixed arm's itof mallocs), and every
+  buffer-transitive reader-allocator (argmem:read would be unsound). memory(none) on
+  $loop$ defines DEFERRED with rationale (nothing to CSE/hoist in the probe shapes;
+  the body-purity scanner carries real miscompile risk for ~0 win). MEASURED NULL
+  (mm 0.077s, scalar 0.0061s — unchanged within noise) — kept as the correctly-scoped
+  optimizer-licence expression. The permanent CSE-trap pin: cse_tests.ax (two list()/
+  dict() cells independent; native tier) — a future wrong attribute fails the suite.
+  Fixpoint twice, re-blessed, suite green alone (90 units).
 - G2 (suite -j): —
