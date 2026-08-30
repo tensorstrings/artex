@@ -480,3 +480,45 @@ multi-shot region, ADR-0085) and confirm the box+guard is tier-identical (the in
 box and the native ctor cell must produce the SAME named death and the SAME passed-guard exit); and
 extend the replay probe (p4) to a wrong-shape variant proving the SIGSEGV -> named-death flip end to
 end.
+
+---
+
+## CRITIQUE FOLD (2026-08-30, the adversarial critic — probes re-fired + new in /tmp/wh-critic/; THE FOLD BINDS)
+
+Survived: the tc-level static-visibility of crossings; the GC pin (PROVEN by a real
+collection probe — a buffer reachable only through the ctor field survives a fired
+collection, exit 75); the fixpoint empty-blast (no selfhost f32-buffer value crosses
+into Dyn — 185 f32 mentions are all strings/comments/AST data; the anchor holds ONLY
+if the insertion gate keys precisely on TyArray("f32",..), not Dyn-crossing
+generally); the replay idiom (exit 146); the named render.
+
+REFUTED/CORRECTED — the findings that decide the fork:
+1. **FORGERY (confirmed hole).** Buf is an ordinary user ctor: `Buf(0, 3, 0)` built
+   from Dyn code satisfies EVERY guard predicate (is-Buf, count 3, elemtag f32) →
+   unboxes ptr==0 → load_f32(0) → the SIGSEGV class RESURRECTED. A guard over
+   user-controlled ctor fields cannot distinguish an emitter-boxed handle from a
+   forgery. "The memory-unsafe class is structurally closed" is FALSE under F-rep-c.
+2. **DESTRUCTURING (confirmed hole, both struct and enum forms).** `match h {
+   Buf(p, c, t) => p }` extracts the RAW POINTER back into Dyn as a plain int
+   (probed: exits 225/224) — the witness is VOLUNTARY; the silent-wrong class
+   survives any code that matches the handle open.
+3. **The arith-refusal inheritance is CONDITIONAL, and the brief's row (e) recorded
+   the wrong result**: rep_arith (the brief's own binary) exits 0 SILENT — `h + 1`
+   on the direct let/param path compiles to inline fixnum add on the cell address
+   (identical to a bare buffer); the named death (exit 1, ADR-0128) fires only
+   through container readers (the fs_dyn gate, llvm.ax:3658). Also row (b): p2_face1
+   is exit 30, not 1.
+4. **"One static insertion rule / pure front-end" UNDERSTATED**: builtins
+   (list/push/insert/dict) bypass infer_args (typed by name in tc_call, no per-arg
+   coercion hook), and the emitter's dyn-evidence set deliberately excludes Dyn
+   params/closure results/match payloads (llvm.ax:188-193's honest gaps) — the box
+   needs a NEW materializing pass at the elaborate tier (which has the types), over
+   every implicit INTO position. Substantial, not trivial. JIT covered by
+   construction; wire.ax fail-safe (refuses ctor tags named, exit 72).
+
+**The fold's verdict on the fork: F-rep-c is a TRUST boundary, not a SOUND one —
+adequate only as advisory. F-rep-a (a distinguished, emitter-only leaf tag — the F64
+box precedent one field wider: no user ctor, no match pattern, unforgeable,
+undestructurable) is LOAD-BEARING for the signed policy's core promise ("the SIGSEGV
+class dies"). Promoting F-rep-a to v1 costs: a new value-model leaf cell (rt.ax
+render/eq/len surfaces + gc.ax scan awareness + eval + llvm) and an rt.ll re-bless.**
