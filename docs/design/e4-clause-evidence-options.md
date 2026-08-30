@@ -385,3 +385,46 @@ interpreter, ADR-0085) — confirm the native AOT tier for a NON-multishot gener
 lands emits 0-`ax_eff` and matches the interp value (the tier-equality the AD surface pins); and
 the Dense[I,O] two-layer backward wants the gradient-vs-hand-control bit-identity check the nn
 critic named (nn-options §9.1), not just a "checks and runs" pin.
+
+---
+
+## CRITIQUE FOLD (2026-08-29, the adversarial critic — probes re-fired in /tmp/e4-critic/; THE FOLD BINDS)
+
+The floor measurements, the root diagnosis (clause_tenv lacks natb — anchors exact),
+the E4a→E4b ladder, and F1-a's DIRECTION all survived. Two load-bearing corrections:
+
+- **The b1 hole is WORSE than briefed: four deterministic silent-wrong faces and NO
+  crash face.** The fabricated ctor is a stable interned word, not an ASLR pointer:
+  `resume(N % 256)` → **exit 152, stable across runs** (the brief's "inconclusive" is
+  corrected); a comparison silently takes a plausible branch (exit 7); containers leak
+  opaquely; and the forced-SIGFPE probe (`100/(N-N)`) RUNS EXIT 0 (N−N ≠ 0 — the ctor
+  is a non-integer). roq9's fn path at least crashed on face 3; **the clause tier
+  never crashes — strictly silent**. E4a's floor-first priority is reinforced. Root
+  confirmed: nat_fix is natset-restricted (parse.ax:1845); no clause natset → N stays
+  ACtor("N",[]).
+- **F1-a's cost claim REFUTED: "runtime N from the payload's field, one source
+  suffices, exactly as the fn path" misdescribes the machinery.** E3's evidence is a
+  COMPILE-TIME CONSTANT: ev_args→dt_ae (typeck.ax:2952-2962, ast.ax:809) renders a
+  symbolic dim as an AVar reference bound from the call site's STATIC type — there is
+  no runtime-length materialization anywhere in X3 (a bare array literal refuses:
+  "no argument carries its dim"). A generic clause is emitted ONCE, module-wide
+  (dc_wrapper, llvm.ax:3119-3131 — no payload shape, no nat param, no call-site
+  static type), so type-level natb alone makes the clause TYPECHECK while the emitted
+  evidence references an unbound nat → the b1 fabrication returns on both tiers.
+  PROOF the field's presence doesn't help: mixed_clause (payload MC[N] WITH
+  xs: Vec[f32,N]) still refuses at :4:36 while the identical mixed_fn runs exit 3 —
+  the binding point does not exist at the clause. For the multi-shape nn customer
+  (one clause serving Dense[2,2] AND Dense[2,1]) a compile-time constant is
+  IMPOSSIBLE — the evidence MUST be runtime.
+- **E4b's real content, therefore: the language's FIRST RUNTIME EVIDENCE SOURCE** —
+  materialize the binder's nats from the payload's Array-field runtime length
+  (an ax_len-class read emitted at the clause binder + the matching eval-env seed),
+  scoped to clause binders whose payload carries a dimensioned field; shapes with NO
+  such field keep the E4a refusal (the F1-b stack channel stays rejected-unless-
+  forced). The "zero new runtime machinery / tier-equal for free" phrasing must not
+  be signed.
+- Scope edges: the monomorphic bridge CONFIRMED (literal-dim clauses need nothing
+  from E4 — a real kernel ran exit 30); resume-typed nats a distinct declaration
+  floor (doesn't block nn); the fn[N]/closure disjointness consistent-but-unprobed
+  (lower confidence, no contradiction). Minor anchor staleness only (eval.ax cites
+  ~8-12 lines off; no inversions).
