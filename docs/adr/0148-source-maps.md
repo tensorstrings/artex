@@ -79,6 +79,24 @@ already contains ~6 injected death sites that must not start embedding paths.
 
 ## Execution ledger
 
-- L0 (interp parity): —
+- L0 (interp parity): **DONE** (artex-e4sf, tree-dirty). The interp death arms render
+  `error: <msg>\n --> path:line:col` + caret via the check path's `diag_render` (made `pub`),
+  reached by a `use llvm::{diag_render}` inside the existing eval→jit→llvm→eval SCC. The span
+  threads: arith = `ae_span2(a,b)` at `evs_bin` down `av_*`→`av_arith_die`; arrf/bufwit/arity =
+  the `ACall` span down `eval_call`→`eval_arrf_at`/`eval_mem`→`bufwit_oob_av`/`eval_user`/
+  `apply_local`; cap_dead = `ae_span(capx)` down `APerform`→`perform_directed`. `rt_die_msg`
+  reads the source+path off the ftable side-channel (the `@rtdeath` channel): the CLI entry
+  `run_program_exit_at(src, path)` (new — `interp-run` calls it) stashes `@src`+`@path`; absent
+  either, it falls back to the exact bare `error: <msg>` (no regression). **The 1-arg
+  `run_program_exit(src)` is FROZEN** — it is public test surface (dynarith/dynarithdyn/natdim/ad/
+  effectfloor call it), so positioning is a NEW entry, never an arity change; the value-projection
+  `run_unit_av_tier` (repl / `ax test` interp fallback) stays position-free by design (a follow-up
+  once a latent buffer-write bug the extra allocation surfaces is found). Format choice per class:
+  bare `error: <msg>` + position (none of arith/arrf/bufwit/arity/cap_dead carries an AX00xx
+  precedent in `dg_code`). Path scope: single-file exact; multi-module line is unit-relative (the
+  `cx_locs` back-map is the driver's, not threaded — L1/deferred). Pins: 5 classes end-to-end via
+  `interp-run` (bufwit unreachable there — no typeck → no `$buf` box — pinned via the renderer
+  instead) + 4 `rt_die_msg` render pins in `diag_tests.ax`. Gate: fixpoint gen2==gen3 (re-blessed,
+  rt.ll.gz identical), suite "OK: all Artex test units passed".
 - L1 (native injected, cap_dead→arrf_oob→bufwit): —
 - L2 (the format-lock): —

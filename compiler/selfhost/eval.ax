@@ -4,10 +4,14 @@
 // ─── tree-walk evaluator over an environment (name -> i64) ──────────────────────
 
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
-use lexer::{lex}
-use ast::{fv_collect, is_tail_resume, is_test_name, nlit_is, op_direct_eligible, rs_names, streq}
+use lexer::{lex, lex_pos}
+use ast::{ae_span, ae_span2, fv_collect, is_tail_resume, is_test_name, nlit_is, op_direct_eligible, rs_names, streq}
 use parse::{elaborate_run, macros_of, named_fix, parse, parse_defs, read}
 use jit::{jit_compile}
+// ADR-0148 L0 (artex-e4sf): the positioned-death renderer is the check path's diag_render,
+// reused verbatim for tier parity. eval→llvm is within the existing eval→jit→llvm→eval SCC
+// (the unit is one flat namespace); no new emit surface — diag_render is a pure string renderer.
+use llvm::{diag_render}
 
 // the AVar miss (ADR-0139 V1 death floor + the V2 0-CAPTURE RUNG): a name missing from
 // the env used to hit the raw map get — a segfault (artex-cfbs; p1/p3/p9's interp
@@ -62,7 +66,7 @@ pub fn eval(e: AE, env: Dyn, ftable: Dyn) -> AV {
         AOr(a, b) => { let va = eval(a, env, ftable)  if is_signal(va) { va } else if as_i(va) == 0 { let vb = eval(b, env, ftable)  if is_signal(vb) { vb } else if as_i(vb) == 0 { AVInt(0) } else { AVInt(1) } } else { AVInt(1) } },
         ALet(x, v, body) => eval_let(x, v, body, env, ftable),
         AIf(c, t, el) => { let vc = eval(c, env, ftable)  if is_signal(vc) { vc } else if as_i(vc) == 0 { eval(el, env, ftable) } else { eval(t, env, ftable) } },
-        ACall(f, args, sp) => eval_call(f, args, env, ftable),
+        ACall(f, args, sp) => eval_call(f, args, env, ftable, sp),
         ACtor(tag, args, sp) => eval_ctor(tag, args, env, ftable),
         AMatch(scrut, arms) => eval_match(scrut, arms, env, ftable),
         AStr(s, sp) => AVStr(s),
@@ -80,7 +84,7 @@ pub fn eval(e: AE, env: Dyn, ftable: Dyn) -> AV {
         // `with c = H { body }` — install H AND bind c as a Capability value referencing H.
         AWithCap(c, h, body) => eval_withcap(c, h, body, env, ftable),
         // `c.op(args)` — perform op DIRECTED at the specific capability c (not the nearest handler).
-        APerform(capx, op, args) => perform_directed(eval(capx, env, ftable), op, eval_args(args, env, ftable, 0, list()), env, ftable),
+        APerform(capx, op, args) => perform_directed(eval(capx, env, ftable), op, eval_args(args, env, ftable, 0, list()), env, ftable, ae_span(capx)),
     }
 }
 
@@ -96,12 +100,16 @@ fn evs_bin(k: i64, a: AE, b: AE, env: Dyn, ftable: Dyn) -> AV {
     if is_signal(va) { va }
     else {
         let vb = eval(b, env, ftable)
+        // ADR-0148 L0: the arith death's position is the operand pair's leftmost spanned atom
+        // (ae_span2 — the caret check-time errors already land on); computed HERE where the AEs
+        // are in scope, threaded down av_*→av_arith_die (the operands are no longer in hand there).
+        let sp = ae_span2(a, b)
         if is_signal(vb) { vb }
-        else if k == 0 { av_add(va, vb, ftable) }
-        else if k == 1 { av_sub(va, vb, ftable) }
-        else if k == 2 { av_mul(va, vb, ftable) }
-        else if k == 3 { av_div(va, vb, ftable) }
-        else if k == 4 { av_mod(va, vb, ftable) }
+        else if k == 0 { av_add(va, vb, ftable, sp) }
+        else if k == 1 { av_sub(va, vb, ftable, sp) }
+        else if k == 2 { av_mul(va, vb, ftable, sp) }
+        else if k == 3 { av_div(va, vb, ftable, sp) }
+        else if k == 4 { av_mod(va, vb, ftable, sp) }
         else if k == 5 { av_lt(va, vb) }
         else if k == 6 { av_gt(va, vb) }
         else if k == 7 { av_le(va, vb) }
@@ -313,8 +321,30 @@ fn av_isstr(v: AV) -> Bool { match v { AVStr(s) => true, _ => false } }
 fn av_islist(v: AV) -> Bool { match v { AVList(l) => true, _ => false } }
 fn av_isint(v: AV) -> Bool { match v { AVInt(n) => true, _ => false } }
 fn av_isnum(v: AV) -> Bool { av_isint(v) || av_isf(v) }
-fn av_arith_die(ft: Dyn) -> AV {
-    print("error: arithmetic on a non-numeric value (Str/List/dict/struct/enum/closure) no longer coerces to 0 in mixed-Dyn arithmetic (artex-s580; ADR-0128 loud-death)")
+// ─── ADR-0148 L0 (artex-e4sf): positioned runtime deaths, the interp tier ────────────────────
+// The check path renders `error: <msg>\n --> file:line:col` + a caret via diag_render (llvm.ax);
+// a runtime death printed only the bare `error: <msg>`, position-free. This is the interp twin:
+// the death carries the death expression's start-token span `sp` (ae_span), and the run entry
+// stashes the unit source under "@src" + the user's path under "@path" on the ftable — the same
+// side-channel "@rtdeath" already rides (the ftable is threaded by reference, never copied). Given
+// a span AND a stashed source, render via the SAME diag_render — byte-identical to a check
+// diagnostic (the format L1's native bake must match — the tier-parity pin). Absent a span (a
+// synthetic subtree, sp<0) or a run entry that stashed no source (interp()/the bare test driver),
+// fall back to the exact position-free "error: <msg>" the deaths printed before — no regression
+// where a position genuinely can't be had. NOTE: `sp` indexes the ASSEMBLED unit's tokens, so the
+// render is user-file-exact for a single-file program; a multi-module unit's line is unit-relative
+// (the cx_locs back-map is the driver's, not threaded to the interp — an L1/deferred concern).
+pub fn rt_die_msg(ft: Dyn, sp: i64, msg: Str) -> Str {
+    if sp >= 0 && has(ft, "@src") {
+        let src = get(ft, "@src")
+        let path = if has(ft, "@path") && len(get(ft, "@path")) > 0 { get(ft, "@path") } else { "<unit>" }
+        let ps = lex_pos(src)
+        let off = if sp < len(ps) { get(ps, sp) } else { len(src) }
+        diag_render(msg, path, src, off)
+    } else { concat("error: ", msg) }
+}
+fn av_arith_die(ft: Dyn, sp: i64) -> AV {
+    print(rt_die_msg(ft, sp, "arithmetic on a non-numeric value (Str/List/dict/struct/enum/closure) no longer coerces to 0 in mixed-Dyn arithmetic (artex-s580; ADR-0128 loud-death)"))
     let dd = insert(ft, "@rtdeath", 1)
     AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
@@ -323,9 +353,9 @@ fn av_arith_die(ft: Dyn) -> AV {
 fn av_lcat(dst: Dyn, src: Dyn, i: i64) -> Dyn {
     if i < len(src) { let p = push(dst, get(src, i))  av_lcat(dst, src, i + 1) } else { dst }
 }
-fn av_add(x: AV, y: AV, ft: Dyn) -> AV {
+fn av_add(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
     if av_isf(x) || av_isf(y) {
-        if av_isnum(x) && av_isnum(y) { mkf(fadd(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft) }
+        if av_isnum(x) && av_isnum(y) { mkf(fadd(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft, sp) }
     }
     // `+` on two Strs CONCATENATES (artex-x243), mirroring rt.ax ax_arith_add's Str/Str arm;
     // any mixed Str/non-Str pairing dies NAMED (was the quiet int fallback — artex-s580).
@@ -334,39 +364,39 @@ fn av_add(x: AV, y: AV, ft: Dyn) -> AV {
     // List/non-List pairing dies NAMED (was the silent as_i(list) + as_i(list) = 0).
     else if av_islist(x) && av_islist(y) { AVList(av_lcat(av_lcat(list(), as_list(x), 0), as_list(y), 0)) }
     else if av_isint(x) && av_isint(y) { AVInt(as_i(x) + as_i(y)) }
-    else { av_arith_die(ft) }
+    else { av_arith_die(ft, sp) }
 }
-fn av_sub(x: AV, y: AV, ft: Dyn) -> AV {
+fn av_sub(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
     if av_isf(x) || av_isf(y) {
-        if av_isnum(x) && av_isnum(y) { mkf(fsub(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft) }
+        if av_isnum(x) && av_isnum(y) { mkf(fsub(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft, sp) }
     }
     else if av_isint(x) && av_isint(y) { AVInt(as_i(x) - as_i(y)) }
-    else { av_arith_die(ft) }
+    else { av_arith_die(ft, sp) }
 }
-fn av_mul(x: AV, y: AV, ft: Dyn) -> AV {
+fn av_mul(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
     if av_isf(x) || av_isf(y) {
-        if av_isnum(x) && av_isnum(y) { mkf(fmul(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft) }
+        if av_isnum(x) && av_isnum(y) { mkf(fmul(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft, sp) }
     }
     else if av_isint(x) && av_isint(y) { AVInt(as_i(x) * as_i(y)) }
-    else { av_arith_die(ft) }
+    else { av_arith_die(ft, sp) }
 }
-fn av_div(x: AV, y: AV, ft: Dyn) -> AV {
+fn av_div(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
     if av_isf(x) || av_isf(y) {
-        if av_isnum(x) && av_isnum(y) { mkf(fdiv(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft) }
+        if av_isnum(x) && av_isnum(y) { mkf(fdiv(av_fwiden(x), av_fwiden(y))) } else { av_arith_die(ft, sp) }
     }
     else if av_isint(x) && av_isint(y) { AVInt(as_i(x) / as_i(y)) }
-    else { av_arith_die(ft) }
+    else { av_arith_die(ft, sp) }
 }
-fn av_mod(x: AV, y: AV, ft: Dyn) -> AV {
+fn av_mod(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
     if av_isf(x) || av_isf(y) {
         if av_isnum(x) && av_isnum(y) {
             let a = av_fwiden(x)
             let b = av_fwiden(y)
             mkf(fsub(a, fmul(itof(ftoi(fdiv(a, b))), b)))
-        } else { av_arith_die(ft) }
+        } else { av_arith_die(ft, sp) }
     }
     else if av_isint(x) && av_isint(y) { AVInt(as_i(x) % as_i(y)) }
-    else { av_arith_die(ft) }
+    else { av_arith_die(ft, sp) }
 }
 
 // extract the underlying host list / map (empty if the value is the wrong shape).
@@ -475,8 +505,8 @@ fn bufwit_p(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), _ => as
 fn bufwit_n(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 1)), _ => 0 - 1 } }
 // the witnessed-handle bounds death (the free bounds check the raw floor never had): a byte
 // offset past count*4 dies named + poisons the exit, exactly the eval_arrf_at posture.
-fn bufwit_oob_av(off: i64, n: i64, ftable: Dyn) -> AV {
-    print("error: byte offset ${off} out of bounds for the witnessed handle's ${n} f32 elements (the transparent floor, ADR-0147)")
+fn bufwit_oob_av(off: i64, n: i64, ftable: Dyn, sp: i64) -> AV {
+    print(rt_die_msg(ftable, sp, "byte offset ${off} out of bounds for the witnessed handle's ${n} f32 elements (the transparent floor, ADR-0147)"))
     let dd = insert(ftable, "@rtdeath", 1)
     mkf(itof(0))
 }
@@ -486,20 +516,20 @@ fn bufwit_oob_av(off: i64, n: i64, ftable: Dyn) -> AV {
 // ADR-0135 V1: the loud-death family keeps evaluating on a safe 0.0 float, the PROCESS
 // exits nonzero). In bounds it is exactly the load_f32 passthrough (through the floor: a
 // boxed $buf index unboxes here too — ADR-0147).
-fn eval_arrf_at(argv: Dyn, ftable: Dyn) -> AV {
+fn eval_arrf_at(argv: Dyn, ftable: Dyn, sp: i64) -> AV {
     let i = as_i(get(argv, 1))
     let n = as_i(get(argv, 2))
     if i < 0 || n <= i {
-        print("error: index ${i} out of bounds for the dim-carried length ${n} (runtime bounds guard, ADR-0136 L3)")
+        print(rt_die_msg(ftable, sp, "index ${i} out of bounds for the dim-carried length ${n} (runtime bounds guard, ADR-0136 L3)"))
         let dd = insert(ftable, "@rtdeath", 1)
         mkf(itof(0))
     } else { mkf(load_f32(bufwit_p(get(argv, 0)), i * 4)) }
 }
-fn eval_mem(f: Str, argv: Dyn, ftable: Dyn) -> AV {
+fn eval_mem(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
     if f == "mem_alloc" { AVInt(mem_alloc(as_i(get(argv, 0)))) }
     else if f == "load_f32" {
         let n = bufwit_n(get(argv, 0))   let off = as_i(get(argv, 1))
-        if n >= 0 && (off < 0 || off >= n * 4) { bufwit_oob_av(off, n, ftable) }
+        if n >= 0 && (off < 0 || off >= n * 4) { bufwit_oob_av(off, n, ftable, sp) }
         else { mkf(load_f32(bufwit_p(get(argv, 0)), off)) }
     }
     // ADR-0147: store targets a fresh raw buffer (never a witnessed handle) — no floor, raw only.
@@ -1066,7 +1096,7 @@ fn jd_arg(argv: Dyn, pts: Dyn, i: i64) -> Dyn {
 fn jd_wrap_s(r: Dyn) -> AV { AVStr(r) }
 fn jd_wrap_i(r: Dyn) -> AV { AVInt(r) }
 fn jd_wrap(r: Dyn, rt: Str) -> AV { if rt == "Str" { jd_wrap_s(r) } else { jd_wrap_i(r) } }
-fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     let addrs = get(ftable, "$jit:addr")
     if has(addrs, f) {
         let row = get(ftable, f)
@@ -1074,11 +1104,11 @@ fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
         if jd_args_ok(argv, pts, 0) {
             jd_wrap(call6(get(addrs, f), jd_arg(argv, pts, 0), jd_arg(argv, pts, 1), jd_arg(argv, pts, 2), jd_arg(argv, pts, 3), jd_arg(argv, pts, 4), jd_arg(argv, pts, 5)), get(row, 5))
         }
-        else { eval_user(f, argv, env, ftable) }
+        else { eval_user(f, argv, env, ftable, sp) }
     } else {
         let c = if has(ftable, "$jit:done") { 0 } else { jd_bump(ftable, f) }
         let ins = if c == jit_warmup() { jit_install(ftable) } else { 0 }
-        eval_user(f, argv, env, ftable)
+        eval_user(f, argv, env, ftable, sp)
     }
 }
 
@@ -1087,7 +1117,7 @@ fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
 // callee's fresh env with the caller's handler stack ("$h"), so handlers are dynamically
 // scoped across calls — `with H { foo() }` handles a perform inside `foo` (effects slice).
 // the tree-walk of a user fn: bind params in a fresh env seeded with the caller's handler stack.
-fn eval_user(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+fn eval_user(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     let fdef = get(ftable, f)
     // the named-call arity guard (ADR-0139 V4 — apply_local's V1 twin): an under-arity
     // call OOB-read the argv list inside bind_params (a raw segfault; the specialization
@@ -1097,7 +1127,7 @@ fn eval_user(f: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
     if len(argv) == len(get(fdef, 0)) {
         eval_tce(f, get(fdef, 0), get(fdef, 1), get(fdef, 1), bind_params(get(fdef, 0), argv, 0, seed_call(env, get_h(env))), ftable)
     } else {
-        print("error: interpreter: `${f}` called with the wrong arity — expected ${int_to_str(len(get(fdef, 0)))} argument(s), got ${int_to_str(len(argv))} (artex-j8g4)")
+        print(rt_die_msg(ftable, sp, "interpreter: `${f}` called with the wrong arity — expected ${int_to_str(len(get(fdef, 0)))} argument(s), got ${int_to_str(len(argv))} (artex-j8g4)"))
         let dd = insert(ftable, "@rtdeath", 1)
         AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
     }
@@ -1173,7 +1203,7 @@ fn tce_arm(f: Str, params: Dyn, body0: AE, v: AV, arms: Dyn, i: i64, env: Dyn, f
     } else { AVInt(0) }
 }
 
-fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
+fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     // `resume(e)`: a multi-shot clause (it carries "$kont"=[frame_id, slot]) records e at its slot
     // and RE-EXECUTES the delimited body (ADR-0045, positional trail); a one-shot clause has no
     // "$kont", so resume is the identity substitution (resume(e) = e — the performed op's value).
@@ -1185,17 +1215,17 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
         let argv = eval_args(args, env, ftable, 0, list())
         let ab = arg_abort(argv, 0)                                              // a mult-0 abort or multi-shot capture in an argument propagates
         if is_signal(ab) { ab }
-        else if is_local_closure(env, f) { apply_local(get(env, f), argv, env, ftable) }   // a local closure (V2: the caller env feeds fill_gaps)
+        else if is_local_closure(env, f) { apply_local(get(env, f), argv, env, ftable, sp) }   // a local closure (V2: the caller env feeds fill_gaps)
         else if is_builtin(f) { eval_builtin(f, argv) }
-        else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
-        else if is_mem_builtin(f) { eval_mem(f, argv, ftable) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
+        else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable, sp) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
+        else if is_mem_builtin(f) { eval_mem(f, argv, ftable, sp) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
         else if is_io(f) { eval_io(f, argv) }
         else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
         else if has(ftable, f) {
             // the JIT tier (ADR-0100 rung 3): when seeded, installed fns run native; others count
             // toward the one-shot coarse install. Unseeded (the default), straight to the tree walk.
-            if has(ftable, "$jit:addr") { jit_dispatch(f, argv, env, ftable) }
-            else { eval_user(f, argv, env, ftable) }
+            if has(ftable, "$jit:addr") { jit_dispatch(f, argv, env, ftable, sp) }
+            else { eval_user(f, argv, env, ftable, sp) }
         } else if has(env, f) {
             // a LOCAL bound to a NON-closure value called as a fn (ADR-0137 X6, artex-cjtb:
             // a closure carrier coerced by fold-clause arithmetic lands here — `let f = r.bp
@@ -1264,7 +1294,7 @@ fn fill_gaps(cenv: Dyn, caller: Dyn) -> Dyn {
     let u3 = if has(caller, "$kont") && !has(cenv, "$kont") { let w = insert(out, "$kont", get(caller, "$kont"))  0 } else { 0 }
     out
 }
-fn apply_local(c: AV, argv: Dyn, caller: Dyn, ftable: Dyn) -> AV {
+fn apply_local(c: AV, argv: Dyn, caller: Dyn, ftable: Dyn, sp: i64) -> AV {
     match c {
         // bind the recursive GROUP (ADR-0049) into the captured outer env so self/sibling
         // references resolve, then bind the args over the FILL-GAPS overlay (V2). group=[]
@@ -1276,7 +1306,7 @@ fn apply_local(c: AV, argv: Dyn, caller: Dyn, ftable: Dyn) -> AV {
             if len(argv) == len(params) {
                 eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, fill_gaps(clos_env(eg), caller))), ftable)
             } else {
-                print("error: interpreter: a fn value called with the wrong arity — expected ${int_to_str(len(params))} argument(s), got ${int_to_str(len(argv))} (artex-j8g4)")
+                print(rt_die_msg(ftable, sp, "interpreter: a fn value called with the wrong arity — expected ${int_to_str(len(params))} argument(s), got ${int_to_str(len(argv))} (artex-j8g4)"))
                 let dd = insert(ftable, "@rtdeath", 1)
                 AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
             }
@@ -1539,7 +1569,7 @@ fn cap_frame(cap: AV) -> i64 {
 // directed site): a multi-shot op, or a clause that is not provably tail-resumptive (including
 // the drop clause, whose value is the REGION's — drop = abort), takes the trail-replay driver
 // of the capability's own frame.
-fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
+fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     let ab = arg_abort(argv, 0)
     if is_signal(ab) { ab }
     else {
@@ -1554,7 +1584,7 @@ fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
             // after close they are gone. The ADR-0128 loud-death family: name the
             // capability's handler and the rule, answer 0 — never a plausible value.
             if has(env, framekey(cap_frame(cap))) && frame_closed(get(env, framekey(cap_frame(cap)))) {
-                let e = print("error: directed perform `.${op}(..)` on a capability of handler `${h}` after its region closed — capabilities are region-scoped (artex-sal9; the ADR-0133 E2 escape lineage dies loud); a value that must legally carry an effect world is the capability-object rung (planned)")
+                let e = print(rt_die_msg(ftable, sp, "directed perform `.${op}(..)` on a capability of handler `${h}` after its region closed — capabilities are region-scoped (artex-sal9; the ADR-0133 E2 escape lineage dies loud); a value that must legally carry an effect world is the capability-object rung (planned)"))
                 let dd = insert(ftable, "@rtdeath", 1)
                 AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
             }
@@ -1659,6 +1689,17 @@ fn run_unit_av_tier(src: Str, entry: Str, jit_on: Bool) -> AV {
     parse_defs(toks, 0, n, ftable)
     elaborate_run(ftable, macros_of(ftable, list()))   // macros (guarded) + elementwise arrays (artex-4v3h/ypp.4.2)
     let js = if jit_on { jit_seed(src, ftable) } else { 0 }
+    // ADR-0148 L0 (artex-e4sf): this value-projection entry (the `ax test` interp fallback + the
+    // repl + run_program) is DELIBERATELY left position-free — it does NOT stash "@src", so the
+    // death arms render the bare `error: <msg>` exactly as before this rung. The positioned entry
+    // is the user-facing exit-honest twin run_program_exit (interp-run), which stashes @src/@path
+    // once per process. Keeping this hot, repeatedly-invoked harness path byte-behavior-identical to
+    // baseline is intentional: an earlier attempt stashed @src here too, and the extra per-run
+    // allocation shifted the heap layout under the effectfloor buffer unit's raw mem_alloc/store_f32
+    // tests, surfacing a LATENT out-of-bounds write (deterministic even with AX_GC=0) as a corrupted
+    // later read. The positioned render belongs on the single-shot CLI entry; the value-test engine
+    // stays as it was. (Naming the interp fallback's positions is a future rung once that latent
+    // buffer-write bug is found — filed follow-up, not this slice.)
     eval(get(get(ftable, entry), 1), dict(), ftable)
 }
 pub fn run_unit_av(src: Str, entry: Str) -> AV { run_unit_av_tier(src, entry, jit_env_on()) }
@@ -1682,6 +1723,27 @@ pub fn run_program_exit(src: Str) -> i64 {
     parse_defs(toks, 0, n, ftable)
     elaborate_run(ftable, macros_of(ftable, list()))
     let js = if jit_env_on() { jit_seed(src, ftable) } else { 0 }
+    let v = as_i(eval(get(get(ftable, "main"), 1), dict(), ftable))
+    if has(ftable, "@rtdeath") { 1 } else { v }
+}
+// ADR-0148 L0 (artex-e4sf): the POSITIONED exit-honest twin — the CLI `interp-run` entry. It
+// stashes the unit source + the user's path on the ftable side-channel (the same one "@rtdeath"
+// rides) so the death arms render `--> path:line:col` via rt_die_msg. Kept SEPARATE from the bare
+// run_program_exit(src) above ON PURPOSE: that 1-arg form is PUBLIC test/pin surface — dynarith,
+// dynarithdyn, natdim, ad, effectfloor all call `run_program_exit(src)` directly — so its arity is
+// frozen. (An earlier cut changed run_program_exit to 2-arg; every one of those unit calls then hit
+// the interp's wrong-arity death, whose abort corrupted the shared test accumulation — the untag
+// "got 3" was that collateral. The positioned path is a NEW entry, not a signature change.) Stashed
+// AFTER elaborate/jit_seed so those key-scans never see the "@src"/"@path" entries.
+pub fn run_program_exit_at(src: Str, path: Str) -> i64 {
+    let toks = read(lex(src))
+    let n = len(toks)
+    let ftable = dict()
+    parse_defs(toks, 0, n, ftable)
+    elaborate_run(ftable, macros_of(ftable, list()))
+    let js = if jit_env_on() { jit_seed(src, ftable) } else { 0 }
+    let ds = insert(ftable, "@src", src)
+    let dp = insert(ftable, "@path", path)
     let v = as_i(eval(get(get(ftable, "main"), 1), dict(), ftable))
     if has(ftable, "@rtdeath") { 1 } else { v }
 }
