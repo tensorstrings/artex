@@ -463,13 +463,29 @@ fn eval_float(f: Str, argv: Dyn) -> AV {
 // still dies at the unknown-fn arm — now exit-honest via "@rtdeath".
 fn is_mem_builtin(f: Str) -> Bool {
     f == "mem_alloc" || f == "load_f32" || f == "store_f32" || f == "isfix" || f == "tag" || f == "untag"
-    || f == "is_null"
+    || f == "is_null" || f == "bufwit_bad"
+}
+// ADR-0147 the transparent floor (interp twin): a buffer-address slot accepts a witnessed
+// `$buf` handle as well as a raw i64 address. On this tier the handle is `AVData("$buf",
+// [ptr, count, elemtag])` (the ACtor -> AVData box) and a raw address is an AVInt payload;
+// bufwit_p unboxes the pointer, bufwit_n answers the element count (-1 = a raw address, no
+// bound). The seal makes the ctor the only value that unboxes; the native llvm.ax floor is a
+// tag-4 check over the machine cell — same discrimination, tier-identical.
+fn bufwit_p(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), _ => as_i(v) } }
+fn bufwit_n(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 1)), _ => 0 - 1 } }
+// the witnessed-handle bounds death (the free bounds check the raw floor never had): a byte
+// offset past count*4 dies named + poisons the exit, exactly the eval_arrf_at posture.
+fn bufwit_oob_av(off: i64, n: i64, ftable: Dyn) -> AV {
+    print("error: byte offset ${off} out of bounds for the witnessed handle's ${n} f32 elements (the transparent floor, ADR-0147)")
+    let dd = insert(ftable, "@rtdeath", 1)
+    mkf(itof(0))
 }
 // the GUARDED dim-carried read (ADR-0136 L3) — the interpreter twin of the native arrf_at
 // intrinsic: 0 <= i < n against the carried element count, else the loud death (the same
 // message the native @ax_arrf_oob prints) + the "@rtdeath" exit poison (ADR-0134 M1 /
 // ADR-0135 V1: the loud-death family keeps evaluating on a safe 0.0 float, the PROCESS
-// exits nonzero). In bounds it is exactly the load_f32 passthrough.
+// exits nonzero). In bounds it is exactly the load_f32 passthrough (through the floor: a
+// boxed $buf index unboxes here too — ADR-0147).
 fn eval_arrf_at(argv: Dyn, ftable: Dyn) -> AV {
     let i = as_i(get(argv, 1))
     let n = as_i(get(argv, 2))
@@ -477,15 +493,25 @@ fn eval_arrf_at(argv: Dyn, ftable: Dyn) -> AV {
         print("error: index ${i} out of bounds for the dim-carried length ${n} (runtime bounds guard, ADR-0136 L3)")
         let dd = insert(ftable, "@rtdeath", 1)
         mkf(itof(0))
-    } else { mkf(load_f32(as_i(get(argv, 0)), i * 4)) }
+    } else { mkf(load_f32(bufwit_p(get(argv, 0)), i * 4)) }
 }
-fn eval_mem(f: Str, argv: Dyn) -> AV {
+fn eval_mem(f: Str, argv: Dyn, ftable: Dyn) -> AV {
     if f == "mem_alloc" { AVInt(mem_alloc(as_i(get(argv, 0)))) }
-    else if f == "load_f32" { mkf(load_f32(as_i(get(argv, 0)), as_i(get(argv, 1)))) }
+    else if f == "load_f32" {
+        let n = bufwit_n(get(argv, 0))   let off = as_i(get(argv, 1))
+        if n >= 0 && (off < 0 || off >= n * 4) { bufwit_oob_av(off, n, ftable) }
+        else { mkf(load_f32(bufwit_p(get(argv, 0)), off)) }
+    }
+    // ADR-0147: store targets a fresh raw buffer (never a witnessed handle) — no floor, raw only.
     else if f == "store_f32" { AVInt(store_f32(as_i(get(argv, 0)), as_i(get(argv, 1)), fbox(get(argv, 2)))) }
     else if f == "isfix" {
         match get(argv, 0) { AVInt(n) => AVInt(1), AVData(t, fs) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) }
     }
+    // ADR-0147: the witness floor's non-handle predicate. On the interp a raw buffer is an AVInt
+    // (indistinguishable from an int), so the interp keeps its historical trust — CONSTANT false,
+    // the guard never refuses here. The native twin (llvm.ax) is `isfix`, which DOES refuse the
+    // laundered-int SIGSEGV class. Tier-split by design (the native codegen is the hardened surface).
+    else if f == "bufwit_bad" { AVInt(0) }
     else if f == "tag" { AVInt(tag(as_i(get(argv, 0)))) }                     // value-level: 2n+1
     // is_null(h) (artex-4r2x): the tier-agreeing raw-handle null test. `h` is a dlopen/dlsym RAW
     // address — natively a raw i64 the intrinsic compares `== 0`; on THIS tier it rides as an AVInt
@@ -1162,7 +1188,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
         else if is_local_closure(env, f) { apply_local(get(env, f), argv, env, ftable) }   // a local closure (V2: the caller env feeds fill_gaps)
         else if is_builtin(f) { eval_builtin(f, argv) }
         else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
-        else if is_mem_builtin(f) { eval_mem(f, argv) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
+        else if is_mem_builtin(f) { eval_mem(f, argv, ftable) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
         else if is_io(f) { eval_io(f, argv) }
         else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
         else if has(ftable, f) {
