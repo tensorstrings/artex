@@ -124,5 +124,29 @@ the std unbox.
 
 ## Execution ledger
 
-- W (the box + guard, atomic): —
-- Acceptance: —
+- W (the box + guard + floor): 525a956 — three attempts, three walls, all mapped in
+  the amendments; the landed shape: (1) the box literal-only at INTO seams
+  (elaborate_boundary, the WIP base — the fixpoint anchor held throughout); (2) the
+  TIER-SPLIT guard: arm1 count-compares $buf (wrong shape dies named both tiers);
+  the non-$buf arm via the new bufwit_bad builtin — NATIVE isfix (an int laundered
+  into a typed kernel dies named citing this ADR — the ysw5 SIGSEGV surface, fully
+  hardened), interp trust (AVInt cannot separate a raw buffer from an int without
+  interprocedural witnessing — FILED, see below); (3) the READ-transparent floor:
+  ll_bufwit at load_f32/arrf_at/call_sgemm — one tag-4 read discriminates (the seal
+  makes $buf the only handle, no name deref), unbox + BOUNDS CHECK vs count*4 (OOB
+  dies named — safety the raw floor never had); interp twins identical. DEVIATIONS
+  (honest, recorded): the STORE-side floor is UNSOUND (a fresh buffer's
+  uninitialized head can collide with the tag sentinel — reproduced, reverted;
+  store stays raw/zero-tax; the read-side collision residual is astronomically
+  rare and noted); the symbolic BIND proved UNNEEDED for the landed modes (mode-B
+  buffers are Dyn upstream — reverted, the machinery validated and available);
+  std unbox-once SUBSUMED by the floor (zero lib/std changes — the sanctioned
+  redundancy finding). PERF PIN: 256³ matmul floor-ON == floor-OFF at 1.33s (zero
+  measured tax); F1a/typed paths untouched.
+- Acceptance: MET at 525a956 — all six formerly-failing units green (std_vec 12/0,
+  trace 10/0, ad 70/70, graph_capture 10/0, autodiff_tensor exit 0 with CORRECT
+  adjoints, graph_capture.ax hand==captured); natdim 92/92; the seal AX0001; the
+  int-laundering face dies named; fixpoint twice, re-blessed, the full suite's own
+  verdict green alone (29 examples, 10 tour chapters, 228 fmt-clean files).
+  RESIDUAL FILED: interprocedural witnessing (so the interp's non-$buf arm can die
+  rather than trust, and the symbolic BIND gains its customer) — a census rung.
