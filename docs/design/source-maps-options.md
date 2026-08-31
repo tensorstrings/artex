@@ -391,3 +391,48 @@ check-time errors).
 (mine fell to the interp/marker path); prototype L0 (F4 interp parity) on ONE death and confirm the
 `diag_render` output matches a check-time error byte-for-byte in format; measure the F1 IR-size +
 seed-churn tax (§-critic 2) before the debugger campaign is scheduled.
+
+---
+
+## CRITIQUE FOLD (2026-08-30, the adversarial critic — probes re-fired + the flagged gaps closed in /tmp/sm-critic/; THE FOLD BINDS)
+
+Both author-flagged gaps CLOSED: the pure-native arrf_oob death triggered (native
+exit 1 — the brief's rc-0 row was the interp fallback, corrected) and the native
+cap_dead death triggered with its message located (a per-site baked 269-byte constant
+from cg_die — the cheapest positioning target). All anchors held. The corrections:
+
+- **"Bake at emit — it has both" REFUTED (the skated L1 cost #1).** ae_span yields a
+  TOKEN INDEX; diag_render needs (path, module source, byte offset) — and all three
+  live only in the DRIVER (llvm.ax:5380+). emit_ll_program receives no source/path;
+  no ctr key carries them; the multi-module case additionally needs cx_locs +
+  dg_pos_locate. Positioning at emit means THREADING THE RENDER INPUTS DOWN THE EMIT
+  SPINE (or a driver-side post-mortem render keyed by a baked stable index — the
+  deferred F2b path, now load-bearing).
+- **The per-site table (the honest L1 classification):** cap_dead = per-site
+  bakeable, span reachable (cg_rw's sp, today discarded as -1) — THE FIRST TARGET;
+  arrf_oob = PARAMETERIZED (the branch is per-site but the message is built in the
+  shared prelude fn — needs a position arg threaded, cold-block so hot-path-free);
+  bufwit = per-site bakeable ONLY AFTER the span is threaded into a guard helper
+  that today has no AE.
+- **The seed-churn reality (the skated L1 cost #2):** the seed ALREADY contains ~6
+  injected death sites (3× bufwit + cap_dead — the compiler's own load_f32/cap
+  regions). Baking positions EMBEDS COMPILER PATHS + LINE NUMBERS into axc.ll.gz —
+  deterministic (fixpoint holds) but every line-shifting selfhost edit re-blesses,
+  and it grows with every new compiler bufwit/cap site. A mitigation MUST be signed:
+  (i) positioned deaths gated to USER units only (the unit_has_f32 precedent — the
+  compiler's own deaths stay position-free, zero churn), or (ii) a stable-index
+  side-table (churn traded for indirection).
+- **F4's cost corrected (still cheapest, still first):** the interp has the SAME
+  shared-death shape natively owned — the arith span threads through evs_bin + five
+  av_* + av_arith_die (7 fns, not 3); arity/arrf deaths lose the AE at
+  value-dispatch; interp cap_dead has the span in hand. No fixpoint risk stands.
+- **F5 CORRECTED:** ax lsp consumes check --json's dg_json (1-based line/byte-col
+  JSON), NOT the human diag_render string, and never watches runtime stderr. The
+  format-lock must cover the dg_json shape too, and check's error[AX00xx] code
+  injection happens in the driver — "format-identical" is approximate unless the
+  death path also classifies.
+
+**The fold's ladder verdict: L0+L1 the right shape, not as costed. L1 does not sign
+until (a) the render-input mechanism and (b) the selfhost churn gate are owner-
+chosen. cap_dead first, then arrf_oob (parameterized), then bufwit (span-threading
+prerequisite).**
