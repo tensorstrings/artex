@@ -355,3 +355,45 @@ crash (new bead, P1 — a silent-crash on a legal shape, and it blocks builder-s
 
 **Probes to extend:** a real `std::sb` spelling once §7 is answered; the `$fsh`-reachability
 check of §4; the 2-op dispatcher variant of §5; minor-fault counts for §3; fib(32) interp for §1.
+
+---
+
+## CRITIQUE FOLD (2026-08-30, the adversarial critic — re-fired in /tmp/of-critic/; THE FOLD BINDS)
+
+Priorities 1/2/3/4/5/8 CONFIRMED; the ladder HOLDS unreordered. The bindings:
+
+- **The GC string inversion is real and its MECHANISM is now doctrine-safe**: still
+  O(n²) on all three configs (scaling proven across N); the win is CACHE RESIDENCY +
+  bump-alloc (a hot 7MB working set, no per-iteration free) vs a 1.5GB cold-heap
+  thrash — NOT "the collector enables reuse." The C comparator is the GOOD C
+  (with-free, 0.13s/1.9MB); Artex-GC beats it 3×. Correctness checksum-proven (187
+  both configs). NOTE: AX_GC is a BUILD-TIME link — the doctrine note must say
+  `AX_GC=1 ax build`, not a runtime toggle.
+- **The interp number stands** (loop1m 15.88s, fib30 25.08s — a genuine tree-walker,
+  the real dynamic pole). **The JIT loop-blindness confirmed** (the cache dir stays
+  EMPTY on loop1m; js_call_ok eval.ax:960 rejects $-names) — and **J(a) is MORE than
+  a gate flip**: multi-carry marshaling (call3 ≤3 args) AND structurally INT-ONLY —
+  jt_ok_ty (eval.ax:1012) rejects F64 rows, so **F1a's float loops can never JIT:
+  the unboxed-double speedup is AOT-only**, said honestly in the ADR. (Re-fire trap
+  recorded: AX_JIT_DIR must pre-exist or the JIT silently no-ops — a false-negative
+  hazard.)
+- **The decompositions are semantically honest** (exit codes identical per family) —
+  and **C(a) is CHEAPER than billed**: rt is ALREADY split (ax_list_get exists,
+  bounds-checked; the Str-death loudness lives only in ax_get) — the slice is
+  evidence-gating receivers, not restructuring rt.
+- **The +69% is the blanket WORST-CASE guardrail** (all 5 ops incl. the induction
+  variable) — the narrow 2-op variant stays unmeasured; hyyi's design measures it
+  first.
+- **Alloc 1.42× confirmed** (the 2.0× was 10M-rep timer noise; the C twin uses the
+  same realloc-doubling — fair).
+- **x7d9 RE-TIERED**: `ax check` ALSO segfaults (139, deterministic, 1GB-stack-proof
+  → OOB deref, not overflow); fmt passes but doc/spec/check crash → a post-parse
+  shared front-end pass. It is the SAME family as the completeness fold's
+  re-characterization (unguarded token-array reads), NOT an emit-tier fault — the
+  bead is corrected.
+- **S(a) confirmed zero-compiler-change** (all mem intrinsics user-callable —
+  is_mem_intrinsic llvm.ax:507; the sb probe 2M chars 0.11s); **K(a)'s hash key
+  corrected**: raw file bytes + transitive-dep bytes + compiler-build-id (the G1
+  cache precedent), not "resolved source". **fr_fresh stackification stays
+  permanently dead** (fresh-RETURNING is an escape — opposite sign to escape
+  analysis; an alloca there is a use-after-return miscompile).
