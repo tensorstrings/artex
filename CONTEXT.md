@@ -213,6 +213,10 @@ _Avoid_: pretty-printer (v1 preserves lines), style option (there are none)
 The stable `error[AXnnnn]` code every diagnostic carries, with op-site positions and the machine stream `ax check --json` (ADR-0115) — the surface editors and the **LSP** consume.
 _Avoid_: error number (informal)
 
+**Error-format contract** (ADR-0148, the one renderer across check/run/edit):
+`check`, an interp-tier runtime death, and a native-tier runtime death all emit position through the **same** renderer (`diag_render`) on the same source span — the human shape is `error: <msg>\n --> path:line:col` + a caret, byte-identical across all three surfaces. The **one documented delta**: `check` stamps the class code (`error[AXnnnn]:`, via `dg_coded`); runtime deaths print bare `error:` (unclassified — the AX-code stamp is check-only). The machine shape is `dg_json` — one JSON object per diagnostic (`{code,severity,message,file,line,col,help}`), **1-based line, 1-based BYTE col, line 0/col 0 = unpositioned**; the **LSP consumes this `check --json` stream, never the human render and never runtime stderr** (`lsp.ax` converts byte→UTF-16). `AX_DEATH_JSON=1` makes a positioned **interp** death emit the same `dg_json` shape (code `AX0000`); the native baked-string tier's JSON twin is deferred. Positioned today: the L0/L1 injected-death classes (arith/arrf/bufwit/arity/cap_dead, both tiers, user units); NOT yet positioned: the shared-runtime arith/arity deaths natively (DWARF-deferred, ADR-0148 L3).
+_Avoid_: "runtime stderr is the LSP source" (it is not — the LSP reads `check --json`)
+
 **LSP**:
 `axc lsp` — the diagnostics-only v1 language server, child-per-check on change, publishing ADR-0115's codes and positions into editors (ADR-0123). Hover/go-to-def and the VS Code extension are later riders on this skeleton.
 _Avoid_: IDE plugin (the server is editor-agnostic)

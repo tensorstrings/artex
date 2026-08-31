@@ -136,4 +136,33 @@ already contains ~6 injected death sites that must not start embedding paths.
   not an end-to-end trigger. `ax test`'s native path (a synthesized `__ntest.ax`, not the user's
   file) stays position-free — build/run are the true user-program drivers (matching L0's carve-out of
   the test/repl interp tier).
-- L2 (the format-lock): —
+- L2 (the format-lock): **DONE** (artex-qhup, tree-dirty). ONE position shape across check/run/edit,
+  pinned three ways. **(1) The three-surface renderer lock:** L0 pinned interp==native
+  (`sm_death`==`rt_die_msg`); L2 closes the triangle — `check`, the interp death, and the native
+  death all funnel through the ONE renderer `diag_render` on the same source span, so all three emit
+  `error: <msg>\n --> path:line:col` + caret byte-identically. **THE ONE DOCUMENTED DELTA:** `check`
+  stamps the class code (`error[AXnnnn]:` via `dg_coded`); runtime deaths print bare `error:` — the
+  AX-code classification is check-ONLY (recorded, not silently divergent; runtime deaths are
+  unclassified). Pinned in `test_three_surface_renderer_lock` (interp==base, native==base,
+  `dg_coded(code, base)` == base with only the prefix swapped, a REAL check error carries
+  `error[AX0002]: ` while the death carries bare `error:`). **(2) The dg_json shape pin:** the LSP's
+  real input is `check --json`'s `dg_json` (`lsp.ax:273-276` byte→UTF-16, `389-399` field reads) —
+  NEVER the human render, NEVER runtime stderr. Locked: field set + ORDER `{code,severity,message,
+  file,line,col,help}`, 1-based line + 1-based BYTE col (a 2-byte α lead proves byte-basis, not
+  codepoint), line 0/col 0 = unpositioned (`test_dg_json_shape_lock`, extending
+  `test_check_json_shape`'s positioned case). **(3) Runtime-JSON emission — the honest split.**
+  `rt_death_json` (llvm.ax, `pub`) is the dg_json TWIN for a runtime death: identical fields/order/
+  `js_esc`/conventions, `code` always `AX0000` (the check-only classification is the tier delta).
+  The **INTERP tier ships it**: `rt_die_msg` (eval.ax) routes through `rt_death_json` under
+  `AX_DEATH_JSON=1` (the AX_JIT env idiom) — a positioned interp death emits one dg_json-shaped line;
+  an unpositioned death emits the line-0/col-0 form. **The NATIVE tier is DEFERRED** (filed): its
+  deaths bake a STATIC string at compile time — a JSON twin needs BOTH forms baked + a runtime
+  `getenv` branch at every emit site (an emit-spine change that re-blesses the seed), disproportionate
+  for v1 given NO tool consumes runtime stderr today (the LSP reads `check --json`). Pinned in
+  `test_rt_death_json_shape` + end-to-end (`AX_DEATH_JSON=1 axc interp-run` on a native OOB emits the
+  dg_json line). **(4) LSP unchanged:** `lsp.ax` consumes `check --json`'s `dg_json` verbatim — the
+  locked shape is exactly what it already parses (read-only verify, no lsp work). **The contract** is
+  in CONTEXT.md (the "Error-format contract" vocabulary entry). Gate: fixpoint gen2==gen3 (re-blessed
+  — eval.ax/llvm.ax changed, gen2 differs by the new `rt_death_json`/`death_json_on` fn defs +
+  string-index shifts; NO `-->` baked into the seed's own deaths, the L1 user-unit gate untouched),
+  suite green (below).
