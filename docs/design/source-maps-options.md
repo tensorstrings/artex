@@ -436,3 +436,14 @@ from cg_die — the cheapest positioning target). All anchors held. The correcti
 until (a) the render-input mechanism and (b) the selfhost churn gate are owner-
 chosen. cap_dead first, then arrf_oob (parameterized), then bufwit (span-threading
 prerequisite).**
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-30 — ADR-0148)
+
+All three forks signed: (1) BAKE FOR USER UNITS — the render inputs enter the emit
+path; standalone binaries die with file:line (the selfhost index-only mode filed as
+an optional future, nothing embeds today); (2) THE SELFHOST GATE — positioned deaths
+OFF for the compiler's own unit (zero seed churn, the unit_has_f32 precedent);
+(3) THE LADDER as folded — L0 interp parity → L1 native injected
+(cap_dead→arrf_oob→bufwit) → L2 the format-lock incl. dg_json; L3 DWARF its own ADR.
