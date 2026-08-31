@@ -448,3 +448,43 @@ them; file a bead so the next bit-twiddling customer finds the decision).
 **Probes to re-fire or extend:** the minimal segfault triggers (1); interp-tier identity
 equality + runtime-built string equality (2); the two-param bounded generic (3); the
 module-dialect bare-use (4); `ax doc lib/std/vec.ax` (7); the fuzz sweep timing (8).
+
+---
+
+## CRITIQUE FOLD (2026-08-30, the adversarial critic — probes re-fired + widened in /tmp/cc-critic/; THE FOLD BINDS)
+
+Everything survived except one root characterization; three load-bearing corrections:
+
+1. **THE CRASH ROOT RE-CHARACTERIZED (F1/W0).** Not a comparator/pattern family:
+   **unguarded `get(toks, i)` reads** — the recursive-descent parser over-advances
+   past a malformed shape and segfaults ONLY when the over-read runs off the token
+   array near EOF (the same body crashes as the last fn, errors cleanly with trailing
+   tokens — mechanism proven). Sites: parse_block (parse.ax:94 — no `{` check),
+   parse_if (:1123 — parse_else called UNCONDITIONALLY), the decl parsers (truncated
+   fn/enum/struct slip the bracket precheck). **The headline trigger is plain
+   `if`-without-`else`** — everyday guard code — plus else-if-no-terminal,
+   if-then-more-code, and truncated decls: ≥11 shapes (the census's 3 were the tip).
+   Chained comparison crashes only in condition position; `let` is not a keyword
+   (if-let crashes via the `=` desync + no-else, not a pattern path). Deep nesting
+   does NOT overflow — OOB reads, not recursion. The W0 fix is BOTH the fuzz gate
+   (sub-10ms per check — thousands of mutations in seconds) AND a few targeted
+   bounds/`{`/optional-else guards that kill most of the surface cheaply.
+2. **THE EQUALITY STATE IS WORSE: TIER-INCONSISTENT identity (new bug).** Native
+   ax_eq (rt.ax:62) is cell-identity (aliased list/enum == → 1); interp av_eq
+   (eval.ax:274) returns CONSTANT 0 for all compound tags — `let c=a; a==c` is
+   1 native / 0 interp. Strings genuinely by-content both tiers (runtime-built
+   concat equal — the scalar boundary is drawn correctly). Structural == would
+   break NOTHING in-tree (swept: no test compares non-scalar cells; cse_tests
+   asserts len(a)==2, not cell-eq). F2's argument sharpens: the current state is
+   indefensible on two axes, and the fix is de-risked.
+3. **VISIBILITY IS STRONGER THAN THE BRIEF CLAIMS**: enum-TYPE and enum-CTOR
+   visibility both enforce (AX0007, both directions, both tiers — the seal probe's
+   "enum visibility deferred" was stale); indirect reach through a pub fn correctly
+   allowed.
+
+Confirmed as-written: both silent-pass squares (0tb.2 duplicate defs; ct6w's
+refinement-violating call passing check AND verify — "proved 0 refinements", green);
+the error-quality grading (fair, positions present, e8 the lone fix-suggester);
+dict O(n) (self-documented); the REPL's two sentinels per `let`; ax doc dropping
+every signature; tour ch05's stale `%`; W1's Option/Result nearly-free CONFIRMED
+end-to-end both tiers including two-param generics. **W0–W5 ordering survives.**
