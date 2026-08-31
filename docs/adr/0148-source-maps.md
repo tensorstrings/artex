@@ -98,5 +98,42 @@ already contains ~6 injected death sites that must not start embedding paths.
   `interp-run` (bufwit unreachable there — no typeck → no `$buf` box — pinned via the renderer
   instead) + 4 `rt_die_msg` render pins in `diag_tests.ax`. Gate: fixpoint gen2==gen3 (re-blessed,
   rt.ll.gz identical), suite "OK: all Artex test units passed".
-- L1 (native injected, cap_dead→arrf_oob→bufwit): —
+- L1 (native injected, cap_dead→arrf_oob→bufwit): **DONE** (artex-s9h7, tree-dirty). The emit sites
+  bake `error: <msg>\n --> path:line:col` + caret into the death STRING at compile time via
+  `sm_death`/`sm_suffix` (llvm.ax, `pub`) — the emitter twins of L0's `rt_die_msg`, reusing the SAME
+  `diag_render`, so the native bake is BYTE-IDENTICAL to the interp tier for the same source+span
+  (tier parity, verified end-to-end below). **Threading mechanism (recorded, the ADR sanctioned the
+  choice): FTABLE-STASH.** The user drivers `axc_build`/`axc_run` compile through the new
+  `compile_ll_pos(src, path)`, which stashes `@smsrc`=the assembled unit source + `@smpath`=the
+  user's path onto the ftable BEFORE emit; the emit sites read them back off `ctr`'s `$ft`. The keys
+  ride the existing `"@"`-key channel (`@doc:`/`@t:`), skipped by `ll_funcs`/`ccu_seed`/
+  `prog_has_effects` — no new plumbing, no signature growth on the emit spine. The call-site SPAN
+  reaches the intrinsics by ONE explicit param threaded `emit_ll`→`ll_call`→`ll_mem` (each had a
+  single caller) and into `ll_bufwit`; cap_dead's span rides its injected `AStr` (cg_die→cg_wrap→
+  cg_rw's `AVar` span — the same `ae_span(capx)` the interp carries). **THE USER-UNIT GATE = the
+  ABSENCE of the stash:** `emit ... axc_main` (the self-compile) and every non-user driver stay on
+  `compile_ll` (no stash) ⇒ the helpers return the death UNCHANGED ⇒ the seed's own injected deaths
+  stay position-free. Per class: cap_dead = `sm_death` on the injected `AStr` message; bufwit =
+  `sm_death` on the guard's static message (span threaded into `ll_bufwit`); arrf_oob = the shared
+  prelude fn gained a `pos: Dyn` param (parse.ax) and the cold `oobdie` block passes the baked
+  `sm_suffix` — the prelude appends it after its runtime-built `index i / length n` headline, so the
+  hot path (the bounds branch) is byte-unchanged (the compiler has NO arrf sites, so the arity change
+  never touches the seed). **THE ANCHOR (gate proof):** the full gate ran — fixpoint gen2==gen3
+  byte-for-byte, suite green (below). gen2 differs from HEAD's gen2 ONLY by the 6 new/changed fn
+  defs (`sm_*`/`compile_ll_pos`) + their string-global index shifts + the updated arrf prelude data
+  string; EVERY death-site global (bufwit `[134 x i8]`, cap_dead `[204 x i8]`) is byte-identical in
+  content and NO `-->` is baked into the compiler's own deaths (the `-->` count is HEAD's 3 — the
+  diag_render format literal, unchanged) — the gate does NOT leak. Because the stale seed parses the
+  new source and the fixpoint holds, NO re-bless was taken (the seed carries no positions — the
+  structural anchor). Pins: 5 renderer pins in diag_tests.ax (sm_death anatomy + the `error:`-strip +
+  the absent-inputs GATE + sm_suffix + **`sm_death`==`rt_die_msg` byte-for-byte**, the tier lock) +
+  end-to-end: native `axc run` vs `interp-run` print the IDENTICAL positioned death for arrf_oob
+  (caret at `v[i]`) and cap_dead (caret at the capability `c`), both rc 1 (exit posture preserved).
+  Multi-module: a death in a USED module renders the correct dep SOURCE LINE + caret but labels the
+  ENTRY path (unit-relative — `@smsrc` is the assembled unit; the cx_locs back-map is deferred,
+  matching L0's recorded scope); both tiers agree byte-for-byte. bufwit's native guard is an internal
+  transparent-floor net (arrf_at catches user OOB first), so like L0 it is pinned via the renderer,
+  not an end-to-end trigger. `ax test`'s native path (a synthesized `__ntest.ax`, not the user's
+  file) stays position-free — build/run are the true user-program drivers (matching L0's carve-out of
+  the test/repl interp tier).
 - L2 (the format-lock): —
