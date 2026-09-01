@@ -110,10 +110,10 @@ fn evs_bin(k: i64, a: AE, b: AE, env: Dyn, ftable: Dyn) -> AV {
         else if k == 2 { av_mul(va, vb, ftable, sp) }
         else if k == 3 { av_div(va, vb, ftable, sp) }
         else if k == 4 { av_mod(va, vb, ftable, sp) }
-        else if k == 5 { av_lt(va, vb) }
-        else if k == 6 { av_gt(va, vb) }
-        else if k == 7 { av_le(va, vb) }
-        else if k == 8 { av_ge(va, vb) }
+        else if k == 5 { av_lt(va, vb, ftable, sp) }
+        else if k == 6 { av_gt(va, vb, ftable, sp) }
+        else if k == 7 { av_le(va, vb, ftable, sp) }
+        else if k == 8 { av_ge(va, vb, ftable, sp) }
         else { av_eq_g(va, vb, ftable, sp) }
     }
 }
@@ -269,49 +269,79 @@ pub fn av_show(v: AV) -> Str {
     }
 }
 
-// the equality KIND of a value, mirroring rt.ax's cell-tag grouping so the two tiers refuse the
-// SAME pairs: 0 = scalar (int / str / the F64 float box), 2 = list, 3 = map, 4 = enum/struct data,
-// 5 = closure. The interim `==`/`!=` refusal (ADR-0149 W0; artex-1ros) fires only when BOTH operands
-// share a non-scalar kind — a compound-vs-SCALAR compare (e.g. `cap == 0`, a raw-handle/null sentinel)
-// is well-defined as UNEQUAL on both tiers, so it is NOT refused. Signals never reach here (evs_bin
-// filters them first).
-fn av_kind(v: AV) -> i64 {
-    match v {
-        AVList(l) => 2, AVMap(m) => 3,
-        AVData(t, fs) => if t == "F64" { 0 } else { 4 },
-        AVClosure(p, b, e) => 5,
-        AVInt(n) => 0, AVStr(s) => 0,
+// ADR-0151 E1 (artex-1hf7): DERIVED STRUCTURAL == on compounds — the interp twin of rt.ax's ax_eqd,
+// replacing W0's av_eq_g death. One recursive compare, ONE semantics on both tiers. av_eq_g is the
+// evs_bin entry (depth 0); av_seq carries the recursion depth. Leaves: ints by value, Str by content,
+// F64 by IEEE feq (`[NaN]==[NaN]` FALSE — the F64 field is unequal). A MIXED-kind pair (scalar vs
+// compound, list vs map, ...) is UNEQUAL — matching rt.ax's tag dispatch, and FIXING a latent W0
+// asymmetry where `0 == someList` answered 1 in the interp (via as_i coercion) but 0 natively.
+// enum/struct: same variant name + arity + fields recursively; list element-wise; map ORDER-INSENSITIVE
+// (each x-key present in y with an equal value). A closure or a $buf handle (AVData "$buf") REFUSES
+// named (F3). THE CYCLE GUARD: the depth cap (10000) → a NAMED death, never unbounded recursion. The
+// preserved carve-out — a compound-vs-SCALAR compare (e.g. `cap == 0`) stays well-defined UNEQUAL.
+fn av_eq_g(x: AV, y: AV, ft: Dyn, sp: i64) -> AV { av_seq(x, y, ft, sp, 0) }
+fn av_seq(x: AV, y: AV, ft: Dyn, sp: i64, d: i64) -> AV {
+    if d > 10000 { av_eq_cycle_die(ft, sp) } else {
+        match x {
+            AVInt(n) => match y { AVInt(m) => if n == m { AVInt(1) } else { AVInt(0) }, _ => AVInt(0) },
+            AVStr(s) => match y { AVStr(t) => if s == t { AVInt(1) } else { AVInt(0) }, _ => AVInt(0) },
+            AVData(t, fs) => match y {
+                AVData(u, gs) =>
+                    if t == "F64" || u == "F64" { if t == "F64" && u == "F64" { AVInt(feq(as_i(get(fs, 0)), as_i(get(gs, 0)))) } else { AVInt(0) } }
+                    else if t == "$buf" || u == "$buf" { av_eq_undef_die(ft, sp) }
+                    else if t == u && len(fs) == len(gs) { av_seq_fields(fs, gs, 0, ft, sp, d) } else { AVInt(0) },
+                _ => AVInt(0),
+            },
+            AVList(l) => match y { AVList(m) => if len(l) == len(m) { av_seq_list(l, m, 0, ft, sp, d) } else { AVInt(0) }, _ => AVInt(0) },
+            AVMap(m) => match y { AVMap(nm) => av_seq_map(m, nm, ft, sp, d), _ => AVInt(0) },
+            AVClosure(p, b, e) => match y { AVClosure(q, c, f) => av_eq_undef_die(ft, sp), _ => AVInt(0) },
+        }
     }
 }
-// `==`/`!=` at the DYN pole (ADR-0149 W0 interim refusal, artex-1ros): TWO operands of the same
-// non-scalar kind die NAMED and POSITIONED — the interp twin of rt.ax's ax_eq death, killing the
-// old silent tier divergence (native cell-identity vs this tier's constant-0). Mirrors av_arith_die:
-// print the positioned death, flag @rtdeath, return the $abort signal the tree-walk propagates.
-// Statically-typed compound == never reaches here (typeck's tc_eq refused it); this is the Dyn path.
-fn av_eq_g(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
-    let kx = av_kind(x)
-    if kx > 0 && kx == av_kind(y) {
-        print(rt_die_msg(ft, sp, "`==`/`!=` on a compound value (list/enum/struct/dict) is refused pending the equality design session (ADR-0149 W0; artex-1ros)"))
-        let dd = insert(ft, "@rtdeath", 1)
-        AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
-    } else { av_eq(x, y) }
+// list element-wise (a signal from a sub-compare — a guard death — propagates; else 0 short-circuits).
+fn av_seq_list(l: Dyn, m: Dyn, i: i64, ft: Dyn, sp: i64, d: i64) -> AV {
+    if i < len(l) {
+        let r = av_seq(get(l, i), get(m, i), ft, sp, d + 1)
+        if is_signal(r) { r } else if as_i(r) == 0 { AVInt(0) } else { av_seq_list(l, m, i + 1, ft, sp, d) }
+    } else { AVInt(1) }
 }
-// `==` compares integers, strings, or floats (F64 data values compare by IEEE oeq, matching the
-// native tier's ax_eq tag dispatch — artex-7o5l); other data/list/map/closure values are unequal.
-fn av_eq(x: AV, y: AV) -> AV {
-    match x {
-        AVInt(n) => if n == as_i(y) { AVInt(1) } else { AVInt(0) },
-        AVStr(s) => if s == str_of(y) { AVInt(1) } else { AVInt(0) },
-        AVData(t, fs) => match y {
-            AVData(u, gs) => if t == "F64" && u == "F64" {
-                AVInt(feq(as_i(get(fs, 0)), as_i(get(gs, 0))))
-            } else { AVInt(0) },
-            _ => AVInt(0),
-        },
-        AVList(l) => AVInt(0),
-        AVMap(m) => AVInt(0),
-        AVClosure(p, b, e) => AVInt(0),
-    }
+// enum/struct fields, same shape as av_seq_list.
+fn av_seq_fields(fs: Dyn, gs: Dyn, i: i64, ft: Dyn, sp: i64, d: i64) -> AV {
+    if i < len(fs) {
+        let r = av_seq(get(fs, i), get(gs, i), ft, sp, d + 1)
+        if is_signal(r) { r } else if as_i(r) == 0 { AVInt(0) } else { av_seq_fields(fs, gs, i + 1, ft, sp, d) }
+    } else { AVInt(1) }
+}
+// map ORDER-INSENSITIVE: equal key COUNT + every x-key present in y with an equal value (has/get are
+// string-keyed on the host map). O(n^2) at assoc-list scale — W3's O(1) dict rebuild folds it.
+fn av_seq_map(m: Dyn, n: Dyn, ft: Dyn, sp: i64, d: i64) -> AV {
+    if len(keys(m)) == len(keys(n)) { av_seq_mgo(m, n, keys(m), 0, ft, sp, d) } else { AVInt(0) }
+}
+fn av_seq_mgo(m: Dyn, n: Dyn, km: Dyn, i: i64, ft: Dyn, sp: i64, d: i64) -> AV {
+    if i < len(km) {
+        let k = get(km, i)
+        if has(n, k) {
+            let r = av_seq(get(m, k), get(n, k), ft, sp, d + 1)
+            if is_signal(r) { r } else if as_i(r) == 0 { AVInt(0) } else { av_seq_mgo(m, n, km, i + 1, ft, sp, d) }
+        } else { AVInt(0) }
+    } else { AVInt(1) }
+}
+// the interp twins of rt.ax's ax_eq_cycle_die / ax_eq_undef_die / ax_ord_die — positioned loud deaths
+// (av_arith_die's shape: print via rt_die_msg, flag @rtdeath, return the $abort the tree-walk carries).
+fn av_eq_cycle_die(ft: Dyn, sp: i64) -> AV {
+    print(rt_die_msg(ft, sp, "cyclic or pathologically deep value in `==` (ADR-0151)"))
+    let dd = insert(ft, "@rtdeath", 1)
+    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+}
+fn av_eq_undef_die(ft: Dyn, sp: i64) -> AV {
+    print(rt_die_msg(ft, sp, "`==`/`!=` on a function or foreign handle value is not defined (ADR-0151)"))
+    let dd = insert(ft, "@rtdeath", 1)
+    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+}
+fn av_ord_die(ft: Dyn, sp: i64) -> AV {
+    print(rt_die_msg(ft, sp, "`<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a future session (ADR-0151)"))
+    let dd = insert(ft, "@rtdeath", 1)
+    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
 
 // ordered comparisons `<` `<=` `>` `>=` (artex-x1ds), the interpreter mirror of rt.ax's
@@ -320,16 +350,24 @@ fn av_eq(x: AV, y: AV) -> AV {
 // everything else keeps the old as_i int compare (0 for non-ints — unchanged).
 fn av_isf(v: AV) -> Bool { match v { AVData(t, fs) => t == "F64", _ => false } }
 fn av_fwiden(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), _ => itof(as_i(v)) } }
-fn av_lt(x: AV, y: AV) -> AV {
-    if av_isf(x) || av_isf(y) { AVInt(flt(av_fwiden(x), av_fwiden(y))) }
+// ADR-0151 E1 (artex-1hf7): THE COMPOUND-< REFUSAL, the interp twin of rt.ax's ax_cpd2 guard. Two
+// compound operands (list / map / non-F64 data / closure) in an ordering op DIE NAMED — killing the
+// live tier divergence (native raw-address said `lt`; this tier answered `nlt` via as_i=0 — E_dyn_lt).
+// Str and F64 are NOT compound here, so scalar/string `<` is untouched. Ordering on compounds (Ord) is
+// a future session; refusal is the floor. gt/ge delegate to lt/le, inheriting the refusal.
+fn av_cpd(v: AV) -> Bool { match v { AVList(l) => true, AVMap(m) => true, AVClosure(p, b, e) => true, AVData(t, fs) => t != "F64", AVInt(n) => false, AVStr(s) => false } }
+fn av_lt(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
+    if av_cpd(x) && av_cpd(y) { av_ord_die(ft, sp) }
+    else if av_isf(x) || av_isf(y) { AVInt(flt(av_fwiden(x), av_fwiden(y))) }
     else if as_i(x) < as_i(y) { AVInt(1) } else { AVInt(0) }
 }
-fn av_le(x: AV, y: AV) -> AV {
-    if av_isf(x) || av_isf(y) { AVInt(fle(av_fwiden(x), av_fwiden(y))) }
+fn av_le(x: AV, y: AV, ft: Dyn, sp: i64) -> AV {
+    if av_cpd(x) && av_cpd(y) { av_ord_die(ft, sp) }
+    else if av_isf(x) || av_isf(y) { AVInt(fle(av_fwiden(x), av_fwiden(y))) }
     else if as_i(x) <= as_i(y) { AVInt(1) } else { AVInt(0) }
 }
-fn av_gt(x: AV, y: AV) -> AV { av_lt(y, x) }
-fn av_ge(x: AV, y: AV) -> AV { av_le(y, x) }
+fn av_gt(x: AV, y: AV, ft: Dyn, sp: i64) -> AV { av_lt(y, x, ft, sp) }
+fn av_ge(x: AV, y: AV, ft: Dyn, sp: i64) -> AV { av_le(y, x, ft, sp) }
 
 // arithmetic `+` `-` `*` `/` `%` (artex-28j6), the interpreter mirror of rt.ax's
 // ax_arith_add/../ax_arith_mod: an F64 operand (either side) computes IEEE f64 via the boxed

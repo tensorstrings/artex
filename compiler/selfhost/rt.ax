@@ -59,24 +59,75 @@ fn ax_str_eq(a: i64, b: i64) -> i64 {
 // has f64 bit 62 clear, so the fake tagged len came out positive and huge and the garbage bytes
 // pointer was dereferenced => SIGSEGV; |x| >= 2 only "worked" because bit 62 set made the fake
 // len negative, so the byte loop never ran.)
-fn ax_eq(a: i64, b: i64) -> i64 {
+// ADR-0151 E1 (artex-1hf7): DERIVED STRUCTURAL == on compounds — replacing W0's ax_eq_die. ax_eq is
+// the emitted entry (depth 0); ax_eqd carries the recursion depth. Same-address reflexivity
+// short-circuits FIRST (the jit content-addressed cache carve-out rt.ax:55, and the cheap
+// cyclic-self case: `l == l` on an aliased-`set` cycle answers 1 here, never recursing). Distinct
+// same-tag compounds recurse: lists element-wise, maps ORDER-INSENSITIVELY (each a-key found in b,
+// values equal), enum/struct by name + arity + fields; Str by content, F64 by IEEE (`[NaN]==[NaN]`
+// FALSE — the F64 field is unequal). A closure (tag 5) or a $buf handle (tag-4 name "$buf") REFUSES
+// named (F3 — a raw code/foreign pointer is meaningless to compare). THE CYCLE GUARD: the depth cap
+// (10000) turns a cyclic or pathologically-deep walk into a NAMED death, never a SIGSEGV (D_cycle_walk).
+fn ax_eq(a: i64, b: i64) -> i64 { ax_eqd(a, b, 0) }
+fn ax_eqd(a: i64, b: i64, d: i64) -> i64 {
     if isfix(a) {
         if isfix(b) { if a - b { 0 } else { 1 } } else { 0 }
     } else if isfix(b) { 0 } else {
         let ta = tag(load64(a, 0))
         if ta - tag(load64(b, 0)) { 0 }                       // unlike cell tags: unequal
         else if ta - 6 {                                      // not floats:
-            if a - b {                                        //   DISTINCT cells:
-                // ADR-0149 W0 interim refusal (artex-1ros): two DISTINCT COMPOUND cells (tag != 1
-                // Str — i.e. list 2 / map 3 / enum 4 / closure 5) DIE NAMED, ending the silent
-                // cell-identity (was → 0) that diverged from the interp's constant-0. Str (tag 1)
-                // still compares by CONTENTS.
-                if ta - 1 { ax_eq_die() } else { ax_str_eq(a, b) }
-            } else { 1 }                                      //   SAME cell/address → reflexivity:
-            //   raw FFI handles + the jit content-addressed cache (rt.ax:55) compare raw addresses
-            //   with `==` and DEPEND on same-address → 1; a typed compound `a == a` is refused at
-            //   CHECK (tc_eq) long before here, so preserving reflexivity cannot resurrect the bug.
+            if a - b {                                        //   DISTINCT cells of the same tag:
+                if d > 10000 { ax_eq_cycle_die() }            //   the cycle/deep guard (ADR-0151)
+                else if ta - 1 {                              //   not Str:
+                    if ta - 2 {                               //     not list:
+                        if ta - 3 {                           //       not map:
+                            if ta - 4 { ax_eq_undef_die() }   //         tag 5 closure → refuse named
+                            else { ax_eq_ctor(a, b, d) }      //         tag 4 enum/struct ($buf refused inside)
+                        } else { ax_eq_map(a, b, d) }         //       tag 3 map: order-insensitive
+                    } else { ax_eq_list(a, b, d) }            //     tag 2 list: element-wise
+                } else { ax_str_eq(a, b) }                    //   Str (tag 1) by contents
+            } else { 1 }                                      //   SAME cell/address → reflexivity carve-out
         } else { feq(a, b) }                                  // floats: IEEE oeq
+    }
+}
+// list element-wise: lengths equal, then each element recursively at depth+1.
+fn ax_eql_go(a: i64, b: i64, i: i64, n: i64, d: i64) -> i64 {
+    if i < n {
+        if ax_eqd(load64(load64(a, 24), i * 8), load64(load64(b, 24), i * 8), d + 1) { ax_eql_go(a, b, i + 1, n, d) } else { 0 }
+    } else { 1 }
+}
+fn ax_eq_list(a: i64, b: i64, d: i64) -> i64 {
+    let la = tag(load64(a, 8))
+    if la - tag(load64(b, 8)) { 0 } else { ax_eql_go(a, b, 0, la, d) }
+}
+// map ORDER-INSENSITIVE: same length + every a-key present in b (ax_map_find, string keys) carrying
+// an equal value. O(n^2) at assoc-list scale (ax_map_find is linear) — W3's O(1) dict rebuild folds it.
+fn ax_eqm_go(a: i64, b: i64, i: i64, n: i64, d: i64) -> i64 {
+    if i < n {
+        let k = load64(load64(a, 24), i * 8)
+        let j = ax_map_find(b, k)
+        if j < 0 { 0 }
+        else if ax_eqd(load64(load64(a, 32), i * 8), load64(load64(b, 32), j * 8), d + 1) { ax_eqm_go(a, b, i + 1, n, d) } else { 0 }
+    } else { 1 }
+}
+fn ax_eq_map(a: i64, b: i64, d: i64) -> i64 {
+    let na = tag(load64(a, 8))
+    if na - tag(load64(b, 8)) { 0 } else { ax_eqm_go(a, b, 0, na, d) }
+}
+// enum/struct: a $buf handle (name "$buf", ax_spack(1718968868, 4)) REFUSES named (F3); else equal
+// iff same variant name + arity + all fields recursively equal.
+fn ax_eqc_go(a: i64, b: i64, i: i64, n: i64, d: i64) -> i64 {
+    if i < n {
+        if ax_eqd(load64(a, 24 + i * 8), load64(b, 24 + i * 8), d + 1) { ax_eqc_go(a, b, i + 1, n, d) } else { 0 }
+    } else { 1 }
+}
+fn ax_eq_ctor(a: i64, b: i64, d: i64) -> i64 {
+    if ax_str_eq(load64(a, 8), ax_spack(1718968868, 4)) { ax_eq_undef_die() }
+    else if ax_str_eq(load64(b, 8), ax_spack(1718968868, 4)) { ax_eq_undef_die() }
+    else {
+        let ar = tag(load64(a, 16))
+        if ar - tag(load64(b, 16)) { 0 }
+        else if ax_str_eq(load64(a, 8), load64(b, 8)) { ax_eqc_go(a, b, 0, ar, d) } else { 0 }
     }
 }
 fn ax_ne(a: i64, b: i64) -> i64 { if ax_eq(a, b) { 0 } else { 1 } }
@@ -94,15 +145,31 @@ fn ax_ne(a: i64, b: i64) -> i64 { if ax_eq(a, b) { 0 } else { 1 } }
 fn ax_isflt(v: i64) -> i64 {
     if isfix(v) { 0 } else if tag(load64(v, 0)) - 6 { 0 } else { 1 }
 }
+// ADR-0151 E1 (artex-1hf7): THE COMPOUND-< REFUSAL. Two compound cells (tag 2 list / 3 map / 4 enum /
+// 5 closure) in an ordering op DIE NAMED — killing the live tier divergence (native raw-address `a < b`
+// said `lt`; the interp said `nlt` — E_dyn_lt). Ordering semantics on compounds is a future session
+// (Ord); refusal is the floor. Str (tag 1) and float (tag 6) are NOT compound here — string/float `<`
+// keep their existing behavior (string `<` stays raw-address today — a FINDING, out of this slice's
+// scope). Only when BOTH operands are compound cells does it refuse (a fixnum sentinel like `cap < 0`
+// against a cell keeps the raw compare). gt/ge delegate to lt/le, so they inherit the refusal.
+fn ax_is_cpd(v: i64) -> i64 {
+    if isfix(v) { 0 } else {
+        let t = tag(load64(v, 0))
+        if t - 2 { if t - 3 { if t - 4 { if t - 5 { 0 } else { 1 } } else { 1 } } else { 1 } } else { 1 }
+    }
+}
+fn ax_cpd2(a: i64, b: i64) -> i64 { if ax_is_cpd(a) { ax_is_cpd(b) } else { 0 } }
 fn ax_ord_lt(a: i64, b: i64) -> i64 {
-    if ax_isflt(a) {
+    if ax_cpd2(a, b) { ax_ord_die() }
+    else if ax_isflt(a) {
         if ax_isflt(b) { flt(a, b) } else if isfix(b) { flt(a, itof(b)) } else { a < b }
     } else if ax_isflt(b) {
         if isfix(a) { flt(itof(a), b) } else { a < b }
     } else { a < b }
 }
 fn ax_ord_le(a: i64, b: i64) -> i64 {
-    if ax_isflt(a) {
+    if ax_cpd2(a, b) { ax_ord_die() }
+    else if ax_isflt(a) {
         if ax_isflt(b) { fle(a, b) } else if isfix(b) { fle(a, itof(b)) } else { a <= b }
     } else if ax_isflt(b) {
         if isfix(a) { fle(itof(a), b) } else { a <= b }
@@ -164,6 +231,26 @@ fn ax_arith_die() -> i64 {
 // (the native form carries the "error: " prefix + trailing newline ax_print does not add).
 fn ax_eq_die() -> i64 {
     let m = ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_spack(9394430825807200, 7)), ax_spack(27338731423817789, 7)), ax_spack(33055100938183456, 7)), ax_spack(33051738124608622, 7)), ax_spack(32777993921765477, 7)), ax_spack(32421769489835311, 7)), ax_spack(28199674602418804, 7)), ax_spack(32485209177088873, 7)), ax_spack(28555920714068512, 7)), ax_spack(29665297865646180, 7)), ax_spack(9118698554025838, 7)), ax_spack(32767011510907237, 7)), ax_spack(29107866944413817, 7)), ax_spack(29681812015095918, 7)), ax_spack(23155994727050863, 7)), ax_spack(24523753034690605, 7)), ax_spack(28557007252372272, 7)), ax_spack(11667396539526520, 7)), ax_spack(10, 1))
+    let p = ax_print(m)
+    sys_exit(1)
+}
+// ADR-0151 E1 (artex-1hf7): the structural-eq walker's guards. ax_eq_cycle_die — the depth cap fired
+// (a cyclic or pathologically-deep value in `==`, never a stack overflow). ax_eq_undef_die — `==` on a
+// closure or a $buf handle (F3, undecidable/meaningless). ax_ord_die — an ordering op on two compound
+// cells (Ord is a future session). Byte-packed loud deaths (rt.ax has no string literals), then the
+// hard exit — the ax_eq_die idiom; interp twins in eval.ax (av_eq_cycle_die/av_eq_undef_die/av_ord_die).
+fn ax_eq_cycle_die() -> i64 {
+    let m = ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_spack(9116503695915363, 7)), ax_spack(29401359419732591, 7)), ax_spack(27412377099005039, 7)), ax_spack(28540453363739756, 7)), ax_spack(28558080999825520, 7)), ax_spack(17237456649611552, 7)), ax_spack(12756827056382048, 7)), ax_spack(11172035506480, 6))
+    let p = ax_print(m)
+    sys_exit(1)
+}
+fn ax_eq_undef_die() -> i64 {
+    let m = ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_spack(9394430825807200, 7)), ax_spack(27338731423817789, 7)), ax_spack(29682842958390816, 7)), ax_spack(28746123487243887, 7)), ax_spack(9128589683683951, 7)), ax_spack(9118715470569832, 7)), ax_spack(29590492688441718, 7)), ax_spack(28183182128849011, 7)), ax_spack(9117586061616741, 7)), ax_spack(13845245070688552, 7)), ax_spack(170471733, 4))
+    let p = ax_print(m)
+    sys_exit(1)
+}
+fn ax_ord_die() -> i64 {
+    let m = ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_spack(17236357388713056, 7)), ax_spack(27073688174079840, 7)), ax_spack(9128622818344254, 7)), ax_spack(31367337737396321, 7)), ax_spack(30506457462238837, 7)), ax_spack(30997927495230837, 7)), ax_spack(29667458212197487, 7)), ax_spack(31279100603950446, 7)), ax_spack(29113321771066482, 7)), ax_spack(28746049152837920, 7)), ax_spack(32405242405811317, 7)), ax_spack(9128624044340069, 7)), ax_spack(13845245070688552, 7)), ax_spack(170471733, 4))
     let p = ax_print(m)
     sys_exit(1)
 }
