@@ -83,6 +83,27 @@ containment (`has(m, k)`, `str_has`). Predicates return `Bool` (`true`/`false` a
 ADR-0014); legacy `i64` 0/1 predicates are pre-0014 residue, don't write new ones.
 **Avoid**: the Lisp `_p` suffix (`row_undeclared_p` is the corpus's one stray).
 
+## Equality — derived structural, overloadable, no silent path (ADR-0151)
+
+`==`/`!=` is **derived structural** by default: two compounds are equal iff same shape and all
+fields recursively equal (lists element-wise, dicts order-insensitive, enums/structs by name +
+arity + fields; `Str` by content, `f64` by IEEE so `[NaN] == [NaN]` is *false*). It is one
+semantics on both tiers; a cyclic value's `==` dies named (the depth cap), and `<`/`>` on a
+compound is refused (ordering is a future `Ord` session).
+
+A type **overloads** equality by declaring an `eq` instance — `structure Eqm { eq(a, b) }` then
+`instance Eqm[V] { eq(a, b) = ... }` (spell the op `eq` *inside* the instance; a bare top-level
+`fn eq` collides with the runtime export, AX0031). The op must return a Bool (`i64` 0/1) — a
+non-Bool body is refused at check. A typed `V(1) == V(2)` then dispatches to the instance;
+`!=` is its negation. A type with *no* instance keeps the derived compare.
+
+**THE DISPATCH LAW: die named on `Dyn` for overriding types.** The instance fires only on
+nominal *static* types. When a value of an overriding type reaches `==` through `Dyn` (where the
+static instance is invisible), the runtime **refuses named** — "compare it typed" — rather than
+silently falling back to the derived structural compare. This is deliberate: the same pair must
+never compare two different ways depending on whether the compiler could see the instance. (The
+`+` overload inherits the older silent split; equality rejects it.)
+
 ## API design maxims
 
 Swift-guidelines-derived; each is one sentence because each is a tiebreaker, not a theory.

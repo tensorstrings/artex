@@ -99,4 +99,26 @@ optional, and the dispatch split is the one real design fork.
   filed for the Ord session. eq_tests.ax new (7/7, both tiers); the structlit pin
   flipped with its argument; fixpoint twice; BOTH seeds re-blessed; suite green
   (fuzz gate 0 crashes).
-- E2 (the instance hook + the dispatch law): —
+- E2 (the instance hook + the dispatch law): LANDED (artex-1cv5) — THE INSTANCE HOOK: tc_eq
+  consults an `eq` instance over the same nominal carrier (op_inst_res reused) and returns Int
+  when the op is Bool-shaped, else a positioned refusal ("instance `eq` for `T` must return a
+  Bool"); a NEW ev_walk AEq/ANe rewrite arm (ev_eq_inst) turns `a == b` into the `$im$Eqm$V$eq`
+  call when the instance resolves (`!=` = `1 - eq`); opinst_any gains `eq` so an eq-only unit
+  still sets "@opinst". Derived-structural stays the default for every type with no instance.
+  THE DISPATCH LAW, both tiers: the E1 walkers gain the overriding-name set. NATIVE — a
+  compiler-emitted predicate `@ax_eq_ovr(name)`: a WEAK floor `ret T(0)` in rt.ll (every no-eq
+  link + the interp wrapper) overridden by a STRONG per-program def (ll_eqovr_def, emit_ll_program)
+  that content-compares the tag-4 cell's ctor name against each eq-declaring carrier (the ax_gcs
+  weak/strong precedent — empty set emits nothing, the fixpoint anchor); ax_eq_ctor probes it first
+  and dies via ax_eq_over_die. INTERP — an "@eqinst:<Carrier>" ftable key stamped once in
+  elaborate_evidence (eqinst_mark); av_seq refuses via av_eq_over_die on one dict lookup. Same
+  message shape both tiers; the tagged-bool truth convention (T(0)=1/T(1)=3) is the emission trap
+  (raw 0/1 read as the wrong truth — fixed). PINS (eq_tests e2 section, 11/11 both tiers): the
+  mod-10 instance PROVES firing (`V(12) == V(2)` TRUE via instance, FALSE derived); `V` through
+  Dyn dies NAMED (the law, native + interp, `!=` too); a no-instance `W` stays derived-structural
+  identical; a non-Bool eq body is a positioned check refusal. Fixpoint twice; BOTH seeds
+  re-blessed (rt.ll's weak floor changed); suite green (fuzz gate 0 crashes). NOTE: the native set
+  is ctor-NAME-keyed, so it is exact for structs (name == carrier); an enum instance (variant name
+  != carrier) is an E3 follow-up — the pins are struct-shaped, matching the charter. FILED for E3:
+  same-address reflexivity still short-circuits before the law (a same-cell Dyn `==` of an
+  overriding type answers 1, not the death — the jit-cache carve-out, documented).

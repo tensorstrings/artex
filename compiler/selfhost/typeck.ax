@@ -965,10 +965,22 @@ fn tc_cmp(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 // `List == Int`) still fails ty_compat -> TyErr, named by eq_diag as an ordinary reconciliation error.
 // This is a PURE WIDENING from W0 (nothing that compiled before changes). Scalars/strings/floats keep
 // the ordinary compare; a Dyn operand flows to the runtime walker.
+// ADR-0151 E2 (artex-1cv5): does the pair have an `eq` INSTANCE? (op_inst_res short-circuits on
+// non-nominal operands, so scalar/string `==` never scans — the selfhost fixpoint anchor pays
+// nothing: zero eq instances -> always "".) The op must be Bool-shaped (i64 0/1) — a predicate.
+fn eq_has_inst(ta: Ty, tb: Ty, ftable: Dyn) -> Bool { substr(op_inst_res(ta, tb, "eq", ftable), 0, 2) == "i:" }
+fn eq_ret_ok(t: Ty) -> Bool { match t { TyInt => true, _ => false } }
 fn tc_eq(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     let ta = tc(a, tenv, ftable)
     let tb = tc(b, tenv, ftable)
-    if fmix(ta, tb) { TyInt }
+    // ADR-0151 E2: an `eq` instance over the SAME nominal carrier WINS over the derived structural
+    // compare (the ev_walk AEq/ANe arm rewrites the site to the instance call). Its return MUST be
+    // int-shaped (Bool) — a non-Int body is a positioned refusal (eq_diag names it). A type WITHOUT
+    // an instance falls to E1's derived path unchanged (the fixpoint anchor: no instances -> here).
+    if eq_has_inst(ta, tb, ftable) {
+        if eq_ret_ok(tc_op_inst(ta, tb, "eq", b, tenv, ftable)) { TyInt } else { TyErr }
+    }
+    else if fmix(ta, tb) { TyInt }
     else if ty_compat(ta, tb) { TyInt } else { TyErr }
 }
 
@@ -2505,7 +2517,23 @@ fn ty_name(t: Ty) -> Str {
 // the `==`/`!=` diagnostic (ADR-0151 E1, artex-1hf7): W0's compound-refusal message is GONE —
 // derived structural `==` is defined, so a TyErr from tc_eq is now only a genuine reconciliation
 // mismatch (`Foo == Bar`, `List == Int`), reported by the ordinary bin_diag wording.
-fn eq_diag(a: AE, b: AE, op: Str, tenv: Dyn, ftable: Dyn) -> Str { bin_diag(a, b, op, tenv, ftable) }
+// ADR-0151 E2 (artex-1cv5): when an `eq` INSTANCE exists for the carrier but tc_eq still poisoned
+// (a non-Int body — the predicate contract broken), name THAT before the ordinary mismatch wording
+// (the ord_diag shape). Reached only on the reject re-walk (tc_eq made it TyErr).
+fn eq_diag(a: AE, b: AE, op: Str, tenv: Dyn, ftable: Dyn) -> Str {
+    let da = tc_diag(a, tenv, ftable)
+    if len(da) > 0 { da }
+    else {
+        let db = tc_diag(b, tenv, ftable)
+        if len(db) > 0 { db }
+        else {
+            let ta = tc(a, tenv, ftable)
+            if eq_has_inst(ta, tc(b, tenv, ftable), ftable) {
+                pos_at(ae_span2(a, b), "instance `eq` for `${ty_name(ta)}` must return a Bool (i64 0/1) — `==`/`!=` is a predicate (ADR-0151 E2; artex-1cv5).")
+            } else { bin_diag(a, b, op, tenv, ftable) }
+        }
+    }
+}
 // the ordering `<,>,<=,>=` diagnostic (ADR-0151 E1, artex-1hf7): name the compound refusal AFTER any
 // deeper operand error, before the ordinary mismatch wording (the shape W0's eq_diag had — the
 // refusal MOVED from equality to ordering). Reached only on the reject re-walk (tc_cmp made it TyErr).
@@ -3367,6 +3395,24 @@ fn ev_arith(a: AE, b: AE, kind: i64, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
         } else { ev_arith_default(a2, b2, kind) }
     } else { ev_arith_default(a2, b2, kind) }
 }
+// ADR-0151 E2 (artex-1cv5): the `==`/`!=` operator-instance arm. When "@opinst" is set AND both
+// operands are the SAME nominal carrier with a declared `eq` instance, the site rewrites to the
+// synthesized `$im$Eq$Carrier$eq` call (the arithmetic ev_arith shape, mth_ensure receiver-first).
+// `!=` is the negation of that call (1 - eq, the op returns 0/1). Anything else — scalars, strings,
+// a compound with NO eq instance — keeps the plain AEq/ANe node (E1's derived structural walker
+// handles it). The selfhost fixpoint anchor: no eq instances -> "@opinst" unset here -> byte-identical.
+fn ev_eq_inst(a: AE, b: AE, neg: Bool, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
+    let a2 = ev_walk(a, tenv, evmap, ftable)
+    let b2 = ev_walk(b, tenv, evmap, ftable)
+    if has(evmap, "@opinst") {
+        let ta = tc(a, tenv, ftable)
+        let r = op_inst_res(ta, tc(b, tenv, ftable), "eq", ftable)
+        if substr(r, 0, 2) == "i:" {
+            let call = ACall(mth_ensure(substr(r, 2, len(r)), carrier_key(ta), "eq", ftable), push(push(list(), a2), b2), ae_span(a))
+            if neg { ASub(ANum(1, ae_span(a)), call) } else { call }
+        } else { if neg { ANe(a2, b2) } else { AEq(a2, b2) } }
+    } else { if neg { ANe(a2, b2) } else { AEq(a2, b2) } }
+}
 // ─── the method-chain index residue (ADR-0136 L9, artex-0xgm) ─────────────────────────────
 // `let h = x.matmul(w).relu()` then `h[k]`: the ARRAY pass (parse::elaborate_arrays) runs
 // BEFORE this method pass, so when it saw `index_at(h, k)` the receiver `h` was still bound to
@@ -3403,8 +3449,8 @@ fn ev_walk(e: AE, tenv: Dyn, evmap: Dyn, ftable: Dyn) -> AE {
         AGt(a, b) => AGt(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
         ALe(a, b) => ALe(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
         AGe(a, b) => AGe(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
-        AEq(a, b) => AEq(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
-        ANe(a, b) => ANe(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
+        AEq(a, b) => ev_eq_inst(a, b, false, tenv, evmap, ftable),   // ADR-0151 E2: the eq-instance arm
+        ANe(a, b) => ev_eq_inst(a, b, true, tenv, evmap, ftable),    //   (`!=` = 1 - eq); identity otherwise
         AAnd(a, b) => AAnd(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
         AOr(a, b) => AOr(ev_walk(a, tenv, evmap, ftable), ev_walk(b, tenv, evmap, ftable)),
         // the value types under the PRE-rewrite node (the inference world is pre-evidence;
@@ -3678,10 +3724,30 @@ fn opinst_any(ks: Dyn, ftable: Dyn, i: i64) -> Bool {
         let k = get(ks, i)
         if substr(k, 0, 6) == "@iops:" {
             let iops = get(ftable, k)
-            if iops_has_op(iops, "add", 2, 0) || iops_has_op(iops, "sub", 2, 0) || iops_has_op(iops, "mul", 2, 0) || iops_has_op(iops, "div", 2, 0) { true }
+            // ADR-0151 E2 (artex-1cv5): `eq` joins the arithmetic ops here so a unit that declares
+            // ONLY an `eq` instance still sets "@opinst" — the ev_walk AEq/ANe rewrite arm needs it.
+            if iops_has_op(iops, "add", 2, 0) || iops_has_op(iops, "sub", 2, 0) || iops_has_op(iops, "mul", 2, 0) || iops_has_op(iops, "div", 2, 0) || iops_has_op(iops, "eq", 2, 0) { true }
             else { opinst_any(ks, ftable, i + 1) }
         } else { opinst_any(ks, ftable, i + 1) }
     } else { false }
+}
+// ADR-0151 E2 THE DISPATCH LAW (artex-1cv5), the interp side: stamp "@eqinst:<Carrier>" into the
+// ftable for every carrier declaring an `eq` instance, so av_seq (eval.ax) refuses a DYN structural
+// compare of an overriding type with ONE dict lookup (never a per-node key scan). Populated once here
+// (elaborate_evidence, which BOTH tiers run); the native twin is llvm.ax's ll_eqovr_def. Empty in the
+// selfhost unit (zero instances) -> no "@eqinst:" keys -> the interp walker is byte-identical to E1.
+fn eqinst_mark(ks: Dyn, ftable: Dyn, i: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 10) == "@instance:" {
+            let iv = get(ftable, k)
+            let s = get(iv, 0)
+            let c = get(iv, 1)
+            if has(ftable, "@iops:${s}:${c}") && iops_has_op(get(ftable, "@iops:${s}:${c}"), "eq", 2, 0) {
+                let u = insert(ftable, "@eqinst:${c}", 1)  eqinst_mark(ks, ftable, i + 1)
+            } else { eqinst_mark(ks, ftable, i + 1) }
+        } else { eqinst_mark(ks, ftable, i + 1) }
+    } else { 0 }
 }
 // evmap keys minus the reserved "@opinst" marker (ev_extend must only extend real fns).
 fn ev_real_keys(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
@@ -3927,6 +3993,7 @@ pub fn elaborate_evidence(ftable: Dyn) -> Dyn {
     if len(keys(evmap)) == 0 && !opinst && !mth_work(keys(ftable), ftable, 0) { ftable }
     else {
         let om = if opinst { let u = insert(evmap, "@opinst", list())  0 } else { 0 }
+        let eqm = if opinst { eqinst_mark(keys(ftable), ftable, 0) } else { 0 }   // ADR-0151 E2: the interp override set
         ev_defs(keys(ftable), ftable, evmap, 0)
         let real = ev_real_keys(keys(evmap), 0, list())
         let w = if len(real) > 0 { ev_extend(real, ftable, evmap, 0) } else { 0 }
