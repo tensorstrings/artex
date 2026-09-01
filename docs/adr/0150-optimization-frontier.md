@@ -69,8 +69,22 @@ unchanged-unit re-check with no hash skip.
 
 ## Execution ledger
 
-- S(a) (string builder): —
+- S(a) (string builder): **landed** — `lib/std/sb.ax` (bead artex-xchh), pure Artex over the mem
+  floor, **zero compiler change** confirmed (no rt helper, no re-bless needed). API:
+  `sb_new`/`sb_push`/`sb_push_i64`/`sb_push_char`/`sb_len`/`sb_build` (+ `sb_join`/`str_repeat`).
+  `sb_build` is **O(1) zero-copy** — the handle is a real `{tag@0=1, len@8, bytes@16, cap@24}` Str
+  cell over-allocated to 32 B, returned in place. GC-correct on both configs: under `AX_GC=1` the
+  tag-1 mark arm (`rt.ax::ax_gc_mark_cell` → `ax_gc_mark_bytes`) marks the buffer opaquely exactly
+  as a native Str's, and the private cap@24 word is never read. Byte-exact vs the concat chain
+  (len + rolling checksum, UTF-8 multibyte) under AX_GC=0 **and** AX_GC=1 builds. Pins (this box,
+  AOT default): concat O(n²) 20k/40k/80k = `0.07/0.29/1.19 s`; builder O(n) 1M/2M/4M =
+  `0.04/0.08/0.16 s`, 20k sub-timer (`<0.01 s`), 2M = `0.08 s`. NATIVE-TIER (mem floor is AOT-only;
+  interp-run rejects it — same class as `std::net`/`std::wire`); the concat-chain reference is
+  byte-identical across both tiers, so the canonical output agrees. Suite unit
+  `compiler/selfhost/tests/sb_tests.ax` (6 tests, native via `ax test`, green).
 - J(a) (JIT loop admission): —
-- S(b) (the doctrine note): —
+- S(b) (the doctrine note): **published** — the `AX_GC=1 ax build` string-workload guidance
+  (build-time link; mechanism = cache residency + bump-alloc, not asymptotics; still O(n²) for
+  naive concat; the builder is the O(n) answer) in `docs/style-guide.md` ("Building strings").
 - C(a) (the split): —
 - K(a) (the check-skip): —

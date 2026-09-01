@@ -97,6 +97,45 @@ Swift-guidelines-derived; each is one sentence because each is a tiebreaker, not
 - **One concept, one name** — before adding a fn, grep for the concept; extend the existing
   vocabulary rather than coining a synonym.
 
+## Building strings — `std::sb`, and the GC link (ADR-0150 S(a)/S(b))
+
+`concat`/`+` and interpolation build one new `Str` per step, so accumulating a large string in a
+loop (`out := concat(out, piece)`, and `std::str::join`/`repeat` written that way) is **O(n²)** —
+every intermediate is re-allocated and copied. Measured on this corpus: a 20 000-char build by
+concat is `0.07 s` and it grows quadratically (40k `0.29 s`, 80k `1.19 s` — 4× per doubling).
+
+For string-heavy building use **`std::sb`**, the grow-in-place builder (pure Artex over the mem
+floor — `mem_alloc`/`mem_realloc`/`memcopy`/`store8`/`store64`, no compiler change):
+
+```
+use std::sb::{sb_new, sb_push, sb_push_i64, sb_len, sb_build}
+let b = sb_new(64)              // an initial byte-capacity hint; the buffer doubles as needed
+let s1 = sb_push(b, "name = ")  // append a Str (O(len(s)), one memcopy); pushes chain on b
+let s2 = sb_push_i64(b, 42)     // append a signed decimal
+let out = sb_build(b)           // materialize the Str — O(1), zero-copy (the handle IS the cell)
+```
+
+This is **O(n)**: `1M/2M/4M` pushes measure `0.04/0.08/0.16 s` — linear, and `sb_build` adds no
+copy (the handle is already a well-formed `Str` cell, so build returns it in place). `sb_join`
+and `str_repeat` are the O(n) replacements for their `std::str` twins; byte-exactness vs the
+concat chain is pinned in `sb_tests.ax` (len + a rolling byte checksum, UTF-8 multibyte included).
+A failed growth (OOM) dies **named** (exit 70), never a silent write.
+
+`std::sb` is a **native-tier** module (like `std::net`/`std::wire`): the mem-floor ops it uses are
+AOT intrinsics, so `ax build`/`ax run`/`ax test` compile it native and it does not run under
+`interp-run`. The builder's bytes are identical to the concat chain, which itself is byte-identical
+across both tiers (checksum-verified) — so the canonical output agrees on both tiers even though the
+O(n) builder itself is native-only.
+
+**The GC link (S(b) doctrine).** For a string-heavy *program you cannot restructure* onto the
+builder, build it with the conservative collector linked in — **`AX_GC=1 ax build`** (a build-time
+link choice, not a runtime toggle). The naive concat benchmark drops from `4.85× C` to `0.31× C`
+(RSS 1.5 GB → 7 MB) under `AX_GC=1`. The mechanism is **cache residency + bump allocation**, *not*
+asymptotics: the algorithm is still O(n²); `AX_GC=1` collects the dead intermediates so the working
+set stays hot instead of thrashing a 1.5 GB no-free heap. It is a targeted churn win — `mm` pays
+`+71%` under GC where data is live — so the AOT default stays GC-off (ADR-0119's tier split). The
+builder is the O(n) answer for everyone; the GC link is the zero-refactor mitigation for the rest.
+
 ## Doc comments
 
 Rust's comment grammar (ADR-0016): `//` line, nestable `/* */`. The outer doc form `///`

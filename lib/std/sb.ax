@@ -1,0 +1,159 @@
+// std/sb — the string builder (ADR-0150 S(a), bead artex-xchh). PURE ARTEX over the user-callable
+// mem floor (mem_alloc/mem_realloc/memcopy/store8/load64/store64 — is_mem_intrinsic, llvm.ax:507);
+// ZERO compiler change. Turns the O(n²) concat chain (`out := concat(out, s)` — two mallocs + two
+// memcopies PER append, every intermediate re-allocated: lib/std/str.ax::join/repeat) into O(n)
+// amortized building: one grow-in-place byte buffer, doubled on overflow, materialized ONCE.
+//
+// THE CELL IDENTITY (the load-bearing trick — recorded per the ADR fold). A Str value in the value
+// model is a raw pointer to a 24-byte cell { tag@0 = T_STR(raw 1), len@8, bytes@16 = a byte buffer }
+// (rt.ax::ax_str_alloc). The builder handle IS such a cell, over-allocated to 32 bytes so a private
+// capacity word rides at offset 24: { tag@0=1, len@8, bytes@16=buf, cap@24 }. Because the handle is
+// already a well-formed Str the whole time, `sb_build` returns it in place — ONE allocation total
+// (the cell + its buffer at sb_new), ZERO copy at build. Str consumers read only offsets 0/8/16; the
+// cap word at 24 is private and invisible to them.
+//
+// GC-CORRECTNESS (both configs — AX_GC=0 default AOT and AX_GC=1 link, a BUILD-TIME choice). Under
+// AX_GC=1 mem_alloc/mem_realloc route through the INTERPOSED malloc/realloc (gc.ax) so both the cell
+// and its buffer are REGISTERED. The collector's tag-directed mark walks the handle AS A STR
+// (tag@0 reads 1) and marks its buffer OPAQUELY via bytes@16 (rt.ax::ax_gc_mark_cell → ax_gc_mark_bytes)
+// — exactly a native Str's own mark. So the growing buffer is kept alive across a collection that
+// fires mid-build (mem_alloc's pre-hook can trigger one): the handle is a stack root, it pins the
+// cell, the cell marks the buffer. No hand-rolled root pinning, no GC fragility — the buffer is
+// reached the SAME way ax_str_alloc's is. (This is why the handle is a real Str cell and not a bare
+// {buf,len,cap} control block: an opaque byte-mark beats conservatively re-reading buffer content as
+// a tag.) mem_realloc's registry repoint keeps the moved buffer tracked; the fresh pointer is stored
+// back into bytes@16 with no intervening allocation, so no collection sees a stale cell.
+//
+// ERROR DISCIPLINE (die named, never silent): a failed growth (realloc → NULL, i.e. OOM) is
+// unrecoverable, so the builder dies NAMED with a distinct exit code (70) rather than writing through
+// a null pointer. The handle is an i64 (a raw cell pointer, the lib/std/net.ax handle idiom); the
+// built value is returned as `Dyn` (the gradual bridge — see sb_build; the runtime word IS a Str).
+
+// grow the buffer so it holds at least `extra` more bytes past the current length, doubling capacity
+// until it fits (the rt::ax_push amortized-doubling precedent). Returns the (possibly moved) buffer
+// pointer. A realloc failure dies NAMED (OOM) — never a silent write through NULL.
+fn sb_reserve(b: i64, extra: i64) -> i64 {
+    let n = tag(load64(b, 8))
+    let cap = tag(load64(b, 24))
+    let need = n + extra
+    if cap < need {
+        var nc := if cap < 1 { 1 } else { cap }
+        while nc < need { nc := nc * 2 }
+        let nb = mem_realloc(load64(b, 16), nc)
+        if is_null(nb) {
+            let p = print("std/sb: OOM — buffer growth failed")
+            let e = sys_exit(70)
+            0
+        } else {
+            let s1 = store64(b, 16, nb)
+            let s2 = store64(b, 24, untag(nc))
+            nb
+        }
+    } else { load64(b, 16) }
+}
+
+/// A fresh builder with an initial byte capacity `cap` (a hint; the buffer doubles as needed, so an
+/// underestimate only costs a few reallocs, never correctness). `cap < 1` is bumped to 16. Returns
+/// the builder handle — pass it to sb_push/sb_len/sb_build.
+pub fn sb_new(cap: i64) -> i64 {
+    let c = if cap < 1 { 16 } else { cap }
+    let buf = mem_alloc(c)                     // the byte buffer FIRST (rooted in `buf` if this GCs)
+    let cell = mem_alloc(32)                   // then the cell — no allocation between here and init
+    let t = store64(cell, 0, untag(1))         // tag = T_STR (raw 1): the handle is a real Str cell
+    let l = store64(cell, 8, untag(0))         // len = 0
+    let p = store64(cell, 16, buf)             // bytes pointer (raw)
+    let k = store64(cell, 24, untag(c))        // capacity (private, offset 24 — invisible to Str consumers)
+    cell
+}
+
+/// Append the bytes of Str `s` to the builder (O(len(s)), one bulk memcopy). Returns `b` (so pushes
+/// chain). The empty string is a no-op. Byte-exact — NUL bytes and UTF-8 multibyte content copy
+/// verbatim (the copy is length-driven, not NUL-terminated).
+pub fn sb_push(b: i64, s: Str) -> i64 {
+    let slen = tag(load64(s, 8))
+    if slen == 0 { b } else {
+        let buf = sb_reserve(b, slen)
+        let n = tag(load64(b, 8))
+        let src = load64(s, 16)
+        let cp = memcopy(buf, n, src, 0, slen)
+        let u = store64(b, 8, untag(n + slen))
+        b
+    }
+}
+
+/// Append a single byte with code point `code` (0..255; the low byte is taken, like `chr`/store8).
+/// The direct byte path — cheaper than building a one-char Str. Returns `b`.
+pub fn sb_push_char(b: i64, code: i64) -> i64 {
+    let buf = sb_reserve(b, 1)
+    let n = tag(load64(b, 8))
+    let st = store8(buf, n, code)
+    let u = store64(b, 8, untag(n + 1))
+    b
+}
+
+// append the decimal digits of a POSITIVE magnitude `m`, most-significant first (recurses on m/10).
+fn sb_digits(b: i64, m: i64) -> i64 {
+    if m == 0 { b } else {
+        let hb = sb_digits(b, m / 10)
+        sb_push_char(hb, 48 + m % 10)
+    }
+}
+
+/// Append the base-10 rendering of the integer `x` (a leading '-' for negatives). Returns `b`.
+/// (The i64 minimum is the one documented edge — negating it overflows; render via sb_push of a
+/// prepared Str if you must hold it.)
+pub fn sb_push_i64(b: i64, x: i64) -> i64 {
+    if x == 0 { sb_push_char(b, 48) } else {
+        if x < 0 {
+            let nb = sb_push_char(b, 45)
+            sb_digits(nb, 0 - x)
+        } else { sb_digits(b, x) }
+    }
+}
+
+/// The current byte length built so far (a fixnum) — no materialization.
+pub fn sb_len(b: i64) -> i64 { tag(load64(b, 8)) }
+
+/// Materialize the built string. ZERO-COPY and O(1): the handle IS a well-formed Str cell already
+/// (tag/len/bytes are live), so build returns it in place — the accumulated buffer becomes the Str's
+/// bytes directly (it may carry unused trailing capacity; harmless — a Str reads only its `len`
+/// bytes). Build is TERMINAL: do not push to a builder after building it (the returned Str aliases
+/// the same cell). Returns the finished string as `Dyn` — the value model word IS a Str cell
+/// pointer, so it behaves as a Str under every consumer (concat/len/print/==, all runtime-tag
+/// dispatched); the `Dyn` is the gradual bridge the checker needs to accept an i64-handle cell as a
+/// string WITHOUT a compiler change (an `-> Str` return would demand a fabrication the checker
+/// rightly refuses).
+pub fn sb_build(b: i64) -> Dyn { b }
+
+/// Concatenate the strings in list `xs` with `sep` between them, in ONE O(total) pass over the
+/// builder ("" on the empty list) — the O(n)-building replacement for lib/std/str.ax::join's O(n²)
+/// concat accumulate.
+pub fn sb_join(xs: Dyn, sep: Str) -> Dyn {
+    let m = len(xs)
+    if m == 0 { "" } else {
+        let b = sb_new(64)
+        var i := 0
+        while i < m {
+            let step = if i == 0 { sb_push(b, get(xs, i)) } else {
+                let s1 = sb_push(b, sep)
+                sb_push(b, get(xs, i))
+            }
+            i := i + 1
+        }
+        sb_build(b)
+    }
+}
+
+/// `s` repeated `n` times ("" when `n <= 0`) — the O(n·len(s)) builder replacement for
+/// lib/std/str.ax::repeat's O(n²) concat accumulate.
+pub fn str_repeat(s: Str, n: i64) -> Dyn {
+    if n < 1 { "" } else {
+        let b = sb_new(len(s) * n + 1)
+        var i := 0
+        while i < n {
+            let step = sb_push(b, s)
+            i := i + 1
+        }
+        sb_build(b)
+    }
+}
