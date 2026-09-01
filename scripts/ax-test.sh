@@ -337,5 +337,49 @@ EOF
   rm -rf "$gctmp"
 fi
 
+# ── the no-segfault FUZZ GATE (artex-7r03; ADR-0149 W0) ──────────────────────────────────────
+# The recursive-descent front end used to exit 139 (SIGSEGV, ZERO output) on ~a dozen everyday
+# malformed shapes — an unguarded token-array over-read fed fixnum 0 to a string op (parse.ax).
+# The invariant this pins forever: NO input segfaults the front end — every program `ax check`s to
+# a signal-free exit (rc 0 = ok, rc 1 = a positioned named parse error), NEVER a signal (139/134)
+# or a hang (124). Two corpora under compiler/selfhost/tests/fuzz/: the hand-written crash SHAPES,
+# and systematic TRUNCATIONS of valid programs at every token boundary (a prefix of a valid program
+# is exactly the "ran off the end mid-construct" case). Checks are sub-10ms; the whole gate is a
+# few seconds. A crash prints the offending source LOUD (the artex-1fn5 silent-fail lesson).
+fuzz_dir="$root/compiler/selfhost/tests/fuzz"
+fuzz_n=0; fuzz_bad=0
+fuzz_check() {   # $1 = source text; asserts a signal-free `ax check` exit
+  local src="$1" ft rc
+  ft="$(mktemp --suffix=.ax)"
+  printf '%s\n' "$src" > "$ft"
+  ( ulimit -v 4194304 2>/dev/null; timeout 30 "$root/scripts/ax" check "$ft" >/dev/null 2>&1 )
+  rc=$?
+  rm -f "$ft"
+  fuzz_n=$((fuzz_n + 1))
+  if [[ $rc -ne 0 && $rc -ne 1 ]]; then
+    echo "==> FAIL: fuzz gate — the front end did NOT survive (rc=$rc, expected 0 or 1):"
+    printf '            %s\n' "$src"
+    fuzz_bad=$((fuzz_bad + 1)); fail=1
+  fi
+}
+if [[ -f "$fuzz_dir/crash_shapes.txt" ]]; then
+  while IFS= read -r line; do
+    [[ -z "$line" || "${line:0:1}" == "#" ]] && continue
+    fuzz_check "$line"
+  done < "$fuzz_dir/crash_shapes.txt"
+fi
+if [[ -f "$fuzz_dir/truncate_seeds.txt" ]]; then
+  while IFS= read -r prog; do
+    [[ -z "$prog" || "${prog:0:1}" == "#" ]] && continue
+    read -ra ftoks <<< "$prog"
+    for ((k=1; k<=${#ftoks[@]}; k++)); do fuzz_check "${ftoks[*]:0:k}"; done
+  done < "$fuzz_dir/truncate_seeds.txt"
+fi
+if [[ $fuzz_bad -eq 0 ]]; then
+  echo "==> artex-7r03 fuzz gate: $fuzz_n malformed inputs, ZERO front-end crashes (no-segfault invariant holds)"
+else
+  echo "==> FAIL: artex-7r03 fuzz gate — $fuzz_bad of $fuzz_n inputs crashed the front end"
+fi
+
 if [[ $fail -eq 0 ]]; then echo "==> OK: all Artex test units passed"; else echo "==> FAIL: an Artex test unit failed"; fi
 exit $fail

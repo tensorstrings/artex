@@ -90,7 +90,21 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
 
 ## Execution ledger
 
-- W0 (the floor): —
+- W0 (the floor): LANDED (artex-7r03; closes artex-3lrk + artex-x7d9). The ≥11-shape OOB crash
+  family is dead — the mechanism was `get(toks,i)` at EOF returning fixnum 0 and the next `substr`
+  segfaulting; fixed at the choke points (parse_factor's leaf backstop; parse_block requires `{`;
+  parse_if requires `else` — a bare statement-if is a named refusal, not the crash; scan_variants/
+  scan_struct OOB base cases + `tok_name` guards; a `decl_trunc_err` gate short-circuits truncated
+  decls before the crashy parse). Every former-139 shape now names a positioned error. The
+  no-segfault FUZZ GATE (compiler/selfhost/tests/fuzz/ + ax-test.sh) pins 151 malformed inputs at
+  ZERO front-end crashes. Compound `==`/`!=` is the INTERIM REFUSAL: refused at CHECK on a
+  statically compound operand (typeck tc_eq), and at RUNTIME on two same-kind compound cells (BOTH
+  tiers die named — rt.ax ax_eq_die + eval.ax av_eq_g), killing the native-1/interp-0 divergence;
+  scalars/strings and same-address reflexivity (raw FFI handles, the jit cache) are preserved, and
+  a compound-vs-scalar sentinel (`cap == 0`) still answers. Docs-integrity: tour ch05 `%`;
+  CONTEXT.md's row alias marked planned. One suite pin flipped with its argument
+  (structlit_tests: enum `==` now refused). Not fixed here (W2 wording): the `a < b < c`-in-
+  condition shape names the else-refusal rather than a chaining message.
 - W1 (binding forms): —
 - W2 (idioms): —
 - W3 (std): —

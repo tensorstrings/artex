@@ -89,10 +89,52 @@ pub fn parse_tail_err(src: Str) -> Str {
     else { "" }
 }
 
+// a truncated NAME token read (artex-7r03, ADR-0149 W0): an OOB `get(toks, i)` returns fixnum 0,
+// and name_of's `substr` on it SEGFAULTS — the decl-header half of the crash family. Callers that
+// read a decl's NAME (`fn`/`enum`/`struct` at i+1) route through here, so a bare keyword at EOF
+// yields "" (a placeholder that keeps doc/spec/fmt — the non-verdict paths that bypass the gate
+// below — off the crash), not a deref of 0.
+pub fn tok_name(toks: Dyn, i: i64, n: i64) -> Str { if i < n { name_of(get(toks, i)) } else { "" } }
+
+// the TRUNCATED-DECL gate (artex-7r03, ADR-0149 W0; closes the decl half of artex-3lrk/x7d9).
+// The recursive-descent parser over-reads on a decl whose header runs off EOF before its body
+// (`fn`, `fn f`, `enum`, `struct` at EOF) — every such shape segfaulted with zero output. This
+// self-contained token pre-pass runs on the axc verdict path AFTER parse_err (so `{}()[]`
+// already balance) and SHORT-CIRCUITS before the AST-building parse ever reaches the crash: it
+// walks the TOP LEVEL (brace depth 0) and requires every brace-bodied declaration keyword to
+// reach its `{` body before EOF. Positioned "@pos:<idx>:.." the driver renders (ADR-0111).
+fn dte_is_declkw(t: Str) -> Bool {
+    t == "id:fn" || t == "id:enum" || t == "id:struct" || t == "id:structure"
+        || t == "id:instance" || t == "id:effect" || t == "id:handler"
+}
+// walk with brace depth `b`; `pend` = the token index of a top-level decl keyword still awaiting
+// its `{` body (-1 = none). A `{` at depth 0 SATISFIES the pending decl; EOF with one pending is
+// the truncation. (`macro`/`use` are braceless top-level forms — deliberately not keywords here.)
+fn dte_walk(toks: Dyn, i: i64, n: i64, b: i64, pend: i64) -> Str {
+    if i >= n {
+        if pend >= 0 { "@pos:${int_to_str(pend)}:unexpected end of input in this declaration — its `{ .. }` body is missing" }
+        else { "" }
+    } else {
+        let t = get(toks, i)
+        if t == "punct:{" { dte_walk(toks, i + 1, n, b + 1, if b == 0 { 0 - 1 } else { pend }) }
+        else if t == "punct:}" { dte_walk(toks, i + 1, n, b - 1, pend) }
+        else if b == 0 && dte_is_declkw(t) { dte_walk(toks, i + 1, n, b, i) }
+        else { dte_walk(toks, i + 1, n, b, pend) }
+    }
+}
+pub fn decl_trunc_err(src: Str) -> Str { let toks = lex(src)  dte_walk(toks, 0, len(toks), 0, 0 - 1) }
+
 // ─── a braced block: '{' (let-stmt)* tail '}' — lets fold into nested ALet ──────
 
 fn parse_block(toks: Dyn, i: i64, n: i64) -> AP {
-    parse_stmts(toks, i + 1, n)   // i is '{'; statements start after it
+    // the `{` GUARD (artex-7r03, ADR-0149 W0): every caller (a fn/while body, parse_if's arms)
+    // ASSUMED token i was `{` and started statements at i+1 — but a condition that stopped short
+    // (`if a < b < c {` leaves the second `<` here) or a headerless block hands us a non-`{`, and
+    // the assumed skip over-read into the crash family. Require `{`, positioned; the @perr rides
+    // the fn body and surfaces via perr_scan (ADR-0111). Index unadvanced — parse_factor's leaf
+    // guard is the forward-progress guarantee, so the overall parse still terminates.
+    if i < n && get(toks, i) == "punct:{" { parse_stmts(toks, i + 1, n) }
+    else { AR(ACall("@perr:${int_to_str(i)}:expected '{'", list(), i), i) }
 }
 
 fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
@@ -742,6 +784,14 @@ fn parse_arr(toks: Dyn, i: i64, n: i64, acc: AE) -> AP {
 }
 
 fn parse_factor(toks: Dyn, i: i64, n: i64) -> AP {
+    // the OOB BACKSTOP (artex-7r03, ADR-0149 W0): an over-read past the token array is the
+    // crash family's mechanism — `get(toks, i)` at i >= n returns fixnum 0, and the FIRST
+    // string op on it (is_int_tok's `substr`) segfaults. parse_factor is the recursive-descent
+    // LEAF every expression over-read funnels through, so ONE guard here converts the whole
+    // "ran off the end of an expression" class into a positioned named parse error. The tok
+    // index i (even i >= n) renders at EOF via dg_format's `idx < len(ps)` clamp — never a crash.
+    if i >= n { AR(ACall("@perr:${int_to_str(i)}:expected expression, got end of input", list(), i), i + 1) }
+    else {
     let t = get(toks, i)
     if is_int_tok(t) { AR(ANum(int_value(t), i), i + 1) }
     else if is_str_tok(t) { AR(AStr(str_text(t), i), i + 1) }
@@ -806,6 +856,7 @@ fn parse_factor(toks: Dyn, i: i64, n: i64) -> AP {
                 else { AR(ACall("@perr:${int_to_str(i)}:${perr_msg(toks, i, n)}", list(), i), i + 1) }
             }
         }
+    }
     }
 }
 
@@ -1123,8 +1174,20 @@ fn parse_subpats(tag: Str, toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
 fn parse_if(toks: Dyn, i: i64, n: i64) -> AP {
     match parse_expr(toks, i, n) {                 // condition
         AR(c, j) => match parse_block(toks, j, n) {     // then-block (j is '{')
-            AR(thn, k) => match parse_else(toks, k + 1, n) {   // k is 'else'; k+1 is '{' or 'if'
-                AR(els, m) => AR(AIf(c, thn, els), m)
+            // the ELSE GUARD (artex-7r03/artex-x7d9, ADR-0149 W0): `if` is an EXPRESSION here
+            // (loops are the statements, ADR-0116), so it needs BOTH arms to yield a value —
+            // the old code called parse_else UNCONDITIONALLY at k+1, ASSUMING token k was `else`.
+            // On a bare guard (`if 1 { 0 }`, the headline crash shape, or x7d9's loop-body
+            // `if i < 50 { .. }`) k is NOT `else`, so k+1 skipped a real token and over-read to
+            // EOF => SIGSEGV. Require `else`; a bare statement-if is a NAMED refusal, not a crash
+            // (else-less statement-if is a grammar question for a later wave, not this floor).
+            AR(thn, k) =>
+            if k < n && get(toks, k) == "id:else" {
+                match parse_else(toks, k + 1, n) {   // k is 'else'; k+1 is '{' or 'if'
+                    AR(els, m) => AR(AIf(c, thn, els), m)
+                }
+            } else {
+                AR(ACall("@perr:${int_to_str(k)}:`if` used for a value needs an `else` — an if-expression must yield in both arms; a bare guard is not yet a statement form (ADR-0116; artex-x7d9)", list(), k), k)
             }
         }
     }
@@ -1204,14 +1267,14 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                 // only a generic decl adds a key, so the header-free selfhost unit adds nothing
                 // and the fixpoint is unchanged). Same reader as fn headers (type_params_at).
                 let hcap = if len(type_params_at(toks, i + 2, n)) > 0 { insert(ftable, concat("@tp:", name_of(get(toks, i + 1))), type_params_at(toks, i + 2, n)) } else { ftable }
-                parse_defs(toks, scan_enum(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable), n, ftable)
+                parse_defs(toks, scan_enum(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), list(), ftable), n, ftable)
             } else {
                 // `struct Name { f: T, .. }` — record the field order/types under "@s:Name" so eval.ax
                 // resolves `p.field` to a positional index and typeck.ax checks construction/access.
                 if i < n && get(toks, i) == "id:struct" {
                     // ADR-0130 a1: the struct's generic header, same sparse "@tp:" capture as enum's.
                     let hcap = if len(type_params_at(toks, i + 2, n)) > 0 { insert(ftable, concat("@tp:", name_of(get(toks, i + 1))), type_params_at(toks, i + 2, n)) } else { ftable }
-                    let j = scan_struct(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable)
+                    let j = scan_struct(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), list(), ftable)
                     // ADR-0141 E1: persist the per-struct NAT-SLOT MASK now that "@s:"/"@tp:" are set.
                     let mcap = if len(type_params_at(toks, i + 2, n)) > 0 { struct_nat_mask(ftable, name_of(get(toks, i + 1)), type_params_at(toks, i + 2, n)) } else { 0 }
                     parse_defs(toks, j, n, ftable)
@@ -1221,15 +1284,15 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                     // structure (typeck.ax). The body (operations + laws) is skipped here — the discharge
                     // MECHANISM lives data-level in laws.ax; this is only the nameable surface for bounds.
                     if i < n && get(toks, i) == "id:structure" {
-                        insert(ftable, concat("@structure:", name_of(get(toks, i + 1))), 1)
-                        parse_defs(toks, scan_slaws(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), list(), ftable), n, ftable)
+                        insert(ftable, concat("@structure:", tok_name(toks, i + 1, n)), 1)
+                        parse_defs(toks, scan_slaws(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), list(), ftable), n, ftable)
                     } else {
                         // `instance S[Carrier] { op(params) = expr .. }` — record "@instance:S:Carrier" (value
                         // [S, Carrier]) so a bounded call can check an instance exists (artex-poup), AND parse the
                         // op bodies into "@iops:S:Carrier" so the structure's LAWS can be discharged against them at
                         // check time (artex-g57m). Carrier is the type-NAME after '['.
                         if i < n && get(toks, i) == "id:instance" {
-                            let sn = name_of(get(toks, i + 1))
+                            let sn = tok_name(toks, i + 1, n)
                             let carrier = if i + 3 < n && get(toks, i + 2) == "punct:[" { name_of(get(toks, i + 3)) } else { "" }
                             insert(ftable, "@instance:${sn}:${carrier}", push(push(list(), sn), carrier))
                             parse_defs(toks, scan_iops(toks, skip_to_brace(toks, i + 2, n) + 1, n, sn, carrier, list(), list(), ftable), n, ftable)
@@ -1239,14 +1302,14 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                             // `strict effect E { .. }` (ADR-0126) flips the BARE-op default from gr[0..1] to
                             // gr[1] (exactly-once) within the declaration — one keyword, declaration-local.
                             if i < n && get(toks, i) == "id:effect" {
-                                parse_defs(toks, scan_effect(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), ftable, false), n, ftable)
+                                parse_defs(toks, scan_effect(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), ftable, false), n, ftable)
                             } else if i + 1 < n && get(toks, i) == "id:strict" && get(toks, i + 1) == "id:effect" {
-                                parse_defs(toks, scan_effect(toks, skip_to_brace(toks, i + 3, n) + 1, n, name_of(get(toks, i + 2)), ftable, true), n, ftable)
+                                parse_defs(toks, scan_effect(toks, skip_to_brace(toks, i + 3, n) + 1, n, tok_name(toks, i + 2, n), ftable, true), n, ftable)
                             } else {
                                 // `handler H for E { op(binders) => body .. }` — record each clause under "@h:H:op" as
                                 // [binders, body] so a perform of `op` while H is installed runs that body (tail-resume).
                                 if i < n && get(toks, i) == "id:handler" {
-                                    parse_defs(toks, scan_handler(toks, skip_to_brace(toks, i + 2, n) + 1, n, name_of(get(toks, i + 1)), ftable), n, ftable)
+                                    parse_defs(toks, scan_handler(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), ftable), n, ftable)
                                 } else {
                                     // `macro NAME(params) = EXPR` — a user-declared ELABORATION rule (artex-4xc.7 surface).
                                     // Recorded under "@macro:NAME" as the reified descriptor the open elaborator expands; the
@@ -1669,7 +1732,11 @@ fn scan_enum(toks: Dyn, i: i64, n: i64, ename: Str, acc: Dyn, ftable: Dyn) -> i6
 }
 
 fn scan_struct(toks: Dyn, i: i64, n: i64, sname: Str, acc: Dyn, ftable: Dyn) -> i64 {
-    if i < n && get(toks, i) == "punct:}" {
+    // OOB base case (artex-7r03, ADR-0149 W0): a truncated `struct S` (no body at EOF) walks
+    // past the array — mirror scan_enum's `if i >= n { i }` guard so the field read below never
+    // does `name_of` on the fixnum-0 an OOB `get` returns (the substr-on-0 segfault).
+    if i >= n { i }
+    else if i < n && get(toks, i) == "punct:}" {
         insert(ftable, concat("@s:", sname), acc)
         i + 1
     } else if i < n && is_doc_tok(get(toks, i)) {
@@ -1729,7 +1796,7 @@ fn parse_def(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
     // an ftable key: map lookups are linear scans, so a per-fn key would tax every has(ftable, ..)
     // in the compiler (measured ~+45% on the self-compile). Bundled with tparams to keep arity.
     match parse_params(toks, lp + 1, n, list(), list(), list(), list(), list()) {
-        PR(names, extras, j) => parse_def_body(toks, j, n, ftable, name_of(get(toks, i + 1)), names, extras, push(push(list(), tparams), i + 1))
+        PR(names, extras, j) => parse_def_body(toks, j, n, ftable, tok_name(toks, i + 1, n), names, extras, push(push(list(), tparams), i + 1))
     }
 }
 
