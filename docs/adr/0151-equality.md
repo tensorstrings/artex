@@ -86,5 +86,17 @@ optional, and the dispatch split is the one real design fork.
 
 ## Execution ledger
 
-- E1 (derived structural + guards + `<` refusal): —
+- E1 (derived structural + guards + `<` refusal): LANDED (see the feat commit) —
+  ax_eqd/av_seq depth-carrying walkers (one semantics, both tiers; reflexivity
+  first; dict order-insensitive via ax_map_find; ctor name+arity+fields; leaves
+  int/Str-content/F64-IEEE); depth 10000 → the named cyclic death; the compound-<
+  refusal at check (tc_cmp/ord_diag) AND runtime both tiers — which required a NEW
+  ordering-only evidence path (fs_udyn marker 5, distinct from arithmetic's fs_dyn 4
+  so the raw-pointer floor is never tag-probed): the Dyn-typed ordering guard was
+  unreachable without it. BONUS FIXES: the latent W0 asymmetry (0 == list answered
+  1 interp / 0 native — now unequal both tiers). FINDING preserved-not-changed:
+  string < is ADDRESS-BASED today (Str is tag-1, the ord fallback is raw compare) —
+  filed for the Ord session. eq_tests.ax new (7/7, both tiers); the structlit pin
+  flipped with its argument; fixpoint twice; BOTH seeds re-blessed; suite green
+  (fuzz gate 0 crashes).
 - E2 (the instance hook + the dispatch law): —
