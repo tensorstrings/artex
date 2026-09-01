@@ -385,3 +385,15 @@ THE FOUR BINDING CORRECTIONS:
 4. **`<` ON COMPOUNDS IS A LIVE TIER DIVERGENCE TODAY** (probed: native address-
    compare says lt; the interp says nlt) — not a future risk. The `<`-refusal pulls
    FORWARD into E1's slice, not a sibling session's someday.
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-31 — ADR-0151)
+
+THE DISPATCH LAW: DIE NAMED ON DYN — the walker carries the overriding-type name
+set; a Dyn == on an instance-carrying type refuses named; silent path-dependence
+impossible by construction (the + precedent deliberately rejected for equality).
+THE LADDER signed as amended: E1 = derived structural both tiers (IEEE-inside,
+dict order-insensitive, match-spine shared, carve-outs preserved) + THE CYCLE
+DEPTH-CAP named death + THE COMPOUND-< REFUSAL (the live divergence dies); E2 = the
+instance hook + the dispatch law; E3 = filed niceties. Pure widenings throughout.
