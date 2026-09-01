@@ -351,3 +351,37 @@ arms become permanent-refusal wording).
 8. **`<` scope (F5).** Is refusing `<` on compounds in THIS session, or a sibling? `ax_ord_*`'s
    address-order fallback (`rt.ax:97-102`) is the same class of silent divergence W0 killed —
    leaving it is arguably inconsistent with this session's whole thesis.
+
+---
+
+## CRITIQUE FOLD (2026-08-31, the adversarial critic — /tmp/eq-critic/; THE FOLD BINDS)
+
+Survived: the structural-default thesis; the instance-op substrate (Bool-returning
+ops work TODAY — mth_iop_ret infers from the body, probe B ran a comparison-shaped
+op; the "all ops return the carrier" risk retired); IEEE-inside coherent (match has
+no float compare to contradict); the generic walker CHEAP (10M element-compares in
+0.03s, ~3ns/element — F4b stays a nicety); F3's refusals; the tc_add-mirror estimate
+corrected to ~2-3 sites (~10-15 lines — AEq/ANe need a NEW ev_walk rewrite arm; the
+mres_scan/op_inst_res machinery is reused).
+
+THE FOUR BINDING CORRECTIONS:
+1. **THE DYN-VS-STATIC DISPATCH SPLIT IS REAL AND WAS UNADDRESSED — the owner
+   question.** op_inst_res fires only on nominal static types; TyAny falls to the
+   runtime walker which CANNOT see instances (probed on the existing `+`: a V
+   through Dyn yields a raw pointer — the instance invisible). Once the eq hook
+   lands, the same pair could compare user-eq (typed) vs derived-structural (Dyn) —
+   the divergence class this whole session exists to kill, silently reintroduced
+   for overriding types. The `+` overload already carries this split as precedent,
+   but equality's charter forbids inheriting it silently.
+2. **THE CYCLE GUARD IS THE E1 FLOOR, NOT AN E3 NICETY.** Unguarded recursive eq on
+   set(l,0,l) = SIGSEGV 139 (probed) — the exact crash class W0 killed, one week
+   later. Same-address reflexivity catches only direct self-identity, not
+   distinct-copy cycles. Depth-cap → named death ships WITH E1.
+3. **MATCH-EQ UNIFICATION IS SPINE-ONLY.** Match has NO PStr/PFloat: a string
+   pattern parses as PVar (a silent irrefutable any-match bind!) and float/string
+   literal patterns emit INVALID IR (a new bug, filed). == is a strict SUPERSET at
+   the leaves (Str-by-content, F64-IEEE, $buf/closure refusals). Share the
+   ctor-recursion spine; the delta table is the law.
+4. **`<` ON COMPOUNDS IS A LIVE TIER DIVERGENCE TODAY** (probed: native address-
+   compare says lt; the interp says nlt) — not a future risk. The `<`-refusal pulls
+   FORWARD into E1's slice, not a sibling session's someday.
