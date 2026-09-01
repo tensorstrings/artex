@@ -1,0 +1,98 @@
+<!-- fable-5 · 2026-08-30 · context: the owner's depth-and-polish directive ("more full
+     and complete and polished language"), epic artex-msvc (absorbing artex-jv9 — whose
+     charter the census found 10/10 landed; visibility enforces BOTH enum-type and
+     enum-ctor, stronger than believed). Produced by the census brief
+     docs/design/completeness-census-options.md (112 probes) and one adversarial critic
+     (the fold binds): the crash ROOT re-characterized — unguarded token-array reads
+     (parse_block parse.ax:94 no-{-check; parse_if :1123 unconditional parse_else;
+     truncated decls), headline trigger plain if-without-else, ≥11 shapes, OOB-not-
+     recursion, artex-x7d9 re-tiered into the same family; the equality state is
+     TIER-INCONSISTENT identity (1 native / 0 interp on aliased compounds — the bug
+     filed) and structural == proven to break nothing in-tree; Option/Result proven
+     nearly free both tiers incl. two-param generics; the silent-pass squares confirmed
+     (0tb.2 duplicate defs; ct6w refinement-violating call passing check AND verify).
+     Forks owner-signed 2026-08-30: REAL TUPLE TYPE; Option/Result ADOPT+MIGRATE;
+     equality = interim refusal now + a dedicated design session (structural + user
+     overloading — the owner flagged the protocol question); ladders signed. -->
+---
+status: accepted
+date: 2026-08-30
+bead: artex-msvc (epic); artex-3lrk + artex-x7d9 (the crash family, W0);
+  the equality bug + session beads; artex-0tb.2 + artex-ct6w (the squares);
+  the wave beads filed per wave
+---
+
+# ADR-0149 — The completeness waves: the crash floor, then binding forms, idioms, std, tooling, docs
+
+## Context
+
+The census measured the polish gap across six axes: a parser that segfaults on
+everyday malformed code (≥11 shapes, one mechanism), equality that is silently
+tier-inconsistent identity, missing binding forms (tuples/typed-let/aliases/
+destructuring), no value-level fallibility idiom, errors that name problems but not
+fixes (1 of 16), a REPL that can't bind let, docs that drop signatures, an O(n)
+dict, and tour drift. The critic hardened the floor and de-risked the fixes.
+
+## Decision (the signed forks)
+
+1. **The tuple carrier: A REAL TUPLE TYPE** — first-class fixed-arity products at
+   the Ty level ((i64, Str), per-position types, `let (a, b) =` destructuring,
+   positional access), not struct sugar, not list-backed. The W1 slice designs the
+   syntax/Ty/emit shape within this signature.
+2. **Equality: INTERIM REFUSAL NOW, the semantics its own session.** W0 makes `==`
+   on compound operands REFUSE at check (die named from Dyn, both tiers) — proven
+   to break nothing in-tree; the tier-divergence silent-wrong dies today. The
+   dedicated design session (brief → critic → walkthrough) decides structural
+   equality + USER OVERLOADING (the owner flagged the protocol/overload question —
+   it touches the language's interface story and must not be signed from a
+   walkthrough option box). Refusal widens to the signed semantics without
+   breakage.
+3. **Option/Result: ADOPT + MIGRATE** — Option[T]/Result[T,E] enter lib/std; std's
+   fallible APIs (find-class, parse-class, net's {ok,error} dicts) migrate; the
+   tour teaches it. The effect row remains the ERROR channel; Option/Result is the
+   VALUE-level absence/outcome idiom — both documented, the boundary stated.
+4. **The waves, signed as folded** (each wave = gated slices/lanes per the standing
+   discipline):
+   - **W0 — stop the bleeding (FIRST, main):** the parser guards (bounds-check the
+     token reads; require `{` in parse_block; optional-else or a named error;
+     truncated-decl guards) killing the ≥11-shape family (3lrk + x7d9); the
+     no-segfault FUZZ GATE in ax-test.sh (a corpus × mutations × exit-139 check —
+     sub-10ms per check); the compound-== interim refusal; the two docs-integrity
+     fixes (CONTEXT.md:119's non-parsing alias row; tour ch05's stale `%`).
+     The squares ride W0 or the first debt wave after: 0tb.2 (duplicate defs
+     refuse) and ct6w (param where-refinements actually checked — the verify
+     promise).
+   - **W1 — binding forms:** typed `let x: T =` → `type` aliases → TUPLES +
+     destructuring + enumerate/zip → if-let/while-let (unblocked by W0's parser
+     work).
+   - **W2 — idioms:** Option/Result + the 7-slice error-fix sweep (every common
+     error names its remedy; expected/got in arity; the missing variant named in
+     exhaustiveness; 0b1010 lexed) + ax explain (a27q).
+   - **W3 — std rounding:** O(1) dict → time → rand → json user-facing → sort_by →
+     set.
+   - **W4 — tooling:** REPL let-binding + sentinel hygiene; ax doc signatures
+     (+performs rows); fmt uniformity; then hover/goto (0tb.6).
+   - **W5 — docs:** chapters ride each landed wave; the reference manual after W1.
+5. **Interleaving with ADR-0150 (the frontier)**: parallel lanes where surfaces are
+   disjoint (W0 is parse.ax/main; S(a) is pure lib/worktree; J(a) is eval.ax/main
+   after W0) — the standing lane discipline; one gate-holder on main at a time.
+
+## Consequences
+
+- The everyday-pain top-10 all have homes; the crash class dies structurally with a
+  permanent fuzz gate guarding the grammar's edges forever.
+- The equality session is the language's first PROTOCOL question — its outcome
+  (overloadable ==) likely seeds the interface/trait story; it must be designed,
+  not defaulted.
+- jv9 closes into this ADR (its charter landed; its residue is W1).
+- NOT done here: the equality semantics (the session); DWARF-tier error work;
+  protocol/traits beyond what the equality session forces.
+
+## Execution ledger
+
+- W0 (the floor): —
+- W1 (binding forms): —
+- W2 (idioms): —
+- W3 (std): —
+- W4 (tooling): —
+- W5 (docs): —

@@ -1,0 +1,76 @@
+<!-- fable-5 · 2026-08-30 · context: the owner's "continuing to expand optimizations
+     across the language" — the frontier past ADR-0144's landed core (epic artex-hsa6).
+     Produced by docs/design/optimization-frontier-options.md and one adversarial
+     critic (the fold binds): the GC string inversion CONFIRMED with the mechanism
+     doctrine-safe (still O(n²); cache residency + bump-alloc; beats the GOOD
+     with-free C 3×; checksum-proven; AX_GC is a BUILD-time link); the honest interp
+     number (~5,000–19,000× native — a genuine tree-walker) and the JIT's loop
+     blindness (js_call_ok rejects $-names; the cache dir stays empty on hot loops);
+     the F1a/JIT float conflict REAL (jt_ok_ty rejects F64 — unboxed-double wins are
+     AOT-only until a separate rung); C(a) cheaper than billed (rt already split —
+     ax_list_get exists bounds-checked; the Str-death loudness lives only in ax_get);
+     the +69% dispatch figure is the blanket WORST-CASE pin (the narrow variant
+     unmeasured — hyyi measures first); alloc corrected to 1.42×; fr_fresh
+     stackification PERMANENTLY dead (fresh-returning IS an escape); x7d9 re-tiered
+     into the 3lrk parse family. Ladder owner-signed 2026-08-30. -->
+---
+status: accepted
+date: 2026-08-30
+bead: artex-hsa6 (epic); artex-hyyi (the dispatch rung, pinned by the +69% guardrail);
+  the rung beads filed on dispatch
+---
+
+# ADR-0150 — The optimization frontier: strings, the JIT gate, the container tax, and the check-skip
+
+## Context
+
+ADR-0144 landed parity for scalar ints and pure floats. The frontier brief measured
+what remains: strings 4.85× C (but 0.31× — beating good C — under the GC link),
+traversal 1.80×, alloc 1.42×, mm 3.5× (2× with split+LTO), the dynamic tier at
+~5,000–19,000× native because the JIT never admits `$loop$` helpers, and a 9s
+unchanged-unit re-check with no hash skip.
+
+## Decision (the ladder, signed as folded — win-per-cost order)
+
+1. **S(a) — the stdlib string builder**: pure .ax over the user-callable mem floor
+   (is_mem_intrinsic — zero compiler change; the sb probe: 2M chars 0.11s).
+   O(n²) concat → O(n) building for everyone, both GC configs.
+2. **J(a) — JIT loop admission, INT-ONLY, honest scope**: admit `$loop$` helpers
+   (the name gate) + multi-carry marshaling (call3 ≤3 args). Expected: hot dynamic
+   loops 16s → ~0.2s cold. RECORDED HONESTLY: jt_ok_ty rejects F64, so float loops
+   stay interp on the dynamic tier (F1a's win is AOT-only); widening the JIT type
+   row is a separate filed rung, not smuggled in.
+3. **S(b) — the GC doctrine note (zero code)**: publish the string-workload guidance
+   (`AX_GC=1 ax build` — a LINK choice; the mechanism: cache residency, not
+   asymptotics) in the perf docs.
+4. **C(a) — the ax_get cold-path split, evidence-gated**: rt is already split —
+   the slice is gating receivers (Str receivers keep the loud ADR-0128 death path);
+   trav 0.46→0.41, stacking toward the 0.32 int floor with the typed-arith rung.
+5. **C(b) — typed arith on Dyn chains**: inside artex-hyyi's rung; the +69% blanket
+   figure is the regression pin; the narrow variant is MEASURED FIRST.
+6. **K(a) — the content-hash check-skip**: key = raw file bytes + transitive-dep
+   bytes + compiler-build-id (the G1 cache precedent), cached in target/native;
+   kills the ~9s unchanged-unit re-verify.
+7. **C(c) — a `--lto` build mode** (mm 2× C at +0.30s/build); **K(b)** an `-O0`
+   fast-build knob; **J(b)** default-on JIT (after J(a) proves the tier).
+8. **File-don't-build**: rope; fr_fresh stackification (PERMANENTLY dead — the
+   critic proved fresh-returning is an escape, an alloca there is use-after-return);
+   free-insertion (the GC IS this); ThinLTO (no lld).
+
+## Consequences
+
+- The dynamic tier stops being four orders of magnitude off for hot int loops —
+  the exploration experience transforms at J(a)'s cost.
+- The string story becomes a documented STRENGTH (builder + the GC link guidance).
+- The JIT float-row widening is the named bridge between F1a and the dynamic tier —
+  filed for a future rung with the jt_ok_ty/slot-4 interaction called out.
+- NOT done here: the JIT F64 row; SIMD; distributed perf; the interp itself
+  (the JIT is the answer to interp speed, not interp micro-optimization).
+
+## Execution ledger
+
+- S(a) (string builder): —
+- J(a) (JIT loop admission): —
+- S(b) (the doctrine note): —
+- C(a) (the split): —
+- K(a) (the check-skip): —

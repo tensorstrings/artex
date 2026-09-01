@@ -397,3 +397,13 @@ Priorities 1/2/3/4/5/8 CONFIRMED; the ladder HOLDS unreordered. The bindings:
   cache precedent), not "resolved source". **fr_fresh stackification stays
   permanently dead** (fresh-RETURNING is an escape — opposite sign to escape
   analysis; an alloca there is a use-after-return miscompile).
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-30 — ADR-0150)
+
+The ladder signed as folded: S(a) builder → J(a) INT-ONLY JIT loop admission (the
+F1a float conflict recorded honestly — AOT-only until the jt_ok_ty row widens, a
+separate filed rung) → S(b) doctrine note → C(a) evidence-gated split → C(b)/hyyi
+narrow-measured-first → K(a) hash-skip (raw-bytes+deps+build-id key) → C(c)/K(b)/
+J(b). fr_fresh stackification permanently dead.

@@ -488,3 +488,13 @@ the error-quality grading (fair, positions present, e8 the lone fix-suggester);
 dict O(n) (self-documented); the REPL's two sentinels per `let`; ax doc dropping
 every signature; tour ch05's stale `%`; W1's Option/Result nearly-free CONFIRMED
 end-to-end both tiers including two-param generics. **W0–W5 ordering survives.**
+
+---
+
+## DECIDED (owner walkthrough, 2026-08-30 — ADR-0149)
+
+Tuples = A REAL TUPLE TYPE (first-class, Ty-level). Option/Result = ADOPT + MIGRATE
+std. Equality = INTERIM COMPOUND-== REFUSAL in W0 (breaks nothing, kills the tier
+divergence) + a DEDICATED DESIGN SESSION for structural semantics AND user
+overloading (the owner flagged the protocol question). Both ladders signed
+(W0→W5 here; the frontier in ADR-0150), interleaved by the lane discipline.
