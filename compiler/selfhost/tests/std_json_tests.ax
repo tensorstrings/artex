@@ -1,0 +1,244 @@
+// selfhost/tests/std_json_tests.ax — std/json (ADR-0149 W3 rung 4, bead artex-msvc.25):
+// parse (scalars, every escape, \uXXXX + surrogate pairs → UTF-8 bytes, nesting, the
+// malformed surface) + the new-law cases the compiler reference deliberately lacks —
+// float parse, the integer-overflow refusal (the fixnum ceiling), duplicate-key last-wins,
+// dict-backed object access — and the EMITTER: escape goldens, sorted-key determinism,
+// floats via fstr, and the round-trip law (parse∘emit and emit∘parse on pinned strings).
+// AUTHORING HAZARD (json_tests.ax's pin): `${` in an Artex literal is live interpolation —
+// JSON text carrying a literal `${` writes it as `\${`; `\r`/`\u` do NOT cook in Artex
+// literals (only \" \\ \n \t \$ do), so CR is chr(13) and `\\u0041` cooks to `A`.
+//   scripts/ax test compiler/selfhost/tests/std_json_tests.ax
+
+use tests::prelude::{chk, chk_i, chk_s, chk_has}
+use std::json::{parse_json, emit_json, j_get, j_at, j_str_or, j_int_or, j_bool_or,
+    Json, JNull, JBool, JInt, JFloat, JStr, JArr, JObj}
+use std::option::{Ok, Err, Some, None, is_ok, is_err, unwrap_or}
+
+// ─── the test food ───────────────────────────────────────────────────────────────────────
+fn pj(s: Str) -> Dyn { unwrap_or(parse_json(s), JNull) }                 // Ok payload, or JNull
+fn perr(s: Str) -> Str { match parse_json(s) { Err(m) => m, _ => "" } }  // the Err message
+fn bad(label: Str, src: Str) -> i64 { chk(label, is_err(parse_json(src))) }
+fn jf(j: Dyn) -> f64 { match j { JFloat(x) => x, Some(v) => jf(v), _ => fval("nan") } }
+fn is_null_j(j: Dyn) -> Bool { match j { JNull => true, _ => false } }
+fn rep(s: Str, n: i64) -> Str { if n < 1 { "" } else { concat(s, rep(s, n - 1)) } }
+
+// ─── scalars ─────────────────────────────────────────────────────────────────────────────
+fn test_scalars() -> i64 {
+    chk("null parses", is_null_j(pj("null")))
+    + chk("true parses to JBool(1)", j_bool_or(pj("true"), false))
+    + chk("false parses to JBool(0)", !j_bool_or(pj("false"), true))
+    + chk_i("an integer parses", j_int_or(pj("42"), 0 - 1), 42)
+    + chk_i("a negative integer parses", j_int_or(pj("-7"), 0), 0 - 7)
+    + chk_i("zero parses", j_int_or(pj("0"), 0 - 1), 0)
+    + chk_i("leading zeros are tolerated (lenient, like the reference)", j_int_or(pj("01"), 0 - 1), 1)
+    + chk_i("surrounding whitespace is skipped",
+        j_int_or(pj(concat(" \t", concat(chr(13), "\n 5 \n"))), 0 - 1), 5)
+}
+
+// ─── the NUMBER LAW: floats via fval, integer overflow refused NAMED ─────────────────────
+fn test_float_parse() -> i64 {
+    chk("1.5 parses as a float", jf(pj("1.5")) == 1.5)
+    + chk("-0.25 parses", jf(pj("-0.25")) == 0.0 - 0.25)
+    + chk("1e3 parses as the float 1000.0", jf(pj("1e3")) == 1000.0)
+    + chk("2.5e-2 parses as 0.025", jf(pj("2.5e-2")) == 0.025)
+    + chk("2E8 parses (uppercase exponent)", jf(pj("2E8")) == 200000000.0)
+    + chk("1.25e+2 parses (signed exponent)", jf(pj("1.25e+2")) == 125.0)
+    + chk("an integer stays JInt, not JFloat", is_ok(parse_json("7")) && j_int_or(pj("7"), 0 - 1) == 7)
+}
+
+fn test_int_overflow_refusal() -> i64 {
+    chk_i("the fixnum ceiling itself parses", j_int_or(pj("4611686018427387903"), 0 - 1), 4611686018427387903)
+    + bad("ceiling + 1 is refused", "4611686018427387904")
+    + chk_has("the refusal names the overflow", perr("4611686018427387904"), "integer overflow")
+    + chk_i("the fixnum floor itself parses", j_int_or(pj("-4611686018427387904"), 0 - 1), 0 - 4611686018427387903 - 1)
+    + bad("floor - 1 is refused", "-4611686018427387905")
+    + bad("a 30-digit magnitude is refused, not wrapped", "999999999999999999999999999999")
+    + bad("a float overflowing f64 is refused", "1e999")
+    + chk_has("the float refusal names the overflow", perr("1e999"), "float overflow")
+}
+
+fn test_number_malformed() -> i64 {
+    bad("a bare minus", "-")
+    + bad("digits then a bare dot", "1.")
+    + bad("a dot with no leading digits", ".5")
+    + bad("an empty exponent", "1e")
+    + bad("a signed empty exponent", "1e+")
+    + chk_has("the frac refusal names the position", perr("1."), "byte 2")
+}
+
+// ─── strings: every escape, \uXXXX, surrogate pairs → UTF-8 bytes ────────────────────────
+fn test_string_escapes() -> i64 {
+    chk_s("a plain string", j_str_or(pj("\"hello\""), "?"), "hello")
+    + chk_s("the empty string", j_str_or(pj("\"\""), "?"), "")
+    + chk_s("quote/backslash/slash escapes",
+        j_str_or(pj("\"a\\\"b\\\\c\\/d\""), "?"), "a\"b\\c/d")
+    + chk_s("n/r/t escapes (CR built via chr(13))",
+        j_str_or(pj("\"x\\n\\r\\ty\""), "?"), concat("x\n", concat(chr(13), "\ty")))
+    + chk_i("\\b decodes to byte 8", ord(char_at(j_str_or(pj("\"\\b\""), "?"), 0)), 8)
+    + chk_i("\\f decodes to byte 12", ord(char_at(j_str_or(pj("\"\\f\""), "?"), 0)), 12)
+    + chk_s("\\u0041 decodes to A", j_str_or(pj("\"\\u0041\""), "?"), "A")
+    + chk_s("hex digits accept both cases", j_str_or(pj("\"\\u004a\\u004B\""), "?"), "JK")
+    + chk_s("a literal \${ passes through", j_str_or(pj("\"a\${x}b\""), "?"), "a\${x}b")
+}
+
+fn test_unicode_utf8_bytes() -> i64 {
+    let two = j_str_or(pj("\"\\u00e9\""), "?")
+    let four = j_str_or(pj("\"\\ud83d\\ude00\""), "?")
+    chk_i("\\u00e9 (é) is 2 UTF-8 bytes", len(two), 2)
+    + chk_i("é byte 0", ord(char_at(two, 0)), 195)
+    + chk_i("é byte 1", ord(char_at(two, 1)), 169)
+    + chk_i("a surrogate pair (😀) is 4 UTF-8 bytes", len(four), 4)
+    + chk_i("😀 byte 0", ord(char_at(four, 0)), 240)
+    + chk_i("😀 byte 3", ord(char_at(four, 3)), 128)
+    + chk_s("a pair embedded mid-string", j_str_or(pj("\"a\\ud83d\\ude00b\""), "?"), "a😀b")
+}
+
+// ─── structures: the dict-backed object + accessors ──────────────────────────────────────
+fn test_structures_and_accessors() -> i64 {
+    let a = pj("[1, [2, 3], {\"k\": \"v\"}, null]")
+    let o = pj("{\"a\": 1, \"b\": {\"c\": [true, false]}}")
+    chk_i("a[0]", j_int_or(j_at(a, 0), 0 - 1), 1)
+    + chk_i("a nested array element", j_int_or(j_at(j_at(a, 1), 1), 0 - 1), 3)
+    + chk_s("an object inside an array", j_str_or(j_get(j_at(a, 2), "k"), "?"), "v")
+    + chk("a trailing null element", match j_at(a, 3) { Some(v) => is_null_j(v), _ => false })
+    + chk_i("o.a through the dict", j_int_or(j_get(o, "a"), 0 - 1), 1)
+    + chk("o.b.c[0] chains j_get/j_at", j_bool_or(j_at(j_get(j_get(o, "b"), "c"), 0), false))
+    + chk("a missing key is None", match j_get(o, "zzz") { None => true, _ => false })
+    + chk("j_get on a non-object is None", match j_get(pj("[1]"), "a") { None => true, _ => false })
+    + chk("j_at out of range is None", match j_at(pj("[1]"), 5) { None => true, _ => false })
+    + chk_i("j_int_or defaults through None", j_int_or(j_get(o, "zzz"), 0 - 9), 0 - 9)
+    + chk_s("j_str_or defaults through None", j_str_or(j_get(o, "zzz"), "d"), "d")
+    + chk("j_bool_or defaults through None", j_bool_or(j_get(o, "zzz"), true))
+    + chk("the empty array parses", is_ok(parse_json("[]")))
+    + chk("the empty object parses", is_ok(parse_json("{}")))
+}
+
+fn test_duplicate_keys_last_wins() -> i64 {
+    let o = pj("{\"a\": 1, \"a\": 2}")
+    chk_i("the LAST value wins (dict overwrite semantics)", j_int_or(j_get(o, "a"), 0 - 1), 2)
+    + chk_s("the duplicate collapses to one entry on emit", emit_json(o), "{\"a\":2}")
+}
+
+// ─── malformed input: Err every time, a crash never ──────────────────────────────────────
+fn test_malformed() -> i64 {
+    bad("empty input", "")
+    + bad("whitespace-only input", "  \n ")
+    + bad("a bare {", "{")
+    + bad("an unterminated array", "[1,")
+    + bad("a missing element after the comma", "[1,]")
+    + bad("an unterminated string", "\"abc")
+    + bad("a truncated literal", "tru")
+    + bad("a misspelled literal", "nul")
+    + bad("trailing garbage after a value", "null x")
+    + bad("two top-level values", "1 2")
+    + chk_has("the trailing-garbage Err names the byte", perr("null x"), "trailing garbage at byte 5")
+    + bad("a missing colon in an object", "{\"a\" 1}")
+    + bad("a non-string object key", "{1: 2}")
+    + bad("a trailing comma in an object", "{\"a\":1,}")
+    + bad("a bad escape", "\"\\q\"")
+    + bad("a short \\u escape", "\"\\u12\"")
+    + bad("a non-hex \\u escape", "\"\\uzzzz\"")
+    + bad("a lone high surrogate", "\"\\ud800\"")
+    + bad("a lone low surrogate", "\"\\udc00\"")
+    + bad("a high surrogate + non-escape", "\"\\ud83dx\"")
+    + bad("a raw control byte in a string", concat("\"a", concat(chr(1), "b\"")))
+    + bad("an unterminated escape at EOF", "\"x\\")
+}
+
+fn test_depth_cap() -> i64 {
+    let deep = concat(rep("[", 600), rep("]", 600))
+    let okd = concat(concat(rep("[", 100), "1"), rep("]", 100))
+    chk("600-deep nesting errs instead of smashing the stack", is_err(parse_json(deep)))
+    + chk_has("the depth error names the cap", perr(deep), "nesting too deep")
+    + chk("100-deep nesting is fine", is_ok(parse_json(okd)))
+}
+
+// ─── the emitter: goldens ────────────────────────────────────────────────────────────────
+fn test_emit_scalars() -> i64 {
+    chk_s("null", emit_json(JNull), "null")
+    + chk_s("true", emit_json(JBool(1)), "true")
+    + chk_s("false", emit_json(JBool(0)), "false")
+    + chk_s("an integer", emit_json(JInt(0 - 42)), "-42")
+    + chk_s("a float via fstr", emit_json(JFloat(1.5)), "1.5")
+    + chk_s("a whole float keeps fstr's .0 (NOT a JSON int)", emit_json(JFloat(1000.0)), "1000.0")
+    + chk_s("0.1 + 0.2 emits fstr's 17-digit truth", emit_json(JFloat(0.1 + 0.2)), "0.30000000000000004")
+    + chk_s("a nonfinite float emits null (the documented carve-out)",
+        emit_json(JFloat(fval("inf"))), "null")
+    + chk_s("nan emits null too", emit_json(JFloat(fdiv(0.0, 0.0))), "null")
+}
+
+fn test_emit_string_escapes() -> i64 {
+    chk_s("quote + backslash escape", emit_json(JStr("a\"b\\c")), "\"a\\\"b\\\\c\"")
+    + chk_s("n/t escapes", emit_json(JStr("x\n\ty")), "\"x\\n\\ty\"")
+    + chk_s("CR escapes as \\r", emit_json(JStr(chr(13))), "\"\\r\"")
+    + chk_s("a slash is NOT escaped", emit_json(JStr("a/b")), "\"a/b\"")
+    + chk_s("byte 1 emits \\u0001", emit_json(JStr(chr(1))), "\"\\u0001\"")
+    + chk_s("byte 31 emits \\u001f (lowercase hex)", emit_json(JStr(chr(31))), "\"\\u001f\"")
+    + chk_s("byte 8 (\\b input) emits \\u0008", emit_json(JStr(chr(8))), "\"\\u0008\"")
+    + chk_s("valid UTF-8 passes through verbatim",
+        emit_json(JStr(concat(chr(195), chr(169)))), "\"${chr(195)}${chr(169)}\"")
+    + chk_s("an invalid UTF-8 byte becomes U+FFFD",
+        emit_json(JStr(chr(200))), "\"${chr(239)}${chr(191)}${chr(189)}\"")
+    + chk_s("a truncated 4-byte lead becomes U+FFFD",
+        emit_json(JStr(chr(240))), "\"${chr(239)}${chr(191)}${chr(189)}\"")
+}
+
+fn test_emit_sorted_keys() -> i64 {
+    let o = pj("{\"b\": 1, \"a\": 2, \"c\": 3}")
+    chk_s("object keys emit in sorted order", emit_json(o), "{\"a\":2,\"b\":1,\"c\":3}")
+    + chk_s("nested structures emit compact",
+        emit_json(pj("[1, [2, 3], {\"k\": \"v\"}, null]")), "[1,[2,3],{\"k\":\"v\"},null]")
+    + chk_s("the empty array", emit_json(JArr(list())), "[]")
+    + chk_s("the empty object", emit_json(JObj(dict())), "{}")
+}
+
+// ─── the round-trip law ──────────────────────────────────────────────────────────────────
+// emit∘parse: a canonical (compact, sorted-key) string re-emits byte-identically.
+fn rt_s(label: Str, s: Str) -> i64 { chk_s(label, emit_json(pj(s)), s) }
+
+fn test_roundtrip_emit_parse() -> i64 {
+    rt_s("a scalar int", "42")
+    + rt_s("a float", "1.5")
+    + rt_s("a string with escapes", "\"a\\\"b\\\\c\\n\"")
+    + rt_s("an array", "[1,2.5,\"x\",null,true,false]")
+    + rt_s("a sorted-key object", "{\"a\":1,\"b\":[true,{\"c\":\"d\"}]}")
+    + rt_s("a unicode string (raw UTF-8 passes both ways)", "\"a${chr(195)}${chr(169)}b\"")
+}
+
+// parse∘emit: a constructor-built value survives structurally.
+fn test_roundtrip_parse_emit() -> i64 {
+    let arr = push(push(push(push(push(list(), JInt(7)), JFloat(0.025)), JStr("x\ny")), JNull), JBool(1))
+    let j = JObj(insert(insert(dict(), "k", JArr(arr)), "z", JStr("\"q\\")))
+    let back = pj(emit_json(j))
+    let karr = j_get(back, "k")
+    chk("the round-tripped value parses", is_ok(parse_json(emit_json(j))))
+    + chk_i("int survives", j_int_or(j_at(karr, 0), 0 - 1), 7)
+    + chk("float survives exactly", jf(j_at(karr, 1)) == 0.025)
+    + chk_s("escaped string survives", j_str_or(j_at(karr, 2), "?"), "x\ny")
+    + chk("null survives", match j_at(karr, 3) { Some(v) => is_null_j(v), _ => false })
+    + chk("bool survives", j_bool_or(j_at(karr, 4), false))
+    + chk_s("the quote/backslash key value survives", j_str_or(j_get(back, "z"), "?"), "\"q\\")
+    + chk_s("and the whole emit is stable twice over", emit_json(pj(emit_json(j))), emit_json(j))
+}
+
+// the pinned float set: fstr's render re-reads to the SAME f64 through fval (strtod).
+fn rt_f(label: Str, x: f64) -> i64 {
+    chk(label, fval(fstr(x)) == x && jf(pj(emit_json(JFloat(x)))) == x)
+}
+fn test_roundtrip_floats() -> i64 {
+    rt_f("1.5 round-trips", 1.5)
+    + rt_f("-0.25 round-trips", 0.0 - 0.25)
+    + rt_f("1e3 round-trips", 1000.0)
+    + rt_f("2.5e-2 round-trips", 0.025)
+    + rt_f("0.1 round-trips", 0.1)
+    + rt_f("0.1+0.2 round-trips through the 17-digit render", 0.1 + 0.2)
+    + rt_f("a huge float round-trips", fval("1.5e300"))
+    // NOT pinned: fval("2.5e-300") — fstr renders it "2.4999999999999992e-300" (the documented
+    // extreme-magnitude wobble of the non-shortest-round-trip renderer, rt.ax::ax_fstr), which
+    // re-reads to a DIFFERENT f64. The round-trip law holds for the pinned set above; the
+    // general guarantee awaits a ryu/grisu port (ADR-0068). This line is the boundary's record.
+    + chk("the wobble boundary is real (2.5e-300 does NOT round-trip — the fstr floor)",
+        !(fval(fstr(fval("2.5e-300"))) == fval("2.5e-300")))
+}
+
+fn main() -> i64 { 0 }

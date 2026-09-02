@@ -1,0 +1,492 @@
+// std/json — user-facing JSON: parse AND emit (ADR-0149 W3 rung 4, bead artex-msvc.25).
+// A fresh lib/std implementation — compiler/selfhost/json.ax (the LSP's integer-only,
+// assoc-list reference parser) stays untouched and fixpoint-neutral; this module mirrors
+// its parser structure, escape/\uXXXX/surrogate-pair decode, and malformation surface, and
+// adds what the reference deliberately lacks: floats, the integer-overflow refusal, a
+// dict-backed object, and an emitter.
+//
+// THE VALUE (one enum, both tiers):
+//     pub enum Json { JNull, JBool(i64), JInt(i64), JFloat(f64), JStr(Str), JArr(Dyn), JObj(Dyn) }
+//   * JBool carries the runtime bool word: 0 = false, 1 = true (`true` parses to JBool(1)).
+//   * JStr is the decoded BYTE sequence (escapes cooked; \uXXXX — surrogate pairs included —
+//     encoded to UTF-8 bytes). Str is length-based and NUL-safe.
+//   * JArr carries a host list of Json values.
+//   * JObj carries the O(1) HASH DICT (ADR-0149 W3 rung 1): string keys -> Json values.
+//     DUPLICATE OBJECT KEYS ARE LAST-WINS (builtin `insert` overwrite semantics); the
+//     as-written order and duplicates are NOT preserved (the reference keeps both — this
+//     module trades them for O(1) lookup and deterministic sorted-key emission).
+//
+// PARSE — `parse_json(s) -> Result`: `Ok(Json)` for exactly one whitespace-padded value with
+// nothing after it, else `Err(msg)` naming the byte offset and what was expected. MALFORMED
+// INPUT NEVER CRASHES; nesting is depth-capped at 512 (the reference's adversarial-buffer
+// rationale). Leading zeros in numbers are tolerated (lenient, like the reference).
+//
+// THE NUMBER LAW (refuse-named, ADR-0149 W3):
+//   * a token containing '.'/'e'/'E' parses as JFloat via the `fval` builtin (strtod). A
+//     float token that overflows f64 to +/-inf is REFUSED (Err naming the overflow) — a
+//     parsed JFloat is finite by construction.
+//   * a pure-integer token is accumulated with an explicit pre-multiply guard (untagged `*`
+//     wraps silently): magnitude above the fixnum ceiling 4611686018427387903 (= 2^62-1),
+//     or below the floor -4611686018427387904 (= -2^62), is an Err NAMING the overflow —
+//     never the reference's silent str_to_int wrap.
+//
+// EMIT — `emit_json(j) -> Str`, compact (no whitespace):
+//   * object keys emit in `keys(d)` SORTED order — deterministic output for free.
+//   * strings escape with the compiler's js_esc semantics (llvm.ax): \" \\ \n \t \r, every
+//     other byte < 0x20 as \u00XX (lowercase hex), '/' NOT escaped, valid multi-byte UTF-8
+//     passed through verbatim, every invalid UTF-8 byte (truncated/overlong/surrogate/
+//     > U+10FFFF/stray continuation) replaced by U+FFFD — emitted JSON is always valid UTF-8.
+//   * floats emit via the `fstr` builtin: deterministic, <= 17 significant digits,
+//     round-half-up at the 17th, NOT shortest-round-trip dtoa (rt.ax::ax_fstr's contract).
+//   * NONFINITE floats (a hand-built JFloat(nan/inf)) emit as `null` (the JSON.stringify
+//     precedent — JSON has no nonfinite literal). This is the ONE round-trip carve-out.
+//
+// ROUND-TRIP LAW: for any Json built from the constructors with finite floats,
+// parse_json(emit_json(j)) is structurally j — a float re-enters as fval(fstr(x)), pinned
+// exact for the goldens in std_json_tests.ax (fstr's 17-digit render re-reads to the same
+// f64 through strtod for every value tested; the general shortest-round-trip guarantee
+// awaits a ryu/grisu port, ADR-0068).
+//
+// SPINE (the documented deviation from the sb.ax plan): the emitter and the string decoder
+// accumulate substr/escape CHUNKS in a host list and D&C-join once (the reference's jp_join
+// shape — O(n log n) total copying, never quadratic concat). The sb.ax builder was the
+// charter's spine, but its mem floor (store8/store64/load64/memcopy/mem_realloc) is
+// NATIVE-ONLY — probe-verified `interpreter: unknown fn store64` — and std/json must run on
+// the dynamic tier too (any emit under a demoted effect region; std_jsondyn_tests.ax pins
+// it). One tier-portable code path beats an O(n) spine that dies off-tier.
+//
+// Naming: J-prefixed constructors + sj_/j_ fns keep the flat unit namespace unambiguous by
+// construction. The ctor names JNull/JStr/JArr/JObj also exist on the compiler-internal
+// JV enum (selfhost/json.ax) — a unit importing BOTH gets the AX0023 ambiguity error, never
+// a silent misbind; no shipped unit imports both.
+
+use std::option::{Result, Ok, Err, Option, Some, None}
+
+/// the JSON value. JBool carries 0/1; JArr a host list of Json; JObj the O(1) dict
+/// (string keys -> Json, duplicate keys last-wins).
+pub enum Json {
+    JNull,
+    JBool(i64),
+    JInt(i64),
+    JFloat(f64),
+    JStr(Str),
+    JArr(Dyn),
+    JObj(Dyn),
+}
+
+// internal parse outcome: JP(value, next byte index) | JE(message — the offset is baked in).
+enum Jp { JP(Json, i64), JE(Str) }
+
+// ─── scanning helpers ────────────────────────────────────────────────────────────────────
+// the byte at i, or -1 past the end (every scanner branches on this one sentinel).
+fn sj_b(s: Str, i: i64) -> i64 {
+    if 0 <= i && i < len(s) { ord(char_at(s, i)) } else { 0 - 1 }
+}
+
+fn sj_ws(s: Str, i0: i64) -> i64 {
+    var i := i0
+    var go := true
+    while go {
+        let c = sj_b(s, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 { i := i + 1 } else { go := false }
+    }
+    i
+}
+
+// the end of the digit run starting at i0 (== i0 when there is none).
+fn sj_dig_end(s: Str, i0: i64) -> i64 {
+    var i := i0
+    var go := true
+    while go {
+        let c = sj_b(s, i)
+        if 48 <= c && c <= 57 { i := i + 1 } else { go := false }
+    }
+    i
+}
+
+// D&C chunk join (no separator): O(n log n) total copying — the reference's jp_join shape,
+// the tier-portable spine (see the header).
+fn sj_join(xs: Dyn, lo: i64, hi: i64) -> Str {
+    if hi - lo < 1 { "" }
+    else if hi - lo == 1 { get(xs, lo) }
+    else {
+        let mid = lo + (hi - lo) / 2
+        concat(sj_join(xs, lo, mid), sj_join(xs, mid, hi))
+    }
+}
+
+// ─── numbers (the NUMBER LAW — see the header) ───────────────────────────────────────────
+// the guarded integer accumulator over s[d0..de): digits fold NEGATIVELY (the negative side
+// holds one more magnitude step, so the floor -2^62 itself accumulates without wrapping),
+// with a pre-multiply guard — `acc*10 - d >= floor  <=>  acc >= (floor+d)/10` (trunc-toward-
+// zero division IS ceil on negatives, so the comparison is exact). `*` wraps silently; the
+// guard fires first.
+fn sj_int(s: Str, i: i64, d0: i64, de: i64) -> Jp {
+    let floorv = 0 - 4611686018427387903 - 1        // -2^62 (the fixnum floor)
+    var acc := 0
+    var k := d0
+    var over := false
+    while k < de {
+        let d = ord(char_at(s, k)) - 48
+        if acc < (floorv + d) / 10 {
+            over := true
+            k := de
+        } else {
+            acc := acc * 10 - d
+            k := k + 1
+        }
+    }
+    if over {
+        JE("integer overflow at byte ${int_to_str(i)}: magnitude exceeds the fixnum range [-4611686018427387904, 4611686018427387903]")
+    } else if sj_b(s, i) == 45 { JP(JInt(acc), de) }
+    else if acc == floorv {
+        JE("integer overflow at byte ${int_to_str(i)}: magnitude exceeds the fixnum range [-4611686018427387904, 4611686018427387903]")
+    } else { JP(JInt(0 - acc), de) }
+}
+
+fn sj_num(s: Str, i: i64) -> Jp {
+    let d0 = if sj_b(s, i) == 45 { i + 1 } else { i }
+    let de = sj_dig_end(s, d0)
+    if de == d0 { JE("expected digits at byte ${int_to_str(i)}") }
+    else {
+        let fe = if sj_b(s, de) == 46 { sj_dig_end(s, de + 1) } else { de }   // 46 = '.'
+        if fe != de && fe == de + 1 { JE("expected digits after '.' at byte ${int_to_str(de + 1)}") }
+        else {
+            let c = sj_b(s, fe)
+            if c == 101 || c == 69 {                                          // e / E
+                let x0 = if sj_b(s, fe + 1) == 43 || sj_b(s, fe + 1) == 45 { fe + 2 } else { fe + 1 }
+                let xe = sj_dig_end(s, x0)
+                if xe == x0 { JE("expected digits in the exponent at byte ${int_to_str(x0)}") }
+                else { sj_float(s, i, xe) }
+            } else if fe != de { sj_float(s, i, fe) }
+            else { sj_int(s, i, d0, de) }
+        }
+    }
+}
+
+// a float token s[i..e) through fval (strtod); a nonfinite result is the named overflow
+// refusal — a parsed JFloat is finite by construction.
+fn sj_float(s: Str, i: i64, e: i64) -> Jp {
+    let x = fval(substr(s, i, e - i))
+    let inf = fval("inf")
+    if x == inf || x == fval("-inf") {
+        JE("float overflow at byte ${int_to_str(i)}: `${substr(s, i, e - i)}` exceeds the f64 range")
+    } else { JP(JFloat(x), e) }
+}
+
+// ─── strings: escapes + \uXXXX (surrogate pairs) → UTF-8 bytes ───────────────────────────
+fn sj_hex1(c: i64) -> i64 {
+    if 48 <= c && c <= 57 { c - 48 }
+    else if 97 <= c && c <= 102 { c - 87 }
+    else if 65 <= c && c <= 70 { c - 55 }
+    else { 0 - 1 }
+}
+// the 4 hex digits at i as a code unit, or -1 on malformed/short input.
+fn sj_hex4(s: Str, i: i64) -> i64 {
+    if i + 4 <= len(s) {
+        let a = sj_hex1(ord(char_at(s, i)))
+        let b = sj_hex1(ord(char_at(s, i + 1)))
+        let c = sj_hex1(ord(char_at(s, i + 2)))
+        let d = sj_hex1(ord(char_at(s, i + 3)))
+        if a < 0 || b < 0 || c < 0 || d < 0 { 0 - 1 } else { ((a * 16 + b) * 16 + c) * 16 + d }
+    } else { 0 - 1 }
+}
+// encode a Unicode scalar as UTF-8 bytes (chr writes one raw byte; / and % do the bit split).
+fn sj_utf8(cp: i64) -> Str {
+    if cp < 128 { chr(cp) }
+    else if cp < 2048 { concat(chr(192 + cp / 64), chr(128 + cp % 64)) }
+    else if cp < 65536 {
+        concat(chr(224 + cp / 4096), concat(chr(128 + (cp / 64) % 64), chr(128 + cp % 64)))
+    } else {
+        concat(chr(240 + cp / 262144), concat(chr(128 + (cp / 4096) % 64), concat(chr(128 + (cp / 64) % 64), chr(128 + cp % 64))))
+    }
+}
+// a \uXXXX body with i at the first hex digit. A high surrogate (D800-DBFF) requires an
+// immediate \uYYYY low surrogate (DC00-DFFF) — combined to one scalar; lone halves are
+// rejected (ill-formed UTF-8 must never leave the decoder).
+fn sj_u(s: Str, i: i64) -> Jp {
+    let cp = sj_hex4(s, i)
+    if cp < 0 { JE("bad \\u escape at byte ${int_to_str(i)}") }
+    else if 55296 <= cp && cp <= 56319 {
+        if i + 10 <= len(s) && substr(s, i + 4, 2) == "\\u" {
+            let lo = sj_hex4(s, i + 6)
+            if 56320 <= lo && lo <= 57343 {
+                JP(JStr(sj_utf8(65536 + (cp - 55296) * 1024 + (lo - 56320))), i + 10)
+            } else { JE("bad low surrogate at byte ${int_to_str(i + 6)}") }
+        } else { JE("lone high surrogate at byte ${int_to_str(i)}") }
+    } else if 56320 <= cp && cp <= 57343 { JE("lone low surrogate at byte ${int_to_str(i)}") }
+    else { JP(JStr(sj_utf8(cp)), i + 4) }
+}
+// one escape body (i is the byte after the backslash) → a decoded chunk + next index
+// (riding the JStr payload — the reference's Jr idiom).
+fn sj_esc(s: Str, i: i64) -> Jp {
+    if i >= len(s) { JE("unterminated escape at byte ${int_to_str(i)}") }
+    else {
+        let c = ord(char_at(s, i))
+        if c == 34 { JP(JStr("\""), i + 1) }
+        else if c == 92 { JP(JStr("\\"), i + 1) }
+        else if c == 47 { JP(JStr("/"), i + 1) }
+        else if c == 98 { JP(JStr(chr(8)), i + 1) }
+        else if c == 102 { JP(JStr(chr(12)), i + 1) }
+        else if c == 110 { JP(JStr(chr(10)), i + 1) }
+        else if c == 114 { JP(JStr(chr(13)), i + 1) }
+        else if c == 116 { JP(JStr(chr(9)), i + 1) }
+        else if c == 117 { sj_u(s, i + 1) }
+        else { JE("bad escape at byte ${int_to_str(i)}") }
+    }
+}
+// the end of the plain run starting at i0: the next '"', '\', control byte, or EOF.
+fn sj_run_end(s: Str, i0: i64) -> i64 {
+    var i := i0
+    var go := true
+    while go {
+        let c = sj_b(s, i)
+        if c == 34 || c == 92 || c < 32 { go := false } else { i := i + 1 }
+    }
+    i
+}
+// scan a string body: plain runs become substr chunks; escapes decode to chunks; the
+// chunks D&C-join once at the closing quote.
+fn sj_str_go(s: Str, i0: i64, parts: Dyn) -> Jp {
+    let i = sj_run_end(s, i0)
+    let p = if i > i0 { push(parts, substr(s, i0, i - i0)) } else { parts }
+    let c = sj_b(s, i)
+    if c == 34 { JP(JStr(sj_join(p, 0, len(p))), i + 1) }
+    else if c == 92 {
+        match sj_esc(s, i + 1) {
+            JP(v, j) => match v {
+                JStr(ch) => sj_str_go(s, j, push(p, ch)),
+                _ => JE("internal: escape decoded to a non-string"),
+            },
+            JE(em) => JE(em),
+        }
+    }
+    else if c < 0 { JE("unterminated string at byte ${int_to_str(i)}") }
+    else { JE("raw control byte in string at byte ${int_to_str(i)}") }
+}
+// `i` points at the opening quote.
+fn sj_str(s: Str, i: i64) -> Jp { sj_str_go(s, i + 1, list()) }
+
+// ─── arrays / objects ────────────────────────────────────────────────────────────────────
+fn sj_arr_go(s: Str, i0: i64, d: i64, xs: Dyn) -> Jp {
+    match sj_val(s, i0, d) {
+        JE(em) => JE(em),
+        JP(v, j0) => {
+            let q = push(xs, v)
+            let j = sj_ws(s, j0)
+            let c = sj_b(s, j)
+            if c == 93 { JP(JArr(q), j + 1) }
+            else if c == 44 { sj_arr_go(s, j + 1, d, q) }
+            else if c < 0 { JE("unterminated array at byte ${int_to_str(j)}") }
+            else { JE("expected ',' or ']' at byte ${int_to_str(j)}") }
+        },
+    }
+}
+// `i0` is the byte just past '['.
+fn sj_arr(s: Str, i0: i64, d: i64) -> Jp {
+    let i = sj_ws(s, i0)
+    if sj_b(s, i) == 93 { JP(JArr(list()), i + 1) } else { sj_arr_go(s, i0, d, list()) }
+}
+fn sj_obj_go(s: Str, i0: i64, d: i64, ps: Dyn) -> Jp {
+    let i = sj_ws(s, i0)
+    if sj_b(s, i) != 34 { JE("expected '\"' (object key) at byte ${int_to_str(i)}") }
+    else {
+        match sj_str(s, i) {
+            JE(em) => JE(em),
+            JP(kv, j0) => match kv {
+                JStr(k) => {
+                    let j = sj_ws(s, j0)
+                    if sj_b(s, j) != 58 { JE("expected ':' at byte ${int_to_str(j)}") }
+                    else {
+                        match sj_val(s, j + 1, d) {
+                            JE(em2) => JE(em2),
+                            JP(v, m0) => {
+                                let q = insert(ps, k, v)      // duplicate keys: last wins
+                                let m = sj_ws(s, m0)
+                                let c = sj_b(s, m)
+                                if c == 125 { JP(JObj(q), m + 1) }
+                                else if c == 44 { sj_obj_go(s, m + 1, d, q) }
+                                else if c < 0 { JE("unterminated object at byte ${int_to_str(m)}") }
+                                else { JE("expected ',' or '}' at byte ${int_to_str(m)}") }
+                            },
+                        }
+                    }
+                },
+                _ => JE("internal: object key decoded to a non-string"),
+            },
+        }
+    }
+}
+// `i0` is the byte just past '{'.
+fn sj_obj(s: Str, i0: i64, d: i64) -> Jp {
+    let i = sj_ws(s, i0)
+    if sj_b(s, i) == 125 { JP(JObj(dict()), i + 1) } else { sj_obj_go(s, i0, d, dict()) }
+}
+
+// one value at/after i0 (leading whitespace skipped); `d` is the nesting depth guard.
+fn sj_val(s: Str, i0: i64, d: i64) -> Jp {
+    let i = sj_ws(s, i0)
+    if d > 512 { JE("nesting too deep at byte ${int_to_str(i)} (depth cap 512)") }
+    else {
+        let c = sj_b(s, i)
+        if c < 0 { JE("unexpected end of input at byte ${int_to_str(i)}") }
+        else if c == 123 { sj_obj(s, i + 1, d + 1) }
+        else if c == 91 { sj_arr(s, i + 1, d + 1) }
+        else if c == 34 { sj_str(s, i) }
+        else if c == 45 || (48 <= c && c <= 57) { sj_num(s, i) }
+        else if substr(s, i, 4) == "true" { JP(JBool(1), i + 4) }
+        else if substr(s, i, 5) == "false" { JP(JBool(0), i + 5) }
+        else if substr(s, i, 4) == "null" { JP(JNull, i + 4) }
+        else { JE("unexpected byte at ${int_to_str(i)}") }
+    }
+}
+
+// ─── the parse surface ───────────────────────────────────────────────────────────────────
+/// parse a complete JSON document: exactly one value, whitespace-padded, nothing after it.
+/// `Ok(Json)` or `Err(msg)` — the message names the byte offset and what was expected.
+/// Malformed input NEVER crashes; nesting is depth-capped at 512; an integer beyond the
+/// fixnum range and a float beyond f64 are refused NAMED (the number law — see the header).
+pub fn parse_json(s: Str) -> Result {
+    match sj_val(s, 0, 0) {
+        JE(em) => Err(em),
+        JP(v, j0) => {
+            let j = sj_ws(s, j0)
+            if j < len(s) { Err("trailing garbage at byte ${int_to_str(j)}") } else { Ok(v) }
+        },
+    }
+}
+
+// ─── the emitter (js_esc semantics; sorted keys; compact) ────────────────────────────────
+fn sj_hexd(n: i64) -> Str { if n < 10 { int_to_str(n) } else { chr(87 + n) } }   // 10→'a' … 15→'f'
+fn sj_u00(o: i64) -> Str { "\\u00${sj_hexd(o / 16)}${sj_hexd(o % 16)}" }
+// is byte i a UTF-8 continuation byte within [lo, hi]?
+fn sj_cont(s: Str, i: i64, lo: i64, hi: i64) -> Bool {
+    if i < len(s) { let o = ord(char_at(s, i))  lo <= o && o <= hi } else { false }
+}
+// the byte length of the VALID UTF-8 sequence led by byte `o` at i, else 0 — the standard
+// table (js_seq, llvm.ax): C0/C1 and E0/F0 low continuations are overlong, ED A0.. is a
+// surrogate, F4 90.. is past U+10FFFF, F5.. never leads.
+fn sj_seq(s: Str, i: i64, o: i64) -> i64 {
+    if 194 <= o && o <= 223 { if sj_cont(s, i + 1, 128, 191) { 2 } else { 0 } }
+    else if o == 224 { if sj_cont(s, i + 1, 160, 191) && sj_cont(s, i + 2, 128, 191) { 3 } else { 0 } }
+    else if o == 237 { if sj_cont(s, i + 1, 128, 159) && sj_cont(s, i + 2, 128, 191) { 3 } else { 0 } }
+    else if 225 <= o && o <= 239 { if sj_cont(s, i + 1, 128, 191) && sj_cont(s, i + 2, 128, 191) { 3 } else { 0 } }
+    else if o == 240 { if sj_cont(s, i + 1, 144, 191) && sj_cont(s, i + 2, 128, 191) && sj_cont(s, i + 3, 128, 191) { 4 } else { 0 } }
+    else if 241 <= o && o <= 243 { if sj_cont(s, i + 1, 128, 191) && sj_cont(s, i + 2, 128, 191) && sj_cont(s, i + 3, 128, 191) { 4 } else { 0 } }
+    else if o == 244 { if sj_cont(s, i + 1, 128, 143) && sj_cont(s, i + 2, 128, 191) && sj_cont(s, i + 3, 128, 191) { 4 } else { 0 } }
+    else { 0 }
+}
+// escape the bytes of `s` into the chunk list: clean runs (valid UTF-8 included) push as
+// whole substr chunks; each escape/replacement is its own chunk.
+fn sj_esc_chunks(s: Str, parts0: Dyn) -> Dyn {
+    var parts := parts0
+    var i := 0
+    var st := 0
+    while i < len(s) {
+        let o = ord(char_at(s, i))
+        if o < 128 {
+            if o == 34 || o == 92 || o < 32 {
+                parts := if i > st { push(parts, substr(s, st, i - st)) } else { parts }
+                let piece = if o == 92 { "\\\\" } else if o == 34 { "\\\"" }
+                    else if o == 10 { "\\n" } else if o == 9 { "\\t" } else if o == 13 { "\\r" }
+                    else { sj_u00(o) }
+                parts := push(parts, piece)
+                i := i + 1
+                st := i
+            } else { i := i + 1 }
+        } else {
+            let n = sj_seq(s, i, o)
+            if n > 0 { i := i + n } else {
+                parts := if i > st { push(parts, substr(s, st, i - st)) } else { parts }
+                parts := push(parts, "${chr(239)}${chr(191)}${chr(189)}")    // U+FFFD
+                i := i + 1
+                st := i
+            }
+        }
+    }
+    if len(s) > st { push(parts, substr(s, st, len(s) - st)) } else { parts }
+}
+// the float chunk: fstr for a finite value; nonfinite emits `null` (the documented
+// round-trip carve-out — JSON has no nonfinite literal).
+fn sj_fchunk(x: f64) -> Str {
+    let inf = fval("inf")
+    if x == x { if x == inf || x == fval("-inf") { "null" } else { fstr(x) } } else { "null" }
+}
+fn sj_emit_go(j: Json, parts0: Dyn) -> Dyn {
+    match j {
+        JNull => push(parts0, "null"),
+        JBool(b) => push(parts0, if b == 0 { "false" } else { "true" }),
+        JInt(n) => push(parts0, int_to_str(n)),
+        JFloat(x) => push(parts0, sj_fchunk(x)),
+        JStr(s) => {
+            let p = sj_esc_chunks(s, push(parts0, "\""))
+            push(p, "\"")
+        },
+        JArr(xs) => {
+            var p := push(parts0, "[")
+            var i := 0
+            while i < len(xs) {
+                p := if i > 0 { push(p, ",") } else { p }
+                p := sj_emit_go(get(xs, i), p)
+                i := i + 1
+            }
+            push(p, "]")
+        },
+        JObj(d) => {
+            var p := push(parts0, "{")
+            let ks = keys(d)
+            var i := 0
+            while i < len(ks) {
+                let k = get(ks, i)
+                p := if i > 0 { push(p, ",") } else { p }
+                p := sj_esc_chunks(k, push(p, "\""))
+                p := push(p, "\":")
+                p := sj_emit_go(get(d, k), p)
+                i := i + 1
+            }
+            push(p, "}")
+        },
+    }
+}
+
+/// emit `j` as compact JSON (no whitespace). Object keys in `keys(d)` SORTED order —
+/// deterministic output; strings escaped per the js_esc semantics (invalid UTF-8 → U+FFFD,
+/// so the output is always valid UTF-8); floats via `fstr` (deterministic 17-significant-
+/// digit render, NOT shortest-round-trip); nonfinite floats emit `null`.
+pub fn emit_json(j: Json) -> Str {
+    let parts = sj_emit_go(j, list())
+    sj_join(parts, 0, len(parts))
+}
+
+// ─── accessor conveniences (thin — the jv_* surface, Option-shaped) ──────────────────────
+/// the object field at `key`: `Some(Json)` or `None` (absent key / not an object). Accepts
+/// a Json OR an Option[Json], so lookups chain: `j_get(j_get(o, "a"), "b")`.
+pub fn j_get(j: Dyn, key: Str) -> Option {
+    match j {
+        JObj(d) => if has(d, key) { Some(get(d, key)) } else { None },
+        Some(x) => j_get(x, key),
+        _ => None,
+    }
+}
+/// the array element at `i`: `Some(Json)` or `None` (out of range / not an array). Accepts
+/// a Json OR an Option[Json], like `j_get`.
+pub fn j_at(j: Dyn, i: i64) -> Option {
+    match j {
+        JArr(xs) => if 0 <= i && i < len(xs) { Some(get(xs, i)) } else { None },
+        Some(x) => j_at(x, i),
+        _ => None,
+    }
+}
+/// the string payload, or `dflt` for anything else (None and non-JStr included) — safe
+/// chaining off `j_get`/`j_at`.
+pub fn j_str_or(j: Dyn, dflt: Str) -> Str {
+    match j { JStr(x) => x, Some(v) => j_str_or(v, dflt), _ => dflt }
+}
+/// the integer payload, or `dflt` for anything else.
+pub fn j_int_or(j: Dyn, dflt: i64) -> i64 {
+    match j { JInt(n) => n, Some(v) => j_int_or(v, dflt), _ => dflt }
+}
+/// the boolean payload (JBool's 0/1 word as a Bool), or `dflt` for anything else.
+pub fn j_bool_or(j: Dyn, dflt: Bool) -> Bool {
+    match j { JBool(b) => b == 1, Some(v) => j_bool_or(v, dflt), _ => dflt }
+}
