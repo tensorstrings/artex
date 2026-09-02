@@ -347,6 +347,21 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     + capture), regression-pinned both tiers. Review also surfaced two PRE-EXISTING finds
     (counterfactual-proven at a3f480b): sort() on floats SIGSEGVs + loop-binder float compares
     answer wrong (msvc.30, the artex-i40t family), and the lane named the clause/region-binder
-    evidence residue (msvc.29). Remaining: set (msvc.27, pinned — pure dict-as-set veneer).
+    evidence residue (msvc.29). **std/set landed** (artex-msvc.27, `ff93dc4`) — pure veneer over
+    the O(1) dict (the compiler's own set-map idiom, named for users): empty/add/contains/size/
+    from_list/to_list/remove/union/intersect/difference/subset; add in-place, algebra ops fresh
+    (non-mutation pinned); to_list sorted = deterministic; honest cost header (size is O(n log n)
+    via the sorted key walk — no portable cheaper path). Constructor is `empty()` not `set()` —
+    forced: `set` lowers to the reserved runtime symbol @ax_set (msvc.32 filed for the missing
+    front-end refusal). The lane also made the unenforced dict key law concrete (non-Str key:
+    native SIGSEGV vs interp ""-coerce — msvc.31, the bxnr census family). Review pass: module
+    read in full; wave-closing cross-module probe 2/2 (set difference → sort_by string comparator
+    → json emit → round-trip).
+- **W3 COMPLETE:** O(1) dict (msvc.21), std/time (msvc.22), std/rand (msvc.24), std/json
+  (msvc.25), sort_by + the string-ordering fix (msvc.26, closed artex-chea), std/set (msvc.27).
+  The std-rounding wave closed — every everyday-stdlib gap named in the W3 queue has a landed,
+  gated, both-tiers home; the wave's review passes seeded the next queue (msvc.28 seam-intrinsic
+  interp gap, msvc.29 clause-binder evidence, msvc.30 loop-helper float blindness, msvc.31 dict
+  key law, msvc.32 reserved-symbol refusal).
 - W4 (tooling): —
 - W5 (docs): —
