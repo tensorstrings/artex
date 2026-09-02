@@ -1038,22 +1038,34 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     }
     // sys_dlopen(cstr) -> raw shared-object handle (0 on failure). The ADR-0100 JIT floor:
     // dlopen/dlsym are extern libc symbols like open/read (linking, not source). RTLD_NOW = 2 so a
-    // bad object fails at load, not at first call.
+    // bad object fails at load, not at first call. The @ax_gc_loader_enter/exit bracket is the
+    // GC loader-window suppression (artex-bxnr.11, the ADR-0067 §5c-bonus carve-out): loader-
+    // internal allocations during the crossing forward untracked so the sweep cannot free live
+    // loader state. This ONE seam covers every route — rt.ax's ax_dlopen/ax_dlsym, eval.ax's
+    // interp shims, and direct user sys_dlopen all lower through here. The bracket is emitted
+    // UNCONDITIONALLY, so GC and non-GC builds still emit byte-identical IR (§5c's fixpoint-by-
+    // construction argument intact); rt.ll's enter/exit no-op when no GC state exists.
     else if f == "sys_dlopen" {
         let p = emit_ll(get(args, 0), buf, ctr, scope)
+        let lw = lltmp(ctr)  let u0 = push(buf, "${lw} = call i64 @ax_gc_loader_enter()")
         let pp = lltmp(ctr)  let u1 = push(buf, "${pp} = inttoptr i64 ${p} to i8*")
         let h = lltmp(ctr)   let u2 = push(buf, "${h} = call i8* @dlopen(i8* ${pp}, i32 2)")
-        let hi = lltmp(ctr)  let u3 = push(buf, "${hi} = ptrtoint i8* ${h} to i64")
+        let lx = lltmp(ctr)  let u3 = push(buf, "${lx} = call i64 @ax_gc_loader_exit()")
+        let hi = lltmp(ctr)  let u4 = push(buf, "${hi} = ptrtoint i8* ${h} to i64")
         hi
     }
-    // sys_dlsym(handle, cstr) -> raw fn address (0 if absent); call3 invokes it.
+    // sys_dlsym(handle, cstr) -> raw fn address (0 if absent); call3 invokes it. Same loader-
+    // window bracket as sys_dlopen above (dlsym walks the same loader structures and allocates
+    // through the same interposed malloc — the std_rand do_lookup_x crash site).
     else if f == "sys_dlsym" {
         let h = emit_ll(get(args, 0), buf, ctr, scope)
         let n = emit_ll(get(args, 1), buf, ctr, scope)
+        let lw = lltmp(ctr)  let u0 = push(buf, "${lw} = call i64 @ax_gc_loader_enter()")
         let hp = lltmp(ctr)  let u1 = push(buf, "${hp} = inttoptr i64 ${h} to i8*")
         let np = lltmp(ctr)  let u2 = push(buf, "${np} = inttoptr i64 ${n} to i8*")
         let a = lltmp(ctr)   let u3 = push(buf, "${a} = call i8* @dlsym(i8* ${hp}, i8* ${np})")
-        let ai = lltmp(ctr)  let u4 = push(buf, "${ai} = ptrtoint i8* ${a} to i64")
+        let lx = lltmp(ctr)  let u4 = push(buf, "${lx} = call i64 @ax_gc_loader_exit()")
+        let ai = lltmp(ctr)  let u5 = push(buf, "${ai} = ptrtoint i8* ${a} to i64")
         ai
     }
     // hashslot(p, cap) (artex-3z33 / puxf.4b): the open-addressing hash's start slot — a raw
@@ -4495,6 +4507,10 @@ fn ll_declares(buf: Dyn) -> i64 {
     push(buf, "declare void @free(i8*)")
     push(buf, "declare i64 @ax_dlopen(i64)")
     push(buf, "declare i64 @ax_dlsym(i64, i64)")
+    // the bxnr.11 loader-window bracket (rt.ll; weak-floor-free — defined in rt.ax, no-op
+    // without GC state) — the sys_dlopen/sys_dlsym lowering calls these around each crossing.
+    push(buf, "declare i64 @ax_gc_loader_enter()")
+    push(buf, "declare i64 @ax_gc_loader_exit()")
     // the systems-layer allocator (artex-ypp.3): raw malloc, used by the mem_alloc intrinsic so a
     // self-hosted runtime (rt.ax) can build heap cells. The irreducible libc floor (ADR-0050).
     push(buf, "declare i8* @malloc(i64)")
@@ -5078,7 +5094,9 @@ fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     push(buf, "}")
     // ── the three INTERPOSED symbols (§5c): every allocation in the process flows through here;
     // $AX_GC=0 degrades them to plain libc forwarding. Transcribed from gc.c exactly; the gc.ax
-    // logic (ax_gci_maybe/ax_gci_hdr_idx, same module, tagged ABI) inlines at -O2. ──
+    // logic (ax_gci_maybe/ax_gci_hdr_idx, same module, tagged ABI) inlines at -O2. One post-gc.c
+    // addition: the bxnr.11 loader-window consult in @malloc/@realloc (the ADR-0067 §5c-bonus
+    // carve-out — see the block comments below and rt.ax's ax_gc_loader_enter/exit). ──
     push(buf, "define i8* @malloc(i64 %n) {")
     push(buf, "%on = call i64 @ax_gc_on_i()")
     push(buf, "%off = icmp eq i64 %on, 0")
@@ -5086,7 +5104,25 @@ fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     push(buf, "plain:")
     push(buf, "%p0 = call i8* @__libc_calloc(i64 %n, i64 1)")
     push(buf, "ret i8* %p0")
+    // the loader-window consult (artex-bxnr.11): mid-crossing (GcState.loader_in@96 != 0) the
+    // allocation forwards UNTRACKED via plain: — no header, no track, no accrual (a mid-dlopen
+    // collect is never triggered from here). Loader-internal blocks are referenced only from
+    // loader-private heap structures the conservative machine-stack scan cannot see; tracking
+    // them means the sweep frees live loader state (do_lookup_x/_dl_fini SIGSEGVs). A null
+    // state falls through to the tracked path: in a GC-on process the state is created by the
+    // first tracked allocation, which provably precedes any crossing (the crossing's cstr
+    // argument is itself heap-built), so no window can open before the state exists.
     push(buf, "gc:")
+    push(buf, "%st = call i64 @ax_gcs()")
+    push(buf, "%stz = icmp eq i64 %st, 0")
+    push(buf, "br i1 %stz, label %track, label %lwchk")
+    push(buf, "lwchk:")
+    push(buf, "%lwa = add i64 %st, 96")
+    push(buf, "%lwp = inttoptr i64 %lwa to i64*")
+    push(buf, "%lw = load i64, i64* %lwp")
+    push(buf, "%inw = icmp ne i64 %lw, 0")
+    push(buf, "br i1 %inw, label %plain, label %track")
+    push(buf, "track:")
     push(buf, "%nt0 = shl i64 %n, 1")
     push(buf, "%nt = or i64 %nt0, 1")
     push(buf, "%m = call i64 @ax_gci_maybe(i64 %nt)")
@@ -5140,10 +5176,28 @@ fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     push(buf, "plain:")
     push(buf, "%q0 = call i8* @__libc_realloc(i8* %p, i64 %n)")
     push(buf, "ret i8* %q0")
+    // the loader-window consult (artex-bxnr.11): mid-crossing, ONLY the accrual/trigger is
+    // skipped (no collect fires inside dlopen/dlsym) — NOT a wholesale jump to plain:. A
+    // TRACKED %p must stay on the headered path below regardless of the window (its libc base
+    // is p-16; forwarding it verbatim to __libc_realloc would corrupt the heap); a suppressed
+    // or foreign %p already reaches plain: through the exact header validation (ax_gci_hdr_idx);
+    // a null %p routes through @malloc, which does its own window consult and suppresses.
     push(buf, "gc:")
     push(buf, "%nt0 = shl i64 %n, 1")
     push(buf, "%nt = or i64 %nt0, 1")
+    push(buf, "%st = call i64 @ax_gcs()")
+    push(buf, "%stz = icmp eq i64 %st, 0")
+    push(buf, "br i1 %stz, label %acc, label %lwchk")
+    push(buf, "lwchk:")
+    push(buf, "%lwa = add i64 %st, 96")
+    push(buf, "%lwp = inttoptr i64 %lwa to i64*")
+    push(buf, "%lw = load i64, i64* %lwp")
+    push(buf, "%inw = icmp ne i64 %lw, 0")
+    push(buf, "br i1 %inw, label %disp, label %acc")
+    push(buf, "acc:")
     push(buf, "%m = call i64 @ax_gci_maybe(i64 %nt)")
+    push(buf, "br label %disp")
+    push(buf, "disp:")
     push(buf, "%pz = icmp eq i8* %p, null")
     push(buf, "br i1 %pz, label %asmalloc, label %find")
     push(buf, "asmalloc:")

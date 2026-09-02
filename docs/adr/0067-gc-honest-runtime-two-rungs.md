@@ -118,3 +118,27 @@ platform-fragile half, quarantined to soak. (Natural pairing with `artex-0tb.10`
 Cross-references: ADR-0050 (§3 reversed here), ADR-0035 (tags → precise heap walk), ADR-0045
 (replay hazard → refcount rejection), ADR-0036 (honest floor; grows by `gc.c` transitionally),
 ADR-0062 (wasm shim behavior), ADR-0068 (substrate endgame — `gc.c` is a port obligation).
+
+---
+
+**Amendment (2026-09-02, artex-bxnr.11): the loader-window carve-out to §5c-bonus.**
+
+§5c-bonus commits interposition to whole-process capture ("no blind spots"). One class is now
+deliberately carved out: allocations made *inside a `dlopen`/`dlsym` crossing*. Loader-internal
+blocks (`link_map` et al.) are referenced only from loader-private heap structures the
+conservative machine-stack scan (§5d) never walks, so capturing them means the sweep frees live
+loader state — the observed `do_lookup_x`-inside-`dlsym`, `_dl_fini`-at-exit, and
+`dl-find_object` SIGSEGV/assertion crashes (the artex-ezm0 split). The fix is **loader-window
+suppression**: the emitted `sys_dlopen`/`sys_dlsym` lowering brackets every crossing with
+`ax_gc_loader_enter`/`ax_gc_loader_exit` (a nesting *counter* in GcState slot 96, rt.ax), and
+the interposed `malloc` forwards mid-window allocations untracked — they free cleanly through
+the interposed `free`'s exact foreign-pointer bypass (`ax_gci_hdr_idx`). The bracket is emitted
+unconditionally and no-ops without GC state, so GC and non-GC builds still emit identical IR —
+the §5c fixpoint-by-construction argument is intact (asserted by the gen3-under-AX_GC=1 gate).
+
+**Residual class:** any other libc-internal long-held allocation unreachable from the Artex
+stack shares the exposure (stdio `FILE*`, nss, …); every observed crash to date is loader-path.
+If new crashes surface in another libc-held path, *widen the window inventory* (bracket that
+crossing the same way) — do not re-litigate the seam choice (rejected alternatives are argued
+in artex-bxnr.11: registration-time origin filtering perturbs emitted IR; sweep-time origin
+bits fight the header protocol; removing interposition breaks the §5c crux).
