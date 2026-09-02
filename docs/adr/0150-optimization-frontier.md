@@ -82,7 +82,31 @@ unchanged-unit re-check with no hash skip.
   interp-run rejects it — same class as `std::net`/`std::wire`); the concat-chain reference is
   byte-identical across both tiers, so the canonical output agrees. Suite unit
   `compiler/selfhost/tests/sb_tests.ax` (6 tests, native via `ax test`, green).
-- J(a) (JIT loop admission): —
+- J(a) (JIT loop admission): **landed** (bead artex-hsa6.1) — the slice was MORE than the name gate,
+  as the critic priced: (1) `js_call_ok`/`jit_cand_go` exempt `$loop$` names; (2) helper rows are
+  ptypes-"Dyn"/ret-"" (never jt_row_ok-admissible), so a dedicated INT-ONLY gate classifies the body
+  (no Str literal, no string builtin, callees int-returning — the statically-unknown return is then
+  int by construction; an "f64" ptype refuses: the mk35 unboxed-double ABI would MISMATCH call6's
+  i64 shape, not just misoptimize); (3) the m≥2 carrier exit (`push(push(list(),s0)..)`) is
+  recognized, its slot count rides `$jit:lm`, and the returned rt list cell marshals back as
+  `AVList(AVInt..)` via the jd_dyn type-erasure — multi-carry loops (the dominant while shape:
+  accumulator + cursor) tier up, not just scalars; (4) **the warmup finding**: a loop's iterations
+  run inside eval_tce's self-tail frame and never re-enter dispatch — the entry-call count stops at
+  1 forever, so `$loop$` helpers warm at their FIRST entry and dispatch re-enters after install
+  (without that the triggering 1M-iteration call would run interpreted and the cold win is lost);
+  (5) **`-O2` on the JIT clang line is load-bearing** — the emitter has no musttail; self-tail-call
+  elimination was clang -O2's all along (AOT links -O2), and at -O0 a 1M-iteration helper SIGSEGVs
+  the stack — latent since wk0.11, unexposed because fib is depth-30 tree recursion; loops were the
+  first deep-tail shape through jit.ax. Honest refusals hold: Str-state, float ("f64"), and
+  break/continue (ATry/@op) loops classify OUT and interpret to the same answer — and a refused
+  program never even shells clang (install only fires on an admitted entry). Pins (this box):
+  loop 1M 13.81s interp → **0.103s cold** (target was ~0.2s), 10M >120s → 0.103s (answer
+  AOT-verified), 100M warm 0.303s vs native 0.267s = **1.13×** (pin was ~2×); differential battery
+  (while/for/nested/str/float/bc) all tree-walk-identical; jit_tier_tests 9/9 (4 new: carrier,
+  scalar-for, Str refusal, bc refusal). Tower caveat: a carrier result joins the documented
+  Str-RESULT eval_io limitation (int returns tower-marshal; carriers die loudly there — the
+  compiled tier is the real tier). Follow-ups filed on the bead: nested outer helpers stay interp
+  (the `get` rebinds of an inner m≥2 carrier); arity>6 helpers stay interp (call6's register shape).
 - S(b) (the doctrine note): **published** — the `AX_GC=1 ax build` string-workload guidance
   (build-time link; mechanism = cache residency + bump-alloc, not asymptotics; still O(n²) for
   naive concat; the builder is the O(n) answer) in `docs/style-guide.md` ("Building strings").

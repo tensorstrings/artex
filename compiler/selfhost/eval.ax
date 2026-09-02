@@ -1026,16 +1026,21 @@ fn eval_io(f: Str, argv: Dyn) -> AV {
 // Opt-in (AX_JIT=1, or run_program_jit): the interpreter profiles user-fn calls; when any fn
 // crosses the warmup threshold it JIT-compiles the WHOLE unit once (the coarse tier — jit.ax's
 // content-addressed cache makes repeats free) and installs the native address of every fn that
-// classifies SCALAR (pure int arithmetic/control/calls-within-the-set) with arity ≤ 3 (call3's
-// shape). Later calls to installed fns run native — including their internal recursion, which
-// never re-enters the interpreter. Ints-only marshaling (as_i/AVInt is exact); a call whose args
-// aren't all ints falls back to interpretation. Monotone: no deopt, installs never retract.
+// classifies SCALAR (pure int/Str arithmetic/control/calls-within-the-set) with arity ≤ 6 (call6's
+// register shape, wk0.12). Later calls to installed fns run native — including their internal
+// recursion, which never re-enters the interpreter. Marshaling is exact for ints (as_i/AVInt) and
+// Str cells (the shared value model); a call whose args don't fit falls back to interpretation.
+// Monotone: no deopt, installs never retract. Since J(a) (ADR-0150, artex-hsa6.1) hot LOOPS tier
+// up too: an INT-ONLY `$loop$` helper admits (the jsl_* gate below), warms at its FIRST entry
+// (its iterations live in eval_tce and never re-enter dispatch), and its m≥2 carrier return
+// marshals back as AVList(AVInt..).
 
 // the SCALAR classifier: pure arithmetic/comparison/control over bound names, plus calls to
 // plain unit fns (validated against the candidate set by the prune pass below). Anything that
 // touches data shapes, effects, closures, or unbound names is out.
 fn js_call_ok(f: Str, ft: Dyn) -> Bool {
-    has(ft, f) && has(ft, concat("@op:", f)) == 0 && substr(f, 0, 1) != "$" && substr(f, 0, 1) != "@"
+    has(ft, f) && has(ft, concat("@op:", f)) == 0
+    && (substr(f, 0, 1) != "$" || jsl_is_loopn(f)) && substr(f, 0, 1) != "@"
 }
 // pure string/int builtins a JIT'd body may use (wk0.12 widening): no allocation escapes the
 // shared value model, both tiers agree on semantics. Anything list/map-shaped stays out — the
@@ -1091,10 +1096,110 @@ fn jt_ptypes_ok(pts: Dyn, i: i64) -> Bool {
     if i < len(pts) { if jt_ok_ty(get(pts, i)) { jt_ptypes_ok(pts, i + 1) } else { false } } else { true }
 }
 fn jt_row_ok(row: Dyn) -> Bool { jt_ptypes_ok(get(row, 4), 0) && jt_ok_ty(get(row, 5)) }
+
+// ─── $loop$ helper admission (ADR-0150 J(a), artex-hsa6.1): INT-ONLY loop tier-up ────────────────
+// A hoisted `$loop$fn$k` helper is the shape every hot `while`/`for` becomes, but its row carries
+// ptypes "Dyn"/"f64" and ret "" (parse.ax hz_ptypes/rec) — jt_row_ok can never admit it. This gate
+// admits the INT-ONLY subset: every ptype "Dyn" (an "f64" row is the mk35 unboxed-double ABI —
+// call6's i64 shape would MISMATCH it, so float loops stay interp; the JIT float row is a separate
+// filed rung), and a body whose every value is an int by construction (no Str literal, no string
+// builtin, callees int-returning), so the statically-unknown return unwraps soundly. The body is
+// AIf(cond, then, exit) by hoist construction; the exit is ANum/AVar (int, m ≤ 1) or the
+// push(push(list(), s0)..) carrier (m ≥ 2 state slots, each int-only) — the carrier's slot count
+// rides "$jit:lm" so dispatch wraps the returned cell as AVList(AVInt..) instead of AVInt.
+fn jsl_is_loopn(f: Str) -> Bool { substr(f, 0, 6) == "$loop$" }
+fn jsl_ptys_ok(pts: Dyn, i: i64) -> Bool {
+    if i < len(pts) { if get(pts, i) == "Dyn" { jsl_ptys_ok(pts, i + 1) } else { false } } else { true }
+}
+// the no-Str syntax scan (run alongside js_expr, which owns bound/callee-set discipline): rejects
+// Str literals and every js_pure_builtin (the string row — even the int-returning consumers, whose
+// Str inputs cannot exist in an int-only body and whose native/interp behavior on an int diverges);
+// a callee must be a $loop$ helper (int-or-carrier ret; a carrier consumer needs `get`, rejected
+// here AND by js_expr, so a carrier value can never flow) or a declared-int-ret unit fn.
+fn jsl_nostr_list(args: Dyn, ft: Dyn, i: i64) -> Bool {
+    if i < len(args) { if jsl_nostr(get(args, i), ft) { jsl_nostr_list(args, ft, i + 1) } else { false } } else { true }
+}
+fn jsl_nostr2(a: AE, b: AE, ft: Dyn) -> Bool { if jsl_nostr(a, ft) { jsl_nostr(b, ft) } else { false } }
+fn jsl_nostr(e: AE, ft: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AVar(x, sp) => true,
+        AStr(s, sp) => false,
+        AAdd(a, b) => jsl_nostr2(a, b, ft),
+        ASub(a, b) => jsl_nostr2(a, b, ft),
+        AMul(a, b) => jsl_nostr2(a, b, ft),
+        ADiv(a, b) => jsl_nostr2(a, b, ft),
+        AMod(a, b) => jsl_nostr2(a, b, ft),
+        ALt(a, b) => jsl_nostr2(a, b, ft),
+        AGt(a, b) => jsl_nostr2(a, b, ft),
+        ALe(a, b) => jsl_nostr2(a, b, ft),
+        AGe(a, b) => jsl_nostr2(a, b, ft),
+        AEq(a, b) => jsl_nostr2(a, b, ft),
+        ANe(a, b) => jsl_nostr2(a, b, ft),
+        AAnd(a, b) => jsl_nostr2(a, b, ft),
+        AOr(a, b) => jsl_nostr2(a, b, ft),
+        ALet(x, v, b) => jsl_nostr2(v, b, ft),
+        AIf(c, t, e2) => if jsl_nostr(c, ft) { jsl_nostr2(t, e2, ft) } else { false },
+        ACall(f2, args, sp) =>
+            if js_pure_builtin(f2) { false }
+            else if jsl_is_loopn(f2) { jsl_nostr_list(args, ft, 0) }
+            else if has(ft, f2) && jt_int_ty(get(get(ft, f2), 5)) { jsl_nostr_list(args, ft, 0) }
+            else { false },
+        ACtor(t, a, sp) => false,
+        AMatch(s, arms) => false,
+        AField(b, fl) => false,
+        AWith(h, b) => false,
+        ALam(p, pty, b) => false,
+        ATry(b, m, h) => false,
+        AWithCap(c, h, b) => false,
+        APerform(cx, o, ar) => false,
+    }
+}
+// the carrier exit probe: push(push(list(), e0).., ek) with int-only slots -> slot count; else -1.
+fn jsl_carrier_m(e: AE, ft: Dyn, bound: Dyn, calls: Dyn) -> i64 {
+    match e {
+        ACall(f, args, sp) =>
+            if f == "list" && len(args) == 0 { 0 }
+            else if f == "push" && len(args) == 2 {
+                if js_expr(get(args, 1), ft, bound, calls) && jsl_nostr(get(args, 1), ft) {
+                    let m = jsl_carrier_m(get(args, 0), ft, bound, calls)
+                    if m < 0 { 0 - 1 } else { m + 1 }
+                } else { 0 - 1 }
+            } else { 0 - 1 },
+        _ => 0 - 1,
+    }
+}
+// classify a helper body: -1 reject; 0 int return; m >= 2 the carrier slot count.
+fn jsl_body_m(e: AE, ft: Dyn, bound: Dyn, calls: Dyn) -> i64 {
+    match e {
+        AIf(c, t, x) =>
+            if js2(c, t, ft, bound, calls) == false { 0 - 1 }
+            else if jsl_nostr2(c, t, ft) == false { 0 - 1 }
+            else {
+                let m = jsl_carrier_m(x, ft, bound, calls)
+                if m > 1 { m }
+                else if js_expr(x, ft, bound, calls) {
+                    if jsl_nostr(x, ft) { 0 } else { 0 - 1 }
+                } else { 0 - 1 }
+            },
+        _ => 0 - 1,
+    }
+}
+
 fn jit_cand_go(ft: Dyn, ks: Dyn, i: i64, cands: Dyn) -> Dyn {
     if i < len(ks) {
         let k = get(ks, i)
-        if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { jit_cand_go(ft, ks, i + 1, cands) }
+        if jsl_is_loopn(k) && has(ft, "$jit:lm") {
+            // the J(a) arm: an INT-ONLY $loop$ helper admits; its return shape rides "$jit:lm".
+            let row = get(ft, k)
+            let bound = dict()
+            rs_names(get(row, 0), 0, bound)
+            let calls = dict()
+            let m = if jsl_ptys_ok(get(row, 4), 0) { jsl_body_m(get(row, 1), ft, bound, calls) } else { 0 - 1 }
+            let u = if m < 0 { cands } else { let u2 = insert(get(ft, "$jit:lm"), k, m)  insert(cands, k, calls) }
+            jit_cand_go(ft, ks, i + 1, cands)
+        }
+        else if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { jit_cand_go(ft, ks, i + 1, cands) }
         else {
             let row = get(ft, k)
             let bound = dict()
@@ -1128,6 +1233,7 @@ fn jit_seed(src: Str, ft: Dyn) -> i64 {
     insert(ft, "$jit:src", src)
     insert(ft, "$jit:cnt", dict())
     insert(ft, "$jit:addr", dict())
+    insert(ft, "$jit:lm", dict())   // $loop$ return shapes (J(a)): name -> 0 (int) | m >= 2 (carrier slots)
     0
 }
 fn jit_env_on() -> Bool { getenv("AX_JIT") == "1" }
@@ -1157,7 +1263,9 @@ fn jit_install(ft: Dyn) -> i64 {
 // the callee reads only its own arity); otherwise interpret, counting toward the one-shot install.
 fn jd_type_ok(v: AV, ty: Str) -> Bool {
     match v {
-        AVInt(n) => jt_int_ty(ty),
+        // a "Dyn" ptype occurs only on an admitted $loop$ helper (jt_row_ok bars it elsewhere):
+        // the INT-ONLY entry gate — a non-int arg falls back to interpretation (J(a)).
+        AVInt(n) => jt_int_ty(ty) || ty == "Dyn",
         AVStr(s) => ty == "Str",
         AVList(l) => false,
         AVMap(m) => false,
@@ -1182,19 +1290,39 @@ fn jd_arg(argv: Dyn, pts: Dyn, i: i64) -> Dyn {
 fn jd_wrap_s(r: Dyn) -> AV { AVStr(r) }
 fn jd_wrap_i(r: Dyn) -> AV { AVInt(r) }
 fn jd_wrap(r: Dyn, rt: Str) -> AV { if rt == "Str" { jd_wrap_s(r) } else { jd_wrap_i(r) } }
+// a $loop$ carrier return (J(a)): the native helper returned a real rt list cell of m tagged ints
+// (the shared value model — reading it back through Dyn is jd_dyn's type-erasure, the same trick
+// the Str cell rides); the interp-side join expects AVList(AVInt..) to `get` its rebinds from.
+fn jd_wc_go(l: Dyn, i: i64, m: i64, out: Dyn) -> Dyn {
+    if i < m { jd_wc_go(l, i + 1, m, push(out, AVInt(get(l, i)))) } else { out }
+}
+fn jd_wrap_c(r: Dyn, m: i64) -> AV { AVList(jd_wc_go(r, 0, m, list())) }
 fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     let addrs = get(ftable, "$jit:addr")
     if has(addrs, f) {
         let row = get(ftable, f)
         let pts = get(row, 4)
         if jd_args_ok(argv, pts, 0) {
-            jd_wrap(call6(get(addrs, f), jd_arg(argv, pts, 0), jd_arg(argv, pts, 1), jd_arg(argv, pts, 2), jd_arg(argv, pts, 3), jd_arg(argv, pts, 4), jd_arg(argv, pts, 5)), get(row, 5))
+            let r = call6(get(addrs, f), jd_arg(argv, pts, 0), jd_arg(argv, pts, 1), jd_arg(argv, pts, 2), jd_arg(argv, pts, 3), jd_arg(argv, pts, 4), jd_arg(argv, pts, 5))
+            let lm = get(ftable, "$jit:lm")
+            if has(lm, f) { if get(lm, f) > 1 { jd_wrap_c(r, get(lm, f)) } else { jd_wrap_i(r) } }
+            else { jd_wrap(r, get(row, 5)) }
         }
         else { eval_user(f, argv, env, ftable, sp) }
     } else {
         let c = if has(ftable, "$jit:done") { 0 } else { jd_bump(ftable, f) }
-        let ins = if c == jit_warmup() { jit_install(ftable) } else { 0 }
-        eval_user(f, argv, env, ftable, sp)
+        // a $loop$ helper warms at its FIRST entry: the loop's heat is its iterations, which run
+        // inside eval_tce's self-tail frame and never re-enter this dispatch — the entry-call count
+        // stops at 1 forever, so an 8-call warmup would never fire for a once-entered hot loop (J(a)).
+        let w = if jsl_is_loopn(f) { 1 } else { jit_warmup() }
+        if c == w {
+            // install, then RE-DISPATCH this same call: without it the triggering call runs its
+            // whole (possibly 1M-iteration) body interpreted and the cold-run win is lost. Safe:
+            // "$jit:done" is set, so the re-entry either runs native or falls to eval_user (c = 0).
+            let ins = jit_install(ftable)
+            jit_dispatch(f, argv, env, ftable, sp)
+        }
+        else { eval_user(f, argv, env, ftable, sp) }
     }
 }
 
