@@ -306,7 +306,17 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     early-byte-only diffs ×3000, present empty-string key, 10k hot-key overwrites) 7/7 native; dict
     unit 15/15 on the interp tier. Surfaced + fixed a pre-existing interp/native divergence (map-miss
     get leaked raw 0 into AV position, now boxes AVInt(0)); the AVList OOB latent twin is msvc.23.
-    Both seeds re-blessed. Remaining: time (msvc.22, charter pinned) → rand → json user-facing →
-    sort_by → set.
+    Both seeds re-blessed. **std/time landed** (artex-msvc.22, `66fbf9e`) — `now_ns`/`mono_ns` +
+    ms derivatives over the net/proc dlsym seam (clock_gettime, mem_alloc(16) timespec, transient
+    scratch freed), i64-nanos fixnums (overflow horizon ~2116, documented), effect-free ambient IO
+    per ADR-0011 with the wall-clock-effect fork deferred to artex-0vlh; die-named 79/80 on seam
+    breakage (dlsym-unchecked matches proc.ax:78). No selfhost file touched — no re-bless; fixpoint
+    sanity + suite green. Review pass: values cross-checked against `date +%s%N` (32ms across
+    launches), interp-tier probe (gr[*]-forced) surfaced the seam-wide intrinsic gap — the
+    interpreter lacks load64/mem_free, so seam modules yield printed-error+0 there (msvc.28 filed;
+    proc.ax:25's "native by construction" law now restated in time.ax's header). Remaining: rand
+    (msvc.24, pinned — seeded() is the tree's first entropy source, owner-flagged) → json (msvc.25,
+    pinned — reimplement over the compiler-side reference parser) → sort_by (msvc.26, pinned —
+    fixes artex-chea string `<` in-slice) → set (msvc.27, pinned — pure dict-as-set veneer).
 - W4 (tooling): —
 - W5 (docs): —
