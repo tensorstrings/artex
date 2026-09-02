@@ -314,9 +314,18 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     sanity + suite green. Review pass: values cross-checked against `date +%s%N` (32ms across
     launches), interp-tier probe (gr[*]-forced) surfaced the seam-wide intrinsic gap — the
     interpreter lacks load64/mem_free, so seam modules yield printed-error+0 there (msvc.28 filed;
-    proc.ax:25's "native by construction" law now restated in time.ax's header). Remaining: rand
-    (msvc.24, pinned — seeded() is the tree's first entropy source, owner-flagged) → json (msvc.25,
-    pinned — reimplement over the compiler-side reference parser) → sort_by (msvc.26, pinned —
-    fixes artex-chea string `<` in-slice) → set (msvc.27, pinned — pure dict-as-set veneer).
+    proc.ax:25's "native by construction" law now restated in time.ax's header). **std/rand
+    landed** (artex-msvc.24, `d4db172`) — L'Ecuyer combined MLCG (CACM 1988; period ~2.3e18,
+    all products < 2^47 inside the 63-bit wrap fence, mul/add/mod only — no bitwise ops exist),
+    dict-cell generator state (the quantum.ax idiom), new/next/range/float01/seeded; range
+    rejection-samples (no modulo bias) and refuses named (81/82); golden sequences pin cross-tier
+    determinism (a dedicated gr[*]-forced interp twin unit re-pins them on the dynamic tier).
+    `seeded()` is the tree's FIRST entropy source — the doctrine trail (eps.ax's no-wall-clock-
+    entropy law governs compiler-internal samplers only; explicit user opt-in; new(seed) primary)
+    is recorded in the module header. Review pass: goldens independently recomputed from the
+    published algorithm (exact match incl. buckets), empty-range refusal probed end-to-end
+    (exit 81, named). Remaining: json (msvc.25, pinned — reimplement over the compiler-side
+    reference parser) → sort_by (msvc.26, pinned — fixes artex-chea string `<` in-slice) → set
+    (msvc.27, pinned — pure dict-as-set veneer).
 - W4 (tooling): —
 - W5 (docs): —
