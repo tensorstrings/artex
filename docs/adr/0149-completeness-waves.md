@@ -130,6 +130,41 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     are a distinct `@vd`/hoist path, not the let path); the PRE-EXISTING `let x = }` /
     `let x: T = }` empty-initializer-before-`}` over-read (the W0 crash family — the untyped form
     crashes identically), left unpinned in the corpus until fixed.
+- W1b (REAL TUPLES) — LANDED (artex-msvc.2; the brief docs/design/tuples-w1-options.md SIGNED section +
+  its critique F1-F10). First-class fixed-arity products: type `(i64, Str)`, literal `(a, b)` (arity >= 2,
+  `(e)` grouping, trailing comma OK, unit `()` deferred), positional access `t.0` (nested `t.0.1` DIRECT
+  via a lexer fix), `let (a, b) =` destructuring + `match` arms, structural `==` (inherited), and a
+  `(a, b)` renderer. **The desugar (the fold's binding fix):** literal → `ACtor("$tuple$N", ..)`, pattern
+  → `PCtor("$tuple$N", ..)` at PARSE time — NO new AE/APat node, so the runtime is free (GC/`==`/`match`/
+  ctor emit all inherited from the tag-4 cell) and both JIT classifiers stay untouched. `$` is unwritable
+  in source (F8 — forgery closed at the lexer).
+  - *Ty layer.* A dedicated `TyTuple(Dyn)` variant (the first structural, headless product) — the honest
+    display `(Int, Str)` via ty_name, canonical `(i64,Str)` round-trip via ty_render. The 34 checker-flagged
+    `TyErr =>` arms + the ~41 `_ =>` wildcard hand-audit (F3): the explicit-arm sites got a `TyTuple` arm
+    (compat/unify pointwise, tc_field positional, pctor/bind/exhaustive/carrier_key/is_carrier/…); the
+    wildcard sites are correct-by-construction (a tuple is a compound, never int/str/float — `_ => false/TyErr`).
+  - *Access (F1, owner override).* The LEXER was fixed: a digit run immediately after a single field-access
+    `.` never merges a following `.digit` into a float, so `t.0.1` lexes as five tokens. Float literals in
+    every other position lex EXACTLY as before (regression pins: `let x: f64 = 0.1`, `f(1.5)`, `0.1 + t.0`,
+    nested `t.0.1`). The interp `do_field` got a real numeric path (F7 — it read index 0 for every index);
+    native `ll_field` was already positional. Typed-path OOB `.N` refuses NAMED at check; the Dyn-path
+    silent-0 is filed (artex-msvc.6), not solved.
+  - *The `(`-disambiguation (F5).* `( .. )` followed by `->` is a FUNCTION type, else a tuple — applied at
+    EVERY type-reader entry: param (`"fn"`), return + alias + generic-arg (type_name_at, which returned
+    garbage `ct:(`→TyAny before), and let-annotation (let_ty_end). `type F = (i64) -> i64` still means fn;
+    the whole `lib/std/list.ax` HOF surface (map/fold/filter, two-arg fn params) still checks — the canary.
+  - *Death (both tiers).* A STATIC non-tuple / wrong-arity destructure is a CHECK error (the tuple pattern
+    is unsound on the scrutinee type); a gradual Dyn RHS that isn't a matching-arity tuple dies NAMED at
+    runtime (`@tupfail` → `ax_cap_dead`/`$abort`, no garbage bind). Equality inherits the ADR-0151 DISPATCH
+    LAW: a tuple with an eq-overriding COMPONENT dies named through Dyn (F4, pinned).
+  - *std.* `enumerate` added — the first std producer of real tuples (`(i, x)` pairs). `zip` PREDATES
+    tuples and stays `[x, y]`-list-shaped (its pin + consumers unchanged); the tuple upgrade is filed
+    (artex-msvc.7).
+  - *Tests/pins.* `tuple_tests.ax` (14 units, native + interp-agreement via run_program): construction/
+    access/nested/destructure/match/equality/render, the typed OOB refusal, annotation+alias composition,
+    the fn/tuple disambiguation (std HOF canary), the component-override + Dyn wrong-shape deaths, the
+    float-lexing regression pins. Fuzz corpus +20 tuple shapes (182 inputs, ZERO front-end crashes).
+    Fixpoint byte-for-byte; both seeds re-blessed (rt.ll — the renderer arm).
 - W2 (idioms): —
 - W3 (std): —
 - W4 (tooling): —

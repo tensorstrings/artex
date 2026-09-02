@@ -140,8 +140,26 @@ fn parse_block(toks: Dyn, i: i64, n: i64) -> AP {
 fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
     let t = get(toks, i)
     if t == "id:let" {
+        // `let (a, b) = e` — TUPLE DESTRUCTURING (ADR-0149 W1b). Desugars to a match on `e` with the
+        // tuple pattern binding the continuation as its arm body, plus a catch-all that dies NAMED on
+        // a non-tuple / wrong-arity RHS (@tupfail, both tiers) — never a garbage bind. Reuses PCtor /
+        // AMatch, so the loop-hoist and both JIT gates see only existing node kinds.
+        if get(toks, i + 1) == "punct:(" {
+            match parse_tup_pat(toks, i + 2, n, list()) {
+                PQ(pat, j) =>
+                if j < n && get(toks, j) == "punct:=" && !(j + 1 < n && get(toks, j + 1) == "punct:=") {
+                    match parse_expr(toks, j + 1, n) {
+                        AR(rhs, k) => match parse_stmts(toks, k, n) {
+                            AR(rest, m) => AR(AMatch(rhs, push(push(list(), Arm(pat, list(), rest)), Arm(PWild, list(), ACall("@tupfail", list(), i)))), m)
+                        }
+                    }
+                } else {
+                    parse_stmt_rest(toks, if j < n { j } else { i + 2 }, n, concat("$destr$", int_to_str(i)), ACall("@perr:${int_to_str(if j < n { j } else { i })}:a `let (a, b) = ..` destructuring needs `= <tuple>` (ADR-0149)", list(), i))
+                }
+            }
+        }
         // `let NAME := e` is a positioned error with a fix-it (ADR-0116): `let` binds once.
-        if i + 3 < n && get(toks, i + 2) == "punct::" && get(toks, i + 3) == "punct:=" {
+        else if i + 3 < n && get(toks, i + 2) == "punct::" && get(toks, i + 3) == "punct:=" {
             match parse_expr(toks, i + 4, n) {
                 AR(val, j) => parse_stmt_rest(toks, j, n, name_of(get(toks, i + 1)), ACall("@perr:${int_to_str(i + 2)}:`let` binds once with `=` — write `let ${name_of(get(toks, i + 1))} = ...`, or `var ${name_of(get(toks, i + 1))} := ...` for a rebindable", list(), i + 2))
             }
@@ -782,7 +800,14 @@ fn parse_postfix_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
             match parse_arglist(toks, i + 3, n, list()) {
                 ET(args, j) => parse_postfix_tail(toks, j, n, APerform(e, name_of(get(toks, i + 1)), args))
             }
-        } else { parse_postfix_tail(toks, i + 2, n, AField(e, name_of(get(toks, i + 1)))) }
+        } else {
+            // POSITIONAL tuple access `t.0` (ADR-0149 W1b): an int token after `.` names field N as
+            // its DECIMAL string ("0", not name_of's mangled ":0"), which native ll_field reads via
+            // str_to_int and the interp's do_field reads as a numeric index. Nested `t.0.1` works
+            // because the lexer no longer merges `0.1` into a float after a field-access dot (F1).
+            let fld = if is_int_tok(get(toks, i + 1)) { int_to_str(int_value(get(toks, i + 1))) } else { name_of(get(toks, i + 1)) }
+            parse_postfix_tail(toks, i + 2, n, AField(e, fld))
+        }
     } else { AR(e, i) }
 }
 
@@ -800,6 +825,29 @@ fn parse_arr(toks: Dyn, i: i64, n: i64, acc: AE) -> AP {
     if i >= n { AR(acc, i) }                        // EOF guard (artex-pve6): don't loop past the end
     else if get(toks, i) == "punct:]" { AR(acc, i + 1) }
     else { match parse_expr(toks, i, n) { AR(e, j) => parse_arr(toks, skip_comma(toks, j, n), n, ACall("push", push(push(list(), acc), e), i)) } }
+}
+
+// a TUPLE literal's remaining elements (ADR-0149 W1b): `i` is just past a comma, `acc` holds the
+// elements collected so far (>= 1), `sp` is the opening `(`'s token index. Collect until `)`,
+// tolerating a trailing comma; refuse a 1-tuple (arity < 2) — `(e)` is grouping, `(e,)` is not a
+// thing. Desugars to `ACtor("$tuple$N", elems)`. A missing `)` plants a positioned @perr sentinel.
+fn tup_lit(acc: Dyn, sp: i64, j: i64) -> AP {
+    if len(acc) < 2 { AR(ACall("@perr:${int_to_str(sp)}:a tuple needs at least two elements — `(e)` is grouping, not a 1-tuple (ADR-0149)", list(), sp), j) }
+    else { AR(ACtor(concat("$tuple$", int_to_str(len(acc))), acc, sp), j) }
+}
+fn parse_tuple(toks: Dyn, i: i64, n: i64, acc: Dyn, sp: i64) -> AP {
+    if i >= n { AR(ACall("@perr:${int_to_str(i)}:unclosed tuple literal — expected `)`", list(), sp), i) }
+    else if get(toks, i) == "punct:)" { tup_lit(acc, sp, i + 1) }   // trailing comma `(a, b,)`
+    else {
+        match parse_expr(toks, i, n) {
+            AR(e, j) => {
+                let acc2 = push(acc, e)
+                if j < n && get(toks, j) == "punct:," { parse_tuple(toks, j + 1, n, acc2, sp) }
+                else if j < n && get(toks, j) == "punct:)" { tup_lit(acc2, sp, j + 1) }
+                else { AR(ACall("@perr:${int_to_str(if j < n { j } else { i })}:expected `,` or `)` in tuple literal", list(), sp), if j < n { j + 1 } else { j }) }
+            }
+        }
+    }
 }
 
 fn parse_factor(toks: Dyn, i: i64, n: i64) -> AP {
@@ -855,7 +903,15 @@ fn parse_factor(toks: Dyn, i: i64, n: i64) -> AP {
                 }
             }
             else if t == "punct:(" {
-                match parse_expr(toks, i + 1, n) { AR(e, j) => AR(e, j + 1) }   // '(' expr ')'
+                // `(e)` is GROUPING; `(a, b, ..)` is a TUPLE LITERAL (ADR-0149 W1b), desugared at
+                // parse time to `ACtor("$tuple$N", [a, b, ..])` — a reserved tag-4 ctor cell, so it
+                // rides the existing ctor/GC/structural-==/match/render machinery with NO new AE node.
+                // Arity >= 2 (a 1-tuple is refused; `(e)` stays grouping); trailing comma allowed.
+                match parse_expr(toks, i + 1, n) {
+                    AR(e0, j) =>
+                    if j < n && get(toks, j) == "punct:," { parse_tuple(toks, j + 1, n, push(list(), e0), i) }
+                    else { AR(e0, j + 1) }
+                }
             } else {
                 // a qualified name `mod::name` resolves to its final segment (the unit is one
                 // flat namespace); qual_end skips the `mod::` prefix.
@@ -1168,6 +1224,10 @@ fn parse_pat_or(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
 fn parse_pat_primary(toks: Dyn, i: i64, n: i64) -> Pq {
     let t = get(toks, i)
     if is_int_tok(t) { PQ(PInt(int_value(t)), i + 1) }   // an int-literal pattern (refutable)
+    // a TUPLE pattern `(a, b)` (ADR-0149 W1b): reuse PCtor with the reserved `$tuple$N` tag, so
+    // match_data / ll_match bind positionally with NO new APat node. A single `(p)` is GROUPING
+    // (returns the inner pattern), matching the expression rule; arity >= 2 for a real tuple.
+    else if t == "punct:(" { parse_tup_pat(toks, i + 1, n, list()) }
     else {
         let nm = name_of(t)
         if nm == "_" { PQ(PWild, i + 1) }
@@ -1176,6 +1236,17 @@ fn parse_pat_primary(toks: Dyn, i: i64, n: i64) -> Pq {
             else { PQ(PCtor(nm, list()), i + 1) }
         } else { PQ(PVar(nm), i + 1) }
     }
+}
+
+// a TUPLE pattern's sub-patterns (ADR-0149 W1b): `i` is just past the opening `(`. Collect
+// comma-separated patterns to `)`, tolerating a trailing comma. A single sub is GROUPING (returns
+// it bare); two-or-more become `PCtor("$tuple$N", subs)`.
+fn parse_tup_pat(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
+    if i >= n { PQ(PCtor(concat("$tuple$", int_to_str(len(acc))), acc), i) }
+    else if get(toks, i) == "punct:)" {
+        if len(acc) == 1 { PQ(get(acc, 0), i + 1) } else { PQ(PCtor(concat("$tuple$", int_to_str(len(acc))), acc), i + 1) }
+    }
+    else { match parse_pat(toks, i, n) { PQ(p, j) => parse_tup_pat(toks, skip_comma(toks, j, n), n, push(acc, p)) } }
 }
 
 fn parse_subpats(tag: Str, toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
@@ -4791,7 +4862,41 @@ fn parse_params(toks: Dyn, i: i64, n: i64, names: Dyn, refs: Dyn, ptypes: Dyn, p
 // or after the grade keyword if one is present; "Dyn" when the param is unannotated.
 fn param_type_at(toks: Dyn, i: i64, n: i64) -> Str {
     let h = param_type_head(toks, i, n)
-    if h < 0 { "Dyn" } else if get(toks, h) == "punct:(" { "fn" } else { type_name_at(toks, h, n) }
+    if h < 0 { "Dyn" }
+    // a `( .. )`-leading type is a FUNCTION type iff a `->` follows the matching `)` (the pervasive
+    // stdlib HOF params `(Dyn) -> Dyn`); otherwise it is a TUPLE type `(i64, Str)` (ADR-0149 W1b).
+    else if get(toks, h) == "punct:(" { if paren_is_fn(toks, h, n) { "fn" } else { tuple_name_at(toks, h, n) } }
+    else { type_name_at(toks, h, n) }
+}
+// `( .. )` at head `h` followed by `->` is a function type, not a tuple. tn_end finds the index
+// past the matching `)`. THE disambiguation rule, applied at every type-reader entry (ADR-0149 W1b F5).
+fn paren_is_fn(toks: Dyn, h: i64, n: i64) -> Bool {
+    let e = tn_end(toks, h, n, 0)
+    e + 1 < n && get(toks, e) == "punct:-" && get(toks, e + 1) == "punct:>"
+}
+// the canonical TEXT of a tuple type `( T0 , T1 , .. )` -> "(t0,t1,..)": each element rendered
+// recursively via type_name_at, comma-joined, wrapped in parens. ty_of_name decodes the leading
+// `(` into TyTuple; ty_render/ty_name print the honest `(i64, Str)`. A trailing comma is tolerated.
+fn tuple_name_at(toks: Dyn, h: i64, n: i64) -> Str { concat("(", concat(tup_type_args(toks, h + 1, n, ""), ")")) }
+fn tup_type_args(toks: Dyn, i: i64, n: i64, acc: Str) -> Str {
+    if i >= n || get(toks, i) == "punct:)" { acc }
+    else {
+        let t = type_name_at(toks, i, n)
+        let a2 = if len(acc) == 0 { t } else { "${acc},${t}" }
+        let j = tup_type_end(toks, i, n, 0)
+        if j < n && get(toks, j) == "punct:," { tup_type_args(toks, j + 1, n, a2) } else { a2 }
+    }
+}
+// the end of one tuple-type element: the top-level ',' or ')' (bracket- and paren-aware).
+fn tup_type_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
+    if i >= n { i }
+    else {
+        let t = get(toks, i)
+        if depth == 0 && (t == "punct:," || t == "punct:)") { i }
+        else if t == "punct:[" || t == "punct:(" { tup_type_end(toks, i + 1, n, depth + 1) }
+        else if t == "punct:]" || t == "punct:)" { tup_type_end(toks, i + 1, n, depth - 1) }
+        else { tup_type_end(toks, i + 1, n, depth) }
+    }
 }
 
 // ─── the dim-expression reader (ADR-0129 N1; kills artex-584h's silent dim 0) ───────────────
@@ -4860,7 +4965,14 @@ fn dims_at(toks: Dyn, i: i64, n: i64, acc: Str) -> Str {
 // yields its head name (the types typeck already understands). `pub` since ADR-0130 a1:
 // typeck.ax's enum-payload scanner adopts this reader (artex-ba1f).
 pub fn type_name_at(toks: Dyn, h: i64, n: i64) -> Str {
-    if h + 5 < n && (name_of(get(toks, h)) == "Array" || name_of(get(toks, h)) == "Vec" || name_of(get(toks, h)) == "Mat" || name_of(get(toks, h)) == "T3") && get(toks, h + 1) == "punct:[" {
+    // a `( .. )`-leading type (ADR-0149 W1b F5): the SAME `->` disambiguation as param position —
+    // a FUNCTION type reads as "Dyn" (functions are the dynamic pole in this checker, so a fn-typed
+    // return / alias / generic-arg stays gradual, and the alias gate accepts "Dyn" as known),
+    // otherwise it is a TUPLE type. This closes the old return-position garbage `ct:(` -> TyAny hole.
+    if h < n && get(toks, h) == "punct:(" {
+        if paren_is_fn(toks, h, n) { "Dyn" } else { tuple_name_at(toks, h, n) }
+    }
+    else if h + 5 < n && (name_of(get(toks, h)) == "Array" || name_of(get(toks, h)) == "Vec" || name_of(get(toks, h)) == "Mat" || name_of(get(toks, h)) == "T3") && get(toks, h + 1) == "punct:[" {
         // `Vec[T, N]` / `Mat[T, M, N]` / `T3[T, A, B, C]` (ADR-0136 L4) are surface ALIASES
         // of the Array machinery (ADR-0129 N3/N5): same raw f32-buffer floor (row-major),
         // same encoding — the dims reader handles any axis count ("Array:f32:A:B:C"). The
@@ -4898,7 +5010,13 @@ fn tn_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
 // (exactly the span type_name_at reads). Used by the typed-`let` parse to locate the `=` after
 // the annotation — precise, so the `=` is never swallowed (skip_type does not stop at `=`).
 fn let_ty_end(toks: Dyn, h: i64, n: i64) -> i64 {
-    if h + 1 < n && get(toks, h + 1) == "punct:[" { tn_end(toks, h + 1, n, 0) } else { h + 1 }
+    // a `( .. )`-leading annotation (ADR-0149 W1b): a TUPLE type ends past the matching `)`; a
+    // FUNCTION type `(A) -> B` continues past its return type so the `=` is located, not swallowed.
+    if h < n && get(toks, h) == "punct:(" {
+        let e = tn_end(toks, h, n, 0)
+        if e + 1 < n && get(toks, e) == "punct:-" && get(toks, e + 1) == "punct:>" { let_ty_end(toks, e + 2, n) } else { e }
+    }
+    else if h + 1 < n && get(toks, h + 1) == "punct:[" { tn_end(toks, h + 1, n, 0) } else { h + 1 }
 }
 // the end of one type argument: the top-level ',' or ']' (bracket- and paren-aware).
 fn targ_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {

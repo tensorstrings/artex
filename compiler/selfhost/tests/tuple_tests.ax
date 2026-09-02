@@ -1,0 +1,155 @@
+// selfhost/tests/tuple_tests.ax — REAL TUPLES (ADR-0149 W1b, artex-msvc.2).
+//
+// First-class fixed-arity products: type `(i64, Str)`, literal `(a, b)` (arity >= 2, trailing
+// comma OK, `(e)` grouping), positional access `t.0` (nested `t.0.1` via the lexer fix),
+// `let (a, b) =` destructuring + `match` arms, structural `==` (inherited, ADR-0151), and a
+// `(a, b)` print renderer. The literal/pattern desugar to reserved `$tuple$N` tag-4 ctor cells at
+// PARSE time (no new AE/APat node), so the runtime is free. Both tiers agree: the `test_*` fns run
+// NATIVE under `ax test`; the run_program(_str/_exit) pins run the same programs through the INTERP,
+// so any tier divergence fails a pin.
+//   scripts/ax test compiler/selfhost/tests/tuple_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ── check tier: construction, access, types ──────────────────────────────────────────────────
+fn test_tuple_checks() -> i64 {
+    chk("a 2-tuple literal typechecks", tc_ok("fn main() -> i64 { let t = (1, 2)  t.0 }") == 1)
+    + chk("a mixed 3-tuple typechecks", tc_ok("fn main() -> Str { let t = (1, \"a\", 2)  t.1 }") == 1)
+    + chk("positional `.1` has the element type (Str)", tc_ok("fn f() -> Str { let t = (1, \"a\")  t.1 }") == 1)
+    + chk("a wrong-typed use of `.1` is rejected", tc_ok("fn f() -> i64 { let t = (1, \"a\")  t.1 }") == 0)
+    + chk("`(e)` stays GROUPING, not a 1-tuple", tc_ok("fn main() -> i64 { let x = (3 + 4)  x }") == 1)
+    + chk("a trailing comma is allowed", tc_ok("fn main() -> i64 { let t = (1, 2,)  t.0 }") == 1)
+    + chk("nested tuple access `t.0.1` typechecks", tc_ok("fn main() -> i64 { let t = ((1, 2), 3)  t.0.1 }") == 1)
+}
+
+// ── check tier: the typed-path OOB refusal (F7) ──────────────────────────────────────────────
+fn test_tuple_oob_refuses() -> i64 {
+    chk("`.2` on a 2-tuple is refused at check", tc_ok("fn main() -> i64 { let t = (1, 2)  t.2 }") == 0)
+    + chk_has("the OOB error names the arity", tc_err("fn main() -> i64 { let t = (1, 2)  t.2 }"), "2-tuple")
+    + chk_has("the OOB error names the valid range", tc_err("fn main() -> i64 { let t = (1, 2)  t.2 }"), "0..1")
+    + chk_has("the OOB error is positioned", tc_err("fn main() -> i64 { let t = (1, 2)  t.2 }"), "@pos:")
+}
+
+// ── check tier: annotation + alias composition (W1a interaction) ──────────────────────────────
+fn test_tuple_annotation_alias() -> i64 {
+    chk("`let p: (i64, Str) = (..)` typechecks", tc_ok("fn main() -> i64 { let p: (i64, Str) = (3, \"y\")  p.0 }") == 1)
+    + chk("a mismatched tuple annotation is rejected", tc_ok("fn main() -> i64 { let p: (i64, Str) = (3, 4)  p.0 }") == 0)
+    + chk("`type Pair = (i64, Str)` aliases a tuple", tc_ok("type Pair = (i64, Str)  fn fst(p: Pair) -> i64 { p.0 }  fn main() -> i64 { fst((1, \"a\")) }") == 1)
+    + chk("a tuple RETURN type checks (no `ct:(` garbage)", tc_ok("fn mk() -> (i64, Str) { (1, \"a\") }  fn main() -> i64 { mk().0 }") == 1)
+    + chk("a tuple PARAM type checks", tc_ok("fn fst(p: (i64, Str)) -> i64 { p.0 }  fn main() -> i64 { fst((1, \"a\")) }") == 1)
+}
+
+// ── check tier: the `(`-type disambiguation (F5) — a `->` means FUNCTION type, not a tuple ─────
+fn test_tuple_fn_disambiguation() -> i64 {
+    chk("a fn-typed param `(i64) -> i64` still checks", tc_ok("fn apply(f: (i64) -> i64, x: i64) -> i64 { f(x) }  fn main() -> i64 { apply(fn(n) => n + 1, 41) }") == 1)
+    + chk("`type F = (i64) -> i64` keeps meaning a fn (not a tuple)", tc_ok("type F = (i64) -> i64  fn use_it(f: F, x: i64) -> i64 { f(x) }  fn main() -> i64 { use_it(fn(n) => n, 7) }") == 1)
+    + chk("a two-arg fn-typed param `(i64, i64) -> i64` still checks (the fold canary)", tc_ok("fn app2(f: (i64, i64) -> i64, a: i64, b: i64) -> i64 { f(a, b) }  fn main() -> i64 { app2(fn(x, y) => x + y, 3, 4) }") == 1)
+    + chk("std list.ax HOFs still check (map/fold/filter fn-typed params)", tc_ok(concat(std_list_sig(), "fn main() -> i64 { 0 }")) == 1)
+}
+// a slice of the real stdlib HOF signatures — the disambiguation must NOT read these as tuples.
+fn std_list_sig() -> Str { "fn map(xs: Dyn, f: (Dyn) -> Dyn) -> Dyn { xs }  fn fold(xs: Dyn, init: Dyn, f: (Dyn, Dyn) -> Dyn) -> Dyn { init }  " }
+
+// ── check tier: destructuring + match ────────────────────────────────────────────────────────
+fn test_tuple_destructure_match_checks() -> i64 {
+    chk("`let (a, b) = (..)` typechecks", tc_ok("fn main() -> i64 { let (a, b) = (1, 2)  a + b }") == 1)
+    + chk("a STATIC non-tuple destructure is refused at check", tc_ok("fn main() -> i64 { let (a, b) = 5  a + b }") == 0)
+    + chk("a STATIC wrong-arity destructure is refused at check", tc_ok("fn main() -> i64 { let (a, b) = (1, 2, 3)  a + b }") == 0)
+    + chk("a tuple `match` arm typechecks", tc_ok("fn main() -> i64 { match (3, 4) { (a, b) => a + b } }") == 1)
+    + chk("a single tuple arm is exhaustive (no wildcard demanded)", tc_ok("fn f(t: (i64, i64)) -> i64 { match t { (a, b) => a + b } }  fn main() -> i64 { f((1, 2)) }") == 1)
+}
+
+// ── native runtime + INTERP agreement: construction / access ──────────────────────────────────
+fn test_tuple_access_runtime() -> i64 {
+    let t = (10, 20, 30)
+    chk_i("native: t.0", t.0, 10)
+    + chk_i("native: t.1", t.1, 20)
+    + chk_i("native: t.2", t.2, 30)
+    + chk_i("interp: t.0 + t.2 agrees", run_program("fn main() -> i64 { let t = (10, 20, 30)  t.0 + t.2 }"), 40)
+}
+fn test_tuple_nested_access() -> i64 {
+    let t = ((1, 2), 3)
+    chk_i("native: nested t.0.0", t.0.0, 1)
+    + chk_i("native: nested t.0.1", t.0.1, 2)
+    + chk_i("native: t.1", t.1, 3)
+    + chk_i("interp: nested t.0.1 agrees", run_program("fn main() -> i64 { let t = ((1, 2), 3)  t.0.1 }"), 2)
+}
+
+// ── native runtime + INTERP agreement: destructuring ─────────────────────────────────────────
+fn test_tuple_destructure_runtime() -> i64 {
+    let (x, y) = (100, 7)
+    let (a, b, c) = (1, 2, 3)
+    chk_i("native: let (x, y) binds x", x, 100)
+    + chk_i("native: let (x, y) binds y", y, 7)
+    + chk_i("native: 3-way destructure", a + b + c, 6)
+    + chk_i("interp: destructure agrees", run_program("fn main() -> i64 { let (a, b) = (40, 2)  a + b }"), 42)
+}
+
+// ── native runtime + INTERP agreement: match binding ─────────────────────────────────────────
+fn test_tuple_match_runtime() -> i64 {
+    let r = match (8, 9) { (a, b) => a * b }
+    chk_i("native: match binds positionally", r, 72)
+    + chk_i("interp: match agrees", run_program("fn main() -> i64 { match (8, 9) { (a, b) => a + b } }"), 17)
+}
+
+// ── native runtime + INTERP agreement: structural equality (ADR-0151, inherited) ──────────────
+fn test_tuple_equality() -> i64 {
+    chk("native: (1, \"a\") == (1, \"a\")", (1, "a") == (1, "a"))
+    + chk("native: (1, 2) != (1, 3)", (1, 2) != (1, 3))
+    + chk("native: nested ((1,2),3) == ((1,2),3)", ((1, 2), 3) == ((1, 2), 3))
+    + chk("native: nested unequal ((1,2),3) != ((1,9),3)", ((1, 2), 3) != ((1, 9), 3))
+    + chk_i("interp: equal tuple compares 1", run_program("fn main() -> i64 { if (1, \"a\") == (1, \"a\") { 1 } else { 0 } }"), 1)
+    + chk_i("interp: unequal tuple compares 0", run_program("fn main() -> i64 { if (1, 2) == (1, 3) { 1 } else { 0 } }"), 0)
+    + chk_i("interp: nested tuple equality agrees", run_program("fn main() -> i64 { if ((1,2),3) == ((1,2),3) { 1 } else { 0 } }"), 1)
+}
+
+// ── the DISPATCH LAW (ADR-0151 E2, inherited): a tuple whose COMPONENT type overrides `==` dies
+//    NAMED on the Dyn path — one consistent rule (F4). Runs on the INTERP tier via run_program_exit
+//    (the @rtdeath poison → exit 1) so the test binary is not itself killed. (Natively the same
+//    program `ax run`s to exit 1 via ax_eq_over_die — the tier twin.)
+fn eqovr_src(body: Str) -> Str { concat("struct V { x: i64 }  structure Eqm { eq(a, b) }  instance Eqm[V] { eq(a, b) = if a.x % 10 == b.x % 10 { 1 } else { 0 } }  fn mkt(n: i64) -> Dyn { (V(n), 0) }  ", body) }
+fn test_tuple_component_override_dies() -> i64 {
+    chk_i("interp: (V, _) == (V, _) DIES named (dispatch law through the component)", run_program_exit(eqovr_src("fn main() -> i64 { let p = mkt(1)  let q = mkt(1)  if p == q { 1 } else { 0 } }")), 1)
+    // a tuple with NO override component compares structurally, both tiers — the law only bites via components.
+    + chk_i("interp: a plain (V-free) tuple still compares", run_program("fn main() -> i64 { if (1, 2) == (1, 2) { 1 } else { 0 } }"), 1)
+}
+
+// ── the wrong-shape destructure NAMED death (F-death) on the gradual Dyn path ─────────────────
+//    A statically-typed wrong shape is a CHECK error (test_tuple_destructure_match_checks); a Dyn
+//    RHS that is not a matching-arity tuple dies at RUNTIME via @tupfail (both tiers). Interp pin:
+fn test_tuple_destructure_death() -> i64 {
+    chk_i("interp: `let (a,b) = <dyn non-tuple>` DIES named", run_program_exit("fn mk(n: i64) -> Dyn { n }  fn main() -> i64 { let (a, b) = mk(5)  a + b }"), 1)
+    + chk_i("interp: `let (a,b) = <dyn 3-tuple>` DIES named (wrong arity)", run_program_exit("fn mk() -> Dyn { (1, 2, 3) }  fn main() -> i64 { let (a, b) = mk()  a + b }"), 1)
+    + chk_i("interp: a WELL-shaped dyn destructure survives", run_program("fn mk() -> Dyn { (4, 5) }  fn main() -> i64 { let (a, b) = mk()  a + b }"), 9)
+}
+
+// ── the PRINT renderer: `(a, b)` with the `$tuple$N` name suppressed (F9) — both tiers ─────────
+fn test_tuple_render() -> i64 {
+    let t = (1, "a")
+    chk_s("native: interpolation renders `(1, a)`", "${t}", "(1, a)")
+    + chk_s("native: a 3-tuple renders `(1, 2, 3)`", "${(1, 2, 3)}", "(1, 2, 3)")
+    + chk_s("interp: tuple render agrees", run_program_str("fn main() -> Str { let t = (1, \"a\")  \"${t}\" }"), "(1, a)")
+}
+
+// ── float-literal lexing REGRESSION pins (the nested-access lexer fix must not disturb floats) ──
+fn test_float_lexing_unchanged() -> i64 {
+    chk_i("native: `let x: f64 = 0.1` still a float (ftoi(x*10)=1)", ftoi(f_point_one() * 10.0), 1)
+    + chk_i("native: `f(1.5)` float arg unchanged (ftoi(1.5*2)=3)", ftoi(1.5 * 2.0), 3)
+    + chk_i("native: `0.1 + t.0` — float lit beside a field access", ftoi((0.1 + itof(tup_head())) * 10.0), 51)
+    + chk_i("interp: `0.1 + 2.5` still a float sum (ftoi=26)", run_program("fn main() -> i64 { ftoi((0.1 + 2.5) * 10.0) }"), 26)
+    + chk_i("interp: nested field access does NOT eat a float (t.0.1 = 2)", run_program("fn main() -> i64 { let t = ((1, 2), 3)  t.0.1 }"), 2)
+}
+fn f_point_one() -> f64 { let x: f64 = 0.1  x }
+fn tup_head() -> i64 { let t = (5, 6)  t.0 }
