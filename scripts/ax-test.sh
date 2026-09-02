@@ -286,6 +286,36 @@ else
   fail=1
 fi
 
+# `ax explain AXnnnn` (artex-a27q, ADR-0149 W2): a one-paragraph explanation of an error class, from
+# the in-binary registry (llvm.ax::explain_text; ADR-0115's dg_code table). Pins the kkz8-style CLI
+# surface: a couple of codes print a non-empty paragraph (exit 0), the bare-number form resolves, the
+# unknown code is a NAMED refusal (exit 1), and no arg prints usage + the code list (exit 1). The text
+# CONTENT is pinned in diag_tests.ax; this pins the driver wiring + exit codes.
+xp_fail=0
+xp_out=$( timeout 60 "$root/scripts/ax" explain AX0010 2>&1 ); xp_rc=$?
+if [[ $xp_rc -ne 0 ]] || ! grep -q "performs" <<<"$xp_out"; then
+  echo "==> FAIL: ax explain AX0010 must print its paragraph and exit 0 (artex-a27q; got rc=$xp_rc)"; fail=1; xp_fail=1
+fi
+xp_out=$( timeout 60 "$root/scripts/ax" explain AX0002 2>&1 ); xp_rc=$?
+if [[ $xp_rc -ne 0 ]] || [[ -z "$xp_out" ]]; then
+  echo "==> FAIL: ax explain AX0002 must print a non-empty paragraph and exit 0 (artex-a27q; got rc=$xp_rc)"; fail=1; xp_fail=1
+fi
+xp_out=$( timeout 60 "$root/scripts/ax" explain 10 2>&1 ); xp_rc=$?
+if [[ $xp_rc -ne 0 ]] || ! grep -q "^AX0010:" <<<"$xp_out"; then
+  echo "==> FAIL: ax explain 10 must resolve to AX0010 and exit 0 (artex-a27q; got rc=$xp_rc)"; fail=1; xp_fail=1
+fi
+xp_out=$( timeout 60 "$root/scripts/ax" explain AX9999 2>&1 ); xp_rc=$?
+if [[ $xp_rc -ne 1 ]] || ! grep -q "unknown error code" <<<"$xp_out"; then
+  echo "==> FAIL: ax explain AX9999 must name the refusal and exit 1 (artex-a27q; got rc=$xp_rc)"; fail=1; xp_fail=1
+fi
+xp_out=$( timeout 60 "$root/scripts/ax" explain 2>&1 ); xp_rc=$?
+if [[ $xp_rc -ne 1 ]] || ! grep -q "usage: axc explain" <<<"$xp_out"; then
+  echo "==> FAIL: ax explain with no arg must print usage + code list and exit 1 (artex-a27q; got rc=$xp_rc)"; fail=1; xp_fail=1
+fi
+if [[ $xp_fail -eq 0 ]]; then
+  echo "==> artex-a27q: ax explain prints per-code paragraphs, resolves bare numbers, refuses unknowns, usages on no-arg"
+fi
+
 # fmt guarantee sweep (ADR-0114): idempotence + lex equality over the whole .ax corpus, ONE
 # FILE PER PROCESS — the default runtime never frees (artex-8uye), so an in-process corpus
 # sweep blows memory; per-file subprocesses under a vmem cap + timeout keep any regression

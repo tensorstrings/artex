@@ -276,6 +276,25 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     green (all units), fuzz 352 check + 17 interp-run ZERO. Fixpoint byte-for-byte; axc seed re-blessed
     (rt.ll untouched — no runtime shape). Residue filed: e2-class parse-token position (F6 iv),
     `for (i,x) in xs` AX0019 misdiagnosis (census row m), native op-name parity.
+  - `ax explain AXnnnn` — LANDED (artex-a27q; the W2 closing item). A `rustc --explain`-shaped
+    subcommand: `ax explain AX0010` prints a one-paragraph explanation of the error class — what it
+    MEANS, the common cause, and the remedy shape (the sweep's voice; the AX0010 text teaches the same
+    performs/`with` remedy the sweep standardized, pinned against it). The registry is the ADR-0115
+    `dg_code` table — all 32 codes AX0000..AX0031 carry a paragraph, held IN THE BINARY
+    (`llvm.ax::explain_text`; no external files, no doc-loading — the sanctioned design). **Wiring:**
+    a new `axc explain` driver arm (outside `axc_takes_file` — it reads no source, so the src gate
+    seeds probe=1) + `scripts/ax` routing; `ex_norm` canonicalizes a bare number (`ax explain 10` →
+    AX0010, zero-padded) as well as the `AXnnnn` form. **Refusals:** an unknown code is a NAMED
+    refusal listing the valid range (`AX0000..AX0031`, exit 1); no argument prints usage + the compact
+    code list (exit 1) — the `ex_codes` list is DERIVED from `explain_text` so it can't drift. SYNC
+    note in-source: a new class takes a new text arm AND bumps `ex_code_max`. Tests: diag_tests +2
+    (registry completeness sweep + the normalization/remedy-voice pins), ax-test.sh +1 CLI section
+    (kkz8 style — two codes non-empty exit 0, the bare-number resolve, the unknown-code refusal, the
+    no-arg usage). Suite green (all units), fuzz 352 + 17 ZERO, fmt 238 files. Fixpoint byte-for-byte;
+    axc seed re-blessed (rt.ll untouched — no runtime shape).
+- **W2 COMPLETE:** literal patterns (jltv), Option/Result adopt+migrate (msvc.9), the error-fix sweep
+  (msvc.17), and `ax explain` (a27q). The idioms wave closed — every common error names its remedy,
+  the value-level absence/outcome idiom ships, and the error registry is self-explaining from the CLI.
 - W3 (std): —
 - W4 (tooling): —
 - W5 (docs): —
