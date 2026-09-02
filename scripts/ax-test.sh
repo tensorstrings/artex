@@ -91,6 +91,98 @@ for f in "${units[@]}"; do
   rc="$(cat "$resdir/$base.rc" 2>/dev/null || echo 1)"
   if [[ "$rc" -ne 0 ]]; then fail=1; fi
 done
+
+# ── the DIFFERENTIAL TWO-TIER gate (artex-bxnr.1; ADR-0152) ──────────────────────────────────
+# The gradient thesis enforced structurally: every checked test unit must answer IDENTICALLY on
+# both tiers, or the suite is red. REUSE, don't re-run: the pool above already buffered each
+# unit's NATIVE output ($base.log) + exit code ($base.rc); this arm runs the INTERP tier fresh
+# (`axc interp-test`, the same pure parse+eval entry the demotion fallback uses, under the
+# ADR-0119 GC-armed env) and diffs the pair. Diffability is BY DESIGN (ADR-0152): PASS/FAIL
+# lines + the `N passed, M failed` summary are format-identical across tiers and both iterate
+# the shared ftable order. Normalization strips the pool's `==>` banners, `note:` tier-demotion
+# lines, and clang `warning:` leakage; the remainder compares BYTE-WISE plus the exit-code pair.
+# A unit whose pool log carries a demotion `note:` already ran interp on the native side —
+# no diff signal, counted covered-by-construction. Known divergences live in the QUARANTINE
+# RATCHET (tests/difftier_quarantine.txt, `unit<TAB>bead-ref<TAB>reason`): quarantined ALWAYS
+# means beaded, never silent, and the ratchet runs BOTH ways — a non-quarantined divergence is
+# RED, and a quarantined unit that comes back clean (or loses its diff signal) is RED until its
+# line is removed; the list can only burn down. A per-unit interp timeout (300s) IS a divergence
+# (no silent skip; quarantine reason `interp-timeout`). Permanent in CI, like the fuzz gates.
+axcbin="$root/compiler/target/native/axc"
+dt_quar="$root/compiler/selfhost/tests/difftier_quarantine.txt"
+declare -A dt_qref=() dt_qwhy=() dt_qseen=()
+if [[ -f "$dt_quar" ]]; then
+  while IFS=$'\t' read -r qu qb qw; do
+    [[ -z "$qu" || "${qu:0:1}" == "#" ]] && continue
+    dt_qref["$qu"]="$qb"; dt_qwhy["$qu"]="$qw"
+  done < "$dt_quar"
+fi
+dt_norm() { grep -v -e '^==>' -e '^note: ' -e '^warning:' -e ' warning generated\.$' -e ' warnings generated\.$' "$1" || true; }
+dt_interp() {   # one unit's interp-tier run: isolated TMPDIR, capped, timed, buffered
+  local f="$1" base t t0 rc
+  base="$(basename "$f")"
+  t="$(mktemp -d)"
+  t0="$(date +%s)"
+  # the brace redirect swallows the SHELL's job-kill notice ("Segmentation fault ...") — the
+  # child's own output + rc are captured intact; a signal death is still visible as irc 139.
+  { ( ulimit -s unlimited 2>/dev/null; ulimit -v 27262976 2>/dev/null
+      export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=1 AX_STD_DIR="$root/lib/std"
+      timeout 300 "$axcbin" interp-test "$f" ) > "$resdir/$base.ilog" 2>&1
+    rc=$?; } 2>/dev/null
+  echo "$rc" > "$resdir/$base.irc"
+  echo "$(( $(date +%s) - t0 ))" > "$resdir/$base.isec"
+  rm -rf "$t"
+}
+dt_start="$(date +%s)"
+dt_diff_par=(); dt_diff_ser=(); dt_covered=()
+for f in "${units[@]}"; do
+  base="$(basename "$f")"; b="${base%.ax}"
+  if grep -q '^note: ' "$resdir/$base.log" 2>/dev/null; then dt_covered+=("$b")
+  elif [[ "$serial_set" == *" ${b} "* ]]; then dt_diff_ser+=("$f")
+  else dt_diff_par+=("$f"); fi
+done
+running=0
+for f in "${dt_diff_par[@]}"; do
+  dt_interp "$f" &
+  running=$((running + 1))
+  if [[ $running -ge $J ]]; then wait -n; running=$((running - 1)); fi
+done
+wait
+for f in "${dt_diff_ser[@]}"; do dt_interp "$f"; done
+dt_clean=0; dt_qdiv=0; dt_red=0; dt_maxsec=0
+for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
+  base="$(basename "$f")"; stem="${base%.ax}"
+  nrc="$(cat "$resdir/$base.rc" 2>/dev/null || echo 1)"
+  irc="$(cat "$resdir/$base.irc" 2>/dev/null || echo 1)"
+  isec="$(cat "$resdir/$base.isec" 2>/dev/null || echo 0)"
+  if [[ "$isec" -gt "$dt_maxsec" ]]; then dt_maxsec="$isec"; fi
+  if [[ "$nrc" == "$irc" ]] && diff -q <(dt_norm "$resdir/$base.log") <(dt_norm "$resdir/$base.ilog") >/dev/null 2>&1; then
+    if [[ -v "dt_qref[$stem]" ]]; then
+      dt_qseen["$stem"]=1
+      echo "==> FAIL: difftier — $stem is quarantined (${dt_qref[$stem]}) but came back CLEAN: remove $stem from difftier_quarantine.txt (the ratchet only burns down)"
+      dt_red=$((dt_red + 1)); fail=1
+    else dt_clean=$((dt_clean + 1)); fi
+  else
+    if [[ -v "dt_qref[$stem]" ]]; then
+      dt_qseen["$stem"]=1
+      echo "    difftier quarantined-divergent: $stem — ${dt_qref[$stem]}: ${dt_qwhy[$stem]} (native rc=$nrc, interp rc=$irc)"
+      dt_qdiv=$((dt_qdiv + 1))
+    else
+      echo "==> FAIL: difftier — $stem DIVERGES across tiers (native rc=$nrc, interp rc=$irc) and is NOT quarantined (ADR-0152: quarantine it WITH a bead ref, or fix it):"
+      diff <(dt_norm "$resdir/$base.log") <(dt_norm "$resdir/$base.ilog") 2>/dev/null | head -8 | sed 's/^/            /'
+      dt_red=$((dt_red + 1)); fail=1
+    fi
+  fi
+done
+for qu in "${!dt_qref[@]}"; do
+  if [[ ! -v "dt_qseen[$qu]" ]]; then
+    echo "==> FAIL: difftier — quarantine entry '$qu' has no diff signal (covered-by-construction or not a unit): remove it from difftier_quarantine.txt"
+    dt_red=$((dt_red + 1)); fail=1
+  fi
+done
+dt_n=$(( ${#dt_diff_par[@]} + ${#dt_diff_ser[@]} ))
+echo "==> ADR-0152 difftier gate: $dt_n units diffed — $dt_clean clean, ${#dt_covered[@]} covered-by-construction, $dt_qdiv quarantined-divergent, $dt_red red; interp max ${dt_maxsec}s, arm $(( $(date +%s) - dt_start ))s"
+
 rm -rf "$resdir"
 
 # Dynamic-tier collector smoke (ADR-0119): the interpreter tier collects BY DEFAULT now — run
