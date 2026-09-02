@@ -60,6 +60,13 @@ For every test unit, run BOTH tiers and diff the observable outputs. Any diverge
   default (counted + reported as quarantined-skipped, never stale-red); `AX_DIFFTIER_FULL=1`
   is the opt-UP pass that runs every quarantined unit — so the clean-return ratchet for the
   timeout family fires only under FULL or on line removal. The gate itself stays unconditional.
+- **The flaky class** (born from the msvc.28 burn-down: std_rand came clean 4-in-5 but SIGSEGVs
+  1-in-5 under the armed GC env — the ezm0-family GC/loader interaction, gdb-caught): a reason
+  starting `flaky:` means the divergence is NONDETERMINISTIC — the diff runs and is reported
+  each run (clean or divergent), but neither outcome is red. Flaky entries always carry the
+  ROOT bead ref and burn down only by line removal when that bead closes; the class exists so
+  a nondeterministic crash cannot flap CI while its root is being fixed — it may not be used
+  for deterministic divergences.
 
 ### 2. The census close-out (artex-bxnr, the root)
 
@@ -103,4 +110,15 @@ soaks.
   -1v0 direct), the GC-teardown SIGSEGV (bxnr.5), the ld.so corruption (bxnr.6). Cost at
   AX_TEST_J=4: suite 5:18 → 20:12 with the arm (knob default; 39:59 full) — burns down with
   the fixes.
+- msvc.28 + bxnr.2 (the interp seam intrinsics + `set`): **LANDED** (`2cfe40d` + the flaky-class
+  follow-up). 24 intrinsics/builtins taught as native passthroughs (the mem_alloc convention —
+  parity by construction); sys_exit is a real death on the interp; call_sgemm deliberately kept
+  as the pinned L8/X2 refusal (its own bead). Quarantine 12→9 divergent (mult/std_rand/
+  readn_poll clean; time/sb/net/proc/mat/effectfloor residuals ALL trace to ONE root — the
+  bxnr.3 untag law: the interp arm's tag(untag(untag(n))) composition forces the low bit on
+  even raw words, corrupting clk_ids, socket domains, spawn args, and sb's cell discipline).
+  The burn-down also caught the ezm0-family ROOT in gdb: the GC build's interposed malloc/free
+  registers loader-internal allocations and the sweep frees them (do_lookup_x SIGSEGV inside
+  dlsym, ASLR-dependent) — recorded on ezm0/bxnr.5/bxnr.6; std_rand rides the new flaky class
+  until ezm0 closes. NEXT: bxnr.3 is the single highest-leverage fix (6 quarantine lines).
 - msvc.28 / .30+i40t / ezm0 / .31 / y219 / .6+.23 / .29 / .32 / the census sweep: —

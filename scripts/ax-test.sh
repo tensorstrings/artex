@@ -159,13 +159,27 @@ for f in "${dt_diff_par[@]}"; do
 done
 wait
 for f in "${dt_diff_ser[@]}"; do dt_interp "$f"; done
-dt_clean=0; dt_qdiv=0; dt_red=0; dt_maxsec=0
+dt_clean=0; dt_qdiv=0; dt_red=0; dt_qflaky=0; dt_maxsec=0
 for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
   base="$(basename "$f")"; stem="${base%.ax}"
   nrc="$(cat "$resdir/$base.rc" 2>/dev/null || echo 1)"
   irc="$(cat "$resdir/$base.irc" 2>/dev/null || echo 1)"
   isec="$(cat "$resdir/$base.isec" 2>/dev/null || echo 0)"
   if [[ "$isec" -gt "$dt_maxsec" ]]; then dt_maxsec="$isec"; fi
+  # the FLAKY class (ADR-0152 knob 2): a quarantine reason starting `flaky:` means the unit's
+  # divergence is NONDETERMINISTIC (e.g. the ezm0-family GC/loader interaction) — the diff runs
+  # and is reported, but NEITHER outcome is red (a clean pass would flap CI 4-in-5). Burns down
+  # ONLY by line removal, when the named root bead closes. Flaky ALWAYS carries a bead ref.
+  if [[ -v "dt_qref[$stem]" && "${dt_qwhy[$stem]}" == flaky:* ]]; then
+    dt_qseen["$stem"]=1
+    if [[ "$nrc" == "$irc" ]] && diff -q <(dt_norm "$resdir/$base.log") <(dt_norm "$resdir/$base.ilog") >/dev/null 2>&1; then
+      echo "    difftier quarantined-flaky (clean this run): $stem — ${dt_qref[$stem]}: ${dt_qwhy[$stem]}"
+    else
+      echo "    difftier quarantined-flaky (divergent this run): $stem — ${dt_qref[$stem]}: ${dt_qwhy[$stem]} (native rc=$nrc, interp rc=$irc)"
+    fi
+    dt_qflaky=$((dt_qflaky + 1))
+    continue
+  fi
   if [[ "$nrc" == "$irc" ]] && diff -q <(dt_norm "$resdir/$base.log") <(dt_norm "$resdir/$base.ilog") >/dev/null 2>&1; then
     if [[ -v "dt_qref[$stem]" ]]; then
       dt_qseen["$stem"]=1
@@ -194,7 +208,7 @@ if [[ ${#dt_skipped[@]} -gt 0 ]]; then
   echo "    difftier quarantined-skipped (timeout family — AX_DIFFTIER_FULL=1 re-checks): ${dt_skipped[*]}"
 fi
 dt_n=$(( ${#dt_diff_par[@]} + ${#dt_diff_ser[@]} ))
-echo "==> ADR-0152 difftier gate: $dt_n units diffed — $dt_clean clean, ${#dt_covered[@]} covered-by-construction, $dt_qdiv quarantined-divergent, ${#dt_skipped[@]} quarantined-skipped, $dt_red red; interp max ${dt_maxsec}s, arm $(( $(date +%s) - dt_start ))s"
+echo "==> ADR-0152 difftier gate: $dt_n units diffed — $dt_clean clean, ${#dt_covered[@]} covered-by-construction, $dt_qdiv quarantined-divergent, $dt_qflaky quarantined-flaky, ${#dt_skipped[@]} quarantined-skipped, $dt_red red; interp max ${dt_maxsec}s, arm $(( $(date +%s) - dt_start ))s"
 
 rm -rf "$resdir"
 
