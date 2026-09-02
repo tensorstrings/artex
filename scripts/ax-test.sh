@@ -381,5 +381,81 @@ else
   echo "==> FAIL: artex-7r03 fuzz gate — $fuzz_bad of $fuzz_n inputs crashed the front end"
 fi
 
+# ── the interp-run arm (artex-msvc.12) ────────────────────────────────────────────────────────
+# The gate above exercises the CHECK path; interp-run is a SEPARATE entry that walked straight into
+# eval with no front end, so a malformed top-level decl (`use zzz/nope::{qq}`) stopped parse_defs
+# short, dropped `main`, and null-dereferenced get(get(ft,"main"),1) → SIGSEGV (exit 139) with ZERO
+# output — invisible to the check-path fuzz gate. This arm runs a CURATED SUBSET of malformed
+# top-level shapes (use variants, truncated + clean-parse/no-main decls) through `axc interp-run`
+# and pins the SAME no-signal invariant (rc not in 132..139). A DELIBERATE SUBSET, not the full
+# crash corpus: the valid-parsing shapes there EXECUTE (slow, and the check gate already covers the
+# parse surface), so the arm stays a fraction of a second. Output is DISCARDED (the flood law:
+# malformed-program interp output must NEVER attach to a terminal); each shape is timeout+ulimit
+# bounded. interp-run is an internal axc subcommand (scripts/ax has no route) — the native binary
+# is called directly, with AX_STD_DIR so a std import resolves rather than trip the honesty floor.
+axcbin="$root/compiler/target/native/axc"
+iz_shapes=(
+  'use zzz/nope::{qq}'          # the msvc.12 minimal repro — a stranded '/'
+  'use a/b'
+  'use foo::'
+  'use foo::{a,'
+  'use'
+  'pub'                         # clean-parse / no-main backstop shapes
+  'type Id'
+  'type Id = i64'
+  'type X = X'
+  'type F = (i64) ->'
+  'fn f() -> Id { let x: Id = 0  x }'
+  'fn main() -> i64 {'          # truncated bodies
+  'fn'
+  'enum'
+  'struct Foo'
+  'fn main() -> i64 { 0 } trailing junk'
+  '@#$%^'
+)
+iz_n=0; iz_bad=0
+fuzz_interp() {   # $1 = source text; asserts a signal-free `axc interp-run` exit
+  local src="$1" ft rc
+  ft="$(mktemp --suffix=.ax)"
+  printf '%s\n' "$src" > "$ft"
+  ( ulimit -v 4194304 2>/dev/null; timeout 10 env AX_STD_DIR="$root/lib/std" "$axcbin" interp-run "$ft" >/dev/null 2>&1 )
+  rc=$?
+  rm -f "$ft"
+  iz_n=$((iz_n + 1))
+  if [[ $rc -ge 132 && $rc -le 139 ]]; then
+    echo "==> FAIL: interp-run fuzz arm — a signal killed the interpreter (rc=$rc):"
+    printf '            %s\n' "$src"
+    iz_bad=$((iz_bad + 1)); fail=1
+  fi
+}
+if [[ -x "$axcbin" ]]; then
+  for sh in "${iz_shapes[@]}"; do fuzz_interp "$sh"; done
+fi
+if [[ $iz_bad -eq 0 ]]; then
+  echo "==> artex-msvc.12 interp-run arm: $iz_n malformed inputs, ZERO interpreter crashes (no-segfault invariant holds)"
+else
+  echo "==> FAIL: artex-msvc.12 interp-run arm — $iz_bad of $iz_n inputs crashed the interpreter"
+fi
+# wording pins: the minimal crash repro NAMES its parse error (exit 1, not 139), and the honesty
+# floor (artex-msvc.13) refuses an unresolvable import up front rather than spamming unknown-fn.
+if [[ -x "$axcbin" ]]; then
+  mp_tmp="$(mktemp --suffix=.ax)"; printf 'use zzz/nope::{qq}\nfn main() -> i64 { 0 }\n' > "$mp_tmp"
+  mp_out=$( ulimit -v 4194304 2>/dev/null; timeout 10 env AX_STD_DIR="$root/lib/std" "$axcbin" interp-run "$mp_tmp" 2>&1 ); mp_rc=$?
+  rm -f "$mp_tmp"
+  if [[ $mp_rc -eq 1 && "$mp_out" == *"unexpected token '/'"* ]]; then
+    echo "==> artex-msvc.12 repro pin: interp-run NAMES the malformed use (exit 1, not 139)"
+  else
+    echo "==> FAIL: artex-msvc.12 repro pin — rc=$mp_rc out: $mp_out"; fail=1
+  fi
+  fl_tmp="$(mktemp --suffix=.ax)"; printf 'use std::option::{is_some}\nfn main() -> i64 { 0 }\n' > "$fl_tmp"
+  fl_out=$( ulimit -v 4194304 2>/dev/null; timeout 10 env -u AX_STD_DIR "$axcbin" interp-run "$fl_tmp" 2>&1 ); fl_rc=$?
+  rm -f "$fl_tmp"
+  if [[ $fl_rc -eq 1 && "$fl_out" == *"cannot resolve the import"* ]]; then
+    echo "==> artex-msvc.13 floor pin: interp-run refuses an unresolvable import up front (exit 1)"
+  else
+    echo "==> FAIL: artex-msvc.13 floor pin — rc=$fl_rc out: $fl_out"; fail=1
+  fi
+fi
+
 if [[ $fail -eq 0 ]]; then echo "==> OK: all Artex test units passed"; else echo "==> FAIL: an Artex test unit failed"; fi
 exit $fail
