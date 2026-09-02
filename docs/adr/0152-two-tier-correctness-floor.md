@@ -105,6 +105,21 @@ soaks.
   GC=0 on a pre-fix binary). Orchestrator soak: 8/8 armed runs clean. **Difftier divergent
   6→2** (std_mat/bxnr.8 doctrine + jit_tier/bxnr.12), flaky 0.
 
+- msvc.30 + the msvc.29 fold-in (loop-helper/clause-binder evidence + the raw-literal escape):
+  **LANDED** (`c824ff2`). Diagnosis-first paid off — the sort-floats SIGSEGV was NOT the
+  suspected address-compare: the parse-time arrf_lit wrap turns a float-first list literal into
+  a RAW unboxed f32 buffer whose pointer escaped into generic Dyn consumers (sort's Dyn param →
+  NULL-list push fault; for-in subjects → garbage compares, silently wrong on BOTH tiers — the
+  bead's interp-parity assumption was itself wrong). Fixed at the parse seams (literal args
+  crossing non-Array params + for-in subjects unwrap to the boxed chain; the typed Array/vec/mat
+  family keeps raw buffers) + fs_hlp_marks (the fs_lam_marks move extended to $loop$ helper
+  params AND the synthesized-record binder class — handler clauses, region bodies — closing the
+  msvc.29 divergence with the blanket marker; the typed-threading refinement + effect-op pin
+  stay open on that bead). Blast radius proven: @ax_ord_* sites 52→66, all fixnum-fast loop
+  guards. Review: the three original probes green on the fixed binary (float sort_by comparator,
+  comparator-less float sort, for-body float compare). Named residual on i40t: tracked-VAR
+  raw-literal escapes (`let a = [1.0]; f(a)`) need L2 ptype threading, not a literal rewrap.
+
 ## Consequences
 
 - Every future feature's tier story stops being hope-plus-hand-probes: the gate converts it
