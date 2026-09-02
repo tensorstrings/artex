@@ -324,8 +324,18 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     entropy law governs compiler-internal samplers only; explicit user opt-in; new(seed) primary)
     is recorded in the module header. Review pass: goldens independently recomputed from the
     published algorithm (exact match incl. buckets), empty-range refusal probed end-to-end
-    (exit 81, named). Remaining: json (msvc.25, pinned — reimplement over the compiler-side
-    reference parser) → sort_by (msvc.26, pinned — fixes artex-chea string `<` in-slice) → set
+    (exit 81, named). **std/json landed** (artex-msvc.25, `f2eeffc`) — parse+emit, fresh lib/std
+    implementation (the compiler-side LSP parser untouched); `enum Json` with an f64 arm proved on
+    both tiers; JObj = the O(1) dict (duplicate keys last-wins, sorted-key deterministic emission);
+    the number law refuses named (fixnum-overflow via exact negative-accumulation guard; nonfinite
+    float parse refused, nonfinite emit → null, the one carve-out); js_esc-mirror escaper (U+FFFD
+    on invalid UTF-8); round-trip law pinned incl. float goldens (fstr's 17-digit render — the
+    2.5e-300 wobble recorded as the honest edge). SPINE FINDING: sb.ax is silently NATIVE-ONLY
+    (the msvc.28 intrinsic gap — store64 unknown to the interp), so the emitter ships on the
+    tier-portable D&C-join; msvc.28 scope grown accordingly. Review pass: module read in full
+    (overflow-guard arithmetic verified exact), adversarial probe 8/8 (escaper boundary mixes,
+    lone-surrogate refusals, surrogate-pair 4-byte decode, 32768-escape recursion, long-key sorted
+    emission). Remaining: sort_by (msvc.26, pinned — fixes artex-chea string `<` in-slice) → set
     (msvc.27, pinned — pure dict-as-set veneer).
 - W4 (tooling): —
 - W5 (docs): —
