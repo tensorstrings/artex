@@ -96,5 +96,11 @@ soaks.
 
 ## Ledger
 
-- bxnr.1 (the gate): —
+- bxnr.1 (the gate): **LANDED** (`1d7e1cb` + knob `41f7dc3`). First census: 85 units — 59
+  diffed clean, 20 covered-by-construction, 26 quarantined (msvc.28 ×7, ezm0 ×11, bxnr.2-.7 ×8;
+  zero unbeaded). The census found: the interp's missing `set` builtin (bxnr.2), the
+  argument-dependent untag value-law divergence (bxnr.3 — untag(5) 2v3 in-context, untag(0)
+  -1v0 direct), the GC-teardown SIGSEGV (bxnr.5), the ld.so corruption (bxnr.6). Cost at
+  AX_TEST_J=4: suite 5:18 → 20:12 with the arm (knob default; 39:59 full) — burns down with
+  the fixes.
 - msvc.28 / .30+i40t / ezm0 / .31 / y219 / .6+.23 / .29 / .32 / the census sweep: —
