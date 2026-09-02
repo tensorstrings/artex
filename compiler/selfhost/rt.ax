@@ -12,7 +12,9 @@
 // `load8` returns a byte already tagged. Cell layouts mirror runtime.c byte-for-byte:
 //   Str  { i64 tag@0; i64 len@8;  i8* bytes@16 }
 //   List { i64 tag@0; i64 len@8;  i64 cap@16; val* items@24 }
-//   Map  { i64 tag@0; i64 len@8;  i64 cap@16; val* keys@24; val* vals@32 }   (tags: STR 1, LIST 2, MAP 3)
+//   Map  { i64 tag@0; i64 len@8;  i64 cap@16; val* keys@24; val* vals@32; i64* idx@40; i64 icap@48 }
+//     (tags: STR 1, LIST 2, MAP 3). The Map's {tag,len,cap,keys,vals} prefix is byte-identical to
+//     the historical 40-byte cell; @40/@48 are the ADR-0149 W3 hash index (artex-msvc.21, below).
 //
 // IDIOM. `==`/`!=` are NOT usable here (they emit polymorphic `@ax_eq`/`@ax_ne` calls — circular).
 // Instead: `<` lowers to an inline `icmp` that preserves order on raw or tagged operands; and the
@@ -101,7 +103,7 @@ fn ax_eq_list(a: i64, b: i64, d: i64) -> i64 {
     if la - tag(load64(b, 8)) { 0 } else { ax_eql_go(a, b, 0, la, d) }
 }
 // map ORDER-INSENSITIVE: same length + every a-key present in b (ax_map_find, string keys) carrying
-// an equal value. O(n^2) at assoc-list scale (ax_map_find is linear) — W3's O(1) dict rebuild folds it.
+// an equal value. O(n) expected since the W3 hash index (artex-msvc.21) made ax_map_find O(1).
 fn ax_eqm_go(a: i64, b: i64, i: i64, n: i64, d: i64) -> i64 {
     if i < n {
         let k = load64(load64(a, 24), i * 8)
@@ -363,14 +365,48 @@ fn ax_max(a: i64, b: i64) -> i64 {
 fn ax_clamp(x: i64, lo: i64, hi: i64) -> i64 { ax_min(ax_max(x, lo), hi) }
 
 // ─── containers: readers ─────────────────────────────────────────────────────────────────────────
-// map_find(m, k): the index of key `k` (string-compared), or -1. Linear scan (the tables are small).
+// map_find(m, k): the index of key `k` (string-compared), or -1 — O(1) EXPECTED (ADR-0149 W3,
+// artex-msvc.21). HYBRID: a small map (len <= 8, idx@40 null) keeps the linear scan (empty-dict
+// construction stays 56 cheap bytes — parse.ax allocates thousands); once an insert grows past the
+// threshold, ax_idx_note builds the open-addressed hash index @40/@48 and every find probes it.
+// THE READ PATH NEVER MUTATES (no lazy rehash): llvm.ax promises `memory(read)` for ax_has.
 fn ax_mf_loop(kp: i64, k: i64, i: i64, n: i64) -> i64 {
     if i < n {
         if ax_str_eq(load64(kp, i * 8), k) { i } else { ax_mf_loop(kp, k, i + 1, n) }
     } else { 0 - 1 }
 }
+// FNV-1a-64-class multiplicative byte hash over the key's bytes: h = (h + byte) * FNV_PRIME_64
+// (1099511628211), seeded with an odd 62-bit basis. Products WRAP (plain `mul i64`, no nsw —
+// deterministic two's-complement); the tagged re-tag drops the top bit, which the hmod below
+// absorbs. No XOR in the systems layer, hence the add-then-multiply FNV variant.
+fn ax_hash_go(bp: i64, i: i64, n: i64, h: i64) -> i64 {
+    if i < n { ax_hash_go(bp, i + 1, n, (h + load8(bp, i)) * 1099511628211) } else { h }
+}
+fn ax_hash_str(k: i64) -> i64 { ax_hash_go(load64(k, 16), 0, tag(load64(k, 8)), 1469598103934665603) }
+// h -> a bucket in [0, c): srem then the negative-remainder fixup (no bitwise-and floor op; c is a
+// power of two but the mod stays correct for any positive c).
+fn ax_hmod(h: i64, c: i64) -> i64 {
+    let r = h % c
+    if r < 0 { r + c } else { r }
+}
+// linear-probe the index from bucket j: a slot holds 0 (empty — the key is ABSENT: no deletion
+// exists, so no tombstones) or slot-index+1 into the parallel keys/vals arrays. Load factor is
+// kept <= ~0.75 by ax_idx_note, so an empty slot always terminates the probe.
+fn ax_idx_probe(m: i64, idx: i64, c: i64, k: i64, j: i64) -> i64 {
+    let e = tag(load64(idx, j * 8))
+    if e {
+        if ax_str_eq(load64(load64(m, 24), (e - 1) * 8), k) { e - 1 }
+        else { ax_idx_probe(m, idx, c, k, (j + 1) % c) }
+    } else { 0 - 1 }
+}
 fn ax_map_find(m: i64, k: i64) -> i64 {
-    ax_mf_loop(load64(m, 24), k, 0, tag(load64(m, 8)))
+    let idx = load64(m, 40)
+    if ax_nn(idx) {
+        let c = tag(load64(m, 48))
+        ax_idx_probe(m, idx, c, k, ax_hmod(ax_hash_str(k), c))
+    } else {
+        ax_mf_loop(load64(m, 24), k, 0, tag(load64(m, 8)))
+    }
 }
 // has(m, k): tagged bool — is `k` a key of map `m`?
 fn ax_has(m: i64, k: i64) -> i64 { if ax_map_find(m, k) < 0 { 0 } else { 1 } }
@@ -641,13 +677,22 @@ fn ax_list_cat(a: i64, b: i64) -> i64 {
 }
 
 // ── maps ──  (ax_map_find/ax_has/ax_get already ported in phase 1)
+// COMPACT-DICT shape (ADR-0149 W3, artex-msvc.21): insertion stays append-to-parallel-arrays
+// (keys@24/vals@32 keep insertion order — ax_keys/equality/dict_copy/GC read them unchanged);
+// the index @40 maps hash-probe -> slot. idx is a RAW i64 array from mem_alloc (the GC map arm
+// marks it opaque, ax_gc_mark_cell); a superseded index is mem_free'd on rebuild — the same
+// transient-scratch discipline as ax_keys' sort buffer. Hashes are NOT cached per key: a rebuild
+// rehashes every key (amortized O(1) per insert; keys are short identifier-class strings, and a
+// third parallel array would cost 8 bytes/entry on every map for a rare-path win).
 fn ax_dict() -> i64 {
-    let cell = mem_alloc(40)
+    let cell = mem_alloc(56)
     store64(cell, 0, untag(3))                     // T_MAP
     store64(cell, 8, untag(0))
     store64(cell, 16, untag(0))
     store64(cell, 24, untag(0))                    // keys = null
     store64(cell, 32, untag(0))                    // vals = null
+    store64(cell, 40, untag(0))                    // idx = null (small map: linear scan)
+    store64(cell, 48, untag(0))                    // icap = 0
     cell
 }
 fn ax_grow_map(m: i64) -> i64 {
@@ -660,6 +705,47 @@ fn ax_grow_map(m: i64) -> i64 {
     store64(m, 16, untag(nc))
     0
 }
+// zero-fill the c-slot index array (mem_alloc does not zero; raw 0 = empty slot).
+fn ax_idx_zero(idx: i64, i: i64, c: i64) -> i64 {
+    if i < c { let z = store64(idx, i * 8, untag(0))  ax_idx_zero(idx, i + 1, c) } else { 0 }
+}
+// first empty slot from bucket j (the key is known ABSENT — insert path only).
+fn ax_idx_slot(idx: i64, c: i64, j: i64) -> i64 {
+    if tag(load64(idx, j * 8)) { ax_idx_slot(idx, c, (j + 1) % c) } else { j }
+}
+// record keys[i] in the installed index (raw slot word = i+1, never 0).
+fn ax_idx_add(m: i64, k: i64, i: i64) -> i64 {
+    let idx = load64(m, 40)
+    let c = tag(load64(m, 48))
+    let j = ax_idx_slot(idx, c, ax_hmod(ax_hash_str(k), c))
+    store64(idx, j * 8, untag(i + 1))
+}
+fn ax_idx_fill(m: i64, i: i64, n: i64) -> i64 {
+    if i < n { let a = ax_idx_add(m, load64(load64(m, 24), i * 8), i)  ax_idx_fill(m, i + 1, n) } else { 0 }
+}
+// (re)build the index at c slots: free the superseded array, install a zeroed one, rehash every
+// key. m@40 dangles only between the free and the store — the mark walk's unregistered-buffer
+// guard (ax_gc_find -> -1 on a freed pointer) makes a collect inside mem_alloc safe.
+fn ax_idx_build(m: i64, c: i64) -> i64 {
+    let old = load64(m, 40)
+    let f = if ax_nn(old) { let z = mem_free(old)  0 } else { 0 }
+    let idx = mem_alloc(c * 8)
+    let zz = ax_idx_zero(idx, 0, c)
+    store64(m, 40, idx)
+    store64(m, 48, untag(c))
+    ax_idx_fill(m, 0, tag(load64(m, 8)))
+}
+// smallest doubling of c holding n keys at load <= ~0.75 (4n > 3c doubles).
+fn ax_icap_for(n: i64, c: i64) -> i64 { if c * 3 < n * 4 { ax_icap_for(n, c * 2) } else { c } }
+// after appending keys[i]: maintain the index. Indexed map over ~0.75 load -> rebuild at 2c
+// (re-adds every key incl. i); indexed under load -> one probe-add; unindexed map crossing the
+// hybrid threshold (len > 8) -> build at 32 slots; small unindexed map -> nothing (linear scan).
+fn ax_idx_note(m: i64, k: i64, i: i64) -> i64 {
+    if ax_nn(load64(m, 40)) {
+        let c = tag(load64(m, 48))
+        if c * 3 < (i + 1) * 4 { ax_idx_build(m, c * 2) } else { ax_idx_add(m, k, i) }
+    } else if i + 1 > 8 { ax_idx_build(m, 32) } else { 0 }
+}
 fn ax_insert(m: i64, k: i64, v: i64) -> i64 {
     let i = ax_map_find(m, k)
     if i < 0 {
@@ -668,6 +754,7 @@ fn ax_insert(m: i64, k: i64, v: i64) -> i64 {
         store64(load64(m, 24), len * 8, k)        // keys[len] = k
         store64(load64(m, 32), len * 8, v)        // vals[len] = v
         store64(m, 8, untag(len + 1))
+        let nt = ax_idx_note(m, k, len)           // maintain/build the hash index (W3)
         m
     } else {
         store64(load64(m, 32), i * 8, v)           // update vals[i]
@@ -676,7 +763,7 @@ fn ax_insert(m: i64, k: i64, v: i64) -> i64 {
 }
 fn ax_dict_copy(m: i64) -> i64 {
     let n = tag(load64(m, 8))
-    let cell = mem_alloc(40)
+    let cell = mem_alloc(56)
     store64(cell, 0, untag(3))
     store64(cell, 8, untag(n))
     store64(cell, 16, untag(n))
@@ -687,6 +774,9 @@ fn ax_dict_copy(m: i64) -> i64 {
     ax_wcopy(load64(m, 32), nv, n)
     store64(cell, 24, nk)
     store64(cell, 32, nv)
+    store64(cell, 40, untag(0))                    // fresh cell: no index yet
+    store64(cell, 48, untag(0))
+    let b = if n > 8 { ax_idx_build(cell, ax_icap_for(n, 32)) } else { 0 }   // rebuild, independent of m's
     cell
 }
 
@@ -1364,6 +1454,10 @@ fn ax_gc_mark_cell(i: i64) -> i64 {
                     let n = tag(load64(cell, 8))
                     ax_gc_mark_buf(load64(cell, 24), n)
                     ax_gc_mark_buf(load64(cell, 32), n)
+                    // the W3 hash index @40 (artex-msvc.21): an OPAQUE raw-i64 buffer — mark it
+                    // live, walk nothing (slot words are indices, not values). Null on small maps.
+                    let ix = load64(cell, 40)
+                    if ax_nn(ix) { ax_gc_mark_bytes(ix) } else { 0 }
                 }
             } else {                                         // List(2): items @24, len values
                 ax_gc_mark_buf(load64(cell, 24), tag(load64(cell, 8)))
