@@ -91,6 +91,20 @@ formal bxnr census sweep to declare the class closed. A generated-expression dif
 fuzzer (the semantic analogue of crash_shapes.txt) is a later rung once the unit-level gate
 soaks.
 
+### Ledger addendum — the loader class
+
+- bxnr.11 (the GC loader-alloc sweep, split from ezm0): **LANDED** (`a5091be`). The
+  sys_dlopen/sys_dlsym lowering brackets every crossing with a GcState nesting counter
+  (loader_in@96); the interposed malloc forwards mid-window allocations untracked; suppressed
+  blocks free via ax_gci_hdr_idx's EXACT foreign-pointer bypass (reg[idx].p == p — false
+  positives structurally impossible). Emitted IR identical across GC/non-GC builds — ADR-0067
+  §5c fixpoint argument intact, §5c-bonus amended with the carve-out + residual class.
+  Burn-down: proc/std_time/std_rand(10/10, flaky class emptied)/jit REMOVED; bxnr.5 + bxnr.6
+  close with this (both crash shapes gone); jit_tier's residual proven PRE-existing and
+  distinct (bxnr.12: the interp-tower loop-JIT wrong-value + isolated SIGSEGV, reproduces at
+  GC=0 on a pre-fix binary). Orchestrator soak: 8/8 armed runs clean. **Difftier divergent
+  6→2** (std_mat/bxnr.8 doctrine + jit_tier/bxnr.12), flaky 0.
+
 ## Consequences
 
 - Every future feature's tier story stops being hope-plus-hand-probes: the gate converts it
