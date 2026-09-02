@@ -295,6 +295,18 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
 - **W2 COMPLETE:** literal patterns (jltv), Option/Result adopt+migrate (msvc.9), the error-fix sweep
   (msvc.17), and `ax explain` (a27q). The idioms wave closed — every common error names its remedy,
   the value-level absence/outcome idiom ships, and the error registry is self-explaining from the CLI.
-- W3 (std): —
+- W3 (std): **O(1) dict landed** (artex-msvc.21, `7feb255`) — hash index inside the Map cell
+    (idx@40/icap@48; the {tag,len,cap,keys,vals} prefix byte-identical, so equality/keys()/GC readers
+    unchanged). Hybrid: linear scan ≤8 keys (empty dicts stay one cheap 56-byte cell — parse.ax
+    allocates thousands), open-addressed FNV-class add-mul index past the threshold (no XOR in the
+    systems layer), slot words = parallel-array index+1 (survive ax_grow_map's realloc), no tombstones
+    (no delete builtin exists), rebuild at load >0.75 with the superseded array mem_free'd. Read path
+    never mutates (llvm.ax's `memory(read)` on ax_has holds). 50k insert+get 3.60s→0.10s, 200k
+    53.03s→0.10s (was quadratic). Review pass: adversarial probe (shared-40-char-prefix ×3000,
+    early-byte-only diffs ×3000, present empty-string key, 10k hot-key overwrites) 7/7 native; dict
+    unit 15/15 on the interp tier. Surfaced + fixed a pre-existing interp/native divergence (map-miss
+    get leaked raw 0 into AV position, now boxes AVInt(0)); the AVList OOB latent twin is msvc.23.
+    Both seeds re-blessed. Remaining: time (msvc.22, charter pinned) → rand → json user-facing →
+    sort_by → set.
 - W4 (tooling): —
 - W5 (docs): —
