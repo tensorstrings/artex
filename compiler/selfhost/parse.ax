@@ -3019,6 +3019,22 @@ fn hz_forinv(cur: Str, lo: AE, hi: AE, iN: Str, bN: Str, sset: Dyn, csp: i64) ->
     let a2 = if hz_tvars_ok(lo, sset) { push(a, ALe(lo, AVar(cur, csp))) } else { a }
     if hz_tvars_ok(hi, sset) { push(a2, AEq(AVar(bN, csp), hi)) } else { a2 }
 }
+// ADR-0152 burn-down (artex-msvc.30, the artex-i40t family): a `for x in [2.5, ..]` subject.
+// The parser type-blindly wraps a float-first list literal as arrf_lit(..) — a RAW unboxed f32
+// buffer (the typed f32-array source). But the for-in protocol consumes its backing list with
+// GENERIC len()/get() (the $loop$ helper drops all types, so the typed folds never fire), which
+// read the raw buffer as a boxed LIST cell: heap garbage per element — every compare in the body
+// answers over garbage, silently wrong on BOTH tiers (the shared prelude packs the same buffer).
+// A literal subject iterates its underlying BOXED-list chain instead — the raw representation
+// only exists where a typed consumer (elementwise/index/len folds, Array-typed params) reads it.
+// Tracked-VAR subjects (`let a = [1.0]  for x in a`) remain the artex-i40t L2 residual (thread
+// the enclosing ptypes into the helper record).
+fn hz_forl_subj(e: AE) -> AE {
+    match e {
+        ACall(f, a, sp) => if streq(f, "arrf_lit") > 0 && len(a) == 1 { get(a, 0) } else { e },
+        _ => e,
+    }
+}
 fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
     let kind = if streq(tag, "@whl") > 0 { 0 } else if substr(tag, 0, 5) == "@for:" { 1 } else { 2 }
     let body = if kind == 0 { get(args, 1) } else if kind == 1 { get(args, 2) } else { get(args, 1) }
@@ -3131,7 +3147,7 @@ fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn
         ALet(lv, ACall(hn, jargs, csp),
             hz_rebinds(s, 0, lv, 0, csp, hz_blk(rest, sc, fname, ft, lp, hc, tk)))
     }
-    if kind == 2 { ALet(xv, hz_expr(get(args, 0), sc, fname, ft, lp, hc), core) } else { core }
+    if kind == 2 { ALet(xv, hz_expr(hz_forl_subj(get(args, 0)), sc, fname, ft, lp, hc), core) } else { core }
 }
 
 // the entry: transform one fn body (params in scope as single-assignment names). The hz_any
@@ -3611,6 +3627,39 @@ fn rw_bin(a: AE, b: AE, arrset: Dyn, used: Dyn, kind: i64, ftable: Dyn) -> AE {
 // a call, with type-directed f32-buffer access folded in (artex-bic): on an f32-array operand,
 // `get(z, i)` (the desugaring of surface `z[i]`) becomes `load_f32(z, i * 4)`, and `len(z)` becomes
 // the compile-time dim N. Non-f32 `get`/`len` (Lists, strings) are untouched.
+// ── the raw-f32-literal → Dyn-argument seam (ADR-0152 burn-down, artex-msvc.30) ──────────────
+// `sort([2.5, 0.5, 1.5])` SIGSEGV'd natively: the parse-time arrf_lit wrap turned the literal
+// into a RAW unboxed f32 buffer, and the call passed that raw POINTER to sort's declared-Dyn
+// param — the callee's generic len()/get()/push() then read it as a boxed LIST cell (heap
+// garbage; gdb: ax_push(NULL) inside $loop$list_insert_sorted). The raw representation is only
+// legible to a consumer that statically knows it, so a SYNTACTIC arrf_lit literal argument
+// crossing into a param NOT declared Array[..] un-wraps to its boxed-list chain — the same
+// value both tiers already agree on. Array-declared params (matmul et al.) and the raw-buffer
+// prelude family keep the typed buffer, byte-identical. Tracked-VAR escapes (`let a = [1.0]
+// f(a)`) remain the artex-i40t L2 residual — they need a runtime boxing kernel, not a rewrap.
+fn rwl_prelude(f: Str) -> Bool {
+    substr(f, 0, 5) == "arrf_" || substr(f, 0, 6) == "vcast_" || substr(f, 0, 4) == "vec_"
+    || substr(f, 0, 4) == "mat_" || substr(f, 0, 3) == "t3_"
+    || f == "load_f32" || f == "store_f32"
+}
+fn rwl_unwrap1(e: AE, keep: Bool) -> AE {
+    if keep { e } else {
+        match e {
+            ACall(g, ga, sp) => if streq(g, "arrf_lit") > 0 && len(ga) == 1 { get(ga, 0) } else { e },
+            _ => e,
+        }
+    }
+}
+fn rwl_args(f: Str, ra: Dyn, i: i64, ftable: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ra) {
+        let keep = if rwl_prelude(f) { true }
+            else if has(ftable, f) {
+                let rec = get(ftable, f)
+                if len(rec) > 4 && i < len(get(rec, 4)) { substr(get(get(rec, 4), i), 0, 6) == "Array:" } else { true }
+            } else { true }
+        rwl_args(f, ra, i + 1, ftable, push(acc, rwl_unwrap1(get(ra, i), keep)))
+    } else { acc }
+}
 fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
     mark_arrf(f, used)
     let ra = rw_args(a, arrset, used, 0, list(), ftable)
@@ -3690,7 +3739,7 @@ fn rw_call(f: Str, a: Dyn, sp: i64, arrset: Dyn, used: Dyn, ftable: Dyn) -> AE {
         // element-blind, so the cast erases to its operand here — every tier (eval, vm,
         // llvm, jit) funnels through elaborate/elaborate_run and never sees the marker.
         get(ra, 0)
-    } else { ACall(f, ra, sp) }
+    } else { ACall(f, rwl_args(f, ra, 0, ftable, list()), sp) }
 }
 // the INSTANCE text of a struct birth (ADR-0137 X3): zip each f32-array field's declared
 // axes against the ctor arg's tracked type, binding bare header binders (the
