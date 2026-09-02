@@ -133,4 +133,28 @@ soaks.
   spawn/wait/kill all pass interp now, so the untag half is proven dead). Review probe:
   in-contract seam round-trip passes both tiers; an out-of-contract probe fails IDENTICALLY on
   both tiers — parity even in refusal. NEXT: bxnr.10 (3 lines), then ezm0 (the GC-loader root).
+- bxnr.10 (the Str-cell seam): **LANDED**. TWO laws close the seam, twin-commented at
+  eval.ax::eval_mem and llvm.ax::ll_mem. THE MACHINE-WORD LAW (eval.ax::av_word): every raw
+  mem-floor/seam argument crosses as the machine word the NATIVE tier would pass — an AVInt's
+  payload unchanged (the mem_alloc convention), an AVStr's CELL pointer (the interp's host Str
+  IS an rt.ax cell; the eio_arg jd_dyn bridge), a float's boxed-f64 cell (so wire reads true
+  raw bits at offset 8); a list/dict has NO shared cell — only the type-dispatch probe
+  `load64(v, 0)` is bridged (the model tag word, raw 2/3), any other offset stays out of
+  contract on both tiers. THE CELL-ADOPTION LAW (`cell_val`, the forge direction, a new mem
+  intrinsic): a hand-forged well-formed cell becomes a VALUE — natively the identity (zero
+  ops: the word IS the value), on the interp tag-directed boxing (raw 1 → AVStr, raw 6 → the
+  interp float, anything else a NAMED refusal + exit poison). sb_build/wire_frame/wire_read/
+  wire_dec adopt their forged cells through it — ONE std source, both tiers, no tier
+  conditionals. Aliasing IS the parity: an unboxed cell pointer aliases the live host string
+  exactly as the same code aliases the same cell natively (ADR-0050 unsafe-by-construction on
+  both tiers); sb/wire only WRITE through their own mem_alloc buffers. Pinned by NEW
+  strseam_tests (raw len/byte reads through load64/load8, hand-forged adoption + idempotence,
+  sb build round-trips, the all-tags wire round-trip) — difftier-clean, byte-identical output
+  both tiers. Quarantine divergent 8 → 6: sb_tests and net_tests REMOVED (output + rc
+  identical, net 3/3 stable runs); proc_tests re-rooted to ezm0 (all 4 tests PASS
+  byte-identical now; the residual is ONLY the armed AX_GC=1 exit-time SIGSEGV — gdb:
+  `_dl_fini → _dl_sort_maps_dfs` over corrupted loader maps, the jit_tests shape). End-to-end:
+  a gr[*]-demoted multi-shot region building via sb_new/push/build answers the right string on
+  the interp (and re-answers it per continuation replay). NEXT: ezm0 (now holding 3 divergent
+  lines + the timeout family).
 - msvc.28 / .30+i40t / ezm0 / .31 / y219 / .6+.23 / .29 / .32 / the census sweep: —
