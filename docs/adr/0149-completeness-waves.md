@@ -335,7 +335,18 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     tier-portable D&C-join; msvc.28 scope grown accordingly. Review pass: module read in full
     (overflow-guard arithmetic verified exact), adversarial probe 8/8 (escaper boundary mixes,
     lone-surrogate refusals, surrogate-pair 4-byte decode, 32768-escape recursion, long-key sorted
-    emission). Remaining: sort_by (msvc.26, pinned — fixes artex-chea string `<` in-slice) → set
-    (msvc.27, pinned — pure dict-as-set veneer).
+    emission). **sort_by + the string-ordering fix landed** (artex-msvc.26, `3aa807d` + review fix
+    `6cb670c`, FIXES artex-chea) — stable comparator sort (fold shape, performs-E) + max_by/min_by
+    in std/list; the chea bug proved a THREE-way divergence (native address-compare in two paths —
+    the ax_ord_lt fallthrough AND the emitter's inline icmp for Str-evidenced operands — plus the
+    interp's always-false string `<`), all closed to one byte-lex order (ax_key_less, the keys()
+    sorter, now shared); fixnum fast arm first (52 dispatcher sites in gen2 before AND after — zero
+    compiler-binary shift). The review probe caught the shipping-blocker the gates missed: lambda
+    bodies carried NO shape evidence (ll_build_define dropped $fsh), so sort_by with a string
+    comparator address-sorted natively — fixed by fs_lam_marks (ordering-dyn on every lambda param
+    + capture), regression-pinned both tiers. Review also surfaced two PRE-EXISTING finds
+    (counterfactual-proven at a3f480b): sort() on floats SIGSEGVs + loop-binder float compares
+    answer wrong (msvc.30, the artex-i40t family), and the lane named the clause/region-binder
+    evidence residue (msvc.29). Remaining: set (msvc.27, pinned — pure dict-as-set veneer).
 - W4 (tooling): —
 - W5 (docs): —
