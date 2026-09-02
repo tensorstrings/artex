@@ -108,6 +108,14 @@ done
 # RED, and a quarantined unit that comes back clean (or loses its diff signal) is RED until its
 # line is removed; the list can only burn down. A per-unit interp timeout (300s) IS a divergence
 # (no silent skip; quarantine reason `interp-timeout`). Permanent in CI, like the fuzz gates.
+# THE SCOPE KNOB (ADR-0152 §1 — the arm may take a knob but may not become opt-in): quarantine
+# entries whose reason field STARTS WITH `interp-timeout` are SKIPPED by default — each such
+# interp run would burn the full 300s cap re-proving a divergence already known and beaded
+# (~25 wall-minutes of the arm at the census). They are counted and reported as
+# quarantined-skipped and marked seen, so the stale-entry red does not fire for them.
+# Consequence: the clean-return ratchet for timeout-family entries fires only under
+# AX_DIFFTIER_FULL=1 (the opt-UP pass that runs EVERY quarantined unit) or when the line is
+# removed. Every non-timeout entry, and the whole red/clean machinery, runs unconditionally.
 axcbin="$root/compiler/target/native/axc"
 dt_quar="$root/compiler/selfhost/tests/difftier_quarantine.txt"
 declare -A dt_qref=() dt_qwhy=() dt_qseen=()
@@ -134,10 +142,12 @@ dt_interp() {   # one unit's interp-tier run: isolated TMPDIR, capped, timed, bu
   rm -rf "$t"
 }
 dt_start="$(date +%s)"
-dt_diff_par=(); dt_diff_ser=(); dt_covered=()
+dt_diff_par=(); dt_diff_ser=(); dt_covered=(); dt_skipped=()
 for f in "${units[@]}"; do
   base="$(basename "$f")"; b="${base%.ax}"
   if grep -q '^note: ' "$resdir/$base.log" 2>/dev/null; then dt_covered+=("$b")
+  elif [[ "${AX_DIFFTIER_FULL:-0}" != "1" && -v "dt_qwhy[$b]" ]] && [[ "${dt_qwhy[$b]}" == interp-timeout* ]]; then
+    dt_skipped+=("$b"); dt_qseen["$b"]=1   # the scope knob: known-timeout family, beaded — skip
   elif [[ "$serial_set" == *" ${b} "* ]]; then dt_diff_ser+=("$f")
   else dt_diff_par+=("$f"); fi
 done
@@ -180,8 +190,11 @@ for qu in "${!dt_qref[@]}"; do
     dt_red=$((dt_red + 1)); fail=1
   fi
 done
+if [[ ${#dt_skipped[@]} -gt 0 ]]; then
+  echo "    difftier quarantined-skipped (timeout family — AX_DIFFTIER_FULL=1 re-checks): ${dt_skipped[*]}"
+fi
 dt_n=$(( ${#dt_diff_par[@]} + ${#dt_diff_ser[@]} ))
-echo "==> ADR-0152 difftier gate: $dt_n units diffed — $dt_clean clean, ${#dt_covered[@]} covered-by-construction, $dt_qdiv quarantined-divergent, $dt_red red; interp max ${dt_maxsec}s, arm $(( $(date +%s) - dt_start ))s"
+echo "==> ADR-0152 difftier gate: $dt_n units diffed — $dt_clean clean, ${#dt_covered[@]} covered-by-construction, $dt_qdiv quarantined-divergent, ${#dt_skipped[@]} quarantined-skipped, $dt_red red; interp max ${dt_maxsec}s, arm $(( $(date +%s) - dt_start ))s"
 
 rm -rf "$resdir"
 

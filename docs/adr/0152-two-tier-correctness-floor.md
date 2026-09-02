@@ -55,6 +55,11 @@ For every test unit, run BOTH tiers and diff the observable outputs. Any diverge
 - **CI posture:** permanent, like the fuzz gates — wired into ax-test.sh as a gate arm and run
   unconditionally by `.github/workflows/ci.yml`. If measured cost demands it, the arm may take
   a parallelism/scope knob, but it may not become opt-in.
+- **The measured-cost knob** (the 1d7e1cb census: 14+ quarantined units each burned the full
+  300s cap, ~25 wall-minutes): entries whose reason starts `interp-timeout` are skipped by
+  default (counted + reported as quarantined-skipped, never stale-red); `AX_DIFFTIER_FULL=1`
+  is the opt-UP pass that runs every quarantined unit — so the clean-return ratchet for the
+  timeout family fires only under FULL or on line removal. The gate itself stays unconditional.
 
 ### 2. The census close-out (artex-bxnr, the root)
 
