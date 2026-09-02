@@ -199,7 +199,24 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
 - **W1 COMPLETE** (rungs 1-4): typed let + aliases (msvc.1), real tuples (msvc.2), if-let/while-let
   (msvc.3). The binding-forms wave closed with ZERO new runtime nodes past W1b's `TyTuple` — every
   rung a parse-time desugar onto machinery that already existed.
-- W2 (idioms): —
+- W2 (idioms):
+  - LITERAL PATTERNS — LANDED (artex-jltv; the W2 opening item). The equality critic's bug: a string
+    pattern `match v { "hi" => .. }` parsed as a **PVar** — a silent irrefutable ANY-match BIND (the
+    silent-wrong class) — AND emitted invalid native IR (`%:hi.m3 = alloca`); a float `1.5 =>` the same
+    (`%at:1.5.m3`). The `if let "hi" = s` path INHERITED it inverted — mis-refused as "always matches"
+    (PVar = irrefutable). Fix: a proper **PStr** pattern kind — parsed in `parse_pat_primary`, matched
+    by CONTENTS in the interp (`eval.ax match_pat`, Str `==`), via `@ax_eq` natively (`llvm.ax` arm /
+    nested-sub / or-alt), and `PushStr`+`Bin Eq` in the VM tier (`emit.ax`, mirroring PInt). Float
+    literal patterns are **REFUSED NAMED** (boxed `AVData("F64")`, IEEE: NaN never matches, 0.0 == -0.0)
+    — a positioned `@perr` at match / if-let / while-let / tuple-let (parse-time; gates check AND run).
+    A new APat variant hits every match on the tree: `PStr`+`PFloat` arms added at **26 existing
+    APat-match sites** across ast / parse / eval / resolve / verify / typeck / llvm / emit — plus a new
+    `pat_has_float` walker, the `parse_pat_primary` token dispatch, and 4 `@perr` refusal injections (the
+    `_`-wildcard sites in verify `sw_go_arms` / ugrade need no arm — the W1b audit lesson). Exhaustiveness stance: a literal-only `Str` match typechecks (TyStr
+    exhaustive, like an int scrutinee); a fall-through yields 0. Tests: `strpat_tests.ax` (7 groups —
+    native + interp parity, or-patterns, nested string subs, the if-let composition, the exhaustiveness
+    stance, the float-refusal wording). Fuzz +18 literal-pattern shapes (352 inputs, ZERO crashes).
+    Fixpoint byte-for-byte; the axc seed re-blessed (rt.ll untouched — no runtime shape).
 - W3 (std): —
 - W4 (tooling): —
 - W5 (docs): —
