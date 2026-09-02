@@ -118,7 +118,62 @@ fn scan_ptypes(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Et {
 // .ax representation); an in-scope enum name is its nominal TyEnum; an APPLIED canonical text
 // `Head[..]` of an in-scope head parses to TyApp (ADR-0130 a1, ty_parse — the ftable-record
 // read boundary); everything else is TyAny.
-fn ty_of_name(s: Str, ftable: Dyn) -> Ty {
+// ─── type ALIASES (ADR-0149 W1): `type Name = T` — parse_alias_def records "@alias:Name" = T's
+// canonical text; an alias IS its target everywhere a type is read (ty_of_name derefs the chain).
+// alias_deref follows a BARE-name chain (an applied/`Array:` target is terminal — applied-alias
+// heads are the named follow-on), depth-capped as a defense (the alias gate refuses a real cycle
+// first, so the cap never fires on accepted programs). ─────────────────────────────────────────
+fn alias_head(s: Str) -> Str { let b = ty_brk_at(s, 0)  if b < len(s) { substr(s, 0, b) } else { s } }
+fn alias_deref(s: Str, ftable: Dyn, depth: i64) -> Str {
+    if depth > 64 { s }
+    else if alias_head(s) == s && has(ftable, concat("@alias:", s)) { alias_deref(get(ftable, concat("@alias:", s)), ftable, depth + 1) }
+    else { s }
+}
+// is `s` a KNOWN type target (a scalar/reserved head, an in-scope struct/enum, or another alias)?
+fn alias_known(s: Str, ftable: Dyn) -> Bool {
+    if substr(s, 0, 6) == "Array:" || substr(s, 0, 6) == "Field:" { true }
+    else {
+        let h = alias_head(s)
+        h == "i64" || h == "Bool" || h == "Str" || h == "f32" || h == "f64" || h == "float"
+        || h == "Field" || h == "Dyn" || h == "Array" || h == "Vec" || h == "Mat" || h == "T3"
+        || has(ftable, concat("@s:", h)) || has(ftable, concat("@e:", h)) || has(ftable, concat("@alias:", h))
+    }
+}
+// resolve the chain from alias `nm` with a VISITED set — "@cycle" on a revisit (terminating),
+// else the terminal target text (scalar / struct / enum / unknown).
+fn alias_resolve_chk(s: Str, ftable: Dyn, seen: Dyn) -> Str {
+    let h = alias_head(s)
+    if !(h == s && has(ftable, concat("@alias:", h))) { s }
+    else if has(seen, h) { "@cycle" }
+    else { let u = insert(seen, h, 1)  alias_resolve_chk(get(ftable, concat("@alias:", h)), ftable, seen) }
+}
+fn alias_names(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 7) == "@alias:" { alias_names(ks, i + 1, push(acc, substr(k, 7, len(k) - 7))) }
+        else { alias_names(ks, i + 1, acc) }
+    } else { acc }
+}
+fn alias_ck(names: Dyn, i: i64, ftable: Dyn) -> Str {
+    if i >= len(names) { "" }
+    else {
+        let nm = get(names, i)
+        let pos = if has(ftable, concat("@aliaspos:", nm)) { get(ftable, concat("@aliaspos:", nm)) } else { 0 }
+        let r = alias_resolve_chk(nm, ftable, dict())
+        if r == "@cycle" { "@pos:${int_to_str(pos)}:the type alias `${nm}` is cyclic — an alias must resolve to a concrete type, not back to itself (directly or through a chain) (ADR-0149)" }
+        else if !alias_known(r, ftable) { "@pos:${int_to_str(pos)}:the type alias `${nm}` targets `${r}`, which names no known type — alias a scalar, an in-scope struct/enum, or another alias (ADR-0149)" }
+        else { alias_ck(names, i + 1, ftable) }
+    }
+}
+// the alias wellformedness verdict ("" = ok): a malformed shape (parse's "@aliaserr:") first,
+// then a cyclic or unknown-target alias. Run by tc_ok/tc_err after parse_defs (needs the ftable).
+pub fn alias_err(ftable: Dyn) -> Str {
+    if has(ftable, "@aliaserr:") { get(ftable, "@aliaserr:") }
+    else { alias_ck(alias_names(keys(ftable), 0, list()), 0, ftable) }
+}
+
+fn ty_of_name(s0: Str, ftable: Dyn) -> Ty {
+    let s = alias_deref(s0, ftable, 0)   // ADR-0149 W1: a `type Name = T` alias IS its target here
     if substr(s, 0, 6) == "Array:" { array_of_name(s) }   // the "Array:<elem>:<dim>" shape parse.ax encodes
     else if s == "i64" { TyInt }
     else if s == "Bool" { TyInt }
@@ -1089,7 +1144,16 @@ fn args_ok2(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Bool { not_err(tc(a, tenv, 
 // type against the declared parameter type (slot 4), yielding the declared return type
 // (slot 5). Builtins / unknown names are dynamic (TyAny) — args must still be well-typed.
 fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
-    if is_index(f, args) { tc_index(f, get(args, 0), get(args, 1), tenv, ftable) }
+    // a TYPED-`let` annotation wrapper `@ty:<T>` (ADR-0149 W1): the initializer's type must
+    // reconcile with the declared T (ty_of_name resolves aliases), and the binding takes T as
+    // its type — the inference ANCHOR. A Dyn/unknown annotation (TyAny) accepts anything, the
+    // gradual pole. A mismatch poisons TyErr; ann_diag names it positioned on the reject re-walk.
+    if substr(f, 0, 4) == "@ty:" && len(args) == 1 {
+        let vt = tc(get(args, 0), tenv, ftable)
+        let at = ty_of_name(substr(f, 4, len(f) - 4), ftable)
+        if not_err(vt) && ty_compat(at, vt) { at } else { TyErr }
+    }
+    else if is_index(f, args) { tc_index(f, get(args, 0), get(args, 1), tenv, ftable) }
     // a float LITERAL (parse.ax desugars `0.5` to `fval("0.5")` — no new AE node; both
     // tiers evaluate it as the boxed IEEE F64): typed TyF64, so operator-spelled float
     // expressions type as float, not int (M0, ADR-0134 artex-s6rm). Checked BEFORE the
@@ -2481,7 +2545,7 @@ pub fn tc_ok(src: Str) -> i64 {
         scan_enums(toks, 0, len(toks), ftable)
         elaborate_spec(ftable)   // ADR-0139 V4: visible fn-value sites specialize BEFORE checking —
                                  // wrong arity through them is an ordinary named-call refusal
-        tc_ok_ftable(ftable)
+        if len(alias_err(ftable)) > 0 { 0 } else { tc_ok_ftable(ftable) }   // ADR-0149 W1: alias wellformedness
     }
 }
 
@@ -2568,6 +2632,16 @@ fn if_diag(c: AE, t: AE, el: AE, tenv: Dyn, ftable: Dyn) -> Str {
         if len(dt) > 0 { dt }
         else { let de = tc_diag(el, tenv, ftable)
             if len(de) > 0 { de } else { "if branches have different types" } } }
+}
+// the typed-`let` annotation mismatch, positioned (ADR-0149 W1): a deeper initializer error
+// first, then the declared-vs-actual message at the annotation's caret.
+fn ann_diag(f: Str, e: AE, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    let d = tc_diag(e, tenv, ftable)
+    if len(d) > 0 { d }
+    else {
+        let ann = substr(f, 4, len(f) - 4)
+        pos_at(sp, "this `let` is annotated `${ann}` but its initializer has type `${ty_name(tc(e, tenv, ftable))}` — the value must match the declared type (ADR-0149 W1)")
+    }
 }
 fn let_diag(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Str {
     let dv = tc_diag(v, tenv, ftable)
@@ -2787,7 +2861,7 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
             AOr(a, b) => bin_diag(a, b, "||", tenv, ftable),
             ALet(x, v, body) => let_diag(x, v, body, tenv, ftable),
             AIf(c, t, el) => if_diag(c, t, el, tenv, ftable),
-            ACall(f, args, sp) => if is_index(f, args) { index_diag(f, get(args, 0), get(args, 1), tenv, ftable) } else { call_diag(f, args, sp, tenv, ftable) },
+            ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" && len(args) == 1 { ann_diag(f, get(args, 0), sp, tenv, ftable) } else if is_index(f, args) { index_diag(f, get(args, 0), get(args, 1), tenv, ftable) } else { call_diag(f, args, sp, tenv, ftable) },
             ACtor(tag, args, sp) => ctor_diag(tag, args, sp, tenv, ftable),
             AMatch(scrut, arms) => { let d = tc_diag(scrut, tenv, ftable)  if len(d) > 0 { d } else { "ill-typed match" } },
             AField(base, fld) => field_diag(base, fld, tenv, ftable),
@@ -4018,6 +4092,8 @@ pub fn tc_err(src: Str) -> Str {
                 scan_enums(toks, 0, len(toks), ftable)
                 elaborate_spec(ftable)   // ADR-0139 V4 (mirrors tc_ok)
                 scan_enums(toks, 0, len(toks), ftable)
+                let ae = alias_err(ftable)   // ADR-0149 W1: malformed/cyclic/unknown-target aliases, named
+                if len(ae) > 0 { ae } else {
                 let de = def_err(keys(ftable), ftable, 0)
                 if len(de) > 0 { de }
                 else {
@@ -4026,6 +4102,7 @@ pub fn tc_err(src: Str) -> Str {
                     // (LNF poison never witnesses, so laws could not see it).
                     let ie = iops_body_err(keys(ftable), ftable, 0)
                     if len(ie) > 0 { ie } else { check_instances(keys(ftable), ftable, 0) }
+                }
                 }
             }
         }

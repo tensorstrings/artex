@@ -105,7 +105,31 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
   CONTEXT.md's row alias marked planned. One suite pin flipped with its argument
   (structlit_tests: enum `==` now refused). Not fixed here (W2 wording): the `a < b < c`-in-
   condition shape names the else-refusal rather than a chaining message.
-- W1 (binding forms): —
+- W1 (binding forms) — rungs 1-2 LANDED (artex-msvc.1): **typed `let x: T = e`** + **`type Name = T`
+  aliases**, both design-free and no-runtime-shape.
+  - *Typed let.* The annotation rides a `@ty:<T>` wrapper on the initializer (no new AE variant —
+    an ACall marker, like `@vd`/`@perr`). CHECKED in `typeck` (tc_call's `@ty:` arm: the
+    initializer's type must `ty_compat` the declared `T`, and the binding TAKES `T` — the inference
+    anchor, so a Dyn initializer pins to the annotation; a mismatch poisons TyErr and `ann_diag`
+    names it positioned). Transparent at runtime: `eval_call`/`ll_call` pass through to the
+    initializer, and `ll_let` STRIPS the wrapper (ann_unwrap) BEFORE value-shape analysis so a
+    `let x: f64 = 1.5` keeps its float slot — both tiers behave exactly as an unannotated let
+    (verified native == interp-run). `verify`'s unbound-fn resolver (ub_defined) knows `@ty:`
+    always resolves. `let_ty_end` bounds the annotation precisely (head + optional `[..]`) so the
+    required `=` is located — `skip_type` would run past it.
+  - *Aliases.* `parse_alias_def` records `@alias:Name` = T's canonical text (type_name_at); an alias
+    IS its target everywhere a type is read because `ty_of_name` derefs the `@alias:` chain
+    (`alias_deref`, depth-capped, bare-name chain — applied-alias heads are the named follow-on).
+    `alias_err` (run by tc_ok/tc_err after parse_defs) refuses NAMED: a malformed shape (`type` with
+    no name/`=` → parse's `@aliaserr:`), a CYCLE (`type X = X`, mutual — a visited-set walk that
+    TERMINATES, never hangs), and an unknown target. No fn/struct/enum row is added, so eval/llvm are
+    wholly unaffected (the fixpoint held; seed re-blessed). `type` is a keyword only at top-level
+    decl position (`let type = 0` in a body is untouched).
+  - *Tests/pins.* `typedlet_tests.ax` (7 units, both tiers); the malformed shapes pinned crash-free
+    in the fuzz corpus. Not done here (separate rungs, beads filed): typed `var x: T := e` (var-decls
+    are a distinct `@vd`/hoist path, not the let path); the PRE-EXISTING `let x = }` /
+    `let x: T = }` empty-initializer-before-`}` over-read (the W0 crash family — the untyped form
+    crashes identically), left unpinned in the corpus until fixed.
 - W2 (idioms): —
 - W3 (std): —
 - W4 (tooling): —

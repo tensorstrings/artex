@@ -145,7 +145,26 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
             match parse_expr(toks, i + 4, n) {
                 AR(val, j) => parse_stmt_rest(toks, j, n, name_of(get(toks, i + 1)), ACall("@perr:${int_to_str(i + 2)}:`let` binds once with `=` — write `let ${name_of(get(toks, i + 1))} = ...`, or `var ${name_of(get(toks, i + 1))} := ...` for a rebindable", list(), i + 2))
             }
-        } else {
+        }
+        // `let NAME : T = e` — a TYPED binding (ADR-0149 W1). The annotation T rides a `@ty:<T>`
+        // wrapper on the initializer: transparent at runtime (eval_call/ll_call pass through,
+        // ll_let strips it before shape analysis), CHECKED against the initializer in tc (tc_call's
+        // @ty: arm), and an inference ANCHOR (the binding takes the annotation's type). type_name_at
+        // reads T (head + optional `[..]`); let_ty_end bounds it precisely so the required `=` is
+        // located (skip_type would run past the `=`, which is not a type-terminator token).
+        else if i + 2 < n && get(toks, i + 2) == "punct::" {
+            let te = let_ty_end(toks, i + 3, n)
+            if te < n && get(toks, te) == "punct:=" {
+                match parse_expr(toks, te + 1, n) {
+                    AR(val, j) => parse_stmt_rest(toks, j, n, name_of(get(toks, i + 1)), ACall("@ty:${type_name_at(toks, i + 3, n)}", push(list(), val), i + 3))
+                }
+            } else {
+                // `let x: T` with no `= e` — positioned, named (an @perr sentinel value; the block
+                // continues from te so the parse still terminates).
+                parse_stmt_rest(toks, te, n, name_of(get(toks, i + 1)), ACall("@perr:${int_to_str(te)}:a typed `let` needs an initializer — write `let ${name_of(get(toks, i + 1))}: ${type_name_at(toks, i + 3, n)} = ...`", list(), te))
+            }
+        }
+        else {
             // let NAME = expr   (i: 'let', i+1: NAME, i+2: '=', i+3: value)
             match parse_expr(toks, i + 3, n) {
                 AR(val, j) => parse_stmt_rest(toks, j, n, name_of(get(toks, i + 1)), val)
@@ -1257,6 +1276,15 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
         }
         else if i < n && get(toks, i) == "id:fn" {
             parse_defs(toks, parse_def(toks, i, n, ftable), n, ftable)
+        }
+        // `type Name = T` — a top-level type ALIAS (ADR-0149 W1). Recorded under "@alias:Name"
+        // as T's canonical text; typeck's ty_of_name follows the "@alias:" chain, so an alias IS
+        // its target everywhere a type is read (params/returns/let annotations/refinements). No
+        // runtime shape — eval/llvm never read the key. `type` is only a keyword HERE, at
+        // decl position (`let type = 0` inside a body is untouched: parse_defs never reaches a
+        // `let`). Malformed shapes record a positioned "@aliaserr:" the alias gate surfaces.
+        else if i < n && get(toks, i) == "id:type" {
+            parse_defs(toks, parse_alias_def(toks, i, n, ftable), n, ftable)
         } else {
             // `enum Name { A, B(T, ..) }` — record the VARIANT NAMES under "@e:Name" so the
             // visibility resolver mirrors the host's decl_names (variants inherit the enum's
@@ -1332,6 +1360,29 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                 }
             }
         }
+    }
+}
+
+// record the FIRST malformed-`type` reason (last-wins is avoided so the earliest shape wins).
+fn alias_err_set(ftable: Dyn, msg: Str) -> i64 {
+    if has(ftable, "@aliaserr:") { 0 } else { let u = insert(ftable, "@aliaserr:", msg)  0 }
+}
+// parse one `type Name = T` alias declaration (i at `id:type`), returning the index past it.
+// Records "@alias:Name" = T's canonical text (type_name_at) and "@aliaspos:Name" = the target
+// token index (the alias gate's positioned caret for a cycle/unknown target). A missing name or
+// `=` records "@aliaserr:" (positioned) and advances past the offending token so the parse
+// terminates. NO fn/struct/enum row is added, so eval/llvm are wholly unaffected (ADR-0149 W1).
+fn parse_alias_def(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
+    if !(i + 1 < n && is_id_tok(get(toks, i + 1))) {
+        let u = alias_err_set(ftable, "@pos:${int_to_str(i)}:`type` must be followed by an alias name — write `type Name = T` (ADR-0149)")
+        i + 1
+    } else if !(i + 2 < n && get(toks, i + 2) == "punct:=") {
+        let u = alias_err_set(ftable, "@pos:${int_to_str(if i + 2 < n { i + 2 } else { i + 1 })}:the type alias `${name_of(get(toks, i + 1))}` needs `= <type>` — write `type ${name_of(get(toks, i + 1))} = T` (ADR-0149)")
+        i + 2
+    } else {
+        insert(ftable, concat("@alias:", name_of(get(toks, i + 1))), type_name_at(toks, i + 3, n))
+        let u = insert(ftable, concat("@aliaspos:", name_of(get(toks, i + 1))), i + 3)
+        let_ty_end(toks, i + 3, n)
     }
 }
 
@@ -4842,6 +4893,12 @@ fn tn_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
             if depth == 1 { i + 1 } else { tn_end(toks, i + 1, n, depth - 1) }
         } else { tn_end(toks, i + 1, n, depth) }
     }
+}
+// the index just past a type at head `h`: the head token plus its `[..]` group if present
+// (exactly the span type_name_at reads). Used by the typed-`let` parse to locate the `=` after
+// the annotation — precise, so the `=` is never swallowed (skip_type does not stop at `=`).
+fn let_ty_end(toks: Dyn, h: i64, n: i64) -> i64 {
+    if h + 1 < n && get(toks, h + 1) == "punct:[" { tn_end(toks, h + 1, n, 0) } else { h + 1 }
 }
 // the end of one type argument: the top-level ',' or ']' (bracket- and paren-aware).
 fn targ_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
