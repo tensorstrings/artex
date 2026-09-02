@@ -121,4 +121,16 @@ soaks.
   registers loader-internal allocations and the sweep frees them (do_lookup_x SIGSEGV inside
   dlsym, ASLR-dependent) — recorded on ezm0/bxnr.5/bxnr.6; std_rand rides the new flaky class
   until ezm0 closes. NEXT: bxnr.3 is the single highest-leverage fix (6 quarantine lines).
+- bxnr.3 (the untag law): **LANDED** (`3b50926`). The fix was ONE LINE — the interp arm's
+  tag(untag(untag(w))) composition forced the low bit on even raw words; now `untag(w) = w asr 1`,
+  one machine op, the native lowering unchanged (byte-identical, fixpoint-proven). The LAW is
+  written at both arms and pinned by untaglaw_tests (identity, odd reads, seam round-trip,
+  nesting; raw-in-value-position is OUT OF CONTRACT on both tiers — the census's "-1 at 0" was
+  an out-of-contract read, not a native bug). Difftier divergent 11→8; effectfloor REMOVED
+  clean; std_time requarantined to ezm0 (clock now CORRECT — wall-clock proof within 100ms;
+  only the GC-layout SIGSEGV remains); sb/net/proc re-rooted honestly to NEW bxnr.10 (the
+  Str-cell-identity seam: sb/wire read Str cells raw but as_i(AVStr)=0 → null deref — proc's
+  spawn/wait/kill all pass interp now, so the untag half is proven dead). Review probe:
+  in-contract seam round-trip passes both tiers; an out-of-contract probe fails IDENTICALLY on
+  both tiers — parity even in refusal. NEXT: bxnr.10 (3 lines), then ezm0 (the GC-loader root).
 - msvc.28 / .30+i40t / ezm0 / .31 / y219 / .6+.23 / .29 / .32 / the census sweep: —
