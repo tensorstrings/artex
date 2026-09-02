@@ -244,6 +244,38 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     — no compiler edit, no seed re-bless. Suite green (std_option 6/6, std_str 18/18, std_list 20/20,
     net_tests, tour 11 chapters, fmt 238 files, fuzz 352). Follow-up filed: richer combinators
     (`filter`/`or_else`/`unwrap_err`) deferred (YAGNI — beyond the migration's needs).
+  - THE ERROR-FIX SWEEP — LANDED (artex-msvc.17; absorbs artex-msvc.14 + artex-msvc.15). The census
+    graded 1-of-16 common errors as remedy-suggesting; this wave lifts the everyday ones, each PROBED
+    verbatim before/after and pinned by a diag test. **Wording (typeck):** (1) ARITY — `bad call to `f`
+    (wrong argument count or types)` splits into `` `f` expects N argument(s), got M `` when the counts
+    differ, else `` bad call to `f`: the argument types do not match its parameters `` (fdef slot-0
+    arity). (2) EXHAUSTIVENESS — `ill-typed match` (caret on the fn, missing variant unnamed) becomes
+    `` this match is not exhaustive — variant `Blue` is unhandled; add an arm `Blue => ..` or a
+    catch-all `_ => ..` ``, positioned at the SCRUTINEE, via a `match_missing` helper reusing the
+    exhaustiveness machinery (has_catchall/covered_by) so the message can never disagree with the check.
+    (3) THE EFFECT-ROW LEAK (AX0010) — both arms append the two remedies (`add `op` to `performs``, or
+    handle it: `try/handle` for a Failure, `with H { .. }` for an ordinary effect). **Two behavior adds
+    (census-signed):** (4) `0b1010` BINARY LITERALS lexed (the `0x` mirror: is_bin_digit/scan_binrun/
+    bin_val/bin_over, `_` separators, bare `0b` keeps the old reading) — was the misdiagnosis `unbound
+    variable `b1010``. (5) `a < b < c` in a condition names a CHAINING message (`comparisons do not
+    chain — `a < b < c` is two comparisons; write `a < b && b < c` instead`) — the W0 ledger's deferred
+    item; parse_cmp_op detects a trailing comparator (cmp_starts) and CONSUMES the rest of the chain so
+    the caller's block-open failure cannot mask it. **The two absorbed P3 bugs:** (6) artex-msvc.14 —
+    the import help rendered the internal `/` module id (`use std/str::{find_opt}`, which fails to
+    parse); a `res_use_path` renderer spells it `use std::str::{find_opt}` (grep confirmed this was the
+    ONLY `/`-spelled suggestion). (7) artex-msvc.15 — a bare `unwrap(None)` died natively wearing the
+    artex-j8g4 fn-value wording; when the ENTRY is @sup5-suppressed, emit_ll_program now plants a 5ccu
+    marker naming the entry, and the @ax_main-absent driver branch routes through marker_err/ccu_err —
+    the death names the effect-op PROBLEM + remedy, dropping the j8g4 conflation (the interp tier
+    already named the op `opt_fail`; native op-name parity filed as follow-up). **Not built (boundary —
+    wording+small-lexer, no new subsystems):** `ax explain` (artex-a27q); a did-you-mean ENGINE (one
+    already ships — dym_help_var/dym_help_fn). **Pins flipped (with argument):** pipe_tests (a 2-vs-1
+    arity through a pipe now reads expected/got, not `bad call`); adr0125_tests + diag_tests
+    (the effect-row observable gained its `\nhelp:` remedy line). Tests: numlit_tests +test_binary_basic
+    (6 shapes), diag_tests +6 (arity/exhaustiveness/effect-row/import-`::`/chain/effect-op-death). Suite
+    green (all units), fuzz 352 check + 17 interp-run ZERO. Fixpoint byte-for-byte; axc seed re-blessed
+    (rt.ll untouched — no runtime shape). Residue filed: e2-class parse-token position (F6 iv),
+    `for (i,x) in xs` AX0019 misdiagnosis (census row m), native op-name parity.
 - W3 (std): —
 - W4 (tooling): —
 - W5 (docs): —
