@@ -1,6 +1,6 @@
 # The Artex Tour
 
-Ten small, runnable programs that teach the language as it exists today. Every chapter
+Eleven small, runnable programs that teach the language as it exists today. Every chapter
 compiles and runs in CI (`scripts/ax-test.sh` sweeps this directory): its `main` returns 0
 on success, so a green build means every snippet on these pages still works. Stale docs
 are how trust dies pre-1.0; this tour cannot rot silently.
@@ -37,6 +37,7 @@ scripts/ax verify file.ax     # prove `where` refinements + the failure surface 
 | [08_modules/](08_modules/main.ax) | `use`, selector imports, `pub`, private-by-default, qualified paths, same-name coexistence |
 | [09_loops.ax](09_loops.ax) | `var`/`:=` rebindable locals, `while`/`for`/ranges, `break`/`continue` |
 | [10_collections.ax](10_collections.ax) | the standard library (`use std::list`/`dict`/`str`, ADR-0117), shipped as source in `lib/std/` |
+| [11_options.ax](11_options.ax) | `Option`/`Result`, `if let`, `unwrap_or`/`map`/`and_then`, and the boundary with the effect ROW (ADR-0149) |
 
 Read them in order — each leans on the previous. Chapter 08 is a two-file program
 (`main.ax` + `shapes.ax`); run its `main.ax`.

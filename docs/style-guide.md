@@ -118,6 +118,29 @@ Swift-guidelines-derived; each is one sentence because each is a tiebreaker, not
 - **One concept, one name** — before adding a fn, grep for the concept; extend the existing
   vocabulary rather than coining a synonym.
 
+## Absence & outcome — `Option`/`Result` vs the effect row (ADR-0149)
+
+Two channels, one boundary — keep them straight:
+
+- The **effect row is the ERROR channel** — a raising operation (`performs`, `try`/`handle`,
+  the `defect` grade) that a handler serves or aborts. Reach for it when a failure is *out of
+  band*: the caller shouldn't have to thread it through every return, or it's a defect.
+- **`Option[T]` / `Result[T, E]` are the VALUE level** (`std::option`) — an ordinary returned
+  value encoding "absent" (`None`) or "this outcome vs that" (`Ok`/`Err`). Reach for it when the
+  absent/failed case is *expected and local*: the caller destructures it right there with
+  `match` / `if let`. The error in `Err(e)` is a **value** (a message, a code, a record); the
+  error *channel* is the effect row.
+
+Guidance:
+
+- A fallible API **returns** `Option`/`Result` (`parse_int(s) -> Option`, `find_opt`); it does
+  *not* return a sentinel (`-1`, silent `0`, a `{ok: 0}` dict). The sentinel forms that predate
+  this stay for compatibility, but the `Option` form is the documented primary.
+- `unwrap` is the **one bridge** from the value level back to the error channel: on `None`/`Err`
+  it performs `opt_fail` (dying NAMED when unhandled), so it — and only it — needs a handler.
+  Use `unwrap_or` / `match` / `if let` when the absent case is expected, `unwrap` only to assert
+  it cannot happen. (Chapter 11 of the tour teaches the whole idiom.)
+
 ## Building strings — `std::sb`, and the GC link (ADR-0150 S(a)/S(b))
 
 `concat`/`+` and interpolation build one new `Str` per step, so accumulating a large string in a

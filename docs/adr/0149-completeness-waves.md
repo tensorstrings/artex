@@ -217,6 +217,33 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     native + interp parity, or-patterns, nested string subs, the if-let composition, the exhaustiveness
     stance, the float-refusal wording). Fuzz +18 literal-pattern shapes (352 inputs, ZERO crashes).
     Fixpoint byte-for-byte; the axc seed re-blessed (rt.ll untouched — no runtime shape).
+  - OPTION/RESULT ADOPT + MIGRATE — LANDED (artex-msvc.9; decision 3). **Adopt:** new `lib/std/option.ax`
+    holds BOTH `enum Option[T] { Some(T), None }` and `enum Result[T, E] { Ok(T), Err(E) }` (the
+    generic-enum probe: both check + run BOTH tiers at HEAD, verbatim — a two-param Result with
+    distinct T/E and a string `Err` payload compiles native, exit-code-verified). The combinators are
+    **polymorphic over both** — one `unwrap`/`unwrap_or`/`map`/`and_then` `match`es every constructor
+    (`Some`/`Ok` carry, `None`/`Err` absent) — plus `is_some`/`is_none`/`is_ok`/`is_err`, `map_err`,
+    and `ok`/`err` (Result→Option bridges). **Death:** `unwrap` on `None`/`Err` performs the `ghost`
+    op `opt_fail` (effect `OptFail`, the vec-floor `math_fail` idiom) — aborting to a `try/handle`
+    region, or dying NAMED at top level (unhandled = the artex-17n0 named build-refusal natively, a
+    named abort in the interp). Two checker frictions found + worked around in pure `.ax`: (a) a match
+    can't mix a bare-`Dyn` arm with bare enum-ctor arms (and_then passes `o` through on the absent
+    case); (b) `Option` and `Result` do not auto-widen to `Dyn` as a match/if result — `map` widens
+    each branch through a typed `let a: Dyn = ..`. **Migrate (add-alongside — every sentinel form has
+    in-tree/tour/example consumers, so breakage discipline held; the sentinel forms STAY, the Option
+    form is the documented primary):** `str::find_opt`/`str::parse_int` (Option, vs `index_of`'s -1 /
+    `str_to_int`'s silent 0); `list::find_opt` (Option, vs `find`'s `[found,value]` pair /
+    `find_index`'s -1); `net::net_connect_res` (Result, vs `net_connect`'s `{ok,error}` dict). str/list/net
+    import ONLY Option's constructors, so their own `map`/`find` never clash (verified: tour ch10 —
+    which imports `list::map` — plus echo_server stay green, transitive union does not force the AX0023).
+    **Docs:** the boundary (effect row = ERROR channel; Option/Result = value-level absence/outcome) is
+    stated in `docs/style-guide.md` (new "Absence & outcome" section) and taught in the new tour chapter
+    `11_options.ax` (if-let, unwrap_or/map/and_then, string-`Err` dispatch, the unwrap→error-channel
+    bridge). Tests: `std_option_tests.ax` (6 groups: predicates/default, unwrap + named death, the
+    transformers, ok/err bridges, if-let + two-param Result match, the migrated surfaces). PURE lib+docs
+    — no compiler edit, no seed re-bless. Suite green (std_option 6/6, std_str 18/18, std_list 20/20,
+    net_tests, tour 11 chapters, fmt 238 files, fuzz 352). Follow-up filed: richer combinators
+    (`filter`/`or_else`/`unwrap_err`) deferred (YAGNI — beyond the migration's needs).
 - W3 (std): —
 - W4 (tooling): —
 - W5 (docs): —
