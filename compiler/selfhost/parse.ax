@@ -253,6 +253,11 @@ fn parse_stmt_rest_s(toks: Dyn, i: i64, n: i64, name: Str, val: AE) -> AP {
 // run at parse time from finish_def) rewrites it into a synthesized tail-recursive ftable
 // helper, so downstream passes see only nodes that already exist.
 fn parse_while(toks: Dyn, i: i64, n: i64) -> AP {
+    // `while let PAT = e { body }` (ADR-0149 W1c) — pre-hoist desugar to `while true { match e {
+    // PAT => body, _ => break } }`, reusing the existing `@brk` machinery (fork c-α). The hoist then
+    // handles it as any usebc `while`. JIT honesty: the match body classifies OUT of J(a), so a hot
+    // while-let stays interpreter-tier (expected, ledger'd — not a dedicated hz kind).
+    if i + 1 < n && get(toks, i + 1) == "id:let" { parse_while_let(toks, i, n) } else {
     match parse_expr(toks, i + 1, n) {
         AR(c, j) =>
         if j < n && get(toks, j) == "id:where" {
@@ -266,6 +271,31 @@ fn parse_while(toks: Dyn, i: i64, n: i64) -> AP {
                 AR(body, k) => parse_stmt_rest_s(toks, k, n, concat("$lw$", int_to_str(i)), ACtor("@whl", push(push(list(), c), body), i))
             }
         }
+    }
+    }
+}
+
+// `while let PAT = e { body }` (ADR-0149 W1c). `i` is the `while` token; `let` is at i+1; the
+// pattern starts at i+2. Desugars to a `while true` whose body is `match e { PAT => body, _ => break
+// }` — a plain @whl ctor with a constant-true cond and a match body carrying the `@brk` marker, so
+// the hoist lowers it as any usebc loop with NO new hz kind. An IRREFUTABLE pattern refuses NAMED.
+fn parse_while_let(toks: Dyn, i: i64, n: i64) -> AP {
+    match parse_pat(toks, i + 2, n) {
+        PQ(pat, j) =>
+        if j < n && get(toks, j) == "punct:=" {
+            match parse_expr(toks, j + 1, n) {                 // the scrutinee e (re-evaluated per iteration)
+                AR(e, k) => match parse_block(toks, k, n) {    // the loop body (k is '{')
+                    AR(body, m) =>
+                    if pat_irrefutable(pat) {
+                        parse_stmt_rest_s(toks, m, n, concat("$stmt$", int_to_str(i)), ACall("@perr:${int_to_str(i + 2)}:this `while let` pattern always matches — write `while <cond>` with a plain `let` inside (a `while let` needs a REFUTABLE pattern)", list(), i + 2))
+                    } else {
+                        let mtch = AMatch(e, push(push(list(), Arm(pat, list(), body)), Arm(PWild, list(), ACall("@brk", list(), i))))
+                        parse_stmt_rest_s(toks, m, n, concat("$lw$", int_to_str(i)), ACtor("@whl", push(push(list(), ANum(1, i)), mtch), i))
+                    }
+                }
+            }
+        }
+        else { parse_stmt_rest_s(toks, j, n, concat("$stmt$", int_to_str(i)), ACall("@perr:${int_to_str(j)}:`while let` needs `= <expr>` after the pattern (ADR-0149 W1c)", list(), j)) }
     }
 }
 
@@ -1257,11 +1287,24 @@ fn parse_subpats(tag: Str, toks: Dyn, i: i64, n: i64, acc: Dyn) -> Pq {
     }
 }
 
+// is a pattern IRREFUTABLE (always matches)? `_` and a bare binding — the two forms an
+// `if let` / `while let` refuses NAMED (they are just `let`). A ctor / tuple / int / or-pattern
+// is refutable (a tuple always matches but is allowed as a destructuring convenience, ADR-0149 W1c).
+fn pat_irrefutable(p: APat) -> Bool {
+    match p { PWild => true, PVar(x) => true, PCtor(t, subs) => false, PInt(k) => false, POr(ps) => false }
+}
+
 // if cond { then-block } else { else-block } — and `else if` chaining (ADR-0105):
 // after `else`, a bare `if` recurses directly into parse_if instead of requiring a brace
 // block. Pure parse-level desugar to the same nested AIf; the chain's FINAL `else { .. }`
 // stays mandatory because every `if` is an expression.
 fn parse_if(toks: Dyn, i: i64, n: i64) -> AP {
+    // `if let PAT = e { then } [else { alt }]` — a REFUTABLE binding (ADR-0149 W1c). Peeks `let`
+    // right after `if` and desugars at parse time to `match e { PAT => then, _ => alt|0 }` (NO new
+    // AST node). `else` is OPTIONAL here (owner override): the bare form synthesizes a `_ => 0` arm
+    // and discards the then value via a `$stmt$` 0-tail, so both arms yield i64 0. PLAIN `if` KEEPS
+    // the W0 else-required refusal below — the divergence is deliberate and recorded in the ledger.
+    if i < n && get(toks, i) == "id:let" { parse_if_let(toks, i, n) } else {
     match parse_expr(toks, i, n) {                 // condition
         AR(c, j) => match parse_block(toks, j, n) {     // then-block (j is '{')
             // the ELSE GUARD (artex-7r03/artex-x7d9, ADR-0149 W0): `if` is an EXPRESSION here
@@ -1280,6 +1323,50 @@ fn parse_if(toks: Dyn, i: i64, n: i64) -> AP {
                 AR(ACall("@perr:${int_to_str(k)}:`if` used for a value needs an `else` — an if-expression must yield in both arms; a bare guard is not yet a statement form (ADR-0116; artex-x7d9)", list(), k), k)
             }
         }
+    }
+    }
+}
+
+// `if let PAT = e { then } [else { alt }]` (ADR-0149 W1c). `i` is the `let` token (the `if` is at
+// i-1, the span synthesized nodes carry). Reuses parse_pat wholesale, so any refutable pattern —
+// ctor / tuple / int / or — rides for free. Desugars to `match e { PAT => then, _ => alt|0 }`; the
+// missing-else refusal that plain `if` fires never runs on this path, so the p4 mis-point at `let`
+// is gone. An IRREFUTABLE pattern (`x` / `_`) refuses NAMED, pointing at plain `let`.
+fn parse_if_let(toks: Dyn, i: i64, n: i64) -> AP {
+    let ifsp = i - 1
+    match parse_pat(toks, i + 1, n) {
+        PQ(pat, j) =>
+        if j < n && get(toks, j) == "punct:=" {
+            match parse_expr(toks, j + 1, n) {                 // the scrutinee e
+                AR(e, k) => match parse_block(toks, k, n) {    // the then-block (k is '{')
+                    AR(thn, m) =>
+                    // consume the OPTIONAL else FIRST, then decide (build-or-refuse) with the final
+                    // post-construct index — an irrefutable refusal must resume past the whole form.
+                    if m < n && get(toks, m) == "id:else" {
+                        match parse_else(toks, m + 1, n) {     // the else arm (brace or `else if`)
+                            AR(els, p) => iflet_finish(e, pat, thn, els, false, ifsp, i + 1, p)
+                        }
+                    } else {
+                        iflet_finish(e, pat, thn, ANum(0, ifsp), true, ifsp, i + 1, m)
+                    }
+                }
+            }
+        }
+        else { AR(ACall("@perr:${int_to_str(j)}:`if let` needs `= <expr>` after the pattern (ADR-0149 W1c)", list(), j), j) }
+    }
+}
+fn iflet_match(e: AE, pat: APat, thn: AE, els: AE) -> AE {
+    AMatch(e, push(push(list(), Arm(pat, list(), thn)), Arm(PWild, list(), els)))
+}
+// build the desugared match, or — if the pattern is IRREFUTABLE (`x`/`_`, just a `let`) — refuse
+// NAMED at the pattern. `nexti` is the index past the whole `if let` (incl. any else) so the
+// enclosing chain resumes cleanly. The BARE form discards the then value via a `$stmt$` 0-tail.
+fn iflet_finish(e: AE, pat: APat, thn: AE, els: AE, bare: Bool, ifsp: i64, patsp: i64, nexti: i64) -> AP {
+    if pat_irrefutable(pat) {
+        AR(ACall("@perr:${int_to_str(patsp)}:this `if let` pattern always matches — use a plain `let` binding (an `if let` needs a REFUTABLE pattern: a constructor, tuple, int literal, or or-pattern)", list(), patsp), nexti)
+    } else {
+        let thn2 = if bare { ALet(concat("$stmt$", int_to_str(ifsp)), thn, ANum(0, ifsp)) } else { thn }
+        AR(iflet_match(e, pat, thn2, els), nexti)
     }
 }
 

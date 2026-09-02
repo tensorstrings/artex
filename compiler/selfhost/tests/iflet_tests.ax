@@ -1,0 +1,122 @@
+// selfhost/tests/iflet_tests.ax — if-let / while-let (ADR-0149 W1 rung 4, artex-msvc.3).
+// A pure PARSE-TIME desugar onto `match` (NO new AST node):
+//   if let PAT = e { then } [else { alt }]   →  match e { PAT => then, _ => alt|0 }
+//   while let PAT = e { body }               →  while true { match e { PAT => body, _ => break } }
+// `else` is OPTIONAL for if-let (owner override): the bare form synthesizes `_ => 0` and DISCARDS
+// the then value via a `$stmt$` 0-tail, so both arms yield i64 0. PLAIN `if` KEEPS the W0
+// else-required refusal — the divergence is deliberate (pinned below). Any REFUTABLE pattern rides
+// parse_pat for free (ctor / tuple / int / or); an IRREFUTABLE `x`/`_` refuses NAMED at plain `let`.
+// The check-tier pins drive tc_ok/tc_err (tier-free); the runtime pins `ax test` compiles + runs
+// NATIVELY (the interp tier agrees — the desugar target is match, itself both-tier by construction).
+//   scripts/ax test compiler/selfhost/tests/iflet_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ── check tier: if-let ACCEPTS every refutable pattern (ctor / tuple / int / or) ─────────────
+fn test_iflet_accepts() -> i64 {
+    chk("if-let on a ctor typechecks", tc_ok("enum Opt { None, Some(i64) }  fn f(x: Opt) -> i64 { if let Some(n) = x { n } else { 0 } }") == 1)
+    + chk("if-let on a tuple typechecks (composes with W1b)", tc_ok("fn f() -> i64 { let p = (3, 4)  if let (a, b) = p { a + b } else { 0 } }") == 1)
+    + chk("if-let on an int literal typechecks", tc_ok("fn f(x: i64) -> i64 { if let 5 = x { 1 } else { 0 } }") == 1)
+    + chk("if-let on an or-pattern typechecks", tc_ok("fn f(x: i64) -> i64 { if let 1 | 2 | 3 = x { 1 } else { 0 } }") == 1)
+    + chk("the BARE if-let (no else) typechecks — synthesized _ => 0", tc_ok("enum Opt { None, Some(i64) }  fn f(x: Opt) -> i64 { if let Some(n) = x { n } }") == 1)
+    + chk("an `else if let` chain typechecks", tc_ok("enum Opt { None, Some(i64) }  fn f(a: i64, x: Opt) -> i64 { if a > 0 { a } else if let Some(n) = x { n } else { 0 } }") == 1)
+}
+
+// ── check tier: an IRREFUTABLE if-let refuses NAMED via the @perr sentinel channel (a PARSE-level
+//    refusal — parse_sentinel_err surfaces it, the same channel `ax check` reports on). ──────────
+fn test_iflet_refuses_irrefutable() -> i64 {
+    chk_has("`if let x = e` is NAMED 'always matches'", parse_sentinel_err("fn f(x: i64) -> i64 { if let y = x { y } else { 0 } }"), "always matches")
+    + chk_has("the irrefutable if-let points at a plain `let`", parse_sentinel_err("fn f(x: i64) -> i64 { if let y = x { y } else { 0 } }"), "plain `let`")
+    + chk_has("the irrefutable if-let names REFUTABLE", parse_sentinel_err("fn f(x: i64) -> i64 { if let y = x { y } else { 0 } }"), "REFUTABLE")
+    + chk_has("the irrefutable if-let is positioned", parse_sentinel_err("fn f(x: i64) -> i64 { if let y = x { y } else { 0 } }"), "@pos:")
+    + chk_has("`if let _ = e` (a wildcard) is refused", parse_sentinel_err("fn f(x: i64) -> i64 { if let _ = x { 1 } else { 0 } }"), "always matches")
+    + chk("a BARE irrefutable if-let is refused too", len(parse_sentinel_err("fn f(x: i64) -> i64 { if let y = x { y } }")) > 0)
+    + chk("a VALID refutable if-let has NO sentinel error", len(parse_sentinel_err("enum Opt { None, Some(i64) }  fn f(x: Opt) -> i64 { if let Some(n) = x { n } else { 0 } }")) == 0)
+}
+
+// ── check tier: while-let accepts refutable, refuses irrefutable ──────────────────────────────
+fn test_whilelet() -> i64 {
+    chk("while-let on a ctor typechecks", tc_ok("enum Opt { None, Some(i64) }  fn f(x: Opt) -> i64 { var c := 0  while let Some(n) = x { c := c + 1 }  c }") == 1)
+    + chk("a valid while-let has NO sentinel error", len(parse_sentinel_err("enum Opt { None, Some(i64) }  fn f(x: Opt) -> i64 { var c := 0  while let Some(n) = x { c := c + 1 }  c }")) == 0)
+    + chk_has("`while let x = e` (irrefutable) is refused NAMED", parse_sentinel_err("fn f(x: i64) -> i64 { var c := 0  while let y = x { c := c + 1 }  c }"), "always matches")
+}
+
+// ── check tier: the DELIBERATE divergence — plain `if` KEEPS the W0 else-required refusal ─────
+fn test_plainif_unchanged() -> i64 {
+    chk_has("a bare plain `if` (no else) is STILL refused (W0)", parse_sentinel_err("fn main() -> i64 { if 1 { 3 } }"), "needs an `else`")
+    + chk("plain `if` WITH else has no sentinel", len(parse_sentinel_err("fn main() -> i64 { if 1 { 3 } else { 4 } }")) == 0)
+    + chk("plain `if` WITH else typechecks", tc_ok("fn main() -> i64 { if 1 { 3 } else { 4 } }") == 1)
+}
+
+// ── runtime tier: `ax test` compiles + runs these NATIVELY (both tiers agree — the desugar target
+//    is `match`, both-tier by construction; verified out-of-band with `axc interp-run`). ─────────
+enum Opt { None, Some(i64) }
+fn dec(x: Opt) -> Opt { match x { Some(n) => if n > 1 { Some(n - 1) } else { None }, _ => None } }
+
+fn ifl_ctor(x: Opt) -> i64 { if let Some(n) = x { n * 10 } else { 99 } }
+
+fn test_iflet_runtime_ctor() -> i64 {
+    chk_i("if-let binds the matching ctor's field", ifl_ctor(Some(4)), 40)
+    + chk_i("if-let takes the else on a non-match", ifl_ctor(None), 99)
+}
+
+fn test_iflet_runtime_shapes() -> i64 {
+    let p = (3, 4)
+    let tup = if let (a, b) = p { a + b } else { 0 }
+    chk_i("if-let destructures a tuple", tup, 7)
+    + chk_i("if-let on an or-pattern (in set)", if let 1 | 2 | 3 = 2 { 1 } else { 0 }, 1)
+    + chk_i("if-let on an or-pattern (out of set)", if let 1 | 2 | 3 = 9 { 1 } else { 0 }, 0)
+    + chk_i("if-let on an int literal (matches)", if let 5 = 5 { 1 } else { 0 }, 1)
+    + chk_i("if-let on an int literal (misses)", if let 5 = 4 { 1 } else { 0 }, 0)
+}
+
+// the BARE-FORM VALUE DISCIPLINE pin: the then value is DISCARDED (both arms yield i64 0), but the
+// then-block's SIDE EFFECT (a var rebind) still runs.
+fn bare_val(x: Opt) -> i64 { if let Some(n) = x { n } }
+fn bare_eff(x: Opt) -> i64 { var s := 0  if let Some(n) = x { s := n }  s }
+
+fn test_iflet_bare_discipline() -> i64 {
+    chk_i("bare if-let's VALUE is 0 even on a match (then discarded)", bare_val(Some(5)), 0)
+    + chk_i("bare if-let's value is 0 on a non-match", bare_val(None), 0)
+    + chk_i("bare if-let's then-block SIDE EFFECT runs on a match", bare_eff(Some(7)), 7)
+    + chk_i("bare if-let leaves the var untouched on a non-match", bare_eff(None), 0)
+}
+
+// while-let drives a countdown to termination; nested while-lets compose.
+fn countdown(start: Opt) -> i64 {
+    var cur := start
+    var count := 0
+    while let Some(n) = cur { count := count + n  cur := dec(cur) }
+    count
+}
+fn nested() -> i64 {
+    var outer := Some(3)
+    var acc := 0
+    while let Some(o) = outer {
+        var inner := Some(o)
+        while let Some(k) = inner { acc := acc + 1  inner := dec(inner) }
+        outer := dec(outer)
+    }
+    acc
+}
+
+fn test_whilelet_runtime() -> i64 {
+    chk_i("while-let countdown terminates and sums 4+3+2+1", countdown(Some(4)), 10)
+    + chk_i("while-let on an immediate non-match runs zero times", countdown(None), 0)
+    + chk_i("nested while-lets compose (3+2+1 iterations)", nested(), 6)
+}
+
+fn main() -> i64 { 0 }

@@ -165,6 +165,40 @@ dict, and tour drift. The critic hardened the floor and de-risked the fixes.
     the fn/tuple disambiguation (std HOF canary), the component-override + Dyn wrong-shape deaths, the
     float-lexing regression pins. Fuzz corpus +20 tuple shapes (182 inputs, ZERO front-end crashes).
     Fixpoint byte-for-byte; both seeds re-blessed (rt.ll — the renderer arm).
+- W1c (if-let / while-let) — LANDED (artex-msvc.3; the brief docs/design/iflet-w1c-options.md SIGNED
+  section). Refutable binding as a PURE PARSE-TIME DESUGAR onto `match` — NO new AST/eval/emit/typeck
+  node (the W1b move again): `if let PAT = e { then } [else { alt }]` → `match e { PAT => then, _ =>
+  alt|0 }` (one branch in `parse_if` peeking `id:let`, plus `parse_if_let`/`iflet_finish`); `while let
+  PAT = e { body }` → the pre-hoist `while true { match e { PAT => body, _ => break } }` shape — a plain
+  `@whl` ctor with a constant-true cond and a `@brk`-carrying match body, so the existing loop hoist
+  lowers it as any usebc `while` with NO new hz kind (fork c-α).
+  - *Else OPTIONAL for if-let (owner override).* A bare `if let PAT = e { then }` is legal — the
+    missing-else synthesizes a `_ => 0` arm and DISCARDS the then value via a `$stmt$<tok>` 0-tail so
+    both arms yield i64 0 (the codebase's expression-statement idiom, hz_dead-recognized). The
+    bare form's VALUE is therefore always 0; its then-block SIDE EFFECTS (var rebinds) still run
+    (pinned both ways). PLAIN `if` KEEPS the W0 else-required refusal — the divergence is DELIBERATE
+    (parse_if peeks `let` and forks BEFORE the else-guard; a bare plain-if still refuses NAMED, fuzz-pinned).
+  - *Patterns.* Any REFUTABLE pattern rides `parse_pat` wholesale — ctor / tuple `(a,b)` (W1b's
+    `$tuple$N` PCtor) / int literal / or-pattern — for free. An IRREFUTABLE `x`/`_` refuses NAMED
+    (`pat_irrefutable`), pointing at plain `let`, via the `@perr` sentinel channel (surfaced by
+    perr_scan / parse_sentinel_err — the same channel `ax check` reports on). The refusal consumes the
+    whole form (incl. any else) BEFORE refusing, so the chain resumes with no cascade.
+  - *Spans (p4 fix).* The synthesized match carries the scrutinee's real source span and the arms their
+    own; the missing-else refusal that plain `if` fires NEVER runs on the if-let path, so the old
+    mis-point at the `let` token is gone (a type error in an if-let no longer blames `let`).
+  - *JIT honesty (ledger, not fixed).* A while-let's match body classifies OUT of J(a) (AMatch/@brk
+    fail jsl_nostr, eval.ax; ADR-0150) — a HOT while-let stays interpreter-tier, and a bare if-let
+    inside a hot loop de-JITs that loop. Expected, both-tier-correct (probed: a 1M-iteration hot loop
+    with a bare if-let terminates and agrees native == interp), not a dedicated hz kind.
+  - *Tests/pins.* `iflet_tests.ax` (8 units): accepts (ctor/tuple/int/or/bare/else-if-let), the
+    irrefutable + plain-if-divergence refusals via parse_sentinel_err, and the runtime tier
+    (ctor both cases, tuple/or/int destructure, the bare-form value discipline + side effect,
+    while-let countdown termination, nested while-lets) — native, interp-agreement verified out-of-band.
+    Fuzz corpus +16 if-let/while-let shapes (198 inputs, ZERO front-end crashes). Fixpoint
+    byte-for-byte; the axc seed re-blessed (rt.ll untouched — no runtime shape).
+- **W1 COMPLETE** (rungs 1-4): typed let + aliases (msvc.1), real tuples (msvc.2), if-let/while-let
+  (msvc.3). The binding-forms wave closed with ZERO new runtime nodes past W1b's `TyTuple` — every
+  rung a parse-time desugar onto machinery that already existed.
 - W2 (idioms): —
 - W3 (std): —
 - W4 (tooling): —
