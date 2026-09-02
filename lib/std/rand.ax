@@ -1,0 +1,116 @@
+// std/rand — the user-facing DETERMINISTIC-BY-SEED PRNG (ADR-0149 W3, bead artex-msvc.24;
+// rungs 1-2 were O(1) dict + std/time). `new(seed)` is the primary constructor: same seed,
+// same stream, forever — the golden sequences in std_rand_tests.ax pin cross-tier
+// determinism.
+//
+// GENERATOR STATE = A DICT CELL (the landed handler-state idiom; std/quantum's qs_rand01
+// precedent): `new` returns a dict holding the stream state, and every draw advances it via
+// in-place builtin `insert`. No module-level globals exist in the language and closures
+// cannot mutate captures — the dict cell IS the mutable-state idiom.
+//
+// ALGORITHM (the latitude call): L'Ecuyer's combined MLCG (CACM 1988) — two prime-modulus
+// multiplicative LCGs, subtracted:
+//     s1' = 40014 * s1 mod 2147483563        s2' = 40692 * s2 mod 2147483399
+//     z   = s1' - s2';  if z < 1 { z + 2147483562 }     — z uniform in [1, 2147483562]
+// Chosen over the in-tree glibc LCG family (eps.ax/laws.ax/typeck.ax: period <= 2^31,
+// strong low-bit artifacts — fine for a compiler-internal sampler, weak for a user surface)
+// and over Wichmann-Hill (AS 183: comparable construction but float-combined output and a
+// shorter ~6.95e12 period). PERIOD: (m1-1)(m2-1)/2 ~= 2.3e18. Integer-only — mul/add/mod,
+// exactly the surface arithmetic floor.
+//
+// OVERFLOW BOUND (the 63-bit fence): untagged `*` wraps silently (plain mul, no nsw), so
+// every intermediate product must stay provably below 2^62 (~4.61e18). The largest products
+// here are 40014 * 2147483562 ~= 8.60e13 and 40692 * 2147483398 ~= 8.74e13 — both < 2^47,
+// four thousand-fold inside the fence. seeded()'s mix is (mono_ns % 2147483563) * 40692
+// + (now_ns % 2147483399) < 8.74e13 + 2.15e9 — same headroom. No other multiplication
+// exists in the module.
+//
+// SEED FOLDING (zero and negative seeds are VALID): `new` folds any i64 to a valid nonzero
+// state — negatives by absolute value (the one non-negatable minimum fixnum folds to 0),
+// then s1 = s % 2147483562 + 1 and s2 = (s / 2147483562) % 2147483398 + 1, so both streams
+// start in their nonzero ranges ([1, m-1]) for EVERY seed, including 0. A prime-modulus
+// MLCG never reaches 0 from a nonzero state, so the cell stays valid forever.
+//
+// ENTROPY DOCTRINE (the flagged fork — this module is the tree's FIRST entropy source):
+// eps.ax's "deterministic, no wall-clock entropy" law governs the COMPILER-INTERNAL
+// samplers (eps.ax/laws.ax/typeck.ax), which stay fixed-seed and untouched by this module.
+// `seeded()` is explicit USER opt-in to clock entropy; deterministic `new(seed)` remains
+// the primary constructor, and everything a test should pin goes through it.
+//
+// NO EFFECT ROW (the recorded choice): PRNG-as-entropy is doctrinally distinct from the
+// implemented `gr[*]` branching nondeterminism (ADR-0045/0081, the `choose` amb effect —
+// a HANDLER enumerates those branches; a PRNG draw has exactly one successor). Like the
+// rest of W3 this is pure value-level state: no `performs` row anywhere here.
+//
+// ERROR DISCIPLINE (the time.ax/net/proc named-refusal idiom): a contract-violating range
+// dies NAMED with a distinct exit code — 81 = empty range (hi <= lo), 82 = span wider than
+// the draw range — never a silent wrong answer.
+//
+// TIER STORY: the core (new/next/range/float01) is pure arithmetic + dict builtins and runs
+// on BOTH tiers — std_randdyn_tests.ax pins the same golden sequence under the interpreter.
+// `seeded()` alone rides std/time's dlsym seam, which is native-by-construction (the
+// artex-msvc.28 interp gap).
+
+use std::time::{mono_ns, now_ns}
+
+/// a fresh generator from `seed` — DETERMINISTIC: the same seed yields the same stream on
+/// every run and both tiers. Any i64 is a valid seed (zero and negatives fold to a valid
+/// nonzero state — see the header). Returns the dict cell every draw fn advances in place.
+pub fn new(seed: i64) -> Dyn {
+    let a = if seed < 0 { 0 - seed } else { seed }
+    let s = if a < 0 { 0 } else { a }
+    let g = dict()
+    insert(g, "s1", s % 2_147_483_562 + 1)
+    insert(g, "s2", (s / 2_147_483_562) % 2_147_483_398 + 1)
+    g
+}
+
+/// the next draw: uniform in [0, 2_147_483_562) — just under 2^31. Advances `g` in place.
+pub fn next(g: Dyn) -> i64 {
+    let n1 = (get(g, "s1") * 40_014) % 2_147_483_563
+    let n2 = (get(g, "s2") * 40_692) % 2_147_483_399
+    insert(g, "s1", n1)
+    insert(g, "s2", n2)
+    let z = n1 - n2
+    if z < 1 { z + 2_147_483_562 - 1 } else { z - 1 }
+}
+
+/// uniform draw in the half-open range [lo, hi) — REJECTION-SAMPLED (draws past the last
+/// full multiple of the span are redrawn), so every value is exactly equally likely: no
+/// modulo bias. REFUSES an empty range (hi <= lo, exit 81) and a span wider than the draw
+/// range 2_147_483_562 (exit 82) — the named-refusal idiom, never a silent wrong answer.
+pub fn range(g: Dyn, lo: i64, hi: i64) -> i64 {
+    let span = hi - lo
+    if span < 1 {
+        print("std/rand: REFUSE — range(g, lo, hi) needs lo < hi (empty range)")
+        sys_exit(81)
+        0
+    } else if span > 2_147_483_562 {
+        print("std/rand: REFUSE — range(g, lo, hi) span exceeds the draw range (2_147_483_562)")
+        sys_exit(82)
+        0
+    } else {
+        let limit = 2_147_483_562 - (2_147_483_562 % span)
+        var u := next(g)
+        while u >= limit {
+            u := next(g)
+        }
+        lo + (u % span)
+    }
+}
+
+/// uniform draw in [0, 1) as a boxed f64: next(g) / 2_147_483_562.0 — 2.3e9 distinct
+/// values, never 1.0. Advances `g` in place.
+pub fn float01(g: Dyn) -> f64 {
+    itof(next(g)) / 2147483562.0
+}
+
+/// a generator seeded from the clocks — the EXPLICIT entropy opt-in (see the header
+/// doctrine; deterministic `new(seed)` is the primary constructor). The seed mixes
+/// mono_ns and now_ns via mul/add/mod inside the overflow fence. NATIVE-ONLY: rides
+/// std/time's dlsym seam, which the interpreter does not carry (artex-msvc.28).
+pub fn seeded() -> Dyn {
+    let a = mono_ns() % 2_147_483_563
+    let b = now_ns() % 2_147_483_399
+    new(a * 40_692 + b)
+}
