@@ -1,0 +1,95 @@
+# ADR-0152: The two-tier correctness floor — the differential gate and the census close-out
+
+- Status: accepted (owner-approved 2026-09-02, the arc after ADR-0149's W3)
+- Beads: artex-bxnr (the root: the gradual-edge census), artex-bxnr.1 (the differential gate)
+
+## Context
+
+W3's review passes kept finding one disease wearing different clothes: **checked, safe-looking
+code that crashes at the native floor or answers differently per tier.** The session's ledger:
+
+- lambda bodies carried zero shape evidence → `sort_by` with a string comparator ADDRESS-sorted
+  natively while the interp answered byte-lex (fixed, `6cb670c` fs_lam_marks) — caught by a
+  hand probe AFTER every gate (fixpoint ×2, full suite, both-tier units) passed green;
+- the interpreter lacks the mem-floor/seam intrinsics → net/proc/time error-print and yield 0,
+  sb.ax is silently native-only (artex-msvc.28);
+- loop helpers drop binder types/evidence → `sort([2.5, 0.5, 1.5])` SIGSEGVs natively, loop-binder
+  float compares answer wrong (artex-msvc.30, the artex-i40t family);
+- a non-Str dict key: native SIGSEGV vs interp ""-coerce (artex-msvc.31);
+- clause/region binders evidence-free (artex-msvc.29); unhandled performs → silent 0 on the
+  interp (artex-y219); Dyn-path tuple `.N` silent 0 (artex-msvc.6); the GC-masked latent interp
+  segfault (artex-ezm0); interp map-miss raw-0 (fixed, `7feb255`); its AVList twin (msvc.23).
+
+The language's thesis is the dynamic↔compiled gradient. The gradient is only real if crossing
+it is semantically invisible: **every checked program runs identically on both tiers, or dies
+named.** W0 killed the parser-crash class structurally (the 352+17 fuzz gates, permanent in CI).
+This ADR applies the same move to semantics.
+
+## Decision
+
+### 1. The differential two-tier gate (artex-bxnr.1)
+
+For every test unit, run BOTH tiers and diff the observable outputs. Any divergence is red.
+
+- **Mechanism — no compiler change.** The interp side already exists: the internal
+  `interp-test` arm (`llvm.ax:6855` → `run_tests`, pure parse+eval, no native compile),
+  invoked as `axcbin interp-test <unit>` exactly the way the 17-shape fuzz arm calls
+  `axcbin interp-run` (ax-test.sh:426). The native side is the existing `axc test <unit>`.
+- **Diffability is by design** (the self-host bet, verified): PASS/FAIL per-test lines and the
+  `N passed, M failed` summary are format-identical across tiers; chk/chk_i print only on
+  failure; both tiers iterate `test_*` fns in the same ftable order. Normalization: strip
+  `note:` tier-demotion lines; compare the rest byte-wise, plus the exit-code pair.
+- **Auto-demoted units** (the `*dyn` twins and any effect-residual unit — `ir_uses_runtime_effects`)
+  run interp on both sides: no diff signal, reported as covered-by-construction. The gate's
+  signal is the ~85 native units that today have ZERO interp coverage.
+- **The quarantine ratchet.** Known-divergent units live in an explicit quarantine file
+  (`compiler/selfhost/tests/difftier_quarantine.txt`), each line `unit <TAB> bead-ref <TAB> why`.
+  Quarantined ALWAYS means beaded — never silent. The ratchet runs both ways: a non-quarantined
+  unit that diverges is red, AND a quarantined unit that comes back clean is red ("remove it
+  from quarantine") — the list can only burn down. The expected initial population is the
+  msvc.28 seam family (time/net/proc/sb users) and whatever the first run discovers — the
+  gate's first run IS the census instrument.
+- **Timeouts are divergence.** A per-unit interp timeout (the interpreter is slower; the cap is
+  generous) counts as a divergence and quarantines with a bead — no silent skip, per the
+  no-silent-caps law.
+- **CI posture:** permanent, like the fuzz gates — wired into ax-test.sh as a gate arm and run
+  unconditionally by `.github/workflows/ci.yml`. If measured cost demands it, the arm may take
+  a parallelism/scope knob, but it may not become opt-in.
+
+### 2. The census close-out (artex-bxnr, the root)
+
+Each divergence the gate (or review) surfaces becomes a bead and closes as ONE of exactly two
+outcomes, per the c44q pattern:
+
+- **typed-and-correct** — both tiers compute the same defined answer (e.g. seed the missing
+  evidence: the fs_lam_marks shape for loop helpers msvc.30 and clause binders msvc.29; teach
+  eval.ax the mem-floor intrinsics msvc.28), or
+- **refused-named** — both tiers refuse with the same named error (e.g. the dict key law
+  msvc.31 if coercion parity is rejected; reserved `ax_*` symbol collisions msvc.32).
+
+Divergent-by-doctrine is not an outcome. "Native by construction" survives only as a NAMED
+refusal on the interp tier, never as printed-error-plus-0.
+
+### 3. Sequencing
+
+Gate first (it finds the rest), then the fix rungs in leverage order: msvc.28 (unlocks sb both
+tiers → json's O(n) emitter, makes every seam module honest) → msvc.30/i40t (the crash) →
+ezm0 (P1 latent interp segfault) → msvc.31 → y219 → msvc.6/.23 → msvc.29 → msvc.32 → the
+formal bxnr census sweep to declare the class closed. A generated-expression differential
+fuzzer (the semantic analogue of crash_shapes.txt) is a later rung once the unit-level gate
+soaks.
+
+## Consequences
+
+- Every future feature's tier story stops being hope-plus-hand-probes: the gate converts it
+  into a permanent structural guarantee, exactly as the fuzz gate did for parser crashes.
+- The quarantine file is the census's public burn-down chart; empty quarantine + the fix rungs
+  closed = the class is dead, and the gradient thesis ("one language across two tiers") is
+  enforced by CI rather than asserted by doctrine.
+- Concurrency (artex-30d9) and further frontier work land on a floor where divergence is a CI
+  failure, not a review-pass catch.
+
+## Ledger
+
+- bxnr.1 (the gate): —
+- msvc.28 / .30+i40t / ezm0 / .31 / y219 / .6+.23 / .29 / .32 / the census sweep: —
