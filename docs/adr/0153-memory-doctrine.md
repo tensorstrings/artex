@@ -36,8 +36,17 @@ jzbq.6's first real-semantic candidate is the negative-polarity alloc-free asser
   a mark-invisible arena is the bxnr.11 bug class shipped intentionally). Tracked→arena
   references outliving the region are the escape class (jzbq.4).
 - **`mem_free` × region exclusion**: region-born and manually-freed are mutually exclusive
-  provenances — check-refused where freshness is visible; the interposed `@free` range-checks
-  the live-arena registry and dies loud.
+  provenances — check-refused where freshness is visible; **at the runtime floor an
+  arena-interior free is VOID, not a death** (amended at the jzbq.3 review, evidence-compelled:
+  the d235c6f prototype shipped the free-in-region loud death and the first flagship review
+  probe — `keys()` on a grown dict + sorts inside a `region()` — died on the stdlib's own
+  transient-scratch discipline, rt.ax's `ax_keys`/`ax_idx_build` legitimately freeing scratch
+  the region made arena-born). The arena owns reclamation (talloc-style): the interposed
+  `@free` still range-checks the live-arena registry, and a hit returns without touching the
+  memory — `__libc_free` never sees an interior pointer, which is the corruption the check
+  exists to prevent; the stdlib transient-scratch discipline stays legal inside regions. The
+  USER-facing exclusion (free-of-region-born is a program error) stays check-tier: jzbq.4's
+  freshness-visible refusal, subsumed by jzbq.5's provenance obligation.
 
 **The pins and gates:** the jzbq.4 escape law is a NAMED REFUSAL in the cap_region_walk shape
 (not the birth-locality demote); the ADR-0135 amendment it carries additionally pins

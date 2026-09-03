@@ -236,7 +236,7 @@ signature in the language for a ledger only the strictest scopes read.
 | 14 | Rung order §8; the compiler's own arena-per-phase (front A, L3) is jzbq.3's first real consumer — **contingent on jzbq.7/.8 making front-half references dead** (an arena under still-live references is a refusal or a UAF, never a win); the §2a cost numbers motivated ADR-0119's existing split — the region case is mid-process reclamation (ADR-0142), not GC-tax recovery | **adopt** |
 | 15 | **Handler-clause allocation law:** clauses allocate in their **install scope's** handler — compiled clause entry restores install-time `region_in` depth (driven clauses already safe by driver timing, rt.ax:1606–1614; tail-resumptive clauses are the hole) | **adopt** (jzbq.3 mechanism; jzbq.4 soundness dependency) |
 | 16 | **Direction law:** arena→tracked references legal — **live arenas are conservative mark ROOTS** (arena-extent registry, scanned like the machine stack); tracked→arena references outliving the region = the escape class | **adopt** (registry is a jzbq.3 deliverable) |
-| 17 | **`mem_free` × region exclusion:** region-born and manually-freed are mutually exclusive provenances — check-refusal where freshness is visible (jzbq.4); the interposed `@free` range-checks the live-arena registry and dies loud (jzbq.3); jzbq.5's provenance obligation subsumes both | **adopt** |
+| 17 | **`mem_free` × region exclusion:** region-born and manually-freed are mutually exclusive provenances — check-refusal where freshness is visible (jzbq.4); the interposed `@free` range-checks the live-arena registry and **voids an arena-interior free at the runtime floor** (jzbq.3; AMENDED at the jzbq.3 review, evidence-compelled — the d235c6f loud death broke on the stdlib's own transient-scratch discipline, `ax_keys`/`ax_idx_build` freeing their scratch inside a region: the arena owns reclamation, talloc-style, so the interior free is semantically empty and `__libc_free` still never sees an interior pointer — the corruption target of the original death is equally prevented); the user-facing exclusion is check-tier — jzbq.5's provenance obligation subsumes both | **adopt (as amended)** |
 
 ## 8. The rung sequence after signing
 
@@ -246,7 +246,8 @@ signature in the language for a ledger only the strictest scopes read.
    Carries the §5.1 probe (per-run vs hoisted free), the §5.2 debug generation rung, and —
    per the fold — three soundness deliverables that cannot defer: the **live-arena registry**
    (row 16, arenas as conservative mark roots), the **clause-entry depth restore** (row 15),
-   and the **`@free` range-check** (row 17's dynamic half).
+   and the **`@free` range-check** (row 17's dynamic half — voids the interior free per the
+   row-17 amendment above).
    **First consumer: the compiler itself** — arena-per-compile-phase (the front-A L3 lever),
    which lands the doctrine on the epic's other front in the same rung: **contingent on
    jzbq.7/.8 making the front-half references dead** (row 14), the arena then reclaims the
