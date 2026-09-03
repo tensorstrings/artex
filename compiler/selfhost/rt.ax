@@ -1322,8 +1322,11 @@ fn ax_read_n(fd: i64, n: i64) -> i64 {
 // (the single owner ends the cross-file lockstep hazard):
 //   GcState @ ax_gcs(): reg@0 reg_len@8 reg_cap@16 snap@24 snap_cap@32 snap_len@40 (the retired-
 //   hash slots, now gc.ax's snapshot) freed@48 gc_in@56 since@64 stack_top@72 thr_base@80 (base+1;
-//   0 = uninitialized) threshold@88 loader_in@96 (the bxnr.11 crossing counter) — 104 bytes;
-//   slots 24..40 and 72..88 are gc.ax's (ADR-0124); slot 96 is read raw by gc.ll's interposers.
+//   0 = uninitialized) threshold@88 loader_in@96 (the bxnr.11 crossing counter)
+//   region_len@104 region_cur@112 region_stk@120 region_cap@128 (the ADR-0153 jzbq.3 region
+//   arena stack — see the region section below) — 136 bytes;
+//   slots 24..40 and 72..88 are gc.ax's (ADR-0124); slots 56/96/112 are read raw by gc.ll's
+//   interposers (gc_in / loader_in / region_cur — the @malloc consult order).
 //   entry i @ reg + i*24: p@0  n@8 (bytes)  mark@16
 // Every struct/entry field is a RAW word (store64 stores verbatim, load64 reads verbatim); tag/untag
 // is confined to where a field feeds the tagged `<`/`if` idioms. Storage grows via ax_raw_alloc/realloc
@@ -1355,7 +1358,7 @@ fn ax_ptreq(a: i64, b: i64) -> i64 { if tag(a) - tag(b) { 0 } else { 1 } }
 
 // lazily create the zeroed state (+ initial reg) and persist its pointer in the floor cell; return it.
 fn ax_gc_state_new() -> i64 {
-    let st = ax_raw_alloc(104)                         // 13 zeroed i64 fields (ADR-0124 layout above)
+    let st = ax_raw_alloc(136)                         // 17 zeroed i64 fields (ADR-0124 + ADR-0153 layout above)
     ax_gcs_set(st)
     let reg = ax_raw_alloc(256 * 24)                    // 256 entries
     ax_gcwp(st, 0, reg)
@@ -1391,6 +1394,169 @@ fn ax_gc_loader_exit() -> i64 {
         let c = ax_gcf(st, 96)
         if 0 < c { ax_gcw(st, 96, c - 1) } else { 0 }
     } else { 0 }
+}
+
+// ── region arenas (ADR-0153 jzbq.3; the loader_in@96 ritual generalized) ─────────────────────────
+// The v1 Region prototype: a STACK of bump arenas over the untracked path. ax_region_enter pushes
+// a fresh arena (chunks via ax_raw_alloc — untracked by construction, so the sweep never touches
+// them); ax_region_exit frees the whole top arena and pops. gc.ll's interposed @malloc consults
+// region_cur@112 (raw, read like loader_in@96) and bump-allocates mid-region allocations from the
+// CURRENT arena instead of the tracked path — no per-builtin surgery, the one-chokepoint finding.
+// STATE (slots 104..128, layout comment above): region_len@104 = live arenas on the stack;
+// region_cur@112 = the allocation DEPTH (raw; 0 = tracked heap, k = stk[k-1]) — separate from len
+// so the row-15 clause-allocation law can temporarily restore an install-time depth WITHOUT
+// popping live arenas; region_stk@120/region_cap@128 = the arena-pointer array (untracked).
+// ARENA desc (32 bytes, ax_raw_alloc): head_chunk@0  prev_cur@8 (the raw cur saved at enter,
+// restored at exit — enter/exit are save/restore-shaped so they nest under a row-15 restore).
+// CHUNK (32 + cap bytes): next@0  cap@8 (raw data bytes)  used@16 (raw)  pad@24; data at +32
+// (16-aligned: calloc base is 16-aligned). BLOCK: a 16-byte header {size@0 (raw bytes) pad@8}
+// then the payload, each block rounded to 16 — the size header is what lets the interposed
+// @realloc grow an arena-born cell inside its BIRTH arena (ax_region_realloc_in). Blocks are
+// HEADERLESS in the zyqi sense (no registry index): ax_gci_hdr_idx's exact entry-pointer
+// equality can never validate an arena pointer, so arena blocks always take the interposers'
+// foreign path — where @free range-checks the live-arena extents and DIES NAMED (row 17), and
+// @realloc redirects to the birth arena. All fns no-op on a null state (the loader-window
+// posture): a non-GC binary (weak ax_gcs floor) brackets for free, and the emitted IR is
+// identical GC/non-GC — the §5c fixpoint argument intact. Single-threaded, like loader_in.
+// THE DIRECTION LAW (row 16) lives in ax_gc_region_mark (gc.ax, strong; weak stub in rt.ll):
+// live arenas are conservative mark ROOTS — both collect entries walk every live chunk's used
+// extent like the machine stack, so an arena-born container keeps its tracked referents alive.
+// A mark-invisible arena is the bxnr.11 bug class shipped intentionally — not optional.
+fn ax_region_grow(st: i64, cap: i64) -> i64 {
+    let newcap = if cap { cap * 2 } else { 16 }
+    let nstk = ax_raw_realloc(ax_gcp(st, 120), newcap * 8)
+    ax_gcwp(st, 120, nstk)
+    ax_gcw(st, 128, newcap)
+}
+// enter: push a fresh (chunkless — the first bump allocates) arena, save cur in it, point cur at
+// it. Returns tagged 0 on every path (the intrinsic's tier-identical surface value).
+fn ax_region_enter() -> i64 {
+    let st = ax_gcs()
+    if ax_nn(st) {
+        let len = ax_gcf(st, 104)
+        let cap = ax_gcf(st, 128)
+        let g = if len - cap { st } else { ax_region_grow(st, cap) }
+        let ar = ax_raw_alloc(32)
+        store64(ar, 0, untag(0))                       // head chunk: none yet
+        store64(ar, 8, ax_gcp(st, 112))                // prev_cur (raw), restored at exit
+        store64(ax_gcp(st, 120), len * 8, ar)          // stk[len] = ar
+        ax_gcw(st, 104, len + 1)
+        ax_gcw(st, 112, len + 1)                       // cur = len+1 (raw at rest)
+        0
+    } else { 0 }
+}
+fn ax_region_free_chunks(c: i64) -> i64 {
+    if ax_nn(c) { let nx = load64(c, 0)  let f = ax_raw_free(c)  ax_region_free_chunks(nx) } else { 0 }
+}
+// exit: free every chunk of the TOP arena + the desc, pop, restore cur from the desc. The free
+// attaches to the region frame's exit (the spike's tier-shape note): both tiers run it exactly
+// once per replay run. The 0-floor guard keeps an unpaired exit from wedging the stack.
+fn ax_region_exit() -> i64 {
+    let st = ax_gcs()
+    if ax_nn(st) {
+        let len = ax_gcf(st, 104)
+        if 0 < len {
+            let stk = ax_gcp(st, 120)
+            let ar = load64(stk, (len - 1) * 8)
+            ax_region_free_chunks(load64(ar, 0))
+            let prev = load64(ar, 8)
+            let f = ax_raw_free(ar)
+            ax_gcw(st, 104, len - 1)
+            ax_gcwp(st, 112, prev)
+            0
+        } else { 0 }
+    } else { 0 }
+}
+// the row-15 seam (clause-allocation law): read / swap the allocation depth. RAW words at the
+// emitted-IR ABI — the one-shot clause prologue does `swap(install-depth)` and its epilogue
+// swaps back, so clauses allocate in their INSTALL scope's handler. Null state -> raw 0 both
+// ways (the swap round-trips harmlessly).
+fn ax_region_cur() -> i64 {
+    let st = ax_gcs()
+    if ax_nn(st) { ax_gcp(st, 112) } else { untag(0) }
+}
+fn ax_region_set(d: i64) -> i64 {
+    let st = ax_gcs()
+    if ax_nn(st) { let old = ax_gcp(st, 112)  let s = ax_gcwp(st, 112, d)  old } else { untag(0) }
+}
+// bump `n` RAW bytes from arena `ar`: 16-byte size header + payload rounded to 16. A block that
+// does not fit the head chunk pushes a fresh chunk (64KB floor, or the block itself) and retries.
+// Returns the raw payload pointer, 0 on allocation failure (the interposer falls back tracked).
+fn ax_region_bump_in(ar: i64, n: i64) -> i64 {
+    let need = 16 + ((tag(n) + 15) / 16) * 16
+    let c = load64(ar, 0)
+    let fit = if ax_nn(c) { if need <= tag(load64(c, 8)) - tag(load64(c, 16)) { 1 } else { 0 } } else { 0 }
+    if fit {
+        let used = tag(load64(c, 16))
+        let base = untag(tag(c) + 32 + used)
+        store64(base, 0, n)                            // size header (raw), @realloc's copy bound
+        store64(c, 16, untag(used + need))
+        untag(tag(base) + 16)
+    } else {
+        let cap = if need < 65536 { 65536 } else { need }
+        let nc = ax_raw_alloc(32 + cap)
+        if ax_nn(nc) {
+            store64(nc, 0, load64(ar, 0))
+            store64(nc, 8, untag(cap))
+            store64(nc, 16, untag(0))
+            store64(ar, 0, nc)
+            ax_region_bump_in(ar, n)
+        } else { untag(0) }
+    }
+}
+// the interposed @malloc's mid-region entry: bump from the CURRENT (innermost by cur) arena.
+// Defensive floors (cur out of [1, len]) fall back to 0 -> the tracked path, never garbage.
+fn ax_region_bump(n: i64) -> i64 {
+    let st = ax_gcs()
+    if ax_nn(st) {
+        let cur = ax_gcf(st, 112)
+        let len = ax_gcf(st, 104)
+        if cur < 1 { untag(0) }
+        else if len < cur { untag(0) }
+        else { ax_region_bump_in(load64(ax_gcp(st, 120), (cur - 1) * 8), n) }
+    } else { untag(0) }
+}
+// does raw address `pt` (pre-tagged for the compare idiom) land inside chunk chain `c`'s USED
+// extents? Interior pointers count — row 17 refuses ANY free into a live arena.
+fn ax_region_chunk_has(c: i64, pt: i64) -> i64 {
+    if ax_nn(c) {
+        let d = tag(c) + 32
+        if d <= pt {
+            if pt < d + tag(load64(c, 16)) { 1 } else { ax_region_chunk_has(load64(c, 0), pt) }
+        } else { ax_region_chunk_has(load64(c, 0), pt) }
+    } else { 0 }
+}
+fn ax_region_owner_go(stk: i64, i: i64, len: i64, pt: i64) -> i64 {
+    if i < len {
+        let ar = load64(stk, i * 8)
+        if ax_region_chunk_has(load64(ar, 0), pt) { ar } else { ax_region_owner_go(stk, i + 1, len, pt) }
+    } else { untag(0) }
+}
+// the live-arena EXTENT REGISTRY lookup: the arena whose live chunks contain raw pointer `p`,
+// or raw 0. The interposed @free's row-17 range check and @realloc's birth-arena redirect.
+fn ax_region_owner(p: i64) -> i64 {
+    let st = ax_gcs()
+    if ax_nn(st) { ax_region_owner_go(ax_gcp(st, 120), 0, ax_gcf(st, 104), tag(p)) } else { untag(0) }
+}
+// @realloc's arena arm: grow arena-born `p` (raw) to `n` RAW bytes INSIDE its birth arena `ar`
+// (never the innermost — a pre-existing cell growing mid-inner-region must not shorten its
+// lifetime). Copies min(old, n) via the block's size header. Returns raw q, 0 on failure.
+fn ax_region_realloc_in(ar: i64, p: i64, n: i64) -> i64 {
+    let q = ax_region_bump_in(ar, n)
+    if ax_nn(q) {
+        let old = tag(load64(p, 0 - 16))
+        let cn = if tag(n) < old { tag(n) } else { old }
+        let mc = memcopy(q, 0, p, 0, cn)
+        q
+    } else { untag(0) }
+}
+// row 17's dynamic half: a free() whose pointer lands inside a live arena chunk DIES LOUD —
+// region-born and manually-freed are mutually exclusive provenances; forwarding the pointer to
+// __libc_free would corrupt the heap silently. Message packed (the rt.ax no-literal discipline).
+fn ax_region_die() -> i64 {
+    let m = ax_concat(ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_concat(ax_spack(9052452731318886, 7), ax_spack(9113991191490153, 7))), ax_concat(ax_concat(ax_spack(28554456114555244, 7), ax_spack(32194939264657767, 7)), ax_concat(ax_spack(32123525533888101, 7), ax_spack(27634500056475493, 7)))), ax_concat(ax_concat(ax_concat(ax_spack(28268861106057839, 7), ax_spack(30506454475697440, 7)), ax_concat(ax_spack(28540514662709612, 7), ax_spack(28464592730529892, 7))), ax_concat(ax_concat(ax_spack(33329991864050552, 7), ax_spack(12756827056382053, 7)), ax_concat(ax_spack(31369205038526768, 7), ax_spack(11172135903351, 6)))))
+    let p = ax_print(m)
+    sys_exit(1)
 }
 
 // ── registry: track / untrack / find, over the state struct ──
@@ -1484,6 +1650,7 @@ fn ax_gc_collect(roots: i64, nroots: i64) -> i64 {
     ax_gcw(st, 56, 1)                          // gc_in = 1
     ax_gc_reset_all()
     ax_gc_snapb()                              // the mark walk's lookup index (artex-zyqi)
+    ax_gc_region_mark()                        // row 16 (ADR-0153): live arenas are roots here too
     ax_gc_mark_roots(roots, 0, tag(nroots))
     ax_gc_sweep()
     ax_gcw(st, 56, 0)                                   // gc_in = 0

@@ -578,6 +578,8 @@ fn is_mem_intrinsic(f: Str) -> Bool {
     || f == "sys_dlopen" || f == "sys_dlsym" || f == "sys_poll"
     || f == "hashslot" || f == "call3" || f == "call6"
     || f == "cell_val"                     // ADR-0152 bxnr.10: cell adoption — native identity (the word IS the value)
+    || f == "region_enter" || f == "region_exit"   // ADR-0153 jzbq.3: the region bracket (rt.ax ax_region_enter/exit;
+    // raw floor — lib/std/region.ax's `region(f)` is the blessed spelling; both no-op without GC state)
 }
 // `%ep = getelementptr i8, i8* (inttoptr p), i64 (untag off)` — the byte address; returns %ep's reg.
 fn ll_mem_addr(p: Str, off: Str, buf: Dyn, ctr: Dyn) -> Str {
@@ -1081,6 +1083,19 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         let ai = lltmp(ctr)  let u5 = push(buf, "${ai} = ptrtoint i8* ${a} to i64")
         ai
     }
+    // region_enter()/region_exit() (ADR-0153 jzbq.3): the scoped-arena bracket — push/pop a bump
+    // arena over the untracked path (rt.ax ax_region_enter/exit; the interposed @malloc redirects
+    // mid-region allocations to the arena). Emitted UNCONDITIONALLY like the loader-window bracket
+    // above, so GC and non-GC builds emit byte-identical IR (the §5c fixpoint argument); rt.ll's
+    // fns no-op on a null state and both return tagged 0 (the interp twin answers the same 0).
+    else if f == "region_enter" {
+        let t = lltmp(ctr)   let u1 = push(buf, "${t} = call i64 @ax_region_enter()")
+        t
+    }
+    else if f == "region_exit" {
+        let t = lltmp(ctr)   let u1 = push(buf, "${t} = call i64 @ax_region_exit()")
+        t
+    }
     // hashslot(p, cap) (artex-3z33 / puxf.4b): the open-addressing hash's start slot — a raw
     // (p * golden-ratio) & (cap-1). The one 64-bit raw op the ported GC registry (rt.ax) needs
     // that the tagged-fixnum model can't express (the golden constant overflows a fixnum). `p` is a
@@ -1185,6 +1200,24 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         let t9 = lltmp(ctr)
         push(buf, "${t9} = call i64 @ax_cap_dead(i64 ${mg})")
         t9
+    }
+    // the row-15 clause bracket (ADR-0153 jzbq.3; injected by ll_osh_clause_reg, never user-
+    // spellable — "@" names cannot parse as calls): @rgncent reads the handler's install-depth
+    // global (arg 0 is its NAME as an AStr literal, resolved at compile time) and swaps the
+    // allocation depth to it, yielding the saved depth; @rgncext swaps the saved depth back.
+    else if f == "@rgncent" {
+        let gname = match get(args, 0) { AStr(s, gsp) => s, _ => "" }
+        let t0 = lltmp(ctr)
+        push(buf, "${t0} = load i64, i64* @${gname}")
+        let t1 = lltmp(ctr)
+        push(buf, "${t1} = call i64 @ax_region_set(i64 ${t0})")
+        t1
+    }
+    else if f == "@rgncext" {
+        let sv = emit_ll(get(args, 0), buf, ctr, scope)
+        let t = lltmp(ctr)
+        push(buf, "${t} = call i64 @ax_region_set(i64 ${sv})")
+        t
     }
     // systems-layer memory intrinsics lower inline (before the closure/perform/call dispatch).
     // `sp` is the call site's span (ADR-0148 L1): the injected-death intrinsics (arrf_at/load_f32/
@@ -2300,8 +2333,37 @@ fn ll_ops_oneshot(h: Str, ops: Dyn, i: i64, ctr: Dyn) -> Bool {
 }
 // synthesize `@ax_<name>(binders) = <clause body, tail resume stripped to identity>` at module scope
 // (no ax_eff_clause — nothing dynamic to register). The clause returns the resumed value directly.
-fn ll_osh_clause_reg(name: Str, cdef: Dyn, buf: Dyn, ctr: Dyn) -> i64 {
-    let sdef = push(push(list(), get(cdef, 0)), strip_resume_tail(get(cdef, 1)))
+// THE ROW-15 CLAUSE-ALLOCATION LAW (ADR-0153 jzbq.3): a tail-resumptive clause runs INLINE at the
+// perform site — dynamically inside any region open there — but its allocations belong to its
+// INSTALL scope's handler. The body is wrapped so the clause fn's entry swaps the allocation
+// depth to the install-time value (@rgncent reads the handler's install-depth global, written at
+// every install site — ll_with_oneshot AND the directed ll_with_cap_go) and its exit swaps back
+// (@rgncext). One global PER HANDLER (cached "@rgng:<h>"), save/restore-written at each install,
+// so nested/recursive installs of the same handler nest by SSA discipline and the module-wide
+// cached dc_wrapper clause reads the dynamically-innermost install's depth — the semantics the
+// "@osh:" op shadowing already gives performs. Driven (multi-shot) clauses need no bracket: the
+// driver runs them after the body fn returned (rt.ax ax_ms_run), so every region opened in the
+// body has already exited — install depth by driver timing. The wrap is emission-only (a fresh
+// sdef; the ftable's cdef is untouched) and lowers to two ax_region_set calls that no-op
+// without GC state — IR identical GC/non-GC.
+fn ll_rgn_global(h: Str, ctr: Dyn) -> Str {
+    let ft = get(ctr, "$ft")
+    let key = concat("@rgng:", h)
+    if has(ft, key) { get(ft, key) }
+    else {
+        let k = ll_uid(ctr)
+        let gname = "rgnh$${k}"
+        insert(ft, key, gname)
+        push(get(ctr, "g"), "@${gname} = global i64 0")
+        gname
+    }
+}
+fn ll_osh_clause_reg(name: Str, cdef: Dyn, gname: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    let wrapped = ALet("$rgsv", ACall("@rgncent", push(list(), AStr(gname, 0 - 1)), 0 - 1),
+        ALet("$rgres", strip_resume_tail(get(cdef, 1)),
+            ALet("$rgu", ACall("@rgncext", push(list(), AVar("$rgsv", 0 - 1)), 0 - 1),
+                AVar("$rgres", 0 - 1))))
+    let sdef = push(push(list(), get(cdef, 0)), wrapped)
     let cbuf = list()
     ll_func(name, sdef, cbuf, get(ctr, "g"), get(ctr, "$fns"), get(ctr, "$ft"), cabi_of(ctr), get(ctr, "$syn"))
     cat(get(ctr, "$fns"), cbuf)
@@ -2310,17 +2372,18 @@ fn ll_osh_clause_reg(name: Str, cdef: Dyn, buf: Dyn, ctr: Dyn) -> i64 {
 // install each op's clause and map "@osh:<op>" -> its clause symbol in the shared $ft (so the inlined
 // body's performs resolve to a direct call). Returns [[key, oldval]..] to restore after the region —
 // save/restore keeps the mapping lexically scoped (a nested handler shadows then un-shadows cleanly).
-fn ll_osh_install(h: Str, ops: Dyn, i: i64, buf: Dyn, ctr: Dyn) -> Dyn {
+// `gname` is the with-site's install-depth global (row 15) — one per with, shared by its clauses.
+fn ll_osh_install(h: Str, ops: Dyn, i: i64, gname: Str, buf: Dyn, ctr: Dyn) -> Dyn {
     if i < len(ops) {
         let op = get(ops, i)
         let cdef = get(get(ctr, "$ft"), "@h:${h}:${op}")
         let k = ll_uid(ctr)
         let name = "clause$${h}$${op}$${k}"
-        ll_osh_clause_reg(name, cdef, buf, ctr)
+        ll_osh_clause_reg(name, cdef, gname, buf, ctr)
         let key = concat("@osh:", op)
         let old = if has(get(ctr, "$ft"), key) { get(get(ctr, "$ft"), key) } else { "" }
         insert(get(ctr, "$ft"), key, name)
-        push(ll_osh_install(h, ops, i + 1, buf, ctr), push(push(list(), key), old))
+        push(ll_osh_install(h, ops, i + 1, gname, buf, ctr), push(push(list(), key), old))
     } else { list() }
 }
 fn ll_osh_restore(saves: Dyn, i: i64, ctr: Dyn) -> i64 {
@@ -2336,7 +2399,19 @@ fn ll_osh_restore(saves: Dyn, i: i64, ctr: Dyn) -> i64 {
 // flowed on, so no separate re-runnable body fn and no prompt are needed.
 fn ll_with_oneshot(h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
-    let saves = ll_osh_install(h, ops, 0, buf, ctr)
+    // the row-15 install-depth write (ADR-0153 jzbq.3): the handler's global gets the CURRENT
+    // allocation depth (ax_region_cur) at with-entry, restored at with-exit (SSA-saved, so a
+    // recursive re-entry nests correctly). The synthesized clauses read it at entry (@rgncent) —
+    // clauses allocate in their install scope. (RESIDUAL, named: a `break`/`continue` jumping out
+    // of the with-body would skip the restore store — the same class as any construct crossing
+    // the with boundary; no shipped shape does.)
+    let gname = ll_rgn_global(h, ctr)
+    let rgo = lltmp(ctr)
+    push(buf, "${rgo} = load i64, i64* @${gname}")
+    let rgc = lltmp(ctr)
+    push(buf, "${rgc} = call i64 @ax_region_cur()")
+    push(buf, "store i64 ${rgc}, i64* @${gname}")
+    let saves = ll_osh_install(h, ops, 0, gname, buf, ctr)
     // mark "inside a one-shot with-body" so ll_call cheaply gates the cross-fn osh specialization —
     // outside a one-shot region the marker is absent and the (transitive) fn_performs_osh scan never
     // runs, keeping effect-free self-compile fast. Lives in the SHARED $ft (not the per-fn ctr) so it
@@ -2345,6 +2420,7 @@ fn ll_with_oneshot(h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     insert(get(ctr, "$ft"), "@osh_on", "1")
     let v = emit_ll(body, buf, ctr, scope)
     let off = insert(get(ctr, "$ft"), "@osh_on", had)
+    push(buf, "store i64 ${rgo}, i64* @${gname}")   // row 15: restore the install-depth global
     ll_osh_restore(saves, 0, ctr)
     v
 }
@@ -2865,6 +2941,11 @@ fn msw_drivable_call(f: Str, args: Dyn, ctr: Dyn, seen: Dyn, bound: Dyn, born: D
     else if fr_pure_mem(f) { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     else if f == "mem_alloc" { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     else if fr_mut(f) && 0 < len(args) && fr_fresh(get(args, 0), born, ctr, list()) { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
+    // the region bracket (ADR-0153 jzbq.3): replay-safe BY DESIGN — a region inside a replay
+    // extent re-runs per resume (fresh arena per run, freed at that run's region exit; the
+    // jzbq.2 spike's arena-per-run semantics). Both gates admit it.
+    else if f == "region_enter" { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
+    else if f == "region_exit" { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     // the ABORT gate's widening (ADR-0135 V3): one-shot + remainder-kill makes the full mem family
     // safe there — it runs at most once and never past an abort. The DRIVER gate (wide = 0) takes
     // only the birth-licensed arms above; a store through a pre-existing pointer stays its line.
@@ -3422,7 +3503,9 @@ fn dc_wrapper(h: Str, op: Str, ctr: Dyn) -> Str {
         let name = "dclause$${h}$${op}$${k}"
         insert(ft, key, name)
         insert(ft, concat("@dok:", name), "1")
-        ll_osh_clause_reg(name, cdef, list(), ctr)
+        // row 15 (ADR-0153): the shared wrapper reads the handler's install-depth global —
+        // written by ll_with_cap_go at every directed install site.
+        ll_osh_clause_reg(name, cdef, ll_rgn_global(h, ctr), list(), ctr)
         name
     }
 }
@@ -3688,6 +3771,22 @@ fn ll_with_cap(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> 
 }
 fn ll_with_cap_go(cname: Str, h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let ops = handler_ops(h, keys(get(ctr, "$ft")), 0, list())
+    // the row-15 install-depth write (ADR-0153 jzbq.3, twin of ll_with_oneshot's): every
+    // directed install site records its allocation depth in the handler's global before any
+    // arm — the dc_wrapper clauses (inline at rewritten `c.op()` sites, dynamically inside any
+    // region open there) restore to it at entry. Driven/runtime arms are depth-correct by
+    // driver timing / the interp degrade, and the write is harmless there.
+    let gname = ll_rgn_global(h, ctr)
+    let rgo = lltmp(ctr)
+    push(buf, "${rgo} = load i64, i64* @${gname}")
+    let rgc = lltmp(ctr)
+    push(buf, "${rgc} = call i64 @ax_region_cur()")
+    push(buf, "store i64 ${rgc}, i64* @${gname}")
+    let r = ll_with_cap_arm(cname, h, ops, body, buf, ctr, scope)
+    push(buf, "store i64 ${rgo}, i64* @${gname}")
+    r
+}
+fn ll_with_cap_arm(cname: Str, h: Str, ops: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // E1 (ADR-0133): the FULL directed compile-away — every op direct-eligible and the
     // binder evidence-passed ⇒ no runtime capability, no frame, no driver: the rewritten
     // body emits inline, its performs already plain clause calls with full arity.
@@ -4547,6 +4646,13 @@ fn ll_declares(buf: Dyn) -> i64 {
     // without GC state) — the sys_dlopen/sys_dlsym lowering calls these around each crossing.
     push(buf, "declare i64 @ax_gc_loader_enter()")
     push(buf, "declare i64 @ax_gc_loader_exit()")
+    // the ADR-0153 jzbq.3 region bracket (rt.ll; same posture as the loader bracket — defined in
+    // rt.ax, no-op without GC state): the region_enter/region_exit intrinsics + the row-15
+    // clause-allocation seam (@rgncent/@rgncext lower through ax_region_cur/ax_region_set).
+    push(buf, "declare i64 @ax_region_enter()")
+    push(buf, "declare i64 @ax_region_exit()")
+    push(buf, "declare i64 @ax_region_cur()")
+    push(buf, "declare i64 @ax_region_set(i64)")
     // the systems-layer allocator (artex-ypp.3): raw malloc, used by the mem_alloc intrinsic so a
     // self-hosted runtime (rt.ax) can build heap cells. The irreducible libc floor (ADR-0050).
     push(buf, "declare i8* @malloc(i64)")
@@ -4949,6 +5055,12 @@ fn ll_lib_floor_defs(buf: Dyn) -> i64 {
     push(buf, "define weak i64 @ax_gc_snapfind(i64 %p) {")
     push(buf, "ret i64 -1")
     push(buf, "}")
+    // the row-16 arena mark (ADR-0153 jzbq.3): strong definition in gc.ll (ax_gc_region_mark walks
+    // live arenas as conservative roots); this weak floor keeps a non-GC link resolving — dead
+    // there like the snapshot stubs (ax_gcs stays null, no collect ever runs).
+    push(buf, "define weak i64 @ax_gc_region_mark() {")
+    push(buf, "ret i64 1")
+    push(buf, "}")
 }
 fn emit_ll_lib(ftable: Dyn) -> Str {
     let buf = list()
@@ -5012,6 +5124,13 @@ fn ll_gc_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_gc_mark_val(i64)")
     push(buf, "declare i64 @ax_gc_mark_cell(i64)")
     push(buf, "declare i64 @ax_gc_state()")
+    // the ADR-0153 jzbq.3 region arms of the interposers (rt.ll, cross-module like ax_gc_track):
+    // @malloc's mid-region bump, @free's row-17 range check + loud death, @realloc's birth-arena
+    // redirect.
+    push(buf, "declare i64 @ax_region_bump(i64)")
+    push(buf, "declare i64 @ax_region_owner(i64)")
+    push(buf, "declare i64 @ax_region_realloc_in(i64, i64, i64)")
+    push(buf, "declare i64 @ax_region_die()")
 }
 fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     // the single state-pointer cell (rt.ax lazily creates the struct and stores it here) — the
@@ -5157,7 +5276,35 @@ fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     push(buf, "%lwp = inttoptr i64 %lwa to i64*")
     push(buf, "%lw = load i64, i64* %lwp")
     push(buf, "%inw = icmp ne i64 %lw, 0")
-    push(buf, "br i1 %inw, label %plain, label %track")
+    push(buf, "br i1 %inw, label %plain, label %rgchk")
+    // the region consult (ADR-0153 jzbq.3): mid-region (region_cur@112 != 0, and NOT mid-collect
+    // — gc_in@56 guards the collector's own allocations, e.g. pthread_getattr_np's first-collect
+    // malloc, which must stay tracked-born-marked, never arena-born: an arena-born pthread block
+    // would be freed by libc later and trip the row-17 death) the allocation bump-allocates from
+    // the CURRENT arena — untracked, headerless, freed wholesale at region exit. The loader
+    // window WINS over the region (checked first): loader-internal blocks are individually freed
+    // by ld.so through @free, so arena-placing them would corrupt or die loud. A bump failure
+    // (OOM, or a defensive cur/len floor) falls back to the tracked path — never null, never
+    // garbage.
+    push(buf, "rgchk:")
+    push(buf, "%rga = add i64 %st, 112")
+    push(buf, "%rgp = inttoptr i64 %rga to i64*")
+    push(buf, "%rgc = load i64, i64* %rgp")
+    push(buf, "%rgin = icmp ne i64 %rgc, 0")
+    push(buf, "br i1 %rgin, label %rgchk2, label %track")
+    push(buf, "rgchk2:")
+    push(buf, "%gia = add i64 %st, 56")
+    push(buf, "%gip = inttoptr i64 %gia to i64*")
+    push(buf, "%gi = load i64, i64* %gip")
+    push(buf, "%giz = icmp ne i64 %gi, 0")
+    push(buf, "br i1 %giz, label %track, label %rgn")
+    push(buf, "rgn:")
+    push(buf, "%rp = call i64 @ax_region_bump(i64 %n)")
+    push(buf, "%rpz = icmp eq i64 %rp, 0")
+    push(buf, "br i1 %rpz, label %track, label %rgnok")
+    push(buf, "rgnok:")
+    push(buf, "%rpp = inttoptr i64 %rp to i8*")
+    push(buf, "ret i8* %rpp")
     push(buf, "track:")
     push(buf, "%nt0 = shl i64 %n, 1")
     push(buf, "%nt = or i64 %nt0, 1")
@@ -5193,12 +5340,27 @@ fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     push(buf, "%it = call i64 @ax_gci_hdr_idx(i64 %pi)")
     push(buf, "%i = ashr i64 %it, 1")
     push(buf, "%neg = icmp slt i64 %i, 0")
-    push(buf, "br i1 %neg, label %plain, label %tracked")
+    push(buf, "br i1 %neg, label %rgfr, label %tracked")
     push(buf, "tracked:")
     push(buf, "%u = call i64 @ax_gc_untrack(i64 %it)")
     push(buf, "%bp = getelementptr i8, i8* %p, i64 -16")
     push(buf, "call void @__libc_free(i8* %bp)")
     push(buf, "ret void")
+    // row 17 (ADR-0153 jzbq.3): a foreign-shaped pointer (header validation failed — arena blocks
+    // are headerless by construction, so every arena pointer lands here) is range-checked against
+    // the live-arena extent registry BEFORE the libc forward. A hit DIES LOUD (ax_region_die:
+    // named message + exit — region-born and manually-freed are mutually exclusive provenances);
+    // __libc_free on an arena-interior pointer would corrupt the heap silently. A miss is the
+    // ordinary foreign bypass (calloc/aligned/pre-state/loader blocks), forwarded verbatim as
+    // before. The sweep's own frees (ax_hdr_free) and the arena chunks' (ax_raw_free) go straight
+    // to __libc_free and never enter here.
+    push(buf, "rgfr:")
+    push(buf, "%ro = call i64 @ax_region_owner(i64 %pi)")
+    push(buf, "%roz = icmp eq i64 %ro, 0")
+    push(buf, "br i1 %roz, label %plain, label %rgdie")
+    push(buf, "rgdie:")
+    push(buf, "%dd = call i64 @ax_region_die()")
+    push(buf, "unreachable")
     push(buf, "plain:")
     push(buf, "call void @__libc_free(i8* %p)")
     push(buf, "ret void")
@@ -5244,7 +5406,22 @@ fn ll_gc_floor_defs(buf: Dyn) -> i64 {
     push(buf, "%it = call i64 @ax_gci_hdr_idx(i64 %pi)")
     push(buf, "%i = ashr i64 %it, 1")
     push(buf, "%neg = icmp slt i64 %i, 0")
-    push(buf, "br i1 %neg, label %plain, label %tracked")
+    push(buf, "br i1 %neg, label %rgre, label %tracked")
+    // the region arm (ADR-0153 jzbq.3): an arena-born pointer (foreign to the header protocol,
+    // inside a live arena's extents) grows INSIDE ITS BIRTH ARENA — ax_region_realloc_in bumps a
+    // fresh block there and copies min(old, n) via the block's size header. Birth-arena, not
+    // current-arena: a cell born under an outer region growing inside an inner one must not have
+    // its lifetime shortened to the inner exit. The old block stays (arena memory frees
+    // wholesale). A true foreign pointer misses the registry and forwards to __libc_realloc as
+    // before; a bump failure returns null with the old block intact (the realloc contract).
+    push(buf, "rgre:")
+    push(buf, "%ro = call i64 @ax_region_owner(i64 %pi)")
+    push(buf, "%roz = icmp eq i64 %ro, 0")
+    push(buf, "br i1 %roz, label %plain, label %rgrealloc")
+    push(buf, "rgrealloc:")
+    push(buf, "%rq = call i64 @ax_region_realloc_in(i64 %ro, i64 %pi, i64 %n)")
+    push(buf, "%rqp = inttoptr i64 %rq to i8*")
+    push(buf, "ret i8* %rqp")
     push(buf, "tracked:")
     push(buf, "%bp = getelementptr i8, i8* %p, i64 -16")
     push(buf, "%n16 = add i64 %n, 16")

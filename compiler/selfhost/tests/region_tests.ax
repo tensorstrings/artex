@@ -1,0 +1,148 @@
+// selfhost/tests/region_tests.ax — the v1 Region prototype (ADR-0153 rung 1, bead
+// artex-jzbq.3): the scoped bump arena over the untracked path, its three signed laws
+// (rows 15/16/17), the replay pin, and the row-6 measurement probe.
+//   scripts/ax test compiler/selfhost/tests/region_tests.ax
+//
+// SHAPE: the suite's native sweep runs AX_GC=0 (the ADR-0119 batch hatch), where the whole
+// region machinery is a semantic no-op — so every arena-observing pin runs as a SUBPROCESS
+// probe: a child program written to /tmp, built by a child `axc build` under AX_GC=1 (the
+// collector must LINK — gc_link_arg reads the build-time env), and executed under a pinned
+// env. Exit codes carry the verdict (42 = pass; distinct codes name each failure leg), so
+// the unit's own output is byte-stable across tiers (the ADR-0152 difftier discipline —
+// this unit's logic is trivial on both tiers; the children are native either way). The
+// row-6 probe writes its timings to /tmp/ax_rg_row6.txt (never to test output — timing
+// bytes would diverge the difftier byte-compare); only semantic equality is asserted.
+// Names are unit-unique (/tmp/ax_rg_*), so the parallel pool is race-free (the natdim
+// /tmp discipline). Registry introspection rides sys_dlopen(NULL) + dlsym on the child's
+// own exports (--export-dynamic is on every build link): ax_gc_collect (explicit roots —
+// the deterministic entry: the machine stack is NOT scanned, so what survives a zero-root
+// collect is exactly what the arenas pin) and ax_gc_registry_count.
+
+use tests::prelude::{chk, chk_i, chk_has}
+
+// the compiler-dir locator (the natdim nd_axc shape, hardened for the difftier interp arm):
+// AX_RT_SRC's tree when scripts/ax provided it; else derive from AX_STD_DIR (the one path the
+// difftier arm DOES export — `axc interp-test` runs bare, so the children must be handed the
+// full toolchain env explicitly or their builds fail only on that arm); else cwd-relative
+// (ax-test.sh runs from the repo root).
+fn rg_cdir() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf {
+        substr(r, 0, len(r) - len(suf))
+    } else {
+        let s = getenv("AX_STD_DIR")
+        let sf = "lib/std"
+        if len(s) > len(sf) && substr(s, len(s) - len(sf), len(sf)) == sf {
+            "${substr(s, 0, len(s) - len(sf))}compiler/"
+        } else { "compiler/" }
+    }
+}
+fn rg_axc() -> Str { "${rg_cdir()}target/native/axc" }
+// the child build's full env: both tiers' runs of this unit must hand the child axc the same
+// toolchain paths (rt/gc sources, the rt.o cache, the stdlib) — inheritance differs per arm.
+fn rg_env() -> Str {
+    "AX_GC=1 AX_RT_SRC=${rg_cdir()}selfhost/rt.ax AX_GC_SRC=${rg_cdir()}selfhost/gc.ax AX_RT_CACHE=${rg_cdir()}target/native AX_STD_DIR=${rg_cdir()}../lib/std"
+}
+// build a child probe under AX_GC=1 (links gc.ll — the interposers ARE the machinery under
+// test). Build output to a per-probe log, never the test stream (difftier byte-stability).
+fn rg_build(name: Str, src: Str) -> i64 {
+    let f = "/tmp/ax_rg_${name}.ax"
+    let w = write_file(f, src)
+    system("${rg_env()} ${rg_axc()} build ${f} > /tmp/ax_rg_${name}.build.log 2>&1")
+}
+fn rg_run(name: Str, env: Str) -> i64 {
+    system("${env} /tmp/ax_rg_${name} > /tmp/ax_rg_${name}.out 2>&1")
+}
+fn rg_out(name: Str) -> Str { read_file("/tmp/ax_rg_${name}.out") }
+
+// ── P1: value semantics unchanged across arena birth; nesting; multi-chunk growth ────────
+// 12k pushes grow the list's items buffer to ~96KB through the interposed @realloc — past
+// the 64KB chunk floor, so the arena chains chunks and the birth-arena realloc redirect
+// runs. dict/str/closure cells are arena-born too. Sum pins every value:
+//   len/1000 = 12, get(l,11999) = 1 (grow pushes 12000..1), d.k = 5, len("abcd") = 4,
+//   inner nested region = 5, g() = 7, + 8 => 42.
+fn src_basic() -> Str {
+    "use std::region::{region} fn grow(l: Dyn, i: i64) -> Dyn { if i < 1 { l } else { grow(push(l, i), i - 1) } } fn inner() -> i64 { len(list(9, 9, 9, 9, 9)) } fn work() -> i64 { let l = grow(list(), 12000)  let d = dict()  let u = insert(d, \"k\", 5)  let s = concat(\"ab\", \"cd\")  let k = 5  let g = fn() => k + 2  let n = region(fn() => inner())  (len(l) / 1000) + get(l, 11999) + get(d, \"k\") + len(s) + n + g() + 8 } fn main() -> i64 { let r = region(fn() => work())  r + 0 }"
+}
+fn test_basic_arena_semantics() -> i64 {
+    chk_i("P1 builds (AX_GC=1 link)", rg_build("basic", src_basic()), 0)
+    + chk_i("GC=1: lists/dicts/strings/closures born mid-region behave identically (42)", rg_run("basic", "AX_GC=1"), 42)
+    + chk_i("GC=0: the no-op bracket answers identically (tier/env parity)", rg_run("basic", "AX_GC=0"), 42)
+}
+
+// ── P2: the row-16 pin — arena→tracked survives a MID-REGION collect ─────────────────────
+// A tracked list t is born BEFORE the region; inside the region an arena-born container
+// holds it; then ax_gc_collect(NULL, 0) runs — zero explicit roots, no machine-stack scan —
+// so t survives IFF the live-arena extent registry is walked as a mark root (the direction
+// law). Verdict: registry still holds t's cell + items buffer (count >= 2; a mark-invisible
+// arena sweeps both -> 101) AND t's content reads back through the arena container (102).
+fn src_pin16() -> Str {
+    "use std::region::{region} fn probe(fc: i64, frc: i64, t: Dyn) -> i64 { let a = list()  let u = push(a, t)  let c = call3(fc, untag(0), untag(0), untag(0))  let n1 = tag(call3(frc, untag(0), untag(0), untag(0)))  if n1 < 2 { 101 } else { if get(get(a, 0), 1) == 8 { 42 } else { 102 } } } fn main() -> i64 { let h = sys_dlopen(untag(0))  if is_null(h) { 100 } else { let fc = dlsym(h, \"ax_gc_collect\")  let frc = dlsym(h, \"ax_gc_registry_count\")  if is_null(fc) { 103 } else { if is_null(frc) { 104 } else { let t = list(7, 8, 9)  let r = region(fn() => probe(fc, frc, t))  r + 0 } } } }"
+}
+fn test_row16_arena_is_a_mark_root() -> i64 {
+    chk_i("P2 builds", rg_build("pin16", src_pin16()), 0)
+    + chk_i("a tracked cell held ONLY from an arena-born container survives a mid-region zero-root collect (row 16)", rg_run("pin16", "AX_GC=1"), 42)
+}
+
+// ── P3: the row-17 pin — free() into a live arena DIES LOUD ──────────────────────────────
+// mem_free of an arena-born block reaches the interposed @free as a foreign pointer; the
+// live-arena range check refuses it NAMED (never __libc_free on an interior pointer). The
+// subprocess-death shape (natdim E4b): exit 1 + the named message. The pointer is first
+// threaded through an INDIRECT call (ax_region_owner via dlsym — which also pins that the
+// extent registry sees it, exit 101 if not): a bare `mem_alloc; mem_free` pair is a DEAD
+// allocation clang -O2 legitimately elides (LLVM knows the standard allocator names), and
+// an elided pair has no runtime free to refuse — found while landing this probe. (If the
+// arena were inactive, the block would be tracked and the free clean -> exit 55 — caught.)
+fn src_die17() -> Str {
+    "use std::region::{region} fn boom(fo: i64) -> i64 { let p = mem_alloc(64)  let ar = call3(fo, p, untag(0), untag(0))  if is_null(ar) { 101 } else { let f = mem_free(p)  55 } } fn main() -> i64 { let h = sys_dlopen(untag(0))  let fo = dlsym(h, \"ax_region_owner\")  if is_null(fo) { 104 } else { let r = region(fn() => boom(fo))  r + 0 } }"
+}
+fn test_row17_free_in_region_dies_loud() -> i64 {
+    chk_i("P3 builds", rg_build("die17", src_die17()), 0)
+    + chk_i("free() into a live region arena exits 1 (row 17, the loud death)", rg_run("die17", "AX_GC=1"), 1)
+    + chk_has("...and names the law", rg_out("die17"), "live region arena")
+}
+
+// ── P4: the row-15 pin — a one-shot clause allocates in its INSTALL scope ────────────────
+// The handler installs OUTSIDE the region (depth 0); the perform runs INSIDE it. Two
+// registry deltas pin both halves of the machinery: a plain mid-region allocation must NOT
+// grow the registry (the arena redirect is live; growth -> 201 — also the honest tripwire
+// for an interp-degraded child, where everything allocates tracked), and the clause's
+// allocation MUST grow it (install-scope depth restored by the @rgncent bracket; no growth
+// -> 101 = the clause allocated into the arena, the dangling-clause hole). t = 3 -> 42.
+fn src_row15() -> Str {
+    "effect Tick { tick(x: i64) -> i64 } handler H for Tick { tick(x) => resume(len(list(x, x, x))) } fn probe(frc: i64) -> i64 { let e = region_enter()  let m0 = tag(call3(frc, untag(0), untag(0), untag(0)))  let j = list(1, 2, 3)  let m1 = tag(call3(frc, untag(0), untag(0), untag(0)))  let r = if m1 == m0 { let t = tick(4)  let n1 = tag(call3(frc, untag(0), untag(0), untag(0)))  if n1 > m1 { t + 39 } else { 101 } } else { 201 }  let x = region_exit()  r } fn main() -> i64 { let h = sys_dlopen(untag(0))  let frc = dlsym(h, \"ax_gc_registry_count\")  if is_null(frc) { 104 } else { let r = with H { probe(frc) }  r + 0 } }"
+}
+fn test_row15_clause_allocates_in_install_scope() -> i64 {
+    chk_i("P4 builds", rg_build("row15", src_row15()), 0)
+    + chk_i("mid-region allocations skip the registry AND the clause's land tracked (row 15)", rg_run("row15", "AX_GC=1"), 42)
+}
+
+// ── P5: the replay pin — a driven (gr[*]) region body answers per-run ────────────────────
+// A region inside the replay extent re-runs per resume (fresh arena per run, freed at that
+// run's region exit — the jzbq.2 arena-per-run semantics); the scratch (a + hot's churn)
+// is region-born, only scalars cross out. The collected result must equal the undriven
+// hand-computation: paths c=1,2 -> get([5,6,7], c-1) + hot(50) = 105, 106.
+fn src_driven() -> Str {
+    "use std::region::{region} effect Amb { gr[*] choose() -> i64 } handler Collect for Amb { choose() => resume(1) + resume(2) } fn hot(i: i64, acc: i64) -> i64 { if i < 1 { acc } else { hot(i - 1, acc + len(list(i, i))) } } fn rbody() -> i64 { let a = list(5, 6, 7)  let c = choose()  get(a, c - 1) + hot(50, 0) } fn main() -> i64 { let outs = with Collect { list(region(fn() => rbody())) }  if len(outs) == 2 { if get(outs, 0) == 105 { if get(outs, 1) == 106 { 42 } else { 103 } } else { 102 } } else { 101 } }"
+}
+fn test_replay_driven_region_per_run() -> i64 {
+    chk_i("P5 builds", rg_build("driven", src_driven()), 0)
+    + chk_i("a driven region body answers the same collected result as the undriven computation", rg_run("driven", "AX_GC=1"), 42)
+}
+
+// ── P6: the row-6 MEASUREMENT probe — arena-per-run vs driver-exit hoist ─────────────────
+// The decision the doctrine defers to numbers: for a hot backtracking shape (two gr[*]
+// choices, 3-way resumes, ~13 replay runs x 150 allocations per drive, 40 drives) time the
+// per-run region (fresh arena inside each replay run) against the hand-hoisted equivalent
+// (ONE region around the whole drive — the driver-exit hoist, freed strictly after the last
+// resume). Timings go to /tmp/ax_rg_row6.txt for the jzbq.4/.6 record; the test asserts
+// only that both variants compute the SAME sum (5598 x the equality pin) — never a timing
+// (timing bytes in test output would flap the difftier byte-compare).
+fn src_row6() -> Str {
+    "use std::region::{region} use std::time::{mono_ns} effect Bk { gr[*] pick() -> i64 } handler Bx for Bk { pick() => resume(1) + resume(2) + resume(3) } fn balloc(i: i64, acc: i64) -> i64 { if i < 1 { acc } else { balloc(i - 1, acc + len(list(i, i, i, i))) } } fn suml(l: Dyn, i: i64, acc: i64) -> i64 { if i < len(l) { suml(l, i + 1, acc + get(l, i)) } else { acc } } fn bod_pr() -> Dyn { let c1 = pick()  let c2 = pick()  list(c1 * 10 + c2 + region(fn() => balloc(150, 0))) } fn bod_nr() -> Dyn { let c1 = pick()  let c2 = pick()  list(c1 * 10 + c2 + balloc(150, 0)) } fn drive_pr() -> i64 { let outs = with Bx { bod_pr() }  suml(outs, 0, 0) } fn drive_hi() -> i64 { let outs = with Bx { bod_nr() }  suml(outs, 0, 0) } fn rep_pr(i: i64, acc: i64) -> i64 { if i < 1 { acc } else { rep_pr(i - 1, drive_pr()) } } fn rep_hi(i: i64, acc: i64) -> i64 { if i < 1 { acc } else { rep_hi(i - 1, region(fn() => drive_hi())) } } fn main() -> i64 { let t0 = mono_ns()  let a = rep_pr(40, 0)  let t1 = mono_ns()  let b = rep_hi(40, 0)  let t2 = mono_ns()  let w = write_file(\"/tmp/ax_rg_row6.txt\", concat(concat(concat(concat(\"perrun_ns=\", int_to_str(t1 - t0)), concat(\" hoist_ns=\", int_to_str(t2 - t1))), concat(\" sum_perrun=\", int_to_str(a))), concat(\" sum_hoist=\", int_to_str(b))))  if a == b { 42 } else { 101 } }"
+}
+fn test_row6_measure_perrun_vs_hoist() -> i64 {
+    chk_i("P6 builds", rg_build("row6", src_row6()), 0)
+    + chk_i("per-run and driver-exit-hoisted regions compute the same result (numbers -> /tmp/ax_rg_row6.txt)", rg_run("row6", "AX_GC=1"), 42)
+}
