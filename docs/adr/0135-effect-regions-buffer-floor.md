@@ -156,3 +156,39 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
   sys_*. Two pre-existing findings beaded: artex-hkga (interp replay double-applies
   outer stores silently — r3 measured 33 both tiers), artex-5ccu (undriven mult-0 in a
   driver region: native garbage, clean exit, pre-V5-verified).
+
+## Amendment (2026-09-03, artex-hkga): the interp-side born discipline — decision 3's law made true on BOTH tiers
+
+Decision 3's sentence "a store through a pre-existing pointer is never silently run by
+any tier" was native-only until now: the V5 fresh-store gate REFUSES to drive such a
+body, but the interpreter it demotes to replayed it with no born check — the r3 shape
+(RMW on an outer buffer under a non-tail driver) double-applied silently, 33 for 23,
+clean exit. The law now lands on the interp tier DYNAMICALLY, exact where the native
+walk is a syntactic under-approximation (eval.ax `eval_mem_born` / `resume_ms`):
+
+- **Run 1 is unchecked.** `eval_with`'s initial evaluation is the one-shot run every
+  demoted body is owed — a drop clause, a tail-resumptive op, or a perform-free body
+  never replays, and mutating outer state once is that run's ordinary meaning.
+- **Every re-execution opens a fresh born set.** `resume_ms` seeds `"$born"` into the
+  re-exec env per run; `mem_alloc` during a checked run records its pointer (and
+  `mem_realloc` of a born pointer keeps the result born). The nested-`with` rule falls
+  out for free: an inner frame's re-exec overwrites any outer set its snapshot
+  captured — inner replays are their own extent, exactly the V5 walk's rule.
+- **A replayed raw store through a non-born pointer dies NAMED** (`store_f32`/`store64`/
+  `store8` whose subject rides an AVInt — the mem_alloc passthrough convention): loud
+  line + the `@rtdeath` exit poison + the `$abort` unwind, so the store never applies.
+- **The born set rides the run's dynamic extent** (`is_eff_key` carries `"$born"`
+  through seed_call/seed_clause/fill_gaps like `"$ts:*"`), so the dynamic check is
+  EXACT: the store-through-param shape the native walk demotes runs CORRECTLY here
+  (each replay's `mem_alloc` is fresh-born; the pinned value 12 is unchanged) —
+  the interpreter is now the semantic reference the syntactic gate under-approximates.
+
+Tier agreement per pinned shape: born-store replays answer identical values on both
+tiers (the V5 differentials, unchanged); non-born-store replays are refused on both —
+native at the drivability gate (demotion marker), interp at the first replayed store
+(named death, exit 1). DRAWN LINE (scope-honest residual, recorded on artex-hkga): only
+the raw-pointer store family is checked — a `store64`/`store8` through a Str/F64 CELL
+(the bxnr.10 machine-word seam) and the in-place growers `push`/`insert` remain
+unchecked under interp replay. Pins: effectfloor_tests
+`test_v5_rmw_outer_buffer_still_demotes` (the r3 shape, silent 33 → exit 1 named) and
+`test_hkga_gr2_outer_store_dies_named` (the gr[2] twin).

@@ -832,6 +832,50 @@ fn eval_mem(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
     else { AVInt(untag(av_word(get(argv, 0)))) }                              // untag: ONE asr on the machine word (the law above; av_word per bxnr.10)
 }
 
+// ─── the interp-side BORN discipline (ADR-0135 amendment 2026-09-03, artex-hkga) ─────────────────
+// Driven regions REPLAY (ADR-0135 decision 3), and the native tier refuses to drive a body whose
+// stores are not birth-local (the V5 fresh-store analysis) — but the shape it DEMOTES lands here,
+// and this tier's driver (resume_ms) re-executed it with no born check at all: a store through a
+// pre-existing pointer re-applied per replay run, SILENTLY (the r3 probe: an RMW on an outer
+// buffer answered 33, the double-applied value, under a clean exit). The law "a store through a
+// pre-existing pointer is never silently run by any tier" is made true here DYNAMICALLY — exact
+// where the native walk is a syntactic under-approximation:
+//   * run 1 (eval_with's initial evaluation) is UNCHECKED: a demoted body is owed its one-shot
+//     run (a drop clause, a tail-resumptive op, or no perform at all never replays — mutating
+//     outer state once is that run's ordinary meaning). No "$born" in the env = no check.
+//   * every RE-EXECUTION (resume_ms) opens a fresh born set ("$born" in the re-exec env — a new
+//     replay extent per run, the nested-with rule for free: an inner frame's re-exec overwrites
+//     any outer set its snapshot captured). mem_alloc during a checked run records its pointer;
+//     mem_realloc of a born pointer keeps the result born (a fresh grow chain stays licensed).
+//   * a raw store (store_f32/store64/store8) whose subject rides an AVInt — the mem_alloc
+//     passthrough convention, a raw buffer pointer — dies NAMED (+ "@rtdeath" + the $abort
+//     unwind, so the store never applies) when the pointer is not in the run's born set.
+// The born set rides the DYNAMIC EXTENT of the run: is_eff_key carries "$born" through
+// seed_call/seed_clause/fill_gaps exactly like "$ts:*" — a helper storing through a born pointer
+// passed to it stays licensed (the store-through-param demote shape answers 12 here, exactly:
+// each replay's mem_alloc is fresh-born, dynamically). DRAWN LINE (the narrow law, scope-honest):
+// only the raw-pointer store family is checked. A store64/store8 through a Str/F64 CELL (the
+// bxnr.10 machine-word seam) and the in-place growers push/insert stay unchecked under replay —
+// the documented residual, recorded on artex-hkga.
+fn is_born_store(f: Str) -> Bool { f == "store_f32" || f == "store64" || f == "store8" }
+fn born_key(v: AV) -> Str { int_to_str(as_i(v)) }
+fn born_raw_subject(v: AV) -> Bool { match v { AVInt(n) => true, _ => false } }
+fn eval_mem_born(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
+    if has(env, "$born") {
+        let born = get(env, "$born")
+        if f == "mem_alloc" { let r = eval_mem(f, argv, ftable, sp)  let u = insert(born, born_key(r), 1)  r }
+        else if f == "mem_realloc" && has(born, born_key(get(argv, 0))) {
+            let r = eval_mem(f, argv, ftable, sp)  let u = insert(born, born_key(r), 1)  r
+        }
+        else if is_born_store(f) && born_raw_subject(get(argv, 0)) && !has(born, born_key(get(argv, 0))) {
+            print(rt_die_msg(ftable, sp, "interpreter: a replayed `${f}` targets a buffer not born in the current replay run — a store through a pre-existing pointer is never silently run by any tier (birth-locality, ADR-0135; artex-hkga)"))
+            let dd = insert(ftable, "@rtdeath", 1)
+            AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+        }
+        else { eval_mem(f, argv, ftable, sp) }
+    } else { eval_mem(f, argv, ftable, sp) }
+}
+
 // ─── float -> string (artex-pqpl): the interpreter mirror of rt.ax::ax_fstr ──────────────────────
 // One algorithm on two tiers, so `print(1.5)`, av_show, and the REPL render identically compiled
 // and interpreted. CONTRACT (both copies, keep in sync): deterministic; up to 17 significant
@@ -1674,7 +1718,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         else if is_local_closure(env, f) { apply_local(get(env, f), argv, env, ftable, sp) }   // a local closure (V2: the caller env feeds fill_gaps)
         else if is_builtin(f) { eval_builtin(f, argv, ftable, sp) }
         else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable, sp) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
-        else if is_mem_builtin(f) { eval_mem(f, argv, ftable, sp) }   // the buffer floor (ADR-0135 V1) — kept OFF is_builtin: ms_builtin_pure must not see it
+        else if is_mem_builtin(f) { eval_mem_born(f, argv, env, ftable, sp) }   // the buffer floor (ADR-0135 V1) through the born discipline (artex-hkga) — kept OFF is_builtin: ms_builtin_pure must not see it
         else if is_io(f) { eval_io(f, argv) }
         else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
         else if has(ftable, f) {
@@ -1866,7 +1910,9 @@ fn is_multishot(op: Str, ftable: Dyn) -> Bool { if has(ftable, concat("@m:", op)
 //     itself; the tail fast path's resume-is-identity is only sound because no "$kont" is in scope.
 //     Seeding "$kont" across a clause application would re-drive the WRONG frame (an outer clause's
 //     pending decision) from an inner tail-resumptive clause.
-fn is_eff_key(k: Str) -> Bool { if substr(k, 0, 4) == "$ts:" { true } else { substr(k, 0, 3) == "$f:" } }
+// "$born" (artex-hkga) rides with the trails: the current replay run's born set is a property of
+// the run's DYNAMIC EXTENT, so it crosses calls, clauses, and closure fill-gaps exactly as "$ts:*".
+fn is_eff_key(k: Str) -> Bool { if substr(k, 0, 4) == "$ts:" { true } else { if substr(k, 0, 3) == "$f:" { true } else { k == "$born" } } }
 fn carry_ts(ks: Dyn, i: i64, env: Dyn, acc: Dyn) -> Dyn {
     if i < len(ks) { let k = get(ks, i)  if is_eff_key(k) { carry_ts(ks, i + 1, env, insert(acc, k, get(env, k))) } else { carry_ts(ks, i + 1, env, acc) } } else { acc }
 }
@@ -1988,6 +2034,13 @@ fn resume_ms(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
     // re-execution (artex-u6py, the ADR-0082 reset mirrored): a parent-frame perform inside
     // this region must REPLAY consistently on each replay, not re-raise the parent frontier.
     let rp = ts_reset_parents(get(frame, 2), 0)
+    // every RE-EXECUTION opens a FRESH replay extent (artex-hkga): seed a new born set into the
+    // snapshot env, so the born discipline (eval_mem_born) checks this run's stores against this
+    // run's births. Overwriting in place is the point — a nested frame's snapshot may carry an
+    // OUTER run's set (dict_copy is shallow), and the inner replays are their own extent
+    // (ADR-0135: an outer-born buffer is pre-existing relative to the inner replays). Run 1
+    // (eval_with) never seeds "$born" — the one-shot run every demoted body is owed.
+    let bs = insert(get(frame, 1), "$born", dict())
     let r = eval(get(frame, 0), get(frame, 1), ftable)                  // re-exec body in its snapshot
     if is_mcap(r) { if mcap_id(r) == frame_id { mcap_val(r) } else { r } } else { r }
 }
