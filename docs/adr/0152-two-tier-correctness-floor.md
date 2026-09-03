@@ -120,6 +120,19 @@ soaks.
   comparator-less float sort, for-body float compare). Named residual on i40t: tracked-VAR
   raw-literal escapes (`let a = [1.0]; f(a)`) need L2 ptype threading, not a literal rewrap.
 
+- The silent-0 family (msvc.31 + y219 + msvc.23 + msvc.6): **LANDED** (`3222f66`), four laws in
+  one slice. Dict keys REFUSE-NAMED non-Str both tiers (ax_dkey_die on the one shared
+  ax_map_find path; the interp's ""-coerce would have aliased every non-Str key onto one slot —
+  coercion-parity rejected on that argument; @ax_has lost its purity attrs because a
+  pure-attributed call that can die is LLVM UB). Unhandled performs DIE NAMED on the interp
+  (perform_walk's silent resumable-0 joins the L6 loud death; native already refuses at build).
+  AVList OOB get boxes AVInt(0) — typed-and-correct, the 7feb255 map-miss twin. Dyn-path tuple
+  .N OOB refuses named via the checked/pure projector split (surface AField → ax_field_chk;
+  match binds keep pure ax_field behind their structural ax_is_variant guard). Review: dict-key
+  probe refuses named exit-1 both tiers; hunks read. Audit finds beaded: bxnr.13 (native
+  fixnum-receiver get deref), bxnr.14 (interp F64 .0 raw-bits), msvc.33 (the single-file check
+  quirk lanes keep re-proving pre-existing).
+
 ## Consequences
 
 - Every future feature's tier story stops being hope-plus-hand-probes: the gate converts it
