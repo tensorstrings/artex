@@ -32,7 +32,7 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_span, cap_evpassed, cap_names_add, is_tail_resume, op_direct_eligible, pos_at, pos_wrap, streq, surface_fn, var_site_span}
+use ast::{ae_span, ae_tail_span, cap_evpassed, cap_names_add, fv_collect, is_tail_resume, op_direct_eligible, pos_at, pos_wrap, streq, surface_fn, var_site_span}
 use parse::{parse, parse_defs}
 use ugrade::{body_grade, ug_eps}
 
@@ -782,7 +782,10 @@ fn cap_region_walk(e: AE, ftable: Dyn) -> Str {
             let r = cap_region_walk(c, ftable)
             if len(r) > 0 { r } else { crr2(t, el, ftable) }
         },
-        ACall(f, args, sp) => crr_list(args, ftable, 0),
+        ACall(f, args, sp) => {
+            let rr = rgn_region_reason(f, args, ftable)
+            if len(rr) > 0 { rr } else { crr_list(args, ftable, 0) }
+        },
         ACtor(t, a, sp) => crr_list(a, ftable, 0),
         AField(b, f) => cap_region_walk(b, ftable),
         ALam(p, pty, b) => cap_region_walk(b, ftable),
@@ -800,6 +803,198 @@ fn cap_region_walk(e: AE, ftable: Dyn) -> Str {
     }
 }
 fn cap_region_reason(fdef: Dyn, ftable: Dyn) -> Str { cap_region_walk(get(fdef, 1), ftable) }
+
+// ─── the region-born escape law (ADR-0153 rung 2, artex-jzbq.4; AX0032) ──────────────────
+// A REGION-BORN heap value must not outlive its region: once the arena frees at the
+// bracket's exit, every escaped cell is a dangling pointer (the jzbq.4 escape class the v1
+// prototype shipped honestly unchecked). This walk extends cap_region_walk's precedent —
+// the named, positioned, check-time refusal — from capabilities to region-born VALUES: the
+// v1 surface is the fn-scoped call `region(fn() => body)` (std/region; matched by callee
+// name `region` with the ftable's `region` fn verified to bracket `region_enter`, so a
+// user's unrelated `region` fn is not hijacked). Four refusals, all carrying "region-born"
+// (the AX0032 registry key):
+//   R1 TAIL ESCAPE — the body's tail value is provably region-born (direct births, `let`-
+//      alias/binding spines, both `if` arms; a tail lambda is itself an arena-born closure
+//      cell). Fixnums are FREE to escape — that is the v1 idiom the flagship pins use.
+//   R2 STORE-INTO-OUTER — push/insert/set/store64/store8/store_f32 whose TARGET is a name
+//      that pre-exists the region (not bound by the lambda's params/lets/arms) and whose
+//      stored VALUE is provably region-born.
+//   R3 FREE-OF-BORN — `mem_free` of a provably region-born value (row 17's static half:
+//      region-born and manually-freed are mutually exclusive provenances; the runtime
+//      floor's interior-free VOID is the belt under this refusal, not a license).
+//   R4 TRAIL CROSSING (row 9's static half) — a multi-shot (`@m:` — gr[*]/gr[2]) op
+//      performed with a provably region-born argument: the value would be recorded on the
+//      decision trail and replay STALE into the next run after the arena frees. One-shot/
+//      tail-resumptive performs are NOT refused (no trail record survives the run) — the
+//      dynamic record-time checks (eval.ax perform_capture/resume_ms; rt.ax ax_ms_rgchk)
+//      are the primary enforcement; this static arm fires only where the shape is visible.
+// HONESTLY UNCOVERED (the doctrine's §5.2 under-approximation — dynamic checks + the
+// ADR-0050 posture carry these, refusal does NOT): interprocedural births (a helper called
+// inside the region returning its own `list()`), stores through an ALIAS of an outer target
+// (`let t = outer  push(t, born)`), match-arm extraction of born payloads, string/concat
+// cells, container-interior extraction (`get(born, i)`), `:=` rebinding into hoisted loop
+// state, and pointers laundered to bare fixnums (mem_alloc addresses ride as ints on both
+// tiers — the risk-register ADR-0050 class; neither tier's dynamic check sees them either).
+fn rgb_birth_fn(f: Str) -> Bool { f == "list" || f == "dict" || f == "mem_alloc" }
+fn rgb_grower(f: Str) -> Bool { f == "push" || f == "insert" || f == "set" }
+fn rgb_store(f: Str) -> Bool { f == "store64" || f == "store8" || f == "store_f32" }
+fn rgb_val_ix(f: Str) -> i64 { if f == "push" { 1 } else { 2 } }   // insert/set/store*: the stored value rides slot 2
+// name-list copy helpers (push mutates the host list in place — never push a shared set).
+fn rgb_addn(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { rgb_addn(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn rgb_copy(xs: Dyn) -> Dyn { rgb_addn(xs, 0, list()) }
+// is `e` PROVABLY region-born heap under born-set `bs`? (the under-approximation above)
+fn rgb_born(e: AE, bs: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => crr_has(bs, x),
+        ACall(f, args, sp) => {
+            if rgb_birth_fn(f) { true }
+            else if rgb_grower(f) && len(args) > 0 { rgb_born(get(args, 0), bs) }
+            else if streq(f, "mem_realloc") == 1 && len(args) > 0 { rgb_born(get(args, 0), bs) }
+            else { false }
+        },
+        ACtor(t, a, sp) => true,
+        ALam(p, pty, b) => true,
+        ALet(x, v, b) => rgb_born(b, rgb_bind(x, v, bs)),
+        AIf(c, t, el) => rgb_born(t, bs) && rgb_born(el, bs),
+        _ => false
+    }
+}
+fn rgb_bind(x: Str, v: AE, bs: Dyn) -> Dyn {
+    if rgb_born(v, bs) { push(crr_del(bs, x), x) } else { crr_del(bs, x) }
+}
+fn rgb_any_born(args: Dyn, i: i64, bs: Dyn) -> Bool {
+    if i < len(args) { rgb_born(get(args, i), bs) || rgb_any_born(args, i + 1, bs) } else { false }
+}
+// R1: does the body's tail value escape region-born (let spines, both if arms)?
+fn rgb_tail(e: AE, bs: Dyn) -> Bool {
+    match e {
+        ALet(x, v, b) => rgb_tail(b, rgb_bind(x, v, bs)),
+        AIf(c, t, el) => rgb_tail(t, bs) || rgb_tail(el, bs),
+        _ => rgb_born(e, bs)
+    }
+}
+// the store/free/trail scan's outer-target test: a NAME not bound inside the lambda.
+fn rgb_outer_name(t: AE, loc: Dyn) -> Str {
+    match t { AVar(x, sp) => if crr_has(loc, x) { "" } else { x }, _ => "" }
+}
+fn rgb_pat_names(p: APat, acc: Dyn) -> Dyn {
+    match p {
+        PVar(x) => push(acc, x),
+        PCtor(t, ps) => rgb_pats(ps, 0, acc),
+        POr(ps) => rgb_pats(ps, 0, acc),
+        _ => acc
+    }
+}
+fn rgb_pats(ps: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ps) { rgb_pats(ps, i + 1, rgb_pat_names(get(ps, i), acc)) } else { acc }
+}
+fn rgb_call_reason(f: Str, args: Dyn, sp: i64, bs: Dyn, loc: Dyn, ftable: Dyn) -> Str {
+    if rgb_grower(f) || rgb_store(f) {
+        if len(args) > rgb_val_ix(f) {
+            let t = rgb_outer_name(get(args, 0), loc)
+            if len(t) > 0 && rgb_born(get(args, rgb_val_ix(f)), bs) {
+                pos_at(sp, "a region-born value is stored into `${t}`, which pre-exists the region — the arena frees at the bracket's exit, so the stored cell dangles (ADR-0153 rung 2, artex-jzbq.4); copy the value out (a fixnum projection is free) or move the binding inside the region")
+            } else { "" }
+        } else { "" }
+    }
+    else if streq(f, "mem_free") == 1 && len(args) > 0 && rgb_born(get(args, 0), bs) {
+        pos_at(sp, "`mem_free` of a region-born value — region-born and manually-freed are mutually exclusive provenances (ADR-0153 row 17, artex-jzbq.4): the arena owns reclamation; drop the free (the bracket's exit frees the whole arena)")
+    }
+    else if has(ftable, concat("@m:", f)) && rgb_any_born(args, 0, bs) {
+        pos_at(sp, "a region-born value crosses the perform/trail boundary: `${f}` is a multi-shot op, and a region-born argument recorded on the decision trail replays STALE into the next run after the arena frees (ADR-0153 row 9, artex-jzbq.4); perform with a non-heap projection instead")
+    }
+    else { "" }
+}
+fn rgb2(a: AE, b: AE, bs: Dyn, loc: Dyn, ftable: Dyn) -> Str {
+    let r = rgb_scan(a, bs, loc, ftable)
+    if len(r) > 0 { r } else { rgb_scan(b, bs, loc, ftable) }
+}
+fn rgb_list(xs: Dyn, i: i64, bs: Dyn, loc: Dyn, ftable: Dyn) -> Str {
+    if i < len(xs) {
+        let r = rgb_scan(get(xs, i), bs, loc, ftable)
+        if len(r) > 0 { r } else { rgb_list(xs, i + 1, bs, loc, ftable) }
+    } else { "" }
+}
+fn rgb_arms(arms: Dyn, i: i64, bs: Dyn, loc: Dyn, ftable: Dyn) -> Str {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let r = rgb_scan(b, bs, rgb_pat_names(p, rgb_copy(loc)), ftable)
+                if len(r) > 0 { r } else { rgb_arms(arms, i + 1, bs, loc, ftable) }
+            }
+        }
+    } else { "" }
+}
+// R2/R3/R4 over the whole lambda body, threading the born set (bs) and the locally-bound
+// name set (loc) through let spines in evaluation order.
+fn rgb_scan(e: AE, bs: Dyn, loc: Dyn, ftable: Dyn) -> Str {
+    match e {
+        ALet(x, v, b) => {
+            let r = rgb_scan(v, bs, loc, ftable)
+            if len(r) > 0 { r } else { rgb_scan(b, rgb_bind(x, v, bs), push(crr_del(loc, x), x), ftable) }
+        },
+        AIf(c, t, el) => {
+            let r = rgb_scan(c, bs, loc, ftable)
+            if len(r) > 0 { r } else { rgb2(t, el, bs, loc, ftable) }
+        },
+        ACall(f, args, sp) => {
+            let r = rgb_call_reason(f, args, sp, bs, loc, ftable)
+            if len(r) > 0 { r } else { rgb_list(args, 0, bs, loc, ftable) }
+        },
+        ACtor(t, a, sp) => rgb_list(a, 0, bs, loc, ftable),
+        ALam(p, pty, b) => rgb_scan(b, bs, rgb_addn(p, 0, rgb_copy(loc)), ftable),
+        AMatch(sc, arms) => {
+            let r = rgb_scan(sc, bs, loc, ftable)
+            if len(r) > 0 { r } else { rgb_arms(arms, 0, bs, loc, ftable) }
+        },
+        APerform(cx, o, ar) => {
+            let r = if has(ftable, concat("@m:", o)) && rgb_any_born(ar, 0, bs) {
+                pos_at(ae_span(cx), "a region-born value crosses the perform/trail boundary: `${o}` is a multi-shot op, and a region-born argument recorded on the decision trail replays STALE into the next run after the arena frees (ADR-0153 row 9, artex-jzbq.4); perform with a non-heap projection instead")
+            } else { "" }
+            if len(r) > 0 { r } else {
+                let r2 = rgb_scan(cx, bs, loc, ftable)
+                if len(r2) > 0 { r2 } else { rgb_list(ar, 0, bs, loc, ftable) }
+            }
+        },
+        AWith(h, b) => rgb_scan(b, bs, loc, ftable),
+        AWithCap(c, h, b) => rgb_scan(b, bs, loc, ftable),
+        ATry(b, m, hb) => rgb2(b, hb, bs, loc, ftable),
+        AField(b, f) => rgb_scan(b, bs, loc, ftable),
+        AAdd(a, b) => rgb2(a, b, bs, loc, ftable),
+        ASub(a, b) => rgb2(a, b, bs, loc, ftable),
+        AMul(a, b) => rgb2(a, b, bs, loc, ftable),
+        ADiv(a, b) => rgb2(a, b, bs, loc, ftable),
+        AMod(a, b) => rgb2(a, b, bs, loc, ftable),
+        ALt(a, b) => rgb2(a, b, bs, loc, ftable),
+        AGt(a, b) => rgb2(a, b, bs, loc, ftable),
+        ALe(a, b) => rgb2(a, b, bs, loc, ftable),
+        AGe(a, b) => rgb2(a, b, bs, loc, ftable),
+        AEq(a, b) => rgb2(a, b, bs, loc, ftable),
+        ANe(a, b) => rgb2(a, b, bs, loc, ftable),
+        AAnd(a, b) => rgb2(a, b, bs, loc, ftable),
+        AOr(a, b) => rgb2(a, b, bs, loc, ftable),
+        _ => ""
+    }
+}
+// is the ftable's `region` fn the std bracket (its body performs region_enter)? — the
+// name-hijack guard: a user fn merely NAMED `region` does not trigger the law.
+fn rgn_std_region(ftable: Dyn) -> Bool {
+    if has(ftable, "region") {
+        let acc = dict()
+        let u = fv_collect(get(get(ftable, "region"), 1), acc)
+        has(acc, "region_enter")
+    } else { false }
+}
+fn rgn_lam_reason(p: Dyn, body: AE, ftable: Dyn) -> Str {
+    if rgb_tail(body, list()) {
+        pos_at(ae_tail_span(body), "a region-born value escapes as the `region(fn() => ..)` call's result — the arena frees at the bracket's exit, so the escaping cell dangles (ADR-0153 rung 2, artex-jzbq.4); return a non-heap value (fixnums are free to escape) or copy out before the bracket")
+    } else { rgb_scan(body, list(), rgb_copy(p), ftable) }
+}
+fn rgn_region_reason(f: Str, args: Dyn, ftable: Dyn) -> Str {
+    if streq(f, "region") == 1 && len(args) == 1 && rgn_std_region(ftable) {
+        match get(args, 0) { ALam(p, pty, b) => rgn_lam_reason(p, b, ftable), _ => "" }
+    } else { "" }
+}
 
 fn check_grades_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
     if i < len(names) {

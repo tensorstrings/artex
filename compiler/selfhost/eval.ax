@@ -860,8 +860,106 @@ fn eval_mem(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
 fn is_born_store(f: Str) -> Bool { f == "store_f32" || f == "store64" || f == "store8" }
 fn born_key(v: AV) -> Str { int_to_str(as_i(v)) }
 fn born_raw_subject(v: AV) -> Bool { match v { AVInt(n) => true, _ => false } }
+
+// ─── the region-born trail law, interp twin (ADR-0153 rung 2 row 9, artex-jzbq.4) ────────
+// This tier's region bracket is a semantic GC no-op (nothing frees), but the SAME program on
+// the GC-armed native tier records the perform's arguments in the driver frame and the
+// resumed values on the trail (rt.ax ax_ms_perform_op/ax_ms_extend) — and a live-arena
+// pointer there is read back after that run's region exit freed the arena: a stale replay.
+// rt.ax range-checks the live-arena extent registry at both record points (ax_ms_rgchk) and
+// dies named; this tier must refuse the same crossings or the tiers diverge (the hkga
+// "never silently run by any tier" law). No arenas exist here, so born-ness is tracked
+// SEMANTICALLY on the "@rtdeath"-style ftable side channel "@rgn" (dynamic-global by
+// construction — no env threading, no per-run reseeding):
+//   "d"      the open-region depth (region_enter/region_exit arms below);
+//   "n"      the monotone region-id counter;
+//   "s:<i>"  the region id open at depth i (a stack; slots above "d" are stale, ignored);
+//   "b:<k>"  birth registry: host-cell identity -> the region id it was born under.
+// Births tracked: the `list`/`dict` builtin family (list literals desugar to `list`),
+// registered at eval_call's single builtin dispatch — DEEP (a stdlib helper's dict() inside
+// the region registers), where the static walk (grade.ax rgn_*) is lexical-only. A value is
+// region-born AT A CROSSING iff its birth region is still open (its rid sits within the
+// live "s:" prefix) — after a legitimate region exit the entry goes stale and never fires
+// (matching native: a freed arena leaves the registry; that escape is the static walk's
+// tail-law class, not a record-point death). DRAWN LINE (scope-honest, the hkga precedent):
+// Str/concat cells, closures, ctor cells, and mem_alloc addresses laundered to fixnums are
+// NOT tracked — fixnum crossings are skipped on BOTH tiers (native isfix-skips them too:
+// the ADR-0050 address-derived-scalar class), so the tiers agree on the uncovered shapes.
+// DEPTH DISCIPLINE: at a frontier this tier SKIPS the body's post-perform user code (the
+// $mcap unwind), so a region_exit inside a driven body never runs on that pass and "d"
+// would drift upward. Every frame records its install-time depth (mk_frame slot 4);
+// perform_capture restores it before the clause runs (the row-15 install-scope law's depth
+// twin), resume_ms restores it around every re-execution, and eval_with/eval_withcap
+// restore it when the drive completes.
+fn rgn_key(v: AV) -> Str {
+    match v { AVList(l) => int_to_str(tag(l)), AVMap(m) => int_to_str(tag(m)), _ => "" }
+}
+fn rgn_depth(ftable: Dyn) -> i64 { if has(ftable, "@rgn") { get(get(ftable, "@rgn"), "d") } else { 0 } }
+fn rgn_restore(ftable: Dyn, d: i64) -> i64 {
+    if has(ftable, "@rgn") { let u = insert(get(ftable, "@rgn"), "d", d)  0 } else { 0 }
+}
+fn rgn_enter(ftable: Dyn) -> AV {
+    let st = if has(ftable, "@rgn") { get(ftable, "@rgn") } else {
+        let s0 = insert(insert(dict(), "d", 0), "n", 0)
+        let u0 = insert(ftable, "@rgn", s0)
+        s0
+    }
+    let rid = get(st, "n") + 1
+    let u1 = insert(st, "n", rid)
+    let u2 = insert(st, concat("s:", int_to_str(get(st, "d"))), rid)
+    let u3 = insert(st, "d", get(st, "d") + 1)
+    AVInt(0)
+}
+fn rgn_exit(ftable: Dyn) -> AV {
+    if has(ftable, "@rgn") {
+        let st = get(ftable, "@rgn")
+        let u = if get(st, "d") > 0 { insert(st, "d", get(st, "d") - 1) } else { st }
+        AVInt(0)
+    } else { AVInt(0) }
+}
+// birth registration at the one builtin dispatch: a list/dict cell born while a region is
+// open maps to the innermost open region's id.
+fn rgn_birth(f: Str, r: AV, ftable: Dyn) -> AV {
+    if has(ftable, "@rgn") {
+        let st = get(ftable, "@rgn")
+        if get(st, "d") > 0 && (f == "list" || f == "dict") {
+            let k = rgn_key(r)
+            let u = if len(k) > 0 { insert(st, concat("b:", k), get(st, concat("s:", int_to_str(get(st, "d") - 1)))) } else { st }
+            r
+        } else { r }
+    } else { r }
+}
+// is rid within the LIVE open-region prefix?
+fn rgn_open(st: Dyn, rid: i64, i: i64) -> Bool {
+    if i < get(st, "d") {
+        if get(st, concat("s:", int_to_str(i))) == rid { true } else { rgn_open(st, rid, i + 1) }
+    } else { false }
+}
+// is `v` a tracked heap cell born under a STILL-OPEN region?
+fn rgn_val_bad(v: AV, ftable: Dyn) -> Bool {
+    if has(ftable, "@rgn") {
+        let st = get(ftable, "@rgn")
+        let k = rgn_key(v)
+        if len(k) > 0 && has(st, concat("b:", k)) { rgn_open(st, get(st, concat("b:", k)), 0) } else { false }
+    } else { false }
+}
+fn rgn_any_bad(argv: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(argv) { rgn_val_bad(get(argv, i), ftable) || rgn_any_bad(argv, i + 1, ftable) } else { false }
+}
+// the record-point death (the eval_mem_born idiom): loud line + the @rtdeath exit poison +
+// the $abort unwind, so the crossing never applies. Wording shares "region-born" and
+// "perform/trail" with the native twin (rt.ax ax_rgn_cross_die) and the static walk, so
+// the pins hold whichever engine answers.
+fn rgn_trail_die(ftable: Dyn) -> AV {
+    print("error: interpreter: a region-born value crossed the perform/trail boundary - a live-arena pointer recorded on the decision trail replays stale into the next run (ADR-0153 row 9, artex-jzbq.4)")
+    let dd = insert(ftable, "@rtdeath", 1)
+    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+}
+
 fn eval_mem_born(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
-    if has(env, "$born") {
+    if f == "region_enter" { rgn_enter(ftable) }
+    else if f == "region_exit" { rgn_exit(ftable) }
+    else if has(env, "$born") {
         let born = get(env, "$born")
         if f == "mem_alloc" { let r = eval_mem(f, argv, ftable, sp)  let u = insert(born, born_key(r), 1)  r }
         else if f == "mem_realloc" && has(born, born_key(get(argv, 0))) {
@@ -1716,7 +1814,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         let ab = arg_abort(argv, 0)                                              // a mult-0 abort or multi-shot capture in an argument propagates
         if is_signal(ab) { ab }
         else if is_local_closure(env, f) { apply_local(get(env, f), argv, env, ftable, sp) }   // a local closure (V2: the caller env feeds fill_gaps)
-        else if is_builtin(f) { eval_builtin(f, argv, ftable, sp) }
+        else if is_builtin(f) { rgn_birth(f, eval_builtin(f, argv, ftable, sp), ftable) }   // list/dict births register on the "@rgn" channel while a region is open (ADR-0153, artex-jzbq.4)
         else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable, sp) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
         else if is_mem_builtin(f) { eval_mem_born(f, argv, env, ftable, sp) }   // the buffer floor (ADR-0135 V1) through the born discipline (artex-hkga) — kept OFF is_builtin: ms_builtin_pure must not see it
         else if is_io(f) { eval_io(f, argv) }
@@ -1866,7 +1964,12 @@ fn tskey(id: i64) -> Str { concat("$ts:", int_to_str(id)) }
 // hold the same cell), so eval_withcap's close-mark is visible THROUGH every capture —
 // key-removal cannot be (the capture defeats it). Ambient frames (eval_with) never set
 // it: the captured-$h semantics (p7) is the signed capture rule and stays legal.
-fn mk_frame(body: AE, henv: Dyn, bls: Dyn) -> Dyn { push(push(push(push(list(), body), henv), bls), 0) }
+// [body, snapshot, baselines, LIVENESS, RGN-DEPTH] — slot 4 is the install-time open-region
+// depth (ADR-0153 jzbq.4): the frontier's $mcap unwind skips post-perform user code on this
+// tier, so a driven body's region_exit never runs on that pass; the drivers restore "d" to
+// this baseline (perform_capture before the clause, resume_ms around every re-execution,
+// eval_with/eval_withcap at drive completion) so the depth cannot drift.
+fn mk_frame(body: AE, henv: Dyn, bls: Dyn, d0: i64) -> Dyn { push(push(push(push(push(list(), body), henv), bls), 0), d0) }
 fn frame_closed(frame: Dyn) -> Bool { get(frame, 3) == 1 }
 // collect [trail-handle, cursor] for every "$ts:*" in scope at frame build (the parents —
 // the frame's own trail is created after this walk).
@@ -1940,13 +2043,15 @@ fn eval_with(h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let ts = ts_new()                                   // this frame's shared, mutable decision trail
     let bls = ts_baselines(keys(env), 0, env, list())   // parent-cursor baselines (ADR-0082 mirror)
     let snap = insert(dict_copy(henv), tskey(id), ts)    // re-exec snapshot: handler stack + the trail
-    let frame = mk_frame(body, snap, bls)               // [body, snapshot, baselines]
+    let d0 = rgn_depth(ftable)                          // install-time region depth (jzbq.4)
+    let frame = mk_frame(body, snap, bls, d0)           // [body, snapshot, baselines, live, rgn-depth]
     insert(snap, framekey(id), frame)        // snap carries the frame too, so a frontier
     // perform DURING a re-execution can find it
     // (mutates the shared snap handle; the cycle is
     // fine — dict_copy is shallow, no deep traversal).
     let benv = insert(insert(henv, framekey(id), frame), tskey(id), ts)   // body sees the frame + trail
     let r = eval(body, benv, ftable)
+    let rd = rgn_restore(ftable, d0)                    // the drive is over: undo any frontier-skipped exits
     if is_mcap(r) { if mcap_id(r) == id { mcap_val(r) } else { r } } else { r }
 }
 
@@ -2010,15 +2115,25 @@ fn perform_ms(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: Dyn) -
 // resumes done), truncate the trail back to this decision and unwind the clause value as $mcap(id)
 // to the installing with-frame — the continuation is consumed, so it is the region's value.
 fn perform_capture(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: Dyn) -> AV {
-    let frame = get(env, framekey(id))                                  // [body, snapshot]
-    let ts = get(env, tskey(id))
-    let slot = ts_cur(ts)
-    let below = take_n(get_h(env), id, 0, list())                       // outer handler stack (clause's own performs)
-    let base = insert(bind_params(get(clause, 0), argv, 0, seed_clause(env, below)), framekey(id), frame)
-    let cenv = insert(insert(base, tskey(id), ts), "$kont", push(push(list(), AVInt(id)), AVInt(slot)))
-    let value = eval(get(clause, 1), cenv, ftable)
-    ts_truncate(ts, slot)
-    AVData("$mcap", push(push(list(), AVInt(id)), value))
+    // the region-born trail law (ADR-0153 row 9, artex-jzbq.4): the frontier op's arguments
+    // cross to the clause — the interp twin of the native driver recording them in frame
+    // slots @80/88/96 (which the clause reads AFTER the run's region exit freed the arena).
+    // An argument born under a still-open region dies NAMED here, before the clause runs.
+    if rgn_any_bad(argv, 0, ftable) { rgn_trail_die(ftable) }
+    else {
+        let frame = get(env, framekey(id))                                  // [body, snapshot]
+        let ts = get(env, tskey(id))
+        let slot = ts_cur(ts)
+        // row 15's depth twin: the clause runs in its INSTALL scope — restore the frame's
+        // install-time region depth (the frontier's body pass never ran its region_exit).
+        let rd = rgn_restore(ftable, get(frame, 4))
+        let below = take_n(get_h(env), id, 0, list())                       // outer handler stack (clause's own performs)
+        let base = insert(bind_params(get(clause, 0), argv, 0, seed_clause(env, below)), framekey(id), frame)
+        let cenv = insert(insert(base, tskey(id), ts), "$kont", push(push(list(), AVInt(id)), AVInt(slot)))
+        let value = eval(get(clause, 1), cenv, ftable)
+        ts_truncate(ts, slot)
+        AVData("$mcap", push(push(list(), AVInt(id)), value))
+    }
 }
 
 // resume(v) inside a multi-shot clause (env carries "$kont"=[frame_id, slot]): record v at the
@@ -2027,6 +2142,14 @@ fn perform_capture(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: D
 // $mcap(frame_id): caught here, its value is this resume's result (that inner region IS this resume's
 // continuation), letting the outer clause keep combining across multiple perform sites.
 fn resume_ms(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
+    // the region-born trail law (ADR-0153 row 9, artex-jzbq.4): a resumed value is RECORDED
+    // on the trail and replays into every later run — the interp twin of rt.ax's
+    // ax_ms_extend range check. A value born under a still-open region dies NAMED at the
+    // record point, before it is recorded.
+    if rgn_val_bad(v, ftable) { rgn_trail_die(ftable) }
+    else { resume_ms_go(frame_id, slot, v, env, ftable) }
+}
+fn resume_ms_go(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
     let frame = get(env, framekey(frame_id))
     let ts = get(env, tskey(frame_id))
     ts_record(ts, slot, v)
@@ -2041,7 +2164,12 @@ fn resume_ms(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
     // (ADR-0135: an outer-born buffer is pre-existing relative to the inner replays). Run 1
     // (eval_with) never seeds "$born" — the one-shot run every demoted body is owed.
     let bs = insert(get(frame, 1), "$born", dict())
+    // every re-execution starts (and, for the clause code that follows this resume, ends)
+    // at the frame's install-time region depth (jzbq.4): a frontier pass skips the body's
+    // post-perform region_exit, so "d" must be pinned to the baseline on both edges.
+    let rd0 = rgn_restore(ftable, get(frame, 4))
     let r = eval(get(frame, 0), get(frame, 1), ftable)                  // re-exec body in its snapshot
+    let rd1 = rgn_restore(ftable, get(frame, 4))
     if is_mcap(r) { if mcap_id(r) == frame_id { mcap_val(r) } else { r } } else { r }
 }
 
@@ -2057,10 +2185,12 @@ fn eval_withcap(c: Str, h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let ts = ts_new()
     let bls = ts_baselines(keys(env), 0, env, list())   // parent-cursor baselines (ADR-0082 mirror)
     let snap = insert(dict_copy(henv), tskey(id), ts)
-    let frame = mk_frame(body, snap, bls)
+    let d0 = rgn_depth(ftable)                          // install-time region depth (jzbq.4)
+    let frame = mk_frame(body, snap, bls, d0)
     insert(snap, framekey(id), frame)                   // frontier performs during re-exec find the frame
     let benv = insert(insert(henv, framekey(id), frame), tskey(id), ts)
     let r = eval(body, benv, ftable)
+    let rd = rgn_restore(ftable, d0)                    // the drive is over: undo any frontier-skipped exits
     // the region CLOSES here (ADR-0139 V3): the capability's lifetime IS this extent —
     // mark the shared frame, so a captured cap's post-extent perform dies named.
     let cl = set(frame, 3, 1)

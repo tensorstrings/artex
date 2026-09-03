@@ -73,7 +73,9 @@ compile-away gates soundly, and make the degrade tier honest. Three distinct cli
    continuation-capture tier and none is planned. Under replay, mutation is licensed by
    BIRTH-LOCALITY: a store is replay-transparent iff its target buffer was born in the
    current replay extent; escape-via-return of a region-born buffer is harmless (fresh
-   cell per replay — the fresh-allocating-builtin precedent, llvm.ax:2069-2070); a
+   cell per replay — the fresh-allocating-builtin precedent, llvm.ax:2069-2070; AMENDED
+   2026-09-03, artex-jzbq.4: true under GC-AMBIENT allocation only — see the jzbq.4
+   amendment below); a
    store through a pre-existing pointer (param, capture, outer read) is never silently
    run by any tier. V5 ships the v1 mechanism: the per-fn FRESH-STORE analysis in
    `ms_drivable` — loads and `mem_alloc` unconditional; a store licensed iff its
@@ -192,3 +194,39 @@ the raw-pointer store family is checked — a `store64`/`store8` through a Str/F
 unchecked under interp replay. Pins: effectfloor_tests
 `test_v5_rmw_outer_buffer_still_demotes` (the r3 shape, silent 33 → exit 1 named) and
 `test_hkga_gr2_outer_store_dies_named` (the gr[2] twin).
+
+## Amendment (2026-09-03, artex-jzbq.4): the harmless-escape note tightened — "under GC-ambient only" — and the replay pin
+
+Decision 3's parenthetical "escape-via-return of a region-born buffer is harmless (fresh
+cell per replay)" was written when every birth was a GC-heap cell the collector kept alive.
+It is TRUE under GC-ambient allocation only, and became FALSE the moment ADR-0153's region
+arenas landed (artex-jzbq.3): a cell born inside `region(fn() => ..)` lives in an arena
+that FREES at the bracket's exit, so every escape — the call's tail value, a store into a
+pre-existing container, a `mem_free`, or a value crossing the perform/trail boundary — is a
+use-after-free once the arena reclaims. (In this ADR's own vocabulary "region-born" meant
+born in the current REPLAY extent; ADR-0153 narrows the word to arena-born. The replay
+sense stays harmless; the arena sense does not.) The jzbq.4 enforcement, both tiers:
+
+- **Check tier** (grade.ax `rgn_*`, AX0032): the `region(fn() => ..)` body refuses NAMED
+  where the escape is provable — tail value, store-into-outer, `mem_free`-of-born (ADR-0153
+  row 17's static half), multi-shot op argument (row 9's static half). Fixnums stay free to
+  escape (the flagship idiom). The walk is an honest under-approximation; its law comment
+  names the uncovered shapes.
+- **Record tier** (row 9, the trail law): the trail is the ONE cross-replay channel, so a
+  region-born pointer reaching a record point dies NAMED there — natively the driver
+  range-checks the live-arena extent registry (rt.ax `ax_ms_rgchk` at `ax_ms_perform_op`'s
+  frontier arg slots and `ax_ms_extend`'s resumed value); the interp twin tracks list/dict
+  births on the `"@rgn"` ftable channel and refuses at `perform_capture`/`resume_ms`.
+  Dynamic-primary, static-where-visible: a one-shot/tail-resumptive perform records nothing
+  that survives the run, so only trail records are refused — the static arm fires only on
+  visible multi-shot shapes, never on the safe one-shot crossing.
+
+**The pin (ADR-0153 row 9, verbatim, binding):** **"replay is load-bearing for memory
+safety — a continuation-capture tier re-opens artex-jzbq.1 and jzbq.4's law."** This ADR's
+decision 3 sentence "there is no continuation-capture tier and none is planned" is now a
+MEMORY-SAFETY invariant, not just an implementation posture: a captured continuation closes
+over arena pointers — a third escape channel invisible to both the tail refusal and the
+record-point checks (the literature is unanimous that lexical regions + re-enterable
+captured continuations need a full revocation apparatus). Any future tier that captures
+rather than replays must re-open artex-jzbq.1 (the doctrine) and jzbq.4 (this law) before
+it lands.

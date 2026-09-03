@@ -84,6 +84,34 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   unchecked (jzbq.4). region_tests 7/7 + dyn twin 5/5, both diff CLEAN under the ADR-0152 gate;
   flagship stdlib-inside-region pins adopted from the review probe (200/400, the exact config
   that killed d235c6f).
-- jzbq.4 (escape law + ADR-0135 amendment + the replay pin; hkga gate): —
+- jzbq.4 (escape law + ADR-0135 amendment + the replay pin; hkga gate): **LANDED** (the
+  hkga gate closed at `b142399` first). Three layers, both tiers: (1) the CHECK-tier
+  refusal in the cap_region_walk shape (grade.ax `rgn_*`, new code **AX0032**) — the
+  `region(fn() => ..)` body refuses named on a provably region-born tail value (let-alias
+  spines, both if arms, tail lambdas), a store into a pre-existing binding
+  (push/insert/set/store*), `mem_free`-of-born (row 17's static half), and a multi-shot op
+  argument (row 9's static half); fixnums stay free to escape (the flagship idiom, pinned);
+  the law comment names the uncovered shapes (interprocedural births, aliased outer
+  targets, match-arm extraction, string/concat cells, laundered fixnum addresses — the
+  ADR-0050 class both tiers skip identically). (2) the TRAIL law, dynamic-primary (row 9):
+  the record points refuse a region-born pointer NAMED — natively `ax_ms_rgchk` (rt.ax)
+  range-checks the live-arena extent registry at `ax_ms_perform_op`'s frontier arg slots
+  and `ax_ms_extend`'s resumed value (exact, cold-path-only; AX_GC=0 has no arenas, so
+  nothing frees and nothing checks — the honest no-op tier); the interp twin tracks
+  list/dict births on the `"@rgn"` ftable channel with rid-liveness (a closed region's
+  birth goes stale, matching the freed-arena registry) and refuses at
+  `perform_capture`/`resume_ms`, with frame slot 4 pinning install-time region depth
+  against the frontier's skipped-exit drift (the row-15 depth twin). (3) the ADR-0135
+  amendment (dated 2026-09-03): harmless-escape qualified "under GC-ambient only" + the
+  verbatim pin "replay is load-bearing for memory safety — a continuation-capture tier
+  re-opens artex-jzbq.1 and jzbq.4's law." Row 7 (debug generation stamps) SKIPPED as
+  vetoable scope: the 16-byte arena header has a spare word, but the check site needs a
+  debug deref-lowering lane llvm.ax does not have — more than the slice. Pins:
+  grade_tests (6 static, incl. AX0032 classification + the name-hijack guard + 4 legal
+  shapes), effectfloor_tests (interp record-point death + outer-born clean + rid-stale
+  clean), region_tests P7/P7b (native AX_GC=1 record-point death named / outer-born 42;
+  P7's GC=0 run answers 7 — driven, hazard-free), regiondyn legal twins. Fixpoint
+  byte-for-byte, both seeds re-blessed, suite green, difftier 72 clean / 2 pre-existing
+  quarantined / 0 red.
 - jzbq.5 (proved-manual; ct6w gate): —
 - jzbq.6 (C′ real semantics, coexistence ADR-0119 amendment): —
