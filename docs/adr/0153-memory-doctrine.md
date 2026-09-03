@@ -71,7 +71,19 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
 ## Ledger
 
 - jzbq.1 (the doctrine): **SIGNED** — this ADR; docs at `817a070`/`6e1fbff`/`55028e1`.
-- jzbq.3 (Region prototype, rows 6/12/15/16/17): —
+- jzbq.3 (Region prototype, rows 6/12/15/16/17): **LANDED** (`d235c6f` + the row-17 amendment
+  `cfdb470`). All five rows: the region_cur/region_stk machinery over the untracked path (IR
+  identical GC/non-GC, fixpoint held); row 16 arenas-as-mark-roots with the negative-control
+  proof (removing the scan flips the pin — genuinely load-bearing); row 15 clause-install-depth
+  landed WITHOUT the stop-hatch (both install lanes bracketed; named residual: break/continue
+  across a with boundary, no shipped shape); row 17 amended at review — the loud death broke
+  the stdlib's transient-scratch discipline (keys()/dict-growth inside a region was fatal), now
+  VOID with the range check kept and the voided-counter proving __libc_free never sees interior
+  pointers; row 6 measured: arena-per-run ~15% faster than driver-exit hoist at the hot
+  backtracking shape. Surface: lib/std/region.ax fn-scoped region[E], escape class named
+  unchecked (jzbq.4). region_tests 7/7 + dyn twin 5/5, both diff CLEAN under the ADR-0152 gate;
+  flagship stdlib-inside-region pins adopted from the review probe (200/400, the exact config
+  that killed d235c6f).
 - jzbq.4 (escape law + ADR-0135 amendment + the replay pin; hkga gate): —
 - jzbq.5 (proved-manual; ct6w gate): —
 - jzbq.6 (C′ real semantics, coexistence ADR-0119 amendment): —
