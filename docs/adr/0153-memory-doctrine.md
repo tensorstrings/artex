@@ -123,5 +123,49 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   (GC=0 batch) or 0.51GB/136s (GC=1). Successors: jzbq.10 (the region_result copy-out
   promotion primitive — doctrine-needed regardless), jzbq.11 (arena-per-phase re-chartered as
   the GC=1 wall-time lever, 135.7s → toward the 26.8s tracking bound).
+- jzbq.10 (region_result, the copy-out promotion primitive): **LANDED**. The doctrine's ONE
+  deliberate escape hatch — `region_result(v)` (lib/std/region.ax, over the `region_promote`
+  intrinsic) deep-copies `v` into the AMBIENT allocation context and returns the copy, which
+  legally outlives the region: regions can now return heap values, not just fixnum
+  projections. THE LAWS AS LANDED: (1) NESTING — promotion goes ONE level out (the target is
+  the arena desc's prev_cur@8, the depth saved at enter = exactly the context live after this
+  bracket exits): a nested region's result lands in the PARENT's arena and dies with the
+  parent; depth-1 promotes to the tracked heap. Mechanism: the row-15 depth-swap machinery
+  reused verbatim (cur@112 swapped to prev_cur around the copy walk — every allocation takes
+  the ambient path through the interposed @malloc's one chokepoint), rt.ax
+  `ax_region_promote`/`ax_rres_copy`. (2) COPY — tag-directed (the ax_gc_mark_cell dispatch):
+  Str/list/dict (hash index REBUILT fresh via ax_insert/ax_idx_note — the msvc.21 layout,
+  never shared)/ctor/boxed-F64; fixnums identity; a word with no value-model tag crosses
+  verbatim (the ADR-0050 foreign-word skip posture). (3) REFUSALS, the ax_eq walker's exact
+  precedent: closures and $buf handles refuse NAMED (region-entangled captures/raw buffers —
+  an honest refusal beats a subtle UAF); the 10000 depth cap turns cycles/pathological depth
+  into a named death. (4) SHARING — value semantics, identity NOT preserved: no seen-map, a
+  DAG fans out, post-promotion mutation of `v` never shows through the copy (documented; the
+  cheap-seen-map cost was declined for v1 — duplication-with-documented-law). (5) OUTSIDE any
+  region (and on any tier without GC state): the IDENTITY — the friendly law; aliasing
+  between `v` and the result is out of contract to observe (the jzbq.3 "lifetimes
+  unobservable" posture covers the no-op tiers' identity vs the armed tier's copy). (6) BOTH
+  TIERS — the interp twin (eval.ax `rgn_promote`) REALLY deep-copies (mirroring the armed
+  tier) and lands THE RID LAW: every fresh list/dict cell in the copy registers on the
+  "@rgn" birth channel at the CURRENT-MINUS-ONE context — rid 0/unregistered at depth 1 (the
+  copy crosses the perform/trail boundary LEGALLY, agreeing with native ax_ms_rgchk on the
+  tracked-heap copy), the parent's rid when nested (a nested promotion crossing the trail
+  while the parent is open dies named on BOTH tiers — the one-level law's sharp edge).
+  (7) AX0032 — the static walk treats the call as the ONE deliberate birth-LAUNDERING point
+  (structurally the rgb_born fallthrough; the law comment at grade.ax::rgb_born makes it
+  load-bearing): the laundered twins of all four refusal classes (tail, let-spine,
+  store-into-outer, gr[*] trail arg) check CLEAN. Pins: grade_tests (the 4 laundered legal
+  twins), regiondyn (7 both-tier value pins incl. the END-TO-END — a region returning
+  `region_result([1,2,3])` checks clean AND runs — the 12-key rebuilt-index dict, and the
+  gr[*] trail-parity pin), region_tests P8–P12b (AX_GC=1 children: owner-introspected
+  heap/parent-arena landing, deep-copy independence, closure refusal named, index at scale,
+  the record-point legal crossing + the nested record-point death), regionres_tests (the
+  interp twins over run_program_exit: rid-0 legal crossing, nested dies-with-parent, closure
+  refusal, deep-copy/DAG fan-out, outside-identity, promoted-tail usable — a NEW
+  minimal-import unit: the full compiler-importing set costs ~250s on the difftier interp
+  arm and effectfloor already brushes the 300s cap, so the jzbq.10 interp pins live on the
+  lexer→eval spine at ~30s instead). Fixpoint byte-for-byte, both seeds re-blessed. (Naming note: the runtime entry is
+  `ax_region_promote`, not `ax_region_result` — a std fn `region_result` emits as
+  `@ax_region_result`, so the rt name follows the intrinsic like ax_region_enter.)
 - jzbq.5 (proved-manual; ct6w gate): —
 - jzbq.6 (C′ real semantics, coexistence ADR-0119 amendment): —

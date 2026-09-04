@@ -646,6 +646,13 @@ fn is_mem_builtin(f: Str) -> Bool {
     // normal heap; lifetimes are unobservable absent manual free), so difftier holds; the row-8
     // advisory note is jzbq.6 work.
     || f == "region_enter" || f == "region_exit"
+    // ADR-0153 jzbq.10: the copy-out promotion primitive — a REAL deep copy on this tier too
+    // (rgn_promote below): the interp twin mirrors the ARMED native tier (AX_GC=1), where the
+    // promoted value is a fresh cell outside the current arena, and re-registers the copy's
+    // "@rgn" birth rid at the CURRENT-MINUS-ONE context so the trail law agrees with native
+    // (a promoted value crossing a perform must NOT die; a NESTED promotion still dies with
+    // the parent). Outside any region it is the identity — the friendly law, both tiers.
+    || f == "region_promote"
 }
 // ADR-0147 the transparent floor (interp twin): a buffer-address slot accepts a witnessed
 // `$buf` handle as well as a raw i64 address. On this tier the handle is `AVData("$buf",
@@ -956,9 +963,101 @@ fn rgn_trail_die(ftable: Dyn) -> AV {
     AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
 
+// ─── region_result, the copy-out promotion primitive — interp twin (ADR-0153, artex-jzbq.10) ─────
+// The native law (rt.ax ax_region_promote): inside a region, deep-copy `v` into the AMBIENT
+// allocation context ONE level out (the enclosing arena if nested, else the tracked heap); outside
+// any region, the identity. This tier has no arenas, but it must answer like the ARMED tier
+// (AX_GC=1 native — the twin discipline; AX_GC=0 native is the documented no-op/identity tier,
+// where nothing frees so nothing needs promoting):
+//   * open-region depth d < 1  -> identity (the friendly outside-region law, both tiers);
+//   * d >= 1                   -> a REAL deep copy (fresh host cells — value semantics, identity
+//     not preserved: internal sharing duplicates, and mutating `v` after promotion never shows
+//     through the copy), with THE RID LAW: every fresh list/dict cell in the copy registers on
+//     the "@rgn" birth channel at the CURRENT-MINUS-ONE context — the PARENT's rid when nested
+//     (so a nested promotion crossing the perform/trail boundary still dies named, exactly as the
+//     native copy in the parent's live arena does), and rid 0 (never open — unregistered) when
+//     promoting to the heap (so a promoted value crosses the trail LEGALLY, exactly as the native
+//     tracked-heap copy passes ax_ms_rgchk). The unconditional b:-overwrite also scrubs any stale
+//     reused-address entry. REFUSALS mirror rt.ax verbatim (shared substrings pin both tiers):
+//     closures and $buf handles refuse named; the depth cap (10000, the ax_eqd number) turns a
+//     cyclic/pathological value into a named death. The refusal pre-scan runs BEFORE any copying,
+//     so a refused promotion allocates nothing.
+// pre-scan: 0 = promotable, 1 = closure/$buf, 2 = depth cap.
+fn rr_bad(v: AV, d: i64) -> i64 {
+    if d > 10000 { 2 } else {
+        match v {
+            AVClosure(p, b, e) => 1,
+            AVData(t, fs) => if t == "$buf" { 1 } else { rr_bad_list(fs, 0, d) },
+            AVList(l) => rr_bad_list(l, 0, d),
+            AVMap(m) => rr_bad_map(m, keys(m), 0, d),
+            _ => 0,
+        }
+    }
+}
+fn rr_bad_list(l: Dyn, i: i64, d: i64) -> i64 {
+    if i < len(l) {
+        let r = rr_bad(get(l, i), d + 1)
+        if r > 0 { r } else { rr_bad_list(l, i + 1, d) }
+    } else { 0 }
+}
+fn rr_bad_map(m: Dyn, ks: Dyn, i: i64, d: i64) -> i64 {
+    if i < len(ks) {
+        let r = rr_bad(get(m, get(ks, i)), d + 1)
+        if r > 0 { r } else { rr_bad_map(m, ks, i + 1, d) }
+    } else { 0 }
+}
+// the copy walk (pre-scanned: no refusals reachable). Fresh list/dict host cells register at
+// `rid` on the "@rgn" channel st; Str/ctor/F64 copies are untracked there (rgn_birth's scope).
+fn rr_copy_list(l: Dyn, i: i64, acc: Dyn, st: Dyn, rid: i64) -> Dyn {
+    if i < len(l) { rr_copy_list(l, i + 1, push(acc, rr_copy(get(l, i), st, rid)), st, rid) } else { acc }
+}
+fn rr_copy_map(m: Dyn, ks: Dyn, i: i64, acc: Dyn, st: Dyn, rid: i64) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        rr_copy_map(m, ks, i + 1, insert(acc, k, rr_copy(get(m, k), st, rid)), st, rid)
+    } else { acc }
+}
+fn rr_copy(v: AV, st: Dyn, rid: i64) -> AV {
+    match v {
+        AVStr(s) => AVStr(substr(s, 0, len(s))),
+        AVList(l) => {
+            let nl = rr_copy_list(l, 0, list(), st, rid)
+            let u = insert(st, concat("b:", int_to_str(tag(nl))), rid)
+            AVList(nl)
+        },
+        AVMap(m) => {
+            let nm = rr_copy_map(m, keys(m), 0, dict(), st, rid)
+            let u = insert(st, concat("b:", int_to_str(tag(nm))), rid)
+            AVMap(nm)
+        },
+        AVData(t, fs) => AVData(t, rr_copy_list(fs, 0, list(), st, rid)),
+        _ => v,
+    }
+}
+fn rgn_promote(v: AV, ftable: Dyn) -> AV {
+    let d = rgn_depth(ftable)
+    if d < 1 { v } else {
+        let bad = rr_bad(v, 0)
+        if bad == 1 {
+            print("error: region_result cannot promote a closure or $buf handle - captures/raw buffers may be region-entangled; rebuild the value outside the region (ADR-0153, artex-jzbq.10)")
+            let dd = insert(ftable, "@rtdeath", 1)
+            AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+        } else if bad == 2 {
+            print("error: region_result hit the copy depth cap - a cyclic or pathologically deep value cannot be promoted (ADR-0153, artex-jzbq.10)")
+            let dd = insert(ftable, "@rtdeath", 1)
+            AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+        } else {
+            let st = get(ftable, "@rgn")
+            let rid = if d > 1 { get(st, concat("s:", int_to_str(d - 2))) } else { 0 }
+            rr_copy(v, st, rid)
+        }
+    }
+}
+
 fn eval_mem_born(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     if f == "region_enter" { rgn_enter(ftable) }
     else if f == "region_exit" { rgn_exit(ftable) }
+    else if f == "region_promote" { rgn_promote(get(argv, 0), ftable) }   // jzbq.10: the copy-out promotion (rgn_promote above)
     else if has(env, "$born") {
         let born = get(env, "$born")
         if f == "mem_alloc" { let r = eval_mem(f, argv, ftable, sp)  let u = insert(born, born_key(r), 1)  r }
