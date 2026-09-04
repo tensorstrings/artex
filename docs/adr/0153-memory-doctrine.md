@@ -212,4 +212,51 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   ax_cstr/sb/wire seam classes get tokens by declaration); the uninterpreted-predicate lane
   if the refusal list proves too tight; the §7 count-only-foreign report knob (unneeded at
   the current census scale: max 9 lines on rt.ax, zero real lines to drown).
-- jzbq.6 (C′ real semantics, coexistence ADR-0119 amendment): —
+- jzbq.6 (the doctrine surface — rows 5/8/12; the final core rung): **LANDED**. Four
+  deliverables. (1) **`with Region { body }`** — the handler-spelled surface: `Region` is a
+  RESERVED intrinsic handler name (row 1's closed family made spellable) — no declaration
+  exists or may exist (`handler Region for ..` refuses NAMED, the msvc.32/ax_set collision
+  precedent), and parse.ax DESUGARS the block to the exact fn-scoped enter/exit bracket
+  (`$rgn$/$rgv$/$rgx$<tok>` binders, nesting-safe, unspellable), so lowering, the interp
+  twin, msw drivability, replay-per-run, row-15 clause depth, and region_result nesting are
+  ALL inherited from the jzbq.3 bracket with zero new lowering paths (IR stays byte-identical
+  GC/non-GC). Consumers extended on the binder key: grade.ax cap_region_walk (AX0032 runs the
+  full R1–R4 walk on the block with an EMPTY local set — outer names pre-exist the region;
+  region_result launders identically) and verify.ax mt_go (the row-17 belt walks the interior
+  fresh-context rg=1, NO mt_rgn_std gate — the intrinsic spelling has no name to hijack).
+  With-form-only residuals named in region.ax's header: `:=` of an outer var to a born value
+  (the uncovered rebind class) and break/continue crossing the bracket (the row-15 residual).
+  The fn-scoped `region()` REMAINS — two spellings, one bracket. (2) **C′'s first real
+  semantic** — the negative-polarity alloc-free assertion (`performs !Alloc`, the
+  least-new-syntax choice: one two-token form in the row grammar C′ reserved, no new keyword,
+  and the positive refusal can point at its twin): the positive `performs Alloc` now
+  ACTUALLY check-refuses named (the brief's reserve-and-refuse, which had never been wired)
+  and `!Alloc` is CHECKED (AX0033, grade.ax af_*) — builtins by TABLE (af_free_builtin is
+  the v1 scalar floor: reads/loads/stores/set/memcopy/mem_free/exit/write; off-table refuses
+  unknowable — the table grows by evidence), unit fns by the LFP (the ha6g shape: one
+  direct-verdict walk per reachable fn + backward rank propagation, ranks strictly decrease
+  along the report path so the refusal NAMES the chain hop-by-hop to the positioned birth;
+  recursion/cycles clean by LFP construction, cycle-reached births still refuse), fn-values/
+  closures REFUSED as unknowable (the named v1 law), ctor/closure cells, string
+  interpolation (concat), float boxing (fval), and effect machinery all refuse named; a
+  `!Alloc`-only clause declares NO effect row (the empty-row-means-pure spelling is
+  untouched). (3) **Row 8** — the demotion honesty note (llvm.ax rg8_note at all three
+  "effect shape not AOT-native" sites, keyed on the emitted `call i64 @ax_region_enter` so
+  region-free units demote silently): "region is a GC no-op — the collector owns
+  reclamation … the no-churn guarantee is native-tier only". (4) **The ADR-0119 amendment**
+  (row 12, dated 2026-09-04): the three-provenance coexistence law in ADR-0119's own terms —
+  tracked heap / live arenas (mark roots, interior-free void) / manual blocks
+  (token-disciplined), the direction law, the void law, the loader carve-out cross-ref
+  (ADR-0067/bxnr.11, consult order at the one chokepoint), and the AX_GC=0 posture (regions
+  inert, checks still bind). Pins: grade_tests (with-form R1/spine/store/free refusals +
+  legal matrix incl. nested/mixed/laundering + reserved handler name + `performs Alloc`
+  reserved + the alloc-free matrix: clean recursion, clean cycle, raw floor, row-composed;
+  direct positioned, transitive path verbatim, closure unknowable, poisoned cycle),
+  memtok_tests with-form belt twins (interior silent, result-free foreign), region_tests
+  P13 (the RRES shape end-to-end in the new spelling, GC=1/GC=0) + P14 (the row-8 note pinned
+  BOTH ways), regiondyn with-form twins (value/nesting-mixing/region_result/multi-shot
+  per-run), diag_tests AX0033 registry. Fixpoint byte-for-byte, both seeds re-blessed, suite
+  + difftier 0 red. OPEN on the doctrine: jzbq.11 (arena-per-phase as the GC=1 wall-time
+  lever), the v2 interprocedural token contracts (jzbq.5's named seam), row 7 (debug
+  generation stamps, skipped as vetoable scope), and the af builtin table's evidence-driven
+  growth.

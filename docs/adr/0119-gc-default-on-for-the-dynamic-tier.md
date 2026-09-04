@@ -101,3 +101,59 @@ args and the interp-child dispatch), not an IR-shape change.
 Cross-references: ADR-0067 (the collector; §4's default amended here), ADR-0085 (the
 embedded-interpreter tier this defaults on), ADR-0102 (`axc test` tiers), ADR-0050/0035 (value
 model), artex-8uye (the soak + measurements), artex-panx (the decision bead).
+
+## Amendment (2026-09-04, ADR-0153 row 12 — artex-jzbq.6): the three-provenance coexistence law
+
+The memory doctrine (ADR-0153) gives the process THREE allocation provenances, and this ADR's
+tier split now reads as the law for how they share one address space. The style precedent is
+ADR-0067's loader-window carve-out (artex-bxnr.11): every exception to "the collector sees
+everything" is a REGISTERED exception, written down where the default is written down.
+
+**Which heap owns which allocation.**
+
+1. **The tracked heap (GC)** — the ambient default. Every allocation that reaches the
+   interposed `@malloc` outside any special window is tracked-born; the conservative
+   mark-sweep owns its reclamation. The tier split above is unchanged: this is what a program
+   that says nothing gets, wherever the interpreter runs.
+2. **Live arenas (regions)** — `with Region { .. }` / `region(fn() => ..)` brackets
+   (ADR-0153 rows 5/15/16/17). Mid-region allocations bump-allocate from arenas on the
+   UNTRACKED path (the same `ax_raw_alloc`/`__libc_calloc` mechanism as the collector's own
+   storage): they are never registry entries, and the whole arena frees at the bracket's exit.
+3. **Manual blocks (proved-manual)** — `mem_alloc`/`mem_free` under the affine free-token
+   discipline (ADR-0153 row 13, verify.ax's `mt_` walk). Outside a region these are
+   tracked-born like anything else under GC; their *discipline* is static — the token walk
+   discharges no-double-free/no-use-after-free per fn, and undischargeable shapes stay on the
+   honestly-unsafe ADR-0050 floor, reported foreign.
+
+**The direction law (row 16).** Arena→tracked references are LEGAL because live arenas are
+conservative mark ROOTS: both collect entries scan every live chunk's used extent exactly like
+the machine stack (`gc.ax::ax_gc_region_mark`), so a tracked cell whose only reference lives in
+an arena survives. A mark-invisible untracked cell holding the only reference to a tracked cell
+is the artex-bxnr.11 bug class — this registry entry is how the doctrine ships that edge
+intentionally closed. Tracked→arena references outliving the bracket are the ESCAPE class,
+refused at check (AX0032) and killed named at the perform/trail record points (jzbq.4).
+
+**The void law (row 17, as amended at the jzbq.3 review).** The interposed `@free` range-checks
+the live-arena extent registry first: an arena-interior free is VOID (talloc-style — the arena
+owns reclamation; the stdlib's transient-scratch `mem_free` discipline stays legal inside
+regions), and `__libc_free` never sees an interior pointer — the corruption the check exists to
+prevent. The user-facing region-born × manually-freed exclusion is check-tier (AX0032 R3; the
+`mt_` belt refuses laundered shapes as foreign).
+
+**The loader carve-out (cross-ref).** The `sys_dlopen`/`sys_dlsym` window (ADR-0067 as amended
+at a5091be, artex-bxnr.11) is the third registered interposer consult: mid-window allocations
+forward UNTRACKED so the sweep can never free live loader state. Consult order at `@malloc`:
+loader window first, then the region counter (with the `gc_in` re-entrancy guard), then
+tracked. One chokepoint, three registered exceptions — no per-builtin surgery anywhere.
+
+**The AX_GC=0 posture.** With the collector off (the batch/compile hatch above) there are no
+interposers, so regions are structurally INERT — enter/exit run (the IR is byte-identical,
+the §5c fixpoint argument), nothing redirects, nothing frees, and lifetimes stay unobservable:
+the difftier gate holds by construction. The static checks are tier-independent and still run
+in full: AX0032 escape refusals, the `performs !Alloc` alloc-free assertion (AX0033), and the
+verify-tier free-token discipline all bind identically — tokens are still verify-checkable on
+a build that will never link the collector.
+
+Provenance: ADR-0153 (the doctrine, rows 12/16/17 signed), artex-jzbq.3 (arenas + registry +
+void), jzbq.4 (escape law), jzbq.5 (tokens), jzbq.6 (this amendment; the `with Region`
+surface and the row-8 demotion advisory land with it).
