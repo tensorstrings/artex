@@ -167,5 +167,49 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   lexer→eval spine at ~30s instead). Fixpoint byte-for-byte, both seeds re-blessed. (Naming note: the runtime entry is
   `ax_region_promote`, not `ax_region_result` — a std fn `region_result` emits as
   `@ax_region_result`, so the rt name follows the intrinsic like ax_region_enter.)
-- jzbq.5 (proved-manual; ct6w gate): —
+- jzbq.5 (proved-manual, rows 13/17; ct6w gate): **LANDED** — the affine free-token discipline
+  (docs/design/proved-manual-mechanism.md `22ea6f8` is the normative mechanism; the spike's
+  recommendation implemented as written, no deviations). Discharge is the walk's OWN
+  BOOKKEEPING — no solver, no VC IR change, no Z3: a direct `mem_alloc` on a let spine MINTS
+  (birth-id keyed; `let q = p` shares the id — the rgb_bind spine precedent),
+  `mem_free`/`mem_realloc` slot-0 CONSUME (second consume = double-free, positioned), ANY later
+  occurrence of a name bound to a consumed id reports (any-use-after-consume: deref-after-free
+  + escape-of-freed, one law). Affine, not linear — unconsumed at exit is legal (the wire.ax
+  adopt idiom). Join law: freed-on-any-arm = dead (live-set intersection via dead-set union
+  over dict_copy'd arm states); loops by the ADR-0116 hoisting (iteration balance clean by
+  construction; free-of-state-param = free-of-foreign = the second-iteration double-free,
+  zero loop-specific logic). SHAPE: the spike's second shape — a dedicated `mt_` walk
+  (verify.ax::memtok_obls) BESIDE the sw_ machinery, not the sw_go facet: token effects must
+  leak out of value position (sw_val's no-leak contract) and the facet would thread dead state
+  through every loopinv/ct6w consumer on free-free units; the dedicated walk runs only on the
+  `mem_free`-bearing minority (row-13 opt-in, per fn) and dissolves the leak delta by being
+  one uniform effectful walk. MEASURED under the ct6w gate: emit.ax verify wall 12.67s →
+  13.26s median (+4.7%, <10% — the facet was not needed and not built). The seven-row
+  contract table (mt_contracts, data-shaped: produces/consume-slot/require-slots; requires
+  discharged by the any-use law) is the declared source — v2 fn contracts join by declaration
+  (the callsite_obls transport), never by table growth. Row 17 RE-DERIVED, no grade.ax
+  sharing: check runs first (AX0032 R3 refuses visible free-of-born); mt_rgn_std + the rg
+  flag are the belt (no minting inside a `region(fn() => ..)` bracket — interior alloc+use
+  silent, laundered interior free refuses foreign, free-of-bracket-result refuses foreign).
+  Lambda bodies walk in a FRESH context (an outer consume inside a 0..n-shot lam would forge
+  a single-consume). Report: llvm.ax::mt_report, the `manual` line class between `callsite`
+  and `refine` — remedy-naming sweep voice, positioned site + consume site, `d/N
+  proved-manual obligation(s) discharged (token discipline)` close, freeze on free-free
+  units, exit 0 (strict-mode = the shared ct6w P3). SOUND BY CONSTRUCTION: distinct births
+  never alias, unknowns never acquire tokens — laundering yields false refusals only, never
+  a false discharge. STDLIB SWEEP (the first adversarial user): lib/std CLEAN — rand/time
+  trigger and discharge 1/1 each, zero false refusals on intra-fn idioms; zero REAL findings
+  anywhere (no df/uaf line in shipped code); the 18 foreign reports (rt.ax 9× the
+  `ax_cstr`-class helper-born frees + a loaded index, eval.ax 7 incl. the interpreter's own
+  mem-intrinsic arms, lsp.ax 2× the `ls_buf_go` pass-through) are exactly the doc's designed
+  v2 interprocedural-contract class, reported honestly. Pins: memtok_tests 20/20 (headline
+  df+uaf positioned, escape-of-freed, clean matrix, time.ax scratch, adopt-affine, join +
+  path-sensitivity, loop balance + state-param-as-loop, alias spine ×3, foreign param,
+  laundered, realloc consume/re-mint + the didn't-move teach, region ×3, freeze, table,
+  entry shape). Fixpoint byte-for-byte, both seeds re-blessed, suite + difftier 0 red.
+  Inherits open: the strict-mode exit promotion (shared ct6w P3); the v2 interprocedural
+  contract spelling (`lin`/`aff` on pointer params through callsite_obls — where the
+  ax_cstr/sb/wire seam classes get tokens by declaration); the uninterpreted-predicate lane
+  if the refusal list proves too tight; the §7 count-only-foreign report knob (unneeded at
+  the current census scale: max 9 lines on rt.ax, zero real lines to drown).
 - jzbq.6 (C′ real semantics, coexistence ADR-0119 amendment): —

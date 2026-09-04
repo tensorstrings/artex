@@ -1,0 +1,219 @@
+// selfhost/tests/memtok_tests.ax — proved-manual memory: the affine free-token discipline
+// (artex-jzbq.5, ADR-0153 rows 13/17; docs/design/proved-manual-mechanism.md). The headline
+// soundness gap (the spike's probe, raw fact at HEAD 92f3e0f): a program whose `main` reaches
+// both a double-free and a use-after-free passed `ax check` AND `ax verify` silently — exit 0.
+// verify.ax::memtok_obls discharges the token discipline on its own walk (NO solver — no VC IR
+// change, no Z3); llvm.ax::mt_report renders every failure NAMED + POSITIONED in the `manual`
+// line class. Opt-in per fn on `mem_free` presence; report-tier, exit 0; a free-free unit
+// freezes byte-identical (no `manual` section at all).
+//   scripts/ax test compiler/selfhost/tests/memtok_tests.ax
+// Both-tier note: this is verify-tier machinery — the difftier arm never exercises `ax verify`,
+// but this unit itself must (and does) diff clean like every unit: every pin is a pure
+// fail_report/memtok_obls read over source strings.
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+use smt
+
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+
+// ─── the headline probe (the spike's repro, now the regression): double-free, positioned ───
+fn test_double_free_reported() -> i64 {
+    let src = concat("fn go() -> i64 { let p = mem_alloc(16) let s = store64(p, 0, 7) let f = mem_free(p) let g = mem_free(p) 0 }", m())
+    let r = fail_report(src)
+    chk_has("the second free is a manual line", r, "  manual     go: double free of `p`")
+    + chk_has("it cannot prove liveness", r, "cannot prove live(`p`): consumed")
+    + chk_has("the site is positioned (single-line unit -> line 1)", r, " at 1:")
+    + chk_has("the closing count is honest (first free discharged, second refused)", r, "  manual     1/2 proved-manual obligation(s) discharged (token discipline)")
+}
+
+// ─── the headline probe, half two: use-after-free (the any-use-after-consume law) ──────────
+fn test_use_after_free_reported() -> i64 {
+    let src = concat("fn go() -> i64 { let p = mem_alloc(16) let f = mem_free(p) load64(p, 0) }", m())
+    let r = fail_report(src)
+    chk_has("the post-free deref is a manual line", r, "  manual     go: use of `p` after free")
+    + chk_has("positioned with the consume site", r, "consumed at 1:")
+    + chk_has("counted as a failed obligation", r, "  manual     1/2 proved-manual obligation(s) discharged")
+}
+
+// ─── ESCAPE of a freed pointer is the same law (any use, not just derefs) ──────────────────
+fn test_escape_of_freed_reported() -> i64 {
+    let src = concat("fn esc() -> i64 { let p = mem_alloc(8) let f = mem_free(p) p }", m())
+    chk_has("returning a freed pointer reports through the any-use law", fail_report(src), "  manual     esc: use of `p` after free")
+}
+
+// ─── the discharge matrix: alloc / use-before-free / free is CLEAN (zero failure lines) ────
+fn test_clean_flow_discharges() -> i64 {
+    let src = concat("fn go() -> i64 { let p = mem_alloc(16) let s = store64(p, 0, 7) let r = load64(p, 0) let f = mem_free(p) r }", m())
+    let r = fail_report(src)
+    chk("no failure line on the clean flow", has_sub(r, "cannot prove live") == 0)
+    + chk("no foreign line either", has_sub(r, "foreign pointer") == 0)
+    + chk_has("the obligation is counted discharged", r, "  manual     1/1 proved-manual obligation(s) discharged (token discipline)")
+}
+
+// ─── the scratch idiom (the lib/std/time.ax:37-46 shape): branch, loads, free, compute ─────
+fn test_scratch_idiom_clean() -> i64 {
+    let src = concat("fn clock() -> i64 { let ts = mem_alloc(16) let r = sys_read(0, ts, 16) if r < 0 { 0 - 1 } else { let sec = load64(ts, 0) let nsec = load64(ts, 8) let f = mem_free(ts) sec * 1000000000 + nsec } }", m())
+    let r = fail_report(src)
+    chk("the timespec scratch discharges clean", has_sub(r, "cannot prove live") == 0)
+    + chk("and is not foreign", has_sub(r, "foreign pointer") == 0)
+    + chk_has("1/1 discharged", r, "  manual     1/1 proved-manual obligation(s) discharged")
+}
+
+// ─── AFFINE, not linear: the wire.ax adopt idiom — an unconsumed token at exit is LEGAL ────
+fn test_adopt_without_free_clean() -> i64 {
+    // (a) a pure adopt fn has no mem_free: never walked at all (the row-13 opt-in).
+    let a = concat("fn adopt() -> i64 { let c = mem_alloc(24) let s = store64(c, 8, 42) cell_val(c) } fn tidy() -> i64 { let p = mem_alloc(8) mem_free(p) }", m())
+    // (b) adopt and free in ONE walked fn: the adopted cell's token stays unconsumed — legal.
+    let b = concat("fn mix() -> i64 { let c = mem_alloc(24) let s = store64(c, 8, 1) let q = mem_alloc(8) let f = mem_free(q) cell_val(c) }", m())
+    chk("a pure adopt fn beside a clean free fn reports nothing", has_sub(fail_report(a), "cannot prove live") == 0)
+    + chk_has("only tidy's obligation is counted", fail_report(a), "  manual     1/1 proved-manual obligation(s) discharged")
+    + chk("an unconsumed token at fn exit is legal (affine)", has_sub(fail_report(b), "cannot prove live") == 0)
+    + chk_has("mix discharges its one free", fail_report(b), "  manual     1/1 proved-manual obligation(s) discharged")
+}
+
+// ─── the join law: freed-on-ANY-arm = dead after the join (and the consume LEAKS OUT of
+//     value position — the structural delta the spike names) ───────────────────────────────
+fn test_branch_join_reported() -> i64 {
+    let src = concat("fn go(c: i64) -> i64 { let p = mem_alloc(8) let x = if c > 0 { mem_free(p) } else { 0 } load64(p, 0) }", m())
+    let r = fail_report(src)
+    chk_has("a one-arm free kills the token at the join", r, "  manual     go: use of `p` after free")
+    + chk_has("counted honestly", r, "  manual     1/2 proved-manual obligation(s) discharged")
+}
+fn test_branch_both_arms_use_ok() -> i64 {
+    // freed on one arm, USED on the other arm only: each path is clean (path-sensitivity).
+    let src = concat("fn go(c: i64) -> i64 { let p = mem_alloc(8) if c > 0 { mem_free(p) } else { load64(p, 0) } }", m())
+    chk("arm-local use before the join is clean on its own path", has_sub(fail_report(src), "cannot prove live") == 0)
+}
+
+// ─── loops (ADR-0116 hoisting, by construction): iteration-local balance is clean ──────────
+fn test_loop_iteration_balance_clean() -> i64 {
+    let src = concat("fn iterloop(n: i64) -> i64 { var i = 0 while i < n { let p = mem_alloc(8) let s = store64(p, 0, i) let f = mem_free(p) i := i + 1 } i }", m())
+    let r = fail_report(src)
+    chk("per-iteration alloc/free discharges clean", has_sub(r, "cannot prove live") == 0)
+    + chk("and is not foreign", has_sub(r, "foreign pointer") == 0)
+    + chk_has("1/1 discharged", r, "  manual     1/1 proved-manual obligation(s) discharged")
+}
+// a free of loop STATE is a free of an un-minted param — the second-iteration double-free,
+// caught as free-of-foreign with no loop-specific token logic, rendered as the loop it is.
+fn test_loop_state_param_free_reported() -> i64 {
+    let src = concat("fn badloop(buf: i64, n: i64) -> i64 { var i = 0 while i < n { let f = mem_free(buf) i := i + 1 } 0 }", m())
+    let r = fail_report(src)
+    chk_has("the loop-state free reports foreign, spoken as the loop", r, "a loop in `badloop`")
+    + chk_has("named as the undischargeable class", r, "foreign pointer")
+    + chk_has("counted undischarged", r, "  manual     0/1 proved-manual obligation(s) discharged")
+}
+
+// ─── the alias spine: `let q = p` shares the birth-id (the rgb_bind precedent) ─────────────
+fn test_alias_spine_shares_token() -> i64 {
+    let bad = concat("fn go() -> i64 { let p = mem_alloc(8) let q = p let f = mem_free(q) load64(p, 0) }", m())
+    let good = concat("fn go() -> i64 { let p = mem_alloc(8) let q = p let f = mem_free(q) 0 }", m())
+    let dbl = concat("fn go() -> i64 { let p = mem_alloc(8) let q = p let f = mem_free(q) let g = mem_free(p) 0 }", m())
+    chk_has("a use of p after free(q) reports THROUGH the spine", fail_report(bad), "  manual     go: use of `p` after free")
+    + chk("free through the alias alone is legal", has_sub(fail_report(good), "cannot prove live") == 0)
+    + chk_has("free through BOTH names is the one token freed twice", fail_report(dbl), "  manual     go: double free of `p`")
+}
+
+// ─── foreign pointers refuse HONESTLY (never a false discharge, never a silent pass) ───────
+fn test_foreign_param_reported() -> i64 {
+    let src = concat("fn freep(p: i64) -> i64 { mem_free(p) }", m())
+    let r = fail_report(src)
+    chk_has("a param carries no token in v1", r, "  manual     freep: `mem_free` of `p`")
+    + chk_has("the report names the honesty", r, "honestly ADR-0050-unsafe here")
+    + chk_has("counted undischarged", r, "  manual     0/1 proved-manual obligation(s) discharged")
+}
+fn test_laundered_pointer_foreign() -> i64 {
+    // fixnum laundering (`p + 0`) makes the value foreign — a false REFUSAL, never a false
+    // discharge (the AX0032 uncovered-list posture, verbatim).
+    let src = concat("fn go() -> i64 { let p = mem_alloc(8) let p2 = p + 0 let f = mem_free(p2) 0 }", m())
+    chk_has("a laundered address refuses honestly", fail_report(src), "foreign pointer")
+}
+
+// ─── mem_realloc: consumes slot 0, re-mints the result (the old name dies) ─────────────────
+fn test_realloc_consume_and_remint() -> i64 {
+    let good = concat("fn ra() -> i64 { let p = mem_alloc(8) let p2 = mem_realloc(p, 16) let r = load64(p2, 0) let f = mem_free(p2) r }", m())
+    let bad = concat("fn rb() -> i64 { let p = mem_alloc(8) let p2 = mem_realloc(p, 16) let r = load64(p, 0) let f = mem_free(p2) r }", m())
+    chk("rebind-and-use-the-result discharges clean", has_sub(fail_report(good), "cannot prove live") == 0)
+    + chk_has("realloc + free are both counted", fail_report(good), "  manual     2/2 proved-manual obligation(s) discharged")
+    + chk_has("the didn't-move idiom reports: realloc consumed `p`", fail_report(bad), "  manual     rb: use of `p` after free")
+    + chk_has("and the remedy teaches the rebind", fail_report(bad), "rebind to and use its result")
+}
+
+// ─── row 17, re-derived (no grade.ax sharing): the region bracket mints nothing ────────────
+fn rgn() -> Str { "fn region(f: Dyn) -> i64 { let e = region_enter(0) let r = f() let x = region_exit(0) r } " }
+fn test_region_interior_silent() -> i64 {
+    // interior alloc + use: no token minted, nothing to report — plus a clean outer free.
+    let src = concat(rgn(), concat("fn go() -> i64 { let q = mem_alloc(8) let r = region(fn() => { let p = mem_alloc(8) let s = store64(p, 0, 1) load64(p, 0) }) let f = mem_free(q) r }", m()))
+    let r = fail_report(src)
+    chk("the bracket interior stays silent (no mint, no false discharge)", has_sub(r, "cannot prove live") == 0)
+    + chk("no foreign line from the interior", has_sub(r, "foreign pointer") == 0)
+    + chk_has("only the outer free is an obligation", r, "  manual     1/1 proved-manual obligation(s) discharged")
+}
+fn test_region_result_free_foreign() -> i64 {
+    // the bracket's result is ambient-born but never minted: a free of it refuses honestly.
+    let src = concat(rgn(), concat("fn go() -> i64 { let r = region(fn() => { 7 }) mem_free(r) }", m()))
+    chk_has("free of the region result is free-of-foreign", fail_report(src), "  manual     go: `mem_free` of `r`")
+}
+fn test_region_interior_no_false_discharge() -> i64 {
+    // the belt pin: even a laundered free INSIDE the bracket never discharges (rg suppressed
+    // any mint; the check tier's AX0032 R3 refuses the un-laundered shape upstream — verify
+    // RE-DERIVES its half independently, which is exactly row 17's no-sharing law).
+    let src = concat(rgn(), concat("fn go() -> i64 { let r = region(fn() => { let p = mem_alloc(8) let p2 = p + 0 let f = mem_free(p2) 0 }) r }", m()))
+    let r = fail_report(src)
+    chk_has("the interior free refuses (foreign), never discharges", r, "foreign pointer")
+    + chk_has("counted undischarged", r, "  manual     0/1 proved-manual obligation(s) discharged")
+}
+
+// ─── the report freeze: a free-free unit has NO manual section at all ──────────────────────
+fn test_report_freeze() -> i64 {
+    let src = concat("fn pure(x: i64) -> i64 { let p = mem_alloc(8) let s = store64(p, 0, x) load64(p, 0) }", m())
+    chk("no mem_free, no manual section (byte-identical report)", has_sub(fail_report(src), "manual") == 0)
+}
+
+// ─── the contract table: seven rows (nine intrinsic keys), data-shaped for v2 growth ───────
+fn test_contract_table() -> i64 {
+    let t = mt_contracts()
+    chk_i("nine intrinsic keys (the seven-row table)", len(keys(t)), 9)
+    + chk_i("mem_alloc produces token(result)", get(get(t, "mem_alloc"), 0), 1)
+    + chk_i("mem_alloc consumes nothing", get(get(t, "mem_alloc"), 1), 0 - 1)
+    + chk_i("mem_free consumes slot 0", get(get(t, "mem_free"), 1), 0)
+    + chk_i("mem_realloc produces (re-mints)", get(get(t, "mem_realloc"), 0), 1)
+    + chk_i("mem_realloc consumes slot 0 (the old name dies)", get(get(t, "mem_realloc"), 1), 0)
+    + chk_i("load64 requires slot 0", len(get(get(t, "load64"), 2)), 1)
+    + chk_i("memcopy requires BOTH slots", len(get(get(t, "memcopy"), 2)), 2)
+}
+
+// ─── the generation surface directly: [entries, N, d], entries tagged with their fn ────────
+fn test_obls_shape() -> i64 {
+    let src = concat("fn go() -> i64 { let p = mem_alloc(16) let f = mem_free(p) let g = mem_free(p) 0 }", m())
+    let mo = memtok_obls(parse_unit(src))
+    let e = get(get(mo, 0), 0)
+    chk_i("one failure entry", len(get(mo, 0)), 1)
+    + chk_i("N counts both frees", get(mo, 1), 2)
+    + chk_i("d counts the first alone", get(mo, 2), 1)
+    + chk_has("the entry names its kind", get(e, 0), "df")
+    + chk_has("the entry names the pointer", get(e, 1), "p")
+    + chk_has("the entry is tagged with its fn", get(e, 5), "go")
+}
+
+// substring scan for the negative pins (chk_has prints on ABSENCE; here absence is the pass).
+fn has_sub(hay: Str, needle: Str) -> i64 {
+    if len(needle) > len(hay) { 0 } else { hs_go(hay, needle, 0) }
+}
+fn hs_go(hay: Str, needle: Str, i: i64) -> i64 {
+    if i + len(needle) <= len(hay) { if substr(hay, i, len(needle)) == needle { 1 } else { hs_go(hay, needle, i + 1) } } else { 0 }
+}
+
+fn main() -> i64 { 0 }

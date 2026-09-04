@@ -9,6 +9,18 @@ status: accepted
 > tag-directed mark-sweep is the fixed collector strategy. The rest of this ADR stands; its
 > "Artex + LLVM only" framing is sharpened by ADR-0068 (the C floor is now transitional too).
 
+> **Shrink note (2026-09-04, artex-jzbq.5 / ADR-0153 rows 13/17):** the "future rung could give
+> them refinement/grade obligations" consequence below is now real for the mem floor: the affine
+> free-token discipline (`verify.ax::memtok_obls` + `llvm.ax::mt_report`) PROVES intra-fn manual
+> flows — direct-birth alloc/deref/free through visible let-alias spines, branches, and hoisted
+> loops — free of double-free and use-after-free, at zero runtime cost, walk-discharged (no
+> solver). The honestly-unsafe floor SHRINKS to what the walk refuses by name: foreign pointers
+> (params, call results, loaded/laundered addresses — the v2 interprocedural-contract class) and
+> the trusted runtime itself (`rt.ax` stays trusted by definition; its `ax_cstr`-class
+> helper-born frees are the reported-foreign census, not silent). Nothing is absorbed: every
+> undischargeable free is a positioned report-tier line, never a false discharge (ADR-0153's
+> "jzbq.5 shrinks it, never absorbs it").
+
 To take the last non-Artex code out of a compiled binary — `selfhost/runtime.c` — the compiler's
 **value model** (strings, lists, maps, enums, closures) is rewritten in Artex over a small,
 unsafe **systems layer** of raw-memory intrinsics that lower directly to LLVM. `malloc`, `memcpy`,
