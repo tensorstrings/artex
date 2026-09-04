@@ -113,5 +113,15 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   P7's GC=0 run answers 7 — driven, hazard-free), regiondyn legal twins. Fixpoint
   byte-for-byte, both seeds re-blessed, suite green, difftier 72 clean / 2 pre-existing
   quarantined / 0 red.
+- Row 14 (arena-per-compile-phase): **CLOSED AS SUPERSEDED-BY-EVIDENCE** (jzbq.9 stage-0 stop,
+  no code cut). The row's premise — mid-process reclamation under the MONOTONE live set — went
+  stale when L1/L2 (`a229118`) made the compile churn dead, achieving ADR-0142's L3 en passant:
+  at HEAD the AX_GC=1 ladder is FLAT at the 0.51GB live-set floor through every phase boundary
+  (25.3GB → 0.51GB; three-config matrix on artex-1fn5). An arena cannot reclaim below the live
+  set, and regions are structurally inert at AX_GC=0 (plain-before-consult; null-state no-op —
+  arming there is jzbq.6-adjacent redesign). THE MEMORY WALL IS RESOLVED as a dial: 10GB/18s
+  (GC=0 batch) or 0.51GB/136s (GC=1). Successors: jzbq.10 (the region_result copy-out
+  promotion primitive — doctrine-needed regardless), jzbq.11 (arena-per-phase re-chartered as
+  the GC=1 wall-time lever, 135.7s → toward the 26.8s tracking bound).
 - jzbq.5 (proved-manual; ct6w gate): —
 - jzbq.6 (C′ real semantics, coexistence ADR-0119 amendment): —
