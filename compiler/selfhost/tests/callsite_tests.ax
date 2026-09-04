@@ -1,0 +1,121 @@
+// selfhost/tests/callsite_tests.ax — call-site `where`-ARGUMENT obligations (artex-ct6w,
+// ADR-0094/0125/0129). The headline soundness gap: `fn pos(x: i64 where x > 0)` called as
+// `pos(0 - 5)` passed BOTH tiers silently — a param refinement was a hypothesis inside the
+// callee but never an obligation on callers. verify.ax::callsite_obls generates the per-site
+// VCs off the SSA spine walk (path conditions + caller prefs as hyps); llvm.ax::fail_report
+// discharges them (lia + z3 escalation) and names every failure POSITIONED. Z3-free pins only
+// (the smt_tests posture — no solver in CI): the nonlinear case pins its ESCALATION
+// (discharge_lia UNKNOWN + the serialized QF_NIA goal), not a z3 verdict.
+//   scripts/ax test compiler/selfhost/tests/callsite_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+use smt
+
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+fn posd() -> Str { "fn pos(x: i64 where x > 0) -> i64 { x }" }
+
+// ─── the headline repro: a literal violation is a NAMED, POSITIONED verify failure ─────────
+fn test_literal_bad_refuted() -> i64 {
+    let src = concat(posd(), concat(" fn go() -> i64 { pos(0 - 5) }", m()))
+    let r = fail_report(src)
+    chk_has("the violating site is a callsite line", r, "  callsite   pos: cannot prove `x > 0` for param `x`")
+    + chk_has("the verdict names the refutation", r, "REFUTED (a caller value reaching this site violates the callee's `where`)")
+    + chk_has("the site is positioned (single-line unit -> line 1)", r, " at 1:")
+    + chk_has("the closing count is honest", r, "  callsite   0/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── a satisfying literal discharges; the report stays clean of failure lines ──────────────
+fn test_literal_good_discharges() -> i64 {
+    let src = concat(posd(), concat(" fn go() -> i64 { pos(5) }", m()))
+    let r = fail_report(src)
+    chk("no failure line on a discharging call", has_sub(r, "cannot prove") == 0)
+    + chk_has("the obligation is counted discharged", r, "  callsite   1/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── the caller's own `where` discharges the argument (the v1 hypothesis floor) ────────────
+fn test_hyp_discharged() -> i64 {
+    let src = concat(posd(), concat(" fn go(y: i64 where y > 0) -> i64 { pos(y) }", m()))
+    chk_has("a caller-hyp-provable argument discharges", fail_report(src), "  callsite   1/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── path conditions are hyps too (the SSA walk's threading — beyond the check-tier v1) ────
+fn test_path_condition_discharged() -> i64 {
+    let src = concat(posd(), concat(" fn go(k: i64) -> i64 { if k > 0 { pos(k) } else { 0 } }", m()))
+    chk_has("a branch-guarded call discharges from its path condition", fail_report(src), "  callsite   1/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── hypothesis poverty FAILS HONESTLY: an unconstrained argument is a real counterexample ─
+fn test_hypothesis_poverty_refuted() -> i64 {
+    let src = concat(posd(), concat(" fn go(k: i64) -> i64 { pos(k) }", m()))
+    let r = fail_report(src)
+    chk_has("an unconstrained argument refuses discharge NAMED", r, "  callsite   pos: cannot prove `x > 0` for param `x`")
+    + chk_has("and is counted undischarged", r, "0/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── nonlinear ESCALATES: lia UNKNOWN, the z3 goal serializes the product (no solver pinned) ─
+fn test_nonlinear_escalates() -> i64 {
+    let src = concat(posd(), concat(" fn go(n: i64) -> i64 { pos(n * n + 1) }", m()))
+    let co = callsite_obls(parse_unit(src))
+    let vc = get(get(get(co, 0), 4), 0)
+    chk_i("one obligation entry, one conjunct VC", len(co), 1)
+    + chk_i("lia alone is UNKNOWN on the nonlinear goal (escalates)", discharge_lia(vc), 1)
+    + chk_has("the escalated SMT query carries the product goal", vc_to_smt(vc), "(* n n)")
+}
+
+// ─── recursion: the self-call discharges from the callee's own `where` + the path ──────────
+fn test_recursive_self_call() -> i64 {
+    let src = concat("fn f(n: i64 where n > 0) -> i64 { if n <= 1 { 1 } else { f(n - 1) } }", m())
+    chk_has("the self-call's obligation discharges (n > 0 and not(n <= 1) imply n - 1 > 0)", fail_report(src), "  callsite   1/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── multi-param prefs substitute ALL params, capture-avoidingly ───────────────────────────
+fn test_multi_param_and_capture() -> i64 {
+    let two = "fn lt2(x: i64 where x < y, y: i64) -> i64 { x }"
+    let good = concat(two, concat(" fn go() -> i64 { lt2(3, 5) }", m()))
+    let bad = concat(two, concat(" fn go() -> i64 { lt2(5, 3) }", m()))
+    // the capture trap: the caller's own `y` fed to param `x` while a literal feeds param `y`.
+    // Sequential naive substitution would rewrite the plugged caller-`y` into `3 < 3` (false);
+    // the capture-avoiding two-phase plug proves `y < 3` from the caller's hyp instead.
+    let cap = concat(two, concat(" fn go(y: i64 where y < 3) -> i64 { lt2(y, 3) }", m()))
+    chk_has("lt2(3, 5) discharges", fail_report(good), "1/1 call-site `where` obligation(s) discharged")
+    + chk_has("lt2(5, 3) is refuted", fail_report(bad), "  callsite   lt2: cannot prove `x < y` for param `x`")
+    + chk_has("a caller var shadowing a callee param is NOT captured", fail_report(cap), "1/1 call-site `where` obligation(s) discharged")
+}
+
+// ─── the report freeze: no refined-callee CALL, no callsite section at all ─────────────────
+fn test_report_freeze() -> i64 {
+    let uncalled = concat(posd(), m())
+    let unrefined = "fn id(x: i64) -> i64 { x } fn go() -> i64 { id(0 - 5) }"
+    chk("a never-called refined fn adds no callsite line", has_sub(fail_report(uncalled), "callsite") == 0)
+    + chk("an unrefined callee imposes no obligation", has_sub(fail_report(concat(unrefined, m())), "callsite") == 0)
+}
+
+// ─── the sayable gate: a pref naming a NON-param (a nat-dim `where`'s shape) is the
+//     documented residual — no entry, the check-tier dim channel keeps that class ──────────
+fn test_sayable_gate_residual() -> i64 {
+    let src = concat("fn h(x: i64 where x > lim) -> i64 { x } fn go() -> i64 { h(5) }", m())
+    chk_i("a pref over a non-param name generates no obligation (named residual)", len(callsite_obls(parse_unit(src))), 0)
+}
+
+// substring scan for the negative pins (chk_has prints on ABSENCE; here absence is the pass).
+fn has_sub(hay: Str, needle: Str) -> i64 {
+    if len(needle) > len(hay) { 0 } else { hs_go(hay, needle, 0) }
+}
+fn hs_go(hay: Str, needle: Str, i: i64) -> i64 {
+    if i + len(needle) <= len(hay) { if substr(hay, i, len(needle)) == needle { 1 } else { hs_go(hay, needle, i + 1) } } else { 0 }
+}
+
+fn main() -> i64 { 0 }

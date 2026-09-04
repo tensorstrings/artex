@@ -79,6 +79,15 @@ today because literals type TyAny — tc/tc_let mirror the arrset inference so
 literal-fed calls carry dim facts); the acceptance demo covers param-, return-, AND
 literal-typed sources.
 
+> **Landed (2026-09-04, artex-ct6w):** the general `where`-argument case now rides the
+> VERIFY tier — `verify.ax::callsite_obls` reuses the ADR-0116 SSA spine walk (no new
+> body walk; hyps = caller prefs + field hyps + PATH CONDITIONS + let-equalities, so
+> the dynamically-guarded call above discharges there), rendered as positioned
+> `callsite` lines in `fail_report` via `discharge_smt` (lia + z3). `ax check` is
+> unchanged; THIS channel remains the check-tier dim-equality floor. Residual (named):
+> nat-dim `where`s (`N >= 1`) and out-of-fragment prefs generate no verify obligation
+> yet — the sayable gate (`cs_sayable`) documents the boundary.
+
 ### Dims materialize as real params (evidence, desugared at elab)
 
 Nat evidence = ordinary i64 params appended at elaboration (slot-0/slot-4), with

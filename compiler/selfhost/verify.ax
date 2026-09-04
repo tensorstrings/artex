@@ -417,7 +417,9 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
         },
         ACall(f, args, sp) => {
             let u = sw_val_list(args, 0, env, path, tgt, obs, ft, ctr)
-            if streq(f, tgt) > 0 { let w = push(obs, push(push(list(), vpath_copy(path, 0, list())), sw_args2(args, 0, env, ctr, list())))  0 } else { 0 }
+            // obligation record [path, ssa-args, site-sp] — sp added for artex-ct6w's call-site
+            // report (positioned blame); the loopinv consumers read slots 0/1 only (additive).
+            if streq(f, tgt) > 0 { let w = push(obs, push(push(push(list(), vpath_copy(path, 0, list())), sw_args2(args, 0, env, ctr, list())), sp))  0 } else { 0 }
         },
         ACtor(t, args, sp) => sw_val_list(args, 0, env, path, tgt, obs, ft, ctr),
         AMatch(s, arms) => { let u = sw_val(s, env, path, tgt, obs, ft, ctr)  sw_val_arms(arms, 0, env, path, tgt, obs, ft, ctr) },
@@ -487,7 +489,7 @@ fn sw_join(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: D
             let ao = sw_args2(args, 0, env, ctr, list())
             // the establishment obligation rides the PRE-loop path (before the join adds
             // its post-loop knowledge) — the fpre shape at a call site (ADR-0096).
-            let u1 = if streq(f, tgt) > 0 { let w = push(obs, push(push(list(), vpath_copy(path, 0, list())), ao))  0 } else { 0 }
+            let u1 = if streq(f, tgt) > 0 { let w = push(obs, push(push(push(list(), vpath_copy(path, 0, list())), ao), sp))  0 } else { 0 }
             let s = get(ft, concat("@loopst:", f))
             let fr = sw_freshes(s, 0, ctr, list())
             // a loop containing break/continue ("@loopbc:") can exit mid-iteration: cond may
@@ -679,6 +681,112 @@ pub fn vcgen_fn_vcs(fd: Dyn, ft: Dyn) -> Dyn {
         sw_leaf_vcs(lvs, 0, get(rref, 0), list())
     }
 }
+
+// ─── call-site `where`-ARGUMENT obligations (artex-ct6w, ADR-0094/0125/0129) ─────────────────────
+// A param `where`-refinement is a CONTRACT: a hypothesis inside the callee (vcgen_fn) AND an
+// obligation on every caller. This closes the one-directional gap (`pos(x where x > 0)` called as
+// `pos(0 - 5)` passed verify silently). It EXTENDS the two landed call-site channels — ADR-0129's
+// dim-equality obligation (check-tier, tc_call) and ADR-0116's loop-invariant establishment (the
+// SSA spine walk sw_go/sw_scan) — by REUSING the SSA walk verbatim: no new body traversal (the
+// ADR-0125 lesson; the +45% twin-walk tax stays dead). Hypotheses at a site are everything sw_go
+// already threads: the caller's own fragment prefs + field hyps (sw_path0), branch path conditions,
+// and let-bound equalities. VERIFY-tier only: `ax check` behavior is unchanged (refinements are
+// opt-in proof, ADR-0125's grade-facet posture); discharge is the report tier's discharge_smt
+// (lia floor + z3 escalation) in llvm.ax::fail_report — generation here, discharge there, the
+// smt.ax layering (smt.ax imports verify.ax, so the discharge cannot live here).
+// SCOPE (the honest v1): obligations are generated for a pref that is (a) in the L1 fragment
+// (ae_pred_ok) and (b) speaks only over the callee's VALUE params — a nat-dim `where` (`N >= 1`)
+// names header nats bound by typeck's evidence channel, not the parse-level table, so that class
+// stays the check-tier dim channel's (residual, named in the bead). Within scope, an obligation
+// that cannot discharge is a NAMED verify-report failure — never a silent pass: an unconstrained
+// caller argument (hypothesis poverty) REFUTES honestly (a violating caller value exists).
+// direct ACall sites only (a refined fn passed as a VALUE is not obligated here — documented).
+
+// every var of `p` is a callee param name (rs_walk collects vars; ae_pred_ok already bars calls).
+fn cs_vars_in(ks: Dyn, i: i64, names: Dyn) -> Bool {
+    if i < len(ks) { if has_elem(names, get(ks, i)) { cs_vars_in(ks, i + 1, names) } else { false } } else { true }
+}
+fn cs_pref_vars(p: AE) -> Dyn {
+    let vars = dict()
+    let u = rs_walk(p, dict(), dict(), vars)
+    keys(vars)
+}
+fn cs_sayable(p: AE, names: Dyn) -> Bool { if ae_pred_ok(p) { cs_vars_in(cs_pref_vars(p), 0, names) } else { false } }
+fn cs_sayable_list(prefs: Dyn, names: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(prefs) {
+        let p = get(prefs, i)
+        cs_sayable_list(prefs, names, i + 1, if cs_sayable(p, names) { push(acc, p) } else { acc })
+    } else { acc }
+}
+// the param the diagnostic names: the FIRST param (declaration order) the pref speaks over.
+fn cs_param_go(names: Dyn, i: i64, vars: Dyn) -> Str {
+    if i < len(names) { if has_elem(vars, get(names, i)) { get(names, i) } else { cs_param_go(names, i + 1, vars) } } else { "" }
+}
+fn cs_param_of(p: AE, names: Dyn) -> Str { cs_param_go(names, 0, cs_pref_vars(p)) }
+// capture-avoiding substitution param names -> arg terms: params rename to reserved "$a$<i>"
+// FIRST (never a source identifier, never an sw_fresh name — those are "<x>$<k>"/"$o$<k>"), so a
+// caller variable that shadows a callee param name is never rewritten (the sw_subst_names
+// sequential-capture hazard does not apply).
+fn cs_fresh_nm(i: i64) -> Str { "$a$${int_to_str(i)}" }
+fn cs_freshen(p: AE, names: Dyn, i: i64) -> AE {
+    if i < len(names) { cs_freshen(subst_ae(p, get(names, i), AVar(cs_fresh_nm(i), 0 - 1)), names, i + 1) } else { p }
+}
+fn cs_plug(p: AE, args: Dyn, i: i64) -> AE {
+    if i < len(args) { cs_plug(subst_ae(p, cs_fresh_nm(i), get(args, i)), args, i + 1) } else { p }
+}
+fn cs_goal(p: AE, names: Dyn, args: Dyn) -> AE { cs_plug(cs_freshen(p, names, 0), args, 0) }
+// the VCs of one (site × pref): hyps = the site's threaded path; an ∧-goal splits into conjunct
+// VCs (the sw_conj law — sound AND complete for a universal ∧-goal).
+fn cs_vc1(hyps: Dyn, goals: Dyn, j: i64, acc: Dyn) -> Dyn {
+    if j < len(goals) { cs_vc1(hyps, goals, j + 1, push(acc, push(push(push(push(list(), hyps), vpred(get(goals, j))), "universal"), "L1"))) } else { acc }
+}
+fn cs_site_vcs(p: AE, names: Dyn, ob: Dyn) -> Dyn {
+    let goals = list()
+    let u = sw_conj(cs_goal(p, names, get(ob, 1)), goals)
+    cs_vc1(vpreds(get(ob, 0), 0, list()), goals, 0, list())
+}
+// one obligation ENTRY per (site × sayable pref): [callee, param, pref-rendered, site-sp, vcs].
+fn cs_prefs_at(ob: Dyn, ps: Dyn, j: i64, hn: Str, names: Dyn, out: Dyn) -> i64 {
+    if j < len(ps) {
+        let p = get(ps, j)
+        let e = push(push(push(push(push(list(), hn), cs_param_of(p, names)), ae_pred_str(p)), get(ob, 2)), cs_site_vcs(p, names, ob))
+        let u = push(out, e)
+        cs_prefs_at(ob, ps, j + 1, hn, names, out)
+    } else { 0 }
+}
+fn cs_obs_go(obs: Dyn, i: i64, hn: Str, names: Dyn, ps: Dyn, out: Dyn) -> i64 {
+    if i < len(obs) {
+        let ob = get(obs, i)
+        // arity mismatch = the check tier's reject, not an obligation (verify runs check first)
+        let u = if len(get(ob, 1)) == len(names) { cs_prefs_at(ob, ps, 0, hn, names, out) } else { 0 }
+        cs_obs_go(obs, i + 1, hn, names, ps, out)
+    } else { 0 }
+}
+// all sites of ONE refined callee: every other fn's body (sw_scan_all — the loopinv-establishment
+// scan, path threading included) PLUS its own self-call sites (sw_scan hn hn — the callee's own
+// wheres are hyps there via sw_path0, so a well-founded recursive call discharges from them).
+fn cs_one(hn: Str, ft: Dyn, out: Dyn) -> i64 {
+    let fd = get(ft, hn)
+    let ps = cs_sayable_list(get(fd, 2), get(fd, 0), 0, list())
+    if len(ps) == 0 { 0 } else {
+        let obs = list()
+        let u1 = sw_scan_all(keys(ft), 0, hn, ft, obs)
+        let u2 = sw_scan(hn, hn, ft, obs)
+        cs_obs_go(obs, 0, hn, get(fd, 0), ps, out)
+    }
+}
+// SPARSE by construction: a "$"-key's prefs are its loop INVARIANT (established/preserved by
+// loopinv_reason — not re-obligated here); "@"-keys are metadata; a unit with no where-refined
+// fn scans NOTHING (the report freeze — zero cost on the no-refinements path).
+fn cs_all(ks: Dyn, i: i64, ft: Dyn, out: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { 0 }
+        else { if len(get(get(ft, k), 2)) > 0 { cs_one(k, ft, out) } else { 0 } }
+        cs_all(ks, i + 1, ft, out)
+    } else { out }
+}
+pub fn callsite_obls(ft: Dyn) -> Dyn { cs_all(keys(ft), 0, ft, list()) }
 
 // parse `src` into an ftable. Kept its own (compilable) function so the 4-arg parse_defs call
 // runs native→native — an interpreted eval_fn entry can only marshal ≤3 args across the scalar
