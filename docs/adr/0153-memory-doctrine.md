@@ -275,3 +275,20 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   (−15%), in-collect 120.1s → 99.8s, entry-visits 596M → 524M, peak 0.536 → 0.575GB (the
   promote-copy tax, under the 0.6GB gate); GC=0 byte-flat (regions plain-before-consult
   inert). Full ledger on artex-jzbq.11.2.
+- Row 14 amendment (dated 2026-09-04, artex-jzbq.11.3): the GRADE-chain refusal above is
+  DISSOLVED by the guard pre-seed — `@uls:`/`@rzs:`/`@aws:`/`@lseen:` are strict
+  set-then-restore CYCLE guards (value 0 ≡ absent between walks), so seeding every reachable
+  guard key to 0 before the per-def check loops (ugrade.ax `gd_seed_guards`: `$loop$` keys +
+  a handler-name body scan) turns each mid-bracket guard flip into a fixnum overwrite of an
+  EXISTING ambient key (rt.ax `ax_insert`'s update arm — zero allocation), which legalizes
+  per-def brackets over def_err's grade tail (`def_err1_gd`) and check_grades_err's fn/clause
+  verdicts (`gd_err1_fn`/`gd_err1_hc`). `@afst` remains the honest residual: a GROWING ambient
+  memo (alloc_row_reason's LFP state), kept outside the bracket. The same rung added per-fn
+  IDENTITY GATES to the fields/arrays/boundary/spec rewrite passes (`elab_any`/`arr_any`/
+  `bd_any`/`spz_any` — the hz_any precedent: a trigger-free body skips walk, promote-copy,
+  and re-insert), and one shared lex for the front-check twins (`tc_err_toks`/`gd_err_toks`).
+  Measured pool verdict: the blocked grade pool was nearly EMPTY (entry-visits −3.4M of 517M)
+  — the front-check child's span is parse-dominated, not grade-dominated; the identity gates
+  are what paid (GC=0 peak 10.78 → 9.85GB, the first GC=0 peak cut of the program). The
+  evidence pass stays ungated (its trigger set needs tc-level carrier typing under
+  `@opinst` — a gate would degenerate or risk a silent seam miss).

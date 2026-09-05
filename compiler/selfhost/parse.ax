@@ -3205,6 +3205,52 @@ fn hoist_body(fname: Str, params: Dyn, body: AE, ft: Dyn) -> AE {
 pub fn elaborate_fields(ftable: Dyn) -> Dyn {
     elab_defs(keys(ftable), ftable, 0)
 }
+// ─── the per-fn identity gate (artex-jzbq.11.3, the hz_any precedent) ─────────────────────
+// elab rewrites ONLY two shapes: an AField node (name -> positional index) and a named-literal
+// ACtor marker (nlit resolution); every other arm is a structural rebuild. A trigger-free body
+// (every selfhost fn — "field-free code" above) therefore elaborates to an IDENTICAL tree, so
+// the gate skips the walk, the promote deep-copy, AND the record re-insert — the churn dies at
+// the source on BOTH tiers (GC=1 registry visits and GC=0 heap). The scan runs inside its own
+// region bracket: its only allocs (nlit_is's substr per ctor) die with the arena, and the
+// promoted verdict is a fixnum (promote-identity).
+fn elab_any_list(xs: Dyn, i: i64) -> Bool {
+    if i < len(xs) { if elab_any(get(xs, i)) { true } else { elab_any_list(xs, i + 1) } } else { false }
+}
+// arm guards are carried VERBATIM by elab_arms — only bodies can trigger.
+fn elab_any_arms(arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => if elab_any(body) { true } else { elab_any_arms(arms, i + 1) } }
+    } else { false }
+}
+fn elab_any(e: AE) -> Bool {
+    match e {
+        AField(b, f) => true,
+        ACtor(t, args, sp) => if nlit_is(t) { true } else { elab_any_list(args, 0) },
+        AAdd(a, b) => elab_any(a) || elab_any(b),
+        ASub(a, b) => elab_any(a) || elab_any(b),
+        AMul(a, b) => elab_any(a) || elab_any(b),
+        ADiv(a, b) => elab_any(a) || elab_any(b),
+        AMod(a, b) => elab_any(a) || elab_any(b),
+        ALt(a, b) => elab_any(a) || elab_any(b),
+        AGt(a, b) => elab_any(a) || elab_any(b),
+        ALe(a, b) => elab_any(a) || elab_any(b),
+        AGe(a, b) => elab_any(a) || elab_any(b),
+        AEq(a, b) => elab_any(a) || elab_any(b),
+        ANe(a, b) => elab_any(a) || elab_any(b),
+        AAnd(a, b) => elab_any(a) || elab_any(b),
+        AOr(a, b) => elab_any(a) || elab_any(b),
+        AIf(c, t, el) => elab_any(c) || elab_any(t) || elab_any(el),
+        ACall(f, args, sp) => elab_any_list(args, 0),
+        AMatch(s, arms) => if elab_any(s) { true } else { elab_any_arms(arms, 0) },
+        ALet(x, v, b) => elab_any(v) || elab_any(b),
+        AWith(h, b) => elab_any(b),
+        AWithCap(c, h, b) => elab_any(b),
+        ATry(b, m, hb) => elab_any(b) || elab_any(hb),
+        ALam(p, pty, b) => elab_any(b),
+        APerform(cx, o, ar) => if elab_any(cx) { true } else { elab_any_list(ar, 0) },
+        _ => false,
+    }
+}
 fn elab_defs(names: Dyn, ftable: Dyn, i: i64) -> Dyn {
     if i < len(names) {
         let k = get(names, i)
@@ -3222,22 +3268,30 @@ fn elab_defs(names: Dyn, ftable: Dyn, i: i64) -> Dyn {
         // @malloc's one chokepoint) and dangle after the arena frees.
         if substr(k, 0, 3) == "@h:" {
             let row = get(ftable, k)
-            let nrow = with Region {
-                let env = struct_param_env(get(row, 0), clause_ptypes(k, len(get(row, 0)), ftable), 0, dict(), ftable)
-                region_promote(push(push(list(), get(row, 0)), elab(get(row, 1), env, ftable)))
-            }
-            insert(ftable, k, nrow)
-            elab_defs(names, ftable, i + 1)
+            // rung B (artex-jzbq.11.3): the identity gate — a trigger-free body skips the
+            // rewrite entirely (identical tree; no promote-copy, no re-insert).
+            let trig = with Region { region_promote(if elab_any(get(row, 1)) { 1 } else { 0 }) }
+            if trig == 1 {
+                let nrow = with Region {
+                    let env = struct_param_env(get(row, 0), clause_ptypes(k, len(get(row, 0)), ftable), 0, dict(), ftable)
+                    region_promote(push(push(list(), get(row, 0)), elab(get(row, 1), env, ftable)))
+                }
+                insert(ftable, k, nrow)
+                elab_defs(names, ftable, i + 1)
+            } else { elab_defs(names, ftable, i + 1) }
         }
         else if substr(k, 0, 1) == "@" { elab_defs(names, ftable, i + 1) }   // skip reserved enum/struct/effect keys
         else {
             let rec = get(ftable, k)
-            let nrec = with Region {
-                let env = struct_param_env(get(rec, 0), get(rec, 4), 0, dict(), ftable)   // params declared as structs
-                region_promote(set_body(rec, elab(get(rec, 1), env, ftable)))
-            }
-            insert(ftable, k, nrec)
-            elab_defs(names, ftable, i + 1)
+            let trig = with Region { region_promote(if elab_any(get(rec, 1)) { 1 } else { 0 }) }
+            if trig == 1 {
+                let nrec = with Region {
+                    let env = struct_param_env(get(rec, 0), get(rec, 4), 0, dict(), ftable)   // params declared as structs
+                    region_promote(set_body(rec, elab(get(rec, 1), env, ftable)))
+                }
+                insert(ftable, k, nrec)
+                elab_defs(names, ftable, i + 1)
+            } else { elab_defs(names, ftable, i + 1) }
         }
     } else { ftable }
 }
@@ -3964,6 +4018,76 @@ fn uses_rat(ft: Dyn) -> Bool {
 fn arr_used_merge(ks: Dyn, used: Dyn, i: i64) -> i64 {
     if i < len(ks) { let u = insert(used, get(ks, i), 1)  arr_used_merge(ks, used, i + 1) } else { 0 }
 }
+// ─── the per-fn identity gate for the array pass (artex-jzbq.11.3) ────────────────────────
+// rw_arr can change a tree (or mark `used`) only when a type SOURCE exists: a param whose
+// ptype is "Array:.." or a known struct (arrset/%st: seeding — the same resolution
+// arr_param_set/arr_struct_set run), a typed-lambda param (the L2/E2 arm), a struct BIRTH
+// (rw_let's %st: tracking), or a call to a name in the trigger family — the injected
+// prelude/coercion surface (rwl_prelude + as_vec/as_mat/as_t3/as_data), a List-array kernel
+// (is_arr's call face), a used-marker name (mark_arrf's set rides the same prefixes), or a
+// unit fn whose declared return is "Array:.." (f32_call_ty's ftable branch). None present ->
+// rw_arr is a structural identity: skip walk, promote-copy, and re-insert. Conservative in
+// the safe direction: a false positive only walks (and rebuilds identically), never skips a
+// real rewrite.
+fn arr_any_pts(ptypes: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(ptypes) {
+        let pt = get(ptypes, i)
+        if substr(pt, 0, 6) == "Array:" { true }
+        else if has(ftable, concat("@s:", pt)) { true }
+        else {
+            let he = ty_head_end(pt, 0)
+            if he < len(pt) && has(ftable, concat("@s:", substr(pt, 0, he))) { true }
+            else { arr_any_pts(ptypes, i + 1, ftable) }
+        }
+    } else { false }
+}
+fn arr_any_name(f: Str, ftable: Dyn) -> Bool {
+    if rwl_prelude(f) { true }
+    else if f == "as_vec" || f == "as_mat" || f == "as_t3" || f == "as_data" { true }
+    else if f == "arr_add" || f == "arr_mul" || f == "arr_sub" || f == "arr_div" || f == "arr_mod" { true }
+    else if substr(f, 0, 1) != "@" && has(ftable, f) {
+        let rec = get(ftable, f)
+        len(rec) > 5 && substr(get(rec, 5), 0, 6) == "Array:"
+    } else { false }
+}
+fn arr_any_list(xs: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(xs) { if arr_any(get(xs, i), ftable) { true } else { arr_any_list(xs, i + 1, ftable) } } else { false }
+}
+// arm guards are carried verbatim by rw_arms — only bodies can trigger.
+fn arr_any_arms(arms: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => if arr_any(body, ftable) { true } else { arr_any_arms(arms, i + 1, ftable) } }
+    } else { false }
+}
+fn arr_any(e: AE, ftable: Dyn) -> Bool {
+    match e {
+        ACall(f, a, sp) => if arr_any_name(f, ftable) { true } else { arr_any_list(a, 0, ftable) },
+        ACtor(t, a, sp) => if has(ftable, concat("@s:", nlit_ref(t))) { true } else { arr_any_list(a, 0, ftable) },
+        ALam(p, pty, b) => if arr_any_pts(pty, 0, ftable) { true } else { arr_any(b, ftable) },
+        AAdd(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        ASub(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AMul(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        ADiv(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AMod(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        ALt(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AGt(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        ALe(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AGe(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AEq(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        ANe(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AAnd(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AOr(a, b) => arr_any(a, ftable) || arr_any(b, ftable),
+        AIf(c, t, el) => arr_any(c, ftable) || arr_any(t, ftable) || arr_any(el, ftable),
+        ALet(x, v, b) => arr_any(v, ftable) || arr_any(b, ftable),
+        AMatch(s, a) => if arr_any(s, ftable) { true } else { arr_any_arms(a, 0, ftable) },
+        AField(b, f) => arr_any(b, ftable),
+        AWith(h, b) => arr_any(b, ftable),
+        AWithCap(c, h, b) => arr_any(b, ftable),
+        ATry(tb, meta, hb) => arr_any(tb, ftable) || arr_any(hb, ftable),
+        APerform(cx, o, ar) => if arr_any(cx, ftable) { true } else { arr_any_list(ar, 0, ftable) },
+        _ => false,
+    }
+}
 fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
     if i < len(names) {
         let k = get(names, i)
@@ -3981,16 +4105,21 @@ fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
         // replays them on the ambient set after exit.
         if substr(k, 0, 3) == "@h:" {
             let row = get(ftable, k)
-            let pr = with Region {
-                let cpt = clause_ptypes(k, len(get(row, 0)), ftable)
-                let arrset = arr_struct_set(get(row, 0), cpt, 0, arr_param_set(get(row, 0), cpt, 0, dict()), ftable)
-                let u2 = dict()
-                let b2 = rw_arr(get(row, 1), arrset, u2, ftable)
-                region_promote(push(push(list(), push(push(list(), get(row, 0)), b2)), keys(u2)))
-            }
-            insert(ftable, k, get(pr, 0))
-            let um = arr_used_merge(get(pr, 1), used, 0)
-            elab_arr_defs(names, ftable, i + 1, used)
+            // rung B (artex-jzbq.11.3): the identity gate — no type source, no rewrite and
+            // no marker; skip the walk, the promote-copy, and the re-insert.
+            let trig = with Region { region_promote(if arr_any_pts(clause_ptypes(k, len(get(row, 0)), ftable), 0, ftable) || arr_any(get(row, 1), ftable) { 1 } else { 0 }) }
+            if trig == 1 {
+                let pr = with Region {
+                    let cpt = clause_ptypes(k, len(get(row, 0)), ftable)
+                    let arrset = arr_struct_set(get(row, 0), cpt, 0, arr_param_set(get(row, 0), cpt, 0, dict()), ftable)
+                    let u2 = dict()
+                    let b2 = rw_arr(get(row, 1), arrset, u2, ftable)
+                    region_promote(push(push(list(), push(push(list(), get(row, 0)), b2)), keys(u2)))
+                }
+                insert(ftable, k, get(pr, 0))
+                let um = arr_used_merge(get(pr, 1), used, 0)
+                elab_arr_defs(names, ftable, i + 1, used)
+            } else { elab_arr_defs(names, ftable, i + 1, used) }
         }
         else if substr(k, 0, 1) == "@" { elab_arr_defs(names, ftable, i + 1, used) }
         else {
@@ -3998,15 +4127,18 @@ fn elab_arr_defs(names: Dyn, ftable: Dyn, i: i64, used: Dyn) -> Dyn {
             // struct-typed params seed "%st:" entries too (ADR-0137 X2, artex-14bj), so an
             // f32-array FIELD READ grounds in the elementwise rewrite instead of falling
             // to scalar pointer arithmetic.
-            let pr = with Region {
-                let arrset = arr_struct_set(get(rec, 0), get(rec, 4), 0, arr_param_set(get(rec, 0), get(rec, 4), 0, dict()), ftable)
-                let u2 = dict()
-                let b2 = rw_arr(get(rec, 1), arrset, u2, ftable)
-                region_promote(push(push(list(), set_body(rec, b2)), keys(u2)))
-            }
-            insert(ftable, k, get(pr, 0))
-            let um = arr_used_merge(get(pr, 1), used, 0)
-            elab_arr_defs(names, ftable, i + 1, used)
+            let trig = with Region { region_promote(if arr_any_pts(get(rec, 4), 0, ftable) || arr_any(get(rec, 1), ftable) { 1 } else { 0 }) }
+            if trig == 1 {
+                let pr = with Region {
+                    let arrset = arr_struct_set(get(rec, 0), get(rec, 4), 0, arr_param_set(get(rec, 0), get(rec, 4), 0, dict()), ftable)
+                    let u2 = dict()
+                    let b2 = rw_arr(get(rec, 1), arrset, u2, ftable)
+                    region_promote(push(push(list(), set_body(rec, b2)), keys(u2)))
+                }
+                insert(ftable, k, get(pr, 0))
+                let um = arr_used_merge(get(pr, 1), used, 0)
+                elab_arr_defs(names, ftable, i + 1, used)
+            } else { elab_arr_defs(names, ftable, i + 1, used) }
         }
     } else { ftable }
 }
@@ -4694,6 +4826,56 @@ fn spz_al_del_go(ks: Dyn, i: i64, aliases: Dyn, x: Str, out: Dyn) -> Dyn {
 fn spz_al_dels(aliases: Dyn, xs: Dyn, i: i64) -> Dyn {
     if i < len(xs) { spz_al_dels(spz_al_del(aliases, get(xs, i)), xs, i + 1) } else { aliases }
 }
+// ─── the per-fn identity gate for the spec pass (artex-jzbq.11.3) ─────────────────────────
+// spz_rw can change a tree only when a fn-VALUE is visible in it: a lambda (the V5 lift), or
+// a bare fn-name reference (spz_target's AVar face — as a call argument directly, or let-bound
+// into the alias walk). A body with neither is rewritten to an identical tree, so the gate
+// skips the walk and the record re-insert. The scan is alloc-free on the hot path (has() per
+// var; the substr only fires on table hits), so it runs unbracketed — this pass has no region
+// (the jzbq.11.2 refusal: spz_clone/spz_mk_lifted insert mid-walk) and the gate is its one
+// churn lever. Conservative: shadowed names (a param named like a fn) only cost a walk.
+fn spz_any_var(x: Str, ftable: Dyn) -> Bool {
+    if has(ftable, x) { substr(x, 0, 1) != "$" && substr(x, 0, 1) != "@" } else { false }
+}
+fn spz_any_list(xs: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(xs) { if spz_any(get(xs, i), ftable) { true } else { spz_any_list(xs, i + 1, ftable) } } else { false }
+}
+// spz_rw_arms rewrites guards AND bodies — scan both.
+fn spz_any_arms(arms: Dyn, i: i64, ftable: Dyn) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => if spz_any(body, ftable) || spz_any_list(guards, 0, ftable) { true } else { spz_any_arms(arms, i + 1, ftable) } }
+    } else { false }
+}
+fn spz_any(e: AE, ftable: Dyn) -> Bool {
+    match e {
+        ALam(ps, pty, b) => true,
+        AVar(x, sp) => spz_any_var(x, ftable),
+        AAdd(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        ASub(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AMul(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        ADiv(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AMod(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        ALt(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AGt(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        ALe(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AGe(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AEq(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        ANe(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AAnd(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AOr(a, b) => spz_any(a, ftable) || spz_any(b, ftable),
+        AIf(c, t, el) => spz_any(c, ftable) || spz_any(t, ftable) || spz_any(el, ftable),
+        ALet(x, v, b) => spz_any(v, ftable) || spz_any(b, ftable),
+        ACall(f, a, sp) => spz_any_list(a, 0, ftable),
+        ACtor(t, a, sp) => spz_any_list(a, 0, ftable),
+        AField(b, f) => spz_any(b, ftable),
+        AMatch(sc, arms) => if spz_any(sc, ftable) { true } else { spz_any_arms(arms, 0, ftable) },
+        AWith(h, b) => spz_any(b, ftable),
+        AWithCap(c, h, b) => spz_any(b, ftable),
+        ATry(b, m, hb) => spz_any(b, ftable) || spz_any(hb, ftable),
+        APerform(cx, o, ar) => if spz_any(cx, ftable) { true } else { spz_any_list(ar, 0, ftable) },
+        _ => false,
+    }
+}
 // the pass entry: rewrite every top-level fn body (clause rows keep the V1-V3 postures —
 // the reported V4 boundary). New clone keys appended during the walk are fine: the
 // emitted-name list is materialized after elaboration.
@@ -4702,9 +4884,11 @@ fn spz_defs(names: Dyn, ftable: Dyn, i: i64) -> i64 {
         let k = get(names, i)
         let u = if substr(k, 0, 1) == "@" { 0 } else {
             let rec = get(ftable, k)
-            let b2 = spz_rw(get(rec, 1), spz_bound(get(rec, 0), 0, dict()), dict(), ftable)
-            let w = insert(ftable, k, set_body(rec, b2))
-            0
+            if spz_any(get(rec, 1), ftable) {
+                let b2 = spz_rw(get(rec, 1), spz_bound(get(rec, 0), 0, dict()), dict(), ftable)
+                let w = insert(ftable, k, set_body(rec, b2))
+                0
+            } else { 0 }
         }
         spz_defs(names, ftable, i + 1)
     } else { 0 }
