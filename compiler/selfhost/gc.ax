@@ -12,7 +12,7 @@
 //   - NO list()/dict()/mem_alloc — every allocation here is ax_raw_* (__libc_*, gc.ll hand-IR);
 //   - loops are TAIL recursion (clang -O2 TCO — gc.ll always links into -O2 products).
 //
-// STATE (rt.ax owns the layout — GcState @ ax_gcs(), 144 bytes, all slots RAW at rest):
+// STATE (rt.ax owns the layout — GcState @ ax_gcs(), 160 bytes, all slots RAW at rest):
 //   reg@0  reg_len@8  reg_cap@16  snap@24  snap_cap@32  snap_len@40  freed@48  gc_in@56
 //   since@64  stack_top@72  thr_base@80 (base+1; 0 = uninitialized)  threshold@88
 //   loader_in@96 (bxnr.11: the crossing counter — rt.ax's ax_gc_loader_enter/exit write it,
@@ -22,6 +22,8 @@
 //   ax_region_* own it; gc.ll's @malloc reads region_cur raw and bump-allocates mid-region,
 //   its @free bumps region_voided on a voided arena-interior free (row 17 as amended);
 //   ax_gc_region_mark below walks the live arenas as conservative ROOTS)
+//   stats_on@144 (env verdict+1; 0 = unread)  collect_count@152 (artex-jzbq.11.1: the
+//   AX_GC_STATS channel — ax_gci_stats_on/ax_gc_collect_auto below own both slots)
 //   entry i @ reg + i*24: p@0  n@8 (bytes)  mark@16
 // The registry LOGIC (track/untrack/repoint/mark/sweep + the tag-directed walk) stays in rt.ax
 // (rt.ll), called through the cross-module declares; this module owns interposition support
@@ -310,6 +312,65 @@ fn ax_gc_region_mark() -> i64 {
     } else { 0 }
 }
 
+// ─── AX_GC_STATS (artex-jzbq.11.1; env-gated, DEFAULT-SILENT): the fewer-vs-cheaper channel ──────
+// One line to fd 2 per auto collect: "GCSTATS n=<count> reg_pre=<len> reg_post=<len> ns=<wall>".
+// Slots 144/152 (rt.ax owns the layout): stats_on@144 caches the env verdict (+1; 0 = unread —
+// the thr_base@80 encoding), collect_count@152 counts auto collects. Everything here stays on the
+// UNTRACKED allocator (ax_raw_*) and raw sys_fwrite — no allocation on the tracked path
+// mid-collect (the gc_in hazard the collect comment below names). Unset/"0" costs one cached-slot
+// load + branch per collect and nothing else: default-silent (the AX_PHASE_MEM posture). The
+// clock is @ax_gci_now_ns (llvm.ax hand-IR floor: clock_gettime(CLOCK_MONOTONIC), alloca-only —
+// allocation-free, so it is legal at any point inside a collect).
+// "AX_GC_STATS" as a fresh NUL-terminated cstr (11 bytes: one 7-pack + one 4-pack).
+fn ax_gci_env_stats_name() -> i64 {
+    let b = ax_raw_alloc(12)
+    ax_gci_pk(b, 0, 65 + 256 * (88 + 256 * (95 + 256 * (71 + 256 * (67 + 256 * (95 + 256 * 83))))), 7)
+    ax_gci_pk(b, 7, 84 + 256 * (65 + 256 * (84 + 256 * 83)), 4)
+    b
+}
+// the cached stats verdict: $AX_GC_STATS "0"/unset -> off, anything else -> on (the AX_GC read's
+// shape, defaulting OFF). getenv runs once, at the first collect; it does not allocate.
+fn ax_gci_stats_on(st: i64) -> i64 {
+    let enc = tag(load64(st, 144))
+    if enc { enc - 1 } else {
+        let cs = ax_gci_env_stats_name()
+        let e = sys_getenv(cs)
+        ax_raw_free(cs)
+        let v = if ax_gci_nn(e) {
+            if load8(e, 0) - 48 { 1 } else { if load8(e, 1) { 1 } else { 0 } }
+        } else { 0 }
+        store64(st, 144, untag(v + 1))
+        v
+    }
+}
+// decimal digits of tagged v >= 0 at buf+off (the recursion writes the high digits first);
+// returns the offset past the last digit.
+fn ax_gci_wdec(b: i64, off: i64, v: i64) -> i64 {
+    let r = if v < 10 { off } else { ax_gci_wdec(b, off, v / 10) }
+    let s = store8(b, r, 48 + v % 10)
+    r + 1
+}
+// the per-collect line (packed labels, low byte first — the ax_gci_pk convention). Worst case
+// 34 label bytes + 4 x 19 digits + NL = 111; the buffer is 128.
+fn ax_gci_stats_line(c: i64, pre: i64, post: i64, ns: i64) -> i64 {
+    let b = ax_raw_alloc(128)
+    ax_gci_pk(b, 0, 23455062631334727, 7)                       // "GCSTATS"
+    ax_gci_pk(b, 7, 4025888, 3)                                 // " n="
+    let o1 = ax_gci_wdec(b, 10, c)
+    ax_gci_pk(b, o1, 32211702403920416, 7)                      // " reg_pr"
+    ax_gci_pk(b, o1 + 7, 15717, 2)                              // "e="
+    let o2 = ax_gci_wdec(b, o1 + 9, pre)
+    ax_gci_pk(b, o2, 31367277473788448, 7)                      // " reg_po"
+    ax_gci_pk(b, o2 + 7, 4027507, 3)                            // "st="
+    let o3 = ax_gci_wdec(b, o2 + 10, post)
+    ax_gci_pk(b, o3, 1030975008, 4)                             // " ns="
+    let o4 = ax_gci_wdec(b, o3 + 4, ns)
+    store8(b, o4, 10)
+    let w = sys_fwrite(untag(2), b, o4 + 1)
+    ax_raw_free(b)
+    0
+}
+
 // ─── collect (B-step-2): conservative machine-stack/register roots, then sweep ───────────────────
 // the cached stack top (slot 72; the HIGH end — stacks grow down), discovered once via
 // gc.ll's @ax_gci_stack_top (pthread_getattr_np); 0 = discovery failed, retried next collect.
@@ -342,6 +403,9 @@ fn ax_gc_collect_auto() -> i64 {
         // /proc/self/maps) — without the guard up, that malloc re-triggers the threshold and
         // recurses. (Its cell IS still tracked — born marked mid-collect, as in gc.c — and it
         // lands BEFORE the snapshot builds, so the registry never moves under the walk.)
+        let so = ax_gci_stats_on(st)       // jzbq.11.1: cached slot; getenv once at first collect
+        let t0 = if so { tag(ax_gci_now_ns()) } else { 0 }
+        let pre = tag(load64(st, 8))
         let top = ax_gci_top(st)
         if ax_gci_nn(top) {
             ax_gc_reset_all()
@@ -365,6 +429,12 @@ fn ax_gc_collect_auto() -> i64 {
             ax_raw_free(buf)
             ax_gc_sweep()                  // frees unmarked cells; resets since@64
             ax_gci_adapt(st)
+            let sl = if so {               // jzbq.11.1: the stats line — post-sweep, so the
+                // snapshot is no longer in use and the untracked line buffer is hazard-free.
+                let c = tag(load64(st, 152)) + 1
+                store64(st, 152, untag(c))
+                ax_gci_stats_line(c, pre, tag(load64(st, 8)), tag(ax_gci_now_ns()) - t0)
+            } else { 0 }
             store64(st, 56, untag(0))
             0
         } else {                           // no base, no scan — never guess
