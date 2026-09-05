@@ -260,3 +260,18 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   lever), the v2 interprocedural token contracts (jzbq.5's named seam), row 7 (debug
   generation stamps, skipped as vetoable scope), and the af builtin table's evidence-driven
   growth.
+- Row 14 consumption note (dated 2026-09-04, artex-jzbq.11.2): the compiler now CONSUMES its
+  own Region machinery — per-ITERATION `with Region { .. region_promote(..) }` brackets around
+  the per-fn rewrite bodies of elaborate's fields/arrays/boundary passes (parse.ax
+  `elab_defs`/`elab_arr_defs`, typeck.ax `bd_defs`) and around the front-check per-def tc
+  verdict (typeck.ax `def_err1_tc`/`def_err1_h`): each iteration's walk churn dies with the
+  arena, only the retained record (or verdict Str) promotes out, and the ambient ftable insert
+  stays OUTSIDE the bracket — the one-chokepoint law means an in-region insert into an ambient
+  container would plant arena-born interior nodes there (the arrays pass routes its `used`
+  markers through a bracket-local dict, merged post-exit). The evidence/spec passes and the
+  grade chain REFUSED honestly: their walks insert into the ambient ftable mid-walk (lazy
+  `$im$`/spz-clone caches; `@uls:`/`@rzs:`/`@aws:`/`@afst` seen-guards), the named jzbq.11.2
+  escape class. Measured on ad_tests (26GB cap, same-HEAD baseline): GC=1 wall 144.5s → 122.6s
+  (−15%), in-collect 120.1s → 99.8s, entry-visits 596M → 524M, peak 0.536 → 0.575GB (the
+  promote-copy tax, under the 0.6GB gate); GC=0 byte-flat (regions plain-before-consult
+  inert). Full ledger on artex-jzbq.11.2.
