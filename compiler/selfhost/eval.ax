@@ -1458,6 +1458,16 @@ fn is_io(f: Str) -> Bool {
     || f == "write_file" || f == "system" || f == "getenv"
     || f == "dlopen" || f == "dlsym" || f == "call3" || f == "call6"
     || f == "read_n"   // ADR-0123 S2 / artex-msvc.28: the fixed-byte reader (rt.ax ax_read_n) — a Str result
+    // artex-msvc.93: read_line/argv existed NATIVELY only — `axc interp-run` answered
+    // "unknown fn", so no CLI-shaped program could run on the interpreter (the difftier oracle,
+    // the REPL tier, the `ax run` fallback). Same passthrough convention as read_n above: inside
+    // eval.ax (itself natively compiled) each call IS the rt.ax entry, so the tiers agree by
+    // construction. CAVEAT, documented: on this tier `argv(i)` reads the INTERPRETER process's
+    // argv (argv(0) = the axc binary), because there is no second process to read.
+    || f == "read_line" || f == "argv"
+    // artex-msvc.61: eprint — print's twin on fd 2 (ei_werr below writes the Str cell's bytes
+    // straight out; no copy, the MACHINE-WORD LAW at av_word).
+    || f == "eprint"
 }
 // a call3/call6 VALUE argument from the interpreter tier: an int's payload, or a Str's CELL (the
 // shared value model). Lets the meta-tower pass strings into JIT'd code; a Str RESULT cannot be
@@ -1465,6 +1475,17 @@ fn is_io(f: Str) -> Bool {
 // the compiled tier (demos/jit_tier_demo.ax) covers Str returns.
 fn eio_arg(argv: Dyn, i: i64) -> Dyn {
     if i < len(argv) { match get(argv, i) { AVStr(s) => jd_dyn(s), _ => jd_dyn(as_i(get(argv, i))) } } else { jd_dyn(0) }
+}
+// `argv` the BUILTIN, reached from a fn whose own parameter is named `argv` — one hop through a
+// differently-named parameter keeps the two readings apart (artex-msvc.93).
+fn eio_argv(i: i64) -> Str { argv(i) }
+// write a Str + "\n" to fd 2, returning the Str (artex-msvc.61). A host Str IS its rt.ax cell
+// { tag@0, len@8, bytes@16 } on this tier (THE MACHINE-WORD LAW at av_word), so the bytes go out
+// with no copy: jd_dyn erases the static type down to the cell word. sys_fwrite's fd is RAW.
+fn ei_werr(s: Str) -> Str {
+    let c = jd_dyn(concat(s, "\n"))
+    let w = sys_fwrite(untag(2), load64(c, 16), tag(load64(c, 8)))
+    s
 }
 fn eval_io(f: Str, argv: Dyn) -> AV {
     // `print`: render the value with av_show (the AV analogue of the compiled tier's ax_display) and
@@ -1488,6 +1509,13 @@ fn eval_io(f: Str, argv: Dyn) -> AV {
     // read_n(fd, n) (ADR-0123 S2, artex-msvc.28): the exact-n reader — inside eval.ax this IS the
     // native rt call (@ax_read_n), whose result is a real Str cell; wrap it as the interp Str.
     else if f == "read_n" { AVStr(read_n(as_i(get(argv, 0)), as_i(get(argv, 1)))) }
+    // artex-msvc.93 / .61: the missing IO trio. `read_line` keeps its rt.ax contract exactly —
+    // the trailing newline dropped, a 1-byte NUL sentinel at EOF-on-a-line-start (std/io's
+    // `read_line_opt` is the Option-shaped reading of that sentinel). `eprint` mirrors the print
+    // arm above: av_show renders, ei_werr writes the rendered text + "\n" to fd 2.
+    else if f == "read_line" { AVStr(read_line()) }
+    else if f == "argv" { AVStr(eio_argv(as_i(get(argv, 0)))) }
+    else if f == "eprint" { AVStr(ei_werr(av_show(get(argv, 0)))) }
     else if f == "native_run_program" { AVInt(native_run_program(str_of(get(argv, 0)))) }
     else { AVInt(vm_run_program(str_of(get(argv, 0)))) }
 }
@@ -1890,6 +1918,29 @@ fn tce_arm(f: Str, params: Dyn, body0: AE, v: AV, arms: Dyn, i: i64, env: Dyn, f
     } else { AVInt(0) }
 }
 
+// ─── artex-msvc.59: the PROGRAM-LEVEL death (panic / assert / exit), the interp twin of
+// llvm.ax::ll_die_now. The epsilon/Panic remainder of VISION §2.3 — NOT an effect (the effect row
+// is the RECOVERABLE error channel). The message renders through the SAME rt_die_msg every other
+// runtime death uses, so the ADR-0148 position is byte-identical to the native bake; it goes to
+// STDERR (ei_werr) and the process exits 101, Rust's panic convention. `exit(code)` is the plain
+// documented exit — no message; nothing to flush, since both tiers write raw, unbuffered write(2).
+// The ONE tier difference, documented: this tier evaluates `assert`'s message argument eagerly
+// (arguments are evaluated before dispatch) while the native emitter builds it inside the cold
+// die block, so a message expression with SIDE EFFECTS is observable here and not there.
+fn is_death_builtin(f: Str) -> Bool { f == "panic" || f == "exit" || f == "assert" }
+fn ev_die_101(ftable: Dyn, sp: i64, head: Str, msg: Str) -> AV {
+    let w = ei_werr(rt_die_msg(ftable, sp, concat(head, msg)))
+    sys_exit(101)
+    AVInt(0)
+}
+fn eval_death(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
+    if f == "exit" { sys_exit(as_i(get(argv, 0)))  AVInt(0) }
+    else if f == "panic" { ev_die_101(ftable, sp, "panic: ", av_show(get(argv, 0))) }
+    else if as_i(get(argv, 0)) == 0 {
+        ev_die_101(ftable, sp, "assertion failed: ", if len(argv) > 1 { av_show(get(argv, 1)) } else { "" })
+    } else { get(argv, 0) }
+}
+
 fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     // a TYPED-`let` annotation wrapper `@ty:<T>` (ADR-0149 W1) is transparent at runtime: evaluate
     // the initializer. The annotation is a check-tier fact only (both tiers behave as an unannotated let).
@@ -1917,6 +1968,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         else if is_builtin(f) { rgn_birth(f, eval_builtin(f, argv, ftable, sp), ftable) }   // list/dict births register on the "@rgn" channel while a region is open (ADR-0153, artex-jzbq.4)
         else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable, sp) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
         else if is_mem_builtin(f) { eval_mem_born(f, argv, env, ftable, sp) }   // the buffer floor (ADR-0135 V1) through the born discipline (artex-hkga) — kept OFF is_builtin: ms_builtin_pure must not see it
+        else if is_death_builtin(f) { eval_death(f, argv, ftable, sp) }   // artex-msvc.59: panic/assert/exit (needs ftable + sp — the ADR-0148 position)
         else if is_io(f) { eval_io(f, argv) }
         else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
         else if has(ftable, f) {
