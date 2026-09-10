@@ -225,7 +225,18 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
         // sentinel advances past EOF forever otherwise).
         match parse_expr(toks, i, n) {
             AR(e, j) =>
-            if j < n && get(toks, j) != "punct:}" {
+            // THE STATEMENT-POSITION STRIP (artex-msvc.58): a bare `if cond { .. }` (or an `else if`
+            // chain with no final else) parsed to the `@bif` marker. HERE — and only here — it is in
+            // statement position, so drop the marker and keep the unit-valued if. Anywhere else the
+            // marker rides on and its `@perr:` child is the named refusal. Both shapes below (a
+            // mid-block statement, and the block's LAST form) are statement position: a bare if that
+            // closes the block yields the same i64 0 a bare `if let` does there.
+            if bif_bare(e) {
+                if j < n && get(toks, j) != "punct:}" {
+                    parse_stmt_rest(toks, j, n, concat("$stmt$", int_to_str(i)), bif_fix(e))
+                } else { AR(bif_fix(e), j + 1) }
+            }
+            else if j < n && get(toks, j) != "punct:}" {
                 parse_stmt_rest(toks, j, n, concat("$stmt$", int_to_str(i)), e)
             } else { AR(e, j + 1) }
         }
@@ -1385,8 +1396,9 @@ fn parse_if(toks: Dyn, i: i64, n: i64) -> AP {
     // `if let PAT = e { then } [else { alt }]` — a REFUTABLE binding (ADR-0149 W1c). Peeks `let`
     // right after `if` and desugars at parse time to `match e { PAT => then, _ => alt|0 }` (NO new
     // AST node). `else` is OPTIONAL here (owner override): the bare form synthesizes a `_ => 0` arm
-    // and discards the then value via a `$stmt$` 0-tail, so both arms yield i64 0. PLAIN `if` KEEPS
-    // the W0 else-required refusal below — the divergence is deliberate and recorded in the ledger.
+    // and discards the then value via a `$stmt$` 0-tail, so both arms yield i64 0. Plain `if` now
+    // follows the SAME unit rule in statement position (artex-msvc.58, the `@bif` marker below) —
+    // the W1c divergence is closed; a value-position bare `if` is still refused, named.
     if i < n && get(toks, i) == "id:let" { parse_if_let(toks, i, n) } else {
     match parse_expr(toks, i, n) {                 // condition
         AR(c, j) => match parse_block(toks, j, n) {     // then-block (j is '{')
@@ -1395,18 +1407,53 @@ fn parse_if(toks: Dyn, i: i64, n: i64) -> AP {
             // the old code called parse_else UNCONDITIONALLY at k+1, ASSUMING token k was `else`.
             // On a bare guard (`if 1 { 0 }`, the headline crash shape, or x7d9's loop-body
             // `if i < 50 { .. }`) k is NOT `else`, so k+1 skipped a real token and over-read to
-            // EOF => SIGSEGV. Require `else`; a bare statement-if is a NAMED refusal, not a crash
-            // (else-less statement-if is a grammar question for a later wave, not this floor).
+            // EOF => SIGSEGV. Require `else` HERE — but the missing-else case is no longer a flat
+            // refusal (artex-msvc.58): it builds the `@bif` marker, which parse_stmts strips into a
+            // UNIT-valued statement-if and every other (value) position surfaces as a NAMED refusal.
             AR(thn, k) =>
             if k < n && get(toks, k) == "id:else" {
                 match parse_else(toks, k + 1, n) {   // k is 'else'; k+1 is '{' or 'if'
                     AR(els, m) => AR(AIf(c, thn, els), m)
                 }
-            } else {
-                AR(ACall("@perr:${int_to_str(k)}:`if` used for a value needs an `else` — an if-expression must yield in both arms; a bare guard is not yet a statement form (ADR-0116; artex-x7d9)", list(), k), k)
-            }
+            } else { AR(bif_wrap(c, thn, i - 1), k) }
         }
     }
+    }
+}
+
+// ─── the BARE (else-less) `if` — a STATEMENT, not a value (artex-msvc.58) ───────────────────
+// `if cond { .. }` with no `else` is legal in STATEMENT position and UNIT-valued: the block runs
+// for effect and the form yields the same i64 0 that bare `if let` yields (iflet_finish's `$stmt$`
+// 0-tail — mirrored EXACTLY here, so a then-block of any type discards cleanly and both arms
+// unify). Used as a VALUE it is still refused, positioned at the `if` itself.
+// parse_if cannot see its own context, so it emits ONE node carrying BOTH readings: the marker
+// call `@bif` whose arg 0 is the unit-valued `AIf` and whose arg 1 is the positioned `@perr:`
+// sentinel. parse_stmts STRIPS the marker at every statement position (bif_fix); anywhere else it
+// survives and its @perr child is what perr_scan reports (ADR-0111's existing channel — no new
+// gate, no new AST node, and every downstream pass keeps seeing only nodes it already knew).
+fn bif_perr(ifsp: i64) -> AE {
+    ACall("@perr:${int_to_str(ifsp)}:`if` used as a value needs an `else` branch — an if-expression must yield in both arms\nhelp: add `else { .. }`, or move the if to statement position", list(), ifsp)
+}
+// the unit-valued arm: the then-block's value is DISCARDED through a dead `$stmt$` binder.
+fn bif_void(t: AE, sp: i64) -> AE { ALet("$stmt$${int_to_str(sp)}", t, ANum(0, sp)) }
+fn bif_wrap(c: AE, thn: AE, ifsp: i64) -> AE {
+    ACall("@bif", push(push(list(), AIf(c, bif_void(thn, ifsp), ANum(0, ifsp))), bif_perr(ifsp)), ifsp)
+}
+// is `e` a bare `if` — or an `else if` chain with no final `else` (the same rule, ADR-0105)?
+fn bif_bare(e: AE) -> Bool {
+    match e {
+        ACall(f, args, sp) => f == "@bif",
+        AIf(c, t, el) => bif_bare(el),
+        _ => false,
+    }
+}
+// strip the marker (statement position). Every `then` arm of a bare CHAIN is voided too — the whole
+// chain is one statement, so no arm's value is read and their types need not unify.
+fn bif_fix(e: AE) -> AE {
+    match e {
+        ACall(f, args, sp) => if f == "@bif" { get(args, 0) } else { e },
+        AIf(c, t, el) => AIf(c, bif_void(t, ae_span(t)), bif_fix(el)),
+        _ => e,
     }
 }
 

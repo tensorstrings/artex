@@ -438,15 +438,20 @@ module.exports = grammar({
       field('type', $._type),
     )),
 
-    // `if c { .. } else { .. }` and else-if chains (ADR-0105); the final
-    // else is mandatory — every if is an expression.
-    if_expression: $ => seq(
+    // `if c { .. } [else { .. }]` and else-if chains (ADR-0105). The `else` is
+    // OPTIONAL (artex-msvc.58): a bare `if` is legal in STATEMENT position, where
+    // it is unit-valued; the front end refuses it only when used as a value, which
+    // is a typing question this grammar does not answer. `prec.right` binds an
+    // `else` to the nearest `if` (the dangling-else rule the parser already has).
+    if_expression: $ => prec.right(seq(
       'if',
       field('condition', $._expression),
       field('consequence', $.block),
-      'else',
-      field('alternative', choice($.block, $.if_expression)),
-    ),
+      optional(seq(
+        'else',
+        field('alternative', choice($.block, $.if_expression)),
+      )),
+    )),
 
     match_expression: $ => seq(
       'match',
