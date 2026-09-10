@@ -109,10 +109,11 @@ together with the header-compare typing so the ledger records a net win, not a t
 **Measured cost** (08-measurements.md §Q2, 300M-iteration `get` loop): evidence-passing
 puts one extra i64 param and one load/cmp/br per performing call in the loop — no
 `ax_perform`, no closure, no frame, no allocation — **+11.5%** when the loop stays a loop.
-But the abort poll is emitted *after* the `$loop$` helper's tail self-call, `clang -O2`
-stops TCO'ing, and the loop becomes recursion that SIGSEGVs between 200k and 400k
-iterations; as emitted today the same program is +150% chunked and dies flat. **That poll
-placement is a bug and a gate: F2 does not land until it is fixed** (bead §7).
+The abort poll WAS emitted *after* the `$loop$` helper's tail self-call, `clang -O2`
+stopped TCO'ing, and the loop became recursion that SIGSEGV'd between 200k and 400k
+iterations (+150% chunked, dead flat). **Fixed the same day** — artex-msvc.94, commit
+68aca65 (merged ff3091d): the poll is no longer emitted after a `$loop$` helper's tail
+self-call; the performing loop re-timed at **+11.2%** flat over 300M iterations.
 
 ### F3 — `?` (signed (b)); `return` (§5, awaiting signature)
 
