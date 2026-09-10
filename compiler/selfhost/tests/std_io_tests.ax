@@ -1,0 +1,169 @@
+// selfhost/tests/std_io_tests.ax — the program-level IO/death floor: `panic`/`assert`/`exit`
+// (artex-msvc.59), `eprint` (artex-msvc.61), and the EOF-honest stdin readers `read_line_opt` /
+// `read_all` in std/io (artex-msvc.56 / artex-msvc.61).
+//   scripts/ax test compiler/selfhost/tests/std_io_tests.ax
+//
+// TWO THINGS THIS UNIT CANNOT SAY DIRECTLY, and how it says them anyway:
+//
+//   (1) AN EXIT CODE. A check runs INSIDE the harness process, so a fn that exits takes the
+//       harness with it. Every death law is therefore pinned through a FORKED CHILD (the
+//       proc_tests idiom, ADR-0143 C2): the child performs the death, the parent decodes the
+//       real wait(2) status. The children close fd 2 first, so the death MESSAGE (which is
+//       positioned, and whose path differs between the native `<unit>__ntest.ax` copy and the
+//       interp's original) never reaches the log — the difftier diff stays byte-clean and the
+//       message/position wording is pinned by the hand probe matrix on the beads instead.
+//
+//   (2) STDIN. The harness's own stdin is whatever the shell handed it, so a test may not read
+//       it. The children REDIRECT fd 0 the classic way — `sys_close(0)` then `sys_open_r(fixture)`,
+//       which lands on the lowest free descriptor, i.e. 0 — and report a small encoding of what
+//       they read as their exit code. `is_null(fd)` guards the redirect: if the fixture did NOT
+//       land on 0 the child exits 200 rather than looping on a closed descriptor.
+//
+// Fd separation (eprint on 2, print on 1 only) is likewise not observable from inside the
+// process; it is pinned by the probe matrix (`2>/dev/null` leaves stdout alone and vice versa).
+
+use tests::prelude
+use std::proc::{proc_libc, proc_fork, proc_wait}
+use std::io::{read_line_opt, read_all}
+use std::option::{Some, None}
+
+// a NUL-terminated C string for sys_open_r (a raw pointer) — the readn_poll_tests helper: the
+// surface has no cstr builtin, and the few bytes leak for the test's lifetime.
+fn io_cstr_go(p: i64, s: Str, i: i64) -> i64 {
+    if i < len(s) { let w = store8(p, i, ord(char_at(s, i)))  io_cstr_go(p, s, i + 1) }
+    else { let z = store8(p, i, 0)  p }
+}
+fn io_cstr(s: Str) -> i64 { io_cstr_go(mem_alloc(len(s) + 1), s, 0) }
+
+// ─── the stdin readers, through a child with fd 0 redirected at a fixture ────────────────────
+
+// fold every line read_line_opt yields into one small number: acc*4 + len+1 per line, so a BLANK
+// line (Some("")) contributes 1 and a one-byte line contributes 2 — EOF (None) ends the fold and
+// is the only thing that can. If read_line_opt confused EOF with a blank line the fold would
+// either stop early or never stop; both are visible in the code.
+fn io_rl_acc(acc: i64) -> i64 {
+    match read_line_opt() {
+        Some(s) => io_rl_acc(acc * 4 + len(s) + 1),
+        None => acc,
+    }
+}
+// the child body: redirect fd 0 at `path`, fold, exit with acc + 10 (the +10 keeps an EMPTY
+// input's honest 0 distinguishable from "the child never ran").
+fn io_child_rl(path: Str) -> i64 {
+    let z = sys_close(untag(0))
+    let fd = sys_open_r(io_cstr(path))
+    if is_null(fd) { sys_exit(io_rl_acc(0) + 10) } else { sys_exit(200) }
+    0
+}
+fn io_child_ra(path: Str, want: i64) -> i64 {
+    let z = sys_close(untag(0))
+    let fd = sys_open_r(io_cstr(path))
+    if is_null(fd) { sys_exit(if len(read_all()) == want { 42 } else { 43 }) } else { sys_exit(200) }
+    0
+}
+// fork `io_child_rl(path)` and hand back the parent's decoded wait record.
+fn io_run_rl(path: Str) -> Dyn {
+    let libc = proc_libc()
+    let c = proc_fork(libc)
+    if is_null(c) { io_child_rl(path)  dict() } else { proc_wait(libc, c) }
+}
+fn io_run_ra(path: Str, want: i64) -> Dyn {
+    let libc = proc_libc()
+    let c = proc_fork(libc)
+    if is_null(c) { io_child_ra(path, want)  dict() } else { proc_wait(libc, c) }
+}
+
+// THE artex-msvc.56 BUG PIN: "a\n\nb" is three lines — 'a', a BLANK one, and 'b' with no trailing
+// newline — then end of input. The bare `read_line()` builtin answers "" for the blank line AND
+// for EOF, so a loop over it loses everything after the blank line; read_line_opt separates them.
+//   fold: 0 -> *4+2 = 2 -> *4+1 = 9 -> *4+2 = 38, then None. 38 + 10 = 48.
+fn test_read_line_opt_blank_line_is_not_eof() -> i64 {
+    let w = write_file("/tmp/ax_msvc59_rl_abb.txt", "a\n\nb")
+    let r = io_run_rl("/tmp/ax_msvc59_rl_abb.txt")
+    chk_s("the reader child exited cleanly", get(r, "kind"), "exited")
+    + chk_i("Some(a), Some(\"\"), Some(b), then None — the blank line did NOT end the loop", get(r, "code"), 48)
+}
+
+// a blank line IMMEDIATELY before EOF: 'a', a blank line, end. fold 0 -> 2 -> 9, +10 = 19.
+// (The trailing "\n" terminates the blank line; it does not produce a fourth, phantom line.)
+fn test_read_line_opt_trailing_blank_then_eof() -> i64 {
+    let w = write_file("/tmp/ax_msvc59_rl_ab.txt", "a\n\n")
+    let r = io_run_rl("/tmp/ax_msvc59_rl_ab.txt")
+    chk_i("a blank line then EOF is Some(\"\") then None", get(r, "code"), 19)
+}
+
+// EMPTY input: the very first read is None, not Some(""). fold 0, +10 = 10.
+fn test_read_line_opt_empty_input_is_none_at_once() -> i64 {
+    let w = write_file("/tmp/ax_msvc59_rl_empty.txt", "")
+    let r = io_run_rl("/tmp/ax_msvc59_rl_empty.txt")
+    chk_i("empty stdin is None on the FIRST call", get(r, "code"), 10)
+}
+
+// read_all: the whole stream, newlines and all, to EOF — and the empty stream is "".
+fn test_read_all_whole_stream() -> i64 {
+    let w = write_file("/tmp/ax_msvc59_ra_small.txt", "a\n\nb")
+    let r = io_run_ra("/tmp/ax_msvc59_ra_small.txt", 4)
+    let w2 = write_file("/tmp/ax_msvc59_ra_empty.txt", "")
+    let r2 = io_run_ra("/tmp/ax_msvc59_ra_empty.txt", 0)
+    chk_i("read_all reads every byte including the blank line", get(r, "code"), 42)
+    + chk_i("read_all on empty stdin is the empty Str", get(r2, "code"), 42)
+}
+
+// a payload PAST the 64KiB chunk the reader loops on — the multi-chunk path, where a naive
+// one-shot read would stop short.
+fn io_rep(s: Str, n: i64) -> Str { if n < 1 { "" } else { concat(s, io_rep(s, n - 1)) } }
+fn test_read_all_spans_multiple_chunks() -> i64 {
+    let big = io_rep(io_rep("0123456789", 100), 100)      // 100_000 bytes, > 65536
+    let w = write_file("/tmp/ax_msvc59_ra_big.txt", big)
+    let r = io_run_ra("/tmp/ax_msvc59_ra_big.txt", 100000)
+    chk_i("read_all spans the 64KiB chunk boundary exactly", get(r, "code"), 42)
+}
+
+// ─── the death floor: panic / assert / exit, each pinned through a forked child ───────────────
+
+fn io_run_death(which: i64) -> Dyn {
+    let libc = proc_libc()
+    let c = proc_fork(libc)
+    if is_null(c) {
+        let z = sys_close(untag(2))                       // the death message must not reach the log
+        if which == 0 { panic("a child panics") }
+        else if which == 1 { assert(1 == 2, "one is two") }
+        else if which == 2 { exit(3) }
+        else if which == 3 { exit(42) }
+        else { let a = assert(1 == 1, "one is one")  sys_exit(7) }
+        dict()
+    } else { proc_wait(libc, c) }
+}
+
+fn test_panic_exits_101() -> i64 {
+    let r = io_run_death(0)
+    chk_s("a panicking child EXITS (it is not a signal death)", get(r, "kind"), "exited")
+    + chk_i("panic exits 101 — Rust's panic convention, the pinned law", get(r, "code"), 101)
+}
+
+fn test_failed_assert_dies_like_panic() -> i64 {
+    let r = io_run_death(1)
+    chk_s("a failed assertion EXITS", get(r, "kind"), "exited")
+    + chk_i("a failed assertion exits 101, exactly like panic", get(r, "code"), 101)
+}
+
+fn test_passing_assert_falls_through() -> i64 {
+    let r = io_run_death(4)
+    chk_i("a TRUE assertion does not die — the child reached its own exit(7)", get(r, "code"), 7)
+}
+
+fn test_exit_pins_its_own_code() -> i64 {
+    let r = io_run_death(2)
+    let r2 = io_run_death(3)
+    chk_s("exit(3) is a clean exit", get(r, "kind"), "exited")
+    + chk_i("exit(3) exits 3", get(r, "code"), 3)
+    + chk_i("exit(42) exits 42", get(r2, "code"), 42)
+}
+
+// ─── eprint: print's twin on fd 2 ────────────────────────────────────────────────────────────
+// The FD is not observable from inside the process (the probe matrix pins `2>/dev/null` leaving
+// stdout clean and `1>/dev/null` leaving the diagnostics); what IS observable here is that eprint
+// is a TEE like print — it hands back what it was given — and that it does not abort.
+fn test_eprint_is_a_tee() -> i64 {
+    chk_s("eprint returns its argument", eprint("std_io_tests: this line belongs on fd 2"), "std_io_tests: this line belongs on fd 2")
+}

@@ -44,7 +44,7 @@ resdir="$(mktemp -d)"
 # /tmp cache; their fixed /tmp names race under concurrency (lsp_tests + lspdiag_tests share the
 # /tmp/axc_lsp_<g> per-process counter; readn_poll_tests is fifo-timing-sensitive). NAMED so the set
 # is auditable — everything else is pure and parallelizes.
-serial_set=" diag_tests overlay_tests lsp_tests lspdiag_tests readn_poll_tests libunit_tests jit_tests jit_tier_tests "
+serial_set=" diag_tests overlay_tests lsp_tests lspdiag_tests readn_poll_tests libunit_tests jit_tests jit_tier_tests std_io_tests "
 
 # run ONE unit: isolate its TMPDIR/AX_JIT_DIR, cap vmem, buffer ALL output to a per-unit log, and
 # record the exit code. LOUD contract preserved: the "==> ax test <u>" header is written BEFORE the
