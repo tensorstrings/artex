@@ -358,3 +358,119 @@ artex-msvc records this brief as its second census; artex-30d9 gets its first ch
 8. Several findings cite the interp tier as the *correct* one; the two-tier floor
    (ADR-0152) makes interp the oracle — but interp has its own P1 memory-safety class
    (ezm0, bxnr.12). Which tier is the reference when they disagree is itself undecided.
+
+## 4b. The forks widened (2026-09-09, owner asked for the full option space + the thesis lens)
+
+**The lens.** VISION.md §2's invariants decide more than the §4 list suggests. "Honest floor,
+tracked slack" forbids every silent-wrong posture (silent wrap, sentinel 0, leak-to-SIGSEGV):
+the unpaid part must be NAMED. "No cliffs" says the fix must be reachable incrementally; "one
+thing, many facets" says resist a second mechanism where the graded binder or the effect row
+already expresses it. So the real question per fork is: where on the gradient does the check
+live, what does turning the grade up buy, and what is the named remainder at grade zero.
+F1/F2/F5 have the same shape under that lens; F3/F4 each have a thesis-native answer the
+plain list misses. None of the lists below is exhaustive — the "also possible" lines name
+what was considered and not recommended.
+
+**F1 integer arithmetic** (today: overflow corrupts the tag — not any semantics).
+(a) trap always, both tiers — one `sadd.with.overflow`+branch per tagged op, measured +21% tagged / +51% unboxed (08-measurements.md §Q1 — the original "0–~15%" estimate was wrong) on the
+1.28× int loop, bench-measured; (b) documented i63 wrap (mask, keep the tag) — cheapest,
+violates tracked-slack, defensible only as a `wrapping_*` family; (c) trap default +
+`wrapping_*` — the Rust/Swift floor; (d) the gradient version of (c): trap at grade zero, a
+discharged refinement on the operands ELIDES the check (ADR-0125 proof-as-facet), unproven
+arithmetic carries Defect>0 (ADR-0074); (e) promote-to-bignum on overflow — dynamic-pole
+spirit, but needs v4dh.1 on BOTH tiers or it breaks the ADR-0152 parity floor. Also
+possible, not recommended: checked-in-debug-only (a semantics-changing build mode = a cliff);
+untagged i64 on typed paths (a value-model change). LEAN: (d) built as (c) first. `/0` traps
+named both tiers regardless.
+
+**F2 partial-op law** (today: get/s[i]/dict-miss/tuple .N/read_file/non-exhaustive scalar
+match answer sentinels). (a) named death everywhere + `_opt` twins (machinery exists for
+Array[f32]); (b) Option everywhere — honest, heavy, duplicates the row; (c) sentinels as
+law — the status quo made explicit, fails the floor rule; (d) death by default, refinement
+elides — ADR-0075 already does this for Array[T,N]; F2 = extend to List/Str/Dict; (e)
+partial ops PERFORM a ghost Fail-class effect — `unwrap` outside `try` already works this way
+(OptFail, msvc.15); death = unhandled at main, a handler can catch locally, evidence-passing
+(ADR-0133) compiles it away unhandled. Also possible: clamping/total ops (the sentinel
+posture renamed). LEAN: (e) semantics + (d) optimization + `_opt` twins (ADR-0149 d.3).
+RISK to probe before signing: annotation spread — does `performs` creep into every signature
+that calls `get`? Ghost effects were designed to prevent this; verify.
+
+**F3 return + `?`** (two questions). `?`: Artex mostly doesn't need it — the row IS the
+propagation, `performs` is the annotation. (a) Rust sugar over Option/Result only; (b) `?` =
+the lift from value-level Option into the row (what unwrap-inside-try already is) — one
+mechanism, two spellings; (c) no `?`, teach the row. LEAN (b). Decide whether the row is the
+taught path and Option the interop shape (ADR-0149 d.3 says both, boundary stated — keep).
+`return`: (a) statement-level jump lowered like `break` (the in-language precedent), allowed
+in fn bodies, refused NAMED inside handler clauses/lambdas where continuation semantics are
+thorny; (b) a control effect handled at the fn boundary — pure, expensive unless optimized;
+(c) none, stay expression-oriented (OCaml). Tension: no-cliffs (a Python programmer's guard
+clause on day one) vs one-mechanism. LEAN (a). Statement-`if` without else has no fork.
+
+**F4 mutation model** (today: builtins mutate through aliases; tour says std returns new).
+(a) value semantics / COW (Swift) — predictable, slow unless uniqueness is proven, which is
+what grades are FOR; (b) reference semantics documented, `var` the gate, + `p.x := v` +
+`S(x: 5, ..p)` (Python/Java) — cheap, honest, aliasing is the user's problem; (c)
+grade-directed: `lin` = unique = in-place unobservable, shared = copy — the ADR-0059 coeffect
+doing semantic work; long pole (lane 07: lin ignored on let/fields/returns today); (d)
+mutation as an effect — a `Mut` row label, `var` cells as State handlers; complementary to
+(c) (effect = THAT it mutates, grade = WHO can see). Also possible: document each builtin and
+leave the model implicit (status quo + docs). LEAN: (b) now as the written law, (c) named as
+where the gradient leads. Not (a): it commits to copying by default exactly where the
+differentiator is proving copies unnecessary.
+
+**F5 shipped-binary memory default** (today: `ax build` never frees). ADR-0153: Alloc is one
+row with THREE handlers (GC-ambient / regions / proved-manual); never-free is the ABSENCE of
+a handler, no doctrine row. (a) flip to GC-linked (the ambient handler IS the default per
+doctrine; 4× wall on binary-trees today, less elsewhere, jzbq keeps cutting it); (b) keep
+never-free, print the mode — floor still SIGSEGV; (c) make never-free a real row: process-
+as-one-region, spelled `ax build --region=process` — legitimizes gc0 as a CHOICE for
+short-lived tools; (d) row-decided: link no collector when the Alloc row is fully discharged
+by regions/proved-manual — the collector is what you pay for unpaid memory obligations. LEAN
+(a) now, (c) the named opt-out, (d) the destination. The ledger already says the Artex speed
+story is regions (fastest AND smallest), not gc0.
+
+**The join.** F1(d), F2(d)/(e), F5(d) are one sentence three times: check at grade zero, name
+the remainder, let proof or a handler remove the check. Signed once, Wave A becomes a single
+doctrine slice. F3/F4: the conventional answer now, the thesis answer named as follow-on —
+the alternative is teaching effects before a guard clause. UNMEASURED before any signing:
+(i) ghost-effect cost on hot `get` after evidence-passing; (ii) the overflow check's cost on
+the int loop. Half a day each; they belong in the design session.
+
+## 4c. Owner decisions on the forks (walkthrough 2026-09-09)
+
+- **F1 — (d) SIGNED as the posture, built as (c) first** (trap at grade zero + `wrapping_*`
+  family now; proof-elision of the check as the follow-on rung). **Owner question: can (e)
+  bignum-promotion live at the DYNAMIC end of the gradient?** Answer recorded: yes, as a
+  grade, not a tier. The tiers must agree (ADR-0152), so the interpreter may not promote
+  where native traps. But the *type* can: an untyped/`Dyn` integer at the dynamic pole is
+  unbounded (promotes to bignum, never wrong, slower — the Lisp/Python posture, both tiers
+  once v4dh.1 lands on both), a typed `i64` is a fixnum that traps named, and a *refined*
+  `i64` is a fixnum whose check is elided by proof. That is the gradient in one row:
+  Dyn-int → i64 → refined i64 = never-wrong → loud → proven-and-fastest, one source, no
+  rewrite. Prerequisite: bignum on both tiers (v4dh.1); until then Dyn-int traps like i64.
+  The `i64` name for a 63-bit fixnum is itself a smell the reference manual must state.
+- **F2 — the lean SIGNED: (e) partial ops perform a ghost Fail-class effect (death =
+  unhandled at main), (d) refinement elides the check, `_opt` twins as the value-level
+  idiom.** Owner asks for an EXPLORATION of totality-by-clamping and how it might fit —
+  lane dispatched; the hypothesis to test is that clamping is one *handler* of the
+  partial-op effect (and saturating arithmetic the F1 analogue), not a competing law.
+- **F3 `?` — (b) SIGNED:** `?` is the lift from value-level Option/Result into the row (what
+  `unwrap`-inside-`try` already is). **The row is the taught path; Option/Result is the
+  interop shape.** This refines ADR-0149 decision 3's "both, boundary stated".
+- **F3 `return` — OPEN, owner torn between (a) jump and (b) control effect;** asks for a
+  deeper research/design exploration on broader implications and the language's flavor —
+  lane dispatched.
+- **F4 — (b) now SIGNED** (reference semantics as the written law, `var` the gate, `p.x :=
+  v` + functional update). **Destination: work up to BOTH (c) grade-directed uniqueness AND
+  (d) mutation-as-effect** — owner wants more thought here. Sketch for later: they are
+  orthogonal facets of the one binder — (d) the effect row records THAT a binding mutates
+  (so a handler can observe, log, mock, or forbid it; `var` cells are State handlers), (c)
+  the usage grade records WHO ELSE can see the cell (so `lin` licenses in-place without a
+  copy). A `var` at grade zero performs `Mut` ambiently and copies-on-share; turn the grade
+  up and the copy disappears; handle the effect and the mutation becomes observable. Not
+  yet a design — a direction.
+- **F5 — SIGNED as leaned:** (a) GC-linked AOT default now, (c) never-free spelled as an
+  explicit process-region choice, (d) row-decided linking as the destination.
+- **Measurements dispatched (owner-directed, Opus lane):** (i) ghost-effect cost on hot
+  `get` after evidence-passing; (ii) the overflow check's cost on the int loop. The ADR for
+  the shared doctrine sentence (F1/F2/F5) is written after these land, this session.
