@@ -1,0 +1,96 @@
+# Bindings
+
+Three forms introduce or change a name: `let`, `var`, and `:=`.
+
+## `let`: single assignment
+
+`let name = expr` binds a name for the rest of the enclosing block. A `let` binding never
+changes. Annotate with `let name: T = expr` (see [types](types.md) for what is enforced).
+
+A later `let` of the same name **shadows** the earlier one; it creates a new binding, it
+does not modify the old.
+
+## `var` and `:=`: rebindable locals
+
+`var name := expr` declares a local that may be rebound; `name := expr` rebinds it. The two
+marks mean one thing each: `=` defines, `:=` updates. `:=` is a statement, not an
+expression, and it only works on a name introduced with `var`.
+
+- `var x = 1` is an error: `var` declares with `:=` (`AX0018`).
+- `let x = 1` followed by `x := 2` is an error: a `let` is single-assignment forever.
+- A lambda may not capture a `var` (`AX0021`); copy it into a `let` first.
+- You cannot assign to a field (`p.x := 5` is an error) or an index. Build a new value, or
+  use `set(xs, i, v)` on a list.
+
+## Blocks
+
+A block `{ ... }` is an expression: its value is its last expression. A `let` inside a
+block is visible only inside it.
+
+```artex
+fn main() -> i64 {
+    let x = 10              // single assignment
+    let y = x * 2
+    var total := 0          // a rebindable local
+    total := total + x
+    total := total + y
+    print(total)
+    // shadowing: a new `let` of the same name hides the old one
+    let x = x + 1
+    print(x)
+    // a block is an expression; its last expression is its value
+    let z = {
+        let a = 3
+        a * a
+    }
+    print(z)
+    0
+}
+```
+
+*Snippet: `snippets/bindings_1.ax`*
+
+Output:
+
+```
+30
+11
+9
+```
+
+```artex
+// Expected to FAIL `ax check`: a `let` binding cannot be rebound with `:=`.
+fn main() -> i64 {
+    let x = 1
+    x := 2
+    print(x)
+    0
+}
+```
+
+*Snippet: `snippets/bindings_2_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0018]: cannot rebind `x`: it was bound with `let` (single-assignment forever) — declare it `var x := ...` to make it rebindable
+ --> docs/reference/snippets/bindings_2_err.ax:4:5
+  |
+4 |     x := 2
+  |     ^
+```
+
+## Tuples
+
+A tuple destructures in a `let`: `let (a, b) = pair`. Struct and enum values are taken
+apart with field access or `match`; there is no `let Point(a, b) = p` form. See
+[data](data.md).
+
+## Not yet available
+
+- Destructuring `let` for structs and enums.
+- Assignment to fields and indices with `:=`.
+- A constant keyword: a named constant is a function with no parameters
+  (`fn limit() -> i64 { 100 }`).
+
+*Design notes: ADR-0116 (rebindable locals and loops).*

@@ -1,0 +1,508 @@
+# Pitfalls
+
+Sharp edges that remain. Every item below was reproduced by running the snippet shown, with the
+compiler as of **2026-12-12**. Several older sharp edges were fixed that day; they are listed
+at the end so that a reader of older material is not confused.
+
+## 1. `i64` is a 63-bit integer
+
+The type is named `i64`, but one bit of every integer is a tag, so the range is
+-2^62 .. 2^62-1 (-4611686018427387904 .. 4611686018427387903). A larger literal is a compile
+error, and arithmetic that leaves the range dies at run time (see [types](types.md)). Values
+that need the full 64 bits, such as hashes, cannot be held in an `i64`; use
+`wrapping_add`/`wrapping_mul` for modular arithmetic or `f64` for large magnitudes.
+
+```artex
+// Expected to FAIL `ax check`: i64 is a 63-bit fixnum, so 2^62 is not a literal.
+fn main() -> i64 {
+    let big = 4611686018427387904
+    print(big)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_1_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0030]: integer literal `4611686018427387904` exceeds the fixnum ceiling 4611686018427387903 (2^62-1: ints are tagged 63-bit fixnums)
+ --> docs/reference/snippets/pitfalls_1_err.ax:3:15
+  |
+3 |     let big = 4611686018427387904
+  |               ^
+```
+
+## 2. Strings are bytes
+
+`len`, indexing and slicing count bytes, so non-ASCII text behaves surprisingly.
+
+```artex
+// Strings are byte sequences: len, indexing and slicing count bytes.
+fn main() -> i64 {
+    let s = "héllo"
+    print(len(s))            // 6, not 5: é is two bytes
+    print(s[0:1])
+    print(s[1:2])            // half of é: not valid UTF-8
+    print(ord(s[1]))
+    print(len("日本"))
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_2.ax`*
+
+Output (the third line is a lone byte, shown here as a replacement mark):
+
+```
+6
+h
+�
+195
+6
+```
+
+## 3. `push`, `insert` and `set` mutate, and names alias
+
+`let b = push(a, 3)` does not make a copy: `a` and `b` are the same list. The same goes for a
+second name bound to a dict. Make a copy with `std::list::append(xs, [])` or `dict_copy`.
+
+```artex
+// push, insert and set mutate in place; bindings alias, they do not copy.
+use std::list::{append}
+
+fn main() -> i64 {
+    let a = [1, 2]
+    let b = push(a, 3)       // b IS a
+    print(a)
+    let c = a
+    push(c, 4)
+    print(a)
+    let d = dict()
+    insert(d, "k", 1)
+    let e = d
+    insert(e, "j", 2)
+    print(keys(d))
+    // to copy, use a copying function
+    let f = append(a, [])
+    push(f, 99)
+    print(a)
+    print(f)
+    let g = dict_copy(d)
+    insert(g, "z", 0)
+    print(keys(d))
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_3.ax`*
+
+Output:
+
+```
+[1, 2, 3]
+[1, 2, 3, 4]
+[j, k]
+[1, 2, 3, 4]
+[1, 2, 3, 4, 99]
+[j, k]
+```
+
+## 4. Native programs do not free memory unless built with `AX_GC=1`
+
+A natively compiled program never frees heap memory by default. This loop builds 300,000
+short-lived lists:
+
+```artex
+// Builds 300,000 short-lived lists. Without the collector none are freed.
+fn main() -> i64 {
+    var i := 0
+    var keep := 0
+    while i < 300000 {
+        let tmp = [i, i + 1, i + 2]
+        keep := keep + get(tmp, 1)
+        i := i + 1
+    }
+    print(keep)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_4.ax`*
+
+Built plain, it reached 30 MB of resident memory (`/usr/bin/time -f %M`); built with
+`AX_GC=1 scripts/ax build`, 10.6 MB, on the machine this page was written on. A long-running
+or allocation-heavy program should be built with `AX_GC=1`, or should use `region`
+([stdlib](stdlib.md)) for scratch work. The interpreter tier collects by default.
+
+## 5. A `Dyn` value passed to an `i64` parameter is not checked
+
+`Dyn` converts to any type without a check. Passing a string where an integer is expected is
+accepted when the string is hidden behind `Dyn`, and the callee computes on the raw value:
+
+```artex
+// A Dyn value passed to an i64 parameter is not checked at the boundary.
+fn double(n: i64) -> i64 {
+    n * 2
+}
+
+fn main() -> i64 {
+    let anything: Dyn = 21
+    print(double(anything))
+    let text: Dyn = "text"
+    print(double(text))
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_5.ax`*
+
+Output:
+
+```
+42
+100811777523856
+```
+
+The second number is meaningless and varies from run to run. See [types](types.md) for what is
+enforced.
+
+## 6. A Bool is a number
+
+`true` prints as `1`, `false` as `0`, and a Bool can be used in arithmetic. An annotation
+`Bool` accepts any integer. An integer is never `==` a float, although arithmetic and ordering
+mix them.
+
+```artex
+// A Bool prints as 1 or 0, is accepted as a number, and an int never equals a float.
+fn main() -> i64 {
+    print(1 < 2)
+    print(true)
+    print("flag=${2 > 3}")
+    print(true + 3)
+    let b: Bool = 5
+    print(b)
+    print(2 == 2.0)
+    print(itof(2) == 2.0)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_6.ax`*
+
+Output:
+
+```
+1
+1
+flag=0
+4
+5
+0
+1
+```
+
+## 7. `ax check` passes programs that fail when run
+
+An operation performed with no handler anywhere is not reported by `ax check`, and neither is
+an unknown handler name in `with`. `ax run` of the first stops with a named error:
+
+```artex
+// `ax run` of a program whose `main` performs an op nobody handles: `ax check` says ok,
+// the run stops with a named error.
+effect Ask {
+    ask() -> i64
+}
+
+fn needs() -> i64 performs ask {
+    ask() + 1
+}
+
+fn main() -> i64 {
+    print(needs())
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_7_die.ax`*
+
+`ax check` output: `ok`. `ax run` output:
+
+```
+error: `main` reaches an effect op with no enclosing handler — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0.
+```
+
+The second case is quieter still: the unknown handler name is simply ignored.
+
+```artex
+// `ax check` does not look up the handler name in `with`: an unknown handler is accepted
+// and the body just runs.
+fn main() -> i64 {
+    let r = with NoSuchHandler { 1 }
+    print(r)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_14.ax`*
+
+Output:
+
+```
+1
+```
+
+Ordering a compound value is also only caught when the program runs:
+
+```artex
+// `ax check` accepts ordering on compound values; the run dies named.
+fn main() -> i64 {
+    print(1 < 2)
+    print([1] < [2])
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_13_die.ax`*
+
+`ax check` output: `ok`. `ax run` output:
+
+```
+1
+error: `<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a future session (ADR-0151)
+ --> docs/reference/snippets/pitfalls_13_die.ax:4:12
+  |
+4 |     print([1] < [2])
+  |            ^
+```
+
+## 8. A name that matches a builtin is shadowed on the interpreter tier
+
+The effect operation `log` collides with the math builtin `log`. When the program needs the
+interpreter (here, because of the `try`), the call goes to the builtin and answers `-inf`:
+
+```artex
+// A program that handles an op with `try` runs on the interpreter tier, where an
+// operation named like a builtin (`log` is the math function) is shadowed.
+effect Log {
+    log(msg: Str) -> i64
+}
+
+effect Fail {
+    raise(code: i64) -> Never
+}
+
+handler Printer for Log {
+    log(msg) => {
+        print("log: ${msg}")
+        resume(5)
+    }
+}
+
+fn work() -> i64 performs log {
+    let r = log("start")
+    print("r=${r}")
+    r
+}
+
+fn main() -> i64 {
+    let b = with Printer { try { work() } handle Fail(c) => 0 }
+    print(b)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_8.ax`*
+
+Output:
+
+```
+note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
+r=-inf
+-inf
+```
+
+Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
+
+## 9. A native compile failure for one effect shape
+
+A lambda that calls a performing function, passed to a row-polymorphic function inside `try`,
+passes `ax check` and then misbehaves at run time. This is a bug, not a rule. Before
+2026-12-12 it stopped with `error: clang failed`; it now stops with a message about a missing
+dictionary key that has nothing to do with the program:
+
+```artex
+// KNOWN BUG: `ax check` passes, and `ax run` stops with an unrelated-looking dict error.
+// A lambda that calls a performing function, passed to a row-polymorphic function, under `try`.
+effect Fail {
+    raise(code: i64) -> Never
+}
+
+fn safe_div(a: i64, b: i64) -> i64 performs raise {
+    if b == 0 { raise(1) } else { a / b }
+}
+
+fn twice[E](f: () -> i64 performs E) -> i64 performs E {
+    f() + f()
+}
+
+fn main() -> i64 {
+    let r = try { twice(fn() => safe_div(8, 2)) } handle Fail(c) => 999
+    print(r)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_9_bug.ax`*
+
+`ax check` output: `ok`. `ax run` output:
+
+```
+error: key "$ab" is not in the dict - has(d, k) / get_or(d, k, default) are the total forms (ADR-0154 F2)
+```
+
+Workaround: perform the operation directly in the lambda (`fn() => raise(8)`, as in the
+[effects](effects.md) example) or restructure so the lambda does not call a performing
+function.
+
+## 10. `argv(i)` out of range answers `""`
+
+Reading past the last command-line argument is not an error:
+
+```artex
+// argv(i) past the last argument answers "" rather than failing.
+fn main() -> i64 {
+    print(len(argv(0)) > 0)
+    print(len(argv(7)))
+    print(argv(7) == "")
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_10.ax`*
+
+Output:
+
+```
+1
+0
+1
+```
+
+Test `len(argv(i)) > 0` before using the result.
+
+## 11. On the interpreter tier, code before an operation runs again, and everything is slow
+
+A program whose effect shape the native compiler cannot handle runs on the interpreter after a
+`note: effect shape not AOT-native yet` line. Two things follow. Where a handler clause does
+not resume in tail position (here `resume(1)` is followed by `+ 100`), the interpreter re-runs
+the body from its start to rebuild the continuation, so side effects before the operation
+happen twice: `start` prints twice below. And the same source is much slower than native code.
+
+```artex
+// A non-tail-resumed operation on the interpreter tier re-runs the code before it:
+// "start" prints twice. The same program is also far slower than native code.
+effect Ask {
+    ask() -> i64
+}
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn body() -> i64 performs ask {
+    print("start")
+    let a = ask()
+    fib(24) + a
+}
+
+handler H for Ask {
+    ask() => {
+        let r = resume(1)
+        r + 100
+    }
+}
+
+fn main() -> i64 {
+    let r = with H { body() }
+    print(r)
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_11.ax`*
+
+Output:
+
+```
+note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
+start
+start
+46469
+```
+
+Computing `fib(24)` inside this program took 3.4 seconds for the whole `ax run`; the plain
+native program below, which includes compiling, took 0.19 seconds. If a program feels slow,
+look for the note line.
+
+```artex
+// The same fib(24), compiled natively with no effect handler involved.
+fn fib(n: i64) -> i64 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+fn main() -> i64 {
+    print(fib(24))
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_12.ax`*
+
+Output:
+
+```
+46368
+```
+
+## 12. Smaller things
+
+- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` and exponent
+  floats `1.5e3` do not exist.
+- There is no `return`, no struct update (`P(..p, x: 3)`), no field assignment (`p.x := 5`),
+  and `match` cannot take a struct apart (see [control](control.md), [data](data.md)).
+- `ax run` and `ax build` leave `.ll` files and an executable next to your source.
+- Dicts print as `{N keys}`, not their contents; use `keys`, `get` and `std::dict::to_list`.
+- `use mod` with no selector keeps the unit in the flat dialect, where private names are
+  visible ([modules](modules.md)).
+- A mismatched function type, or a lambda of the wrong arity, is reported inside a generated
+  copy of the callee, with a mangled name and the position of the call in the callee
+  ([types](types.md)).
+
+## Changed on 2026-12-12
+
+Older material (earlier drafts of this reference, the style guide, issue discussions) may
+describe these as sharp edges. They no longer are:
+
+- **Out-of-range reads answered `0`.** `get(xs, 10)`, `xs[7]`, a string index past the end, a
+  missing dict key, `read_file` on a missing file, `10 / 0`, `10 % 0` and an integer `match`
+  with no matching arm all now stop the program with a named, positioned message on both
+  tiers. Total forms: `get_or`, `std::list::get_opt`, `has`, `std::io::read_file_opt`,
+  `path_exists`. Slicing (`s[a:b]`) still clamps.
+- **Integers wrapped silently at 2^62.** Overflow now dies named; `wrapping_add`,
+  `wrapping_sub` and `wrapping_mul` wrap on purpose. The most negative value prints correctly.
+- **`List[i64]` did not check element types.** `let xs: List[i64] = ["a"]`, `Dict[K, V]`
+  mismatches, function-type and lambda-arity mismatches, out-of-range narrow-int literals
+  and wrong builtin arity are check errors.
+- **Arithmetic on unannotated or `Dyn` values differed between native and interpreter.**
+  `plus(2.5, 1.0)` printed a meaningless integer natively; both tiers now agree and answer
+  `3.5` ([types](types.md)).
+- **`ax verify` exited `0` on a refuted obligation, printed nothing for an unprovable result
+  refinement, and ignored a refinement mentioning `len(..)`.** Every obligation now has a
+  PROVED, REFUTED or UNDECIDED line and a refuted one exits `1` ([verification](verification.md)).
+- **Garbage in a `where` was accepted.** It is now a check error.
+- **A `lin`, `aff` or `gr[n]` value could escape counting** by being passed to an ungraded
+  parameter, stored in a list or tuple, rebound by a pattern, passed to a local lambda, or
+  used in a body that can reach a multi-shot operation. Each is now a check error
+  ([grades](grades.md)).
+
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149.*

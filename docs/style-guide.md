@@ -50,7 +50,7 @@ the resolver defers to it). The names below are canonical; do not introduce syno
 | char ↔ code point | `ord` / `chr` | |
 | int ↔ string | `int_to_str` / `str_to_int` | the `X_to_Y` pattern — see Conversions |
 | empty list / append / index | `list()` / `push` / `get` | `push` returns the list |
-| empty dict / insert / lookup / test / keys / copy | `dict()` / `insert` / `get` / `has` / `keys` / `dict_copy` | `get` is the one lookup name for lists *and* dicts |
+| empty dict / insert / lookup / test / keys / copy | `dict()` / `insert` / `get` / `has` / `keys` / `dict_copy` | `get` is the one lookup name for lists *and* dicts; dict keys must be `Str` — any other key kind dies named at run time (ADR-0152) |
 | total lookup | `get_or(c, k, default)` | `get`/`xs[i]`/`s[i]`/dict lookup **die named** on a miss (ADR-0154 F2); `get_or` answers `default` instead; `std::list::get_opt` is the `Option` form |
 | string equality | `==` | `streq` (returns `i64`) exists only for `Dyn`-fetched strings, where `==` compares handles — **avoid** in typed code |
 | I/O | `print`, `read_file`, `write_file`, `getenv`, `system` | `read_file` dies named on a missing file (ADR-0154 F2); `std::io::read_file_opt` / `path_exists` are the total forms |
@@ -91,7 +91,7 @@ ADR-0014); legacy `i64` 0/1 predicates are pre-0014 residue, don't write new one
 fields recursively equal (lists element-wise, dicts order-insensitive, enums/structs by name +
 arity + fields; `Str` by content, `f64` by IEEE so `[NaN] == [NaN]` is *false*). It is one
 semantics on both tiers; a cyclic value's `==` dies named (the depth cap), and `<`/`>` on a
-compound is refused (ordering is a future `Ord` session).
+compound passes `ax check` and dies named when run (ordering is a future `Ord` session).
 
 A type **overloads** equality by declaring an `eq` instance — `structure Eqm { eq(a, b) }` then
 `instance Eqm[V] { eq(a, b) = ... }` (spell the op `eq` *inside* the instance; a bare top-level
@@ -217,8 +217,9 @@ As observed across the corpus:
   sit on one line (`pub fn f_gen() -> i64 { 31 }`).
 - One declaration per line; enum variants one per line with trailing commas when multi-line.
 - Signatures read: params `->` return type, then `performs` row, then `where` refinement
-  (ADR-0014/0110). `performs` is the only row spelling on signatures; `<...>` is legal only in
-  a row alias (`type Parse = <peek, fail, choice>`).
+  (ADR-0014/0110). `performs` is the only row spelling on signatures. Row aliases
+  (`type Parse = <peek, fail, choice>`) are planned, not yet available: the form does not parse today.
 - `~100`-col lines; comment rules (`// ─── section ───`) are fine for long files.
-- **Avoid** imitating `eval.ax`'s dense `else { if ... } }`-chain style — it exists because
-  `match` has no string patterns yet; it is a workaround, not a pattern to copy.
+- **Avoid** imitating `eval.ax`'s dense `else { if ... } }`-chain style — it predates string
+  patterns in `match` (which now work: `match s { "a" => 1, _ => 0 }`); it is a workaround, not a
+  pattern to copy.

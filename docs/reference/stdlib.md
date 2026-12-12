@@ -1,0 +1,579 @@
+# Standard library
+
+The standard library is ordinary Artex source shipped in `lib/std/`. `use std::list` finds it
+unless your unit root has its own `std/` directory (which then wins). Signatures are
+**subject-first** (`map(xs, f)`), which is what makes the pipe `->` read well. Parameters
+typed `Dyn` accept any list, dict or value; the `[E]` parameter on higher-order functions
+makes them row-polymorphic (a raising callback is handled by the caller, see
+[effects](effects.md)). `ax doc lib/std/list.ax` prints each function's doc comment.
+
+Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
+`contains`, `from_list`, `to_list`). Import the one you mean by selector, or qualify it.
+
+## Builtins (no `use` needed)
+
+| Function | Meaning |
+|---|---|
+| `print(v)` | render any value and write it with a newline (Bools show as `1`/`0`) |
+| `eprint(v)` | like `print`, to standard error |
+| `len(x)` | length of a `Str` (bytes) or list |
+| `get(x, i)` | list element or dict value; an index out of range or a missing key **dies** with a named error |
+| `get_or(x, i, default)` | the total form of `get`: the element or value, or `default` when absent |
+| `push(xs, v)` | append in place, return the same list |
+| `set(xs, i, v)` | replace an element in place |
+| `list()` / `dict()` | empty list / empty dict |
+| `insert(d, k, v)` | set a key in place (key must be a `Str`), returns `d` |
+| `has(d, k)` / `keys(d)` / `dict_copy(d)` | membership / sorted key list / shallow copy |
+| `concat(a, b)`, `a + b` | join two `Str` |
+| `char_at(s, i)`, `substr(s, start, len)`, `s[i]`, `s[a:b]` | byte-wise string access |
+| `ord(s)` / `chr(n)` | one-byte string to byte value / back |
+| `int_to_str(n)` / `str_to_int(s)` | decimal text; `str_to_int("junk")` is `0` (use `std::str::parse_int` to tell junk from zero) |
+| `to_str(v)` | the rendering used by `print` |
+| `itof(n)` / `ftoi(x)` | integer to float / float to integer (truncating) |
+| `abs min max clamp` | numeric, type-preserving (`abs` of the most negative `i64` dies as an overflow) |
+| `wrapping_add(a, b)`, `wrapping_sub(a, b)`, `wrapping_mul(a, b)` | integer arithmetic that wraps over the 63-bit range on purpose; plain `+ - *` die on overflow ([types](types.md)) |
+| `sqrt cbrt exp log log2 log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh floor ceil round trunc hypot` | math, returning floats |
+| `read_file(path)` / `write_file(path, text)` | whole-file I/O; `read_file` of a missing or unreadable path **dies** named (the total forms `read_file_opt` and `path_exists` are in `std::io`) |
+| `read_line()` | a line of standard input; `""` for both end of input and a blank line (use `std::io`) |
+| `getenv(name)` / `argv(i)` / `system(cmd)` | environment, arguments (`argv(0)` is the program; an `i` past the last argument answers `""`), shell command (returns its status) |
+| `panic(msg)` / `assert(cond)` / `exit(n)` | stop with exit code 101 / 101 / `n` |
+
+## `std::list`
+
+Lists are array-backed; `get` is O(1) and `push` is amortised O(1). Every function that
+returns a list returns a **new** one (the inputs are not mutated).
+
+| Function | Meaning |
+|---|---|
+| `map(xs, f)` | `f` applied to each element |
+| `filter(xs, f)` | elements for which `f` holds |
+| `fold(xs, init, f)` | left fold: `f(f(init, x0), x1) ...` |
+| `fold_until(xs, init, f)` | fold that can stop early (pair protocol; see the source) |
+| `each(xs, f)` | call `f` for its effects, returns `xs` |
+| `find(xs, f)` | `[found, value]` pair (`[false, 0]` if none) |
+| `find_opt(xs, f) -> Option` | first match as `Some(x)` or `None` |
+| `find_index(xs, f) -> i64` | index of the first match, or `-1` |
+| `any(xs, f)` / `all(xs, f)` | does any / do all elements satisfy `f` |
+| `contains(xs, x)` | membership by `==` |
+| `reverse(xs)` | reversed copy |
+| `append(xs, ys)` | `xs` then `ys`, as a new list (also the way to copy a list) |
+| `flatten(xss)` / `flat_map(xs, f)` | remove one nesting level / map then flatten |
+| `take(xs, n)` / `drop(xs, n)` | first `n` / all but the first `n` |
+| `zip(xs, ys)` | list of `[x, y]` pairs, truncated to the shorter |
+| `sort(xs)` | ascending, stable, O(n^2) |
+| `sort_by(xs, cmp)` | sort with `cmp(a, b)` returning negative, zero or positive |
+| `max_by(xs, cmp)` / `min_by(xs, cmp)` | extreme element as an `Option` |
+| `join(xs, sep) -> Str` | text join of printable elements |
+| `index_map(xs, f)` | like `map` but `f(i, x)` |
+| `range_list(a, b)` | `[a, a+1, ..., b-1]` |
+| `enumerate(xs)` | list of `(index, element)` tuples |
+| `get_opt(xs, i) -> Option` | `Some(x)` or `None` for an index out of range; the total twin of `get` |
+
+## `std::dict`
+
+The runtime dict is an insertion-ordered hash map: `insert`, `has` and lookup are O(1)
+expected; `keys(d)` returns keys **sorted**. Keys must be `Str`.
+
+| Function | Meaning |
+|---|---|
+| `from_list(pairs)` | build from `[k, v]` pairs (later pairs win) |
+| `get_or(d, k, default)` | value or `default` when absent |
+| `has_key(d, k)` | named spelling of `has` |
+| `delete(d, k)` | a **new** dict without `k` |
+| `update(d, k, f)` | replace an existing value by `f(value)`; absent key is a no-op |
+| `values(d)` | values in `keys(d)` order |
+| `to_list(d)` | `[k, v]` pairs in key order |
+| `fold(d, init, f)` | `f(acc, k, v)` over entries in key order |
+
+## `std::str`
+
+Strings are immutable; every function returns a new `Str`. Indices and lengths count bytes
+and case mapping is ASCII only.
+
+| Function | Meaning |
+|---|---|
+| `split(s, sep)` / `join(xs, sep)` | split into a list / join a list |
+| `contains(s, sub)`, `starts_with`, `ends_with` | substring tests |
+| `index_of(s, sub)` / `find(s, sub)` | first byte index or `-1` |
+| `find_opt(s, sub) -> Option` | first byte index as `Some(i)` or `None` |
+| `rfind(s, sub)` / `count(s, sub)` | last index / number of occurrences |
+| `parse_int(s) -> Option` | `Some(n)`, or `None` on anything that is not a decimal integer |
+| `trim`, `trim_start`, `trim_end` | strip ASCII whitespace |
+| `to_upper(s)` / `to_lower(s)` | ASCII case mapping |
+| `replace(s, from, to)` | replace every occurrence |
+| `repeat(s, n)` | `s` repeated `n` times |
+| `pad_start(s, n, p)` / `pad_end(s, n, p)` | pad to length `n` with `p` |
+| `lines(s)` / `split_whitespace(s)` | list of lines / of words |
+| `chars(s)` / `bytes(s)` / `byte_at(s, i)` | one-byte strings / byte values / one byte |
+| `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`, `is_lower` | nonempty and every byte in the class |
+| `reverse(s)` | bytes reversed |
+| `slice(s, a, b)` | clamped slice, what `s[a:b]` means |
+
+## `std::option`
+
+`Option[T]` is `Some(T)` or `None`; `Result[T, E]` is `Ok(T)` or `Err(E)`. Both are ordinary
+enums in this module, so import the constructors you use. The functions work on both.
+
+| Function | Meaning |
+|---|---|
+| `is_some`, `is_none`, `is_ok`, `is_err` | tests |
+| `unwrap(o)` | the value; on `None`/`Err` it performs the `opt_fail` operation (handle with `try ... handle OptFail(code)`, otherwise the program stops with a named error) |
+| `unwrap_or(o, d)` | the value or `d`; never fails |
+| `map(o, f)` / `and_then(o, f)` | transform the value / chain a step that returns an Option or Result |
+| `map_err(r, f)` | transform the `Err` side |
+| `ok(r)` / `err(r)` | `Result` to `Option` of the success / error side |
+
+The effect row is the error channel for failures nobody should have to thread through every
+return; `Option`/`Result` is for an absent or failed case that the caller handles right where it
+happens.
+
+```artex
+use std::list::{map, filter, fold, reverse, take, drop, zip, any, all, contains, range_list, sort, flatten, enumerate, find_opt, join}
+use std::option::{unwrap_or}
+
+fn main() -> i64 {
+    let xs = range_list(1, 6)
+    print(xs)
+    print(map(xs, fn(x) => x * 10))
+    print(filter(xs, fn(x) => x > 2))
+    print(fold(xs, 0, fn(acc, x) => acc + x))
+    print(reverse(xs))
+    print(take(xs, 2))
+    print(drop(xs, 3))
+    print(zip(xs, ["a", "b"]))
+    print(any(xs, fn(x) => x > 4))
+    print(all(xs, fn(x) => x > 4))
+    print(contains(xs, 3))
+    print(sort([3, 1, 2]))
+    print(flatten([[1], [2, 3]]))
+    print(enumerate(["a", "b"]))
+    print(unwrap_or(find_opt(xs, fn(x) => x > 3), -1))
+    print(join(["a", "b", "c"], "-"))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_1.ax`*
+
+Output:
+
+```
+[1, 2, 3, 4, 5]
+[10, 20, 30, 40, 50]
+[3, 4, 5]
+15
+[5, 4, 3, 2, 1]
+[1, 2]
+[4, 5]
+[[1, a], [2, b]]
+1
+0
+1
+[1, 2, 3]
+[1, 2, 3]
+[(0, a), (1, b)]
+4
+a-b-c
+```
+
+```artex
+use std::str::{split, join, trim, to_upper, replace, starts_with, find, find_opt, parse_int, pad_start, lines, chars, repeat}
+use std::option::{unwrap_or}
+
+fn main() -> i64 {
+    print(split("a,b,c", ","))
+    print(trim("  hi  "))
+    print(to_upper("artex"))
+    print(replace("a-b-c", "-", "+"))
+    print(starts_with("artex", "ar"))
+    print(find("artex", "tex"))
+    print(unwrap_or(find_opt("artex", "zz"), -1))
+    print(unwrap_or(parse_int("42"), 0))
+    print(unwrap_or(parse_int("4x2"), 0))
+    print(pad_start("7", 3, "0"))
+    print(lines("one\ntwo"))
+    print(chars("abc"))
+    print(repeat("ab", 3))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_2.ax`*
+
+Output:
+
+```
+[a, b, c]
+hi
+ARTEX
+a+b+c
+1
+2
+-1
+42
+0
+007
+[one, two]
+[a, b, c]
+ababab
+```
+
+```artex
+use std::option::{Some, None, Ok, Err, is_some, unwrap, unwrap_or, map, and_then, ok}
+use std::str::{parse_int}
+
+fn half(n: i64) -> Dyn {
+    if n % 2 == 0 { Ok(n / 2) } else { Err("odd") }
+}
+
+fn main() -> i64 {
+    print(unwrap_or(parse_int("21"), 0) * 2)
+    print(is_some(parse_int("nope")))
+    print(unwrap_or(map(parse_int("20"), fn(x) => x + 1), 0))
+    print(unwrap_or(and_then(parse_int("5"), fn(x) => Some(x * x)), 0))
+    print(half(8))
+    print(half(7))
+    print(unwrap_or(ok(half(7)), -1))
+    match half(6) {
+        Ok(v) => print("half is ${v}"),
+        Err(m) => print("error: ${m}"),
+    }
+    // `unwrap` escalates an absent value into the effect row
+    let r = try { unwrap(None) } handle OptFail(code) => -99
+    print(r)
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_4.ax`*
+
+Output:
+
+```
+42
+0
+21
+25
+Ok(4)
+Err(odd)
+-1
+half is 3
+-99
+```
+
+## `std::set`
+
+A set is a dict with a dummy value, so elements must be `Str`. `add` mutates the set;
+`union`, `intersect`, `difference` and `remove` return fresh sets.
+
+| Function | Meaning |
+|---|---|
+| `empty()` | a new empty set |
+| `add(s, x)` | add `x` in place, returns `s` |
+| `contains(s, x)` | membership |
+| `size(s)` | number of elements |
+| `from_list(xs)` / `to_list(s)` | build from a list / sorted list of elements |
+| `remove(s, x)` | a new set without `x` |
+| `union(a, b)`, `intersect(a, b)`, `difference(a, b)` | new sets |
+| `subset(a, b)` | is every element of `a` in `b` |
+
+```artex
+use std::dict::{from_list, get_or, delete, values, to_list, fold, has_key}
+use std::set::{empty, add, contains, size, union}
+use std::set
+
+fn main() -> i64 {
+    let d = from_list([["a", 1], ["b", 2]])
+    print(get_or(d, "a", 0))
+    print(get_or(d, "z", -1))
+    print(has_key(d, "b"))
+    print(values(d))
+    print(to_list(d))
+    print(fold(d, 0, fn(acc, k, v) => acc + v))
+    let d2 = delete(d, "a")
+    print(keys(d2))
+    print(keys(d))
+    let s = add(add(empty(), "x"), "y")
+    print(contains(s, "x"))
+    print(size(s))
+    print(std::set::to_list(union(s, add(empty(), "z"))))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_3.ax`*
+
+Output:
+
+```
+1
+-1
+1
+[1, 2]
+[[a, 1], [b, 2]]
+3
+[b]
+[a, b]
+1
+2
+[x, y, z]
+```
+
+## `std::sb`: string builder
+
+Repeated `concat` or `+` in a loop copies the whole string every time (O(n squared)). The
+builder appends in place in O(n) total. It is native-tier only (it does not run on the
+interpreter).
+
+| Function | Meaning |
+|---|---|
+| `sb_new(cap)` | a builder with an initial byte capacity hint |
+| `sb_push(b, s)` / `sb_push_i64(b, n)` / `sb_push_char(b, code)` | append text / a decimal integer / one byte; return `b` |
+| `sb_len(b)` | bytes so far |
+| `sb_build(b)` | the finished `Str` (no copy) |
+| `sb_join(xs, sep)` / `str_repeat(s, n)` | O(n) versions of `join` / `repeat` |
+
+## `std::rand`, `std::time`
+
+| Function | Meaning |
+|---|---|
+| `rand::new(seed)` | a deterministic generator (same seed, same stream) |
+| `rand::next(g)` | next draw in `[0, 2147483562)`; advances `g` in place |
+| `rand::range(g, lo, hi)` | uniform integer in `[lo, hi)` |
+| `rand::float01(g)` | float in `[0.0, 1.0)` |
+| `rand::seeded()` | a generator seeded from the clocks (native only) |
+| `time::now_ns()` / `now_ms()` | wall-clock time since the Unix epoch |
+| `time::mono_ns()` / `mono_ms()` | monotonic clock for measuring elapsed time |
+
+```artex
+use std::sb::{sb_new, sb_push, sb_push_i64, sb_len, sb_build}
+use std::rand::{new, next, range}
+use std::time::{mono_ns}
+
+fn main() -> i64 {
+    let b = sb_new(16)
+    sb_push(b, "n = ")
+    sb_push_i64(b, 42)
+    sb_push(b, "!")
+    print(sb_build(b))
+    print(sb_len(b))
+    // a seeded generator is deterministic
+    let g = new(7)
+    let h = new(7)
+    print(next(g) == next(h))
+    let r = range(g, 10, 20)
+    print(r >= 10 && r < 20)
+    let t0 = mono_ns()
+    print(mono_ns() >= t0)
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_5.ax`*
+
+Output:
+
+```
+n = 42!
+7
+1
+1
+1
+```
+
+## `std::json`
+
+`parse_json(s)` returns `Ok(Json)` or `Err(message)`; malformed input never crashes. `Json` is
+`JNull | JBool(i64) | JInt(i64) | JFloat(f64) | JStr(Str) | JArr(list) | JObj(dict)`.
+
+| Function | Meaning |
+|---|---|
+| `parse_json(s) -> Result` | parse exactly one JSON value |
+| `emit_json(j) -> Str` | compact text; object keys are sorted |
+| `j_get(j, key) -> Option` / `j_at(j, i) -> Option` | object field / array element |
+| `j_str_or(j, d)`, `j_int_or(j, d)`, `j_bool_or(j, d)` | typed extraction with a default |
+
+Integers beyond the 63-bit range are refused with a message rather than wrapped.
+
+```artex
+use std::json::{parse_json, emit_json, j_get, j_int_or, j_str_or, JInt, JStr, JArr, JNull}
+use std::option::{Ok, Err, unwrap_or}
+
+fn main() -> i64 {
+    match parse_json("{\"name\": \"artex\", \"n\": 3, \"tags\": [1, 2]}") {
+        Ok(j) => {
+            print(j_str_or(unwrap_or(j_get(j, "name"), JNull), "?"))
+            print(j_int_or(unwrap_or(j_get(j, "n"), JNull), 0))
+            print(emit_json(j))
+        },
+        Err(m) => print("parse error: ${m}"),
+    }
+    print(emit_json(JArr([JInt(1), JStr("two"), JNull])))
+    match parse_json("{oops") {
+        Ok(j) => print("?"),
+        Err(m) => print("error: ${m}"),
+    }
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_6.ax`*
+
+Output:
+
+```
+artex
+3
+{"n":3,"name":"artex","tags":[1,2]}
+[1,"two",null]
+error: expected '"' (object key) at byte 1
+```
+
+## `std::io`
+
+| Function | Meaning |
+|---|---|
+| `read_line_opt() -> Option[Str]` | one line of standard input: `None` at end of input, `Some("")` for a blank line |
+| `read_all() -> Str` | all of standard input |
+| `read_file_opt(path) -> Option[Str]` | the file's text as `Some`, or `None` when it cannot be read; the total twin of `read_file` |
+| `path_exists(path) -> Bool` | whether the path exists |
+
+```artex
+use std::io::{read_line_opt, read_all}
+use std::option::{Some, None}
+
+// reads stdin to the end, counting lines (try: printf 'a\n\nb\n' | ./stdlib_7)
+fn main() -> i64 {
+    var n := 0
+    var more := true
+    while more {
+        match read_line_opt() {
+            Some(line) => { n := n + 1 },
+            None => { more := false },
+        }
+    }
+    print("lines: ${n}")
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_7.ax`*
+
+Built and run with `printf 'a\n\nb\n' | ./stdlib_7` it prints `lines: 3`; with empty input,
+`lines: 0`.
+
+Missing-file handling, with the dying and the total form side by side:
+
+```artex
+// read_file on a missing path dies named.
+fn main() -> i64 {
+    print("reading")
+    print(read_file("/no/such/file.txt"))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_9_die.ax`*
+
+`ax run` output (exit status 1):
+
+```
+reading
+error: read_file: cannot open `/no/such/file.txt` - no such file or not readable; read_file_opt(path) in std::io is the total form (ADR-0154 F2)
+ --> docs/reference/snippets/stdlib_9_die.ax:4:11
+  |
+4 |     print(read_file("/no/such/file.txt"))
+  |           ^
+```
+
+```artex
+// The total forms for files: path_exists and std::io::read_file_opt.
+use std::io::{path_exists, read_file_opt}
+
+fn main() -> i64 {
+    print(path_exists("/no/such/file.txt"))
+    print(read_file_opt("/no/such/file.txt"))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_10.ax`*
+
+Output:
+
+```
+0
+None
+```
+
+## `std::region`
+
+| Function | Meaning |
+|---|---|
+| `region(f)` | run `f()`; memory allocated meanwhile is released when `f` returns |
+| `region_result(v)` | copy a heap value so it can leave the region |
+
+Returning a list or dict born in a region without `region_result` is a compile error
+(`AX0032`).
+
+```artex
+use std::region::{region, region_result}
+
+fn main() -> i64 {
+    // scratch allocation inside a region is freed when the region ends;
+    // only a small value (an integer) leaves it
+    let total = region(fn() => {
+        var i := 0
+        var s := 0
+        while i < 100 {
+            let tmp = [i, i * 2]
+            s := s + get(tmp, 1)
+            i := i + 1
+        }
+        s
+    })
+    print(total)
+    // to carry a heap value out, promote it
+    let kept = region(fn() => region_result([1, 2, 3]))
+    print(kept)
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_8.ax`*
+
+Output:
+
+```
+9900
+[1, 2, 3]
+```
+
+## Numeric and systems modules
+
+These modules are specialised and are only listed; read the header comment of each file in
+`lib/std/` for the full contract.
+
+| Module | Functions (selection) | Purpose |
+|---|---|---|
+| `std::vec` | `vlen vget vdot vaxpy vscale vsum vmap vzip vnorm2 vshow` | vectors of `f32`, `Vec[f32, N]` |
+| `std::mat` | `matmul transpose matvec relu mat_at mat_show` | row-major matrices, `Mat[f32, M, N]`; shape errors are compile errors |
+| `std::t3` | `t3_at t3_show` | rank-3 tensors |
+| `std::ad` | `dnew dvar dadd dmul`, `dfnew ...`, tape and tensor carriers | forward and reverse mode automatic differentiation algebra |
+| `std::quantum` | `cnew cadd cmul qsim_new qsim_h qsim_cnot qsim_measure` | a statevector simulator |
+| `std::trace` | `trace_cell trace_leaf replay` | capturing a computation graph with a handler |
+| `std::net` | `net_listen net_accept net_connect net_read net_write poll_ready` | TCP sockets over `dlsym` (native only) |
+| `std::wire` | `wire_frame wire_unframe wire_write wire_read` | length-prefixed binary serialisation of values |
+| `std::proc` | `proc_fork proc_kill proc_wait proc_wait_timeout` | supervised child processes |
+
+I did not exercise these modules for this reference; their behaviour is as described in their
+headers.
+
+## Not yet available
+
+- Sorting beyond O(n^2) `sort`; hash sets of non-`Str` elements; dicts with non-`Str` keys.
+- Date and time formatting; `sleep`.
+- Unicode string functions.
+- A `prelude`: everything outside the builtins needs a `use`.
+
+*Design notes: ADR-0117 (standard library surface), ADR-0149 (Option and Result), ADR-0150 (string builder).*

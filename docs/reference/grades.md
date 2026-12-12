@@ -1,0 +1,362 @@
+# Grades
+
+A **grade** is an annotation that rides on a type or a parameter and records quantitative
+information: how many times a value is used, how much "defect" a function contributes, how
+many times an operation may be resumed. Grades are opt-in. An ungraded function carries no
+obligation, so none of this is a cliff.
+
+## Usage grades on parameters
+
+| Written | Means | Violation |
+|---|---|---|
+| `lin` | used exactly once | used twice, or possibly not at all: `AX0013` |
+| `aff` | used at most once | used twice: `AX0013` |
+| `ghost` | erased at run time, for specifications only | using it in the body: `AX0013` ("ghost not erased") |
+| `gr[n]` | used exactly `n` times | `AX0013` |
+| `gr[a..b]` | used between `a` and `b` times | `AX0013` |
+
+The keywords are named points of one scale: `ghost` is `gr[0]`, `lin` is `gr[1]`, `aff` is
+`gr[0..1]`. The annotation goes before the type: `t: lin i64`, `x: gr[2] i64`.
+
+A function-typed parameter may carry a grade too. A parameter `g: gr[1] () -> i64` is called
+exactly once, so a `lin` value captured by a lambda passed for `g` is still used exactly
+once. Without the grade, the checker must assume the lambda may run any number of times and
+rejects the capture.
+
+```artex
+// lin: used exactly once.  aff: used at most once.  ghost: erased, spec only.
+fn consume(t: lin i64) -> i64 {
+    t + 1
+}
+
+fn maybe(t: aff i64) -> i64 {
+    0
+}
+
+fn spec_only(w: ghost i64, x: i64) -> i64 {
+    x
+}
+
+// counted grades: gr[n] is exactly n uses, gr[a..b] a range
+fn widest(x: gr[2] i64) -> i64 {
+    max(x, 0 - x)
+}
+
+fn stretch(y: gr[1..3] i64) -> i64 {
+    y + y
+}
+
+// a parameter declared gr[1] is called exactly once, so a lin value
+// captured by the lambda still counts as used once
+fn call_once(g: gr[1] () -> i64) -> i64 {
+    g()
+}
+
+fn spend(t: lin i64) -> i64 {
+    call_once(fn() => t + 1)
+}
+
+fn main() -> i64 {
+    print(consume(1))
+    print(maybe(9))
+    print(spec_only(3, 8))
+    print(widest(-7))
+    print(stretch(4))
+    print(spend(41))
+    0
+}
+```
+
+*Snippet: `snippets/grades_1.ax`*
+
+Output:
+
+```
+2
+0
+8
+7
+8
+42
+```
+
+```artex
+// Expected to FAIL `ax check`: a lin value is used twice.
+fn twice_use(t: lin i64) -> i64 {
+    t + t
+}
+
+fn main() -> i64 {
+    print(twice_use(1))
+    0
+}
+```
+
+*Snippet: `snippets/grades_2_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0013]: grade error in `twice_use`: linear `t` used more than once
+ --> docs/reference/snippets/grades_2_err.ax:3:5
+  |
+3 |     t + t
+  |     ^
+```
+
+Dropping a `lin` value on some path is also `AX0013` ("may be dropped on a path").
+
+## Where a graded value may not go
+
+The checker counts the uses of a named parameter. A value that flows somewhere the checker
+cannot follow would escape the count, so these flows are **refused** with `AX0013` instead of
+trusted:
+
+- passed to a function whose parameter declares no grade (including `Dyn`-typed and
+  unannotated parameters): an ungraded parameter may use its argument any number of times;
+- stored in a list, tuple, enum payload or struct field, or matched by a pattern that binds a
+  name (`let (a, b) = (t, 1)`);
+- passed to a local lambda, a function-typed parameter without a grade, or a builtin that
+  is not on the checker's consume-once list;
+- used in a body that can reach a multi-shot operation (one declared `gr[2] ..`, see
+  [effects](effects.md)): multi-shot handling re-runs the body, so even a use before the
+  operation may run more than once.
+
+A bare move (`let y = t`), a call to a function whose parameter declares a grade that honours
+the argument's, an arithmetic use and `print` are accepted.
+
+```artex
+// Expected to FAIL `ax check`: a lin value passed to an ungraded parameter.
+fn dup(x: i64) -> i64 {
+    x + x
+}
+
+fn once(t: lin i64) -> i64 {
+    dup(t)
+}
+
+fn main() -> i64 {
+    print(once(4))
+    0
+}
+```
+
+*Snippet: `snippets/grades_5_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0013]: grade error in `once`: `t` (graded `lin`) is passed to `dup`, whose parameter `x` declares no grade — an ungraded parameter may use its argument any number of times, so the grade cannot follow it
+ --> docs/reference/snippets/grades_5_err.ax:7:9
+  |
+7 |     dup(t)
+  |         ^
+help: declare the parameter with a grade that honours `lin` (e.g. `x: lin ..`), or consume `t` here instead
+```
+
+Declaring `fn dup(x: lin i64)` makes the call legal, and then `x + x` inside `dup` is the
+error.
+
+```artex
+// Expected to FAIL `ax check`: a lin value stored in a list.
+fn leak(t: lin i64) -> i64 {
+    let xs = [t]
+    get(xs, 0) + get(xs, 0)
+}
+
+fn main() -> i64 {
+    print(leak(4))
+    0
+}
+```
+
+*Snippet: `snippets/grades_6_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0013]: grade error in `leak`: `t` (graded `lin`) is stored by `push` — a container may be read any number of times, so the grade cannot follow the value into it
+ --> docs/reference/snippets/grades_6_err.ax:3:15
+  |
+3 |     let xs = [t]
+  |               ^
+help: Artex has no linear containers or fields yet; keep `t` in its graded binding and consume it directly
+```
+
+```artex
+// Expected to FAIL `ax check`: a lin value passed to a local lambda.
+fn once(t: lin i64) -> i64 {
+    let f = fn(x) => x + x
+    f(t)
+}
+
+fn main() -> i64 {
+    print(once(4))
+    0
+}
+```
+
+*Snippet: `snippets/grades_7_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0013]: grade error in `once`: `t` (graded `lin`) is passed to `f`, which is not a unit fn with declared parameter grades nor a consume-once builtin (a local closure, a fn-valued parameter, or a builtin off the floor) — its uses of the argument cannot be counted
+ --> docs/reference/snippets/grades_7_err.ax:4:7
+  |
+4 |     f(t)
+  |       ^
+help: pass `t` to a named fn whose parameter declares a grade (`fn g(x: lin ..)`)
+```
+
+```artex
+// Expected to FAIL `ax check`: a lin value packed into a tuple and rebound by a pattern.
+fn once(t: lin i64) -> i64 {
+    let (a, b) = (t, 1)
+    a + a + b
+}
+
+fn main() -> i64 {
+    print(once(4))
+    0
+}
+```
+
+*Snippet: `snippets/grades_8_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0013]: grade error in `once`: `t` (graded `lin`) is stored in a tuple — a constructed value may be read any number of times, so the grade cannot follow it
+ --> docs/reference/snippets/grades_8_err.ax:3:19
+  |
+3 |     let (a, b) = (t, 1)
+  |                   ^
+help: Artex has no linear fields yet; consume `t` directly instead of packaging it
+```
+
+```artex
+// Expected to FAIL `ax check`: a lin value in a body that can reach a multi-shot operation.
+effect Choice {
+    gr[2] flip() -> Bool
+}
+
+fn pick(t: lin i64) -> i64 performs flip {
+    let b = flip()
+    if b { t } else { t + 1 }
+}
+
+fn main() -> i64 {
+    print(0)
+    0
+}
+```
+
+*Snippet: `snippets/grades_9_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0013]: grade error in `pick`: `t` (graded `lin`) is live in a body that may perform multi-shot op `flip` — a multi-shot continuation replays the enclosing region from its top, so every use of `t` may run more than once
+ --> docs/reference/snippets/grades_9_err.ax:8:12
+  |
+8 |     if b { t } else { t + 1 }
+  |            ^
+help: perform `flip` outside this fn and pass its result in, or consume `t` in a fn that performs no multi-shot op
+```
+
+These refusals are conservative on purpose: the language has no linear fields, linear
+returns or `let lin` yet, so the value cannot be tracked and is not allowed to leave. Three
+holes remain known: a graded value returned from a function and then used twice by the caller
+is not caught; a graded value used before an operation handled by a one-shot, non-tail-resumed
+handler runs twice on the interpreter tier (code before such an operation re-runs); and a
+multi-shot operation reached only through a closure carries no row and is not seen.
+
+## The `defect` grade
+
+`defect k` after a return type declares that a function contributes `k` units of coherence
+defect (a quantity the language tracks for approximate or numerical code). `defect <= k` is a
+ceiling the body must respect. Sequencing adds, branching takes the worst arm. This is plain
+grade arithmetic checked at `ax check`, with no solver.
+
+```artex
+// `defect k` says a function contributes k units of defect;
+// `defect <= k` is a ceiling its body must respect.
+fn step(x: i64) -> i64 defect 1 {
+    x + 1
+}
+
+fn two_steps(x: i64) -> i64 defect <= 2 {
+    step(step(x))
+}
+
+// branches take the worst arm, not the sum
+fn either(c: Bool, x: i64) -> i64 defect <= 2 {
+    if c { step(x) } else { step(step(x)) }
+}
+
+fn main() -> i64 {
+    print(two_steps(0))
+    print(either(true, 0))
+    print(either(false, 0))
+    0
+}
+```
+
+*Snippet: `snippets/grades_3.ax`*
+
+Output:
+
+```
+2
+1
+2
+```
+
+```artex
+// Expected to FAIL `ax check`: the body accumulates 2 units against a ceiling of 1.
+fn step(x: i64) -> i64 defect 1 {
+    x + 1
+}
+
+fn too_much(x: i64) -> i64 defect <= 1 {
+    step(step(x))
+}
+
+fn main() -> i64 {
+    print(too_much(1))
+    0
+}
+```
+
+*Snippet: `snippets/grades_4_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0014]: grade error in `too_much`: defect bound exceeded: body accumulates 2 > declared defect <= 1
+ --> docs/reference/snippets/grades_4_err.ax:6:4
+  |
+6 | fn too_much(x: i64) -> i64 defect <= 1 {
+  |    ^
+```
+
+`defect` is a quantity of the grade system, unrelated to a runtime failure; do not confuse it
+with a Failure or a Panic ([effects](effects.md)).
+
+## Operation multiplicity
+
+Operations carry a grade on how often a handler may resume them, written `gr[2] op()`;
+`strict effect` makes the default exactly-once. See [effects](effects.md).
+
+## Not yet available
+
+- Run-time enforcement of grades: `ghost` is erased and the others are static checks only.
+- Inference of grades for unannotated functions: an unannotated parameter carries no
+  obligation, which is why a graded value cannot be passed to one.
+- Linear containers, fields and returns, and `let lin`: graded values cannot be stored or
+  returned and then tracked.
+- Grades on struct fields (not exercised; only parameters and operations are documented
+  here).
+
+*Design notes: ADR-0074 (defect), ADR-0126 (multiplicity), ADR-0127 (counted grades), ADR-0157 (graded values refused where they cannot be tracked).*

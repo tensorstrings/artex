@@ -1,0 +1,152 @@
+# Tooling
+
+Everything goes through one script, `scripts/ax <verb> ...`, run from the repository root.
+It drives the native compiler `axc`, which is built once with `scripts/rebuild-native.sh`
+(needs only `clang`).
+
+## Verbs
+
+| Verb | What it does |
+|---|---|
+| `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
+| `ax run f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. Effect shapes that cannot be compiled natively run on the interpreter after a `note:` line. |
+| `ax build f.ax` | same compile, no run. Leaves the executable `f` and the files `f.ll` and `f.rt.ll` beside the source. |
+| `ax emit f.ax` | print the LLVM IR on standard output. |
+| `ax verify [--strict] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED line per call-site and result refinement, and loop invariants ([verification](verification.md)). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED. |
+| `ax test f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. |
+| `ax doc f.ax` | list the file's functions with their `///` doc comments. Parameter types are not shown. |
+| `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
+| `ax fmt [--check\|--verify] path...` | zero-configuration formatter, in place. `--check` exits 1 if any file would change; a directory argument walks its `.ax` files. |
+| `ax explain AXnnnn` | a paragraph on an error code; with no argument, list the codes. A bare number such as `10` means `AX0010`. |
+| `ax repl` | an interactive session reading expressions from standard input (`:quit` or Ctrl-D exits). |
+| `ax lsp` | the language server on stdin/stdout, giving diagnostics as you edit (see `docs/editors/neovim.md`). |
+
+`ax help` prints the summary.
+
+Because `run` and `build` write build products beside the source, run them on a copy or add
+`*.ll` and the executable to your ignore file.
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. Without it a native program never frees memory. |
+| `AX_GC=0` | force the collector off everywhere (link and run time). |
+| `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB; `0` turns automatic collection off). |
+| `AX_GC_STATS=1` | print one line per collection to standard error. |
+| `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. |
+| `AX_JIT_DIR=<dir>` | where the JIT cache lives. |
+| `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
+| `AX_STD_DIR=<dir>` | where `use std::...` looks for the shipped library (set by `scripts/ax`). |
+| `AX_PHASE_MEM=1`, `AX_DFE_STATS=1` | compiler diagnostics: per-phase peak memory, dead-function elimination counts. |
+| `AX_RT_SRC`, `AX_GC_SRC`, `AX_INTERP_SRC`, `AX_INTERP_LIB`, `AX_RT_CACHE`, `AX_RT_LIB`, `AX_GC_LIB` | locations of the runtime sources and cached objects; set by `scripts/ax` and not meant to be set by hand. |
+| `AX_LSP_OVERLAY_FILE`, `AX_LSP_OVERLAY_PATH` | used by the language server for unsaved buffers. |
+
+The interpreter tier (what `ax repl`, a `note:`-flagged `ax run`, and some tests use) collects
+garbage by default; a natively compiled program does not unless built with `AX_GC=1`.
+
+```artex
+// Builds with the collector linked in: AX_GC=1 scripts/ax build tooling_2.ax
+fn main() -> i64 {
+    var i := 0
+    var keep := 0
+    while i < 1000 {
+        let tmp = [i, i + 1, i + 2]
+        keep := keep + get(tmp, 1)
+        i := i + 1
+    }
+    print(keep)
+    0
+}
+```
+
+*Snippet: `snippets/tooling_2.ax`*
+
+`AX_GC=1 scripts/ax run docs/reference/snippets/tooling_2.ax` prints `500500`.
+
+Exit status of a built program:
+
+```artex
+// main's i64 result is the process exit code.
+fn main() -> i64 {
+    print("exiting with 3")
+    3
+}
+```
+
+*Snippet: `snippets/tooling_1.ax`*
+
+`scripts/ax run` prints `exiting with 3` and exits with status 3.
+
+## Diagnostics
+
+Every compile error carries a stable code, a position and a caret, and often a `help:` line:
+
+```
+error[AX0005]: type error in `double`: ...
+ --> file.ax:7:11
+  |
+7 |     print(double("five"))
+  |           ^
+```
+
+| Code | Meaning |
+|---|---|
+| AX0000 | uncategorised (for example an `if` used as a value without `else`) |
+| AX0001 | lexical error: a byte that begins no token |
+| AX0002 | parse error (including a malformed `where` refinement) |
+| AX0003 | unbound variable (including a name in a `where` that is not a parameter) |
+| AX0004 | unbound function |
+| AX0005 | type mismatch (also non-exhaustive enum `match`, no such field, `List`/`Dict`/function-type and arity mismatches, an out-of-range narrow-int literal, wrong builtin arity) |
+| AX0006 | return type mismatch |
+| AX0007 | visibility: the name exists but is not `pub` |
+| AX0008 | name not imported |
+| AX0009 | duplicate definition |
+| AX0010 | effect row violation |
+| AX0011 | strict parameter row violation |
+| AX0012 | failure-precondition violation |
+| AX0013 | usage-grade violation (`lin`, `aff`, `ghost`, `gr[n]`): used the wrong number of times, or passed, stored or rebound where its uses cannot be counted |
+| AX0014 | defect bound exceeded |
+| AX0015 | struct construction fault (missing, unknown or duplicate field) |
+| AX0016 | structure/instance fault |
+| AX0017 | capitalised binder |
+| AX0018 | `var`/`:=`/`let` rebinding rule broken |
+| AX0019 | `break`/`continue` outside a loop, or a loop used as a value |
+| AX0020 | range outside a `for` header |
+| AX0021 | lambda captures a `var` |
+| AX0022 | loop invariant not established or not preserved |
+| AX0023 | ambiguous bare name imported from two modules |
+| AX0024 | pipe misuse |
+| AX0025 | directed-perform receiver is not a capability |
+| AX0026 | the same type name declared in two modules |
+| AX0027 | handler clause resumes more or fewer times than the operation allows |
+| AX0028 | operation multiplicity and result type disagree |
+| AX0029 | multi-shot operation with more than three arguments |
+| AX0030 | integer literal beyond the 63-bit range |
+| AX0031 | function name collides with a runtime symbol (for example `render`) |
+| AX0032 | a value born in a `region` escapes it |
+| AX0033 | the allocation-row rule (`performs !Alloc`) |
+
+`ax explain AXnnnn` gives the longer text. Run-time deaths are not coded; they print
+`error: ...` and, where the position is known, the source line with a caret. Examples:
+`error: integer overflow in `+` ...`, `error: index 7 out of bounds ...`,
+`error: key "b" is not in the dict ...`, `error: no `match` arm matched ...`, `panic`, `assert`.
+A run-time death exits with status 1.
+
+A few `ax explain` texts are out of date (the compiler's behaviour is what these pages
+describe):
+
+- `AX0018` advises `var x = ..`; the language requires `var x := ..`.
+- `AX0019` says a value on `break` is "reserved for `loop`"; there is no `loop` keyword.
+- `AX0030` says an over-large literal was "formerly a silent wrap"; that is history. A literal
+  beyond the range is still `AX0030`, and arithmetic that leaves the range now dies at run time.
+- `AX0013` mentions a "relevant" grade that does not exist and does not list the escape
+  refusals ([grades](grades.md)).
+
+## Not yet available
+
+- A package manager or manifest beyond the `artex.pkg` root marker.
+- Debugger, profiler, or coverage verbs.
+- A single flag to force the interpreter tier or the native tier for `ax run`.
+
+*Design notes: ADR-0098, ADR-0099 (the native toolchain), ADR-0114 (formatter), ADR-0119 (collector tiers), ADR-0123 (language server).*

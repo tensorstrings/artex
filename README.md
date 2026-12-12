@@ -63,19 +63,36 @@ promises yet. What works today:
 
 - Native compilation: the self-hosted compiler emits LLVM IR and drives clang itself.
 - The dynamic end of the gradient: a tree-walking interpreter, a bytecode VM (written in
-  Artex), and an adaptive JIT tier.
+  Artex), and an adaptive JIT tier (opt-in, `AX_JIT=1`). A few effect shapes still run on the
+  interpreter instead of compiling natively, and are much slower there.
+- A soundness floor for the partial operations: integer overflow and division or remainder
+  by zero, an out-of-range list/string/tuple index, a missing dict key, `read_file` on a
+  missing file and a scalar `match` with no matching arm stop the program with a named,
+  positioned error on both tiers instead of answering a wrong value. Total forms
+  (`get_or`, `has`, `std::list::get_opt`, `std::io::read_file_opt`, `path_exists`,
+  `wrapping_add/sub/mul`) are there when you mean it. `i64` is a 63-bit integer today.
 - Effects and handlers with opt-in, gradual `performs` row checking, and checked handler
   multiplicity: `gr[n]` operation ceilings and the `strict effect` exactly-once default.
-- Verification: `where` refinements and the failure surface, discharged by a built-in
-  decidable linear-arithmetic solver first, escalating to Z3 (as an external subprocess)
-  for the rest.
-- Usage grades (`lin`/`aff`/`ghost`, counted `gr[n]`/`gr[a..b]`) and the `defect` grade.
-- Garbage collection, default-on for the dynamic tier.
+- Verification: `where` refinements, loop invariants and the failure surface. `ax verify`
+  prints one PROVED / REFUTED / UNDECIDED verdict per obligation and exits 1 on a refuted
+  one (`--strict`: on an undecided one too). A built-in linear-arithmetic solver runs first,
+  escalating to Z3 as an external subprocess when it is installed; without Z3, nonlinear
+  obligations stay UNDECIDED.
+- Usage grades (`lin`/`aff`/`ghost`, counted `gr[n]`/`gr[a..b]`) and the `defect` grade. A
+  graded value may not be passed to an ungraded parameter, stored in a container, or used
+  in a body that reaches a multi-shot operation; such flows are refused rather than tracked.
+  Linear returns and fields do not exist yet.
+- Type annotations are enforced for scalars, `List[T]`, `Dict[K, V]` and function types where
+  both sides are known; a `Dyn` value passes into a typed parameter unchecked, and the
+  general cast `x as T` is not implemented.
+- Garbage collection: default-on for the dynamic tier; a native program frees nothing
+  unless built with `AX_GC=1`.
 - Tooling: positioned diagnostics with stable `error[AXnnnn]` codes, a language server
   (`axc lsp`, diagnostics), a tree-sitter grammar, a zero-config formatter (`ax fmt`),
   a test runner (`ax test`), and a REPL.
 
-Every claim above is exercised by CI: the tour chapters compile and run on every commit.
+The tour chapters and the test suite run in CI on every commit. A reference manual that
+describes current behaviour, with every snippet run, is in [docs/reference/](docs/reference/).
 
 ## Building
 
@@ -115,7 +132,8 @@ through the tree-sitter grammar (`editors/tree-sitter-artex/`). Setup instructio
 
 ## Documentation
 
-- [docs/tour/](docs/tour/) — ten small runnable programs that teach the language; start here.
+- [docs/tour/](docs/tour/) — eleven small runnable programs that teach the language; start here.
+- [docs/reference/](docs/reference/) — a reference manual, one page per area, every snippet run.
 - [CONTEXT.md](CONTEXT.md) — the language glossary: gradient, grades, effect rows, casts.
 - [VISION.md](VISION.md) — the intent and the pathway.
 - [ARCHITECTURE.md](ARCHITECTURE.md) — how the self-hosted compiler is put together.

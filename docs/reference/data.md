@@ -1,0 +1,342 @@
+# Data: structs, enums and patterns
+
+## Structs (records)
+
+```
+struct Point {
+    x: i64,
+    y: i64,
+}
+```
+
+A struct is built with its name and **named** fields, in any order, using parentheses:
+`Point(x: 3, y: 4)`. Positional construction `Point(3, 4)` also works but named
+construction cannot silently swap two fields of the same type. Every field is required; a
+missing or unknown field is `AX0015`. Fields are read with `p.x`, on a variable or directly
+on a call result (`flip(p).x`). Printing a struct shows `Point(3, 4)`.
+
+Structs are immutable by convention: there is no field assignment and no "update" syntax
+(`P { x: 5, ..p }` is a parse error). Build a new value:
+`Point(x: 5, y: p.y)`.
+
+`==` on structs is structural: same type and equal fields.
+
+```artex
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn flip(p: Point) -> Point {
+    Point(x: p.y, y: p.x)
+}
+
+fn main() -> i64 {
+    let p = Point(x: 3, y: 4)
+    print(p)
+    print(p.x + p.y)
+    print(flip(p))
+    // positional construction also works
+    let q = Point(1, 2)
+    print(q.y)
+    // structural equality
+    print(Point(x: 1, y: 2) == q)
+    0
+}
+```
+
+*Snippet: `snippets/data_1.ax`*
+
+Output:
+
+```
+Point(3, 4)
+7
+Point(4, 3)
+2
+1
+```
+
+Structs cannot be taken apart with a pattern. `match p { P(a, b) => ... }` is rejected
+(`AX0005`, "ill-typed match"); read the fields instead.
+
+```artex
+// Expected to FAIL `ax check`: a struct has no pattern form and `P(a, b)` is
+// rejected as a match pattern; read fields with `p.x` instead.
+struct P {
+    x: i64,
+    y: i64,
+}
+
+fn main() -> i64 {
+    let p = P(x: 1, y: 2)
+    let r = match p {
+        P(a, b) => a + b,
+    }
+    print(r)
+    0
+}
+```
+
+*Snippet: `snippets/data_3_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: ill-typed match — the arms' body types do not agree, or a pattern is unsound for the scrutinee
+  --> docs/reference/snippets/data_3_err.ax:10:19
+   |
+10 |     let r = match p {
+   |                   ^
+```
+
+## Enums
+
+An enum is a sum type. Variants are `UpperCamel`, either nullary (`Dot`) or carrying
+positional payloads (`Circle(i64)`, `Rect(i64, i64)`). An enum may refer to itself
+(`Cons(Shape, Shapes)`) and may take type parameters (`enum Maybe[T] { Nothing, Just(T) }`).
+Variants are used bare (`Circle(2)`, not `Shape::Circle(2)`), so two enums in one program
+must not reuse a variant name.
+
+`match` takes an enum apart. Sub-patterns nest, `_` ignores a value, and a binder names a
+payload. The checker enforces that every variant is covered (see [control](control.md)).
+
+```artex
+enum Shape {
+    Dot,
+    Circle(i64),
+    Rect(i64, i64),
+}
+
+enum Shapes {
+    Nil,
+    Cons(Shape, Shapes),
+}
+
+fn area(s: Shape) -> i64 {
+    match s {
+        Dot => 0,
+        Circle(r) => 3 * r * r,
+        Rect(w, h) => w * h,
+    }
+}
+
+// nested patterns, wildcards and a fall-through arm
+fn first_circle(ss: Shapes) -> i64 {
+    match ss {
+        Cons(Circle(r), _) => r,
+        Cons(_, rest) => first_circle(rest),
+        Nil => 0,
+    }
+}
+
+fn main() -> i64 {
+    print(area(Dot))
+    print(area(Circle(2)))
+    print(area(Rect(3, 4)))
+    print(first_circle(Cons(Rect(1, 1), Cons(Circle(9), Nil))))
+    if let Circle(r) = Circle(5) { print(r) } else { print(-1) }
+    0
+}
+```
+
+*Snippet: `snippets/data_2.ax`*
+
+Output:
+
+```
+0
+12
+12
+9
+5
+```
+
+## Patterns in one place
+
+| Where | Patterns allowed |
+|---|---|
+| `match` arm | literals, `_`, binders, `p1 \| p2`, `x if guard`, enum constructors (nested) |
+| `if let P = e { } else { }` | one pattern, same forms |
+| `let (a, b) = t` | tuples only |
+
+String literals work as patterns (`match s { "a" => 1, _ => 0 }`), including inside
+constructors (`Err("divide by zero") =>`). A Bool scrutinee matches `true` and `false`.
+
+## Out of range, missing, and the total forms
+
+Reading a position or key that is not there **dies** with a named message, positioned at the
+read when the position is known. It does not answer `0`.
+
+```artex
+// A list index past the end dies named. `get(xs, i)` and `xs[i]` behave alike.
+fn main() -> i64 {
+    let xs = [1, 2, 3]
+    print(xs[2])
+    print(xs[7])
+    0
+}
+```
+
+*Snippet: `snippets/data_4_die.ax`*
+
+`ax run` output (exit status 1):
+
+```
+3
+error: index 7 out of bounds for a list of length 3 - get_or(xs, i, default) is the total form (ADR-0154 F2)
+ --> docs/reference/snippets/data_4_die.ax:5:13
+  |
+5 |     print(xs[7])
+  |             ^
+```
+
+`get(xs, 7)` dies the same way. A missing dict key:
+
+```artex
+// A dict key that is not present dies named.
+fn main() -> i64 {
+    let d = dict()
+    insert(d, "a", 1)
+    print(get(d, "a"))
+    print(get(d, "b"))
+    0
+}
+```
+
+*Snippet: `snippets/data_5_die.ax`*
+
+`ax run` output:
+
+```
+1
+error: key "b" is not in the dict - has(d, k) / get_or(d, k, default) are the total forms (ADR-0154 F2)
+ --> docs/reference/snippets/data_5_die.ax:6:11
+  |
+6 |     print(get(d, "b"))
+  |           ^
+```
+
+A string index past the end dies too, while a **slice** clamps to the string (`"abc"[1:10]`
+is `"bc"`):
+
+```artex
+// String and tuple indexes die when out of range; slices clamp instead.
+fn main() -> i64 {
+    let s = "abc"
+    print(s[1:10])
+    print(s[5])
+    0
+}
+```
+
+*Snippet: `snippets/data_6_die.ax`*
+
+`ax run` output:
+
+```
+bc
+error: index 5 out of bounds for a Str of length 3 - get_or(s, i, default) is the total form (ADR-0154 F2)
+ --> docs/reference/snippets/data_6_die.ax:5:12
+  |
+5 |     print(s[5])
+  |            ^
+```
+
+A constant tuple index past the arity (`t.5` on a pair) is an `ax check` error. When the
+arity is only known at run time, the access dies:
+
+```artex
+// A tuple index past the end of a value whose arity is only known at run time dies named.
+fn third(t: (i64, i64, i64)) -> i64 {
+    t.2
+}
+fn main() -> i64 {
+    let ys = [(1, 2, 3), (1, 2)]
+    print(third(get(ys, 1)))
+    0
+}
+```
+
+*Snippet: `snippets/data_7_die.ax`*
+
+`ax run` output (no position is given for this one):
+
+```
+error: field/tuple index out of range - positional access past the value's arity refuses named (ADR-0152)
+```
+
+A dict key must be a `Str`; `insert`, `has` and `get` refuse any other kind:
+
+```artex
+// A dict key must be a Str; any other key kind dies named.
+fn main() -> i64 {
+    let d = dict()
+    insert(d, 1, "one")
+    0
+}
+```
+
+*Snippet: `snippets/data_9_die.ax`*
+
+`ax run` output:
+
+```
+error: dict key must be a Str - a non-string key has no dict identity, `insert`/`has`/`get` refuse it named (ADR-0152)
+```
+
+The **total forms** never die: `get_or(xs_or_d, key_or_index, default)` for lists and dicts,
+`has(d, k)` for membership, and `get_opt(xs, i)` from `std::list`, which answers an `Option`.
+
+```artex
+// The total forms: get_or, has and std::list::get_opt never die.
+use std::list::{get_opt}
+
+fn main() -> i64 {
+    let xs = [10, 20, 30]
+    print(get_or(xs, 7, -1))
+    print(get_or(xs, 1, -1))
+    print(get_opt(xs, 7))
+    print(get_opt(xs, 0))
+    let d = dict()
+    insert(d, "a", 1)
+    print(get_or(d, "zzz", 0))
+    print(has(d, "a"))
+    print(has(d, "zzz"))
+    0
+}
+```
+
+*Snippet: `snippets/data_8.ax`*
+
+Output:
+
+```
+-1
+20
+None
+Some(10)
+0
+1
+0
+```
+
+## Field access and update
+
+`value.field` reads a struct field and `t.0` a tuple slot. There is no in-place update. For a
+changed copy write the constructor again. A dict or list is updated with `insert` or `set`,
+which mutate in place ([types](types.md)).
+
+## Option and Result
+
+The standard library defines `Option[T]` (`Some(v)` or `None`) and `Result[T, E]`
+(`Ok(v)` or `Err(e)`) as ordinary enums; see [stdlib](stdlib.md).
+
+## Not yet available
+
+- Struct patterns, struct update syntax, enum variants with named fields.
+- Field and index assignment.
+- Pattern ranges and string-prefix patterns.
+- Deriving ordering for compound values.
+
+*Design notes: ADR-0112 (named construction), ADR-0151 (structural equality).*

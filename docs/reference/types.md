@@ -1,0 +1,594 @@
+# Types
+
+Artex sits on a gradient between dynamic and typed code. You can write a whole program
+with no annotations, or annotate every function. This page lists the types that exist and
+says which annotations the compiler enforces today.
+
+## Numbers
+
+### `i64`: a 63-bit tagged fixnum
+
+The integer type is named `i64`, but **today it is a 63-bit tagged fixnum**, not a full
+64-bit integer. One bit of every integer is used as a tag. The consequences:
+
+- The largest integer is 4611686018427387903 (2^62 - 1) and the smallest is
+  -4611686018427387904 (-2^62).
+- A literal outside that range is a compile error (`AX0030`).
+- **Arithmetic that leaves the range dies** with a named, positioned error. It does not wrap.
+  This holds for `+`, `-`, `*`, unary minus and `abs` of the most negative value, on both the
+  native and the interpreter tier.
+- `wrapping_add`, `wrapping_sub` and `wrapping_mul` are the deliberate way to wrap: they
+  compute modulo 2^63 over the same range.
+- `/` truncates toward zero, `%` is the matching remainder (`-7 / 2` is `-3`,
+  `-7 % 3` is `-1`).
+- **Division or remainder by zero dies** with a named, positioned error.
+
+```artex
+// Integer overflow dies with a named, positioned error; it does not wrap.
+fn main() -> i64 {
+    let top = 4611686018427387903      // 2^62 - 1, the largest i64
+    print(top)
+    print(top + 1)
+    0
+}
+```
+
+*Snippet: `snippets/types_6_die.ax`*
+
+`ax run` output (the first line is the `print` before the failing operation; the process
+exits with status 1):
+
+```
+4611686018427387903
+error: integer overflow in `+` - the result leaves the i64 fixnum range [-2^62, 2^62-1]; wrapping_add/wrapping_sub/wrapping_mul wrap on purpose (ADR-0154)
+ --> docs/reference/snippets/types_6_die.ax:5:11
+  |
+5 |     print(top + 1)
+  |           ^
+```
+
+```artex
+// wrapping_add, wrapping_sub and wrapping_mul wrap on purpose.
+fn main() -> i64 {
+    let top = 4611686018427387903
+    print(wrapping_add(top, 1))
+    print(wrapping_add(top, 2) == 0 - top)
+    print(wrapping_sub(0 - top, 3))
+    print(wrapping_mul(top, 2))
+    0
+}
+```
+
+*Snippet: `snippets/types_7.ax`*
+
+Output:
+
+```
+-4611686018427387904
+1
+4611686018427387902
+-2
+```
+
+Division and remainder by zero:
+
+```artex
+// Division by zero dies named.
+fn main() -> i64 {
+    let n = 0
+    print(10 / 2)
+    print(10 / n)
+    0
+}
+```
+
+*Snippet: `snippets/types_8_die.ax`*
+
+`ax run` output:
+
+```
+5
+error: integer division by zero in `/` (ADR-0154)
+ --> docs/reference/snippets/types_8_die.ax:5:11
+  |
+5 |     print(10 / n)
+  |           ^
+```
+
+```artex
+// So does remainder by zero.
+fn main() -> i64 {
+    let n = 0
+    print(10 % 4)
+    print(10 % n)
+    0
+}
+```
+
+*Snippet: `snippets/types_9_die.ax`*
+
+`ax run` output:
+
+```
+2
+error: integer division by zero in `%` (ADR-0154)
+ --> docs/reference/snippets/types_9_die.ax:5:11
+  |
+5 |     print(10 % n)
+  |           ^
+```
+
+### `f64` and `f32`
+
+A literal containing `.` is an `f64` (IEEE 754 double). `+ - * /` and the comparisons work
+on floats. `itof(n)` converts an integer to a float; `ftoi(x)` truncates toward zero.
+`f32` exists as an element type of vectors and matrices (see [stdlib](stdlib.md)); scalar
+arithmetic is on `f64`.
+
+Mixing is lenient in arithmetic and ordering (`1 + 2.0` is `3.0`, `1 < 2.5` is true) but an
+integer never `==` a float: `2 == 2.0` is false. An annotation `let f: f64 = 1` is rejected.
+Float division by zero follows IEEE (`1.0 / 0.0` prints `inf`).
+
+```artex
+fn main() -> i64 {
+    let a: i64 = 7
+    let b: f64 = 2.0
+    print(a / 2)              // integer division truncates
+    print(a % 4)              // remainder
+    print(b / 4.0)            // float division
+    print(itof(a) / 2.0)      // explicit i64 -> f64
+    print(ftoi(7.9))          // f64 -> i64 truncates toward zero
+    print(1.0 < 2.0)          // comparisons give Bool
+    print(sqrt(16))           // math builtins accept either kind
+    print(max(3, 9))
+    0
+}
+```
+
+*Snippet: `snippets/types_1.ax`*
+
+Output:
+
+```
+3
+3
+0.5
+3.5
+7
+1
+4.0
+9
+```
+
+Note that `print(1.0 < 2.0)` shows `1`: a Bool prints as `1` or `0` (see below).
+
+### Math builtins
+
+`sqrt cbrt exp log log2 log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh floor
+ceil round trunc hypot` accept an integer or a float and return a float. `abs`, `min`,
+`max` and `clamp` keep an integer an integer and widen to float if either side is a float.
+
+## Bool
+
+`Bool` has the values `true` and `false`. Comparisons produce Bools; `&&`, `||` and `!`
+combine them. `if` and `while` conditions are Bools. A Bool is represented as the integer
+`1` or `0`, and **`print` and `${}` render it as `1` or `0`**, not `true`/`false`.
+
+## `Str`: bytes
+
+A `Str` is an immutable sequence of **bytes**. It is usually UTF-8 text, but nothing keeps it
+valid:
+
+- `len(s)` is the byte length (`len("héllo")` is 6).
+- `s[i]` is the one-byte `Str` at byte `i`; `s[a:b]` is the half-open byte slice, clamped
+  to the string. Cutting through a multi-byte character yields invalid UTF-8.
+- `ord(s[i])` is the byte value; `chr(n)` makes a one-byte string.
+- `==` compares by content. `+` and `concat` join two strings.
+- Case mapping in `std::str` is ASCII only.
+
+## `Dyn`
+
+`Dyn` is the dynamic type: a value of any kind. It is the type of untyped list, dict and
+tuple contents, of many standard-library parameters, and of anything you leave unannotated.
+A `Dyn` value can be passed where a specific type is expected; the conversion is not
+checked (this is the gradient: a "Cast" boundary that is permissive today). Arithmetic and
+ordering on `Dyn` and unannotated values follow the same rules on the native and the
+interpreter tier: integers with integers, floats with floats, mixed integer and float
+promoted to float (`plus(1, 2.5)` is `3.5`).
+
+```artex
+// Arithmetic on unannotated parameters follows the same rules on every tier.
+fn plus(x, y) {
+    x + y
+}
+
+fn main() -> i64 {
+    print(plus(1, 2))
+    print(plus(2.5, 1.0))
+    print(plus(1, 2.5))
+    0
+}
+```
+
+*Snippet: `snippets/types_17.ax`*
+
+Output:
+
+```
+3
+3.5
+3.5
+```
+
+
+## Collections
+
+| Type | Literal / constructor | Notes |
+|---|---|---|
+| list | `[1, 2, 3]`, `list()` | array-backed, any element kinds; `len`, `get`, `xs[i]`, `push`, `set` |
+| dict | `dict()` | keys must be `Str` (any other key kind dies with a named error at run time); `insert`, `get`, `get_or`, `has`, `keys`, `dict_copy` |
+| tuple | `(1, "a")` | fixed arity; `t.0`, `t.1`, or `let (a, b) = t` |
+
+Lists and dicts are **mutable and shared**: `push`, `insert` and `set` change the value in
+place and a second name for the same list sees the change. `keys(d)` returns the keys in
+sorted order. A dict prints as `{N keys}`; use `keys`, `get` and `std::dict::to_list` to
+see contents.
+
+```artex
+fn main() -> i64 {
+    let xs = [10, 20, 30]
+    print(len(xs))
+    print(get(xs, 1))
+    print(xs[2])
+    let d = dict()
+    insert(d, "one", 1)
+    insert(d, "two", 2)
+    print(get(d, "two"))
+    print(has(d, "three"))
+    print(keys(d))
+    let t = (1, "two", 3.5)
+    print(t.1)
+    let (a, b, c) = t
+    print(a + len(b))
+    print(c)
+    0
+}
+```
+
+*Snippet: `snippets/types_2.ax`*
+
+Output:
+
+```
+3
+20
+30
+2
+0
+[one, two]
+two
+4
+3.5
+```
+
+Reading outside a list, string or tuple, or a missing dict key, **dies** with a named,
+positioned error ([data](data.md)); `get_or`, `has` and `std::list::get_opt` are the total
+forms. A fixed-length array type `Array[i64, 3]` carries its length in
+the type, and a constant index past the end is a compile error.
+
+## Structs, enums and records
+
+`struct` and `enum` declare nominal types; see [data](data.md).
+
+## Generics
+
+Types, functions, structs and enums take type parameters in square brackets:
+`struct Box[T]`, `enum Maybe[T]`, `fn first[T](xs: List[T]) -> T`. Parameters are inferred at
+the call.
+
+```artex
+struct Box[T] {
+    v: T,
+}
+
+enum Maybe[T] {
+    Nothing,
+    Just(T),
+}
+
+fn first[T](xs: List[T]) -> T {
+    get(xs, 0)
+}
+
+fn unbox[T](b: Box[T]) -> T {
+    b.v
+}
+
+fn main() -> i64 {
+    print(first([4, 5, 6]))
+    print(first(["a", "b"]))
+    print(unbox(Box(v: 3)))
+    match Just(9) {
+        Just(n) => print(n),
+        Nothing => print(0),
+    }
+    0
+}
+```
+
+*Snippet: `snippets/types_5.ax`*
+
+Output:
+
+```
+4
+a
+3
+9
+```
+
+The `[E]` in `fn twice[E](f: () -> i64 performs E)` is a *row* parameter; see
+[effects](effects.md). There are no trait or interface bounds on type parameters in the
+surface language today.
+
+## What annotations are, and are not, enforced
+
+| Annotation | Enforced today? |
+|---|---|
+| fn parameter types (`x: i64`, `s: Str`) | Yes at call sites with a known type: `double("five")` is a compile error (`AX0005`) |
+| fn return type | Yes: a body of the wrong type is `AX0006` |
+| `let x: T = e` for a scalar `T` | Yes: `let a: i64 = "hello"` is `AX0005` |
+| `Dyn` | Accepts anything, in either direction |
+| `List[T]`, `Dict[K, V]`, function types `(A) -> B` | Yes, when both sides' types are statically known: `let xs: List[i64] = ["a"]`, passing a `List[Str]` for a `List[i64]` parameter, and passing a function of the wrong type are `AX0005`. A `Dyn` element (or `List[Dyn]`) accepts anything |
+| lambda arity | Yes where the expected function type is known (a parameter of type `(i64) -> i64` given a two-parameter lambda) |
+| narrow integers (`u8`, ...) | Literals only: `let b: u8 = 300` is `AX0005`; arithmetic is still on `i64` |
+| builtin calls | Arity is checked: `len([1, 2], 3)` is `AX0005` |
+| `Bool` | Loosely: `let b: Bool = 5` is accepted |
+| unannotated parameters and results | Not checked; arithmetic on them follows the dynamic rules (see `Dyn` above) |
+| `Array[T, n]`, `Vec`, `Mat` | Yes, including length checks |
+| refinements (`where`) | Parsed and scope-checked by `ax check`; proved only by `ax verify` ([verification](verification.md)) |
+
+```artex
+// Dyn accepts anything, and a Dyn value passes where i64 is expected.
+fn describe(x: Dyn) -> Str {
+    "got ${x}"
+}
+
+fn double(n: i64) -> i64 {
+    n * 2
+}
+
+fn main() -> i64 {
+    print(describe(5))
+    print(describe("text"))
+    let anything: Dyn = 5
+    print(double(anything))
+    0
+}
+```
+
+*Snippet: `snippets/types_3.ax`*
+
+Output:
+
+```
+got 5
+got text
+10
+```
+
+Annotated lets, typed calls and element types are enforced:
+
+```artex
+// Expected to FAIL `ax check`: the element type of List[i64] is enforced.
+fn main() -> i64 {
+    let xs: List[i64] = ["a", "b"]
+    print(xs)
+    0
+}
+```
+
+*Snippet: `snippets/types_10_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: this `let` is annotated `List[i64]` but its initializer has type `List[Str]` — the value must match the declared type (ADR-0149 W1)
+ --> docs/reference/snippets/types_10_err.ax:3:13
+  |
+3 |     let xs: List[i64] = ["a", "b"]
+  |             ^
+help: a `List`/`Dict`/function type carries its element / signature types — they must reconcile (a `Dyn` element, or `List[Dyn]`, accepts any)
+```
+
+```artex
+// Expected to FAIL `ax check`: a list of Str passed where List[i64] is declared.
+fn total(xs: List[i64]) -> i64 {
+    var s := 0
+    for x in xs {
+        s := s + x
+    }
+    s
+}
+
+fn main() -> i64 {
+    print(total(["a", "b"]))
+    0
+}
+```
+
+*Snippet: `snippets/types_11_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: in call to `total`: argument 1 is `List[Str]`, but the declared type is `List[Int]`
+  --> docs/reference/snippets/types_11_err.ax:11:11
+   |
+11 |     print(total(["a", "b"]))
+   |           ^
+help: the element types are statically known and differ — convert the elements, or declare the parameter `Dyn` / `List[Dyn]` to accept any list
+```
+
+```artex
+// Expected to FAIL `ax check`: a Dict[Str, i64] holding the wrong value type.
+fn main() -> i64 {
+    let d: Dict[Str, i64] = dict()
+    let e: Dict[Str, Str] = d
+    print(len(keys(e)))
+    0
+}
+```
+
+*Snippet: `snippets/types_15_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: this `let` is annotated `Dict[Str,Str]` but its initializer has type `Dict[Str, Int]` — the value must match the declared type (ADR-0149 W1)
+ --> docs/reference/snippets/types_15_err.ax:4:12
+  |
+4 |     let e: Dict[Str, Str] = d
+  |            ^
+help: a `List`/`Dict`/function type carries its element / signature types — they must reconcile (a `Dyn` element, or `List[Dyn]`, accepts any)
+```
+
+A function of the wrong type, a lambda of the wrong arity, an out-of-range literal and a
+wrong builtin arity are check errors too. The first two are reported inside a generated copy
+of the callee, so the message carries a mangled name (`run$spz$0$inc`) and the position of
+the call inside the callee, not in `main`:
+
+```artex
+// Expected to FAIL `ax check`: a function of the wrong type passed as an argument.
+fn inc(n: i64) -> i64 {
+    n + 1
+}
+
+fn run(f: (Str) -> i64) -> i64 {
+    f("x")
+}
+
+fn main() -> i64 {
+    print(run(inc))
+    0
+}
+```
+
+*Snippet: `snippets/types_16_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `run$spz$0$inc`: bad call to `inc`: the argument types do not match its parameters
+ --> docs/reference/snippets/types_16_err.ax:7:5
+  |
+7 |     f("x")
+  |     ^
+```
+
+```artex
+// Expected to FAIL `ax check`: a lambda with the wrong number of parameters.
+fn apply(f: (i64) -> i64, x: i64) -> i64 {
+    f(x)
+}
+
+fn main() -> i64 {
+    print(apply(fn(a, b) => a + b, 3))
+    0
+}
+```
+
+*Snippet: `snippets/types_12_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `apply$spz$0$lam$45`: `apply$lft$0$45` expects 2 argument(s), got 1
+ --> docs/reference/snippets/types_12_err.ax:3:5
+  |
+3 |     f(x)
+  |     ^
+```
+
+A lambda assigned to a local with a function-type annotation (`let f: (i64) -> i64 = fn(a, b)
+=> a + b`) is not checked.
+
+```artex
+// Expected to FAIL `ax check`: a literal outside the range of a narrow integer type.
+fn main() -> i64 {
+    let b: u8 = 300
+    print(b)
+    0
+}
+```
+
+*Snippet: `snippets/types_13_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: the literal 300 is out of range for `u8` (0..255)
+ --> docs/reference/snippets/types_13_err.ax:3:12
+  |
+3 |     let b: u8 = 300
+  |            ^
+help: narrow ints are i64 at run time — the range is checked on literals only; use `i64` for a wider value
+```
+
+```artex
+// Expected to FAIL `ax check`: a builtin called with the wrong number of arguments.
+fn main() -> i64 {
+    print(len([1, 2], 3))
+    0
+}
+```
+
+*Snippet: `snippets/types_14_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: the builtin `len` takes 1 argument(s), got 2
+ --> docs/reference/snippets/types_14_err.ax:3:11
+  |
+3 |     print(len([1, 2], 3))
+  |           ^
+help: builtins have a fixed arity — see docs/style-guide.md for the canonical builtin vocabulary
+```
+
+```artex
+// Expected to FAIL `ax check`: annotated lets and typed calls are enforced.
+fn double(n: i64) -> i64 {
+    n * 2
+}
+
+fn main() -> i64 {
+    print(double("five"))
+    0
+}
+```
+
+*Snippet: `snippets/types_4_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: bad call to `double`: the argument types do not match its parameters
+ --> docs/reference/snippets/types_4_err.ax:7:11
+  |
+7 |     print(double("five"))
+  |           ^
+```
+
+## Not yet available
+
+- Casts: `x as T` is accepted by the parser but only the tensor casts (`as Vec[f32, ..]`
+  and friends) and data casts are implemented; `5 as f64` is an error (use `itof`).
+- Trait or typeclass bounds on generics.
+- An ordering for compound values: `[1] < [2]` passes `ax check` and dies when run
+  ([pitfalls](pitfalls.md)).
+- Checking a `Dyn` value at the point where it flows into a typed parameter.
+- Unicode-aware strings (code points, graphemes, case mapping).
+- A full 64-bit integer.
+
+*Design notes: ADR-0128 (numeric floor), ADR-0149 (annotation enforcement), ADR-0151 (equality).*

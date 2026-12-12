@@ -1,0 +1,195 @@
+# Functions
+
+## Declaring a function
+
+```
+fn name(param: Type, ...) -> ReturnType { body }
+```
+
+The body is a block and its last expression is the result. **There is no `return`
+keyword**; writing `return x` is a compile error ("unbound variable `return`"). To leave a
+function early, structure the body as an `if`/`else` or `match` expression, or use a loop
+with `break`.
+
+Annotations may be left off; the result is then `Dyn`. `main() -> i64` is the entry point
+of a program and its result is the process exit code.
+
+Recursion is the basic repetition. A self call in tail position runs in constant stack, so
+a million-step loop written as recursion is fine:
+
+```artex
+// The body of a function is a block; its last expression is the result.
+// There is no `return` keyword.
+fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+fn fact(n: i64) -> i64 {
+    if n <= 1 { 1 } else { n * fact(n - 1) }
+}
+
+// A loop written as tail recursion runs in constant stack.
+fn count_down(n: i64, acc: i64) -> i64 {
+    if n == 0 { acc } else { count_down(n - 1, acc + n) }
+}
+
+fn main() -> i64 {
+    print(add(2, 3))
+    print(fact(10))
+    print(count_down(1000000, 0))
+    0
+}
+```
+
+*Snippet: `snippets/functions_1.ax`*
+
+Output:
+
+```
+5
+3628800
+500000500000
+```
+
+```artex
+// Expected to FAIL `ax check`: `return` is not a keyword.
+fn first_positive(a: i64, b: i64) -> i64 {
+    if a > 0 { return a }
+    b
+}
+
+fn main() -> i64 {
+    print(first_positive(1, 2))
+    0
+}
+```
+
+*Snippet: `snippets/functions_4_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0003]: type error in `first_positive`: unbound variable `return`
+ --> docs/reference/snippets/functions_4_err.ax:3:16
+  |
+3 |     if a > 0 { return a }
+  |                ^
+```
+
+## Function references and closures
+
+Two different things are both "a function used as a value":
+
+- A **function reference** is the name of a top-level `fn` used as a value
+  (`apply_twice(inc, 5)`). It captures nothing.
+- A **closure** is a lambda `fn(x) => body` that captures local bindings from where it is
+  written. Lambda parameters need no annotations. A closure may be returned
+  (`make_adder`).
+
+A function type is written `(i64) -> i64`; a function that takes no arguments is
+`() -> i64`. A lambda may not capture a `var` (see [bindings](bindings.md)).
+
+```artex
+fn inc(x: i64) -> i64 {
+    x + 1
+}
+
+fn apply_twice(f: (i64) -> i64, x: i64) -> i64 {
+    f(f(x))
+}
+
+// returns a closure: it captures `n`
+fn make_adder(n: i64) -> (i64) -> i64 {
+    fn(x) => x + n
+}
+
+fn main() -> i64 {
+    // a function reference: names a top-level fn, captures nothing
+    print(apply_twice(inc, 5))
+    // a lambda that captures a local
+    let k = 100
+    let add_k = fn(x) => x + k
+    print(apply_twice(add_k, 5))
+    let add7 = make_adder(7)
+    print(add7(1))
+    print(make_adder(2)(40))
+    0
+}
+```
+
+*Snippet: `snippets/functions_2.ax`*
+
+Output:
+
+```
+7
+205
+8
+```
+
+Two limits at the native tier: a function that performs effect operations cannot be passed
+by name as a value (`call the circuit by NAME` error), and a lambda that calls a performing
+function can fail to compile; see [effects](effects.md) and [pitfalls](pitfalls.md).
+
+## The pipe `->`
+
+`x -> f(a, b)` means `f(x, a, b)`: the left value becomes the **first** argument.
+`x -> f` is `f(x)`. A single `_` in the call chooses the position instead:
+`x -> f(a, _)` is `f(a, x)`. The right side must be a call or a bare function name; chains
+associate left to right; the pipe is the loosest operator, so `1 + 2 -> add(10)` is
+`add(1 + 2, 10)`. It is pure syntax sugar, resolved when the file is parsed.
+
+```artex
+use std::list::{map, filter, range_list, sort}
+
+fn add(a: i64, b: i64) -> i64 {
+    a + b
+}
+
+fn main() -> i64 {
+    // `x -> f(a)` means f(x, a)
+    print(5 -> add(10))
+    // `_` marks where the piped value goes
+    print(5 -> add(100, _))
+    // chains read top to bottom
+    let result = range_list(1, 8)
+    -> filter(fn(n) => n % 2 == 1)
+    -> map(fn(n) => n * n)
+    print(result)
+    print([3, 1, 2] -> sort)
+    0
+}
+```
+
+*Snippet: `snippets/functions_3.ax`*
+
+Output:
+
+```
+15
+105
+[1, 9, 25, 49]
+[1, 2, 3]
+```
+
+## Generic functions
+
+Type parameters go in brackets after the name: `fn first[T](xs: List[T]) -> T`. A bracket
+parameter used as `performs E` is a row parameter (see [effects](effects.md)).
+
+## Declaration extras
+
+| Clause | Written after the return type | See |
+|---|---|---|
+| effect row | `performs op1, op2` | [effects](effects.md) |
+| usage grades | `x: lin i64`, `gr[2] i64` on parameters | [grades](grades.md) |
+| defect bound | `defect 1`, `defect <= 2` | [grades](grades.md) |
+| refinements | `where 0 <= x`, `where 0 <= result` | [verification](verification.md) |
+
+## Not yet available
+
+- Early `return`.
+- Methods and dot-call syntax (`xs.map(f)`); use the pipe.
+- Passing a performing function by name as a value on the native tier.
+
+*Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe).*

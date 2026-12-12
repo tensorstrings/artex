@@ -1,0 +1,224 @@
+# Control flow
+
+## `if`
+
+`if cond { a } else { b }` is an expression. When used as a value both branches are
+required; an `if` with no `else` is allowed only as a statement (its value is discarded).
+After `else`, another `if` continues the chain without nesting braces. The condition must be
+a Bool and needs no parentheses.
+
+## `match`
+
+`match scrutinee { pattern => expr, ... }` tries the arms in order and is an expression.
+Arms accept:
+
+| Pattern | Example |
+|---|---|
+| integer, string or Bool literal | `0 =>`, `"a" =>`, `true =>` |
+| or-pattern | `1 \| 2 =>` |
+| binder with guard | `k if k < 10 =>` |
+| wildcard | `_ =>` |
+| enum constructor, with nested patterns | `Cons(Circle(r), _) =>` |
+| bare nullary variant | `Red =>` |
+
+Trailing commas are allowed. Ranges (`1..=3`) are not patterns.
+
+`if let Pat(x) = value { a } else { b }` is `match` for a single pattern.
+
+```artex
+fn sign(n: i64) -> i64 {
+    if n < 0 { -1 }
+    else if n == 0 { 0 }
+    else { 1 }
+}
+
+fn size(n: i64) -> Str {
+    match n {
+        0 => "zero",
+        1 | 2 => "small",
+        k if k < 10 => "medium",
+        _ => "large",
+    }
+}
+
+fn main() -> i64 {
+    print(sign(-7))
+    print(sign(0))
+    print(size(2))
+    print(size(7))
+    print(size(70))
+    // match on strings and on Bool
+    let word = match "b" { "a" => 1, "b" => 2, _ => 0 }
+    print(word)
+    print(match 3 > 2 { true => "yes", false => "no" })
+    // if without else is allowed as a statement
+    if word == 2 { print("two") }
+    0
+}
+```
+
+*Snippet: `snippets/control_1.ax`*
+
+Output:
+
+```
+-1
+0
+small
+medium
+large
+2
+yes
+two
+```
+
+### Exhaustiveness
+
+For an **enum** scrutinee the checker requires every variant to be covered, or a `_` arm.
+A missing variant is a compile error (`AX0005`):
+
+```artex
+// Expected to FAIL `ax check`: the match misses the `Blue` variant.
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn code(c: Color) -> i64 {
+    match c {
+        Red => 1,
+        Green => 2,
+    }
+}
+
+fn main() -> i64 {
+    print(code(Blue))
+    0
+}
+```
+
+*Snippet: `snippets/control_3_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `code`: this match is not exhaustive — variant `Blue` is unhandled; add an arm `Blue => ..` or a catch-all `_ => ..`
+ --> docs/reference/snippets/control_3_err.ax:9:11
+  |
+9 |     match c {
+  |           ^
+```
+
+Exhaustiveness is **not** checked at compile time for integer, string or Bool scrutinees. A
+`match` on such a value with no matching arm **dies** with a named, positioned error; end a
+scalar `match` with a `_` arm unless you mean the failure:
+
+```artex
+// A scalar match with no matching arm dies named.
+fn name(n: i64) -> Str {
+    match n {
+        1 => "one",
+        2 => "two",
+    }
+}
+
+fn main() -> i64 {
+    print(name(2))
+    print(name(5))
+    0
+}
+```
+
+*Snippet: `snippets/control_4_die.ax`*
+
+`ax run` output (exit status 1):
+
+```
+two
+error: no `match` arm matched the value `5` - add a `_ =>` arm (ADR-0154 F2)
+ --> docs/reference/snippets/control_4_die.ax:3:11
+  |
+3 |     match n {
+  |           ^
+```
+
+## Loops
+
+`while` and `for` are **statements**, not expressions; results come out through `var`s that
+stay in scope after the loop.
+
+- `while cond { ... }`
+- `for x in a..b { ... }` walks the half-open range `a, a+1, ..., b-1`; `a..=b` includes `b`.
+  Ranges exist only in this position.
+- `for x in xs { ... }` walks a list. The loop variable is a fresh immutable binding per
+  iteration.
+- `break` exits the innermost loop; `continue` skips to the next iteration. Neither carries a
+  value.
+
+A loop may state an invariant for `ax verify`: `while cond where inv { ... }` (see
+[verification](verification.md)). Loops compile to tail recursion, so they run in constant
+stack. A lambda inside a loop may capture the loop variable but not a `var`.
+
+```artex
+fn main() -> i64 {
+    // while
+    var i := 0
+    var sum := 0
+    while i < 5 {
+        sum := sum + i
+        i := i + 1
+    }
+    print(sum)
+    // for over a half-open range, and an inclusive one
+    var a := 0
+    for k in 0..4 { a := a + k }
+    var b := 0
+    for k in 0..=4 { b := b + k }
+    print(a)
+    print(b)
+    // for over a list, with continue and break
+    var found := -1
+    for x in [4, -2, 9, 12, 3] {
+        if x < 0 { continue }
+        if x > 8 {
+            found := x
+            break
+        }
+    }
+    print(found)
+    0
+}
+```
+
+*Snippet: `snippets/control_2.ax`*
+
+Output:
+
+```
+10
+6
+10
+9
+```
+
+## `return`
+
+There is no `return`. Use expression structure (`if`/`else`, `match`) to choose a result and
+`break` to leave a loop; see [functions](functions.md).
+
+## Ending the program
+
+`panic("message")` and a failing `assert(cond)` stop the program with exit code 101 and a
+positioned message. `exit(n)` stops with code `n`. A normal `main` result `n` becomes the
+exit code. These are not catchable; for recoverable errors use effects ([effects](effects.md))
+or `Option`/`Result` ([stdlib](stdlib.md)).
+
+## Not yet available
+
+- `loop { }` and `break` with a value. (Older diagnostic text mentions `loop` as reserved; it is not a keyword.)
+- Range patterns and string-prefix patterns in `match`.
+- Labelled breaks.
+- Loops as expressions.
+
+*Design notes: ADR-0105, ADR-0109, ADR-0116, ADR-0120.*

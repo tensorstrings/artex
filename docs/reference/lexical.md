@@ -1,0 +1,168 @@
+# Lexical structure
+
+How Artex source text is broken into tokens: comments, literals, identifiers, and
+how statements are separated.
+
+## Source text
+
+A source file is UTF-8 text with the extension `.ax`. Identifiers and operators are
+ASCII; a stray non-ASCII character outside a string or comment is a lex error
+(`AX0001`). String contents may hold any UTF-8 text, but strings are measured in bytes
+(see [types](types.md) and [pitfalls](pitfalls.md)).
+
+## Statements and newlines
+
+There are no semicolons. Statements in a block are separated by newlines, and a block's
+value is its last expression:
+
+```
+let a = 1
+let b = a + 1
+a + b
+```
+
+Write one statement per line. The formatter (`ax fmt`) and the whole corpus assume it.
+
+## Comments
+
+| Form | Meaning |
+|---|---|
+| `// text` | line comment, to the end of the line |
+| `/* text */` | block comment; block comments nest |
+| `/// text` | doc comment; a run of `///` lines attaches to the next `fn` and is shown by `ax doc` |
+
+## Literals
+
+| Literal | Examples | Notes |
+|---|---|---|
+| integer | `42`, `1_000_000`, `-3` | underscores group digits and sit between digits only |
+| hexadecimal | `0xFF`, `0x_dead_beef` | lowercase `0x` prefix |
+| binary | `0b1010` | |
+| float | `2.5`, `-0.75`, `1_000.5` | a literal with a `.` is an `f64`; there is no exponent form (`1.5e3` is a name error) |
+| string | `"text"` | double quotes only; see escapes |
+| Bool | `true`, `false` | |
+| list | `[1, 2, 3]` | |
+| tuple | `(1, "a", 2.5)` | read with `.0`, `.1` or destructure with `let (a, b, c) = t` |
+
+An integer literal larger than 4611686018427387903 (2^62 - 1) is rejected with `AX0030`,
+because integers are 63-bit; see [types](types.md).
+
+There are no character literals (`'x'` is a lex error): a character is a one-character
+`Str`, obtained by `"x"` or `s[i]`.
+
+### String escapes and interpolation
+
+Recognised escapes: `\n`, `\t`, `\"`, `\\`, and `\${` for a literal `${`. A `\u{..}`
+escape is not recognised; it is kept as written.
+
+`${expr}` inside a string evaluates the expression and renders its value with the same
+renderer `print` uses, so numbers, lists and enums can be interpolated directly.
+
+```artex
+// A line comment runs to the end of the line.
+/* A block comment, /* which nests */, ends at the matching close. */
+/// A doc comment attaches to the next `fn` and is shown by `ax doc`.
+fn answer() -> i64 {
+    42
+}
+
+fn main() -> i64 {
+    let a = 1_000_000      // underscores group digits
+    let b = 0xFF           // hexadecimal
+    let c = 0b1010         // binary
+    let d = 2.5            // a float
+    let e = -3             // a negative literal
+    print(a)
+    print(b)
+    print(c)
+    print(d)
+    print(e)
+    print(answer())
+    0
+}
+```
+
+*Snippet: `snippets/lexical_1.ax`*
+
+Output:
+
+```
+1000000
+255
+10
+2.5
+-3
+42
+```
+
+```artex
+fn main() -> i64 {
+    let name = "artex"
+    let n = 3
+    // ${...} interpolates any expression and renders it
+    print("name=${name} n+1=${n + 1} list=${[1, 2]}")
+    // escapes: \n \t \" \\ and \${ for a literal ${
+    print("a\tb \"quoted\" back\\slash \${not a hole}")
+    print("two\nlines")
+    // two statements on one line need a newline between them; here each has its own
+    let s = "bytes"
+    print(len(s))
+    0
+}
+```
+
+*Snippet: `snippets/lexical_2.ax`*
+
+Output:
+
+```
+name=artex n+1=4 list=[1, 2]
+a	b "quoted" back\slash ${not a hole}
+two
+lines
+5
+```
+
+(The gap in the second line is a tab.)
+
+## Identifiers and keywords
+
+An identifier starts with a letter or underscore and continues with letters, digits and
+underscores. Casing is by convention, and the checker enforces one rule: a binder
+(`let`, parameter) must not start with a capital letter (`AX0017`), because a bare
+capitalised name reads as a constructor.
+
+| Kind | Case |
+|---|---|
+| types, enums, structs, variants, effects, handlers | `UpperCamel` |
+| functions, values, parameters, operations | `snake_case` |
+
+Reserved words used by the grammar: `fn`, `let`, `var`, `if`, `else`, `match`, `while`,
+`for`, `in`, `break`, `continue`, `use`, `pub`, `struct`, `enum`, `type`, `effect`,
+`handler`, `strict`, `with`, `try`, `handle`, `resume`, `performs`, `where`, `lin`,
+`aff`, `ghost`, `gr`, `defect`, `true`, `false`. `return` is not a keyword (see
+[control](control.md)).
+
+Builtin function names (`len`, `get`, `push`, `print`, `log`, `sqrt`, `min`, `max`, ...)
+are reserved in practice: a user function or effect operation with the same name is
+shadowed on the interpreter tier. See [stdlib](stdlib.md) for the list and
+[pitfalls](pitfalls.md) for an example.
+
+## Operators
+
+From tightest to loosest, as implemented (`*`, `/`, `%` associate left to right; so do `+` and `-`):
+
+| Operators | Meaning |
+|---|---|
+| `!` `-` (prefix) | boolean negation, numeric negation |
+| `*` `/` `%` | multiply, truncating divide, remainder |
+| `+` `-` | add, subtract; `+` also joins two `Str` |
+| `<` `<=` `>` `>=` `==` `!=` | comparison; comparisons do not chain (`a < b < c` is an error, write `a < b && b < c`) |
+| `&&` | short-circuit and |
+| `\|\|` | short-circuit or |
+| `->` | pipe (see [functions](functions.md)) |
+| `:=` | rebind a `var` (a statement, not an expression) |
+
+Ranges (`a..b`, `a..=b`) are legal only in a `for` header.
+
+*Design notes: ADR-0105 to ADR-0109 (control-flow and literal syntax), ADR-0016 (comments).*
