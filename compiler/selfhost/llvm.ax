@@ -12,16 +12,16 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_err, lex_pos}
-use ast::{cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
+use ast::{ae_span2, arith_div0_msg, arith_ovf_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{decl_trunc_err, elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_program_exit, run_program_exit_at, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
-use verify::{callsite_obls, memtok_obls, parse_sentinel_err, parse_unit, spec_render, tst_front_scan, unbound_err, vcgen_failures_for}
+use verify::{ae_show, callsite_obls, memtok_obls, parse_sentinel_err, parse_unit, spec_render, tst_front_scan, unbound_err, vc_anchors, vcgen_failures_for, vcgen_fn_vcs}
 use resolve::{resolve_err, cx_back, cx_demangle, cx_locs, cx_src}
 use typeck::{iops_has_op, tc_err, tc_err_toks, tc_ok}
 use grade::{gd_err, gd_err_toks, gd_ok}
 use lia::{lt}
-use smt::{discharge_smt, fail_vcs_verdict_smt, verify_all_smt}
+use smt::{fail_vcs_verdict_smt, obs_verdict, vc_var_disp, z3_missed}
 use eps::{eps_laws_lines}
 use fmt::{axc_fmt}
 use listops::{has_elem, join_nl}
@@ -69,6 +69,114 @@ fn ll_muldivmod(a: AE, b: AE, op: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     push(buf, "${ub} = ashr i64 ${lb}, 1")
     let m = lltmp(ctr)
     push(buf, "${m} = ${op} i64 ${ua}, ${ub}")
+    ll_retag(m, buf, ctr)
+}
+// ll_addsub/ll_muldivmod above are the UNCHECKED tagged ops: the lowering of wrapping_add/sub/mul
+// (ADR-0154 F1 item 3) and of every arithmetic in a LIB unit (rt.ax/gc.ax — the systems layer over
+// raw words, whose FNV hash wraps by design). Program code takes the checked forms below.
+
+// ─── ADR-0154 F1 (artex-msvc.41/.42): checked tagged arithmetic ─────────────────────────────────
+// `+ - *` TRAP on leaving the i63 fixnum range and `/`/`%` by zero DIE, named and positioned. The
+// checks are the measured-exact forms (docs/design/audit-2026-09-08/08-measurements.md §Q1): ONE
+// overflow intrinsic per source op, reassociated so the tag fixup folds into the checked operand —
+//   T(a) ± T(b) ∓ 1 = T(a) ± (T(b) − 1)   with T(b) − 1 = 2b exact (if 2b+1 fits, 2b fits), so
+//   s{add,sub}.with.overflow(T(a), T(b) − 1) overflows iff a ± b leaves i63;
+//   untag(a) · (T(b) − 1) = 2ab, so smul.with.overflow(untag(a), T(b) − 1) overflows iff ab leaves i63.
+// `/` checks a zero divisor and the one i63 quotient overflow (fixmin / −1 = 2^62); `%` only the zero
+// divisor. A nonzero literal divisor skips the zero check (and a literal other than −1 the quotient
+// check) — exact, and it keeps the compiler's own `% 2`/`/ 10` sites check-free. Gated to PROGRAM
+// modules (cabi 0): lib units keep the raw op (rt.ax's dispatched arms open-code their own checks).
+fn ll_chk_on(ctr: Dyn) -> Bool { cabi_of(ctr) == 0 }
+// the cold death block's body: a USER unit (ftable carries @smsrc, the ADR-0148 L1 gate) bakes the
+// positioned render — byte-identical to the interp tier's rt_die_msg — into @ax_cap_dead; every other
+// module (the selfhost compiler, run_native, the JIT) calls the shared rt.ax death with the operator's
+// character code, which prints the same unpositioned line the interp prints without a stashed source.
+fn ll_arith_death(div0: Bool, op: Str, sp: i64, buf: Dyn, ctr: Dyn) -> i64 {
+    let ft = if has(ctr, "$ft") { get(ctr, "$ft") } else { dict() }
+    if sp >= 0 && has(ft, "@smsrc") {
+        let msg = if div0 { arith_div0_msg(op) } else { arith_ovf_msg(op) }
+        let m = ll_str(concat(sm_death(ft, concat("error: ", msg), sp), "\n"), buf, ctr)
+        let d = lltmp(ctr)
+        push(buf, "${d} = call i64 @ax_cap_dead(i64 ${m})")
+    } else {
+        let dfn = if div0 { "ax_div0_die" } else { "ax_ovf_die" }
+        let d = lltmp(ctr)
+        push(buf, "${d} = call i64 @${dfn}(i64 ${lltag(ord(op))})")
+    }
+    push(buf, "unreachable")
+    0
+}
+// branch on the i1 `o` to a fresh cold death block; emission continues in the fall-through block.
+fn ll_arith_trap(o: Str, div0: Bool, op: Str, sp: i64, buf: Dyn, ctr: Dyn) -> i64 {
+    let k = int_to_str(alloc(ctr))
+    push(buf, "br i1 ${o}, label %axtrap${k}, label %axok${k}")
+    push(buf, "axtrap${k}:")
+    ll_arith_death(div0, op, sp, buf, ctr)
+    push(buf, "axok${k}:")
+    0
+}
+// `+`/`-`: one s{add,sub}.with.overflow over (T(a), T(b) − 1); the sum IS the tagged result.
+fn ll_addsub_chk(a: AE, b: AE, op: Str, ch: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let la = emit_ll(a, buf, ctr, scope)
+    let lb = emit_ll(b, buf, ctr, scope)
+    let bm = lltmp(ctr)
+    push(buf, "${bm} = add i64 ${lb}, -1")
+    let r = lltmp(ctr)
+    push(buf, "${r} = call {i64, i1} @llvm.s${op}.with.overflow.i64(i64 ${la}, i64 ${bm})")
+    let v = lltmp(ctr)
+    push(buf, "${v} = extractvalue {i64, i1} ${r}, 0")
+    let o = lltmp(ctr)
+    push(buf, "${o} = extractvalue {i64, i1} ${r}, 1")
+    ll_arith_trap(o, false, ch, ae_span2(a, b), buf, ctr)
+    v
+}
+// `*`: smul.with.overflow(untag(a), T(b) − 1) = 2ab, then `or 1` retags.
+fn ll_mul_chk(a: AE, b: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let la = emit_ll(a, buf, ctr, scope)
+    let lb = emit_ll(b, buf, ctr, scope)
+    let ua = lltmp(ctr)
+    push(buf, "${ua} = ashr i64 ${la}, 1")
+    let bm = lltmp(ctr)
+    push(buf, "${bm} = add i64 ${lb}, -1")
+    let r = lltmp(ctr)
+    push(buf, "${r} = call {i64, i1} @llvm.smul.with.overflow.i64(i64 ${ua}, i64 ${bm})")
+    let v = lltmp(ctr)
+    push(buf, "${v} = extractvalue {i64, i1} ${r}, 0")
+    let o = lltmp(ctr)
+    push(buf, "${o} = extractvalue {i64, i1} ${r}, 1")
+    ll_arith_trap(o, false, "*", ae_span2(a, b), buf, ctr)
+    let t = lltmp(ctr)
+    push(buf, "${t} = or i64 ${v}, 1")
+    t
+}
+// a literal divisor's value class: 0 = not a literal (or literal 0), 1 = nonzero literal != -1,
+// 2 = literal -1 (still needs `/`'s quotient check).
+fn ll_divlit(b: AE) -> i64 {
+    match b { ANum(n, sp) => if n == 0 { 0 } else if n == 0 - 1 { 2 } else { 1 }, _ => 0 }
+}
+// `/` (op "sdiv") and `%` (op "srem"): the zero-divisor death, then (for `/`) the fixmin / −1 quotient.
+fn ll_divmod_chk(a: AE, b: AE, op: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let ch = if op == "sdiv" { "/" } else { "%" }
+    let sp = ae_span2(a, b)
+    let dl = ll_divlit(b)
+    let la = emit_ll(a, buf, ctr, scope)
+    let lb = emit_ll(b, buf, ctr, scope)
+    let ua = lltmp(ctr)
+    push(buf, "${ua} = ashr i64 ${la}, 1")
+    let ub = lltmp(ctr)
+    push(buf, "${ub} = ashr i64 ${lb}, 1")
+    let zc = if dl == 0 {
+        let z = lltmp(ctr)
+        push(buf, "${z} = icmp eq i64 ${ub}, 0")
+        ll_arith_trap(z, true, ch, sp, buf, ctr)
+    } else { 0 }
+    let m = lltmp(ctr)
+    push(buf, "${m} = ${op} i64 ${ua}, ${ub}")
+    let qc = if op == "sdiv" && dl != 1 {
+        let q = lltmp(ctr)
+        push(buf, "${q} = icmp eq i64 ${m}, 4611686018427387904")
+        ll_arith_trap(q, false, "/", sp, buf, ctr)
+    } else { 0 }
     ll_retag(m, buf, ctr)
 }
 
@@ -1261,6 +1369,12 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // renders the VALUE (list/enum/fixnum, not just Str bytes) and appends the newline; the
         // expression's result stays the argument (print is a tee). artex-zqxv — the bare
         // @ax_print(x) lowering segfaulted on non-Str values (fwrite of a List cell as a Str).
+        // wrapping_add/sub/mul (ADR-0154 F1 item 3): the NAMED i63 wrap — exactly the unchecked
+        // tagged op (the tagged word's mod-2^64 wrap is the payload's mod-2^63 wrap, tag kept).
+    } else if is_wrapping_builtin(f) && len(args) == 2 && (!has(ctr, "$ft") || !has(get(ctr, "$ft"), f)) {
+        if f == "wrapping_add" { ll_addsub(get(args, 0), get(args, 1), "add", "-1", buf, ctr, scope) }
+        else if f == "wrapping_sub" { ll_addsub(get(args, 0), get(args, 1), "sub", "1", buf, ctr, scope) }
+        else { ll_muldivmod(get(args, 0), get(args, 1), "mul", buf, ctr, scope) }
     } else if f == "print" && len(args) == 1 && (!has(ctr, "$ft") || !has(get(ctr, "$ft"), "print")) {
         let v = emit_ll(get(args, 0), buf, ctr, scope)
         let d = lltmp(ctr)
@@ -4199,11 +4313,11 @@ fn emit_ll(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // may be a boxed float at runtime — the inline tagged op on its cell ADDRESS is the
         // silent-wrong/segfault class, so every arithmetic op with a dyn-evidence operand routes
         // through the total dispatcher too (whose non-float fallback IS the inline tagged op).
-        AAdd(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_str(a, ctr) || fs_str(b, ctr) || fs_list(a, ctr) || fs_list(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_add", buf, ctr, scope) } else { ll_addsub(a, b, "add", "-1", buf, ctr, scope) },
-        ASub(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_sub", buf, ctr, scope) } else { ll_addsub(a, b, "sub", "1", buf, ctr, scope) },
-        AMul(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_mul", buf, ctr, scope) } else { ll_muldivmod(a, b, "mul", buf, ctr, scope) },
-        ADiv(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_div", buf, ctr, scope) } else { ll_muldivmod(a, b, "sdiv", buf, ctr, scope) },
-        AMod(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_mod", buf, ctr, scope) } else { ll_muldivmod(a, b, "srem", buf, ctr, scope) },
+        AAdd(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_str(a, ctr) || fs_str(b, ctr) || fs_list(a, ctr) || fs_list(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_add", buf, ctr, scope) } else if ll_chk_on(ctr) { ll_addsub_chk(a, b, "add", "+", buf, ctr, scope) } else { ll_addsub(a, b, "add", "-1", buf, ctr, scope) },
+        ASub(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_sub", buf, ctr, scope) } else if ll_chk_on(ctr) { ll_addsub_chk(a, b, "sub", "-", buf, ctr, scope) } else { ll_addsub(a, b, "sub", "1", buf, ctr, scope) },
+        AMul(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_mul", buf, ctr, scope) } else if ll_chk_on(ctr) { ll_mul_chk(a, b, buf, ctr, scope) } else { ll_muldivmod(a, b, "mul", buf, ctr, scope) },
+        ADiv(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_div", buf, ctr, scope) } else if ll_chk_on(ctr) { ll_divmod_chk(a, b, "sdiv", buf, ctr, scope) } else { ll_muldivmod(a, b, "sdiv", buf, ctr, scope) },
+        AMod(a, b) => if fs_float(a, ctr) || fs_float(b, ctr) || fs_dyn(a, ctr) || fs_dyn(b, ctr) { ll_eq(a, b, "ax_arith_mod", buf, ctr, scope) } else if ll_chk_on(ctr) { ll_divmod_chk(a, b, "srem", buf, ctr, scope) } else { ll_muldivmod(a, b, "srem", buf, ctr, scope) },
         // ordered comparisons: with STATIC float evidence on either operand (artex-x1ds) the
         // inline icmp would compare boxed-cell ADDRESSES, so route to the rt.ax tag dispatchers
         // (the @ax_ord_lt family: IEEE fcmp for floats, itof for a mixed fixnum, raw icmp otherwise);
@@ -4700,6 +4814,13 @@ fn ll_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_arith_mul(i64, i64)")
     push(buf, "declare i64 @ax_arith_div(i64, i64)")
     push(buf, "declare i64 @ax_arith_mod(i64, i64)")
+    // ADR-0154 F1: the checked inline arithmetic's overflow intrinsics + the shared named deaths
+    // (rt.ax ax_ovf_die/ax_div0_die — print + exit(1); the call sites are followed by `unreachable`).
+    push(buf, "declare {i64, i1} @llvm.sadd.with.overflow.i64(i64, i64)")
+    push(buf, "declare {i64, i1} @llvm.ssub.with.overflow.i64(i64, i64)")
+    push(buf, "declare {i64, i1} @llvm.smul.with.overflow.i64(i64, i64)")
+    push(buf, "declare i64 @ax_ovf_die(i64)")
+    push(buf, "declare i64 @ax_div0_die(i64)")
     push(buf, "declare i64 @ax_list()")
     push(buf, "declare i64 @ax_push(i64, i64)")
     push(buf, "declare i64 @ax_get(i64, i64)")
@@ -6383,35 +6504,89 @@ fn fr_licount(ks: Dyn, i: i64, n: i64) -> i64 {
 }
 // ─── call-site `where`-ARGUMENT obligation lines (artex-ct6w, ADR-0094 report shape) ─────────────
 // Generation is verify.ax::callsite_obls (the SSA-walk channel — entry [callee, param, pref, sp,
-// vcs]); DISCHARGE happens here through the report tier's discharge_smt (lia floor + z3
-// escalation — the fr_line arrangement). Every undischarged entry is a NAMED, POSITIONED line —
-// callee, param, the refinement as written, and the call site's line:col — never a silent pass;
-// the closing count states how much of the obligation surface discharged. A unit whose refined
-// fns are never called (or that has no `where`-refined fn) contributes NOTHING (report freeze).
+// vcs, anchors, nonfrag, caller]); DISCHARGE happens here through smt.ax::obs_verdict (lia floor +
+// z3 escalation). EVERY entry is a NAMED, POSITIONED line with its verdict (artex-msvc.51 — a
+// discharged site used to be silent and an undecided one read as REFUTED): PROVED, REFUTED
+// (definite, or a counterexample over the caller's contracted names), or UNDECIDED with the
+// reason. The closing count states how much of the obligation surface discharged. A unit whose
+// refined fns are never called (or that has no `where`-refined fn) contributes NOTHING (freeze).
 fn cs_pos_str(src: Str, ps: Dyn, sp: i64) -> Str {
     if sp >= 0 && sp < len(ps) {
         let off = get(ps, sp)
         " at ${int_to_str(dg_line_no(src, 0, off, 1))}:${int_to_str(off - dg_bol(src, off) + 1)}"
     } else { "" }
 }
-// the entry's verdict: the MIN over its conjunct VCs (2 VALID / 1 UNKNOWN / 0 REFUTED).
-fn cs_verdict(vcs: Dyn, i: i64, acc: i64) -> i64 {
-    if i < len(vcs) { let v = discharge_smt(get(vcs, i))  cs_verdict(vcs, i + 1, if v < acc { v } else { acc }) } else { acc }
+// the verify report's tally (artex-msvc.51): "r" refuted, "u" undecided, "p" unparsed, "ok"
+// proved fn refinements, "zc" the smt.ax z3 memo. axc_verify reads it for headline + exit.
+fn vt_new() -> Dyn { insert(insert(insert(insert(insert(dict(), "r", 0), "u", 0), "p", 0), "ok", 0), "zc", dict()) }
+fn vt_bump(st: Dyn, k: Str) -> i64 { let u = insert(st, k, get(st, k) + 1)  0 }
+fn vt_count(st: Dyn, v: Dyn) -> i64 { if get(v, 0) == 0 { vt_bump(st, "r") } else if get(v, 0) == 1 { vt_bump(st, "u") } else { 0 } }
+// the UNDECIDED reason for a counterexample that leans on a non-contracted value `x` (`ctx` = the
+// fn whose hypotheses framed the VC — the caller at a site, the fn itself for a postcondition).
+fn vd_unc(x: Str, ctx: Str, ft: Dyn) -> Str {
+    let d = vc_var_disp(x)
+    if len(d) == 0 { "a counterexample needs an out-of-fragment value (a call result or non-linear term the prover cannot see)" }
+    else if has(ft, ctx) && has_elem(get(get(ft, ctx), 0), d) { "a counterexample needs a value of `${d}` that no in-fragment `where` of `${fr_disp(ctx)}` rules out — add one to decide" }
+    else { "a counterexample needs the value of `${d}`, which the prover cannot see (a call result or non-linear term)" }
 }
-fn cs_lines(co: Dyn, i: i64, src: Str, ps: Dyn, d: i64, acc: Str) -> Str {
+fn vd_undec(v: Dyn, ctx: Str, ft: Dyn) -> Str {
+    let t = get(v, 1)
+    let why = if t == "unc" { vd_unc(get(v, 2), ctx, ft) }
+    else if t == "noz3" { "outside the linear fragment; z3 not found" }
+    else if t == "z3gaveup" { "outside the linear fragment; z3 gave up" }
+    else { "outside the verifiable fragment — linear integer arithmetic over the params" }
+    "UNDECIDED (${why})"
+}
+fn cs_tail(v: Dyn, e: Dyn, ft: Dyn) -> Str {
+    if get(v, 0) == 0 {
+        if get(v, 1) == "definite" { "REFUTED (a caller value reaching this site violates the callee's `where`)" }
+        else { "REFUTED (a caller value admitted by `${fr_disp(get(e, 7))}`'s contract violates the callee's `where`)" }
+    } else { vd_undec(v, get(e, 7), ft) }
+}
+fn cs_lines(co: Dyn, i: i64, src: Str, ps: Dyn, d: i64, ft: Dyn, st: Dyn, acc: Str) -> Str {
     if i < len(co) {
         let e = get(co, i)
-        let v = cs_verdict(get(e, 4), 0, 2)
-        if v == 2 { cs_lines(co, i + 1, src, ps, d + 1, acc) }
-        else {
-            let tail = if v == 0 { "REFUTED (a caller value reaching this site violates the callee's `where`)" } else { "undecided (lia UNKNOWN + z3 gave up/absent)" }
-            cs_lines(co, i + 1, src, ps, d, concat(acc, "  callsite   ${fr_disp(get(e, 0))}: cannot prove `${get(e, 2)}` for param `${get(e, 1)}`${cs_pos_str(src, ps, get(e, 3))} — ${tail}\n"))
-        }
+        let v = obs_verdict(get(e, 4), get(e, 5), get(st, "zc"))
+        let u = vt_count(st, v)
+        let at = "`${get(e, 2)}` for param `${get(e, 1)}`${cs_pos_str(src, ps, get(e, 3))}"
+        if get(v, 0) == 2 { cs_lines(co, i + 1, src, ps, d + 1, ft, st, concat(acc, "  callsite   ${fr_disp(get(e, 0))}: ${at} — PROVED\n")) }
+        else { cs_lines(co, i + 1, src, ps, d, ft, st, concat(acc, "  callsite   ${fr_disp(get(e, 0))}: cannot prove ${at} — ${cs_tail(v, e, ft)}\n")) }
     } else { concat(acc, "  callsite   ${int_to_str(d)}/${int_to_str(len(co))} call-site `where` obligation(s) discharged (lia/z3)\n") }
 }
-fn cs_report(ft: Dyn, src: Str) -> Str {
+fn cs_report(ft: Dyn, src: Str, st: Dyn) -> Str {
     let co = callsite_obls(ft)
-    if len(co) == 0 { "" } else { cs_lines(co, 0, src, lex_pos(src), 0, "") }
+    if len(co) == 0 { "" } else { cs_lines(co, 0, src, lex_pos(src), 0, ft, st, "") }
+}
+// ─── fn REFINEMENT lines (artex-msvc.51): one per `-> T where P`, each with its verdict ──────────
+// verify_all_smt counted successes only — a false postcondition was simply ABSENT from `refine N
+// proved` (exit 0, `ok`). Every return refinement now reports PROVED / REFUTED / UNDECIDED, or
+// UNPARSED if it yielded no obligation at all; the summary count line keeps its shape.
+fn rf_line(ft: Dyn, k: Str, st: Dyn) -> Str {
+    let fd = get(ft, k)
+    let rref = get(fd, 3)
+    if len(rref) == 0 { "" }
+    else {
+        let vcs = vcgen_fn_vcs(fd, ft)
+        let head = "  refine     ${fr_disp(k)}: `${ae_show(get(rref, 0))}` — "
+        if len(vcs) == 0 { let u = vt_bump(st, "p")  "${head}UNPARSED (the refinement yielded no obligation)\n" }
+        else {
+            let v = obs_verdict(vcs, vc_anchors(fd, 0), get(st, "zc"))
+            let u = vt_count(st, v)
+            let tail = if get(v, 0) == 2 { let w = vt_bump(st, "ok")  "PROVED" }
+            else if get(v, 0) == 0 {
+                if get(v, 1) == "definite" { "REFUTED (no input admitted by `${fr_disp(k)}`'s `where`s establishes it)" }
+                else { "REFUTED (a counterexample exists: an input admitted by `${fr_disp(k)}`'s `where`s breaks it)" }
+            } else { vd_undec(v, k, ft) }
+            "${head}${tail}\n"
+        }
+    }
+}
+fn rf_lines(ft: Dyn, ks: Dyn, i: i64, st: Dyn, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { rf_lines(ft, ks, i + 1, st, acc) }
+        else { rf_lines(ft, ks, i + 1, st, concat(acc, rf_line(ft, k, st))) }
+    } else { acc }
 }
 // ─── proved-manual free-token obligation lines (artex-jzbq.5, ADR-0153 rows 13/17) ───────────────
 // Generation is verify.ax::memtok_obls (the mt_ walk — affine free-tokens discharged by the
@@ -6442,7 +6617,10 @@ fn mt_report(ft: Dyn, src: Str) -> Str {
 }
 // the whole report body: a line per fn with a Failure surface (a `$loop$` helper rendered as
 // its loop), the loop-invariant count when loops carry `where`, then an L1-refinement summary.
-pub fn fail_report(src: Str) -> Str {
+pub fn fail_report(src: Str) -> Str { get(fail_report_v(src), 0) }
+// [report-text, tally] — the tally (vt_new) drives axc_verify's headline + exit (artex-msvc.51).
+pub fn fail_report_v(src: Str) -> Dyn {
+    let st = vt_new()
     let ft = parse_unit(src)
     let body = fr_keys(ft, keys(ft), 0, "")
     let head = if len(body) == 0 { "  failures   no un-declared Failure surface\n" } else { body }
@@ -6452,16 +6630,43 @@ pub fn fail_report(src: Str) -> Str {
     // per @ldefect-annotated instance-law — "" on a clause-free unit (the report freeze).
     let lw = eps_laws_lines(ft)
     // call-site `where`-argument obligations (artex-ct6w): between the laws and `refine`.
-    let cw = cs_report(ft, src)
+    let cw = cs_report(ft, src, st)
     // proved-manual free-token obligations (artex-jzbq.5): between `callsite` and `refine`.
     let mw = mt_report(ft, src)
-    "${head}${li}${lw}${cw}${mw}  refine     ${int_to_str(verify_all_smt(src))} fn refinement(s) proved (L1 lia + z3 escalation)"
+    // one verdict line per fn refinement (artex-msvc.51), then the summary count.
+    let rw = rf_lines(ft, keys(ft), 0, st, "")
+    let nz = z3_missed(get(st, "zc"))
+    let zn = if nz > 0 { "\n  note       z3 not found — ${int_to_str(nz)} obligation(s) undischarged (lia UNKNOWN; install z3 to escalate them)" } else { "" }
+    push(push(list(), "${head}${li}${lw}${cw}${mw}${rw}  refine     ${int_to_str(get(st, "ok"))} fn refinement(s) proved (L1 lia + z3 escalation)${zn}"), st)
 }
-fn axc_verify(file: Str) -> i64 {
+// the verify HEADLINE + exit status (artex-msvc.51; the --strict half of artex-bxnr.15): any
+// REFUTED or UNPARSED obligation fails (nonzero, no `ok`); UNDECIDED alone exits 0 but the
+// headline says so plainly — and under `--strict` it fails too. The failure-surface `CAN FAIL`
+// and proved-manual lines stay report-only (the bxnr.15 gradual-verification policy).
+pub fn vf_exit(st: Dyn, strict: Bool) -> i64 {
+    if get(st, "r") + get(st, "p") > 0 || (strict && get(st, "u") > 0) { 1 } else { 0 }
+}
+pub fn vf_head(st: Dyn, strict: Bool) -> Str {
+    let r = get(st, "r")
+    let u = get(st, "u")
+    let p = get(st, "p")
+    if r + p > 0 { "verify FAILED: ${int_to_str(r)} refuted, ${int_to_str(p)} unparsed, ${int_to_str(u)} undecided obligation(s)" }
+    else if u > 0 {
+        if strict { "verify FAILED (--strict): ${int_to_str(u)} undecided obligation(s)" }
+        else { "ok, with ${int_to_str(u)} UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on these)" }
+    } else { "ok" }
+}
+fn axc_verify(file: Str, strict: Bool) -> i64 {
     let src = unit_of_file(file)
     let e = unit_check_err(file, src)
     if len(e) > 0 { let p = print(e)  1 }
-    else { let ok = print("ok")  let r = print(fail_report(src))  0 }
+    else {
+        let rv = fail_report_v(src)
+        let st = get(rv, 1)
+        let h = print(vf_head(st, strict))
+        let r = print(get(rv, 0))
+        vf_exit(st, strict)
+    }
 }
 
 // `axc test <unit.ax>` (artex-m24g; NATIVE tier per artex-3p7v.2): the Artex-native test runner.
@@ -7363,7 +7568,8 @@ fn axc_takes_file(cmd: Str) -> Bool {
 // argv (`fmt` sweeps files/dirs itself and answers per path; repl/lsp read no file).
 fn axc_src_arg(cmd: Str) -> Str {
     if cmd == "check" { if argv(2) == "--json" { argv(3) } else { argv(2) } }
-    else if cmd == "verify" || cmd == "test" || cmd == "build" || cmd == "run"
+    else if cmd == "verify" { if argv(2) == "--strict" { argv(3) } else { argv(2) } }   // `verify [--strict] f` / `verify f --strict`
+    else if cmd == "test" || cmd == "build" || cmd == "run"
         || cmd == "emit" || cmd == "emit-lib" || cmd == "emit-gc" || cmd == "emit-applib"
         || cmd == "doc" || cmd == "spec"
         || cmd == "interp-run" || cmd == "interp-test" || cmd == "front-check" || cmd == "unit-check" { argv(2) }
@@ -7384,7 +7590,7 @@ fn axc_main() -> i64 {
     else if probe == 0 - 1 { let e = print("error: no such file: ${src}")  1 }
     else if probe == 0 { let e = print("error: not a readable file (a directory?): ${src}")  1 }
     else if cmd == "check" { if argv(2) == "--json" { axc_check_json(argv(3)) } else { axc_check(argv(2)) } }
-    else if cmd == "verify" { axc_verify(argv(2)) }
+    else if cmd == "verify" { axc_verify(src, argv(2) == "--strict" || argv(3) == "--strict") }
     else if cmd == "test" { axc_test(argv(2)) }
     else if cmd == "build" { axc_build(argv(2)) }
     else if cmd == "run" { axc_run(argv(2)) }

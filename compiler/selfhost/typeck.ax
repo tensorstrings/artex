@@ -27,6 +27,8 @@
 //   • arithmetic on a non-int, comparison/branch agreement
 // and, like the oracle, PERMISSIVE at the dynamic edge: `Dyn` parameters, builtin/unknown
 // calls, and constructors of an out-of-scope enum are `TyAny`, the .ax mirror of host Dyn.
+// artex-msvc.88: List[T] / Dict[K, V] / function types are REAL check-tier types (TyCon) —
+// a statically-known mismatch against another static type is an error, Dyn still flows anywhere.
 //
 // THE .ax VALUE SPACE. parse.ax desugars `true`/`false` to `1`/`0` and `AV` carries no
 // boolean — bool *is* i64 here, so there is no TyBool: comparisons/logical ops yield TyInt
@@ -42,7 +44,7 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_dt, ae_span, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use ast::{ae_dt, ae_span, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_is, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{elaborate_spec, dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_of_ptype, nat_order, nat_set, parse, parse_defs, read, skip_to_brace, skip_type, tok_name, type_name_at, type_params_at}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
@@ -59,7 +61,7 @@ use listops::{has_elem, join_sep}
 // stays the nullary case, and TyArray keeps its flat dim-term domain (no merge). In slice a1
 // a TyApp behaves exactly as its head's TyEnum did (args carried, not yet consulted — the
 // total freeze); the instantiation semantics land in slice a2.
-enum Ty { TyInt, TyStr, TyEnum(Str), TyArray(Str, Str), TyAny, TyErr, TyF32, TyApp(Str, Dyn), TyF64, TyTuple(Dyn) }   // TyF32 mirrors host Ty::F32 (artex-qqb.4); TyF64 is the scalar float a literal/`f64` denotes (M0, ADR-0134 artex-s6rm — both tiers evaluate scalar floats as boxed F64, and f32/f64 reconcile mutually because the runtime never distinguishes them); TyTuple(elems) is the first STRUCTURAL, headless product — a fixed-arity tuple `(i64, Str)`, per-position types (ADR-0149 W1b)
+enum Ty { TyInt, TyStr, TyEnum(Str), TyArray(Str, Str), TyAny, TyErr, TyF32, TyApp(Str, Dyn), TyF64, TyTuple(Dyn), TyCon(Str, Dyn) }   // TyF32 mirrors host Ty::F32 (artex-qqb.4); TyF64 is the scalar float a literal/`f64` denotes (M0, ADR-0134 artex-s6rm — both tiers evaluate scalar floats as boxed F64, and f32/f64 reconcile mutually because the runtime never distinguishes them); TyTuple(elems) is the first STRUCTURAL, headless product — a fixed-arity tuple `(i64, Str)`, per-position types (ADR-0149 W1b)
 
 // ─── scanning the enum declarations parse_defs skips (into the ftable, reserved keys) ──
 
@@ -176,8 +178,15 @@ pub fn alias_err(ftable: Dyn) -> Str {
 fn ty_of_name(s0: Str, ftable: Dyn) -> Ty {
     let s = alias_deref(s0, ftable, 0)   // ADR-0149 W1: a `type Name = T` alias IS its target here
     if len(s) > 0 && char_at(s, 0) == "(" { tuple_of_name(s, ftable) }   // a TUPLE type `(i64,Str)` (ADR-0149 W1b)
+    // a FUNCTION type param `(P, ..) -> R` — parse.ax's param_type_at canonical text "fn(P,..)->R"
+    // (artex-msvc.88; was the opaque "fn" -> TyAny). Checked before the applied-text arm (a param
+    // text may contain `[`).
+    else if substr(s, 0, 3) == "fn(" { fn_of_name(s, dict(), ftable) }
     else if substr(s, 0, 6) == "Array:" { array_of_name(s) }   // the "Array:<elem>:<dim>" shape parse.ax encodes
     else if s == "i64" { TyInt }
+    else if is_narrow(s) { TyInt }   // u8/i8/../i32: i64 at runtime; literal range-checked at the annotation (msvc.88)
+    // a BARE builtin structural head (`xs: List`, `d: Dict`): the head is known, the args unknown.
+    else if con_head(s, ftable) { TyCon(s, list()) }
     else if s == "Bool" { TyInt }
     else if s == "Str" { TyStr }
     else if s == "f32" { TyF32 }   // IEEE float — mirrors host `"f32" => Ty::F32` (artex-qqb.4)
@@ -256,13 +265,41 @@ fn ty_parse_b(s: Str, binds: Dyn, ftable: Dyn) -> Ty {
     else if has(ftable, concat("@e:", head)) || has(ftable, concat("@s:", head)) {
         let args = ty_args_tys(ty_args_split(substr(s, b + 1, len(s) - b - 2), 0, 0, 0, list()), 0, binds, ftable, list())
         TyApp(head, if has(ftable, concat("@tp:", head)) { ty_args_pad(args, len(get(ftable, concat("@tp:", head)))) } else { args })
-    } else { TyAny }   // unknown head: the dynamic pole, exactly like a bare unknown name
+    }
+    // the builtin structural heads (artex-msvc.88): `List[T]` / `Dict[K, V]` are REAL types now —
+    // the element type rides the check (a wrong arg count degrades to the unknown-args head).
+    else if con_head(head, ftable) {
+        let args = ty_args_tys(ty_args_split(substr(s, b + 1, len(s) - b - 2), 0, 0, 0, list()), 0, binds, ftable, list())
+        if (head == "List" && len(args) == 1) || (head == "Dict" && len(args) == 2) { TyCon(head, args) } else { TyCon(head, list()) }
+    }
+    else { TyAny }   // unknown head: the dynamic pole, exactly like a bare unknown name
+}
+// "fn(P0,P1,..)->R" -> TyCon("Fn", [R, P0, P1, ..]) under a type-param binding (artex-msvc.88).
+// A malformed text degrades to the unknown-arity function TyCon("Fn", []).
+fn fn_close(s: Str, i: i64, d: i64) -> i64 {
+    if i >= len(s) { len(s) }
+    else {
+        let c = char_at(s, i)
+        if c == "(" || c == "[" { fn_close(s, i + 1, d + 1) }
+        else if c == ")" || c == "]" { if d == 1 { i } else { fn_close(s, i + 1, d - 1) } }
+        else { fn_close(s, i + 1, d) }
+    }
+}
+fn fn_of_name(s: Str, binds: Dyn, ftable: Dyn) -> Ty {
+    let c = fn_close(s, 2, 0)
+    if c + 2 >= len(s) || substr(s, c + 1, 2) != "->" { TyCon("Fn", list()) }
+    else {
+        let ptxt = tup_txt_split(substr(s, 3, c - 3), 0, 0, 0, 0, list())
+        let ret = ty_of_name_b(substr(s, c + 3, len(s) - c - 3), binds, ftable)
+        TyCon("Fn", ty_args_tys(ptxt, 0, binds, ftable, push(list(), ret)))
+    }
 }
 // resolve a declared type NAME under a type-param BINDING dict (tp-name -> Ty) — the a2
 // substitution engine (ADR-0130): `T` under {T -> TyInt} is TyInt; `List[T]` re-parses with
 // the binding substituted pointwise; the empty dict is exactly ty_of_name (the a1 posture).
 fn ty_of_name_b(s: Str, binds: Dyn, ftable: Dyn) -> Ty {
     if has(binds, s) { get(binds, s) }
+    else if substr(s, 0, 3) == "fn(" { fn_of_name(s, binds, ftable) }   // a function type (msvc.88)
     else if ty_brk_at(s, 0) < len(s) { ty_parse_b(s, binds, ftable) }
     // an "Array:" field text under a DATA-HEADER nat binding (ADR-0137 X3): substitute the
     // bound nat atoms into the DIMS (`xs: Vec[f32, N]` under {N -> TyEnum("3")} is
@@ -321,7 +358,7 @@ fn ety_binds(ety: Ty, ftable: Dyn) -> Dyn {
     match ety {
         TyApp(h, ar) => tyapp_binds(h, ar, ftable),
         TyEnum(e) => dict(), TyInt => dict(), TyStr => dict(), TyF32 => dict(), TyF64 => dict(),
-        TyArray(el, k) => dict(), TyAny => dict(), TyErr => dict(), TyTuple(el) => dict(),
+        TyArray(el, k) => dict(), TyAny => dict(), TyErr => dict(), TyTuple(el) => dict(), TyCon(h, a) => dict(),
     }
 }
 fn ty_render_args(args: Dyn, i: i64, acc: Str) -> Str {
@@ -338,6 +375,10 @@ fn ty_render(t: Ty) -> Str {
         TyApp(h, args) => "${h}[${ty_render_args(args, 0, "")}]",
         // the CANONICAL tuple text (no spaces) round-trips through ty_of_name's `(`-arm (ADR-0149 W1b).
         TyTuple(elems) => "(${ty_render_args(elems, 0, "")})",
+        // a builtin structural type (List/Dict/Fn, artex-msvc.88) renders as the dynamic pole in
+        // CANONICAL text: canonical text feeds specialization names and re-parses, and the tagged
+        // model is element-blind — the static knowledge is a check-tier refinement only.
+        TyCon(h, a) => "Dyn",
     }
 }
 
@@ -354,22 +395,22 @@ fn find_colon_from(s: Str, i: i64) -> i64 {
 
 // ─── compatibility predicates (TyAny reconciles with anything, like host `compatible`) ──
 
-fn is_int(t: Ty) -> Bool { match t { TyInt => true, TyAny => true, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false } }
-fn is_str(t: Ty) -> Bool { match t { TyStr => true, TyAny => true, TyInt => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false } }
-fn is_any(t: Ty) -> Bool { match t { TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false } }
+fn is_int(t: Ty) -> Bool { match t { TyInt => true, TyAny => true, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
+fn is_str(t: Ty) -> Bool { match t { TyStr => true, TyAny => true, TyInt => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
+fn is_any(t: Ty) -> Bool { match t { TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
 // a COMPOUND (non-scalar) value type — enum/struct (TyEnum), list/array (TyArray), or an applied
 // data type (TyApp). The interim `==`/`!=` refusal (ADR-0149 W0; artex-1ros) keys on this: equality
 // on a compound was silently tier-divergent (native cell-identity vs interp constant-0), so it is
 // refused at check until the equality design session sets the structural + overloadable semantics.
 // TyAny (Dyn) is NOT compound here — it defers to the runtime death (both tiers); scalars stay ==-able.
-fn ty_is_compound(t: Ty) -> Bool { match t { TyEnum(e) => true, TyArray(el, k) => true, TyApp(h, a) => true, TyTuple(el) => true, TyInt => false, TyStr => false, TyF32 => false, TyF64 => false, TyAny => false, TyErr => false } }
-fn not_err(t: Ty) -> Bool { match t { TyErr => false, TyInt => true, TyStr => true, TyEnum(e) => true, TyArray(el, k) => true, TyAny => true, TyF32 => true, TyF64 => true, TyApp(h, a) => true, TyTuple(el) => true } }
+fn ty_is_compound(t: Ty) -> Bool { match t { TyEnum(e) => true, TyArray(el, k) => true, TyApp(h, a) => true, TyTuple(el) => true, TyInt => false, TyStr => false, TyF32 => false, TyF64 => false, TyAny => false, TyErr => false, TyCon(hc, ac) => false } }
+fn not_err(t: Ty) -> Bool { match t { TyErr => false, TyInt => true, TyStr => true, TyEnum(e) => true, TyArray(el, k) => true, TyAny => true, TyF32 => true, TyF64 => true, TyApp(h, a) => true, TyTuple(el) => true, TyCon(hc, ac) => true } }
 // a float (host Ty::F32) reconciles with the same, or the dynamic pole — no int widening (host parity).
 // f32 and f64 reconcile MUTUALLY (M0, ADR-0134 artex-s6rm): every scalar float is the same
 // boxed F64 at runtime in both tiers (`load_f32` widens on read; `store_f32` narrows on
 // write), so the f32/f64 distinction is storage-only and never a value distinction.
-fn is_f32(t: Ty) -> Bool { match t { TyF32 => true, TyF64 => true, TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyApp(h, a) => false, TyTuple(el) => false } }
-fn is_f64(t: Ty) -> Bool { match t { TyF64 => true, TyF32 => true, TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyApp(h, a) => false, TyTuple(el) => false } }
+fn is_f32(t: Ty) -> Bool { match t { TyF32 => true, TyF64 => true, TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyApp(h, a) => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
+fn is_f64(t: Ty) -> Bool { match t { TyF64 => true, TyF32 => true, TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyApp(h, a) => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
 // STRICTLY a float (no TyAny edge): the operator arms key on a real float operand.
 fn is_fnum(t: Ty) -> Bool { match t { TyF32 => true, TyF64 => true, _ => false } }
 // a float operand meets an int/float/Dyn operand: the runtime widens everything to F64
@@ -383,10 +424,10 @@ fn fjoin(a: Ty, b: Ty) -> Ty {
 
 // a nominal enum reconciles with the SAME enum (or the dynamic pole). A TyApp reconciles by
 // its HEAD in a1 (args carried, not yet consulted — the total freeze; a2 recurses pointwise).
-fn is_enum_named(t: Ty, e: Str) -> Bool { match t { TyEnum(e2) => e2 == e, TyApp(h2, a2) => h2 == e, TyAny => true, TyInt => false, TyStr => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyTuple(el) => false } }
+fn is_enum_named(t: Ty, e: Str) -> Bool { match t { TyEnum(e2) => e2 == e, TyApp(h2, a2) => h2 == e, TyAny => true, TyInt => false, TyStr => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
 
 // a shaped array reconciles with the SAME shape (same elem + dim), or the dynamic pole.
-fn is_array(t: Ty) -> Bool { match t { TyArray(el, k) => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyAny => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false } }
+fn is_array(t: Ty) -> Bool { match t { TyArray(el, k) => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyAny => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(el) => false, TyCon(hc, ac) => false } }
 // dim compatibility (ADR-0129 N1): equal canonical strings agree (the literal fast path is
 // byte-identical to the old integer compare); unequal LITERAL axes disagree (the pre-0129
 // behavior); a SYMBOLIC axis is permissive in N1 — N2's call-site obligation channel is
@@ -409,7 +450,7 @@ fn dims_compat(a: Str, b: Str) -> Bool {
         if len(xs) == len(ys) { dims_axes_compat(xs, ys, 0) } else { false }
     }
 }
-fn is_array_named(t: Ty, el: Str, k: Str) -> Bool { match t { TyArray(e2, k2) => e2 == el && dims_compat(k2, k), TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(elx) => false } }
+fn is_array_named(t: Ty, el: Str, k: Str) -> Bool { match t { TyArray(e2, k2) => e2 == el && dims_compat(k2, k), TyAny => true, TyInt => false, TyStr => false, TyEnum(e) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyTuple(elx) => false, TyCon(hc, ac) => hc == "List" } }
 
 // two types reconcile (the host `compatible`): both well-typed, and either is dynamic or they
 // match. A TyApp reconciles POINTWISE since a2 (ADR-0130): same head, args reconciled one by
@@ -417,15 +458,76 @@ fn is_array_named(t: Ty, el: Str, k: Str) -> Bool { match t { TyArray(e2, k2) =>
 // side absorbs (its args are unknown, the no-cliffs reading).
 fn ty_compat(a: Ty, b: Ty) -> Bool {
     if not_err(a) && not_err(b) {
-        match a { TyAny => true, TyInt => is_int(b), TyStr => is_str(b), TyEnum(e) => is_enum_named(b, e), TyArray(el, k) => is_array_named(b, el, k), TyErr => false, TyF32 => is_f32(b), TyF64 => is_f64(b), TyApp(h, ar) => ty_app_compat(h, ar, b), TyTuple(elems) => is_tuple_named(b, elems) }
+        match a { TyAny => true, TyInt => is_int(b), TyStr => is_str(b), TyEnum(e) => is_enum_named(b, e), TyArray(el, k) => is_array_named(b, el, k), TyErr => false, TyF32 => is_f32(b), TyF64 => is_f64(b), TyApp(h, ar) => ty_app_compat(h, ar, b), TyTuple(elems) => is_tuple_named(b, elems), TyCon(h, ar) => con_compat(h, ar, b) }
     } else { false }
+}
+// ─── the builtin STRUCTURAL types (artex-msvc.88): TyCon(head, args) ─────────────────────────
+//   TyCon("List", [])     a list whose element type is UNKNOWN (an empty literal, a bare `List`)
+//   TyCon("List", [T])    a List[T]
+//   TyCon("Dict", [K, V]) a Dict[K, V] ([] = unknown)
+//   TyCon("Fn", [R, P..]) a function value: return R, params P.. ([] = unknown arity)
+// At runtime every one of these IS a Dyn handle (the tagged model is element-blind), so every
+// emission-relevant site treats TyCon exactly like TyAny (is_dynish / dz); only the check-tier
+// reconciliation reads the args. Unknown/Dyn args absorb in either direction — the gradual rule:
+// a Dyn value, or a list of unknown/Dyn element, stays compatible with any List[T].
+// either side a builtin structural type (the join of irreconcilable branches is then TyAny).
+fn con_union(a: Ty, b: Ty) -> Bool { is_con(a) || is_con(b) }
+fn is_con(t: Ty) -> Bool { match t { TyCon(h, a) => true, _ => false } }
+fn is_dynish(t: Ty) -> Bool { match t { TyAny => true, TyCon(h, a) => true, _ => false } }
+// erase the static structure back to the dynamic pole (operator/condition operands: the pre-msvc.88
+// behavior there is frozen — a list literal was TyAny to the arithmetic arms).
+fn dz(t: Ty) -> Ty { match t { TyCon(h, a) => TyAny, _ => t } }
+// a builtin structural HEAD not shadowed by a user `enum`/`struct` of the same name (a user's
+// `enum List[T]` keeps its own nominal meaning — polydata's recursive List).
+fn con_head(h: Str, ftable: Dyn) -> Bool { (h == "List" || h == "Dict") && !has(ftable, concat("@e:", h)) && !has(ftable, concat("@s:", h)) }
+fn con_compat(h: Str, ar: Dyn, b: Ty) -> Bool {
+    match b {
+        TyAny => true,
+        TyCon(h2, ar2) => h == h2 && (len(ar) == 0 || len(ar2) == 0 || (len(ar) == len(ar2) && ty_args_compat(ar, ar2, 0))),
+        // a list and a shaped (non-f32-literal) array share the runtime list representation —
+        // the length is unknown statically, so they reconcile (the pre-msvc.88 TyAny edge).
+        TyArray(el, k) => h == "List",
+        _ => false,
+    }
+}
+// the join of a list's element with one more pushed element: unknown -> the element; a Dyn side
+// or an irreconcilable pair -> Dyn (a heterogeneous list is legal gradual code, never an error).
+fn elem_join(es: Dyn, u: Ty) -> Dyn {
+    if len(es) == 0 { if not_err(u) { push(list(), u) } else { push(list(), TyAny) } }
+    else {
+        let t = get(es, 0)
+        if is_any(t) || is_any(u) { push(list(), TyAny) }
+        else if ty_compat(t, u) { push(list(), unify(t, u)) }
+        else { push(list(), TyAny) }
+    }
+}
+// the narrow-int annotation names (artex-msvc.88 item 4): ranges for a LITERAL's static check.
+// The value model has no narrow ints (they are i64 at runtime, unwrapped) — the name types as
+// TyInt and an out-of-range LITERAL is refused; a computed value is not range-checked.
+fn narrow_lo(s: Str) -> i64 { if s == "i8" { 0 - 128 } else if s == "i16" { 0 - 32768 } else if s == "i32" { 0 - 2147483648 } else { 0 } }
+fn narrow_hi(s: Str) -> i64 { if s == "u8" { 255 } else if s == "i8" { 127 } else if s == "u16" { 65535 } else if s == "i16" { 32767 } else if s == "u32" { 4294967295 } else { 2147483647 } }
+fn is_narrow(s: Str) -> Bool { s == "u8" || s == "i8" || s == "u16" || s == "i16" || s == "u32" || s == "i32" }
+// the literal value of an int-literal expression (`300`, `-5` = 0 - 5), or "" if not a literal.
+fn lit_int_txt(e: AE) -> Str {
+    match e {
+        ANum(k, sp) => int_to_str(k),
+        ASub(a, b) => match a { ANum(z, s1) => if z == 0 { match b { ANum(k, s2) => int_to_str(0 - k), _ => "" } } else { "" }, _ => "" },
+        _ => "",
+    }
+}
+// "" if `e` is fine for narrow type `s`, else the out-of-range literal text.
+fn narrow_bad(s: Str, e: AE) -> Str {
+    if is_narrow(s) {
+        let t = lit_int_txt(e)
+        if len(t) > 0 && (str_to_int(t) < narrow_lo(s) || str_to_int(t) > narrow_hi(s)) { t } else { "" }
+    } else { "" }
 }
 // a tuple reconciles with the SAME-ARITY tuple POINTWISE, or the dynamic pole (ADR-0149 W1b).
 fn is_tuple_named(t: Ty, elems: Dyn) -> Bool {
     match t {
         TyAny => true,
         TyTuple(elems2) => len(elems) == len(elems2) && ty_args_compat(elems, elems2, 0),
-        TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false,
+        TyInt => false, TyStr => false, TyEnum(e) => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyApp(h, a) => false, TyCon(h, a) => false,
     }
 }
 fn ty_app_compat(h: Str, ar: Dyn, b: Ty) -> Bool {
@@ -433,7 +535,7 @@ fn ty_app_compat(h: Str, ar: Dyn, b: Ty) -> Bool {
         TyAny => true,
         TyEnum(e2) => e2 == h,   // a bare head absorbs an instantiated one (args unknown)
         TyApp(h2, ar2) => h2 == h && len(ar) == len(ar2) && ty_args_compat(ar, ar2, 0),
-        TyInt => false, TyStr => false, TyF32 => false, TyF64 => false, TyArray(el, k) => false, TyErr => false, TyTuple(elems) => false,
+        TyInt => false, TyStr => false, TyF32 => false, TyF64 => false, TyArray(el, k) => false, TyErr => false, TyTuple(elems) => false, TyCon(hc, ac) => false,
     }
 }
 fn ty_args_compat(xs: Dyn, ys: Dyn, i: i64) -> Bool {
@@ -446,12 +548,20 @@ fn ty_args_compat(xs: Dyn, ys: Dyn, i: i64) -> Bool {
 // match-arm joins.
 fn unify(a: Ty, b: Ty) -> Ty {
     // TyF32 joins THROUGH fjoin (M0): unify(f32, f64) widens to f64 — the float side's top.
-    match a { TyAny => b, TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyErr => b, TyF32 => fjoin(a, b), TyF64 => a, TyApp(h, ar) => unify_app(h, ar, a, b), TyTuple(elems) => unify_tup(elems, a, b) }
+    match a { TyAny => b, TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyErr => b, TyF32 => fjoin(a, b), TyF64 => a, TyApp(h, ar) => unify_app(h, ar, a, b), TyTuple(elems) => unify_tup(elems, a, b), TyCon(h, ar) => unify_con(h, ar, a, b) }
+}
+// a builtin structural type meets the same head POINTWISE; an unknown-args side defers to the
+// known one (artex-msvc.88); anything else keeps the left.
+fn unify_con(h: Str, ar: Dyn, a: Ty, b: Ty) -> Ty {
+    match b {
+        TyCon(h2, ar2) => if h != h2 { a } else if len(ar) == 0 { b } else if len(ar2) == 0 { a } else if len(ar) == len(ar2) { TyCon(h, unify_args(ar, ar2, 0, list())) } else { a },
+        _ => a,
+    }
 }
 fn unify_app(h: Str, ar: Dyn, a: Ty, b: Ty) -> Ty {
     match b {
         TyApp(h2, ar2) => if h == h2 && len(ar) == len(ar2) { TyApp(h, unify_args(ar, ar2, 0, list())) } else { a },
-        TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyAny => a, TyErr => a, TyF32 => a, TyF64 => a, TyTuple(elems) => a,
+        TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyAny => a, TyErr => a, TyF32 => a, TyF64 => a, TyTuple(elems) => a, TyCon(hc, ac) => a,
     }
 }
 // a tuple meets a same-arity tuple POINTWISE (the join of `(Any, i64)` and `(i64, Any)` is
@@ -459,7 +569,7 @@ fn unify_app(h: Str, ar: Dyn, a: Ty, b: Ty) -> Ty {
 fn unify_tup(elems: Dyn, a: Ty, b: Ty) -> Ty {
     match b {
         TyTuple(elems2) => if len(elems) == len(elems2) { TyTuple(unify_args(elems, elems2, 0, list())) } else { a },
-        TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyAny => a, TyErr => a, TyF32 => a, TyF64 => a, TyApp(h, ar) => a,
+        TyInt => a, TyStr => a, TyEnum(e) => a, TyArray(el, k) => a, TyAny => a, TyErr => a, TyF32 => a, TyF64 => a, TyApp(h, ar) => a, TyCon(hc, ac) => a,
     }
 }
 fn unify_args(xs: Dyn, ys: Dyn, i: i64, acc: Dyn) -> Dyn {
@@ -496,9 +606,9 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         // The fold answer-type gate (ADR-0137 X6; artex-kohc): a carrier-valued region under a
         // non-tail resume-arith clause refuses HERE — resume's dynamic value is the region's.
         AWith(h, body) => { let bt = tc(body, tenv, ftable)  if len(with_fold_op(h, bt, ftable)) > 0 { TyErr } else { bt } },
-        // a lambda is typed leniently as TyAny (host bm2: a function value at the dynamic pole);
-        // its body is still checked, with the parameters bound at their DECLARED types —
-        // TyAny for the unannotated (ADR-0141 E2: the types stopped being discarded).
+        // a lambda is a FUNCTION VALUE TyCon("Fn", [R, P..]) (artex-msvc.88; was TyAny); its body
+        // is checked with the parameters bound at their DECLARED types — TyAny for the
+        // unannotated (ADR-0141 E2: the types stopped being discarded).
         ALam(params, pty, body) => tc_lam(params, pty, body, tenv, ftable),
         // `try { body } handle E(e) => h`: both arms checked (the binder is dynamic); result unifies them.
         ATry(body, meta, hbody) => tc_try(body, get(meta, 1), hbody, tenv, ftable),
@@ -529,12 +639,34 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 fn tc_try(body: AE, binder: Str, hbody: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     let bt = tc(body, tenv, ftable)
     let ht = tc(hbody, insert(dict_copy(tenv), binder, TyAny), ftable)
-    if not_err(bt) && not_err(ht) && ty_compat(bt, ht) { unify(bt, ht) } else { TyErr }
+    if not_err(bt) && not_err(ht) && ty_compat(bt, ht) { unify(bt, ht) }
+    else if not_err(bt) && not_err(ht) && con_union(bt, ht) { TyAny }
+    else { TyErr }
 }
 
 fn tc_lam(params: Dyn, ptypes: Dyn, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     let benv = lam_params(params, ptypes, 0, dict_copy(tenv), ftable)
-    if not_err(tc(body, benv, ftable)) { TyAny } else { TyErr }
+    let bt = tc(body, benv, ftable)
+    // a lambda is a FUNCTION VALUE (artex-msvc.88): params at their declared types (TyAny when
+    // unannotated) + the body's type — so an arity/param/return mismatch against a declared
+    // function type is a check error, while every Dyn slot still accepts it.
+    if not_err(bt) { TyCon("Fn", lam_ptys(params, ptypes, 0, ftable, push(list(), bt))) } else { TyErr }
+}
+fn lam_ptys(params: Dyn, ptypes: Dyn, i: i64, ftable: Dyn, acc: Dyn) -> Dyn {
+    if i < len(params) { lam_ptys(params, ptypes, i + 1, ftable, push(acc, if i < len(ptypes) { ty_of_name(get(ptypes, i), ftable) } else { TyAny })) }
+    else { acc }
+}
+// a top-level fn referenced as a VALUE (artex-msvc.88): its declared signature as a function
+// type. A GENERIC fn (a `[T, ..]` header) stays the dynamic pole — its params would mention
+// unbound type params; a record without signature slots (defensive) likewise.
+fn fn_ref_ty(x: Str, ftable: Dyn) -> Ty {
+    let rec = get(ftable, x)
+    if len(rec) > 7 && len(get(rec, 7)) == 0 && len(get(rec, 4)) == len(get(rec, 0)) {
+        TyCon("Fn", fref_ptys(get(rec, 4), 0, ftable, push(list(), ty_of_name(get(rec, 5), ftable))))
+    } else { TyAny }
+}
+fn fref_ptys(pts: Dyn, i: i64, ftable: Dyn, acc: Dyn) -> Dyn {
+    if i < len(pts) { fref_ptys(pts, i + 1, ftable, push(acc, ty_of_name(get(pts, i), ftable))) } else { acc }
 }
 
 // bind a lambda's params under their DECLARED types (ADR-0141 E2 — param_tenv's lambda
@@ -900,7 +1032,7 @@ fn is_carrier_ty(t: Ty, ftable: Dyn) -> Bool {
     match t {
         TyEnum(s) => has(ftable, concat("@s:", s)),
         TyApp(h, ar) => has(ftable, concat("@s:", h)),
-        TyAny => false, TyInt => false, TyStr => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyTuple(el) => false,
+        TyAny => false, TyInt => false, TyStr => false, TyArray(el, k) => false, TyErr => false, TyF32 => false, TyF64 => false, TyTuple(el) => false, TyCon(h, a) => false,
     }
 }
 // the with-site scan: over region-value type `bt`, return the FIRST non-tail resume-arith clause
@@ -949,7 +1081,7 @@ fn tc_field(bt: Ty, fld: Str, ftable: Dyn) -> Ty {
         // out-of-range index (N >= arity) on a STATICALLY-known tuple refuses at check (TyErr,
         // named by field_diag). A non-numeric field on a tuple is a plain no-field error.
         TyTuple(elems) => if is_num_str(fld) && str_to_int(fld) >= 0 && str_to_int(fld) < len(elems) { get(elems, str_to_int(fld)) } else { TyErr },
-        TyAny => TyErr, TyInt => TyErr, TyStr => TyErr, TyArray(el, k) => TyErr, TyErr => TyErr, TyF32 => TyErr, TyF64 => TyErr,
+        TyAny => TyErr, TyInt => TyErr, TyStr => TyErr, TyArray(el, k) => TyErr, TyErr => TyErr, TyF32 => TyErr, TyF64 => TyErr, TyCon(h, a) => TyErr,
     }
 }
 fn field_ty(fields: Dyn, fld: Str, binds: Dyn, ftable: Dyn) -> Ty {
@@ -974,7 +1106,7 @@ fn fn_dim_generic(k: Str, ftable: Dyn) -> Bool {
 // the declared arity, and evidence makes the value's true arity invisible (artex-wnuk).
 fn tc_var(x: Str, tenv: Dyn, ftable: Dyn) -> Ty {
     if has(tenv, x) { get(tenv, x) }
-    else if has(ftable, x) { if fn_dim_generic(x, ftable) { TyErr } else { TyAny } } else { TyErr }
+    else if has(ftable, x) { if fn_dim_generic(x, ftable) { TyErr } else { fn_ref_ty(x, ftable) } } else { TyErr }
 }
 
 // arithmetic `a (+|-|*|/|%) b`: both operands int-compatible -> Int; a FLOAT operand
@@ -993,8 +1125,8 @@ fn tc_arith(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 // (typed arrays, mismatches, undeclared ops, instanceless structs) keeps the pre-L7 path
 // and its named refusals.
 fn tc_arith_k(a: AE, b: AE, kind: i64, tenv: Dyn, ftable: Dyn) -> Ty {
-    let ta = tc(a, tenv, ftable)
-    let tb = tc(b, tenv, ftable)
+    let ta = dz(tc(a, tenv, ftable))   // msvc.88: a List/Dict/Fn operand is the Dyn handle it was
+    let tb = dz(tc(b, tenv, ftable))
     if is_int(ta) && is_int(tb) { TyInt }
     else if fmix(ta, tb) { fjoin(ta, tb) }
     else {
@@ -1025,8 +1157,8 @@ fn tc_op_inst(ta: Ty, tb: Ty, op: Str, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 // `Str + Int` still falls through to arith_array -> TyErr ("Str + Int", positioned).
 // `- * / %` on Str stay errors: they route to tc_arith above.
 fn tc_add(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
-    let ta = tc(a, tenv, ftable)
-    let tb = tc(b, tenv, ftable)
+    let ta = dz(tc(a, tenv, ftable))
+    let tb = dz(tc(b, tenv, ftable))
     if is_int(ta) && is_int(tb) { TyInt }
     else if is_str(ta) && is_str(tb) { TyStr }
     // the float arm (M0): a real float operand against int/float/Dyn widens; the arms are
@@ -1049,6 +1181,7 @@ fn arith_array(x: Ty, y: Ty) -> Ty {
         TyArray(el, k) => if is_array_named(y, el, k) { x } else { TyErr },
         TyAny => if is_array(y) { y } else { TyErr },
         TyInt => TyErr, TyStr => TyErr, TyEnum(e) => TyErr, TyErr => TyErr, TyF32 => TyErr, TyF64 => TyErr, TyApp(h, a) => TyErr, TyTuple(el) => TyErr,
+        TyCon(h, a) => if is_array(y) { y } else { TyErr },
     }
 }
 
@@ -1060,8 +1193,8 @@ fn arith_array(x: Ty, y: Ty) -> Ty {
 // refusal (Ord on compounds is a future session). A Dyn operand is NOT refused statically — it flows
 // to the runtime ax_ord_die / av_ord_die (both tiers), its compound-ness known only dynamically.
 fn tc_cmp(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
-    let ta = tc(a, tenv, ftable)
-    let tb = tc(b, tenv, ftable)
+    let ta = dz(tc(a, tenv, ftable))
+    let tb = dz(tc(b, tenv, ftable))
     if ty_is_compound(ta) || ty_is_compound(tb) { TyErr }
     else if fmix(ta, tb) { TyInt }
     else if ty_compat(ta, tb) { TyInt } else { TyErr }
@@ -1094,7 +1227,7 @@ fn tc_eq(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 
 // logical `&& ||`: both operands must be int-compatible (the 0/1 truth values) -> Int.
 fn tc_logic(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
-    if is_int(tc(a, tenv, ftable)) && is_int(tc(b, tenv, ftable)) { TyInt } else { TyErr }
+    if is_int(dz(tc(a, tenv, ftable))) && is_int(dz(tc(b, tenv, ftable))) { TyInt } else { TyErr }
 }
 
 fn tc_let(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
@@ -1103,11 +1236,14 @@ fn tc_let(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 }
 
 fn tc_if(c: AE, t: AE, el: AE, tenv: Dyn, ftable: Dyn) -> Ty {
-    let ct = tc(c, tenv, ftable)
+    let ct = dz(tc(c, tenv, ftable))
     let tt = tc(t, tenv, ftable)
     let et = tc(el, tenv, ftable)
     // condition must be an int (0/1); the result is the unified type of the branches.
     if is_int(ct) && not_err(tt) && ty_compat(tt, et) { unify(tt, et) }
+    // a List/Dict/Fn branch against an irreconcilable one (msvc.88): both are Dyn handles at
+    // runtime, so the result is the dynamic union — exactly what the pre-msvc.88 TyAny gave.
+    else if is_int(ct) && not_err(tt) && not_err(et) && con_union(tt, et) { TyAny }
     // a float branch against an int branch (M0, ADR-0134 artex-s6rm): the runtime does NOT
     // widen across branches (each branch yields its own value), so the result is the
     // dynamic union — TyAny, not a false float claim. The corpus shape is vm.ax's vm_bin
@@ -1152,6 +1288,9 @@ fn tc_index(f: Str, base: AE, idx: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         TyApp(h, a) => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
         // a tuple is indexed POSITIONALLY (`t.0`), never with `[]` — that stays ill-typed (ADR-0149).
         TyTuple(el) => TyErr,
+        // a builtin structural base (artex-msvc.88): a List[T] yields T, a Dict[K, V] yields V —
+        // ELEMENT FLOW (`get(pts, 2).y` resolves); unknown args stay the permissive TyAny.
+        TyCon(h, a) => if args_ok2(base, idx, tenv, ftable) { con_elem(h, a, ftable) } else { TyErr },
         TyF32 => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
         TyF64 => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
         TyErr => TyErr,
@@ -1193,6 +1332,28 @@ fn tc_index_bound(idx: AE, n: Str, tenv: Dyn, ftable: Dyn) -> Ty {
         }
     }
 }
+fn con_elem(h: Str, a: Dyn, ftable: Dyn) -> Ty {
+    if h == "List" && len(a) == 1 { flow_safe(get(a, 0), ftable) } else if h == "Dict" && len(a) == 2 { flow_safe(get(a, 1), ftable) } else { TyAny }
+}
+// THE ELABORATOR-AGREEMENT FLOOR (msvc.88): a value whose static type is a STRUCT or a shaped
+// ARRAY drives type-directed REWRITES the parse-tier elaborators decide by their own bounded
+// shadow typing (parse.ax struct_of_expr — `.field` -> slot index; rw_arr — array operators ->
+// arrf_*). A type that flows through a channel those passes cannot see (a list/dict ELEMENT, an
+// indirect call's return, a T bound from a List element) must not reach a field read / array
+// operator as known, or the backends lower the silent slot-0 read / scalar pointer arithmetic.
+// So such a type flows as the dynamic pole: `get(pts, 2).y` stays the named refusal (the
+// receiver's struct is statically unknown) until struct_of_expr learns element flow (filed).
+fn flow_safe(t: Ty, ftable: Dyn) -> Ty {
+    match t {
+        TyEnum(e) => if has(ftable, concat("@s:", e)) { TyAny } else { t },
+        TyApp(h, a) => if has(ftable, concat("@s:", h)) { TyAny } else { t },
+        TyArray(el, k) => TyAny,
+        _ => t,
+    }
+}
+fn flow_safe_all(xs: Dyn, i: i64, ftable: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) { flow_safe_all(xs, i + 1, ftable, push(acc, flow_safe(get(xs, i), ftable))) } else { acc }
+}
 fn args_ok2(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Bool { not_err(tc(a, tenv, ftable)) && not_err(tc(b, tenv, ftable)) }
 
 // a call: a call into a KNOWN function checks arity (record slot 0) and each argument's
@@ -1206,7 +1367,9 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     if substr(f, 0, 4) == "@ty:" && len(args) == 1 {
         let vt = tc(get(args, 0), tenv, ftable)
         let at = ty_of_name(substr(f, 4, len(f) - 4), ftable)
-        if not_err(vt) && ty_compat(at, vt) { at } else { TyErr }
+        // a narrow-int annotation (msvc.88): an out-of-range int LITERAL initializer refuses.
+        if len(narrow_bad(alias_deref(substr(f, 4, len(f) - 4), ftable, 0), get(args, 0))) > 0 { TyErr }
+        else if not_err(vt) && ty_compat(at, vt) { at } else { TyErr }
     }
     // the tuple-destructure named-death catchall (ADR-0149 W1b): a runtime marker, never a value —
     // it types as the dynamic pole so the sibling arm's type flows unpoisoned (unify(T, TyAny) = T).
@@ -1314,6 +1477,11 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     else if (streq(f, "vcast_list") > 0 && len(args) == 3) || (streq(f, "vcast_lit") > 0 && len(args) == 2) {
         if args_ok(args, 0, tenv, ftable) { let d = ae_dt(get(args, 1))  if len(d) == 0 { TyAny } else { TyArray("f32", d) } } else { TyErr }
     }
+    // the named wrap (ADR-0154 F1 item 3): wrapping_add/sub/mul are i64 -> i64 -> i64 (a unit fn
+    // of the same name shadows the builtin, as on both emit tiers).
+    else if is_wrapping_builtin(f) && len(args) == 2 && has(ftable, f) == false {
+        if args_ok(args, 0, tenv, ftable) { TyInt } else { TyErr }
+    }
     else if has(ftable, f) {
         let fdef = get(ftable, f)
         if len(args) == len(get(fdef, 0)) {
@@ -1333,7 +1501,59 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
             else if len(membership_reason(f, subst, ftable)) > 0 { TyErr } else { ret_ty(get(fdef, 5), tps, nats, subst, ftable) }
         } else { TyErr }
     }
+    // an INDIRECT call through a local bound to a statically-known FUNCTION value (msvc.88): the
+    // arity and each argument reconcile with its signature; the result is its return type.
+    else if has(tenv, f) && fn_known(get(tenv, f)) { tc_fcall(get(tenv, f), args, tenv, ftable) }
+    // a fixed-arity BUILTIN called with the wrong count (msvc.88) — `len(1, 2, 3)`, `argv()`.
+    else if !has(tenv, f) && bi_arity(f) >= 0 && bi_arity(f) != len(args) && !has(ftable, concat("@op:", f)) { TyErr }
+    // the list/dict birth + push (msvc.88): `[a, b]` desugars to push(push(list(), a), b), so a
+    // list literal's element type is the JOIN of its elements; an empty birth's is unknown.
+    else if !has(tenv, f) && streq(f, "list") > 0 { if args_ok(args, 0, tenv, ftable) { TyCon("List", list_elems(args, 0, tenv, ftable, list())) } else { TyErr } }
+    else if !has(tenv, f) && streq(f, "dict") > 0 && len(args) == 0 { TyCon("Dict", list()) }
+    else if !has(tenv, f) && streq(f, "push") > 0 && len(args) == 2 {
+        let lt = tc(get(args, 0), tenv, ftable)
+        let et = tc(get(args, 1), tenv, ftable)
+        if not_err(lt) && not_err(et) {
+            match lt { TyCon(h, es) => if h == "List" { TyCon("List", elem_join(es, et)) } else { TyAny }, _ => TyAny }
+        } else { TyErr }
+    }
     else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+}
+// the element join of a variadic `list(a, b, ..)` birth (the push-chain join, left to right).
+fn list_elems(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, es: Dyn) -> Dyn {
+    if i < len(args) { list_elems(args, i + 1, tenv, ftable, elem_join(es, tc(get(args, i), tenv, ftable))) } else { es }
+}
+// a FUNCTION value with a known signature (TyCon("Fn", [R, P..]) — args non-empty).
+fn fn_known(t: Ty) -> Bool { match t { TyCon(h, a) => h == "Fn" && len(a) > 0, _ => false } }
+fn fn_sig(t: Ty) -> Dyn { match t { TyCon(h, a) => a, _ => list() } }
+fn tc_fcall(ft: Ty, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
+    let sig = fn_sig(ft)
+    if len(args) + 1 != len(sig) { TyErr }
+    else if fcall_args_ok(args, sig, 0, tenv, ftable) { flow_safe(get(sig, 0), ftable) } else { TyErr }
+}
+fn fcall_args_ok(args: Dyn, sig: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Bool {
+    if i < len(args) {
+        let at = tc(get(args, i), tenv, ftable)
+        if not_err(at) && ty_compat(get(sig, i + 1), at) { fcall_args_ok(args, sig, i + 1, tenv, ftable) } else { false }
+    } else { true }
+}
+// the fixed arity of a builtin, or -1 (variadic / not a builtin / not arity-checked). Every entry
+// is the arity of the native `@ax_<name>` declaration (llvm.ax ll_declares) AND the interpreter's
+// eval arm, so a mismatched call can only mis-pass arguments at run time (`argv()` read a garbage
+// index; `len(1, 2, 3)` silently dropped two). `print` is NOT here (a 2-arg positioned form exists).
+fn bi_arity(f: Str) -> i64 {
+    if f == "dict" || f == "read_line" { 0 }   // (`list` is VARIADIC — `list(a, b)` builds [a, b])
+    else if f == "len" || f == "ord" || f == "str_to_int" || f == "int_to_str" || f == "chr" || f == "keys"
+        || f == "dict_copy" || f == "to_str" || f == "argv" || f == "read_file" || f == "getenv" || f == "system"
+        || f == "fval" || f == "ftoi" || f == "itof" || f == "fstr" || f == "abs"
+        || f == "sqrt" || f == "cbrt" || f == "exp" || f == "log" || f == "log2" || f == "log10"
+        || f == "sin" || f == "cos" || f == "tan" || f == "asin" || f == "acos" || f == "atan"
+        || f == "sinh" || f == "cosh" || f == "tanh" || f == "floor" || f == "ceil" || f == "round" || f == "trunc" { 1 }
+    else if f == "concat" || f == "char_at" || f == "push" || f == "get" || f == "has" || f == "index_at"
+        || f == "slice_from" || f == "write_file" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv"
+        || f == "flt" || f == "fle" || f == "feq" || f == "pow" || f == "atan2" || f == "hypot" || f == "min" || f == "max" { 2 }
+    else if f == "substr" || f == "set" || f == "insert" || f == "slice_of" || f == "clamp" { 3 }
+    else { 0 - 1 }
 }
 // the cast's own typing (ADR-0129 N4). Source kinds: a typed f32 array (literal dims fold
 // at check; a symbolic side compares evidence at run time — the reshape path), or a
@@ -1359,6 +1579,7 @@ fn tc_cast_to(e: AE, dd: Str, tenv: Dyn, ftable: Dyn) -> Ty {
             else { TyArray("f32", dd) }   // symbolic: the runtime evidence compare
         } else { TyErr },
         TyAny => TyArray("f32", dd),
+        TyCon(hc, ac) => TyArray("f32", dd),   // a list's runtime handle is the length-witnessed Dyn source
         TyInt => TyErr, TyStr => TyErr, TyEnum(x) => TyErr, TyF32 => TyErr, TyF64 => TyErr, TyErr => TyErr, TyApp(h, a) => TyErr, TyTuple(el) => TyErr,
     }
 }
@@ -1521,6 +1742,7 @@ fn dim_axes(subst: Dyn, xs: Dyn, ys: Dyn, at: Ty, i: i64, argi: i64, tenv: Dyn, 
 fn dim_bind(subst: Dyn, pn: Str, at: Ty, argi: i64, tenv: Dyn, ftable: Dyn, tps: Dyn, nats: Dyn) -> Dyn {
     match at {
         TyAny => subst,
+        TyCon(hc, ac) => if hc == "List" { subst } else { insert(subst, "@bad", at) },
         TyArray(el2, d2) => {
             let e = arr_elem_of(pn)
             let s1 = if has_elem(tps, e) { bind_tp(subst, e, ty_of_name(el2, ftable)) }
@@ -1585,7 +1807,9 @@ fn infer_args(args: Dyn, ptypes: Dyn, tps: Dyn, nats: Dyn, i: i64, tenv: Dyn, ft
             // structure (`p: Pair[T]` binds T from the arg's instantiation — the headline's
             // channel) and check concrete args pointwise (`p: Pair[i64]` refuses a Pair[Str]
             // with a named, positioned reason).
-            else if ty_brk_at(pn, 0) < len(pn) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, tyx_bind(subst, pn, at, "argument ${int_to_str(i + 1)}", tps, ftable)) }
+            else if ty_brk_at(pn, 0) < len(pn) || substr(pn, 0, 3) == "fn(" { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, tyx_bind(subst, pn, at, "argument ${int_to_str(i + 1)}", tps, ftable)) }
+            // a narrow-int param (msvc.88): an out-of-range int LITERAL argument refuses.
+            else if len(narrow_bad(pn, get(args, i))) > 0 { tyx_fail(subst, at, "argument ${int_to_str(i + 1)} is the literal ${narrow_bad(pn, get(args, i))}, out of range for `${pn}` (${int_to_str(narrow_lo(pn))}..${int_to_str(narrow_hi(pn))})") }
             else if ty_compat(at, ty_of_name(pn, ftable)) { infer_args(args, ptypes, tps, nats, i + 1, tenv, ftable, subst) } else { insert(subst, "@bad", at) }
         } else { insert(subst, "@bad", at) }
     } else { struct_ev_mirror(subst, keys(nats), 0) }
@@ -1617,6 +1841,11 @@ fn tyx_bind(subst: Dyn, ftext: Str, at: Ty, who: Str, tps: Dyn, ftable: Dyn) -> 
             if ty_compat(get(subst, ftext), at) { subst }
             else { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but `${ftext}` was already bound `${ty_name(get(subst, ftext))}`") }
         } else { let u = insert(subst, ftext, at)  subst }
+    }
+    // a FUNCTION-type text (msvc.88): reconcile against the signature, type params absorbing.
+    else if substr(ftext, 0, 3) == "fn(" {
+        if ty_compat(at, ty_of_name_b(ftext, tp_any_binds(tps, 0, dict()), ftable)) { subst }
+        else { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the parameter's function type is `${ty_name(ty_of_name_b(ftext, tp_any_binds(tps, 0, dict()), ftable))}`${fn_help(at, ty_of_name_b(ftext, tp_any_binds(tps, 0, dict()), ftable))}") }
     }
     else if ty_brk_at(ftext, 0) < len(ftext) { tyx_bind_app(subst, ftext, at, who, tps, ftable) }
     // an "Array:" text whose DIMS mention header params (ADR-0137 X3 — a nat-param struct's
@@ -1659,6 +1888,7 @@ fn tyx_arr_axes(subst: Dyn, xs: Dyn, ys: Dyn, at: Ty, who: Str, tps: Dyn, i: i64
 fn tyx_bind_arr(subst: Dyn, ftext: Str, at: Ty, who: Str, tps: Dyn, ftable: Dyn) -> Dyn {
     match at {
         TyAny => subst,   // a Dyn argument never constrains (the gradual edge)
+        TyCon(hc, ac) => if hc == "List" { subst } else { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the declared type is `${ftext}`") },
         TyArray(el2, d2) => {
             if streq(arr_elem_of(ftext), el2) == 0 { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, expected `${ftext}`") }
             else {
@@ -1675,6 +1905,9 @@ fn tyx_bind_app(subst: Dyn, ftext: Str, at: Ty, who: Str, tps: Dyn, ftable: Dyn)
     let b = ty_brk_at(ftext, 0)
     let head = substr(ftext, 0, b)
     if char_at(ftext, len(ftext) - 1) != "]" { subst }   // malformed text: permissive
+    // the builtin structural heads (msvc.88): `xs: List[T]` binds T from a List[i64] argument's
+    // element; a Dyn / unknown-element argument absorbs; a non-list static argument refuses.
+    else if con_head(head, ftable) { tyx_bind_con(subst, head, ty_args_split(substr(ftext, b + 1, len(ftext) - b - 2), 0, 0, 0, list()), ftext, at, who, tps, ftable) }
     else if !(has(ftable, concat("@e:", head)) || has(ftable, concat("@s:", head))) { subst }   // unknown head: dynamic pole
     else {
         match at {
@@ -1690,8 +1923,44 @@ fn tyx_bind_app(subst: Dyn, ftext: Str, at: Ty, who: Str, tps: Dyn, ftable: Dyn)
             TyArray(el, k) => tyx_fail(subst, at, "${who} is `${ty_name(at)}`, expected `${ftext}`"),
             TyErr => tyx_fail(subst, at, "${who} is `${ty_name(at)}`, expected `${ftext}`"),
             TyTuple(el) => tyx_fail(subst, at, "${who} is `${ty_name(at)}`, expected `${ftext}`"),
+            TyCon(hc, ac) => tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the declared type is `${ftext}`"),
         }
     }
+}
+fn tyx_bind_con(subst: Dyn, head: Str, atexts: Dyn, ftext: Str, at: Ty, who: Str, tps: Dyn, ftable: Dyn) -> Dyn {
+    match at {
+        TyAny => subst,
+        TyCon(h2, aargs) =>
+        if h2 != head { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the declared type is `${ty_name(ty_of_name(ftext, ftable))}`${con_help(at)}") }
+        else if len(aargs) == len(atexts) {
+            // the concrete element check first (type params absorbing), so the blame names the
+            // whole List/Dict types; then bind any header params from the element types.
+            if ty_compat(ty_of_name_b(ftext, tp_any_binds(tps, 0, dict()), ftable), at) { tyx_bind_args(subst, atexts, flow_safe_all(aargs, 0, ftable, list()), who, tps, ftable, 0) }
+            else { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the declared type is `${ty_name(ty_of_name(ftext, ftable))}`${con_help(at)}") }
+        }
+        else { subst },   // unknown-element argument: absorbs (the gradual rule)
+        TyArray(el, k) => if head == "List" { subst } else { tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the declared type is `${ty_name(ty_of_name(ftext, ftable))}`${con_help(at)}") },
+        _ => tyx_fail(subst, at, "${who} is `${ty_name(at)}`, but the declared type is `${ty_name(ty_of_name(ftext, ftable))}`${con_help(at)}"),
+    }
+}
+// the help line for a non-list / wrong-element argument at a List/Dict-typed slot (msvc.88).
+fn con_help(at: Ty) -> Str {
+    match at {
+        TyCon(h, a) => "\nhelp: the element types are statically known and differ — convert the elements, or declare the parameter `Dyn` / `List[Dyn]` to accept any list",
+        _ => "\nhelp: pass a list (a `[..]` literal or a list-typed value); a `Dyn` value is accepted and checked at run time",
+    }
+}
+// the help line for a function-type mismatch (msvc.88): an arity mismatch names the counts.
+fn fn_help(at: Ty, want: Ty) -> Str {
+    let ws = fn_sig(want)
+    match at {
+        TyCon(h, a) => if h == "Fn" && len(a) > 0 && len(ws) > 0 && len(a) != len(ws) { "\nhelp: the function takes ${int_to_str(len(a) - 1)} parameter(s), but the declared function type takes ${int_to_str(len(ws) - 1)}" } else { "\nhelp: the parameter and return types must reconcile with the declared function type" },
+        _ => "\nhelp: pass a function — a top-level fn name or a lambda `fn(x) => ..` — of the declared type",
+    }
+}
+// every header type param bound to the dynamic pole (a function-type text's T absorbs).
+fn tp_any_binds(tps: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(tps) { let u = insert(out, get(tps, i), TyAny)  tp_any_binds(tps, i + 1, out) } else { out }
 }
 fn tyx_bind_args(subst: Dyn, atexts: Dyn, aargs: Dyn, who: Str, tps: Dyn, ftable: Dyn, i: i64) -> Dyn {
     if i < len(atexts) && i < len(aargs) {
@@ -1701,7 +1970,7 @@ fn tyx_bind_args(subst: Dyn, atexts: Dyn, aargs: Dyn, who: Str, tps: Dyn, ftable
 
 // a concrete Ty's type-NAME (the reverse of ty_of_name, for rebuilding an Array elem).
 fn ty_str_name(t: Ty) -> Str {
-    match t { TyInt => "i64", TyStr => "Str", TyF32 => "f32", TyF64 => "f64", TyEnum(e) => e, TyArray(el, k) => "", TyAny => "", TyErr => "", TyApp(h, a) => "${h}[${ty_render_args(a, 0, "")}]", TyTuple(el) => "(${ty_render_args(el, 0, "")})" }
+    match t { TyInt => "i64", TyStr => "Str", TyF32 => "f32", TyF64 => "f64", TyEnum(e) => e, TyArray(el, k) => "", TyAny => "", TyErr => "", TyApp(h, a) => "${h}[${ty_render_args(a, 0, "")}]", TyTuple(el) => "(${ty_render_args(el, 0, "")})", TyCon(h, a) => "" }
 }
 // an Array return with generic elem/dims: substitute the inferred bindings; an unresolved
 // piece sends the whole return to the dynamic pole (the un-inferred tps posture).
@@ -1857,6 +2126,10 @@ fn tc_arms(arms: Dyn, i: i64, tenv: Dyn, ftable: Dyn, st: Ty, acc: Ty) -> Ty {
                     // a guard (if present) must be int/bool-typed in the arm's bound env.
                     if guard_typed(guards, benv, ftable) && not_err(bt) && ty_compat(acc, bt) {
                         tc_arms(arms, i + 1, tenv, ftable, st, unify(acc, bt))
+                    }
+                    // the dynamic union of a List/Dict/Fn arm and an irreconcilable one (msvc.88).
+                    else if guard_typed(guards, benv, ftable) && not_err(bt) && con_union(acc, bt) {
+                        tc_arms(arms, i + 1, tenv, ftable, st, TyAny)
                     } else { TyErr }
                 } else { TyErr }
             }
@@ -1897,6 +2170,7 @@ fn pctor_ok(tag: Str, subs: Dyn, ety: Ty, ftable: Dyn) -> Bool {
         // a TUPLE scrutinee (ADR-0149 W1b): a tuple pattern must match arity; any other ctor-with-args
         // is unsound (a bare name binds the whole tuple).
         TyTuple(elems) => if is_tuple_tag(tag) { len(subs) == len(elems) } else { len(subs) == 0 },
+        TyCon(h, a) => true,                    // a builtin structural value is a Dyn handle at runtime (msvc.88)
         TyInt => len(subs) == 0,                  // bare name binds; a ctor WITH ARGS on a non-enum is an error
         TyStr => len(subs) == 0,
         TyArray(el, k) => len(subs) == 0,
@@ -1925,7 +2199,7 @@ fn subs_ok(subs: Dyn, types: Dyn, i: i64, binds: Dyn, ftable: Dyn) -> Bool {
 
 // a match-arm guard ([] = none, [g] = a predicate) must be int/bool-typed in the bound env.
 fn guard_typed(guards: Dyn, tenv: Dyn, ftable: Dyn) -> Bool {
-    if len(guards) == 0 { true } else { is_int(tc(get(guards, 0), tenv, ftable)) }
+    if len(guards) == 0 { true } else { is_int(dz(tc(get(guards, 0), tenv, ftable))) }
 }
 
 // exhaustiveness: only obligated when the scrutinee is a known enum and no arm is a catch-all
@@ -1937,7 +2211,7 @@ pub fn exhaustive(st: Ty, arms: Dyn, ftable: Dyn) -> Bool {
         TyApp(h, a) => exh_enum(h, arms, ftable),   // an applied scrutinee is exhaustive by HEAD (a1)
         // a tuple has ONE shape (a single `$tuple$N` ctor); a match with the matching-arity arm is
         // exhaustive (a refutable sub-pattern is the user's concern, like an int scrutinee) — true.
-        TyTuple(el) => true,
+        TyTuple(el) => true, TyCon(h, a) => true,
         TyInt => true, TyStr => true, TyArray(el, k) => true, TyAny => true, TyErr => true, TyF32 => true, TyF64 => true,
     }
 }
@@ -2005,7 +2279,7 @@ pub fn match_missing(st: Ty, arms: Dyn, ftable: Dyn) -> Str {
     match st {
         TyEnum(e) => enum_missing(e, arms, ftable),
         TyApp(h, a) => enum_missing(h, arms, ftable),
-        TyTuple(el) => "", TyInt => "", TyStr => "", TyArray(el, k) => "", TyAny => "", TyErr => "", TyF32 => "", TyF64 => "",
+        TyTuple(el) => "", TyCon(h, a) => "", TyInt => "", TyStr => "", TyArray(el, k) => "", TyAny => "", TyErr => "", TyF32 => "", TyF64 => "",
     }
 }
 fn enum_missing(e: Str, arms: Dyn, ftable: Dyn) -> Str {
@@ -2091,7 +2365,7 @@ fn bind_or(subs: Dyn, ety: Ty, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
 // scrutinee binds every sub at the dynamic pole. A BARE name that is not a variant of the
 // scrutinee's enum is a host `Bind` — it binds the whole value to that name.
 fn bind_pctor(tag: Str, subs: Dyn, ety: Ty, tenv: Dyn, ftable: Dyn) -> Dyn {
-    if is_any(ety) { bind_subs_any(subs, 0, tenv, ftable) }
+    if is_dynish(ety) { bind_subs_any(subs, 0, tenv, ftable) }
     // a TUPLE scrutinee (ADR-0149 W1b): bind each sub to its POSITIONAL element type, so a nested
     // `(a, (b, c))` sees the inner tuple's component types. Falls through if the pattern isn't a tuple.
     else if is_tuple_tag(tag) { bind_tup_subs(subs, tup_elems_of(ety), 0, tenv, ftable) }
@@ -2103,7 +2377,7 @@ fn bind_pctor(tag: Str, subs: Dyn, ety: Ty, tenv: Dyn, ftable: Dyn) -> Dyn {
 fn tup_elems_of(ety: Ty) -> Dyn {
     match ety {
         TyTuple(elems) => elems,
-        TyInt => list(), TyStr => list(), TyEnum(e) => list(), TyArray(el, k) => list(), TyAny => list(), TyErr => list(), TyF32 => list(), TyF64 => list(), TyApp(h, a) => list(),
+        TyInt => list(), TyStr => list(), TyEnum(e) => list(), TyArray(el, k) => list(), TyAny => list(), TyErr => list(), TyF32 => list(), TyF64 => list(), TyApp(h, a) => list(), TyCon(h, a) => list(),
     }
 }
 fn bind_tup_subs(subs: Dyn, elems: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
@@ -2120,7 +2394,7 @@ fn not_variant_of(tag: Str, ety: Ty, ftable: Dyn) -> Bool {
         TyApp(h, a) => if has(ftable, concat("@t:", tag)) { get(get(ftable, concat("@t:", tag)), 0) != h } else { true },
         // a `$tuple$N` tag on a tuple scrutinee IS the tuple's ctor (not a whole-value binding).
         TyTuple(elems) => !is_tuple_tag(tag),
-        TyAny => false, TyInt => true, TyStr => true, TyArray(el, k) => true, TyErr => true, TyF32 => true, TyF64 => true,
+        TyAny => false, TyCon(h, a) => false, TyInt => true, TyStr => true, TyArray(el, k) => true, TyErr => true, TyF32 => true, TyF64 => true,
     }
 }
 
@@ -2260,7 +2534,7 @@ fn carrier_key(t: Ty) -> Str {
     match t {
         TyInt => "i64", TyStr => "Str", TyF32 => "f32", TyF64 => "f64", TyEnum(e) => e,
         TyApp(h, a) => h,   // an applied carrier keys by HEAD (a1 — instances name bare carriers)
-        TyArray(el, k) => "Array", TyAny => "", TyErr => "", TyTuple(el) => ""   // a tuple can never be an instance carrier (the `$tuple$N` name is unforgeable — F8)
+        TyArray(el, k) => "Array", TyAny => "", TyErr => "", TyCon(h, a) => "", TyTuple(el) => ""   // a tuple can never be an instance carrier (the `$tuple$N` name is unforgeable — F8)
     }
 }
 fn missing_instance(bd: Dyn, i: i64, subst: Dyn, ftable: Dyn) -> Str {
@@ -2523,7 +2797,7 @@ fn iops_body_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
             let s = substr(rest, 0, colon)
             let c = substr(rest, colon + 1, len(rest))
             let ct = ty_of_name(c, ftable)
-            if is_any(ct) { iops_body_err(names, ftable, i + 1) }   // unresolved carrier: unchecked (the boundary)
+            if is_dynish(ct) { iops_body_err(names, ftable, i + 1) }   // unresolved carrier: unchecked (the boundary)
             else {
                 // M2 (ADR-0134, the parens-rule refusal): a struct carrier's field names and
                 // the instance's op names must be DISJOINT — refused at the declaration, not
@@ -2755,9 +3029,19 @@ fn ty_name(t: Ty) -> Str {
         TyEnum(e) => e, TyArray(el, k) => "Array", TyErr => "?",
         TyApp(h, a) => "${h}[${ty_render_args(a, 0, "")}]",
         // the HONEST human display `(i64, Str)` — spaced, per the signed decision (ADR-0149 W1b).
-        TyTuple(elems) => "(${ty_name_args(elems, 0, "")})"
+        TyTuple(elems) => "(${ty_name_args(elems, 0, "")})",
+        TyCon(h, a) => con_name(h, a),
     }
 }
+// the human display of a builtin structural type (msvc.88): `List[i64]`, `Dict[Str, i64]`,
+// `(i64, Str) -> i64`; unknown args show the bare head (`List`, `fn`).
+fn con_name(h: Str, a: Dyn) -> Str {
+    if len(a) == 0 { if h == "Fn" { "fn" } else { h } }
+    else if h == "Fn" { "(${ty_name_args(substr_list(a, 1), 0, "")}) -> ${ty_name(get(a, 0))}" }
+    else { "${h}[${ty_name_args(a, 0, "")}]" }
+}
+fn substr_list(a: Dyn, i: i64) -> Dyn { sl_go(a, i, list()) }
+fn sl_go(a: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(a) { sl_go(a, i + 1, push(acc, get(a, i))) } else { acc } }
 fn ty_name_args(args: Dyn, i: i64, acc: Str) -> Str {
     if i < len(args) {
         let s = ty_name(get(args, i))
@@ -2829,7 +3113,14 @@ fn ann_diag(f: Str, e: AE, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
     if len(d) > 0 { d }
     else {
         let ann = substr(f, 4, len(f) - 4)
-        pos_at(sp, "this `let` is annotated `${ann}` but its initializer has type `${ty_name(tc(e, tenv, ftable))}` — the value must match the declared type (ADR-0149 W1)")
+        let nb = narrow_bad(alias_deref(ann, ftable, 0), e)
+        // msvc.88: an out-of-range literal for a narrow-int annotation, named with the range.
+        if len(nb) > 0 { pos_at(sp, "the literal ${nb} is out of range for `${ann}` (${int_to_str(narrow_lo(alias_deref(ann, ftable, 0)))}..${int_to_str(narrow_hi(alias_deref(ann, ftable, 0)))})\nhelp: narrow ints are i64 at run time — the range is checked on literals only; use `i64` for a wider value") }
+        else {
+            let vt = tc(e, tenv, ftable)
+            let help = match vt { TyCon(h, a) => "\nhelp: a `List`/`Dict`/function type carries its element / signature types — they must reconcile (a `Dyn` element, or `List[Dyn]`, accepts any)", _ => "" }
+            pos_at(sp, "this `let` is annotated `${ann}` but its initializer has type `${ty_name(vt)}` — the value must match the declared type (ADR-0149 W1)${help}")
+        }
     }
 }
 fn let_diag(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Str {
@@ -2905,6 +3196,17 @@ fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
             else { pos_at(sp, "bad call to `${f}`: the argument types do not match its parameters") }
         }
     }
+    // msvc.88: an indirect call through a local function value of a known signature.
+    else if has(tenv, f) && fn_known(get(tenv, f)) {
+        let sig = fn_sig(get(tenv, f))
+        if len(args) + 1 != len(sig) { pos_at(sp, "`${f}` is a function value of type `${ty_name(get(tenv, f))}`, taking ${int_to_str(len(sig) - 1)} argument(s) — got ${int_to_str(len(args))}\nhelp: call it with exactly ${int_to_str(len(sig) - 1)} argument(s), or declare it `Dyn` to defer the arity to run time") }
+        else { pos_at(sp, "bad call through `${f}`: the argument types do not reconcile with its function type `${ty_name(get(tenv, f))}`") }
+    }
+    // msvc.88: a fixed-arity builtin called with the wrong argument count.
+    else if !has(tenv, f) && bi_arity(f) >= 0 && bi_arity(f) != len(args) {
+        let help = if f == "argv" { "\nhelp: `argv(i)` is the i-th command-line argument (a Str, empty past the end)" } else { "\nhelp: builtins have a fixed arity — see docs/style-guide.md for the canonical builtin vocabulary" }
+        pos_at(sp, "the builtin `${f}` takes ${int_to_str(bi_arity(f))} argument(s), got ${int_to_str(len(args))}${help}")
+    }
     else { pos_at(sp, concat("unknown function `${f}`", dym_help_fn(f, ftable))) }
 }
 // why an `e as Vec[f32, D]` cast is refused (mirrors tc_as_vec, positioned at the as-site).
@@ -2924,6 +3226,7 @@ fn as_vec_diag(e: AE, dimAE: AE, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
             TyApp(h, ar) => pos_at(sp, "`${h}[${ty_render_args(ar, 0, "")}]` has no length witness — only an f32 array or a list can cast to Vec[f32, ${d}]"),
             TyF32 => pos_at(sp, "a scalar f32 has no length witness — only an f32 array or a list can cast to Vec[f32, ${d}]"),
             TyF64 => pos_at(sp, "a scalar f64 has no length witness — only an f32 array or a list can cast to Vec[f32, ${d}]"),
+            TyCon(hc, ac) => "",
             TyTuple(el) => pos_at(sp, "a tuple has no length witness — only an f32 array or a list can cast to Vec[f32, ${d}]"),
             TyErr => "",
         }
@@ -2965,6 +3268,7 @@ fn field_diag(base: AE, fld: Str, tenv: Dyn, ftable: Dyn) -> Str {
             TyEnum(s) => field_enum_diag(base, fld, s, ftable),
             TyApp(h, a) => field_enum_diag(base, fld, h, ftable),   // an applied receiver blames by HEAD (a1)
             TyAny => tyany_field_diag(base, fld, tenv),
+            TyCon(h, a) => tyany_field_diag(base, fld, tenv),
             TyInt => pos_at(ae_span(base), "no field `${fld}` on an i64"),
             TyStr => pos_at(ae_span(base), "no field `${fld}` on a Str"),
             TyArray(el, k) => pos_at(ae_span(base), "no field `${fld}` on an array"),
@@ -3030,7 +3334,7 @@ fn index_diag(f: Str, base: AE, idx: AE, tenv: Dyn, ftable: Dyn) -> Str {
                     _ => "",
                 },
                 TyStr => if streq(f, "get") > 0 { pos_at(ae_span(base), "`get` on a Str has no index semantics (it was silently 0; ADR-0128)\nhelp: `s[i]` is the one-char Str, `s[a:b]` the clamped slice; `std::str` has the kernels") } else { "" },
-                TyAny => "", TyInt => "", TyEnum(e) => "", TyApp(h, a) => "", TyF32 => "", TyF64 => "", TyErr => "type error", TyTuple(el) => "",
+                TyAny => "", TyInt => "", TyEnum(e) => "", TyApp(h, a) => "", TyF32 => "", TyF64 => "", TyErr => "type error", TyTuple(el) => "", TyCon(h, a) => "",
             }
         }
     }
@@ -3212,7 +3516,7 @@ fn tc_lic(s: Str, op: Str, sig: Dyn, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
 // (decision 1 — capability receivers are TyAny by construction: AWithCap binds TyAny, so
 // `c.ask()` keeps its effect meaning even when a fn `ask` exists). Route encoding:
 // "i:<S>" | "f" | "b:<sig>" | "amb:<S1>:<S2>" | "" (no resolution).
-fn mth_recv(t: Ty) -> Bool { match t { TyAny => false, TyErr => false, _ => true } }
+fn mth_recv(t: Ty) -> Bool { match t { TyAny => false, TyErr => false, TyCon(h, a) => false, _ => true } }
 // the builtin signature map, "<p0>,<p1>,..:<ret>" (no colons inside these types) or "".
 fn bsig(op: Str) -> Str {
     if op == "substr" { "Str,i64,i64:Str" }
@@ -3255,7 +3559,7 @@ fn mres_scan(names: Dyn, ck: Str, op: Str, argc: i64, ftable: Dyn, i: i64, found
 fn mth_p0(ct: Ty, ptypes: Dyn, ftable: Dyn) -> Bool {
     if len(ptypes) > 0 {
         let pt = ty_of_name(get(ptypes, 0), ftable)
-        if is_any(pt) { false } else { ty_compat(ct, pt) }
+        if is_dynish(pt) { false } else { ty_compat(ct, pt) }
     } else { false }
 }
 fn mres_b(ct: Ty, op: Str, argc: i64, ftable: Dyn) -> Str {
@@ -3517,7 +3821,7 @@ fn dperf_walk(e: AE, env: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
         },
         AWithCap(c, h, b) => dperf_walk(b, dp_mark0(dict_copy(env), push(list(), c), 0), insert(dict_copy(tenv), c, TyAny), ftable),
         APerform(capx, op, args) => {
-            if dp_nocap(capx, env) && is_any(tc(capx, tenv, ftable)) { dp_msg(op, ae_span(capx)) }
+            if dp_nocap(capx, env) && is_dynish(tc(capx, tenv, ftable)) { dp_msg(op, ae_span(capx)) }
             else {
                 let d = dperf_walk(capx, env, tenv, ftable)
                 if len(d) > 0 { d } else { dperf_list(args, 0, env, tenv, ftable) }
@@ -4087,7 +4391,7 @@ fn ev_real_keys(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
 // the shared ftable, so the box (ACtor("$buf") -> AVData("$buf") on the interp) and guard
 // (AMatch -> the interp's match_data) are tier-identical by construction — no eval/llvm/rt change.
 fn bd_f32_dims(t: Ty) -> Str { match t { TyArray(el, ds) => if streq(el, "f32") > 0 { ds } else { "" }, _ => "" } }
-fn bd_is_dyn(t: Ty) -> Bool { match t { TyAny => true, _ => false } }
+fn bd_is_dyn(t: Ty) -> Bool { is_dynish(t) }   // a builtin structural value is a Dyn handle (msvc.88)
 // every axis a literal integer? The count then folds to a compile-time CONSTANT — the decidable
 // v1 floor. A SYMBOLIC dim (`Mat[f32, M, N]`, a dim-generic std kernel) has no in-scope evidence
 // at the box/guard SITE (the guard wraps the CALLER's arg, where the callee's M/N are not bound —

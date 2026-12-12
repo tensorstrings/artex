@@ -54,6 +54,7 @@ the resolver defers to it). The names below are canonical; do not introduce syno
 | string equality | `==` | `streq` (returns `i64`) exists only for `Dyn`-fetched strings, where `==` compares handles — **avoid** in typed code |
 | I/O | `print`, `read_file`, `write_file`, `getenv`, `system` | |
 | floats / rationals | `fadd`, `fmul`, `flt`, `ftoi`, `itof`… / `rat`, `rat_add`, `rat_num`… | prefixed families |
+| modular (wrapping) int arithmetic | `wrapping_add` / `wrapping_sub` / `wrapping_mul` | `+ - *` trap on leaving the i64 fixnum range (ADR-0154); hashes/PRNGs spell their wrap with these |
 
 The collision is resolved (artex-vglz): `dict()` constructs the empty **dict** (the dictionary
 structure; `dict_copy` is its shallow copy), and the name `map` is **reserved** for the future

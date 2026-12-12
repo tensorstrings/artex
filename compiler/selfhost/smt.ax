@@ -81,13 +81,140 @@ fn smt_starts(s: Str, p: Str) -> Bool { if len(s) < len(p) { false } else { subs
 pub fn smt_verdict(res: Str) -> i64 {
     if smt_starts(res, "unsat") { 2 } else if smt_starts(res, "sat") { 0 } else { 1 }
 }
+// an "unsupported" node anywhere in a VTerm / VPred (verify.ax lowers non-fragment shapes so).
+fn vt_unsup(t: Dyn) -> Bool {
+    let g = get(t, 0)
+    if g == "add" || g == "sub" || g == "mul" { if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) } }
+    else { g == "unsupported" }
+}
+pub fn vp_unsup(p: Dyn) -> Bool {
+    let g = get(p, 0)
+    if g == "cmp" { if vt_unsup(get(p, 2)) { true } else { vt_unsup(get(p, 3)) } }
+    else if g == "and" || g == "or" { if vp_unsup(get(p, 1)) { true } else { vp_unsup(get(p, 2)) } }
+    else { true }
+}
+fn hyps_sup(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(hyps) { hyps_sup(hyps, i + 1, if vp_unsup(get(hyps, i)) { acc } else { push(acc, get(hyps, i)) }) } else { acc }
+}
 // discharge one VC by shelling out to z3 (2 = VALID / 0 = INVALID / 1 = UNKNOWN|no-z3).
+// SOUNDNESS (artex-msvc.51): smt_term/smt_pred serialize an unsupported node as `0`/`true` — a
+// sound WEAKENING only for a hypothesis. An unsupported GOAL would have reached z3 as `(not true)`
+// (unsat → a bogus VALID), so it never escalates; unsupported hyps are dropped (weaker, sound).
 pub fn discharge_z3(vc: Dyn) -> i64 {
-    if len(vc) < 4 { 1 } else {
-        write_file("/tmp/axc_vc.smt2", vc_to_smt(vc))
+    if len(vc) < 4 { 1 } else if vp_unsup(get(vc, 1)) { 1 } else {
+        let vc2 = push(push(push(push(list(), hyps_sup(get(vc, 0), 0, list())), get(vc, 1)), "universal"), "L1")
+        write_file("/tmp/axc_vc.smt2", vc_to_smt(vc2))
         system("z3 -smt2 /tmp/axc_vc.smt2 > /tmp/axc_vc.out 2>&1")
         smt_verdict(read_file("/tmp/axc_vc.out"))
     }
+}
+
+// ─── per-obligation VERDICTS for the `axc verify` report (artex-msvc.51) ───────────────────────
+// The report used to fold every non-VALID discharge into a success COUNT — a false refinement was
+// simply absent from `refine N proved`. Each obligation now gets a verdict + reason:
+//   [2, "lia"|"z3"]                       PROVED
+//   [0, "definite"]                       REFUTED — no value reaching it satisfies it
+//   [0, "cex"]                            REFUTED — a counterexample over CONTRACTED names only
+//   [1, "unc", name]                      UNDECIDED — the counterexample needs an unconstrained value
+//   [1, "frag"]                           UNDECIDED — outside the verifiable fragment
+//   [1, "noz3"] / [1, "z3gaveup"]         UNDECIDED — lia UNKNOWN; z3 absent / gave up
+// `zc` is the per-report memo: "p" = z3 present (probed once), "miss" = obligations left
+// undischarged because z3 is absent (the report says so ONCE).
+fn vd2(c: i64, tag: Str) -> Dyn { push(push(list(), c), tag) }
+fn vd3(c: i64, tag: Str, x: Str) -> Dyn { push(push(push(list(), c), tag), x) }
+pub fn z3_present(zc: Dyn) -> Bool {
+    if has(zc, "p") { get(zc, "p") == 1 }
+    else {
+        let r = system("command -v z3 > /dev/null 2>&1")
+        let u = insert(zc, "p", if r == 0 { 1 } else { 0 })
+        r == 0
+    }
+}
+pub fn z3_missed(zc: Dyn) -> i64 { if has(zc, "miss") { get(zc, "miss") } else { 0 } }
+// ¬p over the VPred IR ([] when a shape has no negation here).
+fn vp_negop(op: Dyn) -> Str {
+    if op == "<" { ">=" } else if op == "<=" { ">" } else if op == ">" { "<=" } else if op == ">=" { "<" }
+    else if op == "==" { "!=" } else { "==" }
+}
+fn vp_neg(p: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { push(push(push(push(list(), "cmp"), vp_negop(get(p, 1))), get(p, 2)), get(p, 3)) }
+    else if g == "and" || g == "or" {
+        let a = vp_neg(get(p, 1))
+        let b = vp_neg(get(p, 2))
+        if len(a) == 0 || len(b) == 0 { list() } else { push(push(push(list(), if g == "and" { "or" } else { "and" }), a), b) }
+    } else { list() }
+}
+// the vars a hypothesis DEFINES (an SSA let / match-arm equation `v == t`): determined by t.
+fn eq_defs(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(hyps) {
+        let h = get(hyps, i)
+        let d = if get(h, 0) == "cmp" && get(h, 1) == "==" && get(get(h, 2), 0) == "var" { insert(acc, get(get(h, 2), 1), 1) } else { acc }
+        eq_defs(hyps, i + 1, d)
+    } else { acc }
+}
+fn any_in(ks: Dyn, i: i64, s: Dyn) -> Bool { if i < len(ks) { if has(s, get(ks, i)) { true } else { any_in(ks, i + 1, s) } } else { false } }
+fn add_all(ks: Dyn, i: i64, s: Dyn) -> i64 { if i < len(ks) { let u = insert(s, get(ks, i), 1)  add_all(ks, i + 1, s) } else { 0 } }
+// one sweep of the relevance closure: every hyp sharing a var with `s` contributes its vars.
+fn rel_sweep(hyps: Dyn, i: i64, s: Dyn) -> i64 {
+    if i < len(hyps) {
+        let vs = keys(smt_vars_pred(get(hyps, i), dict()))
+        let u = if any_in(vs, 0, s) { add_all(vs, 0, s) } else { 0 }
+        rel_sweep(hyps, i + 1, s)
+    } else { 0 }
+}
+fn rel_fix(hyps: Dyn, s: Dyn, n: i64) -> Dyn {
+    let u = rel_sweep(hyps, 0, s)
+    if len(keys(s)) == n { s } else { rel_fix(hyps, s, len(keys(s))) }
+}
+fn first_unanch(vs: Dyn, i: i64, anch: Dyn, defs: Dyn) -> Str {
+    if i < len(vs) { let x = get(vs, i)  if has(anch, x) || has(defs, x) { first_unanch(vs, i + 1, anch, defs) } else { x } } else { "" }
+}
+// the first var a counterexample may lean on that is NOT contracted ("" = none): the vars of the
+// goal closed over the hyps that share them, minus the anchors and the equation-defined names.
+pub fn vc_unanchored(vc: Dyn, anch: Dyn) -> Str {
+    let s0 = smt_vars_pred(get(vc, 1), dict())
+    let s = rel_fix(get(vc, 0), s0, len(keys(s0)))
+    first_unanch(keys(s), 0, anch, eq_defs(get(vc, 0), 0, dict()))
+}
+// a counterexample exists (lia/z3 INVALID): definite, real, or leaning on an unconstrained value.
+fn ob_invalid(vc: Dyn, anch: Dyn) -> Dyn {
+    let ng = vp_neg(get(vc, 1))
+    let defin = if len(ng) == 0 { false } else { discharge_lia(push(push(push(push(list(), get(vc, 0)), ng), "universal"), "L1")) == 2 }
+    if defin { vd2(0, "definite") }
+    else {
+        let u = vc_unanchored(vc, anch)
+        if len(u) == 0 { vd2(0, "cex") } else { vd3(1, "unc", u) }
+    }
+}
+pub fn ob_verdict(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
+    let l = discharge_lia(vc)
+    if l == 2 { vd2(2, "lia") }
+    else if l == 0 { ob_invalid(vc, anch) }
+    else if vp_unsup(get(vc, 1)) { vd2(1, "frag") }
+    else if !z3_present(zc) { let u = insert(zc, "miss", z3_missed(zc) + 1)  vd2(1, "noz3") }
+    else {
+        let z = discharge_z3(vc)
+        if z == 2 { vd2(2, "z3") } else if z == 0 { ob_invalid(vc, anch) } else { vd2(1, "z3gaveup") }
+    }
+}
+// the verdict over a VC LIST (conjunct VCs / tail leaves): REFUTED if any is, else the first
+// UNDECIDED, else PROVED. [] -> [1, "frag"] (an obligation with no VC is outside the fragment).
+fn obs_go(vcs: Dyn, i: i64, anch: Dyn, zc: Dyn, acc: Dyn) -> Dyn {
+    if i < len(vcs) {
+        let v = ob_verdict(get(vcs, i), anch, zc)
+        if get(v, 0) == 0 { v } else { obs_go(vcs, i + 1, anch, zc, if get(acc, 0) == 2 && get(v, 0) == 1 { v } else { acc }) }
+    } else { acc }
+}
+pub fn obs_verdict(vcs: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
+    if len(vcs) == 0 { vd2(1, "frag") } else { obs_go(vcs, 0, anch, zc, vd2(2, "lia")) }
+}
+// display a VC var: an SSA version `x$3` reads as `x`; an opaque `$o$k` as "" (no surface name).
+pub fn vc_var_disp(x: Str) -> Str {
+    if substr(x, 0, 1) == "$" { "" } else { vvd_go(x, 0) }
+}
+fn vvd_go(x: Str, i: i64) -> Str {
+    if i >= len(x) { x } else if substr(x, i, 1) == "$" { substr(x, 0, i) } else { vvd_go(x, i + 1) }
 }
 // lia first (fast, Z3-free); escalate only its UNKNOWN (1) to the z3 subprocess. The one discharge the
 // report uses; the check path keeps calling discharge_lia directly (fixpoint-neutral).

@@ -70,6 +70,22 @@ never a sentinel and never a silent wrap. Tiers agree (ADR-0152) — a posture m
    refined `i64` is a fixnum whose check is gone. Until v4dh.1, `Dyn` integers trap like
    `i64`. The name `i64` for a 63-bit fixnum is a smell the reference manual must state.
 
+**Items 1–3 landed (artex-msvc.41/.42).** Program modules (cabi 0) emit the reassociated
+checks (`llvm.ax` `ll_addsub_chk`/`ll_mul_chk`/`ll_divmod_chk`; `*` is the single
+`smul.with.overflow(untag(a), T(b)−1)`, one check where the measurement's variant had two; a
+nonzero literal divisor drops the zero check). A user unit bakes the ADR-0148 positioned
+message into `@ax_cap_dead`; other modules call `rt.ax` `ax_ovf_die`/`ax_div0_die`; the
+interpreter dies through `av_ovf_die`/`av_div0_die` with the same text (`ast.ax`
+`arith_ovf_msg`/`arith_div0_msg`), exit 1 on both tiers. Lib units (rt.ax/gc.ax, the
+systems layer over raw words) keep the raw op; the `ax_arith_*` Dyn/float dispatchers' int
+arms open-code their checks (named but **unpositioned** — the Dyn path carries no span).
+`int_to_str(fixmin)` printed `-,` and is fixed. The compiler's own self-compile, every unit
+and every tour/example ran trap-free; the only wrap-reliant sites converted were
+`std/rand.new`'s fixmin negation and `std/quantum`'s seed LCG. Measured at landing (median of 5):
+the `while` int loop above +0.4% (its `ax_ord_lt` call dominates); naive `fib(40)` **+68%**
+(0.191→0.322 s — the checked `+` blocks clang's accumulator reassociation of the second
+recursive call); `scripts/rebuild-native.sh` 66–68 s → 69 s (+~3%, the compiler's own IR grew 9.95 → 10.75 MB with ~3k checks).
+
 **Measured cost, accepted knowingly** (08-measurements.md, 1e9-iteration int loop, medians
 of 5): +21.3% on the loop as emitted today (tagged, 0.94→1.14s), **+51.4%** on the unboxed
 loop ADR-0144's ladder is heading for (0.37→0.56s). The brief's "0–15%" estimate was wrong
