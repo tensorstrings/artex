@@ -372,6 +372,20 @@ fn ax_arith_add(a: i64, b: i64) -> i64 {
         if isfix(b) { ax_add_ck(a, b) } else { ax_arith_die() }
     } else { ax_arith_die() }
 }
+// the dispatcher's DEATH predicate, split out so a native USER unit can die POSITIONED (llvm.ax
+// ll_disp_v bakes the ADR-0148 render at the call site, exactly as the checked inline arithmetic
+// does) instead of reaching ax_arith_die/ax_ord_die unpositioned inside the dispatcher: 1 iff the
+// dispatcher would NOT die on (a, b). k = 0 `+` (numeric, Str·Str, List·List), 1 the numeric-only
+// `- * / %`, 2 an ordering (dies iff both operands are compound — ax_ord_lt's ax_cpd2 arm).
+fn ax_isnum(v: i64) -> i64 { if isfix(v) { 1 } else { ax_isflt(v) } }
+fn ax_arith_ok(k: i64, a: i64, b: i64) -> i64 {
+    if k - 2 {
+        if ax_isnum(a) { ax_isnum(b) }
+        else if k { 0 }
+        else if ax_str2(a, b) { 1 }
+        else if ax_islist(a) { ax_islist(b) } else { 0 }
+    } else if ax_cpd2(a, b) { 0 } else { 1 }
+}
 fn ax_arith_sub(a: i64, b: i64) -> i64 {
     if ax_isflt(a) {
         if ax_isflt(b) { fsub(a, b) } else if isfix(b) { fsub(a, ax_cf(b)) } else { ax_arith_die() }
@@ -423,7 +437,7 @@ fn ax_arith_mod(a: i64, b: i64) -> i64 {
 fn ax_abs(v: i64) -> i64 {
     if ax_isflt(v) {
         if flt(v, itof(0)) { fsub(itof(0), v) } else if feq(v, itof(0)) { itof(0) } else { v }
-    } else if v < 0 { 0 - v } else { v }
+    } else if v < 0 { ax_sub_ck(0, v) } else { v }   // abs(fixmin) TRAPS (the interp's av_isub twin)
 }
 fn ax_min(a: i64, b: i64) -> i64 {
     if ax_isflt(a) {
@@ -504,7 +518,9 @@ fn ax_map_find(m: i64, k: i64) -> i64 {
 // has(m, k): tagged bool — is `k` a key of map `m`?
 fn ax_has(m: i64, k: i64) -> i64 { if ax_map_find(m, k) < 0 { 0 } else { 1 } }
 
-// get(c, k): list index (k a fixnum) or map key (k a string); out-of-range / other tag => 0.
+// get(c, k): list index (k a fixnum), map key (k a Str), or tuple/struct field (k a fixnum).
+// ax_list_get is the TOTAL raw read for rt-internal in-range callers (ax_slice_lgo); the surface
+// `get`/`xs[i]` goes through ax_get_p below, which DIES NAMED on a miss (ADR-0154 F2).
 fn ax_list_get(c: i64, k: i64) -> i64 {
     let n = tag(load64(c, 8))
     if k < 0 { 0 } else if k < n { load64(load64(c, 24), k * 8) } else { 0 }
@@ -513,17 +529,104 @@ fn ax_map_get(c: i64, k: i64) -> i64 {
     let i = ax_map_find(c, k)
     if i < 0 { 0 } else { load64(load64(c, 32), i * 8) }
 }
-fn ax_get(c: i64, k: i64) -> i64 {
-    let tg = tag(load64(c, 0))
-    if tg - 2 {
-        if tg - 3 {
-            // a Str base (tag 1) is the DEAD silent-0 shape (ADR-0128 campaign B): loud, then
-            // the old 0 — never silent. Surface `s[i]` reaches ax_index_at's Str arm instead.
-            // Other non-container tags keep the old total 0.
-            if tg - 1 { 0 } else { let p = ax_print(ax_idx_die())  0 }
-        } else { ax_map_get(c, k) }
-    } else { ax_list_get(c, k) }
+// ─── ADR-0154 F2 rung A (artex-msvc.40): partial operations DIE NAMED, never a sentinel ─────────
+// `get`/`xs[i]` out of range (negative included), a dict-key miss, a tuple/struct index past the
+// arity, `s[i]` out of range, `read_file` on an unopenable path and a non-exhaustive scalar `match`
+// used to answer 0 / "" on both tiers; each now prints `error: <named headline>` (+ the ADR-0148
+// position suffix when the call site baked one) and exits 1 — the ax_ovf_die discipline. ONE
+// wording with ast.ax's pf_*_msg (the interp tier's eval.ax av_pf_die renders the same text
+// through rt_die_msg). The positioned entries (`*_p`) take the suffix as a RAW pointer `sp` to a
+// constant byte array plus its TAGGED length `sn` (llvm.ax ll_pf_pos bakes it in a USER unit, a
+// private constant — zero work on the hit path); every other module calls the unpositioned
+// 2-arg form, which passes sn = 0. The total twin is ax_getor (the `get_or` builtin — NOT ax_get_or, which would collide with std::dict's `get_or` at link, AX0031).
+fn ax_pf_sfx(sp: i64, sn: i64) -> i64 {
+    if sn > 0 { let cell = ax_str_alloc(sn)  let cp = ax_copy(sp, 0, load64(cell, 16), 0, sn)  cell } else { ax_str_alloc(0) }
 }
+fn ax_pf_die(head: i64, sp: i64, sn: i64) -> i64 {
+    let p = ax_print(ax_concat(ax_concat(head, ax_pf_sfx(sp, sn)), ax_spack(10, 1)))
+    sys_exit(1)
+}
+// "error: index <k> out of bounds for a <kind> of length <n> - get_or(..) is the total form (ADR-0154 F2)"
+fn ax_oob_die(k: i64, n: i64, mid: i64, tl: i64, sp: i64, sn: i64) -> i64 {
+    ax_pf_die(ax_concat(ax_concat(ax_concat(ax_pk_idx(), ax_render(k)), ax_concat(mid, ax_int_to_str(n))), tl), sp, sn)
+}
+fn ax_get_p(c: i64, k: i64, sp: i64, sn: i64) -> i64 {
+    if isfix(c) { ax_pf_die(ax_pk_noidx(), sp, sn) } else {
+        let tg = tag(load64(c, 0))
+        if tg - 2 {
+            if tg - 3 {
+                if tg - 1 {
+                    if tg - 4 { ax_pf_die(ax_pk_noidx(), sp, sn) }
+                    else {
+                        let ar = tag(load64(c, 16))
+                        if isfix(k) && k >= 0 && k < ar { load64(c, 24 + k * 8) } else { ax_oob_die(k, ar, ax_pk_oobt(), ax_pk_tt(), sp, sn) }
+                    }
+                // a Str base (tag 1) keeps the ADR-0128 loud-then-0 shape (surface `s[i]` reaches
+                // ax_index_at_p's Str arm instead, which is partial like every other index).
+                } else { let p = ax_print(ax_idx_die())  0 }
+            } else {
+                let i = ax_map_find(c, k)
+                if i < 0 { ax_pf_die(ax_concat(ax_concat(ax_pk_key(), k), ax_pk_miss()), sp, sn) } else { load64(load64(c, 32), i * 8) }
+            }
+        } else {
+            let n = tag(load64(c, 8))
+            if isfix(k) && k >= 0 && k < n { load64(load64(c, 24), k * 8) } else { ax_oob_die(k, n, ax_pk_oobl(), ax_pk_tl(), sp, sn) }
+        }
+    }
+}
+fn ax_get(c: i64, k: i64) -> i64 { ax_get_p(c, k, 0, 0) }
+// get_or(c, k, d): the TOTAL twin of get — `d` wherever get would die (an absent key, an index out
+// of range, a non-container receiver). A non-Str key on a dict still refuses named (the ADR-0152 key
+// law lives in ax_map_find). A Str receiver answers the one-char Str, like `s[i]`.
+fn ax_getor(c: i64, k: i64, d: i64) -> i64 {
+    if isfix(c) { d } else {
+        let tg = tag(load64(c, 0))
+        if tg - 2 {
+            if tg - 3 {
+                if tg - 1 {
+                    if tg - 4 { d }
+                    else { if isfix(k) && k >= 0 && k < tag(load64(c, 16)) { load64(c, 24 + k * 8) } else { d } }
+                } else { if isfix(k) && k >= 0 && k < tag(load64(c, 8)) { ax_char_at(c, k) } else { d } }
+            } else {
+                let i = ax_map_find(c, k)
+                if i < 0 { d } else { load64(load64(c, 32), i * 8) }
+            }
+        } else { if isfix(k) && k >= 0 && k < tag(load64(c, 8)) { load64(load64(c, 24), k * 8) } else { d } }
+    }
+}
+// the non-exhaustive scalar `match` (a general match whose last arm is refutable/guarded): no arm
+// matched `v` — llvm.ax ll_arms' base case calls this and then `unreachable`.
+fn ax_match_die(v: i64, sp: i64, sn: i64) -> i64 {
+    ax_pf_die(ax_concat(ax_concat(ax_pk_mt(), ax_render(v)), ax_pk_mt2()), sp, sn)
+}
+// error: index 
+fn ax_pk_idx() -> i64 { ax_concat(ax_spack(9071462425195109, 7), ax_spack(35701469245033, 6)) }
+//  out of bounds for a list of length 
+fn ax_pk_oobl() -> i64 { ax_concat(ax_concat(ax_spack(28832632807976736, 7), ax_concat(ax_spack(32480047901139488, 7), ax_spack(9113991241492000, 7))), ax_concat(ax_spack(28832632807844204, 7), ax_concat(ax_spack(29401385160502304, 7), ax_spack(32, 1)))) }
+//  - get_or(xs, i, default) is the total form (ADR-0154 F2)
+fn ax_pk_tl() -> i64 { ax_concat(ax_concat(ax_concat(ax_spack(26868101658193184, 7), ax_spack(9056073703518831, 7)), ax_concat(ax_spack(27415658398493801, 7), ax_spack(32485209177091189, 7))), ax_concat(ax_concat(ax_spack(31371404904002592, 7), ax_spack(32210631766335860, 7)), ax_concat(ax_spack(12756827056382061, 7), ax_concat(ax_spack(14150852964331824, 7), ax_spack(41, 1))))) }
+//  out of bounds for a Str of length 
+fn ax_pk_oobs() -> i64 { ax_concat(ax_concat(ax_spack(28832632807976736, 7), ax_spack(32480047901139488, 7)), ax_concat(ax_spack(9113991241492000, 7), ax_concat(ax_spack(9119826726515795, 7), ax_spack(9122048415524204, 7)))) }
+//  - get_or(s, i, default) is the total form (ADR-0154 F2)
+fn ax_pk_ts() -> i64 { ax_concat(ax_concat(ax_concat(ax_spack(26868101658193184, 7), ax_spack(29590247837299311, 7)), ax_concat(ax_spack(33039664690765868, 7), ax_spack(9134094603089004, 7))), ax_concat(ax_concat(ax_spack(32773641848842356, 7), ax_spack(30806595241798753, 7)), ax_concat(ax_spack(13560630237800480, 7), ax_spack(11595750814528817, 7)))) }
+//  out of bounds for a tuple/struct value of arity 
+fn ax_pk_oobt() -> i64 { ax_concat(ax_concat(ax_spack(28832632807976736, 7), ax_concat(ax_spack(32480047901139488, 7), ax_spack(9113991241492000, 7))), ax_concat(ax_concat(ax_spack(32421734979237236, 7), ax_spack(33249731508793972, 7)), ax_concat(ax_spack(28832632556317793, 7), ax_spack(9140740147011872, 7)))) }
+//  - get_or(t, i, default) is the total form (ADR-0154 F2)
+fn ax_pk_tt() -> i64 { ax_concat(ax_concat(ax_concat(ax_spack(26868101658193184, 7), ax_spack(29590247854076527, 7)), ax_concat(ax_spack(33039664690765868, 7), ax_spack(9134094603089004, 7))), ax_concat(ax_concat(ax_spack(32773641848842356, 7), ax_spack(30806595241798753, 7)), ax_concat(ax_spack(13560630237800480, 7), ax_spack(11595750814528817, 7)))) }
+// error: key "
+fn ax_pk_key() -> i64 { ax_concat(ax_spack(9071462425195109, 7), ax_spack(146573714795, 5)) }
+// " is not in the dict - has(d, k) / get_or(d, k, default) are the total forms (ADR-0154 F2)
+fn ax_pk_miss() -> i64 { ax_concat(ax_concat(ax_concat(ax_spack(31364808069160994, 7), ax_concat(ax_spack(29401080218067060, 7), ax_spack(9135169573494885, 7))), ax_concat(ax_spack(28191973691629613, 7), ax_concat(ax_spack(9059014435086380, 7), ax_spack(11384821736826215, 7)))), ax_concat(ax_concat(ax_spack(28182872818986084, 7), ax_concat(ax_spack(11668483219744357, 7), ax_spack(29401080067678496, 7))), ax_concat(ax_concat(ax_spack(30506450198732901, 7), ax_spack(9134113163273760, 7)), ax_concat(ax_spack(13845245070688552, 7), ax_spack(45295901619253, 6))))) }
+// error: get/index on a value with no index semantics (not a list, Str, dict or tuple) (ADR-0154 F2)
+fn ax_pk_noidx() -> i64 { ax_concat(ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_concat(ax_spack(28268895717844327, 7), ax_spack(27338731423823973, 7))), ax_concat(ax_concat(ax_spack(9118754258646560, 7), ax_spack(31364807885351287, 7)), ax_concat(ax_spack(9139576126728480, 7), ax_spack(29682889984402803, 7)))), ax_concat(ax_concat(ax_spack(32773616208737123, 7), ax_concat(ax_spack(32777993921257760, 7), ax_spack(9056069344239660, 7))), ax_concat(ax_concat(ax_spack(32210332527323492, 7), ax_spack(11651990462755872, 7)), ax_concat(ax_spack(13560630237800480, 7), ax_spack(11595750814528817, 7))))) }
+// error: read_file: cannot open `
+fn ax_pk_rf() -> i64 { ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_spack(29667432446649714, 7)), ax_concat(ax_spack(31069325808526700, 7), ax_concat(ax_spack(28552595235958638, 7), ax_spack(6299758, 3)))) }
+// ` - no such file or not readable; read_file_opt(path) in std::io is the total form (ADR-0154 F2)
+fn ax_pk_rf2() -> i64 { ax_concat(ax_concat(ax_concat(ax_spack(9129718031655008, 7), ax_concat(ax_spack(29667161930954099, 7), ax_spack(30997923300926828, 7))), ax_concat(ax_concat(ax_spack(28254586005386351, 7), ax_spack(32123586821775969, 7)), ax_concat(ax_spack(30515185892745573, 7), ax_spack(31569677959257957, 7)))), ax_concat(ax_concat(ax_spack(31077834292753505, 7), ax_concat(ax_spack(29618895022486304, 7), ax_spack(29401080301953135, 7))), ax_concat(ax_concat(ax_spack(30506450198732901, 7), ax_spack(11294653511853600, 7)), ax_concat(ax_spack(14972256754222145, 7), ax_spack(176937115700, 5))))) }
+// error: no `match` arm matched the value `
+fn ax_pk_mt() -> i64 { ax_concat(ax_concat(ax_spack(9071462425195109, 7), ax_concat(ax_spack(32758219690504046, 7), ax_spack(30806533942044771, 7))), ax_concat(ax_spack(28543749011369248, 7), ax_concat(ax_spack(33249667168084068, 7), ax_spack(105692257414241, 6)))) }
+// ` - add a `_ =>` arm (ADR-0154 F2)
+fn ax_pk_mt2() -> i64 { ax_concat(ax_concat(ax_spack(28257865985499232, 7), ax_spack(17205567586066720, 7)), ax_concat(ax_spack(9127537277952062, 7), ax_concat(ax_spack(13845245070688552, 7), ax_spack(45295901619253, 6)))) }
 
 // ─── allocating string ops (artex-9j2.3) ─────────────────────────────────────────────────────────
 // The systems layer needs no raw-arith increment even here: sizes/offsets are literal constants
@@ -625,12 +728,18 @@ fn ax_slc_die() -> i64 {
 // a bound clamped into [0, n].
 fn ax_slc(x: i64, n: i64) -> i64 { if x < 0 { 0 } else if n < x { n } else { x } }
 
-// `e[i]`: a Str receiver is the one-char Str (ax_char_at's contract — OOB is ""); every other
-// receiver is exactly ax_get (list index / map key, incl. its ADR-0128 Str-death, unreachable
-// from here).
-fn ax_index_at(c: i64, k: i64) -> i64 {
-    if tag(load64(c, 0)) - 1 { ax_get(c, k) } else { ax_char_at(c, k) }
+// `e[i]`: a Str receiver is the one-char Str, OUT OF RANGE DIES NAMED (ADR-0154 F2 — `char_at`
+// keeps its total "" contract; `get_or(s, i, d)` is the surface total twin); every other receiver
+// is exactly ax_get_p (list index / map key / tuple field).
+fn ax_index_at_p(c: i64, k: i64, sp: i64, sn: i64) -> i64 {
+    if isfix(c) { ax_get_p(c, k, sp, sn) }
+    else if tag(load64(c, 0)) - 1 { ax_get_p(c, k, sp, sn) }
+    else {
+        let n = tag(load64(c, 8))
+        if isfix(k) && k >= 0 && k < n { ax_char_at(c, k) } else { ax_oob_die(k, n, ax_pk_oobs(), ax_pk_ts(), sp, sn) }
+    }
 }
+fn ax_index_at(c: i64, k: i64) -> i64 { ax_index_at_p(c, k, 0, 0) }
 
 fn ax_slice_str(c: i64, a: i64, b: i64) -> i64 {
     let n = tag(load64(c, 8))
@@ -1288,11 +1397,14 @@ fn ax_system(cmd: i64) -> i64 {
     mem_free(cs)
     r
 }
-fn ax_read_file(path: i64) -> i64 {
+// read_file on a path that cannot be opened DIES NAMED (ADR-0154 F2); the total spellings are
+// std::io's read_file_opt / path_exists (llvm.ax file_exists inside the compiler).
+fn ax_read_file(path: i64) -> i64 { ax_read_file_p(path, 0, 0) }
+fn ax_read_file_p(path: i64, sp: i64, sn: i64) -> i64 {
     let pcs = ax_cstr(path)
     let fd = sys_open_r(pcs)
     mem_free(pcs)
-    if fd < 0 { ax_str_alloc(0) }
+    if fd < 0 { ax_pf_die(ax_concat(ax_concat(ax_pk_rf(), path), ax_pk_rf2()), sp, sn) }
     else {
         let sz = sys_fsize(fd)
         let cell = ax_str_alloc(sz)                       // a Str with an sz-byte buffer (>=1)

@@ -51,8 +51,9 @@ the resolver defers to it). The names below are canonical; do not introduce syno
 | int ↔ string | `int_to_str` / `str_to_int` | the `X_to_Y` pattern — see Conversions |
 | empty list / append / index | `list()` / `push` / `get` | `push` returns the list |
 | empty dict / insert / lookup / test / keys / copy | `dict()` / `insert` / `get` / `has` / `keys` / `dict_copy` | `get` is the one lookup name for lists *and* dicts |
+| total lookup | `get_or(c, k, default)` | `get`/`xs[i]`/`s[i]`/dict lookup **die named** on a miss (ADR-0154 F2); `get_or` answers `default` instead; `std::list::get_opt` is the `Option` form |
 | string equality | `==` | `streq` (returns `i64`) exists only for `Dyn`-fetched strings, where `==` compares handles — **avoid** in typed code |
-| I/O | `print`, `read_file`, `write_file`, `getenv`, `system` | |
+| I/O | `print`, `read_file`, `write_file`, `getenv`, `system` | `read_file` dies named on a missing file (ADR-0154 F2); `std::io::read_file_opt` / `path_exists` are the total forms |
 | floats / rationals | `fadd`, `fmul`, `flt`, `ftoi`, `itof`… / `rat`, `rat_add`, `rat_num`… | prefixed families |
 | modular (wrapping) int arithmetic | `wrapping_add` / `wrapping_sub` / `wrapping_mul` | `+ - *` trap on leaving the i64 fixnum range (ADR-0154); hashes/PRNGs spell their wrap with these |
 

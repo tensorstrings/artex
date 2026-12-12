@@ -122,6 +122,31 @@ together with the header-compare typing so the ledger records a net win, not a t
    a `with Clamp` at `main` reaches a library's key lookup (probe p3); the critic section
    names the mitigations (`strict performs` on std, the rendered row, ε).
 
+**Rung A landed (artex-msvc.40): the death, before the effect.** Every partial op now dies
+named and positioned on both tiers, exit 1, one wording (`ast.ax` `pf_*_msg`; the byte-packed
+`rt.ax` twins `ax_pk_*`): `get`/`xs[i]` out of range (negative and non-Int indices included),
+`s[i]` out of range, a dict-key miss, a tuple/struct index past the arity (in range it now reads
+the field — it answered 0 before), `get`/index on a non-container, `read_file` on an unopenable
+path, and a general (scalar/guarded) `match` with no matching arm (the legacy enum-match shape is
+typeck-exhaustive and unchanged). Mechanism: `rt.ax` `ax_get_p`/`ax_index_at_p`/`ax_read_file_p`/
+`ax_match_die` take the ADR-0148 suffix as a *constant* pointer + tagged length — a USER unit's
+call site bakes `sm_suffix` into a private global (no work on the hit path); every other module
+calls the 2-arg entry and dies unpositioned. The interp's `do_get`/`av_index_at`/`try_arm`/
+`read_file` arms die through `av_pf_die` → `rt_die_msg`, so the two captures are byte-identical
+(`tests/partial_ops_tests.ax` pins each). The total twins: the **`get_or(c, k, d)` builtin** (list/
+Str index, tuple field, dict key — `d` wherever `get` dies; `std::dict::get_or` keeps its
+dict-typed spelling and shadows it where imported), `std::list::get_opt`, `has` for dicts,
+`std::io::read_file_opt`/`path_exists`, and `char_at` keeps its total `""` contract (slicing keeps
+its clamp). The compiler's own sentinel reliance was measured by running, not guessed: a
+probe build (gdb on a no-op hook in every miss arm) over the self-emit and a
+check/interp-run/verify/doc/fmt sweep of every tour chapter and example found **zero** `get`/
+dict/index misses, no non-exhaustive match, and `read_file`-of-a-missing-file in three fns /
+five call sites (the optional `artex.pkg` marker walk, the `AX_STD_DIR` module fallback, the
+runtime-reserved scan). Those, plus nine more probe-shaped reads found by audit (absent solver output files, a
+cache snapshot, the LSP's best-effort reads, `fmt`'s own "cannot read" arm), now spell the old
+`""` with `listops.ax` `read_or_empty` (`file_exists` moved there from `llvm.ax`). No seed staging was
+needed: the compiler source uses no new builtin. Rung B (the effect form) is msvc.95's.
+
 **Measured cost** (08-measurements.md §Q2, 300M-iteration `get` loop): evidence-passing
 puts one extra i64 param and one load/cmp/br per performing call in the loop — no
 `ax_perform`, no closure, no frame, no allocation — **+11.5%** when the loop stays a loop.

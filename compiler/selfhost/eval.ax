@@ -5,13 +5,15 @@
 
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_pos}
-use ast::{ae_span, ae_span2, fv_collect, is_num_str, is_tail_resume, is_test_name, is_tuple_tag, is_wrapping_builtin, arith_ovf_msg, arith_div0_msg, nlit_is, op_direct_eligible, rs_names, streq}
+use ast::{ae_span, ae_span2, fv_collect, is_num_str, is_tail_resume, is_test_name, is_tuple_tag, is_wrapping_builtin, arith_ovf_msg, arith_div0_msg, arith_nonnum_msg, ord_cpd_msg, pf_list_msg, pf_str_msg, pf_tuple_msg, pf_key_msg, pf_noidx_msg, pf_rf_msg, pf_match_msg, nlit_is, op_direct_eligible, rs_names, streq}
 use parse::{elaborate_run, macros_of, named_fix, parse, parse_defs, read}
 use jit::{jit_compile}
+use emit::{match_is_legacy}
 // ADR-0148 L0 (artex-e4sf): the positioned-death renderer is the check path's diag_render,
 // reused verbatim for tier parity. eval→llvm is within the existing eval→jit→llvm→eval SCC
 // (the unit is one flat namespace); no new emit surface — diag_render is a pure string renderer.
 use llvm::{diag_render, rt_death_json}
+use listops::{file_exists}
 
 // the AVar miss (ADR-0139 V1 death floor + the V2 0-CAPTURE RUNG): a name missing from
 // the env used to hit the raw map get — a segfault (artex-cfbs; p1/p3/p9's interp
@@ -200,7 +202,7 @@ fn eval_ctor(tag: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
 }
 fn eval_match(scrut: AE, arms: Dyn, env: Dyn, ftable: Dyn) -> AV {
     let sv = eval(scrut, env, ftable)
-    if is_signal(sv) { sv } else { try_arm(sv, arms, 0, env, ftable) }
+    if is_signal(sv) { sv } else { try_arm(sv, arms, 0, env, ftable, ae_span(scrut)) }
 }
 fn eval_field(base: AE, fld: Str, env: Dyn, ftable: Dyn) -> AV {
     let bv = eval(base, env, ftable)
@@ -369,7 +371,7 @@ fn av_eq_over_die(ft: Dyn, sp: i64, t: Str) -> AV {
     AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
 fn av_ord_die(ft: Dyn, sp: i64) -> AV {
-    print(rt_die_msg(ft, sp, "`<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a future session (ADR-0151)"))
+    print(rt_die_msg(ft, sp, ord_cpd_msg()))
     let dd = insert(ft, "@rtdeath", 1)
     AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
@@ -470,7 +472,7 @@ pub fn rt_die_msg(ft: Dyn, sp: i64, msg: Str) -> Str {
     } else { concat("error: ", msg) }
 }
 fn av_arith_die(ft: Dyn, sp: i64) -> AV {
-    print(rt_die_msg(ft, sp, "arithmetic on a non-numeric value (Str/List/dict/struct/enum/closure) no longer coerces to 0 in mixed-Dyn arithmetic (artex-s580; ADR-0128 loud-death)"))
+    print(rt_die_msg(ft, sp, arith_nonnum_msg()))
     let dd = insert(ft, "@rtdeath", 1)
     AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
@@ -583,7 +585,7 @@ pub fn is_builtin(f: Str) -> Bool {
     || f == "int_to_str" || f == "chr" || f == "list" || f == "push" || f == "set" || f == "get" || f == "dict"
     || f == "insert" || f == "has" || f == "keys" || f == "dict_copy" || is_rat_builtin(f) || is_float_builtin(f)
     || is_math_builtin(f) || is_minmax_builtin(f) || is_index_builtin(f) || f == "to_str"
-    || is_wrapping_builtin(f)
+    || is_wrapping_builtin(f) || f == "get_or"
 }
 
 // ─── indexing/slicing kernels (ADR-0128 campaign B) ──────────────────────────────────────────────
@@ -1277,6 +1279,7 @@ fn eval_builtin(f: Str, argv: Dyn, ft: Dyn, sp: i64) -> AV {
     else if f == "get" { do_get(get(argv, 0), get(argv, 1), ft, sp) }        // list[i] or map[k]
     // the ADR-0128 index/slice kernels (`e[i]` / `e[a:b]` desugars): tag dispatch on the receiver.
     else if f == "index_at" { av_index_at(get(argv, 0), get(argv, 1), ft, sp) }
+    else if f == "get_or" { av_get_or(get(argv, 0), get(argv, 1), get(argv, 2), ft, sp) }
     else if f == "slice_of" { av_slice(get(argv, 0), as_i(get(argv, 1)), as_i(get(argv, 2))) }
     else if f == "slice_from" { av_slice_from(get(argv, 0), as_i(get(argv, 1))) }
     // `to_str` (ADR-0128 campaign C): the TOTAL renderer every `${expr}` hole desugars to.
@@ -1347,33 +1350,52 @@ fn av_dkey_die(ft: Dyn, sp: i64) -> AV {
 // Str arm instead and never lands here.)
 fn do_get(c: AV, k: AV, ft: Dyn, sp: i64) -> AV {
     match c {
-        // ADR-0152 (artex-msvc.23): an OOB list get answers a BOXED AVInt(0) — the exact map-miss
-        // fix (7feb255) applied to the AVList twin. Before, the raw host fixnum 0 the host get
-        // returns leaked into AV position and compared UNEQUAL to AVInt(0) under interp ==,
-        // diverging from native where `get(xs, oob) == 0` is true (ax_list_get: OOB/negative -> 0).
-        // A NON-Int key on a list also answers AVInt(0): natively the key's cell-pointer word
-        // compares >= len, so ax_list_get answers 0 — parity, not an improvement (the OOB law is
-        // its own bead).
-        AVList(l) => match k { AVInt(i) => if i >= 0 && i < len(l) { get(l, i) } else { AVInt(0) }, _ => AVInt(0) },
-        // a map MISS must come back as a boxed AVInt(0), not the raw host fixnum 0 the native
-        // get answers — a raw 0 in AV position compares UNEQUAL to AVInt(0) under the interp's
-        // ==, diverging from the native tier where `get(d, missing) == 0` is true (pre-existing;
-        // surfaced by the W3 dict tests, artex-msvc.21). A non-Str KEY dies named — THE DICT
-        // KEY LAW (ADR-0152, artex-msvc.31; av_dkey_die above, ax_map_find the native twin).
-        AVMap(m) => match k { AVStr(s) => if has(m, s) { get(m, s) } else { AVInt(0) }, _ => av_dkey_die(ft, sp) },
-        AVInt(n) => AVInt(0),
+        // ADR-0154 F2 (artex-msvc.40): a list index out of range (negative included, or a non-Int
+        // index), a dict-key miss, and a tuple/struct index past the arity DIE NAMED + positioned —
+        // the twin of rt.ax ax_get_p (one wording, ast.ax pf_*_msg). Before, each answered a boxed
+        // AVInt(0) for parity with native's silent 0 (ADR-0152 msvc.23); `get_or` is the total form.
+        // A non-Str KEY on a dict dies by THE DICT KEY LAW (ADR-0152, av_dkey_die).
+        AVList(l) => match k { AVInt(i) => if i >= 0 && i < len(l) { get(l, i) } else { av_pf_die(ft, sp, pf_list_msg(av_show(k), len(l))) }, _ => av_pf_die(ft, sp, pf_list_msg(av_show(k), len(l))) },
+        AVMap(m) => match k { AVStr(s) => if has(m, s) { get(m, s) } else { av_pf_die(ft, sp, pf_key_msg(s)) }, _ => av_dkey_die(ft, sp) },
+        AVInt(n) => av_pf_die(ft, sp, pf_noidx_msg()),
         AVStr(s) => { let p = print("error: interpreter: get on Str: no index semantics (ADR-0128) - use s[i] / std::str")  AVInt(0) },
-        AVData(t, fs) => AVInt(0),
-        AVClosure(p, b, e) => AVInt(0),
+        AVData(t, fs) => match k { AVInt(i) => if i >= 0 && i < len(fs) { get(fs, i) } else { av_pf_die(ft, sp, pf_tuple_msg(av_show(k), len(fs))) }, _ => av_pf_die(ft, sp, pf_tuple_msg(av_show(k), len(fs))) },
+        AVClosure(p, b, e) => av_pf_die(ft, sp, pf_noidx_msg()),
     }
+}
+// the positioned partial-op death, interp tier (ADR-0154 F2): print the rt_die_msg render, poison
+// the exit ("@rtdeath" -> exit 1), unwind with the $abort signal — the av_ovf_die shape.
+fn av_pf_die(ft: Dyn, sp: i64, msg: Str) -> AV {
+    print(rt_die_msg(ft, sp, msg))
+    let dd = insert(ft, "@rtdeath", 1)
+    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+}
+// `get_or(c, k, d)`: the TOTAL twin of get/index (ADR-0154 F2) — `d` wherever get would die. The
+// native twin is rt.ax ax_getor (a Str receiver answers the one-char Str; a non-Str dict key still
+// refuses by the key law).
+fn av_get_or(c: AV, k: AV, d: AV, ft: Dyn, sp: i64) -> AV {
+    match c {
+        AVList(l) => match k { AVInt(i) => if i >= 0 && i < len(l) { get(l, i) } else { d }, _ => d },
+        AVMap(m) => match k { AVStr(s) => if has(m, s) { get(m, s) } else { d }, _ => av_dkey_die(ft, sp) },
+        AVStr(s) => match k { AVInt(i) => if i >= 0 && i < len(s) { AVStr(char_at(s, i)) } else { d }, _ => d },
+        AVData(t, fs) => match k { AVInt(i) => if i >= 0 && i < len(fs) { get(fs, i) } else { d }, _ => d },
+        AVInt(n) => d,
+        AVClosure(p, b, e) => d,
+    }
+}
+// `read_file(path)` on the interp tier: an unopenable path DIES NAMED + positioned (ADR-0154 F2) —
+// the twin of rt.ax ax_read_file_p. The probe is listops.ax's file_exists (the open(2) fd itself), so
+// the native read below never reaches its own unpositioned death.
+fn av_read_file(path: Str, ft: Dyn, sp: i64) -> AV {
+    if file_exists(path) { AVStr(read_file(path)) } else { av_pf_die(ft, sp, pf_rf_msg(path)) }
 }
 
 // ─── the ADR-0128 index/slice kernel arms (campaign B) ───────────────────────────────────
-// `e[i]`: a Str receiver is the one-char Str (char_at's contract — OOB is ""); every other
-// receiver is exactly `get` (list index / map key, unchanged permissiveness).
+// `e[i]`: a Str receiver is the one-char Str, OUT OF RANGE DIES NAMED (ADR-0154 F2 — `char_at`
+// keeps its total "" contract); every other receiver is exactly `get`.
 fn av_index_at(c: AV, k: AV, ft: Dyn, sp: i64) -> AV {
     match c {
-        AVStr(s) => AVStr(char_at(s, as_i(k))),
+        AVStr(s) => match k { AVInt(i) => if i >= 0 && i < len(s) { AVStr(char_at(s, i)) } else { av_pf_die(ft, sp, pf_str_msg(av_show(k), len(s))) }, _ => av_pf_die(ft, sp, pf_str_msg(av_show(k), len(s))) },
         AVList(l) => do_get(c, k, ft, sp),
         AVMap(m) => do_get(c, k, ft, sp),
         AVInt(n) => do_get(c, k, ft, sp),
@@ -1435,7 +1457,7 @@ fn wrap_strs(ks: Dyn, i: i64, out: Dyn) -> Dyn {
 
 // ─── match: try each arm against the scrutinee value, binding pattern variables ──
 
-fn try_arm(v: AV, arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
+fn try_arm(v: AV, arms: Dyn, i: i64, env: Dyn, ftable: Dyn, msp: i64) -> AV {
     if i < len(arms) {
         match get(arms, i) {
             Arm(pat, guards, body) => {
@@ -1443,11 +1465,14 @@ fn try_arm(v: AV, arms: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
                 if match_pat(pat, v, benv) {
                     // a guard (if present) must hold; otherwise fall through to the next arm.
                     if guard_ok(guards, benv, ftable) { eval(body, benv, ftable) }
-                    else { try_arm(v, arms, i + 1, env, ftable) }
-                } else { try_arm(v, arms, i + 1, env, ftable) }
+                    else { try_arm(v, arms, i + 1, env, ftable, msp) }
+                } else { try_arm(v, arms, i + 1, env, ftable, msp) }
             }
         }
-    } else { AVInt(0) }   // no arm matched (should be exhaustive)
+    // no arm matched: a general (scalar/guarded) match DIES NAMED (ADR-0154 F2, artex-msvc.40 —
+    // the twin of llvm.ax ll_arms' base case -> rt.ax ax_match_die); a legacy enum match (typeck-
+    // exhaustive; natively its last arm runs unconditionally) keeps the old 0.
+    } else if match_is_legacy(arms, 0) { AVInt(0) } else { av_pf_die(ftable, msp, pf_match_msg(av_show(v))) }
 }
 
 // a match-arm guard ([] = none, [g] = a predicate evaluated in the arm's bound env).
@@ -2017,6 +2042,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         else if streq(f, "arrf_at") > 0 { eval_arrf_at(argv, ftable, sp) }   // ADR-0136 L3: the guarded read (needs ftable — the "@rtdeath" poison)
         else if is_mem_builtin(f) { eval_mem_born(f, argv, env, ftable, sp) }   // the buffer floor (ADR-0135 V1) through the born discipline (artex-hkga) — kept OFF is_builtin: ms_builtin_pure must not see it
         else if is_death_builtin(f) { eval_death(f, argv, ftable, sp) }   // artex-msvc.59: panic/assert/exit (needs ftable + sp — the ADR-0148 position)
+        else if f == "read_file" && len(argv) == 1 && !has(ftable, f) { av_read_file(str_of(get(argv, 0)), ftable, sp) }   // ADR-0154 F2: positioned death on a missing file
         else if is_io(f) { eval_io(f, argv) }
         else if has(ftable, concat("@op:", f)) { perform(f, argv, env, ftable) }
         else if has(ftable, f) {

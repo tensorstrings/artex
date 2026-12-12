@@ -35,7 +35,7 @@ use lexer::{lex}
 use listops::{has_elem}
 use ast::{ae_span, ae_tail_span, cap_evpassed, cap_names_add, fv_collect, is_tail_resume, nlit_ref, op_direct_eligible, pos_at, pos_wrap, streq, surface_fn, var_site_span}
 use parse::{parse, parse_defs}
-use ugrade::{body_grade, gd_seed_guards, ug_eps}
+use ugrade::{body_grade, body_row_deep, gd_seed_guards, ug_eps}
 
 // ─── the counted-interval use algebra (ADR-0127): Uu = U(lo, hi), hi ∈ ℕ ∪ {ω} ──────
 // ω is the -1 sentinel (the ε-quantale precedent), only ever on `hi` — `lo` stays finite.
@@ -91,8 +91,13 @@ pub fn usage(vars: Dyn, e: AE, ftable: Dyn) -> Uu {
         // a call: the callee name itself may be a graded var (host base), then each arg in
         // sequence — with the L3a u·m refinement for DIRECT lambda arguments (usage_call).
         ACall(f, args, sp) => usage_call(vars, f, args, ftable),
-        ACtor(tag, args, sp) => usage_args(vars, args, ftable, 0, U(0, 0)),
-        AMatch(scrut, arms) => seq(usage(vars, scrut, ftable), usage_arms(vars, arms, ftable, 0, U(0, 0), false)),
+        // a constructor STORES its arguments (tuple, enum payload, struct field): a carried
+        // resource inside a constructed value may be read any number of times — ω (the
+        // flow-refusal law below; there are no linear fields yet).
+        ACtor(tag, args, sp) => usage_store_args(vars, args, ftable, 0, U(0, 0)),
+        // a carried scrutinee matched by a BINDING pattern rebinds the resource to ungraded
+        // names — ω; literal/wildcard-only arms just consume it (one use).
+        AMatch(scrut, arms) => seq(usage_scrut(vars, scrut, arms, ftable), usage_arms(vars, arms, ftable, 0, U(0, 0), false)),
         AField(base, fld) => usage(vars, base, ftable),   // a field access uses its base
         // `with H { body }` — the WHOLE body's usage scales by m = awm(H) (ADR-0127 L3b as
         // amended: replay re-executes the region from the top, so a use before a multi-shot
@@ -128,7 +133,7 @@ fn usage_args(vars: Dyn, args: Dyn, ftable: Dyn, i: i64, acc: Uu) -> Uu {
 fn usage_call(vars: Dyn, f: Str, args: Dyn, ftable: Dyn) -> Uu {
     let base = if has(vars, f) { U(1, 1) } else { U(0, 0) }
     let grades = if has(ftable, f) && substr(f, 0, 1) != "@" && len(f) > 0 { get(get(ftable, f), 6) } else { list() }
-    let direct = usage_call_args(vars, args, grades, ftable, 0, base)
+    let direct = usage_call_args(vars, f, args, grades, ftable, 0, base)
     // artex-do34: a hoisted `$loop$` helper call recurses into the helper body ω-SCALED —
     // the loop realizes its body's uses PER ITERATION (the helper's params keep the surface
     // names, so the same alias set walks it). Mirrors rz_call's ADR-0126 S2 arm exactly:
@@ -149,17 +154,117 @@ fn uls_body(vars: Dyn, f: Str, ftable: Dyn) -> Uu {
         uscale(U(0, 0 - 1), u)
     }
 }
-fn usage_call_args(vars: Dyn, args: Dyn, grades: Dyn, ftable: Dyn, i: i64, acc: Uu) -> Uu {
+fn usage_call_args(vars: Dyn, f: Str, args: Dyn, grades: Dyn, ftable: Dyn, i: i64, acc: Uu) -> Uu {
     if i < len(args) {
         let g = if i < len(grades) { get(grades, i) } else { list() }
-        usage_call_args(vars, args, grades, ftable, i + 1, seq(acc, usage_arg(vars, get(args, i), g, ftable)))
+        usage_call_args(vars, f, args, grades, ftable, i + 1, seq(acc, usage_arg(vars, f, i, get(args, i), g, ftable)))
     } else { acc }
 }
-fn usage_arg(vars: Dyn, arg: AE, g: Dyn, ftable: Dyn) -> Uu {
+fn usage_arg(vars: Dyn, f: Str, i: i64, arg: AE, g: Dyn, ftable: Dyn) -> Uu {
     match arg {
         ALam(params, pty, body) => if len(g) == 0 { usage(vars, arg, ftable) } else { uscale(U(get(g, 0), get(g, 1)), usage(vars, body, ftable)) },
-        _ => usage(vars, arg, ftable)
+        // the u·m law at EVERY argument that carries the resource (not only direct lambdas):
+        // the callee uses its parameter `m` times, so the carried resource is used m times.
+        _ => if carries(vars, arg) { uscale(arg_mult(f, i, ftable), usage(vars, arg, ftable)) } else { usage(vars, arg, ftable) }
     }
+}
+
+// ─── THE FLOW-REFUSAL LAW (artex lin-escape lane): sound by refusal, not by tracking ─────
+// The count above follows a graded resource only through its own name and bare `let` moves.
+// Every flow that hands the VALUE ITSELF somewhere the count cannot see is charged ω
+// (U(0, ω)), so lin/aff/gr[n]/ghost all refuse it and gr[*] stays free:
+//   * an argument to a callee whose parameter grade is unknown or ungraded — scaled by the
+//     parameter's declared interval instead when it has one (the u·m law; ungraded = [0, ω]);
+//     effect ops consume once (the handler is the resource's implementation — the quantum
+//     boundary, tests/quantum_tests.ax); builtins consume once only on the floor below;
+//   * a constructor argument (tuple / enum payload / struct field) or a storing builtin;
+//   * a scrutinee rebound by a binding pattern; a compound `let` right-hand side whose value
+//     may be the resource (`let y = if c { t } else { t }`) — only the bare move is tracked.
+// `carries` is the value-flow predicate: may `e`'s VALUE be the resource (not merely use it)?
+// A call/op RESULT, arithmetic and literals never carry — the honest boundary of today's
+// discipline (re-linearization happens at each fn boundary; there are no linear returns).
+pub fn carries(vars: Dyn, e: AE) -> Bool {
+    match e {
+        AVar(x, sp) => has(vars, x),
+        ALet(x, v, b) => carries(cr_bind(vars, x, v), b),
+        AIf(c, t, el) => carries(vars, t) || carries(vars, el),
+        AMatch(s, arms) => cr_arms(vars, arms, 0),
+        AField(b, f) => carries(vars, b),
+        AWith(h, b) => carries(vars, b),
+        AWithCap(c, h, b) => carries(vars, b),
+        ATry(b, m, hb) => carries(vars, b) || carries(vars, hb),
+        _ => false
+    }
+}
+fn cr_arms(vars: Dyn, arms: Dyn, i: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => if carries(vars, b) { true } else { cr_arms(vars, arms, i + 1) } }
+    } else { false }
+}
+// the alias set after `let x = v`: x aliases the resource iff v carries it (a bare move or a
+// compound carry — the latter is charged ω at the let, so the alias only matters for blame).
+fn cr_bind(vars: Dyn, x: Str, v: AE) -> Dyn {
+    if carries(vars, v) { insert(dict_copy(vars), x, 1) } else if has(vars, x) { set_del(vars, x) } else { vars }
+}
+// the multiplicity a callee's parameter `i` imposes on a carried argument.
+fn arg_mult(f: Str, i: i64, ftable: Dyn) -> Uu {
+    if len(f) == 0 || substr(f, 0, 1) == "@" || substr(f, 0, 1) == "$" { U(1, 1) }   // sentinels / hoisted helpers (walked by name)
+    else if has(ftable, concat("@op:", f)) { U(1, 1) }                              // an effect op consumes its argument
+    else if has(ftable, f) {
+        let gs = get(get(ftable, f), 6)
+        if i < len(gs) && len(get(gs, i)) > 0 { U(get(get(gs, i), 0), get(get(gs, i), 1)) } else { U(0, 0 - 1) }
+    }
+    else if gd_consume_builtin(f) { U(1, 1) }
+    else { U(0, 0 - 1) }                                                            // storing/unknown builtin, local closure, fn-value
+}
+// the CONSUME-ONCE builtin floor: reads, scalar/string producers and output — each returns a
+// fresh value (never the argument cell) and keeps no reference to it. A use is a use. Storing
+// builtins (list/push/insert/set/dict/dict_copy/store*/region_promote) are deliberately
+// absent, and so is every builtin not named here: the table grows by evidence (the af_free_builtin precedent).
+fn gd_consume_builtin(f: Str) -> Bool {
+    f == "print" || f == "eprint" || f == "panic" || f == "assert" || f == "exit"
+    || f == "int_to_str" || f == "to_str" || f == "str_to_int" || f == "len" || f == "ord" || f == "chr"
+    || f == "char_at" || f == "substr" || f == "concat" || f == "streq" || f == "has" || f == "get" || f == "keys"
+    || f == "abs" || f == "min" || f == "max" || f == "clamp"
+    || f == "wrapping_add" || f == "wrapping_sub" || f == "wrapping_mul"
+    || f == "fval" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" || f == "flt" || f == "fle"
+    || f == "feq" || f == "ftoi" || f == "itof" || f == "fstr"
+    || f == "sqrt" || f == "exp" || f == "log" || f == "pow" || f == "floor" || f == "ceil" || f == "round" || f == "trunc"
+    || f == "index_at" || f == "slice_of" || f == "slice_from"
+    || f == "mem_free" || f == "load64" || f == "load8" || f == "load_f32"
+    || f == "sys_write" || f == "sys_read" || f == "sys_close" || f == "sys_exit"
+}
+fn gd_store_builtin(f: Str) -> Bool {
+    f == "list" || f == "push" || f == "insert" || f == "set" || f == "dict" || f == "dict_copy"
+    || f == "store64" || f == "store8" || f == "store_f32" || f == "region_promote" || f == "region_result"
+}
+fn usage_store_args(vars: Dyn, args: Dyn, ftable: Dyn, i: i64, acc: Uu) -> Uu {
+    if i < len(args) {
+        let a = get(args, i)
+        let u = if carries(vars, a) { uscale(U(0, 0 - 1), usage(vars, a, ftable)) } else { usage(vars, a, ftable) }
+        usage_store_args(vars, args, ftable, i + 1, seq(acc, u))
+    } else { acc }
+}
+// does any arm pattern bind a name? (the first binder's name, "" if none)
+fn pat_binder(p: APat) -> Str {
+    match p {
+        PVar(x) => x,
+        PCtor(t, ps) => pats_binder(ps, 0),
+        POr(ps) => pats_binder(ps, 0),
+        _ => ""
+    }
+}
+fn pats_binder(ps: Dyn, i: i64) -> Str {
+    if i < len(ps) { let b = pat_binder(get(ps, i))  if len(b) > 0 { b } else { pats_binder(ps, i + 1) } } else { "" }
+}
+fn arms_binder(arms: Dyn, i: i64) -> Str {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => { let x = pat_binder(p)  if len(x) > 0 { x } else { arms_binder(arms, i + 1) } } }
+    } else { "" }
+}
+fn usage_scrut(vars: Dyn, scrut: AE, arms: Dyn, ftable: Dyn) -> Uu {
+    let u = usage(vars, scrut, ftable)
+    if carries(vars, scrut) && len(arms_binder(arms, 0)) > 0 { uscale(U(0, 0 - 1), u) } else { u }
 }
 
 // reduce `alt` over the arm bodies (each arm is an alternative). `seen` guards the seed so
@@ -183,6 +288,15 @@ fn usage_let(vars: Dyn, x: Str, v: AE, body: AE, ftable: Dyn) -> Uu {
         else { seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)) },
         ANum(n, sp) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         AStr(s, sp) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        // a compound right-hand side whose VALUE may be the resource is a flow the move
+        // tracking cannot follow — charged ω (the flow-refusal law); `x` is rebound fresh.
+        AIf(c, t, el) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        AMatch(s, ar) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        ALet(y, w, bd) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        AField(b, f) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        AWith(h, bd) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        AWithCap(c, h, bd) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
+        ATry(b, m, h) => seq(usage_rhs(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         AAdd(a, b) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         ASub(a, b) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         AMul(a, b) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
@@ -196,18 +310,15 @@ fn usage_let(vars: Dyn, x: Str, v: AE, body: AE, ftable: Dyn) -> Uu {
         ANe(a, b) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         AAnd(a, b) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         AOr(a, b) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        ALet(y, w, bd) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        AIf(c, t, el) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         ACall(f, ar, sp) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         ACtor(tg, ar, sp) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        AMatch(s, ar) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        AField(b, f) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        AWith(h, bd) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         ALam(p, pty, bd) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        ATry(b, m, h) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
-        AWithCap(c, h, bd) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         APerform(cx, o, ar) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
     }
+}
+fn usage_rhs(vars: Dyn, v: AE, ftable: Dyn) -> Uu {
+    let u = usage(vars, v, ftable)
+    if carries(vars, v) { uscale(U(0, 0 - 1), u) } else { u }
 }
 
 // a string set without key `k` — rebuild it (no host `remove` builtin; sets are tiny).
@@ -231,19 +342,157 @@ fn grade_bound_ok(glo: i64, ghi: i64, lo: i64, hi: i64) -> Bool {
 
 // each graded parameter must satisfy its grade against the function body's usage.
 // slot-6 entries are encoded intervals ([] = ungraded — permissive, no cliff).
-fn grade_params(names: Dyn, grades: Dyn, body: AE, ftable: Dyn, i: i64) -> Bool {
+fn grade_params(names: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i64) -> Bool {
     if i < len(names) {
         let g = get(grades, i)
-        if len(g) == 0 { grade_params(names, grades, body, ftable, i + 1) }
+        if len(g) == 0 { grade_params(names, grades, body, ms, ftable, i + 1) }
         else {
-            let u = usage(insert(dict(), get(names, i), 1), body, ftable)
-            if grade_bound_ok(get(g, 0), get(g, 1), umin(u), umax(u)) { grade_params(names, grades, body, ftable, i + 1) } else { false }
+            let u = param_usage(get(names, i), body, ms, ftable)
+            if grade_bound_ok(get(g, 0), get(g, 1), umin(u), umax(u)) { grade_params(names, grades, body, ms, ftable, i + 1) } else { false }
         }
     } else { true }
 }
 
+// ─── the multi-shot liveness law (the flow-refusal lane's continuation half) ─────────────
+// A fn body that may perform a MULTI-SHOT op (`@m:` — declared ceiling hi > 1 or ω) with no
+// handler installed inside the fn runs under whichever handler its caller installs — and the
+// replay driver re-executes the enclosing region FROM ITS TOP once per resumption (ADR-0127
+// L3b as amended; measured: a `print(t)` BEFORE a gr[2] perform prints three times), so every
+// use of a graded param may run more than once, before the perform as much as after. The
+// same whole-body m the AWith arm applies, charged at the fn boundary where the handler is
+// unknown: m = [0, ω] (a multi-shot handler may also abandon the continuation). The row is
+// the DEEP inferred row (ugrade.ax::body_row_deep — declared-row callees AND undeclared
+// helpers, transitively; ops handled by a `with` inside the fn are discharged there and
+// scaled by the AWith arm instead). GRADUAL HOLE, named: a call through a fn-VALUE
+// (closure / fn-typed param) carries no row, so a multi-shot op reached only that way is
+// not seen. A one-shot NON-tail clause also replays its region (pB, mult_tests) — that is
+// not refused here: the handler is unknown at the fn, and ops in the prefix replay from the
+// trail rather than re-performing (the quantum Tracer shape relies on exactly that).
+fn ms_first(row: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(row) {
+        let op = get(row, i)
+        if has(ftable, concat("@m:", op)) { op } else { ms_first(row, ftable, i + 1) }
+    } else { "" }
+}
+fn ms_live_op(body: AE, ftable: Dyn) -> Str { ms_first(body_row_deep(body, dict(), ftable), ftable, 0) }
+fn any_graded(grades: Dyn, i: i64) -> Bool {
+    if i < len(grades) { if len(get(grades, i)) > 0 { true } else { any_graded(grades, i + 1) } } else { false }
+}
+// the multi-shot op of a fn record — only computed when some param is graded (cost gate).
+fn fn_ms_op(fdef: Dyn, ftable: Dyn) -> Str { if any_graded(get(fdef, 6), 0) { ms_live_op(get(fdef, 1), ftable) } else { "" } }
+fn param_usage(p: Str, body: AE, ms: Str, ftable: Dyn) -> Uu {
+    let u = usage(insert(dict(), p, 1), body, ftable)
+    if len(ms) > 0 { uscale(U(0, 0 - 1), u) } else { u }
+}
+
 // record slot 0 = param names, slot 1 = body, slot 6 = param grades.
-fn grade_ok(fdef: Dyn, ftable: Dyn) -> Bool { grade_params(get(fdef, 0), get(fdef, 6), get(fdef, 1), ftable, 0) }
+fn grade_ok(fdef: Dyn, ftable: Dyn) -> Bool { grade_params(get(fdef, 0), get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0) }
+
+// ─── the flow-refusal EXPLAINER: the first untracked flow of `p`, positioned + help ─────
+// The verdict is the count above (ω at every refused flow); this walk only NAMES the site,
+// mirroring the alias tracking of usage_let. "" = no refused flow (the generic reason stands).
+fn g_name(lo: i64, hi: i64) -> Str {
+    if lo == 0 && hi == 0 { "ghost" } else if lo == 0 && hi == 1 { "aff" } else if lo == 1 && hi == 1 { "lin" }
+    else if lo == hi { "gr[${int_to_str(lo)}]" } else { "gr${iv_str(lo, hi)}" }
+}
+fn esc_param_name(f: Str, i: i64, ftable: Dyn) -> Str {
+    let ns = get(get(ftable, f), 0)
+    if i < len(ns) { get(ns, i) } else { "#${int_to_str(i)}" }
+}
+fn esc_call_msg(p: Str, gn: Str, f: Str, i: i64, sp: i64, ftable: Dyn) -> Str {
+    if has(ftable, f) {
+        let pn = esc_param_name(f, i, ftable)
+        pos_at(sp, "`${p}` (graded `${gn}`) is passed to `${f}`, whose parameter `${pn}` declares no grade — an ungraded parameter may use its argument any number of times, so the grade cannot follow it\nhelp: declare the parameter with a grade that honours `${gn}` (e.g. `${pn}: ${gn} ..`), or consume `${p}` here instead")
+    } else if gd_store_builtin(f) {
+        pos_at(sp, "`${p}` (graded `${gn}`) is stored by `${f}` — a container may be read any number of times, so the grade cannot follow the value into it\nhelp: Artex has no linear containers or fields yet; keep `${p}` in its graded binding and consume it directly")
+    } else {
+        pos_at(sp, "`${p}` (graded `${gn}`) is passed to `${f}`, which is not a unit fn with declared parameter grades nor a consume-once builtin (a local closure, a fn-valued parameter, or a builtin off the floor) — its uses of the argument cannot be counted\nhelp: pass `${p}` to a named fn whose parameter declares a grade (`fn g(x: ${gn} ..)`)")
+    }
+}
+fn esc_ctor_msg(p: Str, gn: Str, tag: Str, sp: i64) -> Str {
+    let what = if substr(tag, 0, 7) == "$tuple$" { "a tuple" } else { "constructor `${nlit_ref(tag)}`" }
+    pos_at(sp, "`${p}` (graded `${gn}`) is stored in ${what} — a constructed value may be read any number of times, so the grade cannot follow it\nhelp: Artex has no linear fields yet; consume `${p}` directly instead of packaging it")
+}
+fn esc_args(p: Str, gn: Str, vars: Dyn, f: Str, args: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(args) {
+        let a = get(args, i)
+        let here = match a {
+            ALam(ps, pt, b) => "",
+            _ => if carries(vars, a) && umax(arg_mult(f, i, ftable)) < 0 { esc_call_msg(p, gn, f, i, ae_span(a), ftable) } else { "" }
+        }
+        if len(here) > 0 { here } else {
+            let r = esc(p, gn, vars, a, ftable)
+            if len(r) > 0 { r } else { esc_args(p, gn, vars, f, args, ftable, i + 1) }
+        }
+    } else { "" }
+}
+fn esc_ctor_args(p: Str, gn: Str, vars: Dyn, tag: Str, args: Dyn, sp: i64, ftable: Dyn, i: i64) -> Str {
+    if i < len(args) {
+        let a = get(args, i)
+        if carries(vars, a) { esc_ctor_msg(p, gn, tag, if ae_span(a) >= 0 { ae_span(a) } else { sp }) }
+        else {
+            let r = esc(p, gn, vars, a, ftable)
+            if len(r) > 0 { r } else { esc_ctor_args(p, gn, vars, tag, args, sp, ftable, i + 1) }
+        }
+    } else { "" }
+}
+fn esc_list(p: Str, gn: Str, vars: Dyn, xs: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(xs) { let r = esc(p, gn, vars, get(xs, i), ftable)  if len(r) > 0 { r } else { esc_list(p, gn, vars, xs, ftable, i + 1) } } else { "" }
+}
+fn esc_arms(p: Str, gn: Str, vars: Dyn, arms: Dyn, ftable: Dyn, i: i64) -> Str {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pt, g, b) => { let r = esc(p, gn, vars, b, ftable)  if len(r) > 0 { r } else { esc_arms(p, gn, vars, arms, ftable, i + 1) } } }
+    } else { "" }
+}
+fn esc2(p: Str, gn: Str, vars: Dyn, a: AE, b: AE, ftable: Dyn) -> Str {
+    let r = esc(p, gn, vars, a, ftable)
+    if len(r) > 0 { r } else { esc(p, gn, vars, b, ftable) }
+}
+fn esc(p: Str, gn: Str, vars: Dyn, e: AE, ftable: Dyn) -> Str {
+    match e {
+        ACall(f, args, sp) => esc_args(p, gn, vars, f, args, ftable, 0),
+        ACtor(tag, args, sp) => esc_ctor_args(p, gn, vars, tag, args, sp, ftable, 0),
+        AMatch(s, arms) => {
+            let b = arms_binder(arms, 0)
+            if carries(vars, s) && len(b) > 0 {
+                pos_at(ae_span(s), "`${p}` (graded `${gn}`) is matched by a pattern that binds `${b}` — pattern binders are ungraded, so the resource would escape its count\nhelp: match `${p}` against literal or wildcard patterns only, or pass it to a fn whose parameter declares a grade")
+            } else {
+                let r = esc(p, gn, vars, s, ftable)
+                if len(r) > 0 { r } else { esc_arms(p, gn, vars, arms, ftable, 0) }
+            }
+        },
+        ALet(x, v, b) => {
+            let bare = match v { AVar(a, sp) => true, _ => false }
+            if !bare && carries(vars, v) {
+                pos_at(ae_span(v), "`${p}` (graded `${gn}`) flows through a compound expression into `${x}` — the grade follows a `let` only as a bare move (`let ${x} = ${p}`)\nhelp: consume `${p}` directly in each branch, or bind it with a bare `let`")
+            } else { let r = esc(p, gn, vars, v, ftable)  if len(r) > 0 { r } else { esc(p, gn, cr_bind(vars, x, v), b, ftable) } }
+        },
+        AIf(c, t, el) => { let r = esc(p, gn, vars, c, ftable)  if len(r) > 0 { r } else { esc2(p, gn, vars, t, el, ftable) } },
+        AField(b, f) => esc(p, gn, vars, b, ftable),
+        AWith(h, b) => esc(p, gn, vars, b, ftable),
+        AWithCap(c, h, b) => esc(p, gn, vars, b, ftable),
+        ALam(ps, pt, b) => esc(p, gn, vars, b, ftable),
+        ATry(b, m, hb) => esc2(p, gn, vars, b, hb, ftable),
+        APerform(cx, o, ar) => { let r = esc(p, gn, vars, cx, ftable)  if len(r) > 0 { r } else { esc_list(p, gn, vars, ar, ftable, 0) } },
+        AAdd(a, b) => esc2(p, gn, vars, a, b, ftable),
+        ASub(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AMul(a, b) => esc2(p, gn, vars, a, b, ftable),
+        ADiv(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AMod(a, b) => esc2(p, gn, vars, a, b, ftable),
+        ALt(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AGt(a, b) => esc2(p, gn, vars, a, b, ftable),
+        ALe(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AGe(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AEq(a, b) => esc2(p, gn, vars, a, b, ftable),
+        ANe(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AAnd(a, b) => esc2(p, gn, vars, a, b, ftable),
+        AOr(a, b) => esc2(p, gn, vars, a, b, ftable),
+        _ => ""
+    }
+}
+fn ms_msg(p: Str, gn: Str, op: Str, sp: i64) -> Str {
+    pos_at(sp, "`${p}` (graded `${gn}`) is live in a body that may perform multi-shot op `${op}` — a multi-shot continuation replays the enclosing region from its top, so every use of `${p}` may run more than once\nhelp: perform `${op}` outside this fn and pass its result in, or consume `${p}` in a fn that performs no multi-shot op")
+}
 
 // ─── DEFECT-GRADE ACCUMULATION (artex-fa6.4, ADR-0044/0005): Defect as a value in the GRADE,
 // checked by grade arithmetic over the [0,∞] quantale — NOT an SMT uninterpreted-fn paraphrase.
@@ -662,15 +911,23 @@ fn awh(vars: Dyn, e: AE, ftable: Dyn) -> Bool {
 // name via gd_wrap. Best effort: an over-use blames the FIRST use, not the second. A violation
 // whose resource sits inside a replaying with-region carries the consume-before-the-region
 // teaching (awh above).
-fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ftable: Dyn, i: i64) -> Str {
+fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i64) -> Str {
     if i < len(names) {
         let g = get(grades, i)
-        if len(g) == 0 { grade_param_err(names, grades, body, ftable, i + 1) }
+        if len(g) == 0 { grade_param_err(names, grades, body, ms, ftable, i + 1) }
         else {
             let p = get(names, i)
-            let u = usage(insert(dict(), p, 1), body, ftable)
+            let u0 = usage(insert(dict(), p, 1), body, ftable)
+            let u = if len(ms) > 0 { uscale(U(0, 0 - 1), u0) } else { u0 }
             let r = grade_reason(get(g, 0), get(g, 1), umin(u), umax(u), p)
-            if len(r) == 0 { grade_param_err(names, grades, body, ftable, i + 1) }
+            let gn = g_name(get(g, 0), get(g, 1))
+            // a refused flow (ω under a finite positive ceiling) is named at its site; then
+            // the multi-shot liveness law; else the classic count diagnostic below (ghost keeps
+            // its "not erased" reason — ANY runtime use is its violation, flow or not).
+            let ex = if len(r) > 0 && umax(u0) < 0 && get(g, 1) > 0 { esc(p, gn, insert(dict(), p, 1), body, ftable) } else { "" }
+            if len(r) == 0 { grade_param_err(names, grades, body, ms, ftable, i + 1) }
+            else if len(ex) > 0 { ex }
+            else if len(ms) > 0 && whi_pos(umax(u0)) && get(g, 1) > 0 { ms_msg(p, gn, ms, var_site_span(body, p)) }
             else {
                 let r2 = if awh(insert(dict(), p, 1), body, ftable) {
                     concat(r, " — the with-region may replay its whole body; consume the resource before the region (`let y = use(${p})  with H { y .. }`)")
@@ -680,7 +937,7 @@ fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ftable: Dyn, i: i64) -> St
         }
     } else { "" }
 }
-fn grade_fn_err(fdef: Dyn, ftable: Dyn) -> Str { grade_param_err(get(fdef, 0), get(fdef, 6), get(fdef, 1), ftable, 0) }
+fn grade_fn_err(fdef: Dyn, ftable: Dyn) -> Str { grade_param_err(get(fdef, 0), get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0) }
 // wrap a grade reason in its fn qualifier, position-aware (mirrors typeck.ax::def_wrap): a
 // positioned reason keeps its exact token; an unpositioned one anchors at the fn's NAME token
 // (record slot 8) so every grade diagnostic names at least a file:line:col.

@@ -90,3 +90,11 @@ user-facing spelling.
 reads the *interpreter process's* argv (`argv(0)` is the `axc` binary, `argv(1)` the
 subcommand), because there is no second process to read — the honest passthrough, not a
 simulation.
+
+## Files — `read_file`, `read_file_opt`, `path_exists`
+
+`read_file(path) -> Str` reads the whole file. A path that cannot be opened **dies named and
+positioned** on both tiers, exit 1 (ADR-0154 F2) — it used to answer `""` for a missing file
+exactly as for an empty one. The total forms live in `std::io`: `read_file_opt(path) ->
+Option[Str]` (`None` = cannot open, `Some("")` = an empty file) and `path_exists(path) -> Bool`
+(the `open(2)` probe; a directory opens, so it answers `true`).
