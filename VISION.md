@@ -8,6 +8,12 @@
   points AT the ADRs/beads rather than deciding anything itself. Additions by other authors should
   carry their own provenance line in the same form (author · ISO-8601 datetime · context).
 
+  fable-5.2 · 2026-12-12 · context: an independent whole-language sweep (five probe lanes,
+  claims re-run against the built compiler) found §3 describing as done several things that
+  are partial or unsound. §3 is rewritten as a measured map; §2 gains invariants 5–6 at the
+  owner's direction (proof first-class from spec to code; open to any hardware, including
+  hardware not yet built); the stale critical-path paragraph in §4 is corrected. §1 untouched.
+
   fable-5 · 2026-08-07 · context: §4 grows to seven arcs (owner decision, A+B combined:
   quantum unto its own arc; biological/molecular unto its own in another way; photonic and
   neuromorphic ride Arc 5 as near-classical). Grounded in the artex-3pai research dossier.
@@ -69,44 +75,74 @@ These are load-bearing. A design that violates one has failed the thesis, howeve
 4. **Reflexive.** The language is written in itself and can check / optimize / model itself. The
    self-host fixpoint (ADR-0033/0036) is not a stunt — it is the proof that the tool and the thing
    are one.
+5. **Proof is first-class, from spec to code.** Formal specification, logic, and proof are
+   part of the language, not a tier beside it: a spec, the code that meets it, and the proof
+   that it does are written in one source, checked by one toolchain, and available at every
+   point on the gradient. A design that makes proof a separate world to escalate into — or
+   that lets the tool say "ok" about something it did not prove — has failed the thesis.
+6. **Open to any machine.** The language is the way to interface with and optimize for
+   hardware — today's CPUs and accelerators, and hardware still in R&D or not yet invented.
+   A new substrate must be describable *in the language* (its resources as grades, its
+   operations as effects, its device as a handler, its cost as a quantale) without changing
+   the compiler's core. A design that bakes in one machine model has failed the thesis.
 
-## 3. Where we stand (honest map — 2026-08-01)
+## 3. Where we stand (measured map — 2026-12-12)
 
-**The spine is built, and it moves itself.** The gradient runs end-to-end and is
-self-shifting: interpreter → bytecode VM → adaptive JIT → AOT native, bidirectional
-(ADR-0019/0029/0100 — the compiler *is* the JIT, profiling itself and monotonically widening
-its own compiled coverage; epic `artex-wk0` closed), with the interpreter as the permanent
-fallback wherever a shape can't lower yet (ADR-0085/0102 — the degrade *is* the gradient, not
-a failure of it). It self-hosts to a byte-for-byte fixpoint with **no Rust anywhere** — the
-crate is deleted, the seed refresh is clang-only (ADR-0098/0099, epic `artex-3p7v`) — and the
-last `.c` file has left the toolchain (ADR-0124): the lasting substrate is Artex + LLVM/clang,
-full stop. The **keystone effect system both runs and type-checks through higher-order code**:
-row inference, row polymorphism, and opt-in `performs <=` strict contracts (ADR-0089/0090/0093
-— the rh1a frontier this map once named closed within a day of naming it), gradual everywhere,
-per §5. The **fused binder is real in the checker** — one walk yields `(effect-row, ε)`
-(`ugrade.ax`, ADR-0076) — and the usage grades `lin`/`aff`/`ghost` check on ordinary
-parameters, not just continuations. **Verification is native**: `ax verify` discharges `where`
-refinements, the failure surface, and loop invariants over a Z3-free decidable floor,
-escalating to Z3 only as an external subprocess (ADR-0091/0094/0096/0099); the proof-certificate
-kernel and the model-checking tier are themselves Artex programs (`artex-s7c`, 7/10). And the
-language grew a body worth climbing with: loops and rebindable locals, records, generics with
-bounds, richer patterns, string interpolation, the `->` pipe, a row-polymorphic stdlib, modules,
-positioned diagnostics with stable codes, `ax fmt`/`ax test`, a REPL, an LSP live in an editor,
-default-on GC for the dynamic tier (ADR-0105–0123, epic `artex-jv9`).
+Every line below was re-run against the built compiler on 2026-12-12 or is cited to the
+September audit (`docs/design/language-audit-2026-09-08.md`). "Works" means it survived
+adversarial probes, not that a demo exists.
 
-**Partial or aspirational.** The refinement fusion is DONE — the failure/refinement obligation
-is the third facet of the body grade (`body_grade` yields (R, ε, V); the row check, defect
-check, and failure discharge read projections of one walk, ADR-0125) — with one ratified
-soundness residue still open: a raising fn passed *by name* through a row-polymorphic callee is
-invisible to V (`artex-d4hs`, sequenced as the next fix on the fused walk). Quantity
-is per-binding usage, not yet a general coeffect semiring. Multi-shot rides the replay driver;
-native delimited capture is designed, unbuilt (ADR-0087 — a performance rung, and the gate on
-real schedulers). Loop invariants don't yet survive `break`/`continue`, and termination
-variants are unbuilt. Deep proofs have no native authoring surface — the external-Lean posture is being
-reversed (`artex-s7c`), not yet replaced. Concurrency is a tracer (`artex-zm9`); wasm is
-parked awaiting the rt.ll path (`artex-cu2`); hardware reach is one cost-quantale demo
-(`artex-6p8`). The coherence-ε story is real as grade arithmetic and still a research program
-as self-modeling (`artex-kig`).
+**Works.**
+- *The reflexive floor.* The compiler is Artex, rebuilds from the checked-in seed with clang
+  alone, and reproduces itself byte-for-byte (ADR-0033/0098/0099/0124). The interface to LLVM
+  is textual IR handed to `clang`; MLIR is a direction (ADR-0068), not yet in the compiler.
+- *Two tiers that are really used.* AOT native, plus the tree-walk interpreter as the
+  fallback for effect shapes native cannot lower (ADR-0085/0102). Integer-typed native code
+  runs at C speed. The JIT is opt-in; the bytecode VM is reachable only from demos.
+- *The effect system.* Rows, row inference and polymorphism, handler multiplicity ceilings,
+  nested handlers, and multi-shot (by replay) check and run correctly (ADR-0089/0090/0093).
+  This is the part of the binder that is real.
+- *Loop invariants.* Not-established and not-preserved are compile errors.
+- *The everyday language and tooling.* Records, enums, generics over user enums, patterns
+  with exhaustiveness, loops, modules, a small stdlib; positioned diagnostics with stable
+  codes, `ax fmt`, `ax test`, a REPL, a diagnostics-only LSP (ADR-0105–0123). A 114-unit
+  suite with a native-vs-interpreter differential gate (ADR-0152).
+
+**Partial — real mechanism, porous guarantee.**
+- *Refinements.* `ax verify` proves a narrow linear fragment. It reports a false
+  postcondition as `ok` (`artex-msvc.51`), does not assume callee postconditions, and reasons
+  over unbounded integers while runtime integers are 63-bit fixnums — so a proved refinement
+  can be false at run time. Z3 escalation is code, rarely exercised.
+- *Usage grades.* `lin`/`aff`/`ghost`/`gr[n]` count occurrences of a named parameter. They
+  cannot sit on a `let`, a return, or a field, and a `lin` value escapes through an ungraded
+  parameter, a list, a tuple, or a multi-shot resumption. This is not yet linear typing.
+- *Static types.* Scalars, arity, returns, and user enums are checked. Element types
+  (`List[i64]`), function types, narrow integers, and builtin arity are not
+  (`artex-msvc.88`); the stdlib is `Dyn` throughout.
+- *The fused walk.* One walk yields the effect row, ε, and Failure-site reachability
+  (`ugrade.ax`, ADR-0076/0125). Postconditions and usage counting are separate passes.
+- *The gradient's promise of agreement.* Native code takes an integer fast path on some
+  `Dyn` values and computes garbage where the interpreter is right.
+- *The floor under partial operations.* Overflow, division by zero, out-of-bounds, and
+  missing keys return silent wrong values (ADR-0154 is the signed fix; `artex-msvc.40–42`).
+- *Memory.* Native binaries do not free unless the collector is linked; with it, the one
+  benchmark is ~4× slower. Regions work under the collector.
+
+**Tracer — runs in a demo, wired to nothing.** ε as a quantity (a user-declared integer;
+nothing computes it); the proof-certificate kernel (`proofck.ax`); the model checker; the
+STARK stack; units/laws/admit; the quantum simulator; autodiff and graph capture (real
+libraries, interpreter-bound).
+
+**Not started.** Proof *authoring* in `.ax` and spec-to-code proof (invariant 5 has no
+surface yet); a substrate description interface (invariant 6 rests on one cost-quantale
+demo); native delimited capture (ADR-0087); concurrency beyond the eager nursery; wasm;
+self-verification of the compiler (`O ≃_ε [O→O]`, `artex-kig`); any metatheory — no theorem
+about the gradual-graded core has been stated, let alone proved.
+
+**The order of work this implies.** Soundness of what exists comes before reach: a verifier
+that cannot say "no", arithmetic that lies, and types that are not checked undercut every
+arc built on top of them. The floor (ADR-0154), static types that mean something, and a
+verifier whose verdicts can be trusted come first; then invariant 5's surface; then reach.
 
 ## 4. The pathway — seven arcs, and the critical path
 
@@ -195,10 +231,15 @@ here first — and knowing where a thesis breaks is what makes it one. (`artex-3
 molecular half.)
 *Payoff:* the same wall, dissolved even where the computer is a beaker.
 
-**Critical path:** Arc 1's remaining facet — the quantity semiring (`artex-l5me`). Effects and
-refinements are done ("proof is one more thing a grade carries" is literally true now,
-ADR-0125); once quantities are also a grade on the one binder, Arcs 2–4 are largely *reading*
-that binder in different consumers, and Arc 5 is exposure.
+**Critical path (corrected 2026-12-12):** make the one binder *sound* before making it
+wider. `artex-l5me` closed on 2026-08-07 with interval multiplicities on parameters, and the
+arc statuses above that read "done" for effects, dependency, and verification describe
+mechanism shipped, not guarantee delivered — §3 is the measured account and wins where the
+two disagree. In order: (1) the soundness floor (ADR-0154) and a verifier that fails on
+failure; (2) static types and usage grades that hold through data, returns, and
+resumptions; (3) refinements that agree with runtime arithmetic and compose across calls;
+(4) the proof surface invariant 5 demands. Arcs 5–7 wait on (1)–(3): a substrate described
+by grades and effects is only as trustworthy as the checker that reads them.
 
 ## 5. The touchstone test
 
