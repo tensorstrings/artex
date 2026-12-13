@@ -12,7 +12,7 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_err, lex_pos}
-use ast::{ae_span, ae_span2, arith_div0_msg, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
+use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{decl_trunc_err, elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_program_exit, run_program_exit_at, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
@@ -230,7 +230,7 @@ fn fs_int(e: AE, ctr: Dyn) -> Bool {
     match e {
         ANum(n, sp) => true,
         AVar(x, sp) => has(ctr, "$fsh") && has(get(ctr, "$fsh"), x) && get(get(ctr, "$fsh"), x) == 6,
-        ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" { int_tyname(substr(f, 4, len(f) - 4)) } else { is_int_builtin(f) || fs_ret_int(f, ctr) },
+        ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" { int_tyname(substr(f, 4, len(f) - 4)) } else if f == "@cast:i" { true } else { is_int_builtin(f) || fs_ret_int(f, ctr) },   // ADR-0159: a passed int Cast IS integer proof
         ALet(x, v, b) => fs_int(b, ctr),
         AIf(c, t, el) => fs_int(t, ctr) && fs_int(el, ctr),
         AAdd(a, b) => fs_int(a, ctr) && fs_int(b, ctr),
@@ -1867,6 +1867,8 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // a TYPED-`let` annotation wrapper `@ty:<T>` (ADR-0149 W1) is transparent at emit: lower the
     // initializer. (ll_let strips it before shape analysis; this arm covers any residual site.)
     if substr(f, 0, 4) == "@ty:" && len(args) == 1 { emit_ll(get(args, 0), buf, ctr, scope) }
+    // ADR-0159: the Dyn-to-typed boundary Cast (typeck.ax elaborate_cast inserts it).
+    else if substr(f, 0, 6) == "@cast:" && len(args) == 3 { ll_cast(substr(f, 6, len(f) - 6), args, sp, buf, ctr, scope) }
     // the tuple-destructure named death (ADR-0149 W1b): `let (a, b) = e`'s catchall — reached only
     // when the RHS isn't a matching-arity tuple. Print the message + hard exit via @ax_cap_dead (the
     // always-linked runtime death; the interp twin is eval_call's @tupfail arm), never a garbage bind.
@@ -2066,6 +2068,90 @@ fn ll_pf_pos(sp: i64, ctr: Dyn) -> Str {
         let n = int_to_str(len(sfx))
         push(get(ctr, "g"), "${g} = private constant [${n} x i8] c\"${esc(sfx, 0, "")}\"")
         "i64 ptrtoint ([${n} x i8]* ${g} to i64), i64 ${lltag(len(sfx))}"
+    }
+}
+// ─── ADR-0159: the Cast at the Dyn-to-typed Boundary — native lowering ───────────────────────
+// `@cast:<k>(e, "<declared type>", "<site>")` (typeck.ax elaborate_cast) lowers to: e; a kind test
+// (an int target is INLINE — `and 1` + `icmp`, the cost of a fixnum guard; every other kind is ONE
+// read-only rt.ax call); a branch to a COLD block that calls ax_cast_die with the static head (a
+// private constant: "error: " + ast.ax cast_head(site, want)) and the ADR-0148 position suffix of a
+// USER unit (ll_pf_pos — absent for the compiler's own unit, the seed stays position-free), then
+// `unreachable`. The value flows on unchanged. LIB units (rt.ax/gc.ax, cabi != 0 — where Dyn doubles
+// as a raw machine word) lower the node to its operand: the ll_chk_on gate the overflow checks use.
+fn ll_ae_str(e: AE) -> Str { match e { AStr(s, sp) => s, _ => "" } }
+// a private constant byte array -> the `i64 <raw addr>, i64 <tagged len>` operand pair.
+fn ll_cbytes(s: Str, ctr: Dyn) -> Str {
+    let g = concat("@.str", int_to_str(len(get(ctr, "g"))))
+    let n = int_to_str(len(s))
+    push(get(ctr, "g"), "${g} = private constant [${n} x i8] c\"${esc(s, 0, "")}\"")
+    "i64 ptrtoint ([${n} x i8]* ${g} to i64), i64 ${lltag(len(s))}"
+}
+// the nominal variant set of type `h` (an enum's "@e:" variants, a struct's own name), grouped by
+// name length: `chr(L) chr(C) <C names of L bytes>` per group (rt.ax ax_cast_nom's table format).
+fn ll_cast_names(h: Str, ft: Dyn) -> Dyn {
+    if has(ft, concat("@e:", h)) { get(ft, concat("@e:", h)) } else { push(list(), h) }
+}
+fn ll_cn_has(xs: Dyn, l: i64, i: i64) -> Bool { if i < len(xs) { if get(xs, i) == l { true } else { ll_cn_has(xs, l, i + 1) } } else { false } }
+fn ll_cn_lens(xs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) { let l = len(get(xs, i))  ll_cn_lens(xs, i + 1, if ll_cn_has(acc, l, 0) { acc } else { push(acc, l) }) } else { acc }
+}
+fn ll_cn_grp(xs: Dyn, l: i64, i: i64, c: i64, body: Str) -> Str {
+    if i < len(xs) {
+        if len(get(xs, i)) == l { ll_cn_grp(xs, l, i + 1, c + 1, concat(body, get(xs, i))) } else { ll_cn_grp(xs, l, i + 1, c, body) }
+    } else { "${chr(l)}${chr(c)}${body}" }
+}
+fn ll_cn_tbl(xs: Dyn, ls: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(ls) { ll_cn_tbl(xs, ls, i + 1, concat(acc, ll_cn_grp(xs, get(ls, i), 0, 0, ""))) } else { acc }
+}
+// one table per type per MODULE: the operand text is cached on the module-shared ftable under an
+// "@"-key (the @smsrc channel — every fn-walking pass skips "@"-keys), since ctr is per-fn.
+fn ll_cast_tbl(h: Str, ctr: Dyn) -> Str {
+    let ft = get(ctr, "$ft")
+    let key = concat("@cnom:", h)
+    if has(ft, key) { get(ft, key) } else {
+        let xs = ll_cast_names(h, ft)
+        let ops = ll_cbytes(ll_cn_tbl(xs, ll_cn_lens(xs, 0, list()), 0, ""), ctr)
+        let u = insert(ft, key, ops)
+        ops
+    }
+}
+// the i1 "the value has kind k" for the emitted value `v`.
+fn ll_cast_ok(k: Str, v: Str, buf: Dyn, ctr: Dyn) -> Str {
+    let r = lltmp(ctr)
+    if k == "i" {
+        push(buf, "${r} = and i64 ${v}, 1")
+        let o = lltmp(ctr)
+        push(buf, "${o} = icmp ne i64 ${r}, 0")
+        o
+    } else {
+        let call = if substr(k, 0, 2) == "n:" { "@ax_cast_nom(i64 ${v}, ${ll_cast_tbl(substr(k, 2, len(k) - 2), ctr)})" }
+            else if substr(k, 0, 1) == "t" { "@ax_cast_tup(i64 ${v}, i64 ${lltag(str_to_int(substr(k, 1, len(k) - 1)))})" }
+            else {
+                let t = if k == "s" { 1 } else if k == "l" { 2 } else if k == "d" { 3 } else if k == "c" { 5 } else { 6 }
+                "@ax_cast_tag(i64 ${v}, i64 ${lltag(t)})"
+            }
+        push(buf, "${r} = call i64 ${call}")
+        let o = lltmp(ctr)
+        push(buf, "${o} = icmp ne i64 ${r}, 1")
+        o
+    }
+}
+fn ll_cast(k: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let v = emit_ll(get(args, 0), buf, ctr, scope)
+    if !ll_chk_on(ctr) { v } else {
+        let ok = ll_cast_ok(k, v, buf, ctr)
+        let n = int_to_str(alloc(ctr))
+        push(buf, "br i1 ${ok}, label %castok${n}, label %castbad${n}")
+        push(buf, "castbad${n}:")
+        // one constant per distinct head per MODULE (the @cnom cache idiom): many sites share a head.
+        let htxt = concat("error: ", cast_head(ll_ae_str(get(args, 2)), ll_ae_str(get(args, 1))))
+        let hkey = concat("@chd:", htxt)
+        let hd = if has(get(ctr, "$ft"), hkey) { get(get(ctr, "$ft"), hkey) } else { let h0 = ll_cbytes(htxt, ctr)  let u = insert(get(ctr, "$ft"), hkey, h0)  h0 }
+        let d = lltmp(ctr)
+        push(buf, "${d} = call i64 @ax_cast_die(i64 ${v}, ${hd}, ${ll_pf_pos(sp, ctr)})")
+        push(buf, "unreachable")
+        push(buf, "castok${n}:")
+        v
     }
 }
 fn ll_str(s: Str, buf: Dyn, ctr: Dyn) -> Str {
@@ -2523,7 +2609,7 @@ fn ll_or_alts(alts: Dyn, i: i64, saddr: Str, bodyL: Str, nextL: Str, buf: Dyn, c
 // emit a matched arm's tail in its `then` block: bind the pattern, test the `if`-GUARD (if any —
 // on failure branch to `nextL`, the next-arm block), then the body, store the result, and branch
 // to the shared end block (artex-jv9.6/7jo.5). Basic blocks, so no offset math.
-fn ll_arm_body(pat: APat, guards: Dyn, body: AE, saddr: Str, mres: Str, endL: Str, nextL: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+fn ll_arm_body(pat: APat, guards: Dyn, body: AE, saddr: Str, mres: Str, endL: Str, nextL: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Dyn {
     let sc = dict_copy(scope)
     ll_bind(pat, saddr, sc, buf, ctr)
     let gok = if len(guards) == 0 { 0 } else {
@@ -2539,7 +2625,7 @@ fn ll_arm_body(pat: APat, guards: Dyn, body: AE, saddr: Str, mres: Str, endL: St
     push(buf, concat("br label %", endL))
 }
 
-fn ll_arms(arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: Dyn, scope: Dyn, msp: i64) -> i64 {
+fn ll_arms(arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: Dyn, scope: Dyn, msp: i64) -> Dyn {
     // a general-match dispatch (guard/int/or) whose last arm is refutable/guarded falls here when
     // it fails: store T(0)=1 (the interpreter's no-match AVInt(0), tagged) and branch to the end
     // block, terminating the trailing mnext block. Legacy matches force their last arm
@@ -2670,7 +2756,7 @@ fn ll_arms(arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: D
     } }
 }
 
-fn ll_guarded_catchall(pat: APat, guards: Dyn, body: AE, arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: Dyn, scope: Dyn, msp: i64) -> i64 {
+fn ll_guarded_catchall(pat: APat, guards: Dyn, body: AE, arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: Dyn, scope: Dyn, msp: i64) -> Dyn {
     let nextL = concat("mnext", int_to_str(alloc(ctr)))
     ll_arm_body(pat, guards, body, saddr, mres, endL, nextL, buf, ctr, scope)
     push(buf, concat(nextL, ":"))
@@ -3539,7 +3625,7 @@ fn ll_ab_load(buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let t = lltmp(ctr)  let l = push(buf, "${t} = load i64, i64* ${get(scope, "$ab")}")  t
 }
 // store word `val` at tagged byte offset `toff` of the raw cell pointer `ab` (store64's IR, open-coded).
-fn ll_ab_store(ab: Str, toff: Str, val: Str, buf: Dyn, ctr: Dyn) -> i64 {
+fn ll_ab_store(ab: Str, toff: Str, val: Str, buf: Dyn, ctr: Dyn) -> Dyn {
     let ep = ll_mem_addr(ab, toff, buf, ctr)
     let ec = lltmp(ctr)  let u1 = push(buf, "${ec} = bitcast i8* ${ep} to i64*")
     push(buf, "store i64 ${val}, i64* ${ec}")
@@ -3673,7 +3759,7 @@ fn ll_abop_restore(saves: Dyn, i: i64, ctr: Dyn) -> i64 {
 // new cell per replay is transparent, exactly as the interpreter allocates; native/interp agree.
 // (`set` joined is_builtin with its interp arm, artex-bxnr.2 — it mutates a slot IN PLACE like
 // push/insert, so it is excluded here identically: the driver-purity surface is UNCHANGED.)
-fn ms_builtin_pure(f: Str) -> Bool { is_builtin(f) && f != "push" && f != "insert" && f != "set" }
+fn ms_builtin_pure(f: Str) -> Bool { (is_builtin(f) && f != "push" && f != "insert" && f != "set") || substr(f, 0, 6) == "@cast:" }   // ADR-0159: a boundary Cast is a pure read (or a deterministic death) — replay-safe
 
 // ─── the FRESH-STORE analysis (ADR-0135 V5): birth-locality's v1 mechanism ───────────────────────
 // SPEC (ADR-0135 decision 3): driven regions have REPLAY semantics — a body may re-execute per
@@ -5008,7 +5094,7 @@ fn ll_uid(ctr: Dyn) -> Str {
     int_to_str(len(get(ctr, "$syn")))
 }
 
-fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: i64, syn: Dyn) -> i64 {
+fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: i64, syn: Dyn) -> Dyn {
     let params = get(fdef, 0)
     let body = get(fdef, 1)
     // ctr carries the temp counter ("n"), the string-literal globals ("g"), the synthesized
@@ -5162,7 +5248,7 @@ fn ll_funcs_go(names: Dyn, ftable: Dyn, i: i64, buf: Dyn, gbuf: Dyn, sbuf: Dyn, 
 // 63-bit fixnum caveat is inherent to the bit-model: the retag drops bit 63 (it becomes a
 // copy of bit 62), which is why eval.ax's interpreter floats moved OFF this shape onto the
 // boxed cells (artex-ttr8); the `_bits` names remain a resolvable legacy surface only.
-fn ll_fbin(buf: Dyn, name: Str, op: Str) -> i64 {
+fn ll_fbin(buf: Dyn, name: Str, op: Str) -> Dyn {
     push(buf, "define i64 @ax_${name}(i64 %a, i64 %b) {")
     push(buf, "  %ua = ashr i64 %a, 1")
     push(buf, "  %ub = ashr i64 %b, 1")
@@ -5175,7 +5261,7 @@ fn ll_fbin(buf: Dyn, name: Str, op: Str) -> i64 {
     push(buf, "  ret i64 %f")
     push(buf, "}")
 }
-fn ll_fcmp(buf: Dyn, name: Str, pred: Str) -> i64 {
+fn ll_fcmp(buf: Dyn, name: Str, pred: Str) -> Dyn {
     push(buf, "define i64 @ax_${name}(i64 %a, i64 %b) {")
     push(buf, "  %ua = ashr i64 %a, 1")
     push(buf, "  %ub = ashr i64 %b, 1")
@@ -5188,7 +5274,7 @@ fn ll_fcmp(buf: Dyn, name: Str, pred: Str) -> i64 {
     push(buf, "  ret i64 %f")
     push(buf, "}")
 }
-fn ll_float_defs(buf: Dyn) -> i64 {
+fn ll_float_defs(buf: Dyn) -> Dyn {
     let a = ll_fbin(buf, "fadd_bits", "fadd")
     let s = ll_fbin(buf, "fsub_bits", "fsub")
     ll_fbin(buf, "fmul_bits", "fmul")
@@ -5222,14 +5308,14 @@ fn ll_float_defs(buf: Dyn) -> i64 {
 // op, box the result (malloc 16 + store tag + store double). Only ax_fval stays C (libc strtod).
 // Emitted once per program alongside ll_float_defs, so runtime.c guards these out (AX_FLOAT_OPS_PORTED).
 // load the double of boxed float named `pn` into a temp named by `sfx`.
-fn ll_ubox(buf: Dyn, pn: Str, sfx: Str) -> i64 {
+fn ll_ubox(buf: Dyn, pn: Str, sfx: Str) -> Dyn {
     push(buf, "  %pv${sfx} = inttoptr i64 %${pn} to i8*")
     push(buf, "  %pd${sfx} = getelementptr i8, i8* %pv${sfx}, i64 8")
     push(buf, "  %pp${sfx} = bitcast i8* %pd${sfx} to double*")
     push(buf, "  %d${sfx} = load double, double* %pp${sfx}")
 }
 // box the double named `dv` into a fresh Flt cell and ret it.
-fn ll_box_ret(buf: Dyn, dv: Str) -> i64 {
+fn ll_box_ret(buf: Dyn, dv: Str) -> Dyn {
     push(buf, "  %cell = call i8* @malloc(i64 16)")
     push(buf, "  %ctp = bitcast i8* %cell to i64*")
     push(buf, "  store i64 6, i64* %ctp")
@@ -5239,7 +5325,7 @@ fn ll_box_ret(buf: Dyn, dv: Str) -> i64 {
     push(buf, "  %res = ptrtoint i8* %cell to i64")
     push(buf, "  ret i64 %res")
 }
-fn ll_boxf_bin(buf: Dyn, name: Str, op: Str) -> i64 {
+fn ll_boxf_bin(buf: Dyn, name: Str, op: Str) -> Dyn {
     push(buf, "define i64 @ax_${name}(i64 %a, i64 %b) {")
     ll_ubox(buf, "a", "a")
     ll_ubox(buf, "b", "b")
@@ -5247,7 +5333,7 @@ fn ll_boxf_bin(buf: Dyn, name: Str, op: Str) -> i64 {
     ll_box_ret(buf, "r")
     push(buf, "}")
 }
-fn ll_boxf_cmp(buf: Dyn, name: Str, pred: Str) -> i64 {
+fn ll_boxf_cmp(buf: Dyn, name: Str, pred: Str) -> Dyn {
     push(buf, "define i64 @ax_${name}(i64 %a, i64 %b) {")
     ll_ubox(buf, "a", "a")
     ll_ubox(buf, "b", "b")
@@ -5258,7 +5344,7 @@ fn ll_boxf_cmp(buf: Dyn, name: Str, pred: Str) -> i64 {
     push(buf, "  ret i64 %f")
     push(buf, "}")
 }
-fn ll_boxed_float_defs(buf: Dyn) -> i64 {
+fn ll_boxed_float_defs(buf: Dyn) -> Dyn {
     let a = ll_boxf_bin(buf, "fadd", "fadd")
     let s = ll_boxf_bin(buf, "fsub", "fsub")
     ll_boxf_bin(buf, "fmul", "fmul")
@@ -5299,7 +5385,7 @@ fn ll_boxed_float_defs(buf: Dyn) -> i64 {
 // classifier is eval.ax::is_math_builtin. Any other heap value takes the boxed-load path and
 // yields garbage-in-garbage-out, like the ax_arith_* fallbacks.
 // widen the tagged-or-boxed numeric named `pn` into the double `%d<sfx>` (blocks suffixed).
-fn ll_mwiden(buf: Dyn, pn: Str, sfx: Str) -> i64 {
+fn ll_mwiden(buf: Dyn, pn: Str, sfx: Str) -> Dyn {
     push(buf, "  %t${sfx} = and i64 %${pn}, 1")
     push(buf, "  %isfx${sfx} = icmp eq i64 %t${sfx}, 1")
     push(buf, "  br i1 %isfx${sfx}, label %fix${sfx}, label %box${sfx}")
@@ -5316,14 +5402,14 @@ fn ll_mwiden(buf: Dyn, pn: Str, sfx: Str) -> i64 {
     push(buf, "j${sfx}:")
     push(buf, "  %d${sfx} = phi double [ %df${sfx}, %fix${sfx} ], [ %db${sfx}, %box${sfx} ]")
 }
-fn ll_libm1(buf: Dyn, name: Str) -> i64 {
+fn ll_libm1(buf: Dyn, name: Str) -> Dyn {
     push(buf, "define i64 @ax_${name}(i64 %a) {")
     ll_mwiden(buf, "a", "a")
     let r = push(buf, "  %r = call double @${name}(double %da)")
     ll_box_ret(buf, "r")
     push(buf, "}")
 }
-fn ll_libm2(buf: Dyn, name: Str) -> i64 {
+fn ll_libm2(buf: Dyn, name: Str) -> Dyn {
     push(buf, "define i64 @ax_${name}(i64 %a, i64 %b) {")
     ll_mwiden(buf, "a", "a")
     ll_mwiden(buf, "b", "b")
@@ -5331,7 +5417,7 @@ fn ll_libm2(buf: Dyn, name: Str) -> i64 {
     ll_box_ret(buf, "r")
     push(buf, "}")
 }
-fn ll_math_defs(buf: Dyn) -> i64 {
+fn ll_math_defs(buf: Dyn) -> Dyn {
     let a = ll_libm1(buf, "sqrt")
     ll_libm1(buf, "cbrt")
     ll_libm1(buf, "exp")
@@ -5356,7 +5442,7 @@ fn ll_math_defs(buf: Dyn) -> i64 {
     ll_libm2(buf, "hypot")
 }
 // the libm extern decls the defs above call — rt.ll only (programs reach math via @ax_* declares).
-fn ll_math_externs(buf: Dyn) -> i64 {
+fn ll_math_externs(buf: Dyn) -> Dyn {
     let a = push(buf, "declare double @sqrt(double)")
     push(buf, "declare double @cbrt(double)")
     push(buf, "declare double @exp(double)")
@@ -5398,7 +5484,7 @@ fn ll_math_externs(buf: Dyn) -> i64 {
 //   • ax_index_at/ax_char_at/ax_substr/ax_slice_* — allocate fresh cells (and ax_get can print).
 //   • ax_concat/ax_push/ax_list/ax_dict/ax_keys/… — allocate AND read transitive buffers (the items/
 //     bytes pointer is NOT argmem), so the class-(iii) argmem clause is unsound; left bare (no CSE risk).
-fn ll_declares(buf: Dyn) -> i64 {
+fn ll_declares(buf: Dyn) -> Dyn {
     let a = push(buf, "declare i64 @ax_str_new(i64, i64)")
     push(buf, "declare i64 @ax_concat(i64, i64)")
     let c = push(buf, "declare i64 @ax_len(i64) memory(read) nounwind willreturn")   // (ii) tag(load64@8)
@@ -5442,6 +5528,12 @@ fn ll_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_read_file_p(i64, i64, i64)")
     push(buf, "declare i64 @ax_getor(i64, i64, i64)")
     push(buf, "declare i64 @ax_match_die(i64, i64, i64)")
+    // ADR-0159: the Dyn-to-typed boundary Cast — read-only predicates (they load tag words and
+    // name bytes, never allocate or die) + the cold named death.
+    push(buf, "declare i64 @ax_cast_tag(i64, i64) memory(read) nounwind willreturn")
+    push(buf, "declare i64 @ax_cast_tup(i64, i64) memory(read) nounwind willreturn")
+    push(buf, "declare i64 @ax_cast_nom(i64, i64, i64) memory(read) nounwind willreturn")
+    push(buf, "declare i64 @ax_cast_die(i64, i64, i64, i64, i64)")
     // the ADR-0128 index/slice kernels (`e[i]` / `e[a:b]` desugars) — defined in rt.ax.
     push(buf, "declare i64 @ax_index_at(i64, i64)")
     push(buf, "declare i64 @ax_slice_of(i64, i64, i64)")
@@ -5612,7 +5704,7 @@ fn ll_declares(buf: Dyn) -> i64 {
 // (run_bytecode/native_run/native_run_program/vm_run_program) have no native meaning — abort
 // stubs, never reached by a compiled driver. Emitted at BOTH `@main` sites: emit_ll_program and
 // the prebuilt-interp wrapper (emit_interp_wrapper).
-fn ll_entry_defs(buf: Dyn) -> i64 {
+fn ll_entry_defs(buf: Dyn) -> Dyn {
     let a = push(buf, "@g_argc = global i64 0")
     push(buf, "@g_argv = global i8** null")
     push(buf, "define i64 @ax_args_n() {")
@@ -5636,7 +5728,7 @@ fn ll_entry_defs(buf: Dyn) -> i64 {
     ll_abort_stub(buf, "ax_native_run_program")
     ll_abort_stub(buf, "ax_vm_run_program")
 }
-fn ll_abort_stub(buf: Dyn, name: Str) -> i64 {
+fn ll_abort_stub(buf: Dyn, name: Str) -> Dyn {
     let a = push(buf, "define i64 @${name}(i64 %x) {")
     push(buf, "call void @abort()")
     push(buf, "unreachable")
@@ -5644,7 +5736,7 @@ fn ll_abort_stub(buf: Dyn, name: Str) -> i64 {
 }
 // the applib side of the ll_declares mode split: an APPLICATION library has no `@main`, so the
 // entry floor stays extern — the per-program wrapper module linked in front defines it.
-fn ll_entry_declares(buf: Dyn) -> i64 {
+fn ll_entry_declares(buf: Dyn) -> Dyn {
     let a = push(buf, "declare void @ax_set_args(i32, i8**)")
     push(buf, "declare i64 @ax_run_bytecode(i64)")
     push(buf, "declare i64 @ax_native_run(i64)")
@@ -5734,7 +5826,7 @@ fn ll_eqovr_chain(cs: Dyn, i: i64, buf: Dyn, gbuf: Dyn) -> i64 {
         ll_eqovr_chain(cs, i + 1, buf, gbuf)
     } else { 0 }
 }
-fn ll_eqovr_def(buf: Dyn, gbuf: Dyn, ftable: Dyn) -> i64 {
+fn ll_eqovr_def(buf: Dyn, gbuf: Dyn, ftable: Dyn) -> Dyn {
     let cs = ll_eqovr_carriers(keys(ftable), ftable, 0, list())
     if len(cs) == 0 { 0 }
     else {
@@ -5812,7 +5904,7 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
 // this Artex definition. The `@ax_<primitive>` runtime declares are omitted (they would clash with a
 // same-named define, and a pure-reader port calls only inline intrinsics); cross-port calls to
 // un-ported helpers are a follow-up rung as the value model is ported wholesale.
-fn ll_lib_declares(buf: Dyn) -> i64 {
+fn ll_lib_declares(buf: Dyn) -> Dyn {
     push(buf, "declare i8* @malloc(i64)")
     push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
     push(buf, "declare i8* @memcpy(i8*, i8*, i64)")   // bulk copy (the memcopy intrinsic), floor libc
@@ -5876,7 +5968,7 @@ pub fn compile_ll_applib(src: Str) -> Str {
 // spread to every AOT binary. In a non-GC link ax_gcs() stays null, so the registry code in this
 // module is never entered and the header/snapshot stubs are dead; a GC link's gc.ll strong
 // definitions replace every weak one here (weak-vs-strong .ll resolution probed, both orders).
-fn ll_lib_floor_defs(buf: Dyn) -> i64 {
+fn ll_lib_floor_defs(buf: Dyn) -> Dyn {
     // strtod over a NUL-terminated cstr -> the f64's RAW BITS as i64 (Artex fns can't return a
     // double). Null endptr — the exact `strtod(nm, 0)` shape ax_fval had in C, same libc symbol.
     let a = push(buf, "define i64 @ax_strtod_bits(i64 %cs) {")
@@ -5990,7 +6082,7 @@ fn compile_ll_lib(src: Str) -> Str {
 // gc.ax has NO string literals (a literal would lower to @ax_str_new -> the interposed malloc —
 // the untracked-alloc recursion trap); an accidental one fails the clang parse loudly (no
 // @ax_str_new declare here).
-fn ll_gc_declares(buf: Dyn) -> i64 {
+fn ll_gc_declares(buf: Dyn) -> Dyn {
     // libc/glibc floor: the UNtracked allocator entries + getenv (sys_getenv lowering).
     let a = push(buf, "declare i8* @getenv(i8*)")
     push(buf, "declare i8* @__libc_calloc(i64, i64)")
@@ -6023,7 +6115,7 @@ fn ll_gc_declares(buf: Dyn) -> i64 {
     push(buf, "declare i64 @ax_region_owner(i64)")
     push(buf, "declare i64 @ax_region_realloc_in(i64, i64, i64)")
 }
-fn ll_gc_floor_defs(buf: Dyn) -> i64 {
+fn ll_gc_floor_defs(buf: Dyn) -> Dyn {
     // the single state-pointer cell (rt.ax lazily creates the struct and stores it here) — the
     // STRONG definitions; rt.ll's weak floor yields to these at link.
     let a = push(buf, "@g_gcs = global i64 0")
@@ -6719,10 +6811,16 @@ fn dg_rest(msg: Str) -> Str { let k = dg_nl(msg, 0)  if k < 0 { "" } else { subs
 // A visibility change only; no emit logic touched (diag_render is a pure string renderer).
 pub fn diag_render(msg: Str, path: Str, msrc: Str, off: i64) -> Str {
     let o = if off > len(msrc) { len(msrc) } else { off }
+    diag_render_ln(msg, path, msrc, o, dg_line_no(msrc, 0, o, 1))
+}
+// the render with the 1-based line number of `o` supplied — the emit-time positioner (sm_death/
+// sm_suffix) passes it from a per-unit newline table instead of dg_line_no's O(offset) scan, which
+// made baking N positioned deaths into a large unit O(N x unit) (ADR-0159 bakes one per boundary).
+fn diag_render_ln(msg: Str, path: Str, msrc: Str, o: i64, ln: i64) -> Str {
     let ls = dg_bol(msrc, o)
     let text = substr(msrc, ls, dg_eol(msrc, ls, len(msrc)) - ls)
     let col = o - ls + 1
-    let lnum = int_to_str(dg_line_no(msrc, 0, o, 1))
+    let lnum = int_to_str(ln)
     let g = dg_sp(len(lnum), "")
     let head = "error: ${dg_head(msg)}\n${g}--> ${path}:${lnum}:${int_to_str(col)}\n"
     "${head}${g} |\n${lnum} | ${text}\n${g} | ${dg_caret_pad(text, 0, col - 1, "")}^${dg_rest(msg)}"
@@ -6741,8 +6839,25 @@ pub fn diag_render(msg: Str, path: Str, msrc: Str, off: i64) -> Str {
 // unit-relative (the cx_locs back-map is not threaded here — deferred with L0).
 fn sm_off(ft: Dyn, sp: i64) -> i64 {
     let src = get(ft, "@smsrc")
-    let ps = lex_pos(src)
+    // the token-offset list is lexed ONCE per unit and cached on the ftable ("@smpos", the @smsrc
+    // channel): re-lexing the whole unit per positioned death site was O(sites x unit) — harmless at a
+    // handful of sites, an OOM once every Dyn-to-typed boundary Cast (ADR-0159) bakes a position in a
+    // unit that embeds the compiler.
+    let ps = if has(ft, "@smpos") { get(ft, "@smpos") } else { let p0 = lex_pos(src)  let u = insert(ft, "@smpos", p0)  p0 }
     if sp < len(ps) { get(ps, sp) } else { len(src) }
+}
+// diag_render at span `sp` of the stashed unit, the line number read off a newline-offset table
+// cached ONCE per unit ("@smnl" — sorted offsets of every '\n'): 1 + #newlines before the offset.
+fn sm_nl_go(src: Str, i: i64, acc: Dyn) -> Dyn { if i < len(src) { sm_nl_go(src, i + 1, if ord(char_at(src, i)) == 10 { push(acc, i) } else { acc }) } else { acc } }
+fn sm_nl_below(nl: Dyn, o: i64, lo: i64, hi: i64) -> i64 {
+    if lo < hi { let mid = lo + (hi - lo) / 2  if get(nl, mid) < o { sm_nl_below(nl, o, mid + 1, hi) } else { sm_nl_below(nl, o, lo, mid) } } else { lo }
+}
+fn sm_render(ft: Dyn, msg: Str, sp: i64) -> Str {
+    let src = get(ft, "@smsrc")
+    let off = sm_off(ft, sp)
+    let o = if off > len(src) { len(src) } else { off }
+    let nl = if has(ft, "@smnl") { get(ft, "@smnl") } else { let n0 = sm_nl_go(src, 0, list())  let u = insert(ft, "@smnl", n0)  n0 }
+    diag_render_ln(msg, sm_path(ft), src, o, 1 + sm_nl_below(nl, o, 0, len(nl)))
 }
 fn sm_path(ft: Dyn) -> Str {
     if has(ft, "@smpath") && len(get(ft, "@smpath")) > 0 { get(ft, "@smpath") } else { "<unit>" }
@@ -6752,7 +6867,7 @@ fn sm_strip(m: Str) -> Str { if len(m) >= 7 && substr(m, 0, 7) == "error: " { su
 // a STATIC-message death (cap_dead, bufwit): render the whole positioned string, or the message
 // unchanged when the inputs are absent (the gate) / the span is synthetic (sp<0).
 pub fn sm_death(ft: Dyn, msg: Str, sp: i64) -> Str {
-    if sp >= 0 && has(ft, "@smsrc") { diag_render(sm_strip(msg), sm_path(ft), get(ft, "@smsrc"), sm_off(ft, sp)) }
+    if sp >= 0 && has(ft, "@smsrc") { sm_render(ft, sm_strip(msg), sp) }
     else { msg }
 }
 // a RUNTIME-INTERPOLATED death (the arrf_oob prelude builds its headline from live i,n): return
@@ -6763,7 +6878,7 @@ pub fn sm_death(ft: Dyn, msg: Str, sp: i64) -> Str {
 // so headline+suffix is byte-identical to the interp's full render.
 pub fn sm_suffix(ft: Dyn, sp: i64) -> Str {
     if sp >= 0 && has(ft, "@smsrc") {
-        let full = diag_render("", sm_path(ft), get(ft, "@smsrc"), sm_off(ft, sp))
+        let full = sm_render(ft, "", sp)
         substr(full, 7, len(full) - 7)
     } else { "" }
 }

@@ -40,7 +40,7 @@ The place where two regions at different points on a gradient meet, and where a 
 _Avoid_: barrier, interface, edge
 
 **Cast**:
-The explicit coercion inserted at a **Boundary** that mediates between regions (Siek–Taha consistency); load-bearing — it localizes unsoundness to the boundary so adjacent regions keep their guarantees. Surface (planned, not yet available): `x as T` (sugar) over `x as T via s` where `s` is a **Schema** (ADR-0007). Today only the tensor casts (`as Vec/Mat/T3[f32, ..]`) and data casts (`as Head[..]`) exist; a general `x as T` such as `5 as f64` is a check error, and no Schema runs at a boundary — a `Dyn` value passes to a typed parameter unchecked.
+The explicit coercion inserted at a **Boundary** that mediates between regions (Siek–Taha consistency); load-bearing — it localizes unsoundness to the boundary so adjacent regions keep their guarantees. Surface (planned, not yet available): `x as T` (sugar) over `x as T via s` where `s` is a **Schema** (ADR-0007). Today only the tensor casts (`as Vec/Mat/T3[f32, ..]`) and data casts (`as Head[..]`) exist; a general `x as T` such as `5 as f64` is a check error, and no Schema runs at a boundary. The implicit Dyn-to-typed Cast is inserted by the compiler at every call argument, typed `let`, declared return and typed construction a Dyn value crosses — a first-order, shallow kind check that dies named on a miss (ADR-0159; elements of containers and indirect calls are not checked, and the `CastFail` effect form is not built yet).
 _Avoid_: coercion, conversion, check
 
 **Schema**:

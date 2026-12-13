@@ -56,9 +56,8 @@ The compiler compiling itself (251 guard sites): 6.01–6.04 s before, 6.00–6.
 
 ## Not decided here (open)
 
-- **Declared types are trusted at the boundary.** `fn g(n: i64) { n + 1 }` called with a
-  `Dyn` value that is really a string still computes on the raw word natively; the
-  interpreter dies named. Closing it is the Cast at the Dyn-to-typed Boundary
-  (artex-ysw5), which CONTEXT.md describes and the compiler does not yet insert.
+- ~~**Declared types are trusted at the boundary.**~~ Decided by ADR-0159: the Cast at the
+  Dyn-to-typed Boundary is inserted at call arguments, typed `let`s, declared returns and typed
+  construction, and dies named and positioned on both tiers (its residuals are listed there).
 - Mixed string/integer ordering (`"a" < 1`) still differs across tiers.
 - Loop-helper parameters remain untyped (artex-i40t); they are now guarded, not typed.
