@@ -10,9 +10,10 @@
 // verify_all_smt). `check`/`emit` — and therefore rebuild-native's fixpoint — use lia.ax's Z3-free
 // discharge_lia unchanged; nothing here runs during compilation.
 
-use lia::{discharge_lia}
+use lia::{discharge_lia, discharge_lia_k}
 use listops::{read_or_empty}
-use verify::{parse_unit, vcgen_failures_for, vcgen_fn_vcs}
+use ast::{streq}
+use verify::{parse_unit, vc_anchors, vcgen_failures_for, vcgen_fn_vcs}
 
 // ─── SMT-LIB v2 serialization of the VC IR ────────────────────────────────────────────────────────
 // a negative literal is `(- n)` in SMT-LIB, not `-n`.
@@ -64,6 +65,13 @@ fn smt_decls(vars: Dyn, i: i64, acc: Str) -> Str {
 fn smt_asserts(hyps: Dyn, i: i64, acc: Str) -> Str {
     if i < len(hyps) { smt_asserts(hyps, i + 1, concat(acc, concat("(assert ", concat(smt_pred(get(hyps, i)), ")\n")))) } else { acc }
 }
+// the builtin len fact (lia.ax len_facts' twin): every "$len$…" variable is non-negative.
+fn smt_lenfacts(vars: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(vars) {
+        let v = get(vars, i)
+        smt_lenfacts(vars, i + 1, if substr(v, 0, 5) == "$len$" { concat(acc, "(assert (>= ${v} 0))\n") } else { acc })
+    } else { acc }
+}
 // the full SMT-LIB query for a universal VC: VALID iff `hyps ∧ ¬goal` is UNSAT (check-sat -> unsat).
 pub fn vc_to_smt(vc: Dyn) -> Str {
     let hyps = get(vc, 0)
@@ -71,8 +79,9 @@ pub fn vc_to_smt(vc: Dyn) -> Str {
     let vs = keys(smt_vars_pred(goal, smt_vars_hyps(hyps, 0, dict())))
     concat("(set-logic QF_NIA)\n",
         concat(smt_decls(vs, 0, ""),
+            concat(smt_lenfacts(vs, 0, ""),
             concat(smt_asserts(hyps, 0, ""),
-                concat("(assert (not ", concat(smt_pred(goal), "))\n(check-sat)\n")))))
+                concat("(assert (not ", concat(smt_pred(goal), "))\n(check-sat)\n"))))))
 }
 
 // ─── the subprocess discharge ─────────────────────────────────────────────────────────────────────
@@ -94,8 +103,13 @@ pub fn vp_unsup(p: Dyn) -> Bool {
     else if g == "and" || g == "or" { if vp_unsup(get(p, 1)) { true } else { vp_unsup(get(p, 2)) } }
     else { true }
 }
+// a hypothesis mentioning a len variable is dropped on the z3 path: length is mutable (push grows in
+// place), and lia.ax keeps only the upward-closed part of such facts — z3 gets none (weaker, sound).
+fn vp_haslen(p: Dyn) -> Bool { has_lenv(keys(smt_vars_pred(p, dict())), 0) }
+fn first_lenv(ks: Dyn, i: i64) -> Str { if i < len(ks) { if substr(get(ks, i), 0, 5) == "$len$" { get(ks, i) } else { first_lenv(ks, i + 1) } } else { "" } }
+fn has_lenv(ks: Dyn, i: i64) -> Bool { if i < len(ks) { if substr(get(ks, i), 0, 5) == "$len$" { true } else { has_lenv(ks, i + 1) } } else { false } }
 fn hyps_sup(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(hyps) { hyps_sup(hyps, i + 1, if vp_unsup(get(hyps, i)) { acc } else { push(acc, get(hyps, i)) }) } else { acc }
+    if i < len(hyps) { hyps_sup(hyps, i + 1, if vp_unsup(get(hyps, i)) || vp_haslen(get(hyps, i)) { acc } else { push(acc, get(hyps, i)) }) } else { acc }
 }
 // discharge one VC by shelling out to z3 (2 = VALID / 0 = INVALID / 1 = UNKNOWN|no-z3).
 // SOUNDNESS (artex-msvc.51): smt_term/smt_pred serialize an unsupported node as `0`/`true` — a
@@ -192,11 +206,16 @@ pub fn ob_verdict(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
     let l = discharge_lia(vc)
     if l == 2 { vd2(2, "lia") }
     else if l == 0 { ob_invalid(vc, anch) }
+    // a counterexample exists but leans on a len value (refused as a refutation — length is
+    // mutable): UNDECIDED naming that length; no solver can do better.
+    else if has_lenv(vc_vars(vc), 0) && discharge_lia_k(vc, 1) == 0 { vd3(1, "unc", first_lenv(vc_vars(vc), 0)) }
     else if vp_unsup(get(vc, 1)) { vd2(1, "frag") }
     else if !z3_present(zc) { let u = insert(zc, "miss", z3_missed(zc) + 1)  vd2(1, "noz3") }
     else {
         let z = discharge_z3(vc)
-        if z == 2 { vd2(2, "z3") } else if z == 0 { ob_invalid(vc, anch) } else { vd2(1, "z3gaveup") }
+        // a z3 model over a len variable may be unreachable (the collection may have grown in
+        // between) — never a refutation; lia.ax's dark shadow refuses the same.
+        if z == 2 { vd2(2, "z3") } else if z == 0 && !has_lenv(vc_vars(vc), 0) { ob_invalid(vc, anch) } else { vd2(1, "z3gaveup") }
     }
 }
 // the verdict over a VC LIST (conjunct VCs / tail leaves): REFUTED if any is, else the first
@@ -216,6 +235,171 @@ pub fn vc_var_disp(x: Str) -> Str {
 }
 fn vvd_go(x: Str, i: i64) -> Str {
     if i >= len(x) { x } else if substr(x, i, 1) == "$" { substr(x, 0, i) } else { vvd_go(x, i + 1) }
+}
+
+// ─── CONTRACT TAINT (the composition lane; verify.ax's contract mode mints the names) ────────────
+// "$r$<k>$<f>" = a result whose postcondition was ASSUMED; "$u$…" = not assumed (precondition
+// unproved at the call); "$w$…" = not assumed (under a handler body). "$len$<x>" = len(x).
+fn ct_after_num(y: Str, i: i64) -> Str {
+    if i >= len(y) { "" } else if substr(y, i, 1) == "$" { substr(y, i + 1, len(y) - i - 1) } else { ct_after_num(y, i + 1) }
+}
+// the callee a contract var names, for kind tag `t` ("r"/"u"/"w"); "" if `x` is not one.
+fn ct_named(x: Str, t: Str) -> Str {
+    let y = if substr(x, 0, 5) == "$len$" { substr(x, 5, len(x) - 5) } else { x }
+    if substr(y, 0, 3) == "$${t}$" { ct_after_num(y, 3) } else { "" }
+}
+// the report's reading of a counterexample var the composition minted ("" = not one of them).
+pub fn vc_var_note(x: Str) -> Str {
+    let r = ct_named(x, "r")
+    let u = ct_named(x, "u")
+    let w = ct_named(x, "w")
+    if len(r) > 0 { "a counterexample needs a result of `${r}` that `${r}`'s postcondition does not rule out — strengthen that postcondition to decide" }
+    else if len(u) > 0 { "a counterexample needs the result of `${u}`, whose postcondition is not assumed here — the call's precondition is not proved on this path" }
+    else if len(w) > 0 { "a counterexample needs the result of `${w}`, called under a handler (the handler may supply the value instead), so its postcondition is not assumed" }
+    else if substr(x, 0, 5) == "$len$" {
+        let d = vc_var_disp(substr(x, 5, len(x) - 5))
+        if len(d) > 0 { "a counterexample needs a value of `len(${d})` the prover cannot rule out (no in-fragment `where` bounds it, or the collection may have grown since) — add one to decide" }
+        else { "a counterexample needs the length of a value the prover cannot see" }
+    }
+    else { "" }
+}
+fn vc_vars(vc: Dyn) -> Dyn { keys(smt_vars_pred(get(vc, 1), smt_vars_hyps(get(vc, 0), 0, dict()))) }
+fn deps_add(vs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(vs) {
+        let f = ct_named(get(vs, i), "r")
+        deps_add(vs, i + 1, if len(f) > 0 { insert(acc, f, 1) } else { acc })
+    } else { acc }
+}
+// the contracts a VC list leans on: every callee whose "$r$" result it mentions.
+pub fn vcs_deps(vcs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(vcs) { vcs_deps(vcs, i + 1, deps_add(vc_vars(get(vcs, i)), 0, acc)) } else { acc }
+}
+fn any_r(vs: Dyn, i: i64) -> Bool { if i < len(vs) { if len(ct_named(get(vs, i), "r")) > 0 { true } else { any_r(vs, i + 1) } } else { false } }
+fn strip_hyps(hs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(hs) { strip_hyps(hs, i + 1, if any_r(keys(smt_vars_pred(get(hs, i), dict())), 0) { acc } else { push(acc, get(hs, i)) }) } else { acc }
+}
+// the same VCs with EVERY assumed-contract hypothesis removed — the pre-composition strength.
+fn vcs_strip(vcs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(vcs) {
+        let vc = get(vcs, i)
+        vcs_strip(vcs, i + 1, push(acc, push(push(push(push(list(), strip_hyps(get(vc, 0), 0, list())), get(vc, 1)), "universal"), "L1")))
+    } else { acc }
+}
+// the contract table: [entries, good]. entries: fn -> [vcs, R, deps, v0-memo, anchors] for every
+// fn with a postcondition (R = its own verdict, assuming every contract it calls; [] = UNPARSED).
+// good: fn -> 1 iff its postcondition is PROVED with every contract it leans on itself good — the
+// GREATEST fixpoint, so a recursive (or mutually recursive) family proved assuming its own
+// postconditions at its recursive calls stays good: partial correctness by induction on the
+// depth of the (finite, since it returned) call tree. A fn whose proof needs a bad contract
+// stays good only if it also proves with every contract hypothesis stripped (v0).
+fn ctab_fill(ft: Dyn, ks: Dyn, i: i64, zc: Dyn, ents: Dyn, good: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { 0 }
+        else {
+            let fd = get(ft, k)
+            if len(get(fd, 3)) == 0 { 0 }
+            else {
+                let vcs = vcgen_fn_vcs(fd, ft)
+                let an = vc_anchors(fd, 0)
+                let r = if len(vcs) == 0 { list() } else { obs_verdict(vcs, an, zc) }
+                let w = insert(ents, k, push(push(push(push(push(list(), vcs), r), vcs_deps(vcs, 0, dict())), list()), an))
+                let g = insert(good, k, if len(r) > 0 && get(r, 0) == 2 { 1 } else { 0 })
+                0
+            }
+        }
+        ctab_fill(ft, ks, i + 1, zc, ents, good)
+    } else { 0 }
+}
+fn is_good(good: Dyn, f: Str) -> Bool { if has(good, f) { get(good, f) == 1 } else { false } }
+fn bad_deps(ds: Dyn, i: i64, good: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ds) { bad_deps(ds, i + 1, good, if is_good(good, get(ds, i)) { acc } else { push(acc, get(ds, i)) }) } else { acc }
+}
+fn ct_v0(e: Dyn, zc: Dyn) -> Dyn {
+    let u = if len(get(e, 3)) == 0 { let w = push(get(e, 3), obs_verdict(vcs_strip(get(e, 0), 0, list()), get(e, 4), dict_copy(zc)))  0 } else { 0 }
+    get(get(e, 3), 0)
+}
+fn gfp_pass(ks: Dyn, i: i64, ents: Dyn, good: Dyn, zc: Dyn, ch: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if is_good(good, k) {
+            let e = get(ents, k)
+            if len(bad_deps(keys(get(e, 2)), 0, good, list())) == 0 { gfp_pass(ks, i + 1, ents, good, zc, ch) }
+            else if get(ct_v0(e, zc), 0) == 2 { gfp_pass(ks, i + 1, ents, good, zc, ch) }
+            else { let u = insert(good, k, 0)  gfp_pass(ks, i + 1, ents, good, zc, 1) }
+        } else { gfp_pass(ks, i + 1, ents, good, zc, ch) }
+    } else { ch }
+}
+fn gfp_go(ents: Dyn, good: Dyn, zc: Dyn) -> i64 { if gfp_pass(keys(ents), 0, ents, good, zc, 0) == 1 { gfp_go(ents, good, zc) } else { 0 } }
+pub fn ctab_build(ft: Dyn, zc: Dyn) -> Dyn {
+    let ents = dict()
+    let good = dict()
+    let u = ctab_fill(ft, keys(ft), 0, zc, ents, good)
+    let u2 = gfp_go(ents, good, zc)
+    push(push(list(), ents), good)
+}
+pub fn ctab_has(ct: Dyn, f: Str) -> Bool { has(get(ct, 0), f) }
+pub fn ctab_vcs(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 0) }
+pub fn ctab_r(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 1) }
+pub fn ctab_anch(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 4) }
+// a tainting contract's own state, for the reason text.
+pub fn ctab_why(ct: Dyn, f: Str) -> Str {
+    if !ctab_has(ct, f) { "not proved" }
+    else {
+        let r = ctab_r(ct, f)
+        if len(r) == 0 { "UNPARSED" } else if get(r, 0) == 0 { "REFUTED" } else if get(r, 0) == 1 { "UNDECIDED" }
+        else { "itself proved only modulo another unproved postcondition" }
+    }
+}
+// does `b` lie on a dependency path from `a`? (DFS over the deps edges, `seen` the visited set.)
+fn reach_go(ents: Dyn, xs: Dyn, i: i64, b: Str, seen: Dyn) -> Bool {
+    if i < len(xs) {
+        let x = get(xs, i)
+        if streq(x, b) > 0 { true }
+        else if has(seen, x) || !has(ents, x) { reach_go(ents, xs, i + 1, b, seen) }
+        else {
+            let u = insert(seen, x, 1)
+            if reach_go(ents, keys(get(get(ents, x), 2)), 0, b, seen) { true } else { reach_go(ents, xs, i + 1, b, seen) }
+        }
+    } else { false }
+}
+fn reaches(ents: Dyn, a: Str, b: Str) -> Bool { if has(ents, a) { reach_go(ents, keys(get(get(ents, a), 2)), 0, b, dict()) } else { false } }
+// is some dep in `ctx`'s recursive family (ctx itself, or mutually reachable)?
+fn rec_any(ents: Dyn, ds: Dyn, i: i64, ctx: Str) -> Bool {
+    if i < len(ds) {
+        let d = get(ds, i)
+        if streq(d, ctx) > 0 || (reaches(ents, d, ctx) && reaches(ents, ctx, d)) { true } else { rec_any(ents, ds, i + 1, ctx) }
+    } else { false }
+}
+fn cv3(v: Dyn, tl: Dyn, rc: i64) -> Dyn { push(push(push(list(), v), tl), rc) }
+// the FINAL verdict of an obligation (VCs `vcs`, raw verdict `v` assuming every contract, framed by
+// fn `ctx`): [verdict, tainting-contracts, recursive(0/1)].
+//   no contract leaned on                → v.
+//   provable with every contract stripped → that verdict, plain (the pre-composition proof).
+//   every contract good                  → v; a PROVED one using its own recursive family's
+//                                          postcondition is flagged (partial correctness).
+//   some contract not good               → a stripped REFUTED stands (it needs no contract);
+//                                          PROVED becomes "PROVED modulo" those contracts — never
+//                                          plain; a REFUTED leaning on them is UNDECIDED.
+pub fn ct_verdict(vcs: Dyn, anch: Dyn, zc: Dyn, ct: Dyn, ctx: Str, v: Dyn) -> Dyn {
+    let ds = keys(vcs_deps(vcs, 0, dict()))
+    if len(ds) == 0 || len(v) == 0 { cv3(v, list(), 0) }
+    else {
+        let ents = get(ct, 0)
+        let tl = bad_deps(ds, 0, get(ct, 1), list())
+        if len(tl) == 0 {
+            if get(v, 0) == 2 && rec_any(ents, ds, 0, ctx) {
+                let v0 = obs_verdict(vcs_strip(vcs, 0, list()), anch, dict_copy(zc))
+                if get(v0, 0) == 2 { cv3(v0, list(), 0) } else { cv3(v, list(), 1) }
+            } else { cv3(v, list(), 0) }
+        } else {
+            let v0 = obs_verdict(vcs_strip(vcs, 0, list()), anch, dict_copy(zc))
+            if get(v0, 0) == 2 || get(v0, 0) == 0 { cv3(v0, list(), 0) }
+            else if get(v, 0) == 2 { cv3(v, tl, if rec_any(ents, ds, 0, ctx) { 1 } else { 0 }) }
+            else if get(v, 0) == 0 { cv3(vd3(1, "taint", get(tl, 0)), tl, 0) }
+            else { cv3(v, list(), 0) }
+        }
+    }
 }
 // lia first (fast, Z3-free); escalate only its UNKNOWN (1) to the z3 subprocess. The one discharge the
 // report uses; the check path keeps calling discharge_lia directly (fixpoint-neutral).

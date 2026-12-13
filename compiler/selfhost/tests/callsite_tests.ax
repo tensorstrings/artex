@@ -192,6 +192,108 @@ fn test_sayable_gate_residual() -> i64 {
     chk_i("a pref over a non-param name generates no obligation (named residual)", len(callsite_obls(parse_unit(src))), 0)
 }
 
+// ─── CONTRACT-BASED COMPOSITION (modular verification on the lia floor) ────────────────────
+// A callee's postcondition is ASSUMED at a call whose preconditions prove on the path; the
+// assumption taints any verdict whose contract is not itself proved. Every negative case below
+// was also run natively (its postcondition is false at run time) — none may print plain PROVED.
+fn incd() -> Str { "fn inc(x: i64 where 0 <= x) -> i64 where 0 < result { x + 1 }" }
+fn test_compose_nested_call() -> i64 {
+    let r = fail_report(concat(incd(), concat(" fn two(x: i64 where 0 <= x) -> i64 where 0 < result { inc(inc(x)) }", m())))
+    chk_has("inc(inc(x)) proves from inc's postcondition", r, "  refine     two: `0 < result` — PROVED\n")
+    + chk_has("the outer call's precondition proves from the inner result's postcondition", r, "  callsite   2/2 call-site `where` obligation(s) discharged")
+    + chk_has("PROVED is explained once", r, "  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally")
+}
+fn test_compose_three_deep_and_let() -> i64 {
+    let inc2 = "fn inc(x: i64 where 0 <= x) -> i64 where x < result { x + 1 }"
+    let two = " fn two(x: i64 where 0 <= x) -> i64 where x + 1 < result { inc(inc(x)) }"
+    let three = " fn three(x: i64 where 0 <= x) -> i64 where x + 2 < result { inc(two(x)) }"
+    let lets = " fn lets(x: i64 where 0 <= x) -> i64 where x + 1 < result { let a = inc(x)  let b = inc(a)  b }"
+    let r = fail_report(concat(inc2, concat(two, concat(three, concat(lets, m())))))
+    chk_has("two-deep", r, "  refine     two: `x + 1 < result` — PROVED\n")
+    + chk_has("three-deep through two's own contract", r, "  refine     three: `x + 2 < result` — PROVED\n")
+    + chk_has("let-bound results carry the postcondition forward", r, "  refine     lets: `x + 1 < result` — PROVED\n")
+    + chk_has("every precondition along the chain discharges", r, "  callsite   6/6 call-site `where` obligation(s) discharged")
+}
+fn test_compose_tainted_by_refuted() -> i64 {
+    let src = concat("fn bad(x: i64 where 0 <= x) -> i64 where 0 < result { x - 1 } fn usebad(x: i64 where 0 <= x) -> i64 where 0 < result { bad(x) }", m())
+    let rv = fail_report_v(src)
+    chk_has("the false contract is REFUTED", get(rv, 0), "  refine     bad: `0 < result` — REFUTED")
+    + chk_has("its dependent is PROVED only modulo it", get(rv, 0), "  refine     usebad: `0 < result` — PROVED modulo the postcondition of `bad` (REFUTED), which is not proved")
+    + chk("...never plain PROVED", has_sub(get(rv, 0), "usebad: `0 < result` — PROVED\n") == 0)
+    + chk_has("...and not counted proved", get(rv, 0), "  refine     0 fn refinement(s) proved")
+    + chk_i("the run still fails", vf_exit(get(rv, 1), false), 1)
+}
+fn test_compose_tainted_transitively() -> i64 {
+    let src = concat("fn a(x: i64 where 0 <= x) -> i64 where 0 <= result { x } fn b(x: i64 where 0 <= x) -> i64 where 0 < result { a(x) } fn c(x: i64 where 0 <= x) -> i64 where 0 < result { b(x) + 0 }", m())
+    let r = fail_report(src)
+    chk_has("b does not follow from a's weaker contract", r, "  refine     b: `0 < result` — UNDECIDED (a counterexample needs a result of `a` that `a`'s postcondition does not rule out")
+    + chk_has("c leans on b — modulo, never plain", r, "  refine     c: `0 < result` — PROVED modulo the postcondition of `b` (UNDECIDED)")
+}
+fn test_compose_precondition_gates_assumption() -> i64 {
+    // g(-5) = -5: pos's post holds only for inputs pos admits — not assumed where unproved.
+    let src = concat("fn pos(x: i64 where x > 0) -> i64 where result > 0 { x } fn g(y: i64) -> i64 where result > 0 { pos(y) }", m())
+    let r = fail_report(src)
+    chk_has("an unproved precondition withholds the contract", r, "  refine     g: `result > 0` — UNDECIDED (a counterexample needs the result of `pos`, whose postcondition is not assumed here")
+}
+fn test_compose_handler_not_assumed() -> i64 {
+    // wrap(0) = -1: the Deny handler supplies the block's value, not pos1.
+    let src = "effect Cost { ask() -> i64 } handler Deny for Cost { ask() => -1 } fn pos1(x: i64 where 0 <= x) -> i64 where 0 < result performs ask { let a = ask()  x + 1 } fn wrap(x: i64 where 0 <= x) -> i64 where 0 < result performs { with Deny { pos1(x) } } fn main() -> i64 { 0 }"
+    chk_has("a call under a handler body is not assumed", fail_report(src), "  refine     wrap: `0 < result` — UNDECIDED (a counterexample needs the result of `pos1`, called under a handler")
+}
+fn test_compose_shadowing_closure() -> i64 {
+    // k(1) = -5: the local `inc` is a closure, not the contract.
+    let src = concat(incd(), concat(" fn k(x: i64 where 0 <= x) -> i64 where 0 < result { let inc = fn(y: i64) => 0 - 5  inc(x) }", m()))
+    chk("a local binding shadowing a contract fn is never assumed", has_sub(fail_report(src), "k: `0 < result` — PROVED") == 0)
+}
+fn test_recursion_assuming_termination() -> i64 {
+    let src = concat("fn sum_to(n: i64 where 0 <= n) -> i64 where 0 <= result { if n == 0 { 0 } else { n + sum_to(n - 1) } }", m())
+    let r = fail_report(src)
+    chk_has("the recursive postcondition proves by induction, termination named", r, "  refine     sum_to: `0 <= result` — PROVED (assuming termination")
+    + chk_has("the recursive call's precondition proves under the != guard", r, "  callsite   1/1 call-site `where` obligation(s) discharged")
+}
+fn test_recursion_false_never_proved() -> i64 {
+    // bad_rec(1) = 0; ev(1) = -1.
+    let one = concat("fn bad_rec(n: i64 where 0 <= n) -> i64 where result < 0 { if n == 0 { 0 - 1 } else { bad_rec(n - 1) + 1 } }", m())
+    let mr = concat("fn ev(n: i64 where 0 <= n) -> i64 where result >= 0 { if n == 0 { 0 } else { od(n - 1) - 1 } } fn od(n: i64 where 0 <= n) -> i64 where result >= 0 { if n == 0 { 0 } else { ev(n - 1) } }", m())
+    let r2 = fail_report(mr)
+    chk("a false recursive postcondition is not PROVED", has_sub(fail_report(one), "bad_rec: `result < 0` — PROVED") == 0)
+    + chk("mutual recursion: the false one is not PROVED", has_sub(r2, "ev: `result >= 0` — PROVED") == 0)
+    + chk_has("...and its partner is only modulo it", r2, "  refine     od: `result >= 0` — PROVED modulo the postcondition of `ev` (UNDECIDED)")
+}
+fn test_disequality_guard() -> i64 {
+    let src = concat("fn g(n: i64) -> i64 where 0 <= result { if n == 0 { 0 } else { 2 } } fn h(n: i64 where 0 <= n) -> i64 where 0 < result { if n != 0 { n } else { 1 } } fn f(n: i64 where 0 <= n) -> i64 where 0 < result { if n != 0 { n } else { 0 } }", m())
+    let r = fail_report(src)
+    chk_has("an else-of-== path (n != 0) no longer gives up", r, "  refine     g: `0 <= result` — PROVED\n")
+    + chk_has("a != guard case-splits (n < 0 is contradicted, n > 0 proves)", r, "  refine     h: `0 < result` — PROVED\n")
+    + chk_has("f(0) = 0: still REFUTED", r, "  refine     f: `0 < result` — REFUTED")
+}
+fn test_equality_goal() -> i64 {
+    let src = concat("fn succ(x: i64) -> i64 where result == x + 1 { x + 1 } fn s2(x: i64) -> i64 where result == x + 1 { x + 2 } fn dbl(x: i64) -> i64 where result == 2 * x { x + x } fn q(x: i64) -> i64 where result == 2 * x + 1 { dbl(x) }", m())
+    let r = fail_report(src)
+    chk_has("an == goal proves as two inequalities", r, "  refine     succ: `result == x + 1` — PROVED\n")
+    + chk_has("a false == goal is REFUTED", r, "  refine     s2: `result == x + 1` — REFUTED")
+    + chk_has("an == contract composes exactly — and refutes exactly", r, "  refine     q: `result == 2 * x + 1` — REFUTED (no input admitted")
+}
+fn test_len_facts() -> i64 {
+    let src = concat("fn head(xs: Array:i64 where len(xs) > 0) -> i64 { get(xs, 0) } fn first(xs: Array:i64) -> i64 { if len(xs) > 0 { head(xs) } else { 0 } } fn bad(xs: Array:i64) -> i64 { if len(xs) >= 0 { head(xs) } else { 0 } } fn ln(xs: Array:i64) -> i64 where result >= 0 { len(xs) } fn ln1(xs: Array:i64) -> i64 where result > 0 { len(xs) } fn passes(xs: Array:i64 where len(xs) > 1) -> i64 { head(xs) }", m())
+    let r = fail_report(src)
+    chk_has("a len guard discharges a len precondition", r, "  callsite   head: `len(xs) > 0` for param `xs` at 1:")
+    + chk_has("len(xs) >= 0 is not enough — UNDECIDED, named", r, "UNDECIDED (a counterexample needs a value of `len(xs)` the prover cannot rule out")
+    + chk_has("len(x) >= 0 is a builtin fact", r, "  refine     ln: `result >= 0` — PROVED\n")
+    // ln1([]) = 0, but a len model is never a refutation (length is mutable state): UNDECIDED.
+    + chk_has("a len counterexample is UNDECIDED, named", r, "  refine     ln1: `result > 0` — UNDECIDED (a counterexample needs a value of `len(xs)`")
+    + chk_has("a caller's own len where discharges", r, "  callsite   2/3 call-site `where` obligation(s) discharged")
+}
+// `push` grows an Array IN PLACE: an upper bound on len taken before it is stale after it.
+// grow([]) = 1; small_after([]) calls `small` with len 1. Neither may be PROVED.
+fn test_len_mutation_sound() -> i64 {
+    let src = concat("fn grow(xs: Array:i64 where len(xs) == 0) -> i64 where result == 0 { let u = push(xs, 1)  len(xs) } fn small(xs: Array:i64 where len(xs) < 1) -> i64 { 0 } fn small_after(xs: Array:i64 where len(xs) < 1) -> i64 { let u = push(xs, 9)  small(xs) } fn keeps(xs: Array:i64 where len(xs) > 0) -> i64 { let u = push(xs, 9)  get(xs, 0) } fn lower(xs: Array:i64 where len(xs) > 0) -> i64 where result > 0 { let u = push(xs, 9)  len(xs) }", m())
+    let r = fail_report(src)
+    chk("a stale upper bound proves nothing about the grown array", has_sub(r, "grow: `result == 0` — PROVED") == 0)
+    + chk("...nor a callee's upper-bound precondition after the push", has_sub(r, "  callsite   small: `len(xs) < 1` for param `xs` at 1:") == 0)
+    + chk_has("a LOWER bound survives growth", r, "  refine     lower: `result > 0` — PROVED\n")
+}
+
 // substring scan for the negative pins (chk_has prints on ABSENCE; here absence is the pass).
 fn has_sub(hay: Str, needle: Str) -> i64 {
     if len(needle) > len(hay) { 0 } else { hs_go(hay, needle, 0) }

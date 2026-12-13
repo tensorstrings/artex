@@ -241,6 +241,116 @@ fn fm(cs: Dyn, vars: Dyn, vi: i64, exact: i64) -> Dyn {
 }
 fn satisfiable(cs: Dyn) -> Dyn { fm(cs, keys(collect_vars(cs, 0, dict())), 0, 1) }
 
+// ─── DISJUNCTIVE lowering (the composition lane): a VPred becomes a DNF — a list of CASES, each a
+// conjunction of `<= 0` constraints. `!=` is `<` ∨ `>`, an `or` is the union, an `and` the product;
+// a NEGATED pred pushes ¬ inward (¬(a==b) is two cases — so an `==` GOAL proves as two
+// inequalities). [ok, cases]; ok = 0 when the pred is non-linear/unsupported OR its case count
+// would pass DNF_CAP (the Fourier–Motzkin blow-up guard). Constraints lower through le_cons, so
+// every case is exactly what the conjunctive path would have built for it.
+fn dnf1(c: Dyn) -> Dyn { push(list(), push(list(), c)) }
+fn dnf_ok(cases: Dyn) -> Dyn { push(push(list(), 1), cases) }
+fn dnf_le(l: Dyn, r: Dyn, strict: i64) -> Dyn {
+    let e = le_cons(l, r, strict)
+    if get(e, 0) == 0 { push(list(), 0) } else { dnf_ok(dnf1(get(e, 1))) }
+}
+fn dnf_app(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { dnf_app(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+// the case product of two DNFs (each pair's constraints concatenated).
+fn dnf_prod_go(a: Dyn, b: Dyn, i: i64, j: i64, acc: Dyn) -> Dyn {
+    if i < len(a) {
+        if j < len(b) { dnf_prod_go(a, b, i, j + 1, push(acc, dnf_app(get(b, j), 0, dnf_app(get(a, i), 0, list())))) }
+        else { dnf_prod_go(a, b, i + 1, 0, acc) }
+    } else { acc }
+}
+fn dnf_and(ra: Dyn, rb: Dyn) -> Dyn {
+    if get(ra, 0) == 0 || get(rb, 0) == 0 { push(list(), 0) }
+    else if len(get(ra, 1)) * len(get(rb, 1)) > 16 { push(list(), 0) }
+    else { dnf_ok(dnf_prod_go(get(ra, 1), get(rb, 1), 0, 0, list())) }
+}
+fn dnf_or(ra: Dyn, rb: Dyn) -> Dyn {
+    if get(ra, 0) == 0 || get(rb, 0) == 0 { push(list(), 0) }
+    else if len(get(ra, 1)) + len(get(rb, 1)) > 16 { push(list(), 0) }
+    else { dnf_ok(dnf_app(get(rb, 1), 0, dnf_app(get(ra, 1), 0, list()))) }
+}
+// pol = 1: the pred itself; pol = 0: its negation.
+fn dnf_of(p: Dyn, pol: i64) -> Dyn {
+    let tag = get(p, 0)
+    if tag == "and" { if pol == 1 { dnf_and(dnf_of(get(p, 1), 1), dnf_of(get(p, 2), 1)) } else { dnf_or(dnf_of(get(p, 1), 0), dnf_of(get(p, 2), 0)) } }
+    else if tag == "or" { if pol == 1 { dnf_or(dnf_of(get(p, 1), 1), dnf_of(get(p, 2), 1)) } else { dnf_and(dnf_of(get(p, 1), 0), dnf_of(get(p, 2), 0)) } }
+    else if tag == "cmp" {
+        let op0 = get(p, 1)
+        let op = if pol == 1 { op0 } else if op0 == "<" { ">=" } else if op0 == "<=" { ">" } else if op0 == ">" { "<=" } else if op0 == ">=" { "<" } else if op0 == "==" { "!=" } else { "==" }
+        let l = get(p, 2)
+        let r = get(p, 3)
+        if op == "<=" { dnf_le(l, r, 0) }
+        else if op == "<" { dnf_le(l, r, 1) }
+        else if op == ">=" { dnf_le(r, l, 0) }
+        else if op == ">" { dnf_le(r, l, 1) }
+        else if op == "==" { dnf_and(dnf_le(l, r, 0), dnf_le(r, l, 0)) }
+        else { dnf_or(dnf_le(l, r, 1), dnf_le(r, l, 1)) }   // "!=" — the cheap case split
+    }
+    else { push(list(), 0) }   // "unsupported"
+}
+// the hypotheses' DNF: [dropped, cases]. A hyp that is non-linear, or would push the case count
+// past the cap, is DROPPED — a WEAKER hypothesis set, so a VALID verdict stays sound; `dropped`
+// = 1 forbids the INVALID (dark-shadow) verdict, whose counterexample might violate the dropped hyp.
+fn hyps_dnf(hyps: Dyn, i: i64, dropped: i64, cases: Dyn) -> Dyn {
+    if i < len(hyps) {
+        let d = dnf_of(get(hyps, i), 1)
+        if get(d, 0) == 0 { hyps_dnf(hyps, i + 1, 1, cases) }
+        else if len(cases) * len(get(d, 1)) > 16 { hyps_dnf(hyps, i + 1, 1, cases) }
+        else {
+            let dl = list()
+            let lc = len_up_cases(get(d, 1), 0, list(), dl)
+            hyps_dnf(hyps, i + 1, if len(dl) > 0 { 1 } else { dropped }, dnf_prod_go(cases, lc, 0, 0, list()))
+        }
+    } else { push(push(list(), dropped), cases) }
+}
+// LENGTH IS MUTABLE STATE: `push`/`insert` grow an Array/dict IN PLACE, so a hypothesis about
+// len(x) taken earlier on the path may be stale where it is used — but only UPWARD (nothing in
+// the safe surface shrinks a collection). A hypothesis constraint that bounds a "$len$" variable
+// from ABOVE (positive coefficient in `Σ <= 0` form) is therefore DROPPED (pushed onto `dl`):
+// what remains is upward-closed in every len variable, true at any later point. Goals are never
+// filtered — an obligation speaks about the length where it stands.
+fn len_up(c: Dyn, ks: Dyn, i: i64) -> Bool {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 5) == "$len$" && get(cn_coeffs(c), k) > 0 { true } else { len_up(c, ks, i + 1) }
+    } else { false }
+}
+fn len_up_case(cs: Dyn, i: i64, acc: Dyn, dl: Dyn) -> Dyn {
+    if i < len(cs) {
+        let c = get(cs, i)
+        if len_up(c, keys(cn_coeffs(c)), 0) { let u = push(dl, 1)  len_up_case(cs, i + 1, acc, dl) } else { len_up_case(cs, i + 1, push(acc, c), dl) }
+    } else { acc }
+}
+fn len_up_cases(cases: Dyn, i: i64, acc: Dyn, dl: Dyn) -> Dyn {
+    if i < len(cases) { len_up_cases(cases, i + 1, push(acc, len_up_case(get(cases, i), 0, list(), dl)), dl) } else { acc }
+}
+fn has_len_var(ks: Dyn, i: i64) -> Bool {
+    if i < len(ks) { if substr(get(ks, i), 0, 5) == "$len$" { true } else { has_len_var(ks, i + 1) } } else { false }
+}
+// the builtin facts of the uninterpreted terms: a "$len$…" variable (verify.ax lowers `len(x)` to
+// one — a "$"-name is unspellable in source, so only len() mints it) is non-negative.
+fn len_facts(vs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(vs) {
+        let v = get(vs, i)
+        len_facts(vs, i + 1, if substr(v, 0, 5) == "$len$" { push(acc, cons(insert(dict(), v, 0 - 1), 0, 0)) } else { acc })
+    } else { acc }
+}
+fn with_len_facts(cs: Dyn) -> Dyn { len_facts(keys(collect_vars(cs, 0, dict())), 0, cs) }
+// decide every case: 2 if all are UNSAT; 0 if some case is exactly ℤ-satisfiable, no hyp was
+// dropped, and no len variable is involved (a len value in a model may be unreachable — the
+// collection may have grown in between); else 1.
+// `lenok` = 1 lifts the len refusal (smt.ax asks, only to word an UNDECIDED reason).
+fn cases_go(cs: Dyn, i: i64, dropped: i64, acc: i64, lenok: i64) -> i64 {
+    if i < len(cs) {
+        let s = satisfiable(with_len_facts(get(cs, i)))
+        if get(s, 0) == 0 { cases_go(cs, i + 1, dropped, acc, lenok) }
+        else if get(s, 1) == 1 && dropped == 0 && (lenok == 1 || !has_len_var(keys(collect_vars(get(cs, i), 0, dict())), 0)) { 0 }
+        else { cases_go(cs, i + 1, dropped, 1, lenok) }
+    } else { acc }
+}
+
 // gather every hypothesis' constraints; [ok, constraints].
 fn constraints_all(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(hyps) {
@@ -250,19 +360,22 @@ fn constraints_all(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
 }
 // DISCHARGE a universal VC over the L1 fragment without Z3: VALID if `hyps ∧ ¬goal` is UNSAT;
 // UNKNOWN if ℚ-satisfiable (the integer gap) or outside the conjunctive-linear fragment.
-pub fn discharge_lia(vc: Dyn) -> i64 {
+// The composition lane widened the fragment DISJUNCTIVELY (hyps_dnf / dnf_of): a `!=` or `or`
+// hypothesis case-splits (or, past the cap / when non-linear, is dropped — weaker, still sound),
+// and the negated goal is a DNF too, so `==`/`&&`/`||` goals decide. VALID iff EVERY case of
+// hyps ∧ ¬goal is UNSAT; INVALID iff some case is exactly ℤ-satisfiable with nothing dropped. A
+// purely conjunctive VC is ONE case — byte-for-byte the system the conjunctive path decided.
+pub fn discharge_lia(vc: Dyn) -> i64 { discharge_lia_k(vc, 0) }
+pub fn discharge_lia_k(vc: Dyn, lenok: i64) -> i64 {
     if len(vc) < 4 { 1 }     // ["none"] / ["skip",..] — nothing to decide here
     else {
-        let r = constraints_all(get(vc, 0), 0, list())
-        if get(r, 0) == 0 { 1 }
+        let ng = dnf_of(get(vc, 1), 0)
+        if get(ng, 0) == 0 { 1 }
         else {
-            let ng = negate_goal(get(vc, 1))
-            if get(ng, 0) == 0 { 1 }
-            else {
-                let s = satisfiable(push(get(r, 1), get(ng, 1)))
-                if get(s, 0) == 0 { 2 }                       // ℚ-unsat ⇒ ℤ-unsat ⇒ VALID
-                else if get(s, 1) == 1 { 0 } else { 1 }   // exact ℚ-sat ⇒ INVALID (dark shadow); else UNKNOWN
-            }
+            let h = hyps_dnf(get(vc, 0), 0, 0, push(list(), list()))
+            let cs = get(h, 1)
+            if len(cs) * len(get(ng, 1)) > 16 { 1 }
+            else { cases_go(dnf_prod_go(cs, get(ng, 1), 0, 0, list()), 0, get(h, 0), 2, lenok) }
         }
     }
 }

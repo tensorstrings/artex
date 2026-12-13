@@ -387,6 +387,218 @@ fn sw_pat_bind(p: APat, env: Dyn, ctr: Dyn) -> i64 {
 fn sw_pats_bind(ps: Dyn, i: i64, env: Dyn, ctr: Dyn) -> i64 {
     if i < len(ps) { let u = sw_pat_bind(get(ps, i), env, ctr)  sw_pats_bind(ps, i + 1, env, ctr) } else { 0 }
 }
+
+// ─── CONTRACT-BASED COMPOSITION (modular verification, verify tier only) ─────────────────────────
+// At a call to a fn with a declared postcondition the walk binds the call's result to a fresh
+// "$r$<k>$<callee>" and ASSUMES the postcondition instantiated at the actual arguments — but only
+// when the call's own preconditions are lia-provable right there (a post is established only for
+// inputs its `where`s admit; an unproved precondition would make the assumption unfounded). A call
+// whose preconditions do not prove becomes "$u$<k>$<callee>", one under a handler body
+// "$w$<k>$<callee>" (a handler may supply the value instead of the callee): unconstrained, named
+// so the report can say why. Soundness of the ASSUMPTION itself (the callee's post is only a
+// claim) is the report tier's: every "$r$" var a VC mentions is a dependency, and smt.ax::
+// ctab_build taints any verdict leaning on a contract that is not itself proved (greatest
+// fixpoint — a recursive contract assumed at its own recursive calls is partial correctness by
+// induction, reported "assuming termination"). The CHECK tier never enters this mode (the
+// "@vmode" key is set only by the verify entries vcgen_fn_vcs / callsite_obls), so the compile
+// path and its fixpoint are untouched.
+// `len(x)` lowers to the uninterpreted variable "$len$x" (lia.ax adds `>= 0` for every one).
+fn sw_mode(ft: Dyn) -> Bool { if has(ft, "@vmode") { get(ft, "@vmode") == 1 } else { false } }
+pub fn ln_rw(e: AE) -> AE {
+    match e {
+        ACall(f, args, sp) => if streq(f, "len") > 0 && len(args) == 1 {
+            match get(args, 0) { AVar(x, xsp) => AVar(concat("$len$", x), sp), _ => e }
+        } else { e },
+        AAdd(a, b) => AAdd(ln_rw(a), ln_rw(b)),
+        ASub(a, b) => ASub(ln_rw(a), ln_rw(b)),
+        AMul(a, b) => AMul(ln_rw(a), ln_rw(b)),
+        ADiv(a, b) => ADiv(ln_rw(a), ln_rw(b)),
+        AMod(a, b) => AMod(ln_rw(a), ln_rw(b)),
+        ALt(a, b) => ALt(ln_rw(a), ln_rw(b)),
+        AGt(a, b) => AGt(ln_rw(a), ln_rw(b)),
+        ALe(a, b) => ALe(ln_rw(a), ln_rw(b)),
+        AGe(a, b) => AGe(ln_rw(a), ln_rw(b)),
+        AEq(a, b) => AEq(ln_rw(a), ln_rw(b)),
+        ANe(a, b) => ANe(ln_rw(a), ln_rw(b)),
+        AAnd(a, b) => AAnd(ln_rw(a), ln_rw(b)),
+        AOr(a, b) => AOr(ln_rw(a), ln_rw(b)),
+        _ => e,
+    }
+}
+fn ln_rws(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { ln_rws(ps, i + 1, push(acc, ln_rw(get(ps, i)))) } else { acc } }
+// len-aware substitution: AVar(name) -> repl, and "$len$<name>" -> "$len$<y>" when repl is a
+// variable y, else the unconstrained `dflt` (still a "$len$" name — non-negative, nothing more).
+fn ln_sub(e: AE, name: Str, repl: AE, dflt: Str) -> AE {
+    match e {
+        AVar(x, sp) => if streq(x, name) > 0 { repl }
+            else if streq(x, concat("$len$", name)) > 0 { match repl { AVar(y, ysp) => AVar(concat("$len$", y), sp), _ => AVar(dflt, sp) } }
+            else { e },
+        AAdd(a, b) => AAdd(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        ASub(a, b) => ASub(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AMul(a, b) => AMul(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        ADiv(a, b) => ADiv(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AMod(a, b) => AMod(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        ALt(a, b) => ALt(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AGt(a, b) => AGt(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        ALe(a, b) => ALe(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AGe(a, b) => AGe(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AEq(a, b) => AEq(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        ANe(a, b) => ANe(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AAnd(a, b) => AAnd(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        AOr(a, b) => AOr(ln_sub(a, name, repl, dflt), ln_sub(b, name, repl, dflt)),
+        _ => e,
+    }
+}
+// capture-avoiding instantiation params -> args of an ALREADY len-rewritten pred (the cs_goal
+// two-phase plug, len-aware): params rename to "$a$<i>" first, then plug. `dpre` prefixes the
+// unconstrained len name used when an Array-typed arg is not a variable.
+fn ct_fresh(q: AE, names: Dyn, i: i64) -> AE {
+    if i < len(names) { ct_fresh(ln_sub(q, get(names, i), AVar(cs_fresh_nm(i), 0 - 1), ""), names, i + 1) } else { q }
+}
+fn ct_plug(q: AE, args: Dyn, i: i64, dpre: Str) -> AE {
+    if i < len(args) { ct_plug(ln_sub(q, cs_fresh_nm(i), get(args, i), "${dpre}${int_to_str(i)}"), args, i + 1, dpre) } else { q }
+}
+fn ct_inst(q: AE, names: Dyn, args: Dyn, dpre: Str) -> AE { ct_plug(ct_fresh(q, names, 0), args, 0, dpre) }
+// the postcondition instance: `result` -> the fresh result name, params -> args.
+fn ct_post(post: AE, names: Dyn, args: Dyn, rname: Str, dpre: Str) -> AE {
+    let q = ln_sub(ln_rw(post), "result", AVar("$a$R", 0 - 1), "")
+    ln_sub(ct_inst(q, names, args, dpre), "$a$R", AVar(rname, 0 - 1), "")
+}
+// a var a callee pred may speak: a param, or the len of one (`extra` = "result" for a post).
+fn ct_var_ok(k: Str, names: Dyn, extra: Str) -> Bool {
+    if has_elem(names, k) || streq(k, extra) > 0 { true }
+    else if substr(k, 0, 5) == "$len$" {
+        let b = substr(k, 5, len(k) - 5)
+        has_elem(names, b) || streq(b, extra) > 0
+    } else { false }
+}
+fn ct_vars_ok(ks: Dyn, i: i64, names: Dyn, extra: Str) -> Bool {
+    if i < len(ks) { if ct_var_ok(get(ks, i), names, extra) { ct_vars_ok(ks, i + 1, names, extra) } else { false } } else { true }
+}
+fn ct_sayable(q: AE, names: Dyn, extra: Str) -> Bool { if ae_pred_ok(q) { ct_vars_ok(cs_pref_vars(q), 0, names, extra) } else { false } }
+// is `f` (called with `args` under `env`) a fn whose postcondition the walk may assume? A local
+// binding shadowing a top-level name is a closure, never the contract; "$" helpers (hoisted
+// loops) carry their invariant, spoken in loop vocabulary — not assumed here.
+fn ct_is(f: Str, args: Dyn, env: Dyn, ft: Dyn) -> Bool {
+    if has(env, f) || !has(ft, f) || substr(f, 0, 1) == "@" || substr(f, 0, 1) == "$" { false }
+    else {
+        let fd = get(ft, f)
+        if len(get(fd, 3)) == 0 || len(args) != len(get(fd, 0)) { false }
+        else { ct_sayable(ln_rw(get(get(fd, 3), 0)), get(fd, 0), "result") }
+    }
+}
+// does a term/pred contain a call the composition can say something about (a contract callee or
+// len)? Gates the contract conversion so a unit without one walks EXACTLY as before (same fresh
+// numbering, same hypotheses).
+fn ct_worth(e: AE, env: Dyn, ft: Dyn) -> Bool {
+    match e {
+        ACall(f, args, sp) => if streq(f, "len") > 0 && len(args) == 1 && !has(env, "len") && !has(ft, "len") { true } else { ct_is(f, args, env, ft) || ct_worth_list(args, 0, env, ft) },
+        AAdd(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        ASub(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        AMul(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        ALt(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        AGt(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        ALe(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        AGe(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        AEq(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        ANe(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
+        _ => false,
+    }
+}
+fn ct_worth_list(xs: Dyn, i: i64, env: Dyn, ft: Dyn) -> Bool {
+    if i < len(xs) { if ct_worth(get(xs, i), env, ft) { true } else { ct_worth_list(xs, i + 1, env, ft) } } else { false }
+}
+fn sw_opq(x: Str) -> Bool { substr(x, 0, 3) == "$o$" || substr(x, 0, 8) == "$len$$o$" }
+fn ae_opq(t: AE) -> Bool {
+    match t { AVar(x, sp) => sw_opq(x),
+        AAdd(a, b) => ae_opq(a) || ae_opq(b),
+        ASub(a, b) => ae_opq(a) || ae_opq(b),
+        AMul(a, b) => ae_opq(a) || ae_opq(b),
+        _ => false }
+}
+fn vpath_cat(path: Dyn, xs: Dyn) -> Dyn { vpath_copy(xs, 0, vpath_copy(path, 0, list())) }
+// every precondition of the callee holds at this call (lia, over the path + the facts so far)?
+// A pref the fragment cannot say (non-linear, or over a non-param name) fails closed.
+fn ct_goals_ok(hyps: Dyn, goals: Dyn, j: i64) -> Bool {
+    if j < len(goals) {
+        if discharge_lia(push(push(push(push(list(), hyps), vpred(get(goals, j))), "universal"), "L1")) == 2 { ct_goals_ok(hyps, goals, j + 1) } else { false }
+    } else { true }
+}
+fn ct_pre_ok(prefs: Dyn, i: i64, names: Dyn, args: Dyn, hyps: Dyn, dpre: Str) -> Bool {
+    if i < len(prefs) {
+        let q = ln_rw(get(prefs, i))
+        if ct_sayable(q, names, "") {
+            let goals = list()
+            let u = sw_conj(ct_inst(q, names, args, dpre), goals)
+            if ct_goals_ok(hyps, goals, 0) { ct_pre_ok(prefs, i + 1, names, args, hyps, dpre) } else { false }
+        } else { false }
+    } else { true }
+}
+fn sw_cv_list(xs: Dyn, i: i64, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn, facts: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) { sw_cv_list(xs, i + 1, env, ctr, ft, path, facts, push(acc, sw_cv(get(xs, i), env, ctr, ft, path, facts))) } else { acc }
+}
+fn sw_cv_call(e: AE, f: Str, args: Dyn, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn, facts: Dyn) -> AE {
+    if streq(f, "len") > 0 && len(args) == 1 && !has(env, "len") && !has(ft, "len") {
+        let t = sw_cv(get(args, 0), env, ctr, ft, path, facts)
+        match t { AVar(y, ysp) => if sw_opq(y) { AVar(sw_fresh("$o", ctr), 0 - 1) } else { AVar(concat("$len$", y), 0 - 1) },
+            _ => AVar(sw_fresh("$o", ctr), 0 - 1) }
+    }
+    else if ct_is(f, args, env, ft) {
+        let fd = get(ft, f)
+        let as2 = sw_cv_list(args, 0, env, ctr, ft, path, facts, list())
+        let k = sw_fresh("", ctr)          // "$<n>" — one fresh index per call
+        if has(env, "@nc") { AVar("$w${k}$${f}", 0 - 1) }
+        else if ct_pre_ok(get(fd, 2), 0, get(fd, 0), as2, vpreds(facts, 0, vpreds(path, 0, list())), "$len$$p${k}$") {
+            let rn = "$r${k}$${f}"
+            let u = push(facts, ct_post(get(get(fd, 3), 0), get(fd, 0), as2, rn, "$len$$q${k}$"))
+            AVar(rn, 0 - 1)
+        }
+        else { AVar("$u${k}$${f}", 0 - 1) }
+    }
+    else { AVar(sw_fresh("$o", ctr), 0 - 1) }
+}
+// convert a term to the fragment, assuming contracts: arithmetic recurses, a contract call
+// becomes its result name (its post pushed onto `facts`), anything else a fresh opaque "$o$k".
+fn sw_cv(e: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn, facts: Dyn) -> AE {
+    match e {
+        ANum(n, sp) => e,
+        AVar(x, sp) => AVar(sw_ref(env, x), sp),
+        AAdd(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  AAdd(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        ASub(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  ASub(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        AMul(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  AMul(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        ACall(f, args, sp) => sw_cv_call(e, f, args, env, ctr, ft, path, facts),
+        _ => AVar(sw_fresh("$o", ctr), 0 - 1),
+    }
+}
+// a comparison with both sides converted (the caller has checked vcmp_is).
+fn sw_cv_cmp(c: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn, facts: Dyn) -> AE {
+    match c {
+        ALt(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  ALt(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        AGt(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  AGt(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        ALe(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  ALe(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        AGe(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  AGe(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        AEq(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  AEq(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        ANe(a, b) => { let x = sw_cv(a, env, ctr, ft, path, facts)  ANe(x, sw_cv(b, env, ctr, ft, path, facts)) },
+        _ => c,
+    }
+}
+// the path after `let nm = v` in contract mode: the facts of v's contract calls, then nm == v
+// when v converted without an opaque piece (the pre-composition equality, extended).
+fn sw_let_path(nm: Str, v: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn) -> Dyn {
+    let facts = list()
+    let t = sw_cv(v, env, ctr, ft, path, facts)
+    let p1 = vpath_cat(path, facts)
+    if ae_opq(t) { p1 } else { vpath_add(p1, AEq(AVar(nm, 0 - 1), t)) }
+}
+// [then-path, else-path] for a guard `c` that mentions a contract call or len (contract mode).
+fn sw_if_paths(c: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn) -> Dyn {
+    let facts = list()
+    let c2 = sw_cv_cmp(c, env, ctr, ft, path, facts)
+    let p1 = vpath_cat(path, facts)
+    push(push(list(), vpath_add(p1, c2)), vpath_add(p1, vcmp_neg(c2)))
+}
+fn sw_cmp_worth(c: AE, env: Dyn, ft: Dyn) -> Bool { if sw_mode(ft) && vcmp_is(c) && !sw_cmp_ok(c) { ct_worth(c, env, ft) } else { false } }
+fn sw_nc_env(env: Dyn, ft: Dyn) -> Dyn { if sw_mode(ft) { let e2 = dict_copy(env)  insert(e2, "@nc", "@nc") } else { env } }
 // VALUE-position scan: record an obligation [path, ssa-args] for every call to `tgt` inside
 // `e` (a loop can sit under a lambda/let value); no leaves, no env leaks outward.
 fn sw_val_list(xs: Dyn, i: i64, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
@@ -429,7 +641,8 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
         ALet(x, v, b) => {
             let u = sw_val(v, env, path, tgt, obs, ft, ctr)
             let nm = if has(env, x) { sw_fresh(x, ctr) } else { x }
-            let p2 = if ae_term_ok(v) { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(v, env))) } else { path }
+            let p2 = if ae_term_ok(v) { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(v, env))) }
+            else if sw_mode(ft) && ct_worth(v, env, ft) { sw_let_path(nm, v, env, ctr, ft, path) } else { path }
             let env2 = dict_copy(env)
             let u2 = insert(env2, x, nm)
             sw_val(b, env2, p2, tgt, obs, ft, ctr)
@@ -437,19 +650,35 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
         AIf(c, t, el) => {
             let u = sw_val(c, env, path, tgt, obs, ft, ctr)
             let g = sw_cmp_ok(c)
-            let u1 = sw_val(t, env, if g { vpath_add(path, sw_sub(c, env)) } else { path }, tgt, obs, ft, ctr)
-            sw_val(el, env, if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { path }, tgt, obs, ft, ctr)
+            if sw_cmp_worth(c, env, ft) {
+                let pp = sw_if_paths(c, env, ctr, ft, path)
+                let u1 = sw_val(t, env, get(pp, 0), tgt, obs, ft, ctr)
+                sw_val(el, env, get(pp, 1), tgt, obs, ft, ctr)
+            } else {
+                let u1 = sw_val(t, env, if g { vpath_add(path, sw_sub(c, env)) } else { path }, tgt, obs, ft, ctr)
+                sw_val(el, env, if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { path }, tgt, obs, ft, ctr)
+            }
         },
         ACall(f, args, sp) => {
             let u = sw_val_list(args, 0, env, path, tgt, obs, ft, ctr)
             // obligation record [path, ssa-args, site-sp] — sp added for artex-ct6w's call-site
             // report (positioned blame); the loopinv consumers read slots 0/1 only (additive).
-            if streq(f, tgt) > 0 { let w = push(obs, push(push(push(list(), vpath_copy(path, 0, list())), sw_args2(args, 0, env, ctr, list())), sp))  0 } else { 0 }
+            if streq(f, tgt) > 0 {
+                // contract mode: an argument that is (or contains) a contract call is its result
+                // name, its post riding the obligation's path (`inc(inc(x))`'s outer site knows
+                // the inner result is positive).
+                if sw_mode(ft) && ct_worth_list(args, 0, env, ft) {
+                    let facts = list()
+                    let as2 = sw_cv_list(args, 0, env, ctr, ft, path, facts, list())
+                    let w = push(obs, push(push(push(list(), vpath_cat(path, facts)), as2), sp))
+                    0
+                } else { let w = push(obs, push(push(push(list(), vpath_copy(path, 0, list())), sw_args2(args, 0, env, ctr, list())), sp))  0 }
+            } else { 0 }
         },
         ACtor(t, args, sp) => sw_val_list(args, 0, env, path, tgt, obs, ft, ctr),
         AMatch(s, arms) => { let u = sw_val(s, env, path, tgt, obs, ft, ctr)  sw_val_arms(arms, 0, env, path, tgt, obs, ft, ctr) },
         AField(b, f) => sw_val(b, env, path, tgt, obs, ft, ctr),
-        AWith(h, b) => sw_val(b, env, path, tgt, obs, ft, ctr),
+        AWith(h, b) => sw_val(b, sw_nc_env(env, ft), path, tgt, obs, ft, ctr),
         ALam(p, pty, b) => {
             let env2 = dict_copy(env)
             let u = sw_bind_names(p, 0, env2, ctr)
@@ -462,7 +691,7 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
             sw_val(h, env2, path, tgt, obs, ft, ctr)
         },
         AWithCap(c, h, b) => {
-            let env2 = dict_copy(env)
+            let env2 = sw_nc_env(dict_copy(env), ft)
             let u = insert(env2, c, sw_fresh(c, ctr))
             sw_val(b, env2, path, tgt, obs, ft, ctr)
         },
@@ -542,7 +771,8 @@ fn sw_let(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dy
     else {
         let u = sw_val(v, env, path, tgt, obs, ft, ctr)
         let nm = if has(env, x) { sw_fresh(x, ctr) } else { x }
-        let p2 = if ae_term_ok(v) { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(v, env))) } else { path }
+        let p2 = if ae_term_ok(v) { vpath_add(path, AEq(AVar(nm, 0 - 1), sw_sub(v, env))) }
+        else if sw_mode(ft) && ct_worth(v, env, ft) { sw_let_path(nm, v, env, ctr, ft, path) } else { path }
         let env2 = dict_copy(env)
         let u2 = insert(env2, x, nm)
         sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
@@ -581,13 +811,19 @@ fn sw_go(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr:
         AIf(c, t, el) => {
             let u = sw_val(c, env, path, tgt, obs, ft, ctr)
             let g = sw_cmp_ok(c)
-            let u1 = sw_go(t, dict_copy(env), if g { vpath_add(path, sw_sub(c, env)) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
-            sw_go(el, dict_copy(env), if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
+            if sw_cmp_worth(c, env, ft) {
+                let pp = sw_if_paths(c, env, ctr, ft, path)
+                let u1 = sw_go(t, dict_copy(env), get(pp, 0), tgt, obs, lvs, ft, ctr)
+                sw_go(el, dict_copy(env), get(pp, 1), tgt, obs, lvs, ft, ctr)
+            } else {
+                let u1 = sw_go(t, dict_copy(env), if g { vpath_add(path, sw_sub(c, env)) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
+                sw_go(el, dict_copy(env), if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
+            }
         },
         AMatch(s, arms) => { let u = sw_val(s, env, path, tgt, obs, ft, ctr)  sw_go_arms(arms, 0, s, env, path, tgt, obs, lvs, ft, ctr) },
-        AWith(h, b) => sw_go(b, env, path, tgt, obs, lvs, ft, ctr),
+        AWith(h, b) => sw_go(b, sw_nc_env(env, ft), path, tgt, obs, lvs, ft, ctr),
         AWithCap(c, h, b) => {
-            let env2 = dict_copy(env)
+            let env2 = sw_nc_env(dict_copy(env), ft)
             let u = insert(env2, c, sw_fresh(c, ctr))
             sw_go(b, env2, path, tgt, obs, lvs, ft, ctr)
         },
@@ -599,7 +835,12 @@ fn sw_go(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr:
         },
         _ => {
             let u = sw_val(e, env, path, tgt, obs, ft, ctr)
-            let u2 = push(lvs, push(push(list(), vpath_copy(path, 0, list())), sw_arg1(e, env, ctr)))
+            let u2 = if sw_mode(ft) && ct_worth(e, env, ft) {
+                // contract mode: the tail's contract calls are their result names, posts on the path.
+                let facts = list()
+                let t = sw_cv(e, env, ctr, ft, path, facts)
+                push(lvs, push(push(list(), vpath_cat(path, facts)), t))
+            } else { push(lvs, push(push(list(), vpath_copy(path, 0, list())), sw_arg1(e, env, ctr))) }
             0
         },
     }
@@ -609,6 +850,10 @@ fn sw_prefs_ok(acc: Dyn, prefs: Dyn, i: i64) -> Dyn {
     if i < len(prefs) { sw_prefs_ok(if ae_pred_ok(get(prefs, i)) { push(acc, get(prefs, i)) } else { acc }, prefs, i + 1) } else { acc }
 }
 fn sw_path0(fd: Dyn) -> Dyn { sw_prefs_ok(field_hyps(get(fd, 0), get(fd, 4), 0, list()), get(fd, 2), 0) }
+// contract mode: a `where len(xs) > 0` pref is a hypothesis too (len lowered to "$len$xs").
+fn sw_path0m(fd: Dyn, ft: Dyn) -> Dyn {
+    if sw_mode(ft) && !has(ft, "len") { sw_prefs_ok(field_hyps(get(fd, 0), get(fd, 4), 0, list()), ln_rws(get(fd, 2), 0, list()), 0) } else { sw_path0(fd) }
+}
 // all obligations a call of `hn` inside `k`'s body incurs (k == hn: the self-call sites —
 // preservation; k != hn: the entry call site — establishment).
 fn sw_scan(k: Str, hn: Str, ft: Dyn, obs: Dyn) -> i64 {
@@ -616,7 +861,7 @@ fn sw_scan(k: Str, hn: Str, ft: Dyn, obs: Dyn) -> i64 {
     let env = dict()
     let u = sw_seed(get(fd, 0), 0, env)
     let lvs = list()
-    sw_go(get(fd, 1), env, sw_path0(fd), hn, obs, lvs, ft, list())
+    sw_go(get(fd, 1), env, sw_path0m(fd, ft), hn, obs, lvs, ft, list())
 }
 fn sw_scan_all(ks: Dyn, i: i64, hn: Str, ft: Dyn, obs: Dyn) -> i64 {
     if i < len(ks) {
@@ -689,23 +934,30 @@ pub fn loopinv_reason(k: Str, ftable: Dyn) -> Str {
 // successor of vcgen_fn for whole-unit counting): one VC per tail leaf, hyps = field hyps +
 // fragment prefs + the leaf's SSA path (a loop join contributes inv ∧ ¬cond — the invariant
 // USED). [] = no return refinement to discharge.
-fn sw_leaf_vcs(lvs: Dyn, i: i64, ret: AE, acc: Dyn) -> Dyn {
+fn sw_leaf_vcs(lvs: Dyn, i: i64, ret: AE, acc: Dyn, lm: Bool) -> Dyn {
     if i < len(lvs) {
         let lf = get(lvs, i)
-        let vc = push(push(push(push(list(), vpreds(get(lf, 0), 0, list())), vpred(subst_ae(ret, "result", get(lf, 1)))), "universal"), "L1")
-        sw_leaf_vcs(lvs, i + 1, ret, push(acc, vc))
+        // contract mode (lm): `len(result)` in the post is "$len$result", plugged len-aware.
+        let g = if lm { ln_sub(ln_rw(ret), "result", get(lf, 1), "$len$$res$${int_to_str(i)}") } else { subst_ae(ret, "result", get(lf, 1)) }
+        let vc = push(push(push(push(list(), vpreds(get(lf, 0), 0, list())), vpred(g)), "universal"), "L1")
+        sw_leaf_vcs(lvs, i + 1, ret, push(acc, vc), lm)
     } else { acc }
 }
+// the verify-tier entry: runs the walk in CONTRACT mode ("@vmode", reset on the way out so a
+// table shared with the check tier never carries it).
 pub fn vcgen_fn_vcs(fd: Dyn, ft: Dyn) -> Dyn {
     let rref = get(fd, 3)
     if len(rref) == 0 { list() }
     else {
+        let m0 = insert(ft, "@vmode", 1)
         let env = dict()
         let u = sw_seed(get(fd, 0), 0, env)
         let obs = list()
         let lvs = list()
-        let u2 = sw_go(get(fd, 1), env, sw_path0(fd), "", obs, lvs, ft, list())
-        sw_leaf_vcs(lvs, 0, get(rref, 0), list())
+        let u2 = sw_go(get(fd, 1), env, sw_path0m(fd, ft), "", obs, lvs, ft, list())
+        let r = sw_leaf_vcs(lvs, 0, get(rref, 0), list(), !has(ft, "len"))
+        let m1 = insert(ft, "@vmode", 0)
+        r
     }
 }
 
@@ -729,16 +981,14 @@ pub fn vcgen_fn_vcs(fd: Dyn, ft: Dyn) -> Dyn {
 // caller argument (hypothesis poverty) REFUTES honestly (a violating caller value exists).
 // direct ACall sites only (a refined fn passed as a VALUE is not obligated here — documented).
 
-// every var of `p` is a callee param name (rs_walk collects vars; ae_pred_ok already bars calls).
-fn cs_vars_in(ks: Dyn, i: i64, names: Dyn) -> Bool {
-    if i < len(ks) { if has_elem(names, get(ks, i)) { cs_vars_in(ks, i + 1, names) } else { false } } else { true }
-}
 fn cs_pref_vars(p: AE) -> Dyn {
     let vars = dict()
     let u = rs_walk(p, dict(), dict(), vars)
     keys(vars)
 }
-fn cs_sayable(p: AE, names: Dyn) -> Bool { if ae_pred_ok(p) { cs_vars_in(cs_pref_vars(p), 0, names) } else { false } }
+// a pref the site obligation can say: in-fragment (after len(x) lowers to "$len$x") and over
+// the callee's params (or their lengths) only — ct_sayable, shared with the contract walk.
+fn cs_sayable(p: AE, names: Dyn) -> Bool { ct_sayable(ln_rw(p), names, "") }
 fn cs_sayable_list(prefs: Dyn, names: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(prefs) {
         let p = get(prefs, i)
@@ -753,15 +1003,8 @@ fn cs_param_of(p: AE, names: Dyn) -> Str { cs_param_go(names, 0, cs_pref_vars(p)
 // capture-avoiding substitution param names -> arg terms: params rename to reserved "$a$<i>"
 // FIRST (never a source identifier, never an sw_fresh name — those are "<x>$<k>"/"$o$<k>"), so a
 // caller variable that shadows a callee param name is never rewritten (the sw_subst_names
-// sequential-capture hazard does not apply).
+// sequential-capture hazard does not apply). The plug itself is ct_inst (len-aware).
 fn cs_fresh_nm(i: i64) -> Str { "$a$${int_to_str(i)}" }
-fn cs_freshen(p: AE, names: Dyn, i: i64) -> AE {
-    if i < len(names) { cs_freshen(subst_ae(p, get(names, i), AVar(cs_fresh_nm(i), 0 - 1)), names, i + 1) } else { p }
-}
-fn cs_plug(p: AE, args: Dyn, i: i64) -> AE {
-    if i < len(args) { cs_plug(subst_ae(p, cs_fresh_nm(i), get(args, i)), args, i + 1) } else { p }
-}
-fn cs_goal(p: AE, names: Dyn, args: Dyn) -> AE { cs_plug(cs_freshen(p, names, 0), args, 0) }
 // the VCs of one (site × pref): hyps = the site's threaded path; an ∧-goal splits into conjunct
 // VCs (the sw_conj law — sound AND complete for a universal ∧-goal).
 fn cs_vc1(hyps: Dyn, goals: Dyn, j: i64, acc: Dyn) -> Dyn {
@@ -769,7 +1012,7 @@ fn cs_vc1(hyps: Dyn, goals: Dyn, j: i64, acc: Dyn) -> Dyn {
 }
 fn cs_site_vcs(p: AE, names: Dyn, ob: Dyn) -> Dyn {
     let goals = list()
-    let u = sw_conj(cs_goal(p, names, get(ob, 1)), goals)
+    let u = sw_conj(ct_inst(ln_rw(p), names, get(ob, 1), "$len$$n$"), goals)
     cs_vc1(vpreds(get(ob, 0), 0, list()), goals, 0, list())
 }
 // one obligation ENTRY per (site × sayable pref):
@@ -805,7 +1048,7 @@ fn cs_obs_go(obs: Dyn, i: i64, hn: Str, names: Dyn, ps: Dyn, nfs: Dyn, ctx: Dyn,
 }
 // the prefs OUTSIDE the linear fragment (`len(xs) > 0`, `x % 2 == 0`): no VC, but an entry.
 fn cs_nonfrag_list(prefs: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(prefs) { cs_nonfrag_list(prefs, i + 1, if ae_pred_ok(get(prefs, i)) { acc } else { push(acc, get(prefs, i)) }) } else { acc }
+    if i < len(prefs) { cs_nonfrag_list(prefs, i + 1, if ae_pred_ok(ln_rw(get(prefs, i))) { acc } else { push(acc, get(prefs, i)) }) } else { acc }
 }
 // the names a refinement VC may take as fully CONTRACTED (artex-msvc.51): a param whose every
 // `where` is in the fragment (a dropped non-fragment pref would have constrained it — a
@@ -821,18 +1064,23 @@ fn an_go(names: Dyn, ptypes: Dyn, i: i64, okm: Dyn, badm: Dyn, need_ref: i64, ac
         let x = get(names, i)
         let fld = i < len(ptypes) && substr(get(ptypes, i), 0, 6) == "Field:"
         let ok = !has(badm, x) && (need_ref == 0 || has(okm, x) || fld)
-        an_go(names, ptypes, i + 1, okm, badm, need_ref, if ok { insert(acc, x, 1) } else { acc })
+        // len(x) (the "$len$x" variable): contracted by an in-fragment `where` over it — or, for
+        // a fn's own postcondition (need_ref = 0), by the signature like any param.
+        let lx = concat("$len$", x)
+        let okl = !has(badm, lx) && (need_ref == 0 || has(okm, lx))
+        let acc1 = if ok { insert(acc, x, 1) } else { acc }
+        an_go(names, ptypes, i + 1, okm, badm, need_ref, if okl { insert(acc1, lx, 1) } else { acc1 })
     } else { acc }
 }
 pub fn vc_anchors(fd: Dyn, need_ref: i64) -> Dyn {
     let okm = dict()
     let badm = dict()
     let u1 = an_mark(cs_sayable_all(get(fd, 2), 0, list()), 0, okm)
-    let u2 = an_mark(cs_nonfrag_list(get(fd, 2), 0, list()), 0, badm)
+    let u2 = an_mark(ln_rws(cs_nonfrag_list(get(fd, 2), 0, list()), 0, list()), 0, badm)
     an_go(get(fd, 0), get(fd, 4), 0, okm, badm, need_ref, dict())
 }
 fn cs_sayable_all(prefs: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(prefs) { cs_sayable_all(prefs, i + 1, if ae_pred_ok(get(prefs, i)) { push(acc, get(prefs, i)) } else { acc }) } else { acc }
+    if i < len(prefs) { cs_sayable_all(prefs, i + 1, if ae_pred_ok(ln_rw(get(prefs, i))) { push(acc, ln_rw(get(prefs, i))) } else { acc }) } else { acc }
 }
 // one caller's sites of refined callee `hn` (its own obligation list, so the entries know their
 // caller — the anchors and the UNDECIDED remedy name it).
@@ -872,7 +1120,13 @@ fn cs_all(ks: Dyn, i: i64, ft: Dyn, out: Dyn) -> Dyn {
         cs_all(ks, i + 1, ft, out)
     } else { out }
 }
-pub fn callsite_obls(ft: Dyn) -> Dyn { cs_all(keys(ft), 0, ft, list()) }
+// the verify-tier entry: contract mode on for the walk (reset on the way out — see vcgen_fn_vcs).
+pub fn callsite_obls(ft: Dyn) -> Dyn {
+    let m0 = insert(ft, "@vmode", 1)
+    let r = cs_all(keys(ft), 0, ft, list())
+    let m1 = insert(ft, "@vmode", 0)
+    r
+}
 
 // ─── proved-manual memory: the affine free-token discipline (artex-jzbq.5, ADR-0153 rows 13/17) ──
 // The mechanism (docs/design/proved-manual-mechanism.md, the token facet): a direct `mem_alloc`
