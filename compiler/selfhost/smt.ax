@@ -12,8 +12,8 @@
 
 use lia::{discharge_lia, discharge_lia_k, discharge_native, len_upclosed, vt_const}
 use listops::{read_or_empty}
-use ast::{streq}
-use verify::{parse_unit, vc_anchors, vcgen_failures_for, vcgen_fn_vcs}
+use ast::{rs_walk, streq}
+use verify::{assert_obls, dec_obls, is_lemma, parse_unit, vc_anchors, vcgen_failures_for, vcgen_fn_vcs, vcgen_fn_vcs_k}
 
 // ─── SMT-LIB v2 serialization of the VC IR ────────────────────────────────────────────────────────
 // a negative literal is `(- n)` in SMT-LIB, not `-n`.
@@ -21,7 +21,7 @@ fn smt_int(n: i64) -> Str { if n < 0 { concat("(- ", concat(int_to_str(0 - n), "
 fn smt_term(t: Dyn) -> Str {
     let g = get(t, 0)
     if g == "int" { smt_int(get(t, 1)) }
-    else if g == "var" { get(t, 1) }
+    else if g == "var" { smt_sym(get(t, 1)) }
     else if g == "add" { concat("(+ ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
     else if g == "sub" { concat("(- ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
     else if g == "mul" { concat("(* ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
@@ -74,8 +74,13 @@ fn smt_vars_hyps(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(hyps) { smt_vars_hyps(hyps, i + 1, smt_vars_pred(get(hyps, i), acc)) } else { acc }
 }
 fn smt_decls(vars: Dyn, i: i64, acc: Str) -> Str {
-    if i < len(vars) { smt_decls(vars, i + 1, concat(acc, concat("(declare-const ", concat(get(vars, i), " Int)\n")))) } else { acc }
+    if i < len(vars) { smt_decls(vars, i + 1, concat(acc, concat("(declare-const ", concat(smt_sym(get(vars, i)), " Int)\n")))) } else { acc }
 }
+// an SMT-LIB symbol for a VC variable: a name with a byte outside the simple-symbol set (the
+// ADR-0161 dependency labels carry `:` — "$r$3$@a:12", "$r$4$@t:f") is quoted `|..|`; every other
+// name is emitted as before (byte-identical queries for pre-0161 VCs).
+fn smt_simple(x: Str, i: i64) -> Bool { if i < len(x) { if substr(x, i, 1) == ":" || substr(x, i, 1) == "|" { false } else { smt_simple(x, i + 1) } } else { true } }
+fn smt_sym(x: Str) -> Str { if smt_simple(x, 0) { x } else { "|${x}|" } }
 fn smt_asserts(hyps: Dyn, i: i64, acc: Str) -> Str {
     if i < len(hyps) { smt_asserts(hyps, i + 1, concat(acc, concat("(assert ", concat(smt_pred(get(hyps, i)), ")\n")))) } else { acc }
 }
@@ -83,7 +88,7 @@ fn smt_asserts(hyps: Dyn, i: i64, acc: Str) -> Str {
 fn smt_lenfacts(vars: Dyn, i: i64, acc: Str) -> Str {
     if i < len(vars) {
         let v = get(vars, i)
-        smt_lenfacts(vars, i + 1, if substr(v, 0, 5) == "$len$" { concat(acc, "(assert (>= ${v} 0))\n") } else { acc })
+        smt_lenfacts(vars, i + 1, if substr(v, 0, 5) == "$len$" { concat(acc, "(assert (>= ${smt_sym(v)} 0))\n") } else { acc })
     } else { acc }
 }
 // the full SMT-LIB query for a universal VC: VALID iff `hyps ∧ ¬goal` is UNSAT (check-sat -> unsat).
@@ -248,8 +253,22 @@ fn first_unanch(vs: Dyn, i: i64, anch: Dyn, defs: Dyn) -> Str {
 pub fn vc_unanchored(vc: Dyn, anch: Dyn) -> Str {
     let s0 = smt_vars_pred(get(vc, 1), dict())
     let s = rel_fix(get(vc, 0), s0, len(keys(s0)))
-    first_unanch(keys(s), 0, anch, eq_defs(get(vc, 0), 0, dict()))
+    first_unanch(keys(s), 0, anch, lbl_defs(get(vc, 0), 0, eq_defs(get(vc, 0), 0, dict())))
 }
+// ADR-0161 dependency LABELS: a contract/lemma/assert fact rides as `q ∧ (v == v)`; v constrains
+// nothing, so a counterexample never needs a value of it — it counts as defined. A var that also
+// occurs in a non-trivial position (a real result) is not a label.
+fn vt_isvar(t: Dyn, x: Str) -> Bool { get(t, 0) == "var" && streq(get(t, 1), x) > 0 }
+fn lbl_triv(p: Dyn) -> Bool { get(p, 0) == "cmp" && get(p, 1) == "==" && get(get(p, 2), 0) == "var" && vt_isvar(get(p, 3), get(get(p, 2), 1)) }
+fn vars_nt(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { if lbl_triv(p) { acc } else { smt_vars_pred(p, acc) } }
+    else if g == "and" || g == "or" { vars_nt(get(p, 2), vars_nt(get(p, 1), acc)) }
+    else { acc }
+}
+fn vars_nt_hyps(hs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(hs) { vars_nt_hyps(hs, i + 1, vars_nt(get(hs, i), acc)) } else { acc } }
+fn lbl_go(ks: Dyn, i: i64, nt: Dyn, acc: Dyn) -> Dyn { if i < len(ks) { lbl_go(ks, i + 1, nt, if has(nt, get(ks, i)) { acc } else { insert(acc, get(ks, i), 1) }) } else { acc } }
+fn lbl_defs(hyps: Dyn, i: i64, acc: Dyn) -> Dyn { lbl_go(keys(smt_vars_hyps(hyps, 0, dict())), 0, vars_nt_hyps(hyps, 0, dict()), acc) }
 // a counterexample exists (lia/z3 INVALID): definite, real, or leaning on an unconstrained value.
 // `eng` = the engine whose INVALID brought us here ("lia" native, "z3" z3 only).
 fn ob_invalid(vc: Dyn, anch: Dyn, eng: Str) -> Dyn {
@@ -338,11 +357,14 @@ fn ct_named(x: Str, t: Str) -> Str {
     if substr(y, 0, 3) == "$${t}$" { ct_after_num(y, 3) } else { "" }
 }
 // the report's reading of a counterexample var the composition minted ("" = not one of them).
+// the surface name a contract dependency displays as: "@t:f" (f's contract used in ghost code) is f.
+pub fn dep_disp(d: Str) -> Str { if substr(d, 0, 3) == "@t:" { substr(d, 3, len(d) - 3) } else { d } }
 pub fn vc_var_note(x: Str) -> Str {
-    let r = ct_named(x, "r")
-    let u = ct_named(x, "u")
-    let w = ct_named(x, "w")
-    if len(r) > 0 { "a counterexample needs a result of `${r}` that `${r}`'s postcondition does not rule out — strengthen that postcondition to decide" }
+    let r = dep_disp(ct_named(x, "r"))
+    let u = dep_disp(ct_named(x, "u"))
+    let w = dep_disp(ct_named(x, "w"))
+    if substr(r, 0, 3) == "@a:" { "a counterexample leans on the fact of an earlier `assert` step" }
+    else if len(r) > 0 { "a counterexample needs a result of `${r}` that `${r}`'s postcondition does not rule out — strengthen that postcondition to decide" }
     else if len(u) > 0 { "a counterexample needs the result of `${u}`, whose postcondition is not assumed here — the call's precondition is not proved on this path" }
     else if len(w) > 0 { "a counterexample needs the result of `${w}`, called under a handler (the handler may supply the value instead), so its postcondition is not assumed" }
     else if substr(x, 0, 5) == "$len$" {
@@ -389,7 +411,7 @@ fn ctab_fill(ft: Dyn, ks: Dyn, i: i64, zc: Dyn, ents: Dyn, good: Dyn) -> i64 {
             let fd = get(ft, k)
             if len(get(fd, 3)) == 0 { 0 }
             else {
-                let vcs = vcgen_fn_vcs(fd, ft)
+                let vcs = vcgen_fn_vcs_k(fd, ft, k)
                 let an = vc_anchors(fd, 0)
                 let r = if len(vcs) == 0 { list() } else { obs_verdict(vcs, an, zc) }
                 let w = insert(ents, k, push(push(push(push(push(list(), vcs), r), vcs_deps(vcs, 0, dict())), list()), an))
@@ -411,7 +433,10 @@ fn ct_v0(e: Dyn, zc: Dyn) -> Dyn {
 fn gfp_pass(ks: Dyn, i: i64, ents: Dyn, good: Dyn, zc: Dyn, ch: i64) -> i64 {
     if i < len(ks) {
         let k = get(ks, i)
-        if is_good(good, k) {
+        // a GHOST entry (lemma, "@t:") is never decided here: its goodness is the stratified
+        // admission's (ctab_strat) and stays fixed through the greatest fixpoint.
+        if has(good, concat("@ghost:", k)) { gfp_pass(ks, i + 1, ents, good, zc, ch) }
+        else if is_good(good, k) {
             let e = get(ents, k)
             if len(bad_deps(keys(get(e, 2)), 0, good, list())) == 0 { gfp_pass(ks, i + 1, ents, good, zc, ch) }
             else if get(ct_v0(e, zc), 0) == 2 { gfp_pass(ks, i + 1, ents, good, zc, ch) }
@@ -420,20 +445,185 @@ fn gfp_pass(ks: Dyn, i: i64, ents: Dyn, good: Dyn, zc: Dyn, ch: i64) -> i64 {
     } else { ch }
 }
 fn gfp_go(ents: Dyn, good: Dyn, zc: Dyn) -> i64 { if gfp_pass(keys(ents), 0, ents, good, zc, 0) == 1 { gfp_go(ents, good, zc) } else { 0 } }
+// ─── PROOF AUTHORING in the contract table (ADR-0161) ──────────────────────────────────────────
+// Beside every postcondition (a lemma's included — ghost_view materializes lemmas as fns):
+//   "@a:<tok>"  an `assert` step: its VCs (the path before it ⇒ p), owned by its fn;
+//   "@dec:<f>"  f's termination measure: the decreases VCs of every recursive call (owner f);
+//   "@t:<f>"    f's contract used in GHOST code (an assert, a lemma argument, a lemma body): good
+//               only if f's postcondition is good AND f terminates — no loop, every callee
+//               terminating, a self-call only under a good measure ("@dec:f").
+// A lemma that calls itself depends on its own measure too. Lemmas and "@t:" entries are GHOST:
+// a ghost fact is never executed, so the greatest fixpoint's "proved assuming itself" (partial
+// correctness — sound only for calls that run) must not justify one. Ghost entries are ADMITTED
+// bottom-up instead (ctab_strat): X is admitted when it proves with every dependency already good,
+// where X itself, its measure and the asserts in its own body may be assumed — induction on X's
+// measure, which a self-dependency cannot reach without a good "@dec:". A cycle through two ghost
+// entries is never admitted. Between admissions the runtime greatest fixpoint is recomputed.
+fn ct_ent(vcs: Dyn, r: Dyn, an: Dyn) -> Dyn { push(push(push(push(push(list(), vcs), r), vcs_deps(vcs, 0, dict())), list()), an) }
+fn r_ok(e: Dyn) -> Bool { len(get(e, 1)) > 0 && get(get(e, 1), 0) == 2 }
+fn ct_asserts(ao: Dyn, i: i64, zc: Dyn, ents: Dyn, own: Dyn) -> i64 {
+    if i < len(ao) {
+        let a = get(ao, i)
+        let k = "@a:${int_to_str(get(a, 0))}"
+        let vcs = get(a, 2)
+        let r = if len(vcs) == 0 { push(push(list(), 1), "frag") } else { obs_verdict(vcs, get(a, 3), zc) }
+        let u = insert(ents, k, ct_ent(vcs, r, get(a, 3)))
+        let w = insert(own, k, get(a, 4))
+        ct_asserts(ao, i + 1, zc, ents, own)
+    } else { 0 }
+}
+// group the decreases sites by fn: "@dec:f" -> [all vcs, nonfrag?, nosite?, anchors]
+fn dg_cat(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { dg_cat(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn ct_decs(dl: Dyn, i: i64, grp: Dyn) -> i64 {
+    if i < len(dl) {
+        let d = get(dl, i)
+        let k = "@dec:${get(d, 0)}"
+        let g0 = if has(grp, k) { get(grp, k) } else { push(push(push(push(list(), list()), 0), 0), get(d, 4)) }
+        let g1 = push(push(push(push(list(), dg_cat(get(d, 3), 0, get(g0, 0))), if get(d, 5) == 1 { 1 } else { get(g0, 1) }), if get(d, 5) == 2 { 1 } else { get(g0, 2) }), get(g0, 3))
+        let u = insert(grp, k, g1)
+        ct_decs(dl, i + 1, grp)
+    } else { 0 }
+}
+fn ct_decs_ins(grp: Dyn, ks: Dyn, i: i64, zc: Dyn, ents: Dyn, own: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let g = get(grp, k)
+        let r = if get(g, 2) == 1 { push(push(list(), 2), "lia") }
+            else if get(g, 1) == 1 || len(get(g, 0)) == 0 { push(push(list(), 1), "frag") }
+            else { obs_verdict(get(g, 0), get(g, 3), zc) }
+        let u = insert(ents, k, ct_ent(get(g, 0), r, get(g, 3)))
+        let w = insert(own, k, substr(k, 5, len(k) - 5))
+        ct_decs_ins(grp, ks, i + 1, zc, ents, own)
+    } else { 0 }
+}
+// a self-recursive lemma leans on its own measure.
+fn ct_lemdeps(ft: Dyn, ks: Dyn, i: i64, ents: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if is_lemma(ft, k) && has(get(get(ents, k), 2), k) { insert(get(get(ents, k), 2), concat("@dec:", k), 1) } else { ents }
+        ct_lemdeps(ft, ks, i + 1, ents)
+    } else { 0 }
+}
+// the "@t:" names some entry depends on that have no entry yet.
+fn tt_need(ents: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let ds = keys(get(get(ents, get(ks, i)), 2))
+        tt_need(ents, ks, i + 1, tt_need1(ents, ds, 0, acc))
+    } else { acc }
+}
+fn tt_need1(ents: Dyn, ds: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ds) { let d = get(ds, i)  tt_need1(ents, ds, i + 1, if substr(d, 0, 3) == "@t:" && !has(ents, d) { insert(acc, d, 1) } else { acc }) } else { acc }
+}
+fn tt_calls(ft: Dyn, f: Str, cs: Dyn, i: i64, deps: Dyn, st: Dyn) -> i64 {
+    if i < len(cs) {
+        let c = get(cs, i)
+        let u = if substr(c, 0, 6) == "$loop$" { insert(st, "loop", 1) }
+            else if streq(c, f) > 0 { insert(insert(deps, concat("@dec:", f), 1), concat("@t:", f), 1) }
+            else if substr(c, 0, 1) != "@" && has(ft, c) && !is_lemma(ft, c) { insert(deps, concat("@t:", c), 1) }
+            else { deps }
+        tt_calls(ft, f, cs, i + 1, deps, st)
+    } else { 0 }
+}
+fn tt_make(ft: Dyn, ns: Dyn, i: i64, ents: Dyn) -> i64 {
+    if i < len(ns) {
+        let t = get(ns, i)
+        let f = substr(t, 3, len(t) - 3)
+        let deps = dict()
+        let st = insert(dict(), "loop", 0)
+        let u = if has(ft, f) {
+            let calls = dict()
+            let w = rs_walk(get(get(ft, f), 1), dict(), calls, dict())
+            let x = if has(ents, f) { insert(deps, f, 1) } else { deps }
+            tt_calls(ft, f, keys(calls), 0, deps, st)
+        } else { let z = insert(st, "loop", 1)  0 }
+        let r = if get(st, "loop") == 1 { push(push(list(), 1), "frag") } else { push(push(list(), 2), "lia") }
+        let e = push(push(push(push(push(list(), list()), r), deps), list()), dict())
+        let v = insert(ents, t, e)
+        tt_make(ft, ns, i + 1, ents)
+    } else { 0 }
+}
+fn tt_all(ft: Dyn, ents: Dyn, n: i64) -> i64 {
+    let need = keys(tt_need(ents, keys(ents), 0, dict()))
+    if len(need) == 0 || n > 64 { 0 } else { let u = tt_make(ft, need, 0, ents)  tt_all(ft, ents, n + 1) }
+}
+fn gh_kind(ft: Dyn, k: Str) -> Bool { substr(k, 0, 3) == "@t:" || (substr(k, 0, 1) != "@" && is_lemma(ft, k)) }
+fn st_reset(ft: Dyn, ks: Dyn, i: i64, ents: Dyn, good: Dyn, adm: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if gh_kind(ft, k) { insert(insert(good, concat("@ghost:", k), 1), k, if has(adm, k) { 1 } else { 0 }) }
+            else { insert(good, k, if r_ok(get(ents, k)) { 1 } else { 0 }) }
+        st_reset(ft, ks, i + 1, ents, good, adm)
+    } else { 0 }
+}
+fn st_pset(own: Dyn, ks: Dyn, i: i64, x: Str, acc: Dyn) -> Dyn {
+    if i < len(ks) { st_pset(own, ks, i + 1, x, if streq(get(own, get(ks, i)), x) > 0 { insert(acc, get(ks, i), 1) } else { acc }) } else { acc }
+}
+fn st_lpass(ps: Dyn, i: i64, ents: Dyn, lg: Dyn, zc: Dyn, ch: i64) -> i64 {
+    if i < len(ps) {
+        let p = get(ps, i)
+        if has(ents, p) && is_good(lg, p) && len(bad_deps(keys(get(get(ents, p), 2)), 0, lg, list())) > 0 && get(ct_v0(get(ents, p), zc), 0) != 2 {
+            let u = insert(lg, p, 0)
+            st_lpass(ps, i + 1, ents, lg, zc, 1)
+        } else { st_lpass(ps, i + 1, ents, lg, zc, ch) }
+    } else { ch }
+}
+fn st_lgo(ps: Dyn, ents: Dyn, lg: Dyn, zc: Dyn) -> i64 { if st_lpass(ps, 0, ents, lg, zc, 0) == 1 { st_lgo(ps, ents, lg, zc) } else { 0 } }
+fn st_pinit(ps: Dyn, i: i64, ents: Dyn, lg: Dyn) -> i64 {
+    if i < len(ps) { let p = get(ps, i)  let u = insert(lg, p, if has(ents, p) && r_ok(get(ents, p)) { 1 } else { 0 })  st_pinit(ps, i + 1, ents, lg) } else { 0 }
+}
+// may ghost X be admitted? (X, its measure and its own body's asserts assumed; all else as `good`.)
+fn st_try(x: Str, ents: Dyn, good: Dyn, own: Dyn, zc: Dyn) -> Bool {
+    let base = if substr(x, 0, 3) == "@t:" { substr(x, 3, len(x) - 3) } else { x }
+    let ps = keys(insert(insert(st_pset(own, keys(own), 0, x, dict()), x, 1), concat("@dec:", base), 1))
+    let lg = dict_copy(good)
+    let u = st_pinit(ps, 0, ents, lg)
+    let w = st_lgo(ps, ents, lg, zc)
+    is_good(lg, x)
+}
+fn st_round(ft: Dyn, ks: Dyn, i: i64, ents: Dyn, good: Dyn, own: Dyn, adm: Dyn, zc: Dyn, ch: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if gh_kind(ft, k) && !has(adm, k) && r_ok(get(ents, k)) && st_try(k, ents, good, own, zc) {
+            let u = insert(adm, k, 1)
+            st_round(ft, ks, i + 1, ents, good, own, adm, zc, 1)
+        } else { st_round(ft, ks, i + 1, ents, good, own, adm, zc, ch) }
+    } else { ch }
+}
+fn ctab_strat(ft: Dyn, ents: Dyn, good: Dyn, own: Dyn, adm: Dyn, zc: Dyn, n: i64) -> i64 {
+    let u = st_reset(ft, keys(ents), 0, ents, good, adm)
+    let u2 = gfp_go(ents, good, zc)
+    if n < 64 && st_round(ft, keys(ents), 0, ents, good, own, adm, zc, 0) == 1 { ctab_strat(ft, ents, good, own, adm, zc, n + 1) } else { 0 }
+}
+// the table: [entries, good, owners, display, assert-obligations, decreases-obligations].
 pub fn ctab_build(ft: Dyn, zc: Dyn) -> Dyn {
     let ents = dict()
     let good = dict()
+    let own = dict()
     let u = ctab_fill(ft, keys(ft), 0, zc, ents, good)
-    let u2 = gfp_go(ents, good, zc)
-    push(push(list(), ents), good)
+    let ao = assert_obls(ft)
+    let u1 = ct_asserts(ao, 0, zc, ents, own)
+    let dl = if has(ft, "@ghosts") || has(ft, "@lemmas") || has_deckey(keys(ft), 0) { dec_obls(ft) } else { list() }
+    let grp = dict()
+    let u2 = ct_decs(dl, 0, grp)
+    let u3 = ct_decs_ins(grp, keys(grp), 0, zc, ents, own)
+    let u4 = ct_lemdeps(ft, keys(ents), 0, ents)
+    let u5 = tt_all(ft, ents, 0)
+    let u6 = ctab_strat(ft, ents, good, own, dict(), zc, 0)
+    push(push(push(push(push(push(list(), ents), good), own), dict()), ao), dl)
 }
+fn has_deckey(ks: Dyn, i: i64) -> Bool { if i < len(ks) { if substr(get(ks, i), 0, 5) == "@dec:" { true } else { has_deckey(ks, i + 1) } } else { false } }
+pub fn ctab_good(ct: Dyn, f: Str) -> Bool { is_good(get(ct, 1), f) }
+pub fn ctab_ao(ct: Dyn) -> Dyn { get(ct, 4) }
+pub fn ctab_dl(ct: Dyn) -> Dyn { get(ct, 5) }
+pub fn ctab_disp(ct: Dyn) -> Dyn { get(ct, 3) }
 pub fn ctab_has(ct: Dyn, f: Str) -> Bool { has(get(ct, 0), f) }
 pub fn ctab_vcs(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 0) }
 pub fn ctab_r(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 1) }
 pub fn ctab_anch(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 4) }
 // a tainting contract's own state, for the reason text.
 pub fn ctab_why(ct: Dyn, f: Str) -> Str {
-    if !ctab_has(ct, f) { "not proved" }
+    if !ctab_has(ct, f) { if substr(f, 0, 5) == "@dec:" { "absent" } else { "not proved" } }
+    else if substr(f, 0, 3) == "@t:" { if get(ctab_r(ct, f), 0) == 2 { "its postcondition or its termination is not established" } else { "it contains a loop, so its termination is not established" } }
     else {
         let r = ctab_r(ct, f)
         if len(r) == 0 { "UNPARSED" } else if get(r, 0) == 0 { "REFUTED" } else if get(r, 0) == 1 { "UNDECIDED" }
@@ -470,12 +660,32 @@ fn cv3(v: Dyn, tl: Dyn, rc: i64) -> Dyn { push(push(push(list(), v), tl), rc) }
 //   some contract not good               → a stripped REFUTED stands (it needs no contract);
 //                                          PROVED becomes "PROVED modulo" those contracts — never
 //                                          plain; a REFUTED leaning on them is UNDECIDED.
+// a proof by recursion with a GOOD measure on a self-only family is total correctness (ADR-0161):
+// the "assuming termination" flag drops.
+fn rec_mutual(ents: Dyn, ds: Dyn, i: i64, ctx: Str) -> Bool {
+    if i < len(ds) {
+        let d = get(ds, i)
+        if streq(d, ctx) == 0 && reaches(ents, d, ctx) && reaches(ents, ctx, d) { true } else { rec_mutual(ents, ds, i + 1, ctx) }
+    } else { false }
+}
+fn cv_term(cv: Dyn, ct: Dyn, ds: Dyn, ctx: Str) -> Dyn {
+    if get(cv, 2) == 1 && is_good(get(ct, 1), concat("@dec:", ctx)) && !rec_mutual(get(ct, 0), ds, 0, ctx) { cv3(get(cv, 0), get(cv, 1), 0) } else { cv }
+}
+// a tainting list naming both a ghost entry's measure and the entry itself says the measure.
+fn tl_trim(tl: Dyn, i: i64, ctx: Str, acc: Dyn) -> Dyn {
+    if i < len(tl) { tl_trim(tl, i + 1, ctx, if streq(get(tl, i), ctx) > 0 && has_elem_s(tl, concat("@dec:", ctx), 0) { acc } else { push(acc, get(tl, i)) }) } else { acc }
+}
+fn has_elem_s(xs: Dyn, x: Str, i: i64) -> Bool { if i < len(xs) { if streq(get(xs, i), x) > 0 { true } else { has_elem_s(xs, x, i + 1) } } else { false } }
 pub fn ct_verdict(vcs: Dyn, anch: Dyn, zc: Dyn, ct: Dyn, ctx: Str, v: Dyn) -> Dyn {
     let ds = keys(vcs_deps(vcs, 0, dict()))
     if len(ds) == 0 || len(v) == 0 { cv3(v, list(), 0) }
+    else { cv_term(ct_verdict0(vcs, anch, zc, ct, ctx, v, ds), ct, ds, ctx) }
+}
+fn ct_verdict0(vcs: Dyn, anch: Dyn, zc: Dyn, ct: Dyn, ctx: Str, v: Dyn, ds: Dyn) -> Dyn {
+    if len(ds) == 0 || len(v) == 0 { cv3(v, list(), 0) }
     else {
         let ents = get(ct, 0)
-        let tl = bad_deps(ds, 0, get(ct, 1), list())
+        let tl = tl_trim(bad_deps(ds, 0, get(ct, 1), list()), 0, ctx, list())
         if len(tl) == 0 {
             if get(v, 0) == 2 && rec_any(ents, ds, 0, ctx) {
                 let v0 = obs_verdict(vcs_strip(vcs, 0, list()), anch, dict_copy(zc))

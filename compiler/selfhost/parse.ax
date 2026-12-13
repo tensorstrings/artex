@@ -212,6 +212,15 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
             AR(val, j) => parse_stmt_rest_s(toks, j, n, concat("$as$", int_to_str(i)), ACall(concat("@as:", name_of(t)), push(list(), val), i))
         }
     }
+    // `assert p` — a STATIC proof step (ADR-0161), contextual: only `assert` followed by something
+    // other than `(` in statement position (the runtime `assert(cond, msg)` builtin keeps its call
+    // shape). Parsed to `let $ga$<tok> = @assert(p)` with an implicit `0` tail like `var`; the
+    // ghost pass (end of parse_defs) moves it out of slot 1 into "@gbody:", so NO tier ever runs it.
+    else if t == "id:assert" && i + 1 < n && (get(toks, i + 1) != "punct:(" || as_paren_pred(toks, i + 1, n)) {
+        match parse_expr(toks, i + 1, n) {
+            AR(p, j) => parse_stmt_rest_s(toks, j, n, concat("$ga$", int_to_str(i)), ACall("@assert", push(list(), p), i))
+        }
+    }
     else if t == "id:while" { parse_while(toks, i, n) }
     else if t == "id:for" && i + 2 < n && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "id:in" { parse_for(toks, i, n) }
     else {
@@ -243,6 +252,26 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
     }
 }
 
+// `assert (a + b) / 2 <= b` — a static step whose predicate OPENS with a parenthesis: the token
+// after the matching `)` continues the expression (a binary operator), which never happens after
+// the runtime builtin's `assert(cond, msg)` statement (the next statement or `}` follows it).
+fn as_close(toks: Dyn, i: i64, n: i64, d: i64) -> i64 {
+    if i >= n { n }
+    else if get(toks, i) == "punct:(" { as_close(toks, i + 1, n, d + 1) }
+    else if get(toks, i) == "punct:)" { if d == 1 { i } else { as_close(toks, i + 1, n, d - 1) } }
+    else { as_close(toks, i + 1, n, d) }
+}
+fn as_paren_pred(toks: Dyn, i: i64, n: i64) -> Bool {
+    let m = as_close(toks, i, n, 0)
+    if m + 1 >= n { false }
+    else {
+        let t = get(toks, m + 1)
+        t == "punct:+" || t == "punct:-" || t == "punct:*" || t == "punct:/" || t == "punct:%"
+            || t == "punct:<" || t == "punct:>" || t == "punct:&" || t == "punct:|"
+            || (t == "punct:=" && m + 2 < n && get(toks, m + 2) == "punct:=")
+            || (t == "punct:!" && m + 2 < n && get(toks, m + 2) == "punct:=")
+    }
+}
 fn parse_stmt_rest(toks: Dyn, i: i64, n: i64, name: Str, val: AE) -> AP {
     match parse_stmts(toks, i, n) {
         AR(rest, k) => AR(ALet(name, val, rest), k)
@@ -1555,7 +1584,8 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
     // matching what the host's `ax doc` renders (fns only).
     if i < n && is_doc_tok(get(toks, i)) {
         let j = doc_run_end(toks, i, n)
-        let k = if j < n && get(toks, j) == "id:pub" { j + 1 } else { j }
+        let k0 = if j < n && get(toks, j) == "id:pub" { j + 1 } else { j }
+        let k = if k0 < n && get(toks, k0) == "id:pure" { k0 + 1 } else { k0 }   // `pure fn` (ADR-0161)
         let mark = if k + 1 < n && get(toks, k) == "id:fn" && is_id_tok(get(toks, k + 1)) {
             insert(ftable, concat("@doc:", name_of(get(toks, k + 1))), doc_join(toks, i, j))
         } else { ftable }
@@ -1566,11 +1596,28 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
         // normally. `pub fn/struct/enum NAME` ⇒ NAME is the token two past `pub`. Additive: the
         // selfhost unit declares no `pub`, so no marker is added and the ftable/fixpoint are unchanged.
         if i < n && get(toks, i) == "id:pub" {
-            let mark = if i + 2 < n { insert(ftable, concat("@pub:", name_of(get(toks, i + 2))), 1) } else { ftable }
+            let pk = if i + 1 < n && get(toks, i + 1) == "id:pure" { i + 3 } else { i + 2 }   // `pub pure fn NAME`
+            let mark = if pk < n { insert(ftable, concat("@pub:", name_of(get(toks, pk))), 1) } else { ftable }
             parse_defs(toks, i + 1, n, ftable)
         }
         else if i < n && get(toks, i) == "id:fn" {
             parse_defs(toks, parse_def(toks, i, n, ftable), n, ftable)
+        }
+        // PROOF AUTHORING (ADR-0161). Both words are contextual — keywords only HERE, at decl
+        // position and only in these exact shapes, so `fn pure(..)` / `let lemma = ..` keep working.
+        // `pure fn NAME ..` records the sparse "@pure:NAME" marker (checked by verify.ax::proof_err)
+        // and parses the fn normally. `lemma NAME(params) [where POST] [decreases E] { body }` parses
+        // like a fn but lands under "@lemma:NAME" — an "@" key, so NO codegen pass on either tier can
+        // ever see it (the erasure is structural); ghost_view re-materializes it for check/verify.
+        else if i + 1 < n && get(toks, i) == "id:pure" && get(toks, i + 1) == "id:fn" {
+            let pm = if i + 2 < n { insert(ftable, concat("@pure:", name_of(get(toks, i + 2))), 1) } else { ftable }
+            parse_defs(toks, parse_def(toks, i + 1, n, ftable), n, ftable)
+        }
+        else if i + 2 < n && get(toks, i) == "id:lemma" && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "punct:(" {
+            let ln = name_of(get(toks, i + 1))
+            let ls = if has(ftable, "@lemmas") { get(ftable, "@lemmas") } else { let z = insert(ftable, "@lemmas", list())  get(ftable, "@lemmas") }
+            let u = push(ls, ln)
+            parse_defs(toks, parse_lemma(toks, i, n, ftable, ln), n, ftable)
         }
         // `type Name = T` — a top-level type ALIAS (ADR-0149 W1). Recorded under "@alias:Name"
         // as T's canonical text; typeck's ty_of_name follows the "@alias:" chain, so an alias IS
@@ -1646,7 +1693,7 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                                         // simply not in the table). Real multi-file resolution is a later step.
                                         if i + 1 < n && get(toks, i) == "id:use" {
                                             parse_defs(toks, skip_use(toks, i, n), n, ftable)
-                                        } else { i }
+                                        } else { let g = if gp_trigger(toks, 0, n) { ghost_pass(ftable) } else { 0 }  i }
                                     }
                                 }
                             }
@@ -2160,6 +2207,15 @@ fn parse_def(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
     }
 }
 
+// `lemma NAME(params) [where POST] [decreases E] { body }` (ADR-0161): i at `lemma`. The record is
+// a fn record under "@lemma:NAME" (no `->`: return type "Dyn", the post rides slot 3 like a fn's
+// return refinement, speaking over the params only). No generic header, no grades.
+fn parse_lemma(toks: Dyn, i: i64, n: i64, ftable: Dyn, ln: Str) -> i64 {
+    match parse_params(toks, i + 3, n, list(), list(), list(), list(), list()) {
+        PR(names, extras, j) => parse_def_body(toks, j, n, ftable, concat("@lemma:", ln), names, extras, push(push(list(), list()), i + 1))
+    }
+}
+
 // the type-param names of a `[T, U, ..]` or `[T: Bound, ..]` header at index i (the token after
 // the fn NAME), or []. A `: Bound` is SKIPPED here so the name list stays clean; bounds are
 // collected in an aligned parallel list by type_param_bounds_at (artex-d43o, ADR-0072).
@@ -2243,8 +2299,18 @@ fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn,
     // `performs <=` in the selfhost unit, so no @pstrict key and the fixpoint is unchanged.
     let pstrict = pstrict_pairs(get(extras, 3), 0, list())
     let smark = if len(pstrict) > 0 { insert(ftable, concat("@pstrict:", name), pstrict) } else { ftable }
-    match parse_block(toks, brace, n) {
-        AR(body, k) => finish_def(ftable, name, names, body, get(extras, 0), rref, sig, tp, k)
+    // `decreases E` (ADR-0161): the termination measure, the last header clause before `{`.
+    // SPARSE "@dec:NAME" -> E; a stray tail after E is the where_junk sentinel (positioned).
+    let dcx = decreases_idx(toks, i, brace)
+    let dcm = if dcx < brace { match parse_expr(toks, dcx + 1, n) { AR(de, dk) => insert(ftable, concat("@dec:", name), if dk == brace { de } else { where_junk(toks, dk) }) } } else { ftable }
+    // a lemma the solver proves unaided needs no steps: `lemma l(..) where P { }` (ADR-0161).
+    // Only a lemma may have an empty body; it stands for the unit proof (the constant 0).
+    if substr(name, 0, 7) == "@lemma:" && brace + 1 < n && get(toks, brace + 1) == "punct:}" {
+        finish_def(ftable, name, names, ANum(0, brace), get(extras, 0), rref, sig, tp, brace + 2)
+    } else {
+        match parse_block(toks, brace, n) {
+            AR(body, k) => finish_def(ftable, name, names, body, get(extras, 0), rref, sig, tp, k)
+        }
     }
 }
 // pack the per-param row-variable list (frows) into [[index, rowvar], ..] for the row-poly params only.
@@ -2430,6 +2496,226 @@ fn finish_def(ftable: Dyn, name: Str, names: Dyn, body: AE, prefs: Dyn, rref: Dy
     let rec = push(push(push(push(push(push(push(push(push(list(), names), body2), prefs2), rref2), get(sig, 0)), get(sig, 1)), get(sig, 2)), get(tp, 0)), get(tp, 1))
     insert(ftable, name, rec)
     k
+}
+
+// ─── GHOST CODE (ADR-0161): `assert` steps and lemma calls are erased BY THE PARSER ─────────────
+// Every pipeline (check, verify, interpreter, native emit, lib emit) builds its table through
+// parse_defs, so the erasure lives here, once: at the end of a parse_defs run whose tokens hold a
+// ghost form (gp_trigger — one token scan; a ghost-free unit, the whole selfhost unit included,
+// never walks and its table is byte-identical), ghost_pass rewrites every body:
+//   * slot 1 (what eval/emit/llvm read) loses every ghost statement — `let $ga$k = @assert(p)`
+//     and a lemma call in statement position — so no tier can run, or be affected by, ghost code;
+//   * the ghost-ful body is kept under the sparse "@gbody:<fn>" key, read back only by ghost_view
+//     (the check and verify tiers);
+//   * a lemma referenced as a VALUE (expression position, or passed by name) and a ghost statement
+//     inside a loop body (a `$loop$` helper) become positioned `@perr:` sentinels (refusals);
+//   * lemma records already live under "@lemma:<name>" (parse_lemma) — "@" keys no codegen visits.
+// A lemma call is in STATEMENT position when its value is discarded: a `$stmt$` let value, the
+// tail of a lemma body, or the tail of an `if`/`match` arm / block that is itself in statement
+// position (`if n > 0 { L(n - 1) }`).
+fn gp_trigger(toks: Dyn, i: i64, n: i64) -> Bool {
+    if i >= n { false }
+    else {
+        let t = get(toks, i)
+        if t == "id:lemma" { true }
+        else if t == "id:assert" && i + 1 < n && (get(toks, i + 1) != "punct:(" || as_paren_pred(toks, i + 1, n)) { true }
+        else { gp_trigger(toks, i + 1, n) }
+    }
+}
+fn gp_perr(sp: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(sp)}:${msg}", list(), sp) }
+fn gp_islem(ls: Dyn, bd: Dyn, f: Str) -> Bool { has(ls, f) && !has(bd, f) }
+// a binder shadows a lemma name only if it IS one (copy-on-shadow; no cost otherwise).
+fn gp_bind(ls: Dyn, bd: Dyn, x: Str) -> Dyn { if has(ls, x) { insert(dict_copy(bd), x, 1) } else { bd } }
+fn gp_binds(ls: Dyn, bd: Dyn, xs: Dyn, i: i64) -> Dyn { if i < len(xs) { gp_binds(ls, gp_bind(ls, bd, get(xs, i)), xs, i + 1) } else { bd } }
+fn gp_patb(ls: Dyn, bd: Dyn, p: APat) -> Dyn {
+    match p {
+        PVar(x) => gp_bind(ls, bd, x),
+        PCtor(t, subs) => gp_patbs(ls, bd, subs, 0),
+        POr(ps) => gp_patbs(ls, bd, ps, 0),
+        _ => bd,
+    }
+}
+fn gp_patbs(ls: Dyn, bd: Dyn, ps: Dyn, i: i64) -> Dyn { if i < len(ps) { gp_patbs(ls, gp_patb(ls, bd, get(ps, i)), ps, i + 1) } else { bd } }
+fn gp_list(xs: Dyn, i: i64, ls: Dyn, bd: Dyn, st: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) { gp_list(xs, i + 1, ls, bd, st, push(acc, gp_rw(get(xs, i), ls, bd, st, 0))) } else { acc }
+}
+fn gp_arms(arms: Dyn, i: i64, ls: Dyn, bd: Dyn, st: Dyn, pos: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let bd2 = gp_patb(ls, bd, p)
+                gp_arms(arms, i + 1, ls, bd, st, pos, push(acc, Arm(p, gp_list(g, 0, ls, bd2, st, list()), gp_rw(b, ls, bd2, st, pos))))
+            }
+        }
+    } else { acc }
+}
+// the in-loop refusal for a ghost statement found in a `$loop$` helper (st "loop" = 1).
+fn gp_ghost(st: Dyn, sp: i64, keep: AE) -> AE {
+    let g = insert(st, "g", 1)
+    if get(st, "loop") == 1 { gp_perr(sp, "an `assert` or lemma call inside a loop body is not supported yet — state the fact as the loop's `where` invariant, or move the step before or after the loop (ADR-0161)") } else { keep }
+}
+// `st` = {"g": found a ghost statement (0/1), "lem": a lemma body (0/1), "loop": a loop helper}.
+// `pos` = 1 when the value is discarded (statement position), else 0.
+fn gp_rw(e: AE, ls: Dyn, bd: Dyn, st: Dyn, pos: i64) -> AE {
+    match e {
+        ANum(n, sp) => e,
+        AStr(s, sp) => e,
+        AVar(x, sp) => if gp_islem(ls, bd, x) { gp_perr(sp, "lemma `${x}` is not a value — a lemma is ghost code and computes nothing; call it as a statement, `${x}(..)` on its own line, inside a fn or lemma body (ADR-0161)") } else { e },
+        AAdd(a, b) => AAdd(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        ASub(a, b) => ASub(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AMul(a, b) => AMul(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        ADiv(a, b) => ADiv(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AMod(a, b) => AMod(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        ALt(a, b) => ALt(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AGt(a, b) => AGt(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        ALe(a, b) => ALe(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AGe(a, b) => AGe(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AEq(a, b) => AEq(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        ANe(a, b) => ANe(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AAnd(a, b) => AAnd(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        AOr(a, b) => AOr(gp_rw(a, ls, bd, st, 0), gp_rw(b, ls, bd, st, 0)),
+        ALet(x, v, b) => {
+            let bd2 = gp_bind(ls, bd, x)
+            let vp = if substr(x, 0, 6) == "$stmt$" { 1 } else { 0 }
+            match v {
+                ACall(f, args, sp) =>
+                if f == "@assert" && substr(x, 0, 4) == "$ga$" { ALet(x, gp_ghost(st, sp, ACall(f, gp_list(args, 0, ls, bd, st, list()), sp)), gp_rw(b, ls, bd2, st, pos)) }
+                else { ALet(x, gp_rw(v, ls, bd, st, vp), gp_rw(b, ls, bd2, st, pos)) },
+                _ => ALet(x, gp_rw(v, ls, bd, st, vp), gp_rw(b, ls, bd2, st, pos)),
+            }
+        },
+        AIf(c, t, el) => AIf(gp_rw(c, ls, bd, st, 0), gp_rw(t, ls, bd, st, pos), gp_rw(el, ls, bd, st, pos)),
+        ACall(f, args, sp) =>
+        if gp_islem(ls, bd, f) {
+            if pos == 1 { gp_ghost(st, sp, ACall(f, gp_list(args, 0, ls, bd, st, list()), sp)) }
+            else { gp_perr(sp, "lemma `${f}` cannot be called for a value — a lemma is ghost code (erased on both tiers, it computes nothing); call it as a statement on its own line (ADR-0161)") }
+        }
+        else if get(st, "lem") == 1 && substr(f, 0, 6) == "$loop$" { gp_perr(sp, "a lemma body cannot loop — its proof is lemma calls, `assert` steps and case splits by `if`/`match`; induct with a recursive lemma call and `decreases` (ADR-0161)") }
+        else { ACall(f, gp_list(args, 0, ls, bd, st, list()), sp) },
+        ACtor(t, args, sp) => ACtor(t, gp_list(args, 0, ls, bd, st, list()), sp),
+        AMatch(s, arms) => AMatch(gp_rw(s, ls, bd, st, 0), gp_arms(arms, 0, ls, bd, st, pos, list())),
+        AField(b, f) => AField(gp_rw(b, ls, bd, st, 0), f),
+        AWith(h, b) => AWith(h, gp_rw(b, ls, bd, st, 0)),
+        ALam(p, pty, b) => ALam(p, pty, gp_rw(b, ls, gp_binds(ls, bd, p, 0), st, 0)),
+        ATry(b, m, h) => ATry(gp_rw(b, ls, bd, st, 0), m, gp_rw(h, ls, gp_bind(ls, bd, get(m, 1)), st, 0)),
+        AWithCap(c, h, b) => AWithCap(c, h, gp_rw(b, ls, gp_bind(ls, bd, c), st, 0)),
+        APerform(cx, o, ar) => APerform(gp_rw(cx, ls, bd, st, 0), o, gp_list(ar, 0, ls, bd, st, list())),
+    }
+}
+// slot 1 of a ghost-bearing fn: the gp_rw output with every ghost statement removed (a ghost
+// call in a non-let statement position becomes the unit value 0 its statement slot discards).
+fn gs_list(xs: Dyn, i: i64, ls: Dyn, bd: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) { gs_list(xs, i + 1, ls, bd, push(acc, gp_strip(get(xs, i), ls, bd, 0))) } else { acc }
+}
+fn gs_arms(arms: Dyn, i: i64, ls: Dyn, bd: Dyn, pos: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let bd2 = gp_patb(ls, bd, p)
+                gs_arms(arms, i + 1, ls, bd, pos, push(acc, Arm(p, gs_list(g, 0, ls, bd2, list()), gp_strip(b, ls, bd2, pos))))
+            }
+        }
+    } else { acc }
+}
+fn gp_strip(e: AE, ls: Dyn, bd: Dyn, pos: i64) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        ASub(a, b) => ASub(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AMul(a, b) => AMul(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        ADiv(a, b) => ADiv(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AMod(a, b) => AMod(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        ALt(a, b) => ALt(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AGt(a, b) => AGt(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        ALe(a, b) => ALe(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AGe(a, b) => AGe(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AEq(a, b) => AEq(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        ANe(a, b) => ANe(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AAnd(a, b) => AAnd(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        AOr(a, b) => AOr(gp_strip(a, ls, bd, 0), gp_strip(b, ls, bd, 0)),
+        ALet(x, v, b) => {
+            let bd2 = gp_bind(ls, bd, x)
+            let ghost = match v { ACall(f, args, sp) => (f == "@assert" && substr(x, 0, 4) == "$ga$") || (substr(x, 0, 6) == "$stmt$" && gp_islem(ls, bd, f)), _ => false }
+            if ghost { gp_strip(b, ls, bd2, pos) }
+            else { ALet(x, gp_strip(v, ls, bd, if substr(x, 0, 6) == "$stmt$" { 1 } else { 0 }), gp_strip(b, ls, bd2, pos)) }
+        },
+        AIf(c, t, el) => AIf(gp_strip(c, ls, bd, 0), gp_strip(t, ls, bd, pos), gp_strip(el, ls, bd, pos)),
+        ACall(f, args, sp) => if pos == 1 && gp_islem(ls, bd, f) { ANum(0, sp) } else { ACall(f, gs_list(args, 0, ls, bd, list()), sp) },
+        ACtor(t, args, sp) => ACtor(t, gs_list(args, 0, ls, bd, list()), sp),
+        AMatch(s, arms) => AMatch(gp_strip(s, ls, bd, 0), gs_arms(arms, 0, ls, bd, pos, list())),
+        AField(b, f) => AField(gp_strip(b, ls, bd, 0), f),
+        AWith(h, b) => AWith(h, gp_strip(b, ls, bd, 0)),
+        ALam(p, pty, b) => ALam(p, pty, gp_strip(b, ls, gp_binds(ls, bd, p, 0), 0)),
+        ATry(b, m, h) => ATry(gp_strip(b, ls, bd, 0), m, gp_strip(h, ls, gp_bind(ls, bd, get(m, 1)), 0)),
+        AWithCap(c, h, b) => AWithCap(c, h, gp_strip(b, ls, gp_bind(ls, bd, c), 0)),
+        APerform(cx, o, ar) => APerform(gp_strip(cx, ls, bd, 0), o, gs_list(ar, 0, ls, bd, list())),
+        _ => e,
+    }
+}
+// a record with slot 1 replaced (a fresh list — records are shared by reference).
+pub fn rec_with_body(rec: Dyn, body: AE) -> Dyn { rwb_go(rec, 0, body, list()) }
+fn rwb_go(rec: Dyn, i: i64, body: AE, acc: Dyn) -> Dyn {
+    if i < len(rec) { rwb_go(rec, i + 1, body, push(acc, if i == 1 { body } else { get(rec, i) })) } else { acc }
+}
+fn gp_lset(ls: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ls) { gp_lset(ls, i + 1, insert(acc, get(ls, i), 1)) } else { acc } }
+fn gp_keys(ft: Dyn, ks: Dyn, i: i64, ls: Dyn, gl: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 7) == "@lemma:" {
+            // a lemma body: statement position throughout; loops refused.
+            let st = insert(insert(insert(dict(), "g", 0), "lem", 1), "loop", 0)
+            let rec = get(ft, k)
+            insert(ft, k, rec_with_body(rec, gp_rw(get(rec, 1), ls, gp_binds(ls, dict(), get(rec, 0), 0), st, 1)))
+        }
+        else if substr(k, 0, 1) == "@" { ft }
+        else {
+            let rec = get(ft, k)
+            let lp = if substr(k, 0, 6) == "$loop$" { 1 } else { 0 }
+            let st = insert(insert(insert(dict(), "g", 0), "lem", 0), "loop", lp)
+            let nb = gp_rw(get(rec, 1), ls, gp_binds(ls, dict(), get(rec, 0), 0), st, 0)
+            if get(st, "g") == 0 && len(keys(ls)) == 0 { ft }
+            else if lp == 1 { insert(ft, k, rec_with_body(rec, nb)) }
+            else if get(st, "g") == 1 {
+                let w = push(gl, k)
+                let g1 = insert(ft, concat("@gbody:", k), nb)
+                insert(ft, k, rec_with_body(rec, gp_strip(nb, ls, gp_binds(ls, dict(), get(rec, 0), 0), 0)))
+            }
+            else { insert(ft, k, rec_with_body(rec, nb)) }   // value-position lemma refs → sentinels
+        }
+        gp_keys(ft, ks, i + 1, ls, gl)
+    } else { 0 }
+}
+pub fn ghost_pass(ft: Dyn) -> i64 {
+    let ls = gp_lset(if has(ft, "@lemmas") { get(ft, "@lemmas") } else { list() }, 0, dict())
+    let gl = if has(ft, "@ghosts") { get(ft, "@ghosts") } else { let z = insert(ft, "@ghosts", list())  get(ft, "@ghosts") }
+    gp_keys(ft, keys(ft), 0, ls, gl)
+}
+// the GHOST VIEW (check + verify tiers only): every ghost-bearing fn gets its "@gbody:" back in
+// slot 1, and every lemma is materialized under its plain name (marked "@islemma:<name>"; its
+// measure "@dec:@lemma:<n>" re-keyed "@dec:<n>"). A lemma whose name a fn already holds is not
+// materialized (verify.ax::proof_err names the clash). Idempotent. NEVER call on a codegen table.
+fn gv_fns(ft: Dyn, gs: Dyn, i: i64) -> i64 {
+    if i < len(gs) {
+        let k = get(gs, i)
+        let u = if has(ft, concat("@gbody:", k)) && has(ft, k) { insert(ft, k, rec_with_body(get(ft, k), get(ft, concat("@gbody:", k)))) } else { ft }
+        gv_fns(ft, gs, i + 1)
+    } else { 0 }
+}
+fn gv_lems(ft: Dyn, ls: Dyn, i: i64) -> i64 {
+    if i < len(ls) {
+        let l = get(ls, i)
+        let u = if has(ft, concat("@islemma:", l)) || has(ft, l) { ft }
+        else {
+            let m = insert(ft, concat("@islemma:", l), 1)
+            let d = if has(ft, concat("@dec:@lemma:", l)) { insert(ft, concat("@dec:", l), get(ft, concat("@dec:@lemma:", l))) } else { ft }
+            insert(ft, l, get(ft, concat("@lemma:", l)))
+        }
+        gv_lems(ft, ls, i + 1)
+    } else { 0 }
+}
+pub fn ghost_view(ft: Dyn) -> Dyn {
+    let u1 = if has(ft, "@ghosts") { gv_fns(ft, get(ft, "@ghosts"), 0) } else { 0 }
+    let u2 = if has(ft, "@lemmas") { gv_lems(ft, get(ft, "@lemmas"), 0) } else { 0 }
+    ft
 }
 
 // ─── the ITERATION HOIST PASS (ADR-0116): var/:= rebindables + statement loops ─────────────
@@ -5290,6 +5576,10 @@ fn ret_type_name(toks: Dyn, i: i64, n: i64) -> Str {
     if i + 1 < n && get(toks, i) == "punct:-" && get(toks, i + 1) == "punct:>" { type_name_at(toks, i + 2, n) } else { "Dyn" }
 }
 
+// the index of a `decreases` clause in [i, brace), or brace (ADR-0161).
+fn decreases_idx(toks: Dyn, i: i64, brace: i64) -> i64 {
+    if i >= brace { brace } else if get(toks, i) == "id:decreases" { i } else { decreases_idx(toks, i + 1, brace) }
+}
 // the index of a top-level `where` in [i, brace), or -1.
 fn where_idx(toks: Dyn, i: i64, brace: i64) -> i64 {
     if i >= brace { 0 - 1 } else if get(toks, i) == "id:where" { i } else { where_idx(toks, i + 1, brace) }
@@ -5300,7 +5590,7 @@ fn ret_ref(toks: Dyn, i: i64, brace: i64, n: i64) -> Dyn {
     if w < 0 { list() }
     else {
         match parse_expr(toks, w + 1, n) {
-            AR(p, k) => push(list(), if k == brace || get(toks, k) == "id:performs" || get(toks, k) == "id:defect" { p } else { where_junk(toks, k) })
+            AR(p, k) => push(list(), if k == brace || get(toks, k) == "id:performs" || get(toks, k) == "id:defect" || get(toks, k) == "id:decreases" { p } else { where_junk(toks, k) })
         }
     }
 }
@@ -5323,7 +5613,7 @@ fn has_performs(toks: Dyn, i: i64, brace: i64) -> Bool { performs_idx(toks, i, b
 // at a trailing `defect` clause so `performs raise defect 1` doesn't slurp the defect tokens. An
 // empty list (`performs {`) DECLARES a pure/effect-free fn — distinct from an absent clause.
 fn collect_row(toks: Dyn, i: i64, brace: i64, acc: Dyn) -> Dyn {
-    if i >= brace || get(toks, i) == "id:defect" { acc }
+    if i >= brace || get(toks, i) == "id:defect" || get(toks, i) == "id:decreases" { acc }
     else if get(toks, i) == "punct:," { collect_row(toks, i + 1, brace, acc) }
     // a per-op FAILURE-PRECONDITION `op where P` (ADR-0096): skip the predicate here (it is collected
     // into @fpre by collect_fpre) so the row still lists just the op names. Selfhost uses no `performs
@@ -5346,7 +5636,7 @@ fn row_nalloc(toks: Dyn, i: i64, brace: i64) -> Bool {
 // the per-op failure preconditions of a `performs op [where P], ..` clause: [[op, predAE], ..] for each
 // op carrying a `where` (ADR-0096). `lastop` tracks the op a `where` attaches to. SPARSE + native-only.
 fn collect_fpre(toks: Dyn, i: i64, brace: i64, lastop: Str, acc: Dyn) -> Dyn {
-    if i >= brace || get(toks, i) == "id:defect" { acc }
+    if i >= brace || get(toks, i) == "id:defect" || get(toks, i) == "id:decreases" { acc }
     else if get(toks, i) == "punct:," { collect_fpre(toks, i + 1, brace, lastop, acc) }
     else if get(toks, i) == "id:where" { match parse_expr(toks, i + 1, brace) { AR(p, k) => collect_fpre(toks, k, brace, lastop, push(acc, push(push(list(), lastop), p))) } }
     else { collect_fpre(toks, i + 1, brace, name_of(get(toks, i)), acc) }

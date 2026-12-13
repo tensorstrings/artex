@@ -126,6 +126,7 @@ error[AX0005]: type error in `double`: ...
 | AX0031 | function name collides with a runtime symbol (for example `render`) |
 | AX0032 | a value born in a `region` escapes it |
 | AX0033 | the allocation-row rule (`performs !Alloc`) |
+| AX0034 | a proof-authoring rule: a `pure fn` that is not pure, an impure call in a predicate or `assert`, a lemma used as a value, a recursive lemma without `decreases` ([verification](verification.md)) |
 
 `ax explain AXnnnn` gives the longer text. Run-time deaths are not coded; they print
 `error: ...` and, where the position is known, the source line with a caret. Examples:

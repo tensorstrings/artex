@@ -1,0 +1,178 @@
+// selfhost/tests/proof_tests.ax — proof authoring in .ax (ADR-0161): `pure fn`, `lemma`,
+// `assert p`, `decreases e`. Pins the syntax (contextual keywords), the erasure of ghost code on
+// both tiers, the check-tier purity / ghost rules (AX0034), and the verify verdicts — every new
+// way to reach PROVED beside a nearby false statement that must not reach it.
+//   scripts/ax test compiler/selfhost/tests/proof_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+use smt
+
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+// the check-tier verdict the driver would print first: parse sentinels, the resolver gate (where the
+// ADR-0161 rules run), then the type checker.
+fn pe_err(src: Str) -> Str {
+    let se = parse_sentinel_err(src)
+    if len(se) > 0 { se } else { let ue = unbound_err(src)  if len(ue) > 0 { ue } else { tc_err(src) } }
+}
+fn rep(src: Str) -> Str { fail_report_nz(src) }
+fn lem_half() -> Str { "lemma half_le(x: i64 where x >= 0) where x / 2 <= x { assert x / 2 >= 0 }" }
+
+// ─── syntax: contextual keywords; the old spellings keep working ──────────────────────────────
+fn test_contextual_keywords() -> i64 {
+    let old = "fn pure(x: i64) -> i64 { let lemma = x  let decreases = 1  lemma + decreases } fn main() -> i64 { let a = assert(1 == 1, \"ok\")  pure(2) }"
+    chk_s("`pure`/`lemma`/`decreases` as identifiers and the runtime assert(..) still check", pe_err(old), "")
+    + chk_i("... and still run", run_program(old), 3)
+}
+fn test_parse_records() -> i64 {
+    let src = concat("pure fn sq(x: i64) -> i64 { x * x } ", concat(lem_half(), concat(" fn f(n: i64 where n >= 0) -> i64 where result >= 0 decreases n { if n == 0 { 0 } else { f(n - 1) } }", m())))
+    let ft = dict()
+    let toks = lex(src)
+    let u = parse_defs(toks, 0, len(toks), ft)
+    chk("`pure fn` records @pure:", has(ft, "@pure:sq"))
+    + chk("a lemma lands under an @ key, never a plain (codegen-visible) one", has(ft, "@lemma:half_le") && !has(ft, "half_le"))
+    + chk("`decreases` records @dec:", has(ft, "@dec:f"))
+    + chk("the ghost view materializes the lemma", has(ghost_view(ft), "half_le"))
+}
+
+// ─── erasure: ghost code is gone from every codegen body, on both tiers ───────────────────────
+fn gsrc() -> Str { concat(lem_half(), " fn f(x: i64 where x >= 0) -> i64 where result <= x { half_le(x)  assert x / 2 <= x  x / 2 } fn main() -> i64 { f(10) }") }
+fn test_erased_native() -> i64 {
+    let ll = compile_ll(gsrc())
+    chk("no lemma symbol in the emitted IR", !has_sub_b(ll, "half_le"))
+    + chk("no assert marker in the emitted IR", !has_sub_b(ll, "@assert"))
+}
+fn test_erased_interp() -> i64 { chk_i("the interpreter runs the erased body", run_program(gsrc()), 5) }
+fn test_assert_not_runtime() -> i64 {
+    // a FALSE assert does not stop the program: it is a proof step, not a check.
+    let src = "fn f(x: i64) -> i64 { assert x > 100  x } fn main() -> i64 { f(1) }"
+    chk_i("a false static assert has no run-time effect (interpreter)", run_program(src), 1)
+    + chk("... and emits nothing natively", !has_sub_b(compile_ll(src), "@assert"))
+}
+fn has_sub_b(h: Str, n: Str) -> Bool { str_has(h, n) }
+
+// ─── check-tier rules (AX0034) ─────────────────────────────────────────────────────────────────
+fn test_pure_rules() -> i64 {
+    chk_has("a pure fn may not print", pe_err(concat("pure fn f(x: i64) -> i64 { print(x)  x }", m())), "calls `print`, which is not a pure builtin")
+    + chk_has("a pure fn may not mutate an argument", pe_err(concat("pure fn f(xs: List[i64]) -> i64 { push(xs, 1)  len(xs) }", m())), "mutates its argument")
+    + chk_has("a pure fn may call only pure fns", pe_err(concat("fn g(x: i64) -> i64 { x } pure fn f(x: i64) -> i64 { g(x) }", m())), "which is not declared `pure fn`")
+    + chk_has("a pure fn may not perform", pe_err(concat("effect Ask { ask() -> i64 } pure fn f(x: i64) -> i64 { x + ask() }", m())), "performs the effect operation `ask`")
+    + chk_s("a fresh local collection may be mutated", pe_err(concat("pure fn f(n: i64) -> i64 { let xs = list()  push(xs, n)  let d = dict()  insert(d, \"k\", n)  len(xs) + get(d, \"k\") }", m())), "")
+    + chk_has("an alias of an argument is not fresh", pe_err(concat("pure fn f(xs: List[i64]) -> i64 { let ys = xs  push(ys, 1)  0 }", m())), "mutates its argument")
+}
+fn test_pred_rules() -> i64 {
+    chk_has("a where predicate may call only pure fns", pe_err(concat("fn g(x: i64) -> i64 { x } fn f(x: i64 where g(x) > 0) -> i64 { x }", m())), "a predicate in `f` calls `g`")
+    + chk_s("... a pure fn is fine", pe_err(concat("pure fn g(x: i64) -> i64 { x } fn f(x: i64 where g(x) > 0) -> i64 { x }", m())), "")
+    + chk_has("an assert predicate is pure", pe_err(concat("fn g(x: i64) -> i64 { print(x)  x } fn f(x: i64) -> i64 { assert g(x) == x  x }", m())), "a predicate in `f` calls `g`")
+    + chk_has("an assert needs a Bool", pe_err(concat("fn f(x: i64) -> i64 { assert x + 1  x }", m())), "an `assert` needs a Bool predicate")
+}
+fn test_lemma_rules() -> i64 {
+    chk_has("a lemma cannot be called for a value", pe_err(concat(lem_half(), concat(" fn f(x: i64) -> i64 { half_le(x) + 1 }", m()))), "cannot be called for a value")
+    + chk_has("a lemma is not a value", pe_err(concat(lem_half(), concat(" fn g(h: (i64) -> i64) -> i64 { h(1) } fn f() -> i64 { g(half_le) }", m()))), "is not a value")
+    + chk_has("a self-recursive lemma needs decreases", pe_err(concat("lemma bad(x: i64) where 1 == 0 { bad(x) }", m())), "has no `decreases` measure")
+    + chk_has("mutual recursion between lemmas is refused", pe_err(concat("lemma la(x: i64) where x > 0 { lb(x) } lemma lb(x: i64) where x > 0 { la(x) }", m())), "mutual recursion between lemmas is not supported")
+    + chk_has("a lemma body cannot mutate", pe_err(concat("lemma l(xs: List[i64]) where len(xs) >= 0 { push(xs, 1)  0 }", m())), "mutates a collection")
+    + chk_has("a lemma cannot appear in a predicate", pe_err(concat("lemma l(x: i64) where x >= 0 { 0 } fn f(x: i64 where l(x)) -> i64 { x }", m())), "calls the lemma `l`")
+    + chk_has("ghost code inside a loop body is refused", pe_err(concat("fn f(n: i64) -> i64 { var i := 0  while i < n { assert i >= 0  i := i + 1 }  i }", m())), "inside a loop body is not supported")
+    + chk_has("a lemma may not share a fn's name", pe_err(concat("fn l(x: i64) -> i64 { x } lemma l(x: i64) where x >= 0 { 0 }", m())), "has the same name as a fn")
+}
+
+// ─── verify: PROVED paths and the false statements beside them ────────────────────────────────
+fn test_assert_lemma_proved() -> i64 {
+    let r = rep(gsrc())
+    chk_has("the lemma's assert step", r, "  assert     half_le: `x / 2 >= 0` at 1:")
+    + chk_has("the lemma itself", r, "  lemma      half_le: `x / 2 <= x` — PROVED [native]")
+    + chk_has("the caller's lemma call checks the precondition", r, "  callsite   half_le: `x >= 0` for param `x` at 1:")
+    + chk_has("the caller", r, "  refine     f: `result <= x` — PROVED [native]")
+}
+// a false lemma used by a caller whose own proof leans on it: modulo, never plain PROVED.
+fn test_false_lemma_taints() -> i64 {
+    let r = rep(concat("lemma bad(n: i64) where n > 5 { 0 } fn g(xs: List[i64]) -> i64 where result > 5 { let n = len(xs)  bad(n)  n }", m()))
+    chk_has("the false lemma is refuted", r, "  lemma      bad: `n > 5` — REFUTED [native]")
+    + chk_has("its user reads modulo the lemma", r, "  refine     g: `result > 5` — PROVED [native] modulo the lemma `bad` (REFUTED), which is not proved")
+    + chk_has("and the run fails", r, "  refine     0 fn refinement(s) proved")
+}
+fn test_assert_vacuous_and_feasible() -> i64 {
+    let r = rep(concat("fn vac(x: i64 where x > 10) -> i64 { if x < 5 { assert false  0 } else { x } } fn feas(x: i64 where x >= 0) -> i64 where result >= 0 { assert false  x }", m()))
+    chk_has("assert false after an infeasible branch is vacuously true", r, "  assert     vac: `false` at 1:")
+    + chk_has("... PROVED", r, "— PROVED [native]")
+    + chk_has("assert false on a feasible path is refuted", r, "  assert     feas: `false` at 1:")
+    + chk_has("... REFUTED", r, "REFUTED [native] (it is false on every path reaching it)")
+}
+fn test_failed_assert_taints_after() -> i64 {
+    let r = rep(concat("fn h(xs: List[i64]) -> i64 where result > 5 { let n = len(xs)  assert n > 5  n }", m()))
+    chk_has("the unprovable assert", r, "  assert     h: `n > 5` at 1:")
+    + chk_has("the facts after it are tainted", r, "PROVED [native] modulo the assert at 1:")
+}
+// a recursive lemma that "proves" false by calling itself: refused without a measure (pinned in
+// test_lemma_rules); with a measure that does not decrease, or can be negative, the measure is
+// refuted and the lemma's IH buys nothing.
+fn test_unfounded_recursion() -> i64 {
+    let nd = rep(concat("lemma bad(x: i64) where 1 == 0 decreases x { bad(x) }", m()))
+    let ng = rep(concat("lemma bad(x: i64) where 1 == 0 decreases x { bad(x - 1) }", m()))
+    chk_has("a non-decreasing measure is refuted", nd, "  decreases  bad: `x` at the call at 1:")
+    + chk_has("... REFUTED", nd, "REFUTED [native] (at this recursive call")
+    + chk_has("the lemma is not proved", nd, "  lemma      0/1 lemma(s) proved")
+    + chk_has("a possibly-negative measure is refuted", ng, "REFUTED [native] (at this recursive call")
+    + chk_has("... and the lemma is not proved", ng, "  lemma      0/1 lemma(s) proved")
+}
+fn test_inductive_lemma() -> i64 {
+    let r = rep(concat("lemma lin(n: i64 where n >= 0, a: i64 where a == 3 * n) where a >= n decreases n { if n > 0 { lin(n - 1, a - 3) } } fn t(n: i64 where n >= 0) -> i64 where result >= n { lin(n, 3 * n)  3 * n }", m()))
+    chk_has("the measure decreases", r, "  decreases  lin: `n` at the call at 1:")
+    + chk_has("the inductive lemma is proved, plainly", r, "  lemma      lin: `a >= n` — PROVED [native]\n")
+    + chk_has("its user", r, "  refine     t: `result >= n` — PROVED [native]\n")
+}
+fn test_decreases_drops_label() -> i64 {
+    let r = rep(concat("fn s(n: i64 where n >= 0) -> i64 where result >= 0 decreases n { if n == 0 { 0 } else { n + s(n - 1) } } fn s2(n: i64 where n >= 0) -> i64 where result >= 0 { if n == 0 { 0 } else { n + s2(n - 1) } }", m()))
+    chk_has("a proved measure: total correctness, no label", r, "  refine     s: `result >= 0` — PROVED [native]\n")
+    + chk_has("no measure: the label stays", r, "  refine     s2: `result >= 0` — PROVED [native] (assuming termination")
+}
+// ghost code must not use a contract proved only "assuming termination": the call never runs.
+fn test_ghost_needs_termination() -> i64 {
+    let r = rep(concat("pure fn spin(x: i64) -> i64 where result == result + 1 { spin(x) } lemma oops(x: i64) where 1 == 0 { assert spin(x) == spin(x) + 1 }", m()))
+    chk_has("the assert leaning on spin's contract is modulo its termination", r, "modulo the contract of `spin` as used in ghost code")
+    + chk_has("the lemma is not proved", r, "  lemma      0/1 lemma(s) proved")
+}
+// a lemma and a pure fn that justify each other are never established (ghost facts are admitted
+// bottom-up, not by the greatest fixpoint).
+fn test_ghost_cycle() -> i64 {
+    let r = rep(concat("lemma la(x: i64) where x > 0 { assert f(x) > 0 } pure fn f(x: i64) -> i64 where result > 0 && x > 0 { la(x)  1 }", m()))
+    chk_has("the lemma is not proved", r, "  lemma      0/1 lemma(s) proved")
+    + chk_has("nor the fn", r, "  refine     0 fn refinement(s) proved")
+}
+fn test_loopinv_contract() -> i64 {
+    let src = concat("fn step(x: i64 where x >= 0) -> i64 where result >= x + 1 { x + 2 } fn f(n: i64 where n >= 0) -> i64 where result >= 0 { var i := 0  var s := 0  while i < n where s >= 0 { s := step(s)  i := i + 1 }  s }", m())
+    chk_s("an invariant that needs a callee contract passes check", pe_err(src), "")
+    + chk_has("verify gives it its own line with the taint", rep(src), "(established + preserved, assuming callee contracts) — PROVED [native]")
+}
+fn test_label_hyp_stripped() -> i64 {
+    // a fn post over its params only (no `result`): a caller leaning on it when it is UNPROVED must
+    // read modulo — the fact carries its dependency label, so contract stripping removes it.
+    let r = rep(concat("fn chk(n: i64) -> i64 where n > 5 { 0 } fn g(xs: List[i64]) -> i64 where result > 5 { let n = len(xs)  let u = chk(n)  n }", m()))
+    chk_has("modulo the unproved result-free postcondition", r, "PROVED [native] modulo the postcondition of `chk`")
+}
+fn test_measure_rules() -> i64 {
+    chk_has("a measure names only params", pe_err(concat("fn f(n: i64 where n >= 0) -> i64 decreases zz { if n == 0 { 0 } else { f(n - 1) } }", m())), "unbound variable `zz` in the `decreases` measure")
+    + chk_has("a measure is not a predicate", pe_err(concat("fn f(n: i64 where n >= 0) -> i64 decreases n > 0 { if n == 0 { 0 } else { f(n - 1) } }", m())), "is a predicate")
+    + chk_has("a stray token after the measure", pe_err(concat("fn f(n: i64 where n >= 0) -> i64 decreases n blah { if n == 0 { 0 } else { f(n - 1) } }", m())), "unexpected token after the `decreases` measure")
+}
+// `assert (..) op ..` is a proof step; `assert(c, msg)` stays the run-time builtin.
+fn test_assert_paren_forms() -> i64 {
+    let src = "fn f(a: i64 where a >= 0, b: i64 where b >= a) -> i64 { assert (a + b) / 2 <= b  b } fn main() -> i64 { let u = assert(1 == 1, \"m\")  f(1, 2) }"
+    chk_s("both forms check", pe_err(src), "")
+    + chk_has("the parenthesized proof step gets a verdict", rep(src), "  assert     f: `(a + b) / 2 <= b` at 1:")
+    + chk_i("and both run", run_program(src), 2)
+}

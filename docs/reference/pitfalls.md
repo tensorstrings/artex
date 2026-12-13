@@ -473,6 +473,27 @@ Output:
   copy of the callee, with a mangled name and the position of the call in the callee
   ([types](types.md)).
 
+## 13. Proof steps: `assert p` is not `assert(p, msg)`, and some ghost facts stop at a join
+
+- `assert x > 0` is a static proof step: `ax verify` gives it a verdict, nothing happens at
+  run time. `assert(x > 0, "msg")` is the run-time builtin that stops the program. The parser
+  tells them apart by the parenthesis: `assert` followed by `(` is the builtin, unless the
+  closing `)` is followed by an operator (`assert (a + b) / 2 <= b` is a proof step). A
+  `pure fn` or a lemma may not call the run-time builtin (`AX0034`).
+- A lemma call or `assert` inside a statement-position `if` (`if c { lemma(x) }`) gives its
+  fact only inside that branch; after the `if` the fact is gone. State it before the branch,
+  or use the fact inside the branch. In a lemma body the branches are the proof, so this is
+  the normal shape there (`if n > 0 { steps(n - 1, a - 3) }`).
+- A ghost statement inside a loop body is refused (`AX0034`); state the fact as the loop's
+  `where` invariant.
+- Only `pure fn`s may be called in a `where`, `decreases` or `assert` predicate. A `where`
+  that called an ordinary function used to pass `ax check` (and was UNDECIDED at verify); it
+  is now `AX0034`. Standard-library functions are not marked `pure`, so they cannot be called
+  there yet.
+- Five divisions in one obligation are more than the built-in solver lowers at once. A lemma
+  that turns `x / 2` into linear bounds (`2 * h <= x && x <= 2 * h + 1`) lets a caller chain
+  many of them ([verification](verification.md)).
+
 ## Changed on 2026-12-12
 
 Older material (earlier drafts of this reference, the style guide, issue discussions) may
@@ -505,9 +526,12 @@ describe these as sharp edges. They no longer are:
   `if 5 { .. }` was a valid condition. `Bool` is now its own type at check time: arithmetic
   and ordering on a Bool, a non-Bool condition, and a Bool/`i64` mismatch are `AX0005`. Use
   `n != 0` and `bool_to_int(b)` to convert ([types](types.md), ADR-0160).
+- **A literal list's length was unknown to `ax verify`.** `at([1, 2, 3], 5)` read UNDECIDED; a
+  literal argument's length is now known, so that call is REFUTED (and a let-bound literal gives
+  `len(xs) >= 3`) ([verification](verification.md), ADR-0161).
 - **A `lin`, `aff` or `gr[n]` value could escape counting** by being passed to an ungraded
   parameter, stored in a list or tuple, rebound by a pattern, passed to a local lambda, or
   used in a body that can reach a multi-shot operation. Each is now a check error
   ([grades](grades.md)).
 
-*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0162 (native solver, Z3 as oracle).*
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle).*

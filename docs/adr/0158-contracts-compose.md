@@ -55,9 +55,15 @@ No verdict on the tour or examples changed. Verify times are unchanged.
 
 - The Z3 path matches by reading only; Z3 is not installed where this was built.
 - Calls through closures and function values carry no contract.
-- Loop invariants checked at `ax check` do not assume contracts.
-- A literal list's length is not known.
-- Termination: a decreasing `where` measure is the next obligation.
+- ~~Loop invariants checked at `ax check` do not assume contracts.~~ Closed by ADR-0161: an
+  invariant that needs a callee contract is accepted on the contract walk and gets its own
+  `loopinv` verdict line with the taint.
+- ~~A literal list's length is not known.~~ Closed by ADR-0161 (a literal argument's length is
+  exact; a let-bound literal gives a lower bound).
+- ~~Termination: a decreasing `where` measure is the next obligation.~~ Closed by ADR-0161
+  (`decreases e`; a proved measure drops the "assuming termination" label for self-recursion).
+- A postcondition that does not mention `result` escaped contract stripping (found and fixed by
+  ADR-0161: assumed facts now carry their dependency label).
 
 ## Where this points
 

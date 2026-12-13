@@ -238,7 +238,10 @@ help: a variable `x` is in scope — did you mean that?
 A `while` loop may carry an invariant: `while cond where inv { ... }`. The invariant must hold
 when the loop is entered and be preserved by every iteration. Unlike the refinements above,
 an invariant that is false on entry or not preserved is a **compile error from `ax check`
-itself** (`AX0022`).
+itself** (`AX0022`). An invariant that holds only because of a function the
+loop calls may lean on that function's postcondition (the loop walk assumes callee contracts,
+ADR-0161); `ax verify` then prints that invariant on its own `loopinv` line, `PROVED modulo ...`
+if the contract it used is not proved.
 
 ```artex
 // A loop invariant is a `where` after the loop condition.
@@ -301,6 +304,283 @@ error[AX0022]: type error in `f`: loop invariant not established on entry: the s
   |     ^
 ```
 
+## Writing proofs: `pure fn`, `assert`, `lemma`, `decreases`
+
+When the solver cannot see a property in one step, you can write the proof in the program
+(ADR-0161). Four forms, all checked by `ax check` and judged by `ax verify`:
+
+| Form | Where | Meaning |
+|---|---|---|
+| `pure fn f(..) -> T { .. }` | declaration | `f` performs no effect, does no I/O, and mutates nothing it was given; it calls only `pure fn`s and pure builtins. It may build and mutate a fresh local `list()`/`dict()`. Checked; violations are `AX0034`. |
+| `assert p` | a statement in a fn or lemma body | a proof step: `ax verify` gives it its own verdict line, and `p` is a known fact on the path after it. It is erased: nothing happens at run time, on either tier. |
+| `lemma name(params where pre) where post { body }` | declaration | ghost code: checked and verified, never run, emits no code. Its body is the proof (asserts, calls to other lemmas, `if`/`match` case splits). |
+| `decreases e` | the last header clause of a fn or lemma, before `{` | a termination measure: at each recursive call `ax verify` proves `0 <= e` for the caller and that `e` at the call's arguments is strictly smaller. |
+
+Calling a lemma as a statement, `name(args)` on its own line, checks the lemma's
+preconditions at that point (a call-site line like any other) and, when they are proved, adds
+its postcondition at those arguments to the known facts. A lemma cannot be called for a value,
+passed as a value, or called in a predicate. The predicates of `where`, `decreases` and
+`assert`, and a lemma call's arguments, may call only `pure fn`s and non-mutating builtins.
+
+A lemma that turns integer division into linear facts, used by a function that halves five
+times:
+
+```artex
+// A lemma about integer division, used by a function. `halve_bounds` pins `x / 2` between
+// two linear bounds. `shrink` halves five times and calls the lemma after each step, so
+// every fact its postcondition needs is linear. Without the lemma calls the built-in solver
+// cannot prove `shrink`: five divisions are more than it lowers in one obligation.
+lemma halve_bounds(x: i64 where x >= 0, h: i64 where h == x / 2) where 2 * h <= x && x <= 2 * h + 1 && h >= 0 {
+    assert 2 * (x / 2) <= x
+}
+
+fn shrink(x: i64 where x >= 0) -> i64 where 32 * result <= x {
+    let a = x / 2
+    halve_bounds(x, a)
+    let b = a / 2
+    halve_bounds(a, b)
+    assert 4 * b <= x
+    let c = b / 2
+    halve_bounds(b, c)
+    let d = c / 2
+    halve_bounds(c, d)
+    let e = d / 2
+    halve_bounds(d, e)
+    e
+}
+
+fn main() -> i64 {
+    print(shrink(1000))
+    0
+}
+```
+
+*Snippet: `snippets/verification_13.ax`*
+
+`ax run` output: `31`. `ax verify` output:
+
+```
+ok
+  failures   no un-declared Failure surface
+  callsite   halve_bounds: `x >= 0` for param `x` at 11:5 — PROVED [native]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 11:5 — PROVED [native]
+  callsite   halve_bounds: `x >= 0` for param `x` at 13:5 — PROVED [native]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 13:5 — PROVED [native]
+  callsite   halve_bounds: `x >= 0` for param `x` at 16:5 — PROVED [native]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 16:5 — PROVED [native]
+  callsite   halve_bounds: `x >= 0` for param `x` at 18:5 — PROVED [native]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 18:5 — PROVED [native]
+  callsite   halve_bounds: `x >= 0` for param `x` at 20:5 — PROVED [native]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 20:5 — PROVED [native]
+  callsite   shrink: `x >= 0` for param `x` at 25:11 — PROVED [native]
+  callsite   11/11 call-site `where` obligation(s) discharged (11 native, 0 by z3 only)
+  assert     halve_bounds: `2 * (x / 2) <= x` at 6:5 — PROVED [native]
+  assert     shrink: `4 * b <= x` at 14:5 — PROVED [native]
+  assert     2/2 assert step(s) proved
+  lemma      halve_bounds: `2 * h <= x && x <= 2 * h + 1 && h >= 0` — PROVED [native]
+  refine     shrink: `32 * result <= x` — PROVED [native]
+  lemma      1/1 lemma(s) proved (1 native, 0 by z3 only)
+  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+```
+
+Without the five `halve_bounds(..)` lines the last line reads `refine shrink: ... — UNDECIDED`
+under `--no-z3`: five divisions in one obligation are more than the built-in solver lowers at
+once (Z3 proves it, `PROVED by z3 only`). Each lemma call contributes linear facts instead.
+
+An inductive lemma. The recursive call is the induction hypothesis, and `decreases n` is checked
+at that call:
+
+```artex
+// An inductive lemma. A counter that starts at 1 and gains 3 per step is, after n steps, at
+// least n + 1. The recursive call is the induction hypothesis; `decreases n` is the measure
+// `ax verify` checks at that call (non-negative and strictly smaller).
+lemma steps(n: i64 where n >= 0, a: i64 where a == 3 * n + 1) where a >= n + 1 decreases n {
+    if n > 0 {
+        steps(n - 1, a - 3)
+    }
+}
+
+fn after(n: i64 where n >= 0) -> i64 where result > n {
+    steps(n, 3 * n + 1)
+    3 * n + 1
+}
+
+fn main() -> i64 {
+    print(after(4))
+    0
+}
+```
+
+*Snippet: `snippets/verification_14.ax`*
+
+`ax run` output: `13`. `ax verify` output:
+
+```
+ok
+  failures   no un-declared Failure surface
+  callsite   after: `n >= 0` for param `n` at 16:11 — PROVED [native]
+  callsite   steps: `n >= 0` for param `n` at 11:5 — PROVED [native]
+  callsite   steps: `a == 3 * n + 1` for param `n` at 11:5 — PROVED [native]
+  callsite   steps: `n >= 0` for param `n` at 6:9 — PROVED [native]
+  callsite   steps: `a == 3 * n + 1` for param `n` at 6:9 — PROVED [native]
+  callsite   5/5 call-site `where` obligation(s) discharged (5 native, 0 by z3 only)
+  decreases  steps: `n` at the call at 6:9 — PROVED [native]
+  decreases  1/1 termination-measure obligation(s) proved
+  refine     after: `result > n` — PROVED [native]
+  lemma      steps: `a >= n + 1` — PROVED [native]
+  lemma      1/1 lemma(s) proved (1 native, 0 by z3 only)
+  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+```
+
+(This statement is linear, so the built-in solver would also prove it without the induction; the
+lemma shows the mechanism. The solver treats products as opaque atoms and does not multiply out
+`(n - 1) * c`, so an inductive step that needs `n * c == (n - 1) * c + c` is UNDECIDED natively
+and `PROVED by z3 only` with Z3.)
+
+A recursive function whose proof no longer says "assuming termination":
+
+```artex
+// `decreases` on a function: with the measure proved, the recursive proof no longer says
+// "assuming termination". `pure fn` marks the function as having no effects (checked).
+pure fn count_down(n: i64 where n >= 0) -> i64 where result == 0 decreases n {
+    if n == 0 { 0 } else { count_down(n - 1) }
+}
+
+fn main() -> i64 {
+    print(count_down(5))
+    0
+}
+```
+
+*Snippet: `snippets/verification_15.ax`*
+
+`ax run` output: `0`. `ax verify` output:
+
+```
+ok
+  failures   no un-declared Failure surface
+  callsite   count_down: `n >= 0` for param `n` at 8:11 — PROVED [native]
+  callsite   count_down: `n >= 0` for param `n` at 4:28 — PROVED [native]
+  callsite   2/2 call-site `where` obligation(s) discharged (2 native, 0 by z3 only)
+  decreases  count_down: `n` at the call at 4:28 — PROVED [native]
+  decreases  1/1 termination-measure obligation(s) proved
+  refine     count_down: `result == 0` — PROVED [native]
+  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+```
+
+Without the `decreases n` clause the refine line reads `PROVED [native] (assuming termination —
+the recursive call(s) assume this postcondition; no termination argument)`. Mutually recursive
+functions keep that label even with a measure: only direct self-calls are measured.
+
+### What a proof step may lean on
+
+A fact from a lemma, or from an earlier `assert`, is only as good as that lemma or assert. As
+with postconditions (ADR-0158), a verdict that leans on one that is not proved prints
+`PROVED modulo ...` and is not counted as proved:
+
+```artex
+// A lemma that is false, used by a caller. The caller's proof leans on the lemma, so it is
+// reported as PROVED only modulo the lemma, never plainly; the refuted lemma fails the run.
+lemma big(n: i64) where n > 5 {
+    0
+}
+
+fn count(xs: List[i64]) -> i64 where result > 5 {
+    let n = len(xs)
+    big(n)
+    n
+}
+
+fn main() -> i64 {
+    print(count([1, 2]))
+    0
+}
+```
+
+*Snippet: `snippets/verification_16.ax`*
+
+`ax run` prints `2`. `ax verify` output (exit status 1):
+
+```
+verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
+  failures   no un-declared Failure surface
+  lemma      big: `n > 5` — REFUTED [native] (a counterexample exists: an input admitted by the lemma's `where`s breaks it)
+  refine     count: `result > 5` — PROVED [native] modulo the lemma `big` (REFUTED), which is not proved
+  lemma      0/1 lemma(s) proved (0 native, 0 by z3 only)
+  refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+```
+
+The rules that keep ghost code from proving false things:
+
+- A lemma's facts are added only after its preconditions are proved at the call; otherwise the
+  call-site line says why and nothing is added.
+- A lemma that calls itself must carry `decreases` (`AX0034` otherwise); if the measure is not
+  proved, the lemma is not established and every verdict leaning on it reads `modulo`. Lemmas
+  may not call each other in a cycle (`AX0034`).
+- A lemma, and a function's contract used inside ghost code (an `assert`, a lemma argument, a
+  lemma body), is established bottom-up: never by assuming itself, except as the induction
+  hypothesis under a proved measure. A `pure fn` whose contract is used in ghost code must also
+  terminate (no loop, every recursive call measured), because a ghost call never runs.
+- `assert false` after a branch that cannot be reached is PROVED (vacuously); on a path that
+  can be reached it is REFUTED, and the run fails.
+
+```artex
+// Expected to FAIL `ax check`: a `pure fn` may not perform I/O.
+pure fn noisy(x: i64) -> i64 {
+    print(x)
+    x
+}
+
+fn main() -> i64 {
+    print(noisy(1))
+    0
+}
+```
+
+*Snippet: `snippets/verification_17_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0034]: `pure fn noisy` calls `print`, which is not a pure builtin (I/O, process, clock and raw-memory builtins are effects) (ADR-0161)
+ --> docs/reference/snippets/verification_17_err.ax:3:5
+  |
+3 |     print(x)
+  |     ^
+help: keep the call out of pure code — a pure function computes its result from its arguments alone
+```
+
+```artex
+// Expected to FAIL `ax check`: a lemma that calls itself needs a `decreases` measure.
+lemma anything(x: i64) where x == x + 1 {
+    anything(x)
+}
+
+fn main() -> i64 {
+    0
+}
+```
+
+*Snippet: `snippets/verification_18_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0034]: lemma `anything` calls itself but has no `decreases` measure — an unfounded recursive call would prove anything (ADR-0161)
+ --> docs/reference/snippets/verification_18_err.ax:3:5
+  |
+3 |     anything(x)
+  |     ^
+help: add `decreases e` before the body, with `e` an integer that is non-negative and strictly smaller at every recursive call
+```
+
+`ax verify --oracle` decides the assert, lemma and decreases obligations with both engines too,
+on the same hypotheses (lemma facts and earlier asserts included).
+
 ## The failure surface
 
 `ax verify` also lists every function that can raise an operation it does not declare in a
@@ -353,7 +633,8 @@ It proves (`PROVED`) or refutes (`REFUTED`):
   own verdict line naming the engine that decided it;
 - a callee's proved postcondition, assumed at its call sites; a recursive function's
   postcondition, by assuming it at the recursive calls (`PROVED [native] (assuming
-  termination ...)`: there is no termination argument yet);
+  termination ...)`, unless the function carries a proved `decreases` measure);
+- `assert` steps, lemmas, and `decreases` measures (above), each with its own line;
 - loop invariants (established on entry, preserved by the body);
 - the undeclared-Failure surface of each function (advice only: the `CAN FAIL` lines do not
   change the exit status).
@@ -445,12 +726,13 @@ ok
   and a note counts such obligations once; under `ax verify --no-z3` it reads
   `UNDECIDED (the native solver cannot decide it; z3 escalation disabled)`.
 
-- decide a refinement over a length it cannot see — here the length of a list literal — or
-  over other non-arithmetic terms: it is `UNDECIDED` and the call proceeds:
+- know a length it cannot see, or reason about other non-arithmetic terms. The length of a
+  list literal it does know: here the call is REFUTED, and the bad index still dies named at run
+  time, since nothing is checked while the program runs:
 
 ```artex
-// The prover does not know the length of a list literal, so this call is UNDECIDED.
-// The bad index then dies named at run time.
+// The prover knows a list literal's length, so `ax verify` refutes this call.
+// Nothing is checked at run time: the bad index dies named there.
 fn at(xs: List[i64], i: i64 where 0 <= i && i < len(xs)) -> i64 {
     get(xs, i)
 }
@@ -463,15 +745,18 @@ fn main() -> i64 {
 
 *Snippet: `snippets/verification_11_die.ax`*
 
-`ax verify` output (exit status 0):
+`ax verify` output (exit status 1):
 
 ```
-ok, with 1 UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on these)
+verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   failures   no un-declared Failure surface
-  callsite   at: cannot prove `0 <= i && i < len(xs)` for param `xs` at 8:11 — UNDECIDED (a counterexample needs the length of a value the prover cannot see)
+  callsite   at: cannot prove `0 <= i && i < len(xs)` for param `xs` at 8:11 — REFUTED [native] (a caller value reaching this site violates the callee's `where`)
   callsite   0/1 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
 ```
+
+A length that is not a literal's (a parameter's, or one the program may have grown) stays
+UNDECIDED unless a `where` bounds it.
 
 `ax run` of this program stops at `get` with `error: index 5 out of bounds for a list of
 length 3` (the run-time check is the backstop the prover does not yet replace).
@@ -481,7 +766,10 @@ length 3` (the run-time check is the backstop the prover does not yet replace).
 - reason about the 63-bit range: `PROVED` and `REFUTED` are judged over unbounded integers,
   so a proved postcondition can still be violated by an overflow, which dies named at run
   time ([types](types.md));
-- prove termination, memory safety, or anything about code that is not refined.
+- prove termination without a `decreases` measure, measure mutual recursion, reason about
+  memory safety, or anything about code that is not refined;
+- give a lemma fact past the join of a statement-position `if` (see [pitfalls](pitfalls.md));
+- accept a proof step inside a loop body.
 
 ## The oracle gate
 
@@ -503,5 +791,8 @@ rules them out turns a run-time death into a compile-time guarantee only where t
 - Anything beyond refinements, loop invariants and the failure surface: the design calls for
   Lean interop and model checking, but no command in `scripts/ax` exposes them today.
 - Reusable refinement aliases: a refinement is written on each parameter or result.
+- `spec fn` (a pure function the solver unfolds inside contracts), quantifiers, and facts about
+  collection contents; a `pure fn` called in a `where` is allowed but outside the solver's
+  fragment (UNDECIDED).
 
-*Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0162 (the native solver; Z3 as oracle).*
+*Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle).*
