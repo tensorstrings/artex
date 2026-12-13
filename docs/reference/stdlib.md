@@ -14,32 +14,56 @@ Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 [verification](verification.md)) accepts is declared `pure fn`, so it may be called in a
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
-about. The marker changes nothing at run time. 160 of the 363 functions in the modules below
-are pure (`std::mc`, added the same day, is not counted: none of its 18 functions is marked):
+about. The marker changes nothing at run time. Since the purity check follows loop
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 225 of the 381
+functions are pure (160 before):
 
 | Module | pure / all | Why the others are not |
 |---|---|---|
-| `ad` | 55/81 | they mutate a tape or gradient record passed in, call a function value, or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
-| `dict` | 2/8 | `fold` calls a function value; `values`, `to_list`, `from_list`, `update` build their result with a loop whose accumulator the check does not see as a fresh local |
+| `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `dict` | 7/8 | `update` mutates the dict it is given |
 | `io` | 1/7 | reading input and files is I/O |
-| `json` | 23/34 | the parser and emitter accumulate through loops over shared lists |
-| `list` | 2/29 | `all`, `any`, `contains`, `find`, `find_index`, `fold_until` stop early through `try` (handling an effect); `map`, `reverse`, `take`, `zip`, `range_list` and the like fill an accumulator in a loop; `each`, `filter`, `fold`, `flat_map`, `*_by` call a function value |
-| `mat` | 6/14 | `mat_new` / `mat_tabulate` and the raw float stores |
-| `net` | 2/19 | sockets |
-| `option` | 7/11 | `map`, `and_then`, `map_err` call a function value; `unwrap` performs `opt_fail` |
+| `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
+| `list` | 29/29 | |
+| `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
+| `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
+| `net` | 2/19 | sockets, raw memory |
+| `option` | 10/11 | `unwrap` performs `opt_fail` |
 | `proc`, `region`, `time` | 0/7, 0/2, 0/5 | processes, region brackets, the clock |
-| `quantum` | 15/27 | loop accumulators over state vectors |
-| `rand` | 1/5 | the generator state is mutated in place |
+| `quantum` | 15/27 | the simulator mutates its state record in place (`qs_put`, `qs_rand01`) |
+| `rand` | 1/5 | the generator state is mutated in place; `range` prints; `seeded` reads the clock |
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
-| `set` | 4/11 | `add` mutates the set; `remove`, `difference`, `subset` stop early through `try` |
-| `str` | 27/37 | `contains`, `index_of`, `rfind` (and `find`, `find_opt` through them) stop early through `try`; `split`, `lines`, `chars`, `bytes`, `split_whitespace` fill an accumulator in a loop |
+| `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
+| `str` | 37/37 | |
 | `t3` | 5/5 | |
-| `trace` | 5/11 | they print or keep a log |
-| `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, and `math_fail` |
+| `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
+| `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
 
-The loop-accumulator case is a limit of the check rather than of the functions: a `var acc :=
-list()` updated in a `while` or `for` becomes a parameter of the loop's helper, which the check
-cannot see is fresh.
+What a newly pure list or string function buys: it may be called in a `where`, an `assert` or
+a lemma statement, and from other pure code (`map(xs, f)` from a `pure fn` needs `f` to be a
+pure function value). It does not make the solver see lists: the result of such a call is
+outside the verification profile ([verification](verification.md#the-verification-profile-artex-verify-1)),
+and none of the 65 newly pure functions has only `i64` / `Bool` parameters and result, so no new
+function became a solver term.
+
+```artex
+// Library list functions are `pure fn` now, so a `pure fn` may call them. The lambda passed to
+// `map` is checked as pure too: it may not print or mutate what it was given.
+use std::list::{map, reverse}
+
+pure fn doubled_rev(xs: List[i64]) -> Dyn {
+    reverse(map(xs, fn(x) => x * 2))
+}
+
+fn main() -> i64 {
+    print(doubled_rev([1, 2, 3]))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_11.ax`*
+
+Output: `[6, 4, 2]`.
 
 ## Builtins (no `use` needed)
 

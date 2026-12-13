@@ -5,7 +5,7 @@
 
 # ADR-0164: Lean and Quint are oracles too — proofs and models are native, judged from outside
 
-- Status: direction accepted (owner, 2026-12-13); step 1 (certificates, native checker, Lean oracle) and step 3 (native model checker, Quint oracle) implemented — see the end
+- Status: direction accepted (owner, 2026-12-13); step 1 (certificates, native checker, Lean oracle) and step 3 (native model checker, Quint oracle) implemented; the receipt per run and the declared profile `artex-verify-1` implemented — see the end
 - Date: 2026-12-13
 - Refines: ADR-0162 (native solver, Z3 as oracle), ADR-0001 (external Lean proof tier),
   ADR-0055 (model-checking tier), ADR-0161 (proof authoring)
@@ -280,8 +280,9 @@ checks the native proof even where its automation finds none.
   decision procedures out of the check entirely.
 - The older `farkas_check`/`cutplane_check`/`witness_check` in `lia.ax` overlap `cert.ax`;
   proofck's arithmetic leaf could move to `cert.ax` and they could be retired.
-- The receipt-per-run idea (Anneal): `--cert` is a first piece; assumptions and the overflow
-  footer are not yet in it.
+- ~~The receipt-per-run idea (Anneal): `--cert` is a first piece; assumptions and the overflow
+  footer are not yet in it.~~ Built: `ax verify --receipt` and the report's `receipt` line (see
+  the receipt and profile section below).
 
 ## Implemented (step 3, 2026-12-13): the model layer — a native checker, Quint as judge
 
@@ -408,3 +409,118 @@ instead of sampled. That description is probably the right first-class surface f
   remove the rendering cost and the float edges.
 - Symmetry and partial-order reduction, BMC through the SMT driver, and the `spec` surface of
   ADR-0055 remain unbuilt.
+
+## Implemented (2026-12-13): the receipt per run, and the declared profile `artex-verify-1`
+
+Two of the "Ideas taken from Anneal": one machine-readable statement of what a run established,
+and a named fragment the verifier states it covers, with everything outside it reported as such.
+
+### The receipt
+
+Every verdict line the report prints is also a record, made at the line's own call site in
+`llvm.ax` from the same verdict and the same rendered text (`rc_add` takes the line it prints
+and reads the verdict word back out of it): kind (refinement, call site, assert, lemma,
+decreases, loop invariant, failure surface, ε-law, memory token), function, obligation,
+position, verdict, engine (`native` with a checked certificate, `z3 only`, `bookkeeping`, none),
+the dependency labels the verdict leans on, its "assuming termination" flag, and the exact line.
+A check-tier loop invariant that the report only counts gets a record too (certified through its
+contract-mode VCs, as before). The blocks the report renders as text only (failure surface,
+ε-laws, memory tokens) are parsed back from that text. There is no second analysis.
+
+`rc_finish` sorts the records into three groups:
+
+- **proved**: verdict PROVED with a checked certificate — including a `PROVED modulo …`, which
+  then rests on assumed items;
+- **assumed**: what proved items lean on that the run did not prove — every label of a `modulo`
+  taint (a contract, lemma, assert, measure or ghost contract that is not established, with its
+  verdict), the termination of a recursion proved "assuming termination", the integer model
+  (unbounded integers; PROVED means "whenever it returns normally"; i64 traps), the builtin model
+  of `len` (when a proof's VCs speak of a length), the raw-memory and foreign builtins
+  (`mem_*`, `load*`/`store*`, `tag`, `sys_*`, region brackets) a proved function calls, and the
+  verdicts accepted without a certificate (PROVED by z3 only, the ε-law floor, the memory-token
+  bookkeeping, a `decreases` with no recursive call). Dependencies are followed: a proved item
+  using a contract inherits what that contract's own record rests on (a fixpoint, capped at 32
+  rounds). The good contracts a stripped-contract proof did not need are still followed — an
+  over-approximation, which can only list more;
+- **not proved**: REFUTED, UNDECIDED, OUTSIDE PROFILE, UNPARSED, CAN FAIL.
+
+Not listed as assumptions: dropped hypotheses (dropping one weakens what the solver may use,
+which is sound; `--cert` lists them under `uses.dropped`).
+
+`ax verify --receipt out.json f.ax` writes `artex-receipt-1`: the profile name; the tool (the
+`axc` path, its SHA-256 by `sha256sum`, and `git rev-parse HEAD` of the checkout holding the
+binary with a dirty flag from `git status --porcelain` — read at run time, not embedded at build
+time); the flags; the SHA-256 of the entry file and of the resolved unit that was verified; oracle
+availability (z3 present/absent/disabled; Lean and Quint present/absent, by a lookup only — never
+run); the headline and exit status; the three groups; one record per obligation with the
+assumed items it rests on. The report's last line is the human summary
+(`receipt    N proved (checked), M assumed, K not proved — assumed: …`, at most six names), printed
+when the run judged at least one obligation; a unit with nothing to judge is byte-identical to
+before.
+
+### The profile
+
+`verify.ax vprof_table` is the single table: 17 rows inside (types `i64`, `Bool`, `Field[p]`,
+lengths; arithmetic, `/` `%` by a nonzero constant, comparisons, connectives, calls to spec-eligible
+pure fns and to contracted fns; the statement spine, loops through invariants, proof statements;
+`fn` contracts, `pure fn`/`spec fn`/`lemma`, `decreases`, unmeasured recursion) and 16 outside
+(floats, strings, collection contents, field reads, opaque calls, other builtins, `len` of an
+expression, variable divisors, function values, `if`/`match` as a value, constructors, a bare
+Bool variable as a predicate, effects, loops without an invariant or with `break`, termination of
+loops and mutual recursion, other forms). `ax verify --profile` prints it; the receipt records its
+name. It is versioned by name: moving a row means `artex-verify-2`.
+
+A not-proved verdict is split by what it turns on:
+
+| Reason (`smt.ax` verdict) | Verdict now |
+|---|---|
+| `frag`: the predicate, or a VC term, is outside the fragment | OUTSIDE PROFILE, naming the first outside construct of the predicate (`pf_pred`), else of the VC goal (a variable divisor) |
+| `unc` over an unrefined parameter of the function framing the VC | UNDECIDED (inside: add a `where`) |
+| `unc` over a length, a contract result (`$r$`), a result whose precondition was not proved (`$u$`), an assert's fact | UNDECIDED |
+| `unc` over a value the walk minted for an out-of-fragment construct (`$o$k`, an unconstrained `let`, a pattern bound from a non-fragment scrutinee, a post-loop state name of a loop with no invariant or with break) | OUTSIDE PROFILE, naming it |
+| `unc` over a post-loop state name of a loop with an invariant | UNDECIDED (the invariant does not pin it down) |
+| `unc` over a call under a handler (`$w$`) | OUTSIDE PROFILE (effects) |
+| `noz3`, `z3gaveup`, `z3off` | UNDECIDED |
+| `taint` (refuted only under an unproved contract) | UNDECIDED |
+| `certbad` | UNDECIDED (INTERNAL ERROR), unchanged |
+
+Naming the construct needs provenance the walk did not keep: every opaque name the contract-mode
+walk mints records `[profile row, construct, token position]` under `@opq:<walk>|<name>`, where
+`<walk>` (`<fn>|<target>`, set at each walk entry) identifies a deterministic walk, so the names are
+exactly the old ones (no VC, query or certificate changed). `vd_class` reads it back for the
+obligation's own walk.
+
+**Exit policy.** OUTSIDE PROFILE counts like UNDECIDED (ADR-0155 §2): not proved, exit 0, named
+in the headline (`ok, with 1 OUTSIDE PROFILE obligation(s) — not proved`, or `… N UNDECIDED and M
+OUTSIDE PROFILE …`; the FAILED headline adds `, M outside the profile`); `--strict` fails on it.
+A report with no OUTSIDE PROFILE verdict keeps its old headline bytes.
+
+### Measured
+
+| | result |
+|---|---|
+| verdict changes, tour + examples (46 files) | none (only the appended `receipt` line) |
+| verdict changes, reference snippets + oracle corpus (38 files) | one: `oracle/hard.ax` `vdiv` (`result <= x` over `x / y`) UNDECIDED → OUTSIDE PROFILE |
+| z3 oracle gate | 12 files, 270 VCs: 258 agree, 0 RED, 2 worklist, 258 certificates checked, 0 rejected (unchanged) |
+| Lean oracle gate | 245 agree, 0 RED, 13 Lean-could-not-prove, 234 replays accepted, 0 rejected (unchanged) |
+| verify time, `--no-z3` | tour 1.01 s → 1.01 s; oracle corpus 0.58 s → 0.61 s (baseline relinked at -O2 for the comparison) |
+| tests | `receipt_tests` (12): an independent reading of the printed report agrees with the receipt line for line on six units; an unproved lemma under a proved caller is listed as assumed and the caller rests on it; termination, the integer model and the `len` model are listed when used; OUTSIDE PROFILE verdicts, positions, exit policy; the JSON |
+
+### Found along the way
+
+- `docs/reference/snippets/verification_15.ax` (`pure fn count_down ... decreases n`) prints
+  `PROVED [native, checked] modulo the contract of `count_down` as used in ghost code ...` at
+  490c59b, before this work; the reference shows plain PROVED. A spec-eligible pure fn's
+  run-time recursive call is now a term whose request leans on `@t:count_down`, which the
+  stratified admission does not grant. Left as found; the receipt shows the assumption.
+- `where` cannot hold a lambda: its parameters read as unbound names (`AX0003`). A pure
+  higher-order function is called in a specification with a named `pure fn`.
+
+### Open
+
+- Hypotheses dropped by the solver and the length-filter drops are in `--cert`, not in the
+  receipt.
+- The tool commit is read from the binary's checkout at run time; a binary copied elsewhere
+  reports none. Embedding it at build time needs a rebuild-script hook.
+- An OUTSIDE PROFILE from a VC term (a variable divisor reached through the body) names the term
+  but has no source position.

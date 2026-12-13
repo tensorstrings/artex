@@ -1,0 +1,96 @@
+// selfhost/tests/purity_tests.ax — `pure fn`, round 3 (ADR-0161; artex-ohff): the AX0034 walk sees
+// (a) a loop accumulator — a fresh local threaded through the loop helper's state — as fresh,
+// (b) a call of a function-typed PARAMETER as pure relative to that argument (the call site then
+// requires a pure function value), (c) an effect handled by a `try` inside the body (`break`) as
+// not escaping. Every relaxation sits beside the impure neighbour it must still refuse.
+//   scripts/ax test compiler/selfhost/tests/purity_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+use smt
+
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+fn pe_err(src: Str) -> Str {
+    let se = parse_sentinel_err(src)
+    if len(se) > 0 { se } else { let ue = unbound_err(src)  if len(ue) > 0 { ue } else { tc_err(src) } }
+}
+fn ok(label: Str, src: Str) -> i64 { chk_s(label, pe_err(concat(src, m())), "") }
+fn no(label: Str, src: Str, why: Str) -> i64 { chk_has(label, pe_err(concat(src, m())), why) }
+fn mut_msg() -> Str { "mutates its argument or something reachable from it" }
+fn map2() -> Str { "pure fn map2(xs: Dyn, f: (Dyn) -> Dyn) -> Dyn { var out := list()  for x in xs { out := push(out, f(x)) }  out } " }
+
+// ─── (a) loop accumulators ──────────────────────────────────────────────────────────────────
+fn test_accumulator_for() -> i64 {
+    ok("a `for` accumulator built from list() is fresh", "pure fn rev(xs: Dyn) -> Dyn { var out := list()  for i in 0..len(xs) { out := push(out, get(xs, len(xs) - 1 - i)) }  out }")
+    + ok("a `for x in xs` accumulator", "pure fn cp(xs: Dyn) -> Dyn { var out := list()  for x in xs { out := push(out, x) }  out }")
+    + ok("two loops threading one accumulator", "pure fn app(xs: Dyn, ys: Dyn) -> Dyn { var out := list()  for x in xs { out := push(out, x) }  for y in ys { out := push(out, y) }  out }")
+    + ok("nested loops", "pure fn flat(xss: Dyn) -> Dyn { var out := list()  for ys in xss { for y in ys { out := push(out, y) } }  out }")
+}
+fn test_accumulator_while_phi() -> i64 {
+    ok("a `while` accumulator through an if/else that assigns several vars, pushed after the loop",
+        "pure fn split2(s: Str, sep: Str) -> Dyn { var out := list()  var start := 0  var i := 0  while i + len(sep) <= len(s) { if substr(s, i, len(sep)) == sep { out := push(out, substr(s, start, i - start))  i := i + len(sep)  start := i } else { i := i + 1 } }  push(out, substr(s, start, len(s) - start)) }")
+    + ok("a fresh dict accumulator", "pure fn idx(xs: Dyn) -> Dyn { var d := dict()  for x in xs { d := insert(d, to_str(x), 1) }  d }")
+}
+fn test_accumulator_negatives() -> i64 {
+    no("an argument aliased into the loop state is not fresh", "pure fn f(xs: Dyn) -> Dyn { var acc := xs  for x in xs { acc := push(acc, x) }  acc }", mut_msg())
+    + no("the state replaced by an argument inside the loop", "pure fn f(xs: Dyn) -> Dyn { var acc := list()  for x in xs { acc := xs  acc := push(acc, x) }  acc }", mut_msg())
+    + no("an argument assigned on one branch of the loop body", "pure fn f(xs: Dyn, ys: Dyn) -> Dyn { var acc := list()  for x in xs { if x == 0 { acc := ys } else { acc := push(acc, x) } }  acc }", mut_msg())
+    + no("a free variable of the loop that aliases an argument", "pure fn f(xs: Dyn) -> Dyn { let a = xs  for x in [1, 2] { push(a, x) }  a }", mut_msg())
+    + no("the accumulator after a `break` that may carry an argument", "pure fn f(xs: Dyn) -> Dyn { var acc := list()  for x in xs { if x == 0 { acc := xs  break } else { acc := push(acc, x) } }  push(acc, 9) }", mut_msg())
+    + no("a closure capturing the accumulator cannot mutate it", "pure fn f() -> Dyn { let acc = list()  let g = fn(x) => push(acc, x)  g }", mut_msg())
+    + no("storing the accumulator into an argument mutates the argument", "pure fn f(out: Dyn) -> Dyn { var acc := list()  for x in [1] { acc := push(acc, x) }  push(out, acc) }", mut_msg())
+    + no("an element read back out of a user list is not fresh", "pure fn f(xs: Dyn) -> Dyn { let c = push(push(list(), xs), 0)  push(get(c, 0), 1) }", mut_msg())
+}
+
+// ─── (b) function values ────────────────────────────────────────────────────────────────────
+fn test_hof_param_call() -> i64 {
+    ok("a pure fn may call its function-typed parameter", map2())
+    + ok("... a fold with a two-argument function", "pure fn fold2(xs: Dyn, init: Dyn, f: (Dyn, Dyn) -> Dyn) -> Dyn { var acc := init  for x in xs { acc := f(acc, x) }  acc }")
+    + ok("a lambda argument whose body is pure", concat(map2(), "pure fn dbl(xs: Dyn) -> Dyn { map2(xs, fn(x) => x * 2) }"))
+    + ok("a named pure fn as the argument", concat(map2(), "pure fn inc(x: Dyn) -> Dyn { x + 1 } pure fn incs(xs: Dyn) -> Dyn { map2(xs, inc) }"))
+    + ok("a function-typed parameter passed on", concat(map2(), "pure fn ap(xs: Dyn, g: (Dyn) -> Dyn) -> Dyn { map2(xs, g) }"))
+    + ok("a let-bound lambda called directly", "pure fn f(x: i64) -> i64 { let g = fn(y: i64) => y + 1  g(x) }")
+    + ok("an impure lambda is fine from ordinary code (no specification uses the result)", concat(map2(), "fn show(xs: Dyn) -> Dyn { map2(xs, fn(x) => print(x)) }"))
+}
+fn test_hof_negatives() -> i64 {
+    no("a lambda argument with an impure body", concat(map2(), "pure fn g(xs: Dyn) -> Dyn { map2(xs, fn(x) => print(x)) }"), "calls `print`")
+    + no("an impure fn passed by name", concat(map2(), "fn noisy(x: Dyn) -> Dyn { print(x)  x } pure fn g(xs: Dyn) -> Dyn { map2(xs, noisy) }"), "passes `noisy` to the function parameter of `map2`")
+    + no("a Dyn parameter passed as the function", concat(map2(), "pure fn g(xs: Dyn, h: Dyn) -> Dyn { map2(xs, h) }"), "passes `h` to the function parameter of `map2`")
+    + no("a closure read out of data is not callable", "pure fn f(gs: Dyn) -> Dyn { let g = get(gs, 0)  g(1) }", "calls the function value `g`, whose purity is unknown")
+    + no("a lambda that mutates its captured argument", concat(map2(), "pure fn g(xs: Dyn, ys: Dyn) -> Dyn { map2(xs, fn(x) => push(ys, x)) }"), mut_msg())
+    + no("a predicate passing an impure fn to a pure HOF", concat(map2(), "fn noisy(x: Dyn) -> Dyn { print(x)  x } fn f(xs: Dyn where len(map2(xs, noisy)) >= 0) -> i64 { 0 }"), "passes `noisy` to the function parameter of `map2`")
+    + no("a spec fn is not a run-time function value", concat(map2(), "spec fn sq(x: i64) -> i64 { x * x } pure fn g(xs: Dyn) -> Dyn { map2(xs, sq) }"), "passes `sq` to the function parameter of `map2`")
+}
+
+// ─── (c) an effect handled inside the body ──────────────────────────────────────────────────
+fn test_break_and_try() -> i64 {
+    ok("an early exit by `break`", "pure fn has2(xs: Dyn, y: Dyn) -> Bool { var found := false  for x in xs { if x == y { found := true  break } else { 0 } }  found }")
+    + ok("a `try` handling its own effect", "effect E { boom() -> Never } pure fn f(x: i64) -> i64 { try { if x > 0 { boom() } else { x } } handle E(e) => 0 }")
+}
+fn test_effect_negatives() -> i64 {
+    no("an effect the try does not handle escapes", "effect E { boom() -> Never } effect F { bang() -> Never } pure fn f(x: i64) -> i64 { try { bang() } handle E(e) => 0 }", "performs the effect operation `bang`")
+    + no("the handler of a try runs outside it", "effect E { boom() -> Never } pure fn f(x: i64) -> i64 { try { boom() } handle E(e) => boom() }", "performs the effect operation `boom`")
+    + no("a lambda made inside a try escapes it", "effect E { boom() -> Never } pure fn ap(f: (i64) -> i64, x: i64) -> i64 { f(x) } pure fn f(x: i64) -> i64 { let g = try { fn(y) => boom() } handle E(e) => fn(y) => 0  ap(g, x) }", "performs the effect operation `boom`")
+    + no("a handler (`with`) is still refused", "effect Ask { ask() -> i64 } handler H for Ask { ask() => resume(1) } pure fn f() -> i64 { with H { ask() } }", "installs the effect handler")
+}
+
+// ─── no run-time change: the marker is erased; the relaxed bodies run the same ──────────────
+fn test_runs_unchanged() -> i64 {
+    let src = concat(map2(), "pure fn has2(xs: Dyn, y: Dyn) -> Bool { var found := false  for x in xs { if x == y { found := true  break } else { 0 } }  found } fn main() -> i64 { let a = map2([1, 2, 3], fn(x) => x * 10)  if has2(a, 20) { len(a) } else { 0 } }")
+    chk_i("the interpreter runs it", run_program(src), 3)
+}
+
+fn main() -> i64 { 0 }

@@ -608,6 +608,68 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
   (not counted as proved); the same function without `pure` is plainly PROVED
   ([verification](verification.md)).
 
+## 16. `ax verify` models a declared fragment, and says when you leave it
+
+`ax verify` reasons about integers and Bools on the statement spine (the profile
+`artex-verify-1`, `ax verify --profile`). An obligation that turns on anything else reads
+`OUTSIDE PROFILE`, naming the construct, rather than `UNDECIDED`. Some shapes leave the profile
+without looking different:
+
+```artex
+// An `if` used as a value hides it from `ax verify`: `max_v` is OUTSIDE PROFILE. The same
+// function with the `if` on the statement spine (`max_s`) is proved.
+fn max_v(a: i64, b: i64) -> i64 where result >= a {
+    let m = if a > b { a } else { b }
+    m
+}
+
+fn max_s(a: i64, b: i64) -> i64 where result >= a {
+    if a > b { a } else { b }
+}
+
+fn main() -> i64 {
+    print(max_v(2, 5))
+    print(max_s(2, 5))
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_16.ax`*
+
+`ax run` prints `5` twice. `ax verify` (exit status 0):
+
+```
+ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fails on these)
+  failures   no un-declared Failure surface
+  refine     max_s: `result >= a` — PROVED [native, checked]
+  refine     max_v: `result >= a` — OUTSIDE PROFILE (`if a > b { .. }` at 4:16 — an `if`, `match` or block used as a value inside an expression)
+  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
+  receipt    1 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
+```
+
+The same holds for a value read from a record field, a call to a function that has no contract
+and is not a `pure fn` over integers, and a call under a `with` handler. Read the `receipt` line
+too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
+names it.
+
+## Changed on 2026-12-13 (receipt, profile, purity)
+
+- **Every `ax verify` report ends with a `receipt` line** (when it judged anything): proved with
+  a checked certificate, assumed (named), not proved. `ax verify --receipt out.json` writes the
+  full receipt ([verification](verification.md#the-receipt-what-a-run-established), ADR-0164).
+  A test or script that compared a whole report byte for byte gains that line.
+- **Some `UNDECIDED` verdicts now read `OUTSIDE PROFILE`**: a variable divisor, a field read, an
+  opaque call result, a call under a handler, a loop with no invariant (item 16). They are still
+  not proved and still exit `0`; `--strict` fails on them as it did. In the tour, the examples
+  and the reference snippets no verdict changed.
+- **`pure fn` accepts loop accumulators, calls of function-typed parameters and `break`**
+  ([verification](verification.md), ADR-0161 round 3). Passing an impure function to a pure
+  higher-order function from pure code is now an `AX0034` error naming the argument. 65 more
+  library functions are `pure fn` (225 of 381, [stdlib](stdlib.md)); nothing changed at run time.
+
 ## Changed on 2026-12-13 (later)
 
 - `spec fn`, `unfold f(args)`, and calls to pure functions inside specifications (ADR-0161,

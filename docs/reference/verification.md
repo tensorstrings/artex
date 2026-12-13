@@ -23,7 +23,8 @@ verdict line per obligation**:
 | `PROVED [native, checked]` | discharged by the built-in solver, and its certificate accepted by the independent checker (below) |
 | `PROVED by z3 only` | the built-in solver could not decide it; the external solver Z3, when installed, proved it |
 | `REFUTED [native, checked]` / `REFUTED by z3 only` | proven false: every value that can reach the point violates the predicate, or a counterexample exists using only values the `where`s allow. The built-in solver refutes only on a concrete integer input it has evaluated against the predicate, and the checker re-evaluates that input |
-| `UNDECIDED` | neither proved nor refuted, with the reason: the counterexample depends on a value nothing constrains (an unrefined parameter, a call result), the predicate is outside the fragment, or the built-in solver cannot decide it and Z3 is absent, gave up, or was disabled |
+| `UNDECIDED` | inside the verification profile, neither proved nor refuted, with the reason: the counterexample depends on a value nothing constrains (an unrefined parameter, a length, a callee's postcondition that is too weak), or the built-in solver cannot decide it and Z3 is absent, gave up, or was disabled |
+| `OUTSIDE PROFILE (<construct> at L:C — <row>)` | the obligation turns on a construct the declared profile `artex-verify-1` does not model (a record field, a string, an opaque call, a variable divisor, an effect, ...): the construct is named and positioned, with the profile row it falls under ([below](#the-verification-profile-artex-verify-1)) |
 
 The built-in solver is written in Artex (`compiler/selfhost/lia.ax`): linear integer arithmetic
 by Fourier–Motzkin elimination with case splits, `/` and `%` by a constant rewritten exactly
@@ -59,8 +60,10 @@ oracle corpus and fails on any disagreement; it skips, with exit 0, where no Lea
 The exit status follows the verdicts: any `REFUTED` makes `ax verify` print `verify FAILED`
 and exit `1`; `UNDECIDED` alone exits `0` and the headline says
 `ok, with N UNDECIDED obligation(s) — not proved`; a bare `ok` means everything stated was
-proved. `ax verify --strict` also exits `1` on `UNDECIDED`. A predicate that is not a
-predicate is already an `ax check` error (below).
+proved. `OUTSIDE PROFILE` counts like `UNDECIDED`: not proved, exit `0`, named in the headline.
+`ax verify --strict` also exits `1` on `UNDECIDED` and on `OUTSIDE PROFILE`. A predicate that is
+not a predicate is already an `ax check` error (below). The last line of every report that judged
+something is the `receipt` summary ([below](#the-receipt-what-a-run-established)).
 
 ```artex
 // `where` refines a parameter or the result. `ax verify` proves them.
@@ -100,6 +103,7 @@ ok
   refine     2 fn refinement(s) proved (2 native, 0 by z3 only)
   certs      3 native verdict(s) certificate-checked (3 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    3 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
 Refinements are **not** checked when the program runs. `ax run` of a program that violates
@@ -131,6 +135,7 @@ verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      2 native verdict(s) certificate-checked (1 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    1 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
 ```
 
 ### A false postcondition is REFUTED
@@ -163,6 +168,7 @@ verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
   certs      2 native verdict(s) certificate-checked (1 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    1 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
 ```
 
 ### An unconstrained value is UNDECIDED
@@ -200,6 +206,7 @@ ok, with 2 UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    1 proved (checked), 1 assumed, 2 not proved — assumed: the unbounded-integer model
 ```
 
 `ax verify --strict` prints the same report under the headline
@@ -302,6 +309,7 @@ ok
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      3 native verdict(s) certificate-checked (3 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    3 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
 ```artex
@@ -339,7 +347,7 @@ When the solver cannot see a property in one step, you can write the proof in th
 
 | Form | Where | Meaning |
 |---|---|---|
-| `pure fn f(..) -> T { .. }` | declaration | `f` performs no effect, does no I/O, and mutates nothing it was given; it calls only `pure fn`s and pure builtins. It may build and mutate a fresh local `list()`/`dict()`. Checked; violations are `AX0034`. |
+| `pure fn f(..) -> T { .. }` | declaration | `f` performs no effect, does no I/O, and mutates nothing it was given; it calls only `pure fn`s, pure builtins and its own function-typed parameters. It may build and mutate a fresh local `list()`/`dict()`, also as a loop accumulator, and may stop a loop early with `break` (below). Checked; violations are `AX0034`. |
 | `assert p` | a statement in a fn or lemma body | a proof step: `ax verify` gives it its own verdict line, and `p` is a known fact on the path after it. It is erased: nothing happens at run time, on either tier. |
 | `lemma name(params where pre) where post { body }` | declaration | ghost code: checked and verified, never run, emits no code. Its body is the proof (asserts, calls to other lemmas, `if`/`match` case splits). |
 | `decreases e` | the last header clause of a fn or lemma, before `{` | a termination measure: at each recursive call `ax verify` proves `0 <= e` for the caller and that `e` at the call's arguments is strictly smaller. |
@@ -411,6 +419,7 @@ ok
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      15 native verdict(s) certificate-checked (15 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    15 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
 Without the five `halve_bounds(..)` lines the last line reads `refine shrink: ... — UNDECIDED`
@@ -462,6 +471,7 @@ ok
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      8 native verdict(s) certificate-checked (8 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    8 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
 (This statement is linear, so the built-in solver would also prove it without the induction; the
@@ -550,6 +560,7 @@ verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
   certs      2 native verdict(s) certificate-checked (1 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    1 proved (checked), 3 assumed, 1 not proved — assumed: the unbounded-integer model; the lemma `big` (REFUTED); the builtin model of `len`
 ```
 
 The rules that keep ghost code from proving false things:
@@ -618,6 +629,133 @@ help: add `decreases e` before the body, with `e` an integer that is non-negativ
 
 `ax verify --oracle` decides the assert, lemma and decreases obligations with both engines too,
 on the same hypotheses (lemma facts and earlier asserts included).
+
+### `pure fn`: loop accumulators, function parameters, `break`
+
+The purity check (ADR-0161, round 3) accepts three shapes it used to refuse:
+
+- **A loop accumulator.** A `var out := list()` (or `dict()`) updated in a `while` or `for` loop
+  and returned is a fresh local: the check follows it through the loop's state, and through a
+  `break`. It stays fresh only while nothing else can reach it: assigning an argument to it
+  (`out := xs`, on any path), storing it into an argument, or capturing it in a lambda makes the
+  mutation an `AX0034` error, as before.
+- **A function-typed parameter.** A `pure fn` may call its parameter `f: (i64) -> i64`. It is
+  pure *relative to* that argument, so a call from pure code (another `pure fn`, a `where`, an
+  `assert`, a lemma argument) must pass a pure function value: a lambda (its body is checked
+  the same way), a `pure fn` by name, or the caller's own function-typed parameter. An ordinary
+  function may pass anything; its result is not used in a specification. Function types carry
+  no purity of their own: a function value read out of a list or a record cannot be called in
+  pure code.
+- **An effect handled inside the body.** A `try` whose effect is handled in the same body
+  cannot leak it: an operation of that effect in the `try` body is allowed (the handler runs
+  outside it). `break` and `continue` are exactly this. A `with` handler is still refused.
+
+```artex
+// `pure fn` sees a loop accumulator, a function-typed parameter, and an early exit by `break`.
+// `squares` builds a new list in a loop and calls its parameter `f`; `member` stops at the first
+// hit. `count_pos` may call them in its `where` because both are pure (and so is `succ`, the
+// function passed for `f`) — but the solver sees a list only through `len` of a variable, so
+// that `where` is outside the verification profile.
+pure fn squares(xs: List[i64], f: (i64) -> i64) -> List[i64] {
+    var out := list()
+    for x in xs {
+        out := push(out, f(x) * f(x))
+    }
+    out
+}
+
+pure fn member(xs: List[i64], y: i64) -> Bool {
+    var found := false
+    for x in xs {
+        if x == y {
+            found := true
+            break
+        } else { 0 }
+    }
+    found
+}
+
+pure fn succ(v: i64) -> i64 { v + 1 }
+
+fn count_pos(xs: List[i64] where len(squares(xs, succ)) == len(xs)) -> i64 {
+    if member(xs, 0) { 0 } else { len(xs) }
+}
+
+fn main() -> i64 {
+    print(squares([1, 2, 3], succ))
+    print(member([1, 2, 3], 2))
+    print(count_pos([1, 2]))
+    0
+}
+```
+
+*Snippet: `snippets/verification_29.ax`*
+
+`ax run` output:
+
+```
+[4, 9, 16]
+true
+2
+```
+
+`ax verify` output:
+
+```
+ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fails on these)
+  failures   no un-declared Failure surface
+  callsite   count_pos: cannot prove `len(squares(xs, succ)) == len(xs)` for param `xs` at 34:11 — OUTSIDE PROFILE (`len(squares(xs, succ))` at 27:34 — the length of an expression that is not a variable)
+  callsite   0/1 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
+  refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
+  receipt    0 proved (checked), 0 assumed, 1 not proved
+```
+
+What this buys today: a list, string or higher-order library function (`map`, `filter`,
+`fold`, `reverse`, `split`, `contains`, ...) may now be **called** in a `where`, an `assert` or a
+lemma statement, and a `pure fn` may use them. What it does not buy: the solver reasons about
+integers and Bools only, so the value of such a call is unknown to it, and an obligation that
+turns on it is `OUTSIDE PROFILE`. A newly pure function over `i64` and `Bool` only is a term the
+solver reasons about (below).
+
+```artex
+// Expected to FAIL `ax check`: a pure fn may call its function-typed parameter, so what is
+// passed for it must be pure too. `noisy` prints, so `scaled` cannot be a `pure fn`.
+pure fn apply_all(xs: List[i64], f: (i64) -> i64) -> List[i64] {
+    var out := list()
+    for x in xs {
+        out := push(out, f(x))
+    }
+    out
+}
+
+fn noisy(x: i64) -> i64 {
+    print(x)
+    x * 2
+}
+
+pure fn scaled(xs: List[i64]) -> List[i64] {
+    apply_all(xs, noisy)
+}
+
+fn main() -> i64 {
+    print(scaled([1, 2]))
+    0
+}
+```
+
+*Snippet: `snippets/verification_30_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0034]: `pure fn scaled` passes `noisy` to the function parameter of `apply_all`, but nothing shows that function value is pure (ADR-0161)
+  --> docs/reference/snippets/verification_30_err.ax:17:5
+   |
+17 |     apply_all(xs, noisy)
+   |     ^
+help: pass a lambda (its body is checked), a `pure fn` by name, or a function-typed parameter of this pure fn
+```
 
 ## Functions inside specifications: calls, `spec fn`, unfolding
 
@@ -689,6 +827,7 @@ ok
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
   certs      4 native verdict(s) certificate-checked (4 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    4 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
 The inductive step needs `(n - 1) * n` and `n * (n + 1)` to be related. When a product has no
@@ -744,6 +883,7 @@ ok
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      7 native verdict(s) certificate-checked (7 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    7 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
 `unfold` where the automatic unfolding is not enough. Here the lemma statement's `fib(n)` is
@@ -891,6 +1031,7 @@ ok
   failures   risky: CAN FAIL via an un-declared raise (1 site(s))
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
   certs      1 native verdict(s) certificate-checked (0 proved, 1 refuted), 0 rejected
+  receipt    0 proved (checked), 0 assumed, 1 not proved
 ```
 
 `ax check` accepts `risky`; the report is advice. The `1 refuted` on the `certs` line is the
@@ -980,6 +1121,7 @@ verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   refine     3 fn refinement(s) proved (3 native, 0 by z3 only)
   certs      6 native verdict(s) certificate-checked (5 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    5 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
 ```
 
   What the built-in solver leaves undecided goes to Z3 when it is installed, and the line
@@ -1008,6 +1150,7 @@ ok
   refine     amgm: `result >= 2 * x * y` — PROVED by z3 only
   refine     1 fn refinement(s) proved (0 native, 1 by z3 only)
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    0 proved (checked), 1 assumed, 0 not proved — assumed: refinement `amgm`: `result >= 2 * x * y` at 3:38 (z3 only)
 ```
 
   Without Z3 the line reads `UNDECIDED (the native solver cannot decide it; z3 not found)`
@@ -1042,6 +1185,7 @@ verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   callsite   0/1 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
   certs      1 native verdict(s) certificate-checked (0 proved, 1 refuted), 0 rejected
+  receipt    0 proved (checked), 0 assumed, 1 not proved
 ```
 
 A length that is not a literal's (a parameter's, or one the program may have grown) stays
@@ -1059,6 +1203,156 @@ length 3` (the run-time check is the backstop the prover does not yet replace).
   memory safety, or anything about code that is not refined;
 - give a lemma fact past the join of a statement-position `if` (see [pitfalls](pitfalls.md));
 - accept a proof step inside a loop body.
+
+## The receipt: what a run established
+
+A green run is only as good as what it rests on. The last line of every report that judged
+something is a **receipt summary**: how many obligations were proved with a checked
+certificate, how many things those proofs lean on without this run having proved them, and how
+many obligations were not proved, with the assumed items named. `ax verify --receipt out.json
+f.ax` writes the whole receipt as JSON (ADR-0164).
+
+```artex
+// The receipt: what a run rests on. `nonempty` is a lemma the solver cannot establish (a
+// list's length is never refuted), and `last_index` proves its postcondition only by leaning
+// on it. Its line says "modulo"; the receipt lists the lemma under "assumed".
+lemma nonempty(xs: List[i64]) where len(xs) >= 1 { }
+
+fn last_index(xs: List[i64]) -> i64 where result >= 0 {
+    nonempty(xs)
+    len(xs) - 1
+}
+
+fn main() -> i64 {
+    print(last_index([4, 5]))
+    0
+}
+```
+
+*Snippet: `snippets/verification_27.ax`*
+
+`ax run` output: `1`. `ax verify` output:
+
+```
+ok, with 1 UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on these)
+  failures   no un-declared Failure surface
+  refine     last_index: `result >= 0` — PROVED [native, checked] modulo the lemma `nonempty` (UNDECIDED), which is not proved
+  lemma      nonempty: `len(xs) >= 1` — UNDECIDED (a counterexample needs a value of `len(xs)` the prover cannot rule out (no in-fragment `where` bounds it, or the collection may have grown since) — add one to decide)
+  lemma      0/1 lemma(s) proved (0 native, 0 by z3 only)
+  refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    1 proved (checked), 3 assumed, 1 not proved — assumed: the unbounded-integer model; the lemma `nonempty` (UNDECIDED); the builtin model of `len`
+```
+
+The three groups:
+
+| Group | What is in it |
+|---|---|
+| proved | every obligation whose verdict is `PROVED` with a certificate the checker accepted, including one proved only `modulo` something, which then *rests on* an assumed item |
+| assumed | what the proved obligations lean on that this run did not prove: a contract, lemma, `assert` or measure that is not established (by name, with its verdict); "assuming termination" of a recursion; the integer model (unbounded integers; PROVED means "whenever it returns normally"); the builtin model of `len`; raw-memory or foreign builtins (`mem_alloc`, `store8`, `sys_*`, ...) a proved function calls; and verdicts accepted without a certificate (`PROVED by z3 only`, the ε-law floor, the memory-token bookkeeping, a `decreases` with no recursive call) |
+| not proved | `REFUTED`, `UNDECIDED`, `OUTSIDE PROFILE`, `UNPARSED`, `CAN FAIL` |
+
+Dependencies are followed: a proof that uses a proved callee's contract also rests on whatever
+that contract rests on. Dropped hypotheses are not listed as assumptions: dropping one only
+weakens what the solver may use (the certificate's `uses.dropped` in `--cert` lists them).
+
+The JSON (`"format": "artex-receipt-1"`) records the profile name, the tool (the `axc` binary,
+its SHA-256, and the git commit of its checkout with a dirty flag), the flags, the SHA-256 of
+the entry file and of the resolved unit that was verified, which oracles are installed (z3,
+Lean, Quint: reported, never run), the headline and exit status, and one record per obligation:
+kind, function, obligation, position, verdict, engine (`native`, `z3 only`, `bookkeeping` or
+`none`), certificate (`checked` or `none`), group, reason, the assumed items it rests on, and
+the exact report line. For the snippet above (abridged):
+
+```
+  "summary": {"proved": 1, "assumed": 3, "not_proved": 1},
+  "assumed": [
+    {"id": "A1", "kind": "integer-model", "what": "the model: unbounded integers, ...", "used_by": [1]},
+    {"id": "A2", "kind": "lemma", "what": "the lemma `nonempty` (UNDECIDED) — leaned on, not proved in this run", "used_by": [1]},
+    {"id": "A3", "kind": "builtin-model", "what": "the builtin model of `len`: ...", "used_by": [1]}
+  ],
+  "obligations": [
+    {"id": 1, "kind": "refinement", "fn": "last_index", "obligation": "`result >= 0`", "at": "6:43", "verdict": "PROVED", "engine": "native", "certificate": "checked", "group": "proved", "reason": "modulo the lemma `nonempty` (UNDECIDED), which is not proved", "rests_on": ["A2", "A3", "A1"], ...},
+    {"id": 2, "kind": "lemma", "fn": "nonempty", ..., "verdict": "UNDECIDED", "engine": "none", "certificate": "none", "group": "not proved", ...}
+  ]
+```
+
+The receipt is built from the same verdicts the report prints, at the same place, so the two
+cannot disagree.
+
+## The verification profile: `artex-verify-1`
+
+`ax verify` models a declared, named and versioned fragment of the language. A verdict that turns
+on something outside it reads `OUTSIDE PROFILE`, naming the construct, its position and the row
+below; `UNDECIDED` means the obligation is inside the profile and the solver could not decide
+it. `ax verify --profile` prints the table (the code's single table, `verify.ax vprof_table`);
+a receipt records the profile name.
+
+| Kind | Inside the profile |
+|---|---|
+| type | `i64` values and integer literals, as unbounded integers (overflow traps at run time, ADR-0154) |
+| type | `Bool` values, as 0/1; `Field[p]` parameters, as integers in `[0, p)` |
+| type | a list, array or `Str` through `len(x)` of a variable: a non-negative integer; only lower bounds survive a call |
+| expression | `+`, `-`, `*`; `/` and `%` by a nonzero integer constant (truncating); comparisons; `&&`, `\|\|`, `!` over comparisons |
+| expression | a call to a `pure fn` / `spec fn` whose parameters and result are all `i64` or `Bool` (a term with its contract, unfolded in lemmas and by `unfold`) |
+| expression | a call to a fn whose `where` contract is in the profile (its postcondition assumed once its preconditions prove) |
+| statement | `let`, `var`, `:=`, `if` and `match` (integer, Bool and variable patterns) on the statement spine; `while c where inv` and `for i in a..b`, through the invariant; `assert p`, `unfold`, lemma calls |
+| function | `fn` with `where` pre- and postconditions (partial correctness); `pure fn`, `spec fn`, `lemma`; `decreases e` on direct self-recursion; recursion without a measure, as "assuming termination" |
+
+| Kind | Outside the profile (`OUTSIDE PROFILE`) |
+|---|---|
+| type | floating-point values; strings (other than their `len`); the contents of lists, dicts and records |
+| expression | a record field read; a call to a fn with no in-profile contract that is not a `pure fn` over `i64`/`Bool`; a builtin other than `len`; `len` of an expression that is not a variable; `/` or `%` by a divisor that is not a nonzero constant |
+| expression | function values (a lambda, a call through a parameter or closure); an `if`, `match` or block used as a value inside an expression; a constructor or enum value; a `Bool` variable used directly as a predicate |
+| statement | effects: a call under a `with` handler, `try`, an operation; the result of a loop without a `where` invariant or with `break`/`continue` |
+| function | termination of loops and of mutually recursive functions |
+
+```artex
+// A postcondition that turns on a record field is outside the verification profile: the
+// verdict names the construct and its position instead of reading UNDECIDED.
+struct Account {
+    balance: i64,
+}
+
+fn balance_of(a: Account) -> i64 where result >= 0 {
+    a.balance
+}
+
+fn floor0(x: i64) -> i64 where result >= 0 {
+    if x < 0 { 0 } else { x }
+}
+
+fn main() -> i64 {
+    print(balance_of(Account(balance: 3)))
+    print(floor0(-2))
+    0
+}
+```
+
+*Snippet: `snippets/verification_28.ax`*
+
+`ax run` prints `3` and `0`. `ax verify` output (exit status 0; 1 with `--strict`):
+
+```
+ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fails on these)
+  failures   no un-declared Failure surface
+  refine     balance_of: `result >= 0` — OUTSIDE PROFILE (`a.balance` at 8:5 — a record field read)
+  refine     floor0: `result >= 0` — PROVED [native, checked]
+  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
+  receipt    1 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
+```
+
+Which reasons are which: an unrefined parameter, a length, a callee postcondition too weak to
+rule out a counterexample, an unproved precondition, a lemma or assert that is not proved, and
+a solver or Z3 limit are `UNDECIDED`. A predicate or obligation term outside the rows above, a
+value the walk could not model (an opaque call result, a field, a string, a value computed by
+an `if` used as an expression, a loop with no invariant), and a call under a handler are
+`OUTSIDE PROFILE`. On the tour, the examples and the reference snippets no verdict changed; in
+the oracle corpus one did (`hard.ax`'s `vdiv`, `x / y`, now `OUTSIDE PROFILE`).
 
 ## The oracle gate
 
@@ -1322,7 +1616,10 @@ installed.
   operators, no fairness, and no `ax model` command.
 - Reusable refinement aliases: a refinement is written on each parameter or result.
 - Quantifiers, and facts about collection contents; a `pure fn` over lists, strings or records
-  may be called in a `where` but stays outside the solver's fragment (UNDECIDED). Unfolding is
-  one level per mention, with no automatic induction.
+  may be called in a `where` but is outside the verification profile (`OUTSIDE PROFILE`).
+  Unfolding is one level per mention, with no automatic induction.
+- Purity in function types (`pure fn(i64) -> i64`): a function value stored in data cannot be
+  called in pure code, and a named helper that mutates an accumulator passed to it as an
+  argument is not pure even when every caller passes a fresh one.
 
 *Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle), ADR-0164 (certificates; Lean and Quint as oracles), ADR-0055 (model checking).*

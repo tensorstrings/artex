@@ -4,7 +4,7 @@
 
 # ADR-0161: Proof authoring in `.ax` — `pure fn`, `lemma`, `assert`, `decreases`
 
-- Status: accepted (owner, 2026-12-12) — implemented in the working tree (2026-12-13, see Implemented; round 2: functions inside specifications)
+- Status: accepted (owner, 2026-12-12) — implemented in the working tree (2026-12-13, see Implemented; round 2: functions inside specifications; round 3: purity through loops, function values and `break`)
 - Date: 2026-12-12
 - Refines: ADR-0158 (contracts compose), ADR-0155 (verdicts), ADR-0125 (the obligation on the binder)
 - Serves: VISION §2.5
@@ -321,3 +321,93 @@ function-term obligation — all rejected).
   rejected; Lean gate 245 agree, 0 RED, 13 Lean-could-not-prove (the same 13 as before: the
   function-term obligations are all closed by Lean's `omega`/`grind`), 234 replays accepted, 0
   rejected. Tour + examples `ax verify`: no verdict changed.
+
+## Implemented, round 3 (2026-12-13): purity that sees loop accumulators, function values and `break`
+
+Tracker: artex-ohff. 203 of 363 `lib/std` functions could not be `pure fn`; the avoidable causes
+were three refusals of the AX0034 walk (`verify.ax pe`).
+
+### What the walk knows about a value
+
+`fr` now maps a local to an abstract value instead of a fresh bit: unknown; fresh (created during
+this call, reachable only from its locals); a pure function value; no value (an abort); or, for
+the loop hoist's own `$`-named binders only, a carrier — a fresh list built by `push` from
+`list()` with an abstract value per element (`$lv$`, `$phi$`, `$lr$` thread loop state through
+these). A user binder never holds a carrier (`set` could change an element), so an element read
+`get(c, k)` is trusted only on unspellable binders.
+
+### (a) Loop accumulators
+
+A loop is a hoisted helper `$loop$f$k(cursor.., state.., free..)` called once from its join. The
+helper is walked with each parameter's abstract value taken from the entry call, as an induction
+hypothesis A. At every self-call and at every break/continue carrier performed to the helper's
+`$lx$` operation, the value at a fresh (or pure-function) position must again be fresh (or a pure
+function); a position that is not is dropped from A and the helper is walked again (A only
+shrinks; after 6 rounds every position is dropped). At the fixpoint A holds at entry and is
+preserved by every iteration, so it holds at every iteration; the helper's result — the join of
+its non-recursive exits, the recursive call contributing nothing — carries the state's abstract
+values back to the join, where `$lv$`'s elements rebind the surface variables. Soundness: a
+position is fresh only if every value that reaches it (entry, next iteration, break) is fresh;
+fresh means unreachable from the arguments and from anything that outlives the call, so mutating
+it is unobservable. Aliasing stays refused: an argument assigned to the accumulator on any path
+(`acc := xs`), the accumulator stored into an argument (that mutates the argument), captured by a
+lambda (a lambda body starts with no fresh locals), or passed to another function (callees treat
+their parameters as not fresh).
+
+### (b) Function values
+
+A `pure fn` may call a function-typed parameter (type text `fn(..)->..`); the call is pure
+relative to that argument. Every call from pure code (a `pure fn`, a `spec fn`, a `where`, a
+`decreases`, an `assert`, a lemma argument) to a `pure fn` must pass, for each function-typed
+parameter, a pure function value: a lambda (its body is walked in the same mode), a named `pure
+fn` (not a `spec fn` or lemma, which have no run-time body), the caller's own function-typed
+parameter, or a local bound to one of these. From ordinary code anything may be passed: its
+result is not used in a specification. A function value read out of data (`let g = get(gs, 0)`)
+is not callable in pure code. Soundness for the solver is unaffected: a higher-order function is
+never spec-eligible (its parameters are not all `i64`/`Bool`), so it is never a congruence term,
+and every function value that reaches a call inside a spec-eligible pure fn is a lambda or a
+named pure fn whose own body passed the walk.
+
+What is left: purity in function types (`pure fn(i64) -> i64`), so a function value stored in data
+could be called; contracts on function types (Deferred above).
+
+### (c) An effect handled inside the body
+
+In pure modes a `try` is walked with its effect marked handled for the body: an operation of that
+effect inside the body cannot escape (the `try` handler does not resume), so it is allowed; the
+handler runs outside the try and gets no mark. A lambda body drops every mark (it may run later,
+outside the try). `break`/`continue` are exactly this shape (the hoist's own `try` around the
+loop body), which is what `all`, `any`, `contains`, `find`, `index_of` needed. A `with` handler is
+still refused.
+
+### Negative tests (`purity_tests`, 8 tests, 35 checks)
+
+Refused: an argument aliased into the loop state, the state replaced by an argument inside the
+loop or on one branch, a free loop variable aliasing an argument, the accumulator after a `break`
+that may carry an argument, a closure capturing the accumulator, the accumulator stored into an
+argument, an element read back out of a user list; a lambda argument with an impure body, an
+impure fn passed by name, a `Dyn` parameter passed as the function, a closure read out of data, a
+lambda mutating a captured argument, a predicate passing an impure fn to a pure HOF, a spec fn
+passed as a value; an effect the try does not handle, an operation in the try's handler, a lambda
+made inside a try escaping it, a `with` handler. Accepted: `for`, `for x in xs`, two loops, nested
+loops, a `while` with a several-variable φ and a push after the loop, a dict accumulator; calls of
+a function parameter, lambdas, named pure fns, a parameter passed on, a let-bound lambda; `break`,
+a `try` handling its own effect. The interpreter runs the relaxed bodies unchanged.
+
+### The library, re-marked to a fixpoint
+
+Every `lib/std` fn started `pure`; AX0034's first refusal removed the marker from the named fn,
+repeated over all modules until a full pass checked clean (156 removals). 225 of 381 functions are
+pure (160 of 363 before; `mc` was added since): `list` 29/29, `str` 37/37, `dict` 7/8, `option`
+10/11, `ad` 65/81, `set` 5/11, `mc` 9/18; unchanged `json` 23/34, `quantum` 15/27, `mat` 6/14,
+`trace` 5/11, `vec` 5/23, `rand` 1/5, `io` 1/7, `net` 2/19, `t3` 5/5; `proc`, `region`, `time`,
+`sb`, `wire` 0. What still cannot be pure, and why, is in `docs/reference/stdlib.md`; the main
+remaining avoidable cause is an accumulator passed as an ARGUMENT to a named helper that mutates
+it (`json`'s `sj_*_go`, `set`'s `add`): purity relative to the caller's ownership of an argument
+needs a per-function "mutates parameter i" summary, not taken here. None of the 65 newly pure
+functions has only `i64`/`Bool` parameters and result, so no new solver term appeared. All `std_*`
+units pass; `ax check` time over `lib/std` is unchanged (1.93 s → 1.92 s).
+
+What a newly pure list function buys a user now: it may be called in a `where`, `assert` or lemma
+statement and from pure code. What it does not: the solver sees lists only through `len` of a
+variable, so an obligation over its value is OUTSIDE PROFILE (ADR-0164).
