@@ -1,0 +1,101 @@
+// selfhost/tests/interpfloor_tests.ax — the artex-6bih pins: shapes that crashed or diverged when a
+// natively-compiled unit fell back to the interpreter, each now the same answer on both tiers or a
+// NAMED death.
+//   * OUT OF MEMORY: a NULL from malloc/realloc used to reach a store/memcpy in the runtime (a bare
+//     SIGSEGV in ax_str_new — trace_tests / graph_capture_tests on the interpreter at AX_GC=0 under
+//     the suite's 26GB cap). rt.ax's ax_mem/ax_mem_re now die NAMED (exit 1) through a static
+//     buffer, identically on both tiers (the interpreter's cells are the same runtime's cells).
+//   * call_sgemm: the one native-only intrinsic (ADR-0136 L8) dies on the interpreter NAMED and
+//     POSITIONED, saying it is native-only (the natdim pin keeps its exit-1 law).
+//   * the memoized builtin dispatch (eval.ax bi_class_of / bi_hot): every builtin family and a
+//     shadowing-free user fn answer as before, both tiers byte for byte, and tail self-calls stay
+//     tail calls.
+//   scripts/ax test compiler/selfhost/tests/interpfloor_tests.ax
+//
+// Dependency-light (prelude only) so the unit runs NATIVE; every pin is a whole program run as a
+// CHILD on BOTH tiers (`axc interp-run` and `axc build` + the binary) — the castbound_tests pattern.
+
+use tests::prelude::{chk, chk_s, chk_has}
+
+fn ifl_root() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "compiler/selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf { substr(r, 0, len(r) - len(suf)) } else { "" }
+}
+fn ifl_axc() -> Str { "${ifl_root()}compiler/target/native/axc" }
+fn ifl_env() -> Str { "AX_GC=0 AX_RT_SRC=${ifl_root()}compiler/selfhost/rt.ax AX_GC_SRC=${ifl_root()}compiler/selfhost/gc.ax" }
+fn ifl_tmp() -> Str {
+    let t = getenv("TMPDIR")
+    if len(t) > 0 { t } else { "/tmp" }
+}
+fn ifl_file(name: Str, src: Str) -> Str {
+    let f = "${ifl_tmp()}/ax_ifl_${name}.ax"
+    let w = write_file(f, src)
+    f
+}
+// "<exit code>|<captured stdout>" per tier; `pre` is a shell prefix for the RUN (e.g. a ulimit).
+fn ifl_interp(name: Str, src: Str, pre: Str, gc: Str) -> Str {
+    let f = ifl_file(name, src)
+    let rc = system("${pre} AX_GC=${gc} ${ifl_axc()} interp-run ${f} > ${f}.int 2>/dev/null")
+    concat(int_to_str(rc), concat("|", read_file(concat(f, ".int"))))
+}
+fn ifl_native(name: Str, src: Str, pre: Str) -> Str {
+    let f = ifl_file(name, src)
+    let stem = "${ifl_tmp()}/ax_ifl_${name}"
+    let b = system("${ifl_env()} ${ifl_axc()} build ${f} > /dev/null 2>&1")
+    let rc = if b == 0 { system("${pre} ${stem} > ${f}.nat 2>/dev/null") } else { 255 }
+    let out = if rc == 255 { "(build failed)" } else { read_file(concat(f, ".nat")) }
+    concat(int_to_str(rc), concat("|", out))
+}
+
+// ─── out of memory: named, exit 1, byte-identical across tiers and collector settings ────────────
+// The doubling string asks for 2^k bytes; under a 1GB address-space cap the allocator returns NULL
+// long before k = 40 (bounded by the cap — never a large-memory run).
+fn ifl_oom_src() -> Str {
+    "fn dbl(s: Str, k: i64) -> i64 { if k == 0 { len(s) } else { dbl(concat(s, s), k - 1) } }\nfn main() -> i64 {\n    print(\"start\")\n    print(dbl(\"abcdefgh\", 40))\n    0\n}\n"
+}
+fn ifl_oom_want() -> Str {
+    "1|start\nerror: out of memory - a runtime allocation failed (malloc returned NULL: the address-space limit was reached)\n"
+}
+fn test_oom_dies_named_both_tiers() -> i64 {
+    let cap = "ulimit -v 1000000;"
+    let n = ifl_native("oom", ifl_oom_src(), cap)
+    let i0 = ifl_interp("oom", ifl_oom_src(), cap, "0")
+    let i1 = ifl_interp("oom", ifl_oom_src(), cap, "1")
+    chk_s("oom: native dies named, exit 1", n, ifl_oom_want())
+    + chk_s("oom: interp (AX_GC=0) == native, byte for byte", i0, n)
+    + chk_s("oom: interp (AX_GC=1) == native, byte for byte", i1, n)
+}
+
+// ─── call_sgemm on the interpreter: native-only, said so, positioned ──────────────────────────────
+fn test_call_sgemm_interp_named_positioned() -> i64 {
+    let src = "fn ext(b: Dyn) -> Dyn { call_sgemm(0, 2, 2, 2, 1.0, b, 2, b, 2, 0.0, b, 2) }\nfn main() -> i64 {\n    let r = ext(0)\n    0\n}\n"
+    let i = ifl_interp("sgemm", src, "", "1")
+    chk("sgemm: the interp tier exits 1 (the V1 exit-honest law)", substr(i, 0, 2) == "1|")
+    + chk_has("sgemm: named native-only", i, "`call_sgemm` is native-only")
+    + chk_has("sgemm: positioned at the call", i, "ax_ifl_sgemm.ax:1:25")
+}
+
+// ─── the memoized dispatch: every builtin family + user fns, both tiers byte for byte ─────────────
+fn ifl_disp_src() -> Str {
+    "fn add1(n: i64) -> i64 { n + 1 }\nfn count(i: i64, acc: i64) -> i64 { if i == 0 { acc } else { count(i - 1, add1(acc)) } }\nfn main() -> i64 {\n    let d = dict()\n    let u = insert(d, \"k\", 7)\n    let xs = push(push(list(), 3), 4)\n    let s = concat(\"ab\", int_to_str(len(xs)))\n    print(s)\n    print(substr(s, 1, 2))\n    print(char_at(s, 0))\n    print(get(d, \"k\") + get(xs, 1))\n    print(if has(d, \"k\") { 1 } else { 0 })\n    print(ord(\"A\"))\n    print(str_to_int(\"42\") + len(keys(d)))\n    print(max(3, 9))\n    print(count(20000, 0))\n    0\n}\n"
+}
+fn test_dispatch_families_both_tiers() -> i64 {
+    let i = ifl_interp("disp", ifl_disp_src(), "", "1")
+    let n = ifl_native("disp", ifl_disp_src(), "")
+    chk_s("dispatch: interp capture", i, "0|ab2\nb2\na\n11\n1\n65\n43\n9\n20000\n")
+    + chk_s("dispatch: native == interp, byte for byte", n, i)
+}
+// a dict-key-law death inside a hot builtin (insert, now integer-dispatched) stays named, both tiers.
+// (Not byte-compared: the interp death carries the ADR-0148 position, the native one does not — a
+// pre-existing wording gap, not this rung's.)
+fn test_hot_builtin_death_both_tiers() -> i64 {
+    let src = "fn main() -> i64 {\n    let d = dict()\n    let u = insert(d, 1, 2)\n    0\n}\n"
+    let i = ifl_interp("dkey", src, "", "1")
+    let n = ifl_native("dkey", src, "")
+    let head = "error: dict key must be a Str"
+    chk("dkey: the interp tier exits 1", substr(i, 0, 2) == "1|")
+    + chk("dkey: the native tier exits 1", substr(n, 0, 2) == "1|")
+    + chk_has("dkey: named (interp)", i, head)
+    + chk_has("dkey: named (native)", n, head)
+}
