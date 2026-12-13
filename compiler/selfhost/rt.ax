@@ -1639,13 +1639,35 @@ fn ax_read_file_p(path: i64, sp: i64, sn: i64) -> i64 {
     mem_free(pcs)
     if fd < 0 { ax_pf_die(ax_concat(ax_concat(ax_pk_rf(), path), ax_pk_rf2()), sp, sn) }
     else {
+        // ADR-0170 item 6: EVERY failed read is the named death, never a malformed Str. A
+        // directory opens but read(2) answers EISDIR (and its lseek size is garbage — the old
+        // path allocated that and stored the negative count as the length: a Str of length -1,
+        // the heap-assertion abort). So: a 1-byte probe read FIRST (before trusting the size),
+        // then the rest read in a loop that stops short only at EOF (a file that shrank) and
+        // fails on any negative count (an I/O error mid-read).
         let sz = sys_fsize(fd)
-        let cell = ax_str_alloc(sz)                       // a Str with an sz-byte buffer (>=1)
-        let got = sys_read(fd, load64(cell, 16), sz)      // read straight into the buffer
-        store64(cell, 8, untag(got))             // len = actual bytes read (short-read safe)
-        sys_close(fd)
-        cell
+        let probe = ax_str_alloc(1)
+        let r0 = sys_read(fd, load64(probe, 16), 1)
+        if r0 < 0 || sz < 0 { sys_close(fd)  ax_pf_die(ax_concat(ax_concat(ax_pk_rf(), path), ax_pk_rf2()), sp, sn) }
+        else if r0 < 1 { sys_close(fd)  ax_str_alloc(0) }        // an empty file
+        else {
+            let want = if sz < 1 { 1 } else { sz }
+            let cell = ax_str_alloc(want)                    // a Str with a want-byte buffer (>=1)
+            store8(load64(cell, 16), 0, load8(load64(probe, 16), 0))
+            let got = ax_rf_go(fd, cell, 1, want)
+            sys_close(fd)
+            if got < 0 { ax_pf_die(ax_concat(ax_concat(ax_pk_rf(), path), ax_pk_rf2()), sp, sn) }
+            else { store64(cell, 8, untag(got))  cell }      // len = bytes actually read
+        }
     }
+}
+// read the rest of a file into `cell`'s buffer from offset `got` (tagged counts): the total read,
+// short only at EOF; -1 on a read error.
+fn ax_rf_go(fd: i64, cell: i64, got: i64, want: i64) -> i64 {
+    if got < want {
+        let r = sys_read(fd, untag(tag(load64(cell, 16)) + got), want - got)
+        if r < 0 { 0 - 1 } else if r < 1 { got } else { ax_rf_go(fd, cell, got + r, want) }
+    } else { got }
 }
 fn ax_write_file(path: i64, contents: i64) -> i64 {
     let pcs = ax_cstr(path)
@@ -1695,7 +1717,9 @@ fn ax_dlsym(h: i64, name: i64) -> i64 {
 // RAW (untag(0)); sys_read's count is tagged (0 = EOF). Tail-recursive → TCO, so a long line is flat-stack.
 fn ax_read_line_go(buf: i64, acc: i64) -> i64 {
     let got = sys_read(untag(0), buf, 1)                   // fd 0 (raw), 1 byte; tagged count (0 = EOF)
-    if got {
+    // a NEGATIVE count (a read error — stdin closed/a directory) is end of input too: it was
+    // truthy here, so the loop accumulated garbage bytes forever (ADR-0170 item 6 audit).
+    if 0 < got {
         let c = load8(buf, 0)                              // the byte, tagged
         if c - 10 { ax_read_line_go(buf, ax_concat(acc, ax_chr(c))) }   // not '\n' -> accumulate, continue
         else { acc }                                        // '\n' -> line complete (newline dropped)
@@ -2188,8 +2212,24 @@ fn ax_gc_repoint(i: i64, q: i64, n: i64) -> i64 {
 // ptr -> T(idx) | T(-1): a binary search of the address-sorted snapshot (gc.ax) the collect
 // builds — valid exactly during mark, the only caller (artex-zyqi: the hash is retired).
 fn ax_gc_find(p: i64) -> i64 { ax_gc_snapfind(p) }
+// THE MARK WORD IS THREE FLAGS, NOT ONE BIT (the 2026-12-13 root-loss fix; artex-ml7n's cause):
+//   1 = LIVE (survives the sweep)   2 = WALKED AS A CELL (children marked by tag)
+//   4 = WALKED CONSERVATIVELY (every word tried as a value, by the root scan)
+// With a single bit, "marked" meant both "live" and "children already visited". The registry does
+// not record whether an entry is a value cell or a raw buffer, and the walks guess from the first
+// word; a values buffer whose first element is the integer 0, 1 or 2 (raw 1, 3, 5) reads as a
+// Str/Map/Clos header. Mis-walking it marked an innocent REAL cell as a "buffer" - live, children
+// unvisited - and the real structural walk, arriving later, saw the mark and skipped it: the
+// subtree was freed while reachable. Now a cell is skipped only if flag 2 is set, which only the
+// by-tag walk of a well-tagged cell sets; flag 1 alone never suppresses a walk.
 fn ax_gc_marked(i: i64) -> i64 { if tag(ax_ent_m(ax_gcp(ax_gc_state(), 0), i)) { 1 } else { 0 } }
-fn ax_gc_mark(i: i64) -> i64 { let s = ax_ent_setm(ax_gcp(ax_gc_state(), 0), i, untag(1))  0 }
+fn ax_gc_flag(i: i64, b: i64) -> i64 { (tag(ax_ent_m(ax_gcp(ax_gc_state(), 0), i)) / b) % 2 }
+fn ax_gc_setflag(i: i64, b: i64) -> i64 {
+    let reg = ax_gcp(ax_gc_state(), 0)
+    let m = tag(ax_ent_m(reg, i))
+    if (m / b) % 2 { 0 } else { let s = ax_ent_setm(reg, i, untag(m + b))  0 }
+}
+fn ax_gc_mark(i: i64) -> i64 { ax_gc_setflag(i, 1) }
 fn ax_gc_ptr(i: i64) -> i64 { ax_ent_p(ax_gcp(ax_gc_state(), 0), i) }     // T(idx) -> raw cell pointer
 
 // ── collect: reset marks, mark, sweep ──
@@ -2275,10 +2315,14 @@ fn ax_gc_mark_bytes(buf: i64) -> i64 {
 }
 // mark cell at (tagged) registry index `i`, then walk its children by tag (mirrors gc_mark_cell §6).
 fn ax_gc_mark_cell(i: i64) -> i64 {
-    if ax_gc_marked(i) { 0 } else {                        // already marked -> done
-        ax_gc_mark(i)
-        let cell = ax_gc_ptr(i)
-        let t = tag(load64(cell, 0))
+    ax_gc_mark(i)                                          // live, whatever it turns out to be
+    let cell = ax_gc_ptr(i)
+    let t = tag(load64(cell, 0))
+    // not a cell header (a raw buffer reached through a garbage value word): live only. It must
+    // NOT be flagged walked - the root scan may still need to walk it conservatively.
+    if t < 1 { 0 } else if t > 5 { 0 }
+    else if ax_gc_flag(i, 2) { 0 } else {                   // already walked AS A CELL -> done
+        ax_gc_setflag(i, 2)
         if t - 1 {
             if t - 2 {
                 if t - 3 {

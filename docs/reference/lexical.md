@@ -89,8 +89,11 @@ There are no character literals (`'x'` is a lex error): a character is a one-cha
 
 ### String escapes and interpolation
 
-Recognised escapes: `\n`, `\t`, `\"`, `\\`, and `\${` for a literal `${`. A `\u{..}`
-escape is not recognised; it is kept as written.
+Recognised escapes: `\n`, `\t`, `\r` (carriage return), `\0` (the zero byte), `\xNN` (one
+byte, two hex digits), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
+line joins the next line. Any other escape (including `\u{..}`) is an error naming it, at the
+backslash; write `\\` for a literal backslash. (Before 2026-12-13 unknown escapes, `\r`
+among them, were kept as written, silently.)
 
 `${expr}` inside a string evaluates the expression and renders its value with the same
 renderer `print` uses, so numbers, lists and enums can be interpolated directly.

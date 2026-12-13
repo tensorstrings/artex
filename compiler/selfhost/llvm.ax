@@ -12,7 +12,7 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_err, lex_pos}
-use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, ord_mix_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
+use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, dynfld_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, ord_mix_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{decl_trunc_err, elaborate, macros_of, parse_defs, parse_err, parse_tail_err, read, skip_use}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_program_exit, run_program_exit_at, run_tests, run_unit_av}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
@@ -1942,6 +1942,15 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // the tuple-destructure named death (ADR-0149 W1b): `let (a, b) = e`'s catchall — reached only
     // when the RHS isn't a matching-arity tuple. Print the message + hard exit via @ax_cap_dead (the
     // always-linked runtime death; the interp twin is eval_call's @tupfail arm), never a garbage bind.
+    // the DYNAMIC field read's catch-all (ADR-0170 item 3; parse.ax elab_field builds the match):
+    // the receiver had no such field — die named + positioned through the boundary renderer.
+    else if f == "@dynfld" && len(args) == 2 {
+        let v = emit_ll(get(args, 0), buf, ctr, scope)
+        let hd = ll_cbytes(concat("error: ", dynfld_head(ll_ae_str(get(args, 1)))), ctr)
+        let d = lltmp(ctr)
+        push(buf, "${d} = call i64 @ax_cast_die(i64 ${v}, ${hd}, ${ll_pf_pos(sp, ctr)})")
+        d
+    }
     else if f == "@tupfail" {
         let mg = ll_str("error: destructuring `let (..) = e` failed — the right-hand side is not a tuple of the expected arity (a non-tuple or wrong-arity value; ADR-0149 W1b)", buf, ctr)
         let t9 = lltmp(ctr)
@@ -3428,10 +3437,21 @@ fn lvr_store(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     "1"
 }
 fn lvr_put_args(args: Dyn, i: i64, g: Str, m: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
-    if i < len(args) {
-        let v = emit_ll(get(args, i), buf, ctr, scope)
-        let u = if i < m { lvr_put(g, m, i, v, buf) } else { buf }
-        lvr_put_args(args, i + 1, g, m, buf, ctr, scope)
+    // Evaluate EVERY component first, then store. The area is thread-local memory the collector
+    // does not scan: storing component i and then evaluating component i+1 (which may allocate,
+    // and so collect) left component i reachable from the area alone, and it was freed. With all
+    // values computed first they are live SSA values (stack/registers, which ARE scanned) across
+    // every allocation, and the stores run back to back with nothing in between.
+    let vals = lvr_eval_args(args, 0, buf, ctr, scope, list())
+    lvr_put_vals(vals, 0, g, m, buf)
+}
+fn lvr_eval_args(args: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn, acc: Dyn) -> Dyn {
+    if i < len(args) { lvr_eval_args(args, i + 1, buf, ctr, scope, push(acc, emit_ll(get(args, i), buf, ctr, scope))) } else { acc }
+}
+fn lvr_put_vals(vals: Dyn, i: i64, g: Str, m: i64, buf: Dyn) -> i64 {
+    if i < len(vals) && i < m {
+        let u = lvr_put(g, m, i, get(vals, i), buf)
+        lvr_put_vals(vals, i + 1, g, m, buf)
     } else { 0 }
 }
 fn lvr_put_slots(slots: Dyn, i: i64, g: Str, m: i64, buf: Dyn, ctr: Dyn) -> i64 {
@@ -7133,9 +7153,27 @@ fn ll_gc_floor_defs(buf: Dyn) -> Dyn {
     // callee-saved registers into the caller-provided 256-byte HEAP buffer (jmp_buf = 200). The
     // buffer being off-stack is WHY collect scans its words explicitly as roots (ADR-0124 — the
     // root-loss fix): raw rbx/r12..r15 live in its first 8 words. We never longjmp.
-    push(buf, "define i64 @ax_gci_spill(i64 %b) {")
-    push(buf, "%p = inttoptr i64 %b to i8*")
-    push(buf, "%rc = call i32 @_setjmp(i8* %p)")
+    // THE RBP HOLE (found 2026-12-13): glibc's x86-64 `_setjmp` stores rbp, rsp and the pc
+    // POINTER-MANGLED (xor with the per-process guard, then rotated), so jmp_buf word 1 is not a
+    // usable root. At -O2 clang omits the frame pointer and uses rbp as an ordinary callee-saved
+    // register, so a value whose only reference lived in rbp at a collection was invisible to the
+    // scan and was FREED while live (a narrow, codegen-dependent window: it reproduced at exactly
+    // one collector threshold, with the lexer's token state in rbp; the long-standing flaky
+    // interp-arm crash artex-ml7n has the same shape). The fix: capture the registers ourselves.
+    // "frame-pointer"="none" + noinline keep this function from re-purposing rbp before the read.
+    // TRANSITIONAL (ADR-0067 section 5d debt, x86-64/glibc like the rest of this floor): the port
+    // path is an explicit per-target register capture, replacing _setjmp entirely.
+    // The capture is one asm block writing the six callee-saved registers RAW into words 0..5
+    // (rbx, rbp, r12..r15), with the buffer pointer pinned in rdi so this function itself uses
+    // no callee-saved register and pushes nothing (a version that kept _setjmp and saved rbp in
+    // a local clobbered rbx/r14 before the capture — a second hole). Words 6..7 are zeroed.
+    push(buf, "define i64 @ax_gci_spill(i64 %b) noinline \"frame-pointer\"=\"none\" {")
+    push(buf, "%q = inttoptr i64 %b to i64*")
+    push(buf, "call void asm \"movq %rbx, 0(%rdi); movq %rbp, 8(%rdi); movq %r12, 16(%rdi); movq %r13, 24(%rdi); movq %r14, 32(%rdi); movq %r15, 40(%rdi)\", \"{di},~{memory},~{dirflag},~{fpsr},~{flags}\"(i64* %q)")
+    push(buf, "%s6 = getelementptr i64, i64* %q, i64 6")
+    push(buf, "store i64 0, i64* %s6")
+    push(buf, "%s7 = getelementptr i64, i64* %q, i64 7")
+    push(buf, "store i64 0, i64* %s7")
     push(buf, "ret i64 1")
     push(buf, "}")
     // @ax_gci_stack_top: the HIGH end of the machine stack via pthread_getattr_np (Linux/glibc,
@@ -9634,7 +9672,17 @@ fn gc_link_ll(stem: Str, gc: i64) -> Str {
 // (the =0 hatch, or a forced =1) is inherited by the child and wins.
 fn interp_child(sub: Str, file: Str) -> i64 {
     let env = if len(getenv("AX_GC")) == 0 { "AX_GC=1 " } else { "" }
-    system("${env}${argv(0)} ${sub} ${file}")
+    system("${env}${argv(0)} ${sub} ${file}${ic_args(3, "")}")
+}
+// the PROGRAM's arguments (argv(3..) of `axc <sub> <file> args..`), shell-quoted, forwarded to the
+// GC-armed child — they were dropped, so `axc interp-run f.ax a b` ran the program with none
+// (ADR-0170 item 7). Stops at the first empty slot (argv out of range reads "").
+fn ic_args(i: i64, acc: Str) -> Str {
+    let a = argv(i)
+    if len(a) == 0 { acc } else { ic_args(i + 1, "${acc} '${ic_q(a, 0, "")}'") }
+}
+fn ic_q(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) { ic_q(s, i + 1, if char_at(s, i) == "'" { "${acc}'\\''" } else { concat(acc, char_at(s, i)) }) } else { acc }
 }
 // how to invoke a built exe: a bare relative name needs a "./" so the shell does not PATH-search
 // it; a path with a leading "/" (absolute) runs as-is.

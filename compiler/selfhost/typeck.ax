@@ -607,7 +607,7 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         ACall(f, args, sp) => tc_call(f, args, tenv, ftable),
         ACtor(tag, args, sp) => tc_ctor(tag, args, tenv, ftable),
         AMatch(scrut, arms) => tc_match(scrut, arms, tenv, ftable),
-        AField(base, fld) => tc_field(tc(base, tenv, ftable), fld, ftable),
+        AField(base, fld) => tc_field_at(base, fld, tenv, ftable),
         // `with H { body }` has the type of its body; an effect op call types as TyAny (dynamic).
         // The fold answer-type gate (ADR-0137 X6; artex-kohc): a carrier-valued region under a
         // non-tail resume-arith clause refuses HERE — resume's dynamic value is the region's.
@@ -617,7 +617,7 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         // unannotated (ADR-0141 E2: the types stopped being discarded).
         ALam(params, pty, body) => tc_lam(params, pty, body, tenv, ftable),
         // `try { body } handle E(e) => h`: both arms checked (the binder is dynamic); result unifies them.
-        ATry(body, meta, hbody) => tc_try(body, get(meta, 1), hbody, tenv, ftable),
+        ATry(body, meta, hbody) => tc_try(body, meta, hbody, tenv, ftable),
         // `with c = H { body }`: c is a Capability (dynamic); body has the body's type.
         AWithCap(c, h, body) => tc(body, insert(dict_copy(tenv), c, TyAny), ftable),
         // `x.f(args)` — the method/perform slot (ADR-0134 M2). A DATA-TYPED receiver
@@ -642,12 +642,71 @@ pub fn tc(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     }
 }
 
-fn tc_try(body: AE, binder: Str, hbody: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+fn tc_try(body: AE, meta: Dyn, hbody: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     let bt = tc(body, tenv, ftable)
-    let ht = tc(hbody, insert(dict_copy(tenv), binder, TyAny), ftable)
+    let ht = tc(hbody, try_tenv(meta, tenv, ftable), ftable)
     if not_err(bt) && not_err(ht) && ty_compat(bt, ht) { unify(bt, ht) }
     else if not_err(bt) && not_err(ht) && con_union(bt, ht) { TyAny }
     else { TyErr }
+}
+// the handler arm's tenv of `try { .. } handle E(e) => h` (ADR-0170 item 2): the binder is the
+// aborting op's FIRST payload, so it takes that op's DECLARED type when every op of E that carries
+// a payload declares the same first type (a struct-typed Failure payload's `e.line` then checks
+// and elaborates like a typed param); any disagreement, a payload-free effect, a generic payload,
+// or a synthesized `$`-effect (the loop break/continue carrier) keeps the dynamic pole.
+fn try_tenv(meta: Dyn, tenv: Dyn, ftable: Dyn) -> Dyn {
+    insert(dict_copy(tenv), get(meta, 1), try_binder_ty(get(meta, 0), ftable))
+}
+fn try_binder_ty(eff: Str, ftable: Dyn) -> Ty {
+    if len(eff) == 0 || ord(eff) == 36 { TyAny }
+    else {
+        // no memo: this runs inside the elaborator's per-def Region brackets, where an ambient
+        // ftable insert would plant an arena value (the one-chokepoint law, ADR-0153).
+        let t = eb_scan(keys(ftable), 0, eff, ftable, "?")
+        if len(t) == 0 || streq(t, "?") > 0 { TyAny } else { ty_of_name(t, ftable) }
+    }
+}
+// the agreed first payload type text over E's ops ("?" none seen yet, "" disagreement).
+fn eb_scan(ks: Dyn, i: i64, eff: Str, ftable: Dyn, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if len(k) > 4 && substr(k, 0, 4) == "@op:" && streq(get(ftable, k), eff) > 0 {
+            let okey = concat("@opt:", substr(k, 4, len(k) - 4))
+            let ts = if has(ftable, okey) { get(ftable, okey) } else { list() }
+            if len(ts) == 0 { eb_scan(ks, i + 1, eff, ftable, acc) }
+            else if streq(acc, "?") > 0 || streq(acc, get(ts, 0)) > 0 { eb_scan(ks, i + 1, eff, ftable, get(ts, 0)) }
+            else { "" }
+        } else { eb_scan(ks, i + 1, eff, ftable, acc) }
+    } else { acc }
+}
+
+// ─── the TYPED field-elaboration seam (ADR-0170 item 1) ──────────────────────────────────────
+// parse.ax's field elaboration (`base.field` -> positional slot) used to guess the receiver's
+// struct from a bounded SYNTACTIC shadow typing, and the checker degraded every type that guess
+// could not see (a List/Dict element, an indirect call's result) to Dyn (`flow_safe`) so the two
+// never disagreed — at the price of refusing `for p in ps { p.amount }` over a declared
+// `List[Posting]`. The elaborator now asks THIS checker: it threads a checker tenv through the
+// body (fe_def_env / fe_let / fe_arm / fe_lam / fe_try / fe_cap) and resolves each receiver with
+// fe_struct, so resolution IS the checked type. A receiver the checker types Dyn is the dynamic
+// read (resolved by the value's own struct at run time — parse.ax elab_field).
+pub fn fe_def_env(k: Str, rec: Dyn, ftable: Dyn) -> Dyn { def_tenv_b(k, rec, ftable) }
+pub fn fe_clause_env(k: Str, binders: Dyn, ftable: Dyn) -> Dyn { clause_tenv(k, binders, ftable) }
+pub fn fe_let(x: Str, v: AE, tenv: Dyn, ftable: Dyn) -> Dyn { insert(dict_copy(tenv), x, fe_ok(tc(v, tenv, ftable))) }
+pub fn fe_scrut(e: AE, tenv: Dyn, ftable: Dyn) -> Ty { fe_ok(tc(e, tenv, ftable)) }
+pub fn fe_arm(pat: APat, st: Ty, tenv: Dyn, ftable: Dyn) -> Dyn { bind_pat(pat, st, dict_copy(tenv), ftable) }
+pub fn fe_lam(params: Dyn, ptys: Dyn, tenv: Dyn, ftable: Dyn) -> Dyn { lam_params(params, ptys, 0, dict_copy(tenv), ftable) }
+pub fn fe_try(meta: Dyn, tenv: Dyn, ftable: Dyn) -> Dyn { try_tenv(meta, tenv, ftable) }
+pub fn fe_cap(c: Str, tenv: Dyn) -> Dyn { insert(dict_copy(tenv), c, TyAny) }
+// an ill-typed value (post-elaboration shapes the checker cannot see through) binds at the
+// dynamic pole: a field read on it then resolves by name at run time — never a guessed slot.
+fn fe_ok(t: Ty) -> Ty { if not_err(t) { t } else { TyAny } }
+// the struct a receiver's CHECKED type names ("" when it is not a struct).
+pub fn fe_struct(b: AE, tenv: Dyn, ftable: Dyn) -> Str {
+    match tc(b, tenv, ftable) {
+        TyEnum(s) => if has(ftable, concat("@s:", s)) { s } else { "" },
+        TyApp(h, a) => if has(ftable, concat("@s:", h)) { h } else { "" },
+        _ => "",
+    }
 }
 
 fn tc_lam(params: Dyn, ptypes: Dyn, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
@@ -1069,6 +1128,21 @@ fn with_fold_reason(h: Str, body: AE, bt: Ty, ftable: Dyn) -> Str {
 // an ERROR (artex-il1r). The backends lower a field via a positional slot resolved STATICALLY
 // (parse.ax elaborate_fields), so a receiver whose struct is unknown at check time — a Dyn
 // base, or an enum — would compile to a silent slot-0 read; the check must refuse it instead.
+// a field read's type (ADR-0170 item 3): a Dyn receiver is the DYNAMIC read — the field is
+// looked up by name in the value's own struct at run time (both tiers; a missing field or a
+// non-struct dies named), so it types as Dyn instead of refusing (VISION invariant 1: no
+// cliff between the untyped and the typed version of struct-using code). A receiver that is
+// a BARE type parameter keeps the ADR-0130 hard error: `T` promises no fields.
+fn tc_field_at(base: AE, fld: Str, tenv: Dyn, ftable: Dyn) -> Ty {
+    let bt = tc(base, tenv, ftable)
+    match bt {
+        TyAny => if fe_tpvar(base, tenv) { TyErr } else { TyAny },
+        _ => tc_field(bt, fld, ftable),
+    }
+}
+fn fe_tpvar(base: AE, tenv: Dyn) -> Bool {
+    match base { AVar(x, sp) => has(tenv, "@tpvars") && has(get(tenv, "@tpvars"), x), _ => false }
+}
 fn tc_field(bt: Ty, fld: Str, ftable: Dyn) -> Ty {
     match bt {
         // a BARE receiver keeps EMPTY binds (ADR-0137 X3 audit): a nat-param struct's
@@ -1358,12 +1432,12 @@ fn con_elem(h: Str, a: Dyn, ftable: Dyn) -> Ty {
 // arrf_*). A type that flows through a channel those passes cannot see (a list/dict ELEMENT, an
 // indirect call's return, a T bound from a List element) must not reach a field read / array
 // operator as known, or the backends lower the silent slot-0 read / scalar pointer arithmetic.
-// So such a type flows as the dynamic pole: `get(pts, 2).y` stays the named refusal (the
-// receiver's struct is statically unknown) until struct_of_expr learns element flow (filed).
+// ADR-0170 retired the STRUCT half of this floor: field elaboration now resolves receivers
+// from THIS checker's types (fe_struct), so a struct element/result type flows as itself and
+// `get(pts, 2).y` / `for p in ps { p.amount }` check and lower to the right slot. The ARRAY
+// half stays: rw_arr still decides array operators by its own shadow typing.
 fn flow_safe(t: Ty, ftable: Dyn) -> Ty {
     match t {
-        TyEnum(e) => if has(ftable, concat("@s:", e)) { TyAny } else { t },
-        TyApp(h, a) => if has(ftable, concat("@s:", h)) { TyAny } else { t },
         TyArray(el, k) => TyAny,
         _ => t,
     }
@@ -1566,10 +1640,31 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
         let lt = tc(get(args, 0), tenv, ftable)
         let et = tc(get(args, 1), tenv, ftable)
         if not_err(lt) && not_err(et) {
-            match lt { TyCon(h, es) => if h == "List" { TyCon("List", elem_join(es, et)) } else { TyAny }, _ => TyAny }
+            if push_strict_bad(get(args, 0), lt, et) { TyErr }
+            else { match lt { TyCon(h, es) => if h == "List" { TyCon("List", elem_join(es, et)) } else { TyAny }, _ => TyAny } }
         } else { TyErr }
     }
     else if args_ok(args, 0, tenv, ftable) { TyAny } else { TyErr }
+}
+// ─── MEASUREMENT FLAG (artex-w8oo, ADR-0170 item 5 — OFF by default; the owner has not ruled) ──
+// AX_STRICT_PUSH=1 makes `push(xs, v)` a check error when xs's static element type is known and
+// concrete (inferred from a literal, or declared) and v's static type is concrete and does not
+// reconcile with it. A list LITERAL's own push chain (`[1, "a"]` desugars to pushes onto `list()`)
+// is exempt: a heterogeneous literal joins to Dyn by design. Dyn on either side is never refused.
+fn push_strict_bad(xs: AE, lt: Ty, et: Ty) -> Bool {
+    match lt {
+        TyCon(h, es) =>
+        if h == "List" && len(es) == 1 && !is_any(get(es, 0)) && !is_dynish(et) && !ty_compat(get(es, 0), et) && !push_lit_chain(xs) {
+            // "2" = LOG mode for the measurement: one stderr line per site, nothing refused.
+            let m = getenv("AX_STRICT_PUSH")
+            if streq(m, "2") > 0 { let w = eprint("AXSP tok=${int_to_str(ae_span(xs))} list=${ty_name(lt)} elem=${ty_name(et)} xs=${match xs { AVar(x, sp) => x, _ => "<expr>" }}")  false }
+            else { streq(m, "1") > 0 }
+        } else { false },
+        _ => false,
+    }
+}
+fn push_lit_chain(e: AE) -> Bool {
+    match e { ACall(f, a, sp) => if streq(f, "list") > 0 { true } else if streq(f, "push") > 0 && len(a) == 2 { push_lit_chain(get(a, 0)) } else { false }, _ => false }
 }
 // the element join of a variadic `list(a, b, ..)` birth (the push-chain join, left to right).
 fn list_elems(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, es: Dyn) -> Dyn {
@@ -3467,6 +3562,10 @@ fn assert_diag(p: AE, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
 fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
     let d = args_diag(args, 0, tenv, ftable)
     if len(d) > 0 { d }
+    // the AX_STRICT_PUSH measurement refusal (artex-w8oo; off by default).
+    else if streq(f, "push") > 0 && len(args) == 2 && !has(tenv, f) && push_strict_bad(get(args, 0), tc(get(args, 0), tenv, ftable), tc(get(args, 1), tenv, ftable)) {
+        pos_at(ae_span(get(args, 1)), "push of a `${ty_name(tc(get(args, 1), tenv, ftable))}` onto a `${ty_name(tc(get(args, 0), tenv, ftable))}` (AX_STRICT_PUSH, artex-w8oo)")
+    }
     // the coercion/birth refusals (ADR-0129 N4/N5), named before the ftable fallback.
     else if streq(f, "as_vec") > 0 && len(args) == 2 { as_vec_diag(get(args, 0), get(args, 1), sp, tenv, ftable) }
     // the data-head cast's refusal (ADR-0130 a2), positioned at the as-site.
@@ -3716,7 +3815,17 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
             AField(base, fld) => field_diag(base, fld, tenv, ftable),
             AWith(h, body) => { let r = with_fold_reason(h, body, tc(body, tenv, ftable), ftable)  if len(r) > 0 { r } else { tc_diag(body, tenv, ftable) } },
             ALam(params, pty, body) => "type error in lambda",
-            ATry(body, meta, hbody) => { let d = tc_diag(body, tenv, ftable)  if len(d) > 0 { d } else { "type error in try" } },
+            // the handler arm is checked under its binder's type (ADR-0170 item 2) and blamed at
+            // the offending expression — not the enclosing fn's name.
+            ATry(body, meta, hbody) => {
+                let d = tc_diag(body, tenv, ftable)
+                if len(d) > 0 { d } else {
+                    let htenv = try_tenv(meta, tenv, ftable)
+                    let dh = tc_diag(hbody, htenv, ftable)
+                    if len(dh) > 0 { dh }
+                    else { pos_at(ae_span(hbody), "the `handle` arm's type `${ty_name(tc(hbody, htenv, ftable))}` does not reconcile with the `try` body's type `${ty_name(tc(body, tenv, ftable))}`") }
+                }
+            },
             AWithCap(c, h, body) => tc_diag(body, tenv, ftable),
             // a data-typed receiver's method fault is named (M2): unresolved / ambiguous /
             // a resolved route's argument mismatch; the TyAny residue keeps the flat text.

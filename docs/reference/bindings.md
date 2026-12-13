@@ -16,7 +16,11 @@ does not modify the old.
 marks mean one thing each: `=` defines, `:=` updates. `:=` is a statement, not an
 expression, and it only works on a name introduced with `var`.
 
-- `var x = 1` is an error: `var` declares with `:=` (`AX0018`).
+- `var x: T := expr` declares a **typed** rebindable: the initializer is checked against `T`
+  exactly like `let x: T = expr` (including the run-time check of a `Dyn` value), and so is
+  every later `x := ..`, inside loops too. `var xs: List[Raw] := list()` is the way to start an
+  empty typed list.
+- `var x = 1` and `var x: T = 1` are errors: `var` declares with `:=` (`AX0018`).
 - `let x = 1` followed by `x := 2` is an error: a `let` is single-assignment forever.
 - A lambda may not capture a `var` (`AX0021`); copy it into a `let` first.
 - You cannot assign to a field (`p.x := 5` is an error) or an index. Build a new value, or

@@ -187,10 +187,8 @@ build_cell() {
       [[ "$w" == "ledger" ]] && B_RUN=("$dir/main" balance) ;;
     ax-interp|ax-interp-gc|ax-jit)
       if [[ "$w" == "ledger" ]]; then
-        # the app reads argv(1..); on the interpreter argv(1) is "interp-run" (repro:
-        # apps/ledger/repros/interp_argv_offset.ax), so this copy shifts argv by two.
+        # argv is the program's arguments on both tiers since ADR-0170; no shift needed.
         cp "$root"/apps/ledger/*.ax "$root/apps/ledger/artex.pkg" "$dir/"
-        sed -i 's/argv(i)/argv(i + 2)/g' "$dir/main.ax"
         B_RUN=("$axc" interp-run "$dir/main.ax" balance)
       else
         cp "$src/typed.ax" "$dir/main.ax"

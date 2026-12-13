@@ -720,6 +720,38 @@ notice. Fixed ([verification](verification.md), "What a path knows"):
   postcondition over `i64` parameters is replayed by running the function on the counterexample;
   one that does not replay is an `INTERNAL ERROR`, never a REFUTED.
 
+## Changed on 2026-12-13 (typed data, ADR-0170)
+
+- **An element read out of a declared container has the element's type.** With
+  `ps: List[Posting]`, `ps[i].amount`, `get(ps, i).amount`, `let p = get(ps, i)` then
+  `p.amount`, and `for p in ps { total := total + p.amount }` all pass `ax check` (they were
+  `AX0005`, "the receiver's struct type is statically unknown"). So do `Dict[K, Posting]`
+  values, nested typed fields (`ledger.txns[i].postings[j].amount`), tuple slots, payloads bound
+  by `match`, and calls through function values. The element type is now *checked*: a wrong
+  field name, or using a `Str` field as a number, is a check error where it was accepted
+  through `Dyn` before.
+- **A field read on an unannotated or `Dyn` value is allowed** and resolved by name when the
+  program runs, on both tiers; a value without the field dies named and positioned
+  ([data](data.md#field-access-and-update)). A bare type parameter still has no fields.
+- **The binder of `try .. handle E(e) => ..` has the operation's declared parameter type** (when
+  every operation of `E` declares the same first parameter type; otherwise `Dyn`). An error in
+  the arm is reported at the arm, not at the function's name ("type error in try").
+- **`var x: T := e`** declares a typed rebindable; every `x := ..` is checked against `T`.
+  `var x: T = e` is now an `AX0018` error with the fix (it was accepted, then reported as a
+  missing `var` at the next `:=`) ([bindings](bindings.md)).
+- **String escapes:** `\r`, `\0` and `\xNN` are recognised; any other escape is an error (it
+  was kept as written) ([lexical](lexical.md#string-escapes-and-interpolation)).
+- **Reading a directory as a file:** `read_file_opt` answers `None` and `read_file` dies
+  named. Both answered a string of length -1, whose printing aborted the native program and
+  crashed the interpreter. Any failed read (an I/O error mid-read included) is the named death;
+  a file that shrinks while read gives the bytes actually read. `std::io::file_readable(path)`
+  is new; `path_exists` is unchanged (true for a directory).
+- **`axc interp-run f.ax a b`**: `argv(1)` is `a` and `argv(0)` the source path, as for a native
+  build (it read the interpreter's own command line: `argv(1)` was `interp-run`), and the
+  arguments now reach the program (they were dropped).
+- Named run-time deaths are still printed on standard output (on both tiers), not standard
+  error; out-of-memory included.
+
 ## Changed on 2026-12-13 (receipt, profile, purity)
 
 - **Every `ax verify` report ends with a `receipt` line** (when it judged anything): proved with

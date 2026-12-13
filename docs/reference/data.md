@@ -340,6 +340,54 @@ false
 changed copy write the constructor again. A dict or list is updated with `insert` or `set`,
 which mutate in place ([types](types.md)).
 
+The receiver's type is whatever `ax check` knows about it, from any source: a parameter or
+`let`, a call's declared result, an element read out of a declared container
+(`ps[i].amount`, `get(ps, i).amount`, `for p in ps { p.amount }` with `ps: List[Posting]`, a
+`Dict[Str, Posting]` value), a field whose declared type is a struct or container
+(`ledger.txns[i].postings[j].amount`), a tuple slot, or a payload bound by `match` or by a
+`try .. handle E(e)` arm (which takes the operation's declared parameter type). A wrong field
+name on such a receiver is a check error with a suggestion.
+
+A receiver whose type is not known (an unannotated parameter, a `Dyn` value) is read
+**dynamically**: the field is looked up by name in the value's own struct when the program runs,
+on both tiers. A value without that field, or one that is not a struct, stops the program with
+a named, positioned error. A bare type parameter `T` has no fields (a check error).
+
+```artex
+// A field read on an unannotated parameter is resolved when the program runs.
+struct P {
+    a: i64,
+}
+
+struct Q {
+    a: i64,
+    b: i64,
+}
+
+fn get_a(r) {
+    r.a
+}
+
+fn main() -> i64 {
+    print(get_a(P(a: 1)))
+    print(get_a(Q(a: 2, b: 3)))
+    0
+}
+```
+
+*Snippet: `snippets/data_10.ax`*
+
+Output:
+
+```
+1
+2
+```
+
+A value without the field stops the program: `get_a(5)` prints
+`` error: dynamic field read `.a` failed: the receiver has no field `a` — the value is an i64 (ADR-0159) ``
+with the position of `r.a`, and exits 1.
+
 ## Option and Result
 
 The standard library defines `Option[T]` (`Some(v)` or `None`) and `Result[T, E]`
