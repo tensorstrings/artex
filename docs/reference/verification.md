@@ -465,9 +465,9 @@ ok
 ```
 
 (This statement is linear, so the built-in solver would also prove it without the induction; the
-lemma shows the mechanism. The solver treats products as opaque atoms and does not multiply out
-`(n - 1) * c`, so an inductive step that needs `n * c == (n - 1) * c + c` is UNDECIDED natively
-and `PROVED by z3 only` with Z3.)
+lemma shows the mechanism. When a product is not decided as one atom, the solver also tries it
+multiplied out over monomials — `(n - 1) * c` as `n·c - c` — so an inductive step that needs
+`n * c == (n - 1) * c + c` is decided natively; see `sum_closed` below.)
 
 A recursive function whose proof no longer says "assuming termination":
 
@@ -613,6 +613,243 @@ help: add `decreases e` before the body, with `e` an integer that is non-negativ
 `ax verify --oracle` decides the assert, lemma and decreases obligations with both engines too,
 on the same hypotheses (lemma facts and earlier asserts included).
 
+## Functions inside specifications: calls, `spec fn`, unfolding
+
+A `where`, an `assert`, or a lemma statement may call a `pure fn` (ADR-0161, round 2). When the
+function's parameters and result are all `i64` or `Bool`, `ax verify` treats the call as a
+term the solver can reason about:
+
+- **Equal arguments, equal results.** `f(a)` and `f(b)` are the same value when `a == b` is
+  known; nothing is assumed when it is not.
+- **Its contract, where its precondition holds.** At each mention the solver knows
+  `pre(args) ⇒ post(args, f(args))`. A mention whose precondition cannot be proved there gets
+  nothing usable from the contract (`half(x) >= 0` is UNDECIDED for an arbitrary `x` when `half`
+  requires `n >= 0`).
+- **Its definition, unfolded on request.** `f(args) == body(args)`, the body's `if` and `match`
+  becoming a case split, again only where the precondition holds. Inside a lemma, every mention
+  of a function in the lemma's statement and in its `assert` steps is unfolded once. Anywhere
+  else (and for a function the unfolding produced, like `f(n - 1)` from `f(n)`), write
+  `unfold f(args)` as a statement to unfold that call once more at that point.
+
+Only a body in the solver's fragment can be unfolded: integer arithmetic, `if`, a `match` on an
+integer or Bool with a catch-all last arm, `let`, and calls to such functions. A function that
+calls itself can be unfolded only if it carries a `decreases` measure, and a definition is never
+unfolded through mutual recursion: `bad(x) = bad(x) + 1` would prove anything (`ax check`
+refuses `unfold bad(x)`, and a lemma statement mentioning `bad` is simply not unfolded). An
+unfolding, and a contract used in ghost code, are only as good as the function's termination
+measure and postcondition: if those are not proved, the verdict reads `modulo` them.
+
+`spec fn` declares a pure function that exists only for specifications. It is erased on both
+tiers, like a lemma, and may be called only from predicates, lemma bodies and other spec fns;
+a call from run-time code is an `AX0034` error. It can therefore be written for clarity rather
+than speed.
+
+A spec fn and a real inductive lemma about it:
+
+```artex
+// A function inside a specification, and a real inductive lemma about it. `sum_to` is a
+// `spec fn`: it exists only for proofs (erased on both tiers). Inside a lemma, every mention of
+// it in the statement is unfolded once, so the step `sum_to(n) = n + sum_to(n - 1)` is a known
+// fact; the recursive call is the induction hypothesis.
+spec fn sum_to(n: i64) -> i64 decreases n {
+    if n <= 0 { 0 } else { n + sum_to(n - 1) }
+}
+
+lemma sum_closed(n: i64 where n >= 0) where 2 * sum_to(n) == n * (n + 1) decreases n {
+    if n > 0 {
+        sum_closed(n - 1)
+    }
+}
+
+fn main() -> i64 {
+    0
+}
+```
+
+*Snippet: `snippets/verification_22.ax`*
+
+`ax verify` output (the same with `--no-z3`: the step is proved natively):
+
+```
+ok
+  failures   no un-declared Failure surface
+  callsite   sum_closed: `n >= 0` for param `n` at 11:9 — PROVED [native, checked]
+  callsite   1/1 call-site `where` obligation(s) discharged (1 native, 0 by z3 only)
+  decreases  sum_closed: `n` at the call at 11:9 — PROVED [native, checked]
+  decreases  sum_to: `n` at the call at 6:32 — PROVED [native, checked]
+  decreases  2/2 termination-measure obligation(s) proved
+  lemma      sum_closed: `2 * sum_to(n) == n * (n + 1)` — PROVED [native, checked]
+  lemma      1/1 lemma(s) proved (1 native, 0 by z3 only)
+  refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  certs      4 native verdict(s) certificate-checked (4 proved, 0 refuted), 0 rejected
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+```
+
+The inductive step needs `(n - 1) * n` and `n * (n + 1)` to be related. When a product has no
+other way through, the built-in solver multiplies both out over the monomial `n·n`, so the step
+is linear in it.
+
+A recursive function proved equal to a closed form, then used at a run-time call site (a
+`pure fn`, since run-time code calls it):
+
+```artex
+// A recursive `pure fn` proved equal to a closed form, then used at a run-time call site. The
+// call `dbl_rec(n)` in `odd_of` is the same term the lemma speaks about, so the lemma's fact
+// `dbl_rec(n) == 2 * n` proves the caller's postcondition.
+pure fn dbl_rec(n: i64) -> i64 decreases n {
+    if n <= 0 { 0 } else { 2 + dbl_rec(n - 1) }
+}
+
+lemma dbl_closed(n: i64 where n >= 0) where dbl_rec(n) == 2 * n decreases n {
+    if n > 0 {
+        dbl_closed(n - 1)
+    }
+}
+
+fn odd_of(n: i64 where n >= 0) -> i64 where result == 2 * n + 1 {
+    let d = dbl_rec(n)
+    dbl_closed(n)
+    d + 1
+}
+
+fn main() -> i64 {
+    print(odd_of(20))
+    0
+}
+```
+
+*Snippet: `snippets/verification_23.ax`*
+
+`ax run` output: `41`. `ax verify` output:
+
+```
+ok
+  failures   no un-declared Failure surface
+  callsite   dbl_closed: `n >= 0` for param `n` at 16:5 — PROVED [native, checked]
+  callsite   dbl_closed: `n >= 0` for param `n` at 10:9 — PROVED [native, checked]
+  callsite   odd_of: `n >= 0` for param `n` at 21:11 — PROVED [native, checked]
+  callsite   3/3 call-site `where` obligation(s) discharged (3 native, 0 by z3 only)
+  decreases  dbl_closed: `n` at the call at 10:9 — PROVED [native, checked]
+  decreases  dbl_rec: `n` at the call at 5:32 — PROVED [native, checked]
+  decreases  2/2 termination-measure obligation(s) proved
+  lemma      dbl_closed: `dbl_rec(n) == 2 * n` — PROVED [native, checked]
+  refine     odd_of: `result == 2 * n + 1` — PROVED [native, checked]
+  lemma      1/1 lemma(s) proved (1 native, 0 by z3 only)
+  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      7 native verdict(s) certificate-checked (7 proved, 0 refuted), 0 rejected
+  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+```
+
+`unfold` where the automatic unfolding is not enough. Here the lemma statement's `fib(n)` is
+unfolded automatically; at `n == 2` the proof also needs `fib(n - 1)` and `fib(n - 2)`:
+
+```artex
+// `unfold f(args)` asks for one more unfolding at a point. `fib(n)` in the statement is unfolded
+// automatically; at n == 2 the proof also needs the values of `fib(n - 1)` and `fib(n - 2)`.
+spec fn fib(n: i64) -> i64 decreases n {
+    if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+lemma fib_nonneg(n: i64 where n >= 0) where fib(n) >= 0 decreases n {
+    if n >= 2 {
+        fib_nonneg(n - 1)
+        fib_nonneg(n - 2)
+    }
+}
+
+lemma fib_pos(n: i64 where n >= 1) where fib(n) >= 1 decreases n {
+    if n == 2 {
+        unfold fib(n - 1)
+        unfold fib(n - 2)
+    } else if n >= 3 {
+        fib_pos(n - 1)
+        fib_nonneg(n - 2)
+    }
+}
+
+lemma fib_ge(n: i64 where n >= 0) where fib(n) >= n - 1 decreases n {
+    if n >= 3 {
+        fib_ge(n - 1)
+        fib_pos(n - 2)
+    } else if n == 2 {
+        unfold fib(n - 1)
+        unfold fib(n - 2)
+    }
+}
+
+fn main() -> i64 {
+    0
+}
+```
+
+*Snippet: `snippets/verification_24.ax`*
+
+`ax verify` proves all three lemmas natively (`lemma 3/3 lemma(s) proved (3 native, 0 by z3
+only)`, 15 certificate-checked verdicts). Write the unfolded call the way the terms already read:
+`unfold fib(n - 1)` names the term `fib(n)` unfolds to; `unfold fib(1)` also works (arguments
+equal as integers are one term), but costs more case splits.
+
+```artex
+// Expected to FAIL `ax check`: a `spec fn` exists only for specifications; run-time code may
+// not call it.
+spec fn sq(x: i64) -> i64 {
+    x * x
+}
+
+fn main() -> i64 {
+    print(sq(3))
+    0
+}
+```
+
+*Snippet: `snippets/verification_25_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0034]: `main` calls the `spec fn sq` from run-time code — a spec fn exists only for specifications and is erased from both tiers (ADR-0161)
+ --> docs/reference/snippets/verification_25_err.ax:8:11
+  |
+8 |     print(sq(3))
+  |           ^
+help: call it only from `where` predicates, `assert` steps, lemma statements and bodies, and other spec fns; for a run-time value write a `pure fn`
+```
+
+```artex
+// Expected to FAIL `ax check`: a definition that may not terminate cannot be unfolded —
+// `bad(x) = bad(x) + 1` would prove anything.
+pure fn bad(x: i64) -> i64 {
+    bad(x) + 1
+}
+
+lemma oops(x: i64) where 1 == 0 {
+    unfold bad(x)
+}
+
+fn main() -> i64 {
+    0
+}
+```
+
+*Snippet: `snippets/verification_26_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0034]: `bad` calls itself but has no `decreases` measure, so its definition cannot be unfolded — unfolding a definition that may not terminate would prove anything (ADR-0161)
+ --> docs/reference/snippets/verification_26_err.ax:8:5
+  |
+8 |     unfold bad(x)
+  |     ^
+help: give `bad` a `decreases e` measure (proved at every recursive call)
+```
+
+Limits: a function over other types (lists, strings, records) stays opaque — its calls are
+outside the fragment, as before; the solver's case-split budget (16 cases per obligation) bounds
+how many unfoldings one obligation can use; and a counterexample is never reported for an
+obligation that applies a function (a value the solver picks for `f(x)` is not the real `f`),
+so such an obligation is PROVED or UNDECIDED, never REFUTED, unless its negation is proved.
+
 ## The failure surface
 
 `ax verify` also lists every function that can raise an operation it does not declare in a
@@ -656,7 +893,9 @@ handling the Failure, clears it.
 ## `ax spec`
 
 `ax spec file.ax` prints the refinements of a file as `requires`/`ensures` specifications
-(`spec inc { requires 0 <= x; ensures 0 <= result; }`), for use by external tools.
+(`spec inc { requires 0 <= x; ensures 0 <= result; }`), for use by external tools. Lemmas are
+listed like functions, and a refinement that calls a function is rendered with the call
+(`ensures dbl_rec(n) == 2 * n;`). `ax doc` lists `spec fn`s and lemmas beside functions.
 
 ## What `ax verify` proves, and what it does not
 
@@ -668,6 +907,8 @@ It proves (`PROVED`) or refutes (`REFUTED`):
   postcondition, by assuming it at the recursive calls (`PROVED [native, checked] (assuming
   termination ...)`, unless the function carries a proved `decreases` measure);
 - `assert` steps, lemmas, and `decreases` measures (above), each with its own line;
+- facts about calls to `pure fn`s and `spec fn`s over integers and Bools: congruence, their
+  contracts where their preconditions hold, and one-level unfoldings (above);
 - loop invariants (established on entry, preserved by the body);
 - the undeclared-Failure surface of each function (advice only: the `CAN FAIL` lines do not
   change the exit status).
@@ -1072,8 +1313,8 @@ installed.
   checking as syntax: `std::mc` is a library; there is no `spec` block, no `always`/`eventually`
   operators, no fairness, and no `ax model` command.
 - Reusable refinement aliases: a refinement is written on each parameter or result.
-- `spec fn` (a pure function the solver unfolds inside contracts), quantifiers, and facts about
-  collection contents; a `pure fn` called in a `where` is allowed but outside the solver's
-  fragment (UNDECIDED).
+- Quantifiers, and facts about collection contents; a `pure fn` over lists, strings or records
+  may be called in a `where` but stays outside the solver's fragment (UNDECIDED). Unfolding is
+  one level per mention, with no automatic induction.
 
 *Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle), ADR-0164 (certificates; Lean and Quint as oracles), ADR-0055 (model checking).*

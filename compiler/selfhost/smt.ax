@@ -10,7 +10,7 @@
 // verify_all_smt). `check`/`emit` — and therefore rebuild-native's fixpoint — use lia.ax's Z3-free
 // discharge_lia unchanged; nothing here runs during compilation.
 
-use lia::{discharge_lia, discharge_lia_k, discharge_native, len_upclosed, lia_cert, lia_witness, vt_const}
+use lia::{discharge_lia, discharge_lia_k, discharge_native, fx_z3_hyps, len_upclosed, lia_cert, lia_witness, vt_const}
 use cert::{cert_check}
 use listops::{read_or_empty}
 use ast::{rs_walk, streq}
@@ -28,7 +28,15 @@ fn smt_term(t: Dyn) -> Str {
     else if g == "mul" { concat("(* ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
     else if g == "div" { smt_tdiv(smt_term(get(t, 1)), smt_term(get(t, 2))) }
     else if g == "mod" { let a = smt_term(get(t, 1))  let b = smt_term(get(t, 2))  "(- ${a} (* ${b} ${smt_tdiv(a, b)}))" }
+    // a function application (ADR-0161 round 2): an uninterpreted function `|@f|` over Int.
+    else if g == "app" { if len(get(t, 2)) == 0 { smt_fn(get(t, 1)) } else { "(${smt_fn(get(t, 1))}${smt_args(get(t, 2), 0, "")})" } }
     else { "0" }
+}
+fn smt_fn(f: Str) -> Str { "|@${f}|" }
+fn smt_args(xs: Dyn, i: i64, acc: Str) -> Str { if i < len(xs) { smt_args(xs, i + 1, "${acc} ${smt_term(get(xs, i))}") } else { acc } }
+fn smt_ints(n: i64, acc: Str) -> Str { if n > 0 { smt_ints(n - 1, if len(acc) == 0 { "Int" } else { "${acc} Int" }) } else { acc } }
+fn smt_fdecls(rs: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(rs) { smt_fdecls(rs, i + 1, "${acc}(declare-fun ${smt_fn(get(get(rs, i), 0))} (${smt_ints(len(get(get(rs, i), 1)), "")}) Int)\n") } else { acc }
 }
 // Artex `/` TRUNCATES toward zero and `%` takes the dividend's sign (measured on both tiers:
 // -7 / 3 = -2, -7 % 3 = -1, 7 / -3 = -2, 7 % -3 = 1). SMT-LIB `div`/`mod` are Euclidean (the
@@ -62,8 +70,10 @@ fn smt_vars_term(t: Dyn, acc: Dyn) -> Dyn {
     else if g == "add" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
     else if g == "sub" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
     else if g == "mul" || g == "div" || g == "mod" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
+    else if g == "app" { smt_vars_args(get(t, 2), 0, acc) }
     else { acc }
 }
+fn smt_vars_args(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { smt_vars_args(xs, i + 1, smt_vars_term(get(xs, i), acc)) } else { acc } }
 fn smt_vars_pred(p: Dyn, acc: Dyn) -> Dyn {
     let g = get(p, 0)
     if g == "cmp" { smt_vars_term(get(p, 3), smt_vars_term(get(p, 2), acc)) }
@@ -97,7 +107,8 @@ pub fn vc_to_smt(vc: Dyn) -> Str {
     let hyps = get(vc, 0)
     let goal = get(vc, 1)
     let vs = keys(smt_vars_pred(goal, smt_vars_hyps(hyps, 0, dict())))
-    concat("(set-logic QF_NIA)\n",
+    // function applications (slot 4): uninterpreted functions, QF_UFNIA.
+    concat(if len(vc) >= 5 { "(set-logic QF_UFNIA)\n${smt_fdecls(get(vc, 4), 0, "")}" } else { "(set-logic QF_NIA)\n" },
         concat(smt_decls(vs, 0, ""),
             concat(smt_lenfacts(vs, 0, ""),
             concat(smt_asserts(hyps, 0, ""),
@@ -120,8 +131,10 @@ fn vt_unsup(t: Dyn) -> Bool {
         if get(k, 0) == 0 || get(k, 1) == 0 { true } else if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) }
     }
     else if g == "int" || g == "var" { false }
+    else if g == "app" { vts_unsup(get(t, 2), 0) }
     else { true }
 }
+fn vts_unsup(xs: Dyn, i: i64) -> Bool { if i < len(xs) { if vt_unsup(get(xs, i)) { true } else { vts_unsup(xs, i + 1) } } else { false } }
 pub fn vp_unsup(p: Dyn) -> Bool {
     let g = get(p, 0)
     if g == "cmp" { if vt_unsup(get(p, 2)) { true } else { vt_unsup(get(p, 3)) } }
@@ -152,14 +165,18 @@ fn hyps_sup(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
 // z3 runs under a 5 s timeout (`-T:5`; a timeout reads UNKNOWN).
 pub fn discharge_z3(vc: Dyn, zc: Dyn) -> i64 {
     if len(vc) < 4 { 1 } else if vp_unsup(get(vc, 1)) { 1 } else {
-        let hs = hyps_sup(get(vc, 0), 0, list())
-        let vc2 = push(push(push(push(list(), hs), get(vc, 1)), "universal"), "L1")
+        // function applications (ADR-0161 round 2): the hypotheses are the requests' facts (the
+        // native side's, instantiated) plus the rest; the definitions travel as the fn table.
+        let h0 = if len(vc) >= 5 { fx_z3_hyps(vc) } else { get(vc, 0) }
+        let hs = hyps_sup(h0, 0, list())
+        let vc2 = if len(vc) >= 5 { push(push(push(push(push(list(), hs), get(vc, 1)), "universal"), "L1"), get(vc, 4)) } else { push(push(push(push(list(), hs), get(vc, 1)), "universal"), "L1") }
         let stem = smt_stem(zc)
         write_file("${stem}.smt2", vc_to_smt(vc2))
         system("z3 -T:5 -smt2 '${stem}.smt2' > '${stem}.out' 2>&1")
         let v = smt_verdict(read_or_empty("${stem}.out"))
         let u = system("rm -f '${stem}.smt2' '${stem}.out'")
-        if v == 0 && len(hs) < len(get(vc, 0)) { 1 } else { v }
+        // a model of uninterpreted functions is no counterexample (the real f is one function).
+        if v == 0 && (len(hs) < len(h0) || len(vc) >= 5) { 1 } else { v }
     }
 }
 // this process's id, read through the shell ($PPID of a `system` child is us), a byte per call —
@@ -312,13 +329,18 @@ fn lbl_defs(hyps: Dyn, i: i64, acc: Dyn) -> Dyn { lbl_go(keys(smt_vars_hyps(hyps
 // "definite" is itself a native PROVED (hyps => not goal), certified like any other.
 fn ob_invalid(vc: Dyn, anch: Dyn, eng: Str, zc: Dyn) -> Dyn {
     let ng = vp_neg(get(vc, 1))
-    let nvc = push(push(push(push(list(), get(vc, 0)), ng), "universal"), "L1")
+    let nvc = vc_with_goal(vc, ng)
     let defin = if len(ng) == 0 { false } else if discharge_lia(nvc) == 2 { certify(nvc, 2, zc) } else { false }
     if defin { vd3(0, "definite", eng) }
     else {
         let u = vc_unanchored(vc, anch)
         if len(u) == 0 { vd3(0, "cex", eng) } else { vd3(1, "unc", u) }
     }
+}
+// the same VC with goal g (slot 4, the fn table, kept).
+fn vc_with_goal(vc: Dyn, g: Dyn) -> Dyn {
+    let b = push(push(push(push(list(), get(vc, 0)), g), "universal"), "L1")
+    if len(vc) >= 5 { push(b, get(vc, 4)) } else { b }
 }
 // the native solver first (lia + lowering + the evaluated counterexample search, ADR-0162);
 // z3 only for what it leaves UNKNOWN, and never when escalation is off.
@@ -436,7 +458,8 @@ fn strip_hyps(hs: Dyn, i: i64, acc: Dyn) -> Dyn {
 fn vcs_strip(vcs: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(vcs) {
         let vc = get(vcs, i)
-        vcs_strip(vcs, i + 1, push(acc, push(push(push(push(list(), strip_hyps(get(vc, 0), 0, list())), get(vc, 1)), "universal"), "L1")))
+        let b = push(push(push(push(list(), strip_hyps(get(vc, 0), 0, list())), get(vc, 1)), "universal"), "L1")
+        vcs_strip(vcs, i + 1, push(acc, if len(vc) >= 5 { push(b, get(vc, 4)) } else { b }))
     } else { acc }
 }
 // the contract table: [entries, good]. entries: fn -> [vcs, R, deps, v0-memo, anchors] for every

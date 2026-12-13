@@ -10,6 +10,36 @@ makes them row-polymorphic (a raising callback is handled by the caller, see
 Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 `contains`, `from_list`, `to_list`). Import the one you mean by selector, or qualify it.
 
+**`pure fn` in the library.** Every library function that the `pure fn` check (`AX0034`,
+[verification](verification.md)) accepts is declared `pure fn`, so it may be called in a
+`where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
+`Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
+about. The marker changes nothing at run time. 160 of the 363 functions are pure:
+
+| Module | pure / all | Why the others are not |
+|---|---|---|
+| `ad` | 55/81 | they mutate a tape or gradient record passed in, call a function value, or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `dict` | 2/8 | `fold` calls a function value; `values`, `to_list`, `from_list`, `update` build their result with a loop whose accumulator the check does not see as a fresh local |
+| `io` | 1/7 | reading input and files is I/O |
+| `json` | 23/34 | the parser and emitter accumulate through loops over shared lists |
+| `list` | 2/29 | `all`, `any`, `contains`, `find`, `find_index`, `fold_until` stop early through `try` (handling an effect); `map`, `reverse`, `take`, `zip`, `range_list` and the like fill an accumulator in a loop; `each`, `filter`, `fold`, `flat_map`, `*_by` call a function value |
+| `mat` | 6/14 | `mat_new` / `mat_tabulate` and the raw float stores |
+| `net` | 2/19 | sockets |
+| `option` | 7/11 | `map`, `and_then`, `map_err` call a function value; `unwrap` performs `opt_fail` |
+| `proc`, `region`, `time` | 0/7, 0/2, 0/5 | processes, region brackets, the clock |
+| `quantum` | 15/27 | loop accumulators over state vectors |
+| `rand` | 1/5 | the generator state is mutated in place |
+| `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
+| `set` | 4/11 | `add` mutates the set; `remove`, `difference`, `subset` stop early through `try` |
+| `str` | 27/37 | `contains`, `index_of`, `rfind` (and `find`, `find_opt` through them) stop early through `try`; `split`, `lines`, `chars`, `bytes`, `split_whitespace` fill an accumulator in a loop |
+| `t3` | 5/5 | |
+| `trace` | 5/11 | they print or keep a log |
+| `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, and `math_fail` |
+
+The loop-accumulator case is a limit of the check rather than of the functions: a `var acc :=
+list()` updated in a `while` or `for` becomes a parameter of the loop's helper, which the check
+cannot see is fresh.
+
 ## Builtins (no `use` needed)
 
 | Function | Meaning |

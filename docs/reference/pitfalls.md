@@ -527,11 +527,45 @@ Output:
   `where` invariant.
 - Only `pure fn`s may be called in a `where`, `decreases` or `assert` predicate. A `where`
   that called an ordinary function used to pass `ax check` (and was UNDECIDED at verify); it
-  is now `AX0034`. Standard-library functions are not marked `pure`, so they cannot be called
-  there yet.
+  is now `AX0034`. Standard-library functions the check accepts are now marked `pure`
+  ([stdlib](stdlib.md) lists which and why the rest are not).
 - Five divisions in one obligation are more than the built-in solver lowers at once. A lemma
   that turns `x / 2` into linear bounds (`2 * h <= x && x <= 2 * h + 1`) lets a caller chain
   many of them ([verification](verification.md)).
+
+## 14. Functions in specifications: what the solver sees of a call
+
+A call to a `pure fn` or `spec fn` over integers and Bools inside a `where`, `assert` or lemma
+statement is a term the solver reasons about (ADR-0161, round 2), but only as far as it was
+told:
+
+- Two calls are one value only when their arguments are known equal. `f(n - 1)` and `f(1)`
+  under `n == 2` need a congruence step the solver may not afford next to several unfoldings
+  (16 cases per obligation); `unfold f(n - 1)` rather than `unfold f(1)` names the term that is
+  already there.
+- A function's definition is unfolded once, at each mention in a lemma's statement and its
+  asserts, and at each `unfold f(args)`. The calls the unfolding produces (`f(n - 1)` from
+  `f(n)`) are not unfolded again by themselves.
+- A function's contract is a fact only where its precondition is proved at that mention.
+- No counterexample is reported for an obligation over a function call: it is PROVED or
+  UNDECIDED.
+- A `spec fn` cannot be called from run-time code (`AX0034`); write a `pure fn` when the
+  program needs the value too.
+
+## Changed on 2026-12-13 (later)
+
+- `spec fn`, `unfold f(args)`, and calls to pure functions inside specifications (ADR-0161,
+  round 2; [verification](verification.md)). `spec` and `unfold` are contextual words: existing
+  names keep working.
+- Library functions the purity check accepts are now declared `pure fn` ([stdlib](stdlib.md));
+  no run-time behaviour changed.
+- `ax doc` lists `spec fn`s and lemmas; `ax spec` renders a refinement that calls a function.
+- The built-in solver also tries a product multiplied out over monomials, and decides a
+  comparison between constants as it builds its case split: some obligations that were
+  `PROVED by z3 only` are now proved natively (none changed verdict in the tour, the examples or
+  the oracle corpus).
+- A lemma call or `assert` inside the arm of a statement-position `if` with several statements
+  now reaches the end of that arm (it did only when it was the arm's sole statement).
 
 ## Changed on 2026-12-13
 

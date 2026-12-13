@@ -128,6 +128,56 @@ holds (by induction — a lemma's atom too, or its own cases would yield a model
 premises hold, and comb/cut are sound over ℤ, so `k <= 0` with `k > 0` would hold); so some case
 of the main proof holds and its leaf derives the same impossibility.
 
+**Function terms (ADR-0161 round 2).** A VC may apply functions — VTerm `["app", f, [t..]]` —
+and then carries a fifth slot, the definition records, plus request hypotheses:
+
+```
+VC     ::= [hyps, goal, "universal", "L1", fns]          (fns only when some term is an "app")
+fns:   [[name, params, pres, pok, post, body, rbool], ..]
+       pres  [VPred..] over params; pok = 1 when they are ALL of f's `where`s
+       post  [] | [VPred over params and "result"]
+       body  [] | [VBody]   VBody ::= ["val", VTerm] | ["bool", VPred] | ["ite", VPred, VBody, VBody]
+       rbool 1 = a Bool result (0 or 1)
+hyp    ::= .. | ["and", ["inst"|"unf", APP], ["cmp", "==", L, L]]   a request (L its dependency label)
+C      ::= .. | ["fx", atoms, just, inner]
+atoms: [[a, f, args], ..]   a fresh name for f(args); args over the VC's names and earlier
+                            atoms, no "app" inside; keyed by f and its arguments, a linear
+                            argument (int, var, +, -, * by a constant) by its normal form
+just:  ["inst", i]          NOT pre_1[args_i] OR .. OR post[args_i, result := a_i]
+       ["unf", i]           NOT pre_1[args_i] OR .. OR a_i == body[args_i]
+       ["bool", i]          0 <= a_i AND a_i <= 1          (rbool = 1)
+       ["cong", i, j]       args_i[1] != args_j[1] OR .. OR a_i == a_j   (the same f, i != j)
+```
+
+`a == body` is `a == t` for `["val", t]`, `(p ∧ a == 1) ∨ (¬p ∧ a == 0)` for `["bool", p]`,
+`(c ∧ a == t) ∨ (¬c ∧ a == e)` for `["ite", c, t, e]`; a condition that is ground after
+substitution (no name, no application; evaluated with the run-time arithmetic, values within
+2^40) picks its branch, and a ground-false `NOT pre` disjunct is dropped (a ground-true one makes
+the fact `0 <= 0`). An "inst"/"unf" fact needs pok = 1, a post / a body, and a request of that
+kind for that application in the obligation. The checker validates the records (each speaks
+only of its own params), the atoms (fresh, functions with matching records, arguments
+over known names, one atom per key), rebuilds the plain VC — the facts in `just` order, then
+the non-request hypotheses with every application replaced by its atom (an application with
+no atom rejects) — and checks `inner`, a `proved` certificate, on it. A REFUTED certificate is
+never accepted for such a VC. Soundness: from a model of the hypotheses and the negated goal
+with each f interpreted by a function F satisfying its record (its `where`s imply its post;
+on its `where`s it equals its body), give each atom its application's value; every fact holds,
+so the plain VC has a model, which `inner` excludes. That F exists — the contract proved, the
+definition terminating — is the report's bookkeeping (the request's label), as for any
+contract.
+
+**Distributed products (same round).** A product `A * B` with no `mul` def of its own is lowered
+as `ka·B + kb·A − ka·kb + Σ cᵢdⱼ·mᵢⱼ` (A = Σ cᵢxᵢ + ka, B = Σ dⱼyⱼ + kb), each `mᵢⱼ` a `mul` def of
+the single variables `xᵢ·yⱼ` (either order); exact by distributivity. **Ground atoms.** The
+solver decides a ground comparison while building its case split, so its proof has no leaf for
+a case holding a false ground atom; the certificate adds a leaf `[["leaf", [[[], k]], []]` per
+such atom `k <= 0` (k > 0), which covers every checker case holding it.
+
+In Lean, a function is an opaque symbol `«@f» : Int → .. → Int` bound by the theorem; `ob_N`
+states the native side's instantiated facts (inst, unf, bool) as hypotheses next to the
+obligation's own, and `ob_N_replay` replays the inner certificate with each atom rendered as its
+application — the congruence facts are not hypotheses but proved in the replay (`grind`).
+
 **Integrality.** Every multiplier is an integer and every cut is the exact integer rounding, so a
 certificate is a cutting-plane proof over ℤ, not only a refutation of the rational relaxation;
 the solver's GCD tightening during Fourier–Motzkin becomes `cut` steps. No PROVED path relies on
@@ -150,7 +200,10 @@ counts the checked verdicts and the rejections. `ax check`/`emit` are unchanged 
 on the compile path).
 
 **Checker size.** `cert.ax` is 503 lines up to the export helper (≈410 non-comment), of which
-~60 are the format comment; the producer is ~265 lines of `lia.ax`.
+~60 are the format comment; the producer is ~265 lines of `lia.ax`. After ADR-0161 round 2 (function terms, distributed products, ground
+leaves) `cert.ax` is 795 lines (the function-term part ≈250, of which ≈25 are the format
+comment and soundness argument, and ≈20 for distributed products); the round-2 producer in
+`lia.ax` is ≈360 lines (function terms, distribution, ground leaves).
 
 ### What the checker found
 
@@ -208,6 +261,7 @@ corpus), or with more than 400 steps.
 | tour + examples + oracle `ax verify` | 57 files: no verdict changed (only the `checked` marker and the `certs` line); 178 checked verdict lines, 0 rejected |
 | adversarial (`cert_tests`) | 12 tests pass: accepted on linear, gcd cut, `!=`, `==`, `%`, `/` by a negative constant, `(x/4)*4 + x%4`, square, McCormick, bounded split, length, counterexamples; rejected: a changed multiplier, a negative one, one past 2^60 (rejected, no trap), a case with no leaf, three wrong counterexamples, a floor-rounding quotient, a stale length bound, a non-fresh def, a length fact for a non-length, a leaf without contradiction, a non-dividing cut, a misquoted McCormick bound, an out-of-range hypothesis index |
 | verify time | tour 0.88 s → 0.87 s; oracle corpus (`--no-z3`) 0.40 s → 0.42 s |
+| after ADR-0161 round 2 (function terms) | z3 gate: 12 files, 270 VCs, 258 agree, 0 RED, 2 worklist, 258 certificates checked, 0 rejected; Lean gate: 245 agree, 0 RED, 13 Lean-could-not-prove, 234 replays accepted, 0 rejected; tour + examples: no verdict changed |
 
 The 13 Lean-could-not-prove are the product obligations (`omega` treats `x*y` as an atom) and
 one `assert` over a lemma fact; for all of them the certificate replay is accepted, i.e. Lean

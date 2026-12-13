@@ -1,0 +1,201 @@
+// selfhost/tests/specfn_tests.ax — functions inside specifications (ADR-0161 round 2): a call to a
+// `pure fn` / `spec fn` over integers and Bools is an uninterpreted term (congruence), its contract
+// a fact `pre ⇒ post`, its definition unfoldable once on request (`unfold f(..)`, and every mention
+// in a lemma's statement and asserts), every such PROVED certificate-checked (cert.ax "fx"). Each
+// new way to PROVED sits beside a nearby false statement pinned as not proved.
+//   scripts/ax test compiler/selfhost/tests/specfn_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+use smt
+use cert
+use certio
+
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+fn pe_err(src: Str) -> Str {
+    let se = parse_sentinel_err(src)
+    if len(se) > 0 { se } else { let ue = unbound_err(src)  if len(ue) > 0 { ue } else { tc_err(src) } }
+}
+fn rep(src: Str) -> Str { fail_report_nz(src) }
+fn tri() -> Str { "spec fn tri(n: i64) -> i64 decreases n { if n <= 0 { 0 } else { n + tri(n - 1) } } " }
+fn fib() -> Str { "spec fn fib(n: i64) -> i64 decreases n { if n <= 1 { n } else { fib(n - 1) + fib(n - 2) } } " }
+
+// ─── syntax: `spec fn` and `unfold` are contextual ────────────────────────────────────────────
+fn test_contextual_keywords() -> i64 {
+    let old = "fn spec(x: i64) -> i64 { let unfold = x  unfold + 1 } fn main() -> i64 { let spec2 = spec(1)  spec2 }"
+    chk_s("`spec` / `unfold` as identifiers still check", pe_err(old), "")
+    + chk_i("... and still run", run_program(old), 2)
+}
+fn test_parse_records() -> i64 {
+    let ft = dict()
+    let toks = lex(concat(tri(), m()))
+    let u = parse_defs(toks, 0, len(toks), ft)
+    chk("a spec fn lands under an @ key, never a plain (codegen-visible) one", has(ft, "@specfn:tri") && !has(ft, "tri"))
+    + chk("it is pure", has(ft, "@pure:tri"))
+    + chk("the ghost view materializes it", has(ghost_view(ft), "tri") && has(ft, "@isspec:tri") && has(ft, "@dec:tri"))
+}
+
+// ─── erasure on both tiers ────────────────────────────────────────────────────────────────────
+fn esrc() -> Str { concat(tri(), "lemma tri_nn(n: i64) where tri(n) >= 0 decreases n { if n > 0 { tri_nn(n - 1) } } fn f(x: i64 where x >= 0) -> i64 where result >= 0 { tri_nn(x)  unfold tri(x)  x } fn main() -> i64 { f(7) }") }
+fn test_erased() -> i64 {
+    let ll = compile_ll(esrc())
+    chk("no spec fn symbol in the emitted IR", !str_has(ll, "tri"))
+    + chk("no unfold marker in the emitted IR", !str_has(ll, "@unfold"))
+    + chk_i("the interpreter runs the erased body", run_program(esrc()), 7)
+}
+
+// ─── check-tier rules (AX0034) ────────────────────────────────────────────────────────────────
+fn test_spec_from_runtime() -> i64 {
+    chk_has("a spec fn called from run-time code", pe_err(concat(tri(), "fn main() -> i64 { tri(3) }")), "calls the `spec fn tri` from run-time code")
+    + chk_has("... from a pure fn body", pe_err(concat(tri(), concat("pure fn g(n: i64) -> i64 { 2 * tri(n) }", m()))), "`pure fn g` calls the `spec fn tri`")
+    + chk_has("... from a loop body", pe_err(concat(tri(), concat("fn g(n: i64) -> i64 { var i := 0  var s := 0  while i < n { s := s + tri(i)  i := i + 1 }  s }", m()))), "calls the `spec fn tri` from run-time code")
+    + chk_s("a where predicate, an assert and a lemma may call it", pe_err(concat(tri(), concat("lemma l(n: i64) where tri(n) >= 0 { } fn g(n: i64 where tri(n) >= 0) -> i64 { assert tri(n) >= 0  n }", m()))), "")
+    + chk_s("a spec fn may call a spec fn", pe_err(concat(tri(), concat("spec fn tri2(n: i64) -> i64 { 2 * tri(n) }", m()))), "")
+    + chk_has("a spec fn may not share a fn's name", pe_err(concat("fn tri(n: i64) -> i64 { n } ", concat(tri(), m()))), "has the same name as a fn")
+}
+fn test_unfold_rules() -> i64 {
+    chk_has("unfolding a recursive fn without a measure is refused", pe_err(concat("pure fn bad(x: i64) -> i64 { bad(x) + 1 } lemma l(x: i64) where 1 == 0 { unfold bad(x) }", m())), "has no `decreases` measure, so its definition cannot be unfolded")
+    + chk_has("unfolding something that is not a pure fn", pe_err(concat("fn g(x: i64) -> i64 { x } lemma l(x: i64) where x == x { unfold g(x) }", m())), "calls `g`, which is not declared `pure fn`")
+    + chk_has("unfolding a pure fn outside the integer fragment", pe_err(concat("pure fn g(s: Str) -> i64 { len(s) } lemma l(s: Str) where 0 == 0 { unfold g(s) }", m())), "`unfold` needs a call to a `pure fn` or `spec fn` whose parameters and result are `i64` or `Bool`")
+    + chk_has("a body outside the fragment cannot be unfolded", pe_err(concat("pure fn g(x: i64) -> i64 { let xs = list()  push(xs, x)  len(xs) } lemma l(x: i64) where x == x { unfold g(x) }", m())), "cannot be unfolded")
+    + chk_s("unfolding a measured spec fn checks", pe_err(concat(tri(), concat("lemma l(n: i64 where n >= 1) where tri(n) >= tri(n - 1) { unfold tri(n - 1) }", m()))), "")
+}
+
+// ─── verify: PROVED paths and the false statements beside them ───────────────────────────────
+fn test_congruence() -> i64 {
+    let r = rep(concat(tri(), concat("lemma cg(a: i64, b: i64 where a == b) where tri(a) == tri(b) { } lemma cg_bad(a: i64, b: i64) where tri(a) == tri(b) { }", m())))
+    chk_has("equal arguments, equal results", r, "  lemma      cg: `tri(a) == tri(b)` — PROVED [native, checked]")
+    + chk_has("different arguments: not proved", r, "  lemma      cg_bad: `tri(a) == tri(b)` — UNDECIDED")
+}
+fn test_unfolding() -> i64 {
+    let r = rep(concat(tri(), concat("lemma st(n: i64 where n >= 1) where tri(n) >= tri(n - 1) { } lemma st_bad(n: i64 where n >= 1) where tri(n) == tri(n - 1) { }", m())))
+    chk_has("one unfolding proves the step", r, "  lemma      st: `tri(n) >= tri(n - 1)` — PROVED [native, checked]")
+    + chk_has("a false unfolding claim is not proved", r, "  lemma      st_bad: `tri(n) == tri(n - 1)` — UNDECIDED")
+}
+fn test_nonterminating_never_unfolded() -> i64 {
+    let r = rep(concat("pure fn bad(x: i64) -> i64 { bad(x) + 1 } lemma be(x: i64) where bad(x) == bad(x) + 1 { } lemma bz(x: i64) where 1 == 0 { assert bad(x) == bad(x) + 1 }", m()))
+    chk_has("bad(x) == bad(x) + 1 is not proved", r, "  lemma      be: `bad(x) == bad(x) + 1` — UNDECIDED")
+    + chk_has("an assert of it is not proved", r, "  assert     bz: `bad(x) == bad(x) + 1` at 1:")
+    + chk_has("so 1 == 0 rests on it", r, "modulo the assert at 1:")
+}
+fn test_partial_function() -> i64 {
+    let r = rep(concat("pure fn half(n: i64 where n >= 0) -> i64 where result >= 0 { n / 2 } lemma ha(x: i64) where half(x) >= 0 { } lemma hk(x: i64 where x >= 0) where half(x) >= 0 { } spec fn pd(n: i64 where n > 0) -> i64 { n - 1 } lemma pa(n: i64) where pd(n) == n - 1 { } lemma pk(n: i64 where n > 3) where pd(n) == n - 1 { }", m()))
+    chk_has("a contract where its precondition may fail: not proved", r, "  lemma      ha: `half(x) >= 0` — UNDECIDED")
+    + chk_has("... where it holds: proved", r, "  lemma      hk: `half(x) >= 0` — PROVED [native, checked]")
+    + chk_has("an unfolding where the precondition may fail: not proved", r, "  lemma      pa: `pd(n) == n - 1` — UNDECIDED")
+    + chk_has("... where it holds: proved", r, "  lemma      pk: `pd(n) == n - 1` — PROVED [native, checked]")
+}
+fn test_nondecreasing_lemma() -> i64 {
+    let r = rep(concat(tri(), concat("lemma tz(n: i64) where tri(n) == 0 decreases n { tz(n) }", m())))
+    chk_has("the measure is refuted", r, "  decreases  tz: `n` at the call at 1:")
+    + chk_has("... REFUTED", r, "REFUTED [native, checked] (at this recursive call")
+    + chk_has("the lemma is not proved", r, "  lemma      0/1 lemma(s) proved")
+}
+fn test_spec_lemma_cycle() -> i64 {
+    let r = rep(concat("spec fn sf(n: i64) -> i64 where result > 100 { lsf(n)  sf(n) } lemma lsf(n: i64) where sf(n) > 100 { }", m()))
+    chk_has("the lemma is not established", r, "  lemma      0/1 lemma(s) proved")
+    + chk_has("nor the spec fn", r, "  refine     0 fn refinement(s) proved")
+}
+fn test_bool_and_match() -> i64 {
+    let r = rep(concat("spec fn even(n: i64) -> Bool decreases n { if n <= 0 { n == 0 } else if n == 1 { false } else { even(n - 2) } } lemma e2() where even(2) { unfold even(0) } lemma e3() where !even(3) { unfold even(1) } lemma e3bad() where even(3) { unfold even(1) } spec fn sgn(x: i64) -> i64 { match x { 0 => 0, _ => if x > 0 { 1 } else { 0 - 1 } } } lemma sp(x: i64 where x > 5) where sgn(x) == 1 { } lemma sbad(x: i64) where sgn(x) == 1 { }", m()))
+    chk_has("a Bool spec fn unfolds", r, "  lemma      e2: `even(2)` — PROVED [native, checked]")
+    + chk_has("... and its negation", r, "  lemma      e3: `!(even(3))` — PROVED [native, checked]")
+    + chk_has("... a false Bool claim is not proved", r, "  lemma      e3bad: `even(3)` — UNDECIDED")
+    + chk_has("a match body unfolds", r, "  lemma      sp: `sgn(x) == 1` — PROVED [native, checked]")
+    + chk_has("... a false match claim is not proved", r, "  lemma      sbad: `sgn(x) == 1` — UNDECIDED")
+}
+
+// ─── the worked inductive proofs (docs/reference/verification.md), all native ────────────────
+fn test_sum_closed_form() -> i64 {
+    let r = rep(concat("spec fn sum_to(n: i64) -> i64 decreases n { if n <= 0 { 0 } else { n + sum_to(n - 1) } } lemma sum_closed(n: i64 where n >= 0) where 2 * sum_to(n) == n * (n + 1) decreases n { if n > 0 { sum_closed(n - 1) } } lemma sum_wrong(n: i64 where n >= 0) where 2 * sum_to(n) == n * n decreases n { if n > 0 { sum_wrong(n - 1) } }", m()))
+    chk_has("2 * sum_to(n) == n * (n + 1), by induction, natively", r, "  lemma      sum_closed: `2 * sum_to(n) == n * (n + 1)` — PROVED [native, checked]\n")
+    + chk("a wrong closed form is not proved", !str_has(r, "  lemma      sum_wrong: `2 * sum_to(n) == n * n` — PROVED"))
+}
+fn test_monotone() -> i64 {
+    let r = rep(concat(tri(), concat("lemma mono(n: i64, m: i64 where 0 <= n && n <= m) where tri(n) <= tri(m) decreases m - n { if n < m { mono(n, m - 1) } } lemma mono_bad(n: i64, m: i64 where n <= m) where tri(m) <= tri(n) decreases m - n { if n < m { mono_bad(n, m - 1) } }", m())))
+    chk_has("monotone: n <= m ==> tri(n) <= tri(m)", r, "  lemma      mono: `tri(n) <= tri(m)` — PROVED [native, checked]\n")
+    + chk("the reversed claim is not proved", !str_has(r, "  lemma      mono_bad: `tri(m) <= tri(n)` — PROVED"))
+}
+fn test_closed_form_at_runtime() -> i64 {
+    let src = "pure fn dbl_rec(n: i64) -> i64 decreases n { if n <= 0 { 0 } else { 2 + dbl_rec(n - 1) } } lemma dbl_closed(n: i64 where n >= 0) where dbl_rec(n) == 2 * n decreases n { if n > 0 { dbl_closed(n - 1) } } fn odd_of(n: i64 where n >= 0) -> i64 where result == 2 * n + 1 { let d = dbl_rec(n)  dbl_closed(n)  d + 1 } fn odd_bad(n: i64 where n >= 0) -> i64 where result == 2 * n { let d = dbl_rec(n)  dbl_closed(n)  d + 1 } fn main() -> i64 { odd_of(5) }"
+    let r = rep(src)
+    chk_has("the closed form proves a run-time caller's postcondition", r, "  refine     odd_of: `result == 2 * n + 1` — PROVED [native, checked]\n")
+    + chk("a caller claiming the wrong value is not proved", !str_has(r, "  refine     odd_bad: `result == 2 * n` — PROVED"))
+    + chk_i("and it runs", run_program(src), 11)
+}
+fn test_fib() -> i64 {
+    let r = rep(concat(fib(), concat("lemma fnn(n: i64 where n >= 0) where fib(n) >= 0 decreases n { if n >= 2 { fnn(n - 1)  fnn(n - 2) } } lemma fpos(n: i64 where n >= 1) where fib(n) >= 1 decreases n { if n == 2 { unfold fib(n - 1)  unfold fib(n - 2) } else if n >= 3 { fpos(n - 1)  fnn(n - 2) } } lemma fge(n: i64 where n >= 0) where fib(n) >= n - 1 decreases n { if n >= 3 { fge(n - 1)  fpos(n - 2) } else if n == 2 { unfold fib(n - 1)  unfold fib(n - 2) } } lemma fbad(n: i64 where n >= 0) where fib(n) >= n decreases n { if n >= 3 { fbad(n - 1)  fpos(n - 2) } else if n == 2 { unfold fib(n - 1)  unfold fib(n - 2) } }", m())))
+    chk_has("fib(n) >= 0", r, "  lemma      fnn: `fib(n) >= 0` — PROVED [native, checked]\n")
+    + chk_has("fib(n) >= 1 for n >= 1", r, "  lemma      fpos: `fib(n) >= 1` — PROVED [native, checked]\n")
+    + chk_has("fib(n) >= n - 1", r, "  lemma      fge: `fib(n) >= n - 1` — PROVED [native, checked]\n")
+    + chk("fib(n) >= n (false at n = 2) is not proved", !str_has(r, "  lemma      fbad: `fib(n) >= n` — PROVED"))
+}
+
+// ─── the certificate: "fx" accepted, its corruptions rejected ────────────────────────────────
+fn l1(a: Dyn) -> Dyn { push(list(), a) }
+fn l2(a: Dyn, b: Dyn) -> Dyn { push(push(list(), a), b) }
+fn l3(a: Dyn, b: Dyn, c: Dyn) -> Dyn { push(push(push(list(), a), b), c) }
+fn l4(a: Dyn, b: Dyn, c: Dyn, d: Dyn) -> Dyn { push(push(push(push(list(), a), b), c), d) }
+fn tv(x: Str) -> Dyn { l2("var", x) }
+fn ti(n: i64) -> Dyn { l2("int", n) }
+fn pc(op: Str, a: Dyn, b: Dyn) -> Dyn { l4("cmp", op, a, b) }
+fn ap(f: Str, a: Dyn) -> Dyn { l3("app", f, l1(a)) }
+fn lbl() -> Dyn { pc("==", tv("$r$1$@t:t"), tv("$r$1$@t:t")) }
+// t(n) = if n <= 0 { 0 } else { n + t(n - 1) }
+fn trec(body: Dyn) -> Dyn { push(push(push(push(push(push(push(list(), "t"), l1("n")), list()), 1), list()), body), 0) }
+fn tbody() -> Dyn { l1(l4("ite", pc("<=", tv("n"), ti(0)), l2("val", ti(0)), l2("val", l3("add", tv("n"), ap("t", l3("sub", tv("n"), ti(1))))))) }
+fn tvc(hs: Dyn, fns: Dyn) -> Dyn { push(push(push(push(push(list(), hs), pc(">=", ap("t", tv("x")), ap("t", l3("sub", tv("x"), ti(1))))), "universal"), "L1"), fns) }
+fn rqh() -> Dyn { l3("and", l2("unf", ap("t", tv("x"))), lbl()) }
+fn good_vc() -> Dyn { tvc(l2(rqh(), pc(">=", tv("x"), ti(1))), l1(trec(tbody()))) }
+fn acc(vc: Dyn, c: Dyn) -> Bool { len(c) > 0 && len(cert_check(vc, c)) == 0 }
+fn rej(label: Str, vc: Dyn, c: Dyn) -> i64 { if len(cert_check(vc, c)) > 0 { 0 } else { let p = print("    FAIL: ${label} (the checker ACCEPTED it)")  1 } }
+fn test_fx_certificate() -> i64 {
+    let vc = good_vc()
+    let c = lia_cert(vc)
+    chk("an unfolding proof carries an fx certificate", len(c) == 4 && get(c, 0) == "fx")
+    + chk("the checker accepts it", acc(vc, c))
+    // the same certificate against an obligation without the request: the fact is not licensed.
+    + rej("an unfolding fact without its request", tvc(l1(pc(">=", tv("x"), ti(1))), l1(trec(tbody()))), c)
+    // ... against a record whose body differs (t(n) = n - 1 + t(n - 1)): the rebuilt fact differs.
+    + rej("an unfolding against a different definition", tvc(l2(rqh(), pc(">=", tv("x"), ti(1))), l1(trec(l1(l4("ite", pc("<=", tv("n"), ti(0)), l2("val", ti(0)), l2("val", l3("sub", l3("add", tv("n"), ap("t", l3("sub", tv("n"), ti(1)))), ti(5)))))))), c)
+    // ... against a record with no body: nothing to unfold.
+    + rej("an unfolding of a function with no definition", tvc(l2(rqh(), pc(">=", tv("x"), ti(1))), l1(trec(list()))), c)
+    // a record mentioning a name that is not its parameter.
+    + rej("a definition over a free name", tvc(l2(rqh(), pc(">=", tv("x"), ti(1))), l1(trec(l1(l2("val", tv("x"))))) ), c)
+    // a corrupted atom table: the atom names t(x + 1) instead of t(x).
+    + rej("an atom naming another application", vc, l4("fx", fx_swap_atom(get(c, 1)), get(c, 2), get(c, 3)))
+    // a "bool" fact for an integer function, a congruence fact between one atom and itself.
+    + rej("a 0..1 fact for an integer function", vc, l4("fx", get(c, 1), push(fx_copy(get(c, 2)), l2("bool", 0)), get(c, 3)))
+    + rej("a congruence fact of an atom with itself", vc, l4("fx", get(c, 1), push(fx_copy(get(c, 2)), l3("cong", 0, 0)), get(c, 3)))
+    + rej("a plain certificate for a function-term obligation", vc, get(c, 3))
+    + rej("a counterexample to a function-term obligation", vc, l2("refuted", l1(l2("x", 1))))
+}
+fn fx_copy(xs: Dyn) -> Dyn { fxc_go(xs, 0, list()) }
+fn fxc_go(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { fxc_go(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn fx_swap_atom(ats: Dyn) -> Dyn { fxs_go(ats, 0, list()) }
+fn fxs_go(ats: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ats) { let a = get(ats, i)  fxs_go(ats, i + 1, push(acc, if i == 0 { l3(get(a, 0), get(a, 1), l1(l3("add", tv("x"), ti(1)))) } else { a })) } else { acc }
+}
+
+// ─── the z3 side and the JSON artifact see the same obligation ───────────────────────────────
+fn test_z3_query_and_json() -> i64 {
+    let q = vc_to_smt(good_vc())
+    let js = cert_json("t.ax", l1(l3("PROVED", good_vc(), lia_cert(good_vc()))))
+    chk("functions are uninterpreted in the z3 query", str_has(q, "(declare-fun |@t| (Int) Int)") && str_has(q, "QF_UFNIA"))
+    + chk("the request is not a hypothesis z3 sees as a formula", !str_has(q, "unf"))
+    + chk("the JSON obligation carries the definitions", str_has(js, "\"fns\": [{\"name\": \"t\""))
+    + chk("... and the fx certificate", str_has(js, "[\"fx\", [["))
+}

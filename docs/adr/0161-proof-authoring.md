@@ -4,7 +4,7 @@
 
 # ADR-0161: Proof authoring in `.ax` — `pure fn`, `lemma`, `assert`, `decreases`
 
-- Status: accepted (owner, 2026-12-12) — implemented in the working tree (2026-12-13, see Implemented)
+- Status: accepted (owner, 2026-12-12) — implemented in the working tree (2026-12-13, see Implemented; round 2: functions inside specifications)
 - Date: 2026-12-12
 - Refines: ADR-0158 (contracts compose), ADR-0155 (verdicts), ADR-0125 (the obligation on the binder)
 - Serves: VISION §2.5
@@ -47,8 +47,9 @@ and no reasoning about collection contents in this step.
 
 ## Deferred
 
-- **`spec fn`** — a pure function used only in contracts, so a specification can name a
-  concept (`sorted(xs)`). It needs the solver to unfold definitions.
+- ~~**`spec fn`** — a pure function used only in contracts, so a specification can name a
+  concept (`sorted(xs)`). It needs the solver to unfold definitions.~~ Landed for integer and
+  Bool functions in round 2 (below); `sorted(xs)` needs collection contents, still deferred.
 - Quantifiers and collection contents, which need `spec fn` and an immutability or ownership
   fact for collections.
 - Contracts on function types.
@@ -174,3 +175,149 @@ postcondition (modulo — the label fix).
 
 Added on merge (2026-12-13): a lemma may have an empty body, `lemma l(..) where P { }`, for a
 statement the solver proves unaided. Only a lemma may.
+
+## Implemented, round 2 (2026-12-13): functions inside specifications
+
+The first item of the Deferred list: a specification may name a function, and a lemma may be
+a real induction over a recursive function.
+
+### Syntax chosen
+
+- `spec fn name(params) -> T [where post] [decreases e] { body }` (also `pub spec fn`):
+  `spec` is contextual — a keyword only directly before `fn` at declaration position, so
+  `fn spec(..)` and `let spec = ..` keep working. The record lands under `@specfn:<name>` (an
+  `@` key: erased from both tiers exactly like a lemma) with the `@pure:<name>` marker;
+  `ghost_view` materializes it under its name (`@isspec:<name>`).
+- `unfold f(args)`: a statement; `unfold` is a keyword only when followed by a name and `(`
+  (`unfold(x)` is a call, `let unfold = ..` a binding). It rides the assert machinery —
+  parsed to `let $ga$<tok> = @assert(@unfold(f(args)))` — so it is erased from every codegen
+  body, refused inside loop bodies, and type-checked; it has no verdict line of its own.
+- The unfolding rule (Dafny-style): inside a lemma, every mention of a function in the lemma's
+  statement (its `where`s and its postcondition) and in the `assert` steps of its body is
+  unfolded one level; `unfold f(args)` requests one more unfolding at that point, anywhere a
+  ghost statement may stand. Nothing else is unfolded — in particular not the calls an
+  unfolding produces. The hard cap is the solver's: one unfolding per request, at most 24
+  applications and 16 definitions per obligation, and the 16-case budget of the native solver.
+
+### What landed
+
+1. **Calls as terms.** In contract mode (the verify walk) a call to a *spec-eligible* function
+   — `pure fn` or `spec fn`, every parameter and the result `i64` or `Bool` — is the VTerm
+   `["app", f, args]` (a Bool call in predicate position is `f(..) == 1`). Run-time calls,
+   ghost mentions, lemma statements and instantiated callee contracts all produce the same
+   term, so a lemma about `f(n)` speaks about the value a run-time `let d = f(n)` holds.
+   Functions over other types stay opaque, as before.
+2. **Requests and definitions.** What may be assumed about an occurrence rides beside it as a
+   request hypothesis `["and", ["inst"|"unf", APP], (L == L)]`: "inst" for its contract (at
+   every run-time call of a function with a postcondition, and at every ghost mention), "unf"
+   for one unfolding (the rule above). The label `L` is the ADR-0158 dependency — `f` at a
+   run-time call (partial correctness: the call returned), `@t:f` in ghost code and for every
+   unfolding (f's postcondition *and* its termination). The definitions travel with the VC as
+   slot 4 (`verify.ax fx_vc`): one record `[name, params, pres, pok, post, body, rbool]` per
+   function the VC applies (closed under the functions their bodies and contracts apply).
+3. **The solver** (`lia.ax fx_reduce`): Ackermann's reduction — every distinct application
+   (arguments compared after atomizing inner applications; a linear argument by its normal
+   form, so `f(2 - 2)` is `f(0)`) becomes a fresh variable `$ap$<k>`, and the facts become
+   hypotheses: `NOT pre OR post` per "inst" request, `NOT pre OR f(a) == body(a)` per "unf"
+   request (an `ite` becomes a case split; a condition that is ground after substitution is
+   decided on the spot), `0 <= f(a) <= 1` for a Bool result, and — only when the first attempt
+   fails — congruence facts `a_i != b_i OR f(a) == f(b)` for pairs whose arguments are not
+   apart by a constant (at most 8; a third attempt keeps them and drops the unfoldings, so a
+   pure congruence proof is not crowded out). An application is uninterpreted, so a model of
+   the reduced VC is no counterexample: such an obligation is never REFUTED natively, and a z3
+   `sat` on it is UNDECIDED.
+4. **`spec fn`** (check tier, AX0034): a call from run-time code — an ordinary body, a `pure fn`
+   body, a loop body, outside its asserts and lemma arguments — is refused, positioned; a spec
+   fn body is checked as pure, with spec calls allowed. `unfold` of anything but a call to a
+   spec-eligible function, of a self-recursive one without `decreases`, or of a body outside
+   the fragment is refused, positioned. `ax fmt` formats both forms through its token rules
+   (idempotent); `ax doc` lists `spec fn`s and lemmas (it listed fns only; a spec fn crashed
+   it); `ax spec` renders refinements that call functions; the LSP publishes the new AX0034
+   diagnostics like any other.
+5. **Riding along.** (a) Products are also tried distributed over monomials
+   (`lia.ax nl_lower_d`, the last attempt): `(n - 1) * n` and `n * (n + 1)` share the atom
+   `n·n`, so a polynomial closed form's inductive step is linear; `cert.ax` lowers a product
+   with no def of its own through the monomial defs the same way (exact by distributivity).
+   (b) The native solver decides a ground comparison when it builds its case split (true: the
+   empty case; false: no case), and the certificate covers a checker case holding such a false
+   atom with a one-premise leaf. (c) In contract mode, a block in a discarded value position
+   whose first step is a `$stmt$`/`$ga$` statement is walked on the spine, so lemma facts in a
+   bare `if`'s multi-statement arm (`if n >= 2 { L(n - 1)  L(n - 2) }`) reach the arm's end.
+   (d) Library functions the check accepts are declared `pure fn` (160 of 363; reference
+   stdlib.md lists per module and why the rest are not).
+
+### Soundness arguments
+
+- **Congruence.** A `pure fn` over integers and Bools is deterministic: it reads nothing but its
+  arguments (no effect, no I/O, no clock, no mutation of what it was given). So two calls with
+  equal arguments that both return give equal results, and the uninterpreted-function reading
+  is a relaxation of the real one.
+- **Contracts as `pre ⇒ post`.** The fact holds of the real function wherever the call returns
+  (partial correctness: the run-time label), or wherever it is mentioned once the function is
+  known to terminate (the ghost label `@t:f`, admitted bottom-up as in round 1). Stated as an
+  implication it yields nothing at a mention whose precondition is not proved there, so a
+  partial function's contract is never applied outside its domain.
+- **Unfolding.** For `f` with precondition `P`, body `B`, and a proved measure at every
+  self-call (`@dec:f` inside `@t:f`), there is a function `F` with `F(a) = B[F](a)` whenever
+  `P(a)`: define it by well-founded recursion on the measure, which decreases and stays
+  non-negative at every recursive call made from a `P`-input; outside `P`, `F` is the run-time
+  value where the call returns and arbitrary elsewhere. Every unfolding fact `NOT P(a) OR f(a) ==
+  B(a)` holds of that `F`, and every run-time call that returns agrees with it, so a VC valid
+  for every interpretation satisfying the facts holds of the program. Without a measure there
+  may be no such `F` (`f(x) = f(x) + 1`): such a function is never unfolded (statically, and
+  `ax check` refuses `unfold` of it), and one whose measure is not proved taints the verdict
+  `modulo` it. Mutual recursion is never unfolded.
+- **`spec fn` erasure.** The record lives under an `@` key no codegen pass visits, so neither
+  tier can call it; the check tier refuses every run-time call before any tier runs.
+- **Ghost cycles.** A spec fn whose contract is proved through a lemma that uses that contract
+  is a cycle through two ghost entries and is never admitted (pinned: `specfn_tests
+  test_spec_lemma_cycle`).
+
+### Certificates
+
+Every native PROVED over function terms carries the certificate `["fx", atoms, just, inner]`
+(ADR-0164's format section): the checker rebuilds the plain VC from the obligation's own
+definition records and requests — it re-derives every fact by substitution, checking an
+unfolding against the body it was given and a fact only where its request is — and then checks
+`inner` on it. Lean replays the same proof with each function an opaque symbol bound by the
+theorem and every assumed fact stated as a hypothesis; congruence facts are proved in Lean
+(`grind`), not assumed. z3 sees uninterpreted functions with exactly the inst/unf/bool facts the
+native side derives (no recursive definitions, no quantified axioms); its own congruence
+replaces the native congruence facts.
+
+### The worked proofs (all native; `tests/oracle/specfn.ax`, `specfn_tests`, reference snippets 19–21)
+
+| Statement | Native? |
+|---|---|
+| `2 * sum_to(n) == n * (n + 1)` by induction | PROVED [native, checked] — through the distributed monomial `n·n` (before (5a) it was PROVED by z3 only) |
+| `0 <= n <= m ==> tri(n) <= tri(m)` | PROVED [native, checked] |
+| `dbl_rec(n) == 2 * n`, then `odd_of`'s run-time postcondition `result == 2 * n + 1` from it | both PROVED [native, checked] |
+| `fib(n) >= 0`, `fib(n) >= 1` for `n >= 1`, `fib(n) >= n - 1` | PROVED [native, checked], with two `unfold`s at `n == 2` |
+
+Negative tests pinned (specfn_tests, 18 tests; oracle corpus): unfolding `bad(x) = bad(x) + 1`
+(not unfolded: `bad(x) == bad(x) + 1` UNDECIDED; `unfold bad(x)` refused); a spec fn called from
+run-time code, a pure fn body and a loop body (refused); congruence with different arguments
+(UNDECIDED); a contract and an unfolding where the precondition may fail (UNDECIDED; proved
+where it holds); a lemma about `tri` calling itself with a non-decreasing measure (measure
+REFUTED, lemma not proved); a spec fn and a lemma justifying each other (neither proved); false
+neighbours of every worked proof (`tri(n) == tri(n - 1)`, `2 * sum_to(n) == n * n`, `fib(n) >=
+n`, the reversed monotonicity, `odd_bad`); corrupted certificates (a fact without its request,
+a different definition, no definition, a definition over a free name, a misnamed atom, a 0..1
+fact for an integer function, a self-congruence, a plain certificate or a counterexample for a
+function-term obligation — all rejected).
+
+### What did not land
+
+- Quantifiers and collection contents (still Deferred): a function over lists, strings or
+  records is opaque.
+- No automatic induction, and no unfolding beyond the rule above; a proof that needs `f(n - 2)`
+  from an unfolding of `f(n - 1)` writes `unfold f(n - 1)`.
+- The 16-case budget bounds how many unfoldings and congruence facts one obligation can use;
+  past it the obligation is UNDECIDED natively (z3 may still prove it).
+- A lemma fact still does not survive the join of a statement-position `if` (only the end of
+  the arm, item 5c).
+- Measured on the oracle corpus (now 12 files, 270 VCs, `tests/oracle/specfn.ax` new): z3 gate
+  258 agree, 0 RED, 2 worklist (the pre-existing `amgm`, `far`), 258 certificates checked, 0
+  rejected; Lean gate 245 agree, 0 RED, 13 Lean-could-not-prove (the same 13 as before: the
+  function-term obligations are all closed by Lean's `omega`/`grind`), 234 replays accepted, 0
+  rejected. Tour + examples `ax verify`: no verdict changed.

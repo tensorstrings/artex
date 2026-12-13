@@ -149,7 +149,7 @@ fn lo_term(st: Dyn, defs: Dyn, t: Dyn) -> Dyn {
             else if g == "mul" {
                 if lf_const(a) { ok1(lf_scale(st, b, lf_k(a))) }
                 else if lf_const(b) { ok1(lf_scale(st, a, lf_k(b))) }
-                else { let m = find_mul(defs, a, b, 0)  if len(m) > 0 { ok1(lf_var(m)) } else { no() } }
+                else { let m = find_mul(defs, a, b, 0)  if len(m) > 0 { ok1(lf_var(m)) } else { mul_dist(st, defs, a, b) } }
             }
             else if !lf_const(b) || lf_k(b) == 0 { no() }
             else if lf_const(a) { ok1(lf(dict(), if g == "div" { lf_k(a) / lf_k(b) } else { lf_k(a) % lf_k(b) })) }
@@ -163,6 +163,24 @@ fn lo_term(st: Dyn, defs: Dyn, t: Dyn) -> Dyn {
         }
     }
     else { no() }
+}
+// a product with no def of its own, DISTRIBUTED (ADR-0161 round 2): (Σ cᵢxᵢ + ka)(Σ dⱼyⱼ + kb) =
+// ka·B + kb·A − ka·kb + Σ cᵢdⱼ·mᵢⱼ, where every mᵢⱼ is a def of xᵢ·yⱼ (either order); exact over ℤ.
+fn md_go(st: Dyn, defs: Dyn, a: Dyn, b: Dyn, xs: Dyn, ys: Dyn, i: i64, j: i64, acc: Dyn) -> Dyn {
+    if i >= len(xs) { ok1(acc) }
+    else if j >= len(ys) { md_go(st, defs, a, b, xs, ys, i + 1, 0, acc) }
+    else {
+        let c = cmul(st, lf_c(a, get(xs, i)), lf_c(b, get(ys, j)))
+        if c == 0 { md_go(st, defs, a, b, xs, ys, i, j + 1, acc) }
+        else {
+            let m = find_mul(defs, lf_var(get(xs, i)), lf_var(get(ys, j)), 0)
+            if len(m) == 0 { no() } else { md_go(st, defs, a, b, xs, ys, i, j + 1, lf_axpy(st, acc, lf_var(m), c)) }
+        }
+    }
+}
+fn mul_dist(st: Dyn, defs: Dyn, a: Dyn, b: Dyn) -> Dyn {
+    let base = lf_addk(st, lf_axpy(st, lf_scale(st, b, lf_k(a)), a, lf_k(b)), 0 - cmul(st, lf_k(a), lf_k(b)))
+    md_go(st, defs, a, b, keys(lf_m(a)), keys(lf_m(b)), 0, 0, base)
 }
 // `l - r + strict <= 0`, normalized.
 fn at_le(st: Dyn, l: Dyn, r: Dyn, strict: i64) -> Dyn { tighten(lf_addk(st, lf_axpy(st, l, r, 0 - 1), strict)) }
@@ -478,6 +496,8 @@ fn verdict(st: Dyn) -> Str { if has(st, "bad") { get(st, "bad") } else { "" } }
 pub fn cert_check(vc: Dyn, cert: Dyn) -> Str {
     let st = dict()
     if len(vc) < 4 { "not an obligation" }
+    // a VC that applies functions (slot 4, ADR-0161 round 2) is proved only through its atoms.
+    else if len(vc) >= 5 { if len(cert) == 4 && get(cert, 0) == "fx" { fx_check(vc, cert) } else { "an obligation over function applications needs a function-term certificate" } }
     else if len(cert) == 2 && get(cert, 0) == "refuted" {
         let w = rd_asg(st, get(cert, 1), 0, dict())
         if any_len(keys(vc_vars(vc)), 0) { "a counterexample over a length is not accepted (lengths are mutable)" }
@@ -500,6 +520,264 @@ pub fn cert_check(vc: Dyn, cert: Dyn) -> Str {
     else { "not a certificate" }
 }
 fn kn_go(ks: Dyn, i: i64, known: Dyn) -> i64 { if i < len(ks) { let u = insert(known, get(ks, i), 1)  kn_go(ks, i + 1, known) } else { 0 } }
+
+// ─── function terms (ADR-0161 round 2) ──────────────────────────────────────────────────────────
+// A VC may apply functions: VTerm ["app", f, [t..]]; slot 4 holds the definition records
+// [name, params, pres, pok, post, body, rbool] (pres: VPreds over the params; pok 1 = every `where`
+// is among them; post: [] or [VPred over the params and "result"]; body: [] or [VBody], VBody ::=
+// ["val", VTerm] | ["bool", VPred] | ["ite", VPred, VBody, VBody]; rbool 1 = a Bool result), and
+// REQUEST hypotheses ["and", ["inst"|"unf", APP], label] name the facts a proof may use.
+// A certificate  ["fx", atoms, just, inner]  claims: with every application replaced by a fresh
+// name and the listed facts added, `inner` proves the resulting plain VC. atoms: [[name, f, args]..]
+// — name stands for f(args), args over the VC's names and earlier atoms (no applications). just:
+//   ["inst", i]     NOT pre_1[args] OR .. OR post[args, result := a_i]   (an "inst" request at a_i)
+//   ["unf", i]      NOT pre_1[args] OR .. OR a_i == body[args]          (an "unf" request at a_i)
+//   ["bool", i]     0 <= a_i AND a_i <= 1                               (a Bool-valued f)
+//   ["cong", i, j]  args_i[1] != args_j[1] OR .. OR a_i == a_j          (the same f)
+// a == body: `val t` is a == t; `bool p` is (p AND a == 1) OR (NOT p AND a == 0); `ite c t e` is
+// (c AND a == t) OR (NOT c AND a == e). The checker rebuilds the plain VC — facts first, in `just`
+// order, then the non-request hypotheses with every application replaced by its name — and checks
+// `inner` on it. Soundness: from a model of the hypotheses and the negated goal in which each f is
+// interpreted by a function F satisfying its record (its `where`s imply its post; on its `where`s
+// it equals its body), give a_i the value F(args_i); every fact then holds, so the plain VC has a
+// model, which `inner` excludes. That every f has such an F — its contract proved, its definition
+// terminating — is the verifier's bookkeeping (the label's dependency), not the checker's.
+fn xk(t: Dyn) -> Str {
+    let g = get(t, 0)
+    if g == "int" { "#${int_to_str(get(t, 1))}" }
+    else if g == "var" { "v:${get(t, 1)}" }
+    else if g == "app" { "${get(t, 1)}(${xks(get(t, 2), 0, "")})" }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { "(${g} ${xk(get(t, 1))} ${xk(get(t, 2))})" }
+    else { "?" }
+}
+fn xks(xs: Dyn, i: i64, acc: Str) -> Str { if i < len(xs) { xks(xs, i + 1, if i == 0 { xak(get(xs, i)) } else { "${acc},${xak(get(xs, i))}" }) } else { acc } }
+// an argument's key: a linear argument (int, var, +, -, * by a constant; no `/`, `%`, application)
+// by its normal form — `f(2 - 2)` is `f(0)` — else by its structure.
+fn xak(t: Dyn) -> Str { if xlin(t) { let st = dict()  let r = lo_term(st, list(), t)  if isok(r) && !has(st, "bad") { "L:${xlk(get(r, 1))}" } else { xk(t) } } else { xk(t) } }
+fn xlk(a: Dyn) -> Str { "${key_go(lf_m(a), keys(lf_m(a)), 0, "")}|${int_to_str(lf_k(a))}" }
+fn xlin(t: Dyn) -> Bool { let g = get(t, 0)  if g == "int" || g == "var" { true } else if g == "add" || g == "sub" || g == "mul" { xlin(get(t, 1)) && xlin(get(t, 2)) } else { false } }
+fn x2(g: Dyn, a: Dyn, b: Dyn) -> Dyn { push(push(push(list(), g), a), b) }
+fn xc(op: Dyn, a: Dyn, b: Dyn) -> Dyn { push(push(push(push(list(), "cmp"), op), a), b) }
+fn xv(x: Str) -> Dyn { push(push(list(), "var"), x) }
+fn xi(n: i64) -> Dyn { push(push(list(), "int"), n) }
+// replace every application by its atom (an application with no atom rejects).
+fn xat(st: Dyn, km: Dyn, t: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "app" {
+        let key = "${get(t, 1)}(${xks(xats(st, km, get(t, 2), 0, list()), 0, "")})"
+        if has(km, key) { xv(get(km, key)) } else { let u = bad(st, "an application has no atom")  xi(0) }
+    }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { x2(g, xat(st, km, get(t, 1)), xat(st, km, get(t, 2))) }
+    else { t }
+}
+fn xats(st: Dyn, km: Dyn, xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { xats(st, km, xs, i + 1, push(acc, xat(st, km, get(xs, i)))) } else { acc } }
+fn xatp(st: Dyn, km: Dyn, p: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { xc(get(p, 1), xat(st, km, get(p, 2)), xat(st, km, get(p, 3))) }
+    else if g == "and" || g == "or" { x2(g, xatp(st, km, get(p, 1)), xatp(st, km, get(p, 2))) }
+    else { p }
+}
+// substitution (params -> terms, simultaneous) and negation.
+fn xst(t: Dyn, sb: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "var" { if has(sb, get(t, 1)) { get(sb, get(t, 1)) } else { t } }
+    else if g == "app" { x2("app", get(t, 1), xsts(get(t, 2), 0, sb, list())) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { x2(g, xst(get(t, 1), sb), xst(get(t, 2), sb)) }
+    else { t }
+}
+fn xsts(xs: Dyn, i: i64, sb: Dyn, acc: Dyn) -> Dyn { if i < len(xs) { xsts(xs, i + 1, sb, push(acc, xst(get(xs, i), sb))) } else { acc } }
+fn xsp(p: Dyn, sb: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { xc(get(p, 1), xst(get(p, 2), sb), xst(get(p, 3), sb)) }
+    else if g == "and" || g == "or" { x2(g, xsp(get(p, 1), sb), xsp(get(p, 2), sb)) }
+    else { p }
+}
+fn xnop(o: Dyn) -> Str { if o == "<" { ">=" } else if o == "<=" { ">" } else if o == ">" { "<=" } else if o == ">=" { "<" } else if o == "==" { "!=" } else { "==" } }
+fn xneg(p: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { xc(xnop(get(p, 1)), get(p, 2), get(p, 3)) }
+    else if g == "and" { x2("or", xneg(get(p, 1)), xneg(get(p, 2))) }
+    else { x2("and", xneg(get(p, 1)), xneg(get(p, 2))) }
+}
+fn xdisj(ds: Dyn, i: i64, x: Dyn) -> Dyn { if i < len(ds) { x2("or", get(ds, i), xdisj(ds, i + 1, x)) } else { x } }
+fn xnegs(ps: Dyn, i: i64, sb: Dyn, acc: Dyn) -> Dyn { if i < len(ps) { xnegs(ps, i + 1, sb, push(acc, xneg(xsp(get(ps, i), sb)))) } else { acc } }
+// a GROUND condition (no name, no application) is decided on the spot — its branch alone — with
+// the runtime's arithmetic, every value within 2^40 and a product's operands within 2^30, a
+// division by zero not ground (lia.ax ev_pred, the producer's evaluator, uses the same bounds).
+fn xgb(n: i64) -> Bool { n > 1099511627776 || n < 0 - 1099511627776 }
+fn xev(t: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "int" { if xgb(get(t, 1)) { no() } else { ok1(get(t, 1)) } }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+        let a = xev(get(t, 1))
+        let b = xev(get(t, 2))
+        if !isok(a) || !isok(b) { no() }
+        else {
+            let x = get(a, 1)
+            let y = get(b, 1)
+            if g == "mul" && (iabs(x) > 1073741824 || iabs(y) > 1073741824) { no() }
+            else if (g == "div" || g == "mod") && y == 0 { no() }
+            else {
+                let v = if g == "add" { x + y } else if g == "sub" { x - y } else if g == "mul" { x * y } else if g == "div" { x / y } else { x % y }
+                if xgb(v) { no() } else { ok1(v) }
+            }
+        }
+    }
+    else { no() }
+}
+// 1 true, 0 false, -1 not ground.
+fn xevp(p: Dyn) -> i64 {
+    let g = get(p, 0)
+    if g == "cmp" {
+        let a = xev(get(p, 2))
+        let b = xev(get(p, 3))
+        if !isok(a) || !isok(b) { 0 - 1 }
+        else {
+            let o = get(p, 1)
+            let x = get(a, 1)
+            let y = get(b, 1)
+            if (o == "<" && x < y) || (o == "<=" && x <= y) || (o == ">" && x > y) || (o == ">=" && x >= y) || (o == "==" && x == y) || (o == "!=" && x != y) { 1 } else { 0 }
+        }
+    }
+    else if g == "and" { let a = xevp(get(p, 1))  let b = xevp(get(p, 2))  if a == 0 || b == 0 { 0 } else if a == 1 && b == 1 { 1 } else { 0 - 1 } }
+    else if g == "or" { let a = xevp(get(p, 1))  let b = xevp(get(p, 2))  if a == 1 || b == 1 { 1 } else if a == 0 && b == 0 { 0 } else { 0 - 1 } }
+    else { 0 - 1 }
+}
+fn xeqn(a: Dyn, b: Dyn, sb: Dyn) -> Dyn {
+    let g = get(b, 0)
+    if g == "val" { xc("==", a, xst(get(b, 1), sb)) }
+    else if g == "bool" {
+        let p = xsp(get(b, 1), sb)
+        let gv = xevp(p)
+        if gv == 1 { xc("==", a, xi(1)) } else if gv == 0 { xc("==", a, xi(0)) }
+        else { x2("or", x2("and", p, xc("==", a, xi(1))), x2("and", xneg(p), xc("==", a, xi(0)))) }
+    }
+    else {
+        let c = xsp(get(b, 1), sb)
+        let gv = xevp(c)
+        if gv == 1 { xeqn(a, get(b, 2), sb) } else if gv == 0 { xeqn(a, get(b, 3), sb) }
+        else { x2("or", x2("and", c, xeqn(a, get(b, 2), sb)), x2("and", xneg(c), xeqn(a, get(b, 3), sb))) }
+    }
+}
+// NOT pre_1 OR .. OR x: a ground-false disjunct dropped; a ground-true one makes the fact `0 <= 0`.
+fn xgdisj(ds: Dyn, x: Dyn) -> Dyn { if xgany(ds, 0) { xc("<=", xi(0), xi(0)) } else { xdisj(xgkeep(ds, 0, list()), 0, x) } }
+fn xgany(ds: Dyn, i: i64) -> Bool { if i < len(ds) { if xevp(get(ds, i)) == 1 { true } else { xgany(ds, i + 1) } } else { false } }
+fn xgkeep(ds: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ds) { xgkeep(ds, i + 1, if xevp(get(ds, i)) == 0 { acc } else { push(acc, get(ds, i)) }) } else { acc } }
+// the names a term / predicate / body mentions (applications' arguments included).
+fn xvt(t: Dyn, acc: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "var" { insert(acc, get(t, 1), 1) }
+    else if g == "app" { xvts(get(t, 2), 0, acc) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { xvt(get(t, 2), xvt(get(t, 1), acc)) }
+    else { acc }
+}
+fn xvts(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { xvts(xs, i + 1, xvt(get(xs, i), acc)) } else { acc } }
+fn xvp(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { xvt(get(p, 3), xvt(get(p, 2), acc)) }
+    else if g == "and" || g == "or" { xvp(get(p, 2), xvp(get(p, 1), acc)) }
+    else if g == "unf" || g == "inst" { xvt(get(p, 1), acc) }
+    else { acc }
+}
+fn xvps(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { xvps(ps, i + 1, xvp(get(ps, i), acc)) } else { acc } }
+fn xvb(b: Dyn, acc: Dyn) -> Dyn {
+    let g = get(b, 0)
+    if g == "val" { xvt(get(b, 1), acc) } else if g == "bool" { xvp(get(b, 1), acc) } else { xvb(get(b, 3), xvb(get(b, 2), xvp(get(b, 1), acc))) }
+}
+fn xapp_in(t: Dyn) -> Bool {
+    let g = get(t, 0)
+    if g == "app" { true } else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { xapp_in(get(t, 1)) || xapp_in(get(t, 2)) } else { false }
+}
+fn xsub(ks: Dyn, i: i64, ok: Dyn) -> Bool { if i < len(ks) { if has(ok, get(ks, i)) { xsub(ks, i + 1, ok) } else { false } } else { true } }
+// the records: every one speaks over its own params (and "result" in the post) only.
+fn xfns(st: Dyn, rs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(rs) {
+        let r = get(rs, i)
+        if len(r) != 7 { let u = bad(st, "a malformed definition record")  acc }
+        else {
+            let ps = kn_set(get(r, 1), 0, dict())
+            let okp = xsub(keys(xvps(get(r, 2), 0, dict())), 0, ps)
+            let okq = len(get(r, 4)) == 0 || xsub(keys(xvp(get(get(r, 4), 0), dict())), 0, insert(dict_copy(ps), "result", 1))
+            let okb = len(get(r, 5)) == 0 || xsub(keys(xvb(get(get(r, 5), 0), dict())), 0, ps)
+            if !okp || !okq || !okb { let u = bad(st, "a definition record mentions a name that is not its parameter")  acc }
+            else { xfns(st, rs, i + 1, insert(acc, get(r, 0), r)) }
+        }
+    } else { acc }
+}
+fn kn_set(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { kn_set(xs, i + 1, insert(acc, get(xs, i), 1)) } else { acc } }
+fn xatoms(st: Dyn, fns: Dyn, ats: Dyn, i: i64, known: Dyn, km: Dyn) -> i64 {
+    if i < len(ats) && !has(st, "bad") {
+        let a = get(ats, i)
+        let nm = if len(a) == 3 { get(a, 0) } else { "" }
+        if len(nm) == 0 || has(known, nm) || is_len(nm) || i >= 64 { bad(st, "an atom name is not fresh") }
+        else if !has(fns, get(a, 1)) || len(get(get(fns, get(a, 1)), 1)) != len(get(a, 2)) { bad(st, "an atom applies a function without a matching definition record") }
+        else if !xsub(keys(xvts(get(a, 2), 0, dict())), 0, known) || xapps(get(a, 2), 0) { bad(st, "an atom's arguments use a name defined later or nowhere") }
+        else {
+            let key = "${get(a, 1)}(${xks(get(a, 2), 0, "")})"
+            if has(km, key) { bad(st, "an application has two atoms") }
+            else { let u = insert(km, key, nm)  let w = insert(known, nm, 1)  xatoms(st, fns, ats, i + 1, known, km) }
+        }
+    } else { 0 }
+}
+fn xapps(xs: Dyn, i: i64) -> Bool { if i < len(xs) { if xapp_in(get(xs, i)) { true } else { xapps(xs, i + 1) } } else { false } }
+fn xisrq(h: Dyn) -> Bool { get(h, 0) == "and" && (get(get(h, 1), 0) == "unf" || get(get(h, 1), 0) == "inst") }
+fn xrqs(st: Dyn, km: Dyn, hs: Dyn, i: i64, rq: Dyn, rest: Dyn) -> i64 {
+    if i < len(hs) {
+        let h = get(hs, i)
+        let u = if xisrq(h) { let a = xat(st, km, get(get(h, 1), 1))  insert(rq, "${get(get(h, 1), 0)}|${get(a, 1)}", 1) } else { push(rest, xatp(st, km, h)) }
+        xrqs(st, km, hs, i + 1, rq, rest)
+    } else { 0 }
+}
+fn xsb(ps: Dyn, as2: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { xsb(ps, as2, i + 1, insert(acc, get(ps, i), get(as2, i))) } else { acc } }
+fn xneqs(xs: Dyn, ys: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { xneqs(xs, ys, i + 1, push(acc, xc("!=", get(xs, i), get(ys, i)))) } else { acc } }
+fn xat_at(st: Dyn, ats: Dyn, i: i64) -> Dyn { if i >= 0 && i < len(ats) { get(ats, i) } else { let u = bad(st, "a fact cites a missing atom")  push(push(push(list(), ""), ""), list()) } }
+fn xfact(st: Dyn, fns: Dyn, ats: Dyn, km: Dyn, rq: Dyn, j: Dyn) -> Dyn {
+    let k = get(j, 0)
+    let a = xat_at(st, ats, get(j, 1))
+    let av = xv(get(a, 0))
+    if has(st, "bad") { xc("<=", xi(0), xi(0)) }
+    else {
+        let r = get(fns, get(a, 1))
+        let sb = xsb(get(r, 1), get(a, 2), 0, dict())
+        if k == "bool" && len(j) == 2 { if get(r, 6) == 1 { x2("and", xc("<=", xi(0), av), xc("<=", av, xi(1))) } else { let u = bad(st, "a 0..1 fact for a function that is not Bool-valued")  av } }
+        else if k == "cong" && len(j) == 3 {
+            let b = xat_at(st, ats, get(j, 2))
+            if streq(get(a, 1), get(b, 1)) == 0 || get(j, 1) == get(j, 2) { let u = bad(st, "a congruence fact between applications of different functions")  av }
+            else { xdisj(xneqs(get(a, 2), get(b, 2), 0, list()), 0, xc("==", av, xv(get(b, 0)))) }
+        }
+        else if (k == "inst" || k == "unf") && len(j) == 2 {
+            if !has(rq, "${k}|${get(a, 0)}") { let u = bad(st, "a fact without its request in the obligation")  av }
+            else if get(r, 3) != 1 { let u = bad(st, "a fact about a function whose preconditions are not all stated")  av }
+            else if k == "inst" { if len(get(r, 4)) == 0 { let u = bad(st, "a contract instance of a function with no postcondition")  av } else { xatp(st, km, xgdisj(xnegs(get(r, 2), 0, sb, list()), xsp(get(get(r, 4), 0), insert(dict_copy(sb), "result", av)))) } }
+            else { if len(get(r, 5)) == 0 { let u = bad(st, "an unfolding of a function with no definition")  av } else { xatp(st, km, xgdisj(xnegs(get(r, 2), 0, sb, list()), xeqn(av, get(get(r, 5), 0), sb))) } }
+        }
+        else { let u = bad(st, "an unknown fact")  av }
+    }
+}
+fn xfacts(st: Dyn, fns: Dyn, ats: Dyn, km: Dyn, rq: Dyn, js: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(js) && !has(st, "bad") { xfacts(st, fns, ats, km, rq, js, i + 1, push(acc, xfact(st, fns, ats, km, rq, get(js, i)))) } else { acc }
+}
+fn xcat(xs: Dyn, ys: Dyn, i: i64) -> Dyn { if i < len(ys) { xcat(push(xs, get(ys, i)), ys, i + 1) } else { xs } }
+// [reason-or-"", the plain VC] for a function-term certificate (certio.ax reads the plain VC).
+pub fn fx_plain(vc: Dyn, cert: Dyn) -> Dyn {
+    let st = dict()
+    let fns = xfns(st, get(vc, 4), 0, dict())
+    let known = kn_set(keys(xvp(get(vc, 1), xvps(get(vc, 0), 0, dict()))), 0, dict())
+    let km = dict()
+    let u = xatoms(st, fns, get(cert, 1), 0, known, km)
+    let rq = dict()
+    let rest = list()
+    let w = if has(st, "bad") { 0 } else { xrqs(st, km, get(vc, 0), 0, rq, rest) }
+    let g = if has(st, "bad") { get(vc, 1) } else { xatp(st, km, get(vc, 1)) }
+    let facts = if has(st, "bad") { list() } else { xfacts(st, fns, get(cert, 1), km, rq, get(cert, 2), 0, list()) }
+    push(push(list(), verdict(st)), push(push(push(push(list(), xcat(facts, rest, 0)), g), "universal"), "L1"))
+}
+fn fx_check(vc: Dyn, cert: Dyn) -> Str {
+    let r = fx_plain(vc, cert)
+    if len(get(r, 0)) > 0 { get(r, 0) }
+    else if len(get(cert, 3)) != 4 || get(get(cert, 3), 0) != "proved" { "a function-term certificate must carry a proof" }
+    else { cert_check(get(r, 1), get(cert, 3)) }
+}
 
 // ─── for the Lean export (certio.ax), not part of the check: the item formulas as the checker
 // computes them — [ok, defs, dnf-per-item]; ok = 0 when the items do not check.
