@@ -1,8 +1,8 @@
 # Pitfalls
 
 Sharp edges that remain. Every item below was reproduced by running the snippet shown, with the
-compiler as of **2026-12-12**. Several older sharp edges were fixed that day; they are listed
-at the end so that a reader of older material is not confused.
+compiler as of **2026-12-13**. Several older sharp edges were fixed on 2026-12-12 and
+2026-12-13; they are listed at the end so that a reader of older material is not confused.
 
 ## 1. `i64` is a 63-bit integer
 
@@ -167,18 +167,26 @@ Output:
 The second number is meaningless and varies from run to run. See [types](types.md) for what is
 enforced.
 
-## 6. A Bool prints as a number, and an integer never equals a float
+## 6. A Bool that lost its type prints as a number, and an integer never equals a float
 
-`true` prints as `1` and `false` as `0`, in `print` and in `${}`. (A Bool is not a number to
+`print`, `to_str` and `${}` show a Bool as `true` or `false` when its type is known where it
+is rendered. At run time a Bool is the integer `1` or `0`, so a Bool whose type the compiler
+cannot see prints as `1` or `0`: one passed through a `Dyn` value or parameter, an element of a
+list or other container, or a generic `T` instantiated at `Bool`. (A Bool is not a number to
 the type checker: arithmetic on it is an error; see [types](types.md).) An integer is never
 `==` a float, although arithmetic and ordering mix them.
 
 ```artex
-// A Bool prints as 1 or 0, and an int never equals a float.
+// A Bool prints as true/false only where its type is known; an int never equals a float.
+fn pass(x: Dyn) -> Dyn {
+    x
+}
+
 fn main() -> i64 {
     print(1 < 2)
-    print(true)
     print("flag=${2 > 3}")
+    print(pass(true))
+    print([true, false])
     print(2 == 2.0)
     print(itof(2) == 2.0)
     0
@@ -190,11 +198,12 @@ fn main() -> i64 {
 Output:
 
 ```
+true
+flag=false
 1
-1
-flag=0
-0
-1
+[1, 0]
+false
+true
 ```
 
 ## 7. `ax check` passes programs that fail when run
@@ -263,7 +272,7 @@ fn main() -> i64 {
 `ax check` output: `ok`. `ax run` output:
 
 ```
-1
+true
 error: `<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a future session (ADR-0151)
  --> docs/reference/snippets/pitfalls_13_die.ax:4:12
   |
@@ -379,9 +388,9 @@ fn main() -> i64 {
 Output:
 
 ```
-1
+true
 0
-1
+true
 ```
 
 Test `len(argv(i)) > 0` before using the result.
@@ -494,6 +503,16 @@ Output:
   that turns `x / 2` into linear bounds (`2 * h <= x && x <= 2 * h + 1`) lets a caller chain
   many of them ([verification](verification.md)).
 
+## Changed on 2026-12-13
+
+- **A Bool printed as `1` or `0` everywhere.** A Bool whose type is known now prints `true` or
+  `false` in `print`, `to_str` and `${}` (only one that lost its type still prints a number,
+  item 6).
+- **Code inside a loop body was barely type-checked.** Variables used inside a `while` or `for`
+  body were treated as `Dyn` there, so `flag + 1` with `flag: Bool`, or passing a `Str` to an
+  `i64` parameter, was accepted inside a loop and refused outside it. Loop bodies are now
+  checked exactly as the same code outside a loop ([control](control.md), ADR-0163).
+
 ## Changed on 2026-12-12
 
 Older material (earlier drafts of this reference, the style guide, issue discussions) may
@@ -534,4 +553,4 @@ describe these as sharp edges. They no longer are:
   used in a body that can reach a multi-shot operation. Each is now a check error
   ([grades](grades.md)).
 
-*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle).*
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle), ADR-0163 (loop bodies are typed).*

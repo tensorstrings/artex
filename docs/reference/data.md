@@ -54,7 +54,7 @@ Point(3, 4)
 7
 Point(4, 3)
 2
-1
+true
 ```
 
 Structs cannot be taken apart with a pattern. `match p { P(a, b) => ... }` is rejected
@@ -317,8 +317,8 @@ Output:
 None
 Some(10)
 0
-1
-0
+true
+false
 ```
 
 ## Field access and update

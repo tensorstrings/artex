@@ -17,7 +17,8 @@ The pages reflect behaviour as of **2026-12-12**.
   quotes the message. The one snippet named `*_bug.ax` documents a known compiler bug.
 - Run any of them from the repository root: `scripts/ax run docs/reference/snippets/types_1.ax`.
   A run leaves build products (`.ll` files and an executable) next to the source.
-- Plain `print` output is shown without quotes. A Bool prints as `1` or `0`.
+- Plain `print` output is shown without quotes. A Bool prints as `true` or `false` (as `1` or
+  `0` once it has passed through `Dyn`; see [pitfalls](pitfalls.md)).
 - Each page ends with a **Not yet available** list: things you might expect that do not work
   today. Where a page ends with a "Design notes" line, it points at the decision records that
   explain why, in `docs/adr/`.

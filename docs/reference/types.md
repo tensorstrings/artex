@@ -65,7 +65,7 @@ Output:
 
 ```
 -4611686018427387904
-1
+true
 4611686018427387902
 -2
 ```
@@ -155,12 +155,10 @@ Output:
 0.5
 3.5
 7
-1
+true
 4.0
 9
 ```
-
-Note that `print(1.0 < 2.0)` shows `1`: a Bool prints as `1` or `0` (see below).
 
 ### Math builtins
 
@@ -184,11 +182,16 @@ guards must be Bools. `has(c, k)` and the float predicates `flt`, `fle`, `feq` a
 - A `true`/`false` pattern needs a Bool scrutinee; an integer pattern cannot match a Bool.
 
 The conversions are explicit: `n != 0` turns an integer into a Bool, and `bool_to_int(b)`
-turns a Bool into `1` or `0`. At run time a Bool is still the integer `1` or `0`, and
-**`print` and `${}` render it as `1` or `0`**, not `true`/`false`.
+turns a Bool into `1` or `0`.
+
+`print`, `to_str` and `${}` render a value whose static type is `Bool` as `true` or `false`.
+At run time a Bool is still the integer `1` or `0`; the compiler rewrites the rendering where
+it can see the type. A Bool it cannot see renders as `1` or `0`: one that passed through a
+`Dyn` value or parameter, a container element (`print([true])` shows `[1]`), or a generic `T`
+instantiated at `Bool` (see [pitfalls](pitfalls.md)).
 
 ```artex
-// Bool is a type of its own: conversions are explicit, and it still prints as 1 or 0.
+// Bool is a type of its own: conversions are explicit, and it prints as true or false.
 fn is_even(n: i64) -> Bool {
     n % 2 == 0
 }
@@ -209,8 +212,8 @@ fn main() -> i64 {
 Output:
 
 ```
-1
-1
+true
+true
 2
 yes
 ```
@@ -324,7 +327,7 @@ Output:
 20
 30
 2
-0
+false
 [one, two]
 two
 4

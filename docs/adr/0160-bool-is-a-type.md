@@ -82,3 +82,59 @@ native emitter never see the marker except as a literal's (negative, decoded) po
   to know the type (a tag or a typed print), which this decision deliberately avoids.
 - **String predicates in `std::str`** are ordinary library functions; whether each one is
   declared `-> Bool` is a per-function library question.
+
+## Addendum (2026-12-13): a static Bool renders `true`/`false`
+
+Status: proposed — implemented in the working tree (claude-opus-5.5).
+
+**Decision.** `print(b)`, `to_str(b)` and every `${b}` hole (the parser desugars it to
+`to_str`) render `true`/`false` when `b` is statically Bool. Still no runtime change: the shared
+front end's Cast walk (typeck.ax `ck_w`, run by `elaborate` and `elaborate_run`, so both tiers
+see the same tree) rewrites the argument to `if b { "true" } else { "false" }`. A local, unit fn
+or effect op named `print`/`to_str` is left alone. "Statically Bool" is the walk's kind
+judgement, which gained two Bool kinds: 9, a Bool the kinds prove (a `true`/`false` literal, a
+comparison, `has`/`flt`/`fle`/`feq`, a declared `Bool` param, typed `let`, fn result, struct
+field or enum payload), Cast-equivalent to the fixnum kind; and 10, a Bool only the checker
+knows (a typed loop helper's Bool state or result, ADR-0163; `&&`/`||` over operands of unknown
+kind), Cast-equivalent to unknown, so no check is dropped on checker trust. Kinds flow through
+`let`, `if` and `match`. Cost: nothing measurable; the rewrite rides a walk that already runs
+over every fn, and the emitted compiler is byte-identical.
+
+**Cases that still print `1`/`0`.** Exactly the values whose Bool type is not visible at the
+rendering site:
+
+1. a Bool that flowed through `Dyn`: a `Dyn` parameter, a `-> Dyn` return, a `let x: Dyn`,
+   an effect-op result, a lambda result called through a `Dyn` value;
+2. a container element: `print([true])` shows `[1]`, `get(flags, i)` from a `List[Bool]`
+   (element reads are not kind-known), dict values, tuple components read positionally;
+3. a generic `T` instantiated at `Bool` (`fn id[T](x: T) -> T`), and an unannotated lambda
+   parameter;
+4. a value rendered inside a composite: an enum or struct holding a Bool printed whole
+   (`print(Some(true))`), a Bool inside a printed list;
+5. `int_to_str(b)` and `fstr(b)` (not rewritten; `int_to_str` is the numeric conversion).
+
+**What a distinct runtime Bool would cost** (so that every Bool, including the cases above,
+renders `true`/`false`). Every site that assumes a Bool is the fixnum 1/0 would change on both
+tiers in lockstep:
+
+- *Producers*: native comparisons tag an `i1` with `zext` + fixnum tag (6 sites in llvm.ax),
+  `&&`/`||` produce fixnums, the rt.ax dispatchers (`ax_eq`, the `ax_ord_*` family, `has`,
+  `feq`/`flt`/`fle`) return tagged 1/0 (~44 tagged-0/1 constants in rt.ax); the interpreter
+  builds `AVInt(1)`/`AVInt(0)` for every comparison and logic result (70 sites in eval.ax).
+- *Consumers*: every native condition is `icmp ne v, 1` (truthy = "not the fixnum 0"; 15 sites
+  in llvm.ax: `if`, match guards, `&&`/`||`, the loop exits, eq-instance arms); Bool patterns
+  (`true`/`false` arms, 17 `PBool` sites across llvm/eval/vm/emit); the ADR-0159 Cast's Bool
+  check (a fixnum test, `ax_cast`/`cast_kind_txt`/`av_cast_kind`); hashing and `==` of Bools as
+  dict keys; `bool_to_int` (an `if`, unaffected).
+- *Representation choices*: a new immediate tag (cheapest — the condition test becomes a compare
+  against a different constant, comparisons tag with a different constant; the renderer and
+  the Cast learn one new kind) or boxed cells (allocation per comparison; ruled out). The
+  immediate tag still needs every producer and consumer above changed together, the legacy VM
+  and JIT updated, and rt.ax/gc.ax audited where they compare `isfix`/`tag`/`is_null` results
+  (those stay raw words and must not become Bools). Estimate: a few hundred changed lines across
+  llvm.ax, rt.ax, eval.ax, vm.ax, emit.ax and ast.ax, a re-blessed seed, and a full-suite run on
+  both tiers; the interpreter's `as_i(v) == 0` truthiness tests are the largest single family.
+
+The "loop bodies stay gradual" item above is decided by ADR-0163 (loop bodies are typed); the
+`while`-condition re-check of Decision 4 (`loop_cond_ok`) is removed there, subsumed by the
+helper's own typed condition check, with the same message.

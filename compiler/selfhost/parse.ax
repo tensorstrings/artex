@@ -13,7 +13,7 @@
 // is never counted. (Finer parse errors — missing `=>`, bad params — remain future work.)
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{interp_hole_end, lex, scan_string}
-use typeck::{elaborate_evidence, elaborate_boundary, elaborate_cast}
+use typeck::{elaborate_evidence, elaborate_boundary, elaborate_cast, type_loops}
 use ast::{ae_dt, bool_sp, clause_ptypes, hclause_op, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
 
 // each open delimiter's TOKEN INDEX rides a parallel string stack `istk` (8-digit zero-padded
@@ -1966,7 +1966,7 @@ fn scan_handler(toks: Dyn, i: i64, n: i64, hname: Str, ftable: Dyn) -> i64 {
                 AR(body, k) => {
                     // the iteration hoist runs on clause bodies too (ADR-0116) — a loop in a
                     // handler clause hoists like one in a fn body (marker-free bodies pass through).
-                    insert(ftable, "@h:${hname}:${op}", push(push(list(), binders), hoist_body("${hname}$${op}", binders, body, ftable)))
+                    insert(ftable, "@h:${hname}:${op}", push(push(list(), binders), hoist_body("${hname}$${op}", binders, list(), body, ftable)))
                     scan_handler(toks, k, n, hname, ftable)
                 }
             }
@@ -2487,10 +2487,10 @@ fn finish_def(ftable: Dyn, name: Str, names: Dyn, body: AE, prefs: Dyn, rref: Dy
     // the whole selfhost unit) passes everything through untouched — fixpoint-neutral.
     let nats = nat_set(get(sig, 0), get(sig, 1), get(tp, 0), ftable)
     let body1 = if len(keys(nats)) > 0 { nat_fix(body, nats) } else { body }
-    let hscope = if len(keys(nats)) > 0 { hz_cat(hz_cat(list(), names, 0), nat_order(get(tp, 0), nats), 0) } else { names }
+    let hnats = if len(keys(nats)) > 0 { nat_order(get(tp, 0), nats) } else { list() }
     // the ITERATION HOIST (ADR-0116) rewrites var/:=/loop markers before the record lands;
     // marker-free bodies (the whole selfhost unit) pass through untouched — fixpoint-neutral.
-    let body2 = hoist_body(name, hscope, body1, ftable)
+    let body2 = hoist_body(name, names, hnats, body1, ftable)
     let prefs2 = if len(keys(nats)) > 0 { nat_fix_list(prefs, nats, 0, list()) } else { prefs }
     let rref2 = if len(keys(nats)) > 0 { nat_fix_list(rref, nats, 0, list()) } else { rref }
     let rec = push(push(push(push(push(push(push(push(push(list(), names), body2), prefs2), rref2), get(sig, 0)), get(sig, 1)), get(sig, 2)), get(tp, 0)), get(tp, 1))
@@ -3221,6 +3221,8 @@ fn hz_stmt(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: D
                 ALet(x, hz_perr(sp, "no `var ${y}` in scope for `:=` — declare `var ${y} := ...`, or bind once with `let ${y} = ...`"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
             } else if streq(get(sc, y), "l") > 0 {
                 ALet(x, hz_perr(sp, "cannot rebind `${y}`: it was bound with `let` (single-assignment forever) — declare it `var ${y} := ...` to make it rebindable"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            } else if streq(get(sc, y), "n") > 0 {
+                ALet(x, hz_perr(sp, "cannot rebind `${y}`: it is a dimension parameter of the enclosing fn"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
             } else if streq(get(sc, y), "c") > 0 {
                 ALet(x, hz_perr(sp, "cannot rebind `${y}`: it is the `for` cursor — an immutable per-iteration binding"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
             } else {
@@ -3368,7 +3370,7 @@ fn hz_free(ks: Dyn, i: i64, sc: Dyn, sset: Dyn, calls: Dyn, vars: Dyn, acc: Dyn)
     if i < len(ks) {
         let k = get(ks, i)
         if has(sset, k) { hz_free(ks, i + 1, sc, sset, calls, vars, acc) }
-        else if has(vars, k) { hz_free(ks, i + 1, sc, sset, calls, vars, push(acc, k)) }
+        else if has(vars, k) || streq(get(sc, k), "n") > 0 { hz_free(ks, i + 1, sc, sset, calls, vars, push(acc, k)) }
         else if has(calls, k) { hz_free(ks, i + 1, sc, sset, calls, vars, push(acc, k)) }
         else { hz_free(ks, i + 1, sc, sset, calls, vars, acc) }
     } else { acc }
@@ -3421,8 +3423,8 @@ fn hz_forinv(cur: Str, lo: AE, hi: AE, iN: Str, bN: Str, sset: Dyn, csp: i64) ->
 // answers over garbage, silently wrong on BOTH tiers (the shared prelude packs the same buffer).
 // A literal subject iterates its underlying BOXED-list chain instead — the raw representation
 // only exists where a typed consumer (elementwise/index/len folds, Array-typed params) reads it.
-// Tracked-VAR subjects (`let a = [1.0]  for x in a`) remain the artex-i40t L2 residual (thread
-// the enclosing ptypes into the helper record).
+// Tracked-VAR subjects (`let a = [1.0]  for x in a`) are read by NAME at the join (hz_loop's `xn`)
+// and the helper's `$xs$` param is declared the Array (typeck type_loops, ADR-0163).
 fn hz_forl_subj(e: AE) -> AE {
     match e {
         ACall(f, a, sp) => if streq(f, "arrf_lit") > 0 && len(a) == 1 { get(a, 0) } else { e },
@@ -3529,9 +3531,14 @@ fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn
     // the JOIN: call the helper (bounds evaluated ONCE, here), rebind the surface vars from
     // the returned carrier, and continue the enclosing chain.
     let xv = concat("$xv$", u)
+    // a `for x in v` over a plain in-scope NAME reads `v` directly (snapshot semantics are the
+    // same: the entry call evaluates `len(v)` and `v` once) — so a typed f32 array subject keeps
+    // its tracked type and `len` folds to its dim (artex-i40t (c); ADR-0163). Any other subject
+    // is bound once to `$xv$`.
+    let xn = if kind == 2 { match hz_forl_subj(get(args, 0)) { AVar(sv, ssp) => if has(sc, sv) { sv } else { xv }, _ => xv } } else { xv }
     let initp0 = if kind == 0 { list() }
     else if kind == 1 { push(push(list(), hz_expr(get(args, 0), sc, fname, ft, lp, hc)), hz_expr(get(args, 1), sc, fname, ft, lp, hc)) }
-    else { push(push(push(list(), ANum(0, csp)), ACall("len", push(list(), AVar(xv, csp)), csp)), AVar(xv, csp)) }
+    else { push(push(push(list(), ANum(0, csp)), ACall("len", push(list(), AVar(xn, csp)), csp)), AVar(xn, csp)) }
     let lv = concat("$lv$", u)
     let jargs = hz_cat(hz_cat(hz_cat(list(), initp0, 0), hz_avars(s, 0, csp, list()), 0), hz_avars(fo, 0, csp, list()), 0)
     // m==1: the helper returns the state scalar — bind the surface var from it directly
@@ -3541,15 +3548,19 @@ fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn
         ALet(lv, ACall(hn, jargs, csp),
             hz_rebinds(s, 0, lv, 0, csp, hz_blk(rest, sc, fname, ft, lp, hc, tk)))
     }
-    if kind == 2 { ALet(xv, hz_expr(hz_forl_subj(get(args, 0)), sc, fname, ft, lp, hc), core) } else { core }
+    if kind == 2 && xn == xv { ALet(xv, hz_expr(hz_forl_subj(get(args, 0)), sc, fname, ft, lp, hc), core) } else { core }
 }
 
 // the entry: transform one fn body (params in scope as single-assignment names). The hz_any
 // gate keeps marker-free bodies — the entire selfhost unit — byte-identical (fixpoint safety).
-fn hoist_body(fname: Str, params: Dyn, body: AE, ft: Dyn) -> AE {
+// A dim-generic fn's NATS enter the scope as kind "n" (immutable like "l"): every loop helper
+// takes them as params whether or not the body names them (ADR-0163), because the evidence a
+// dim-generic call inside the body needs (ADR-0129 N3) is a term over them.
+fn hoist_body(fname: Str, params: Dyn, nats: Dyn, body: AE, ft: Dyn) -> AE {
     if hz_any(body) {
         let sc = dict()
         hz_scl_go(sc, params, 0, "l")
+        hz_scl_go(sc, nats, 0, "n")
         hz_blk(body, sc, fname, ft, list(), list(), list())
     } else { body }
 }
@@ -5262,6 +5273,7 @@ pub fn elaborate_spec(ftable: Dyn) -> Dyn {
 pub fn elaborate(ftable: Dyn, rules: Dyn) -> Dyn {
     let f0 = if len(rules) > 0 { apply_rules(ftable, rules) } else { ftable }
     elaborate_spec(ftable)   // ADR-0139 V4: call-site specialization FIRST (clones ride the later passes)
+    type_loops(ftable)   // ADR-0163: the loop helpers' param types (ev_defs reads them)
     elaborate_boundary(ftable)   // ADR-0147: box the f32->Dyn crossings, guard the Dyn->f32 crossings — BEFORE
                                  // elaborate_arrays (which would rewrite `as Vec` into the Dyn-returning vcast_*)
     elaborate_arrays(ftable)
@@ -5277,6 +5289,7 @@ pub fn elaborate(ftable: Dyn, rules: Dyn) -> Dyn {
 pub fn elaborate_run(ftable: Dyn, rules: Dyn) -> Dyn {
     let f0 = if len(rules) > 0 { apply_rules(ftable, rules) } else { ftable }
     elaborate_spec(ftable)   // ADR-0139 V4: the same specialization — tier parity by construction
+    type_loops(ftable)   // ADR-0163: the loop helpers' param types (ev_defs reads them)
     elaborate_boundary(ftable)   // ADR-0147: the SAME box/guard rewrite the native path runs (tier parity)
     elaborate_arrays(ftable)
     elaborate_evidence(ftable)   // ADR-0129 N3: the interpreter tier sees the same records (tier parity)

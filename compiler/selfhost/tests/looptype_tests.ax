@@ -1,0 +1,126 @@
+// selfhost/tests/looptype_tests.ax — loop bodies are typed (ADR-0163). parse.ax hoists each
+// `while`/`for` into a `$loop$` helper fn before types exist; typeck's `type_loops` now gives the
+// helper's params the static types of the variables they carry (the entry call's argument types,
+// joined with the self-call's — the next iteration's state), so the body is checked as if inline:
+//   • a type error inside a loop body is refused, positioned at the user's source, named after the
+//     enclosing fn (never `$loop$..`);
+//   • a state var keeps its type across the loop and after it; reassigned to a different type it
+//     is `Dyn` inside the body (the gradual join — never a guess);
+//   • a dim-generic call inside a for-body infers its evidence, and a typed f32 array read inside
+//     a for-body is typed (artex-i40t (a)/(b)).
+// The check-tier pins drive tc_ok/tc_err (tier-free); the runtime pins are `test_*` fns.
+//   scripts/ax test compiler/selfhost/tests/looptype_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ── check tier: what is now refused inside a loop body ─────────────────────────────────────
+fn test_loop_body_refusals() -> i64 {
+    let a = "fn f(b: Bool, k: i64) -> i64 {\n    var i := 0\n    while i < k {\n        let z = b + 1\n        i := i + 1\n    }\n    0\n}\nfn main() -> i64 { f(true, 2) }"
+    let s = "fn g(n: i64) -> i64 { n }\nfn f(s: Str) -> i64 {\n    var t := 0\n    for i in 0..3 {\n        t := t + g(s)\n    }\n    t\n}\nfn main() -> i64 { f(\"x\") }"
+    let c = "fn g(n: i64) -> i64 { n }\nfn main() -> i64 {\n    let xs: List[Str] = [\"a\"]\n    var t := 0\n    for x in xs { t := t + g(x) }\n    t\n}"
+    let d = "fn main() -> i64 {\n    var n := 3\n    var k := 0\n    while k < 2 {\n        if n { k := k + 1 } else { k := k + 2 }\n    }\n    0\n}"
+    chk("a captured Bool in arithmetic is refused inside a while body", tc_ok(a) == 0)
+    + chk_has("named like the inline error", tc_err(a), "Bool + Int")
+    + chk_has("positioned at the user's source", tc_err(a), "@pos:")
+    + chk_has("named after the enclosing fn", tc_err(a), "in `f`")
+    + chk("no `$loop$` name leaks", !str_has(tc_err(a), "$loop$"))
+    + chk("a Str param passed to an i64 param inside a for body is refused", tc_ok(s) == 0)
+    + chk_has("the call is named", tc_err(s), "bad call to `g`")
+    + chk("a List[Str] cursor passed to an i64 param is refused", tc_ok(c) == 0)
+    + chk("an integer as an inner `if` condition is refused", tc_ok(d) == 0)
+    + chk_has("worded as a condition", tc_err(d), "must be a Bool")
+}
+fn test_while_condition_still_named() -> i64 {
+    let w = "fn main() -> i64 {\n    var n := 3\n    while n { n := n - 1 }\n    0\n}"
+    chk("`while n` with n: i64 is refused", tc_ok(w) == 0)
+    + chk_has("named as a while condition", tc_err(w), "a `while` condition must be a Bool")
+}
+fn test_nested_and_break_loops() -> i64 {
+    let n = "fn main() -> i64 {\n    var i := 0\n    var acc := 0\n    while i < 3 {\n        var j := 0\n        while j < 2 {\n            acc := acc + \"ab\"\n            j := j + 1\n        }\n        i := i + 1\n    }\n    acc\n}"
+    let b = "fn f(flag: Bool) -> i64 {\n    var k := 0\n    while k < 5 {\n        if k == 3 { break }\n        let z = flag * 2\n        k := k + 1\n    }\n    k\n}\nfn main() -> i64 { f(true) }"
+    chk("an error in a nested loop body is refused", tc_ok(n) == 0)
+    + chk("a free var inside a break/continue loop is typed", tc_ok(b) == 0)
+}
+
+// ── check tier: mutation and the join ──────────────────────────────────────────────────────
+fn test_state_types() -> i64 {
+    let keep = "fn main() -> i64 {\n    var i := 0\n    while i < 3 { i := i + 1 }\n    let s: Str = i\n    0\n}"
+    let two = "fn main() -> i64 {\n    var a := 0\n    var s := \"\"\n    while a < 3 {\n        a := a + 1\n        s := s + \"x\"\n    }\n    let t: i64 = s\n    0\n}"
+    let two_ok = "fn main() -> i64 {\n    var a := 0\n    var s := \"\"\n    while a < 3 {\n        a := a + 1\n        s := s + \"x\"\n    }\n    let t: Str = s\n    let u: i64 = a\n    0\n}"
+    let regrade = "fn main() -> i64 {\n    var x := 0\n    var i := 0\n    while i < 2 {\n        x := \"s\"\n        i := i + 1\n    }\n    print(x)\n    0\n}"
+    let inbody = "fn main() -> i64 {\n    var x := 0\n    var i := 0\n    while i < 2 {\n        let y: i64 = x\n        x := \"s\"\n        i := i + 1\n    }\n    0\n}"
+    chk("a state var keeps its type after the loop", tc_ok(keep) == 0)
+    + chk_has("the post-loop mismatch is the ordinary let error", tc_err(keep), "annotated `Str`")
+    + chk("two state vars keep their own types after the loop", tc_ok(two) == 0)
+    + chk("the correct post-loop types are accepted", tc_ok(two_ok) == 1)
+    + chk("a state var reassigned to another type is accepted (as inline)", tc_ok(regrade) == 1)
+    + chk("...and is Dyn inside the body (not guessed)", tc_ok(inbody) == 1)
+}
+fn test_dyn_stays_gradual() -> i64 {
+    let g = "fn g(n: i64) -> i64 { n }\nfn f(x: Dyn) -> i64 {\n    var t := 0\n    for i in 0..2 { t := t + g(x) + x }\n    t\n}\nfn main() -> i64 { f(1) }"
+    chk("a Dyn value inside a loop body is accepted where the inline code is", tc_ok(g) == 1)
+}
+fn test_dim_generic_in_for_body() -> i64 {
+    let src = "fn first[N](a: Array[f32, N]) -> f32 { load_f32(a, 0) }\nfn main() -> i64 {\n    let a: Array[f32, 2] = [1.0, 2.0]\n    var s := 0.0\n    for r in 0..2 { s := fadd(s, first(a)) }\n    0\n}"
+    chk("a dim-generic call inside a for body infers its evidence (artex-i40t a)", tc_ok(src) == 1)
+}
+
+// ── runtime: the typed bodies compute ──────────────────────────────────────────────────────
+fn tsum(n: i64) -> i64 {
+    var i := 0
+    var acc := 0
+    while i < n {
+        acc := acc + i
+        i := i + 1
+    }
+    acc
+}
+fn vfirst[N](a: Array[f32, N]) -> f32 { load_f32(a, 0) }
+fn vtotal[N](a: Array[f32, N], reps: i64) -> f32 {
+    var acc := 0.0
+    for r in 0..reps {
+        acc := fadd(acc, vfirst(a))
+    }
+    acc
+}
+fn flags_line(flag: Bool, k: i64) -> Str {
+    var out := ""
+    for i in 0..k {
+        out := concat(out, "${flag};")
+    }
+    out
+}
+fn last_done(k: i64) -> Bool {
+    var done := false
+    var i := 0
+    while i < k {
+        done := i == k - 1
+        i := i + 1
+    }
+    done
+}
+fn test_runtime() -> i64 {
+    let a: Array[f32, 3] = [2.0, 4.0, 6.0]
+    var n := 0
+    for k in 0..3 { n := n + len(a) }
+    chk_i("a typed while sum", tsum(10), 45)
+    + chk_s("a dim-generic call inside a for body (literal dims)", fstr(vtotal(a, 2)), "4.0")
+    + chk_i("len of a typed array inside a for body (artex-i40t b)", n, 9)
+    + chk_s("a captured Bool renders inside a loop body", flags_line(true, 2), "true;true;")
+    + chk("a Bool state comes out of the loop", last_done(3))
+}
+
+fn main() -> i64 { 0 }

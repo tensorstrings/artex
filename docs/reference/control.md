@@ -202,6 +202,41 @@ Output:
 9
 ```
 
+A loop body is type-checked like any other code: the variables it uses keep their types inside
+it, and a `var` the loop updates keeps its type after the loop. A `var` that the body
+reassigns to a value of a different type is `Dyn` inside the loop (as a rebinding of a
+different type would make it outside one).
+
+```artex
+// Expected to FAIL `ax check`: a loop body is checked like any other code.
+fn count_on(flags: List[Bool]) -> i64 {
+    var n := 0
+    for f in flags {
+        n := n + f
+    }
+    n
+}
+
+fn main() -> i64 {
+    print(count_on([true, false, true]))
+    0
+}
+```
+
+*Snippet: `snippets/control_5_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `count_on`: Int + Bool
+ --> docs/reference/snippets/control_5_err.ax:5:14
+  |
+5 |         n := n + f
+  |              ^
+```
+
+Count with `n := n + bool_to_int(f)`.
+
 ## `return`
 
 There is no `return`. Use expression structure (`if`/`else`, `match`) to choose a result and
@@ -221,4 +256,4 @@ or `Option`/`Result` ([stdlib](stdlib.md)).
 - Labelled breaks.
 - Loops as expressions.
 
-*Design notes: ADR-0105, ADR-0109, ADR-0116, ADR-0120.*
+*Design notes: ADR-0105, ADR-0109, ADR-0116, ADR-0120, ADR-0163.*

@@ -1239,7 +1239,11 @@ fn tc_logic(a: AE, b: AE, tenv: Dyn, ftable: Dyn) -> Ty {
 
 fn tc_let(x: Str, v: AE, body: AE, tenv: Dyn, ftable: Dyn) -> Ty {
     let vt = tc(v, tenv, ftable)
-    if not_err(vt) { tc(body, insert(dict_copy(tenv), x, vt), ftable) } else { TyErr }
+    if not_err(vt) { tc(body, insert(dict_copy(tenv), x, vt), ftable) }
+    // under type_loops' sink (ADR-0163) an ill-typed or not-yet-known value is BOTTOM: the walk
+    // goes on with `x` at TyErr (its uses join as nothing) so the loops after it are observed.
+    else if has(tenv, "@lpsink") { let w = tc(body, insert(dict_copy(tenv), x, TyErr), ftable)  TyErr }
+    else { TyErr }
 }
 
 fn tc_if(c: AE, t: AE, el: AE, tenv: Dyn, ftable: Dyn) -> Ty {
@@ -1294,7 +1298,12 @@ fn tc_index(f: Str, base: AE, idx: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         TyEnum(e) => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
         TyApp(h, a) => if args_ok2(base, idx, tenv, ftable) { TyAny } else { TyErr },
         // a tuple is indexed POSITIONALLY (`t.0`), never with `[]` — that stays ill-typed (ADR-0149).
-        TyTuple(el) => TyErr,
+        // The one exception is synthesized: a typed loop helper's carrier result (ADR-0163) read
+        // back by the join's `get($lv$, i)` rebinds — a `$`-named base no user can spell.
+        TyTuple(el) => match base {
+            AVar(bx, bsp) => if ord(bx) == 36 { match idx { ANum(k, ksp) => if k >= 0 && k < len(el) { get(el, k) } else { TyAny }, _ => TyAny } } else { TyErr },
+            _ => TyErr,
+        },
         // a builtin structural base (artex-msvc.88): a List[T] yields T, a Dict[K, V] yields V —
         // ELEMENT FLOW (`get(pts, 2).y` resolves); unknown args stay the permissive TyAny.
         TyCon(h, a) => if args_ok2(base, idx, tenv, ftable) { con_elem(h, a, ftable) } else { TyErr },
@@ -1513,6 +1522,8 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     }
     else if has(ftable, f) {
         let fdef = get(ftable, f)
+        // ADR-0163: under type_loops' sink, a call to a `$loop$` helper records its argument types.
+        let lpn = if has(tenv, "@lpsink") && ord(f) == 36 && substr(f, 0, 6) == "$loop$" { tl_note(f, args, tenv, ftable) } else { 0 }
         if len(args) == len(get(fdef, 0)) {
             // INFER each type-param's binding from the args (slot 7 = the `[T,..]` header) and
             // require it consistent (jv9.7); a non-type-param arg checks against its declared
@@ -1528,7 +1539,8 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
             // nothing to pass — refused at check, named in call_diag.
             else if len(nat_missing(nat_order(tps, nats), subst, 0)) > 0 { TyErr }
             else if len(membership_reason(f, subst, ftable)) > 0 { TyErr }
-            else if !loop_cond_ok(f, args, fdef, tenv, ftable) { TyErr }
+            else if ord(f) == 36 && has(tl_tab(ftable), f) { get(get(tl_tab(ftable), f), 1) }   // ADR-0163: the helper's result type
+            else if ord(f) == 36 && has(tenv, "@lpsink") && substr(f, 0, 6) == "$loop$" { TyErr }   // not typed yet: bottom (type_loops)
             else { ret_ty(get(fdef, 5), tps, nats, subst, ftable) }
         } else { TyErr }
     }
@@ -1554,21 +1566,221 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
 fn list_elems(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, es: Dyn) -> Dyn {
     if i < len(args) { list_elems(args, i + 1, tenv, ftable, elem_join(es, tc(get(args, i), tenv, ftable))) } else { es }
 }
-// THE `while` CONDITION at its source site (ADR-0160). parse.ax hoists `while c { .. }` into a
-// `$loop$` helper whose params are typed "Dyn", so inside the helper the condition is checked
-// at the dynamic pole only. The ENTRY call (the join, in the enclosing fn) is where the state
-// and free variables still carry their real types: re-type the helper's condition with each
-// param bound to its argument's type there. Only `while` helpers (the "@loopst:" marker —
-// `for` conditions are the synthesized cursor compare); the helper's own self-call binds its
-// Dyn params, so it re-checks trivially.
-fn loop_cond_ok(f: Str, args: Dyn, fdef: Dyn, tenv: Dyn, ftable: Dyn) -> Bool {
-    if substr(f, 0, 6) != "$loop$" { true }
-    else if !has(ftable, concat("@loopst:", f)) { true }
-    else { is_bool(dz(tc(loop_cond(fdef), loop_tenv(get(fdef, 0), args, 0, tenv, ftable, dict_copy(tenv)), ftable))) }
+// ─── LOOP BODIES ARE TYPED (ADR-0163) ─────────────────────────────────────────────────────
+// parse.ax hoists each `while`/`for` into a `$loop$` helper before any types exist, so the
+// helper record's params are declared "Dyn" (slot 4 is the CODEGEN view: "f64" double slots,
+// ADR-0144 F1a; everything else boxed). This pass gives the CHECKER the real static types: it
+// types every enclosing body with a sink in its tenv ("@lpsink"); tc_call records the argument
+// types of every call to a helper (the entry call at the join AND the helper's own self-call,
+// i.e. the values the loop-carried state takes on the next iteration), joined per param by
+// `tl_lub` (equal types stay, anything else is the dynamic pole: a state var reassigned to a
+// different type inside the body is `Dyn` inside it, as the shadowing rebind makes it the new
+// type after the assignment inline). A helper is re-typed until its own self-call stops
+// widening a param. The result rides ftable["@lptab"] = {helper -> [param Tys, result Ty, nats]}:
+// def_tenv_k binds a helper's params from it, and a call to a helper answers its result Ty
+// (the state var's type for the scalar exit, the tuple of the states' types for a carrier exit;
+// see tl_ret). Whole rounds repeat until the table is stable (a later loop's entry types depend
+// on an earlier loop's result; a helper not typed yet answers BOTTOM — TyErr, which joins as
+// nothing — so a nested loop cannot widen its enclosing loop's state before it is known); a
+// table that does not settle in 8 rounds is dropped (every helper back to all-Dyn).
+// Codegen and the boundary Cast never read @lptab: checker types are gradual (Dyn + Int types
+// Int; a `get` from a List[i64] is trusted), not kind proof (ADR-0156) — see ADR-0163.
+pub fn tl_tab(ftable: Dyn) -> Dyn { if has(ftable, "@lptab") { get(ftable, "@lptab") } else { dict() } }
+fn tl_key(t: Ty) -> Str { match t { TyCon(h, a) => concat("C:", con_name(h, a)), TyErr => "?", _ => ty_render(t) } }
+fn tl_keys(ts: Dyn, i: i64, acc: Str) -> Str { if i < len(ts) { tl_keys(ts, i + 1, "${acc}|${tl_key(get(ts, i))}") } else { acc } }
+// an ill-typed argument (TyErr) joins as NOTHING: widening on it would let the very error hide
+// itself (`acc := acc + "s"` would make `acc` Dyn and then type) — the helper is typed from its
+// other observations and the def check reports the error; a param seen only ill-typed is Dyn.
+fn tl_lub(a: Ty, b: Ty) -> Ty { if !not_err(a) { b } else if !not_err(b) { a } else if tl_key(a) == tl_key(b) { a } else { TyAny } }
+fn tl_noerr(ts: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ts) { tl_noerr(ts, i + 1, push(acc, if not_err(get(ts, i)) { get(ts, i) } else { TyAny })) } else { acc } }
+fn tl_lubs(a: Dyn, b: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(a) && i < len(b) { tl_lubs(a, b, i + 1, push(acc, tl_lub(get(a, i), get(b, i)))) } else { acc }
 }
-fn loop_cond(fdef: Dyn) -> AE { match get(fdef, 1) { AIf(c, t, el) => c, _ => ANum(1, bool_sp(0 - 1)) } }
-fn loop_tenv(ps: Dyn, args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, acc: Dyn) -> Dyn {
-    if i < len(ps) && i < len(args) { loop_tenv(ps, args, i + 1, tenv, ftable, insert(acc, get(ps, i), tc(get(args, i), tenv, ftable))) } else { acc }
+fn tl_argtys(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, acc: Dyn) -> Dyn {
+    if i < len(args) {
+        let t = tc(get(args, i), tenv, ftable)
+        tl_argtys(args, i + 1, tenv, ftable, push(acc, t))
+    } else { acc }
+}
+// tc_call's hook: join this call's argument types into the helper's observation.
+// An Array type whose dims name a variable that is not one of the helper's params is recorded
+// as Dyn (its evidence would be unbound inside the helper); an enclosing fn's nats ARE params —
+// the hoist passes them to every loop helper (ADR-0163) — and are noted as the helper's nats.
+fn tl_note(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> i64 {
+    let obs = get(get(tenv, "@lpsink"), "obs")
+    let ps = get(get(ftable, f), 0)
+    let ts = tl_closed_all(tl_argtys(args, 0, tenv, ftable, list()), ps, 0, list())
+    let u = insert(obs, f, if has(obs, f) { tl_lubs(get(obs, f), ts, 0, list()) } else { ts })
+    let nk = concat("@n:", f)
+    let nd = if has(obs, nk) { get(obs, nk) } else { let d = dict()  let w = insert(obs, nk, d)  d }
+    let m = if has(tenv, "@nats") { tl_nats(args, ps, 0, get(tenv, "@nats"), nd) } else { 0 }
+    0
+}
+fn tl_nats(args: Dyn, ps: Dyn, i: i64, cn: Dyn, nd: Dyn) -> i64 {
+    if i < len(args) && i < len(ps) {
+        let u = match get(args, i) { AVar(x, sp) => if x == get(ps, i) && has(cn, x) { let w = insert(nd, x, 1)  1 } else { 0 }, _ => 0 }
+        tl_nats(args, ps, i + 1, cn, nd)
+    } else { 0 }
+}
+fn tl_dvars(axes: Dyn, i: i64, vs: Dyn) -> i64 { if i < len(axes) { let u = dt_vars(get(axes, i), vs)  tl_dvars(axes, i + 1, vs) } else { 0 } }
+fn tl_all_in(xs: Dyn, i: i64, ps: Dyn) -> Bool { if i < len(xs) { if has_elem(ps, get(xs, i)) { tl_all_in(xs, i + 1, ps) } else { false } } else { true } }
+fn tl_closed(t: Ty, ps: Dyn) -> Ty {
+    match t {
+        TyArray(el, ds) => { let vs = dict()  let u = tl_dvars(dims_split(ds), 0, vs)  if tl_all_in(keys(vs), 0, ps) { t } else { TyAny } },
+        _ => t,
+    }
+}
+fn tl_closed_all(ts: Dyn, ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ts) { tl_closed_all(ts, ps, i + 1, push(acc, tl_closed(get(ts, i), ps))) } else { acc } }
+fn tl_bind(ps: Dyn, ts: Dyn, i: i64, tenv: Dyn) -> Dyn {
+    if i < len(ps) && i < len(ts) { let u = insert(tenv, get(ps, i), get(ts, i))  tl_bind(ps, ts, i + 1, tenv) } else { tenv }
+}
+// the helper's result type = its exit's (`if cond { .. } else { exit }`) under the param types:
+// the scalar exit answers the state param's type; a carrier exit `[s1, .., sk]` answers the
+// TUPLE of the states' types, which the join's `get($lv$, i)` rebinds read positionally (tc_index
+// allows a literal index into a tuple only on a synthesized `$`-named carrier). The helper's
+// other returns (the self-call, a break's carrier `[s1, .., sk, flag]`) carry the same values.
+fn tl_ret(rec: Dyn, ts: Dyn, ftable: Dyn) -> Ty {
+    match get(rec, 1) {
+        AIf(c, t, el) => {
+            let te = tl_bind(get(rec, 0), ts, 0, dict())
+            let cs = tl_carrier(el, te, list())
+            if len(cs) > 0 { TyTuple(cs) } else { let r = tc(el, te, ftable)  if not_err(r) { r } else { TyAny } }
+        },
+        _ => TyAny,
+    }
+}
+// the state types of a carrier `push(..push(list(), AVar s1).., AVar sk)` ([] if not that shape).
+fn tl_carrier(e: AE, te: Dyn, acc: Dyn) -> Dyn {
+    match e {
+        ACall(f, args, sp) =>
+        if f == "push" && len(args) == 2 {
+            match get(args, 1) {
+                AVar(x, sp2) => if has(te, x) { let inner = tl_carrier(get(args, 0), te, acc)  if len(inner) > 0 || tl_empty(get(args, 0)) { push(inner, get(te, x)) } else { list() } } else { list() },
+                _ => list(),
+            }
+        } else { list() },
+        _ => list(),
+    }
+}
+fn tl_empty(e: AE) -> Bool { match e { ACall(f, args, sp) => f == "list" && len(args) == 0, _ => false } }
+fn tl_helpers(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) { tl_helpers(ks, i + 1, if ord(get(ks, i)) == 36 && substr(get(ks, i), 0, 6) == "$loop$" { push(acc, get(ks, i)) } else { acc }) } else { acc }
+}
+fn tl_sinked(tenv: Dyn, sink: Dyn) -> Dyn { let u = insert(tenv, "@lpsink", sink)  tenv }
+// the roots: the fn bodies and handler clause bodies that hoisted a loop — a helper is named
+// `$loop$<enclosing>$<uid>` (a clause's enclosing name is `<handler>$<op>`), so only those
+// bodies are typed (a specialization clone of one shares its helpers; the original's
+// observation is the more general one).
+fn tl_rootset(hs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(hs) { let u = insert(acc, surface_fn(get(hs, i)), 1)  tl_rootset(hs, i + 1, acc) } else { acc } }
+fn tl_clause_nm(k: Str) -> Str { let r = substr(k, 3, len(k) - 3)  let c = find_colon_from(r, 0)  if c < len(r) { "${substr(r, 0, c)}$${substr(r, c + 1, len(r) - c - 1)}" } else { r } }
+fn tl_roots(ks: Dyn, i: i64, rs: Dyn, sink: Dyn, ftable: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if ord(k) == 64 && substr(k, 0, 3) == "@h:" {
+            if has(rs, tl_clause_nm(k)) {
+                let row = get(ftable, k)
+                let t = tc(get(row, 1), tl_sinked(clause_tenv(k, get(row, 0), ftable), sink), ftable)
+                0
+            } else { 0 }
+        } else if ord(k) == 64 || ord(k) == 36 || !has(rs, k) { 0 }
+        else {
+            let rec = get(ftable, k)
+            let t = tc(get(rec, 1), tl_sinked(def_tenv_b(k, rec, ftable), sink), ftable)
+            0
+        }
+        tl_roots(ks, i + 1, rs, sink, ftable)
+    } else { 0 }
+}
+// type each observed helper under its observed param types; re-type when its observation
+// widened (its own self-call, or a newly reached nested loop). Terminates: a param only widens
+// once (T -> Dyn).
+fn tl_drain_once(hs: Dyn, i: i64, sink: Dyn, ftable: Dyn, done: Dyn, acc: i64) -> i64 {
+    if i < len(hs) {
+        let h = get(hs, i)
+        let obs = get(sink, "obs")
+        if has(obs, h) {
+            let ts = tl_noerr(get(obs, h), 0, list())
+            let kk = tl_keys(ts, 0, "")
+            if has(done, h) && get(done, h) == kk { tl_drain_once(hs, i + 1, sink, ftable, done, acc) }
+            else {
+                let rec = get(ftable, h)
+                let u = insert(done, h, kk)
+                let nd = if has(obs, concat("@n:", h)) { get(obs, concat("@n:", h)) } else { dict() }
+                let w = insert(tl_tab(ftable), h, push(push(push(list(), ts), tl_ret(rec, ts, ftable)), nd))
+                let t = tc(get(rec, 1), tl_sinked(def_tenv_k(h, rec, ftable), sink), ftable)
+                tl_drain_once(hs, i + 1, sink, ftable, done, acc + 1)
+            }
+        } else { tl_drain_once(hs, i + 1, sink, ftable, done, acc) }
+    } else { acc }
+}
+fn tl_drain(hs: Dyn, sink: Dyn, ftable: Dyn, done: Dyn, guard: i64) -> Bool {
+    let n = tl_drain_once(hs, 0, sink, ftable, done, 0)
+    if n == 0 { true } else if guard > 64 { false } else { tl_drain(hs, sink, ftable, done, guard + 1) }
+}
+// the round's table, restricted to the helpers observed this round, and its text snapshot.
+fn tl_snap(hs: Dyn, i: i64, tab: Dyn, obs: Dyn, out: Dyn, acc: Str) -> Str {
+    if i < len(hs) {
+        let h = get(hs, i)
+        if has(obs, h) && has(tab, h) {
+            let e = get(tab, h)
+            let u = insert(out, h, e)
+            tl_snap(hs, i + 1, tab, obs, out, "${acc};${h}=${tl_keys(get(e, 0), 0, "")}>${tl_key(get(e, 1))}")
+        } else { tl_snap(hs, i + 1, tab, obs, out, acc) }
+    } else { acc }
+}
+fn tl_rounds(ks: Dyn, hs: Dyn, ftable: Dyn, prev: Str, round: i64) -> i64 {
+    let sink = dict()
+    let obs = dict()
+    let u = insert(sink, "obs", obs)
+    tl_roots(ks, 0, tl_rootset(hs, 0, dict()), sink, ftable)
+    let ok = tl_drain(hs, sink, ftable, dict(), 0)
+    let nt = dict()
+    let snap = tl_snap(hs, 0, tl_tab(ftable), obs, nt, "")
+    let w = insert(ftable, "@lptab", nt)
+    if !ok { let z = insert(ftable, "@lptab", dict())  0 }
+    else if snap == prev { 0 }
+    else if round >= 7 { let z = insert(ftable, "@lptab", dict())  0 }
+    else { tl_rounds(ks, hs, ftable, snap, round + 1) }
+}
+// the pass entry (both front ends and both elaborate paths run it; idempotent: it rebuilds
+// the table from scratch). A loop-free unit is untouched.
+pub fn type_loops(ftable: Dyn) -> Dyn {
+    let ks = keys(ftable)
+    let hs = tl_helpers(ks, 0, list())
+    if len(hs) == 0 { ftable }
+    else {
+        let u = insert(ftable, "@lptab", dict())
+        let r = tl_rounds(ks, hs, ftable, "", 0)
+        let w = tl_slot4(hs, 0, ftable)
+        ftable
+    }
+}
+// the def-checking tenv of `k`: def_tenv, with a typed loop helper's params at their @lptab types.
+fn def_tenv_k(k: Str, fdef: Dyn, ftable: Dyn) -> Dyn {
+    let tenv = def_tenv(fdef, ftable)
+    if ord(k) == 36 && has(tl_tab(ftable), k) {
+        let e = get(tl_tab(ftable), k)
+        let n = if len(e) > 2 && len(keys(get(e, 2))) > 0 { insert(tenv, "@nats", get(e, 2)) } else { tenv }
+        tl_bind(get(fdef, 0), get(e, 0), 0, tenv)
+    } else { tenv }
+}
+// the CODEGEN view gains one fact (ADR-0163): a helper param the table types as an f32 Array
+// (dims closed over the helper's params) is declared that Array in slot 4, so the elementwise/
+// index/len folds fire in loop bodies and the raw buffer stays raw across the helper boundary
+// (artex-i40t (b)). Sound: an Array type is representation evidence (ADR-0147 — only typed
+// sources produce one), unlike the gradual Int/Str/Bool types, which stay out of slot 4.
+fn tl_slot4(hs: Dyn, i: i64, ftable: Dyn) -> i64 {
+    if i < len(hs) {
+        let h = get(hs, i)
+        let u = if has(tl_tab(ftable), h) { tl_slot4_go(get(get(ftable, h), 4), get(get(tl_tab(ftable), h), 0), 0) } else { 0 }
+        tl_slot4(hs, i + 1, ftable)
+    } else { 0 }
+}
+fn tl_slot4_go(pts: Dyn, ts: Dyn, i: i64) -> i64 {
+    if i < len(pts) && i < len(ts) {
+        let u = match get(ts, i) { TyArray(el, ds) => if get(pts, i) == "Dyn" && el == "f32" { let w = set(pts, i, ty_render(get(ts, i)))  1 } else { 0 }, _ => 0 }
+        tl_slot4_go(pts, ts, i + 1)
+    } else { 0 }
 }
 // a FUNCTION value with a known signature (TyCon("Fn", [R, P..]) — args non-empty).
 fn fn_known(t: Ty) -> Bool { match t { TyCon(h, a) => h == "Fn" && len(a) > 0, _ => false } }
@@ -2511,7 +2723,7 @@ fn def_tenv(fdef: Dyn, ftable: Dyn) -> Dyn {
 // (F3: the bound's typed @sops signatures make its ops callable, T left abstract).
 // A bound-free fn adds no key, so the license machinery is invisible everywhere else.
 fn def_tenv_b(k: Str, fdef: Dyn, ftable: Dyn) -> Dyn {
-    let tenv = def_tenv(fdef, ftable)
+    let tenv = def_tenv_k(k, fdef, ftable)
     let b = if has(ftable, concat("@bounds:", k)) { insert(tenv, "@tbounds", tb_dict(get(ftable, concat("@bounds:", k)), 0, dict())) } else { tenv }
     tenv
 }
@@ -3032,6 +3244,7 @@ fn check_defs(names: Dyn, ftable: Dyn, i: i64) -> Bool {
 pub fn tc_ok_ftable(ftable: Dyn) -> i64 {
     // M1 (ADR-0134): instance op bodies must type where the carrier resolves (F6,
     // carrier-conditional), checked before law discharge — mirrored in tc_err.
+    let tl = type_loops(ftable)   // ADR-0163
     if check_defs(keys(ftable), ftable, 0) { if iops_bodies_ok(keys(ftable), ftable) && len(check_instances(keys(ftable), ftable, 0)) == 0 { 1 } else { 0 } } else { 0 }
 }
 
@@ -3274,10 +3487,6 @@ fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
         let mr = membership_reason(f, subst, ftable)
         let miss = nat_missing(nat_order(tps, nats), subst, 0)
         if len(mr) > 0 { pos_at(sp, mr) }
-        else if len(args) == len(get(fdef, 0)) && !loop_cond_ok(f, args, fdef, tenv, ftable) {
-            let c = loop_cond(fdef)
-            cond_msg("a `while` condition", c, dz(tc(c, loop_tenv(get(fdef, 0), args, 0, tenv, ftable, dict_copy(tenv)), ftable)))
-        }
         else if has(subst, "@dimbad") { pos_at(sp, "in call to `${f}`: ${get(subst, "@dimbad")}") }
         // an instantiation conflict/mismatch through an APPLIED param type (ADR-0130 a2):
         // the "@appbad" reason names the argument and the types.
@@ -3557,7 +3766,11 @@ fn def_reason(k: Str, fdef: Dyn, ftable: Dyn) -> Str {
         if ty_compat(bt, ty_of_name(get(fdef, 5), ftable)) { "" }
         // a return-type mismatch points at the body's TAIL expression (ADR-0113).
         else { pos_at(ae_tail_span(get(fdef, 1)), "returns ${ty_name(bt)}, expected ${ty_name(ty_of_name(get(fdef, 5), ftable))}") }
-    } else { tc_diag(get(fdef, 1), tenv, ftable) }
+    } else {
+        // a `while` helper's condition is the user's `while c` (ADR-0160/0163): name it so.
+        let wc = if has(ftable, concat("@loopst:", k)) { match get(fdef, 1) { AIf(c, t, el) => if len(tc_diag(c, tenv, ftable)) == 0 && !is_bool(dz(tc(c, tenv, ftable))) { cond_msg("a `while` condition", c, dz(tc(c, tenv, ftable))) } else { "" }, _ => "" } } else { "" }
+        if len(wc) > 0 { wc } else { tc_diag(get(fdef, 1), tenv, ftable) }
+    }
 }
 // wrap a reason in its fn qualifier, position-aware (ADR-0113): a positioned reason keeps its
 // exact token; an unpositioned one is anchored at the fn's NAME token (record slot 8,
@@ -4832,7 +5045,7 @@ pub fn elaborate_boundary(ftable: Dyn) -> Dyn {
 fn ck_kind(t: Ty, ftable: Dyn, cx: Dyn) -> i64 {
     match t {
         TyInt => 3,
-        TyBool => 3,
+        TyBool => 9,
         TyF64 => 4,
         TyStr => 5,
         TyCon(h, a) => if h == "List" { 6 } else if h == "Dict" { 7 } else if h == "Fn" { 8 } else { 1 },
@@ -4847,13 +5060,20 @@ fn ck_kind(t: Ty, ftable: Dyn, cx: Dyn) -> i64 {
 }
 fn ck_tyk(s: Str, tps: Dyn, ftable: Dyn, cx: Dyn) -> i64 { if has_elem(tps, s) { 0 } else { ck_kind(ty_of_name(s, ftable), ftable, cx) } }
 fn ck_kstr(k: i64, cx: Dyn) -> Str {
-    if k == 3 { "i" } else if k == 4 { "f" } else if k == 5 { "s" } else if k == 6 { "l" } else if k == 7 { "d" } else if k == 8 { "c" }
+    if k == 3 || k == 9 { "i" } else if k == 4 { "f" } else if k == 5 { "s" } else if k == 6 { "l" } else if k == 7 { "d" } else if k == 8 { "c" }
     else if k >= 1000 { concat("n:", get(get(cx, 7), k - 1000)) }
     else { concat("t", int_to_str(k - 100)) }
 }
 // a real (checkable) target kind; does a source of kind `src` crossing into `want` need the test?
 fn ck_real(k: i64) -> Bool { k >= 3 }
-fn ck_need(src: i64, want: i64) -> Bool { want >= 3 && src != want && src != 1 && src != 2 }
+fn ck_need(src0: i64, want0: i64) -> Bool { let src = ck_fx(src0)  let want = ck_fx(want0)  want >= 3 && src != want && src != 1 && src != 2 }
+// the Bool kinds (ADR-0160 addendum): 9 = a Bool the kinds PROVE (a literal, a comparison, a
+// declared Bool) — a fixnum, cast-equivalent to 3; 10 = a Bool only the CHECKER knows (a typed
+// loop helper's Bool param or result, ADR-0163; `&&`/`||` over operands of unknown kind) —
+// cast-equivalent to unknown (0), so no check is dropped on checker trust. Both render
+// `true`/`false` in print/to_str/`${}` (ck_w's ACall arm).
+fn ck_fx(k: i64) -> i64 { if k == 9 { 3 } else if k == 10 { 0 } else { k } }
+fn ck_isbool(k: i64) -> Bool { k == 9 || k == 10 }
 fn ck_kinds(ts: Dyn, tps: Dyn, ftable: Dyn, cx: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(ts) { ck_kinds(ts, tps, ftable, cx, i + 1, push(acc, ck_tyk(get(ts, i), tps, ftable, cx))) } else { acc }
 }
@@ -4920,11 +5140,12 @@ fn ck_cx_vars(vs: Dyn, ek: i64, i: i64, cx: Dyn) -> i64 {
 fn ck_bi_go(d: Dyn, xs: Dyn, k: i64, i: i64) -> i64 { if i < len(xs) { let u = insert(d, get(xs, i), k)  ck_bi_go(d, xs, k, i + 1) } else { 0 } }
 fn ck_builtins() -> Dyn {
     let d = dict()
-    let a = ck_bi_go(d, ["len", "ord", "str_to_int", "ftoi", "has", "flt", "fle", "feq", "tag", "isfix", "is_null", "wrapping_add", "wrapping_sub", "wrapping_mul",
+    let a = ck_bi_go(d, ["len", "ord", "str_to_int", "ftoi", "tag", "isfix", "is_null", "wrapping_add", "wrapping_sub", "wrapping_mul",
         "mem_alloc", "mem_realloc", "load64", "load8", "untag", "memcopy", "store64", "store8", "mem_free", "sys_write", "sys_getenv", "sys_strlen", "sys_system",
         "sys_open_r", "sys_open_w", "sys_read", "sys_fwrite", "sys_close", "sys_fsize", "sys_dlopen", "sys_dlsym", "sys_poll", "hashslot", "call3", "call6",
         "dlopen", "dlsym"], 3, 0)
     let b = ck_bi_go(d, ["int_to_str", "concat", "substr", "char_at", "chr", "to_str", "fstr"], 5, 0)
+    let bb = ck_bi_go(d, ["has", "flt", "fle", "feq"], 9, 0)
     let c = ck_bi_go(d, ["list", "push", "keys"], 6, 0)
     let e = ck_bi_go(d, ["dict", "insert", "dict_copy"], 7, 0)
     let f = ck_bi_go(d, ["fval", "itof", "fadd", "fsub", "fmul", "fdiv"], 4, 0)
@@ -4981,9 +5202,11 @@ fn ck_bind_unk_l(ps: Dyn, i: i64, env: Dyn, saved: Dyn) -> Dyn {
 }
 
 // ── the source-kind inference ──
-fn ck_join(a: i64, b: i64) -> i64 { if a == 2 { b } else if b == 2 { a } else if a == b { a } else { 0 } }
+fn ck_join(a: i64, b: i64) -> i64 { if a == 2 { b } else if b == 2 { a } else if a == b { a } else if ck_fx(a) == ck_fx(b) { ck_fx(a) } else { 0 } }
 // `+` is also Str·Str concat and List·List append on both tiers; `- * / %` are numeric only.
-fn ck_arith(a: i64, b: i64, plus: Bool) -> i64 {
+fn ck_arith(a0: i64, b0: i64, plus: Bool) -> i64 {
+    let a = ck_fx(a0)
+    let b = ck_fx(b0)
     if a == 3 && b == 3 { 3 }
     else if (a == 4 && (b == 4 || b == 3)) || (b == 4 && a == 3) { 4 }
     else if plus && a == 5 && b == 5 { 5 }
@@ -4998,6 +5221,7 @@ fn ck_callk(f: Str, args: Dyn, env: Dyn, cx: Dyn, ftable: Dyn) -> i64 {
         else { 0 }
     }
     else if ck_local(env, f) { 0 }
+    else if ord(f) == 36 && has(tl_tab(ftable), f) { if is_boolt(get(get(tl_tab(ftable), f), 1)) { 10 } else { 0 } }
     else if has(get(cx, 0), f) { get(get(get(cx, 0), f), 0) }
     else if has(ftable, f) { 0 }
     // an effect op: a `-> Never` op DIVERGES; any other op's result is the clause's resume value.
@@ -5024,12 +5248,13 @@ fn ck_fieldk(bk: i64, f: Str, cx: Dyn, ftable: Dyn) -> i64 {
 fn ck_k(e: AE, env: Dyn, cx: Dyn, ftable: Dyn) -> i64 {
     match e {
         AVar(x, sp) => if ck_local(env, x) { get(env, x) } else { 0 },
-        ANum(n, sp) => 3,
-        ACall(f, args, sp) => ck_callk(f, args, env, cx, ftable),
+        ANum(n, sp) => if is_bool_sp(sp) { 9 } else { 3 },
+        ACall(f, args, sp) => if ck_lvget(f, args, env) { 10 } else { ck_callk(f, args, env, cx, ftable) },
         AStr(s, sp) => 5,
         ALet(x, v, b) => {
             let kx = ck_k(v, env, cx, ftable)
             let old = ck_old(env, x)
+            let lv = ck_lvset(x, v, env, ftable)
             let w0 = insert(env, x, kx)
             let r = ck_k(b, env, cx, ftable)
             let u = insert(env, x, old)
@@ -5038,16 +5263,16 @@ fn ck_k(e: AE, env: Dyn, cx: Dyn, ftable: Dyn) -> i64 {
         AIf(c, t, el) => ck_join(ck_k(t, env, cx, ftable), ck_k(el, env, cx, ftable)),
         ACtor(t, args, sp) => ck_ctork(t, args, cx, ftable),
         AMatch(s, arms) => ck_arms_k(arms, ck_k(s, env, cx, ftable), 0, env, cx, ftable, 2),
-        AEq(a, b) => 3,
-        ALt(a, b) => 3,
+        AEq(a, b) => 9,
+        ALt(a, b) => 9,
         AAdd(a, b) => ck_arith(ck_k(a, env, cx, ftable), ck_k(b, env, cx, ftable), true),
         ASub(a, b) => ck_arith(ck_k(a, env, cx, ftable), ck_k(b, env, cx, ftable), false),
-        AAnd(a, b) => if ck_k(a, env, cx, ftable) == 3 && ck_k(b, env, cx, ftable) == 3 { 3 } else { 0 },
-        AOr(a, b) => if ck_k(a, env, cx, ftable) == 3 && ck_k(b, env, cx, ftable) == 3 { 3 } else { 0 },
-        ANe(a, b) => 3,
-        AGt(a, b) => 3,
-        ALe(a, b) => 3,
-        AGe(a, b) => 3,
+        AAnd(a, b) => if ck_fx(ck_k(a, env, cx, ftable)) == 3 && ck_fx(ck_k(b, env, cx, ftable)) == 3 { 9 } else { 10 },
+        AOr(a, b) => if ck_fx(ck_k(a, env, cx, ftable)) == 3 && ck_fx(ck_k(b, env, cx, ftable)) == 3 { 9 } else { 10 },
+        ANe(a, b) => 9,
+        AGt(a, b) => 9,
+        ALe(a, b) => 9,
+        AGe(a, b) => 9,
         AMul(a, b) => ck_arith(ck_k(a, env, cx, ftable), ck_k(b, env, cx, ftable), false),
         ADiv(a, b) => ck_arith(ck_k(a, env, cx, ftable), ck_k(b, env, cx, ftable), false),
         AMod(a, b) => ck_arith(ck_k(a, env, cx, ftable), ck_k(b, env, cx, ftable), false),
@@ -5076,6 +5301,39 @@ fn ck_arms_k(arms: Dyn, sk: i64, i: i64, env: Dyn, cx: Dyn, ftable: Dyn, acc: i6
 
 // ── the rewrite walk — IDENTITY-PRESERVING: a subtree with no inserted Cast is returned as the
 // original node (cnt = [casts inserted so far]), so an unchanged body allocates nothing ──
+// `print` / `to_str` by length + first byte first (a Str literal materializes per evaluation).
+fn ck_ps(f: Str) -> Bool { let n = len(f)  (n == 5 && ord(f) == 112 && f == "print") || (n == 6 && ord(f) == 116 && f == "to_str") }
+// a typed loop helper's carrier result (ADR-0163): `let $lv$u = <helper>(..)` notes the states'
+// types under "@lvt:$lv$u" ($-names are unit-unique: no restore), and the join's rebind
+// `get($lv$u, i)` is a (checker-known, kind 10) Bool when state i is.
+fn ck_lvset(x: Str, v: AE, env: Dyn, ftable: Dyn) -> i64 {
+    if ord(x) == 36 {
+        match v {
+            ACall(f, args, sp) => if ord(f) == 36 && has(tl_tab(ftable), f) {
+                match get(get(tl_tab(ftable), f), 1) { TyTuple(el) => { let u = insert(env, concat("@lvt:", x), el)  1 }, _ => 0 }
+            } else { 0 },
+            _ => 0,
+        }
+    } else { 0 }
+}
+fn ck_lvget(f: Str, args: Dyn, env: Dyn) -> Bool {
+    if len(args) == 2 && len(f) == 3 && ord(f) == 103 {
+        match get(args, 0) {
+            AVar(x, sp) => if ord(x) == 36 && has(env, concat("@lvt:", x)) {
+                let el = get(env, concat("@lvt:", x))
+                match get(args, 1) { ANum(k, ksp) => k >= 0 && k < len(el) && is_boolt(get(el, k)), _ => false }
+            } else { false },
+            _ => false,
+        }
+    } else { false }
+}
+// a typed loop helper's Bool params are kind 10 (render as Bool, cast as unknown).
+fn ck_lp_bools(ps: Dyn, ts: Dyn, i: i64, env: Dyn) -> i64 {
+    if i < len(ps) && i < len(ts) {
+        let u = if is_boolt(get(ts, i)) && get(env, get(ps, i)) == 0 { insert(env, get(ps, i), 10) } else { env }
+        ck_lp_bools(ps, ts, i + 1, env)
+    } else { 0 }
+}
 fn ck_n(cnt: Dyn) -> i64 { get(cnt, 0) }
 fn ck_mk(e: AE, k: i64, want: Str, site: Str, sp: i64, cnt: Dyn, cx: Dyn) -> AE {
     let u = set(cnt, 0, get(cnt, 0) + 1)
@@ -5178,11 +5436,24 @@ fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
         AVar(x, sp) => e,
         ANum(n, sp) => e,
         AStr(s, sp) => e,
-        ACall(f, args, sp) => { let n0 = ck_n(cnt)  let a2 = ck_call_args(f, args, sp, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) } },
+        ACall(f, args, sp) => {
+            let n0 = ck_n(cnt)
+            let a2 = ck_call_args(f, args, sp, env, cx, ftable, cnt)
+            // a STATIC Bool printed / converted / interpolated renders `true`/`false` (ADR-0160
+            // addendum): `print(b)` -> `print(if b { "true" } else { "false" })`, `to_str(b)` (the
+            // `${b}` hole) -> the `if`. Shadowed names (a local, a unit fn, an effect op) are left.
+            if ck_ps(f) && len(args) >= 1 && len(args) <= 2 && !ck_local(env, f) && !has(ftable, f) && !has(ftable, concat("@op:", f)) && ck_isbool(ck_k(get(args, 0), env, cx, ftable)) {
+                let u = set(cnt, 0, get(cnt, 0) + 1)
+                let r = AIf(get(a2, 0), AStr("true", sp), AStr("false", sp))
+                if len(f) == 6 { r } else { ACall(f, if len(a2) == 2 { push(push(list(), r), get(a2, 1)) } else { push(list(), r) }, sp) }
+            }
+            else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
+        },
         ALet(x, v, b) => {
             let n0 = ck_n(cnt)
             let v2 = ck_letv(x, v, env, cx, ftable, cnt)
             let old = ck_old(env, x)
+            let lv = ck_lvset(x, v, env, ftable)
             let w0 = insert(env, x, ck_k(v, env, cx, ftable))
             let b2 = ck_w(b, env, cx, ftable, cnt)
             let u = insert(env, x, old)
@@ -5244,6 +5515,7 @@ fn ck_tail(e: AE, want: i64, wname: Str, site: Str, env: Dyn, cx: Dyn, ftable: D
             let n0 = ck_n(cnt)
             let v2 = ck_letv(x, v, env, cx, ftable, cnt)
             let old = ck_old(env, x)
+            let lv = ck_lvset(x, v, env, ftable)
             let w0 = insert(env, x, ck_k(v, env, cx, ftable))
             let b2 = ck_tail(b, want, wname, site, env, cx, ftable, cnt)
             let u = insert(env, x, old)
@@ -5300,6 +5572,7 @@ fn ck_defs(ks: Dyn, ftable: Dyn, cx: Dyn, i: i64) -> i64 {
                     let env = insert(dict(), "@tps", get(rec, 7))
                     let cnt = push(list(), 0)
                     let p = ck_params(get(rec, 0), get(sig, 1), 0, env)
+                    let lb = if ord(k) == 36 && has(tl_tab(ftable), k) { ck_lp_bools(get(rec, 0), get(get(tl_tab(ftable), k), 0), 0, env) } else { 0 }
                     let b2 = if ck_real(get(sig, 0)) { ck_tail(get(rec, 1), get(sig, 0), get(sig, 3), "the return value of `${surface_fn(k)}`", env, cx, ftable, cnt) } else { ck_w(get(rec, 1), env, cx, ftable, cnt) }
                     region_promote(if ck_n(cnt) > 0 { push(list(), ev_set_body(rec, b2)) } else { list() })
                 }
@@ -5365,6 +5638,7 @@ pub fn tc_err_toks(rawtoks: Dyn) -> Str {
                 // rung B (artex-jzbq.11.3): pre-seed the grade seen-guard keys so def_err's
                 // bracketed grade chain flips them alloc-free (fixnum overwrite of existing
                 // keys — the one-chokepoint law respected without threading a param).
+                let tl = type_loops(ftable)   // ADR-0163: loop helpers carry their real param types
                 let sg = gd_seed_guards(ftable)
                 let de = def_err(keys(ftable), ftable, 0)
                 if len(de) > 0 { de }

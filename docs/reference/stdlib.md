@@ -14,7 +14,7 @@ Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 
 | Function | Meaning |
 |---|---|
-| `print(v)` | render any value and write it with a newline (Bools show as `1`/`0`) |
+| `print(v)` | render any value and write it with a newline (a Bool shows as `true`/`false`, or `1`/`0` once its type is lost) |
 | `eprint(v)` | like `print`, to standard error |
 | `len(x)` | length of a `Str` (bytes) or list |
 | `get(x, i)` | list element or dict value; an index out of range or a missing key **dies** with a named error |
@@ -167,9 +167,9 @@ Output:
 [1, 2]
 [4, 5]
 [[1, a], [2, b]]
-1
-0
-1
+true
+false
+true
 [1, 2, 3]
 [1, 2, 3]
 [(0, a), (1, b)]
@@ -208,7 +208,7 @@ Output:
 hi
 ARTEX
 a+b+c
-1
+true
 2
 -1
 42
@@ -252,7 +252,7 @@ Output:
 
 ```
 42
-0
+false
 21
 25
 Ok(4)
@@ -309,13 +309,13 @@ Output:
 ```
 1
 -1
-1
+true
 [1, 2]
 [[a, 1], [b, 2]]
 3
 [b]
 [a, b]
-1
+true
 2
 [x, y, z]
 ```
@@ -377,9 +377,9 @@ Output:
 ```
 n = 42!
 7
-1
-1
-1
+true
+true
+true
 ```
 
 ## `std::json`
@@ -503,7 +503,7 @@ fn main() -> i64 {
 Output:
 
 ```
-0
+false
 None
 ```
 
