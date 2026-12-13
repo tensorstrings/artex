@@ -6,8 +6,8 @@
 
 # ADR-0155: Verify verdicts — every obligation gets one, and a refuted one fails the run
 
-- Status: proposed — implemented in the working tree; the default exit policy (§2) awaits
-  owner signature because it reverses the artex-bxnr.15 review call
+- Status: accepted (owner, 2026-12-12) — implemented; the default exit policy (§2) supersedes
+  the artex-bxnr.15 review call ("exit stays 0")
 - Date: 2026-12-12
 - Beads: artex-msvc.51 (the bug), artex-bxnr.15 (the vocabulary split and `--strict`)
 - Refines: ADR-0091/0094/0096 (native verify), ADR-0125 (the obligation on the binder)
