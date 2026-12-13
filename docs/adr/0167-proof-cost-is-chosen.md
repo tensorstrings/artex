@@ -69,3 +69,13 @@ check it makes redundant.
   unbounded integers, so removing an overflow check needs a proved range, not just a proved
   postcondition.
 - The JIT: it compiles after start-up and could specialise on the contract flag.
+
+## Owner rulings (2026-12-13)
+
+- **The default is configurable.** The proof level and the contract level are read from the
+  project's configuration (the package file), overridable per invocation by flag and by
+  environment. This repository sets them on (`check`) for itself.
+- **Granularity starts per build.** Per module and per function come later if needed.
+- The same switchability applies to ownership and borrow checking: see ADR-0168.
+- "No unchecked switch" (Proposed §2) is not yet ruled on: the question is whether a build
+  may turn the floor's run-time checks off without a proof that they are redundant.
