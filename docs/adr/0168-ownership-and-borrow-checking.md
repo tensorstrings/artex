@@ -10,16 +10,32 @@
   ADR-0153 (regions), ADR-0167 (cost is chosen)
 - Tracker: artex-ek33 (grades in return types, `let lin`, linear fields) is its first step
 
-## Why Artex can make it optional and Rust cannot
+## Two sources of memory safety, both first-class
 
-In Rust the borrow checker is what makes memory safe, so it cannot be turned off. In Artex
-memory safety comes from the collector (or regions) and the run-time floor, so ownership
-checking is not needed for safety. It can therefore be a level the programmer chooses, and
-what it buys is different:
+Artex is meant to run without a collector as well as with one (owner, 2026-12-13). So memory
+safety has two sources, and a program chooses:
 
-1. **Memory without the collector.** A value with one owner can be freed where the owner
-   ends. Today native binaries never free unless the collector is linked. Checked ownership
-   is the route to deterministic freeing with no collector and no leak.
+| Memory mode | What frees memory | What makes it safe | Ownership checking |
+|---|---|---|---|
+| Collected | the collector | the collector | optional: an extra guarantee, not needed for safety |
+| Owned (no collector) | the owner going out of scope; regions | the ownership and borrow check, as in Rust | required: it IS the safety argument |
+| Leak (today's native default) | nothing | nothing is ever freed, so nothing dangles | none; memory grows without bound |
+
+The first draft of this ADR said ownership "is not needed for safety" in Artex. That is true
+only in the collected mode. In the owned mode the check carries safety exactly as Rust's does,
+and that mode is a goal, not an afterthought: it is what the systems floor, FFI and hardware
+targets need (VISION §2.6), and what lets the compiler and runtime themselves stop leaking.
+
+What is opt-in or opt-out is therefore the *pairing*: a build picks a memory mode and an
+ownership level, and the compiler refuses pairings that are not safe (owned memory with the
+check off is allowed only as an explicitly marked unsafe region, if at all). Code written for
+one mode should be usable from the other: owned code is valid under the collector; collected
+values entering owned code cross a boundary with a rule (below).
+
+Beyond freeing, checked ownership buys:
+
+1. **Deterministic freeing.** A value with one owner is freed where the owner ends: no
+   collector pauses, no collector in the binary, and no leak.
 2. **No mutation through an alias.** "Either many readers or one writer" removes a class of
    bugs, and it is the missing fact behind three open items: the verifier cannot keep upper
    bounds on a list's length because the list may be pushed to elsewhere (ADR-0158); the
