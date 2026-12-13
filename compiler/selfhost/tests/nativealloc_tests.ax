@@ -1,0 +1,286 @@
+// selfhost/tests/nativealloc_tests.ax — ADR-0169: native code does not allocate for control flow.
+// Pins the behaviours the allocation-free lowerings touch, on whichever tier runs the unit (the
+// suite diffs the native run against the interpreter run, ADR-0152), plus the deaths as children
+// on both tiers (the partial_ops_tests pattern):
+//   * an if/match STATEMENT assigning several vars (the φ carrier, now stack slots natively):
+//     every combination of assigned/unassigned branches, nested, inside loops, with break/continue;
+//   * a loop with break carrying several vars (the loop-protocol slots + the whole-carrier exit);
+//   * `ord(s[i])`, `ord(char_at(s, i))`, `s[i] == "x"` (either side, `!=` too) — the fused byte
+//     reads — including non-Str receivers and char_at's total "" contract;
+//   * s[i] out of range under the fusions: the SAME named, positioned death and exit code as s[i];
+//   * string literals as constant cells: equality, identity-insensitivity, and that building on a
+//     literal through std::sb copies (the literal never changes);
+//   * interned one-byte strings (char_at / chr / substr) and nullary constructors as constants.
+//   scripts/ax test compiler/selfhost/tests/nativealloc_tests.ax
+
+use tests::prelude::{chk, chk_i, chk_s, chk_has, str_has}
+use std::sb::{sb_new, sb_push, sb_push_char, sb_build}
+
+// ─── φ: if/match statements assigning several vars ────────────────────────────────────────────
+fn phi_combo(c1: Bool, c2: Bool) -> i64 {
+    var a := 1
+    var b := 10
+    var c := 100
+    if c1 {
+        a := a + 1
+        b := b + 1
+    } else if c2 {
+        b := b + 2
+        c := c + 2
+    } else {
+        a := a + 3
+        c := c + 3
+    }
+    a * 10000 + b * 100 + c - 100
+}
+fn test_phi_every_branch_combination() -> i64 {
+    chk_i("then arm assigns a, b", phi_combo(true, false), 21100)
+    + chk_i("then arm wins over else-if", phi_combo(true, true), 21100)
+    + chk_i("else-if arm assigns b, c", phi_combo(false, true), 11202)
+    + chk_i("else arm assigns a, c", phi_combo(false, false), 41003)
+}
+// one arm assigns, the other does not (the identity arm reads the unchanged bindings)
+fn phi_one_sided(c: Bool) -> i64 {
+    var x := 5
+    var y := 7
+    if c { x := x * 2  y := y * 3 } else { 0 }
+    x * 100 + y
+}
+fn test_phi_one_sided() -> i64 {
+    chk_i("assigning arm taken", phi_one_sided(true), 1021)
+    + chk_i("assigning arm skipped", phi_one_sided(false), 507)
+}
+fn phi_nested(p: i64) -> i64 {
+    var a := 0
+    var b := 0
+    if p > 0 {
+        if p > 10 { a := 1  b := 2 } else { a := 3 }
+        b := b + 100
+    } else {
+        match p {
+            0 => { a := 7  b := 8 },
+            _ => { b := 9 },
+        }
+    }
+    a * 1000 + b
+}
+fn test_phi_nested_and_match() -> i64 {
+    chk_i("outer then, inner then", phi_nested(11), 1102)
+    + chk_i("outer then, inner else", phi_nested(5), 3100)
+    + chk_i("outer else, match arm 0", phi_nested(0), 7008)
+    + chk_i("outer else, match wildcard", phi_nested(0 - 4), 9)
+}
+// the value of the statement is used (a live carrier slot 0) while it also assigns
+fn phi_live_value(c: Bool) -> i64 {
+    var n := 1
+    var m := 2
+    let v = if c { n := 10  m := 20  n + m } else { n := 30  m := 40  n - m }
+    v * 1000 + n + m
+}
+fn test_phi_live_statement_value() -> i64 {
+    chk_i("live value, then", phi_live_value(true), 30030)
+    + chk_i("live value, else", phi_live_value(false), 0 - 10000 + 70)
+}
+// inside a loop, with continue and break, several vars per arm
+fn phi_loop(n: i64) -> i64 {
+    var i := 0
+    var evens := 0
+    var odds := 0
+    var big := 0
+    while i < n {
+        i := i + 1
+        if i % 2 == 0 {
+            evens := evens + i
+            big := big + 1
+        } else {
+            odds := odds + i
+            if i > 15 { break } else { 0 }
+            if i % 5 == 0 { continue } else { 0 }
+            big := big + 10
+        }
+    }
+    evens * 1000000 + odds * 1000 + big
+}
+fn test_phi_in_loops_with_break_continue() -> i64 {
+    // i = 1..17: evens 2..16 sum 72 (8 of them, big += 8); odds 1..17 sum 81; break at 17;
+    // odd i <= 15 that are not multiples of 5: 1,3,7,9,11,13 -> big += 60
+    chk_i("loop with phi, break, continue", phi_loop(100), 72081068)
+    + chk_i("loop ending by its condition", phi_loop(4), 6004022)
+}
+// several vars carried out of a loop that breaks (the whole-carrier exit)
+fn find_pair(xs: Dyn, want: i64) -> i64 {
+    var i := 0
+    var j := 0
+    var found := false
+    while i < len(xs) {
+        j := i + 1
+        if get(xs, i) + get(xs, j % len(xs)) == want {
+            found := true
+            break
+        }
+        i := i + 1
+    }
+    if found { i * 100 + j } else { 0 - 1 }
+}
+fn test_break_carries_several_vars() -> i64 {
+    chk_i("break exit carries i, j, found", find_pair([1, 2, 3, 4, 5], 7), 203)
+    + chk_i("normal exit carries them too", find_pair([1, 2, 3], 100), 0 - 1)
+}
+fn nested_loops(n: i64) -> i64 {
+    var total := 0
+    var rows := 0
+    var r := 0
+    while r < n {
+        var c := 0
+        var acc := 0
+        while c < n {
+            if c == r { c := c + 1  continue } else { 0 }
+            if c > r + 3 { break } else { 0 }
+            acc := acc + c
+            c := c + 1
+        }
+        total := total + acc
+        rows := rows + 1
+        r := r + 1
+    }
+    total * 100 + rows
+}
+fn test_nested_loops_with_phi() -> i64 { chk_i("nested loops", nested_loops(6), 6106) }
+
+// ─── fused byte reads ─────────────────────────────────────────────────────────────────────────
+fn dyn_v(x: Dyn) -> Dyn { x }
+fn test_ord_of_index_and_char_at() -> i64 {
+    let s = "aZ:9\n"
+    chk_i("ord(s[0])", ord(s[0]), 97)
+    + chk_i("ord(s[4]) is the newline", ord(s[4]), 10)
+    + chk_i("ord(char_at(s, 2))", ord(char_at(s, 2)), 58)
+    + chk_i("ord(char_at(s, 99)) is ord(\"\") = 0", ord(char_at(s, 99)), 0)
+    + chk_i("ord(char_at(s, -1)) is 0", ord(char_at(s, 0 - 1)), 0)
+    + chk_i("a high byte reads unsigned", ord(chr(200)[0]), 200)
+    + chk_i("ord of a list element that is a Str", ord(dyn_v(["xy", "q"])[1]), 113)
+}
+fn test_one_byte_literal_compare() -> i64 {
+    let s = "a;b"
+    chk("s[1] == \";\"", s[1] == ";")
+    + chk("\";\" == s[1] (literal on the left)", ";" == s[1])
+    + chk("s[0] != \";\"", s[0] != ";")
+    + chk("not (s[1] != \";\")", !(s[1] != ";"))
+    + chk("char_at(s, 2) == \"b\"", char_at(s, 2) == "b")
+    + chk("char_at past the end is \"\", never equal to a byte", !(char_at(s, 3) == "b"))
+    + chk("char_at past the end != a byte", char_at(s, 3) != "b")
+    + chk("a list receiver compares the element", dyn_v(["a", "bc"])[0] == "a")
+    + chk("a list element longer than one byte is not equal", !(dyn_v(["a", "bc"])[1] == "b"))
+}
+// a classifier loop in the bench's own idiom
+fn count_classes(s: Str) -> i64 {
+    var lines := 0
+    var digits := 0
+    var colons := 0
+    var i := 0
+    while i < len(s) {
+        let b = ord(s[i])
+        if b == 10 { lines := lines + 1 }
+        else if b >= 48 && b <= 57 { digits := digits + 1 }
+        else if s[i] == ":" { colons := colons + 1 }
+        i := i + 1
+    }
+    lines * 10000 + digits * 100 + colons
+}
+fn test_classifier_loop() -> i64 { chk_i("lines/digits/colons", count_classes("a:1\nb:22\n:3"), 20403) }
+
+// ─── literals, interned one-byte strings, nullary constructors ─────────────────────────────────
+fn lit() -> Str { "hello" }
+fn test_literal_equality_and_identity() -> i64 {
+    let a = lit()
+    let b = lit()
+    chk("two evaluations of one literal are equal", a == b)
+    + chk("equal to the same text from another site", a == "hello")
+    + chk("concat makes a new, equal value", concat("hel", "lo") == a)
+    + chk("unequal text stays unequal", a != "hellO")
+    + chk_i("the empty literal has length 0", len(""), 0)
+    + chk("the empty literal equals a computed empty string", "" == substr("abc", 1, 0))
+}
+fn test_building_on_a_literal_copies() -> i64 {
+    let b = sb_new(4)
+    let p = sb_push(b, lit())
+    let q = sb_push_char(b, 33)
+    let built = sb_build(b)
+    chk_s("the builder holds the copy plus the new byte", built, "hello!")
+    + chk_s("the literal is unchanged", lit(), "hello")
+    + chk_i("and has its own length", len(lit()), 5)
+}
+fn test_interned_one_byte_strings() -> i64 {
+    let s = "xyx"
+    chk("s[0] == s[2]", s[0] == s[2])
+    + chk_s("char_at gives the byte as a Str", char_at(s, 1), "y")
+    + chk_s("chr gives the byte as a Str", chr(65), "A")
+    + chk_s("chr takes the low byte", chr(256 + 66), "B")
+    + chk_s("a one-byte substr", substr(s, 1, 1), "y")
+    + chk_s("an empty substr", substr(s, 1, 0), "")
+    + chk_s("concat of one-byte strings", concat(s[0], char_at(s, 1)), "xy")
+    + chk_i("len of a one-byte string", len(s[1]), 1)
+}
+enum Opt { Nothing, Just(i64) }
+fn opt_val(o: Opt) -> i64 { match o { Nothing => 0 - 1, Just(v) => v } }
+fn test_nullary_constructors() -> i64 {
+    let a = Nothing
+    let b = Nothing
+    let xs = [Nothing, Just(3), Nothing]
+    chk("two nullary values are equal", a == b)
+    + chk("a nullary value is not a payload value", a != Just(0))
+    + chk_i("match on a nullary value", opt_val(a), 0 - 1)
+    + chk_i("match on a payload value", opt_val(get(xs, 1)), 3)
+    + chk_s("a nullary value prints its name", to_str(get(xs, 2)), "Nothing")
+}
+
+// ─── the deaths, as children on both tiers (s[i] out of range under the fusions) ───────────────
+fn na_root() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "compiler/selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf { substr(r, 0, len(r) - len(suf)) } else { "" }
+}
+fn na_axc() -> Str { "${na_root()}compiler/target/native/axc" }
+fn na_env() -> Str { "AX_GC=0 AX_RT_SRC=${na_root()}compiler/selfhost/rt.ax AX_GC_SRC=${na_root()}compiler/selfhost/gc.ax" }
+fn na_tmp() -> Str { let t = getenv("TMPDIR")  if len(t) > 0 { t } else { "/tmp" } }
+// `main` binds s = "abc", then prints `e` on LINE 4.
+fn na_file(name: Str, e: Str) -> Str {
+    let f = "${na_tmp()}/ax_na_${name}.ax"
+    let w = write_file(f, "fn main() -> i64 {\n    let s = \"abc\"\n    let k = len(s) + 2\n    print(${e})\n    0\n}\n")
+    f
+}
+fn na_interp(name: Str, e: Str) -> Str {
+    let f = na_file(name, e)
+    let rc = system("${na_axc()} interp-run ${f} > ${f}.int 2>/dev/null")
+    "${int_to_str(rc)}|${read_file(concat(f, ".int"))}"
+}
+fn na_native(name: Str, e: Str) -> Str {
+    let f = na_file(name, e)
+    let stem = "${na_tmp()}/ax_na_${name}"
+    let b = system("${na_env()} ${na_axc()} build ${f} > /dev/null 2>&1")
+    let rc = if b == 0 { system("${stem} > ${f}.nat 2>/dev/null") } else { 255 }
+    let out = if rc == 255 { "(build failed)" } else { read_file(concat(f, ".nat")) }
+    "${int_to_str(rc)}|${out}"
+}
+fn na_dies(name: Str, e: Str, head: Str, col: i64) -> i64 {
+    let i = na_interp(name, e)
+    let n = na_native(name, e)
+    chk("${name}: the interp tier exits 1", substr(i, 0, 2) == "1|")
+    + chk("${name}: the native tier exits 1", substr(n, 0, 2) == "1|")
+    + chk_has("${name}: named (interp)", i, head)
+    + chk_has("${name}: positioned (interp)", i, "ax_na_${name}.ax:4:${int_to_str(col)}")
+    + chk_s("${name}: native == interp, byte for byte", n, i)
+}
+fn oob(k: Str) -> Str { "error: index ${k} out of bounds for a Str of length 3 - get_or(s, i, default) is the total form (ADR-0154 F2)" }
+fn test_plain_index_oob_dies() -> i64 { na_dies("plain", "s[k]", oob("5"), 12) }
+fn test_ord_index_oob_dies() -> i64 { na_dies("ordidx", "ord(s[k])", oob("5"), 16) }
+fn test_index_eq_oob_dies() -> i64 {
+    na_dies("idxeq", "s[k] == \"x\"", oob("5"), 12)
+    + na_dies("idxne", "\"x\" != s[k - 7]", oob("-2"), 19)
+}
+fn test_fused_reads_agree_across_tiers() -> i64 {
+    let e = "ord(s[1]) + ord(char_at(s, 7)) + (if s[2] == \"c\" { 1000 } else { 0 }) + (if char_at(s, 9) != \"a\" { 100000 } else { 0 })"
+    let i = na_interp("agree", e)
+    let n = na_native("agree", e)
+    chk_s("interp: 98 + 0 + 1000 + 100000", i, "0|101098\n")
+    + chk_s("native == interp", n, i)
+}

@@ -659,6 +659,28 @@ and is not a `pure fn` over integers, and a call under a `with` handler. Read th
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
 
+## Changed on 2026-12-13 (native code stops allocating for control flow)
+
+Native programs allocate much less (ADR-0169); no output, error message, position or exit code
+changed, and the interpreter is unchanged.
+
+- An `if` or `match` statement that assigns `var`s, and a loop that carries several `var`s out
+  (or uses `break`/`continue`), no longer builds a heap list per branch, per iteration or per
+  loop exit: the values travel through stack slots.
+- `s[i]`, `char_at(s, i)`, `chr(n)` and a one-byte `substr` return shared, preallocated
+  one-byte strings, and `ord(s[i])`, `ord(char_at(s, i))` and `s[i] == "x"` (a one-byte
+  literal, either side, `!=` too) read the byte without building a string. `s[i]` out of range
+  still dies with the same message and position.
+- A string literal and a constructor without fields (`Nil`, `None`) are constants: evaluating
+  one allocates nothing. They live in read-only memory, so writing into a literal's bytes
+  through the raw memory intrinsics (`store8`, `store64`) now crashes instead of changing that
+  literal for every later use; `std::sb` and `std::wire` never did this.
+- The smallest runtime functions (`len`, `get`, `push`, `ord`, field reads, closure entry) are
+  inlined into the program.
+
+Item 4's advice still stands for programs that allocate data, but scanning loops no longer
+need the collector: the ledger application now runs in about 90 MB without it (was 2.4 GB).
+
 ## Changed on 2026-12-13 (receipt, profile, purity)
 
 - **Every `ax verify` report ends with a `receipt` line** (when it judged anything): proved with

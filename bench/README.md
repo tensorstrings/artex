@@ -123,36 +123,82 @@ so whenever you quote a cross-size ratio.
 
 ## Latest results
 
-Full tables: `results/2026-12-13-a0ef940.md` (raw rows: `.tsv` next to it). These numbers
-describe commit `a0ef940` only, on a shared machine (load average 5.5-7.9 during the run; 32
-threads, so single-threaded runs were not starved, but treat differences under ~10% as noise).
-`/usr/bin/time` resolves 10 ms, so sub-0.05 s cells are coarse. `results/ledger.tsv` is the
-older tracer-bullet ledger (binary_trees at depth 17), kept as history.
+Full tables: `results/2026-12-13-ed9cd34-adr0169.md` (raw rows: `.tsv` next to it): commit
+`ed9cd34` plus the ADR-0169 changes (native code does not allocate for control flow), run on a
+shared machine (load average 3.5-4.4; 32 threads, so single-threaded runs were not starved, but
+treat differences under ~10% as noise). `/usr/bin/time` resolves 10 ms, so sub-0.05 s cells are
+coarse. The previous full run, before ADR-0169, is `results/2026-12-13-a0ef940.md`;
+`results/ledger.tsv` is the older tracer-bullet ledger (binary_trees at depth 17), kept as
+history.
 
-Ratios are of ns per unit of work; above 1x means Artex native typed is slower.
+Ratios are of ns per unit of work; above 1x means Artex native typed is slower. The last
+column is the same ratio against C before ADR-0169 (`a0ef940`).
 
-| workload | Artex typed ns/unit | vs C -O2 | vs Rust -O | vs node | vs Python | Dyn / typed | GC on: time | peak RSS GC off → on |
-|---|---|---|---|---|---|---|---|---|
-| ledger | 46,857 | 82x | 55x | 8.6x | **3.6x** | (no Dyn variant possible) | 5.7x | 2,428 → 335 MB |
-| intloop | 2.3 | 4.6x | 4.6x | 1.4x | 0.024x | 1.0x | 1.0x | 8 → 8 MB |
-| fib | 0.95 | 2.0x | 1.7x | 0.4x | 0.048x | 0.9x | 0.9x | 8 → 8 MB |
-| floatloop | 0.90 | 1.0x | 1.0x | 0.6x | 0.022x | 2.6x | 1.0x | 8 → 8 MB |
-| strscan | CAP; with GC 235 | 344x | 344x | 61x | 9.1x | — | (gc0 exceeds 6 GB) | — |
-| strbuild | 60 | 2.4x | 4.0x | 0.4x | 0.6x | 0.9x | 1.9x | 687 → 487 MB |
-| list_sum | 6.0 | 1.7x | 1.7x | 0.3x | 0.1x | 1.0x | 1.2x | 154 → 155 MB |
-| dict_str | 705 | 1.4x | 1.3x | 0.7x | 1.3x | 1.0x | 2.5x | 765 → 874 MB |
-| binary_trees | 256 | 17x | 6.6x | 11x | 3.8x | 1.0x | 3.9x (region: 0.64x) | 2,369 → 178 MB (region 58 MB) |
-| enum_interp | 1,760 | 59x | 59x | 20x | 0.9x | 1.0x | 2.1x | 5,250 → 26 MB |
-| closures | 20 | 40x | 40x | 4.4x | 0.3x | 1.0x | 0.8x | 1,165 → 8 MB |
-| effect_resume | 4.6 | 6.6x | 6.6x | 2.9x | 0.14x | 1.0x | 1.0x | 8 → 8 MB |
-| effect_abort | 2.0 | (C/Rust fold it away) | — | 0.0016x | 0.02x | 1.0x | 1.0x | 8 → 8 MB |
+| workload | Artex typed ns/unit | vs C -O2 | vs Rust -O | vs node | vs Python | Dyn / typed | GC on: time | peak RSS GC off → on | vs C before |
+|---|---|---|---|---|---|---|---|---|---|
+| ledger | 3,143 | 5.5x | 3.7x | 0.6x | **0.3x** | (no Dyn variant possible) | 2.8x | 89 → 129 MB | 82x |
+| intloop | 0.90 | 1.8x | 1.8x | 0.6x | 0.009x | 2.2x | 1.0x | 8 → 8 MB | 4.6x |
+| fib | 0.95 | 2.0x | 1.7x | 0.4x | 0.05x | 1.0x | 0.9x | 8 → 8 MB | 2.0x |
+| floatloop | 0.90 | 1.0x | 1.1x | 0.6x | 0.02x | 1.0x | 0.9x | 8 → 8 MB | 1.0x |
+| strscan | 1.60 | 2.3x | 2.3x | 0.4x | 0.06x | 0.9x | 0.9x | 8 → 8 MB | 344x (GC on; off: over the 6 GB cap) |
+| strbuild | 21 | 0.9x | 1.4x | 0.2x | 0.2x | 1.0x | 1.0x | 77 → 77 MB | 2.4x |
+| list_sum | 5.0 | 1.4x | 1.2x | 0.3x | 0.1x | 1.0x | 1.1x | 154 → 155 MB | 1.7x |
+| dict_str | 500 | 1.2x | 1.2x | 0.8x | 1.3x | 1.0x | 2.1x | 521 → 829 MB | 1.4x |
+| binary_trees | 34 | 2.0x | 0.9x | 1.6x | 0.5x | 1.2x | 3.1x (region: 0.6x) | 395 → 35 MB (region 10 MB) | 17x |
+| enum_interp | 30 | 1.2x | 1.0x | 0.3x | 0.015x | 0.8x | 0.8x | 8 → 8 MB | 59x |
+| closures | 10 | 20x | 20x | 2.3x | 0.1x | 1.1x | 0.6x | 1,165 → 8 MB | 40x |
+| effect_resume | 3.4 | 4.9x | 4.9x | 2.1x | 0.1x | 1.2x | 1.2x | 8 → 8 MB | 6.6x |
+| effect_abort | 1.0 | (C/Rust fold it away) | — | 0.0008x | 0.01x | 1.0x | 1.0x | 8 → 8 MB | — |
 
-The interpreter (`ax-interp-gc`) is 100-44,000x slower than native typed Artex and 90-13,000x
-slower than CPython per unit of work (about 30 µs and, without `AX_GC`, ~30 KB of allocation
-per loop iteration). The JIT (`AX_JIT=1`) helped only `intloop` and `fib` (to native speed);
-on every other workload it compiled nothing or changed nothing.
+The interpreter (`ax-interp-gc`) is 36-12,000x slower than native typed Artex per unit of work
+(it got about 3-7x faster in this run than in `a0ef940`, because the compiler binary that runs
+it no longer allocates for literals and one-byte strings). `ax-interp` (no `AX_GC`) answers
+wrong on this commit, with or without ADR-0169 (checked against the unchanged `ed9cd34`
+binary); read `ax-interp-gc`.
 
-### Where the time goes (native, `a0ef940`)
+### Where the time goes (native, after ADR-0169)
+
+The diagnosis below (made on `a0ef940`) ranked seven causes. ADR-0169 removed the first three
+and the sixth in the compiler and runtime, and the ledger went from 1.64 s / 2.4 GB to
+0.11 s / 89 MB (the hand-edited experiment had reached 0.28 s / 308 MB):
+
+1. *Fixed.* An `if`/`match` statement that assigns `var`s merges them through stack slots; a
+   loop's state leaves it through a per-helper return area, and a `break`/`continue` loop with
+   several state variables no longer builds a carrier per iteration.
+2. *Fixed.* One-byte strings are 256 preallocated constants; `ord(s[i])`, `ord(char_at(s, i))`
+   and `s[i] == "x"` read the byte in place, with `s[i]`'s bounds death unchanged.
+3. *Fixed.* String literals and fieldless constructors are constants. Variant names are still
+   compared as bytes (no integer tags; the match test already allocated nothing).
+4. Not changed: nothing is freed without `AX_GC=1`, and the collector costs 2-3x on
+   allocation-heavy work (ledger 2.8x, binary_trees 3.1x, dict_str 2.1x); `region` is the cheap
+   path (binary_trees 0.6x).
+5. Not changed: tagged integers. intloop is 1.8x C and fib 2.0x (the overflow checks alone are
+   1.6-1.8x in `rust-debug`); ADR-0169 records the design for untagged typed locals.
+6. *Fixed.* 25 small runtime functions are emitted into the program as `available_externally`
+   copies from `rt.ax` (one source), so LLVM inlines `len`, `get`, `push`, `ord`, field reads,
+   `==` on fixnums and closure entry. Cost: about +0.05 s per small build, +0.2 s for the ledger.
+7. Partly: `==` on two `Str`s still enters `ax_eq`, now through an inlined fixnum fast path.
+
+What remains between Artex and C, per slow workload:
+
+- **ledger (5.5x)**: the rest is spread out: dict hashing byte by byte (`ax_hash_go`, 3.8M
+  calls), ADR-0159 nominal casts at typed boundaries (0.5M `ax_cast_nom`, 2.9M name-byte
+  compares), string compares through `ax_eqd`, `substr`/slices that copy, and one heap cell per
+  struct. It is now about 3x faster than CPython and 1.7x faster than node.
+- **closures (20x)**: every stage builds a 1000-element list through `push` (amortised
+  `realloc`, never freed without the collector: 1.2 GB) and every element costs an indirect
+  call through a closure cell plus an arity check; C inlines and vectorises the whole loop.
+- **effect_resume (4.9x)**: the handler call per perform is not inlined.
+- **binary_trees (2.0x)**: one 48-byte cell from `malloc` per node (C: 16 bytes), plus the
+  tagged recursion.
+- **intloop, fib, strscan (1.8-2.3x)**: tagging and overflow checks (item 5).
+
+Typing still buys little (Dyn / typed is about 1.0x except intloop, where the typed build is
+2.2x faster because its loop state is proven integer), because what remains sits in the
+runtime and the value model.
+
+### Where the time went (native, `a0ef940`, before ADR-0169)
+
 
 `perf` is not usable on this machine (`perf_event_paranoid=4`) and valgrind is absent, so the
 evidence comes from gdb stack sampling (`timeout -s INT` at spread offsets), call counts from a

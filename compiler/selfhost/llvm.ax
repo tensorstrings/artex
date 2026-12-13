@@ -668,11 +668,51 @@ fn ll_cmp(a: AE, b: AE, pred: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 // (ints by value, strings by contents) or — for an ordered comparison with float evidence
 // (artex-x1ds) — "ax_ord_lt"/"ax_ord_le"/"ax_ord_gt"/"ax_ord_ge" (IEEE fcmp for floats, raw icmp otherwise).
 fn ll_eq(a: AE, b: AE, rt: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    if (rt == "ax_eq" || rt == "ax_ne") && ll_byte_src(a, ctr) > 0 && ll_lit1(b) { ll_eq1(a, b, rt, buf, ctr, scope) }
+    else if (rt == "ax_eq" || rt == "ax_ne") && ll_byte_src(b, ctr) > 0 && ll_lit1(a) { ll_eq1(b, a, rt, buf, ctr, scope) }
+    else { ll_eq_call(a, b, rt, buf, ctr, scope) }
+}
+fn ll_eq_call(a: AE, b: AE, rt: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let la = emit_ll(a, buf, ctr, scope)
     let lb = emit_ll(b, buf, ctr, scope)
     let t = lltmp(ctr)
     push(buf, "${t} = call i64 @${rt}(i64 ${la}, i64 ${lb})")
     t
+}
+
+// ─── byte reads without a one-byte Str (ADR-0169) ───────────────────────────────────────────────
+// `ord(s[i])`, `ord(char_at(s, i))` and `s[i] == "x"` / `char_at(s, i) == "x"` (a ONE-byte literal,
+// either side, `!=` too) lower to fused rt.ax readers that load the byte in place: no Str is built.
+// The s[i] forms keep s[i]'s exact bounds death (message, ADR-0148 position, exit code) and fall
+// back to the unfused computation for a non-Str receiver; char_at keeps its total "" contract.
+// Gated like every builtin lowering: a unit that defines its own ord/index_at/char_at keeps calls.
+// 1 = `index_at(c, k)`, 2 = `char_at(h, i)`, 0 = neither.
+fn ll_byte_src(e: AE, ctr: Dyn) -> i64 {
+    match e {
+        ACall(f, args, sp) =>
+        if len(args) == 2 && f == "index_at" && !has(get(ctr, "$ft"), f) { 1 }
+        else if len(args) == 2 && f == "char_at" && !has(get(ctr, "$ft"), f) { 2 }
+        else { 0 },
+        _ => 0,
+    }
+}
+fn ll_lit1(e: AE) -> Bool { match e { AStr(s, sp) => len(s) == 1, _ => false } }
+fn ll_byte_args(e: AE) -> Dyn { match e { ACall(f, args, sp) => args, _ => list() } }
+fn ll_byte_sp(e: AE) -> i64 { match e { ACall(f, args, sp) => sp, _ => 0 - 1 } }
+fn ll_ord_fused(src: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let argstr = ll_args(ll_byte_args(src), 0, buf, ctr, scope, "")
+    let t = lltmp(ctr)
+    if ll_byte_src(src, ctr) == 1 { push(buf, "${t} = call i64 @ax_ord_index_p(${argstr}, ${ll_pf_pos(ll_byte_sp(src), ctr)})") }
+    else { push(buf, "${t} = call i64 @ax_ord_char_at(${argstr})") }
+    t
+}
+fn ll_eq1(src: AE, lit: AE, rt: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let argstr = ll_args(ll_byte_args(src), 0, buf, ctr, scope, "")
+    let lv = emit_ll(lit, buf, ctr, scope)
+    let t = lltmp(ctr)
+    if ll_byte_src(src, ctr) == 1 { push(buf, "${t} = call i64 @ax_index_eq1_p(${argstr}, i64 ${lv}, ${ll_pf_pos(ll_byte_sp(src), ctr)})") }
+    else { push(buf, "${t} = call i64 @ax_char_eq1(${argstr}, i64 ${lv})") }
+    if rt == "ax_ne" { let r = lltmp(ctr)  push(buf, "${r} = xor i64 ${t}, 2")  r } else { t }
 }
 
 // if: branch on `cond != 0`, each arm stores its value into a result alloca, then load.
@@ -1118,10 +1158,26 @@ fn lpi_marks(name: Str, params: Dyn, ctr: Dyn) -> i64 {
     let st = lpi_st(ctr)
     if has(st, "A") && has(get(st, "A"), name) { let e = lpi_env_fl(params, get(get(st, "A"), name), 0, dict())  lpi_marks_go(params, 0, e, fs_env(ctr)) } else { 0 }
 }
+// ADR-0169: an effect-threaded clone of a helper (`<helper>$ab$<k>`: the same params + a trailing
+// `$ab` cell; `<helper>$osh$<k>`: the same record) is entered from exactly the helper's own call
+// sites and self-call, so the helper's proven-int params carry over (the clone used to get none,
+// and every header compare and counter step of a loop inside a `try` went through the guarded
+// dispatchers). Any other name maps to itself.
+fn lpi_base(name: Str) -> Str { lpi_base_go(name, len(name) - 1) }
+fn lpi_base_go(name: Str, i: i64) -> Str {
+    if i < 6 { name }
+    else if char_at(name, i) == "$" {
+        if i >= 3 && substr(name, i - 3, 4) == "$ab$" { substr(name, 0, i - 3) }
+        else if i >= 4 && substr(name, i - 4, 5) == "$osh$" { substr(name, 0, i - 4) }
+        else { name }
+    }
+    else if ord(char_at(name, i)) >= 48 && ord(char_at(name, i)) <= 57 { lpi_base_go(name, i - 1) }
+    else { name }
+}
 fn lpi_marks_go(params: Dyn, i: i64, e: Dyn, fsh: Dyn) -> i64 {
     if i < len(params) {
         let x = get(params, i)
-        let u = if get(e, x) == 6 && has(fsh, x) == false { insert(fsh, x, 6)  0 } else { 0 }
+        let u = if has(e, x) && get(e, x) == 6 && has(fsh, x) == false { insert(fsh, x, 6)  0 } else { 0 }
         lpi_marks_go(params, i + 1, e, fsh)
     } else { 0 }
 }
@@ -1904,6 +1960,10 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         push(buf, "${t1} = call i64 @ax_region_set(i64 ${t0})")
         t1
     }
+    else if substr(f, 0, 6) == "@vcst:" { ll_vc_store(f, args, buf, ctr, scope) }   // ADR-0169 φ slots
+    else if substr(f, 0, 7) == "@lpscl:" { ll_lpsc_mat(f, buf, ctr) }               // ADR-0169 loop exit
+    else if substr(f, 0, 7) == "@lvrst:" || substr(f, 0, 7) == "@lvrlr:" || substr(f, 0, 6) == "@lvrv:" { lvr_store(f, args, buf, ctr, scope) }
+    else if f == "ord" && len(args) == 1 && !has(get(ctr, "$ft"), f) && ll_byte_src(get(args, 0), ctr) > 0 { ll_ord_fused(get(args, 0), buf, ctr, scope) }
     else if f == "@rgncext" {
         let sv = emit_ll(get(args, 0), buf, ctr, scope)
         let t = lltmp(ctr)
@@ -2217,15 +2277,27 @@ fn ll_str(s: Str, buf: Dyn, ctr: Dyn) -> Str {
     let g = concat("@.str", int_to_str(len(get(ctr, "g"))))   // module-unique: globals-buffer length
     let n = int_to_str(len(s))
     push(get(ctr, "g"), "${g} = private constant [${n} x i8] c\"${esc(s, 0, "")}\"")
-    let p = lltmp(ctr)
-    push(buf, "${p} = getelementptr [${n} x i8], [${n} x i8]* ${g}, i64 0, i64 0")
-    // ax_str_new is now Artex (rt.ax, artex-lse9) with the i64 value-model ABI, so pass the literal's
-    // address as a raw i64 rather than i8*.
-    let pi = lltmp(ctr)
-    push(buf, "${pi} = ptrtoint i8* ${p} to i64")
+    // ADR-0169: a literal is a CONSTANT Str cell, not a fresh copy per evaluation. Strings are
+    // immutable values (no builtin writes a Str's bytes; std::sb/wire write only through their own
+    // mem_alloc'd cells), so sharing is unobservable to ==, print, hashing, concat or the collector
+    // (an unregistered cell is skipped by the mark walk, never freed). The cell is READ-ONLY memory:
+    // a raw store64/store8 through a literal (the out-of-contract seam, ADR-0050) faults instead of
+    // silently changing the literal for every later evaluation. Layout { pad@-8, tag@0 = T_STR,
+    // len@8, bytes@16 }: the leading zero word keeps a header probe at p[-8] inside the global.
+    let c = concat(g, "c")
+    push(get(ctr, "g"), "${c} = private unnamed_addr constant [4 x i64] [i64 0, i64 1, i64 ${n}, i64 ptrtoint ([${n} x i8]* ${g} to i64)], align 16")
     let t = lltmp(ctr)
-    push(buf, "${t} = call i64 @ax_str_new(i64 ${pi}, i64 ${n})")
+    push(buf, "${t} = ptrtoint i64* getelementptr inbounds ([4 x i64], [4 x i64]* ${c}, i64 0, i64 1) to i64")
     t
+}
+// the literal cell of `s` as a CONSTANT EXPRESSION (for a constant initializer — the nullary ctor).
+fn ll_str_k(s: Str, ctr: Dyn) -> Str {
+    let g = concat("@.str", int_to_str(len(get(ctr, "g"))))
+    let n = int_to_str(len(s))
+    push(get(ctr, "g"), "${g} = private constant [${n} x i8] c\"${esc(s, 0, "")}\"")
+    let c = concat(g, "c")
+    push(get(ctr, "g"), "${c} = private unnamed_addr constant [4 x i64] [i64 0, i64 1, i64 ${n}, i64 ptrtoint ([${n} x i8]* ${g} to i64)], align 16")
+    "ptrtoint (i64* getelementptr inbounds ([4 x i64], [4 x i64]* ${c}, i64 0, i64 1) to i64)"
 }
 
 // --- artex-msvc.59: the PROGRAM-LEVEL death (panic/assert) --------------------------------------
@@ -2324,7 +2396,13 @@ fn ll_let(x: Str, v0: AE, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
                 let n = ll_lpsc_n(body, x)
                 if n > 1 { ll_let_lpsc(x, b, m, body, n, buf, ctr, scope) } else { ll_seq_let(x, v, body, buf, ctr, scope) }
             } else { ll_seq_let(x, v, body, buf, ctr, scope) },
-            _ => ll_seq_let(x, v, body, buf, ctr, scope),
+            _ => {
+                let vn = if substr(x, 0, 5) == "$phi$" { ll_vc_fit(x, v, body) } else { 0 }
+                let lm = if substr(x, 0, 4) == "$lv$" { lvr_join_m(v, ctr) } else { 0 }
+                if vn > 0 { ll_let_vc(x, v, body, vn, buf, ctr, scope) }
+                else if lm > 0 { ll_let_lvr(x, v, body, lm, buf, ctr, scope) }
+                else { ll_seq_let(x, v, body, buf, ctr, scope) }
+            },
         }
     }
 }
@@ -2439,6 +2517,23 @@ fn ll_ctor_rest(cell: Str, args: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn) ->
     } else { 0 }
 }
 fn ll_ctor(tag: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    if len(args) == 0 && ll_chk_on(ctr) { ll_ctor0(tag, buf, ctr) } else { ll_ctor_n(tag, args, buf, ctr, scope) }
+}
+// ADR-0169: a NULLARY constructor (`Nil`, `None`, a fieldless variant) is a CONSTANT cell — the
+// exact ax_ctor layout (tag@0 = T_ENUM, name@8 = the constant name Str, arity@16 = 0, the three
+// T(0) padding slots) behind a zero pad word, in read-only memory. Enum cells are never written
+// after birth (ax_ctor_set fills only a newborn's 4th+ fields), so sharing is unobservable to
+// match, ==, print, hashing and region promotion (which copies); the collector skips it. Program
+// modules only (ll_chk_on): lib units keep the call.
+fn ll_ctor0(tag: Str, buf: Dyn, ctr: Dyn) -> Str {
+    let nm = ll_str_k(tag, ctr)
+    let g = "@.ctor${int_to_str(len(get(ctr, "g")))}"
+    push(get(ctr, "g"), "${g} = private unnamed_addr constant [7 x i64] [i64 0, i64 4, i64 ${nm}, i64 0, i64 1, i64 1, i64 1], align 16")
+    let t = lltmp(ctr)
+    push(buf, "${t} = ptrtoint i64* getelementptr inbounds ([7 x i64], [7 x i64]* ${g}, i64 0, i64 1) to i64")
+    t
+}
+fn ll_ctor_n(tag: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let f0 = if 0 < len(args) { emit_ll(get(args, 0), buf, ctr, scope) } else { "1" }
     let f1 = if 1 < len(args) { emit_ll(get(args, 1), buf, ctr, scope) } else { "1" }
     let f2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
@@ -2964,7 +3059,7 @@ fn ll_lpsc_n(body: AE, x: Str) -> i64 {
             AEq(a, b) => {
                 let kk = ll_lpsc_get(a, x)
                 let one = match b { ANum(v, sp) => v == 1, _ => false }
-                if kk >= 1 && one && ll_lpsc_get(t, x) == 0 {
+                if kk >= 1 && one && (ll_lpsc_get(t, x) == 0 || ll_lpsc_whole(t, x)) {
                     match el {
                         ACall(f2, args2, sp2) => if ll_lpsc_args_ok(args2, 0, x, kk) { kk + 1 } else { 0 },
                         _ => 0,
@@ -2975,6 +3070,42 @@ fn ll_lpsc_n(body: AE, x: Str) -> i64 {
         },
         _ => 0,
     }
+}
+// the m>=2 break exit returns the WHOLE [state.., flag] carrier (`if get(lr,K)==1 { lr } ..`):
+// scalarized too — the slots are materialized into a list only on that exit (ADR-0169), so the
+// iteration path allocates nothing.
+fn ll_lpsc_whole(t: AE, x: Str) -> Bool {
+    match t {
+        AVar(y, sp) => streq(y, x) > 0,
+        // the ADR-0169 return-area exit (lvr_rw) wraps the same whole carrier
+        ACall(f, args, sp) => substr(f, 0, 7) == "@lvrlr:" && len(args) == 1 && ll_lpsc_whole(get(args, 0), x),
+        _ => false,
+    }
+}
+fn ll_lpsc_rwexit(body: AE, x: Str) -> AE {
+    match body {
+        AIf(c, t, el) => match t {
+            AVar(y, sp) => if streq(y, x) > 0 { AIf(c, ACall(concat("@lpscl:", x), list(), 0), el) } else { body },
+            _ => body,                                   // the lvr exit reads the slots itself
+        },
+        _ => body,
+    }
+}
+// `@lpscl:<x>`: the list [slot0..slotK] (the carrier the generic lowering would have built).
+fn ll_lpsc_mat(f: Str, buf: Dyn, ctr: Dyn) -> Str {
+    let slots = get(ctr, concat("@lrsc:", substr(f, 7, len(f) - 7)))
+    let t0 = lltmp(ctr)
+    push(buf, "${t0} = call i64 @ax_list()")
+    ll_lpsc_mat_go(slots, 0, t0, buf, ctr)
+}
+fn ll_lpsc_mat_go(slots: Dyn, i: i64, acc: Str, buf: Dyn, ctr: Dyn) -> Str {
+    if i < len(slots) {
+        let v = lltmp(ctr)
+        push(buf, "${v} = load i64, i64* ${get(slots, i)}")
+        let t = lltmp(ctr)
+        push(buf, "${t} = call i64 @ax_push(i64 ${acc}, i64 ${v})")
+        ll_lpsc_mat_go(slots, i + 1, t, buf, ctr)
+    } else { acc }
 }
 fn ll_lpsc_id(h: AE, binder: Str) -> Bool { match h { AVar(y, sp) => streq(y, binder) > 0, _ => false } }
 // decompose a syntactic carrier `push(push(list(), e0).., ek)` into acc = [e0..ek]; 1 ok / 0 fail.
@@ -3054,7 +3185,7 @@ fn ll_let_lpsc(x: Str, b: AE, meta: Dyn, body: AE, n: i64, buf: Dyn, ctr: Dyn, s
     let lkey = concat("@lrsc:", x)
     let old = if has(ctr, lkey) { get(ctr, lkey) } else { list() }
     insert(ctr, lkey, slots)
-    let r = emit_ll(body, buf, ctr, scope)
+    let r = emit_ll(ll_lpsc_rwexit(body, x), buf, ctr, scope)
     insert(ctr, lkey, old)
     r
 }
@@ -3069,6 +3200,293 @@ fn ll_lpsc_read(args: Dyn, ctr: Dyn) -> Str {
         },
         _ => "",
     }
+}
+
+// ─── φ-carrier scalarization (ADR-0169) ──────────────────────────────────────────────────────
+// The hoist (parse.ax hz_phi) threads the vars an if/match STATEMENT assigns through a carrier:
+// `let $phi$u = <stmt whose every tail is push(push(list(), v0).., vk)>` then the join reads
+// `get($phi$u, i)`. Natively that was a heap list per executed branch (ax_list + k+1 ax_push) and
+// k+1 ax_get at the join. When every TAIL of the statement is such a syntactic carrier of one
+// arity n, and every use of $phi$u in the continuation is a `get($phi$u, ANum i<n)` outside any
+// lambda/try/with body, the carrier becomes n stack slots: each tail stores its components and
+// yields T(0), the join reads load the slots (the existing "@lrsc:" read path). Nothing else in
+// the statement changes, so evaluation order and every death stay as they were. Any other shape
+// keeps the generic (allocating) lowering. The interpreter keeps the list (eval.ax untouched).
+fn ll_vc_arity(e: AE) -> i64 {
+    match e {
+        ACall(f, args, sp) => { let acc = list()  if ll_chain_go(e, acc) == 1 { len(acc) } else { 0 } },
+        AIf(c, t, el) => ll_vc_arity(t),
+        ALet(y, v, b) => ll_vc_arity(b),
+        AMatch(s, arms) => if len(arms) > 0 { match get(arms, 0) { Arm(p, g, b) => ll_vc_arity(b) } } else { 0 },
+        _ => 0,
+    }
+}
+fn ll_vc_tails(e: AE, n: i64) -> Bool {
+    match e {
+        ACall(f, args, sp) => { let acc = list()  ll_chain_go(e, acc) == 1 && len(acc) == n },
+        AIf(c, t, el) => ll_vc_tails(t, n) && ll_vc_tails(el, n),
+        ALet(y, v, b) => !is_lam(ann_unwrap(v)) && ll_vc_tails(b, n),
+        AMatch(s, arms) => ll_vc_tails_arms(arms, 0, n),
+        _ => false,
+    }
+}
+fn ll_vc_tails_arms(arms: Dyn, i: i64, n: i64) -> Bool {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => ll_vc_tails(b, n) && ll_vc_tails_arms(arms, i + 1, n) } } else { true }
+}
+// does `e` use `x` other than as a shallow `get(x, ANum k<n)`? (deep > 0: under a lambda/try/
+// with body, where even a slot read would leave this function's frame.)
+fn ll_vc_bad(e: AE, x: Str, n: i64, deep: i64) -> Bool {
+    match e {
+        ANum(v, sp) => false,
+        AStr(s, sp) => false,
+        AVar(y, sp) => streq(y, x) > 0,
+        AAdd(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        ASub(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AMul(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        ADiv(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AMod(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        ALt(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AGt(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        ALe(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AGe(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AEq(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        ANe(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AAnd(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        AOr(a, b) => ll_vc_bad2(a, b, x, n, deep),
+        ALet(y, v, b) => ll_vc_bad2(v, b, x, n, deep),
+        AIf(c, t, el) => ll_vc_bad(c, x, n, deep) || ll_vc_bad2(t, el, x, n, deep),
+        ACall(f, args, sp) => {
+            let k = ll_lpsc_get(e, x)
+            if k >= 0 { deep > 0 || k >= n } else { streq(f, x) > 0 || ll_vc_badl(args, 0, x, n, deep) }
+        },
+        ACtor(t, args, sp) => ll_vc_badl(args, 0, x, n, deep),
+        AMatch(s, arms) => ll_vc_bad(s, x, n, deep) || ll_vc_bad_arms(arms, 0, x, n, deep),
+        AField(b, f) => ll_vc_bad(b, x, n, deep),
+        AWith(h, b) => ll_vc_bad(b, x, n, 1),
+        ALam(p, pty, b) => ll_vc_bad(b, x, n, 1),
+        ATry(b, m, h) => ll_vc_bad2(b, h, x, n, 1),
+        AWithCap(c, h, b) => ll_vc_bad(b, x, n, 1),
+        APerform(cx, o, ar) => ll_vc_bad(cx, x, n, 1) || ll_vc_badl(ar, 0, x, n, 1),
+    }
+}
+fn ll_vc_bad2(a: AE, b: AE, x: Str, n: i64, deep: i64) -> Bool { ll_vc_bad(a, x, n, deep) || ll_vc_bad(b, x, n, deep) }
+fn ll_vc_badl(xs: Dyn, i: i64, x: Str, n: i64, deep: i64) -> Bool {
+    if i < len(xs) { ll_vc_bad(get(xs, i), x, n, deep) || ll_vc_badl(xs, i + 1, x, n, deep) } else { false }
+}
+fn ll_vc_bad_arms(arms: Dyn, i: i64, x: Str, n: i64, deep: i64) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => ll_vc_badl(g, 0, x, n, deep) || ll_vc_bad(b, x, n, deep) || ll_vc_bad_arms(arms, i + 1, x, n, deep) }
+    } else { false }
+}
+// the carrier arity n when `let x = v; body` scalarizes, else 0.
+fn ll_vc_fit(x: Str, v: AE, body: AE) -> i64 {
+    let n = ll_vc_arity(v)
+    if n > 0 && ll_vc_tails(v, n) && !ll_vc_bad(body, x, n, 0) { n } else { 0 }
+}
+// rewrite every tail carrier of `e` to the slot-store pseudo-call `@vcst:<x>(v0..vk)`.
+fn ll_vc_rw(e: AE, x: Str) -> AE {
+    match e {
+        ACall(f, args, sp) => { let acc = list()  let u = ll_chain_go(e, acc)  ACall(concat("@vcst:", x), acc, sp) },
+        AIf(c, t, el) => AIf(c, ll_vc_rw(t, x), ll_vc_rw(el, x)),
+        ALet(y, v, b) => ALet(y, v, ll_vc_rw(b, x)),
+        AMatch(s, arms) => AMatch(s, ll_vc_rw_arms(arms, 0, x, list())),
+        _ => e,
+    }
+}
+fn ll_vc_rw_arms(arms: Dyn, i: i64, x: Str, acc: Dyn) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => ll_vc_rw_arms(arms, i + 1, x, push(acc, Arm(p, g, ll_vc_rw(b, x)))) } } else { acc }
+}
+fn ll_let_vc(x: Str, v: AE, body: AE, n: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    // the reads' int evidence (lpi_slot) keys off the carrier shape of the ORIGINAL statement.
+    let shape = lpi_let_int(x, v, ctr)
+    let k = int_to_str(alloc(ctr))
+    let slots = ll_lpsc_slots(n, 0, k, buf, list())
+    insert(ctr, concat("@vcs:", x), slots)
+    let vv = emit_ll(ll_vc_rw(v, x), buf, ctr, scope)
+    let lkey = concat("@lrsc:", x)
+    let old = if has(ctr, lkey) { get(ctr, lkey) } else { list() }
+    insert(ctr, lkey, slots)
+    let r = emit_ll(body, buf, ctr, scope)
+    insert(ctr, lkey, old)
+    r
+}
+// a tail of a scalarized φ statement: store the components into the carrier's slots.
+fn ll_vc_store(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let slots = get(ctr, concat("@vcs:", substr(f, 6, len(f) - 6)))
+    let u = ll_lpsc_stores(args, 0, slots, buf, ctr, scope)
+    "1"
+}
+
+// ─── loop-exit carriers through a return area (ADR-0169) ─────────────────────────────────────
+// A hoisted loop with m >= 2 state vars returned them as a heap list built at every loop EXIT
+// (once per execution of the loop: per line, per token, per call in an inner loop) and the join
+// read it back with get. Natively the helper now stores the m states into a per-helper
+// thread-local return area and returns T(0); the join copies the area into stack slots
+// immediately after the call (nothing runs between the helper's last store and that copy — the
+// self-call chain only returns — so recursion and re-entry are safe, and no allocation in the
+// window means no collection sees the area). Program modules only ("@lvr_on", set by
+// emit_ll_program — never the JIT's applib units, whose helpers the interpreter may call);
+// the interpreter keeps the list. Every emitted body derived from the helper (the helper and
+// its $ab$/$osh$/$ms$/$dc$ clones) is rewritten, and every join calling any of them reads the
+// area, so producer and consumer always agree.
+fn lvr_on(ctr: Dyn) -> Bool { has(ctr, "$ft") && has(get(ctr, "$ft"), "@lvr_on") }
+// strip trailing `$ab$<k>` / `$osh$<k>` / `$ms$<k>` / `$dc$<k>` clone suffixes.
+fn lvr_base(name: Str) -> Str { let b = lvr_strip1(name, len(name) - 1)  if streq(b, name) > 0 { name } else { lvr_base(b) } }
+fn lvr_strip1(name: Str, i: i64) -> Str {
+    if i < 6 { name }
+    else if char_at(name, i) == "$" {
+        if i >= 3 && substr(name, i - 3, 4) == "$ab$" { substr(name, 0, i - 3) }
+        else if i >= 3 && substr(name, i - 3, 4) == "$ms$" { substr(name, 0, i - 3) }
+        else if i >= 3 && substr(name, i - 3, 4) == "$dc$" { substr(name, 0, i - 3) }
+        else if i >= 4 && substr(name, i - 4, 5) == "$osh$" { substr(name, 0, i - 4) }
+        else { name }
+    }
+    else if ord(char_at(name, i)) >= 48 && ord(char_at(name, i)) <= 57 { lvr_strip1(name, i - 1) }
+    else { name }
+}
+// the state count m of helper `base` when its exits go through the area, else 0 (memoized in ft
+// as "@lvrm:<base>"): a `$loop$` helper whose body is `if cond { .. } else { <carrier of m >= 2> }`
+// and whose then-arm's tails are all self-calls, carriers of arity m, or the break exit's whole
+// [state.., flag] carrier.
+fn lvr_m(base: Str, ctr: Dyn) -> i64 {
+    if !lvr_on(ctr) || substr(base, 0, 6) != "$loop$" { 0 }
+    else {
+        let ft = get(ctr, "$ft")
+        let key = concat("@lvrm:", base)
+        if has(ft, key) { get(ft, key) }
+        else {
+            let m = if has(ft, base) && !has(ft, concat("@loopsc:", base)) { lvr_shape(get(get(ft, base), 1), base) } else { 0 }
+            let u = insert(ft, key, m)
+            m
+        }
+    }
+}
+fn lvr_shape(body: AE, base: Str) -> i64 {
+    match body {
+        AIf(c, t, el) => {
+            let acc = list()
+            let n = if ll_chain_go(el, acc) == 1 { len(acc) } else { 0 }
+            if n >= 2 && lvr_tails_ok(t, base, n) { n } else { 0 }
+        },
+        _ => 0,
+    }
+}
+fn lvr_self(f: Str, base: Str) -> Bool { substr(f, 0, 6) == "$loop$" && streq(lvr_base(f), base) > 0 }
+fn lvr_tails_ok(e: AE, base: Str, m: i64) -> Bool {
+    match e {
+        AIf(c, t, el) => lvr_tails_ok(t, base, m) && lvr_tails_ok(el, base, m),
+        ALet(y, v, b) => lvr_tails_ok(b, base, m),
+        AMatch(s, arms) => lvr_tails_arms(arms, 0, base, m),
+        AVar(y, sp) => substr(y, 0, 4) == "$lr$",
+        ACall(f, args, sp) => if lvr_self(f, base) { true } else { let acc = list()  ll_chain_go(e, acc) == 1 && len(acc) >= m },
+        _ => false,
+    }
+}
+fn lvr_tails_arms(arms: Dyn, i: i64, base: Str, m: i64) -> Bool {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => lvr_tails_ok(b, base, m) && lvr_tails_arms(arms, i + 1, base, m) } } else { true }
+}
+// rewrite the helper's tails: a carrier stores its first m components, the break exit's whole
+// carrier stores its first m slots, a self-call passes through, anything else (a list value) is
+// copied element-wise — total, so a clone whose body was rewritten by another pass stays correct.
+fn lvr_rw(e: AE, base: Str, m: i64) -> AE {
+    match e {
+        AIf(c, t, el) => AIf(c, lvr_rw(t, base, m), lvr_rw(el, base, m)),
+        ALet(y, v, b) => ALet(y, v, lvr_rw(b, base, m)),
+        AMatch(s, arms) => AMatch(s, lvr_rw_arms(arms, 0, base, m, list())),
+        AVar(y, sp) => if substr(y, 0, 4) == "$lr$" { ACall(concat("@lvrlr:", base), push(list(), e), sp) } else { ACall(concat("@lvrv:", base), push(list(), e), sp) },
+        ACall(f, args, sp) =>
+        if lvr_self(f, base) { e }
+        else { let acc = list()  if ll_chain_go(e, acc) == 1 { ACall(concat("@lvrst:", base), acc, sp) } else { ACall(concat("@lvrv:", base), push(list(), e), sp) } },
+        _ => ACall(concat("@lvrv:", base), push(list(), e), 0 - 1),
+    }
+}
+fn lvr_rw_arms(arms: Dyn, i: i64, base: Str, m: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => lvr_rw_arms(arms, i + 1, base, m, push(acc, Arm(p, g, lvr_rw(b, base, m)))) } } else { acc }
+}
+// the area global of `base` (defined once per module, on first use).
+fn lvr_area(base: Str, m: i64, ctr: Dyn) -> Str {
+    let g = "@lvr.${ll_sym(base, cabi_of(ctr))}"
+    let ft = get(ctr, "$ft")
+    let key = concat("@lvrg:", base)
+    let u = if has(ft, key) { 0 } else { let d = push(get(ctr, "g"), "${g} = internal thread_local global [${int_to_str(m)} x i64] zeroinitializer")  let v = insert(ft, key, 1)  0 }
+    g
+}
+fn lvr_slot(g: Str, m: i64, i: i64) -> Str { "getelementptr inbounds ([${int_to_str(m)} x i64], [${int_to_str(m)} x i64]* ${g}, i64 0, i64 ${int_to_str(i)})" }
+fn lvr_put(g: Str, m: i64, i: i64, v: Str, buf: Dyn) -> Dyn { push(buf, "store i64 ${v}, i64* ${lvr_slot(g, m, i)}") }
+fn lvr_store(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let lr = substr(f, 0, 7) == "@lvrlr:"
+    let st = substr(f, 0, 7) == "@lvrst:"
+    let base = if substr(f, 0, 6) == "@lvrv:" { substr(f, 6, len(f) - 6) } else { substr(f, 7, len(f) - 7) }
+    let m = lvr_m(base, ctr)
+    let g = lvr_area(base, m, ctr)
+    if st { lvr_put_args(args, 0, g, m, buf, ctr, scope) }
+    else {
+        let slots = if lr { match get(args, 0) { AVar(y, sp) => if has(ctr, concat("@lrsc:", y)) { get(ctr, concat("@lrsc:", y)) } else { list() }, _ => list() } } else { list() }
+        if len(slots) >= m { lvr_put_slots(slots, 0, g, m, buf, ctr) }
+        else { let lv = emit_ll(get(args, 0), buf, ctr, scope)  lvr_put_list(lv, 0, g, m, buf, ctr) }
+    }
+    "1"
+}
+fn lvr_put_args(args: Dyn, i: i64, g: Str, m: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+    if i < len(args) {
+        let v = emit_ll(get(args, i), buf, ctr, scope)
+        let u = if i < m { lvr_put(g, m, i, v, buf) } else { buf }
+        lvr_put_args(args, i + 1, g, m, buf, ctr, scope)
+    } else { 0 }
+}
+fn lvr_put_slots(slots: Dyn, i: i64, g: Str, m: i64, buf: Dyn, ctr: Dyn) -> i64 {
+    if i < m {
+        let t = lltmp(ctr)
+        push(buf, "${t} = load i64, i64* ${get(slots, i)}")
+        lvr_put(g, m, i, t, buf)
+        lvr_put_slots(slots, i + 1, g, m, buf, ctr)
+    } else { 0 }
+}
+fn lvr_put_list(lv: Str, i: i64, g: Str, m: i64, buf: Dyn, ctr: Dyn) -> i64 {
+    if i < m {
+        let t = lltmp(ctr)
+        push(buf, "${t} = call i64 @ax_get(i64 ${lv}, i64 ${int_to_str(i * 2 + 1)})")
+        lvr_put(g, m, i, t, buf)
+        lvr_put_list(lv, i + 1, g, m, buf, ctr)
+    } else { 0 }
+}
+// the join `let $lv$u = <helper or clone>(..)`: m when the callee's exits use the area, else 0.
+fn lvr_join_m(v: AE, ctr: Dyn) -> i64 {
+    match v { ACall(f, args, sp) => if substr(f, 0, 6) == "$loop$" { lvr_m(lvr_base(f), ctr) } else { 0 }, _ => 0 }
+}
+fn ll_let_lvr(x: Str, v: AE, body: AE, m: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let shape = lpi_let_int(x, v, ctr)                 // the reads' int evidence, as the generic let
+    let cv = emit_ll(v, buf, ctr, scope)               // the call (any clone routing unchanged)
+    let base = match v { ACall(f, args, sp) => lvr_base(f), _ => "" }
+    let g = lvr_area(base, m, ctr)
+    let k = int_to_str(alloc(ctr))
+    let slots = ll_lpsc_slots(m, 0, k, buf, list())
+    let c = lvr_take(slots, 0, g, m, buf, ctr)
+    if !ll_vc_bad(body, x, m, 0) {
+        let lkey = concat("@lrsc:", x)
+        let old = if has(ctr, lkey) { get(ctr, lkey) } else { list() }
+        insert(ctr, lkey, slots)
+        let r = emit_ll(body, buf, ctr, scope)
+        insert(ctr, lkey, old)
+        r
+    } else {
+        // a continuation that uses the carrier as a value: rebuild the list (the old value)
+        let t0 = lltmp(ctr)
+        push(buf, "${t0} = call i64 @ax_list()")
+        let lv = ll_lpsc_mat_go(slots, 0, t0, buf, ctr)
+        let addr = "%${x}.s${int_to_str(alloc(ctr))}"
+        push(buf, concat(addr, " = alloca i64"))
+        push(buf, "store i64 ${lv}, i64* ${addr}")
+        emit_ll(body, buf, ctr, insert(dict_copy(scope), x, addr))
+    }
+}
+fn lvr_take(slots: Dyn, i: i64, g: Str, m: i64, buf: Dyn, ctr: Dyn) -> i64 {
+    if i < m {
+        let t = lltmp(ctr)
+        push(buf, "${t} = load i64, i64* ${lvr_slot(g, m, i)}")
+        push(buf, "store i64 ${t}, i64* ${get(slots, i)}")
+        lvr_take(slots, i + 1, g, m, buf, ctr)
+    } else { 0 }
 }
 
 fn ll_perform(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
@@ -5451,12 +5869,13 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     // is read only by fs_udyn — the fs_dyn-separation doctrine at the fs_udyn definition).
     // typed loop helpers (artex-hsa6.3): params the lpi_infer fixpoint PROVED int are marked 6
     // first, so fs_hlp_marks (which never clobbers a mark) leaves them on the inline checked path.
-    if dbl > 0 { lpi_marks(name, params, ctr) } else { 0 }
+    if dbl > 0 { lpi_marks(lpi_base(name), params, ctr) } else { 0 }
     if dbl > 0 || len(fdef) <= 4 { fs_hlp_marks(params, 0, fs_env(ctr)) } else { 0 }
     push(buf, "define i64 @${ll_sym(name, cabi)}(${ll_sig(params, ptypes, 0, dbl, "")}) {")
     push(buf, "entry:")
     ll_param_allocas(params, ptypes, 0, buf, ctr, scope)
-    let bv = emit_ll(body, buf, ctr, scope)
+    let lvm = if dbl > 0 { lvr_m(lvr_base(name), ctr) } else { 0 }
+    let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else { body }, buf, ctr, scope)
     push(buf, concat("ret i64 ", bv))
     push(buf, "}")
 }
@@ -5815,6 +6234,10 @@ fn ll_declares(buf: Dyn) -> Dyn {
     let c = push(buf, "declare i64 @ax_len(i64) memory(read) nounwind willreturn")   // (ii) tag(load64@8)
     push(buf, "declare i64 @ax_char_at(i64, i64)")
     push(buf, "declare i64 @ax_ord(i64) memory(read) nounwind willreturn")            // (ii) first byte, loads only
+    push(buf, "declare i64 @ax_ord_char_at(i64, i64) memory(read) nounwind willreturn")   // ADR-0169 fused byte reads
+    push(buf, "declare i64 @ax_char_eq1(i64, i64, i64) memory(read) nounwind willreturn")
+    push(buf, "declare i64 @ax_ord_index_p(i64, i64, i64, i64)")
+    push(buf, "declare i64 @ax_index_eq1_p(i64, i64, i64, i64, i64)")
     push(buf, "declare i64 @ax_substr(i64, i64, i64)")
     push(buf, "declare i64 @ax_chr(i64)")
     push(buf, "declare i64 @ax_str_to_int(i64) memory(read) nounwind willreturn")     // (ii) ax_digits: loads + arith, no alloc
@@ -6168,11 +6591,151 @@ fn ll_eqovr_def(buf: Dyn, gbuf: Dyn, ftable: Dyn) -> Dyn {
         push(buf, "}")
     }
 }
+// ─── the hot value-model primitives, inlinable into the program (ADR-0169 fix 4) ─────────────
+// rt.ll is a separately compiled object (the rt.o cache, ADR-0144), so `len`, `get`, `push`, `ord`,
+// field reads and closure entry were out-of-line calls in every hot loop. The program module now
+// carries `available_externally` copies of a short list of them, emitted from the SAME rt.ax by the
+// SAME lib-mode codegen (cabi 1) that builds rt.ll — one source of truth, no hand IR: LLVM may
+// inline a copy and must otherwise call the linked rt.o definition, and a copy is never emitted as a
+// symbol, so the link, the GC override floor (gc.ll's strong defs) and the rt.o cache are untouched.
+// Their program-module declares are dropped (a declare and a define of one symbol cannot share a
+// module); any rt callee the copies need that the program does not declare is declared from rt.ax's
+// arity. A copy that would need a string global, a synthesized fn or an unknown callee is skipped.
+// Off when rt.ax is not found (`AX_RT_SRC`) or with AX_RT_INLINE=0.
+fn ll_inl_names() -> Dyn {
+    ["ax_len", "ax_ord", "ax_eq", "ax_ne", "ax_get", "ax_get_p", "ax_list_get", "ax_push", "ax_field",
+     "ax_field_chk", "ax_is_variant_r", "ax_closure_fn", "ax_closure_chk", "ax_closure_cap", "ax_ord_index_p",
+     "ax_index_eq1_p", "ax_ord_char_at", "ax_char_eq1", "ax_char_at", "ax_index_at_p", "ax_index_at",
+     "ax_streq_bytes", "ax_str_eq", "ax_chr", "ax_isstr"]
+}
+// the hand-IR floor symbols (ll_lib_floor_defs) a copy may call: name -> arity.
+fn ll_inl_floor() -> Dyn { insert(insert(dict(), "ax_ch1", 1), "ax_str0", 0) }
+// the symbol a `declare`/`call` line names ("" if none): the text between the first `@` at or after
+// `from` and the following `(`.
+fn ll_inl_sym(l: Str, from: i64) -> Str {
+    let a = ll_inl_at(l, from)
+    if a < 0 { "" } else { let b = ll_inl_paren(l, a + 1)  if b < 0 { "" } else { substr(l, a + 1, b - a - 1) } }
+}
+fn ll_inl_at(l: Str, i: i64) -> i64 { if i >= len(l) { 0 - 1 } else if char_at(l, i) == "@" { i } else { ll_inl_at(l, i + 1) } }
+fn ll_inl_paren(l: Str, i: i64) -> i64 { if i >= len(l) { 0 - 1 } else if char_at(l, i) == "(" { i } else { ll_inl_paren(l, i + 1) } }
+fn ll_inl_callpos(l: Str, i: i64) -> i64 {
+    if i + 5 > len(l) { 0 - 1 } else if substr(l, i, 5) == "call " { i } else { ll_inl_callpos(l, i + 1) }
+}
+// the callees of one emitted body (lines), into `acc` (a dict).
+fn ll_inl_callees(ls: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ls) {
+        let l = get(ls, i)
+        let c = ll_inl_callpos(l, 0)
+        let u = if c >= 0 { let nm = ll_inl_sym(l, c)  if len(nm) > 0 { insert(acc, nm, 1) } else { acc } } else { acc }
+        ll_inl_callees(ls, i + 1, acc)
+    } else { acc }
+}
+fn ll_inl_declared(ds: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ds) {
+        let l = get(ds, i)
+        let u = if len(l) > 8 && substr(l, 0, 8) == "declare " { insert(acc, ll_inl_sym(l, 8), 1) } else { acc }
+        ll_inl_declared(ds, i + 1, acc)
+    } else { acc }
+}
+fn ll_inl_i64s(n: i64, acc: Str) -> Str { if n > 0 { ll_inl_i64s(n - 1, if len(acc) > 0 { "${acc}, i64" } else { "i64" }) } else { acc } }
+// can every callee of this body be resolved? (declared, inlined alongside, an rt.ax fn, or floor)
+fn ll_inl_ok(cs: Dyn, i: i64, names: Dyn, decl: Dyn, rft: Dyn) -> Bool {
+    if i < len(cs) {
+        let c = get(cs, i)
+        let ok = has(names, c) || has(decl, c) || has(ll_inl_floor(), c) || (has(rft, c) && substr(c, 0, 1) != "@")
+        ok && ll_inl_ok(cs, i + 1, names, decl, rft)
+    } else { true }
+}
+// [defs, extra declares, inlined-name set] for the program module.
+fn ll_inl_build(dbuf: Dyn) -> Dyn {
+    let path = rt_src_path()
+    if getenv("AX_RT_INLINE") == "0" || !file_exists(path) { push(push(push(list(), list()), list()), dict()) }
+    else {
+        let rft = ll_parse_unit(read_file(path))
+        elaborate(rft, macros_of(rft, list()))
+        let decl = ll_inl_declared(dbuf, 0, dict())
+        let want = dict()
+        let wl = ll_inl_names()
+        let u = ll_inl_want(wl, 0, rft, want)
+        let bodies = dict()
+        let cands = ll_inl_emit(wl, 0, rft, want, bodies)
+        let names = ll_inl_keep(cands, 0, bodies, want, decl, rft, dict())
+        let defs = list()
+        let extra = list()
+        let seen = dict()
+        let v = ll_inl_collect(keys(names), 0, bodies, names, decl, rft, defs, extra, seen)
+        push(push(push(list(), defs), extra), names)
+    }
+}
+fn ll_inl_want(wl: Dyn, i: i64, rft: Dyn, want: Dyn) -> i64 {
+    if i < len(wl) { let u = if has(rft, get(wl, i)) { insert(want, get(wl, i), 1) } else { want }  ll_inl_want(wl, i + 1, rft, want) } else { 0 }
+}
+// emit each wanted fn once with the lib codegen; keep only self-contained bodies.
+fn ll_inl_emit(wl: Dyn, i: i64, rft: Dyn, want: Dyn, bodies: Dyn) -> Dyn {
+    if i < len(wl) {
+        let nm = get(wl, i)
+        let u = if has(want, nm) {
+            let fb = list()
+            let gb = list()
+            let sb = list()
+            let f = ll_func(nm, get(rft, nm), fb, gb, sb, rft, 1, list())
+            if len(gb) == 0 && len(sb) == 0 { insert(bodies, nm, fb) } else { bodies }
+        } else { bodies }
+        ll_inl_emit(wl, i + 1, rft, want, bodies)
+    } else { keys(bodies) }
+}
+// the fixpoint-free keep rule: a body whose callees all resolve (against the WHOLE candidate set —
+// a dropped candidate stays declared, so its callers still resolve).
+fn ll_inl_keep(cs: Dyn, i: i64, bodies: Dyn, want: Dyn, decl: Dyn, rft: Dyn, acc: Dyn) -> Dyn {
+    if i < len(cs) {
+        let nm = get(cs, i)
+        let callees = keys(ll_inl_callees(get(bodies, nm), 0, dict()))
+        let u = if ll_inl_ok(callees, 0, bodies, decl, rft) { insert(acc, nm, 1) } else { acc }
+        ll_inl_keep(cs, i + 1, bodies, want, decl, rft, acc)
+    } else { acc }
+}
+fn ll_inl_collect(ns: Dyn, i: i64, bodies: Dyn, names: Dyn, decl: Dyn, rft: Dyn, defs: Dyn, extra: Dyn, seen: Dyn) -> i64 {
+    if i < len(ns) {
+        let fb = get(bodies, get(ns, i))
+        let hd = get(fb, 0)
+        let d0 = push(defs, "define available_externally i64 @${substr(hd, 12, len(hd) - 14)} inlinehint {")
+        let d1 = ll_inl_copy(fb, 1, defs)
+        let cs = keys(ll_inl_callees(fb, 0, dict()))
+        let e = ll_inl_extra(cs, 0, names, decl, rft, extra, seen)
+        ll_inl_collect(ns, i + 1, bodies, names, decl, rft, defs, extra, seen)
+    } else { 0 }
+}
+fn ll_inl_copy(fb: Dyn, i: i64, defs: Dyn) -> i64 { if i < len(fb) { let u = push(defs, get(fb, i))  ll_inl_copy(fb, i + 1, defs) } else { 0 } }
+fn ll_inl_extra(cs: Dyn, i: i64, names: Dyn, decl: Dyn, rft: Dyn, extra: Dyn, seen: Dyn) -> i64 {
+    if i < len(cs) {
+        let c = get(cs, i)
+        let u = if has(names, c) || has(decl, c) || has(seen, c) { 0 }
+        else {
+            let s1 = insert(seen, c, 1)
+            let ar = if has(ll_inl_floor(), c) { get(ll_inl_floor(), c) } else { len(get(get(rft, c), 0)) }
+            let p = push(extra, "declare i64 @${c}(${ll_inl_i64s(ar, "")})")
+            0
+        }
+        ll_inl_extra(cs, i + 1, names, decl, rft, extra, seen)
+    } else { 0 }
+}
+// the program's declares minus the inlined names.
+fn ll_inl_filter(ds: Dyn, i: i64, names: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ds) {
+        let l = get(ds, i)
+        let drop = len(l) > 8 && substr(l, 0, 8) == "declare " && has(names, ll_inl_sym(l, 8))
+        ll_inl_filter(ds, i + 1, names, if drop { acc } else { push(acc, l) })
+    } else { acc }
+}
+
 fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     let buf = list()
     let gbuf = list()
     let sbuf = list()                                // module-level synthesized effect fns (artex-kxa.1)
-    let d = ll_declares(buf)
+    let dbuf = list()
+    let d = ll_declares(dbuf)
+    let inl = ll_inl_build(dbuf)
+    let lvo = insert(ftable, "@lvr_on", 1)            // ADR-0169 loop-exit return areas (program modules)
     // artex-5ccu: precompute the suppressed-fn verdicts ("@sup5:<f>", positive-only) so both
     // ll_funcs' skip and ll_call's plain-arm guard are one dict lookup (the effp idiom:
     // effect-free input — the self-compile — never pays the walk, and the fixpoint holds).
@@ -6220,10 +6783,12 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     push(buf, "}")
     // globals first, then declares + defines + main, then the synthesized clause/body fns (module
     // scope — order among defines is free in LLVM; empty for effect-free input, so the fixpoint holds).
-    let out = "${join_nl(gbuf)}${join_nl(buf)}${join_nl(sbuf)}"
+    let decls = ll_cat_l(ll_inl_filter(dbuf, 0, get(inl, 2), list()), get(inl, 1), 0)
+    let out = "${join_nl(gbuf)}${join_nl(decls)}${join_nl(get(inl, 0))}${join_nl(buf)}${join_nl(sbuf)}"
     let mpd = phase_mem("emit:join_nl(entry=${entry})")
     out
 }
+fn ll_cat_l(a: Dyn, b: Dyn, i: i64) -> Dyn { if i < len(b) { ll_cat_l(push(a, get(b, i)), b, i + 1) } else { a } }
 
 // ─── runtime LIBRARY mode (artex-ypp.6, ADR-0050 phases 2-4) ──────────────────────────────────────
 // Emit a `.ax` module as a C-ABI LIBRARY, not a program: string globals + the systems-layer declares
@@ -6297,6 +6862,20 @@ pub fn compile_ll_applib(src: Str) -> Str {
 // spread to every AOT binary. In a non-GC link ax_gcs() stays null, so the registry code in this
 // module is never entered and the header/snapshot stubs are dead; a GC link's gc.ll strong
 // definitions replace every weak one here (weak-vs-strong .ll resolution probed, both orders).
+fn ll_ch1_bytes(i: i64, acc: Str) -> Str {
+    if i < 256 {
+        let sep = if i > 0 { ", " } else { "" }
+        let v = if i > 127 { i - 256 } else { i }
+        ll_ch1_bytes(i + 1, "${acc}${sep}i8 ${int_to_str(v)}")
+    } else { acc }
+}
+fn ll_ch1_cells(i: i64, acc: Str) -> Str {
+    if i < 256 {
+        let cell = "[4 x i64] [i64 0, i64 1, i64 1, i64 ptrtoint (i8* getelementptr inbounds ([256 x i8], [256 x i8]* @ax_ch1_bytes, i64 0, i64 ${int_to_str(i)}) to i64)]"
+        let sep = if i > 0 { ", " } else { "" }
+        ll_ch1_cells(i + 1, "${acc}${sep}${cell}")
+    } else { acc }
+}
 fn ll_lib_floor_defs(buf: Dyn) -> Dyn {
     // strtod over a NUL-terminated cstr -> the f64's RAW BITS as i64 (Artex fns can't return a
     // double). Null endptr — the exact `strtod(nm, 0)` shape ax_fval had in C, same libc symbol.
@@ -6309,6 +6888,24 @@ fn ll_lib_floor_defs(buf: Dyn) -> Dyn {
     // artex-6bih: a STATIC 128-byte scratch for rt.ax's ax_oom_die — the out-of-memory death must
     // not allocate (the heap is what just failed). Raw address out. Transitional hand-IR floor;
     // port path: an Artex-level static byte array when the language grows one (ADR-0068).
+    // ADR-0169: the INTERNED one-byte strings + "" — 256 constant Str cells over one 256-byte
+    // table (layout as ll_str's literal cells: pad@-8, tag@0 = T_STR, len@8, bytes@16). @ax_ch1
+    // takes a TAGGED int and answers the cell of its low byte (store8's truncation); @ax_str0 the
+    // empty string. Read-only: no builtin writes a Str's bytes. Transitional hand-IR floor; port
+    // path: an Artex-level static table when the language grows one (ADR-0068).
+    push(buf, "@ax_ch1_bytes = private constant [256 x i8] [${ll_ch1_bytes(0, "")}]")
+    push(buf, "@ax_ch1_cells = private constant [256 x [4 x i64]] [${ll_ch1_cells(0, "")}], align 16")
+    push(buf, "@ax_str0_cell = private constant [4 x i64] [i64 0, i64 1, i64 0, i64 ptrtoint ([256 x i8]* @ax_ch1_bytes to i64)], align 16")
+    push(buf, "define i64 @ax_ch1(i64 %b) {")
+    push(buf, "%r = ashr i64 %b, 1")
+    push(buf, "%k = and i64 %r, 255")
+    push(buf, "%p = getelementptr inbounds [256 x [4 x i64]], [256 x [4 x i64]]* @ax_ch1_cells, i64 0, i64 %k, i64 1")
+    push(buf, "%v = ptrtoint i64* %p to i64")
+    push(buf, "ret i64 %v")
+    push(buf, "}")
+    push(buf, "define i64 @ax_str0() {")
+    push(buf, "ret i64 ptrtoint (i64* getelementptr inbounds ([4 x i64], [4 x i64]* @ax_str0_cell, i64 0, i64 1) to i64)")
+    push(buf, "}")
     push(buf, "@ax_oom_scratch = global [128 x i8] zeroinitializer")
     push(buf, "define i64 @ax_oom_buf() {")
     push(buf, "%p = ptrtoint [128 x i8]* @ax_oom_scratch to i64")
