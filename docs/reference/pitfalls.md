@@ -167,21 +167,18 @@ Output:
 The second number is meaningless and varies from run to run. See [types](types.md) for what is
 enforced.
 
-## 6. A Bool is a number
+## 6. A Bool prints as a number, and an integer never equals a float
 
-`true` prints as `1`, `false` as `0`, and a Bool can be used in arithmetic. An annotation
-`Bool` accepts any integer. An integer is never `==` a float, although arithmetic and ordering
-mix them.
+`true` prints as `1` and `false` as `0`, in `print` and in `${}`. (A Bool is not a number to
+the type checker: arithmetic on it is an error; see [types](types.md).) An integer is never
+`==` a float, although arithmetic and ordering mix them.
 
 ```artex
-// A Bool prints as 1 or 0, is accepted as a number, and an int never equals a float.
+// A Bool prints as 1 or 0, and an int never equals a float.
 fn main() -> i64 {
     print(1 < 2)
     print(true)
     print("flag=${2 > 3}")
-    print(true + 3)
-    let b: Bool = 5
-    print(b)
     print(2 == 2.0)
     print(itof(2) == 2.0)
     0
@@ -196,8 +193,6 @@ Output:
 1
 1
 flag=0
-4
-5
 0
 1
 ```
@@ -500,9 +495,13 @@ describe these as sharp edges. They no longer are:
   refinement, and ignored a refinement mentioning `len(..)`.** Every obligation now has a
   PROVED, REFUTED or UNDECIDED line and a refuted one exits `1` ([verification](verification.md)).
 - **Garbage in a `where` was accepted.** It is now a check error.
+- **A Bool was a number.** `true + 3` ran and printed `4`, `let b: Bool = 5` was accepted, and
+  `if 5 { .. }` was a valid condition. `Bool` is now its own type at check time: arithmetic
+  and ordering on a Bool, a non-Bool condition, and a Bool/`i64` mismatch are `AX0005`. Use
+  `n != 0` and `bool_to_int(b)` to convert ([types](types.md), ADR-0160).
 - **A `lin`, `aff` or `gr[n]` value could escape counting** by being passed to an ungraded
   parameter, stored in a list or tuple, rebound by a pattern, passed to a local lambda, or
   used in a body that can reach a multi-shot operation. Each is now a check error
   ([grades](grades.md)).
 
-*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149.*
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type).*

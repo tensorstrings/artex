@@ -1,0 +1,105 @@
+// selfhost/tests/booltype_tests.ax — Bool is a static type (ADR-0160). At run time `true`/`false`
+// are still the fixnums 1/0 (no representation change, no new tag); at CHECK time the checker
+// distinguishes them from integers:
+//   • arithmetic / ordering on a Bool is an AX0005 operand mismatch (`true + 3`, `true < false`);
+//   • `&&` `||` `!` take Bools and yield a Bool; comparisons yield a Bool;
+//   • `if` / `while` conditions and match guards must be Bool (or Dyn);
+//   • a Bool where i64 is declared, or an integer where Bool is declared, is a mismatch;
+//   • `has`, `flt`, `fle`, `feq` answer a Bool; `Dyn` stays compatible with both.
+// The conversions are explicit: `n != 0` (i64 -> Bool) and `bool_to_int(b)` (Bool -> i64, a parse
+// desugar to `if b { 1 } else { 0 }`). The check-tier pins drive tc_ok/tc_err (tier-free); the
+// runtime pins are ordinary `test_*` fns `ax test` compiles + runs natively (the interp tier agrees —
+// the literal marker rides only the span slot, so evaluation is untouched).
+//   scripts/ax test compiler/selfhost/tests/booltype_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ── check tier: what is now refused ─────────────────────────────────────────────────────────
+fn test_bool_arith_refused() -> i64 {
+    chk("`true + 3` is rejected", tc_ok("fn main() -> i64 { true + 3 }") == 0)
+    + chk_has("`true + 3` names the operand types", tc_err("fn main() -> i64 { true + 3 }"), "Bool + Int")
+    + chk_has("`true + 3` is positioned", tc_err("fn main() -> i64 { true + 3 }"), "@pos:")
+    + chk("a comparison result in arithmetic is rejected", tc_ok("fn main() -> i64 { (1 < 2) * 5 }") == 0)
+    + chk("negating a Bool (`0 - b`) is rejected", tc_ok("fn f(b: Bool) -> i64 { 0 - b }  fn main() -> i64 { 0 }") == 0)
+    + chk("`true < false` is rejected", tc_ok("fn main() -> i64 { let x = true < false  0 }") == 0)
+    + chk_has("Bool ordering is named", tc_err("fn main() -> i64 { let x = true < false  0 }"), "no ordering")
+}
+fn test_bool_conditions_refused() -> i64 {
+    chk("`if 5` is rejected", tc_ok("fn main() -> i64 { if 5 { 1 } else { 0 } }") == 0)
+    + chk_has("a non-Bool condition is named", tc_err("fn main() -> i64 { if 5 { 1 } else { 0 } }"), "must be a Bool")
+    + chk("`while n` with n: i64 is rejected", tc_ok("fn main() -> i64 { var n := 3  while n { n := n - 1 }  0 }") == 0)
+    + chk_has("the while condition is named", tc_err("fn main() -> i64 { var n := 3  while n { n := n - 1 }  0 }"), "`while` condition")
+    + chk("`!n` with n: i64 is rejected", tc_ok("fn f(n: i64) -> Bool { !n }  fn main() -> i64 { 0 }") == 0)
+    + chk_has("the `!` operand is named", tc_err("fn f(n: i64) -> Bool { !n }  fn main() -> i64 { 0 }"), "operand of `!`")
+    + chk("`1 && true` is rejected", tc_ok("fn main() -> i64 { let x = 1 && true  0 }") == 0)
+    + chk_has("the `&&` operand is named", tc_err("fn main() -> i64 { let x = 1 && true  0 }"), "operand of `&&`")
+    + chk("an i64 match guard is rejected", tc_ok("fn main() -> i64 { match 3 { k if k => 1, _ => 0 } }") == 0)
+    + chk_has("the guard is named", tc_err("fn main() -> i64 { match 3 { k if k => 1, _ => 0 } }"), "match guard")
+    + chk("a `true` pattern on an i64 scrutinee is rejected", tc_ok("fn f(n: i64) -> i64 { match n { true => 1, _ => 0 } }  fn main() -> i64 { 0 }") == 0)
+    + chk("an integer pattern on a Bool scrutinee is rejected", tc_ok("fn f(b: Bool) -> i64 { match b { 1 => 1, _ => 0 } }  fn main() -> i64 { 0 }") == 0)
+}
+fn test_bool_int_crossings_refused() -> i64 {
+    chk("an i64 argument for a Bool param is rejected", tc_ok("fn f(b: Bool) -> i64 { 0 }  fn main() -> i64 { f(5) }") == 0)
+    + chk("a Bool argument for an i64 param is rejected", tc_ok("fn g(n: i64) -> i64 { n }  fn main() -> i64 { g(1 < 2) }") == 0)
+    + chk("`let b: Bool = 5` is rejected", tc_ok("fn main() -> i64 { let b: Bool = 5  0 }") == 0)
+    + chk_has("the typed let names both types", tc_err("fn main() -> i64 { let b: Bool = 5  0 }"), "annotated `Bool` but its initializer has type `Int`")
+    + chk("`let n: i64 = true` is rejected", tc_ok("fn main() -> i64 { let n: i64 = true  0 }") == 0)
+    + chk("a `-> Bool` body of 1 is rejected", tc_ok("fn p() -> Bool { 1 }  fn main() -> i64 { 0 }") == 0)
+    + chk_has("the return mismatch names Bool", tc_err("fn p() -> Bool { 1 }  fn main() -> i64 { 0 }"), "expected Bool")
+    + chk("a `-> i64` body of a comparison is rejected", tc_ok("fn p(a: i64) -> i64 { a > 0 }  fn main() -> i64 { 0 }") == 0)
+    + chk("an i64 for a Bool struct field is rejected", tc_ok("struct P { ok: Bool }  fn main() -> i64 { let p = P(3)  0 }") == 0)
+    + chk("`has(..)` is a Bool, not an i64", tc_ok("fn main() -> i64 { has(dict(), \"k\") + 1 }") == 0)
+    + chk("`bool_to_int` needs a Bool", tc_ok("fn main() -> i64 { bool_to_int(5) }") == 0)
+}
+
+// ── check tier: what stays accepted ─────────────────────────────────────────────────────────
+fn test_bool_accepted() -> i64 {
+    chk("a comparison is a Bool", tc_ok("fn even(n: i64) -> Bool { n % 2 == 0 }  fn main() -> i64 { if even(4) { 1 } else { 0 } }") == 1)
+    + chk("`&& || !` compose Bools", tc_ok("fn f(a: Bool, b: Bool) -> Bool { !a || a && b }  fn main() -> i64 { 0 }") == 1)
+    + chk("Bool equality is fine", tc_ok("fn f(a: Bool, b: Bool) -> Bool { a == b && a != false }  fn main() -> i64 { 0 }") == 1)
+    + chk("`has` is a condition", tc_ok("fn main() -> i64 { let d = dict()  if has(d, \"k\") { 1 } else { 0 } }") == 1)
+    + chk("the float predicates are conditions", tc_ok("fn main() -> i64 { if flt(1.0, 2.0) && !feq(1.0, 2.0) && fle(1.0, 1.0) { 1 } else { 0 } }") == 1)
+    + chk("`n != 0` converts i64 to Bool", tc_ok("fn nz(n: i64) -> Bool { n != 0 }  fn main() -> i64 { 0 }") == 1)
+    + chk("`bool_to_int` converts Bool to i64", tc_ok("fn main() -> i64 { bool_to_int(1 < 2) + 1 }") == 1)
+    + chk("a Bool match covers true/false", tc_ok("fn f(b: Bool) -> i64 { match b { true => 1, false => 0 } }  fn main() -> i64 { 0 }") == 1)
+    + chk("a Bool guard is fine", tc_ok("fn main() -> i64 { match 3 { k if k > 2 => 1, _ => 0 } }") == 1)
+    + chk("a while over a comparison is fine", tc_ok("fn main() -> i64 { var n := 3  while n > 0 { n := n - 1 }  n }") == 1)
+    + chk("a Bool field takes a Bool", tc_ok("struct P { ok: Bool }  fn main() -> i64 { let p = P(1 < 2)  if p.ok { 1 } else { 0 } }") == 1)
+    + chk("Dyn is a condition", tc_ok("fn f(d: Dyn) -> i64 { if d { 1 } else { 0 } }  fn main() -> i64 { 0 }") == 1)
+    + chk("Dyn passes for Bool and i64", tc_ok("fn b(x: Bool) -> i64 { 0 }  fn n(x: i64) -> i64 { x }  fn f(d: Dyn) -> i64 { b(d) + n(d) }  fn main() -> i64 { 0 }") == 1)
+    + chk("Dyn arithmetic stays permissive", tc_ok("fn f(d: Dyn) -> Dyn { d + 1 }  fn main() -> i64 { 0 }") == 1)
+}
+
+// ── runtime tier: the representation is unchanged (1/0), on both tiers ──────────────────────
+fn is_even(n: i64) -> Bool { n % 2 == 0 }
+fn flag_count(xs: List[Bool]) -> i64 { bt_count(xs, 0, 0) }
+fn bt_count(xs: Dyn, i: i64, acc: i64) -> i64 { if i < len(xs) { bt_count(xs, i + 1, acc + bool_to_int(get(xs, i))) } else { acc } }
+
+fn test_bool_runtime() -> i64 {
+    let t = is_even(4)
+    let f = is_even(3)
+    chk("a true comparison is true", t)
+    + chk("`!` negates", !f)
+    + chk_i("bool_to_int(true) is 1", bool_to_int(t), 1)
+    + chk_i("bool_to_int(false) is 0", bool_to_int(f), 0)
+    + chk_s("a Bool still renders as 1", "${t}", "1")
+    + chk_s("a Bool still renders as 0", "${f}", "0")
+    + chk_i("Bools in a list count through bool_to_int", flag_count([t, f, t]), 2)
+    + chk_i("a Bool match picks the arm", match f { true => 1, false => 2 }, 2)
+    + chk("n != 0 is the i64 -> Bool conversion", 7 != 0)
+}
+
+fn main() -> i64 { 0 }

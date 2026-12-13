@@ -23,7 +23,8 @@ Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 | `set(xs, i, v)` | replace an element in place |
 | `list()` / `dict()` | empty list / empty dict |
 | `insert(d, k, v)` | set a key in place (key must be a `Str`), returns `d` |
-| `has(d, k)` / `keys(d)` / `dict_copy(d)` | membership / sorted key list / shallow copy |
+| `has(d, k)` / `keys(d)` / `dict_copy(d)` | membership (a `Bool`) / sorted key list / shallow copy |
+| `bool_to_int(b)` | `1` for `true`, `0` for `false`: the explicit `Bool` to `i64` conversion (`n != 0` goes the other way; [types](types.md)) |
 | `concat(a, b)`, `a + b` | join two `Str` |
 | `char_at(s, i)`, `substr(s, start, len)`, `s[i]`, `s[a:b]` | byte-wise string access |
 | `ord(s)` / `chr(n)` | one-byte string to byte value / back |

@@ -170,9 +170,69 @@ ceil round trunc hypot` accept an integer or a float and return a float. `abs`, 
 
 ## Bool
 
-`Bool` has the values `true` and `false`. Comparisons produce Bools; `&&`, `||` and `!`
-combine them. `if` and `while` conditions are Bools. A Bool is represented as the integer
-`1` or `0`, and **`print` and `${}` render it as `1` or `0`**, not `true`/`false`.
+`Bool` has the values `true` and `false`. Comparisons (`== != < > <= >=`) produce Bools;
+`&&`, `||` and `!` take Bools and produce a Bool. `if` and `while` conditions and match
+guards must be Bools. `has(c, k)` and the float predicates `flt`, `fle`, `feq` answer a Bool.
+
+`Bool` is its own type at check time, not a number:
+
+- `true + 3`, `-b` and ordering on Bools (`true < false`) are type errors (`AX0005`);
+  compare Bools with `==` and `!=`.
+- `if 5 { .. }`, `while n { .. }` with `n: i64`, `!n` and `n && b` are type errors.
+- A Bool where an `i64` is declared, or an integer where a `Bool` is declared (parameters,
+  typed `let`s, returns, struct fields), is a type error. `Dyn` stays compatible with both.
+- A `true`/`false` pattern needs a Bool scrutinee; an integer pattern cannot match a Bool.
+
+The conversions are explicit: `n != 0` turns an integer into a Bool, and `bool_to_int(b)`
+turns a Bool into `1` or `0`. At run time a Bool is still the integer `1` or `0`, and
+**`print` and `${}` render it as `1` or `0`**, not `true`/`false`.
+
+```artex
+// Bool is a type of its own: conversions are explicit, and it still prints as 1 or 0.
+fn is_even(n: i64) -> Bool {
+    n % 2 == 0
+}
+
+fn main() -> i64 {
+    let b: Bool = is_even(4) && !is_even(3)
+    print(b)
+    let n = 7
+    print(n != 0)              // i64 -> Bool
+    print(bool_to_int(b) + 1)  // Bool -> i64
+    print(match b { true => "yes", false => "no" })
+    0
+}
+```
+
+*Snippet: `snippets/types_18.ax`*
+
+Output:
+
+```
+1
+1
+2
+yes
+```
+
+```artex
+// Arithmetic on a Bool is a type error.
+fn main() -> i64 {
+    let flag = 3 > 2
+    print(flag + 1)
+    0
+}
+```
+
+*Snippet: `snippets/types_19_err.ax`*
+
+```
+error[AX0005]: type error in `main`: Bool + Int
+ --> docs/reference/snippets/types_19_err.ax:4:11
+  |
+4 |     print(flag + 1)
+  |           ^
+```
 
 ## `Str`: bytes
 
@@ -343,7 +403,7 @@ surface language today.
 | lambda arity | Yes where the expected function type is known (a parameter of type `(i64) -> i64` given a two-parameter lambda) |
 | narrow integers (`u8`, ...) | Literals only: `let b: u8 = 300` is `AX0005`; arithmetic is still on `i64` |
 | builtin calls | Arity is checked: `len([1, 2], 3)` is `AX0005` |
-| `Bool` | Loosely: `let b: Bool = 5` is accepted |
+| `Bool` | Yes: `let b: Bool = 5`, `true + 1`, `if 5 { .. }` and a Bool passed for an `i64` parameter are `AX0005` |
 | unannotated parameters and results | Not checked; arithmetic on them follows the dynamic rules (see `Dyn` above) |
 | `Array[T, n]`, `Vec`, `Mat` | Yes, including length checks |
 | refinements (`where`) | Parsed and scope-checked by `ax check`; proved only by `ax verify` ([verification](verification.md)) |
