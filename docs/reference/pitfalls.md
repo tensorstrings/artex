@@ -320,25 +320,24 @@ error: `<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a futu
 ## 8. A name that matches a builtin is shadowed on the interpreter tier
 
 The effect operation `log` collides with the math builtin `log`. When the program needs the
-interpreter (here, because of the `try`), the call goes to the builtin and answers `-inf`
-(`work` returns `Dyn` here; declared `-> i64`, the float would stop the program at the
-`Dyn`-to-typed check on its result):
+interpreter (here, because the clause resumes in non-tail position and the body prints, see
+[effects](effects.md)), the call goes to the builtin and answers `-inf` (`work` returns `Dyn`
+here; declared `-> i64`, the float would stop the program at the `Dyn`-to-typed check on its
+result):
 
 ```artex
-// A program that handles an op with `try` runs on the interpreter tier, where an
-// operation named like a builtin (`log` is the math function) is shadowed.
+// A program that runs on the interpreter tier (here: `Printer` resumes in non-tail position and
+// the body prints, so the body cannot be replayed natively), where an operation named like a
+// builtin (`log` is the math function) is shadowed.
 effect Log {
     log(msg: Str) -> i64
-}
-
-effect Fail {
-    raise(code: i64) -> Never
 }
 
 handler Printer for Log {
     log(msg) => {
         print("log: ${msg}")
-        resume(5)
+        let r = resume(5)
+        r
     }
 }
 
@@ -349,7 +348,7 @@ fn work() -> Dyn performs log {
 }
 
 fn main() -> i64 {
-    let b = with Printer { try { work() } handle Fail(c) => 0 }
+    let b = with Printer { work() }
     print(b)
     0
 }
@@ -360,10 +359,14 @@ fn main() -> i64 {
 Output:
 
 ```
-note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with Printer` block in `main` — handler `Printer` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `work`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_8.ax:18:5)
 r=-inf
 -inf
 ```
+
+(Until ADR-0166 a `try` was enough to send a program to the interpreter; it no longer is, and
+the same program with a `try` and a tail-resuming `Printer` now runs natively and prints
+`log: start`, `r=5`, `5`.)
 
 A user **function** named like a runtime export (`fn pow(b: i64, e: i64)`) is refused by `ax check`,
 `ax run` and `axc interp-run` alike (`AX0031`); before 2026-12-13 `axc interp-run` called the float
@@ -371,16 +374,17 @@ builtin instead.
 
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
-## 9. A native run failure for one effect shape
+## 9. A performing closure passed away under `try` runs on the interpreter
 
 A lambda that calls a performing function, passed to a row-polymorphic function inside `try`,
-passes `ax check` and then misbehaves at run time. This is a bug, not a rule. Before
-2026-12-12 it stopped with `error: clang failed`; it now stops with a message about a missing
-dictionary key that has nothing to do with the program:
+runs on the interpreter tier: the closure is compiled without the abort's native plumbing.
+Until ADR-0166 this stopped with a message about a missing dictionary key (and before
+2026-12-12 with `error: clang failed`); the result is now correct, only slower:
 
 ```artex
-// KNOWN BUG: `ax check` passes, and `ax run` stops with an unrelated-looking dict error.
-// A lambda that calls a performing function, passed to a row-polymorphic function, under `try`.
+// A lambda that calls a performing function, passed to a row-polymorphic function, under `try`:
+// the program runs on the interpreter tier (the closure is not lowered with the abort cell).
+// Until ADR-0166 `ax run` stopped here with an unrelated-looking dict error.
 effect Fail {
     raise(code: i64) -> Never
 }
@@ -400,17 +404,17 @@ fn main() -> i64 {
 }
 ```
 
-*Snippet: `snippets/pitfalls_9_bug.ax`*
+*Snippet: `snippets/pitfalls_9.ax`*
 
-`ax check` output: `ok`. `ax run` output:
+Output:
 
 ```
-error: key "$ab" is not in the dict - has(d, k) / get_or(d, k, default) are the total forms (ADR-0154 F2)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): `safe_div` performs the unhandled effect op `raise` — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0. (the native code would call a fn that has no native form here)
+8
 ```
 
-Workaround: perform the operation directly in the lambda (`fn() => raise(8)`, as in the
-[effects](effects.md) example) or restructure so the lambda does not call a performing
-function.
+To stay native, call the performing function directly inside the `try` rather than through a
+closure passed to another function.
 
 ## 10. `argv(i)` out of range answers `""`
 
@@ -441,7 +445,9 @@ Test `len(argv(i)) > 0` before using the result.
 ## 11. On the interpreter tier, code before an operation runs again, and everything is slow
 
 A program whose effect shape the native compiler cannot handle runs on the interpreter after a
-`note: effect shape not AOT-native yet` line. Two things follow. Where a handler clause does
+one-line `note: not AOT-native — ...` that names the construct responsible (`ax check --native`
+lists all of them; `ax build --native-only` refuses instead, [tooling](tooling.md)). Two things
+follow. Where a handler clause does
 not resume in tail position (here `resume(1)` is followed by `+ 100`), the interpreter re-runs
 the body from its start to rebuild the continuation, so side effects before the operation
 happen twice: `start` prints twice below. And the same source is much slower than native code.
@@ -482,11 +488,16 @@ fn main() -> i64 {
 Output:
 
 ```
-note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with H` block in `main` — handler `H` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `body`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_11.ax:12:5)
 start
 start
 46469
 ```
+
+The same repetition applies to mutations: under such a handler, a `push` onto a list that
+existed before the handler happens again on every resume (a body that pushes once before each
+of two operations leaves five elements, not two). That is why the native compiler refuses those
+bodies rather than replaying them itself ([effects](effects.md)); a `try` never replays.
 
 Computing `fib(24)` inside this program took 3.4 seconds for the whole `ax run`; the plain
 native program below, which includes compiling, took 0.19 seconds. If a program feels slow,
@@ -690,6 +701,22 @@ the same answer or the same named, positioned error (ADR-0152). `tieragree_tests
   to the interpreter): a 300,000-iteration `while` now peaks at about 23 MB instead of 3.3 GB.
   The interpreter and the compiler also allocate less: a `match` arm test no longer creates a
   string for the variant name (interpreted loops about 4x faster, the self-compile 21% faster).
+
+## Changed on 2026-12-13 (native under abort handlers, ADR-0166)
+
+- A `try` no longer sends a program to the interpreter because a called function has a typed
+  `let`, can `panic`, pushes onto a list it was given, or prints: a `try` never replays, so its
+  body compiles to an early exit. A handler that resumes in non-tail position allows typed
+  `let`s and `panic` too.
+- `continue` in a loop whose body can fail, and a perform used directly as a `match`
+  scrutinee, now build natively (`ax build` used to refuse them although `ax check` passed).
+  Any program that passes `ax check` and still has no native form now falls back to the
+  interpreter with the note rather than failing the build.
+- The fallback note names the region, the construct, its position and the reason. New:
+  `ax check --native`, `--native-only` and `AX_NATIVE_ONLY=1` ([tooling](tooling.md)).
+- An abort out of a `with Region { .. }` now closes the region on the native tier (before, the
+  arena stayed open: 20,000 such aborts held 925 MB under `AX_GC=1`).
+- Item 9's dictionary-key crash is gone: the program runs on the interpreter instead.
 
 ## Changed on 2026-12-13 (later)
 

@@ -161,7 +161,7 @@ fn main() -> i64 {
 Output (the first line is printed by the compiler driver; see [tooling](tooling.md)):
 
 ```
-note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the perform of `raise` in `main` — no handler the native tier can resolve at compile time encloses it (a perform inside a closure called away from its handler's body, or an op whose handler is installed in a shape only the effect runtime carries) (at docs/reference/snippets/effects_2.ax:23:33)
 5
 -1
 999
@@ -309,12 +309,70 @@ Output:
 
 ## Native and interpreter tiers
 
-`ax run` compiles natively when it can. Some effect shapes (for example a `try` around a
-row-polymorphic call that is given a raising lambda, as in the example above) are not
-native-compilable yet; the driver then prints the `note:` line shown above and runs the
-program on the interpreter tier. It is much slower there, and a few results differ: code
-before a non-tail-resumed operation runs twice, and an operation named like a builtin calls
-the builtin (see [tooling](tooling.md) and [pitfalls](pitfalls.md), items 8 and 11).
+`ax run` compiles natively when it can. When one region of a program cannot be compiled
+natively, the whole program runs on the interpreter tier, typically 100 to 2,000 times
+slower, after a one-line `note:` that names the region, the construct that forced it, its
+position and the reason (the example above: a raising lambda passed to a row-polymorphic
+function inside a `try`). `ax check --native f.ax` lists every such construct without building,
+and `ax build --native-only` refuses the fallback ([tooling](tooling.md)).
+
+Which handler shapes compile natively (ADR-0166):
+
+- **`try ... handle`** never resumes, so its body runs exactly once. It compiles to an early
+  exit whatever the called functions do: typed `let`s, pushes onto lists they were given, I/O,
+  a `panic` in some branch. An abort that leaves a `with Region { .. }` closes the region.
+- **A handler whose clauses all end in `resume(..)`** (tail position) compiles each operation
+  to a direct call of the clause. A perform used as a `match` scrutinee, or inside a loop with
+  `continue`, is fine.
+- **A handler with a clause that resumes in non-tail position, or more than once,** replays:
+  for every resume the body runs again from its start, re-using the values already decided
+  (on both tiers). It compiles natively only when re-running the body is unobservable: no I/O,
+  and no `push`/`insert`/`set` on a value that existed before the handler was installed.
+  Otherwise it runs on the interpreter, where the repetition is visible (item 11 of
+  [pitfalls](pitfalls.md)). Typed `let`s, boundary casts and `panic` are allowed.
+
+```artex
+// A `try` never replays its body, so whatever the callees do (typed lets, pushes onto a list
+// they were given, a `panic` in a branch not taken) the program compiles natively.
+effect Fail {
+    fail(code: i64) -> Never
+}
+
+fn check(x: i64) -> i64 performs fail {
+    if x < 0 { fail(x) } else { x }
+}
+
+fn collect(seen: List[i64], xs: List[i64], i: i64) -> i64 performs fail {
+    if i >= len(xs) { 0 } else {
+        let x: i64 = get(xs, i)
+        push(seen, x)
+        let v: i64 = check(x)
+        if v > 1000 { panic("out of range") } else { v + collect(seen, xs, i + 1) }
+    }
+}
+
+fn main() -> i64 {
+    let seen = list()
+    print(try { collect(seen, [1, 2, 3], 0) } handle Fail(c) => c)
+    print(try { collect(seen, [4, -5, 6], 0) } handle Fail(c) => c)
+    print(len(seen))
+    0
+}
+```
+
+*Snippet: `snippets/effects_7.ax`*
+
+Output (no `note:` line: the program is native):
+
+```
+6
+-5
+5
+```
+
+A few results differ on the interpreter tier: code before a non-tail-resumed operation runs
+again, and an operation named like a builtin calls the builtin (see [pitfalls](pitfalls.md),
+items 8 and 11).
 
 ## Not yet available
 

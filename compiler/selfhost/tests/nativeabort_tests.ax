@@ -1,0 +1,175 @@
+// selfhost/tests/nativeabort_tests.ax — ADR-0166: abort handlers (`try`) and replay-safe calls
+// stay on the NATIVE tier. Each case is pinned three ways:
+//   (1) the probe runs DIRECTLY in this unit — `ax test` compiles the unit natively, so these are
+//       native-tier values (the unit carries no un-native shape; a regression that demotes it
+//       prints the tier note and the `nat:` pins below fail first);
+//   (2) the SAME program as a source string compiles with zero surviving effect-runtime calls and
+//       no fallback/refusal marker (`compile_ll` — the exact decision `ax build` makes);
+//   (3) the source string run through the interpreter (eval.ax run_program) answers the same value.
+// The repro shapes are apps/ledger/repros/native_*.ax and build_fails_*.ax (the ledger app lost
+// half its development time to them). The last block pins the refusals that STAY (a mutation of a
+// pre-existing value under a REPLAYING handler) and that they are explained (`; ax-dyn:` marker).
+//   scripts/ax test compiler/selfhost/tests/nativeabort_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+
+// ─── the direct (native) probes ───────────────────────────────────────────────────────────────
+effect NaFail { na_fail(code: i64) -> Never }
+effect NaConsole { na_out(s: Str) -> i64 }
+effect NaFiles { na_load(p: Str) -> Str }
+
+fn na_chk(x: i64) -> i64 performs na_fail { if x < 0 { na_fail(x) } else { x } }
+fn na_three() -> i64 {
+    let n: i64 = 3
+    n
+}
+fn na_rec(n: i64) -> i64 { if n < 0 { panic("negative") } else { n } }
+fn na_add1(xs: List[i64]) -> List[i64] { push(xs, 1) }
+fn na_fill(out: List[i64], q: i64, n: i64, i: i64, acc: i64) -> i64 {
+    if i >= n { acc } else {
+        push(out, q)
+        na_fill(out, q, n, i + 1, acc + q)
+    }
+}
+fn na_split(total: i64, n: i64) -> List[i64] {
+    let out = list()
+    na_fill(out, total / n, n, 0, 0)
+    out
+}
+// the abort TAKEN through frames that hold a typed let and push onto a caller's list: the pushes
+// before the abort are observed exactly once (no replay), the handler sees the raised code.
+fn na_walk(xs: List[i64], seen: List[i64], i: i64) -> i64 performs na_fail {
+    if i >= len(xs) { 0 } else {
+        let x: i64 = get(xs, i)
+        push(seen, x)
+        let v: i64 = na_chk(x)
+        v + na_walk(xs, seen, i + 1)
+    }
+}
+fn na_total(xs: List[i64]) -> i64 performs na_fail {
+    var s := 0
+    var i := 0
+    while i < len(xs) {
+        let x = get(xs, i)
+        if x == 0 {
+            i := i + 1
+            continue
+        }
+        s := s + na_chk(x)
+        i := i + 1
+    }
+    s
+}
+handler NaCapture for NaConsole {
+    na_out(s) => {
+        let rest = resume(0)
+        s + "|" + rest
+    }
+}
+handler NaFixed for NaFiles { na_load(p) => resume("t-" + p) }
+fn na_work() -> i64 performs na_out, na_load {
+    na_out(na_load("a"))
+    na_out("two" + int_to_str(na_three()))
+    0
+}
+fn na_size(p: Str) -> i64 performs na_load {
+    match len(na_load(p)) {
+        0 => 0 - 1,
+        n => n,
+    }
+}
+
+fn test_nat_try_typed_let() -> i64 { chk_i("nat: try around a typed-let callee", try { na_chk(1) + na_three() } handle NaFail(c) => c, 4) }
+fn test_nat_try_panic_callee() -> i64 { chk_i("nat: try around a callee that can panic", try { na_chk(1) + na_rec(3) } handle NaFail(c) => c, 4) }
+fn test_nat_try_param_push() -> i64 { chk_i("nat: try around a push onto a parameter", try { na_chk(1) + len(na_add1(list())) } handle NaFail(c) => c, 2) }
+fn test_nat_try_recursive_push() -> i64 { chk_i("nat: try around a recursive push", try { na_chk(1) + len(na_split(6, 3)) } handle NaFail(c) => c, 4) }
+fn test_nat_abort_through_frames() -> i64 {
+    let seen = list()
+    let r = try { na_walk([2, 5, -7, 9], seen, 0) } handle NaFail(c) => c * 10
+    chk_i("nat: the abort taken through typed-let/push frames", r, 0 - 70)
+    + chk_i("nat: pushes before the abort observed once", len(seen), 3)
+}
+fn test_nat_continue_with_perform() -> i64 {
+    chk_i("nat: continue in a loop that performs (ok)", try { na_total([1, 0, 2]) } handle NaFail(c) => c, 3)
+    + chk_i("nat: continue in a loop that performs (abort)", try { na_total([1, 0, 0 - 1]) } handle NaFail(c) => c, 0 - 1)
+}
+fn test_nat_capture_typed_let() -> i64 {
+    let t = with NaFixed { with NaCapture { let rc = na_work()  "rc" + int_to_str(rc) } }
+    chk_s("nat: non-tail handler around a typed-let callee", t, "t-a|two3|rc0")
+}
+fn test_nat_match_on_perform() -> i64 { chk_i("nat: perform as a match scrutinee", with NaFixed { na_size("xy") }, 4) }
+
+// ─── the same programs as sources: native decision + interpreter value ─────────────────────────
+fn na_pre() -> Str {
+    "effect Fail { fail(code: i64) -> Never } fn chk(x: i64) -> i64 performs fail { if x < 0 { fail(x) } else { x } } "
+}
+fn na_src_typed_let() -> Str { na_pre() + "fn three() -> i64 { let n: i64 = 3  n } fn main() -> i64 { try { chk(1) + three() } handle Fail(c) => c }" }
+fn na_src_panic() -> Str { na_pre() + "fn rec(n: i64) -> i64 { if n < 0 { panic(\"negative\") } else { n } } fn main() -> i64 { try { chk(1) + rec(3) } handle Fail(c) => c }" }
+fn na_src_param_push() -> Str { na_pre() + "fn add1(xs: List[i64]) -> List[i64] { push(xs, 1) } fn main() -> i64 { try { chk(1) + len(add1(list())) } handle Fail(c) => c }" }
+fn na_src_rec_push() -> Str {
+    na_pre() + "fn fill(out: List[i64], q: i64, n: i64, i: i64, acc: i64) -> i64 { if i >= n { acc } else { push(out, q)  fill(out, q, n, i + 1, acc + q) } } fn split(t: i64, n: i64) -> List[i64] { let out = list()  fill(out, t / n, n, 0, 0)  out } fn main() -> i64 { try { chk(1) + len(split(6, 3)) } handle Fail(c) => c }"
+}
+fn na_src_frames() -> Str {
+    na_pre() + "fn walk(xs: List[i64], seen: List[i64], i: i64) -> i64 performs fail { if i >= len(xs) { 0 } else { let x: i64 = get(xs, i)  push(seen, x)  let v: i64 = chk(x)  v + walk(xs, seen, i + 1) } } fn main() -> i64 { let seen = list()  let r = try { walk([2, 5, 0 - 7, 9], seen, 0) } handle Fail(c) => c * 10  r * 100 + len(seen) }"
+}
+fn na_src_continue() -> Str {
+    na_pre() + "fn total(xs: List[i64]) -> i64 performs fail { var s := 0  var i := 0  while i < len(xs) { let x = get(xs, i)  if x == 0 { i := i + 1  continue }  s := s + chk(x)  i := i + 1 }  s } fn main() -> i64 { let a = try { total([1, 0, 2]) } handle Fail(c) => c  let b = try { total([1, 0, 0 - 1]) } handle Fail(c) => c  a * 10 + b }"
+}
+fn na_src_capture() -> Str {
+    "effect Console { out(s: Str) -> i64 } effect Files { load(p: Str) -> Str } handler Capture for Console { out(s) => { let rest = resume(0)  s + \"|\" + rest } } handler Fixed for Files { load(p) => resume(\"t-\" + p) } fn three() -> i64 { let n: i64 = 3  n } fn work() -> i64 performs out, load { out(load(\"a\"))  out(\"two\" + int_to_str(three()))  0 } fn main() -> i64 { let t = with Fixed { with Capture { let rc = work()  \"rc\" + int_to_str(rc) } }  len(t) }"
+}
+fn na_src_match() -> Str {
+    "effect Files { load(p: Str) -> Str } handler Fixed for Files { load(p) => resume(\"t-\" + p) } fn size(p: Str) -> i64 performs load { match len(load(p)) { 0 => 0 - 1, n => n, } } fn main() -> i64 { with Fixed { size(\"xy\") } }"
+}
+// native: no effect-runtime call survives, no refusal marker, no fallback note.
+fn na_native(ir: Str) -> Bool {
+    str_has(ir, "call i64 @ax_eff") == false && str_has(ir, "; artex-5ccu:") == false && str_has(ir, "; ax-dyn:") == false
+}
+fn na_case(label: Str, src: Str, want: i64) -> i64 {
+    chk(concat(label, " compiles natively"), na_native(compile_ll(src)))
+    + chk_i(concat(label, " (interpreter value)"), run_program(src), want)
+}
+fn test_src_try_typed_let() -> i64 { na_case("src: try + typed-let callee", na_src_typed_let(), 4) }
+fn test_src_try_panic() -> i64 { na_case("src: try + panic callee", na_src_panic(), 4) }
+fn test_src_try_param_push() -> i64 { na_case("src: try + param push", na_src_param_push(), 2) }
+fn test_src_try_rec_push() -> i64 { na_case("src: try + recursive push", na_src_rec_push(), 4) }
+fn test_src_abort_frames() -> i64 { na_case("src: abort through typed-let/push frames", na_src_frames(), 0 - 7000 + 3) }
+fn test_src_continue() -> i64 { na_case("src: continue + perform", na_src_continue(), 29) }
+fn test_src_capture() -> i64 { na_case("src: non-tail handler + typed-let callee", na_src_capture(), 12) }
+fn test_src_match() -> i64 { na_case("src: perform as match scrutinee", na_src_match(), 4) }
+
+// ─── what STAYS on the interpreter, and that it says why ──────────────────────────────────────
+// A REPLAYING handler (a clause that resumes in non-tail position or more than once) re-runs the
+// body prefix on every resume; a push onto a list that existed before the handler would repeat.
+fn na_src_replay_push() -> Str {
+    "effect Console { out(s: Str) -> i64 } handler Capture for Console { out(s) => { let rest = resume(0)  s + rest } } fn note(log: List[Str], s: Str) -> i64 performs out { push(log, s)  out(s) } fn main() -> i64 { let log = list()  let t = with Capture { note(log, \"a\")  note(log, \"b\")  \"!\" }  len(t) * 10 + len(log) }"
+}
+// the same push under a plain `try`: nothing is replayed, so it is native.
+fn na_src_try_push_pre() -> Str {
+    na_pre() + "fn note(log: List[i64], x: i64) -> i64 performs fail { push(log, x)  chk(x) } fn main() -> i64 { let log = list()  let r = try { note(log, 1) + note(log, 0 - 2) + note(log, 3) } handle Fail(c) => c  r * 10 + len(log) }"
+}
+fn test_refusal_stays_and_is_explained() -> i64 {
+    let ir = compile_ll(na_src_replay_push())
+    chk("replay + push of a pre-existing list stays on the runtime (interpreter)", str_has(ir, "call i64 @ax_eff"))
+    + chk_has("...and the fallback names the handler", ir, "; ax-dyn: ")
+    + chk_has("...the construct", ir, "the call to `push` (reached through `note`)")
+    + chk_has("...and the reason", ir, "mutates a value that existed before the handler was installed")
+    // 35, not 32: the interpreter's replay driver re-runs the body prefix per resume, so the
+    // pre-existing `log` receives 5 pushes (a; a b; a b) — the repetition the native refusal is
+    // about, observable on the tier that runs it (docs/reference/pitfalls.md).
+    + chk_i("...the interpreter value (the replayed pushes are visible)", run_program(na_src_replay_push()), 35)
+}
+fn test_try_push_preexisting_native() -> i64 { na_case("src: try + push onto a pre-existing list", na_src_try_push_pre(), 0 - 20 + 2) }

@@ -9,12 +9,13 @@ It drives the native compiler `axc`, which is built once with `scripts/rebuild-n
 | Verb | What it does |
 |---|---|
 | `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
-| `ax run f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. Effect shapes that cannot be compiled natively run on the interpreter after a `note:` line. |
-| `ax build f.ax` | same compile, no run. Leaves the executable `f` and the files `f.ll` and `f.rt.ll` beside the source. |
+| `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
+| `ax run [--native-only] f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
+| `ax build [--native-only] f.ax` | same compile, no run. Leaves the executable `f` and the files `f.ll` and `f.rt.ll` beside the source. |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
-| `ax test f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. A test whose body stops with a run-time error is a failure: natively the test program stops there (exit status nonzero); on the interpreter tier that test prints `FAIL ... (the body died ...)` and the others still run. A test body that calls `exit(0)` fails the run (`the test run ended before its verdict`), and so does a unit that does not parse or whose import cannot be found. |
+| `ax test [--native-only] f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. A test whose body stops with a run-time error is a failure: natively the test program stops there (exit status nonzero); on the interpreter tier that test prints `FAIL ... (the body died ...)` and the others still run. A test body that calls `exit(0)` fails the run (`the test run ended before its verdict`), and so does a unit that does not parse or whose import cannot be found. |
 | `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas with their `///` doc comments. Parameter types are not shown. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
 | `ax fmt [--check\|--verify] path...` | zero-configuration formatter, in place. `--check` exits 1 if any file would change; a directory argument walks its `.ax` files. |
@@ -38,6 +39,7 @@ Because `run` and `build` write build products beside the source, run them on a 
 | `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. |
 | `AX_JIT_DIR=<dir>` | where the JIT cache lives. |
 | `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
+| `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter (the same as `--native-only`). |
 | `AX_STD_DIR=<dir>` | where `use std::...` looks for the shipped library (set by `scripts/ax`). |
 | `AX_PHASE_MEM=1`, `AX_DFE_STATS=1` | compiler diagnostics: per-phase peak memory, dead-function elimination counts. |
 | `AX_RT_SRC`, `AX_GC_SRC`, `AX_INTERP_SRC`, `AX_INTERP_LIB`, `AX_RT_CACHE`, `AX_RT_LIB`, `AX_GC_LIB` | locations of the runtime sources and cached objects; set by `scripts/ax` and not meant to be set by hand. |
@@ -78,6 +80,67 @@ fn main() -> i64 {
 *Snippet: `snippets/tooling_1.ax`*
 
 `scripts/ax run` prints `exiting with 3` and exits with status 3.
+
+## Native or interpreter
+
+`ax build`, `ax run` and `ax test` compile natively unless some effect region cannot be (the
+rules are in [effects](effects.md)); then the whole program or test unit runs on the
+interpreter, typically 100 to 2,000 times slower, and the driver prints one line naming the
+region, the construct that forced it with its position, and the reason:
+
+```artex
+// A program the native tier hands to the interpreter: `Capture` resumes in non-tail position,
+// so its body is replayed on every resume, and `note` pushes onto a list made before the handler.
+effect Console {
+    out(s: Str) -> i64
+}
+
+handler Capture for Console {
+    out(s) => {
+        let rest = resume(0)
+        s + rest
+    }
+}
+
+fn note(log: List[Str], s: Str) -> i64 performs out {
+    push(log, s)
+    out(s)
+}
+
+fn main() -> i64 {
+    let log = list()
+    let t = with Capture {
+        note(log, "a")
+        note(log, "b")
+        "!"
+    }
+    print(t)
+    print(len(log))
+    0
+}
+```
+
+*Snippet: `snippets/tooling_3.ax`*
+
+`scripts/ax run docs/reference/snippets/tooling_3.ax` prints:
+
+```
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with Capture` block in `main` — handler `Capture` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:15:5)
+ab!
+5
+```
+
+`scripts/ax check --native docs/reference/snippets/tooling_3.ax` lists every cause without
+building (exit status 1; 0 and `ok: ... compiles natively` for a native program):
+
+```
+not native: docs/reference/snippets/tooling_3.ax would run on the dynamic tier (interpreter); 1 construct(s) prevent native compilation:
+  - the `with Capture` block in `main` — handler `Capture` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:15:5)
+```
+
+`scripts/ax build --native-only docs/reference/snippets/tooling_3.ax` (or `AX_NATIVE_ONLY=1`)
+prints the same cause as `error: this program is not AOT-native and --native-only forbids the
+interpreter fallback: ...` and exits with status 1.
 
 ## Diagnostics
 
@@ -150,6 +213,8 @@ describe):
 
 - A package manager or manifest beyond the `artex.pkg` root marker.
 - Debugger, profiler, or coverage verbs.
-- A single flag to force the interpreter tier or the native tier for `ax run`.
+- A flag to force the interpreter tier for `ax run` (`--native-only` forces the other way).
+- Per-function fallback: when one region needs the interpreter, the whole program runs there
+  (ADR-0166 records why).
 
 *Design notes: ADR-0098, ADR-0099 (the native toolchain), ADR-0114 (formatter), ADR-0119 (collector tiers), ADR-0123 (language server).*

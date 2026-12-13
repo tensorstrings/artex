@@ -14,7 +14,8 @@ The pages reflect behaviour as of **2026-12-13** (`490c59b`).
   `scripts/ax run`, and the output quoted on the page is what it printed. Snippets named
   `*_err.ax` are expected to fail `ax check`; the page quotes the diagnostic. Snippets named
   `*_die.ax` pass `ax check` and are expected to stop at run time with a named error; the page
-  quotes the message. The one snippet named `*_bug.ax` documents a known compiler bug.
+  quotes the message. A snippet named `*_bug.ax` documents a known compiler bug (there is none
+  at the moment: `pitfalls_9` was one until ADR-0166).
 - Run any of them from the repository root: `scripts/ax run docs/reference/snippets/types_1.ax`.
   A run leaves build products (`.ll` files and an executable) next to the source.
 - Plain `print` output is shown without quotes. A Bool prints as `true` or `false` (as `1` or
