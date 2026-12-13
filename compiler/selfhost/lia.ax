@@ -12,7 +12,14 @@
 // VC [ [hyps..], goal, "universal", "L1" ]. Mirror of src/lia.rs.
 //
 // NOTE vs the host: arithmetic is i64 here (the host uses i128 to avoid overflow in FM
-// combinations) — sound for the small coefficients real L1 refinements generate.
+// combinations) — sound for the small coefficients real L1 refinements generate; an elimination
+// pair that could overflow is skipped (combine_pairs, ADR-0162).
+//
+// ADR-0162 (the native solver is the prover, Z3 the oracle): VTerms also carry "div"/"mod"; a VC
+// with `/`, `%` or a variable product is LOWERED to a linear one first (nl_lower — exact for `/`
+// and `%` by a constant, sound facts for products), and the verify tier adds an evaluated
+// counterexample search (discharge_native / cex_find) so a non-linear REFUTED rests on a
+// concrete input checked against the predicate.
 
 // verdict codes (used as literals so there are no zero-arg helpers, which can't cross the scalar
 // boundary): 2 = VALID (proved Z3-free), 1 = UNKNOWN (Promote to Z3/Lean), 0 = INVALID (refuted
@@ -21,6 +28,7 @@
 // ─── linear terms: a value [ok, coeffs, konst] — ok=1 if linear (coeffs: var->i64; konst i64) ──
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use verify::{parse_unit, vc_for, vcgen_demo, vcgen_failures_for, vcgen_fn, vcgen_fn_vcs}
+use ast::{streq}
 
 pub fn lt(ok: i64, coeffs: Dyn, konst: i64) -> Dyn { push(push(push(list(), ok), coeffs), konst) }
 fn lt_ok(t: Dyn) -> i64 { get(t, 0) }
@@ -206,9 +214,25 @@ fn elim_pair(p: Dyn, n: Dyn, v: Str) -> Dyn {
     let strict = if cn_strict(p) == 1 || cn_strict(n) == 1 { 1 } else { 0 }
     tighten(cons(c3, cn_konst(p) * mp + cn_konst(n) * mn, strict))
 }
+// OVERFLOW GUARD (ADR-0162): i64 arithmetic traps on overflow (ADR-0154), so an elimination pair
+// whose combination could leave ±2^60 is SKIPPED rather than computed — the round loses that one
+// derived constraint (a weaker system: an UNSAT verdict stays sound) and is marked inexact
+// (round_exact), so no refutation rests on it. Before, such a pair killed the compiler.
+fn cn_max(c: Dyn, ks: Dyn, i: i64, acc: i64) -> i64 {
+    if i < len(ks) { let v = lia_iabs(get(cn_coeffs(c), get(ks, i)))  cn_max(c, ks, i + 1, if v > acc { v } else { acc }) } else { acc }
+}
+fn mag_ok(m: i64, mult: i64) -> Bool { m == 0 || mult <= 1152921504606846976 / m }
+fn pair_small(p: Dyn, n: Dyn, v: Str) -> Bool {
+    let mp = lia_iabs(cn_coeff_of(n, v))
+    let mn = lia_iabs(cn_coeff_of(p, v))
+    mag_ok(cn_max(p, keys(cn_coeffs(p)), 0, lia_iabs(cn_konst(p))), mp) && mag_ok(cn_max(n, keys(cn_coeffs(n)), 0, lia_iabs(cn_konst(n))), mn)
+}
 fn combine_pairs(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64, acc: Dyn) -> Dyn {
     if pi < len(pos) {
-        if ni < len(neg) { combine_pairs(pos, neg, v, pi, ni + 1, push(acc, elim_pair(get(pos, pi), get(neg, ni), v))) }
+        if ni < len(neg) {
+            if pair_small(get(pos, pi), get(neg, ni), v) { combine_pairs(pos, neg, v, pi, ni + 1, push(acc, elim_pair(get(pos, pi), get(neg, ni), v))) }
+            else { combine_pairs(pos, neg, v, pi, ni + 1, acc) }
+        }
         else { combine_pairs(pos, neg, v, pi + 1, 0, acc) }
     } else { acc }
 }
@@ -220,23 +244,31 @@ fn pair_is_exact(p: Dyn, n: Dyn, v: Str) -> i64 {
 // 1 iff EVERY pos×neg pair of this elimination round is exact (so the round loses no integer points).
 fn round_exact(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64) -> i64 {
     if pi < len(pos) {
-        if ni < len(neg) { if pair_is_exact(get(pos, pi), get(neg, ni), v) == 0 { 0 } else { round_exact(pos, neg, v, pi, ni + 1) } }
+        if ni < len(neg) { if pair_is_exact(get(pos, pi), get(neg, ni), v) == 0 || !pair_small(get(pos, pi), get(neg, ni), v) { 0 } else { round_exact(pos, neg, v, pi, ni + 1) } }
         else { round_exact(pos, neg, v, pi + 1, 0) }
     } else { 1 }
 }
 // satisfiability over ℚ: eliminate each variable; a constant contradiction at any point ⇒ UNSAT.
 // Returns [sat, exact]: sat=1 if ℚ-satisfiable; exact=1 iff every elimination pair was exact (so a
 // ℚ solution implies a ℤ solution — the dark shadow that lets us refute, not just fail to prove).
+// SIZE CAP (ADR-0162): Fourier–Motzkin can grow doubly exponentially, and the lowered `/`/`%`/
+// product systems are larger than the linear ones were — a constraint set past 400, or a round
+// past 4000 pairs, gives up as "satisfiable, inexact" (no VALID from it, and no INVALID either).
+// Found by the randomized oracle run: an uncapped blow-up exhausted the stack.
 fn fm(cs: Dyn, vars: Dyn, vi: i64, exact: i64) -> Dyn {
     if has_contradiction(cs, 0) { push(push(list(), 0), exact) }
     else if vi >= len(vars) { push(push(list(), 1), exact) }
+    else if len(cs) > 400 { push(push(list(), 1), 0) }
     else {
         let v = get(vars, vi)
         let pos = select_sign(cs, v, 1, 0, list())
         let neg = select_sign(cs, v, 0 - 1, 0, list())
         let zero = select_sign(cs, v, 0, 0, list())
-        let nexact = if exact == 1 { round_exact(pos, neg, v, 0, 0) } else { 0 }
-        fm(combine_pairs(pos, neg, v, 0, 0, zero), vars, vi + 1, nexact)
+        if len(pos) * len(neg) > 4000 { push(push(list(), 1), 0) }
+        else {
+            let nexact = if exact == 1 { round_exact(pos, neg, v, 0, 0) } else { 0 }
+            fm(combine_pairs(pos, neg, v, 0, 0, zero), vars, vi + 1, nexact)
+        }
     }
 }
 fn satisfiable(cs: Dyn) -> Dyn { fm(cs, keys(collect_vars(cs, 0, dict())), 0, 1) }
@@ -365,19 +397,584 @@ fn constraints_all(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
 // and the negated goal is a DNF too, so `==`/`&&`/`||` goals decide. VALID iff EVERY case of
 // hyps ∧ ¬goal is UNSAT; INVALID iff some case is exactly ℤ-satisfiable with nothing dropped. A
 // purely conjunctive VC is ONE case — byte-for-byte the system the conjunctive path decided.
+// A VC with `/`, `%` or a variable product (ADR-0162 §4) is first LOWERED (nl_lower below) to a
+// linear one; the lowered VC is decided the same way, except that its INVALID is not trusted
+// here (a product atom is an abstraction) — it reads UNKNOWN, and the verify tier's
+// counterexample search (discharge_native) is what may refute it, on a concrete evaluated input.
+// A VC with none of those shapes takes exactly the old path.
 pub fn discharge_lia(vc: Dyn) -> i64 { discharge_lia_k(vc, 0) }
 pub fn discharge_lia_k(vc: Dyn, lenok: i64) -> i64 {
     if len(vc) < 4 { 1 }     // ["none"] / ["skip",..] — nothing to decide here
+    else if vc_nl(vc) {
+        // the lowered VC first; if it does not prove, the old path (whose drops differ) may.
+        if lia_core(nl_lower(vc), lenok) == 2 { 2 } else if lia_core(vc, lenok) == 2 { 2 } else { 1 }
+    }
+    else { lia_core(vc, lenok) }
+}
+fn lia_core(vc: Dyn, lenok: i64) -> i64 {
+    let ng = dnf_of(get(vc, 1), 0)
+    if get(ng, 0) == 0 { 1 }
     else {
-        let ng = dnf_of(get(vc, 1), 0)
-        if get(ng, 0) == 0 { 1 }
+        let h = hyps_dnf(get(vc, 0), 0, 0, push(list(), list()))
+        let cs = get(h, 1)
+        if len(cs) * len(get(ng, 1)) > 16 { 1 }
+        else { cases_go(dnf_prod_go(cs, get(ng, 1), 0, 0, list()), 0, get(h, 0), 2, lenok) }
+    }
+}
+// the VERIFY-tier discharge (ADR-0162): the lia floor above, then — only when it is UNKNOWN — a
+// bounded search for a concrete counterexample (cex_find), checked by evaluating every hypothesis
+// and the goal with the runtime's own integer semantics. 2 VALID / 0 INVALID / 1 UNKNOWN. The
+// check tier keeps calling discharge_lia (no search on the compile path).
+pub fn discharge_native(vc: Dyn) -> i64 {
+    let r = discharge_lia(vc)
+    if r == 1 && len(vc) >= 4 { if get(cex_find(vc), 0) == "some" { 0 } else { 1 } } else { r }
+}
+
+// ═══ NON-LINEAR LOWERING (ADR-0162 §4) ═══════════════════════════════════════════════════════════
+// Rewrites a VC whose terms hold `/`, `%` or a product of two non-constant linear terms into a
+// LINEAR VC that is implied by it, so the Fourier–Motzkin core above can decide it:
+//   * `t / k`, `t % k` (k a nonzero constant, |k| <= 2^31; t linear): a fresh quotient q with the
+//     EXACT truncating-division side condition (Artex's runtime semantics on both tiers, measured:
+//     -7 / 3 = -2, -7 % 3 = -1, 7 / -3 = -2, 7 % -3 = 1):
+//         (t >= 0 ∧ 0 <= t - |k|·q <= |k|-1) ∨ (t < 0 ∧ -(|k|-1) <= t - |k|·q <= 0)
+//     `t / k` becomes q (or -q for k < 0) and `t % k` becomes t - |k|·q. At most 4 such nodes
+//     (each side condition doubles the case count; hyps_dnf drops past 16 cases — weaker, sound).
+//   * `a * b` (a, b linear, neither constant): an ATOM variable m, plus facts true of every
+//     integer product under the hypotheses — McCormick bounds from the factors' bounds (projected
+//     by FM, so sign facts like `x >= 0 ∧ y >= 1 ⇒ m >= x` fall out), the integer square facts
+//     (a·a >= 0, a·a >= a, a·a >= -a, a·a >= 3a-2, a·a >= -3a-2 — each (a-c)(a-c-1) >= 0), and an
+//     exact case split when a factor ranges over <= 7 values. At most 4 atoms; an over-cap
+//     product stays non-linear (its hypothesis is dropped, a goal over it is UNKNOWN).
+// Every added fact is TRUE of the real product/quotient, so ℚ-UNSAT of the lowered system is
+// ℤ-UNSAT of the original (VALID is sound). An atom is an abstraction, so a model of the lowered
+// system is not a counterexample: discharge_lia_k never reports its INVALID (above).
+fn vt1(tag: Dyn, a: Dyn) -> Dyn { push(push(list(), tag), a) }
+fn vt2(tag: Dyn, a: Dyn, b: Dyn) -> Dyn { push(push(push(list(), tag), a), b) }
+fn vpc(op: Dyn, a: Dyn, b: Dyn) -> Dyn { push(push(push(push(list(), "cmp"), op), a), b) }
+fn vti(n: i64) -> Dyn { vt1("int", n) }
+fn vt_show(t: Dyn) -> Str {
+    let g = get(t, 0)
+    if g == "int" { int_to_str(get(t, 1)) }
+    else if g == "var" { get(t, 1) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { "(${g} ${vt_show(get(t, 1))} ${vt_show(get(t, 2))})" }
+    else { "?" }
+}
+fn lt_const(l: Dyn) -> Bool { if lt_ok(l) == 1 { coeffs_all_zero(lt_coeffs(l), keys(lt_coeffs(l)), 0) } else { false } }
+fn lt_lin_nc(l: Dyn) -> Bool { if lt_ok(l) == 1 { !coeffs_all_zero(lt_coeffs(l), keys(lt_coeffs(l)), 0) } else { false } }
+// [1, k] when `t` lowers to the constant k, else [0, 0] (smt.ax asks: only constant divisors go to z3).
+pub fn vt_const(t: Dyn) -> Dyn { let l = lin_of(t)  if lt_const(l) { push(push(list(), 1), lt_konst(l)) } else { push(push(list(), 0), 0) } }
+fn vt_nl(t: Dyn) -> Bool {
+    let g = get(t, 0)
+    if g == "div" || g == "mod" { true }
+    else if g == "mul" {
+        if vt_nl(get(t, 1)) || vt_nl(get(t, 2)) { true } else { lt_lin_nc(lin_of(get(t, 1))) && lt_lin_nc(lin_of(get(t, 2))) }
+    }
+    else if g == "add" || g == "sub" { vt_nl(get(t, 1)) || vt_nl(get(t, 2)) }
+    else { false }
+}
+fn vp_nl(p: Dyn) -> Bool {
+    let g = get(p, 0)
+    if g == "cmp" { vt_nl(get(p, 2)) || vt_nl(get(p, 3)) }
+    else if g == "and" || g == "or" { vp_nl(get(p, 1)) || vp_nl(get(p, 2)) }
+    else { false }
+}
+fn vps_nl(ps: Dyn, i: i64) -> Bool { if i < len(ps) { if vp_nl(get(ps, i)) { true } else { vps_nl(ps, i + 1) } } else { false } }
+// does the VC need lowering (a `/`, `%`, or variable product anywhere)?
+pub fn vc_nl(vc: Dyn) -> Bool { if len(vc) < 4 { false } else { vp_nl(get(vc, 1)) || vps_nl(get(vc, 0), 0) } }
+// lowering state: fresh counter, memo (shape key -> fresh name, so a repeated `x % 2` or `x * y`
+// is ONE variable), the div/mod side conditions, the product atoms [name, a, b].
+fn lw_new() -> Dyn { insert(insert(insert(insert(insert(dict(), "n", 0), "ndm", 0), "memo", dict()), "side", list()), "atoms", list()) }
+fn lw_fresh(st: Dyn, pre: Str) -> Str { let n = get(st, "n")  let u = insert(st, "n", n + 1)  "${pre}${int_to_str(n)}" }
+fn lw_term(t: Dyn, st: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "add" || g == "sub" { let a = lw_term(get(t, 1), st)  vt2(g, a, lw_term(get(t, 2), st)) }
+    else if g == "mul" { let a = lw_term(get(t, 1), st)  lw_mul(a, lw_term(get(t, 2), st), st) }
+    else if g == "div" || g == "mod" { let a = lw_term(get(t, 1), st)  lw_dm(g, a, lw_term(get(t, 2), st), st) }
+    else { t }
+}
+fn lw_mul(a: Dyn, b: Dyn, st: Dyn) -> Dyn {
+    if lt_lin_nc(lin_of(a)) && lt_lin_nc(lin_of(b)) {
+        let sa = vt_show(a)
+        let sb = vt_show(b)
+        let memo = get(st, "memo")
+        let k1 = "m:${sa}*${sb}"
+        let k2 = "m:${sb}*${sa}"
+        if has(memo, k1) { vt1("var", get(memo, k1)) }
+        else if has(memo, k2) { vt1("var", get(memo, k2)) }
+        else if len(get(st, "atoms")) >= 4 { vt2("mul", a, b) }
         else {
-            let h = hyps_dnf(get(vc, 0), 0, 0, push(list(), list()))
-            let cs = get(h, 1)
-            if len(cs) * len(get(ng, 1)) > 16 { 1 }
-            else { cases_go(dnf_prod_go(cs, get(ng, 1), 0, 0, list()), 0, get(h, 0), 2, lenok) }
+            let nm = lw_fresh(st, "$nl$")
+            let u = insert(memo, k1, nm)
+            let u2 = push(get(st, "atoms"), push(push(push(list(), nm), a), b))
+            vt1("var", nm)
+        }
+    } else { vt2("mul", a, b) }
+}
+// the exact truncating-division side condition for quotient q of `a` by k > 0.
+fn lw_side(a: Dyn, k: i64, q: Str) -> Dyn {
+    let m = vt2("sub", a, vt2("mul", vti(k), vt1("var", q)))
+    let pos = vt2("and", vpc(">=", a, vti(0)), vt2("and", vpc(">=", m, vti(0)), vpc("<=", m, vti(k - 1))))
+    let neg = vt2("and", vpc("<", a, vti(0)), vt2("and", vpc("<=", m, vti(0)), vpc(">=", m, vti(0 - (k - 1)))))
+    vt2("or", pos, neg)
+}
+fn lw_dm(g: Dyn, a: Dyn, b: Dyn, st: Dyn) -> Dyn {
+    let lb = lin_of(b)
+    let kk = if lt_const(lb) { lt_konst(lb) } else { 0 }
+    let la = lin_of(a)
+    // constant by constant: fold it with the runtime's own `/` and `%` (which truncate on both
+    // tiers, measured — exactly as the program will).
+    if kk != 0 && lt_const(la) { if g == "div" { vti(lt_konst(la) / kk) } else { vti(lt_konst(la) % kk) } }
+    else if lt_ok(la) == 1 && kk != 0 && lia_iabs(kk) <= 2147483648 {
+        let k = lia_iabs(kk)
+        let key = "d:${vt_show(a)}/${int_to_str(k)}"
+        let memo = get(st, "memo")
+        let q = if has(memo, key) { get(memo, key) }
+            else if get(st, "ndm") >= 4 { "" }
+            else {
+                // "~q<n>": sorts after every source/SSA name, so FM eliminates the quotient LAST —
+                // the original variables go first and the GCD tightening then sees `k·q = …`
+                // (eliminating q first loses the integrality of `x == k·q`; measured).
+                let nm = lw_fresh(st, "~q")
+                let u = insert(memo, key, nm)
+                let u2 = insert(st, "ndm", get(st, "ndm") + 1)
+                let u3 = push(get(st, "side"), lw_side(a, k, nm))
+                nm
+            }
+        if len(q) == 0 { vt2(g, a, b) }
+        else if g == "div" { if kk > 0 { vt1("var", q) } else { vt2("sub", vti(0), vt1("var", q)) } }
+        else { vt2("sub", a, vt2("mul", vti(k), vt1("var", q))) }
+    } else { vt2(g, a, b) }
+}
+fn lw_pred(p: Dyn, st: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { let a = lw_term(get(p, 2), st)  vpc(get(p, 1), a, lw_term(get(p, 3), st)) }
+    else if g == "and" || g == "or" { let a = lw_pred(get(p, 1), st)  vt2(g, a, lw_pred(get(p, 2), st)) }
+    else { p }
+}
+fn lw_preds(ps: Dyn, i: i64, st: Dyn, acc: Dyn) -> Dyn { if i < len(ps) { lw_preds(ps, i + 1, st, push(acc, lw_pred(get(ps, i), st))) } else { acc } }
+pub fn nl_lower(vc: Dyn) -> Dyn {
+    let st = lw_new()
+    let hs = lw_preds(get(vc, 0), 0, st, list())
+    let g = lw_pred(get(vc, 1), st)
+    let base = dnf_app(get(st, "side"), 0, hs)
+    push(push(push(push(list(), nl_atoms(get(st, "atoms"), 0, base)), g), "universal"), "L1")
+}
+fn nl_atoms(ats: Dyn, i: i64, hyps: Dyn) -> Dyn {
+    if i < len(ats) { nl_atoms(ats, i + 1, dnf_app(nl_facts(get(ats, i), hyps), 0, hyps)) } else { hyps }
+}
+// ─── factor bounds by FM projection: [hasLo, lo, hasHi, hi] of linear term `a` under `hyps` ──────
+// A fresh "~t" (sorts after every identifier, never a source name) is pinned to `a`; every other
+// variable is eliminated in each hypothesis case; the remaining constraints on "~t" give integer
+// bounds (floor/ceil — `a` is an integer); the result is the hull over the satisfiable cases. A
+// projection is a relaxation, so these bounds hold for every integer model. Capped: a case whose
+// constraint set passes 300 gives up (no bounds); |bound| > 1e4 is discarded (bd_clip — the
+// McCormick constants are products of two bounds and must stay far from i64 overflow).
+fn bd_none() -> Dyn { push(push(push(push(list(), 0), 0), 0), 0) }
+fn bd4(hl: i64, lo: i64, hh: i64, hi: i64) -> Dyn { push(push(push(push(list(), hl), lo), hh), hi) }
+fn bd_clip(b: Dyn) -> Dyn {
+    let hl = if get(b, 0) == 1 && lia_iabs(get(b, 1)) <= 10000 { 1 } else { 0 }
+    let hh = if get(b, 2) == 1 && lia_iabs(get(b, 3)) <= 10000 { 1 } else { 0 }
+    bd4(hl, if hl == 1 { get(b, 1) } else { 0 }, hh, if hh == 1 { get(b, 3) } else { 0 })
+}
+fn fm_proj(cs: Dyn, vars: Dyn, vi: i64) -> Dyn {
+    if has_contradiction(cs, 0) { push(list(), "unsat") }
+    else if len(cs) > 300 { push(list(), "big") }
+    else if vi >= len(vars) { push(push(list(), "ok"), cs) }
+    else {
+        let v = get(vars, vi)
+        if v == "~t" { fm_proj(cs, vars, vi + 1) }
+        else {
+            let pos = select_sign(cs, v, 1, 0, list())
+            let neg = select_sign(cs, v, 0 - 1, 0, list())
+            let zero = select_sign(cs, v, 0, 0, list())
+            if len(pos) * len(neg) > 4000 { push(list(), "big") } else { fm_proj(combine_pairs(pos, neg, v, 0, 0, zero), vars, vi + 1) }
         }
     }
+}
+// fold the constraints on "~t" (all else eliminated) into the tightest integer bounds.
+fn bd_of(cs: Dyn, i: i64, b: Dyn) -> Dyn {
+    if i < len(cs) {
+        let c = get(cs, i)
+        let cv = cn_coeff_of(c, "~t")
+        if cv > 0 {
+            let cand = lia_floordiv(0 - cn_konst(c), cv)
+            bd_of(cs, i + 1, bd4(get(b, 0), get(b, 1), 1, if get(b, 2) == 1 && get(b, 3) < cand { get(b, 3) } else { cand }))
+        } else if cv < 0 {
+            let cand = lia_ceildiv(cn_konst(c), 0 - cv)
+            bd_of(cs, i + 1, bd4(1, if get(b, 0) == 1 && get(b, 1) > cand { get(b, 1) } else { cand }, get(b, 2), get(b, 3)))
+        } else { bd_of(cs, i + 1, b) }
+    } else { b }
+}
+// hull of a case's bounds into the running [seen, hasLo, lo, hasHi, hi].
+fn bd_hull(acc: Dyn, b: Dyn) -> Dyn {
+    if get(acc, 0) == 0 { push(push(push(push(push(list(), 1), get(b, 0)), get(b, 1)), get(b, 2)), get(b, 3)) }
+    else {
+        let hl = if get(acc, 1) == 1 && get(b, 0) == 1 { 1 } else { 0 }
+        let hh = if get(acc, 3) == 1 && get(b, 2) == 1 { 1 } else { 0 }
+        let lo = if get(acc, 2) < get(b, 1) { get(acc, 2) } else { get(b, 1) }
+        let hi = if get(acc, 4) > get(b, 3) { get(acc, 4) } else { get(b, 3) }
+        push(push(push(push(push(list(), 1), hl), lo), hh), hi)
+    }
+}
+fn bd_cases(cases: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(cases) {
+        let cs = with_len_facts(get(cases, i))
+        let pr = fm_proj(cs, keys(collect_vars(cs, 0, dict())), 0)
+        if get(pr, 0) == "unsat" { bd_cases(cases, i + 1, acc) }
+        else if get(pr, 0) == "big" { push(push(push(push(push(list(), 1), 0), 0), 0), 0) }
+        else { bd_cases(cases, i + 1, bd_hull(acc, bd_of(get(pr, 1), 0, bd_none()))) }
+    } else { acc }
+}
+fn lw_bounds(hyps: Dyn, a: Dyn) -> Dyn {
+    let h2 = dnf_app(hyps, 0, push(list(), vpc("==", vt1("var", "~t"), a)))
+    let hd = hyps_dnf(h2, 0, 0, push(list(), list()))
+    let r = bd_cases(get(hd, 1), 0, push(push(push(push(push(list(), 0), 0), 0), 0), 0))
+    if get(r, 0) == 0 { bd_none() } else { bd_clip(bd4(get(r, 1), get(r, 2), get(r, 3), get(r, 4))) }
+}
+// ─── the facts of one atom m = a·b ──────────────────────────────────────────────────────────────
+fn lin2(ca: i64, a: Dyn, cb: i64, b: Dyn, k: i64) -> Dyn { vt2("add", vt2("add", vt2("mul", vti(ca), a), vt2("mul", vti(cb), b)), vti(k)) }
+// McCormick: (a-la)(b-lb) >= 0, (ua-a)(ub-b) >= 0, (ua-a)(b-lb) >= 0, (a-la)(ub-b) >= 0 — each
+// a product of two non-negative integers, expanded; emitted only when its bounds are known.
+fn mc_facts(m: Dyn, a: Dyn, b: Dyn, ba: Dyn, bb: Dyn, acc: Dyn) -> Dyn {
+    let la = get(ba, 1)
+    let ua = get(ba, 3)
+    let lb = get(bb, 1)
+    let ub = get(bb, 3)
+    let u1 = if get(ba, 0) == 1 && get(bb, 0) == 1 { push(acc, vpc(">=", m, lin2(lb, a, la, b, 0 - la * lb))) } else { acc }
+    let u2 = if get(ba, 2) == 1 && get(bb, 2) == 1 { push(acc, vpc(">=", m, lin2(ub, a, ua, b, 0 - ua * ub))) } else { acc }
+    let u3 = if get(ba, 2) == 1 && get(bb, 0) == 1 { push(acc, vpc("<=", m, lin2(lb, a, ua, b, 0 - ua * lb))) } else { acc }
+    let u4 = if get(ba, 0) == 1 && get(bb, 2) == 1 { push(acc, vpc("<=", m, lin2(ub, a, la, b, 0 - la * ub))) } else { acc }
+    acc
+}
+// a·a >= (2c+1)·a - c(c+1) for c in {-2,-1,0,1}: (a-c)(a-c-1) >= 0 holds for every integer a.
+fn sq_facts(m: Dyn, a: Dyn, acc: Dyn) -> Dyn {
+    let u0 = push(acc, vpc(">=", m, vti(0)))
+    let u1 = push(acc, vpc(">=", m, vt2("mul", vti(1), a)))
+    let u2 = push(acc, vpc(">=", m, vt2("mul", vti(0 - 1), a)))
+    let u3 = push(acc, vpc(">=", m, vt2("sub", vt2("mul", vti(3), a), vti(2))))
+    let u4 = push(acc, vpc(">=", m, vt2("sub", vt2("mul", vti(0 - 3), a), vti(2))))
+    acc
+}
+// the exact split of m = a·b over a factor `x` ranging over lo..hi (<= 7 values): ∨_v (x == v ∧ m == v·other).
+fn split_or(m: Dyn, x: Dyn, other: Dyn, v: i64, hi: i64) -> Dyn {
+    let c = vt2("and", vpc("==", x, vti(v)), vpc("==", m, vt2("mul", vti(v), other)))
+    if v >= hi { c } else { vt2("or", c, split_or(m, x, other, v + 1, hi)) }
+}
+fn nl_facts(at: Dyn, hyps: Dyn) -> Dyn {
+    let m = vt1("var", get(at, 0))
+    let a = get(at, 1)
+    let b = get(at, 2)
+    let same = streq(vt_show(a), vt_show(b)) > 0
+    let ba = lw_bounds(hyps, a)
+    let bb = if same { ba } else { lw_bounds(hyps, b) }
+    let acc = mc_facts(m, a, b, ba, bb, if same { sq_facts(m, a, list()) } else { list() })
+    let wa = if get(ba, 0) == 1 && get(ba, 2) == 1 { get(ba, 3) - get(ba, 1) } else { 99 }
+    let wb = if get(bb, 0) == 1 && get(bb, 2) == 1 { get(bb, 3) - get(bb, 1) } else { 99 }
+    if wa <= 6 && wa <= wb { push(acc, split_or(m, a, b, get(ba, 1), get(ba, 3))) }
+    else if wb <= 6 { push(acc, split_or(m, b, a, get(bb, 1), get(bb, 3))) }
+    else { acc }
+}
+
+// ═══ COUNTEREXAMPLE SEARCH (ADR-0162 §4, step c) ═════════════════════════════════════════════════
+// A REFUTED the lia core cannot give (an inexact elimination, a lowered `/`/`%`, a product) must
+// rest on a CONCRETE integer input: cex_find enumerates a bounded grid of candidate values for the
+// VC's free variables, derives every equation-defined variable (an SSA `x$k == t`, a guard
+// `n == 0`) by evaluation, and accepts a candidate only if EVERY hypothesis evaluates true and
+// the goal evaluates false — with the runtime's own semantics (truncating `/` and `%`, measured
+// on both tiers), so the witness is checked against the predicate as written, nothing dropped.
+// Refused outright: a VC over a length ("$len$…": length is mutable, as lia refuses), or with a
+// shape it cannot evaluate (an "unsupported" node). Caps: <= 6 free variables, <= 4096
+// candidates, candidate values from {0, ±1, ±2, ±3} and the VC's own constants c, c±1 (|c| <= 1e6);
+// every intermediate value bounded by 2^40 (a product's operands by 2^30) — out of range is "no
+// value", never a trap. ["some", assignment] or ["none"].
+fn ev_ok(n: i64) -> Dyn { push(push(list(), 1), n) }
+fn ev_bad() -> Dyn { push(push(list(), 0), 0) }
+fn ev_big(n: i64) -> Bool { n > 1099511627776 || n < 0 - 1099511627776 }
+fn ev_chk(n: i64) -> Dyn { if ev_big(n) { ev_bad() } else { ev_ok(n) } }
+fn ev_v(r: Dyn) -> i64 { get(r, 1) }
+fn ev_op(g: Dyn, x: i64, y: i64) -> Dyn {
+    if g == "add" { ev_chk(x + y) }
+    else if g == "sub" { ev_chk(x - y) }
+    else if g == "mul" { if lia_iabs(x) > 1073741824 || lia_iabs(y) > 1073741824 { ev_bad() } else { ev_chk(x * y) } }
+    else if y == 0 { ev_bad() }   // a division by zero traps at run time: no counterexample there
+    else if g == "div" { ev_chk(x / y) }
+    else { ev_chk(x % y) }
+}
+fn ev_term(t: Dyn, asg: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "int" { ev_chk(get(t, 1)) }
+    else if g == "var" { if has(asg, get(t, 1)) { ev_ok(get(asg, get(t, 1))) } else { ev_bad() } }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+        let a = ev_term(get(t, 1), asg)
+        if get(a, 0) == 0 { a }
+        else {
+            let b = ev_term(get(t, 2), asg)
+            if get(b, 0) == 0 { b } else { ev_op(g, ev_v(a), ev_v(b)) }
+        }
+    }
+    else { ev_bad() }
+}
+fn ev_cmp(op: Dyn, x: i64, y: i64) -> Bool {
+    if op == "<" { x < y } else if op == "<=" { x <= y } else if op == ">" { x > y }
+    else if op == ">=" { x >= y } else if op == "==" { x == y } else { x != y }
+}
+// 1 true, 0 false, -1 cannot evaluate.
+pub fn ev_pred(p: Dyn, asg: Dyn) -> i64 {
+    let g = get(p, 0)
+    if g == "cmp" {
+        let a = ev_term(get(p, 2), asg)
+        let b = ev_term(get(p, 3), asg)
+        if get(a, 0) == 0 || get(b, 0) == 0 { 0 - 1 } else if ev_cmp(get(p, 1), ev_v(a), ev_v(b)) { 1 } else { 0 }
+    }
+    else if g == "and" {
+        let a = ev_pred(get(p, 1), asg)
+        let b = ev_pred(get(p, 2), asg)
+        if a == 0 || b == 0 { 0 } else if a == 1 && b == 1 { 1 } else { 0 - 1 }
+    }
+    else if g == "or" {
+        let a = ev_pred(get(p, 1), asg)
+        let b = ev_pred(get(p, 2), asg)
+        if a == 1 || b == 1 { 1 } else if a == 0 && b == 0 { 0 } else { 0 - 1 }
+    }
+    else { 0 - 1 }
+}
+fn ev_all(ps: Dyn, i: i64, asg: Dyn) -> Bool { if i < len(ps) { if ev_pred(get(ps, i), asg) == 1 { ev_all(ps, i + 1, asg) } else { false } } else { true } }
+// does `w` witness that `vc` is INVALID: every hypothesis true, the goal false?
+pub fn cex_check(vc: Dyn, w: Dyn) -> Bool { if ev_all(get(vc, 0), 0, w) { ev_pred(get(vc, 1), w) == 0 } else { false } }
+fn cx_vars_t(t: Dyn, acc: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "var" { insert(acc, get(t, 1), 1) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { cx_vars_t(get(t, 2), cx_vars_t(get(t, 1), acc)) }
+    else { acc }
+}
+fn cx_vars_p(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { cx_vars_t(get(p, 3), cx_vars_t(get(p, 2), acc)) }
+    else if g == "and" || g == "or" { cx_vars_p(get(p, 2), cx_vars_p(get(p, 1), acc)) }
+    else { acc }
+}
+fn cx_vars_ps(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { cx_vars_ps(ps, i + 1, cx_vars_p(get(ps, i), acc)) } else { acc } }
+fn cx_consts_t(t: Dyn, acc: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "int" { if lia_iabs(get(t, 1)) <= 1000000 { insert(acc, int_to_str(get(t, 1)), get(t, 1)) } else { acc } }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { cx_consts_t(get(t, 2), cx_consts_t(get(t, 1), acc)) }
+    else { acc }
+}
+fn cx_consts_p(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { cx_consts_t(get(p, 3), cx_consts_t(get(p, 2), acc)) }
+    else if g == "and" || g == "or" { cx_consts_p(get(p, 2), cx_consts_p(get(p, 1), acc)) }
+    else { acc }
+}
+fn cx_consts_ps(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { cx_consts_ps(ps, i + 1, cx_consts_p(get(ps, i), acc)) } else { acc } }
+fn cx_unsup_t(t: Dyn) -> Bool {
+    let g = get(t, 0)
+    if g == "int" || g == "var" { false }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { cx_unsup_t(get(t, 1)) || cx_unsup_t(get(t, 2)) }
+    else { true }
+}
+fn cx_unsup_p(p: Dyn) -> Bool {
+    let g = get(p, 0)
+    if g == "cmp" { cx_unsup_t(get(p, 2)) || cx_unsup_t(get(p, 3)) }
+    else if g == "and" || g == "or" { cx_unsup_p(get(p, 1)) || cx_unsup_p(get(p, 2)) }
+    else { true }
+}
+fn cx_unsup_ps(ps: Dyn, i: i64) -> Bool { if i < len(ps) { if cx_unsup_p(get(ps, i)) { true } else { cx_unsup_ps(ps, i + 1) } } else { false } }
+// the equation-defined variables, in hypothesis order: [[v, t], ..] for a hyp `v == t` with v not
+// in t (the first definition of each v wins; later ones are checked as ordinary hypotheses).
+fn cx_defs(hyps: Dyn, i: i64, seen: Dyn, acc: Dyn) -> Dyn {
+    if i < len(hyps) {
+        let h = get(hyps, i)
+        if get(h, 0) == "cmp" && get(h, 1) == "==" && get(get(h, 2), 0) == "var" {
+            let v = get(get(h, 2), 1)
+            if has(seen, v) || has(cx_vars_t(get(h, 3), dict()), v) { cx_defs(hyps, i + 1, seen, acc) }
+            else { let u = insert(seen, v, 1)  cx_defs(hyps, i + 1, seen, push(acc, push(push(list(), v), get(h, 3)))) }
+        } else { cx_defs(hyps, i + 1, seen, acc) }
+    } else { acc }
+}
+fn cx_free(vs: Dyn, i: i64, seen: Dyn, acc: Dyn) -> Dyn {
+    if i < len(vs) { cx_free(vs, i + 1, seen, if has(seen, get(vs, i)) { acc } else { push(acc, get(vs, i)) }) } else { acc }
+}
+fn cx_add(acc: Dyn, seen: Dyn, n: i64) -> i64 {
+    let k = int_to_str(n)
+    if has(seen, k) { 0 } else { let u = insert(seen, k, 1)  let u2 = push(acc, n)  0 }
+}
+fn cx_cands_c(cs: Dyn, i: i64, acc: Dyn, seen: Dyn) -> Dyn {
+    if i < len(cs) {
+        let c = get(cs, i)
+        let u1 = cx_add(acc, seen, c)
+        let u2 = cx_add(acc, seen, c + 1)
+        let u3 = cx_add(acc, seen, c - 1)
+        let u4 = cx_add(acc, seen, 0 - c)
+        cx_cands_c(cs, i + 1, acc, seen)
+    } else { acc }
+}
+fn cx_cands(consts: Dyn) -> Dyn {
+    let acc = list()
+    let seen = dict()
+    let u0 = cx_add(acc, seen, 0)
+    let u1 = cx_add(acc, seen, 1)
+    let u2 = cx_add(acc, seen, 0 - 1)
+    let u3 = cx_add(acc, seen, 2)
+    let u4 = cx_add(acc, seen, 0 - 2)
+    let u5 = cx_add(acc, seen, 3)
+    let u6 = cx_add(acc, seen, 0 - 3)
+    cx_cands_c(consts, 0, acc, seen)
+}
+fn cx_take(xs: Dyn, n: i64, i: i64, acc: Dyn) -> Dyn { if i < len(xs) && i < n { cx_take(xs, n, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn cx_pow(b: i64, e: i64) -> i64 { if e <= 0 { 1 } else { b * cx_pow(b, e - 1) } }
+// per-variable candidate count for nf free variables (nf^L <= 4096).
+fn cx_width(nf: i64) -> i64 { if nf <= 2 { 64 } else if nf == 3 { 16 } else if nf == 4 { 8 } else if nf == 5 { 5 } else { 4 } }
+fn cx_asg(free: Dyn, cl: Dyn, idx: i64, i: i64, asg: Dyn) -> Dyn {
+    if i < len(free) { let u = insert(asg, get(free, i), get(cl, idx % len(cl)))  cx_asg(free, cl, idx / len(cl), i + 1, asg) } else { asg }
+}
+// derive the defined variables by evaluation, to a fixpoint (<= len(defs) passes). true iff all are.
+fn cx_res1(defs: Dyn, i: i64, asg: Dyn, prog: i64) -> i64 {
+    if i < len(defs) {
+        let d = get(defs, i)
+        if has(asg, get(d, 0)) { cx_res1(defs, i + 1, asg, prog) }
+        else {
+            let r = ev_term(get(d, 1), asg)
+            if get(r, 0) == 1 { let u = insert(asg, get(d, 0), ev_v(r))  cx_res1(defs, i + 1, asg, prog + 1) } else { cx_res1(defs, i + 1, asg, prog) }
+        }
+    } else { prog }
+}
+fn cx_resolve(defs: Dyn, asg: Dyn, pass: i64) -> i64 {
+    if pass > len(defs) { 0 } else if cx_res1(defs, 0, asg, 0) > 0 { cx_resolve(defs, asg, pass + 1) } else { 0 }
+}
+fn cx_loop(vc: Dyn, free: Dyn, cl: Dyn, defs: Dyn, idx: i64, total: i64) -> Dyn {
+    if idx >= total { push(list(), "none") }
+    else {
+        let asg = cx_asg(free, cl, idx, 0, dict())
+        let u = cx_resolve(defs, asg, 0)
+        if cex_check(vc, asg) { push(push(list(), "some"), asg) } else { cx_loop(vc, free, cl, defs, idx + 1, total) }
+    }
+}
+pub fn cex_find(vc: Dyn) -> Dyn {
+    if len(vc) < 4 { push(list(), "none") }
+    else {
+        let hyps = get(vc, 0)
+        let vs = keys(cx_vars_p(get(vc, 1), cx_vars_ps(hyps, 0, dict())))
+        if has_len_var(vs, 0) || cx_unsup_p(get(vc, 1)) || cx_unsup_ps(hyps, 0) { push(list(), "none") }
+        else {
+            let seen = dict()
+            let defs = cx_defs(hyps, 0, seen, list())
+            let free = cx_free(vs, 0, seen, list())
+            let nf = len(free)
+            let fw = cx_fm_try(vc, defs)
+            if get(fw, 0) == "some" { fw }
+            else if nf > 6 { push(list(), "none") }
+            else {
+                let cs = cx_consts_p(get(vc, 1), cx_consts_ps(hyps, 0, dict()))
+                let cl = cx_take(cx_cands(cx_cvals(cs, keys(cs), 0, list())), cx_width(nf), 0, list())
+                cx_loop(vc, free, cl, defs, 0, cx_pow(len(cl), nf))
+            }
+        }
+    }
+}
+// ─── the FM-witness candidates: before the grid, each case of the (lowered) `hyps ∧ ¬goal` is
+// projected variable by variable and back-substituted to integers within the bounds left open
+// (the artex-sdz producer's shape, re-done with the overflow guard: a pair or a substitution that
+// could leave ±2^60 is skipped / abandons the candidate). For an exact elimination this IS a
+// model; otherwise it is only a guess — either way it counts only if cex_check accepts it on the
+// ORIGINAL VC. Reaches counterexamples the grid cannot (`(x + 1) / 3 == 3` needs x = 8).
+fn cx_elim(cs: Dyn, v: Str) -> Dyn { cx_pairs(select_sign(cs, v, 1, 0, list()), select_sign(cs, v, 0 - 1, 0, list()), v, 0, 0, select_sign(cs, v, 0, 0, list())) }
+fn cx_pairs(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64, acc: Dyn) -> Dyn {
+    if pi < len(pos) {
+        if ni < len(neg) {
+            let cp = get(pos, pi)
+            let cn = get(neg, ni)
+            cx_pairs(pos, neg, v, pi, ni + 1, if pair_small(cp, cn, v) { push(acc, cp_mk_comb(cp, cn, 0 - cn_coeff_of(cn, v), cn_coeff_of(cp, v), v)) } else { acc })
+        } else { cx_pairs(pos, neg, v, pi + 1, 0, acc) }
+    } else { acc }
+}
+// stages[i] = the set before eliminating vars[i]; [] when a stage passes 200 constraints (cap).
+fn cx_stages(cs: Dyn, vars: Dyn, vi: i64, acc: Dyn) -> Dyn {
+    if len(cs) > 200 { list() }
+    else if vi < len(vars) {
+        let v = get(vars, vi)
+        if len(select_sign(cs, v, 1, 0, list())) * len(select_sign(cs, v, 0 - 1, 0, list())) > 4000 { list() }
+        else { cx_stages(cx_elim(cs, v), vars, vi + 1, push(acc, cs)) }
+    }
+    else { push(acc, cs) }
+}
+// Σ_{k≠v} c_k·asg_k + konst, guarded: [ok, value].
+fn cx_rest(c: Dyn, v: Str, asg: Dyn, ks: Dyn, i: i64, acc: i64) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if k == v { cx_rest(c, v, asg, ks, i + 1, acc) }
+        else {
+            let av = if has(asg, k) { get(asg, k) } else { 0 }
+            let cf = get(cn_coeffs(c), k)
+            if !mag_ok(lia_iabs(cf), lia_iabs(av)) { ev_bad() }
+            else { let n = acc + cf * av  if lia_iabs(n) > 1152921504606846976 { ev_bad() } else { cx_rest(c, v, asg, ks, i + 1, n) } }
+        }
+    } else { ev_ok(acc) }
+}
+// v's integer bounds from one stage: [ok, hasLo, lo, hasHi, hi].
+fn cx_bound(st: Dyn, v: Str, asg: Dyn, i: i64, b: Dyn) -> Dyn {
+    if i < len(st) {
+        let c = get(st, i)
+        let cv = cn_coeff_of(c, v)
+        if cv == 0 { cx_bound(st, v, asg, i + 1, b) }
+        else {
+            let r = cx_rest(c, v, asg, keys(cn_coeffs(c)), 0, cn_konst(c))
+            if get(r, 0) == 0 { push(list(), 0) }
+            else if cv > 0 {
+                let cand = lia_floordiv(0 - ev_v(r), cv)
+                cx_bound(st, v, asg, i + 1, push(push(push(push(push(list(), 1), get(b, 1)), get(b, 2)), 1), if get(b, 3) == 1 && get(b, 4) < cand { get(b, 4) } else { cand }))
+            } else {
+                let cand = lia_ceildiv(ev_v(r), 0 - cv)
+                cx_bound(st, v, asg, i + 1, push(push(push(push(push(list(), 1), 1), if get(b, 1) == 1 && get(b, 2) > cand { get(b, 2) } else { cand }), get(b, 3)), get(b, 4)))
+            }
+        }
+    } else { b }
+}
+fn cx_backsub(stages: Dyn, vars: Dyn, idx: i64, asg: Dyn) -> Dyn {
+    if idx >= 0 {
+        let v = get(vars, idx)
+        let b = cx_bound(get(stages, idx), v, asg, 0, push(push(push(push(push(list(), 1), 0), 0), 0), 0))
+        if get(b, 0) == 0 { insert(dict(), "@bad", 1) }
+        else {
+            let val = if get(b, 1) == 1 { get(b, 2) } else if get(b, 3) == 1 { get(b, 4) } else { 0 }
+            if ev_big(val) { insert(dict(), "@bad", 1) } else { cx_backsub(stages, vars, idx - 1, insert(asg, v, val)) }
+        }
+    } else { asg }
+}
+fn cx_fm_cases(vc: Dyn, defs: Dyn, cases: Dyn, i: i64) -> Dyn {
+    if i < len(cases) {
+        let cs = get(cases, i)
+        let vars = keys(collect_vars(cs, 0, dict()))
+        let st = cx_stages(cs, vars, 0, list())
+        if len(st) == 0 { cx_fm_cases(vc, defs, cases, i + 1) }
+        else if has_contradiction(get(st, len(vars)), 0) { cx_fm_cases(vc, defs, cases, i + 1) }
+        else {
+            let asg = cx_backsub(st, vars, len(vars) - 1, dict())
+            if has(asg, "@bad") { cx_fm_cases(vc, defs, cases, i + 1) }
+            else {
+                let u = cx_resolve(defs, asg, 0)
+                if cex_check(vc, asg) { push(push(list(), "some"), asg) } else { cx_fm_cases(vc, defs, cases, i + 1) }
+            }
+        }
+    } else { push(list(), "none") }
+}
+fn cx_fm_try(vc: Dyn, defs: Dyn) -> Dyn {
+    let lv = if vc_nl(vc) { nl_lower(vc) } else { vc }
+    let ng = dnf_of(get(lv, 1), 0)
+    if get(ng, 0) == 0 { push(list(), "none") }
+    else {
+        let h = hyps_dnf(get(lv, 0), 0, 0, push(list(), list()))
+        if len(get(h, 1)) * len(get(ng, 1)) > 16 { push(list(), "none") }
+        else { cx_fm_cases(vc, defs, dnf_prod_go(get(h, 1), get(ng, 1), 0, 0, list()), 0) }
+    }
+}
+fn cx_cvals(m: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ks) { cx_cvals(m, ks, i + 1, push(acc, get(m, get(ks, i)))) } else { acc } }
+// does `p` survive the lia length filter (no constraint bounds a "$len$" variable from above, in
+// any case of its DNF)? smt.ax keeps exactly these length hypotheses, so z3 sees what lia sees.
+pub fn len_upclosed(p: Dyn) -> Bool {
+    let d = dnf_of(p, 1)
+    if get(d, 0) == 0 { false }
+    else { let dl = list()  let lc = len_up_cases(get(d, 1), 0, list(), dl)  len(dl) == 0 }
 }
 
 // ─── Farkas certificate CHECKER (artex-6rh.2): the LCF-style trusted kernel ──────────────────────

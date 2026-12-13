@@ -495,6 +495,12 @@ describe these as sharp edges. They no longer are:
   refinement, and ignored a refinement mentioning `len(..)`.** Every obligation now has a
   PROVED, REFUTED or UNDECIDED line and a refuted one exits `1` ([verification](verification.md)).
 - **Garbage in a `where` was accepted.** It is now a check error.
+- **The same program verified differently with and without Z3.** Products such as `x * x`
+  were decided only by Z3, `%` and `/` not at all, and with Z3 installed every obligation
+  containing `!=` was silently undecided (the query sent to Z3 did not parse). The built-in
+  solver now decides products, and `/` and `%` by a constant, with the run-time semantics
+  (truncating division); each verdict names its engine, and `ax verify --no-z3` runs the
+  built-in solver alone ([verification](verification.md), ADR-0162).
 - **A Bool was a number.** `true + 3` ran and printed `4`, `let b: Bool = 5` was accepted, and
   `if 5 { .. }` was a valid condition. `Bool` is now its own type at check time: arithmetic
   and ordering on a Bool, a non-Bool condition, and a Bool/`i64` mismatch are `AX0005`. Use
@@ -504,4 +510,4 @@ describe these as sharp edges. They no longer are:
   used in a body that can reach a multi-shot operation. Each is now a check error
   ([grades](grades.md)).
 
-*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type).*
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0162 (native solver, Z3 as oracle).*

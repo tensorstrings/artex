@@ -12,7 +12,7 @@ It drives the native compiler `axc`, which is built once with `scripts/rebuild-n
 | `ax run f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. Effect shapes that cannot be compiled natively run on the interpreter after a `note:` line. |
 | `ax build f.ax` | same compile, no run. Leaves the executable `f` and the files `f.ll` and `f.rt.ll` beside the source. |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
-| `ax verify [--strict] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED line per call-site and result refinement, and loop invariants ([verification](verification.md)). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED. |
+| `ax verify [--strict] [--no-z3] [--oracle] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED line per call-site and result refinement (each naming its engine: `[native]` or `by z3 only`), and loop invariants ([verification](verification.md)). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED. `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads. |
 | `ax test f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. |
 | `ax doc f.ax` | list the file's functions with their `///` doc comments. Parameter types are not shown. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |

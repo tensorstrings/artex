@@ -21,7 +21,7 @@ use resolve::{resolve_err, cx_back, cx_demangle, cx_locs, cx_src}
 use typeck::{iops_has_op, tc_err, tc_err_toks, tc_ok}
 use grade::{gd_err, gd_err_toks, gd_ok}
 use lia::{lt}
-use smt::{ct_verdict, ctab_anch, ctab_build, ctab_has, ctab_r, ctab_vcs, ctab_why, fail_vcs_verdict_smt, obs_verdict, vc_var_disp, vc_var_note, z3_missed}
+use smt::{ct_verdict, ctab_anch, ctab_build, ctab_has, ctab_r, ctab_vcs, ctab_why, fail_vcs_verdict_zc, obs_verdict, oracle_pair, vc_var_disp, vc_var_note, vd_engine, z3_missed, z3_off}
 use eps::{eps_laws_lines}
 use fmt::{axc_fmt}
 use listops::{file_exists, fex_buf_go, has_elem, join_nl, read_or_empty}
@@ -7212,22 +7212,24 @@ fn fr_disp(name: Str) -> Str {
 // one build, per-fn projections (ADR-0125 S2): the line reads the fn's failure VCs off the
 // SHARED ftable — the former parse_unit-per-fn (measured O(n²): ~8.7s at 200 fns) died here.
 // The fn's VC list is generated ONCE; count and z3-escalated verdict both read off it.
-fn fr_line(ft: Dyn, name: Str) -> Str {
+fn fr_line(ft: Dyn, name: Str, zc: Dyn) -> Str {
     let vcs = vcgen_failures_for(name, ft)
     let ns = len(vcs)
     if ns <= 0 { "" }
     else {
-        let v = fail_vcs_verdict_smt(vcs)
-        let tail = if v == 2 { "provably fail-free — proved ${int_to_str(ns)} site(s) unreachable (lia/z3)" }
+        let ve = fail_vcs_verdict_zc(vcs, zc)
+        let v = get(ve, 0)
+        let eng = if get(ve, 1) == "z3" { "z3 only" } else { "native" }
+        let tail = if v == 2 { "provably fail-free — proved ${int_to_str(ns)} site(s) unreachable (${eng})" }
         else if v == 0 { "CAN FAIL via an un-declared raise (${int_to_str(ns)} site(s))" }
-        else { "undecided (${int_to_str(ns)} site(s) — lia UNKNOWN + z3 gave up/absent)" }
+        else { "undecided (${int_to_str(ns)} site(s) — the native solver cannot decide; z3 gave up, absent or disabled)" }
         "  failures   ${fr_disp(name)}: ${tail}\n"
     }
 }
-fn fr_keys(ft: Dyn, ks: Dyn, i: i64, acc: Str) -> Str {
+fn fr_keys(ft: Dyn, ks: Dyn, i: i64, acc: Str, zc: Dyn) -> Str {
     if i < len(ks) {
         let k = get(ks, i)
-        if substr(k, 0, 1) == "@" { fr_keys(ft, ks, i + 1, acc) } else { fr_keys(ft, ks, i + 1, concat(acc, fr_line(ft, k))) }
+        if substr(k, 0, 1) == "@" { fr_keys(ft, ks, i + 1, acc, zc) } else { fr_keys(ft, ks, i + 1, concat(acc, fr_line(ft, k, zc)), zc) }
     } else { acc }
 }
 // loop invariants in the unit: every one that reaches the report survived the check-tier
@@ -7251,9 +7253,18 @@ fn cs_pos_str(src: Str, ps: Dyn, sp: i64) -> Str {
 }
 // the verify report's tally (artex-msvc.51): "r" refuted, "u" undecided, "p" unparsed, "ok"
 // proved fn refinements, "zc" the smt.ax z3 memo. axc_verify reads it for headline + exit.
-fn vt_new() -> Dyn { insert(insert(insert(insert(insert(insert(dict(), "r", 0), "u", 0), "p", 0), "ok", 0), "pv", 0), "zc", dict()) }
+// ADR-0162 adds the engine split: "okz" (of "ok", proved by z3 only), "rz" (of "r", refuted by z3
+// only), "dz" (call sites discharged by z3 only); `zc` may arrive pre-seeded ("off" = --no-z3).
+fn vt_new() -> Dyn { vt_new_z(dict()) }
+fn vt_new_z(zc: Dyn) -> Dyn { insert(insert(insert(insert(insert(insert(insert(insert(insert(dict(), "r", 0), "u", 0), "p", 0), "ok", 0), "pv", 0), "okz", 0), "rz", 0), "dz", 0), "zc", zc) }
 fn vt_bump(st: Dyn, k: Str) -> i64 { let u = insert(st, k, get(st, k) + 1)  0 }
-fn vt_count(st: Dyn, v: Dyn) -> i64 { if get(v, 0) == 0 { vt_bump(st, "r") } else if get(v, 0) == 1 { vt_bump(st, "u") } else { 0 } }
+fn vt_count(st: Dyn, v: Dyn) -> i64 {
+    if get(v, 0) == 0 { let u = if streq(vd_engine(v), "z3") > 0 { vt_bump(st, "rz") } else { 0 }  vt_bump(st, "r") }
+    else if get(v, 0) == 1 { vt_bump(st, "u") } else { 0 }
+}
+// the engine marker on a PROVED/REFUTED line (ADR-0162 §2): "[native]" for the built-in solver,
+// "by z3 only" when only the z3 escalation decided it.
+fn vd_mark(v: Dyn) -> Str { if streq(vd_engine(v), "z3") > 0 { "by z3 only" } else { "[native]" } }
 // the UNDECIDED reason for a counterexample that leans on a non-contracted value `x` (`ctx` = the
 // fn whose hypotheses framed the VC — the caller at a site, the fn itself for a postcondition).
 fn vd_unc(x: Str, ctx: Str, ft: Dyn) -> Str {
@@ -7267,16 +7278,17 @@ fn vd_unc(x: Str, ctx: Str, ft: Dyn) -> Str {
 fn vd_undec(v: Dyn, ctx: Str, ft: Dyn) -> Str {
     let t = get(v, 1)
     let why = if t == "unc" { vd_unc(get(v, 2), ctx, ft) }
-    else if t == "noz3" { "outside the linear fragment; z3 not found" }
-    else if t == "z3gaveup" { "outside the linear fragment; z3 gave up" }
+    else if t == "noz3" { "the native solver cannot decide it; z3 not found" }
+    else if t == "z3gaveup" { "the native solver cannot decide it; z3 could not either" }
+    else if t == "z3off" { "the native solver cannot decide it; z3 escalation disabled" }
     else if t == "taint" { "refuted only under the postcondition of `${get(v, 2)}`, which is not proved" }
-    else { "outside the verifiable fragment — linear integer arithmetic over the params" }
+    else { "outside the verifiable fragment — integer arithmetic over the params, with `/` and `%` only by a nonzero constant" }
     "UNDECIDED (${why})"
 }
 fn cs_tail(v: Dyn, e: Dyn, ft: Dyn) -> Str {
     if get(v, 0) == 0 {
-        if get(v, 1) == "definite" { "REFUTED (a caller value reaching this site violates the callee's `where`)" }
-        else { "REFUTED (a caller value admitted by `${fr_disp(get(e, 7))}`'s contract violates the callee's `where`)" }
+        if get(v, 1) == "definite" { "REFUTED ${vd_mark(v)} (a caller value reaching this site violates the callee's `where`)" }
+        else { "REFUTED ${vd_mark(v)} (a caller value admitted by `${fr_disp(get(e, 7))}`'s contract violates the callee's `where`)" }
     } else { vd_undec(v, get(e, 7), ft) }
 }
 // ─── composition text (contract-based verification): a PROVED leaning on a contract that is not
@@ -7293,8 +7305,9 @@ fn ct_names(ct: Dyn, tl: Dyn, i: i64, acc: Str) -> Str {
 fn ct_proved_txt(cv: Dyn, ct: Dyn) -> Str {
     let tl = get(cv, 1)
     let rc = if get(cv, 2) == 1 { " (assuming termination — the recursive call(s) assume this postcondition; no termination argument)" } else { "" }
-    if len(tl) > 0 { "PROVED modulo the postcondition of ${ct_names(ct, tl, 0, "")}, which is not proved${rc}" }
-    else { "PROVED${rc}" }
+    let mk = vd_mark(get(cv, 0))
+    if len(tl) > 0 { "PROVED ${mk} modulo the postcondition of ${ct_names(ct, tl, 0, "")}, which is not proved${rc}" }
+    else { "PROVED ${mk}${rc}" }
 }
 fn ct_plain(cv: Dyn) -> Bool { get(get(cv, 0), 0) == 2 && len(get(cv, 1)) == 0 }
 fn cs_lines(co: Dyn, i: i64, src: Str, ps: Dyn, d: i64, ft: Dyn, st: Dyn, ct: Dyn, acc: Str) -> Str {
@@ -7307,10 +7320,11 @@ fn cs_lines(co: Dyn, i: i64, src: Str, ps: Dyn, d: i64, ft: Dyn, st: Dyn, ct: Dy
         let at = "`${get(e, 2)}` for param `${get(e, 1)}`${cs_pos_str(src, ps, get(e, 3))}"
         if get(v, 0) == 2 {
             let w = vt_bump(st, "pv")
+            let wz = if ct_plain(cv) && streq(vd_engine(v), "z3") > 0 { vt_bump(st, "dz") } else { 0 }
             cs_lines(co, i + 1, src, ps, if ct_plain(cv) { d + 1 } else { d }, ft, st, ct, concat(acc, "  callsite   ${fr_disp(get(e, 0))}: ${at} — ${ct_proved_txt(cv, ct)}\n"))
         }
         else { cs_lines(co, i + 1, src, ps, d, ft, st, ct, concat(acc, "  callsite   ${fr_disp(get(e, 0))}: cannot prove ${at} — ${cs_tail(v, e, ft)}\n")) }
-    } else { concat(acc, "  callsite   ${int_to_str(d)}/${int_to_str(len(co))} call-site `where` obligation(s) discharged (lia/z3)\n") }
+    } else { concat(acc, "  callsite   ${int_to_str(d)}/${int_to_str(len(co))} call-site `where` obligation(s) discharged (${int_to_str(d - get(st, "dz"))} native, ${int_to_str(get(st, "dz"))} by z3 only)\n") }
 }
 fn cs_report(ft: Dyn, src: Str, st: Dyn, ct: Dyn) -> Str {
     let co = callsite_obls(ft)
@@ -7336,10 +7350,15 @@ fn rf_line(ft: Dyn, k: Str, st: Dyn, ct: Dyn) -> Str {
             let cv = ct_verdict(vcs, an, get(st, "zc"), ct, k, v0)
             let v = get(cv, 0)
             let u = vt_count(st, v)
-            let tail = if get(v, 0) == 2 { let w = vt_bump(st, "pv")  let w2 = if ct_plain(cv) { vt_bump(st, "ok") } else { 0 }  ct_proved_txt(cv, ct) }
+            let tail = if get(v, 0) == 2 {
+                let w = vt_bump(st, "pv")
+                let w2 = if ct_plain(cv) { vt_bump(st, "ok") } else { 0 }
+                let w3 = if ct_plain(cv) && streq(vd_engine(v), "z3") > 0 { vt_bump(st, "okz") } else { 0 }
+                ct_proved_txt(cv, ct)
+            }
             else if get(v, 0) == 0 {
-                if get(v, 1) == "definite" { "REFUTED (no input admitted by `${fr_disp(k)}`'s `where`s establishes it)" }
-                else { "REFUTED (a counterexample exists: an input admitted by `${fr_disp(k)}`'s `where`s breaks it)" }
+                if get(v, 1) == "definite" { "REFUTED ${vd_mark(v)} (no input admitted by `${fr_disp(k)}`'s `where`s establishes it)" }
+                else { "REFUTED ${vd_mark(v)} (a counterexample exists: an input admitted by `${fr_disp(k)}`'s `where`s breaks it)" }
             } else { vd_undec(v, k, ft) }
             "${head}${tail}\n"
         }
@@ -7382,11 +7401,15 @@ fn mt_report(ft: Dyn, src: Str) -> Str {
 // the whole report body: a line per fn with a Failure surface (a `$loop$` helper rendered as
 // its loop), the loop-invariant count when loops carry `where`, then an L1-refinement summary.
 pub fn fail_report(src: Str) -> Str { get(fail_report_v(src), 0) }
+// the native solver alone (`--no-z3`, ADR-0162) — the report text is the same on a machine with
+// or without z3, so tests pin it environment-independently.
+pub fn fail_report_nz(src: Str) -> Str { get(fail_report_vz(src, insert(dict(), "off", 1)), 0) }
 // [report-text, tally] — the tally (vt_new) drives axc_verify's headline + exit (artex-msvc.51).
-pub fn fail_report_v(src: Str) -> Dyn {
-    let st = vt_new()
+pub fn fail_report_v(src: Str) -> Dyn { fail_report_vz(src, dict()) }
+pub fn fail_report_vz(src: Str, zc0: Dyn) -> Dyn {
+    let st = vt_new_z(zc0)
     let ft = parse_unit(src)
-    let body = fr_keys(ft, keys(ft), 0, "")
+    let body = fr_keys(ft, keys(ft), 0, "", get(st, "zc"))
     let head = if len(body) == 0 { "  failures   no un-declared Failure surface\n" } else { body }
     let nl = fr_licount(keys(ft), 0, 0)
     let li = if nl > 0 { "  loopinv    ${int_to_str(nl)} loop invariant(s) discharged (established on entry + preserved by the iteration)\n" } else { "" }
@@ -7403,10 +7426,13 @@ pub fn fail_report_v(src: Str) -> Dyn {
     // one verdict line per fn refinement (artex-msvc.51), then the summary count.
     let rw = rf_lines(ft, keys(ft), 0, st, ct, "")
     let nz = z3_missed(get(st, "zc"))
-    let zn = if nz > 0 { "\n  note       z3 not found — ${int_to_str(nz)} obligation(s) undischarged (lia UNKNOWN; install z3 to escalate them)" } else { "" }
+    let zn = if z3_off(get(st, "zc")) { "\n  note       z3 escalation disabled (--no-z3 / AX_NO_Z3=1): every verdict is the native solver's" }
+        else if nz > 0 { "\n  note       z3 not found — ${int_to_str(nz)} obligation(s) undischarged (the native solver cannot decide them; install z3 to escalate them)" } else { "" }
     // what PROVED means, said once (ADR-0154 F1): the solver reasons over unbounded integers.
     let pn = if get(st, "pv") > 0 { "\n  note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap" } else { "" }
-    push(push(list(), "${head}${li}${lw}${cw}${mw}${rw}  refine     ${int_to_str(get(st, "ok"))} fn refinement(s) proved (L1 lia + z3 escalation)${zn}${pn}"), st)
+    let nok = get(st, "ok")
+    let nkz = get(st, "okz")
+    push(push(list(), "${head}${li}${lw}${cw}${mw}${rw}  refine     ${int_to_str(nok)} fn refinement(s) proved (${int_to_str(nok - nkz)} native, ${int_to_str(nkz)} by z3 only)${zn}${pn}"), st)
 }
 // the verify HEADLINE + exit status (artex-msvc.51; the --strict half of artex-bxnr.15): any
 // REFUTED or UNPARSED obligation fails (nonzero, no `ok`); UNDECIDED alone exits 0 but the
@@ -7419,18 +7445,19 @@ pub fn vf_head(st: Dyn, strict: Bool) -> Str {
     let r = get(st, "r")
     let u = get(st, "u")
     let p = get(st, "p")
-    if r + p > 0 { "verify FAILED: ${int_to_str(r)} refuted, ${int_to_str(p)} unparsed, ${int_to_str(u)} undecided obligation(s)" }
+    let rz = if get(st, "rz") > 0 { " (${int_to_str(get(st, "rz"))} by z3 only)" } else { "" }
+    if r + p > 0 { "verify FAILED: ${int_to_str(r)} refuted${rz}, ${int_to_str(p)} unparsed, ${int_to_str(u)} undecided obligation(s)" }
     else if u > 0 {
         if strict { "verify FAILED (--strict): ${int_to_str(u)} undecided obligation(s)" }
         else { "ok, with ${int_to_str(u)} UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on these)" }
     } else { "ok" }
 }
-fn axc_verify(file: Str, strict: Bool) -> i64 {
+fn axc_verify(file: Str, strict: Bool, noz3: Bool) -> i64 {
     let src = unit_of_file(file)
     let e = unit_check_err(file, src)
     if len(e) > 0 { let p = print(e)  1 }
     else {
-        let rv = fail_report_v(src)
+        let rv = fail_report_vz(src, if noz3 { insert(dict(), "off", 1) } else { dict() })
         let st = get(rv, 1)
         let h = print(vf_head(st, strict))
         let r = print(get(rv, 0))
@@ -8316,6 +8343,49 @@ fn file_probe(path: Str) -> i64 {
         if r < 0 { 0 } else { 1 }
     }
 }
+// `axc verify --oracle f` (ADR-0162 §3): every obligation's VCs decided by BOTH engines,
+// independently — one TAB-separated line per VC: `oracle <obligation>#<i> <native> <z3>` with
+// P (valid) / R (invalid) / U (undecided), z3 "-" when absent or not sent. No headline, exit 0:
+// scripts/ax-oracle.sh compares the columns (P against R in either direction is the red).
+fn or_lines(lab: Str, vcs: Dyn, i: i64, zc: Dyn, acc: Str) -> Str {
+    if i < len(vcs) { or_lines(lab, vcs, i + 1, zc, concat(acc, "oracle\t${lab}#${int_to_str(i)}\t${oracle_pair(get(vcs, i), zc)}\n")) } else { acc }
+}
+fn or_refs(ft: Dyn, ks: Dyn, i: i64, zc: Dyn, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { or_refs(ft, ks, i + 1, zc, acc) }
+        else {
+            let fd = get(ft, k)
+            let a2 = if len(get(fd, 3)) == 0 { acc } else { or_lines("refine ${k}", vcgen_fn_vcs(fd, ft), 0, zc, acc) }
+            let fv = vcgen_failures_for(k, ft)
+            or_refs(ft, ks, i + 1, zc, if len(fv) == 0 { a2 } else { or_lines("failures ${fr_disp(k)}", fv, 0, zc, a2) })
+        }
+    } else { acc }
+}
+fn or_sites(co: Dyn, i: i64, src: Str, ps: Dyn, zc: Dyn, acc: Str) -> Str {
+    if i < len(co) {
+        let e = get(co, i)
+        or_sites(co, i + 1, src, ps, zc, or_lines("callsite ${fr_disp(get(e, 0))}:${get(e, 1)}${cs_pos_str(src, ps, get(e, 3))}", get(e, 4), 0, zc, acc))
+    } else { acc }
+}
+fn axc_verify_oracle(file: Str) -> i64 {
+    let src = unit_of_file(file)
+    let e = unit_check_err(file, src)
+    if len(e) > 0 { let p = print(e)  1 }
+    else {
+        let ft = parse_unit(src)
+        let zc = dict()
+        let r = or_refs(ft, keys(ft), 0, zc, "")
+        let co = callsite_obls(ft)
+        let out = or_sites(co, 0, src, lex_pos(src), zc, r)
+        let p = print(if len(out) == 0 { "oracle\t(no obligations)" } else { substr(out, 0, len(out) - 1) })
+        0
+    }
+}
+// the verify flags (any order, before or after the file): --strict, --no-z3, --oracle.
+fn vf_flag(a: Str) -> Bool { a == "--strict" || a == "--no-z3" || a == "--oracle" }
+fn vf_has(f: Str) -> Bool { argv(2) == f || argv(3) == f || argv(4) == f || argv(5) == f }
+fn vf_file() -> Str { if !vf_flag(argv(2)) { argv(2) } else if !vf_flag(argv(3)) { argv(3) } else if !vf_flag(argv(4)) { argv(4) } else { argv(5) } }
 // which subcommands TAKE a source file (so an empty src is a usage error, not a fall-through). Mirrors
 // axc_src_arg's file-taking set exactly — the two must move together (artex-kkz8).
 fn axc_takes_file(cmd: Str) -> Bool {
@@ -8328,7 +8398,7 @@ fn axc_takes_file(cmd: Str) -> Bool {
 // argv (`fmt` sweeps files/dirs itself and answers per path; repl/lsp read no file).
 fn axc_src_arg(cmd: Str) -> Str {
     if cmd == "check" { if argv(2) == "--json" { argv(3) } else { argv(2) } }
-    else if cmd == "verify" { if argv(2) == "--strict" { argv(3) } else { argv(2) } }   // `verify [--strict] f` / `verify f --strict`
+    else if cmd == "verify" { vf_file() }   // `verify [--strict] [--no-z3] [--oracle] f`, flags in any position
     else if cmd == "test" || cmd == "build" || cmd == "run"
         || cmd == "emit" || cmd == "emit-lib" || cmd == "emit-gc" || cmd == "emit-applib"
         || cmd == "doc" || cmd == "spec"
@@ -8350,7 +8420,10 @@ fn axc_main() -> i64 {
     else if probe == 0 - 1 { let e = print("error: no such file: ${src}")  1 }
     else if probe == 0 { let e = print("error: not a readable file (a directory?): ${src}")  1 }
     else if cmd == "check" { if argv(2) == "--json" { axc_check_json(argv(3)) } else { axc_check(argv(2)) } }
-    else if cmd == "verify" { axc_verify(src, argv(2) == "--strict" || argv(3) == "--strict") }
+    else if cmd == "verify" {
+        if vf_has("--oracle") { axc_verify_oracle(src) }
+        else { axc_verify(src, vf_has("--strict"), vf_has("--no-z3") || getenv("AX_NO_Z3") == "1") }
+    }
     else if cmd == "test" { axc_test(argv(2)) }
     else if cmd == "build" { axc_build(argv(2)) }
     else if cmd == "run" { axc_run(argv(2)) }

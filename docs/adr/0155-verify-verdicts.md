@@ -82,4 +82,5 @@ dropped rather than rewritten.
 - **Composition.** Callee postconditions are not assumed at call sites; recursion is not
   proved.
 - The Failure-surface `CAN FAIL` lines do not affect the exit code.
-- The Z3 query file is a fixed path in `/tmp`; concurrent verifies can collide.
+- ~~The Z3 query file is a fixed path in `/tmp`; concurrent verifies can collide.~~ Resolved by
+  ADR-0162: the file is per process.

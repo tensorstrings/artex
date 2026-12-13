@@ -1,0 +1,140 @@
+// selfhost/tests/solver_tests.ax — the native solver past the linear floor (ADR-0162 §4).
+//   scripts/ax test compiler/selfhost/tests/solver_tests.ax
+// `/` and `%` by a constant (linearized with the TRUNCATING semantics the runtime has on both
+// tiers), products (sign/McCormick/square facts, bounded case splits) and the evaluated
+// counterexample search. Every PROVED path has a false neighbour that must not be PROVED. No
+// z3 subprocess: the report pins go through fail_report_nz (the native solver alone), so this
+// unit answers the same on a machine with or without z3.
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+use smt
+
+// a VC from one hypothesis, the return refinement and the body (vcgen_demo), decided natively.
+fn nat(hyp: Str, ret: Str, body: Str) -> i64 { discharge_native(vcgen_demo(hyp, ret, body)) }
+fn flr(hyp: Str, ret: Str, body: Str) -> i64 { discharge_lia(vcgen_demo(hyp, ret, body)) }
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+
+// ─── `%` by a constant ──────────────────────────────────────────────────────────────────────
+fn test_mod_even_odd() -> i64 {
+    chk_i("(x * 2) % 2 == 0 is PROVED", nat("x <= x", "result % 2 == 0", "x * 2"), 2)
+    + chk_i("(x + 1) % 2 == 0 is REFUTED (x = 0)", nat("x <= x", "result % 2 == 0", "x + 1"), 0)
+}
+// Artex `%` takes the dividend's sign (-7 % 3 = -1). A Euclidean encoding would PROVE the false
+// `x < 0 => x % 5 >= 0`; the truncating one refutes it and proves `<= 0`.
+fn test_mod_truncates() -> i64 {
+    chk_i("x < 0 => x % 5 <= 0", nat("x < 0", "result <= 0", "x % 5"), 2)
+    + chk_i("x < 0 => x % 5 >= 0 is REFUTED (the remainder is negative)", nat("x < 0", "result >= 0", "x % 5"), 0)
+    + chk_i("|x % 7| < 7 for every x", nat("x <= x", "0 - 7 < result && result < 7", "x % 7"), 2)
+    + chk_i("x % -3 for x >= 0 lies in [0, 3)", nat("0 <= x", "0 <= result && result < 3", "x % (0 - 3)"), 2)
+}
+fn test_mod_hypothesis() -> i64 {
+    chk_i("x % 2 == 0 => x != 1", nat("x % 2 == 0", "result != 1", "x"), 2)
+    + chk_i("x % 2 == 0 => x != 2 is REFUTED", nat("x % 2 == 0", "result != 2", "x"), 0)
+    + chk_i("x % 3 == 1 => (x + 2) % 3 == 0", nat("x % 3 == 1", "result % 3 == 0", "x + 2"), 2)
+}
+
+// ─── `/` by a constant ──────────────────────────────────────────────────────────────────────
+fn test_div_truncates() -> i64 {
+    chk_i("x >= 0: 2(x/2) <= x <= 2(x/2) + 1", nat("0 <= x", "2 * result <= x && x <= 2 * result + 1", "x / 2"), 2)
+    + chk_i("x < 0: x / 2 rounds toward zero, 2(x/2) >= x", nat("x < 0", "2 * result >= x && x >= 2 * result - 1", "x / 2"), 2)
+    // floor division would make this true; Artex truncates, so x = -1 gives 0 > -1.
+    + chk_i("x < 0 => 2(x/2) <= x is REFUTED (truncation, not floor)", nat("x < 0", "2 * result <= x", "x / 2"), 0)
+    + chk_i("x / -2 <= 0 for x >= 0", nat("0 <= x", "result <= 0", "x / (0 - 2)"), 2)
+    + chk_i("(x / 4) * 4 + x % 4 == x for every x", nat("x <= x", "result == x", "(x / 4) * 4 + x % 4"), 2)
+    + chk_i("3(x/3) == x is REFUTED (x = 1)", nat("0 <= x", "3 * result == x", "x / 3"), 0)
+}
+fn test_div_by_variable_stays_open() -> i64 {
+    // a variable divisor is not linearized (it may be 0, which traps): never PROVED here.
+    chk("x / y <= x is not PROVED natively", nat("0 <= x && 1 <= y", "result <= x", "x / y") != 2)
+}
+
+// ─── products ───────────────────────────────────────────────────────────────────────────────
+fn test_product_signs() -> i64 {
+    chk_i("x >= 0 => x * x >= 0", nat("0 <= x", "result >= 0", "x * x"), 2)
+    + chk_i("x * x >= 0 for every x (square)", nat("x <= x", "result >= 0", "x * x"), 2)
+    + chk_i("x * x >= x for every integer x", nat("x <= x", "result >= x", "x * x"), 2)
+    + chk_i("x >= 0 => x * x > x is REFUTED (x = 0)", nat("0 <= x", "result > x", "x * x"), 0)
+    + chk_i("x, y >= 1 => x * y >= x", nat("1 <= x && 1 <= y", "result >= x", "x * y"), 2)
+    + chk_i("x, y >= 0 => x * y >= x is REFUTED (y = 0)", nat("0 <= x && 0 <= y", "result >= x", "x * y"), 0)
+    + chk_i("x >= 0, y <= 0 => x * y <= 0", nat("0 <= x && y <= 0", "result <= 0", "x * y"), 2)
+    + chk_i("x >= 0, y <= 0 => x * y < 0 is REFUTED", nat("0 <= x && y <= 0", "result < 0", "x * y"), 0)
+    + chk_i("x, y <= 0 => x * y >= 0", nat("x <= 0 && y <= 0", "result >= 0", "x * y"), 2)
+}
+fn test_product_bounds() -> i64 {
+    chk_i("x in [0,3], y in [0,5] => x * y <= 15", nat("0 <= x && x <= 3 && 0 <= y && y <= 5", "result <= 15", "x * y"), 2)
+    + chk_i("...<= 14 is REFUTED (x = 3, y = 5)", nat("0 <= x && x <= 3 && 0 <= y && y <= 5", "result <= 14", "x * y"), 0)
+    + chk_i("x in [1,3] => x * x != 5 (exact split)", nat("1 <= x && x <= 3", "result != 5", "x * x"), 2)
+    + chk_i("x in [1,3] => x * x != 4 is REFUTED (x = 2)", nat("1 <= x && x <= 3", "result != 4", "x * x"), 0)
+    + chk_i("x >= 2 => x * x * x >= 8", nat("2 <= x", "result >= 8", "x * x * x"), 2)
+    + chk_i("x >= 2 => x * x * x >= 9 is REFUTED", nat("2 <= x", "result >= 9", "x * x * x"), 0)
+}
+// the check-tier floor never reports INVALID for a lowered VC (an atom is an abstraction): the
+// refutation is the verify tier's, on an evaluated input.
+fn test_floor_never_refutes_nonlinear() -> i64 {
+    chk_i("discharge_lia: x * x > x is UNKNOWN, not INVALID", flr("0 <= x", "result > x", "x * x"), 1)
+    + chk_i("discharge_lia: (x + 1) % 2 == 0 is UNKNOWN", flr("x <= x", "result % 2 == 0", "x + 1"), 1)
+    + chk_i("discharge_lia still proves the true square fact", flr("0 <= x", "result >= 0", "x * x"), 2)
+}
+
+// ─── the counterexample search ──────────────────────────────────────────────────────────────
+fn asg1(x: Str, v: i64) -> Dyn { insert(dict(), x, v) }
+fn test_cex_check_evaluates() -> i64 {
+    let odd = vcgen_demo("x <= x", "result % 2 == 0", "x + 1")
+    let even = vcgen_demo("x <= x", "result % 2 == 0", "x * 2")
+    chk("x = 0 witnesses (x + 1) % 2 != 0", cex_check(odd, asg1("x", 0)))
+    + chk("x = 1 does not witness the even goal", !cex_check(even, asg1("x", 1)))
+    + chk("an assignment missing a variable witnesses nothing", !cex_check(odd, dict()))
+    + chk_s("the search finds one", get(cex_find(odd), 0), "some")
+    + chk_s("...and none for a valid VC", get(cex_find(even), 0), "none")
+}
+fn test_cex_avoids_division_by_zero() -> i64 {
+    let vc = vcgen_demo("x <= x", "result >= 0", "x / y")
+    let r = cex_find(vc)
+    chk_s("x / y >= 0 has a counterexample", get(r, 0), "some")
+    + chk("...and it never divides by zero", get(get(r, 1), "y") != 0)
+}
+fn test_cex_refuses_length() -> i64 {
+    // [[], len(xs) > 0]: a length model is never a refutation (length is mutable state).
+    let g = push(push(push(push(list(), "cmp"), ">"), push(push(list(), "var"), "$len$xs")), push(push(list(), "int"), 0))
+    let vc = push(push(push(push(list(), list()), g), "universal"), "L1")
+    chk_s("no counterexample over a length", get(cex_find(vc), 0), "none")
+    + chk("...so the verdict stays open", discharge_native(vc) != 0)
+}
+
+// ─── the report: the engine is named, the native solver alone (fail_report_nz) ──────────────
+fn test_report_names_native() -> i64 {
+    let src = concat("fn sq(x: i64 where 0 <= x) -> i64 where result >= 0 { x * x } fn sqb(x: i64 where 0 <= x) -> i64 where result > x { x * x } fn ev(x: i64) -> i64 where result % 2 == 0 { x * 2 }", m())
+    let r = fail_report_nz(src)
+    chk_has("a product proves natively", r, "  refine     sq: `result >= 0` — PROVED [native]\n")
+    + chk_has("its false neighbour is REFUTED natively", r, "  refine     sqb: `result > x` — REFUTED [native] (a counterexample exists")
+    + chk_has("a % goal proves natively", r, "  refine     ev: `result % 2 == 0` — PROVED [native]\n")
+    + chk_has("the summary splits the engines", r, "  refine     2 fn refinement(s) proved (2 native, 0 by z3 only)")
+}
+fn test_report_mod_where_is_a_contract() -> i64 {
+    // a `%` where is in the fragment now: a hypothesis inside, an obligation at the call site.
+    let src = concat("fn h(x: i64 where x % 2 == 0) -> i64 where result != 1 { x } fn go() -> i64 { h(4) } fn bad() -> i64 { h(3) }", m())
+    let r = fail_report_nz(src)
+    chk_has("the % hypothesis proves the postcondition", r, "  refine     h: `result != 1` — PROVED [native]\n")
+    + chk_has("h(4) discharges", r, "  callsite   h: `x % 2 == 0` for param `x` at 1:")
+    + chk_has("h(3) is REFUTED", r, "REFUTED [native] (a caller value reaching this site violates the callee's `where`)")
+}
+fn test_oracle_pair_without_z3() -> i64 {
+    let off = insert(dict(), "off", 1)
+    chk_s("oracle: native P, z3 not asked", oracle_pair(vcgen_demo("0 <= x", "result >= 0", "x * x"), off), "P\t-")
+    + chk_s("oracle: native R, z3 not asked", oracle_pair(vcgen_demo("0 <= x", "result > x", "x * x"), off), "R\t-")
+}
+
+fn main() -> i64 { 0 }

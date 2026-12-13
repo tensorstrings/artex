@@ -4,7 +4,8 @@
 
 # ADR-0162: The native solver is the prover; Z3 is the oracle it is judged against
 
-- Status: principle accepted (owner, 2026-12-12); mechanism (§2–§4) proposed
+- Status: principle accepted (owner, 2026-12-12); mechanism (§2–§4) implemented 2026-12-12 (see
+  Implemented), pending owner review
 - Date: 2026-12-12
 - Refines: ADR-0099 step 3 (the Z3 subprocess driver), ADR-0155 (verdicts), ADR-0158, ADR-0161
 - Serves: VISION §2.5 (proof is first-class), ADR-0068 (full Artex, no foreign substrate)
@@ -45,8 +46,126 @@ verdict (ADR-0155).
 
 ## Open
 
-- The SMT query file is a fixed path in `/tmp` (ADR-0155 open item); the oracle gate needs it
-  per-process.
+- ~~The SMT query file is a fixed path in `/tmp`~~ — resolved: per process (Implemented, §2).
 - Whether the native solver should emit checkable proof certificates, so a PROVED can be
   re-checked by a small independent checker. This is the natural next step toward proofs as
   objects and is not decided here.
+
+## Implemented (2026-12-12)
+
+### 1. The engine on every verdict
+
+Every PROVED/REFUTED line names its engine: `PROVED [native]`, `REFUTED [native] (…)`, or
+`PROVED by z3 only` / `REFUTED by z3 only (…)`; the modulo and recursion forms carry the same
+marker (`PROVED [native] modulo …`, `PROVED [native] (assuming termination …)`). The summary
+lines count the engines apart — `refine N fn refinement(s) proved (a native, b by z3 only)`,
+`callsite d/n … discharged (a native, b by z3 only)` — and the FAILED headline adds
+`(k by z3 only)` when a refutation came from z3. The failure-surface line says `(native)` or
+`(z3 only)`. `ax verify --no-z3` (or `AX_NO_Z3=1`) turns escalation off; the undecided reason
+then reads `the native solver cannot decide it; z3 escalation disabled` and a note says so.
+Flags may appear in any order around the file; `--strict` is unchanged.
+
+### 2. The oracle gate
+
+`ax verify --oracle f.ax` decides every VC of every obligation (refinements, call sites, the
+failure surface) with both engines independently and prints `oracle <obligation>#<i> <native>
+<z3>` (P/R/U; z3 `-` when it is not sent). The comparison is per VC, the formula both engines
+decide — not per report line, whose wording also depends on anchors and taint.
+`scripts/ax-oracle.sh` runs it sequentially over `compiler/selfhost/tests/oracle/*.ax` (linear,
+`!=`/`||`, `==`, `len`, composition, recursion, products, `%`, `/`, and a `hard.ax` of shapes at
+the edge): P against R is red (exit 1), as is a crashed run; "z3 decides, native does not" is
+the printed worklist; "native decides, z3 does not" is listed. It skips with exit 0 where z3 is
+absent, and is one more step of `scripts/ax-test.sh`.
+
+The query file is per process: `$TMPDIR` (else `/tmp`) `/axc_vc.<pid>.smt2`, removed after use
+(the pid is read through the shell, there being no getpid builtin); z3 runs with `-T:5`.
+
+Auditing the SMT side as trusted code found:
+
+- **`!=` was serialized with one `)` too many** (`(not (= a b)))`). Every query with a `!=`
+  hypothesis or goal was a z3 parse error, read as UNKNOWN — so z3 had never decided a `!=`
+  obligation. Fixed; pinned in `smt_tests`.
+- **Division semantics.** Artex `/` truncates toward zero and `%` takes the dividend's sign, on
+  both tiers (measured: `-7 / 3 = -2`, `-7 % 3 = -1`, `7 / -3 = -2`, `7 % -3 = 1`). SMT-LIB
+  `div`/`mod` are Euclidean. The translation is `t / d = (ite (>= t 0) (div t d) (- (div (- t)
+  d)))`, `t % d = t - d·(t / d)`, and only a nonzero constant divisor is sent (division by zero
+  traps in Artex and is uninterpreted in SMT-LIB). Before, `/` and `%` were not sent at all.
+- **A z3 `sat` over a weakened query was trusted.** Unsupported hypotheses are dropped before
+  the query; a model of the weaker query need not satisfy the dropped one, yet `sat` led to
+  REFUTED. Latent — the SSA walk rarely let an unsupported hypothesis through — but now a `sat`
+  counts only when no hypothesis was dropped.
+- **Length hypotheses differed.** lia keeps the length facts that bound a length from below;
+  z3 got none. z3 now gets exactly the ones lia keeps (`len_upclosed`). z3's refutation over a
+  length is still withheld, as lia's is.
+- `smt_vars_term` did not descend into `/`/`%`, so their variables went undeclared.
+
+### 3. The native solver (`lia.ax`)
+
+A VC with `/`, `%` or a product of two non-constant terms is lowered before Fourier–Motzkin
+(`nl_lower`); any other VC takes exactly the old path.
+
+- **`/` and `%` by a constant** (|k| <= 2^31, at most 4 per VC): a fresh quotient q with the
+  exact truncating side condition `(t >= 0 ∧ 0 <= t - |k|q <= |k|-1) ∨ (t < 0 ∧ -(|k|-1) <= t -
+  |k|q <= 0)`; `t / k` is q (or -q), `t % k` is `t - |k|q`; constant by constant is folded. The
+  quotient sorts last so FM eliminates it last and GCD tightening sees `k·q = …` (eliminating it
+  first lost `x % 2 == 0 ⇒ x != 1`; measured). A variable divisor stays outside the fragment.
+- **Products** (at most 4 atoms per VC): an atom variable plus facts true of every integer
+  product under the hypotheses — McCormick inequalities from factor bounds obtained by FM
+  projection (which yields the sign rules: `x >= 0 ∧ y >= 1 ⇒ xy >= x`, non-negative ×
+  non-negative, etc.), the integer square facts `a² >= 0, a, -a, 3a-2, -3a-2`, and an exact case
+  split when a factor ranges over at most 7 values. Bounds above 10^4 in magnitude are not used.
+- **Integrality.** The lowering of `/`/`%` is exact, so ℚ-UNSAT of the lowered system is ℤ-UNSAT
+  of the original. An atom is an abstraction, so the check-tier `discharge_lia` never reports
+  INVALID for a lowered VC.
+- **REFUTED rests on an evaluated input.** The verify tier's `discharge_native` runs, after an
+  UNKNOWN, a counterexample search (`cex_find`): FM-witness candidates from each case of the
+  lowered system, then a grid over the free variables (values 0, ±1, ±2, ±3 and the VC's
+  constants c, c±1; at most 6 free variables and 4096 candidates), equation-defined variables
+  derived by evaluation. A candidate counts only if every hypothesis evaluates true and the goal
+  false, with the runtime's own arithmetic (`cex_check`), values bounded by 2^40 (factors by
+  2^30) and division by zero excluded. A VC over a length is never refuted this way.
+- **Robustness found by randomized runs.** FM is capped (a set past 400 constraints or a round
+  past 4000 pairs gives up as satisfiable-inexact), and an elimination pair whose combination
+  could leave ±2^60 is skipped and marks the round inexact: before, both could kill the
+  compiler (a generated 4-quotient VC exhausted the stack; i64 overflow traps).
+
+### Measured
+
+Oracle corpus, 10 files, 160 VCs (the "before" native solver is the f7bfab9 `lia.ax` behind the
+new driver and SMT side):
+
+| | agree | RED | worklist | native-only | undecided by both |
+|---|---|---|---|---|---|
+| before | 115 | 0 | 41 | 0 | 4 |
+| after | 154 | 0 | 2 | 0 | 4 |
+
+The 41 before were every `/` (8), `%` (13, incl. 3 call sites) and product (20, incl.
+`hard.ax`'s `negneg`, `floor2`, `tri`, `amgm`, `far`) obligation. The 2 after are `hard.ax`'s
+`amgm` (`x² + y² >= 2xy` needs the square of a difference) and `far` (`x² != 10^6` under
+`x >= 0`: the counterexample 1000 is outside the search). The 4 undecided by both are length
+obligations (a length is never refuted; a literal list's length is unknown). Randomized
+corpora (2520 VCs over `+ - *`, `/`, `%`, `&&`, `||`, `!=`): 0 RED throughout; on the first
+1120, worklist 840 before and 31 after. No PROVED/REFUTED disagreement was found in either
+direction at any point.
+
+`docs/tour` and `compiler/examples`: no verdict changed (every refinement there is linear).
+Verify time on the tour: 0.86 s before, 0.88–0.89 s after (10 files, noise). On the product/
+`/`/`%` corpus files the native verdicts are 3–5× faster than the z3 escalations they replace
+(e.g. `products.ax` 0.26 s → 0.05 s).
+
+### Changed from §2–§4
+
+- §2: the default `ax verify` still calls z3 for what the native solver leaves UNDECIDED; the
+  end state (never calling it) is not reached while the worklist is non-empty.
+- §3: the gate compares per VC rather than per report line (see above), and also fails on a
+  crashed run.
+- §4: products got bound/sign facts and bounded splits but not general polynomial reasoning;
+  a bounded counterexample search was added so non-linear REFUTED no longer depends on z3.
+
+### Open
+
+- The native worklist: squares of differences / sums of squares, counterexamples outside the
+  grid and the FM witness, products with factors bounded only beyond 10^4, more than 4
+  quotients or atoms in one VC, variable divisors.
+- The new PROVED paths are not certified by the Farkas/cutting-plane checker (it re-lowers the
+  linear VC only); certificates for lowered VCs would need the side conditions in the kernel.

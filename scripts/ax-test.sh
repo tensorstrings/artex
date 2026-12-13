@@ -452,6 +452,15 @@ for f in "$root"/compiler/selfhost/*.ax "$root"/compiler/selfhost/tests/*.ax \
 done
 echo "==> ax fmt --verify: swept $fmt_n files"
 
+# The ORACLE GATE (ADR-0162 §3): every obligation of the corpus (compiler/selfhost/tests/oracle/)
+# decided by the native solver AND by z3, independently; PROVED against REFUTED in either
+# direction is red. The z3-decides-native-does-not worklist is printed, not red. Sequential
+# inside; skips loudly (exit 0) where z3 is not installed.
+if "$root/scripts/ax-oracle.sh"; then :; else
+  echo "==> FAIL: the oracle gate (scripts/ax-oracle.sh) — an engine disagreement or a failed run"
+  fail=1
+fi
+
 # AX_GC smoke (artex-8uye): the AOT OPT-IN link (`AX_GC=1 ax build` of a native-shape program,
 # the path ADR-0119's tier split keeps opt-in) must keep BUILDING and keep programs CORRECT —
 # the original bug (gc.c vs runtime_min.c duplicate symbols) lived for months because nothing

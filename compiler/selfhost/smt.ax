@@ -10,7 +10,7 @@
 // verify_all_smt). `check`/`emit` — and therefore rebuild-native's fixpoint — use lia.ax's Z3-free
 // discharge_lia unchanged; nothing here runs during compilation.
 
-use lia::{discharge_lia, discharge_lia_k}
+use lia::{discharge_lia, discharge_lia_k, discharge_native, len_upclosed, vt_const}
 use listops::{read_or_empty}
 use ast::{streq}
 use verify::{parse_unit, vc_anchors, vcgen_failures_for, vcgen_fn_vcs}
@@ -25,15 +25,29 @@ fn smt_term(t: Dyn) -> Str {
     else if g == "add" { concat("(+ ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
     else if g == "sub" { concat("(- ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
     else if g == "mul" { concat("(* ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
+    else if g == "div" { smt_tdiv(smt_term(get(t, 1)), smt_term(get(t, 2))) }
+    else if g == "mod" { let a = smt_term(get(t, 1))  let b = smt_term(get(t, 2))  "(- ${a} (* ${b} ${smt_tdiv(a, b)}))" }
     else { "0" }
 }
+// Artex `/` TRUNCATES toward zero and `%` takes the dividend's sign (measured on both tiers:
+// -7 / 3 = -2, -7 % 3 = -1, 7 / -3 = -2, 7 % -3 = 1). SMT-LIB `div`/`mod` are Euclidean (the
+// remainder is never negative), so they are NOT the same operation for a negative dividend:
+// `(div (- 7) 3)` is -3. The faithful encoding for a nonzero divisor d is
+//   t / d  =  (ite (>= t 0) (div t d) (- (div (- t) d)))        t % d  =  t - d·(t / d)
+// (for t >= 0 Euclidean and truncating division agree for either sign of d; for t < 0 the
+// identity trunc(t/d) = -trunc(-t/d) reduces it to that case). Only a nonzero CONSTANT divisor
+// is ever serialized (vt_unsup): division by zero traps at run time and is uninterpreted in
+// SMT-LIB, so the two sides would not mean the same thing there.
+fn smt_tdiv(a: Str, b: Str) -> Str { "(ite (>= ${a} 0) (div ${a} ${b}) (- (div (- ${a}) ${b})))" }
 fn smt_op(op: Str) -> Str { if op == "==" { "=" } else { op } }   // <,<=,>,>= identical; != handled below
 fn smt_pred(p: Dyn) -> Str {
     let g = get(p, 0)
     if g == "cmp" {
         let a = smt_term(get(p, 2))
         let b = smt_term(get(p, 3))
-        if get(p, 1) == "!=" { concat("(not (= ", concat(a, concat(" ", concat(b, ")))")))) }
+        // `!=` is `(not (= a b))` — this used to emit one `)` too many, so every query with a `!=`
+        // hypothesis or goal was a z3 parse error (read UNKNOWN); found by the ADR-0162 oracle gate.
+        if get(p, 1) == "!=" { concat("(not (= ", concat(a, concat(" ", concat(b, "))")))) }
         else { concat("(", concat(smt_op(get(p, 1)), concat(" ", concat(a, concat(" ", concat(b, ")")))))) }
     }
     else if g == "and" { concat("(and ", concat(smt_pred(get(p, 1)), concat(" ", concat(smt_pred(get(p, 2)), ")")))) }
@@ -46,7 +60,7 @@ fn smt_vars_term(t: Dyn, acc: Dyn) -> Dyn {
     if g == "var" { insert(acc, get(t, 1), 1) }
     else if g == "add" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
     else if g == "sub" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
-    else if g == "mul" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
+    else if g == "mul" || g == "div" || g == "mod" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
     else { acc }
 }
 fn smt_vars_pred(p: Dyn, acc: Dyn) -> Dyn {
@@ -95,7 +109,12 @@ pub fn smt_verdict(res: Str) -> i64 {
 fn vt_unsup(t: Dyn) -> Bool {
     let g = get(t, 0)
     if g == "add" || g == "sub" || g == "mul" { if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) } }
-    else { g == "unsupported" }
+    else if g == "div" || g == "mod" {
+        let k = vt_const(get(t, 2))
+        if get(k, 0) == 0 || get(k, 1) == 0 { true } else if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) }
+    }
+    else if g == "int" || g == "var" { false }
+    else { true }
 }
 pub fn vp_unsup(p: Dyn) -> Bool {
     let g = get(p, 0)
@@ -103,42 +122,81 @@ pub fn vp_unsup(p: Dyn) -> Bool {
     else if g == "and" || g == "or" { if vp_unsup(get(p, 1)) { true } else { vp_unsup(get(p, 2)) } }
     else { true }
 }
-// a hypothesis mentioning a len variable is dropped on the z3 path: length is mutable (push grows in
-// place), and lia.ax keeps only the upward-closed part of such facts — z3 gets none (weaker, sound).
+// a hypothesis mentioning a len variable is dropped on the z3 path unless lia.ax would keep all of
+// it: length is mutable (push grows in place), and lia keeps only facts that bound a length from
+// BELOW (upward-closed, still true after growth). Keeping exactly those (len_upclosed) gives z3 the
+// same length hypotheses lia has (ADR-0162 oracle parity; before, z3 got none — weaker, sound).
 fn vp_haslen(p: Dyn) -> Bool { has_lenv(keys(smt_vars_pred(p, dict())), 0) }
 fn first_lenv(ks: Dyn, i: i64) -> Str { if i < len(ks) { if substr(get(ks, i), 0, 5) == "$len$" { get(ks, i) } else { first_lenv(ks, i + 1) } } else { "" } }
 fn has_lenv(ks: Dyn, i: i64) -> Bool { if i < len(ks) { if substr(get(ks, i), 0, 5) == "$len$" { true } else { has_lenv(ks, i + 1) } } else { false } }
 fn hyps_sup(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(hyps) { hyps_sup(hyps, i + 1, if vp_unsup(get(hyps, i)) || vp_haslen(get(hyps, i)) { acc } else { push(acc, get(hyps, i)) }) } else { acc }
+    if i < len(hyps) {
+        let h = get(hyps, i)
+        hyps_sup(hyps, i + 1, if vp_unsup(h) || (vp_haslen(h) && !len_upclosed(h)) { acc } else { push(acc, h) })
+    } else { acc }
 }
 // discharge one VC by shelling out to z3 (2 = VALID / 0 = INVALID / 1 = UNKNOWN|no-z3).
 // SOUNDNESS (artex-msvc.51): smt_term/smt_pred serialize an unsupported node as `0`/`true` — a
 // sound WEAKENING only for a hypothesis. An unsupported GOAL would have reached z3 as `(not true)`
 // (unsat → a bogus VALID), so it never escalates; unsupported hyps are dropped (weaker, sound).
-pub fn discharge_z3(vc: Dyn) -> i64 {
+// A `sat` is trusted only when NO hypothesis was dropped on the way (an unsupported or
+// length-bounding-from-above hyp): a model of the weaker query need not satisfy the dropped one,
+// so it is no counterexample (ADR-0162; lia.ax's dark shadow refuses the same). The query file is
+// PER PROCESS (ADR-0155 open item): $TMPDIR (else /tmp)/axc_vc.<pid>.smt2, removed after use;
+// z3 runs under a 5 s timeout (`-T:5`; a timeout reads UNKNOWN).
+pub fn discharge_z3(vc: Dyn, zc: Dyn) -> i64 {
     if len(vc) < 4 { 1 } else if vp_unsup(get(vc, 1)) { 1 } else {
-        let vc2 = push(push(push(push(list(), hyps_sup(get(vc, 0), 0, list())), get(vc, 1)), "universal"), "L1")
-        write_file("/tmp/axc_vc.smt2", vc_to_smt(vc2))
-        system("z3 -smt2 /tmp/axc_vc.smt2 > /tmp/axc_vc.out 2>&1")
-        smt_verdict(read_or_empty("/tmp/axc_vc.out"))
+        let hs = hyps_sup(get(vc, 0), 0, list())
+        let vc2 = push(push(push(push(list(), hs), get(vc, 1)), "universal"), "L1")
+        let stem = smt_stem(zc)
+        write_file("${stem}.smt2", vc_to_smt(vc2))
+        system("z3 -T:5 -smt2 '${stem}.smt2' > '${stem}.out' 2>&1")
+        let v = smt_verdict(read_or_empty("${stem}.out"))
+        let u = system("rm -f '${stem}.smt2' '${stem}.out'")
+        if v == 0 && len(hs) < len(get(vc, 0)) { 1 } else { v }
     }
+}
+// this process's id, read through the shell ($PPID of a `system` child is us), a byte per call —
+// the language has no getpid builtin. Memoized in the report memo `zc`.
+fn smt_pid(zc: Dyn) -> Str {
+    if has(zc, "pid") { get(zc, "pid") }
+    else {
+        let a = system("exit $(( PPID % 256 ))")
+        let b = system("exit $(( (PPID / 256) % 256 ))")
+        let c = system("exit $(( (PPID / 65536) % 256 ))")
+        let d = system("exit $(( (PPID / 16777216) % 256 ))")
+        let s = int_to_str(a + 256 * b + 65536 * c + 16777216 * d)
+        let u = insert(zc, "pid", s)
+        s
+    }
+}
+fn smt_stem(zc: Dyn) -> Str {
+    let td = getenv("TMPDIR")
+    let d = if len(td) > 0 { td } else { "/tmp" }
+    "${d}/axc_vc.${smt_pid(zc)}"
 }
 
 // ─── per-obligation VERDICTS for the `axc verify` report (artex-msvc.51) ───────────────────────
 // The report used to fold every non-VALID discharge into a success COUNT — a false refinement was
 // simply absent from `refine N proved`. Each obligation now gets a verdict + reason:
-//   [2, "lia"|"z3"]                       PROVED
-//   [0, "definite"]                       REFUTED — no value reaching it satisfies it
-//   [0, "cex"]                            REFUTED — a counterexample over CONTRACTED names only
+//   [2, "lia"|"z3"]                       PROVED (by the native solver | by z3 only)
+//   [0, "definite", eng]                  REFUTED — no value reaching it satisfies it
+//   [0, "cex", eng]                       REFUTED — a counterexample over CONTRACTED names only
+//                                         (eng = "lia" native | "z3" z3 only — ADR-0162 §2)
 //   [1, "unc", name]                      UNDECIDED — the counterexample needs an unconstrained value
 //   [1, "frag"]                           UNDECIDED — outside the verifiable fragment
-//   [1, "noz3"] / [1, "z3gaveup"]         UNDECIDED — lia UNKNOWN; z3 absent / gave up
+//   [1, "noz3"] / [1, "z3gaveup"]         UNDECIDED — native UNKNOWN; z3 absent / gave up
+//   [1, "z3off"]                          UNDECIDED — native UNKNOWN; z3 escalation disabled
 // `zc` is the per-report memo: "p" = z3 present (probed once), "miss" = obligations left
-// undischarged because z3 is absent (the report says so ONCE).
+// undischarged because z3 is absent (the report says so ONCE), "off" = 1 when escalation is
+// disabled (`ax verify --no-z3` / AX_NO_Z3=1, ADR-0162: the native solver alone), "pid" the
+// query-file id.
 fn vd2(c: i64, tag: Str) -> Dyn { push(push(list(), c), tag) }
 fn vd3(c: i64, tag: Str, x: Str) -> Dyn { push(push(push(list(), c), tag), x) }
+pub fn z3_off(zc: Dyn) -> Bool { if has(zc, "off") { get(zc, "off") == 1 } else { false } }
 pub fn z3_present(zc: Dyn) -> Bool {
-    if has(zc, "p") { get(zc, "p") == 1 }
+    if z3_off(zc) { false }
+    else if has(zc, "p") { get(zc, "p") == 1 }
     else {
         let r = system("command -v z3 > /dev/null 2>&1")
         let u = insert(zc, "p", if r == 0 { 1 } else { 0 })
@@ -193,37 +251,68 @@ pub fn vc_unanchored(vc: Dyn, anch: Dyn) -> Str {
     first_unanch(keys(s), 0, anch, eq_defs(get(vc, 0), 0, dict()))
 }
 // a counterexample exists (lia/z3 INVALID): definite, real, or leaning on an unconstrained value.
-fn ob_invalid(vc: Dyn, anch: Dyn) -> Dyn {
+// `eng` = the engine whose INVALID brought us here ("lia" native, "z3" z3 only).
+fn ob_invalid(vc: Dyn, anch: Dyn, eng: Str) -> Dyn {
     let ng = vp_neg(get(vc, 1))
     let defin = if len(ng) == 0 { false } else { discharge_lia(push(push(push(push(list(), get(vc, 0)), ng), "universal"), "L1")) == 2 }
-    if defin { vd2(0, "definite") }
+    if defin { vd3(0, "definite", eng) }
     else {
         let u = vc_unanchored(vc, anch)
-        if len(u) == 0 { vd2(0, "cex") } else { vd3(1, "unc", u) }
+        if len(u) == 0 { vd3(0, "cex", eng) } else { vd3(1, "unc", u) }
     }
 }
+// the native solver first (lia + lowering + the evaluated counterexample search, ADR-0162);
+// z3 only for what it leaves UNKNOWN, and never when escalation is off.
 pub fn ob_verdict(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
-    let l = discharge_lia(vc)
+    let l = discharge_native(vc)
     if l == 2 { vd2(2, "lia") }
-    else if l == 0 { ob_invalid(vc, anch) }
+    else if l == 0 { ob_invalid(vc, anch, "lia") }
     // a counterexample exists but leans on a len value (refused as a refutation — length is
     // mutable): UNDECIDED naming that length; no solver can do better.
     else if has_lenv(vc_vars(vc), 0) && discharge_lia_k(vc, 1) == 0 { vd3(1, "unc", first_lenv(vc_vars(vc), 0)) }
     else if vp_unsup(get(vc, 1)) { vd2(1, "frag") }
+    else if z3_off(zc) { vd2(1, "z3off") }
     else if !z3_present(zc) { let u = insert(zc, "miss", z3_missed(zc) + 1)  vd2(1, "noz3") }
     else {
-        let z = discharge_z3(vc)
+        let z = discharge_z3(vc, zc)
         // a z3 model over a len variable may be unreachable (the collection may have grown in
         // between) — never a refutation; lia.ax's dark shadow refuses the same.
-        if z == 2 { vd2(2, "z3") } else if z == 0 && !has_lenv(vc_vars(vc), 0) { ob_invalid(vc, anch) } else { vd2(1, "z3gaveup") }
+        if z == 2 { vd2(2, "z3") } else if z == 0 && !has_lenv(vc_vars(vc), 0) { ob_invalid(vc, anch, "z3") } else { vd2(1, "z3gaveup") }
     }
+}
+// the engine that decided a verdict: "z3" when only z3 could (PROVED by z3, or a refutation
+// whose INVALID came from z3), else "native".
+pub fn vd_engine(v: Dyn) -> Str {
+    if len(v) == 0 { "native" }
+    else if get(v, 0) == 2 { if get(v, 1) == "z3" { "z3" } else { "native" } }
+    else if get(v, 0) == 0 && len(v) > 2 { if get(v, 2) == "z3" { "z3" } else { "native" } }
+    else { "native" }
+}
+// ─── the ORACLE (ADR-0162 §3): one VC decided by BOTH engines, independently ───────────────────
+// native = discharge_native (z3 never consulted); z3 = discharge_z3 regardless of what native
+// said. A letter each: P (valid), R (invalid — a counterexample exists), U (undecided); z3 reads
+// "-" when it is absent or the goal is outside what it is sent. z3's R is withheld (U) when the
+// VC speaks of a length, as the report does.
+fn or_letter(c: i64) -> Str { if c == 2 { "P" } else if c == 0 { "R" } else { "U" } }
+pub fn oracle_pair(vc: Dyn, zc: Dyn) -> Str {
+    let n = discharge_native(vc)
+    let z = if !z3_present(zc) || len(vc) < 4 { "-" }
+        else if vp_unsup(get(vc, 1)) { "-" }
+        else {
+            let r = discharge_z3(vc, zc)
+            if r == 0 && has_lenv(vc_vars(vc), 0) { "U" } else { or_letter(r) }
+        }
+    "${or_letter(n)}\t${z}"
 }
 // the verdict over a VC LIST (conjunct VCs / tail leaves): REFUTED if any is, else the first
 // UNDECIDED, else PROVED. [] -> [1, "frag"] (an obligation with no VC is outside the fragment).
 fn obs_go(vcs: Dyn, i: i64, anch: Dyn, zc: Dyn, acc: Dyn) -> Dyn {
     if i < len(vcs) {
         let v = ob_verdict(get(vcs, i), anch, zc)
-        if get(v, 0) == 0 { v } else { obs_go(vcs, i + 1, anch, zc, if get(acc, 0) == 2 && get(v, 0) == 1 { v } else { acc }) }
+        // REFUTED stops; the first UNDECIDED sticks; a PROVED aggregate is "by z3 only" as soon as
+        // one of its VCs needed z3.
+        if get(v, 0) == 0 { v }
+        else { obs_go(vcs, i + 1, anch, zc, if get(acc, 0) == 2 && (get(v, 0) == 1 || get(v, 1) == "z3") { v } else { acc }) }
     } else { acc }
 }
 pub fn obs_verdict(vcs: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
@@ -403,26 +492,36 @@ pub fn ct_verdict(vcs: Dyn, anch: Dyn, zc: Dyn, ct: Dyn, ctx: Str, v: Dyn) -> Dy
 }
 // lia first (fast, Z3-free); escalate only its UNKNOWN (1) to the z3 subprocess. The one discharge the
 // report uses; the check path keeps calling discharge_lia directly (fixpoint-neutral).
-pub fn discharge_smt(vc: Dyn) -> i64 {
-    let l = discharge_lia(vc)
-    if l == 1 { discharge_z3(vc) } else { l }
+pub fn discharge_smt(vc: Dyn, zc: Dyn) -> i64 {
+    let l = discharge_native(vc)
+    if l == 1 && z3_present(zc) { let z = discharge_z3(vc, zc)  if z == 2 { let u = insert(zc, "fz3", 1)  2 } else { z } } else { l }
 }
 
 // ─── z3-escalating REPORT aggregators (the .ax mirrors of lia.ax fail_verdict/verify_all, but via
 // discharge_smt). Used ONLY by `axc verify`'s report — never by check/emit. ──────────────────────────
-fn fail_agg_smt(vcs: Dyn, i: i64, acc: i64) -> i64 {
-    if i < len(vcs) { let v = discharge_smt(get(vcs, i))  fail_agg_smt(vcs, i + 1, if v < acc { v } else { acc }) } else { acc }
+fn fail_agg_smt(vcs: Dyn, i: i64, acc: i64, zc: Dyn) -> i64 {
+    if i < len(vcs) { let v = discharge_smt(get(vcs, i), zc)  fail_agg_smt(vcs, i + 1, if v < acc { v } else { acc }, zc) } else { acc }
 }
 // off an ALREADY-BUILT ftable (ADR-0125 S2 — the report tier's per-fn re-parse died with it).
-pub fn fail_verdict_smt(fname: Str, ft: Dyn) -> i64 { fail_agg_smt(vcgen_failures_for(fname, ft), 0, 2) }
+pub fn fail_verdict_smt(fname: Str, ft: Dyn) -> i64 { fail_agg_smt(vcgen_failures_for(fname, ft), 0, 2, dict()) }
 // verdict over an already-generated VC list: the report tier generates each fn's VCs ONCE
 // (vcgen_failures_for) and reads both the site count and this verdict off the same list.
-pub fn fail_vcs_verdict_smt(vcs: Dyn) -> i64 { fail_agg_smt(vcs, 0, 2) }
+pub fn fail_vcs_verdict_smt(vcs: Dyn) -> i64 { fail_agg_smt(vcs, 0, 2, dict()) }
+// the same under the report memo `zc` (honours --no-z3): [verdict, engine] — "z3" when a z3 proof
+// was needed for a fail-free verdict.
+pub fn fail_vcs_verdict_zc(vcs: Dyn, zc: Dyn) -> Dyn {
+    let z2 = dict_copy(zc)
+    let u = insert(z2, "fz3", 0)
+    let v = fail_agg_smt(vcs, 0, 2, z2)
+    let w = if has(z2, "p") { insert(zc, "p", get(z2, "p")) } else { zc }
+    let w2 = if has(z2, "pid") { insert(zc, "pid", get(z2, "pid")) } else { zc }
+    push(push(list(), v), if get(z2, "fz3") == 1 { "z3" } else { "native" })
+}
 // vcgen_fn_vcs (ADR-0116 slice 3): the SSA/let-chain VC list — a tail past a hoisted loop
 // discharges via the loop invariant ∧ ¬cond. "$"-keys (loop helpers) are skipped: their
 // obligations are loop-invariant vocabulary (loopinv_reason), not fn refinements.
 fn verify_vcs_ok_smt(vcs: Dyn, i: i64) -> Bool {
-    if i < len(vcs) { if discharge_smt(get(vcs, i)) == 2 { verify_vcs_ok_smt(vcs, i + 1) } else { false } } else { true }
+    if i < len(vcs) { if discharge_smt(get(vcs, i), dict()) == 2 { verify_vcs_ok_smt(vcs, i + 1) } else { false } } else { true }
 }
 fn verify_proved_smt(ft: Dyn, names: Dyn, i: i64, acc: i64) -> i64 {
     if i < len(names) {
