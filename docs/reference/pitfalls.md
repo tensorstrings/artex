@@ -511,6 +511,13 @@ Output:
 - A mismatched function type, or a lambda of the wrong arity, is reported inside a generated
   copy of the callee, with a mangled name and the position of the call in the callee
   ([types](types.md)).
+- A line that starts with an operator continues the line before: `let x = 5` followed by a
+  line `- 1` sets `x` to `4`. A line that starts with `[` or `(` is a new expression
+  ([lexical](lexical.md)).
+- `f(x) (y)`, with a space, is two expressions; `f(x)(y)` calls the result of `f(x)`. A name
+  followed by `(` is a call with or without a space (`g (y)` calls `g`).
+- `r.f(x)` is a method call even when `r` has a function-valued field `f`; call the field as
+  `(r.f)(x)` ([functions](functions.md)).
 
 ## 13. Proof steps: `assert p` is not `assert(p, msg)`, and some ghost facts stop at a join
 
@@ -585,6 +592,24 @@ told:
 - **`x as i64` was refused.** `as` with a named type is now the explicit, checked form of the
   same check: `get(cfg, "port") as i64` stops the program if the value is not an integer.
   `5 as f64` is still a check error: `as` converts nothing (use `itof`).
+- **The interpreter's test runner reported failures as passes.** On the interpreter tier
+  (`ax test` on a unit that runs there, after a `note:` line), a test whose body stopped with a
+  run-time error (an unknown function, a failed `Dyn` check, `get` out of range, division by
+  zero, an unhandled effect) printed `PASS`. So did every test in a unit whose import could not
+  be found, and a unit that did not parse ran no tests and passed. These are now failures, and a
+  test that calls `exit(0)` fails the run on both tiers ([tooling](tooling.md)).
+- **`get(fs, 0)(10)` did not call the function.** The interpreter printed `<closure>` and a
+  native program printed nothing: the `(10)` was read as a second argument to `print`. Call
+  syntax now works on any expression; an argument followed by anything but `,` or `)` is a
+  parse error ([functions](functions.md)).
+- **A line starting with `[` indexed the line before.** `let a = f()` followed by a line
+  `[1, 2]` was read as `f()[1, 2]`; a line starting with `[` or `(` is now a new expression
+  ([lexical](lexical.md)).
+- **A `let` at the end of a loop body crashed `ax check`** with an internal `index out of
+  bounds` message, as did an empty loop body. The `let` is now the named error a trailing `let`
+  gets in any block; an empty loop body does nothing ([control](control.md)).
+- **Calling a value that is not a function passed `ax check`** (`let k = 3` then `k(4)`) and
+  crashed natively. It is now a check error.
 
 ## Changed on 2026-12-12
 

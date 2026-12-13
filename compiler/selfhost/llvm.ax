@@ -7680,10 +7680,13 @@ fn tst_calls(names: Dyn, i: i64, acc: Str) -> Str {
 }
 // the synthesized runner: per-test PASS/FAIL lines + the summary line, exit 0 iff no test failed.
 // Appended AFTER the entry source, so its `main` is the unit's last def and wins the table.
-fn tst_runner(names: Dyn) -> Str {
+// `mk` is the completion marker: main writes it after the summary, so a test exe that ends with
+// status 0 WITHOUT it (a test body called exit(0)) is an early exit, not a pass (axc_test).
+fn tst_runner(names: Dyn, mk: Str) -> Str {
     let tr = "\nfn __ax_tr(name: Str, r: i64) -> i64 {\n    let p = print(concat(if r == 0 { ${tst_q("  PASS ")} } else { ${tst_q("  FAIL ")} }, name))\n    if r == 0 { 0 } else { 1 }\n}\n"
     let summary = "    let s = print(concat(concat(${tst_q("  ")}, int_to_str(${int_to_str(len(names))} - fails)), concat(${tst_q(" passed, ")}, concat(int_to_str(fails), ${tst_q(" failed")}))))\n"
-    "${tr}fn main() -> i64 {\n    let fails = 0${tst_calls(names, 0, "")}\n${summary}    if fails == 0 { 0 } else { 1 }\n}\n"
+    let done = "    let w = write_file(${tst_q(mk)}, ${tst_q("ok")})\n"
+    "${tr}fn main() -> i64 {\n    let fails = 0${tst_calls(names, 0, "")}\n${summary}${done}    if fails == 0 { 0 } else { 1 }\n}\n"
 }
 fn axc_test(file: Str) -> i64 {
     // resolve the unit's use graph LENIENTLY (flat concatenation, like the compiler's own build) — NOT
@@ -7709,7 +7712,9 @@ fn axc_test(file: Str) -> i64 {
         let names = tst_pick(keys(get(sc, 1)), 0, list())
         let mt2 = phase_mem("axc_test:parse_unit(names)")
         let tfile = concat(strip_ax(file), "__ntest.ax")
-        write_file(tfile, concat(read_file(file), tst_runner(names)))
+        let mk = concat(strip_ax(file), "__ntest.done")
+        let rm0 = system("rm -f ${mk}")
+        write_file(tfile, concat(read_file(file), tst_runner(names, mk)))
         // src2 must be the tfile unit RE-RESOLVED, not src+runner: unit_of_file runs the ADR-0122
         // coexistence-rewrite (cx_src) over the whole unit, and the runner's presence perturbs that
         // mangling on collision-bearing units (ad_tests) — so concat(src, runner) diverges and flips
@@ -7753,8 +7758,12 @@ fn axc_test(file: Str) -> i64 {
             let stem = strip_ax(tfile)
             let rc = build_ll_at(stem, ir)
             let x = if rc == 0 { system(run_path(stem)) } else { let e = print("error: clang failed")  255 }
-            system("rm -f ${tfile} ${stem} ${stem}.ll ${stem}.rt.ll")
-            if x == 0 { 0 } else { 1 }
+            // status 0 counts only with the completion marker: a test calling exit(0) ends the exe
+            // clean BEFORE the verdict — loud fail, the interp twin is eval.ax tst_exit_code.
+            let early = x == 0 && file_exists(mk) == false
+            let ep = if early { let p = print(tst_early_exit_msg())  1 } else { 0 }
+            system("rm -f ${tfile} ${stem} ${stem}.ll ${stem}.rt.ll ${mk}")
+            if x == 0 && !early { 0 } else { 1 }
         }
     }
 }
@@ -7932,21 +7941,25 @@ fn interp_parse_gate(src: Str) -> Str {
 }
 // walk the ENTRY module's token stream; the first top-level `use` whose module source is not found
 // (module_src returns "" under the unit root, exactly as dep_modules resolves it) names the refusal.
-fn iuu_walk(dir: Str, toks: Dyn, i: i64, n: i64) -> Str {
+fn iuu_walk(dir: Str, toks: Dyn, i: i64, n: i64, sub: Str) -> Str {
     if i + 1 < n {
         if get(toks, i) == "id:use" && is_id_tok(get(toks, i + 1)) {
             let nm = use_path_at(toks, i + 1, n, "")
             if len(module_src(dir, nm)) == 0 {
-                "error: interp-run cannot resolve the import `${nm}` — the module was not found on the unit path. Run natively via `ax run`, or inline the fn (artex-msvc.13)"
-            } else { iuu_walk(dir, toks, skip_use(toks, i, n), n) }
-        } else { iuu_walk(dir, toks, i + 1, n) }
+                if sub == "interp-test" {
+                    "error: interp-test cannot resolve the import `${nm}` — the module was not found on the unit path (a std module needs AX_STD_DIR, which `scripts/ax` sets). No test ran (artex-msvc.13)"
+                } else {
+                    "error: interp-run cannot resolve the import `${nm}` — the module was not found on the unit path. Run natively via `ax run`, or inline the fn (artex-msvc.13)"
+                }
+            } else { iuu_walk(dir, toks, skip_use(toks, i, n), n, sub) }
+        } else { iuu_walk(dir, toks, i + 1, n, sub) }
     } else { "" }
 }
-fn interp_unresolved_use_err(file: Str) -> Str {
+fn interp_unresolved_use_err(file: Str, sub: Str) -> Str {
     let dir = dir_of(file)
     let name = entry_stem(file)
     let src = module_src(dir, name)
-    iuu_walk(entry_root(dir, name), lex(src), 0, len(lex(src)))
+    iuu_walk(entry_root(dir, name), lex(src), 0, len(lex(src)), sub)
 }
 // the CLI `interp-run` entry: two named refusals, then the exit-honest walk into eval.
 fn axc_interp_run(file: Str) -> i64 {
@@ -7954,9 +7967,24 @@ fn axc_interp_run(file: Str) -> i64 {
     let pe = interp_parse_gate(src)
     if len(pe) > 0 { let p = print(dg_format(file, src, pe))  1 }
     else {
-        let ue = interp_unresolved_use_err(file)
+        let ue = interp_unresolved_use_err(file, "interp-run")
         if len(ue) > 0 { let p = print(ue)  1 }
         else { run_program_exit_at(src, file) }
+    }
+}
+// the CLI `interp-test` entry (the `ax test` dynamic-tier fallback + the ADR-0152 difftier arm):
+// the SAME two named refusals as interp-run, then run_tests. Without them a unit whose parse
+// stopped early (parse_defs drops everything after the first unparseable top-level token) ran
+// ZERO tests and reported "0 passed, 0 failed", exit 0; and an unresolvable import (AX_STD_DIR
+// unset) left its fns absent so the bodies hit unknown-fn deaths mid-run — both read as passes.
+fn axc_interp_test(file: Str) -> i64 {
+    let src = unit_of_file(file)
+    let pe = interp_parse_gate(src)
+    if len(pe) > 0 { let p = print(dg_format(file, src, pe))  1 }
+    else {
+        let ue = interp_unresolved_use_err(file, "interp-test")
+        if len(ue) > 0 { let p = print(ue)  1 }
+        else { run_tests(src) }
     }
 }
 // ── runtime-export name collisions (artex-aw1k) ───────────────────────────────────────────────────
@@ -8691,7 +8719,7 @@ fn axc_main() -> i64 {
     // exit-honest (ADR-0134 M1, artex-1x3e): a runtime perform-death mid-program makes the
     // process exit 1 even when main() answers 0 — CI/shell-visible failure, not silent success.
     else if cmd == "interp-run" { axc_interp_run(argv(2)) }
-    else if cmd == "interp-test" { run_tests(unit_of_file(argv(2))) }
+    else if cmd == "interp-test" { axc_interp_test(argv(2)) }
     // internal (ADR-0139 V1 rider): the FRONT-END verdict as a CHILD — axc_test forks
     // this so the checker's multi-GB peak does not ACCUMULATE with the emit phase in one
     // AX_GC=0 process (the suite's memory budget sat at 99%+ before the fork; any

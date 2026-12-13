@@ -23,6 +23,43 @@ a + b
 
 Write one statement per line. The formatter (`ax fmt`) and the whole corpus assume it.
 
+A line that starts with `[` or `(` begins a new expression. It never indexes or calls the
+expression on the line before, so write an index or a call on the same line as the value it
+applies to. A line that starts with a binary operator (`-`, `+`, `&&`, ...) does continue the
+line before. One same-line case follows the same rule: a `(` after a space that follows a `)`
+starts a new expression, so `f(x)(y)` calls the result of `f(x)` and `f(x) (y)` is two
+expressions (inside an argument list, the second one is an error).
+
+```artex
+fn pair() -> List[i64] {
+    [10, 20]
+}
+
+fn main() -> i64 {
+    let a = pair()
+    // a line that starts with `[` is a new expression, not an index of `pair()`
+    [1, 2, 3]
+    print(len(a))
+    // a line that starts with an operator continues the line before
+    let x = 5
+    - 1
+    print(x)
+    // index and call on the same line
+    print(pair()[1])
+    0
+}
+```
+
+*Snippet: `snippets/lexical_3.ax`*
+
+Output:
+
+```
+2
+4
+20
+```
+
 ## Comments
 
 | Form | Meaning |

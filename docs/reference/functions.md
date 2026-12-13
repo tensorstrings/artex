@@ -125,7 +125,15 @@ Output:
 7
 205
 8
+42
 ```
+
+Call syntax works on any expression that yields a function, not only on a name: a call
+result (`make_adder(2)(40)`), an index (`fs[0](1)`, `get(fs, 0)(1)`) or a parenthesised
+expression. A function stored in a struct field is called as `(r.f)(x)`; `r.f(x)` is method
+syntax and looks for a method named `f` (the error says so). The `(` must touch the
+expression before it and be on the same line ([lexical](lexical.md)). Calling a value that is
+not a function (`let k = 3` then `k(4)`) is a check error.
 
 Two limits at the native tier: a function that performs effect operations cannot be passed
 by name as a value (`call the circuit by NAME` error), and a lambda that calls a performing

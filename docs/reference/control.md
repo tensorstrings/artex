@@ -237,6 +237,35 @@ error[AX0005]: type error in `count_on`: Int + Bool
 
 Count with `n := n + bool_to_int(f)`.
 
+A loop body's value is discarded, so a body that ends with a `var` or `:=` statement is fine,
+and an empty body (`for k in 0..3 { }`, or one holding only comments) does nothing. A body
+that ends with a `let` is an error, as at the end of any block: the binding could never be
+used.
+
+```artex
+// Expected to FAIL `ax check`: a block cannot end with a `let`, a loop body included.
+fn main() -> i64 {
+    var i := 0
+    while i < 3 {
+        i := i + 1
+        let doubled = i * 2
+    }
+    i
+}
+```
+
+*Snippet: `snippets/control_6_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0002]: expected expression, got '}' - a block cannot end with a `let`: add the block's result after it, or drop the unused binding
+ --> docs/reference/snippets/control_6_err.ax:7:5
+  |
+7 |     }
+  |     ^
+```
+
 ## `return`
 
 There is no `return`. Use expression structure (`if`/`else`, `match`) to choose a result and
