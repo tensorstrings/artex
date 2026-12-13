@@ -5,7 +5,7 @@
 
 # ADR-0164: Lean and Quint are oracles too — proofs and models are native, judged from outside
 
-- Status: direction accepted (owner, 2026-12-13); step 1 (certificates, native checker, Lean oracle) implemented — see the end
+- Status: direction accepted (owner, 2026-12-13); step 1 (certificates, native checker, Lean oracle) and step 3 (native model checker, Quint oracle) implemented — see the end
 - Date: 2026-12-13
 - Refines: ADR-0162 (native solver, Z3 as oracle), ADR-0001 (external Lean proof tier),
   ADR-0055 (model-checking tier), ADR-0161 (proof authoring)
@@ -47,7 +47,9 @@ An oracle gate is skipped, loudly, where its tool is absent. No verdict depends 
 - ~~The certificate format, and whether Lean checks it by a translation or by a checker
   written in Lean.~~ Step 1: the format below; Lean checks it by translation (a replay per
   certificate), not by a checker written in Lean.
-- How an Artex effect handler or state machine maps to a Quint module.
+- ~~How an Artex effect handler or state machine maps to a Quint module.~~ Step 3: by hand-written
+  twins with the same variables, actions and invariants, judged by replay and coverage; a
+  machines-as-data surface would make the export mechanical (see step 3).
 
 ## Implemented (step 1, 2026-12-13): certificates, a native checker, Lean as judge
 
@@ -226,3 +228,129 @@ checks the native proof even where its automation finds none.
   proofck's arithmetic leaf could move to `cert.ax` and they could be retired.
 - The receipt-per-run idea (Anneal): `--cert` is a first piece; assumptions and the overflow
   footer are not yet in it.
+
+## Implemented (step 3, 2026-12-13): the model layer — a native checker, Quint as judge
+
+### What existed
+
+ADR-0055 (status: proposed) described a `spec` block with `invariant`/`temporal`/`fairness`, an
+explicit-state explorer as a handler over multi-shot `choice`, symmetry reduction, BMC as an SMT
+query and replayable traces. None of the surface was built: no `spec`, `always`, `eventually`,
+`leads_to` or fairness anywhere in the compiler, `lib/std`, tests or examples, and no command
+exposed model checking (verification.md said so). What existed was one tracer bullet,
+`compiler/selfhost/demos/mc.ax` (artex-s7c.5): a BFS safety explorer over two hard-wired systems
+dispatched by integer id, states as int lists keyed by a hand-joined string, run by nothing in the
+suite (it still runs: exit 0). So the measured answer was: a user could write nothing; nothing
+was checked on any tier.
+
+### What landed
+
+**`lib/std/mc.ax`, a library** (not a CLI entry, not a `spec` block). A machine is ordinary
+Artex: a list of initial states, `next(s) -> [state]` (nondeterminism = several successors) and
+named invariants `[name, pred]`. `mc_check` runs a breadth-first search with a visited set and
+returns one `McResult` per property: `HOLDS` only when every reachable state was generated and
+expanded within the caps; `VIOLATED` with a shortest trace (BFS order); `BOUND` with the cap
+named (`state cap N`, `depth cap N`, `time cap N ms`) — never `HOLDS`. The depth cap counts as hit
+only when a state at the cap has a *new* successor, so a closed frontier at the cap is still
+exhaustive. `opts.deadlock` adds the deadlock check (an expanded state with no successors).
+`mc_eventually` judges "eventually P" over maximal paths without fairness: a reachable cycle
+through not-P states (reported as a lasso: `trace` plus `loop_at`) or a not-P dead end; a lasso
+found in a capped graph is still real, otherwise a capped search is `BOUND`. `mc_report` prints
+traces; `mc_emit`/`mc_emit_states` print a tab-separated form for tools. A library first because
+the machine *is* a program: it is checked from a test unit or a `main` with no new syntax, and a
+CLI would only add a naming convention; `ax model` can wrap it later.
+
+**State identity.** Dict keys are strings, and the language has no runtime type test, so a state
+cannot be canonically encoded in Artex. The visited set is a dict from `to_str(s)` to a bucket of
+state indices, and membership is structural `==` (ADR-0151) inside the bucket. `to_str` is
+deterministic on structure, so equal states always share a bucket and are one state; it is not
+injective (`[1, 2]` and `["1, 2"]` collide; a dict renders as `{N keys}`), which only costs
+speed. Inherited edges, documented: NaN is not equal to itself and `0.0`/`-0.0` are equal but
+render differently, so such states can be revisited (the caps still bound the search); a closure
+in a state dies named in `==`.
+
+**Tiers.** Native and interpreter both run it (`std_mc_tests` passes on both). The time cap reads
+`std::time`, a native seam; pass `max_ms = 0` on the interpreter.
+
+**A `choose` front end** works with no library change: an effect `gr[*] choose(n) -> i64` whose
+handler resumes every branch and concatenates the resulting state lists turns a straight-line
+`step(s)` into `next` (`docs/reference/snippets/verification_21.ax`). It runs on the interpreter
+(the whole program is demoted: multi-shot is not AOT-native). Measured on a 3375-state machine,
+`axc interp-run`: list form 3.45 s, `choose` form 3.63 s — the replay driver re-runs only the
+body prefix before `choose`, here one statement; a body with c sequential choices of n branches
+replays its prefixes O(n^c) times. The real cost is the tier (~200x slower than native).
+
+### Quint as the judge
+
+Quint 0.35.0 offline gives `typecheck`, `run` (random simulation, typescript backend) and
+`test`; `verify` needs Apalache (not installed, not fetched). So Quint cannot prove an invariant
+here, and the gate is built so that each side establishes only what it can:
+
+| Native verdict | What Quint is asked | Red when |
+|---|---|---|
+| HOLDS (exhaustive) | simulate (2000 runs, >= 20 steps) with the invariant | Quint finds a violation |
+| VIOLATED + trace | replay the trace: state 0 is a Quint initial state, each step is observed among the sampled one-step successors of the previous state (`--init` at state i, `--observation` state i+1), the last state breaks the Quint invariant | any replay check fails |
+| exhausted graph | 300 random traces written as ITF; every Quint-reached state must be a native state | Quint reaches a state the native search never generated |
+| BOUND | simulate | (Quint violation is worklist, not red) |
+| liveness | — | native-only: the simulator checks state invariants only |
+
+The corpus, `compiler/selfhost/tests/model/`, holds seven machines, each twice (`X.ax`, `X.qnt`,
+same variables, actions and invariants, reviewed side by side): a bounded counter, the
+check-then-set mutex bug, Peterson, a three-node token ring, an off-by-one bounded buffer (list
+state), shared-memory two-phase commit (string and list state), and opposite-order locks
+(deadlock). The native deadlock check is compared with a hand-written Quint invariant
+`deadlock_free` (the disjunction of the action guards). Each Artex twin renders its state as
+`var=quint-literal;..`, which is how the script builds the replay module and compares ITF states;
+a variable the rendering misses makes Quint refuse the replay, so the variable correspondence is
+checked too.
+
+`scripts/ax-model-oracle.sh` runs it: sequential, native under 6 GB/120 s, quint under 300 s and a
+4 GB node heap, fixed seed, typescript backend only (the default rust backend downloads an
+evaluator on first use), skips with exit 0 where quint is absent. A clearly marked PROPOSED block
+in `scripts/ax-test.sh` calls it.
+
+### Measured
+
+| | result |
+|---|---|
+| model oracle, 7 machines | 24 comparisons (17 properties + 7 coverage): 23 agree, 0 RED, 0 suspect, 0 worklist, 1 native-only (Peterson liveness); 5 native counterexamples replayed and confirmed by Quint; ≈40 s |
+| coverage | in every machine Quint's 300 traces reached exactly the native state set (6, 13, 20, 6, 12, 22, 6 states) |
+| negative controls (mutated twins, not committed) | a tightened Quint guard: replay RED at step 3 -> 4; a tightened Quint invariant: HOLDS-vs-violation RED; an extra Quint action: coverage RED |
+| native speed | 27 000 states (3 successors each) 0.13 s; 216 000 states 1.0 s (≈210k states/s, ≈630k transitions/s), 1.18 GB peak at the default GC=0 (≈5.4 KB/state); the same built with AX_GC=1: 6.3 s, 0.59 GB |
+| interpreter speed | 3375 states 3.45 s (≈1k states/s), 3.9 GB (`interp-run`, no collector) |
+
+### What the work found
+
+Two silent native miscompiles, both the slot-0 family (the field name survives to the emitter,
+`str_to_int(name) = 0`, the interpreter reads by name): a typed binding of a `Dyn`
+(`let r: R = d` — `r.b` read `r.a`), and a struct parameter read inside a loop body (the loop
+helper's parameter is typed in type_loops' `@lptab`, not in the slot-4 types field elaboration
+read). Both fixed in `parse.ax` (`struct_of_expr` reads the `@ty:`/`@cast:` wrapper;
+`lp_struct_env` adds `@lptab` struct types to a loop helper's field env), pinned by
+`fieldelab_tests` (fails on the old seed, passes on both tiers now). Also found, not fixed: a
+`let` as the last statement of a loop body crashes the front end with an internal index error
+instead of the named "expected expression"; `axc interp-test` prints PASS for a test whose body
+hit interpreter errors (seen with an unresolvable import).
+
+### Recommendation: machines as data
+
+Hand-written twins work but their equivalence is a review, not a check. For this corpus the
+mechanical export is feasible with one restriction: a machine described as data — variables with
+finite domains (int ranges, bools, strings, fixed-length lists of those) and named actions, each a
+guard and an update written in a small expression fragment (arithmetic, comparison, boolean
+connectives, field and list index, list replace/append/tail) — the fragment `verify.ax`'s VC IR
+already nearly covers. From that one description Artex can derive both `next` (all enabled
+actions) and the Quint module, and traces can carry action names, which makes the replay exact
+instead of sampled. That description is probably the right first-class surface for ADR-0055's
+`spec`, with the general `next` function kept as the escape hatch.
+
+### Open
+
+- No oracle for liveness (Quint's simulator has none; Apalache is the path, if it is ever
+  installed). Fairness is not implemented; `mc_eventually` is fairness-free and stutter-free.
+- The coverage check proves the native search did not miss a state Quint saw; it cannot show
+  Quint saw every native state except by count, and says so.
+- Hashing is `to_str`, O(size of state) per lookup; a runtime structural hash builtin would
+  remove the rendering cost and the float edges.
+- Symmetry and partial-order reduction, BMC through the SMT driver, and the `spec` surface of
+  ADR-0055 remain unbuilt.

@@ -550,6 +550,21 @@ Output:
 [1, 2, 3]
 ```
 
+## `std::mc`: model checking
+
+A bounded explicit-state model checker for state machines written as ordinary Artex: initial
+states, `next(s)` returning the list of successor states, and `[name, pred]` invariants. See
+[verification](verification.md#model-checking-stdmc) for the verdicts and a worked example.
+
+| Function | Meaning |
+|---|---|
+| `mc_check(inits, next, invs, opts)` | explore breadth-first; one `McResult` per invariant (`HOLDS`, `VIOLATED` with a shortest trace, or `BOUND`), plus `deadlock` when `opts.deadlock` |
+| `mc_eventually(inits, next, name, p, opts)` | "eventually `p`" on every run (no fairness); a violation is a lasso (`loop_at`) or a dead end |
+| `mc_opts()` / `McOpts(max_states:, max_depth:, max_ms:, deadlock:)` | the caps (defaults 100000 states, depth 1000, 60 s, no deadlock check); `max_ms: 0` turns the clock off |
+| `mc_graph(inits, next, opts)` then `mc_check_g(g, invs, deadlock)`, `mc_judge_eventually(g, name, p)`, `mc_judge_deadlock(g)` | one exploration, several judgements |
+| `mc_report(results)` / `mc_line(r)` | print verdicts and traces (returns the number of violations) / one verdict line |
+| `mc_emit(results, render)` / `mc_emit_states(g, render)` | tab-separated output for tools |
+
 ## Numeric and systems modules
 
 These modules are specialised and are only listed; read the header comment of each file in

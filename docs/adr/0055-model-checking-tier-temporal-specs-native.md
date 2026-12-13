@@ -212,3 +212,28 @@ the roster of "logic self-hosts, substrate stays native."
   cannot go. Worth measuring before committing to the full nested-DFS engine.
 - **Refinement/simulation between specs** (TLA+'s implementation-refines-spec) — deferred; likely
   a later ADR once single-spec checking is real.
+
+## Status note (2026-12-13, ADR-0164 step 3): what exists versus what this ADR describes
+
+Built — a library, not a tier surface:
+
+- `lib/std/mc.ax`: a bounded explicit-state BFS checker over ordinary Artex machines (initial
+  states, `next(s) -> [state]`, named `pred(s) -> Bool` invariants). Verdicts HOLDS (exhausted),
+  VIOLATED with a shortest trace, BOUND (a named state/depth/time cap; never HOLDS); an opt-in
+  deadlock check; `mc_eventually` for "eventually P" over maximal paths without fairness, answered
+  with a lasso (`trace` + `loop_at`) or a dead end. Native and interpreter tiers. The trace is an
+  ordinary Artex list of states (§4), printable and replayable, but not a `[(State, Operation)]`:
+  action labels are not recorded.
+- State identity is `to_str` buckets plus structural `==`, not the canonical byte encoding and
+  content hash of §3 (Artex code has no runtime type test with which to build one).
+- §2's fan-out-as-multi-shot works as user code: a `gr[*] choose` effect whose handler resumes
+  every branch builds `next` from straight-line code (on the interpreter tier; multi-shot is not
+  AOT-native).
+- The Quint oracle (ADR-0164 step 3): seven machines written in Artex and in Quint, compared by
+  `scripts/ax-model-oracle.sh` (simulation, trace replay, state coverage).
+
+Not built: the `spec` block, `always`/`eventually`/`leads_to` as syntax, fairness (weak or
+strong), stuttering semantics, symmetry and partial-order reduction, BMC as an SMT query, a
+native (`ax_*`) explorer (§7 — the search is Artex today), the artex-6ok shared passes, and the
+grade-selected dispatch of §5. The earlier tracer bullet `compiler/selfhost/demos/mc.ax`
+(artex-s7c.5) is superseded by the library and kept as a demo.

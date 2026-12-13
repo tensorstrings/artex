@@ -469,6 +469,17 @@ if "$root/scripts/ax-lean-oracle.sh"; then :; else
   fail=1
 fi
 
+# ADR-0164 step 3: the MODEL ORACLE GATE
+# The native model checker (lib/std/mc.ax) against Quint's simulator over the twin corpus in
+# compiler/selfhost/tests/model/ (X.ax + X.qnt): native HOLDS that Quint violates, a native
+# counterexample that does not replay in Quint, or a Quint-reached state the exhausted native
+# search never generated, is red. ~40 s sequential; skips loudly (exit 0) where quint is absent;
+# never lets quint download its rust evaluator (typescript backend only).
+if "$root/scripts/ax-model-oracle.sh"; then :; else
+  echo "==> FAIL: the model oracle gate (scripts/ax-model-oracle.sh) — a disagreement or a failed run"
+  fail=1
+fi
+
 # AX_GC smoke (artex-8uye): the AOT OPT-IN link (`AX_GC=1 ax build` of a native-shape program,
 # the path ADR-0119's tier split keeps opt-in) must keep BUILDING and keep programs CORRECT —
 # the original bug (gc.c vs runtime_min.c duplicate symbols) lived for months because nothing

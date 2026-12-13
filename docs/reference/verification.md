@@ -827,13 +827,253 @@ stop the program with a named error instead of answering a wrong value, so a ref
 rules them out turns a run-time death into a compile-time guarantee only where the verdict is
 `PROVED`.
 
+## Model checking: `std::mc`
+
+Refinements prove facts about one function. A model checker answers a different question:
+does a system of steps (two processes sharing a lock, a protocol, a buffer) stay safe under
+*every* order in which its steps can happen? `std::mc` explores every reachable state of a
+state machine written in ordinary Artex and reports, for each property, one of three
+verdicts:
+
+| Verdict | Meaning |
+|---|---|
+| `HOLDS` | every reachable state was generated and checked; the search ran to the end within its caps |
+| `VIOLATED` | a reachable state breaks the property; the result carries a shortest trace of states leading to it |
+| `BOUND` | a cap (states, depth or time) stopped the search first; this is not a proof, and is never reported as `HOLDS` |
+
+A machine is three things:
+
+- a list of initial states;
+- a successor function `next(s)` returning the list of states one step can lead to (several
+  entries for a nondeterministic choice, an empty list when no step is possible);
+- named invariants, each a pair `[name, pred]` where `pred(s)` returns a `Bool`.
+
+States are ordinary values (integers, strings, lists, tuples, structs) compared structurally:
+two equal states, however they were built, are one state. `mc_check(inits, next, invariants,
+opts)` returns one `McResult` per invariant (fields `property`, `verdict`, `states`, `depth`,
+`trace`, `loop_at`, `reason`), and `mc_report` prints them, returning the number of violations.
+
+### A worked example: a lock with a race
+
+The lock below tests "is it free?" in one step and takes it in the next. That gap is the bug.
+
+```artex
+// A lock whose "is it free?" test and "take it" step are separate: both processes can see it
+// free before either takes it. The model checker finds the interleaving.
+use std::mc::{mc_check, mc_opts, mc_report}
+
+// pc: 0 idle, 1 saw the lock free, 2 in the critical section
+struct St { pc0: i64, pc1: i64, locked: Bool }
+
+fn set_pc(s: St, who: i64, pc: i64, locked: Bool) -> St {
+    if who == 0 { St(pc0: pc, pc1: s.pc1, locked: locked) } else { St(pc0: s.pc0, pc1: pc, locked: locked) }
+}
+
+// the steps process `who` can take from `s`, appended to `out`
+fn steps(s: St, who: i64, out: Dyn) -> Dyn {
+    let pc = if who == 0 { s.pc0 } else { s.pc1 }
+    if pc == 0 && !s.locked { push(out, set_pc(s, who, 1, false)) }
+    else if pc == 1 { push(out, set_pc(s, who, 2, true)) }
+    else if pc == 2 { push(out, set_pc(s, who, 0, false)) }
+    else { out }
+}
+
+// every successor: either process may move
+fn next(s: St) -> Dyn { steps(s, 1, steps(s, 0, list())) }
+
+fn mutual_exclusion(s: St) -> Bool { !(s.pc0 == 2 && s.pc1 == 2) }
+
+fn main() -> i64 {
+    let start = St(pc0: 0, pc1: 0, locked: false)
+    let results = mc_check([start], next, [["mutual_exclusion", mutual_exclusion]], mc_opts())
+    mc_report(results)
+}
+```
+
+*Snippet: `snippets/verification_19.ax`*
+
+Output (exit status 1, the number of violations):
+
+```
+VIOLATED mutual_exclusion at depth 4 (13 states explored)
+  0: St(0, 0, 0)
+  1: St(1, 0, 0)
+  2: St(1, 1, 0)
+  3: St(2, 1, 1)
+  4: St(2, 2, 1)
+```
+
+Read the trace as an interleaving: process 0 sees the lock free (state 1), process 1 sees it
+free too (state 2), process 0 takes it (state 3), and process 1 takes it as well (state 4): both
+are inside. No shorter interleaving exists, because the search is breadth-first. The Bool field
+prints as `0`/`1` because the trace holds states as `Dyn`.
+
+### The fix, a liveness question, and a cap
+
+Making the test and the take one step removes the race. `mc_eventually(inits, next, name, p,
+opts)` asks a liveness question: does every run eventually reach a state where `p` holds? It
+answers with a *lasso* when some run can avoid `p` forever: the trace ends in a state that steps
+back to `trace[loop_at]`. There is no fairness: a process that is never scheduled is a legal run.
+`McOpts` sets the caps and asks for the deadlock check (a reachable state with no successors).
+
+```artex
+// The same lock with an atomic test-and-set, a liveness question, and a search that a cap stops.
+use std::mc::{McOpts, mc_check, mc_eventually, mc_report}
+
+struct St { pc0: i64, pc1: i64, locked: Bool }
+
+fn set_pc(s: St, who: i64, pc: i64, locked: Bool) -> St {
+    if who == 0 { St(pc0: pc, pc1: s.pc1, locked: locked) } else { St(pc0: s.pc0, pc1: pc, locked: locked) }
+}
+
+// test-and-set in one step: idle and unlocked -> critical and locked
+fn steps(s: St, who: i64, out: Dyn) -> Dyn {
+    let pc = if who == 0 { s.pc0 } else { s.pc1 }
+    if pc == 0 && !s.locked { push(out, set_pc(s, who, 2, true)) }
+    else if pc == 2 { push(out, set_pc(s, who, 0, false)) }
+    else { out }
+}
+
+fn next(s: St) -> Dyn { steps(s, 1, steps(s, 0, list())) }
+
+fn mutual_exclusion(s: St) -> Bool { !(s.pc0 == 2 && s.pc1 == 2) }
+
+fn p0_inside(s: St) -> Bool { s.pc0 == 2 }
+
+// a counter with no upper bound: no search can exhaust it
+fn up(n: i64) -> Dyn { [n + 1] }
+
+fn small(n: i64) -> Bool { n < 1000000 }
+
+fn main() -> i64 {
+    let caps = McOpts(max_states: 1000, max_depth: 100, max_ms: 10000, deadlock: true)
+    let start = St(pc0: 0, pc1: 0, locked: false)
+    let safety = mc_check([start], next, [["mutual_exclusion", mutual_exclusion]], caps)
+    // without fairness, process 1 may take the lock forever while process 0 never gets in
+    let live = mc_eventually([start], next, "p0_gets_in", p0_inside, caps)
+    let capped = mc_check([0], up, [["small", small]], caps)
+    mc_report(push(safety, live))
+    mc_report(capped)
+    0
+}
+```
+
+*Snippet: `snippets/verification_20.ax`*
+
+Output:
+
+```
+HOLDS mutual_exclusion (3 states, depth 1, exhausted)
+HOLDS deadlock (3 states, depth 1, exhausted)
+VIOLATED p0_gets_in: lasso of 2 states, loops back to step 0 (3 states explored)
+  0: St(0, 0, 0)  <- loop target
+  1: St(0, 2, 1)
+  (step 1 -> 0)
+BOUND small: depth cap 100 hit (101 states, depth 100) - not exhausted, not a proof
+BOUND deadlock: depth cap 100 hit (101 states, depth 100) - not exhausted, not a proof
+```
+
+The lasso is process 1 taking and releasing the lock forever while process 0 waits. The counter
+has no last state, so its search stops at the depth cap and says so.
+
+### Writing `next` as straight-line code
+
+A multi-shot handler can enumerate the choices for you: `choose(n)` stands for "any of `n`
+branches", and the handler resumes every branch and collects the states. The program runs on the
+interpreter tier, because multi-shot handlers are not compiled natively yet (the first line of the
+output is the driver saying so).
+
+```artex
+// The successor function written as straight-line code: `choose(n)` picks one of n branches, and
+// a multi-shot handler resumes every branch and collects the states.
+use std::mc::{McOpts, mc_check, mc_report}
+
+effect Choose {
+    gr[*] choose(n: i64) -> i64
+}
+
+handler All for Choose {
+    choose(n) => {
+        let out = list()
+        var i := 0
+        while i < n {
+            for s in resume(i) { push(out, s) }
+            i := i + 1
+        }
+        out
+    }
+}
+
+struct St { pc0: i64, pc1: i64, flag: Bool }
+
+// pick a process, then take its step (an empty list: that process is blocked)
+fn step(s: St) -> Dyn performs choose {
+    let who = choose(2)
+    let pc = if who == 0 { s.pc0 } else { s.pc1 }
+    if pc == 0 && !s.flag { [put(s, who, 1, s.flag)] }
+    else if pc == 1 { [put(s, who, 2, true)] }
+    else if pc == 2 { [put(s, who, 0, false)] }
+    else { list() }
+}
+
+fn put(s: St, who: i64, pc: i64, flag: Bool) -> St {
+    if who == 0 { St(pc0: pc, pc1: s.pc1, flag: flag) } else { St(pc0: s.pc0, pc1: pc, flag: flag) }
+}
+
+fn next(s: St) -> Dyn { with All { step(s) } }
+
+fn mutex(s: St) -> Bool { !(s.pc0 == 2 && s.pc1 == 2) }
+
+fn main() -> i64 {
+    let rs = mc_check([St(pc0: 0, pc1: 0, flag: false)], next, [["mutex", mutex]], McOpts(max_states: 1000, max_depth: 100, max_ms: 0, deadlock: false))
+    mc_report(rs)
+}
+```
+
+*Snippet: `snippets/verification_21.ax`*
+
+Output (exit status 1):
+
+```
+note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
+VIOLATED mutex at depth 4 (13 states explored)
+  0: St(0, 0, 0)
+  1: St(1, 0, 0)
+  2: St(1, 1, 0)
+  3: St(2, 1, 1)
+  4: St(2, 2, 1)
+```
+
+### Limits
+
+- `next` must be total: the successors of a state that breaks an invariant are still explored
+  (one search judges every property).
+- State identity uses the `print` rendering as a hash and `==` to decide. A float `NaN` is not
+  equal to itself and `0.0`/`-0.0` render differently, so states holding them can be visited more
+  than once; a closure inside a state stops the program (closures have no `==`).
+- The time cap reads the clock through `std::time`, which works only on the native tier; on the
+  interpreter pass `max_ms: 0`.
+- Speed: about 200 000 states a second natively for small struct states; the interpreter is
+  roughly 200 times slower.
+
+### The Quint oracle
+
+The checker is judged against [Quint](https://quint-lang.org). `scripts/ax-model-oracle.sh`
+runs every machine in `compiler/selfhost/tests/model/`, each written once in Artex and once in
+Quint, and compares: an Artex `HOLDS` that Quint's random simulation violates is a failure; every
+Artex counterexample is replayed step by step against the Quint model; and every state Quint's
+simulation reaches must be one the Artex search found. Quint's simulator can only fail to
+contradict a `HOLDS`; it does not prove one. The script skips, saying so, where Quint is not
+installed.
+
 ## Not yet available
 
-- Anything beyond refinements, loop invariants and the failure surface: the design calls for
-  Lean interop and model checking, but no command in `scripts/ax` exposes them today.
+- Lean interop as a user-facing command (the Lean oracle checks certificates only), and model
+  checking as syntax: `std::mc` is a library; there is no `spec` block, no `always`/`eventually`
+  operators, no fairness, and no `ax model` command.
 - Reusable refinement aliases: a refinement is written on each parameter or result.
 - `spec fn` (a pure function the solver unfolds inside contracts), quantifiers, and facts about
   collection contents; a `pure fn` called in a `where` is allowed but outside the solver's
   fragment (UNDECIDED).
 
-*Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle), ADR-0164 (certificates; Lean as oracle).*
+*Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle), ADR-0164 (certificates; Lean and Quint as oracles), ADR-0055 (model checking).*

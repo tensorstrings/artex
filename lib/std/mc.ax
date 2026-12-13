@@ -1,0 +1,452 @@
+// std/mc — a bounded explicit-state model checker for state machines written in Artex
+// (ADR-0055, ADR-0164 step 3).
+//
+// A MACHINE IS ORDINARY ARTEX: a list of initial states, a successor function
+// `next(s) -> [state]` (a list, so nondeterministic choice is several successors; an empty list
+// means no step is enabled), and named invariants, each a `[name, pred]` pair with
+// `pred(s) -> Bool`. States are ordinary immutable values (ints, strings, lists, tuples,
+// structs) compared structurally.
+//
+// THE SEARCH is breadth-first over the reachable states with a visited set. Every result says
+// one of three things, and only an exhausted search may say HOLDS:
+//   HOLDS     every reachable state was generated and expanded within the caps
+//   VIOLATED  a reachable state breaks the property; `trace` is a SHORTEST path to it
+//             (BFS dequeues states in nondecreasing depth, and properties are checked over the
+//             states in that order)
+//   BOUND     not violated in the part explored, but a cap stopped the search; `reason` names it
+//
+// STATE IDENTITY (the crux). Dict keys are strings only (std/dict), so the visited set is a
+// dict from `to_str(s)` (the `print` rendering) to the list of state indices with that
+// rendering, and membership is decided by structural `==` (ADR-0151) against that bucket.
+// `to_str` is deterministic on structure, so two structurally equal states always land in the
+// same bucket and are found equal there: they are ONE state. `to_str` is not injective
+// (`[1, 2]` and `["1, 2"]` render alike; a dict renders as `{N keys}`), which only puts
+// different states in one bucket, where `==` keeps them apart — slower, never wrong.
+// Two edges are inherited from `==`: a float NaN is not equal to itself, and 0.0 / -0.0 are
+// equal but render differently, so such states can be visited more than once (the state cap
+// still bounds the search). Closures inside a state are refused by `==` (a named death).
+//
+// CAPS are explicit and reported: `max_states` (distinct states stored), `max_depth` (states at
+// that depth are checked but not expanded; the depth cap counts as hit only if one of their
+// successors is a NEW state), and `max_ms` (wall clock, read every 256 expansions through
+// std/time — native tier; see the tier note). A search stopped by a cap never reports HOLDS.
+//
+// SUCCESSORS OF A VIOLATING STATE ARE STILL EXPLORED (every property is judged over the same
+// whole graph, so one run answers all of them), so `next` must be total on every reachable
+// state, including ones that break an invariant.
+//
+// LIVENESS (`mc_eventually`): "eventually P" over the machine's maximal paths, no fairness. A
+// path is a behaviour; a behaviour that never meets P is either an infinite path through
+// not-P states (a reachable cycle avoiding P: a lasso) or a finite path ending in a not-P state
+// with no successor. There is no stuttering step: a state without successors ends the
+// behaviour. The verdict needs the whole graph; a lasso found in a partial graph is real (it uses
+// only expanded states and their recorded successors), otherwise a capped search is BOUND.
+//
+// TIERS: native and interpreter both run the search. The time cap reads std/time, which is a
+// native seam module; on the interpreter pass `max_ms = 0` (no time cap) — the state and depth
+// caps are the hard bounds there.
+//
+// Names carry an `mc_` prefix: the unit namespace is flat (std/list's header), and words like
+// `check` are common in user code.
+
+use std::time::{mono_ms}
+
+/// One verdict. `verdict` is "HOLDS", "VIOLATED" or "BOUND". `trace` is the list of states
+/// from an initial state to the violating one (VIOLATED), else empty. For a liveness lasso,
+/// `loop_at` is the index in `trace` the last state steps back to (else -1). `states` is the
+/// number of distinct states explored, `depth` the deepest BFS level stored, `reason` names the
+/// cap for BOUND (empty otherwise).
+pub struct McResult {
+    property: Str,
+    verdict: Str,
+    states: i64,
+    depth: i64,
+    trace: Dyn,
+    loop_at: i64,
+    reason: Str,
+}
+
+/// The caps. `deadlock` asks for the deadlock check (a reachable state with no successors).
+/// `max_ms = 0` means no wall-clock cap.
+pub struct McOpts {
+    max_states: i64,
+    max_depth: i64,
+    max_ms: i64,
+    deadlock: Bool,
+}
+
+/// default caps: 100000 states, depth 1000, 60 s, no deadlock check.
+pub fn mc_opts() -> McOpts {
+    McOpts(max_states: 100000, max_depth: 1000, max_ms: 60000, deadlock: false)
+}
+
+// ─── the state graph ─────────────────────────────────────────────────────────────────────────
+// g = [states, parent, depth, succs, expanded, bound_reason, max_depth_stored]
+//   states[i]   the i-th distinct state, in BFS order
+//   parent[i]   index of the state it was first reached from (-1 for an initial state)
+//   depth[i]    BFS depth
+//   succs[i]    the indices of its successors (recorded for expanded states; [] otherwise)
+//   expanded[i] 1 when next() was called on it
+//   bound       "" when the search exhausted the reachable states, else the cap that stopped it
+
+fn mc_find(g_states: Dyn, index: Dyn, s: Dyn, k: Str) -> i64 {
+    var found := -1
+    if has(index, k) {
+        for i in get(index, k) {
+            if found < 0 && get(g_states, i) == s { found := i }
+        }
+    }
+    found
+}
+
+fn mc_add(states: Dyn, parent: Dyn, depth: Dyn, succs: Dyn, expanded: Dyn, index: Dyn, s: Dyn, k: Str, par: i64, d: i64) -> i64 {
+    let i = len(states)
+    push(states, s)
+    push(parent, par)
+    push(depth, d)
+    push(succs, list())
+    push(expanded, 0)
+    if has(index, k) {
+        push(get(index, k), i)
+        0
+    } else {
+        insert(index, k, push(list(), i))
+        0
+    }
+    i
+}
+
+/// Explore the reachable state graph of `inits`/`next` under `opts` (exposed for tooling; the
+/// checks below are built on it). Returns the 7-list described in the source.
+pub fn mc_graph(inits: Dyn, next: (Dyn) -> Dyn, opts: McOpts) -> Dyn {
+    let states = list()
+    let parent = list()
+    let depth = list()
+    let succs = list()
+    let expanded = list()
+    let index = dict()
+    var stop := ""
+    var dhit := false
+    var maxd := 0
+    let t0 = if opts.max_ms > 0 { mono_ms() } else { 0 }
+    for s in inits {
+        let k = to_str(s)
+        if stop == "" && mc_find(states, index, s, k) < 0 {
+            if len(states) >= opts.max_states {
+                stop := "state cap ${opts.max_states}"
+            } else {
+                mc_add(states, parent, depth, succs, expanded, index, s, k, -1, 0)
+            }
+        }
+    }
+    var head := 0
+    while stop == "" && head < len(states) {
+        if opts.max_ms > 0 && head % 256 == 255 {
+            if mono_ms() - t0 > opts.max_ms { stop := "time cap ${opts.max_ms} ms" }
+        }
+        if stop != "" { break }
+        let s = get(states, head)
+        let d = get(depth, head)
+        let nx = next(s)
+        let mine = get(succs, head)
+        set(expanded, head, 1)
+        for t in nx {
+            if stop == "" {
+                let k = to_str(t)
+                let j = mc_find(states, index, t, k)
+                if j >= 0 {
+                    push(mine, j)
+                } else if d >= opts.max_depth {
+                    // a NEW state beyond the depth cap: the search is not exhaustive. The state
+                    // is not stored, so `mine` is incomplete: this state counts as unexpanded.
+                    // The search goes on (the rest of the graph within the cap is still built).
+                    dhit := true
+                    set(expanded, head, 0)
+                } else if len(states) >= opts.max_states {
+                    stop := "state cap ${opts.max_states}"
+                    set(expanded, head, 0)
+                } else {
+                    let j2 = mc_add(states, parent, depth, succs, expanded, index, t, k, head, d + 1)
+                    push(mine, j2)
+                    if d + 1 > maxd { maxd := d + 1 }
+                }
+            }
+        }
+        head := head + 1
+    }
+    var bound := stop
+    if stop == "" && dhit { bound := "depth cap ${opts.max_depth}" }
+    let g = [states, parent, depth, succs, expanded, bound, maxd]
+    g
+}
+
+// the states along a parent chain, from its root to state `i`.
+fn mc_chain(states: Dyn, parent: Dyn, i: i64) -> Dyn {
+    var rev := list()
+    var j := i
+    while j >= 0 {
+        rev := push(rev, get(states, j))
+        j := get(parent, j)
+    }
+    var out := list()
+    var k := len(rev) - 1
+    while k >= 0 {
+        out := push(out, get(rev, k))
+        k := k - 1
+    }
+    out
+}
+
+/// the path of states from an initial state to state `i` (BFS parents, so a shortest one).
+pub fn mc_path(g: Dyn, i: i64) -> Dyn {
+    mc_chain(get(g, 0), get(g, 1), i)
+}
+
+fn mc_res(g: Dyn, prop: Str, verdict: Str, trace: Dyn, loop_at: i64) -> McResult {
+    let bound = get(g, 5)
+    McResult(property: prop, verdict: verdict, states: len(get(g, 0)), depth: get(g, 6), trace: trace, loop_at: loop_at,
+        reason: if verdict == "BOUND" { bound } else { "" })
+}
+
+fn mc_clean(g: Dyn, prop: Str) -> McResult {
+    if get(g, 5) == "" { mc_res(g, prop, "HOLDS", list(), -1) } else { mc_res(g, prop, "BOUND", list(), -1) }
+}
+
+/// Judge invariant `pred` (named `name`) over an explored graph.
+pub fn mc_judge_inv(g: Dyn, name: Str, pred: (Dyn) -> Bool) -> McResult {
+    let states = get(g, 0)
+    var bad := -1
+    var i := 0
+    while bad < 0 && i < len(states) {
+        if pred(get(states, i)) { 0 } else { bad := i }
+        i := i + 1
+    }
+    if bad >= 0 { mc_res(g, name, "VIOLATED", mc_path(g, bad), -1) } else { mc_clean(g, name) }
+}
+
+/// Judge deadlock freedom over an explored graph: a shortest path to an expanded state with no
+/// successors, else HOLDS / BOUND.
+pub fn mc_judge_deadlock(g: Dyn) -> McResult {
+    let succs = get(g, 3)
+    let expanded = get(g, 4)
+    var bad := -1
+    var i := 0
+    while bad < 0 && i < len(succs) {
+        if get(expanded, i) == 1 && len(get(succs, i)) == 0 { bad := i }
+        i := i + 1
+    }
+    if bad >= 0 { mc_res(g, "deadlock", "VIOLATED", mc_path(g, bad), -1) } else { mc_clean(g, "deadlock") }
+}
+
+/// Check every invariant in `invs` (a list of `[name, pred]`) and, if `opts.deadlock`, deadlock
+/// freedom, over one exploration. Returns a list of McResult, invariants first, in order.
+pub fn mc_check(inits: Dyn, next: (Dyn) -> Dyn, invs: Dyn, opts: McOpts) -> Dyn {
+    mc_check_g(mc_graph(inits, next, opts), invs, opts.deadlock)
+}
+
+/// mc_check over a graph already explored by mc_graph (so one exploration can also feed
+/// mc_judge_eventually and mc_emit_states).
+pub fn mc_check_g(g: Dyn, invs: Dyn, deadlock: Bool) -> Dyn {
+    var out := list()
+    for p in invs {
+        let pred: (Dyn) -> Bool = get(p, 1)
+        out := push(out, mc_judge_inv(g, get(p, 0), pred))
+    }
+    if deadlock { out := push(out, mc_judge_deadlock(g)) }
+    out
+}
+
+// ─── liveness: eventually P ──────────────────────────────────────────────────────────────────
+
+/// Judge "eventually P" (named `name`) over an explored graph: VIOLATED with a lasso (`trace`
+/// ends in a state that steps back to `trace[loop_at]`) or with a finite path ending in a
+/// not-P state with no successor (`loop_at = -1`); HOLDS only on an exhausted graph.
+pub fn mc_judge_eventually(g: Dyn, name: Str, p: (Dyn) -> Bool) -> McResult {
+    let states = get(g, 0)
+    let succs = get(g, 3)
+    let expanded = get(g, 4)
+    let depth = get(g, 2)
+    let n = len(states)
+    // inn[i] = 1 for a not-P state reachable from an initial state through not-P states only
+    // (an expanded predecessor chain); par2 = the BFS parent inside that subgraph.
+    let inn = list()
+    let par2 = list()
+    let isp = list()
+    var i := 0
+    while i < n {
+        push(inn, 0)
+        push(par2, -1)
+        push(isp, if p(get(states, i)) { 1 } else { 0 })
+        i := i + 1
+    }
+    let queue = list()
+    i := 0
+    while i < n {
+        if get(depth, i) == 0 && get(isp, i) == 0 {
+            set(inn, i, 1)
+            push(queue, i)
+        }
+        i := i + 1
+    }
+    var h := 0
+    var term := -1
+    while h < len(queue) {
+        let v = get(queue, h)
+        if get(expanded, v) == 1 {
+            if len(get(succs, v)) == 0 && term < 0 { term := v }
+            for w in get(succs, v) {
+                if get(isp, w) == 0 && get(inn, w) == 0 {
+                    set(inn, w, 1)
+                    set(par2, w, v)
+                    push(queue, w)
+                }
+            }
+        }
+        h := h + 1
+    }
+    // cycle search inside the subgraph of expanded not-P states: Kahn's algorithm peels states
+    // with no remaining predecessor; whatever survives lies on, or downstream of, a cycle.
+    let indeg = list()
+    let preds = list()
+    i := 0
+    while i < n {
+        push(indeg, 0)
+        push(preds, list())
+        i := i + 1
+    }
+    for v in queue {
+        if get(expanded, v) == 1 {
+            for w in get(succs, v) {
+                if get(inn, w) == 1 && get(expanded, w) == 1 {
+                    set(indeg, w, get(indeg, w) + 1)
+                    push(get(preds, w), v)
+                }
+            }
+        }
+    }
+    let alive = list()
+    i := 0
+    while i < n {
+        push(alive, if get(inn, i) == 1 && get(expanded, i) == 1 { 1 } else { 0 })
+        i := i + 1
+    }
+    let peel = list()
+    for v in queue {
+        if get(alive, v) == 1 && get(indeg, v) == 0 { push(peel, v) }
+    }
+    var ph := 0
+    while ph < len(peel) {
+        let v = get(peel, ph)
+        set(alive, v, 0)
+        for w in get(succs, v) {
+            if get(alive, w) == 1 {
+                set(indeg, w, get(indeg, w) - 1)
+                if get(indeg, w) == 0 { push(peel, w) }
+            }
+        }
+        ph := ph + 1
+    }
+    var start := -1
+    for v in queue {
+        if start < 0 && get(alive, v) == 1 { start := v }
+    }
+    if start >= 0 {
+        // walk alive predecessors backwards until a state repeats: that segment is a cycle.
+        let seen_at = dict()
+        let walk = list()
+        var v := start
+        while !has(seen_at, int_to_str(v)) {
+            insert(seen_at, int_to_str(v), len(walk))
+            push(walk, v)
+            var nxt := -1
+            for u in get(preds, v) {
+                if nxt < 0 && get(alive, u) == 1 { nxt := u }
+            }
+            v := nxt
+        }
+        // walk[k..] reversed is the cycle in forward order, entered at state v
+        let k = get(seen_at, int_to_str(v))
+        // stem: init .. v inside the not-P subgraph
+        var tr := mc_chain(states, par2, v)
+        let loop_at = len(tr) - 1
+        // forward cycle from v: walk[k] = v; walk[k+1] is a predecessor of v, ..., so forward
+        // order after v is walk[len-1], walk[len-2], .., walk[k+1]
+        var q := len(walk) - 1
+        while q > k {
+            tr := push(tr, get(states, get(walk, q)))
+            q := q - 1
+        }
+        mc_res(g, name, "VIOLATED", tr, loop_at)
+    } else if term >= 0 {
+        let tr = mc_chain(states, par2, term)
+        mc_res(g, name, "VIOLATED", tr, -1)
+    } else {
+        mc_clean(g, name)
+    }
+}
+
+/// Check "eventually P" for the machine `inits`/`next` (see mc_judge_eventually).
+pub fn mc_eventually(inits: Dyn, next: (Dyn) -> Dyn, name: Str, p: (Dyn) -> Bool, opts: McOpts) -> McResult {
+    mc_judge_eventually(mc_graph(inits, next, opts), name, p)
+}
+
+// ─── reporting ───────────────────────────────────────────────────────────────────────────────
+
+/// one line per result: `HOLDS inv (N states)`, `VIOLATED inv at depth D (N states)`,
+/// `BOUND inv: <cap> (N states, depth D) — not exhausted, not a proof`.
+pub fn mc_line(r: McResult) -> Str {
+    if r.verdict == "HOLDS" { "HOLDS ${r.property} (${r.states} states, depth ${r.depth}, exhausted)" }
+    else if r.verdict == "VIOLATED" {
+        let d = len(r.trace) - 1
+        if r.loop_at >= 0 { "VIOLATED ${r.property}: lasso of ${len(r.trace)} states, loops back to step ${r.loop_at} (${r.states} states explored)" }
+        else { "VIOLATED ${r.property} at depth ${d} (${r.states} states explored)" }
+    } else { "BOUND ${r.property}: ${r.reason} hit (${r.states} states, depth ${r.depth}) - not exhausted, not a proof" }
+}
+
+/// print every result, with its trace (one state per line, numbered from 0).
+pub fn mc_report(rs: Dyn) -> i64 {
+    var bad := 0
+    for x in rs {
+        let r: McResult = x
+        print(mc_line(r))
+        if r.verdict == "VIOLATED" {
+            bad := bad + 1
+            var i := 0
+            for s in r.trace {
+                let mark = if i == r.loop_at { "  <- loop target" } else { "" }
+                print("  ${i}: ${to_str(s)}${mark}")
+                i := i + 1
+            }
+            if r.loop_at >= 0 { print("  (step ${len(r.trace) - 1} -> ${r.loop_at})") }
+        }
+    }
+    bad
+}
+
+/// print every result in a tab-separated machine format, for tools (the Quint oracle,
+/// scripts/ax-model-oracle.sh): one `mc` line per result, then one `trace` line per state of
+/// its trace, rendered by `render` (e.g. `to_str`, or a `name=value;..` form a tool can read):
+///   mc <TAB> property <TAB> verdict <TAB> states <TAB> depth <TAB> loop_at <TAB> reason
+///   trace <TAB> property <TAB> i <TAB> render(state)
+pub fn mc_emit(rs: Dyn, render: (Dyn) -> Str) -> i64 {
+    for x in rs {
+        let r: McResult = x
+        print("mc\t${r.property}\t${r.verdict}\t${r.states}\t${r.depth}\t${r.loop_at}\t${r.reason}")
+        var i := 0
+        for s in r.trace {
+            print("trace\t${r.property}\t${i}\t${render(s)}")
+            i := i + 1
+        }
+    }
+    0
+}
+
+/// print the explored graph for tools: a `graph <TAB> states <TAB> bound` line (bound empty when
+/// the search was exhausted), then one `state <TAB> render(s)` line per distinct state.
+pub fn mc_emit_states(g: Dyn, render: (Dyn) -> Str) -> i64 {
+    print("graph\t${len(get(g, 0))}\t${get(g, 5)}")
+    for s in get(g, 0) {
+        print("state\t${render(s)}")
+    }
+    0
+}
