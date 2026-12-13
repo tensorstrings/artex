@@ -543,7 +543,7 @@ Output:
 - `r.f(x)` is a method call even when `r` has a function-valued field `f`; call the field as
   `(r.f)(x)` ([functions](functions.md)).
 
-## 13. Proof steps: `assert p` is not `assert(p, msg)`, and some ghost facts stop at a join
+## 13. Proof steps: `assert p` is not `assert(p, msg)`
 
 - `assert x > 0` is a static proof step: `ax verify` gives it a verdict, nothing happens at
   run time. `assert(x > 0, "msg")` is the run-time builtin that stops the program. The parser
@@ -551,9 +551,8 @@ Output:
   closing `)` is followed by an operator (`assert (a + b) / 2 <= b` is a proof step). A
   `pure fn` or a lemma may not call the run-time builtin (`AX0034`).
 - A lemma call or `assert` inside a statement-position `if` (`if c { lemma(x) }`) gives its
-  fact only inside that branch; after the `if` the fact is gone. State it before the branch,
-  or use the fact inside the branch. In a lemma body the branches are the proof, so this is
-  the normal shape there (`if n > 0 { steps(n - 1, a - 3) }`).
+  fact after the `if` only as one side of a disjunction: `(c && fact) || !c`. It is usable
+  after the join when the later step follows on both sides; otherwise use it inside the branch.
 - A ghost statement inside a loop body is refused (`AX0034`); state the fact as the loop's
   `where` invariant.
 - Only `pure fn`s may be called in a `where`, `decreases` or `assert` predicate. A `where`
@@ -605,12 +604,6 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
   runs (it is on by default for `ax run` and `axc interp-run`; `AX_GC=0` turns it off). With
   `AX_GC=0` each loop iteration still leaks its environment and argument cells (about 3 KB per
   iteration of a small `while`). The interpreter is also still far slower than native code.
-- *Bug.* `ax verify` stops with `error: integer overflow in `+`` (no report) when a call to a
-  function with a `where` on its parameter passes the largest literal, `4611686018427387903`.
-- *Bug.* A self-recursive `pure fn` whose `decreases` measure is proved still has its
-  postcondition reported as `PROVED ... modulo the contract of `f` as used in ghost code`
-  (not counted as proved); the same function without `pure` is plainly PROVED
-  ([verification](verification.md)).
 
 ## 16. `ax verify` models a declared fragment, and says when you leave it
 
@@ -620,9 +613,15 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
 without looking different:
 
 ```artex
-// An `if` used as a value hides it from `ax verify`: `max_v` is OUTSIDE PROFILE. The same
-// function with the `if` on the statement spine (`max_s`) is proved.
+// An `if` used as a value INSIDE an arithmetic expression hides it from `ax verify`: `max_v` is
+// OUTSIDE PROFILE. Bound by a `let` of its own (`max_l`) or on the statement spine (`max_s`), the
+// same `if` is proved.
 fn max_v(a: i64, b: i64) -> i64 where result >= a {
+    let m = (if a > b { a } else { b }) + 0
+    m
+}
+
+fn max_l(a: i64, b: i64) -> i64 where result >= a {
     let m = if a > b { a } else { b }
     m
 }
@@ -633,6 +632,7 @@ fn max_s(a: i64, b: i64) -> i64 where result >= a {
 
 fn main() -> i64 {
     print(max_v(2, 5))
+    print(max_l(2, 5))
     print(max_s(2, 5))
     0
 }
@@ -640,22 +640,24 @@ fn main() -> i64 {
 
 *Snippet: `snippets/pitfalls_16.ax`*
 
-`ax run` prints `5` twice. `ax verify` (exit status 0):
+`ax run` prints `5` three times. `ax verify` (exit status 0):
 
 ```
 ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fails on these)
   failures   no un-declared Failure surface
+  refine     max_l: `result >= a` — PROVED [native, checked]
   refine     max_s: `result >= a` — PROVED [native, checked]
-  refine     max_v: `result >= a` — OUTSIDE PROFILE (`if a > b { .. }` at 4:16 — an `if`, `match` or block used as a value inside an expression)
-  refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
-  certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
+  refine     max_v: `result >= a` — OUTSIDE PROFILE (`… + 0` at 5:17 — an expression form the profile does not model)
+  refine     2 fn refinement(s) proved (2 native, 0 by z3 only)
+  certs      2 native verdict(s) certificate-checked (2 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
   note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
-  receipt    1 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
+  receipt    2 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
 ```
 
 The same holds for a value read from a record field, a call to a function that has no contract
-and is not a `pure fn` over integers, and a call under a `with` handler. Read the `receipt` line
+and is not a `pure fn` over integers, a call under a `with` handler, and a branch condition or
+match arm built from any of these: no refutation is made on a path that passes one. Read the `receipt` line
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
 
@@ -680,6 +682,43 @@ changed, and the interpreter is unchanged.
 
 Item 4's advice still stands for programs that allocate data, but scanning loops no longer
 need the collector: the ledger application now runs in about 90 MB without it (was 2.4 GB).
+
+## Changed on 2026-12-13 (the verify walk)
+
+`ax verify` refuted correct code because the walk that builds obligations lost what a path
+knows; the engines and the certificate checker only see the obligation, so they could not
+notice. Fixed ([verification](verification.md), "What a path knows"):
+
+- **`if a && b`, `if a || b`, `if !c` and `if ok` (a Bool `let`) dropped the condition.**
+  `if k <= 0 || k >= 5 { 1 } else { k }` with `where result > 0` was `REFUTED [native, checked]`.
+  The condition is now a fact of each branch (its negation, by De Morgan, of the other).
+- **A branch that never returns was read as a value.** `if r < 0 { bug(..) } else { r }` with
+  `bug` a `-> Never` operation (or `panic`, `exit`, `assert(false, ..)`, a `-> Never` function
+  whose body never returns) is now vacuous on that branch. A match arm knows the earlier arms
+  did not match.
+- **Loop invariants ignored `if`s in the body**, and a `:=` inside an `if` broke any invariant
+  (`AX0022` on `if s == 0 { acc := acc + s }` with `where acc == 0`). An invariant may now also
+  name a parameter or an enclosing `let` the loop does not assign.
+- **Facts of a nested `if` were lost at its join** (in lemmas: an `assert` or lemma call inside
+  a statement-position `if`). After `if c { A } else { B }` the path holds
+  `(c && facts(A)) || (!c && facts(B))`; a `let` bound to an `if`/`match`/block likewise. The
+  former item 16 example (`let m = if a > b { a } else { b }`) is now proved.
+- **`ax verify` died with an overflow trap** on `id(4611686018427387903)` when `id` has a `where`
+  on its parameter. An obligation with a constant or coefficient beyond 2^32 is now UNDECIDED
+  (`coefficient out of range`).
+- **A self-recursive `pure fn` with a proved `decreases`** read `PROVED … modulo the contract of
+  `f` as used in ghost code`; it is plainly PROVED, like the same function without `pure`.
+- **Smaller:** positions in a multi-module program counted from the start of the assembled unit
+  (an imported module's length shifted every line); a loop inside a function that declares
+  `performs fail` was reported as `CAN FAIL via an un-declared raise`; the `certs` line counted a
+  can-fail witness as "refuted"; `--cert`/`--receipt` were ignored next to `--lean`/`--oracle`; a
+  spec-fn call in a parameter's `where` put every call site outside the fragment; a postcondition
+  of three or more clauses with `/`/`%` was UNDECIDED while each pair proved (it is one
+  obligation per conjunct now).
+- **New:** a condition the verifier cannot read (a call to a function with no contract, a match
+  on a string) makes no refutation on its path (OUTSIDE PROFILE, naming it), and every REFUTED
+  postcondition over `i64` parameters is replayed by running the function on the counterexample;
+  one that does not replay is an `INTERNAL ERROR`, never a REFUTED.
 
 ## Changed on 2026-12-13 (receipt, profile, purity)
 

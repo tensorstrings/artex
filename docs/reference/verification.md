@@ -213,6 +213,53 @@ ok, with 2 UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on
 `verify FAILED (--strict): 2 undecided obligation(s)` and exits `1`. Adding `where 0 <= n` to
 `twice` turns both lines into `PROVED`.
 
+### What a path knows
+
+An obligation is the path that reaches it plus the claim. Every way a function can branch adds
+to the path; a branch that never returns ends it:
+
+- **Conditions** written with `&&`, `||` and `!`, a Bool `let` (`let ok = 0 < k && k < 5`
+  then `if ok`), a Bool parameter, a Bool `pure fn`, and comparisons. In
+  `if k <= 0 || k >= 5 { 1 } else { k }` the `else` branch knows `0 < k && k < 5`.
+- **Match arms** know the earlier arms did not match: in `match k { 0 => 1, _ => k }` the
+  catch-all knows `k != 0`; after a guarded arm `j if j < 0 => ..`, the later arms know `k >= 0`.
+- **A branch that never returns** — `panic(..)`, `exit(..)`, `assert(false, ..)`, an operation
+  declared `-> Never` (a Failure), or a call to a function declared `-> Never` whose body never
+  returns — proves any postcondition on its path: PROVED means "holds whenever the function
+  returns normally". A function declared `-> Never` whose body can return a value is not
+  trusted. After a run-time `assert(c, msg)` returns, `c` holds.
+- **A `let` bound to an `if`, a `match` or a block** knows which branch produced the value:
+  after `let m = if a > b { a } else { b }`, the path holds `(a > b && m == a) || (a <= b && m == b)`.
+  The same join applies to a statement-position `if`: after `if c { A } else { B }` the known
+  facts are `(c && facts of A) || (!c && facts of B)`, so a lemma call or `assert` inside a branch
+  survives the join, and a `:=` inside an `if` in a loop body updates the state on its path only.
+
+A join is a disjunction, and the built-in solver splits disjunctions within its budget of 16
+cases per obligation. A join over more than 8 live branches is not attempted (the value is
+unconstrained), and a disjunction past the budget is dropped by the solver; both only weaken
+what is known, so the obligation reads UNDECIDED, never wrongly REFUTED.
+
+A condition the verifier cannot read (a call to a function with no contract, a match on a
+string or a constructor) leaves the path weaker than the program. A proof from it is still
+sound, but a counterexample of it might be no execution, so no refutation is reported on such a
+path: the obligation reads OUTSIDE PROFILE, naming the construct.
+
+Every REFUTED postcondition of a function over `i64` parameters is **replayed**: `ax verify`
+runs the function on the counterexample (an evaluator for the integer fragment, with the
+run-time `/` and `%`, capped at 200000 steps). If the run returns a value that satisfies the
+postcondition, or does not return at all, the verdict is withdrawn and the report fails with an
+`INTERNAL ERROR` naming the input: it is a verifier bug, not a property of the program.
+
+A conjunctive postcondition is one obligation per conjunct, each with its own certificate, so a
+four-clause postcondition with `/` and `%` does not exhaust one obligation's case budget.
+
+A constant or coefficient beyond 2^32 in an obligation is not computed with: the obligation is
+UNDECIDED (`coefficient out of range`). The solver works in 63-bit fixnums, and a verdict on
+wrapped numbers would be meaningless.
+
+In a program of several modules, every position in the report and the receipt is the file's
+own: `L:C` in the file given to `ax verify`, `path:L:C` in an imported module.
+
 ### Predicates are checked when they are read
 
 A `where` that is not one predicate, or that names something that is not a parameter, is an
@@ -276,6 +323,12 @@ itself** (`AX0022`). An invariant that holds only because of a function the
 loop calls may lean on that function's postcondition (the loop walk assumes callee contracts,
 ADR-0161); `ax verify` then prints that invariant on its own `loopinv` line, `PROVED modulo ...`
 if the contract it used is not proved.
+
+An invariant speaks over the loop's `var`s and over any name in scope that the loop does not
+assign — a parameter, an enclosing `let` — which keeps its value for the whole loop:
+`while i < n where 0 <= i && i <= n`. The check is path-sensitive inside the body: an `if`
+condition is known in its branch, and an assignment inside an `if` changes the state on that
+branch only, so `if s == 0 { acc := acc + s }` preserves `acc == 0`.
 
 ```artex
 // A loop invariant is a `where` after the loop condition.
@@ -510,13 +563,14 @@ ok
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      4 native verdict(s) certificate-checked (4 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
+  receipt    4 proved (checked), 1 assumed, 0 not proved — assumed: the unbounded-integer model
 ```
 
-**Known bug (2026-12-13).** The compiler at `490c59b` does not print the block above for this
-snippet: because `count_down` is a `pure fn`, the refine line reads `PROVED [native, checked]
-modulo the contract of `count_down` as used in ghost code ...` and the count is `0 fn
-refinement(s) proved`, although the measure itself is PROVED. Exit status is still 0. Without
-`pure`, the same function prints the block above. The block shows the intended result.
+(Fixed on 2026-12-13: a `pure fn`'s run-time self-call was also requested as a ghost mention of
+the postcondition, so the refine line read `PROVED ... modulo the contract of `count_down` as
+used in ghost code` and was not counted. The run-time call already carries the contract under
+the run-time label; the duplicate ghost request is gone, and `pure` no longer changes the
+verdict.)
 
 Without the `decreases n` clause the refine line reads `PROVED [native, checked] (assuming termination —
 the recursive call(s) assume this postcondition; no termination argument)`. Mutually recursive
@@ -1201,7 +1255,8 @@ length 3` (the run-time check is the backstop the prover does not yet replace).
   time ([types](types.md));
 - prove termination without a `decreases` measure, measure mutual recursion, reason about
   memory safety, or anything about code that is not refined;
-- give a lemma fact past the join of a statement-position `if` (see [pitfalls](pitfalls.md));
+- refute an obligation whose path passes a condition it cannot read (it is OUTSIDE PROFILE,
+  above), or join more than 8 live branches of one value;
 - accept a proof step inside a loop body.
 
 ## The receipt: what a run established

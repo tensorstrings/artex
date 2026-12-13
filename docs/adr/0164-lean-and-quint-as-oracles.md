@@ -524,3 +524,93 @@ A report with no OUTSIDE PROFILE verdict keeps its old headline bytes.
   reports none. Embedding it at build time needs a rebuild-script hook.
 - An OUTSIDE PROFILE from a VC term (a variable divisor reached through the body) names the term
   but has no source position.
+
+## Implemented (2026-12-13): the replay check and the fuzz gate (the verify-walk lane)
+
+### Why
+
+The first application (`apps/ledger`) and a documentation audit found correct code REFUTED
+`[native, checked]`. Every case had one cause: the walk that BUILDS obligations (`verify.ax
+sw_go`) lost path information — a condition written with `&&`/`||`/`!` or bound to a Bool
+`let`, a branch ending in a `-> Never` operation read as a value, `if`s and `:=`s in loop bodies,
+the facts of a nested `if` at its join, a match arm not knowing the earlier arms failed. The
+engines, the certificate checker and both oracles only ever see the obligation the walk built,
+so none of them could notice: the certificate of a wrong obligation is a good certificate.
+
+### The walk (fixes; ADR-0158/0161 open items)
+
+Branch conditions become a [then-fact, else-fact] pair by De Morgan with short-circuit order;
+a path that never returns (panic, exit, `assert(false, ..)`, a mult-0 operation, a call to a
+`-> Never` fn whose body never returns — a greatest fixpoint over the declared set) holds
+`1 <= 0`; a `let` bound to an if/match/block is a sub-walk whose live leaves are joined as a
+disjunction (≤ 8 leaves), which is also the join of a statement-position `if`; later match arms
+carry the negation of earlier ones; a run-time `assert(c, ..)` leaves `c`; loop invariants may
+name any helper parameter (state or a name the loop does not assign), substituted positionally
+at entry, self-call and join. Contract requests under an `∨` are hoisted when ghost ("@t:") and
+dropped when run-time (a permission removed only weakens). A condition or arm the walk cannot
+state appends a LOSSY marker (`["unsupported", "lossy:<id>"]`) to both paths: every engine drops
+an unsupported hypothesis and, having dropped one, may not refute — the report names the
+construct (OUTSIDE PROFILE, `vd_class` "lossy").
+
+### The replay check (`verify.ax rp_run`, `llvm.ax rf_line`)
+
+Every native REFUTED postcondition of a fn whose parameters are all `i64` is RUN on the
+counterexample (the witness of the first refuted VC, completed with 0 for names it leaves out)
+by a small evaluator of the integer fragment: Artex's truncating `/` and `%`, comparisons,
+short-circuit `&&`/`||`, if/match on integers with guards, `let` (ghost asserts skipped, lemma
+calls 0), calls to other unit fns, the loop helpers' carrier lists (`list`/`push`/`get`/`len`),
+panic/exit/assert/mult-0 ops as deaths; caps 200000 steps and call depth 400; any magnitude past
+2^60 or any other form is "no conclusion". If the run returns a value satisfying the
+postcondition, or does not return, the verdict becomes `UNDECIDED (INTERNAL ERROR: the refutation
+does not replay: running `f` on the counterexample a = 3 returns 3, which satisfies the
+postcondition …)`, the box counts it ("rbad"), and the run fails `verify FAILED: INTERNAL ERROR —
+N refutation(s) did not replay`. It lives in `ax verify` itself so users are protected, not only
+the suite. Cost: only on REFUTED postconditions, one evaluation each (tour verify time is
+unaffected by it — the tour has none). `AX_VERIFY_CEX=1` prints the replayed input as a `cex`
+line (the fuzzer reads it; user lines are unchanged). Not replayed: call-site, assert and lemma
+refutations, and fns with a non-`i64` parameter (no faithful integer witness) — documented gaps.
+
+### The fuzz gate (`scripts/ax-verify-fuzz.sh`, `tests/fuzz/verifywalk_gen.ax`)
+
+A generator written in Artex emits per seed 16 branchy functions and 4 loops with contracts plus
+a run-time twin (never-returning expressions replaced by a sentinel; each invariant checked at
+every loop head) whose `main` runs each function over a grid (parameters in -4..4 under their
+`where`s). RED: PROVED with a violating grid input; REFUTED with none (unless the replayed
+counterexample lies outside the grid); a withdrawn refutation; a rejected certificate; a crash.
+Seed corpus `tests/fuzz/verifywalk_seeds.txt` (15 + 3 regression seeds, ~360 functions, ~20 s).
+
+| run | functions | PROVED | REFUTED | UNDECIDED / OUTSIDE | RED |
+|---|---|---|---|---|---|
+| seeds 1-400, before the two fixes below | 7940 | 2926 | 940 | 4023 / 49 | 2 cert rejected (+1 earlier in seeds 1-60) |
+| seeds 401-767, after fixes (1)(2) | 7274 | 2862 | 771 | 3583 / 57 | 1 cert rejected → fix (3) |
+| corpus (19 seeds) and seeds 768-~1100, after fix (3) | 379 + ~7000 | | | | 0 |
+
+Measured: the corpus gate takes ~21 s; tour `ax verify --no-z3` 0.79 s → 0.87 s (10 files; the
+cost is the walk's extra conversions and the per-run module-position table, not the replay);
+z3 oracle 13 files / 307 VCs, 295 agree, 0 RED, 295 certificates checked, 0 rejected; Lean
+oracle 282 agree, 0 RED, 268 replays accepted, 0 rejected.
+
+Found by the fuzzer and fixed: (1) `cert.ax` expanded ground atoms (`0 <= 0`, `a == a`) into
+cases the solver had decided, so a join full of them passed the checker's 4096-case cap while
+the solver's split stayed under 16 — the checker now decides ground atoms as `lia.ax dnf_le`
+does (a false one removes the case, a true one is dropped; sound: every model satisfies a
+remaining case); (2) `lia_witness` left a name of an untaken disjunct unassigned, so the checker
+rejected a REFUTED certificate — the witness is completed with 0 and re-checked; (3) `lia.ax`
+keyed a quotient by the dividend's TEXT, so `a % 2` and `(a - 0) % 2` on one path got two defs
+over one linear form, which `cert.ax find_div` merged — a PROVED certificate "covered by no leaf";
+quotients are now keyed by the linear normal form, as the checker looks them up. (Also, a binder a
+join defines in every disjunct counts as determined for the REFUTED/UNDECIDED anchoring, `smt.ax
+eq_defs`.) Never found: a
+PROVED with a violating input, or a false REFUTED, after the walk fixes. Not caught by this
+fuzzer (by construction): call-site obligations, Bool parameters, collections.
+
+### Also in the lane
+
+The coefficient guard (`lia.ax vc_big`: a comparison of magnitude past 2^32 is declined —
+UNDECIDED "coefficient out of range" — before any fixnum arithmetic; cert.ax's 2^60 bound is
+thus never reached by the producer); conjunctive postconditions split into one VC per conjunct;
+the `pure fn` + `decreases` modulo label (the duplicate ghost request of a run-time application
+is not added); `@t:f` entries for spec fns named in parameter `where`s (call-site preconditions
+may mention them); positions mapped to the module file (`path:L:C`); loop-helper failure
+surfaces under the enclosing fn's row; can-fail witnesses counted apart on the `certs` line;
+`--cert`/`--receipt` honoured next to `--lean`/`--oracle`.

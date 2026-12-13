@@ -1,0 +1,186 @@
+// selfhost/tests/verifywalk_tests.ax — the obligation WALK keeps what a path knows (ADR-0158 open
+// items, ADR-0161 open items, ADR-0164 "the replay check and the fuzz gate").
+//
+// Every wrong REFUTED pinned here came from the walk that builds obligations losing path
+// information before any engine saw it (the certificate checker re-checks the obligation, not the
+// program): `&&`/`||`/`!` branch conditions, a branch that never returns read as a value, `if`s
+// and `:=`s inside loop bodies, facts of a nested `if` lost at its join, a match arm not knowing
+// the earlier arms failed. Plus the same lane's smaller items: the verifier's own arithmetic on
+// huge literals, a self-recursive `pure fn` with a proved measure, the failure surface of a loop
+// helper, the `certs` count, spec-fn calls in call-site preconditions, conjunctive postconditions,
+// lossy paths (no refutation from an unread condition) and the replay of a refutation.
+//   scripts/ax test compiler/selfhost/tests/verifywalk_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+use smt
+
+fn m() -> Str { " fn main() -> i64 { 0 }" }
+fn rep(src: Str) -> Str { fail_report_nz(src) }
+fn ck(src: Str) -> Str {
+    let se = parse_sentinel_err(src)
+    if len(se) > 0 { se } else { let ue = unbound_err(src)  if len(ue) > 0 { ue } else { tc_err(src) } }
+}
+// the verdict word of fn `f`'s refine/lemma line ("" if none).
+fn vline(r: Str, tag: Str, f: Str) -> Str { vl_go(r, "  ${tag} ${f}: ", 0) }
+fn vl_go(r: Str, pre: Str, i: i64) -> Str {
+    if i + len(pre) > len(r) { "" }
+    else if substr(r, i, len(pre)) == pre { vl_end(r, i, i) }
+    else { vl_go(r, pre, i + 1) }
+}
+fn vl_end(r: Str, s: i64, i: i64) -> Str { if i < len(r) && substr(r, i, 1) != "\n" { vl_end(r, s, i + 1) } else { substr(r, s, i - s) } }
+fn proved(r: Str, f: Str) -> Bool { let l = vline(r, "refine    ", f)  str_has(l, "— PROVED [native, checked]") && !str_has(l, "modulo") }
+fn refuted(r: Str, f: Str) -> Bool { str_has(vline(r, "refine    ", f), "— REFUTED") }
+
+// ─── 1. `&&` / `||` / `!` / Bool lets in a branch condition ─────────────────────────────────────
+fn test_andor_branch_conditions() -> i64 {
+    let src = concat("fn f2(k: i64) -> i64 where result > 0 { if k <= 0 || k >= 5 { 1 } else { k } } fn f3(k: i64) -> i64 where result > 0 { if k > 0 && k < 5 { 1 } else { k } } fn f5(k: i64) -> i64 where result > 0 { let c = k > 0 && k < 5  if c { k } else { 1 } } fn f6(k: i64) -> i64 where result > 0 { if !(k <= 0 || k >= 5) { k } else { 1 } } fn f7(k: i64) -> i64 where result > 0 { let c = k > 0  if !c { 1 } else { k } } fn f8(a: i64, b: i64) -> i64 where result >= 0 { if a < 0 || b < 0 { 0 } else if a > b && b > 0 { a - b } else { a + b } }", m())
+    let r = rep(src)
+    chk("`if k <= 0 || k >= 5 { 1 } else { k }`: the else branch knows 0 < k < 5 (was REFUTED)", proved(r, "f2"))
+    + chk("the genuinely false neighbour stays REFUTED", refuted(r, "f3"))
+    + chk("a Bool `let` condition carries its comparison (was REFUTED)", proved(r, "f5"))
+    + chk("`!(a || b)` is De Morgan'd", proved(r, "f6"))
+    + chk("`!c` over a Bool let", proved(r, "f7"))
+    + chk("an else-if chain with `||` then `&&`", proved(r, "f8"))
+}
+fn test_andor_in_lemma() -> i64 {
+    let src = concat("pure fn share(q: i64, r: i64, i: i64) -> i64 { if i < r { q + 1 } else { q } } lemma a3(q: i64, r: i64, k: i64) { if k > 0 && k <= r { assert share(q, r, k - 1) == q + 1 } }", m())
+    let l = vline(rep(src), "assert    ", "a3")
+    chk("an assert under an `&&` condition in a lemma proves (was UNDECIDED)", str_has(l, "— PROVED [native, checked]") && !str_has(l, "modulo"))
+}
+// ─── 2. a branch that never returns ─────────────────────────────────────────────────────────────
+fn test_never_branches() -> i64 {
+    let src = concat("effect Bug { bug(msg: Str) -> Never } fn die(s: Str) -> Never { panic(s) } fn liar(x: i64) -> Never { x } fn rc(r: i64, n: i64 where n >= 1) -> i64 where 0 <= result && result < n && result == r performs bug { if r < 0 { bug(\"lo\") } else if r >= n { bug(\"hi\") } else { r } } fn p1(r: i64) -> i64 where result >= 0 { if r < 0 { panic(\"neg\") } else { r } } fn p2(r: i64) -> i64 where result >= 0 { if r < 0 { die(\"neg\") } else { r } } fn p3(r: i64) -> i64 where result >= 0 { if r < 0 { liar(r) } else { r } } fn p4(r: i64) -> i64 where result >= 0 { let x = if r < 0 { panic(\"n\") } else { r }  x } fn p5(r: i64) -> i64 where result > 5 { if r < 0 { assert(false, \"n\") } else { exit(3) } }", m())
+    let r = rep(src)
+    chk("a `-> Never` Failure op on both error branches: PROVED (was REFUTED)", proved(r, "rc"))
+    + chk("a `panic` branch is vacuous", proved(r, "p1"))
+    + chk("a call to a fn declared `-> Never` whose body never returns", proved(r, "p2"))
+    + chk("a fn declared `-> Never` whose body RETURNS is not trusted (not PROVED)", !str_has(vline(r, "refine    ", "p3"), "PROVED"))
+    + chk("a `let` bound to an if whose one branch panics: the join keeps the other", proved(r, "p4"))
+    + chk("`assert(false, ..)` and `exit` never return", proved(r, "p5"))
+}
+fn test_runtime_assert_is_a_fact() -> i64 {
+    let src = concat("fn f(x: i64) -> i64 where result > 0 { assert(x > 0 && x < 9, \"range\")  x }", m())
+    chk("after a run-time `assert(c, msg)`, c holds", proved(rep(src), "f"))
+}
+// ─── 3. match arms know the earlier arms failed ─────────────────────────────────────────────────
+fn test_match_arm_negation() -> i64 {
+    let src = concat("fn m1(k: i64) -> i64 where result != 0 { match k { 0 => 1, _ => k } } fn m2(k: i64) -> i64 where result > 0 { match k { 0 => 1, j if j < 0 => 0 - j, _ => k } } fn m3(k: i64) -> i64 where result > 0 { match k { 0 => 1, 1 => 1, _ => k } }", m())
+    let r = rep(src)
+    chk("the catch-all knows `k != 0`", proved(r, "m1"))
+    + chk("a guarded arm's failure is a fact of the next arm", proved(r, "m2"))
+    + chk("the genuinely false one stays REFUTED", refuted(r, "m3"))
+}
+// ─── 4. loop invariants: path-sensitive, and naming what the loop does not assign ────────────────
+fn lp_src() -> Str {
+    "fn f(xs: List[i64]) -> i64 where result == 0 { var acc := 0  var i := 0  while i < len(xs) where acc == 0 { let s = get(xs, i)  if s == 0 { acc := acc + s }  i := i + 1 }  acc } fn g(xs: List[i64]) -> i64 where result == 0 { var acc := 0  var i := 0  while i < len(xs) where acc == 0 { let s = get(xs, i)  acc := if s == 0 { acc + s } else { acc }  i := i + 1 }  acc } fn h(n: i64) -> i64 where result == 0 { var acc := 0  var i := 0  while i < n where acc == 0 { let s = i * 3  if s == 0 { acc := acc + s }  i := i + 1 }  acc }"
+}
+fn test_loop_invariant_branches() -> i64 {
+    let src = concat(lp_src(), m())
+    let r = rep(src)
+    chk_s("`if s == 0 { acc := acc + s }` preserves `acc == 0` (was AX0022)", ck(src), "")
+    + chk("... and the invariant proves the postconditions", proved(r, "f") && proved(r, "g") && proved(r, "h"))
+}
+fn test_loop_invariant_scope() -> i64 {
+    let ok = concat("fn f(n: i64 where n >= 0) -> i64 where result == n { var i := 0  while i < n where 0 <= i && i <= n { i := i + 1 }  i } fn g(n: i64, lim: i64 where lim >= 1) -> i64 where result <= lim { let cap = lim  var acc := 0  var i := 0  while i < n where acc <= cap { if acc + 1 <= cap && i % 2 == 0 { acc := acc + 1 }  i := i + 1 }  acc }", m())
+    let bad = concat("fn f(n: i64) -> i64 { var i := 0  while i < n where 0 <= n { i := i + 1 }  i }", m())
+    let r = rep(ok)
+    chk_s("an invariant naming a parameter and an enclosing `let` checks", ck(ok), "")
+    + chk("... and is used after the loop", proved(r, "f") && proved(r, "g"))
+    + chk_has("a parameter invariant that does not hold on entry is refused as such", ck(bad), "loop invariant not established on entry")
+}
+// ─── 5. facts of a nested `if` survive its join (lemmas, asserts) ───────────────────────────────
+fn test_join_facts() -> i64 {
+    let src = concat("pure fn sq(x: i64) -> i64 { x * x } lemma pos(x: i64 where x > 0) where sq(x) >= 1 { } lemma neg(x: i64 where x <= 0) where sq(x) >= 0 { } lemma j(k: i64) { if k > 0 { pos(k) } else { neg(k) }  assert sq(k) >= 0 } fn s(k: i64) -> i64 where result >= 0 { var r := 0  if k > 3 { assert k >= 4  r := k } else { r := 0 }  r }", m())
+    let r = rep(src)
+    chk_has("after `if c { L1 } else { L2 }` the known facts are (c ∧ L1) ∨ (¬c ∧ L2)", r, "assert     j: `sq(k) >= 0` at")
+    + chk("... and that assert is PROVED from the two lemma facts (not from the conditions alone)", str_has(vline(r, "assert    ", "j"), "— PROVED [native, checked]") && !str_has(vline(r, "assert    ", "j"), "modulo"))
+    + chk("a statement-position if with an assert and a `:=` in its arms", proved(r, "s"))
+}
+fn test_nested_if_lemma() -> i64 {
+    let src = concat("pure fn share(q: i64, r: i64, i: i64) -> i64 { if i < r { q + 1 } else { q } } spec fn shares_sum(q: i64, r: i64, k: i64) -> i64 decreases k { if k <= 0 { 0 } else { shares_sum(q, r, k - 1) + share(q, r, k - 1) } } pure fn upto(q: i64, r: i64, k: i64) -> i64 { if k <= r { k * q + k } else { k * q + r } } lemma step_lo(q: i64, r: i64, k: i64 where k >= 1 && k <= r) where upto(q, r, k) == upto(q, r, k - 1) + q + 1 { 0 } lemma step_hi(q: i64, r: i64, k: i64 where k >= 1 && k > r) where upto(q, r, k) == upto(q, r, k - 1) + q { 0 } lemma su(q: i64, r: i64 where r >= 0, k: i64 where k >= 0) where shares_sum(q, r, k) == upto(q, r, k) decreases k { if k > 0 { su(q, r, k - 1)  if k <= r { step_lo(q, r, k)  assert share(q, r, k - 1) == q + 1 } else { step_hi(q, r, k)  assert share(q, r, k - 1) == q } } }", m())
+    chk_has("the nested-if induction proves natively (was UNDECIDED)", rep(src), "lemma      su: `shares_sum(q, r, k) == upto(q, r, k)` — PROVED [native, checked]")
+}
+// ─── 6. the verifier's own arithmetic on huge literals ──────────────────────────────────────────
+fn test_big_literals() -> i64 {
+    let a = concat("fn id(x: i64 where x >= 0) -> i64 { x } fn main2() -> i64 { id(4611686018427387903) }", m())
+    let b = concat("fn f(x: i64 where x >= 4611686018427387000) -> i64 where result > 4611686018427387000 - 1 { x } fn g(x: i64 where x <= 0 - 4611686018427387000) -> i64 where result < 0 { x }", m())
+    let ra = rep(a)
+    let rb = rep(b)
+    chk_has("a call site with 2^62-1 is UNDECIDED, named, and the tool does not trap", ra, "coefficient out of range")
+    + chk("near ±2^62 in contracts: never PROVED or REFUTED on wrapped numbers", !str_has(rb, "PROVED") && !str_has(rb, "REFUTED") && str_has(rb, "coefficient out of range"))
+}
+// ─── 7. a self-recursive pure fn with a proved measure ──────────────────────────────────────────
+fn test_pure_decreases() -> i64 {
+    let a = concat("pure fn count_down(n: i64 where n >= 0) -> i64 where result == 0 decreases n { if n == 0 { 0 } else { count_down(n - 1) } }", m())
+    let b = concat("pure fn bad(x: i64) -> i64 where result == result + 1 { bad(x) } fn u(x: i64) -> i64 { assert bad(x) == bad(x) + 1  x }", m())
+    let rb = rep(b)
+    chk("plain PROVED, like the non-pure twin (was `modulo … as used in ghost code`)", proved(rep(a), "count_down"))
+    + chk_has("a non-terminating pure fn's contract in ghost code still taints", rb, "modulo")
+}
+// ─── 8. smaller items: failure surface of a loop helper, certs line, call-site spec fns, conjunctions
+fn test_failure_surface_loop_helper() -> i64 {
+    let src = concat("effect Fail { fail(code: i64) -> Never } fn fail_at(c: i64) -> i64 performs fail { fail(c) } fn a(x: i64) -> i64 performs fail { var i := 0  while i < 10 { if i == x { fail_at(i) }  i := i + 1 }  x }", m())
+    let r = rep(src)
+    chk("a loop in a fn that declares the op is not an un-declared raise", !str_has(r, "CAN FAIL"))
+    + chk("no `refuted` count without a REFUTED line", !str_has(r, "1 refuted"))
+}
+fn test_certs_line_counts_can_fail_apart() -> i64 {
+    let src = concat("effect Fail { fail(code: i64) -> Never } fn g(x: i64) -> i64 { if x > 0 { fail(x) } else { 0 } }", m())
+    let r = rep(src)
+    chk_has("a can-fail witness is counted as such", r, "0 refuted, 1 can-fail witness(es)")
+}
+fn test_callsite_spec_fn() -> i64 {
+    let src = concat("pure fn sq(x: i64) -> i64 where result >= 0 { if x < 0 { 0 - x } else { x } } fn needs(y: i64 where sq(y) >= 0) -> i64 { y } fn caller(z: i64) -> i64 { needs(z) }", m())
+    chk("a spec-fn call in a call-site precondition is in the fragment (was OUTSIDE)", str_has(rep(src), "callsite   needs: `sq(y) >= 0` for param `y` at ") && str_has(rep(src), "1/1 call-site"))
+}
+fn test_conjunction_split() -> i64 {
+    let src = concat("pure fn e8(y: i64 where 1000 <= y && y <= 9999, m: i64 where 1 <= m && m <= 12, d: i64 where 1 <= d && d <= 31) -> i64 where 10000101 <= result && result <= 99991231 && result % 100 == d && result / 100 % 100 == m { y * 10000 + m * 100 + d }", m())
+    chk("a four-clause postcondition with `/` and `%` proves natively (was UNDECIDED)", proved(rep(src), "e8"))
+}
+// ─── 9. lossy paths: an unread condition forbids a refutation ───────────────────────────────────
+fn test_lossy_no_refutation() -> i64 {
+    let src = concat("fn sq(x: i64) -> i64 { x * x } fn f(x: i64) -> i64 where result != 0 { if sq(x) == 0 { 1 } else { x } } fn g(s: Str, x: i64) -> i64 where result > 0 { match s { \"a\" => 1, _ => x } }", m())
+    let r = rep(src)
+    chk("`if sq(x) == 0 { 1 } else { x }` is not REFUTED at x = 0 (was)", !refuted(r, "f") && str_has(vline(r, "refine    ", "f"), "OUTSIDE PROFILE (`sq(x)`"))
+    + chk("a string match arm's path is lossy too", !refuted(r, "g"))
+}
+// ─── 10. the replay check (ADR-0164) ────────────────────────────────────────────────────────────
+fn vc0(goal: Dyn) -> Dyn { push(push(push(push(list(), list()), goal), "universal"), "L1") }
+fn gt0(x: Str) -> Dyn { push(push(push(push(list(), "cmp"), ">"), push(push(list(), "var"), x)), push(push(list(), "int"), 0)) }
+fn test_replay_check() -> i64 {
+    let ft = parse_unit(concat("fn f(k: i64) -> i64 where result > 0 { if k <= 0 || k >= 5 { 1 } else { k } } fn g(k: i64) -> i64 where result > 0 { if k <= 0 { panic(\"x\") } else { k } } fn h(k: i64) -> i64 where result > 0 { k }", m()))
+    // a deliberately WRONG obligation (the old walk's: the branch condition dropped)
+    let wrong = push(list(), vc0(gt0("k")))
+    let rf = rp_run(ft, "f", wrong)
+    let rg = rp_run(ft, "g", wrong)
+    let rh = rp_run(ft, "h", wrong)
+    chk("an obligation whose counterexample returns a value satisfying the post is withdrawn", get(rf, 0) == 2 && str_has(get(rf, 1), "which satisfies the postcondition"))
+    + chk("one whose counterexample panics is withdrawn", get(rg, 0) == 2 && str_has(get(rg, 1), "does not return normally"))
+    + chk("a real refutation replays", get(rh, 0) == 0)
+    + chk("the report confirms the real ones and the replay never fires on them", !str_has(rep(concat("fn h(k: i64) -> i64 where result > 0 { k }", m())), "INTERNAL ERROR"))
+}
+// ─── 11. found by the walk fuzzer: certificate producer/checker agreement ───────────────────────
+fn test_fuzz_found_certificates() -> i64 {
+    // two spellings of one dividend (`a % 2`, `(a - 0) % 2`) on one path: one quotient, not two
+    let a = concat("fn k5(a: i64 where a == 0) -> i64 where result <= a { if ((7 >= (a % 2) || 5 >= a) && (3 * a) < (3 * a)) { 0 - 2 } else { ((a - 0) % 2) } }", m())
+    // a refutation whose witness must name a variable of an untaken disjunct
+    let b = concat("fn f3(a: i64, b: i64) -> i64 where result >= (0 - 2) && result <= 3 { let x2 = if ((1 / 3) <= a && a != b) { (a / 3) } else { (3 * a) }  a }", m())
+    let ra = rep(a)
+    let rb = rep(b)
+    chk("k5 PROVED, its certificate accepted", proved(ra, "k5") && !str_has(ra, "INTERNAL ERROR"))
+    + chk("a REFUTED whose witness names every variable (certificate accepted)", refuted(rb, "f3") && !str_has(rb, "INTERNAL ERROR"))
+}

@@ -167,7 +167,11 @@ postcondition (modulo — the label fix).
   `t - c == (n - 1) * c` from `t == n * c`, or `a * a <= a * b` from `a <= b`, is UNDECIDED
   natively and `PROVED by z3 only`. Six or more `/`-nodes in one VC exceed the lowering cap
   (a chain `x / 2 / 2 / 2 == x / 8` built from proved steps stays UNDECIDED natively).
-- A lemma fact or assert inside a statement-position `if` arm does not survive the join.
+- ~~A lemma fact or assert inside a statement-position `if` arm does not survive the join.~~ Closed
+  2026-12-13 (the verify-walk lane, ADR-0164 "the replay check and the fuzz gate"): after
+  `if c { A } else { B }` the path holds `(c ∧ facts(A)) ∨ (¬c ∧ facts(B))`; a request (a
+  contract/unfolding permission) under the `∨` is hoisted when its label is ghost and dropped
+  when it is a run-time one.
 - Ghost statements inside loop bodies are refused, not supported.
 - Only direct self-calls are measured; `decreases` on a mutually recursive fn family is accepted
   but buys nothing (its "no recursive call" line says so for a fn whose recursion is indirect).
@@ -314,8 +318,8 @@ function-term obligation — all rejected).
   from an unfolding of `f(n - 1)` writes `unfold f(n - 1)`.
 - The 16-case budget bounds how many unfoldings and congruence facts one obligation can use;
   past it the obligation is UNDECIDED natively (z3 may still prove it).
-- A lemma fact still does not survive the join of a statement-position `if` (only the end of
-  the arm, item 5c).
+- ~~A lemma fact still does not survive the join of a statement-position `if` (only the end of
+  the arm, item 5c).~~ Closed 2026-12-13 (the join, above).
 - Measured on the oracle corpus (now 12 files, 270 VCs, `tests/oracle/specfn.ax` new): z3 gate
   258 agree, 0 RED, 2 worklist (the pre-existing `amgm`, `far`), 258 certificates checked, 0
   rejected; Lean gate 245 agree, 0 RED, 13 Lean-could-not-prove (the same 13 as before: the

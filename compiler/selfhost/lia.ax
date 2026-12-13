@@ -428,8 +428,59 @@ fn constraints_all(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
 // counterexample search (discharge_native) is what may refute it, on a concrete evaluated input.
 // A VC with none of those shapes takes exactly the old path.
 pub fn discharge_lia(vc: Dyn) -> i64 { discharge_lia_k(vc, 0) }
+// ─── COEFFICIENT RANGE (the solver computes in trapping 63-bit fixnums; PROVED is over ℤ) ────────
+// Every constant and coefficient the lowering, Fourier–Motzkin, the counterexample search and the
+// certificate producer derive grows from the VC's own; FM pairs are guarded at 2^60 (mag_ok) but
+// the lowering itself (`lin_of`, `le_cons`'s strict `+1`, `c±1` candidates) is not. So a VC is
+// first sized: each comparison's magnitude (|n| for a literal, 1 per variable, + over sums, × over
+// products, saturating at 2^40) must stay within 2^32, or the native solver declines it — the
+// obligation reads UNDECIDED ("coefficient out of range"; smt.ax "big"), never a trap, never a
+// verdict computed on wrapped numbers. cert.ax bounds every certificate integer by 2^60, which
+// a VC within 2^32 keeps the producer inside.
+fn mg_cap() -> i64 { 1099511627776 }
+fn mg_lim() -> i64 { 4294967296 }
+fn mg_add(a: i64, b: i64) -> i64 { if a > mg_cap() || b > mg_cap() { mg_cap() + 1 } else if a + b > mg_cap() { mg_cap() + 1 } else { a + b } }
+fn mg_mul(a: i64, b: i64) -> i64 { if a == 0 || b == 0 { 0 } else if a > mg_cap() || b > mg_cap() { mg_cap() + 1 } else if a > mg_cap() / b { mg_cap() + 1 } else { a * b } }
+fn mg_int(n: i64) -> i64 { if n > mg_cap() || n < 0 - mg_cap() { mg_cap() + 1 } else if n < 0 { 0 - n } else { n } }
+fn mg_t(t: Dyn) -> i64 {
+    let g = get(t, 0)
+    if g == "int" { mg_int(get(t, 1)) }
+    else if g == "var" { 1 }
+    else if g == "add" || g == "sub" || g == "div" || g == "mod" { mg_add(mg_t(get(t, 1)), mg_t(get(t, 2))) }
+    else if g == "mul" { mg_mul(mg_t(get(t, 1)), mg_t(get(t, 2))) }
+    else if g == "app" { mg_ts(get(t, 2), 0, 1) }
+    else { 0 }
+}
+fn mg_ts(xs: Dyn, i: i64, acc: i64) -> i64 { if i < len(xs) { mg_ts(xs, i + 1, mg_add(acc, mg_t(get(xs, i)))) } else { acc } }
+fn mg_p(p: Dyn) -> Bool {
+    let g = get(p, 0)
+    if g == "cmp" { mg_add(mg_t(get(p, 2)), mg_t(get(p, 3))) <= mg_lim() }
+    else if g == "and" || g == "or" { mg_p(get(p, 1)) && mg_p(get(p, 2)) }
+    else if g == "inst" || g == "unf" { mg_t(get(p, 1)) <= mg_lim() }
+    else { true }
+}
+fn mg_ps(ps: Dyn, i: i64) -> Bool { if i < len(ps) { if mg_p(get(ps, i)) { mg_ps(ps, i + 1) } else { false } } else { true } }
+fn mg_b(b: Dyn) -> Bool {
+    let g = get(b, 0)
+    if g == "val" { mg_t(get(b, 1)) <= mg_lim() } else if g == "bool" { mg_p(get(b, 1)) }
+    else if g == "ite" { mg_p(get(b, 1)) && mg_b(get(b, 2)) && mg_b(get(b, 3)) } else { true }
+}
+fn mg_recs(rs: Dyn, i: i64) -> Bool {
+    if i < len(rs) {
+        let r = get(rs, i)
+        if mg_ps(get(r, 2), 0) && mg_ps(get(r, 4), 0) && (len(get(r, 5)) == 0 || mg_b(get(get(r, 5), 0))) { mg_recs(rs, i + 1) } else { false }
+    } else { true }
+}
+// true when some magnitude of the VC is out of the solver's range (decline, never decide).
+pub fn vc_big(vc: Dyn) -> Bool {
+    if len(vc) < 4 { false }
+    else if !mg_ps(get(vc, 0), 0) || !mg_p(get(vc, 1)) { true }
+    else if len(vc) >= 5 { !mg_recs(get(vc, 4), 0) }
+    else { false }
+}
 pub fn discharge_lia_k(vc: Dyn, lenok: i64) -> i64 {
     if len(vc) < 4 { 1 }     // ["none"] / ["skip",..] — nothing to decide here
+    else if vc_big(vc) { 1 } // a magnitude out of range: declined (UNDECIDED), never computed
     else if len(vc) >= 5 { fx_decide(vc, lenok) }   // function terms (ADR-0161 round 2)
     else if vc_nl(vc) {
         // the lowered VC first; if it does not prove, the old path (whose drops differ) may.
@@ -582,7 +633,11 @@ fn lw_dm(g: Dyn, a: Dyn, b: Dyn, st: Dyn) -> Dyn {
     if kk != 0 && lt_const(la) { if g == "div" { vti(lt_konst(la) / kk) } else { vti(lt_konst(la) % kk) } }
     else if lt_ok(la) == 1 && kk != 0 && lia_iabs(kk) <= 2147483648 {
         let k = lia_iabs(kk)
-        let key = "d:${vt_show(a)}/${int_to_str(k)}"
+        // keyed by the dividend's LINEAR NORMAL FORM, as cert.ax find_div looks a quotient up: two
+        // spellings of one dividend (`a / 2` and `(a - 0) / 2`) share one quotient. Keyed by its
+        // text they got two defs over the same form, the checker mapped both to the first, and
+        // the certificate no longer covered its own cases (found by the walk fuzzer).
+        let key = "d:${lc_key(cons(lt_coeffs(la), lt_konst(la), 0))}/${int_to_str(k)}"
         let memo = get(st, "memo")
         let q = if has(memo, key) { get(memo, key) }
             else if get(st, "ndm") >= 4 { "" }
@@ -1008,7 +1063,7 @@ fn cx_loop(vc: Dyn, free: Dyn, cl: Dyn, defs: Dyn, idx: i64, total: i64) -> Dyn 
     }
 }
 pub fn cex_find(vc: Dyn) -> Dyn {
-    if len(vc) < 4 { push(list(), "none") }
+    if len(vc) < 4 || vc_big(vc) { push(list(), "none") }
     else {
         let hyps = get(vc, 0)
         let vs = keys(cx_vars_p(get(vc, 1), cx_vars_ps(hyps, 0, dict())))
@@ -1798,7 +1853,7 @@ fn lin_keep(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { lin_keep(ps, i 
 // the certificate of a VALID discharge_lia verdict, following the same attempts in the same order
 // (discharge_lia_k); ["none"] when lia does not prove it, [] when the trace cannot be built.
 pub fn lia_cert(vc: Dyn) -> Dyn {
-    if len(vc) < 4 { push(list(), "none") }
+    if len(vc) < 4 || vc_big(vc) { push(list(), "none") }
     else if len(vc) >= 5 { fx_cert(vc) }
     else {
         let hs = get(vc, 0)
@@ -1817,9 +1872,17 @@ pub fn lia_cert(vc: Dyn) -> Dyn {
 }
 // the certificate of a REFUTED: the evaluated counterexample, or [] when none is found.
 fn asg_pairs(w: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ks) { asg_pairs(w, ks, i + 1, push(acc, push(push(list(), get(ks, i)), get(w, get(ks, i))))) } else { acc } }
+// The witness names EVERY variable of the VC (cert.ax evaluates every hypothesis, both sides of
+// an `or`): a name the search left unassigned (it sat only in an untaken disjunct) gets 0, and
+// the completed assignment must still check — else no witness (found by the walk fuzzer: a
+// REFUTED whose certificate the checker rejected for an unassigned name).
+fn wt_fill(vs: Dyn, i: i64, asg: Dyn) -> Dyn { if i < len(vs) { wt_fill(vs, i + 1, if has(asg, get(vs, i)) { asg } else { insert(asg, get(vs, i), 0) }) } else { asg } }
 pub fn lia_witness(vc: Dyn) -> Dyn {
-    let r = if len(vc) >= 5 { push(list(), "none") } else { cex_find(vc) }
-    if get(r, 0) == "some" { push(push(list(), "refuted"), asg_pairs(get(r, 1), keys(get(r, 1)), 0, list())) } else { list() }
+    let r = if len(vc) >= 5 || vc_big(vc) { push(list(), "none") } else { cex_find(vc) }
+    if get(r, 0) == "some" {
+        let a = wt_fill(keys(cx_vars_p(get(vc, 1), cx_vars_ps(get(vc, 0), 0, dict()))), 0, dict_copy(get(r, 1)))
+        if cex_check(vc, a) { push(push(list(), "refuted"), asg_pairs(a, keys(a), 0, list())) } else { list() }
+    } else { list() }
 }
 
 // ═══ FUNCTION TERMS (ADR-0161 round 2) ═══════════════════════════════════════════════════════════

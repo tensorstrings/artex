@@ -64,6 +64,18 @@ No verdict on the tour or examples changed. Verify times are unchanged.
   (`decreases e`; a proved measure drops the "assuming termination" label for self-recursion).
 - A postcondition that does not mention `result` escaped contract stripping (found and fixed by
   ADR-0161: assumed facts now carry their dependency label).
+- Found 2026-12-13 by the first application (`apps/ledger`) and fixed by the verify-walk lane
+  (ADR-0164, "the replay check and the fuzz gate"): the walk that builds obligations lost path
+  information, so correct code was REFUTED — a branch condition written with `&&`/`||`/`!` or
+  bound to a Bool `let` was no hypothesis; a branch that never returns (a `-> Never` Failure
+  op, `panic`) was read as a value; a match arm did not know the earlier arms failed; a `let`
+  bound to an `if` was unconstrained. §1's "Let-bound results and `if` guards carry the fact
+  along the path" now holds for every condition shape the walk can state; a condition it cannot
+  state marks the path lossy (no refutation, OUTSIDE PROFILE), and every REFUTED postcondition
+  over `i64` parameters is replayed by running the function on the counterexample.
+- §6 refined: PROVED is vacuous on a path that ends in `panic`, `exit`, `assert(false, ..)`, a
+  `-> Never` operation, or a call to a `-> Never` function whose body provably never returns (a
+  `-> Never` function that can return is not trusted — `ax check` does not yet refuse one).
 
 ## Where this points
 

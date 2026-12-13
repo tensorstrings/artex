@@ -10,7 +10,7 @@
 // verify_all_smt). `check`/`emit` — and therefore rebuild-native's fixpoint — use lia.ax's Z3-free
 // discharge_lia unchanged; nothing here runs during compilation.
 
-use lia::{discharge_lia, discharge_lia_k, discharge_native, fx_z3_hyps, len_upclosed, lia_cert, lia_witness, vt_const}
+use lia::{discharge_lia, discharge_lia_k, discharge_native, fx_z3_hyps, len_upclosed, lia_cert, lia_witness, vt_const, vc_big}
 use cert::{cert_check}
 use listops::{read_or_empty}
 use ast::{rs_walk, streq}
@@ -245,6 +245,10 @@ fn vl_go(hs: Dyn, i: i64, acc: Str) -> Str { if i < len(hs) { vl_go(hs, i + 1, "
 //   [1, "frag"]                           UNDECIDED — outside the verifiable fragment
 //   [1, "noz3"] / [1, "z3gaveup"]         UNDECIDED — native UNKNOWN; z3 absent / gave up
 //   [1, "z3off"]                          UNDECIDED — native UNKNOWN; z3 escalation disabled
+//   [1, "lossy", id]                      UNDECIDED / OUTSIDE PROFILE — the path passes a condition
+//                                         the walk could not state (verify.ax sw_lossy)
+//   [1, "big"]                            UNDECIDED — a constant/coefficient out of the native
+//                                         solver's range (lia.ax vc_big); never computed
 //   [1, "certbad"]                        INTERNAL ERROR — the native verdict's certificate was
 //                                         missing or rejected (ADR-0164); the report fails
 // `zc` is the per-report memo: "p" = z3 present (probed once), "miss" = obligations left
@@ -279,12 +283,22 @@ fn vp_neg(p: Dyn) -> Dyn {
     } else { list() }
 }
 // the vars a hypothesis DEFINES (an SSA let / match-arm equation `v == t`): determined by t.
+// A JOIN (verify.ax sw_vjoin) defines its binder in every disjunct — `(c ∧ x == t1) ∨ (¬c ∧ x ==
+// t2)` — so x is determined by the other names too: an `and` defines what either side defines,
+// an `or` what both sides define.
+fn dv_p(h: Dyn) -> Dyn {
+    let g = get(h, 0)
+    if g == "cmp" && get(h, 1) == "==" && get(get(h, 2), 0) == "var" { insert(dict(), get(get(h, 2), 1), 1) }
+    else if g == "and" { dv_union(dv_p(get(h, 2)), dv_p(get(h, 1))) }
+    else if g == "or" { dv_inter(dv_p(get(h, 1)), dv_p(get(h, 2))) }
+    else { dict() }
+}
+fn dv_union(a: Dyn, b: Dyn) -> Dyn { dv_u(keys(b), 0, a) }
+fn dv_u(ks: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ks) { dv_u(ks, i + 1, insert(acc, get(ks, i), 1)) } else { acc } }
+fn dv_inter(a: Dyn, b: Dyn) -> Dyn { dv_i(keys(a), 0, b, dict()) }
+fn dv_i(ks: Dyn, i: i64, b: Dyn, acc: Dyn) -> Dyn { if i < len(ks) { dv_i(ks, i + 1, b, if has(b, get(ks, i)) { insert(acc, get(ks, i), 1) } else { acc }) } else { acc } }
 fn eq_defs(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(hyps) {
-        let h = get(hyps, i)
-        let d = if get(h, 0) == "cmp" && get(h, 1) == "==" && get(get(h, 2), 0) == "var" { insert(acc, get(get(h, 2), 1), 1) } else { acc }
-        eq_defs(hyps, i + 1, d)
-    } else { acc }
+    if i < len(hyps) { eq_defs(hyps, i + 1, dv_u(keys(dv_p(get(hyps, i))), 0, acc)) } else { acc }
 }
 fn any_in(ks: Dyn, i: i64, s: Dyn) -> Bool { if i < len(ks) { if has(s, get(ks, i)) { true } else { any_in(ks, i + 1, s) } } else { false } }
 fn add_all(ks: Dyn, i: i64, s: Dyn) -> i64 { if i < len(ks) { let u = insert(s, get(ks, i), 1)  add_all(ks, i + 1, s) } else { 0 } }
@@ -345,8 +359,14 @@ fn vc_with_goal(vc: Dyn, g: Dyn) -> Dyn {
 // the native solver first (lia + lowering + the evaluated counterexample search, ADR-0162);
 // z3 only for what it leaves UNKNOWN, and never when escalation is off.
 pub fn ob_verdict(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
+    let v = ob_verdict0(vc, anch, zc)
+    if get(v, 0) == 1 && (get(v, 1) == "z3off" || get(v, 1) == "noz3" || get(v, 1) == "z3gaveup") && len(vc_lossy(get(vc, 0), 0)) > 0 { vd3(1, "lossy", vc_lossy(get(vc, 0), 0)) } else { v }
+}
+fn ob_verdict0(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
     let l = discharge_native(vc)
-    if l == 2 { if certify(vc, 2, zc) { vd2(2, "lia") } else { vd2(1, "certbad") } }
+    // a constant or coefficient past the solver's fixnum range (lia.ax vc_big): declined.
+    if l == 1 && vc_big(vc) { vd2(1, "big") }
+    else if l == 2 { if certify(vc, 2, zc) { vd2(2, "lia") } else { vd2(1, "certbad") } }
     else if l == 0 { if certify(vc, 0, zc) { ob_invalid(vc, anch, "lia", zc) } else { vd2(1, "certbad") } }
     // a counterexample exists but leans on a len value (refused as a refutation — length is
     // mutable): UNDECIDED naming that length; no solver can do better.
@@ -360,6 +380,15 @@ pub fn ob_verdict(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
         // between) — never a refutation; lia.ax's dark shadow refuses the same.
         if z == 2 { vd2(2, "z3") } else if z == 0 && !has_lenv(vc_vars(vc), 0) { ob_invalid(vc, anch, "z3", zc) } else { vd2(1, "z3gaveup") }
     }
+}
+// the first LOSSY marker among a VC's hypotheses ("" if none): verify.ax sw_lossy — the path to the
+// obligation passes a branch condition / match arm the walk could not state, so no engine may
+// refute it (each drops the unsupported marker); the report names the construct ("lossy").
+fn vc_lossy(hs: Dyn, i: i64) -> Str {
+    if i < len(hs) {
+        let h = get(hs, i)
+        if get(h, 0) == "unsupported" && len(h) > 1 && substr(get(h, 1), 0, 6) == "lossy:" { substr(get(h, 1), 6, len(get(h, 1)) - 6) } else { vc_lossy(hs, i + 1) }
+    } else { "" }
 }
 // the engine that decided a verdict: "z3" when only z3 could (PROVED by z3, or a refutation
 // whose INVALID came from z3), else "native".
@@ -661,6 +690,23 @@ fn ctab_strat(ft: Dyn, ents: Dyn, good: Dyn, own: Dyn, adm: Dyn, zc: Dyn, n: i64
     if n < 64 && st_round(ft, keys(ents), 0, ents, good, own, adm, zc, 0) == 1 { ctab_strat(ft, ents, good, own, adm, zc, n + 1) } else { 0 }
 }
 // the table: [entries, good, owners, display, assert-obligations, decreases-obligations].
+fn pre_ghosts(ft: Dyn, ks: Dyn, i: i64, ents: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let a2 = if substr(k, 0, 1) == "@" || substr(k, 0, 1) == "$" { acc } else { pg_calls(ft, get(get(ft, k), 2), 0, ents, acc) }
+        pre_ghosts(ft, ks, i + 1, ents, a2)
+    } else { keys(acc) }
+}
+fn pg_calls(ft: Dyn, ps: Dyn, i: i64, ents: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ps) {
+        let calls = dict()
+        let w = rs_walk(get(ps, i), dict(), calls, dict())
+        pg_calls(ft, ps, i + 1, ents, pg_add(ft, keys(calls), 0, ents, acc))
+    } else { acc }
+}
+fn pg_add(ft: Dyn, cs: Dyn, i: i64, ents: Dyn, acc: Dyn) -> Dyn {
+    if i < len(cs) { let c = get(cs, i)  pg_add(ft, cs, i + 1, ents, if has(ft, c) && has(ft, concat("@pure:", c)) && !has(ents, concat("@t:", c)) { insert(acc, concat("@t:", c), 1) } else { acc }) } else { acc }
+}
 pub fn ctab_build(ft: Dyn, zc: Dyn) -> Dyn {
     let ents = dict()
     let good = dict()
@@ -673,6 +719,9 @@ pub fn ctab_build(ft: Dyn, zc: Dyn) -> Dyn {
     let u2 = ct_decs(dl, 0, grp)
     let u3 = ct_decs_ins(grp, keys(grp), 0, zc, ents, own)
     let u4 = ct_lemdeps(ft, keys(ents), 0, ents)
+    // call-site preconditions mention spec fns too (verify.ax cs_site_vcs: ghost requests "@t:f"),
+    // and their VCs are no table entry: make the termination entry of every fn a `where` names.
+    let u45 = tt_make(ft, pre_ghosts(ft, keys(ft), 0, ents, dict()), 0, ents)
     let u5 = tt_all(ft, ents, 0)
     let u6 = ctab_strat(ft, ents, good, own, dict(), zc, 0)
     push(push(push(push(push(push(list(), ents), good), own), dict()), ao), dl)

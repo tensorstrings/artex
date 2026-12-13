@@ -469,6 +469,18 @@ if "$root/scripts/ax-lean-oracle.sh"; then :; else
   fail=1
 fi
 
+# ADR-0164: the verify-walk fuzz gate (ground truth by running; a wrong verdict is red)
+# The VERIFY-WALK FUZZ GATE: generated integer programs (nested if/match, `&&`/`||`/`!`, early
+# panics, `-> Never` calls, contracts, loops with invariants) are run natively over a grid as
+# ground truth and compared with `ax verify --no-z3`: PROVED with a violating grid input, a
+# REFUTED no grid input breaks, a refutation the replay check withdrew, or a rejected certificate
+# is red. Seeds: compiler/selfhost/tests/fuzz/verifywalk_seeds.txt (18 batches, ~360 functions,
+# ~20 s, sequential, capped at 170 s). Needs nothing outside the repository.
+if "$root/scripts/ax-verify-fuzz.sh"; then :; else
+  echo "==> FAIL: the verify-walk fuzz gate (scripts/ax-verify-fuzz.sh) — a wrong verdict, a withdrawn refutation or a failed run"
+  fail=1
+fi
+
 # ADR-0164 step 3: the MODEL ORACLE GATE
 # The native model checker (lib/std/mc.ax) against Quint's simulator over the twin corpus in
 # compiler/selfhost/tests/model/ (X.ax + X.qnt): native HOLDS that Quint violates, a native

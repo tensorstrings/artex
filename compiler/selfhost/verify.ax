@@ -23,7 +23,7 @@ use parse::{ghost_view, nat_set, nlit_err, parse_defs, parse_expr, read, tok_lex
 use eval::{is_builtin}
 use emit::{bc1, bc2}
 use visibility::{vis_setall}
-use lia::{discharge_lia}
+use lia::{discharge_lia, discharge_native, lia_witness}
 use listops::{has_elem}
 
 fn vterm(e: AE) -> Dyn {
@@ -88,7 +88,12 @@ pub fn vpred(e: AE) -> Dyn {
         AAnd(a, b) => bc2("and", vpred(a), vpred(b)),
         AOr(a, b) => bc2("or", vpred(a), vpred(b)),
         // an unfolding / contract-instance REQUEST (ADR-0161 round 2): ["unf"|"inst", app-term].
-        ACall(f, args, sp) => if substr(f, 0, 4) == "@rq:" && len(args) == 1 { bc1(substr(f, 4, len(f) - 4), vterm(get(args, 0))) } else { bc1("unsupported", "pred") },
+        ACall(f, args, sp) => if substr(f, 0, 4) == "@rq:" && len(args) == 1 { bc1(substr(f, 4, len(f) - 4), vterm(get(args, 0))) }
+            // a LOSSY marker (sw_lossy): an unsupported hypothesis — every engine drops it (a
+            // proof never needs it) and, having dropped one, none may refute (lia's `dropped`,
+            // the counterexample search, z3's untrusted `sat`). Its id names the condition.
+            else if substr(f, 0, 7) == "@lossy:" { bc1("unsupported", substr(f, 1, len(f) - 1)) }
+            else { bc1("unsupported", "pred") },
         _ => bc1("unsupported", "pred"),
     }
 }
@@ -321,7 +326,11 @@ fn fail_vcs(sites: Dyn, hyps0: Dyn, i: i64, acc: Dyn) -> Dyn {
 // table once; the report tier passes one build for the whole unit).
 pub fn vcgen_failures_for(fname: Str, ft: Dyn) -> Dyn {
     let fd = get(ft, fname)
-    let declrow = if has(ft, concat("@row:", fname)) { get(ft, concat("@row:", fname)) } else { list() }
+    // a hoisted loop helper ("$loop$f$k") raises on behalf of its fn: f's declared row covers it
+    // (it used to be reported as "a loop in `f`: CAN FAIL via an un-declared raise" though f
+    // declares the op).
+    let rk = if has(ft, concat("@row:", fname)) { concat("@row:", fname) } else if substr(fname, 0, 6) == "$loop$" { concat("@row:", surface_fn(fname)) } else { "" }
+    let declrow = if len(rk) > 0 && has(ft, rk) { get(ft, rk) } else { list() }
     let hyps0 = field_hyps(get(fd, 0), get(fd, 4), 0, get(fd, 2))
     fail_vcs(ug_vundis(body_grade(get(fd, 1), dict(), ft), declrow), hyps0, 0, list())
 }
@@ -407,6 +416,10 @@ pub fn fail_pre_reason(fname: Str, ftable: Dyn, g: Dyn) -> Str {
 fn sw_fresh(x: Str, ctr: Dyn) -> Str { push(ctr, "")  "${x}$${int_to_str(len(ctr))}" }
 fn sw_seed(names: Dyn, i: i64, env: Dyn) -> i64 {
     if i < len(names) { let u = insert(env, get(names, i), get(names, i))  sw_seed(names, i + 1, env) } else { 0 }
+}
+// a Bool-typed parameter: its truthiness is a fact of a branch on it (sw_cond).
+fn sw_bools(names: Dyn, tys: Dyn, i: i64, env: Dyn) -> i64 {
+    if i < len(names) && i < len(tys) { let u = if get(tys, i) == "Bool" { insert(env, concat("@bool:", get(names, i)), 1) } else { env }  sw_bools(names, tys, i + 1, env) } else { 0 }
 }
 fn sw_ref(env: Dyn, x: Str) -> Str { if has(env, x) { get(env, x) } else { x } }
 // substitute the CURRENT SSA version of every var into a fragment term/pred (non-fragment
@@ -1312,6 +1325,234 @@ fn sw_if_paths(c: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn) -> Dyn {
 }
 fn sw_cmp_worth(c: AE, env: Dyn, ft: Dyn) -> Bool { if sw_mode(ft) && vcmp_is(c) && !sw_cmp_ok(c) { ct_worth(c, env, ft) } else { false } }
 fn sw_nc_env(env: Dyn, ft: Dyn) -> Dyn { if sw_mode(ft) { let e2 = dict_copy(env)  insert(e2, "@nc", "@nc") } else { env } }
+// ─── BRANCH CONDITIONS, NEVER-RETURNING PATHS, VALUE JOINS (the walk keeps its path) ─────────────
+// A wrong REFUTED on correct code came, every time, from the walk dropping what a path knows (the
+// engines and the certificate checker only ever see the obligation the walk built). The rules:
+//   * a condition is converted to a PAIR [then-fact, else-fact], each [] (nothing known) or [p]:
+//     `&&`/`||`/`!` (AAnd/AOr and the parser's `!x` = `if x { false } else { true }`), Bool
+//     literals, a Bool `let` (recorded under "@bp:<ssa>"), a Bool parameter (truthiness), a Bool
+//     spec fn, and comparisons. De Morgan with short-circuit order: then(a && b) = then(a) ∧ then(b),
+//     else(a && b) = else(a) ∨ (then(a) ∧ else(b)); dually for `||`. A part that cannot be said is
+//     [] — `true` under ∧, poisoning ∨ — so each fact is implied by the real condition (sound).
+//   * a path that never returns (panic/exit/assert(false), a Failure / `-> Never` op, a call to a
+//     fn declared `-> Never` whose body provably never returns) gets the fact `1 <= 0`: a
+//     postcondition holds vacuously there (PROVED means "whenever it returns normally").
+//   * a `let` whose value branches (if / match / a block) is walked as a sub-walk; the binding's
+//     fact is the disjunction over the value's live leaves of (that leaf's path facts ∧ x == leaf).
+//     The statement form `let $stmt$ = if c { A } else { B }` is the same join: after it the
+//     known facts are (c ∧ facts(A)) ∨ (¬c ∧ facts(B)) — lemma facts and asserts survive the join.
+// Contract REQUESTS (["and", ["inst"|"unf", app], L == L]) are permissions the solver reads only at
+// top level: one under an `or` is hoisted when its label is ghost ("@t:", true for every argument)
+// and dropped when it is a run-time one (it holds only where the call ran) — dropping a request only
+// weakens, which is always sound.
+fn bc_and(a: Dyn, b: Dyn) -> Dyn { if len(a) == 0 { b } else if len(b) == 0 { a } else { push(list(), AAnd(get(a, 0), get(b, 0))) } }
+fn bc_or(a: Dyn, b: Dyn) -> Dyn { if len(a) == 0 || len(b) == 0 { list() } else { push(list(), AOr(get(a, 0), get(b, 0))) } }
+fn bq2(p: Dyn, n: Dyn) -> Dyn { push(push(list(), p), n) }
+fn bq1(p: AE) -> Dyn { push(list(), p) }
+fn ae_false() -> AE { ALe(ANum(1, 0 - 1), ANum(0, 0 - 1)) }
+fn ae_true() -> AE { ALe(ANum(0, 0 - 1), ANum(0, 0 - 1)) }
+fn ae_isfalse(p: AE) -> Bool { match p { ALe(a, b) => match a { ANum(x, s1) => match b { ANum(y, s2) => x == 1 && y == 0, _ => false }, _ => false }, _ => false } }
+// a fact list folded to one conjunction under `p` (facts first, in order).
+fn bc_facts(fs: Dyn, i: i64, p: AE) -> AE { if i < len(fs) { AAnd(get(fs, i), bc_facts(fs, i + 1, p)) } else { p } }
+fn bc_path(path: Dyn, p: Dyn) -> Dyn { if len(p) == 0 { path } else { vpath_add(path, get(p, 0)) } }
+fn sw_isrq(p: AE) -> Bool { match p { AAnd(a, b) => match a { ACall(f, xs, sp) => substr(f, 0, 4) == "@rq:", _ => false }, _ => false } }
+fn rq_ghost(p: AE) -> Bool { match p { AAnd(a, b) => match b { AEq(l, r) => match l { AVar(x, sp) => str_has(x, "@t:"), _ => false }, _ => false }, _ => false } }
+fn str_has(s: Str, t: Str) -> Bool { sh_go(s, t, 0) }
+fn sh_go(s: Str, t: Str, i: i64) -> Bool { if i + len(t) > len(s) { false } else if substr(s, i, len(t)) == t { true } else { sh_go(s, t, i + 1) } }
+// p with every request replaced by `0 <= 0`: hoistable ones (anywhere under ∧ only, or ghost) are
+// pushed onto `out`; a run-time request under an ∨ is dropped.
+fn rq_strip(p: AE, uor: Bool, out: Dyn) -> AE {
+    if sw_isrq(p) { if !uor || rq_ghost(p) { let u = push(out, p)  ae_true() } else { ae_true() } }
+    else {
+        match p {
+            AAnd(a, b) => { let x = rq_strip(a, uor, out)  AAnd(x, rq_strip(b, uor, out)) },
+            AOr(a, b) => { let x = rq_strip(a, true, out)  AOr(x, rq_strip(b, true, out)) },
+            _ => p,
+        }
+    }
+}
+// the path with the fact `p` ([] = nothing) appended: the fact itself, then its hoisted requests.
+fn bc_emit(p: Dyn, path: Dyn) -> Dyn {
+    if len(p) == 0 { vpath_copy(path, 0, list()) }
+    else { let rq = list()  let q = rq_strip(get(p, 0), false, rq)  vpath_cat(vpath_add(path, q), rq) }
+}
+fn bc_neg1(p: Dyn) -> Dyn { if len(p) == 0 { p } else { let q = ae_negp(get(p, 0))  if ae_pred_okv(q) { bq1(q) } else { list() } } }
+// ── lossy paths ──
+// A branch condition (or a match arm) the converter cannot read fully leaves the path WEAKER than
+// the program: a proof from it is still sound, but a counterexample of it may be no execution
+// (`if sq(x) == 0 { 1 } else { x }` with `result != 0` was REFUTED at x = 0). Both branches then
+// carry a LOSSY marker hypothesis (vpred: ["unsupported", "lossy:<id>"]) that forbids every
+// refutation; the report names the unread construct (OUTSIDE PROFILE) from "@lossy:<id>".
+// The provenance record is kept in contract mode only (the check tier's walk adds nothing to the
+// table; its marker is "@lossy:0").
+fn sw_lossy(c: AE, ft: Dyn, d: Dyn) -> AE {
+    if !sw_mode(ft) { ACall("@lossy:0", list(), 0 - 1) }
+    else {
+        let n = if has(ft, "@lossyn") { get(ft, "@lossyn") + 1 } else { 1 }
+        let u = insert(ft, "@lossyn", n)
+        let w = insert(ft, "@lossy:${int_to_str(n)}", d)
+        ACall("@lossy:${int_to_str(n)}", list(), 0 - 1)
+    }
+}
+// [] when `c` reads fully, else [marker].
+fn sw_lz(c: AE, env: Dyn, ft: Dyn) -> Dyn { if sw_cond_full(c, env, ft) { list() } else { bq1(sw_lossy(c, ft, if sw_mode(ft) { pf_pred(c, ft) } else { list() })) } }
+fn sw_cond_full(c: AE, env: Dyn, ft: Dyn) -> Bool {
+    match c {
+        AAnd(a, b) => sw_cond_full(a, env, ft) && sw_cond_full(b, env, ft),
+        AOr(a, b) => sw_cond_full(a, env, ft) && sw_cond_full(b, env, ft),
+        AIf(x, t, el) => if ae_boollit(t) == 0 && ae_boollit(el) == 1 { sw_cond_full(x, env, ft) } else { false },
+        ANum(n, sp) => is_bool_sp(sp),
+        AVar(x, sp) => has(env, concat("@bp:", sw_ref(env, x))) || has(env, concat("@bool:", sw_ref(env, x))),
+        ACall(f, args, sp) => sw_mode(ft) && !has(env, f) && sp_elig(ft, f) && sp_rbool(ft, f) && len(args) == len(get(get(ft, f), 0)),
+        _ => sw_cmp_ok(c) || sw_cmp_worth(c, env, ft),
+    }
+}
+// [then-fact, else-fact] of a branch condition `c` at `path` (see the block comment above).
+fn sw_cond(c: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn) -> Dyn {
+    match c {
+        AAnd(a, b) => {
+            let ca = sw_cond(a, env, ctr, ft, path)
+            let cb = sw_cond(b, env, ctr, ft, bc_path(path, get(ca, 0)))
+            bq2(bc_and(get(ca, 0), get(cb, 0)), bc_or(get(ca, 1), bc_and(get(ca, 0), get(cb, 1))))
+        },
+        AOr(a, b) => {
+            let ca = sw_cond(a, env, ctr, ft, path)
+            let cb = sw_cond(b, env, ctr, ft, bc_path(path, get(ca, 1)))
+            bq2(bc_or(get(ca, 0), bc_and(get(ca, 1), get(cb, 0))), bc_and(get(ca, 1), get(cb, 1)))
+        },
+        AIf(x, t, el) => if ae_boollit(t) == 0 && ae_boollit(el) == 1 { let cx = sw_cond(x, env, ctr, ft, path)  bq2(get(cx, 1), get(cx, 0)) } else { bq2(list(), list()) },
+        ANum(n, sp) => if is_bool_sp(sp) { if n == 1 { bq2(list(), bq1(ae_false())) } else { bq2(bq1(ae_false()), list()) } } else { bq2(list(), list()) },
+        AVar(x, sp) => {
+            let s = sw_ref(env, x)
+            if has(env, concat("@bp:", s)) { get(env, concat("@bp:", s)) }
+            else if has(env, concat("@bool:", s)) { bq2(bq1(ANe(AVar(s, 0 - 1), ANum(0, 0 - 1))), bq1(AEq(AVar(s, 0 - 1), ANum(0, 0 - 1)))) }
+            else { bq2(list(), list()) }
+        },
+        ACall(f, args, sp) => if sw_mode(ft) && !has(env, f) && sp_elig(ft, f) && sp_rbool(ft, f) && len(args) == len(get(get(ft, f), 0)) {
+            let facts = list()
+            let t = sp_call(f, args, env, ctr, ft, path, facts)
+            bq2(bq1(bc_facts(facts, 0, AEq(t, ANum(1, 0 - 1)))), bq1(bc_facts(facts, 0, ANe(t, ANum(1, 0 - 1)))))
+        } else { bq2(list(), list()) },
+        _ => if sw_cmp_ok(c) { let q = sw_sub(c, env)  bq2(bq1(q), bq1(vcmp_neg(q))) }
+            else if sw_cmp_worth(c, env, ft) {
+                let facts = list()
+                let c2 = sw_cv_cmp(c, env, ctr, ft, path, facts)
+                if ae_pred_okv(c2) { bq2(bq1(bc_facts(facts, 0, c2)), bq1(bc_facts(facts, 0, vcmp_neg(c2)))) } else { bq2(list(), list()) }
+            }
+            else { bq2(list(), list()) },
+    }
+}
+// is `c` a condition shape the converter reads beyond a lone comparison (the old paths keep a lone
+// comparison byte-identical)?
+fn sw_cond_x(c: AE) -> Bool {
+    match c { AAnd(a, b) => true, AOr(a, b) => true, AVar(x, sp) => true, ANum(n, sp) => is_bool_sp(sp),
+        AIf(x, t, el) => ae_boollit(t) == 0 && ae_boollit(el) == 1, ACall(f, a, sp) => true, _ => false }
+}
+// is `v` a Bool-valued shape worth recording at a `let` (a comparison or a connective)?
+fn sw_boolv(v: AE) -> Bool {
+    match v { AAnd(a, b) => true, AOr(a, b) => true, AIf(x, t, el) => ae_boollit(t) == 0 && ae_boollit(el) == 1, _ => vcmp_is(v) }
+}
+// ── never-returning expressions ──
+// the fns declared `-> Never` whose body provably never returns (every tail a never-expression),
+// as a greatest fixpoint over the declared set (a recursion that never returns normally is a
+// never-return: a normal return would be a finite derivation). Cached under "@nevfs".
+fn nev_fns(ft: Dyn) -> Dyn {
+    if has(ft, "@nevfs") { get(ft, "@nevfs") }
+    else {
+        let s = dict()
+        let u = nev_seed(ft, keys(ft), 0, s)
+        let w = nev_fix(ft, s, 0)
+        let x = insert(ft, "@nevfs", s)
+        s
+    }
+}
+fn nev_seed(ft: Dyn, ks: Dyn, i: i64, s: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 1) != "@" && substr(k, 0, 1) != "$" && len(get(ft, k)) > 5 && get(get(ft, k), 5) == "Never" { insert(s, k, 1) } else { s }
+        nev_seed(ft, ks, i + 1, s)
+    } else { 0 }
+}
+fn nev_fix(ft: Dyn, s: Dyn, n: i64) -> i64 {
+    let ks = keys(s)
+    let ch = nev_pass(ft, ks, 0, s, 0)
+    if ch > 0 && n < 32 { nev_fix(ft, s, n + 1) } else { 0 }
+}
+fn nev_pass(ft: Dyn, ks: Dyn, i: i64, s: Dyn, ch: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if get(s, k) == 1 && !sw_nev_s(get(get(ft, k), 1), dict(), ft, s) { let u = insert(s, k, 0)  nev_pass(ft, ks, i + 1, s, ch + 1) }
+        else { nev_pass(ft, ks, i + 1, s, ch) }
+    } else { ch }
+}
+fn sw_nev(e: AE, env: Dyn, ft: Dyn) -> Bool { sw_nev_s(e, env, ft, nev_fns(ft)) }
+fn sw_nev_s(e: AE, env: Dyn, ft: Dyn, s: Dyn) -> Bool {
+    match e {
+        ACall(f, args, sp) => if has(env, f) { false }
+            else if streq(f, "panic") > 0 || streq(f, "exit") > 0 { !has(ft, f) }
+            else if streq(f, "assert") > 0 && len(args) == 2 { !has(ft, f) && ae_boollit(get(args, 0)) == 0 }
+            else if has(ft, f) { has(s, f) && get(s, f) == 1 }
+            else { has(ft, concat("@mz:", f)) },
+        APerform(cx, o, ar) => has(ft, concat("@mz:", o)),
+        ALet(x, v, b) => if sw_nev_s(v, env, ft, s) { true } else { sw_nev_s(b, if has(env, x) || has(ft, x) || streq(x, "panic") > 0 { insert(dict_copy(env), x, x) } else { env }, ft, s) },
+        AIf(c, t, el) => sw_nev_s(t, env, ft, s) && sw_nev_s(el, env, ft, s),
+        AMatch(sc, arms) => len(arms) > 0 && nev_arms(arms, 0, env, ft, s),
+        _ => false,
+    }
+}
+fn nev_arms(arms: Dyn, i: i64, env: Dyn, ft: Dyn, s: Dyn) -> Bool {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => if sw_nev_s(b, env, ft, s) { nev_arms(arms, i + 1, env, ft, s) } else { false } } } else { true }
+}
+// the run-time `assert(c, msg)`: after it returns, c held (it dies otherwise).
+fn sw_rt_assert(v: AE, env: Dyn) -> Bool { match v { ACall(f, a, sp) => streq(f, "assert") > 0 && len(a) == 2 && !has(env, "assert"), _ => false } }
+// ── value joins ──
+// does a `let` value branch (so a sub-walk can say what it is)?
+fn sw_branchy(v: AE) -> Bool { match v { AIf(c, t, el) => !(ae_boollit(t) == 0 && ae_boollit(el) == 1), AMatch(s, a) => true, ALet(x, w, b) => true, _ => false } }
+// a leaf's own facts (its path past position n) as one conjunction; a lossy marker carries no
+// fact and is left out (sw_vjoin re-adds one at top level — inside a disjunction an unsupported
+// marker would make the solver drop the whole join).
+fn bc_delta(p: Dyn, n: i64, i: i64, acc: AE, any: Bool) -> Dyn {
+    if i < len(p) { if ae_islossy(get(p, i)) { bc_delta(p, n, i + 1, acc, any) } else { bc_delta(p, n, i + 1, if any { AAnd(acc, get(p, i)) } else { get(p, i) }, true) } }
+    else if any { bq1(acc) } else { list() }
+}
+fn ae_islossy(p: AE) -> Bool { match p { ACall(f, xs, sp) => substr(f, 0, 7) == "@lossy:", _ => false } }
+// the first lossy marker among the live leaves' own facts ([] if none).
+fn vj_lossy(lvs: Dyn, i: i64, n: i64) -> Dyn {
+    if i < len(lvs) {
+        let p = get(get(lvs, i), 0)
+        let m = if bc_dfalse(p, n, n) { list() } else { lz_first(p, n) }
+        if len(m) > 0 { m } else { vj_lossy(lvs, i + 1, n) }
+    } else { list() }
+}
+fn lz_first(p: Dyn, i: i64) -> Dyn { if i < len(p) { if ae_islossy(get(p, i)) { bq1(get(p, i)) } else { lz_first(p, i + 1) } } else { list() } }
+fn bc_dfalse(p: Dyn, n: i64, i: i64) -> Bool { if i < len(p) { if ae_isfalse(get(p, i)) { true } else { bc_dfalse(p, n, i + 1) } } else { false } }
+// the disjunction over the live leaves (a leaf whose own facts hold `1 <= 0` never returned).
+// Returns [ok, fact-list]: ok 0 when more than 8 leaves are live (the join is not attempted).
+fn vj_disj(lvs: Dyn, i: i64, n: i64, nm: Str, acc: Dyn, live: i64) -> Dyn {
+    if i < len(lvs) {
+        let lf = get(lvs, i)
+        let p = get(lf, 0)
+        if bc_dfalse(p, n, n) { vj_disj(lvs, i + 1, n, nm, acc, live) }
+        else if live >= 8 { push(push(list(), 0), list()) }
+        else {
+            let t = get(lf, 1)
+            let eq = if len(nm) > 0 && ae_term_okv(t) && !ae_opq(t) { bq1(AEq(AVar(nm, 0 - 1), t)) } else { list() }
+            let d = bc_and(bc_delta(p, n, n, ae_true(), false), eq)
+            let one = if len(d) == 0 { bq1(ae_true()) } else { d }
+            vj_disj(lvs, i + 1, n, nm, if live == 0 { one } else { bc_or(acc, one) }, live + 1)
+        }
+    } else if live == 0 { push(push(list(), 1), bq1(ae_false())) }
+    else { push(push(list(), 1), acc) }
+}
+// the path after `let nm = v` for a branching v: the sub-walk records v's own obligations (with
+// their branch paths) and its leaves; the binding's fact is their join.
+fn sw_vjoin(nm: Str, v: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> Dyn {
+    let lv = list()
+    let u = sw_go(v, dict_copy(env), vpath_copy(path, 0, list()), tgt, obs, lv, ft, ctr)
+    let r = vj_disj(lv, 0, len(path), nm, list(), 0)
+    if get(r, 0) == 0 { let w = pv_rec(ft, nm, v, env, "out")  vpath_cat(path, vj_lossy(lv, 0, len(path))) }
+    else { vpath_cat(bc_emit(get(r, 1), path), vj_lossy(lv, 0, len(path))) }
+}
 // VALUE-position scan: record an obligation [path, ssa-args] for every call to `tgt` inside
 // `e` (a loop can sit under a lambda/let value); no leaves, no env leaks outward.
 fn sw_val_list(xs: Dyn, i: i64, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
@@ -1362,13 +1603,18 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
         AIf(c, t, el) => {
             let u = sw_val(c, env, path, tgt, obs, ft, ctr)
             let g = sw_cmp_ok(c)
-            if sw_cmp_worth(c, env, ft) {
+            let lz = sw_lz(c, env, ft)
+            if sw_cond_x(c) {
+                let cc = sw_cond(c, env, ctr, ft, path)
+                let u1 = sw_val(t, env, vpath_cat(bc_emit(get(cc, 0), path), lz), tgt, obs, ft, ctr)
+                sw_val(el, env, vpath_cat(bc_emit(get(cc, 1), path), lz), tgt, obs, ft, ctr)
+            } else if sw_cmp_worth(c, env, ft) {
                 let pp = sw_if_paths(c, env, ctr, ft, path)
-                let u1 = sw_val(t, env, get(pp, 0), tgt, obs, ft, ctr)
-                sw_val(el, env, get(pp, 1), tgt, obs, ft, ctr)
+                let u1 = sw_val(t, env, vpath_cat(get(pp, 0), lz), tgt, obs, ft, ctr)
+                sw_val(el, env, vpath_cat(get(pp, 1), lz), tgt, obs, ft, ctr)
             } else {
-                let u1 = sw_val(t, env, if g { vpath_add(path, sw_sub(c, env)) } else { path }, tgt, obs, ft, ctr)
-                sw_val(el, env, if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { path }, tgt, obs, ft, ctr)
+                let u1 = sw_val(t, env, if g { vpath_add(path, sw_sub(c, env)) } else { vpath_cat(path, lz) }, tgt, obs, ft, ctr)
+                sw_val(el, env, if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { vpath_cat(path, lz) }, tgt, obs, ft, ctr)
             }
         },
         ACall(f, args, sp) => {
@@ -1416,11 +1662,14 @@ fn sw_join_p(v: AE, ft: Dyn) -> Bool { match v { ACall(f, a, sp) => has(ft, conc
 fn sw_freshes(s: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
     if i < len(s) { sw_freshes(s, i + 1, ctr, push(acc, sw_fresh(get(s, i), ctr))) } else { acc }
 }
-// post-loop hypothesis 1: inv over the fresh (post-loop) state names.
-fn sw_post_inv(f: Str, s: Dyn, fr: Dyn, path: Dyn, ft: Dyn) -> Dyn {
+// post-loop hypothesis 1: inv over the fresh (post-loop) state names; a name the invariant takes
+// from the enclosing scope (a free helper param: a parameter or `let` the loop never assigns) is
+// the join call's own argument for it.
+fn sw_post_inv(f: Str, s: Dyn, fr: Dyn, ao: Dyn, path: Dyn, ft: Dyn) -> Dyn {
     if has(ft, concat("@loopinv:", f)) {
         let inv = get(ft, concat("@loopinv:", f))
-        if ae_pred_okv(inv) && len(sw_inv_bad(inv, s)) == 0 { vpath_add(path, sw_subst_names(inv, s, sw_avlist(fr, 0, list()), 0)) }
+        let ps = get(get(ft, f), 0)
+        if ae_pred_okv(inv) && len(sw_inv_bad(inv, ps)) == 0 && len(ps) == len(ao) { vpath_add(path, sw_subst_names(inv, ps, sw_condterms(ps, 0, len(s), fr, ao, list()), 0)) }
         else { path }
     } else { path }
 }
@@ -1464,7 +1713,7 @@ fn sw_join(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: D
             // false claims (the artex-w4qi soundness fix; break-site obligations are the
             // future lift that restores them).
             let p2 = if has(ft, concat("@loopbc:", f)) { path }
-            else { sw_post_cond(f, s, fr, ao, sw_post_inv(f, s, fr, path, ft), ft) }
+            else { sw_post_cond(f, s, fr, ao, sw_post_inv(f, s, fr, ao, path, ft), ft) }
             let env2 = dict_copy(env)
             // "@loopsc:" = the m==1 scalar convention: the join binder IS the surface state
             // var, bound identity to its post-loop fresh (no rebind chain to peel).
@@ -1497,13 +1746,40 @@ fn sw_let(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dy
     // (ADR-0161 round 2). Only unspellable `$stmt$`/`$ga$` binders are hoisted — never a user
     // `let`, whose scope ends with its block.
     else if sw_mode(ft) && sw_blk_stmt(v) { match v { ALet(y, v1, b1) => sw_let(y, v1, ALet(x, b1, b), env, path, tgt, obs, lvs, ft, ctr), _ => 0 } }
-    else {
-        let u = sw_val(v, env, path, tgt, obs, ft, ctr)
+    // a branching value (if / match / block): a sub-walk and the join of its leaves (block comment
+    // above sw_cond); a never-returning value makes the rest unreachable (`1 <= 0`).
+    else if sw_branchy(v) {
         let nm = if has(env, x) { sw_fresh(x, ctr) } else { x }
-        let p2 = sw_let_p2(x, nm, v, env, ctr, ft, path)
+        let p2 = sw_vjoin(nm, v, env, path, tgt, obs, ft, ctr)
         let env2 = dict_copy(env)
         let u2 = insert(env2, x, nm)
         sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
+    }
+    else {
+        let u = sw_val(v, env, path, tgt, obs, ft, ctr)
+        let nm = if has(env, x) { sw_fresh(x, ctr) } else { x }
+        let p2 = if sw_nev(v, env, ft) { vpath_add(path, ae_false()) }
+            else if sw_rt_assert(v, env) { match v { ACall(f, a, sp) => bc_emit(get(sw_cond(get(a, 0), env, ctr, ft, path), 0), path), _ => path } }
+            else { sw_let_p2(x, nm, v, env, ctr, ft, path) }
+        let env2 = dict_copy(env)
+        let u2 = insert(env2, x, nm)
+        // a Bool `let` (a comparison or a connective): its [then, else] facts, for a later `if` on it.
+        let u3 = if sw_boolv(v) && sw_cond_full(v, env, ft) { insert(env2, concat("@bp:", nm), sw_cond(v, env, ctr, ft, path)) } else { env2 }
+        sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
+    }
+}
+// the construct a match arm turns on when its pattern cannot be stated (the scrutinee's row).
+fn pv_arm(scrut: AE, env: Dyn, ft: Dyn) -> Dyn { let d = pv_desc(scrut, env, ft)  pf3(get(d, 0), "a match on ${get(d, 1)}", ae_span(scrut)) }
+// the fact "arm (p if g) did not match" ([] when it cannot be said): a literal arm gives
+// `scrut != n` (or that, or the guard's else-fact); an unguarded catch-all leaves nothing reachable.
+fn arm_neg(p: APat, g: Dyn, gc: Dyn, sok: Bool, scrut: AE, env: Dyn, env2: Dyn) -> Dyn {
+    let ng = if len(g) == 0 { bq1(ae_false()) } else if sw_cond_x(get(g, 0)) { get(gc, 1) } else if sw_cmp_ok(get(g, 0)) { bq1(vcmp_neg(sw_sub(get(g, 0), env2))) } else { list() }
+    match p {
+        PInt(n) => if !sok { list() } else if len(g) == 0 { bq1(ANe(sw_sub(scrut, env), ANum(n, 0 - 1))) } else { bc_or(bq1(ANe(sw_sub(scrut, env), ANum(n, 0 - 1))), ng) },
+        PBool(n) => if !sok { list() } else if len(g) == 0 { bq1(ANe(sw_sub(scrut, env), ANum(n, 0 - 1))) } else { bc_or(bq1(ANe(sw_sub(scrut, env), ANum(n, 0 - 1))), ng) },
+        PWild => ng,
+        PVar(x) => if len(g) == 0 { ng } else if sok && len(ng) > 0 { bq1(subst_ae(get(ng, 0), sw_ref(env2, x), sw_sub(scrut, env))) } else { list() },
+        _ => list(),
     }
 }
 fn sw_go_arms(arms: Dyn, i: i64, scrut: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
@@ -1523,10 +1799,17 @@ fn sw_go_arms(arms: Dyn, i: i64, scrut: AE, env: Dyn, path: Dyn, tgt: Str, obs: 
                     },
                     _ => { let u = sw_pat_bind(p, env2, ctr)  let w = pv_pat(p, env2, scrut, env, ft)  path },
                 }
-                let p2 = if len(g) > 0 { if sw_cmp_ok(get(g, 0)) { vpath_add(p1, sw_sub(get(g, 0), env2)) } else { p1 } } else { p1 }
-                let u2 = sw_val_list(g, 0, env2, p2, tgt, obs, ft, ctr)
-                let u3 = sw_go(b, env2, p2, tgt, obs, lvs, ft, ctr)
-                sw_go_arms(arms, i + 1, scrut, env, path, tgt, obs, lvs, ft, ctr)
+                let gc = if len(g) > 0 && sw_cond_x(get(g, 0)) { sw_cond(get(g, 0), env2, ctr, ft, p1) } else { bq2(list(), list()) }
+                let p2 = if len(g) > 0 { if sw_cond_x(get(g, 0)) { bc_emit(get(gc, 0), p1) } else if sw_cmp_ok(get(g, 0)) { vpath_add(p1, sw_sub(get(g, 0), env2)) } else { p1 } } else { p1 }
+                // an arm whose pattern or guard the walk cannot state: this arm's path and every
+                // later arm's (they run when it did not match) carry a lossy marker.
+                let pex = match p { PWild => true, PVar(x) => true, PInt(n) => sok, PBool(n) => sok, _ => false }
+                let lz = if pex && (len(g) == 0 || sw_cond_full(get(g, 0), env2, ft)) { list() } else { bq1(sw_lossy(scrut, ft, if !sw_mode(ft) { list() } else if pex { pf_pred(get(g, 0), ft) } else { pv_arm(scrut, env, ft) })) }
+                let p3 = vpath_cat(p2, lz)
+                let u2 = sw_val_list(g, 0, env2, p3, tgt, obs, ft, ctr)
+                let u3 = sw_go(b, env2, p3, tgt, obs, lvs, ft, ctr)
+                // a later arm runs only when this one did not match: its negation joins the path.
+                sw_go_arms(arms, i + 1, scrut, env, vpath_cat(bc_emit(arm_neg(p, g, gc, sok, scrut, env, env2), path), lz), tgt, obs, lvs, ft, ctr)
             }
         }
     } else { 0 }
@@ -1539,13 +1822,18 @@ fn sw_go(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr:
         AIf(c, t, el) => {
             let u = sw_val(c, env, path, tgt, obs, ft, ctr)
             let g = sw_cmp_ok(c)
-            if sw_cmp_worth(c, env, ft) {
+            let lz = sw_lz(c, env, ft)
+            if sw_cond_x(c) {
+                let cc = sw_cond(c, env, ctr, ft, path)
+                let u1 = sw_go(t, dict_copy(env), vpath_cat(bc_emit(get(cc, 0), path), lz), tgt, obs, lvs, ft, ctr)
+                sw_go(el, dict_copy(env), vpath_cat(bc_emit(get(cc, 1), path), lz), tgt, obs, lvs, ft, ctr)
+            } else if sw_cmp_worth(c, env, ft) {
                 let pp = sw_if_paths(c, env, ctr, ft, path)
-                let u1 = sw_go(t, dict_copy(env), get(pp, 0), tgt, obs, lvs, ft, ctr)
-                sw_go(el, dict_copy(env), get(pp, 1), tgt, obs, lvs, ft, ctr)
+                let u1 = sw_go(t, dict_copy(env), vpath_cat(get(pp, 0), lz), tgt, obs, lvs, ft, ctr)
+                sw_go(el, dict_copy(env), vpath_cat(get(pp, 1), lz), tgt, obs, lvs, ft, ctr)
             } else {
-                let u1 = sw_go(t, dict_copy(env), if g { vpath_add(path, sw_sub(c, env)) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
-                sw_go(el, dict_copy(env), if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { vpath_copy(path, 0, list()) }, tgt, obs, lvs, ft, ctr)
+                let u1 = sw_go(t, dict_copy(env), if g { vpath_add(path, sw_sub(c, env)) } else { vpath_cat(path, lz) }, tgt, obs, lvs, ft, ctr)
+                sw_go(el, dict_copy(env), if g { vpath_add(path, vcmp_neg(sw_sub(c, env))) } else { vpath_cat(path, lz) }, tgt, obs, lvs, ft, ctr)
             }
         },
         AMatch(s, arms) => { let u = sw_val(s, env, path, tgt, obs, ft, ctr)  sw_go_arms(arms, 0, s, env, path, tgt, obs, lvs, ft, ctr) },
@@ -1563,7 +1851,10 @@ fn sw_go(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr:
         },
         _ => {
             let u = sw_val(e, env, path, tgt, obs, ft, ctr)
-            let u2 = if sw_mode(ft) && ct_worth(e, env, ft) {
+            // a tail that never returns (panic, a Failure op, a `-> Never` call): its leaf holds
+            // `1 <= 0` — the postcondition is vacuous on that path (ADR-0158 §6).
+            let u2 = if sw_nev(e, env, ft) { push(lvs, push(push(list(), vpath_add(path, ae_false())), ANum(0, 0 - 1))) }
+            else if sw_mode(ft) && ct_worth(e, env, ft) {
                 // contract mode: the tail's contract calls are their result names, posts on the path.
                 let facts = list()
                 let t = sw_cv(e, env, ctr, ft, path, facts)
@@ -1601,6 +1892,7 @@ fn sw_scan(k: Str, hn: Str, ft: Dyn, obs: Dyn) -> i64 {
     let fd = get(ft, k)
     let env = dict()
     let u = sw_seed(get(fd, 0), 0, env)
+    let ub = sw_bools(get(fd, 0), get(fd, 4), 0, env)
     let ug = if is_lemma(ft, k) { insert(insert(env, "@gh", "@gh"), "@unfl", "@unfl") } else { env }   // a lemma body is ghost (ADR-0161)
     let lvs = list()
     let wk = insert(ft, "@vwk", "${k}|${hn}")
@@ -1688,7 +1980,7 @@ fn li_obvcs(obs: Dyn, i: i64, inv: AE, s: Dyn, acc: Dyn) -> Dyn {
 pub fn loopinv_vcs(k: Str, ftable: Dyn) -> Dyn {
     let m0 = insert(ftable, "@vmode", 1)
     let inv = get(ftable, concat("@loopinv:", k))
-    let s = get(ftable, concat("@loopst:", k))
+    let s = get(get(ftable, k), 0)
     let eobs = list()
     let u1 = sw_scan_all(keys(ftable), 0, k, ftable, eobs)
     let pobs = list()
@@ -1700,9 +1992,12 @@ pub fn loopinv_vcs(k: Str, ftable: Dyn) -> Dyn {
 fn loopinv_reason_go(k: Str, ftable: Dyn) -> Str {
     if has(ftable, concat("@loopinv:", k)) {
         let inv = get(ftable, concat("@loopinv:", k))
-        let s = get(ftable, concat("@loopst:", k))
+        // the invariant's vocabulary: every helper param — the loop's state (the `var`s it
+        // updates) and the enclosing names it reads but never assigns (parameters, `let`s), which
+        // the hoist passes through unchanged; establishment and preservation substitute each.
+        let s = get(get(ftable, k), 0)
         let bad = sw_inv_bad(inv, s)
-        if len(bad) > 0 { "loop invariant names `${bad}`, which is not in the loop's state set — an invariant speaks over the `var`s the loop body updates" }
+        if len(bad) > 0 { "loop invariant names `${bad}`, which is not in scope at the loop — an invariant speaks over the loop's `var`s and the names in scope that the loop does not assign" }
         else {
             let eobs = list()
             let u1 = sw_scan_all(keys(ftable), 0, k, ftable, eobs)
@@ -1722,15 +2017,41 @@ fn loopinv_reason_go(k: Str, ftable: Dyn) -> Str {
 // USED). [] = no return refinement to discharge.
 fn sw_leaf_vcs(lvs: Dyn, i: i64, ret: AE, acc: Dyn, lm: Bool, ft: Dyn, k: Str) -> Dyn {
     if i < len(lvs) {
-        let lf = get(lvs, i)
+        // a CONJUNCTIVE postcondition is one obligation per conjunct (each its own VC and
+        // certificate): proving every conjunct proves the conjunction, and a conjunct's
+        // counterexample breaks it — but each conjunct's VC spends the solver's case budget alone
+        // (a three-clause conjunction with `/`/`%` was UNDECIDED while every pair proved).
+        let cj = list()
+        let u0 = sw_conj(ret, cj)
+        sw_leaf_vcs(lvs, i + 1, ret, sw_leaf_cj(cj, 0, get(lvs, i), i, acc, lm, ft, k), lm, ft, k)
+    } else { acc }
+}
+fn sw_leaf_cj(cj: Dyn, j: i64, lf: Dyn, i: i64, acc: Dyn, lm: Bool, ft: Dyn, k: Str) -> Dyn {
+    if j < len(cj) {
+        let q = get(cj, j)
         // contract mode (lm): `len(result)` in the post is "$len$result", plugged len-aware.
-        let g = if lm { ln_sub(ln_rw(ap_markp(ret, ft)), "result", get(lf, 1), "$len$$res$${int_to_str(i)}") } else { subst_ae(ret, "result", get(lf, 1)) }
+        let g = if lm { ln_sub(ln_rw(ap_markp(q, ft)), "result", get(lf, 1), "$len$$res$${int_to_str(i)}") } else { subst_ae(q, "result", get(lf, 1)) }
         // a spec-fn mention in the postcondition (ADR-0161 round 2): its contract as a ghost
-        // request, and inside a LEMMA's statement one unfolding.
-        let rq = list()
-        let u = if lm { ap_reqs(g, ft, rq, "L${int_to_str(i)}_", true, len(k) > 0 && is_lemma(ft, k)) } else { 0 }
+        // request, and inside a LEMMA's statement one unfolding. An application the leaf's own
+        // path already requests (a run-time call returned it: the run-time label, partial
+        // correctness) is not requested again as a ghost mention — that second request leaned on
+        // "@t:f" and made a self-recursive `pure fn` read "modulo … as used in ghost code".
+        let rq0 = list()
+        let u = if lm { ap_reqs(g, ft, rq0, if len(cj) == 1 { "L${int_to_str(i)}_" } else { "L${int_to_str(i)}c${int_to_str(j)}_" }, true, len(k) > 0 && is_lemma(ft, k)) } else { 0 }
+        let have = rq_apps(get(lf, 0), 0, dict())
+        let rq = rq_keep(rq0, 0, have, list())
         let vc = push(push(push(push(list(), vpreds(rq, 0, vpreds(get(lf, 0), 0, list()))), vpred(g)), "universal"), "L1")
-        sw_leaf_vcs(lvs, i + 1, ret, push(acc, vc), lm, ft, k)
+        sw_leaf_cj(cj, j + 1, lf, i, push(acc, vc), lm, ft, k)
+    } else { acc }
+}
+// the applications a path already holds a run-time "inst" request for (rendered: a key).
+fn rq_app(p: AE) -> Str { match p { AAnd(a, b) => match a { ACall(f, xs, sp) => if streq(f, "@rq:inst") > 0 && len(xs) == 1 && !rq_ghost(p) { ae_show(get(xs, 0)) } else { "" }, _ => "" }, _ => "" } }
+fn rq_apps(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { let k = rq_app(get(ps, i))  rq_apps(ps, i + 1, if len(k) > 0 { insert(acc, k, 1) } else { acc }) } else { acc } }
+fn rq_keep(rq: Dyn, i: i64, have: Dyn, acc: Dyn) -> Dyn {
+    if i < len(rq) {
+        let p = get(rq, i)
+        let dup = match p { AAnd(a, b) => match a { ACall(f, xs, sp) => streq(f, "@rq:inst") > 0 && len(xs) == 1 && has(have, ae_show(get(xs, 0))), _ => false }, _ => false }
+        rq_keep(rq, i + 1, have, if dup { acc } else { push(acc, p) })
     } else { acc }
 }
 // the verify-tier entry: runs the walk in CONTRACT mode ("@vmode", reset on the way out so a
@@ -1744,6 +2065,7 @@ pub fn vcgen_fn_vcs_k(fd: Dyn, ft: Dyn, k: Str) -> Dyn {
         let m0 = insert(ft, "@vmode", 1)
         let env = dict()
         let u = sw_seed(get(fd, 0), 0, env)
+        let ub = sw_bools(get(fd, 0), get(fd, 4), 0, env)
         let ug = if len(k) > 0 && is_lemma(ft, k) { insert(insert(env, "@gh", "@gh"), "@unfl", "@unfl") } else { env }
         let obs = list()
         let lvs = list()
@@ -1782,11 +2104,14 @@ fn cs_pref_vars(p: AE) -> Dyn {
 }
 // a pref the site obligation can say: in-fragment (after len(x) lowers to "$len$x") and over
 // the callee's params (or their lengths) only — ct_sayable, shared with the contract walk.
-fn cs_sayable(p: AE, names: Dyn) -> Bool { ct_sayable(ln_rw(p), names, "") }
-fn cs_sayable_list(prefs: Dyn, names: Dyn, i: i64, acc: Dyn) -> Dyn {
+// A pref's calls to spec-eligible pure fns are TERMS here exactly as in a postcondition or a lemma
+// (ap_markp; they used to put the call-site obligation outside the fragment): each mention rides
+// with a ghost contract request (cs_site_vcs), its definition attached by fx_ents.
+fn cs_sayable(p: AE, names: Dyn, ft: Dyn) -> Bool { ct_sayable(ln_rw(ap_markp(p, ft)), names, "") }
+fn cs_sayable_list(prefs: Dyn, names: Dyn, i: i64, acc: Dyn, ft: Dyn) -> Dyn {
     if i < len(prefs) {
         let p = get(prefs, i)
-        cs_sayable_list(prefs, names, i + 1, if cs_sayable(p, names) { push(acc, p) } else { acc })
+        cs_sayable_list(prefs, names, i + 1, if cs_sayable(p, names, ft) { push(acc, p) } else { acc }, ft)
     } else { acc }
 }
 // the param the diagnostic names: the FIRST param (declaration order) the pref speaks over.
@@ -1804,10 +2129,19 @@ fn cs_fresh_nm(i: i64) -> Str { "$a$${int_to_str(i)}" }
 fn cs_vc1(hyps: Dyn, goals: Dyn, j: i64, acc: Dyn) -> Dyn {
     if j < len(goals) { cs_vc1(hyps, goals, j + 1, push(acc, push(push(push(push(list(), hyps), vpred(get(goals, j))), "universal"), "L1"))) } else { acc }
 }
-fn cs_site_vcs(p: AE, names: Dyn, ob: Dyn) -> Dyn {
+fn cs_site_vcs(p: AE, names: Dyn, ob: Dyn, ft: Dyn) -> Dyn {
     let goals = list()
-    let u = sw_conj(ct_inst(ln_rw(p), names, get(ob, 1), "$len$$n$"), goals)
-    cs_vc1(vpreds(get(ob, 0), 0, list()), goals, 0, list())
+    let u = sw_conj(ct_inst(ln_rw(ap_markp(p, ft)), names, get(ob, 1), "$len$$n$"), goals)
+    cs_vcr(vpreds(get(ob, 0), 0, list()), goals, 0, list(), ft)
+}
+// cs_vc1 plus the ghost requests of each goal's spec-fn mentions (none for a goal without one, so
+// every pre-existing call-site VC is unchanged).
+fn cs_vcr(hyps: Dyn, goals: Dyn, j: i64, acc: Dyn, ft: Dyn) -> Dyn {
+    if j < len(goals) {
+        let rq = list()
+        let u = ap_reqs(get(goals, j), ft, rq, "C${int_to_str(j)}_", true, false)
+        cs_vcr(hyps, goals, j + 1, push(acc, push(push(push(push(list(), vpreds(rq, 0, vpath_copy(hyps, 0, list()))), vpred(get(goals, j))), "universal"), "L1")), ft)
+    } else { acc }
 }
 // one obligation ENTRY per (site × sayable pref):
 //   [callee, param, pref-rendered, site-sp, vcs, anchors, nonfrag, caller]
@@ -1821,7 +2155,7 @@ fn cs_entry(hn: Str, p: AE, names: Dyn, ob: Dyn, vcs: Dyn, anch: Dyn, nf: i64, c
 fn cs_prefs_at(ob: Dyn, ps: Dyn, j: i64, hn: Str, names: Dyn, ctx: Dyn, out: Dyn) -> i64 {
     if j < len(ps) {
         let p = get(ps, j)
-        let u = push(out, cs_entry(hn, p, names, ob, cs_site_vcs(p, names, ob), get(ctx, 0), 0, get(ctx, 1)))
+        let u = push(out, cs_entry(hn, p, names, ob, cs_site_vcs(p, names, ob, get(ctx, 2)), get(ctx, 0), 0, get(ctx, 1)))
         cs_prefs_at(ob, ps, j + 1, hn, names, ctx, out)
     } else { 0 }
 }
@@ -1841,8 +2175,8 @@ fn cs_obs_go(obs: Dyn, i: i64, hn: Str, names: Dyn, ps: Dyn, nfs: Dyn, ctx: Dyn,
     } else { 0 }
 }
 // the prefs OUTSIDE the linear fragment (`len(xs) > 0`, `x % 2 == 0`): no VC, but an entry.
-fn cs_nonfrag_list(prefs: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(prefs) { cs_nonfrag_list(prefs, i + 1, if ae_pred_okv(ln_rw(get(prefs, i))) { acc } else { push(acc, get(prefs, i)) }) } else { acc }
+fn cs_nonfrag_list(prefs: Dyn, i: i64, acc: Dyn, ft: Dyn) -> Dyn {
+    if i < len(prefs) { cs_nonfrag_list(prefs, i + 1, if ae_pred_okv(ln_rw(ap_markp(get(prefs, i), ft))) { acc } else { push(acc, get(prefs, i)) }, ft) } else { acc }
 }
 // the names a refinement VC may take as fully CONTRACTED (artex-msvc.51): a param whose every
 // `where` is in the fragment (a dropped non-fragment pref would have constrained it — a
@@ -1870,7 +2204,7 @@ pub fn vc_anchors(fd: Dyn, need_ref: i64) -> Dyn {
     let okm = dict()
     let badm = dict()
     let u1 = an_mark(cs_sayable_all(get(fd, 2), 0, list()), 0, okm)
-    let u2 = an_mark(ln_rws(cs_nonfrag_list(get(fd, 2), 0, list()), 0, list()), 0, badm)
+    let u2 = an_mark(ln_rws(cs_nonfrag_list(get(fd, 2), 0, list(), dict()), 0, list()), 0, badm)
     an_go(get(fd, 0), get(fd, 4), 0, okm, badm, need_ref, dict())
 }
 fn cs_sayable_all(prefs: Dyn, i: i64, acc: Dyn) -> Dyn {
@@ -1882,7 +2216,7 @@ fn cs_caller(k: Str, hn: Str, ft: Dyn, ps: Dyn, nfs: Dyn, out: Dyn) -> i64 {
     let obs = list()
     let u = sw_scan(k, hn, ft, obs)
     if len(obs) == 0 { 0 }
-    else { cs_obs_go(obs, 0, hn, get(get(ft, hn), 0), ps, nfs, push(push(list(), vc_anchors(get(ft, k), 1)), k), out) }
+    else { cs_obs_go(obs, 0, hn, get(get(ft, hn), 0), ps, nfs, push(push(push(list(), vc_anchors(get(ft, k), 1)), k), ft), out) }
 }
 fn cs_callers(ks: Dyn, i: i64, hn: Str, ft: Dyn, ps: Dyn, nfs: Dyn, out: Dyn) -> i64 {
     if i < len(ks) {
@@ -1896,8 +2230,8 @@ fn cs_callers(ks: Dyn, i: i64, hn: Str, ft: Dyn, ps: Dyn, nfs: Dyn, out: Dyn) ->
 // callee's own wheres are hyps there via sw_path0, so a well-founded recursive call discharges).
 fn cs_one(hn: Str, ft: Dyn, out: Dyn) -> i64 {
     let fd = get(ft, hn)
-    let ps = cs_sayable_list(get(fd, 2), get(fd, 0), 0, list())
-    let nfs = cs_nonfrag_list(get(fd, 2), 0, list())
+    let ps = cs_sayable_list(get(fd, 2), get(fd, 0), 0, list(), ft)
+    let nfs = cs_nonfrag_list(get(fd, 2), 0, list(), ft)
     if len(ps) == 0 && len(nfs) == 0 { 0 } else {
         let u1 = cs_callers(keys(ft), 0, hn, ft, ps, nfs, out)
         cs_caller(hn, hn, ft, ps, nfs, out)
@@ -1936,6 +2270,7 @@ fn ao_one(k: Str, ft: Dyn, out: Dyn) -> i64 {
     let g1 = insert(ft, "@vghon", 1)
     let env = dict()
     let u = sw_seed(get(fd, 0), 0, env)
+    let ub = sw_bools(get(fd, 0), get(fd, 4), 0, env)
     let ug = if is_lemma(ft, k) { insert(insert(env, "@gh", "@gh"), "@unfl", "@unfl") } else { env }
     let wk = insert(ft, "@vwk", "${k}|")
     let u2 = sw_go(get(fd, 1), env, sw_path0mk(fd, ft, k), "", list(), list(), ft, list())
@@ -3220,3 +3555,201 @@ fn check_fns(ft: Dyn, names: Dyn, i: i64, out: Dyn) -> Dyn {
 }
 fn check_all(ft: Dyn) -> Dyn { check_fns(ft, keys(ft), 0, list()) }
 fn check_src(src: Str) -> Dyn { check_all(parse_unit(src)) }
+
+// ─── REPLAY OF A REFUTATION (ADR-0164 Implemented: the replay check) ─────────────────────────────
+// A REFUTED postcondition claims an input on which the function returns normally with the
+// postcondition false. The engines and the certificate checker can only confirm that the
+// OBLIGATION has a counterexample; if the walk that built the obligation lost path information
+// (a dropped `&&` condition, a panicking branch read as a value), the counterexample is not an
+// execution. So the report RUNS the function on it: a small evaluator over the integer fragment
+// (arithmetic with Artex's truncating `/` and `%`, comparisons, `&&`/`||`, if/match on integers,
+// `let`, calls to other fns in the unit, the loop helpers' carrier lists, panic/exit/assert and
+// Failure ops as deaths), capped at 200000 steps and call depth 400. Values: ["i", n] | ["l", xs]
+// | ["die"] (the run does not return normally) | ["?"] (outside the evaluator, over a cap, or a
+// magnitude past 2^60 — no conclusion). rp_check answers "" (confirmed, or no conclusion) or the
+// reason the refutation is NOT real: the function returns a value satisfying its postcondition,
+// or does not return at all. The report turns that into an INTERNAL ERROR (never REFUTED).
+// Only fns whose every parameter is `i64` are replayed (a Bool or collection parameter has no
+// faithful integer witness); a ghost `assert`/`unfold` statement is skipped, a lemma call is 0.
+fn rv(t: Str, x: Dyn) -> Dyn { push(push(list(), t), x) }
+fn rv_i(n: i64) -> Dyn { rv("i", n) }
+fn rv_die() -> Dyn { push(list(), "die") }
+fn rv_unk() -> Dyn { push(list(), "?") }
+fn rv_isi(v: Dyn) -> Bool { get(v, 0) == "i" }
+fn rv_stop(v: Dyn) -> Bool { get(v, 0) == "die" || get(v, 0) == "?" }
+fn rp_big(n: i64) -> Bool { n > 1152921504606846976 || n < 0 - 1152921504606846976 }
+fn rp_abs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+fn rp_tick(fu: Dyn) -> Bool { let u = insert(fu, "n", get(fu, "n") + 1)  get(fu, "n") <= 200000 }
+fn rp_chk(n: i64) -> Dyn { if rp_big(n) { rv_unk() } else { rv_i(n) } }
+fn rp_arith(g: Str, a: AE, b: AE, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
+    let x = rp_eval(a, env, ft, fu)
+    if !rv_isi(x) { if get(x, 0) == "l" { rv_unk() } else { x } }
+    else {
+        let y = rp_eval(b, env, ft, fu)
+        if !rv_isi(y) { if get(y, 0) == "l" { rv_unk() } else { y } }
+        else {
+            let p = get(x, 1)
+            let q = get(y, 1)
+            if g == "add" { rp_chk(p + q) }
+            else if g == "sub" { rp_chk(p - q) }
+            else if g == "mul" { if p != 0 && rp_abs(q) > 1152921504606846976 / rp_abs(p) { rv_unk() } else { rp_chk(p * q) } }
+            else if q == 0 { rv_die() }
+            else if g == "div" { rv_i(p / q) }
+            else { rv_i(p % q) }
+        }
+    }
+}
+fn rp_cmp(g: Str, a: AE, b: AE, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
+    let x = rp_eval(a, env, ft, fu)
+    if !rv_isi(x) { if get(x, 0) == "l" { rv_unk() } else { x } }
+    else {
+        let y = rp_eval(b, env, ft, fu)
+        if !rv_isi(y) { if get(y, 0) == "l" { rv_unk() } else { y } }
+        else {
+            let p = get(x, 1)
+            let q = get(y, 1)
+            let r = if g == "<" { p < q } else if g == "<=" { p <= q } else if g == ">" { p > q } else if g == ">=" { p >= q } else if g == "==" { p == q } else { p != q }
+            rv_i(if r { 1 } else { 0 })
+        }
+    }
+}
+fn rp_args(xs: Dyn, i: i64, env: Dyn, ft: Dyn, fu: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) {
+        let v = rp_eval(get(xs, i), env, ft, fu)
+        if rv_stop(v) { push(push(list(), 0), v) } else { rp_args(xs, i + 1, env, ft, fu, push(acc, v)) }
+    } else { push(push(list(), 1), acc) }
+}
+fn rp_bind(ns: Dyn, vs: Dyn, i: i64, env: Dyn) -> Dyn { if i < len(ns) { rp_bind(ns, vs, i + 1, insert(env, get(ns, i), get(vs, i))) } else { env } }
+fn rp_copy(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { rp_copy(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn rp_builtin(f: Str, vs: Dyn) -> Dyn {
+    if streq(f, "assert") > 0 && len(vs) == 2 && rv_isi(get(vs, 0)) { if get(get(vs, 0), 1) == 0 { rv_die() } else { rv_i(0) } }
+    else if streq(f, "push") > 0 && len(vs) == 2 && get(get(vs, 0), 0) == "l" { rv("l", push(rp_copy(get(get(vs, 0), 1), 0, list()), get(vs, 1))) }
+    else if streq(f, "get") > 0 && len(vs) == 2 && get(get(vs, 0), 0) == "l" && rv_isi(get(vs, 1)) {
+        let k = get(get(vs, 1), 1)
+        if k >= 0 && k < len(get(get(vs, 0), 1)) { get(get(get(vs, 0), 1), k) } else { rv_die() }
+    }
+    else if streq(f, "len") > 0 && len(vs) == 1 && get(get(vs, 0), 0) == "l" { rv_i(len(get(get(vs, 0), 1))) }
+    else { rv_unk() }
+}
+fn rp_call(f: Str, args: Dyn, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
+    if has(env, f) { rv_unk() }
+    else if !has(ft, f) {
+        if streq(f, "panic") > 0 || streq(f, "exit") > 0 { rv_die() }
+        else if has(ft, concat("@mz:", f)) { rv_die() }
+        else if streq(f, "list") > 0 && len(args) == 0 { rv("l", list()) }
+        else {
+            let r = rp_args(args, 0, env, ft, fu, list())
+            if get(r, 0) == 0 { get(r, 1) } else { rp_builtin(f, get(r, 1)) }
+        }
+    }
+    else if is_lemma(ft, f) { rv_i(0) }
+    else {
+        let fd = get(ft, f)
+        if len(get(fd, 0)) != len(args) || get(fu, "d") >= 400 { rv_unk() }
+        else {
+            let r = rp_args(args, 0, env, ft, fu, list())
+            if get(r, 0) == 0 { get(r, 1) }
+            else {
+                let u = insert(fu, "d", get(fu, "d") + 1)
+                let v = rp_eval(get(fd, 1), rp_bind(get(fd, 0), get(r, 1), 0, dict()), ft, fu)
+                let w = insert(fu, "d", get(fu, "d") - 1)
+                v
+            }
+        }
+    }
+}
+fn rp_arms(arms: Dyn, i: i64, sv: i64, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
+    if i >= len(arms) { rv_unk() }
+    else {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let m = match p { PWild => 1, PVar(x) => 1, PInt(k) => if k == sv { 1 } else { 0 }, PBool(k) => if k == sv { 1 } else { 0 }, _ => 0 - 1 }
+                let env2 = match p { PVar(x) => insert(dict_copy(env), x, rv_i(sv)), _ => env }
+                if m < 0 { rv_unk() }
+                else if m == 0 { rp_arms(arms, i + 1, sv, env, ft, fu) }
+                else if len(g) == 0 { rp_eval(b, env2, ft, fu) }
+                else {
+                    let gv = rp_eval(get(g, 0), env2, ft, fu)
+                    if !rv_isi(gv) { gv } else if get(gv, 1) != 0 { rp_eval(b, env2, ft, fu) } else { rp_arms(arms, i + 1, sv, env, ft, fu) }
+                }
+            }
+        }
+    }
+}
+fn rp_bool(v: Dyn) -> Dyn { if !rv_isi(v) { if get(v, 0) == "l" { rv_unk() } else { v } } else { rv_i(if get(v, 1) != 0 { 1 } else { 0 }) } }
+pub fn rp_eval(e: AE, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
+    if !rp_tick(fu) { rv_unk() }
+    else {
+        match e {
+            ANum(n, sp) => rv_i(n),
+            AVar(x, sp) => if has(env, x) { get(env, x) } else { rv_unk() },
+            AAdd(a, b) => rp_arith("add", a, b, env, ft, fu),
+            ASub(a, b) => rp_arith("sub", a, b, env, ft, fu),
+            AMul(a, b) => rp_arith("mul", a, b, env, ft, fu),
+            ADiv(a, b) => rp_arith("div", a, b, env, ft, fu),
+            AMod(a, b) => rp_arith("mod", a, b, env, ft, fu),
+            ALt(a, b) => rp_cmp("<", a, b, env, ft, fu),
+            ALe(a, b) => rp_cmp("<=", a, b, env, ft, fu),
+            AGt(a, b) => rp_cmp(">", a, b, env, ft, fu),
+            AGe(a, b) => rp_cmp(">=", a, b, env, ft, fu),
+            AEq(a, b) => rp_cmp("==", a, b, env, ft, fu),
+            ANe(a, b) => rp_cmp("!=", a, b, env, ft, fu),
+            AAnd(a, b) => { let x = rp_bool(rp_eval(a, env, ft, fu))  if !rv_isi(x) { x } else if get(x, 1) == 0 { x } else { rp_bool(rp_eval(b, env, ft, fu)) } },
+            AOr(a, b) => { let x = rp_bool(rp_eval(a, env, ft, fu))  if !rv_isi(x) { x } else if get(x, 1) != 0 { x } else { rp_bool(rp_eval(b, env, ft, fu)) } },
+            AIf(c, t, el) => { let x = rp_bool(rp_eval(c, env, ft, fu))  if !rv_isi(x) { x } else if get(x, 1) != 0 { rp_eval(t, env, ft, fu) } else { rp_eval(el, env, ft, fu) } },
+            ALet(x, v, b) => if substr(x, 0, 4) == "$ga$" { rp_eval(b, env, ft, fu) } else {
+                let y = rp_eval(v, env, ft, fu)
+                if rv_stop(y) { y } else { rp_eval(b, insert(dict_copy(env), x, y), ft, fu) }
+            },
+            AMatch(s, arms) => { let x = rp_eval(s, env, ft, fu)  if !rv_isi(x) { if get(x, 0) == "l" { rv_unk() } else { x } } else { rp_arms(arms, 0, get(x, 1), env, ft, fu) } },
+            ACall(f, args, sp) => rp_call(f, args, env, ft, fu),
+            APerform(cx, o, ar) => if has(ft, concat("@mz:", o)) { rv_die() } else { rv_unk() },
+            _ => rv_unk(),
+        }
+    }
+}
+fn rp_alli64(ts: Dyn, i: i64) -> Bool { if i < len(ts) { if get(ts, i) == "i64" { rp_alli64(ts, i + 1) } else { false } } else { true } }
+fn rp_wit(w: Dyn, x: Str, i: i64) -> i64 { if i < len(w) { if streq(get(get(w, i), 0), x) > 0 { get(get(w, i), 1) } else { rp_wit(w, x, i + 1) } } else { 0 } }
+fn rp_inputs(ns: Dyn, w: Dyn, i: i64, env: Dyn, txt: Str) -> Dyn {
+    if i < len(ns) {
+        let x = get(ns, i)
+        let n = rp_wit(w, x, 0)
+        rp_inputs(ns, w, i + 1, insert(env, x, rv_i(n)), if i == 0 { "${x} = ${int_to_str(n)}" } else { "${txt}, ${x} = ${int_to_str(n)}" })
+    } else { push(push(list(), env), txt) }
+}
+// the first VC of the obligation the native solver refutes, with its witness ([] if none).
+fn rp_first(vcs: Dyn, i: i64) -> Dyn {
+    if i < len(vcs) {
+        let vc = get(vcs, i)
+        if len(vc) == 4 && discharge_native(vc) == 0 { let w = lia_witness(vc)  if len(w) == 2 { get(w, 1) } else { rp_first(vcs, i + 1) } } else { rp_first(vcs, i + 1) }
+    } else { list() }
+}
+// "" when the refutation of `k`'s postcondition replays (or cannot be judged); else the reason
+// it is not a real counterexample (the report's INTERNAL ERROR text).
+pub fn rp_check(ft: Dyn, k: Str, vcs: Dyn) -> Str { let r = rp_run(ft, k, vcs)  if get(r, 0) == 2 { get(r, 1) } else { "" } }
+// [code, text]: 0 = replayed (the run breaks the postcondition; text = "inputs → result"),
+// 1 = no conclusion (text says why), 2 = does not replay (text = the INTERNAL ERROR reason).
+pub fn rp_run(ft: Dyn, k: Str, vcs: Dyn) -> Dyn {
+    let fd = get(ft, k)
+    if len(get(fd, 3)) == 0 || !rp_alli64(get(fd, 4), 0) || len(get(fd, 4)) != len(get(fd, 0)) { rp2(1, "not replayed (a parameter is not `i64`)") }
+    else {
+        let w = rp_first(vcs, 0)
+        if len(w) == 0 { rp2(1, "not replayed (no native witness)") }
+        else {
+            let inp = rp_inputs(get(fd, 0), w, 0, dict(), "")
+            let fu = insert(insert(dict(), "n", 0), "d", 0)
+            let r = rp_eval(get(fd, 1), dict_copy(get(inp, 0)), ft, fu)
+            let at = if len(get(inp, 1)) == 0 { "with no arguments" } else { "on the counterexample ${get(inp, 1)}" }
+            if get(r, 0) == "die" { rp2(2, "the refutation does not replay: running `${k}` ${at} does not return normally (it panics, aborts or traps), so it cannot break the postcondition") }
+            else if rv_isi(r) {
+                let fu2 = insert(insert(dict(), "n", 0), "d", 0)
+                let pv = rp_eval(get(get(fd, 3), 0), insert(dict_copy(get(inp, 0)), "result", r), ft, fu2)
+                if rv_isi(pv) && get(pv, 1) != 0 { rp2(2, "the refutation does not replay: running `${k}` ${at} returns ${int_to_str(get(r, 1))}, which satisfies the postcondition") }
+                else if rv_isi(pv) { rp2(0, "${get(inp, 1)} -> ${int_to_str(get(r, 1))}") }
+                else { rp2(1, "not replayed (the postcondition is outside the evaluator): ${get(inp, 1)} -> ${int_to_str(get(r, 1))}") }
+            }
+            else { rp2(1, "not replayed (the body is outside the evaluator or over its caps): ${get(inp, 1)}") }
+        }
+    }
+}
+fn rp2(c: i64, t: Str) -> Dyn { push(push(list(), c), t) }
