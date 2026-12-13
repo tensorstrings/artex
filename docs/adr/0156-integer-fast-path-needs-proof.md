@@ -5,7 +5,7 @@
 
 # ADR-0156: The integer fast path needs proof — unknown operands are guarded, not trusted
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, 2026-12-12) — implemented
 - Date: 2026-12-12
 - Beads: artex-hyyi (resolved); artex-hsa6.3 (partly: loop-header compares); one rung of the
   artex-bxnr census
@@ -61,3 +61,9 @@ The compiler compiling itself (251 guard sites): 6.01–6.04 s before, 6.00–6.
   construction, and dies named and positioned on both tiers (its residuals are listed there).
 - Mixed string/integer ordering (`"a" < 1`) still differs across tiers.
 - Loop-helper parameters remain untyped (artex-i40t); they are now guarded, not typed.
+
+## Owner direction (2026-12-12)
+
+Accepted. The raw-word special case is a patch over `Dyn` naming two things; the real fix is a
+separate raw-word type for the runtime and FFI floor, tracked as its own item and not blocking
+this ADR.

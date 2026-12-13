@@ -5,7 +5,7 @@
 
 # ADR-0159: The Cast at the Dyn-to-typed Boundary — checked where it crosses, both tiers
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, 2026-12-12) — implemented
 - Date: 2026-12-12
 - Beads: closes the ADR-0156 open item "declared types are trusted at the boundary" (artex-ysw5's
   non-f32 face); one rung of the artex-bxnr census
@@ -104,3 +104,11 @@ clone-count measurement applies here too.
   first step toward ADR-0007's Schema-as-Cast.
 - Raw handles declared `i64` elsewhere in lib/std (net/proc `libc`, fds) pass today because they stay
   in typed slots; one stored in a container and read back would die at the next typed boundary.
+
+## Owner direction (2026-12-12)
+
+Accepted. Next: a callee-entry check for functions used as values and for typed lambda
+parameters; the return check for aborting handler clauses; explicit `x as T` routed through the
+same check. Container elements are to be checked **when read out of a typed container**
+(constant cost per read), not by walking at the boundary and not by wrappers. `CastFail` as a
+catchable effect waits on the row question it shares with ADR-0154 rung B.

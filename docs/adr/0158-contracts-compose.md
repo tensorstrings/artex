@@ -5,7 +5,7 @@
 
 # ADR-0158: Contracts compose — a proved postcondition is an assumption at its call sites
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, 2026-12-12) — implemented
 - Date: 2026-12-12
 - Refines: ADR-0155 (verdicts; closes its open "Composition" item), ADR-0125 (the obligation
   on the binder), ADR-0091/0094/0096 (native verify)
@@ -69,3 +69,9 @@ needs two things the language lacks: a declared pure/ghost marker for functions,
 soundness stops resting on heuristics about what a call may do, and an immutability or
 ownership fact for collections, so length reasoning can keep upper bounds. This is a
 design for the owner to rule on, not something this ADR decides.
+
+## Owner direction (2026-12-12)
+
+Accepted. Termination (`decreases`), loop invariants on the contract walk, and literal list
+lengths ride with proof authoring (ADR-0161). Contracts on function types wait. The Z3 path
+needs Z3 installed to be tested.

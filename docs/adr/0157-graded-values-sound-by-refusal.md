@@ -5,7 +5,7 @@
 
 # ADR-0157: Graded values are sound by refusal until they can be tracked
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, 2026-12-12) — implemented
 - Date: 2026-12-12
 - Refines: ADR-0126/0127 (multiplicity), ADR-0069 (multiplicity does not cross a Cast)
 
@@ -72,3 +72,10 @@ put the grade in the signature and make the caller's `let` a graded binder. Line
 make a struct graded if any field is, with a match on it an exact-once move into graded
 pattern binders and no projection while it is live. Handler-clause binders take the
 operation parameter's declared grade.
+
+## Owner direction (2026-12-12)
+
+Accepted. The holes close as follows: returned graded values by grades in return types (the
+linear returns and fields work); operations reached through closures by effect rows on function
+types (alongside that work); replay under non-tail handlers only by native capture (ADR-0087),
+which is deferred. No stopgap refusal for the replay hole was ordered.
