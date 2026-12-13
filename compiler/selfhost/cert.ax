@@ -1,0 +1,517 @@
+// selfhost/cert.ax — the CERTIFICATE CHECKER for the native solver's verdicts (ADR-0164 step 1).
+//
+// lia.ax SEARCHES (Fourier–Motzkin, case splits, `/` `%` and product lowering, counterexample
+// search) and, for every PROVED or REFUTED it reports to `ax verify`, emits a certificate
+// (lia_cert / lia_witness). This file RE-CHECKS that certificate against the obligation with
+// arithmetic only: no search, no call into lia.ax, every integer bounded by 2^60 and every sum and
+// product checked (an overflow REJECTS the certificate — it never traps). It is the trusted part,
+// so it is kept short and plain. The format is documented in ADR-0164 (Implemented, step 1).
+//
+// The obligation is the verify.ax VC  [hyps, goal, "universal", "L1"]: VTerm ["int",n] | ["var",x] |
+// ["add"|"sub"|"mul"|"div"|"mod", t, t]; VPred ["cmp", op, t, t] | ["and"|"or", p, p].
+// `/` and `%` are Artex's: TRUNCATING (-7/3 = -2, -7%3 = -1, 7/-3 = -2, 7%-3 = 1).
+//
+// A PROVED certificate  ["proved", defs, items, main]  claims: no integer assignment satisfies
+// the hypotheses and the negated goal. Its pieces:
+//   defs   fresh names for non-linear terms, each a FUNCTION of earlier names:
+//            ["div", q, L, k]    q = L tdiv k   (k in 1..2^31, L a linear form)
+//            ["mul", m, A, B]    m = A * B      (A, B linear forms)
+//          A linear form is [[[var, coeff], ..], konst]. A def may carry a 5th element (the source
+//          term, for display and the Lean export) which the checker ignores.
+//   items  facts, each with its justification; item j may only cite items < j:
+//            ["hyp", i]         hypothesis i, lowered through defs. Its atoms that bound a length
+//                               from above (or mention a name defined from a length) are DROPPED:
+//                               a length can grow after the hypothesis was taken (lia.ax len_up).
+//            ["ngoal"]          the negated goal, lowered through defs.
+//            ["div", d]         the truncating-division side condition of def d.
+//            ["len", v]         v >= 0 for a "$len$" name (a length is never negative).
+//            ["sq0", d]         m >= 0 for a square def m = A * A.
+//            ["sq", d, c]       (A - c)(A - c - 1) >= 0, true of every integer A.
+//            ["mc", d, s1, c1, s2, c2, i1, i2]
+//                               (s1*A + c1)(s2*B + c2) >= 0, given lemma items i1: s1*A + c1 >= 0
+//                               and i2: s2*B + c2 >= 0 (s1, s2 = +-1) — the McCormick/sign facts.
+//            ["split", d, w, lo, hi, i1, i2]
+//                               X ranges over lo..hi (lemma items i1: X >= lo, i2: X <= hi), so
+//                               OR_v (X == v AND m == v*Y)   (X = A if w = 1 else B; Y the other)
+//            ["lemma", atom, proof]
+//                               `atom` (a linear form L meaning L <= 0) holds: `proof` refutes the
+//                               selected items together with NOT atom (-L + 1 <= 0).
+//   main   a proof refuting the selected items (the negated goal is one of them).
+// A proof  ["cases", sel, leaves]: the conjunction of the selected items, put in disjunctive
+// normal form, is a list of CASES (each a list of atoms L <= 0); every case must contain the
+// premises of some leaf. A leaf  ["leaf", premises, steps]  is a cutting-plane derivation:
+// D starts as the premises; each step appends
+//            ["comb", [[j, lam], ..]]   SUM lam * D[j]   (lam >= 0)
+//            ["cut", j, g]              D[j] with every coefficient divisible by g > 1, divided by g,
+//                                       its constant rounded up (sound over the integers)
+// and the LAST entry of D must be a constant contradiction  k <= 0  with k > 0.
+// Atoms are normalized as lia.ax lowers them: `l < r` is `l - r + 1 <= 0` (integers), and every
+// atom from a comparison is divided by the gcd of its coefficients, constant rounded up.
+//
+// A REFUTED certificate  ["refuted", [[var, value], ..]]  is a counterexample: every hypothesis
+// evaluates true and the goal false, with Artex's arithmetic. A VC that mentions a length is never
+// refuted (lengths are mutable).
+//
+// Entry: cert_check(vc, cert) -> "" when accepted, else the reason it was rejected.
+// TRUST: the VC itself (verify.ax's VC generation), that "$len$" names denote lengths, and the
+// Artex runtime's own integer operations used here.
+
+use ast::{streq}
+
+// ─── checked integers: |n| <= 2^60, so a sum of two stays inside the i64 fixnum range (+-2^62) ─────────────────────────
+fn bad(st: Dyn, why: Str) -> i64 { let u = if has(st, "bad") { st } else { insert(st, "bad", why) }  0 }
+fn rng(st: Dyn, n: i64) -> i64 { if n > 1152921504606846976 || n < 0 - 1152921504606846976 { bad(st, "an integer is out of range (|n| > 2^60)") } else { n } }
+fn iabs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+fn cadd(st: Dyn, a: i64, b: i64) -> i64 { rng(st, a + b) }
+fn cmul(st: Dyn, a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { 0 } else if iabs(a) > 1152921504606846976 / iabs(b) { bad(st, "a product overflows") } else { a * b }
+}
+fn gcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { gcd(b, a % b) } }
+fn ceildiv(k: i64, g: i64) -> i64 { let q = k / g  if k - q * g > 0 { q + 1 } else { q } }   // g > 0
+fn ok1(x: Dyn) -> Dyn { push(push(list(), 1), x) }
+fn no() -> Dyn { push(list(), 0) }
+fn isok(r: Dyn) -> Bool { get(r, 0) == 1 }
+
+// ─── linear forms [coeffs: var -> int, konst] ────────────────────────────────────────────────────
+fn lf(m: Dyn, k: i64) -> Dyn { push(push(list(), m), k) }
+fn lf_m(a: Dyn) -> Dyn { get(a, 0) }
+fn lf_k(a: Dyn) -> i64 { get(a, 1) }
+fn lf_c(a: Dyn, v: Str) -> i64 { if has(lf_m(a), v) { get(lf_m(a), v) } else { 0 } }
+fn lf_var(v: Str) -> Dyn { lf(insert(dict(), v, 1), 0) }
+fn axpy_go(st: Dyn, m: Dyn, b: Dyn, s: i64, ks: Dyn, i: i64) -> Dyn {
+    if i < len(ks) {
+        let v = get(ks, i)
+        let cur = if has(m, v) { get(m, v) } else { 0 }
+        let u = insert(m, v, cadd(st, cur, cmul(st, s, get(lf_m(b), v))))
+        axpy_go(st, m, b, s, ks, i + 1)
+    } else { m }
+}
+// a + s*b
+fn lf_axpy(st: Dyn, a: Dyn, b: Dyn, s: i64) -> Dyn { lf(axpy_go(st, dict_copy(lf_m(a)), b, s, keys(lf_m(b)), 0), cadd(st, lf_k(a), cmul(st, s, lf_k(b)))) }
+fn lf_scale(st: Dyn, a: Dyn, s: i64) -> Dyn { lf_axpy(st, lf(dict(), 0), a, s) }
+fn lf_addk(st: Dyn, a: Dyn, k: i64) -> Dyn { lf(lf_m(a), cadd(st, lf_k(a), k)) }
+fn nz_go(m: Dyn, ks: Dyn, i: i64) -> Bool { if i < len(ks) { if get(m, get(ks, i)) != 0 { true } else { nz_go(m, ks, i + 1) } } else { false } }
+fn lf_const(a: Dyn) -> Bool { !nz_go(lf_m(a), keys(lf_m(a)), 0) }
+// canonical text: the nonzero coefficients in key order, then the constant.
+fn key_go(m: Dyn, ks: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(ks) {
+        let c = get(m, get(ks, i))
+        key_go(m, ks, i + 1, if c == 0 { acc } else { "${acc}${get(ks, i)}=${int_to_str(c)};" })
+    } else { acc }
+}
+fn lf_key(a: Dyn) -> Str { "${key_go(lf_m(a), keys(lf_m(a)), 0, "")}|${int_to_str(lf_k(a))}" }
+// divide by the gcd of the coefficients, the constant rounded up (L <= 0 over the integers).
+fn g_go(m: Dyn, ks: Dyn, i: i64, g: i64) -> i64 { if i < len(ks) { g_go(m, ks, i + 1, gcd(g, iabs(get(m, get(ks, i))))) } else { g } }
+fn dv_go(m: Dyn, ks: Dyn, i: i64, g: i64, out: Dyn) -> Dyn { if i < len(ks) { dv_go(m, ks, i + 1, g, insert(out, get(ks, i), get(m, get(ks, i)) / g)) } else { out } }
+fn tighten(a: Dyn) -> Dyn {
+    let g = g_go(lf_m(a), keys(lf_m(a)), 0, 0)
+    if g > 1 { lf(dv_go(lf_m(a), keys(lf_m(a)), 0, g, dict()), ceildiv(lf_k(a), g)) } else { a }
+}
+// a linear form from the certificate: [[[var, c], ..], k].
+fn rd_go(st: Dyn, ps: Dyn, i: i64, m: Dyn) -> Dyn {
+    if i < len(ps) {
+        let p = get(ps, i)
+        if len(p) != 2 { let u = bad(st, "a malformed linear term")  m } else { rd_go(st, ps, i + 1, insert(m, get(p, 0), rng(st, get(p, 1)))) }
+    } else { m }
+}
+fn rd_lf(st: Dyn, r: Dyn) -> Dyn { if len(r) != 2 { let u = bad(st, "a malformed linear form")  lf(dict(), 0) } else { lf(rd_go(st, get(r, 0), 0, dict()), rng(st, get(r, 1))) } }
+
+// ─── lowering the VC through the defs ───────────────────────────────────────────────────────────
+fn find_div(defs: Dyn, a: Dyn, k: i64, i: i64) -> Str {
+    if i < len(defs) {
+        let d = get(defs, i)
+        if get(d, 0) == "div" && get(d, 3) == k && streq(lf_key(get(d, 2)), lf_key(a)) > 0 { get(d, 1) } else { find_div(defs, a, k, i + 1) }
+    } else { "" }
+}
+fn find_mul(defs: Dyn, a: Dyn, b: Dyn, i: i64) -> Str {
+    if i < len(defs) {
+        let d = get(defs, i)
+        let ka = lf_key(a)
+        let kb = lf_key(b)
+        if get(d, 0) == "mul" && ((streq(lf_key(get(d, 2)), ka) > 0 && streq(lf_key(get(d, 3)), kb) > 0) || (streq(lf_key(get(d, 2)), kb) > 0 && streq(lf_key(get(d, 3)), ka) > 0)) { get(d, 1) }
+        else { find_mul(defs, a, b, i + 1) }
+    } else { "" }
+}
+// a VTerm as a linear form: [1, lf] or [0].
+fn lo_term(st: Dyn, defs: Dyn, t: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "int" { ok1(lf(dict(), rng(st, get(t, 1)))) }
+    else if g == "var" { ok1(lf_var(get(t, 1))) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+        let ra = lo_term(st, defs, get(t, 1))
+        let rb = lo_term(st, defs, get(t, 2))
+        if !isok(ra) || !isok(rb) { no() }
+        else {
+            let a = get(ra, 1)
+            let b = get(rb, 1)
+            if g == "add" { ok1(lf_axpy(st, a, b, 1)) }
+            else if g == "sub" { ok1(lf_axpy(st, a, b, 0 - 1)) }
+            else if g == "mul" {
+                if lf_const(a) { ok1(lf_scale(st, b, lf_k(a))) }
+                else if lf_const(b) { ok1(lf_scale(st, a, lf_k(b))) }
+                else { let m = find_mul(defs, a, b, 0)  if len(m) > 0 { ok1(lf_var(m)) } else { no() } }
+            }
+            else if !lf_const(b) || lf_k(b) == 0 { no() }
+            else if lf_const(a) { ok1(lf(dict(), if g == "div" { lf_k(a) / lf_k(b) } else { lf_k(a) % lf_k(b) })) }
+            else {
+                let k = iabs(lf_k(b))
+                let q = find_div(defs, a, k, 0)
+                if len(q) == 0 { no() }
+                else if g == "div" { ok1(if lf_k(b) > 0 { lf_var(q) } else { lf_scale(st, lf_var(q), 0 - 1) }) }
+                else { ok1(lf_axpy(st, a, lf_var(q), 0 - k)) }
+            }
+        }
+    }
+    else { no() }
+}
+// `l - r + strict <= 0`, normalized.
+fn at_le(st: Dyn, l: Dyn, r: Dyn, strict: i64) -> Dyn { tighten(lf_addk(st, lf_axpy(st, l, r, 0 - 1), strict)) }
+// DNF: a list of cases, each a list of atoms. Capped at 4096 cases.
+fn one(a: Dyn) -> Dyn { push(list(), push(list(), a)) }
+fn cat(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { cat(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn prod_go(st: Dyn, a: Dyn, b: Dyn, i: i64, j: i64, acc: Dyn) -> Dyn {
+    if i < len(a) { if j < len(b) { prod_go(st, a, b, i, j + 1, push(acc, cat(get(b, j), 0, cat(get(a, i), 0, list())))) } else { prod_go(st, a, b, i + 1, 0, acc) } } else { acc }
+}
+fn dnf_and(st: Dyn, a: Dyn, b: Dyn) -> Dyn {
+    if len(a) * len(b) > 4096 { let u = bad(st, "too many cases (> 4096)")  list() } else { prod_go(st, a, b, 0, 0, list()) }
+}
+fn dnf_or(st: Dyn, a: Dyn, b: Dyn) -> Dyn { if len(a) + len(b) > 4096 { let u = bad(st, "too many cases (> 4096)")  list() } else { cat(b, 0, cat(a, 0, list())) } }
+// [1, cases] or [0] when the predicate is outside the fragment. pol 1 = p, 0 = NOT p.
+fn lo_pred(st: Dyn, defs: Dyn, p: Dyn, pol: i64) -> Dyn {
+    let g = get(p, 0)
+    if g == "and" || g == "or" {
+        let a = lo_pred(st, defs, get(p, 1), pol)
+        let b = lo_pred(st, defs, get(p, 2), pol)
+        if !isok(a) || !isok(b) { no() }
+        else if (g == "and" && pol == 1) || (g == "or" && pol == 0) { ok1(dnf_and(st, get(a, 1), get(b, 1))) } else { ok1(dnf_or(st, get(a, 1), get(b, 1))) }
+    }
+    else if g == "cmp" {
+        let o = get(p, 1)
+        let op = if pol == 1 { o } else if o == "<" { ">=" } else if o == "<=" { ">" } else if o == ">" { "<=" } else if o == ">=" { "<" } else if o == "==" { "!=" } else if o == "!=" { "==" } else { "?" }
+        let ra = lo_term(st, defs, get(p, 2))
+        let rb = lo_term(st, defs, get(p, 3))
+        if !isok(ra) || !isok(rb) { no() }
+        else {
+            let l = get(ra, 1)
+            let r = get(rb, 1)
+            if op == "<=" { ok1(one(at_le(st, l, r, 0))) }
+            else if op == "<" { ok1(one(at_le(st, l, r, 1))) }
+            else if op == ">=" { ok1(one(at_le(st, r, l, 0))) }
+            else if op == ">" { ok1(one(at_le(st, r, l, 1))) }
+            else if op == "==" { ok1(push(list(), push(push(list(), at_le(st, l, r, 0)), at_le(st, r, l, 0)))) }
+            else if op == "!=" { ok1(push(push(list(), push(list(), at_le(st, l, r, 1))), push(list(), at_le(st, r, l, 1)))) }
+            else { no() }
+        }
+    }
+    else { no() }
+}
+
+// ─── the defs: fresh, defined once, each over the VC's names and earlier defs only ──────────────
+fn vt_vars(t: Dyn, acc: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "var" { insert(acc, get(t, 1), 1) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { vt_vars(get(t, 2), vt_vars(get(t, 1), acc)) }
+    else { acc }
+}
+fn vp_vars(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { vt_vars(get(p, 3), vt_vars(get(p, 2), acc)) }
+    else if g == "and" || g == "or" { vp_vars(get(p, 2), vp_vars(get(p, 1), acc)) }
+    else { acc }
+}
+fn vc_vars(vc: Dyn) -> Dyn { vs_go(get(vc, 0), 0, vp_vars(get(vc, 1), dict())) }
+fn vs_go(hs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(hs) { vs_go(hs, i + 1, vp_vars(get(hs, i), acc)) } else { acc } }
+fn is_len(v: Str) -> Bool { substr(v, 0, 5) == "$len$" }
+// every name of `a` is known; returns 1 if one of them is (or is defined from) a length.
+fn lf_scope(st: Dyn, a: Dyn, known: Dyn, ks: Dyn, i: i64, dep: i64) -> i64 {
+    if i < len(ks) {
+        let v = get(ks, i)
+        if !has(known, v) { bad(st, "a def uses a name defined later or nowhere") }
+        else { lf_scope(st, a, known, ks, i + 1, if is_len(v) || get(known, v) == 2 { 1 } else { dep }) }
+    } else { dep }
+}
+// known: name -> 1 (VC name or def), 2 (def defined from a length). Returns the checked def list.
+fn rd_defs(st: Dyn, raw: Dyn, i: i64, known: Dyn, acc: Dyn) -> Dyn {
+    if i < len(raw) {
+        let d = get(raw, i)
+        let tag = get(d, 0)
+        if (len(d) != 4 && len(d) != 5) || (tag != "div" && tag != "mul") { let u = bad(st, "a malformed def")  acc }
+        else {
+            let nm = get(d, 1)
+            if len(nm) == 0 || has(known, nm) || is_len(nm) { let u = bad(st, "a def name is not fresh")  acc }
+            else if tag == "div" {
+                let a = rd_lf(st, get(d, 2))
+                let k = rng(st, get(d, 3))
+                let dep = lf_scope(st, a, known, keys(lf_m(a)), 0, 0)
+                let u = if k < 1 || k > 2147483648 { bad(st, "a divisor out of range") } else { 0 }
+                rd_defs(st, raw, i + 1, insert(known, nm, 1 + dep), push(acc, push(push(push(push(list(), "div"), nm), a), k)))
+            } else {
+                let a = rd_lf(st, get(d, 2))
+                let b = rd_lf(st, get(d, 3))
+                let dep = lf_scope(st, a, known, keys(lf_m(a)), 0, 0) + lf_scope(st, b, known, keys(lf_m(b)), 0, 0)
+                rd_defs(st, raw, i + 1, insert(known, nm, if dep > 0 { 2 } else { 1 }), push(acc, push(push(push(push(list(), "mul"), nm), a), b)))
+            }
+        }
+    } else { acc }
+}
+
+// ─── items ──────────────────────────────────────────────────────────────────────────────────────
+// a hypothesis atom that bounds a length from above, or mentions a name defined from a length,
+// may be stale where the obligation stands (a length grows in place): it is dropped.
+fn stale_go(a: Dyn, known: Dyn, ks: Dyn, i: i64) -> Bool {
+    if i < len(ks) {
+        let v = get(ks, i)
+        let c = get(lf_m(a), v)
+        if c != 0 && ((is_len(v) && c > 0) || (has(known, v) && get(known, v) == 2)) { true } else { stale_go(a, known, ks, i + 1) }
+    } else { false }
+}
+fn fresh_case(c: Dyn, known: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(c) { fresh_case(c, known, i + 1, if stale_go(get(c, i), known, keys(lf_m(get(c, i))), 0) { acc } else { push(acc, get(c, i)) }) } else { acc }
+}
+fn fresh_cases(cs: Dyn, known: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(cs) { fresh_cases(cs, known, i + 1, push(acc, fresh_case(get(cs, i), known, 0, list()))) } else { acc } }
+fn def_at(st: Dyn, defs: Dyn, d: i64, tag: Str) -> Dyn {
+    if d >= 0 && d < len(defs) && get(get(defs, d), 0) == tag { get(defs, d) } else { let u = bad(st, "an item cites a missing def")  push(push(push(push(list(), tag), ""), lf(dict(), 0)), lf(dict(), 0)) }
+}
+fn ge0(st: Dyn, a: Dyn) -> Dyn { tighten(lf_scale(st, a, 0 - 1)) }      // a >= 0  as  -a <= 0
+// the lemma item j must state exactly `want` (a linear form, meaning want <= 0).
+fn cite(st: Dyn, lem: Dyn, j: i64, here: i64, want: Dyn) -> i64 {
+    if j < 0 || j >= here || len(get(lem, j)) == 0 { bad(st, "an item cites something that is not an earlier lemma") }
+    else if streq(lf_key(get(lem, j)), lf_key(want)) > 0 { 0 } else { bad(st, "a cited lemma does not state the bound the fact needs") }
+}
+fn split_go(st: Dyn, m: Str, x: Dyn, y: Dyn, v: i64, hi: i64, acc: Dyn) -> Dyn {
+    if v > hi { acc }
+    else {
+        let xv = lf(dict(), v)
+        let my = lf_scale(st, y, v)
+        let c = push(push(push(push(list(), at_le(st, x, xv, 0)), at_le(st, xv, x, 0)), at_le(st, lf_var(m), my, 0)), at_le(st, my, lf_var(m), 0))
+        split_go(st, m, x, y, v + 1, hi, push(acc, c))
+    }
+}
+// [cases, lemma-atom or []] for item `it` at index `here`.
+fn ik(c: Dyn, a: Dyn) -> Dyn { push(push(list(), c), a) }
+fn item_go(st: Dyn, ctx: Dyn, it: Dyn, here: i64) -> Dyn {
+    let vc = get(ctx, "vc")
+    let defs = get(ctx, "defs")
+    let tag = get(it, 0)
+    if tag == "hyp" && len(it) == 2 {
+        let i = get(it, 1)
+        if i < 0 || i >= len(get(vc, 0)) { let u = bad(st, "a hypothesis index is out of range")  ik(list(), list()) }
+        else {
+            let r = lo_pred(st, defs, get(get(vc, 0), i), 1)
+            if isok(r) { ik(fresh_cases(get(r, 1), get(ctx, "known"), 0, list()), list()) } else { let u = bad(st, "a cited hypothesis is outside the fragment")  ik(list(), list()) }
+        }
+    }
+    else if tag == "ngoal" {
+        let r = lo_pred(st, defs, get(vc, 1), 0)
+        if isok(r) { ik(get(r, 1), list()) } else { let u = bad(st, "the goal is outside the fragment")  ik(list(), list()) }
+    }
+    else if tag == "div" && len(it) == 2 {
+        let d = def_at(st, defs, get(it, 1), "div")
+        let a = get(d, 2)
+        let k = get(d, 3)
+        let r = lf_axpy(st, a, lf_var(get(d, 1)), 0 - k)                  // A - k*q
+        let z = lf(dict(), 0)
+        let km = lf(dict(), k - 1)
+        let pos = push(push(push(list(), at_le(st, z, a, 0)), at_le(st, z, r, 0)), at_le(st, r, km, 0))
+        let neg = push(push(push(list(), at_le(st, a, z, 1)), at_le(st, r, z, 0)), at_le(st, lf_scale(st, km, 0 - 1), r, 0))
+        ik(push(push(list(), pos), neg), list())
+    }
+    else if tag == "len" && len(it) == 2 {
+        let v = get(it, 1)
+        if is_len(v) { ik(one(ge0(st, lf_var(v))), list()) } else { let u = bad(st, "a length fact for a name that is not a length")  ik(list(), list()) }
+    }
+    else if (tag == "sq0" && len(it) == 2) || (tag == "sq" && len(it) == 3) {
+        let d = def_at(st, defs, get(it, 1), "mul")
+        let a = get(d, 2)
+        let u = if streq(lf_key(a), lf_key(get(d, 3))) > 0 { 0 } else { bad(st, "a square fact for a product of two different terms") }
+        let m = lf_var(get(d, 1))
+        if tag == "sq0" { ik(one(ge0(st, m)), list()) }
+        else {
+            let c = rng(st, get(it, 2))
+            // (A-c)(A-c-1) = m - (2c+1)A + c(c+1)
+            if iabs(c) > 1000 { let w = bad(st, "a square fact constant out of range")  ik(list(), list()) }
+            else { ik(one(ge0(st, lf_addk(st, lf_axpy(st, m, a, 0 - (2 * c + 1)), c * (c + 1)))), list()) }
+        }
+    }
+    else if tag == "mc" && len(it) == 8 {
+        let d = def_at(st, defs, get(it, 1), "mul")
+        let s1 = rng(st, get(it, 2))
+        let c1 = rng(st, get(it, 3))
+        let s2 = rng(st, get(it, 4))
+        let c2 = rng(st, get(it, 5))
+        let u = if (s1 != 1 && s1 != 0 - 1) || (s2 != 1 && s2 != 0 - 1) { bad(st, "a McCormick sign is not +-1") } else { 0 }
+        let a = get(d, 2)
+        let b = get(d, 3)
+        let f1 = lf_addk(st, lf_scale(st, a, s1), c1)                     // s1*A + c1 >= 0
+        let f2 = lf_addk(st, lf_scale(st, b, s2), c2)
+        let w1 = cite(st, get(ctx, "lem"), get(it, 6), here, lf_scale(st, f1, 0 - 1))
+        let w2 = cite(st, get(ctx, "lem"), get(it, 7), here, lf_scale(st, f2, 0 - 1))
+        // (s1 A + c1)(s2 B + c2) = s1 s2 m + s1 c2 A + s2 c1 B + c1 c2
+        let e = lf_addk(st, lf_axpy(st, lf_axpy(st, lf_scale(st, lf_var(get(d, 1)), cmul(st, s1, s2)), a, cmul(st, s1, c2)), b, cmul(st, s2, c1)), cmul(st, c1, c2))
+        ik(one(ge0(st, e)), list())
+    }
+    else if tag == "split" && len(it) == 7 {
+        let d = def_at(st, defs, get(it, 1), "mul")
+        let lo = rng(st, get(it, 3))
+        let hi = rng(st, get(it, 4))
+        let x = if get(it, 2) == 1 { get(d, 2) } else { get(d, 3) }
+        let y = if get(it, 2) == 1 { get(d, 3) } else { get(d, 2) }
+        let u = if hi < lo || hi - lo > 15 { bad(st, "a split range is empty or wider than 16") } else { 0 }
+        let w1 = cite(st, get(ctx, "lem"), get(it, 5), here, lf_addk(st, lf_scale(st, x, 0 - 1), lo))   // lo - X <= 0
+        let w2 = cite(st, get(ctx, "lem"), get(it, 6), here, lf_addk(st, x, 0 - hi))                     // X - hi <= 0
+        ik(if has(st, "bad") { list() } else { split_go(st, get(d, 1), x, y, lo, hi, list()) }, list())
+    }
+    else if tag == "lemma" && len(it) == 3 {
+        let a = rd_lf(st, get(it, 1))
+        let neg = tighten(lf_addk(st, lf_scale(st, a, 0 - 1), 1))          // NOT (a <= 0)  is  -a + 1 <= 0
+        if proof_ok(st, ctx, get(it, 2), here, push(list(), neg)) { ik(one(a), a) } else { let u = bad(st, "a lemma's proof is rejected")  ik(list(), list()) }
+    }
+    else { let u = bad(st, "an unknown item")  ik(list(), list()) }
+}
+fn items_go(st: Dyn, ctx: Dyn, raw: Dyn, i: i64) -> i64 {
+    if i < len(raw) && !has(st, "bad") {
+        let r = item_go(st, ctx, get(raw, i), i)
+        let u = push(get(ctx, "dnf"), get(r, 0))
+        let w = push(get(ctx, "lem"), get(r, 1))
+        items_go(st, ctx, raw, i + 1)
+    } else { 0 }
+}
+
+// ─── proofs: case coverage + cutting-plane leaves ───────────────────────────────────────────────
+fn contra(a: Dyn) -> Bool { lf_const(a) && lf_k(a) > 0 }
+fn comb_go(st: Dyn, d: Dyn, ts: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ts) {
+        let t = get(ts, i)
+        let j = if len(t) == 2 { get(t, 0) } else { 0 - 1 }
+        let lam = if len(t) == 2 { rng(st, get(t, 1)) } else { 0 }
+        if j < 0 || j >= len(d) || lam < 0 { let u = bad(st, "a combination cites a bad index or a negative multiplier")  acc }
+        else { comb_go(st, d, ts, i + 1, lf_axpy(st, acc, get(d, j), lam)) }
+    } else { acc }
+}
+fn div_all(m: Dyn, ks: Dyn, i: i64, g: i64) -> Bool { if i < len(ks) { if get(m, get(ks, i)) % g == 0 { div_all(m, ks, i + 1, g) } else { false } } else { true } }
+fn step1(st: Dyn, d: Dyn, s: Dyn) -> Dyn {
+    if get(s, 0) == "comb" && len(s) == 2 { comb_go(st, d, get(s, 1), 0, lf(dict(), 0)) }
+    else if get(s, 0) == "cut" && len(s) == 3 {
+        let j = get(s, 1)
+        let g = rng(st, get(s, 2))
+        if j < 0 || j >= len(d) || g <= 1 { let u = bad(st, "a cut cites a bad index or a divisor <= 1")  lf(dict(), 0) }
+        else {
+            let a = get(d, j)
+            if div_all(lf_m(a), keys(lf_m(a)), 0, g) { lf(dv_go(lf_m(a), keys(lf_m(a)), 0, g, dict()), ceildiv(lf_k(a), g)) }
+            else { let u = bad(st, "a cut divisor does not divide every coefficient")  lf(dict(), 0) }
+        }
+    } else { let u = bad(st, "an unknown step")  lf(dict(), 0) }
+}
+fn steps_go(st: Dyn, d: Dyn, ss: Dyn, i: i64) -> Dyn { if i < len(ss) && !has(st, "bad") { steps_go(st, push(d, step1(st, d, get(ss, i))), ss, i + 1) } else { d } }
+fn rd_atoms(st: Dyn, ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { rd_atoms(st, ps, i + 1, push(acc, rd_lf(st, get(ps, i)))) } else { acc } }
+fn keys_of(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { keys_of(xs, i + 1, push(acc, lf_key(get(xs, i)))) } else { acc } }
+// a valid leaf -> its premise keys; an invalid one taints `st`.
+fn leaf_ok(st: Dyn, lv: Dyn) -> Dyn {
+    if len(lv) != 3 || get(lv, 0) != "leaf" { let u = bad(st, "a malformed leaf")  list() }
+    else {
+        let ps = rd_atoms(st, get(lv, 1), 0, list())
+        let d = steps_go(st, rd_atoms(st, get(lv, 1), 0, list()), get(lv, 2), 0)
+        if len(d) == 0 || !contra(get(d, len(d) - 1)) { let u = bad(st, "a leaf does not end in a contradiction")  list() } else { keys_of(ps, 0, list()) }
+    }
+}
+fn leaves_go(st: Dyn, ls: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ls) && !has(st, "bad") { leaves_go(st, ls, i + 1, push(acc, leaf_ok(st, get(ls, i)))) } else { acc } }
+fn all_in(ks: Dyn, i: i64, set: Dyn) -> Bool { if i < len(ks) { if has(set, get(ks, i)) { all_in(ks, i + 1, set) } else { false } } else { true } }
+fn covered(lks: Dyn, i: i64, set: Dyn) -> Bool { if i < len(lks) { if all_in(get(lks, i), 0, set) { true } else { covered(lks, i + 1, set) } } else { false } }
+fn set_of(c: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(c) { set_of(c, i + 1, insert(acc, lf_key(get(c, i)), 1)) } else { acc } }
+fn cover_go(st: Dyn, cases: Dyn, i: i64, lks: Dyn) -> i64 {
+    if i < len(cases) && !has(st, "bad") {
+        if covered(lks, 0, set_of(get(cases, i), 0, dict())) { cover_go(st, cases, i + 1, lks) } else { bad(st, "a case is covered by no leaf") }
+    } else { 0 }
+}
+fn sel_go(st: Dyn, dnf: Dyn, sel: Dyn, i: i64, lim: i64, cases: Dyn) -> Dyn {
+    if i < len(sel) && !has(st, "bad") {
+        let j = get(sel, i)
+        if j < 0 || j >= lim { let u = bad(st, "a proof selects an item it may not cite")  cases } else { sel_go(st, dnf, sel, i + 1, lim, dnf_and(st, cases, get(dnf, j))) }
+    } else { cases }
+}
+// refute the items `sel` (all < lim) together with the atoms `extra`.
+fn proof_ok(st: Dyn, ctx: Dyn, pf: Dyn, lim: i64, extra: Dyn) -> Bool {
+    if len(pf) != 3 || get(pf, 0) != "cases" { let u = bad(st, "a malformed proof")  false }
+    else {
+        let cases = sel_go(st, get(ctx, "dnf"), get(pf, 1), 0, lim, push(list(), extra))
+        let lks = leaves_go(st, get(pf, 2), 0, list())
+        let u = cover_go(st, cases, 0, lks)
+        !has(st, "bad")
+    }
+}
+
+// ─── counterexamples: evaluate with Artex's arithmetic ──────────────────────────────────────────
+fn ev(st: Dyn, t: Dyn, w: Dyn) -> i64 {
+    let g = get(t, 0)
+    if g == "int" { rng(st, get(t, 1)) }
+    else if g == "var" { if has(w, get(t, 1)) { get(w, get(t, 1)) } else { bad(st, "the counterexample leaves a name unassigned") } }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+        let a = ev(st, get(t, 1), w)
+        let b = ev(st, get(t, 2), w)
+        if g == "add" { cadd(st, a, b) } else if g == "sub" { cadd(st, a, 0 - b) } else if g == "mul" { cmul(st, a, b) }
+        else if b == 0 { bad(st, "the counterexample divides by zero") }
+        else if g == "div" { a / b } else { a % b }
+    }
+    else { bad(st, "the counterexample meets a term outside the fragment") }
+}
+fn evp(st: Dyn, p: Dyn, w: Dyn) -> Bool {
+    let g = get(p, 0)
+    if g == "and" { let a = evp(st, get(p, 1), w)  let b = evp(st, get(p, 2), w)  a && b }
+    else if g == "or" { let a = evp(st, get(p, 1), w)  let b = evp(st, get(p, 2), w)  a || b }
+    else if g == "cmp" {
+        let o = get(p, 1)
+        let a = ev(st, get(p, 2), w)
+        let b = ev(st, get(p, 3), w)
+        if o == "<" { a < b } else if o == "<=" { a <= b } else if o == ">" { a > b } else if o == ">=" { a >= b } else if o == "==" { a == b } else if o == "!=" { a != b }
+        else { let u = bad(st, "an unknown comparison")  false }
+    }
+    else { let u = bad(st, "the counterexample meets a predicate outside the fragment")  false }
+}
+fn hyps_true(st: Dyn, hs: Dyn, i: i64, w: Dyn) -> Bool { if i < len(hs) { if evp(st, get(hs, i), w) { hyps_true(st, hs, i + 1, w) } else { false } } else { true } }
+fn any_len(ks: Dyn, i: i64) -> Bool { if i < len(ks) { if is_len(get(ks, i)) { true } else { any_len(ks, i + 1) } } else { false } }
+fn rd_asg(st: Dyn, ps: Dyn, i: i64, w: Dyn) -> Dyn {
+    if i < len(ps) { let p = get(ps, i)  if len(p) != 2 { let u = bad(st, "a malformed assignment")  w } else { rd_asg(st, ps, i + 1, insert(w, get(p, 0), rng(st, get(p, 1)))) } } else { w }
+}
+
+// ─── the entry ──────────────────────────────────────────────────────────────────────────────────
+fn verdict(st: Dyn) -> Str { if has(st, "bad") { get(st, "bad") } else { "" } }
+pub fn cert_check(vc: Dyn, cert: Dyn) -> Str {
+    let st = dict()
+    if len(vc) < 4 { "not an obligation" }
+    else if len(cert) == 2 && get(cert, 0) == "refuted" {
+        let w = rd_asg(st, get(cert, 1), 0, dict())
+        if any_len(keys(vc_vars(vc)), 0) { "a counterexample over a length is not accepted (lengths are mutable)" }
+        else {
+            let h = hyps_true(st, get(vc, 0), 0, w)
+            let g = evp(st, get(vc, 1), w)
+            if has(st, "bad") { verdict(st) } else if !h { "a hypothesis is false at the counterexample" } else if g { "the goal holds at the counterexample" } else { "" }
+        }
+    }
+    else if len(cert) == 4 && get(cert, 0) == "proved" {
+        let known = dict()
+        let vs = vc_vars(vc)
+        let u = kn_go(keys(vs), 0, known)
+        let defs = rd_defs(st, get(cert, 1), 0, known, list())
+        let ctx = insert(insert(insert(insert(insert(dict(), "vc", vc), "defs", defs), "known", known), "dnf", list()), "lem", list())
+        let w = items_go(st, ctx, get(cert, 2), 0)
+        if has(st, "bad") { verdict(st) }
+        else if proof_ok(st, ctx, get(cert, 3), len(get(cert, 2)), list()) { "" } else { verdict(st) }
+    }
+    else { "not a certificate" }
+}
+fn kn_go(ks: Dyn, i: i64, known: Dyn) -> i64 { if i < len(ks) { let u = insert(known, get(ks, i), 1)  kn_go(ks, i + 1, known) } else { 0 } }
+
+// ─── for the Lean export (certio.ax), not part of the check: the item formulas as the checker
+// computes them — [ok, defs, dnf-per-item]; ok = 0 when the items do not check.
+pub fn cert_items(vc: Dyn, cert: Dyn) -> Dyn {
+    let st = dict()
+    let known = dict()
+    let u = kn_go(keys(vc_vars(vc)), 0, known)
+    let defs = rd_defs(st, get(cert, 1), 0, known, list())
+    let ctx = insert(insert(insert(insert(insert(dict(), "vc", vc), "defs", defs), "known", known), "dnf", list()), "lem", list())
+    let w = items_go(st, ctx, get(cert, 2), 0)
+    push(push(push(list(), if has(st, "bad") { 0 } else { 1 }), defs), get(ctx, "dnf"))
+}
+pub fn cert_lf_m(a: Dyn) -> Dyn { lf_m(a) }
+pub fn cert_lf_k(a: Dyn) -> i64 { lf_k(a) }
+pub fn cert_rd_lf(r: Dyn) -> Dyn { rd_lf(dict(), r) }

@@ -47,9 +47,8 @@ verdict (ADR-0155).
 ## Open
 
 - ~~The SMT query file is a fixed path in `/tmp`~~ — resolved: per process (Implemented, §2).
-- Whether the native solver should emit checkable proof certificates, so a PROVED can be
-  re-checked by a small independent checker. This is the natural next step toward proofs as
-  objects and is not decided here.
+- ~~Whether the native solver should emit checkable proof certificates, so a PROVED can be
+  re-checked by a small independent checker.~~ Decided and built: ADR-0164 step 1.
 
 ## Implemented (2026-12-12)
 
@@ -167,5 +166,8 @@ Verify time on the tour: 0.86 s before, 0.88–0.89 s after (10 files, noise). O
 - The native worklist: squares of differences / sums of squares, counterexamples outside the
   grid and the FM witness, products with factors bounded only beyond 10^4, more than 4
   quotients or atoms in one VC, variable divisors.
-- The new PROVED paths are not certified by the Farkas/cutting-plane checker (it re-lowers the
-  linear VC only); certificates for lowered VCs would need the side conditions in the kernel.
+- ~~The new PROVED paths are not certified by the Farkas/cutting-plane checker (it re-lowers the
+  linear VC only); certificates for lowered VCs would need the side conditions in the kernel.~~
+  Resolved by ADR-0164 step 1: every native PROVED (linear, case splits, `/`, `%`, products)
+  and REFUTED carries a certificate that `cert.ax` checks on every `ax verify`, with the
+  division side condition and the product facts as checked certificate items.

@@ -1,0 +1,160 @@
+// selfhost/tests/cert_tests.ax — the certificate checker (cert.ax, ADR-0164 step 1) accepts what the
+// native solver proves and REJECTS wrong proofs. Every PROVED path of lia.ax yields a certificate
+// the checker accepts (linear, case splits, `/`, `%`, products, squares, bounded splits, lengths,
+// the counterexample of a REFUTED); then each kind of corruption — a changed or negative
+// multiplier, a missing case, a wrong counterexample, a quotient with floor rounding, overflow,
+// a stale length hypothesis, a non-fresh def, a misquoted bound — is pinned as rejected.
+//   scripts/ax test compiler/selfhost/tests/cert_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use grade
+use ugrade
+use lia
+use cert
+
+fn l1(a: Dyn) -> Dyn { push(list(), a) }
+fn l2(a: Dyn, b: Dyn) -> Dyn { push(push(list(), a), b) }
+fn l3(a: Dyn, b: Dyn, c: Dyn) -> Dyn { push(push(push(list(), a), b), c) }
+fn l4(a: Dyn, b: Dyn, c: Dyn, d: Dyn) -> Dyn { push(push(push(push(list(), a), b), c), d) }
+fn tv(x: Str) -> Dyn { l2("var", x) }
+fn ti(n: i64) -> Dyn { l2("int", n) }
+fn pc(op: Str, a: Dyn, b: Dyn) -> Dyn { l4("cmp", op, a, b) }
+fn mkvc(hs: Dyn, g: Dyn) -> Dyn { l4(hs, g, "universal", "L1") }
+// a linear form [[[v, c]], k] with one variable
+fn f1(v: Str, c: i64, k: i64) -> Dyn { l2(l1(l2(v, c)), k) }
+fn f2(v: Str, c: i64, w: Str, d: i64, k: i64) -> Dyn { l2(l2(l2(v, c), l2(w, d)), k) }
+fn vd(h: Str, r: Str, b: Str) -> Dyn { vcgen_demo(h, r, b) }
+fn acc(vc: Dyn, c: Dyn) -> Bool { len(cert_check(vc, c)) == 0 }
+fn pv(vc: Dyn) -> Bool { acc(vc, lia_cert(vc)) }
+fn rf(vc: Dyn) -> Bool { acc(vc, lia_witness(vc)) }
+fn rej(label: Str, vc: Dyn, c: Dyn) -> i64 {
+    let why = cert_check(vc, c)
+    if len(why) > 0 { 0 } else { let p = print("    FAIL: ${label} (the checker ACCEPTED a corrupted certificate)")  1 }
+}
+fn main_of(c: Dyn) -> Dyn { get(c, 3) }
+fn leaves_of(c: Dyn) -> Dyn { get(main_of(c), 2) }
+
+// ─── every native PROVED / REFUTED path checks ──────────────────────────────────────────────────
+fn test_linear_and_cases() -> i64 {
+    chk("linear: 0 <= x => x + 1 >= 1", pv(vd("0 <= x", "result >= 1", "x + 1")))
+    + chk("integer tightening: 0 < x => x >= 1", pv(vd("0 < x", "result >= 1", "x")))
+    + chk("a != hypothesis splits into two cases", pv(vd("x != 0", "result != 0", "x")))
+    + chk("an == goal is two inequalities", pv(vd("x <= x", "result == x + 2", "x + 1 + 1")))
+    + chk("gcd cut: 2x == 1 has no integer solution", pv(mkvc(l1(pc("==", l3("mul", ti(2), tv("x")), ti(1))), pc("<", ti(1), ti(0)))))
+}
+fn test_division_and_products() -> i64 {
+    chk("x % 2 == 0 => x != 1", pv(vd("x % 2 == 0", "result != 1", "x")))
+    + chk("x < 0 => x % 5 <= 0 (truncating)", pv(vd("x < 0", "result <= 0", "x % 5")))
+    + chk("x / -2 <= 0 for x >= 0", pv(vd("0 <= x", "result <= 0", "x / (0 - 2)")))
+    + chk("(x / 4) * 4 + x % 4 == x", pv(vd("x <= x", "result == x", "(x / 4) * 4 + x % 4")))
+    + chk("square: x * x >= 0", pv(vd("x <= x", "result >= 0", "x * x")))
+    + chk("McCormick: 0 <= x, 1 <= y => x * y >= x", pv(mkvc(l2(pc("<=", ti(0), tv("x")), pc("<=", ti(1), tv("y"))), pc(">=", l3("mul", tv("x"), tv("y")), tv("x")))))
+    + chk("bounded split: x in 0..3, y in 0..5 => x*y <= 15", pv(mkvc(l2(l3("and", pc("<=", ti(0), tv("x")), pc("<=", tv("x"), ti(3))), l3("and", pc("<=", ti(0), tv("y")), pc("<=", tv("y"), ti(5)))), pc("<=", l3("mul", tv("x"), tv("y")), ti(15)))))
+    + chk("a length is non-negative", pv(mkvc(list(), pc(">=", tv("$len$xs"), ti(0)))))
+}
+fn test_refuted_witness() -> i64 {
+    chk("REFUTED: 0 <= x => x >= 1 has the counterexample x = 0", rf(vd("0 <= x", "result >= 1", "x")))
+    + chk("REFUTED: x < 0 => 2(x/2) <= x (truncation, x = -1)", rf(vd("x < 0", "2 * result <= x", "x / 2")))
+}
+
+// ─── corruptions are rejected ───────────────────────────────────────────────────────────────────
+fn first_comb(ss: Dyn, i: i64) -> i64 { if i < len(ss) { if get(get(ss, i), 0) == "comb" { i } else { first_comb(ss, i + 1) } } else { 0 - 1 } }
+fn bump_lambda(c: Dyn, f: i64) -> Dyn {
+    let lv = get(leaves_of(c), 0)
+    let ss = get(lv, 2)
+    let i = first_comb(ss, 0)
+    let t = get(get(get(ss, i), 1), 0)
+    let u = set(t, 1, if f == 0 { 0 - 1 } else { get(t, 1) * f + 1 })
+    c
+}
+fn test_multipliers() -> i64 {
+    let vc = vd("0 <= x", "result >= 1", "x + 1")
+    rej("a changed multiplier", vc, bump_lambda(lia_cert(vc), 2))
+    + rej("a negative multiplier", vc, bump_lambda(lia_cert(vc), 0))
+    + rej("a multiplier past 2^60 (rejected, not a trap)", vc, bump_lambda(lia_cert(vc), 1152921504606846976))
+}
+fn test_missing_case() -> i64 {
+    let vc = vd("x != 0", "result != 0", "x")
+    let c = lia_cert(vc)
+    let n = len(leaves_of(c))
+    let u = set(main_of(c), 2, l1(get(leaves_of(c), 0)))
+    chk("the != split needs two leaves", n >= 2) + rej("a case with no leaf", vc, c)
+}
+fn test_wrong_counterexample() -> i64 {
+    let vc = vd("0 <= x", "result >= 1", "x")
+    chk("the right counterexample", acc(vc, l2("refuted", l2(l2("x", 0), l2("result", 0)))))
+    + rej("the goal holds at x = 5", vc, l2("refuted", l2(l2("x", 5), l2("result", 5))))
+    + rej("the hypothesis fails at x = -1", vc, l2("refuted", l2(l2("x", 0 - 1), l2("result", 0 - 1))))
+    + rej("a name left unassigned", mkvc(l2(pc("<=", ti(0), tv("x")), pc("==", tv("y"), tv("x"))), pc(">=", tv("y"), ti(1))), l2("refuted", l1(l2("x", 0))))
+    + chk("... and accepted once it is assigned", acc(mkvc(l2(pc("<=", ti(0), tv("x")), pc("==", tv("y"), tv("x"))), pc(">=", tv("y"), ti(1))), l2("refuted", l2(l2("x", 0), l2("y", 0)))))
+}
+// x < 0 => 2*(x/2) <= x is FALSE for Artex's truncating `/` (x = -1) but true for floor division.
+// A forged certificate that uses the floor side condition (0 <= x - 2q) is rejected: the checker's
+// own division item puts that bound only in the x >= 0 case, so the x < 0 case has no leaf.
+fn test_floor_rounding_rejected() -> i64 {
+    let vc = mkvc(l1(pc("<", tv("x"), ti(0))), pc("<=", l3("mul", ti(2), l3("div", tv("x"), ti(2))), tv("x")))
+    let defs = l1(l4("div", "~q0", f1("x", 1, 0), 2))
+    let items = l3(l2("hyp", 0), l2("div", 0), l1("ngoal"))
+    let leaf = l3("leaf", l2(f2("x", 0 - 1, "~q0", 2, 0), f2("x", 1, "~q0", 0 - 2, 1)), l1(l2("comb", l2(l2(0, 1), l2(1, 1)))))
+    rej("a quotient with floor rounding", vc, l4("proved", defs, items, l3("cases", l3(0, 1, 2), l1(leaf))))
+}
+fn lin_cert(prem: Dyn) -> Dyn { l4("proved", list(), l2(l2("hyp", 0), l1("ngoal")), l3("cases", l2(0, 1), l1(l3("leaf", prem, l1(l2("comb", l2(l2(0, 1), l2(1, 1)))))))) }
+// a hypothesis that bounds a length from ABOVE may be stale (lengths grow in place): unusable.
+fn test_stale_length() -> i64 {
+    let up = mkvc(l1(pc("<=", tv("$len$xs"), ti(3))), pc("<=", tv("$len$xs"), ti(5)))
+    let lo = mkvc(l1(pc(">=", tv("$len$xs"), ti(6))), pc(">=", tv("$len$xs"), ti(5)))
+    rej("an upper bound on a length is not usable", up, lin_cert(l2(f1("$len$xs", 1, 0 - 3), f1("$len$xs", 0 - 1, 6))))
+    + chk("a lower bound on a length is", acc(lo, lin_cert(l2(f1("$len$xs", 0 - 1, 6), f1("$len$xs", 1, 0 - 4)))))
+}
+// the solver bug the checker exposed: an upper bound on `len(xs) / 2` survived the length filter
+// as a bound on the quotient, so `len(xs) / 2 <= 3` stayed "true" after pushes. Now it is dropped.
+fn test_stale_length_through_division() -> i64 {
+    let q = l3("div", tv("$len$xs"), ti(2))
+    let vc = mkvc(l1(pc("<=", q, ti(3))), pc("<=", q, ti(3)))
+    let lo = mkvc(l1(pc(">=", tv("$len$xs"), ti(8))), pc("<=", q, tv("$len$xs")))
+    chk_i("a stale `len(xs) / 2 <= 3` no longer proves itself", discharge_lia(vc), 1)
+    + chk("a goal through `/` over a length still proves, and checks", pv(lo))
+}
+// the same, end to end: the program returns 5, so the postcondition must not read PROVED.
+fn test_stale_length_program() -> i64 {
+    let src = "fn grow(xs: List[i64] where len(xs) / 2 <= 3) -> i64 where result <= 3 { push(xs, 1)  push(xs, 2)  push(xs, 3)  push(xs, 4)  push(xs, 5)  push(xs, 6)  push(xs, 7)  push(xs, 8)  len(xs) / 2 } fn main() -> i64 { grow([1, 2, 3]) }"
+    let r = fail_report_nz(src)
+    chk("grow's false postcondition is not PROVED", !str_has(r, "refine     grow: `result <= 3` — PROVED"))
+    + chk("... and no certificate was rejected", !str_has(r, "INTERNAL ERROR"))
+}
+fn test_tampering() -> i64 {
+    let vc = mkvc(l1(pc("<=", ti(0), tv("x"))), pc(">=", tv("x"), ti(0 - 1)))
+    let good = lin_cert(l2(f1("x", 0 - 1, 0), f1("x", 1, 2)))
+    let hy = l4("proved", list(), l2(l2("hyp", 7), l1("ngoal")), l3("cases", l2(0, 1), list()))
+    let nf = l4("proved", l1(l4("div", "x", f1("x", 1, 0), 2)), l2(l2("hyp", 0), l1("ngoal")), get(good, 3))
+    let ln = l4("proved", list(), l2(l2("len", "x"), l1("ngoal")), l3("cases", l2(0, 1), l1(l3("leaf", l2(f1("x", 0 - 1, 0), f1("x", 1, 2)), l1(l2("comb", l2(l2(0, 1), l2(1, 1))))))))
+    let nc = lin_cert(l2(f1("x", 0 - 1, 0), f1("x", 1, 0)))   // sums to 0 <= 0: no contradiction
+    let cut = lin_cert(l2(f1("x", 0 - 1, 0), f1("x", 1, 2)))
+    let u = set(get(get(get(get(cut, 3), 2), 0), 2), 0, l3("cut", 0, 2))   // 2 does not divide -1
+    chk("the untampered certificate", acc(vc, good))
+    + rej("a hypothesis index out of range", vc, hy)
+    + rej("a def that reuses a source name", vc, nf)
+    + rej("a length fact for a name that is not a length", vc, ln)
+    + rej("a leaf that ends without a contradiction", vc, nc)
+    + rej("a cut whose divisor does not divide", vc, cut)
+}
+// a product fact must cite a lemma stating exactly the bound it uses.
+fn test_misquoted_bound() -> i64 {
+    let vc = mkvc(l2(pc("<=", ti(0), tv("x")), pc("<=", ti(1), tv("y"))), pc(">=", l3("mul", tv("x"), tv("y")), tv("x")))
+    let c = lia_cert(vc)
+    let its = get(c, 2)
+    let k = mc_at(its, 0)
+    let u = set(get(its, k), 3, get(get(its, k), 3) - 1)    // claim (x - la + 1)… with the old lemma
+    chk("the product certificate has a McCormick item", k >= 0) + rej("a McCormick fact citing the wrong bound", vc, c)
+}
+fn mc_at(its: Dyn, i: i64) -> i64 { if i < len(its) { if get(get(its, i), 0) == "mc" { i } else { mc_at(its, i + 1) } } else { 0 - 1 } }

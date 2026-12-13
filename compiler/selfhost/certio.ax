@@ -1,0 +1,426 @@
+// selfhost/certio.ax — certificates OUT of the verifier (ADR-0164 step 1): the `ax verify --cert
+// <file>` JSON artifact and the `ax verify --lean <dir>` Lean 4 export. Presentation only — nothing
+// here decides or checks a verdict (cert.ax checks; Lean judges the export from outside).
+//
+// JSON: {"format": "artex-cert-1", "file": .., "certificates": [{"verdict": "PROVED"|"REFUTED",
+// "obligation": {"hyps": [VPred..], "goal": VPred}, "certificate": C}, ..]} where VPred / VTerm /
+// C are the in-memory lists of verify.ax and cert.ax written as JSON arrays, tags as strings.
+//
+// Lean: one theorem per obligation over Int, Artex `/` `%` as Int.tdiv / Int.tmod (truncating,
+// matching the runtime). For each: `ob_N` — Lean's own automation (omega, given the tdiv
+// specification lemma the preamble proves from Int.tdiv's definition); `ob_N_cex` — Lean confirms
+// a native counterexample by evaluation (`decide`); a `#eval` grid search printing GRIDCEX when
+// Lean's evaluator finds a counterexample to a native PROVED; `ob_N_replay` — the native
+// certificate replayed step by step (each cutting-plane step a separate lemma over exactly its
+// premises, the case split as rcases), for the node kinds that replay (hyp, ngoal, div, len).
+
+use ast::{streq}
+use cert::{cert_items, cert_lf_k, cert_lf_m, cert_rd_lf}
+use lia::{len_upclosed, vt_const}
+use smt::{vp_unsup}
+
+// ─── JSON ───────────────────────────────────────────────────────────────────────────────────────
+fn ci_js_esc(s: Str, i: i64, acc: Str) -> Str {
+    if i < len(s) {
+        let c = substr(s, i, 1)
+        ci_js_esc(s, i + 1, if c == "\"" { "${acc}\\\"" } else if c == "\\" { "${acc}\\\\" } else { "${acc}${c}" })
+    } else { acc }
+}
+fn ci_js_s(s: Str) -> Str { "\"${ci_js_esc(s, 0, "")}\"" }
+fn ci_js_i(n: i64) -> Str { int_to_str(n) }
+fn ci_jcat(xs: Dyn, i: i64, acc: Str) -> Str { if i < len(xs) { ci_jcat(xs, i + 1, if i == 0 { get(xs, i) } else { "${acc}, ${get(xs, i)}" }) } else { acc } }
+fn ci_ja(xs: Dyn) -> Str { "[${ci_jcat(xs, 0, "")}]" }
+fn ci_l1(a: Str) -> Dyn { push(list(), a) }
+fn ci_l2(a: Str, b: Str) -> Dyn { push(push(list(), a), b) }
+fn ci_l3(a: Str, b: Str, c: Str) -> Dyn { push(push(push(list(), a), b), c) }
+fn ci_l4(a: Str, b: Str, c: Str, d: Str) -> Dyn { push(push(push(push(list(), a), b), c), d) }
+fn ci_js_term(t: Dyn) -> Str {
+    let g = get(t, 0)
+    if g == "int" { ci_ja(ci_l2(ci_js_s(g), ci_js_i(get(t, 1)))) }
+    else if g == "var" { ci_ja(ci_l2(ci_js_s(g), ci_js_s(get(t, 1)))) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { ci_ja(ci_l3(ci_js_s(g), ci_js_term(get(t, 1)), ci_js_term(get(t, 2)))) }
+    else { ci_ja(ci_l1(ci_js_s(g))) }
+}
+fn ci_js_pred(p: Dyn) -> Str {
+    let g = get(p, 0)
+    if g == "cmp" { ci_ja(ci_l4(ci_js_s(g), ci_js_s(get(p, 1)), ci_js_term(get(p, 2)), ci_js_term(get(p, 3)))) }
+    else if g == "and" || g == "or" { ci_ja(ci_l3(ci_js_s(g), ci_js_pred(get(p, 1)), ci_js_pred(get(p, 2)))) }
+    else { ci_ja(ci_l1(ci_js_s(g))) }
+}
+fn ci_js_map(xs: Dyn, f: Str, i: i64, acc: Dyn) -> Dyn {
+    if i < len(xs) {
+        let x = get(xs, i)
+        let s = if f == "pred" { ci_js_pred(x) } else if f == "lf" { ci_js_lf(x) } else if f == "int" { ci_js_i(x) } else if f == "def" { ci_js_def(x) }
+            else if f == "item" { ci_js_item(x) } else if f == "leaf" { ci_js_leaf(x) } else if f == "step" { ci_js_step(x) } else if f == "pair" { ci_ja(ci_l2(ci_js_i(get(x, 0)), ci_js_i(get(x, 1)))) }
+            else if f == "vpair" { ci_ja(ci_l2(ci_js_s(get(x, 0)), ci_js_i(get(x, 1)))) } else { "null" }
+        ci_js_map(xs, f, i + 1, push(acc, s))
+    } else { acc }
+}
+fn ci_js_lf(r: Dyn) -> Str { ci_ja(ci_l2(ci_ja(ci_js_map(get(r, 0), "vpair", 0, list())), ci_js_i(get(r, 1)))) }
+fn ci_js_def(d: Dyn) -> Str {
+    let src = if len(d) < 5 { "null" } else if get(d, 0) == "div" { ci_js_term(get(d, 4)) } else { ci_ja(ci_l2(ci_js_term(get(get(d, 4), 0)), ci_js_term(get(get(d, 4), 1)))) }
+    let x = if get(d, 0) == "div" { ci_js_i(get(d, 3)) } else { ci_js_lf(get(d, 3)) }
+    ci_ja(push(ci_l4(ci_js_s(get(d, 0)), ci_js_s(get(d, 1)), ci_js_lf(get(d, 2)), x), src))
+}
+fn ci_js_item(it: Dyn) -> Str {
+    let t = get(it, 0)
+    if t == "len" { ci_ja(ci_l2(ci_js_s(t), ci_js_s(get(it, 1)))) }
+    else if t == "lemma" { ci_ja(ci_l3(ci_js_s(t), ci_js_lf(get(it, 1)), ci_js_proof(get(it, 2)))) }
+    else { ci_ja(ci_js_map(ci_tail1(it, 1, list()), "int", 0, ci_l1(ci_js_s(t)))) }
+}
+fn ci_tail1(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { ci_tail1(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
+fn ci_js_proof(pf: Dyn) -> Str { ci_ja(ci_l3(ci_js_s("cases"), ci_ja(ci_js_map(get(pf, 1), "int", 0, list())), ci_ja(ci_js_map(get(pf, 2), "leaf", 0, list())))) }
+fn ci_js_leaf(lv: Dyn) -> Str { ci_ja(ci_l3(ci_js_s("leaf"), ci_ja(ci_js_map(get(lv, 1), "lf", 0, list())), ci_ja(ci_js_map(get(lv, 2), "step", 0, list())))) }
+fn ci_js_step(s: Dyn) -> Str {
+    if get(s, 0) == "cut" { ci_ja(ci_l3(ci_js_s("cut"), ci_js_i(get(s, 1)), ci_js_i(get(s, 2)))) } else { ci_ja(ci_l2(ci_js_s("comb"), ci_ja(ci_js_map(get(s, 1), "pair", 0, list())))) }
+}
+fn ci_js_cert(c: Dyn) -> Str {
+    if get(c, 0) == "refuted" { ci_ja(ci_l2(ci_js_s("refuted"), ci_ja(ci_js_map(get(c, 1), "vpair", 0, list())))) }
+    else { ci_ja(ci_l4(ci_js_s("proved"), ci_ja(ci_js_map(get(c, 1), "def", 0, list())), ci_ja(ci_js_map(get(c, 2), "item", 0, list())), ci_js_proof(get(c, 3)))) }
+}
+// "uses" (not checked — read off the certificate for the reader): the hypotheses a PROVED cites,
+// the ones it drops (weakening: always sound), and the contract / lemma / assert facts among the
+// cited ones ("$r$<k>$<name>" results: an assumed postcondition, an `@a:` assert, an `@t:` ghost use).
+fn ci_js_rec(r: Dyn) -> Str {
+    let vc = get(r, 1)
+    let c = get(r, 2)
+    let cited = if get(c, 0) == "proved" { ci_cited(get(c, 2), 0, dict()) } else { ci_all_ix(len(get(vc, 0)), 0, dict()) }
+    let ks = ci_ixs(len(get(vc, 0)), 0, cited, 1, list())
+    let dr = ci_ixs(len(get(vc, 0)), 0, cited, 0, list())
+    let asm = keys(ci_assumed(get(vc, 0), ks, 0, dict()))
+    let uses = "{\"hyps\": ${ci_ja(ci_js_map(ks, "int", 0, list()))}, \"dropped\": ${ci_ja(ci_js_map(dr, "int", 0, list()))}, \"assumes\": ${ci_ja(ci_strs(asm, 0, list()))}}"
+    "    {\"verdict\": ${ci_js_s(get(r, 0))}, \"obligation\": {\"hyps\": ${ci_ja(ci_js_map(get(vc, 0), "pred", 0, list()))}, \"goal\": ${ci_js_pred(get(vc, 1))}}, \"uses\": ${uses}, \"certificate\": ${ci_js_cert(c)}}"
+}
+fn ci_cited(its: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(its) { ci_cited(its, i + 1, if get(get(its, i), 0) == "hyp" { insert(acc, int_to_str(get(get(its, i), 1)), 1) } else { acc }) } else { acc } }
+fn ci_all_ix(n: i64, i: i64, acc: Dyn) -> Dyn { if i < n { ci_all_ix(n, i + 1, insert(acc, int_to_str(i), 1)) } else { acc } }
+fn ci_ixs(n: i64, i: i64, set: Dyn, want: i64, acc: Dyn) -> Dyn { if i < n { ci_ixs(n, i + 1, set, want, if (has(set, int_to_str(i)) && want == 1) || (!has(set, int_to_str(i)) && want == 0) { push(acc, i) } else { acc }) } else { acc } }
+fn ci_strs(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { ci_strs(xs, i + 1, push(acc, ci_js_s(get(xs, i)))) } else { acc } }
+fn ci_after_num(y: Str, i: i64) -> Str { if i >= len(y) { "" } else if substr(y, i, 1) == "$" { substr(y, i + 1, len(y) - i - 1) } else { ci_after_num(y, i + 1) } }
+fn ci_dep(x: Str) -> Str { let y = if ci_is_len(x) { substr(x, 5, len(x) - 5) } else { x }  if substr(y, 0, 3) == "$r$" { ci_after_num(y, 3) } else { "" } }
+fn ci_assumed(hs: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) { ci_assumed(hs, ks, i + 1, ci_dep_go(keys(ci_vp_vars(get(hs, get(ks, i)), dict())), 0, acc)) } else { acc }
+}
+fn ci_dep_go(vs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(vs) { let d = ci_dep(get(vs, i))  ci_dep_go(vs, i + 1, if len(d) > 0 { insert(acc, d, 1) } else { acc }) } else { acc } }
+fn ci_js_recs(rs: Dyn, i: i64, acc: Str) -> Str { if i < len(rs) { ci_js_recs(rs, i + 1, if i == 0 { ci_js_rec(get(rs, i)) } else { "${acc},\n${ci_js_rec(get(rs, i))}" }) } else { acc } }
+// records: [kind, vc, cert] (smt.ax certify, `save` mode).
+pub fn cert_json(file: Str, recs: Dyn) -> Str {
+    "{\"format\": \"artex-cert-1\", \"file\": ${ci_js_s(file)}, \"certificates\": [\n${ci_js_recs(recs, 0, "")}\n]}\n"
+}
+
+// ─── Lean rendering ─────────────────────────────────────────────────────────────────────────────
+fn ci_ln_v(x: Str) -> Str { "«${x}»" }
+// every literal typed: a statement with no variable would otherwise be read over Nat (0 - 5 = 0).
+fn ci_ln_int(n: i64) -> Str { "(${int_to_str(n)} : Int)" }
+fn ci_ln_unsup_t(t: Dyn) -> Bool {
+    let g = get(t, 0)
+    if g == "int" || g == "var" { false }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { ci_ln_unsup_t(get(t, 1)) || ci_ln_unsup_t(get(t, 2)) }
+    else { true }
+}
+// a VTerm; `dm` maps a def name to its rendering (the defs of a certificate), else plain names.
+fn ci_ln_t(t: Dyn, dm: Dyn) -> Str {
+    let g = get(t, 0)
+    if g == "int" { ci_ln_int(get(t, 1)) }
+    else if g == "var" { if has(dm, get(t, 1)) { get(dm, get(t, 1)) } else { ci_ln_v(get(t, 1)) } }
+    else if g == "add" { "(${ci_ln_t(get(t, 1), dm)} + ${ci_ln_t(get(t, 2), dm)})" }
+    else if g == "sub" { "(${ci_ln_t(get(t, 1), dm)} - ${ci_ln_t(get(t, 2), dm)})" }
+    else if g == "mul" { "(${ci_ln_t(get(t, 1), dm)} * ${ci_ln_t(get(t, 2), dm)})" }
+    else if g == "div" || g == "mod" {
+        let k = vt_const(get(t, 2))
+        let b = if get(k, 0) == 1 { ci_ln_int(get(k, 1)) } else { ci_ln_t(get(t, 2), dm) }
+        "(Int.${if g == "div" { "tdiv" } else { "tmod" }} ${ci_ln_t(get(t, 1), dm)} ${b})"
+    }
+    else { "0" }
+}
+fn ci_ln_op(o: Dyn) -> Str { if o == "<=" { "≤" } else if o == ">=" { "≥" } else if o == "==" { "=" } else if o == "!=" { "≠" } else { o } }
+fn ci_ln_p(p: Dyn, dm: Dyn) -> Str {
+    let g = get(p, 0)
+    if g == "cmp" { "(${ci_ln_t(get(p, 2), dm)} ${ci_ln_op(get(p, 1))} ${ci_ln_t(get(p, 3), dm)})" }
+    else if g == "and" { "(${ci_ln_p(get(p, 1), dm)} ∧ ${ci_ln_p(get(p, 2), dm)})" }
+    else if g == "or" { "(${ci_ln_p(get(p, 1), dm)} ∨ ${ci_ln_p(get(p, 2), dm)})" }
+    else { "True" }
+}
+// the facts that let omega see through Int.tdiv / Int.tmod by a constant (Lean lemmas: the
+// preamble's ax_tdiv_spec, core's Int.tmod_def and Int.tdiv_neg), one per distinct term.
+fn ci_ln_facts_t(t: Dyn, dm: Dyn, acc: Dyn, seen: Dyn) -> i64 {
+    let g = get(t, 0)
+    if g == "add" || g == "sub" || g == "mul" { let u = ci_ln_facts_t(get(t, 1), dm, acc, seen)  ci_ln_facts_t(get(t, 2), dm, acc, seen) }
+    else if g == "div" || g == "mod" {
+        let u = ci_ln_facts_t(get(t, 1), dm, acc, seen)
+        let k = vt_const(get(t, 2))
+        if get(k, 0) == 1 && get(k, 1) != 0 {
+            let a = ci_ln_t(get(t, 1), dm)
+            let kk = get(k, 1)
+            let ak = if kk < 0 { 0 - kk } else { kk }
+            let w1 = if g == "mod" { ci_ln_fact(acc, seen, "Int.tmod_def ${a} ${ci_ln_int(kk)}") } else { 0 }
+            let w2 = if kk < 0 { ci_ln_fact(acc, seen, "Int.tdiv_neg ${a} ${int_to_str(ak)}") } else { 0 }
+            ci_ln_fact(acc, seen, "ax_tdiv_spec ${a} ${int_to_str(ak)} (by decide)")
+        } else { 0 }
+    }
+    else { 0 }
+}
+fn ci_ln_fact(acc: Dyn, seen: Dyn, f: Str) -> i64 { if has(seen, f) { 0 } else { let u = insert(seen, f, 1)  let w = push(acc, f)  0 } }
+fn ci_ln_facts_p(p: Dyn, dm: Dyn, acc: Dyn, seen: Dyn) -> i64 {
+    let g = get(p, 0)
+    if g == "cmp" { let u = ci_ln_facts_t(get(p, 2), dm, acc, seen)  ci_ln_facts_t(get(p, 3), dm, acc, seen) }
+    else if g == "and" || g == "or" { let u = ci_ln_facts_p(get(p, 1), dm, acc, seen)  ci_ln_facts_p(get(p, 2), dm, acc, seen) }
+    else { 0 }
+}
+fn ci_ln_haves(fs: Dyn, i: i64, ind: Str, acc: Str) -> Str { if i < len(fs) { ci_ln_haves(fs, i + 1, ind, "${acc}${ind}have := ${get(fs, i)}\n") } else { acc } }
+fn ci_vt_vars(t: Dyn, acc: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "var" { insert(acc, get(t, 1), 1) }
+    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { ci_vt_vars(get(t, 2), ci_vt_vars(get(t, 1), acc)) }
+    else { acc }
+}
+fn ci_vp_vars(p: Dyn, acc: Dyn) -> Dyn {
+    let g = get(p, 0)
+    if g == "cmp" { ci_vt_vars(get(p, 3), ci_vt_vars(get(p, 2), acc)) } else if g == "and" || g == "or" { ci_vp_vars(get(p, 2), ci_vp_vars(get(p, 1), acc)) } else { acc }
+}
+fn ci_is_len(v: Str) -> Bool { substr(v, 0, 5) == "$len$" }
+fn ci_has_len(p: Dyn) -> Bool { ci_hl_go(keys(ci_vp_vars(p, dict())), 0) }
+fn ci_hl_go(ks: Dyn, i: i64) -> Bool { if i < len(ks) { if ci_is_len(get(ks, i)) { true } else { ci_hl_go(ks, i + 1) } } else { false } }
+// the hypotheses the statement keeps (as the z3 side does: in-fragment, and a length hypothesis
+// only when it bounds lengths from below — lengths grow), as indices.
+fn ci_ln_kept(hs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(hs) { let h = get(hs, i)  ci_ln_kept(hs, i + 1, if vp_unsup(h) || (ci_has_len(h) && !len_upclosed(h)) { acc } else { push(acc, i) }) } else { acc }
+}
+fn ci_ln_binders(vs: Dyn) -> Str { if len(vs) == 0 { "" } else { " (${ci_bj(vs, 0, "")} : Int)" } }
+fn ci_bj(vs: Dyn, i: i64, acc: Str) -> Str { if i < len(vs) { ci_bj(vs, i + 1, if i == 0 { ci_ln_v(get(vs, i)) } else { "${acc} ${ci_ln_v(get(vs, i))}" }) } else { acc } }
+fn ci_ln_hyps(hs: Dyn, ix: Dyn, i: i64, acc: Str) -> Str { if i < len(ix) { ci_ln_hyps(hs, ix, i + 1, "${acc} (h${int_to_str(get(ix, i))} : ${ci_ln_p(get(hs, get(ix, i)), dict())})") } else { acc } }
+fn ci_ln_lens(vs: Dyn, i: i64, acc: Str) -> Str { if i < len(vs) { ci_ln_lens(vs, i + 1, if ci_is_len(get(vs, i)) { "${acc} (hl${int_to_str(i)} : 0 ≤ ${ci_ln_v(get(vs, i))})" } else { acc }) } else { acc } }
+// "theorem NAME (vars) (hyps) (len facts) : goal"
+fn ci_ln_head(nm: Str, vc: Dyn, ix: Dyn) -> Str {
+    let vs = keys(ci_vp_vars(get(vc, 1), ci_hv_go(get(vc, 0), ix, 0, dict())))
+    "theorem ${nm}${ci_ln_binders(vs)}${ci_ln_hyps(get(vc, 0), ix, 0, "")}${ci_ln_lens(vs, 0, "")} : ${ci_ln_p(get(vc, 1), dict())}"
+}
+fn ci_hv_go(hs: Dyn, ix: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ix) { ci_hv_go(hs, ix, i + 1, ci_vp_vars(get(hs, get(ix, i)), acc)) } else { acc } }
+fn ci_ln_allfacts(vc: Dyn, ix: Dyn, dm: Dyn) -> Dyn {
+    let acc = list()
+    let seen = dict()
+    let u = ci_af_go(get(vc, 0), ix, 0, dm, acc, seen)
+    let w = ci_ln_facts_p(get(vc, 1), dm, acc, seen)
+    acc
+}
+fn ci_af_go(hs: Dyn, ix: Dyn, i: i64, dm: Dyn, acc: Dyn, seen: Dyn) -> i64 { if i < len(ix) { let u = ci_ln_facts_p(get(hs, get(ix, i)), dm, acc, seen)  ci_af_go(hs, ix, i + 1, dm, acc, seen) } else { 0 } }
+fn ci_ln_conj(hs: Dyn, ix: Dyn, i: i64, acc: Str) -> Str { if i < len(ix) { ci_ln_conj(hs, ix, i + 1, "${acc}${ci_ln_p(get(hs, get(ix, i)), dict())} ∧ ") } else { acc } }
+fn ci_ln_imps(hs: Dyn, ix: Dyn, i: i64, acc: Str) -> Str { if i < len(ix) { ci_ln_imps(hs, ix, i + 1, "${acc}${ci_ln_p(get(hs, get(ix, i)), dict())} → ") } else { acc } }
+fn ci_ln_grid(vs: Dyn, i: i64, body: Str) -> Str { if i < len(vs) { "axGrid.any fun ${ci_ln_v(get(vs, i))} => ${ci_ln_grid(vs, i + 1, body)}" } else { body } }
+
+// ─── certificate replay ─────────────────────────────────────────────────────────────────────────
+// a linear form (checker form: [coeffs, k]) as `(0 : Int) + c·x + .. + k ≤ 0`, def names rendered.
+fn ci_lr_go(m: Dyn, ks: Dyn, i: i64, dm: Dyn, acc: Str) -> Str {
+    if i < len(ks) {
+        let v = get(ks, i)
+        let c = get(m, v)
+        let x = if has(dm, v) { get(dm, v) } else { ci_ln_v(v) }
+        ci_lr_go(m, ks, i + 1, dm, if c == 0 { acc } else if c == 1 { "${acc} + ${x}" } else { "${acc} + ${ci_ln_int(c)} * ${x}" })
+    } else { acc }
+}
+fn ci_ln_atom(a: Dyn, dm: Dyn) -> Str { "(0 : Int)${ci_lr_go(cert_lf_m(a), keys(cert_lf_m(a)), 0, dm, "")} + ${ci_ln_int(cert_lf_k(a))} ≤ 0" }
+fn ci_ln_case(c: Dyn, dm: Dyn) -> Str { if len(c) == 0 { "(0 : Int) ≤ 0" } else { ci_lc_go(c, 0, dm, "") } }
+fn ci_lc_go(c: Dyn, i: i64, dm: Dyn, acc: Str) -> Str { if i < len(c) { ci_lc_go(c, i + 1, dm, if i == 0 { "(${ci_ln_atom(get(c, i), dm)})" } else { "${acc} ∧ (${ci_ln_atom(get(c, i), dm)})" }) } else { acc } }
+fn ci_ln_dnf(cs: Dyn, dm: Dyn) -> Str { if len(cs) == 0 { "False" } else { ci_ld_go(cs, 0, dm, "") } }
+fn ci_ld_go(cs: Dyn, i: i64, dm: Dyn, acc: Str) -> Str { if i < len(cs) { ci_ld_go(cs, i + 1, dm, if i == 0 { "(${ci_ln_case(get(cs, i), dm)})" } else { "${acc} ∨ (${ci_ln_case(get(cs, i), dm)})" }) } else { acc } }
+fn ci_ln_pat(cs: Dyn) -> Str { if len(cs) == 0 { "⟨⟩" } else { ci_lp_go(cs, 0, "") } }
+fn ci_lp_go(cs: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(cs) {
+        let n = len(get(cs, i))
+        let p = if n <= 1 { "_" } else { "⟨${ci_us(n, 0, "")}⟩" }
+        ci_lp_go(cs, i + 1, if i == 0 { p } else { "${acc} | ${p}" })
+    } else { acc }
+}
+fn ci_us(n: i64, i: i64, acc: Str) -> Str { if i < n { ci_us(n, i + 1, if i == 0 { "_" } else { "${acc}, _" }) } else { acc } }
+// def name -> Lean rendering (Int.tdiv of its source term / the product of its factors).
+fn ci_ln_dm(defs: Dyn, i: i64, dm: Dyn) -> Dyn {
+    if i < len(defs) {
+        let d = get(defs, i)
+        let r = if len(d) < 5 { "?" } else if get(d, 0) == "div" { "(Int.tdiv ${ci_ln_t(get(d, 4), dm)} ${int_to_str(get(d, 3))})" } else { "(${ci_ln_t(get(get(d, 4), 0), dm)} * ${ci_ln_t(get(get(d, 4), 1), dm)})" }
+        ci_ln_dm(defs, i + 1, insert(dm, get(d, 1), r))
+    } else { dm }
+}
+fn ci_rp_ok_items(its: Dyn, i: i64, kept: Dyn) -> Bool {
+    if i < len(its) {
+        let t = get(get(its, i), 0)
+        let ok = if t == "hyp" { has(kept, int_to_str(get(get(its, i), 1))) } else { true }
+        if ok { ci_rp_ok_items(its, i + 1, kept) } else { false }
+    } else { true }
+}
+fn ci_kset(ix: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ix) { ci_kset(ix, i + 1, insert(acc, int_to_str(get(ix, i)), 1)) } else { acc } }
+// which node kinds a certificate uses that do not replay ("" = all replay).
+fn ci_rp_why(c: Dyn, kept: Dyn) -> Str {
+    if !ci_rp_ok_items(get(c, 2), 0, kept) { "it cites a hypothesis the Lean statement omits (a length hypothesis bounding from above, or one outside the fragment)" }
+    else { "" }
+}
+// one leaf: step lemmas (top level) + the tactic that closes a case with it.
+fn ci_rp_leaf(nm: Str, lv: Dyn, li: i64, bnd: Str, args: Str, dm: Dyn, out: Dyn) -> Str {
+    let ps = get(lv, 1)
+    let ss = get(lv, 2)
+    let d = list()
+    let u = ci_rp_prem(ps, 0, d)
+    let tac = ci_rp_ptac(ps, 0, dm, "")
+    let t2 = ci_rp_steps(nm, li, ss, 0, len(ps), d, bnd, args, dm, out, tac)
+    "(${t2}exact absurd d${int_to_str(len(ps) + len(ss) - 1)} (by decide))"
+}
+fn ci_rp_prem(ps: Dyn, i: i64, d: Dyn) -> i64 { if i < len(ps) { let u = push(d, cert_rd_lf(get(ps, i)))  ci_rp_prem(ps, i + 1, d) } else { 0 } }
+fn ci_rp_ptac(ps: Dyn, i: i64, dm: Dyn, acc: Str) -> Str { if i < len(ps) { ci_rp_ptac(ps, i + 1, dm, "${acc}have d${int_to_str(i)} : ${ci_ln_atom(cert_rd_lf(get(ps, i)), dm)} := (by assumption); ") } else { acc } }
+// replays the steps, appending each derived form to d (the same arithmetic as the checker, here
+// only to state each lemma's conclusion; Lean proves every one from exactly its premises).
+fn ci_rp_steps(nm: Str, li: i64, ss: Dyn, i: i64, n: i64, d: Dyn, bnd: Str, args: Str, dm: Dyn, out: Dyn, tac: Str) -> Str {
+    if i < len(ss) {
+        let s = get(ss, i)
+        let k = n + i
+        let refs = if get(s, 0) == "cut" { push(list(), get(s, 1)) } else { ci_rf_go(get(s, 1), 0, list()) }
+        let concl = ci_rp_concl(s, d)
+        let u = push(d, concl)
+        let ln = "${nm}_l${int_to_str(li)}_${int_to_str(k)}"
+        let w = push(out, "theorem ${ln}${bnd}${ci_rp_args(refs, 0, d, dm, "")} : ${ci_ln_atom(concl, dm)} := by omega")
+        ci_rp_steps(nm, li, ss, i + 1, n, d, bnd, args, dm, out, "${tac}have d${int_to_str(k)} : ${ci_ln_atom(concl, dm)} := ${ln}${args}${ci_rp_refs(refs, 0, "")}; ")
+    } else { tac }
+}
+fn ci_rf_go(ts: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ts) { ci_rf_go(ts, i + 1, push(acc, get(get(ts, i), 0))) } else { acc } }
+fn ci_rp_args(refs: Dyn, i: i64, d: Dyn, dm: Dyn, acc: Str) -> Str { if i < len(refs) { ci_rp_args(refs, i + 1, d, dm, "${acc} (a${int_to_str(i)} : ${ci_ln_atom(get(d, get(refs, i)), dm)})") } else { acc } }
+fn ci_rp_refs(refs: Dyn, i: i64, acc: Str) -> Str { if i < len(refs) { ci_rp_refs(refs, i + 1, "${acc} d${int_to_str(get(refs, i))}") } else { acc } }
+// the conclusion of a step, in the checker's own form (plain arithmetic; the cert already checked).
+fn ci_rp_concl(s: Dyn, d: Dyn) -> Dyn {
+    if get(s, 0) == "cut" {
+        let a = get(d, get(s, 1))
+        let g = get(s, 2)
+        let m = ci_rc_div(cert_lf_m(a), keys(cert_lf_m(a)), 0, g, dict())
+        let k = cert_lf_k(a)
+        let q = k / g
+        push(push(list(), m), if k - q * g > 0 { q + 1 } else { q })
+    } else { ci_rc_comb(get(s, 1), 0, d, dict(), 0) }
+}
+fn ci_rc_div(m: Dyn, ks: Dyn, i: i64, g: i64, out: Dyn) -> Dyn { if i < len(ks) { ci_rc_div(m, ks, i + 1, g, insert(out, get(ks, i), get(m, get(ks, i)) / g)) } else { out } }
+fn ci_rc_comb(ts: Dyn, i: i64, d: Dyn, m: Dyn, k: i64) -> Dyn {
+    if i < len(ts) {
+        let t = get(ts, i)
+        let a = get(d, get(t, 0))
+        let lam = get(t, 1)
+        ci_rc_comb(ts, i + 1, d, ci_rc_add(m, cert_lf_m(a), lam, keys(cert_lf_m(a)), 0), k + lam * cert_lf_k(a))
+    } else { push(push(list(), m), k) }
+}
+fn ci_rc_add(m: Dyn, b: Dyn, lam: i64, ks: Dyn, i: i64) -> Dyn {
+    if i < len(ks) { let v = get(ks, i)  let cur = if has(m, v) { get(m, v) } else { 0 }  ci_rc_add(insert(m, v, cur + lam * get(b, v)), b, lam, ks, i + 1) } else { m }
+}
+fn ci_n_steps(ls: Dyn, i: i64, acc: i64) -> i64 { if i < len(ls) { ci_n_steps(ls, i + 1, acc + len(get(get(ls, i), 2))) } else { acc } }
+// the whole replay theorem, or "" with the reason in `why`.
+fn ci_rp_thm(nm: Str, vc: Dyn, c: Dyn, ix: Dyn, out: Dyn) -> Str {
+    let kept = ci_kset(ix, 0, dict())
+    let ci = cert_items(vc, c)
+    let main = get(c, 3)
+    if get(ci, 0) == 0 { "-- ${nm}: replay skipped (the items do not check)" }
+    else if len(ci_rp_why(c, kept)) > 0 { "-- ${nm}: replay skipped: ${ci_rp_why(c, kept)}" }
+    else if ci_n_steps(get(main, 2), 0, 0) > 400 { "-- ${nm}: replay skipped: more than 400 steps" }
+    else {
+        let dm = ci_ln_dm(get(c, 1), 0, dict())
+        let vs = keys(ci_vp_vars(get(vc, 1), ci_hv_go(get(vc, 0), ix, 0, dict())))
+        let bnd = ci_ln_binders(vs)
+        let args = ci_bj_args(vs, 0, "")
+        let dnf = get(ci, 2)
+        let its = get(c, 2)
+        let lemmas = list()
+        let rx = insert(insert(insert(insert(insert(insert(dict(), "nm", nm), "bnd", bnd), "args", args), "dm", dm), "out", lemmas), "dnf", dnf)
+        let items = ci_ri_go(its, 0, rx, get(c, 1), "")
+        let body = "  apply Classical.byContradiction\n  intro hng\n${ci_ln_haves(ci_ln_allfacts(vc, ix, dict()), 0, "  ", "")}${items}  ${ci_rp_proof(nm, main, rx)}"
+        let rn = concat(nm, "_replay")
+        "${ci_lj(lemmas, 0, "")}${ci_ln_head(rn, vc, ix)} := by\n${body}"
+    }
+}
+fn ci_bj_args(vs: Dyn, i: i64, acc: Str) -> Str { if i < len(vs) { ci_bj_args(vs, i + 1, "${acc} ${ci_ln_v(get(vs, i))}") } else { acc } }
+fn ci_lj(xs: Dyn, i: i64, acc: Str) -> Str { if i < len(xs) { ci_lj(xs, i + 1, "${acc}${get(xs, i)}\n") } else { acc } }
+fn ci_rl_go(nm: Str, ls: Dyn, i: i64, bnd: Str, args: Str, dm: Dyn, out: Dyn, acc: Str) -> Str {
+    if i < len(ls) { ci_rl_go(nm, ls, i + 1, bnd, args, dm, out, "${acc}| ${ci_rp_leaf(nm, get(ls, i), i, bnd, args, dm, out)} ") } else { acc }
+}
+// a proof node: split the selected items' disjunctions, close every case with some leaf.
+fn ci_rp_proof(nm: Str, pf: Dyn, rx: Dyn) -> Str {
+    let leaves = ci_rl_go(nm, get(pf, 2), 0, get(rx, "bnd"), get(rx, "args"), get(rx, "dm"), get(rx, "out"), "")
+    "${ci_rs_go(get(pf, 1), 0, get(rx, "dnf"), "")}first ${leaves}"
+}
+// each item as a `have`, justified as the checker justifies it, by a Lean lemma: a hypothesis or
+// not-goal lowered (omega normalizes; grind when a product's factors are written in another order);
+// a division side condition from ax_tdiv_spec; a length fact from the statement; a square from
+// ax_sq / ax_sq0; a McCormick fact from Int.mul_nonneg over the cited bounds (grind expands the
+// product); a bounded split by cases on the factor (grind substitutes); a lemma by its own proof.
+fn ci_ri_go(its: Dyn, i: i64, rx: Dyn, defs: Dyn, acc: Str) -> Str {
+    if i < len(its) {
+        let dm = get(rx, "dm")
+        let it = get(its, i)
+        let t = get(it, 0)
+        let fa = if t == "mc" || t == "sq" || t == "sq0" || t == "split" { get(get(defs, get(it, 1)), 4) } else { list() }
+        let ra = if len(fa) == 2 { ci_ln_t(get(fa, 0), dm) } else { "" }
+        let rb = if len(fa) == 2 { ci_ln_t(get(fa, 1), dm) } else { "" }
+        let pf = if t == "div" {
+            let d = get(defs, get(it, 1))
+            "    have := ax_tdiv_spec ${ci_ln_t(get(d, 4), dm)} ${int_to_str(get(d, 3))} (by decide)\n    omega\n"
+        }
+        else if t == "sq0" { "    have := ax_sq0 ${ra}\n    first | omega | grind\n" }
+        else if t == "sq" { "    have := ax_sq ${ra} ${ci_ln_int(get(it, 2))}\n    grind\n" }
+        else if t == "mc" {
+            let f1 = "${ci_ln_int(get(it, 2))} * ${ra} + ${ci_ln_int(get(it, 3))}"
+            let f2 = "${ci_ln_int(get(it, 4))} * ${rb} + ${ci_ln_int(get(it, 5))}"
+            "    have := Int.mul_nonneg (show (0 : Int) ≤ ${f1} by omega) (show (0 : Int) ≤ ${f2} by omega)\n    grind\n"
+        }
+        else if t == "split" {
+            let x = if get(it, 2) == 1 { ra } else { rb }
+            let n = get(it, 4) - get(it, 3) + 1
+            "    have hx : ${ci_sp_or(x, get(it, 3), get(it, 4), "")} := by omega\n    rcases hx with ${ci_sp_pat(n, 0, "")} <;> grind\n"
+        }
+        else if t == "lemma" {
+            let a = cert_rd_lf(get(it, 1))
+            let sub = concat(get(rx, "nm"), "_i${int_to_str(i)}")
+            "    apply Classical.byContradiction\n    intro hneg\n    have hn : ${ci_ln_atom(ci_tneg(a), dm)} := by omega\n    ${ci_rp_proof(sub, get(it, 2), rx)}\n"
+        }
+        else { "    first | omega | grind\n" }
+        ci_ri_go(its, i + 1, rx, defs, "${acc}  have it${int_to_str(i)} : ${ci_ln_dnf(get(get(rx, "dnf"), i), dm)} := by\n${pf}")
+    } else { acc }
+}
+fn ci_sp_or(x: Str, v: i64, hi: i64, acc: Str) -> Str { if v <= hi { ci_sp_or(x, v + 1, hi, if len(acc) == 0 { "${x} = ${ci_ln_int(v)}" } else { "${acc} ∨ ${x} = ${ci_ln_int(v)}" }) } else { acc } }
+fn ci_sp_pat(n: i64, i: i64, acc: Str) -> Str { if i < n { ci_sp_pat(n, i + 1, if i == 0 { "h" } else { "${acc} | h" }) } else { acc } }
+// NOT (L <= 0) as the checker states it: -L + 1 <= 0, divided by the gcd of its coefficients.
+fn ci_tneg(a: Dyn) -> Dyn {
+    let m = cert_lf_m(a)
+    let neg = ci_rc_add(dict(), m, 0 - 1, keys(m), 0)
+    let g = ci_gcd_m(neg, keys(neg), 0, 0)
+    let k = 1 - cert_lf_k(a)
+    if g > 1 { let q = k / g  push(push(list(), ci_rc_div(neg, keys(neg), 0, g, dict())), if k - q * g > 0 { q + 1 } else { q }) } else { push(push(list(), neg), k) }
+}
+fn ci_gcd(a: i64, b: i64) -> i64 { if b == 0 { a } else { ci_gcd(b, a % b) } }
+fn ci_gcd_m(m: Dyn, ks: Dyn, i: i64, g: i64) -> i64 { if i < len(ks) { let c = get(m, get(ks, i))  ci_gcd_m(m, ks, i + 1, ci_gcd(g, if c < 0 { 0 - c } else { c })) } else { g } }
+fn ci_rs_go(sel: Dyn, i: i64, dnf: Dyn, acc: Str) -> Str { if i < len(sel) { ci_rs_go(sel, i + 1, dnf, "${acc}rcases it${int_to_str(get(sel, i))} with ${ci_ln_pat(get(dnf, get(sel, i)))} <;> ") } else { acc } }
+
+// ─── the Lean file ──────────────────────────────────────────────────────────────────────────────
+fn ci_ln_pre() -> Str {
+    "-- generated by `ax verify --lean` (ADR-0164): Artex obligations over Int, judged by Lean.\nset_option linter.unusedVariables false\nset_option maxRecDepth 4000\n\ntheorem ax_tdiv_spec (a k : Int) (hk : 0 < k) :\n    (0 ≤ a → 0 ≤ a - k * Int.tdiv a k ∧ a - k * Int.tdiv a k ≤ k - 1) ∧\n    (a < 0 → -(k - 1) ≤ a - k * Int.tdiv a k ∧ a - k * Int.tdiv a k ≤ 0) := by\n  constructor\n  · intro ha\n    rw [Int.tdiv_eq_ediv_of_nonneg ha]\n    have h1 := Int.emod_add_mul_ediv a k\n    have h2 := Int.emod_nonneg a (by omega : k ≠ 0)\n    have h3 := Int.emod_lt_of_pos a hk\n    omega\n  · intro ha\n    have h' : 0 ≤ -a := by omega\n    have e : Int.tdiv a k = -((-a) / k) := by\n      rw [← Int.tdiv_eq_ediv_of_nonneg h', Int.neg_tdiv, Int.neg_neg]\n    rw [e, Int.mul_neg]\n    have h1 := Int.emod_add_mul_ediv (-a) k\n    have h2 := Int.emod_nonneg (-a) (by omega : k ≠ 0)\n    have h3 := Int.emod_lt_of_pos (-a) hk\n    omega\ntheorem ax_sq (a c : Int) : 0 ≤ (a - c) * (a - c - 1) := by\n  by_cases h : a - c < 1\n  · exact Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)\n  · exact Int.mul_nonneg (by omega) (by omega)\ntheorem ax_sq0 (a : Int) : 0 ≤ a * a := by\n  by_cases h : a < 0\n  · exact Int.mul_nonneg_of_nonpos_of_nonpos (by omega) (by omega)\n  · exact Int.mul_nonneg (by omega) (by omega)\ndef axGrid : List Int := [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5]\n\n"
+}
+// records: [label, native letter P/R/U, vc, cert-or-[]] (the --oracle enumeration).
+fn ci_ln_rec(r: Dyn, n: i64) -> Str {
+    let nm = "ob_${int_to_str(n)}"
+    let lab = get(r, 0)
+    let nat = get(r, 1)
+    let vc = get(r, 2)
+    let c = get(r, 3)
+    let hs = get(vc, 0)
+    let ix = ci_ln_kept(hs, 0, list())
+    let head = "-- ${nm} native=${nat} cert=${if len(c) > 0 { "checked" } else { "none" }} :: ${lab}\n"
+    if vp_unsup(get(vc, 1)) { "${head}-- ${nm}: skipped (outside what the export states)\n\n" }
+    else {
+        let auto = "${ci_ln_head(nm, vc, ix)} := by\n${ci_ln_haves(ci_ln_allfacts(vc, ix, dict()), 0, "  ", "")}  omega\n"
+        let vs = keys(ci_vp_vars(get(vc, 1), ci_hv_go(hs, ix, 0, dict())))
+        let gb = "decide (${ci_ln_conj(hs, ix, 0, "")}¬ ${ci_ln_p(get(vc, 1), dict())})"
+        let grid = if nat == "P" && len(vs) <= 3 { "#eval if (${ci_ln_grid(vs, 0, gb)}) then \"GRIDCEX ${nm}\" else \"gridok ${nm}\"\n" } else { "" }
+        let cex = if nat == "R" && len(c) > 0 && get(c, 0) == "refuted" && len(ix) == len(hs) {
+            let allv = keys(ci_vp_vars(get(vc, 1), ci_hv_go(hs, ix, 0, dict())))
+            let q = if len(allv) == 0 { "" } else { "∀${ci_ln_binders(allv)}, " }
+            "theorem ${nm}_cex : ¬ (${q}${ci_ln_imps(hs, ix, 0, "")}${ci_ln_p(get(vc, 1), dict())}) :=\n  fun h => absurd (h${ci_cx_args(allv, 0, ci_asg_of(get(c, 1), 0, dict()), "")}${ci_dec_n(len(ix), 0, "")}) (by decide)\n"
+        } else { "" }
+        let rp = if nat == "P" && len(c) > 0 && get(c, 0) == "proved" { let out = list()  "${ci_rp_thm(nm, vc, c, ix, out)}\n" } else { "" }
+        "${head}${auto}${grid}${cex}${rp}\n"
+    }
+}
+fn ci_asg_of(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { ci_asg_of(ps, i + 1, insert(acc, get(get(ps, i), 0), get(get(ps, i), 1))) } else { acc } }
+fn ci_cx_args(vs: Dyn, i: i64, w: Dyn, acc: Str) -> Str { if i < len(vs) { ci_cx_args(vs, i + 1, w, "${acc} ${ci_ln_int(if has(w, get(vs, i)) { get(w, get(vs, i)) } else { 0 })}") } else { acc } }
+fn ci_dec_n(n: i64, i: i64, acc: Str) -> Str { if i < n { ci_dec_n(n, i + 1, "${acc} (by decide)") } else { acc } }
+fn ci_lr_go_all(rs: Dyn, i: i64, acc: Str) -> Str { if i < len(rs) { ci_lr_go_all(rs, i + 1, "${acc}${ci_ln_rec(get(rs, i), i)}") } else { acc } }
+pub fn lean_file(recs: Dyn) -> Str { "${ci_ln_pre()}${ci_lr_go_all(recs, 0, "")}" }

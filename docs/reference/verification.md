@@ -20,9 +20,9 @@ verdict line per obligation**:
 
 | Verdict | Meaning |
 |---|---|
-| `PROVED [native]` | discharged by the built-in solver |
+| `PROVED [native, checked]` | discharged by the built-in solver, and its certificate accepted by the independent checker (below) |
 | `PROVED by z3 only` | the built-in solver could not decide it; the external solver Z3, when installed, proved it |
-| `REFUTED [native]` / `REFUTED by z3 only` | proven false: every value that can reach the point violates the predicate, or a counterexample exists using only values the `where`s allow. The built-in solver refutes only on a concrete integer input it has evaluated against the predicate |
+| `REFUTED [native, checked]` / `REFUTED by z3 only` | proven false: every value that can reach the point violates the predicate, or a counterexample exists using only values the `where`s allow. The built-in solver refutes only on a concrete integer input it has evaluated against the predicate, and the checker re-evaluates that input |
 | `UNDECIDED` | neither proved nor refuted, with the reason: the counterexample depends on a value nothing constrains (an unrefined parameter, a call result), the predicate is outside the fragment, or the built-in solver cannot decide it and Z3 is absent, gave up, or was disabled |
 
 The built-in solver is written in Artex (`compiler/selfhost/lia.ax`): linear integer arithmetic
@@ -32,6 +32,29 @@ small ranges), and a bounded search for a counterexample. Z3 is consulted only f
 leaves undecided, and the summary lines count the two engines apart. `ax verify --no-z3` (or
 `AX_NO_Z3=1`) runs the built-in solver alone, so a report reads the same on a machine with or
 without Z3.
+
+### Certificates: every built-in verdict is checked
+
+The built-in solver does not just answer; for every `PROVED` and `REFUTED` it gives `ax verify` a
+**certificate**, and a small, separate checker written in Artex
+(`compiler/selfhost/cert.ax`) re-verifies it with arithmetic only — no search, every integer
+bounded and every sum and product overflow-checked. A `REFUTED` certificate is the
+counterexample, re-evaluated against the predicate. A `PROVED` certificate records why: the
+fresh names that stand for `x / k`, `x % k` and products, the facts assumed about them (the
+truncating-division bounds, square and sign facts, factor bounds each with its own proof), and,
+for every case of the hypotheses and the negated goal, a derivation of `0 < 0`-style
+contradiction by non-negative combinations and integer rounding. `[native, checked]` on a
+line and the `certs` summary line say the checker accepted them. A certificate the checker
+rejects is an internal error, never a silent `PROVED`: the obligation reads
+`UNDECIDED (INTERNAL ERROR: …)`, the report ends with an `INTERNAL ERROR` line naming the
+obligation, and `ax verify` exits `1` with `verify FAILED: INTERNAL ERROR`.
+
+`ax verify --cert out.json f.ax` also writes every checked certificate, one JSON record per
+distinct condition (`{"verdict", "obligation": {"hyps", "goal"}, "certificate"}`; the format is
+in ADR-0164). `ax verify --lean dir f.ax` writes `dir/<stem>.lean`: each condition as a Lean 4
+theorem over `Int` (Artex `/` and `%` as `Int.tdiv` / `Int.tmod`), and each `PROVED` certificate
+replayed step by step for Lean's kernel to check. `scripts/ax-lean-oracle.sh` runs Lean over the
+oracle corpus and fails on any disagreement; it skips, with exit 0, where no Lean is installed.
 
 The exit status follows the verdicts: any `REFUTED` makes `ax verify` print `verify FAILED`
 and exit `1`; `UNDECIDED` alone exits `0` and the headline says
@@ -70,11 +93,12 @@ fn main() -> i64 {
 ```
 ok
   failures   no un-declared Failure surface
-  callsite   inc: `0 <= x` for param `x` at 11:11 — PROVED [native]
+  callsite   inc: `0 <= x` for param `x` at 11:11 — PROVED [native, checked]
   callsite   1/1 call-site `where` obligation(s) discharged (1 native, 0 by z3 only)
-  refine     clamp_low: `0 <= result` — PROVED [native]
-  refine     inc: `0 <= result` — PROVED [native]
+  refine     clamp_low: `0 <= result` — PROVED [native, checked]
+  refine     inc: `0 <= result` — PROVED [native, checked]
   refine     2 fn refinement(s) proved (2 native, 0 by z3 only)
+  certs      3 native verdict(s) certificate-checked (3 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -101,10 +125,11 @@ fn main() -> i64 {
 ```
 verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   failures   no un-declared Failure surface
-  callsite   inc: cannot prove `0 <= x` for param `x` at 8:11 — REFUTED [native] (a caller value reaching this site violates the callee's `where`)
+  callsite   inc: cannot prove `0 <= x` for param `x` at 8:11 — REFUTED [native, checked] (a caller value reaching this site violates the callee's `where`)
   callsite   0/1 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
-  refine     inc: `0 <= result` — PROVED [native]
+  refine     inc: `0 <= result` — PROVED [native, checked]
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      2 native verdict(s) certificate-checked (1 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -132,10 +157,11 @@ fn main() -> i64 {
 ```
 verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   failures   no un-declared Failure surface
-  callsite   bad: `0 <= x` for param `x` at 8:11 — PROVED [native]
+  callsite   bad: `0 <= x` for param `x` at 8:11 — PROVED [native, checked]
   callsite   1/1 call-site `where` obligation(s) discharged (1 native, 0 by z3 only)
-  refine     bad: `result < x` — REFUTED [native] (no input admitted by `bad`'s `where`s establishes it)
+  refine     bad: `result < x` — REFUTED [native, checked] (no input admitted by `bad`'s `where`s establishes it)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  certs      2 native verdict(s) certificate-checked (1 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -170,8 +196,9 @@ ok, with 2 UNDECIDED obligation(s) — not proved (`ax verify --strict` fails on
   callsite   inc: cannot prove `0 <= x` for param `x` at 7:5 — UNDECIDED (a counterexample needs a value of `n` that no in-fragment `where` of `twice` rules out — add one to decide)
   callsite   inc: cannot prove `0 <= x` for param `x` at 7:14 — UNDECIDED (a counterexample needs a value of `n` that no in-fragment `where` of `twice` rules out — add one to decide)
   callsite   0/2 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
-  refine     inc: `0 <= result` — PROVED [native]
+  refine     inc: `0 <= result` — PROVED [native, checked]
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -269,10 +296,11 @@ fn main() -> i64 {
 ok
   failures   no un-declared Failure surface
   loopinv    1 loop invariant(s) discharged (established on entry + preserved by the iteration)
-  callsite   sum_to: `0 <= n` for param `n` at 13:11 — PROVED [native]
+  callsite   sum_to: `0 <= n` for param `n` at 13:11 — PROVED [native, checked]
   callsite   1/1 call-site `where` obligation(s) discharged (1 native, 0 by z3 only)
-  refine     sum_to: `0 <= result` — PROVED [native]
+  refine     sum_to: `0 <= result` — PROVED [native, checked]
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      3 native verdict(s) certificate-checked (3 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -362,25 +390,26 @@ fn main() -> i64 {
 ```
 ok
   failures   no un-declared Failure surface
-  callsite   halve_bounds: `x >= 0` for param `x` at 11:5 — PROVED [native]
-  callsite   halve_bounds: `h == x / 2` for param `x` at 11:5 — PROVED [native]
-  callsite   halve_bounds: `x >= 0` for param `x` at 13:5 — PROVED [native]
-  callsite   halve_bounds: `h == x / 2` for param `x` at 13:5 — PROVED [native]
-  callsite   halve_bounds: `x >= 0` for param `x` at 16:5 — PROVED [native]
-  callsite   halve_bounds: `h == x / 2` for param `x` at 16:5 — PROVED [native]
-  callsite   halve_bounds: `x >= 0` for param `x` at 18:5 — PROVED [native]
-  callsite   halve_bounds: `h == x / 2` for param `x` at 18:5 — PROVED [native]
-  callsite   halve_bounds: `x >= 0` for param `x` at 20:5 — PROVED [native]
-  callsite   halve_bounds: `h == x / 2` for param `x` at 20:5 — PROVED [native]
-  callsite   shrink: `x >= 0` for param `x` at 25:11 — PROVED [native]
+  callsite   halve_bounds: `x >= 0` for param `x` at 11:5 — PROVED [native, checked]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 11:5 — PROVED [native, checked]
+  callsite   halve_bounds: `x >= 0` for param `x` at 13:5 — PROVED [native, checked]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 13:5 — PROVED [native, checked]
+  callsite   halve_bounds: `x >= 0` for param `x` at 16:5 — PROVED [native, checked]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 16:5 — PROVED [native, checked]
+  callsite   halve_bounds: `x >= 0` for param `x` at 18:5 — PROVED [native, checked]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 18:5 — PROVED [native, checked]
+  callsite   halve_bounds: `x >= 0` for param `x` at 20:5 — PROVED [native, checked]
+  callsite   halve_bounds: `h == x / 2` for param `x` at 20:5 — PROVED [native, checked]
+  callsite   shrink: `x >= 0` for param `x` at 25:11 — PROVED [native, checked]
   callsite   11/11 call-site `where` obligation(s) discharged (11 native, 0 by z3 only)
-  assert     halve_bounds: `2 * (x / 2) <= x` at 6:5 — PROVED [native]
-  assert     shrink: `4 * b <= x` at 14:5 — PROVED [native]
+  assert     halve_bounds: `2 * (x / 2) <= x` at 6:5 — PROVED [native, checked]
+  assert     shrink: `4 * b <= x` at 14:5 — PROVED [native, checked]
   assert     2/2 assert step(s) proved
-  lemma      halve_bounds: `2 * h <= x && x <= 2 * h + 1 && h >= 0` — PROVED [native]
-  refine     shrink: `32 * result <= x` — PROVED [native]
+  lemma      halve_bounds: `2 * h <= x && x <= 2 * h + 1 && h >= 0` — PROVED [native, checked]
+  refine     shrink: `32 * result <= x` — PROVED [native, checked]
   lemma      1/1 lemma(s) proved (1 native, 0 by z3 only)
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      15 native verdict(s) certificate-checked (15 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -419,18 +448,19 @@ fn main() -> i64 {
 ```
 ok
   failures   no un-declared Failure surface
-  callsite   after: `n >= 0` for param `n` at 16:11 — PROVED [native]
-  callsite   steps: `n >= 0` for param `n` at 11:5 — PROVED [native]
-  callsite   steps: `a == 3 * n + 1` for param `n` at 11:5 — PROVED [native]
-  callsite   steps: `n >= 0` for param `n` at 6:9 — PROVED [native]
-  callsite   steps: `a == 3 * n + 1` for param `n` at 6:9 — PROVED [native]
+  callsite   after: `n >= 0` for param `n` at 16:11 — PROVED [native, checked]
+  callsite   steps: `n >= 0` for param `n` at 11:5 — PROVED [native, checked]
+  callsite   steps: `a == 3 * n + 1` for param `n` at 11:5 — PROVED [native, checked]
+  callsite   steps: `n >= 0` for param `n` at 6:9 — PROVED [native, checked]
+  callsite   steps: `a == 3 * n + 1` for param `n` at 6:9 — PROVED [native, checked]
   callsite   5/5 call-site `where` obligation(s) discharged (5 native, 0 by z3 only)
-  decreases  steps: `n` at the call at 6:9 — PROVED [native]
+  decreases  steps: `n` at the call at 6:9 — PROVED [native, checked]
   decreases  1/1 termination-measure obligation(s) proved
-  refine     after: `result > n` — PROVED [native]
-  lemma      steps: `a >= n + 1` — PROVED [native]
+  refine     after: `result > n` — PROVED [native, checked]
+  lemma      steps: `a >= n + 1` — PROVED [native, checked]
   lemma      1/1 lemma(s) proved (1 native, 0 by z3 only)
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      8 native verdict(s) certificate-checked (8 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -461,17 +491,18 @@ fn main() -> i64 {
 ```
 ok
   failures   no un-declared Failure surface
-  callsite   count_down: `n >= 0` for param `n` at 8:11 — PROVED [native]
-  callsite   count_down: `n >= 0` for param `n` at 4:28 — PROVED [native]
+  callsite   count_down: `n >= 0` for param `n` at 8:11 — PROVED [native, checked]
+  callsite   count_down: `n >= 0` for param `n` at 4:28 — PROVED [native, checked]
   callsite   2/2 call-site `where` obligation(s) discharged (2 native, 0 by z3 only)
-  decreases  count_down: `n` at the call at 4:28 — PROVED [native]
+  decreases  count_down: `n` at the call at 4:28 — PROVED [native, checked]
   decreases  1/1 termination-measure obligation(s) proved
-  refine     count_down: `result == 0` — PROVED [native]
+  refine     count_down: `result == 0` — PROVED [native, checked]
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
+  certs      4 native verdict(s) certificate-checked (4 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
-Without the `decreases n` clause the refine line reads `PROVED [native] (assuming termination —
+Without the `decreases n` clause the refine line reads `PROVED [native, checked] (assuming termination —
 the recursive call(s) assume this postcondition; no termination argument)`. Mutually recursive
 functions keep that label even with a measure: only direct self-calls are measured.
 
@@ -507,10 +538,11 @@ fn main() -> i64 {
 ```
 verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   failures   no un-declared Failure surface
-  lemma      big: `n > 5` — REFUTED [native] (a counterexample exists: an input admitted by the lemma's `where`s breaks it)
-  refine     count: `result > 5` — PROVED [native] modulo the lemma `big` (REFUTED), which is not proved
+  lemma      big: `n > 5` — REFUTED [native, checked] (a counterexample exists: an input admitted by the lemma's `where`s breaks it)
+  refine     count: `result > 5` — PROVED [native, checked] modulo the lemma `big` (REFUTED), which is not proved
   lemma      0/1 lemma(s) proved (0 native, 0 by z3 only)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  certs      2 native verdict(s) certificate-checked (1 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -615,6 +647,7 @@ fn main() -> i64 {
 ok
   failures   risky: CAN FAIL via an un-declared raise (1 site(s))
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  certs      1 native verdict(s) certificate-checked (0 proved, 1 refuted), 0 rejected
 ```
 
 `ax check` accepts `risky`; the report is advice. Adding `performs raise` to `risky`, or
@@ -632,12 +665,18 @@ It proves (`PROVED`) or refutes (`REFUTED`):
 - result and parameter refinements over integer arithmetic, at every call site, each with its
   own verdict line naming the engine that decided it;
 - a callee's proved postcondition, assumed at its call sites; a recursive function's
-  postcondition, by assuming it at the recursive calls (`PROVED [native] (assuming
+  postcondition, by assuming it at the recursive calls (`PROVED [native, checked] (assuming
   termination ...)`, unless the function carries a proved `decreases` measure);
 - `assert` steps, lemmas, and `decreases` measures (above), each with its own line;
 - loop invariants (established on entry, preserved by the body);
 - the undeclared-Failure surface of each function (advice only: the `CAN FAIL` lines do not
   change the exit status).
+
+Every built-in verdict among these rests on a certificate the checker accepted. What the
+checker trusts: the conditions `ax verify` generates from the program, that a `len(..)` is never
+negative and may only grow, and Artex's own integer operations. The composition around a verdict
+(which postconditions may be assumed, the `modulo` and `assuming termination` wording) is the
+report's bookkeeping, not part of a certificate; a certificate lists the hypotheses it used.
 
 It does not:
 
@@ -683,14 +722,15 @@ fn main() -> i64 {
 ```
 verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   failures   no un-declared Failure surface
-  callsite   scale: `1 <= x` for param `x` at 21:11 — PROVED [native]
-  callsite   scale: `1 <= y` for param `y` at 21:11 — PROVED [native]
+  callsite   scale: `1 <= x` for param `x` at 21:11 — PROVED [native, checked]
+  callsite   scale: `1 <= y` for param `y` at 21:11 — PROVED [native, checked]
   callsite   2/2 call-site `where` obligation(s) discharged (2 native, 0 by z3 only)
-  refine     even: `result % 2 == 0` — PROVED [native]
-  refine     rem: `0 <= result` — REFUTED [native] (a counterexample exists: an input admitted by `rem`'s `where`s breaks it)
-  refine     scale: `result >= x` — PROVED [native]
-  refine     square: `0 <= result` — PROVED [native]
+  refine     even: `result % 2 == 0` — PROVED [native, checked]
+  refine     rem: `0 <= result` — REFUTED [native, checked] (a counterexample exists: an input admitted by `rem`'s `where`s breaks it)
+  refine     scale: `result >= x` — PROVED [native, checked]
+  refine     square: `0 <= result` — PROVED [native, checked]
   refine     3 fn refinement(s) proved (3 native, 0 by z3 only)
+  certs      6 native verdict(s) certificate-checked (5 proved, 1 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
@@ -750,9 +790,10 @@ fn main() -> i64 {
 ```
 verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   failures   no un-declared Failure surface
-  callsite   at: cannot prove `0 <= i && i < len(xs)` for param `xs` at 8:11 — REFUTED [native] (a caller value reaching this site violates the callee's `where`)
+  callsite   at: cannot prove `0 <= i && i < len(xs)` for param `xs` at 8:11 — REFUTED [native, checked] (a caller value reaching this site violates the callee's `where`)
   callsite   0/1 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
+  certs      1 native verdict(s) certificate-checked (0 proved, 1 refuted), 0 rejected
 ```
 
 A length that is not a literal's (a parameter's, or one the program may have grown) stays
@@ -795,4 +836,4 @@ rules them out turns a run-time death into a compile-time guarantee only where t
   collection contents; a `pure fn` called in a `where` is allowed but outside the solver's
   fragment (UNDECIDED).
 
-*Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle).*
+*Design notes: ADR-0094 (decidable floor), ADR-0099 (SMT driver), ADR-0110 (refinement syntax), ADR-0155 (verdicts and exit policy), ADR-0158 (contracts compose), ADR-0161 (proof authoring), ADR-0162 (the native solver; Z3 as oracle), ADR-0164 (certificates; Lean as oracle).*

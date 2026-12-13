@@ -548,9 +548,13 @@ describe these as sharp edges. They no longer are:
 - **A literal list's length was unknown to `ax verify`.** `at([1, 2, 3], 5)` read UNDECIDED; a
   literal argument's length is now known, so that call is REFUTED (and a let-bound literal gives
   `len(xs) >= 3`) ([verification](verification.md), ADR-0161).
+- **A length bound through `/` survived a `push`.** `ax verify` dropped a hypothesis such as
+  `len(xs) <= 3` once the list could have grown, but not `len(xs) / 2 <= 3`: after eight pushes
+  a false postcondition `len(xs) / 2 <= 3` read `PROVED`. Such a hypothesis is now not used
+  (the obligation reads UNDECIDED). The certificate checker found it ([verification](verification.md), ADR-0164).
 - **A `lin`, `aff` or `gr[n]` value could escape counting** by being passed to an ungraded
   parameter, stored in a list or tuple, rebound by a pattern, passed to a local lambda, or
   used in a body that can reach a multi-shot operation. Each is now a check error
   ([grades](grades.md)).
 
-*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle), ADR-0163 (loop bodies are typed).*
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle), ADR-0163 (loop bodies are typed), ADR-0164 (certificates, Lean as oracle).*

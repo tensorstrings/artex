@@ -461,6 +461,14 @@ if "$root/scripts/ax-oracle.sh"; then :; else
   fail=1
 fi
 
+# ADR-0164 step 1: the Lean gate. Each obligation is exported as a Lean 4 theorem and each native
+# certificate is replayed in Lean. Native PROVED that Lean finds false, or a certificate Lean
+# rejects, is red. Skips loudly (exit 0) where no Lean toolchain is installed; never downloads one.
+if "$root/scripts/ax-lean-oracle.sh"; then :; else
+  echo "==> FAIL: the Lean oracle gate (scripts/ax-lean-oracle.sh) — a disagreement, a rejected certificate, or a failed run"
+  fail=1
+fi
+
 # AX_GC smoke (artex-8uye): the AOT OPT-IN link (`AX_GC=1 ax build` of a native-shape program,
 # the path ADR-0119's tier split keeps opt-in) must keep BUILDING and keep programs CORRECT —
 # the original bug (gc.c vs runtime_min.c duplicate symbols) lived for months because nothing
