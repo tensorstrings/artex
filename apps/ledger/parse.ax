@@ -1,0 +1,343 @@
+// apps/ledger/parse.ax - the journal parser.
+//
+// THE FORMAT (one file, no includes):
+//
+//     ; a comment line (also `#` at the start of a line); `;` anywhere starts a comment
+//     2024-01-05 Opening balance          <- a transaction header: date, then a description
+//         assets:bank           250000    <- an indented posting: account, amount in minor units
+//         equity:opening                  <- at most one posting may leave its amount out:
+//                                            it takes whatever balances the transaction
+//     2024-01-09 Dinner, split three ways
+//         expenses:food:alice,expenses:food:bob,expenses:food:carol   10000
+//         assets:bank          -10000     <- several accounts joined by `,` share the amount
+//
+// Accounts are `:`-separated segments of letters, digits, `_` and `-`. Amounts are integers
+// with an optional sign and `_` digit separators, at most 10^12 in size. A transaction needs at
+// least two posting lines and must sum to zero.
+//
+// ERRORS. The parser stops at the first error and reports it through the `parse_fail`
+// operation (a Failure: it never resumes) with the line, column and a stable kind name. Why an
+// effect rather than returning `Result`: every helper below can fail, and with `Result` each
+// call would need a `match` to pass the error up (there is no `?` and no early `return`).
+// With the effect the happy path reads straight through, the row `performs parse_fail` says
+// exactly which functions can fail, and the caller chooses the policy with one
+// `try ... handle ParseFail(e)`.
+
+use model::{Posting, Txn, ParseError, ParseFail, max_amount, fmt_amount}
+use dates::{days_in_month, encode_date}
+use split::{split_amount}
+use std::str::{lines, split, trim, trim_end}
+
+/// A posting line as written, before the transaction is closed: `amount` is meaningful only
+/// when `given` is true.
+struct Raw {
+    accounts: List[Str],
+    amount: i64,
+    given: Bool,
+    line: i64,
+    col: i64,
+}
+
+// No `let x: T = ..` annotations in this module or anything it calls: a typed `let` in code
+// that runs under the parser's `try` makes the whole program fall back to the interpreter
+// tier (see the README). Elements are typed by these accessors instead (an element read out of
+// a `List[Raw]` is not a `Raw` to the checker without one).
+fn raw_at(xs: List[Raw], i: i64) -> Raw {
+    get(xs, i)
+}
+
+fn fail_at(line: i64, col: i64, kind: Str, msg: Str) -> i64 performs parse_fail {
+    parse_fail(ParseError(line: line, col: col, kind: kind, msg: msg))
+}
+
+fn byte(s: Str, i: i64) -> i64 {
+    ord(s[i])
+}
+
+fn is_digit_at(s: Str, i: i64) -> Bool {
+    if i < len(s) {
+        let b = byte(s, i)
+        b >= 48 && b <= 57
+    } else {
+        false
+    }
+}
+
+fn is_ws(b: i64) -> Bool {
+    b == 32 || b == 9 || b == 13
+}
+
+/// The first index at or after `i` that is not a space or tab (len(s) if none).
+fn skip_ws(s: Str, i: i64) -> i64 {
+    var j := i
+    while j < len(s) && is_ws(byte(s, j)) {
+        j := j + 1
+    }
+    j
+}
+
+/// The first index at or after `i` that is a space or tab (len(s) if none).
+fn token_end(s: Str, i: i64) -> i64 {
+    var j := i
+    while j < len(s) && !is_ws(byte(s, j)) {
+        j := j + 1
+    }
+    j
+}
+
+/// The decimal value of s[a:b], which must be all digits.
+fn digits_value(s: Str, a: i64, b: i64) -> i64 {
+    var v := 0
+    var i := a
+    while i < b {
+        v := v * 10 + (byte(s, i) - 48)
+        i := i + 1
+    }
+    v
+}
+
+/// The text without its comment: `;` anywhere starts one.
+fn strip_comment(s: Str) -> Str {
+    var i := 0
+    var cut := len(s)
+    while i < len(s) {
+        if byte(s, i) == 59 {
+            cut := i
+            break
+        }
+        i := i + 1
+    }
+    trim_end(s[0:cut])
+}
+
+fn is_account_byte(b: i64) -> Bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 45
+}
+
+/// Check one account name; `col` is where it starts on the line.
+fn check_account(name: Str, line: i64, col: i64) -> Str performs parse_fail {
+    if len(name) == 0 {
+        fail_at(line, col, "account", "empty account name")
+    }
+    var i := 0
+    var seg := 0
+    while i < len(name) {
+        let b = byte(name, i)
+        if b == 58 {
+            if seg == 0 {
+                fail_at(line, col + i, "account", "empty segment in account `${name}`")
+            }
+            seg := 0
+        } else if is_account_byte(b) {
+            seg := seg + 1
+        } else if b >= 128 {
+            fail_at(line, col + i, "account", "non-ASCII character in account `${name}` (letters, digits, `_`, `-` and `:` only)")
+        } else {
+            fail_at(line, col + i, "account", "unexpected character `${name[i]}` in account `${name}`")
+        }
+        i := i + 1
+    }
+    if seg == 0 {
+        fail_at(line, col + len(name) - 1, "account", "account `${name}` ends with `:`")
+    }
+    name
+}
+
+/// Parse an amount token s[a:b] (sign, digits, `_` separators), bounded by max_amount().
+fn parse_amount(s: Str, a: i64, b: i64, line: i64) -> i64 performs parse_fail {
+    var i := a
+    var neg := false
+    if i < b && (byte(s, i) == 45 || byte(s, i) == 43) {
+        neg := byte(s, i) == 45
+        i := i + 1
+    }
+    if i >= b {
+        fail_at(line, a + 1, "amount", "expected digits in amount `${s[a:b]}`")
+    }
+    var v := 0
+    var ndig := 0
+    var prev_us := false
+    while i < b {
+        let c = byte(s, i)
+        if c >= 48 && c <= 57 {
+            if v > (max_amount() - (c - 48)) / 10 {
+                fail_at(line, a + 1, "range", "amount `${s[a:b]}` is larger than ${max_amount()} minor units")
+            }
+            v := v * 10 + (c - 48)
+            ndig := ndig + 1
+            prev_us := false
+        } else if c == 95 && ndig > 0 && !prev_us {
+            prev_us := true
+        } else if c == 46 {
+            fail_at(line, i + 1, "amount", "amounts are integers in minor units (write 1250, not 12.50)")
+        } else {
+            fail_at(line, i + 1, "amount", "unexpected character `${s[i]}` in amount `${s[a:b]}`")
+        }
+        i := i + 1
+    }
+    if prev_us {
+        fail_at(line, b, "amount", "amount `${s[a:b]}` ends with `_`")
+    }
+    if neg { 0 - v } else { v }
+}
+
+/// Parse a header line: `YYYY-MM-DD description`. Answers (date code, description).
+fn parse_header(s: Str, line: i64) -> (i64, Str) performs parse_fail {
+    let shape_ok = len(s) >= 10 && is_digit_at(s, 0) && is_digit_at(s, 1) && is_digit_at(s, 2) && is_digit_at(s, 3) && byte(s, 4) == 45 && is_digit_at(s, 5) && is_digit_at(s, 6) && byte(s, 7) == 45 && is_digit_at(s, 8) && is_digit_at(s, 9)
+    if !shape_ok {
+        fail_at(line, 1, "date", "expected a date YYYY-MM-DD at the start of the line")
+    }
+    if len(s) > 10 && !is_ws(byte(s, 10)) {
+        fail_at(line, 11, "date", "expected a space after the date")
+    }
+    let y = digits_value(s, 0, 4)
+    let m = digits_value(s, 5, 7)
+    let d = digits_value(s, 8, 10)
+    (date_code(y, m, d, line, s[0:7]), trim(s[10:len(s)]))
+}
+
+/// The date code of y-m-d, or a `date` error. Written as one `if / else if` chain so that
+/// `ax verify` can see, in the last branch, that every precondition of `encode_date` holds
+/// (a fact from a statement-position `if` does not survive past it, and a condition joined
+/// with `||` gives the verifier nothing).
+fn date_code(y: i64, m: i64, d: i64, line: i64, ym: Str) -> i64 performs parse_fail {
+    if y < 1000 {
+        fail_at(line, 1, "date", "year ${y} is out of range (1000-9999)")
+    } else if y > 9999 {
+        fail_at(line, 1, "date", "year ${y} is out of range (1000-9999)")
+    } else if m < 1 {
+        fail_at(line, 6, "date", "month ${m} is out of range (01-12)")
+    } else if m > 12 {
+        fail_at(line, 6, "date", "month ${m} is out of range (01-12)")
+    } else if d < 1 {
+        fail_at(line, 9, "date", "day ${d} is out of range for ${ym} (01-${days_in_month(y, m)})")
+    } else if d > days_in_month(y, m) {
+        fail_at(line, 9, "date", "day ${d} is out of range for ${ym} (01-${days_in_month(y, m)})")
+    } else {
+        encode_date(y, m, d)
+    }
+}
+
+/// Parse an indented posting line.
+fn parse_posting(s: Str, line: i64) -> Raw performs parse_fail {
+    let a0 = skip_ws(s, 0)
+    let a1 = token_end(s, a0)
+    let names = list()
+    var start := a0
+    var i := a0
+    while i <= a1 {
+        if i == a1 || byte(s, i) == 44 {
+            push(names, check_account(s[start:i], line, start + 1))
+            start := i + 1
+        }
+        i := i + 1
+    }
+    let k = skip_ws(s, a1)
+    if k >= len(s) {
+        Raw(accounts: names, amount: 0, given: false, line: line, col: a0 + 1)
+    } else {
+        let k1 = token_end(s, k)
+        let rest = skip_ws(s, k1)
+        if rest < len(s) {
+            fail_at(line, rest + 1, "syntax", "unexpected text after the amount: `${s[rest:len(s)]}`")
+        }
+        let amt = parse_amount(s, k, k1, line)
+        Raw(accounts: names, amount: amt, given: true, line: line, col: a0 + 1)
+    }
+}
+
+/// Close a transaction: infer the missing amount if there is one, refuse an unbalanced one,
+/// and expand split postings.
+fn close_txn(date: i64, desc: Str, hdr: i64, raws: List[Raw]) -> Txn performs parse_fail {
+    if len(raws) < 2 {
+        fail_at(hdr, 1, "postings", "a transaction needs at least two postings, this one has ${len(raws)}")
+    }
+    var sum := 0
+    var elided := 0
+    var i := 0
+    while i < len(raws) {
+        let r = raw_at(raws, i)
+        if r.given {
+            sum := sum + r.amount
+        } else {
+            elided := elided + 1
+            if elided > 1 {
+                fail_at(r.line, r.col, "elided", "only one posting per transaction may leave its amount out")
+            }
+        }
+        i := i + 1
+    }
+    if elided == 0 && sum != 0 {
+        fail_at(hdr, 1, "unbalanced", "transaction does not balance: its postings sum to ${fmt_amount(sum)}")
+    }
+    let fill = 0 - sum
+    if fill > max_amount() || fill < 0 - max_amount() {
+        fail_at(hdr, 1, "range", "the inferred amount ${fill} is larger than ${max_amount()} minor units")
+    }
+    let ps = list()
+    var j := 0
+    while j < len(raws) {
+        let r = raw_at(raws, j)
+        let amt = if r.given { r.amount } else { fill }
+        let names = r.accounts
+        if len(names) <= 1 {
+            push(ps, Posting(account: get(names, 0), amount: amt, line: r.line))
+        } else {
+            let shares = split_amount(amt, len(names))
+            var k := 0
+            while k < len(names) {
+                push(ps, Posting(account: get(names, k), amount: get(shares, k), line: r.line))
+                k := k + 1
+            }
+        }
+        j := j + 1
+    }
+    Txn(date: date, desc: desc, postings: ps, line: hdr)
+}
+
+/// Parse a whole journal.
+pub fn parse_journal(src: Str) -> List[Txn] performs parse_fail {
+    let out = list()
+    let ls = lines(src)
+    var raws := list()
+    var in_txn := false
+    var date := 0
+    var desc := ""
+    var hdr := 0
+    var idx := 0
+    // (No `continue` for the blank and comment lines: a `continue` in a loop whose body can
+    // fail makes `ax build` refuse the program; see the README.)
+    while idx < len(ls) {
+        let lineno = idx + 1
+        let s = strip_comment(get(ls, idx))
+        let skip = len(s) == 0 || byte(s, 0) == 35
+        let b0 = if skip { 0 } else { byte(s, 0) }
+        if skip {
+            in_txn := in_txn
+        } else if b0 >= 48 && b0 <= 57 {
+            if in_txn {
+                let done = close_txn(date, desc, hdr, raws)
+                push(out, done)
+            }
+            let h = parse_header(s, lineno)
+            date := h.0
+            desc := h.1
+            hdr := lineno
+            raws := list()
+            in_txn := true
+        } else if is_ws(b0) {
+            if !in_txn {
+                fail_at(lineno, 1, "syntax", "a posting must follow a transaction header")
+            }
+            push(raws, parse_posting(s, lineno))
+        } else {
+            fail_at(lineno, 1, "syntax", "expected a date (YYYY-MM-DD) or an indented posting")
+        }
+        idx := idx + 1
+    }
+    if in_txn {
+        let done = close_txn(date, desc, hdr, raws)
+        push(out, done)
+    }
+    out
+}
