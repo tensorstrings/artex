@@ -19,7 +19,7 @@ safety has two sources, and a program chooses:
 |---|---|---|---|
 | Collected | the collector | the collector | optional: an extra guarantee, not needed for safety |
 | Owned (no collector) | the owner going out of scope; regions | the ownership and borrow check, as in Rust | required: it IS the safety argument |
-| Leak (today's native default) | nothing | nothing is ever freed, so nothing dangles | none; memory grows without bound |
+| Manual (C or Zig style) | the program: explicit free, `defer`-style release, arenas and regions, a chosen allocator | the programmer; debug builds can check (below) | none required |
 
 The first draft of this ADR said ownership "is not needed for safety" in Artex. That is true
 only in the collected mode. In the owned mode the check carries safety exactly as Rust's does,
@@ -69,3 +69,23 @@ Beyond freeing, checked ownership buys:
 ## Open
 
 Everything above. The first concrete step is artex-ek33.
+
+## Owner ruling (2026-12-13): the third mode is Manual, in the style of C and Zig
+
+The three memory modes are **Collected** (Go style), **Owned** (Rust style) and **Manual**
+(C or Zig style). "Leak" is not a mode. What native binaries do today, never freeing, is the
+Manual mode with one process-wide arena that is never released; it stays available as that
+(an allocator choice), and stops being the unnamed default.
+
+What Manual needs, none of it built for user code yet (the runtime's own source already
+works this way through `mem_alloc` and friends):
+
+- explicit allocation and release in user code, and a scope-exit release form (`defer`);
+- allocators as values a program chooses and passes, Zig style: general purpose, arena,
+  fixed buffer, and the never-free arena that is today's behaviour;
+- regions (ADR-0153) working without the collector, as the arena case;
+- because this mode is unsafe by nature, a checked build: a debugging allocator that detects
+  use after free, double free and leaks at run time, as Zig's does. Under ADR-0167's levels
+  this is the run-time-check counterpart of what the Owned mode proves at compile time;
+- a rule for where Manual code may appear when the rest of a program is Collected or Owned
+  (a marked region or module), and what crosses that boundary.
