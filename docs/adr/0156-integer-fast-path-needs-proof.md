@@ -59,7 +59,8 @@ The compiler compiling itself (251 guard sites): 6.01–6.04 s before, 6.00–6.
 - ~~**Declared types are trusted at the boundary.**~~ Decided by ADR-0159: the Cast at the
   Dyn-to-typed Boundary is inserted at call arguments, typed `let`s, declared returns and typed
   construction, and dies named and positioned on both tiers (its residuals are listed there).
-- Mixed string/integer ordering (`"a" < 1`) still differs across tiers.
+- ~~Mixed string/integer ordering (`"a" < 1`) still differs across tiers.~~ Decided below
+  (2026-12-13).
 - Loop-helper parameters remain untyped (artex-i40t); they are now guarded, not typed.
 
 ## Owner direction (2026-12-12)
@@ -67,3 +68,24 @@ The compiler compiling itself (251 guard sites): 6.01–6.04 s before, 6.00–6.
 Accepted. The raw-word special case is a patch over `Dyn` naming two things; the real fix is a
 separate raw-word type for the runtime and FFI floor, tracked as its own item and not blocking
 this ADR.
+
+## Decided (2026-12-13): a Str is not ordered against a number
+
+Status: proposed — implemented in the working tree (claude-opus-5.5, tier-agreement lane).
+
+Ordering is defined for number against number (integers and floats mix, as before) and for Str
+against Str (byte-lexicographic, ADR-0149 W3). A Str against a number is a type error where both
+static types are known (`tc_cmp`, unchanged: `AX0005 Str < Int`) and, through `Dyn`, a named
+death at run time on both tiers:
+`` error: `<`/`<=`/`>`/`>=` between a Str and a number is not defined - compare like with like (ADR-0156) ``
+plus the ADR-0148 position. Before, native compared the Str cell's address with the number (`0`)
+and the interpreter read the Str as `as_i = 0` (`1`). Native: rt.ax `ax_ord_mix` on the COLD arms
+of `ax_ord_lt`/`ax_ord_le` (after the fixnum, float and Str·Str hits — the hot paths pay nothing)
+and `ax_arith_ok`'s ordering kind now answers three ways (ok / compound·compound / Str·number) so a
+user unit's call site bakes the right positioned message (llvm.ax `ll_disp_v`). Interpreter:
+eval.ax `av_ord_mix` in `av_lt`/`av_le`. Pinned by `tieragree_tests.ax`.
+
+Not decided: a compound value ordered against a scalar (`[1] < 5`) keeps the raw compare
+(native: the address; interpreter: the compound reads as `0`) — rt.ax relies on a fixnum sentinel
+compared with a cell in places; refusing it needs that audit first.
+

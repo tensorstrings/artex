@@ -200,3 +200,19 @@ soaks.
   the interp (and re-answers it per continuation replay). NEXT: ezm0 (now holding 3 divergent
   lines + the timeout family).
 - msvc.28 / .30+i40t / ezm0 / .31 / y219 / .6+.23 / .29 / .32 / the census sweep: —
+- 2026-12-13 tier-agreement lane (the documentation probes' measured differences): **LANDED** in the
+  working tree. A tail-position `match` with no arm dies on the interpreter (eval.ax `tce_arm`'s
+  base case was a silent `AVInt(0)` — the `try_arm` twin now); a death inside a match guard
+  propagates on the interpreter (`guard_v`; it read as a false guard); a fn called only from a guard
+  is kept by the native dead-fn walk (ast.ax `fv_arms` skipped guards); Dyn conditions and Bool
+  boundaries check `0`/`1` (ADR-0159 round 3, ADR-0160 addendum); generic/row-declared escaping fns
+  are wrapped (ADR-0159 round 3); Str·number ordering dies named (ADR-0156); f32 buffers print as
+  their elements and a typed `let a: Array[f32, n]` is tracked (parse.ax `f32_call_ty`/`rw_call`);
+  `axc interp-run` applies the AX0031 runtime-export gate; insert/has/get dict-key deaths are
+  positioned natively (rt.ax `ax_insert_p`/`ax_has_p`/`ax_dkey_p`); the native refusal of an entry
+  reaching an unhandled op prints the interpreter's line byte for byte (llvm.ax `ccu_err` `@unh:`).
+  Interpreter memory: a direct `axc interp-run` re-runs as the GC-armed child when `AX_GC` is unset
+  (300k-iteration `while`: 3.3 GB -> 23 MB); a match arm's variant test no longer allocates the
+  variant name (llvm.ax `ll_vname` + rt.ax `ax_is_variant_r`: 265 -> 65 allocations per interpreted
+  tail call; self-compile 10.3 s / 11.34 GB -> 8.1 s / 8.48 GB). Pinned by `tieragree_tests.ax`.
+

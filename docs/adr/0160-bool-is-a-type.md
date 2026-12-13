@@ -138,3 +138,12 @@ tiers in lockstep:
 The "loop bodies stay gradual" item above is decided by ADR-0163 (loop bodies are typed); the
 `while`-condition re-check of Decision 4 (`loop_cond_ok`) is removed there, subsumed by the
 helper's own typed condition check, with the same message.
+
+## Addendum (2026-12-13): the run-time Bool is exactly 0 or 1, and a condition checks it
+
+A Bool at run time is the fixnum `0` or `1` and nothing else; ADR-0159 round 3 makes the Bool
+Cast test exactly that, and makes every condition position (`if`/`while`, a match guard, `!`,
+`&&`, `||`) a Dyn-to-Bool boundary. There is no truthiness: a Dyn `5`, `"s"`, list or float as
+a condition dies named and positioned on both tiers. The representation question above (a
+distinct immediate tag) is unchanged; the check is a two-value test on the existing words.
+

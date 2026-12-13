@@ -16,8 +16,9 @@ of a program and its result is the process exit code.
 
 Recursion is the basic repetition. A self call in tail position runs in constant stack in a
 native program, so a million-step loop written as recursion is fine there. On the interpreter
-tier it is not: memory grows with the depth (about 8 KB per call measured), and this program's
-`count_down(1000000, 0)` runs out of a 6 GB limit ([pitfalls](pitfalls.md), item 15):
+tier it runs in constant memory too, because the collector frees each call's environment
+(`count_down(1000000, 0)` below peaks at about 23 MB there; with `AX_GC=0` memory grows with the
+depth, [pitfalls](pitfalls.md) item 15), but it is far slower than native code:
 
 ```artex
 // The body of a function is a block; its last expression is the result.
@@ -147,10 +148,9 @@ dict-key error (a known bug); see [effects](effects.md) and [pitfalls](pitfalls.
 A function used as a value keeps its parameter types: wherever it ends up (a list, a `Dyn`
 value, another function's parameter), a call through it checks its typed parameters when the
 function is entered. So does a lambda with typed parameters. An unannotated lambda parameter
-is not checked, and neither is a function with type parameters or a declared `performs` row
-used as a value: natively such a call computes on the wrong value without stopping (a `Str`
-passed through it to `n + 1` printed `<value>`), while the interpreter stops at the
-arithmetic. A mismatch stops the program named ([types](types.md)):
+is not checked. A generic function used as a value checks its parameters that are not of a type
+parameter, and a function with a declared `performs` row checks its parameters the same way. A
+mismatch stops the program named ([types](types.md)):
 
 ```artex
 // A function used as a value checks its typed parameters when it is entered.

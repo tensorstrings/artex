@@ -292,6 +292,10 @@ fn main() -> i64 {
 
 ```
 error: dict key must be a Str - a non-string key has no dict identity, `insert`/`has`/`get` refuse it named (ADR-0152)
+ --> docs/reference/snippets/data_9_die.ax:4:5
+  |
+4 |     insert(d, 1, "one")
+  |     ^
 ```
 
 The **total forms** never die: `get_or(xs_or_d, key_or_index, default)` for lists and dicts,

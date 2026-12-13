@@ -196,10 +196,12 @@ Output:
 three
 ```
 
-- An unannotated lambda parameter, a generic `T`, an `f32`, an `Array` type, and a function
-  with type parameters or a `performs` row called through a value are never checked. The
-  elements of a list held in a `Dyn` are checked only when they are read out of a declared
-  `List[T]` (item 15 has the consequences).
+- An unannotated lambda parameter, a generic `T`, an `f32` and an `Array` type are never
+  checked. The elements of a list held in a `Dyn` are checked only when they are read out of a
+  declared `List[T]` (item 15 has the consequences).
+- A `Dyn` value used as a condition (`if`, `while`, a match guard, `!`, `&&`, `||`) must be
+  exactly `true` or `false` (the integers `1`/`0`): `if x` with `x` a `Dyn` `5` or `"s"` stops
+  the program (`` a condition expects `Bool` ``). There is no truthiness.
 
 ## 6. A Bool that lost its type prints as a number, and an integer never equals a float
 
@@ -264,10 +266,11 @@ fn main() -> i64 {
 
 *Snippet: `snippets/pitfalls_7_die.ax`*
 
-`ax check` output: `ok`. `ax run` output:
+`ax check` output: `ok`. `ax run` output (the same line on the interpreter, which prints it when
+the operation is performed; the native build refuses before anything runs):
 
 ```
-error: `main` reaches an effect op with no enclosing handler — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0.
+error: unhandled effect op `ask` — no enclosing `try`/`with` region handles it
 ```
 
 The second case is quieter still: the unknown handler name is simply ignored.
@@ -362,9 +365,9 @@ r=-inf
 -inf
 ```
 
-The same happens to a user **function** named like a builtin when it runs on the interpreter:
-`axc interp-run` of a file defining `fn pow(b: i64, e: i64)` calls the float builtin instead
-(`pow(2, 10)` prints `1024.0`), while `ax check` and `ax run` refuse the name (`AX0031`).
+A user **function** named like a runtime export (`fn pow(b: i64, e: i64)`) is refused by `ax check`,
+`ax run` and `axc interp-run` alike (`AX0031`); before 2026-12-13 `axc interp-run` called the float
+builtin instead.
 
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
@@ -575,21 +578,10 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
 `ax run`, interpreter `axc interp-run`); the programs are not kept as snippets. Items marked
 *bug* contradict a decision record and are expected to be fixed.
 
-- *Bug.* On the interpreter, a scalar `match` with no matching arm that is a function's
-  result answers `0` instead of dying (`fn name(n: i64) -> i64 { match n { 1 => 10, 2 => 20 } }`,
-  then `name(5)`). Natively it dies named. A program `ax run` hands to the interpreter is
-  affected too. Bound by a `let`, the `match` dies on both tiers.
-- A function with type parameters or a declared `performs` row, called through a value, does
-  not check its typed parameters. Natively the body then computes on the wrong kind of value
-  without stopping: `fn inc(n: i64) -> i64 performs { n + 1 }` called as `let f = inc` then
-  `f(bad)` with `bad: Dyn = "s"` printed `<value>`; the interpreter stops at the `+`.
-- A `Dyn` value used as an `if` condition is not checked. `fn cond(x: Dyn) -> i64 { if x { 1 }
-  else { 0 } }` answers `1` for `cond("s")` natively and `0` on the interpreter.
-- Ordering a string against an integer through `Dyn` values (`"a" < 1`) answers `0` natively
-  and `1` on the interpreter.
-- A list of floats given to a builtin directly misprints: `print([1.0, 2.5])` prints `<value>`
-  natively and a large integer on the interpreter. `len` of an `Array[f32, 3]` bound by a typed
-  `let` answers a wrong number on both tiers (different ones).
+- Ordering a list, dict or other compound value against a number or a string through `Dyn`
+  values (`[1] < 5`) is not refused: natively it compares the value's address, on the
+  interpreter the compound reads as `0`. (Two compound values die named, item 7; a string
+  against a number dies named.)
 - A graded value returned from a function is unrestricted in the caller:
   `fn pass(x: lin i64) -> i64 { x }`, then `let u = pass(t)` and `u + u`, passes `ax check` and
   runs ([grades](grades.md)).
@@ -598,9 +590,10 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
 - Narrow integers are checked on literals only: a `u8` function computing `200 + 100` returns
   `300`.
 - `char_at(s, i)` past the end answers `""` (like `argv`, item 10), while `s[i]` dies.
-- On the interpreter, loops and tail calls do not run in constant memory: a 300,000-iteration
-  `while` with no allocation peaked at 3.3 GB, and `count_down(1000000, 0)` from
-  [functions](functions.md) ran out of a 6 GB address-space limit. Natively both are flat.
+- On the interpreter, loops and tail calls run in constant memory only because the collector
+  runs (it is on by default for `ax run` and `axc interp-run`; `AX_GC=0` turns it off). With
+  `AX_GC=0` each loop iteration still leaks its environment and argument cells (about 3 KB per
+  iteration of a small `while`). The interpreter is also still far slower than native code.
 - *Bug.* `ax verify` stops with `error: integer overflow in `+`` (no report) when a call to a
   function with a `where` on its parameter passes the largest literal, `4611686018427387903`.
 - *Bug.* A self-recursive `pure fn` whose `decreases` measure is proved still has its
@@ -669,6 +662,34 @@ names it.
   ([verification](verification.md), ADR-0161 round 3). Passing an impure function to a pure
   higher-order function from pure code is now an `AX0034` error naming the argument. 65 more
   library functions are `pure fn` (225 of 381, [stdlib](stdlib.md)); nothing changed at run time.
+
+## Changed on 2026-12-13 (tier agreement)
+
+Each of these was a difference between the native tier and the interpreter; both tiers now give
+the same answer or the same named, positioned error (ADR-0152). `tieragree_tests.ax` pins them.
+
+- A `match` with no matching arm in a function's result position now stops the program on the
+  interpreter too (it answered `0`), also with a `Str` scrutinee or a guarded arm.
+- A `Dyn` value used as a condition, a match guard, or an operand of `!`, `&&`, `||` is checked
+  to be a Bool (`1` or `0`); a `Dyn` string there was true natively and false interpreted. A
+  declared `Bool` parameter, `let` or result now also refuses a `Dyn` integer other than `0`/`1`
+  (it accepted any integer).
+- A function with type parameters or a declared `performs` row, called through a value, checks
+  its typed parameters when entered, like every other function.
+- `"a" < 1` through `Dyn` values stops the program (`between a Str and a number is not
+  defined`); it answered `0` natively and `1` interpreted.
+- An `f32` array prints as its elements (`print([1.0, 2.5])` is `[1.0, 2.5]`), and an
+  `Array[f32, n]` bound by a typed `let` works like an untyped one (`len`, `a[i]`, `for`).
+- `axc interp-run` refuses a function named like a runtime export (`AX0031`), as `ax check` does.
+- A non-`Str` dict key in `insert`, `has` or `get` now names its position natively too.
+- An operation with no handler reads `` error: unhandled effect op `ask` — no enclosing
+  `try`/`with` region handles it `` on both tiers.
+- A function called only from a match guard no longer breaks the native build
+  (`use of undefined value`).
+- `axc interp-run` runs with the collector on (as `ax run` already did for the programs it hands
+  to the interpreter): a 300,000-iteration `while` now peaks at about 23 MB instead of 3.3 GB.
+  The interpreter and the compiler also allocate less: a `match` arm test no longer creates a
+  string for the variant name (interpreted loops about 4x faster, the self-compile 21% faster).
 
 ## Changed on 2026-12-13 (later)
 

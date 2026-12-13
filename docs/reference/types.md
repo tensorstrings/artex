@@ -171,6 +171,10 @@ ceil round trunc hypot` accept an integer or a float and return a float. `abs`, 
 `Bool` has the values `true` and `false`. Comparisons (`== != < > <= >=`) produce Bools;
 `&&`, `||` and `!` take Bools and produce a Bool. `if` and `while` conditions and match
 guards must be Bools. `has(c, k)` and the float predicates `flt`, `fle`, `feq` answer a Bool.
+When the program runs, a Bool is the integer `1` or `0` and nothing else. A `Dyn` value used as
+an `if`/`while` condition, a match guard, or an operand of `!`, `&&` or `||` is checked to be
+one of those two (the [`Dyn` boundary](#checks-where-a-dyn-value-meets-a-declared-type)): a
+`Dyn` string, list, float or any other integer stops the program with a named error, on both tiers.
 
 `Bool` is its own type at check time, not a number:
 
@@ -258,8 +262,10 @@ program checks it when it arrives (see [checks at the `Dyn` boundary](#checks-wh
 below). Arithmetic and
 ordering on `Dyn` and unannotated values follow the same rules on the native and the
 interpreter tier: integers with integers, floats with floats, mixed integer and float
-promoted to float (`plus(1, 2.5)` is `3.5`). One exception: ordering a string against an
-integer (`"a" < 1` through `Dyn` values) answers `0` natively and `1` on the interpreter.
+promoted to float (`plus(1, 2.5)` is `3.5`). Strings order with strings (byte by byte).
+Ordering a string against a number (`"a" < 1` through `Dyn` values) stops the program with
+``error: `<`/`<=`/`>`/`>=` between a Str and a number is not defined - compare like with like (ADR-0156)``;
+with both types known it is a type error (`AX0005`).
 
 ```artex
 // Arithmetic on unannotated parameters follows the same rules on every tier.
@@ -410,7 +416,7 @@ surface language today.
 | builtin calls | Arity is checked: `len([1, 2], 3)` is `AX0005` |
 | `Bool` | Yes: `let b: Bool = 5`, `true + 1`, `if 5 { .. }` and a Bool passed for an `i64` parameter are `AX0005` |
 | unannotated parameters and results | Not checked; arithmetic on them follows the dynamic rules (see `Dyn` above) |
-| `Array[T, n]`, `Vec`, `Mat` | At check time, including length checks; a `Dyn` value reaching an `Array` type is not checked at run time, and `len` of an `Array[f32, n]` bound by a typed `let` answers a wrong number (differently on each tier) |
+| `Array[T, n]`, `Vec`, `Mat` | At check time, including length checks; a `Dyn` value reaching an `Array` type is not checked at run time |
 | refinements (`where`) | Parsed and scope-checked by `ax check`; proved only by `ax verify` ([verification](verification.md)) |
 
 ```artex
@@ -649,7 +655,7 @@ error[AX0005]: type error in `main`: bad call to `double`: the argument types do
 
 `ax check` lets a `Dyn` value go wherever a type is declared. When the program runs, the value
 is checked at that point, on both tiers. The check looks at what kind of value it is: an
-integer (also for `Bool` and the narrow integers), a float, a `Str`, a list, a dict, a
+integer (also for the narrow integers), exactly `0` or `1` for `Bool`, a float, a `Str`, a list, a dict, a
 function, a tuple of the declared size, or a value of the declared enum or struct. A
 mismatch stops the program with a named, positioned message and exit code 1. The places:
 
@@ -657,8 +663,10 @@ mismatch stops the program with a named, positioned message and exit code 1. The
   typed struct field or enum payload when the value is built;
 - a function used as a value and called through it: its typed parameters are checked when
   it is entered ([functions](functions.md)); a direct call with arguments of known type costs
-  nothing. Not for a function with type parameters or a declared `performs` row: called
-  through a value, it is not checked;
+  nothing. A generic function checks its parameters that are not of a type parameter; a
+  function with a declared `performs` row is checked the same way;
+- an `if`/`while` condition, a match guard, and an operand of `!`, `&&`, `||`, against
+  `Bool` (the site reads `a condition`, `a match guard`, `` the operand of `!` ``, ...);
 - a typed lambda parameter (`fn(n: i64) => ..`), when the lambda is entered;
 - the value a handler clause ends a `with` with (when it does not resume), against the
   enclosing function's declared result;
@@ -753,10 +761,7 @@ error[AX0005]: type error in `main`: cannot cast `Int` to `f64`: the value's sta
 - An ordering for compound values: `[1] < [2]` passes `ax check` and dies when run
   ([pitfalls](pitfalls.md)).
 - Checking the elements of a container whose type is inferred rather than declared, an
-  unannotated lambda parameter, a generic `T`, an `Array` type, or a function with type
-  parameters or a `performs` row called through a value, at run time.
-- Checking a `Dyn` value used as an `if`/`while` condition: it is not checked, and a `Str`
-  there counts as true natively and false on the interpreter.
+  unannotated lambda parameter, a generic `T`, or an `Array` type, at run time.
 - A recoverable form of the boundary check (a failed check always stops the program).
 - Unicode-aware strings (code points, graphemes, case mapping).
 - A full 64-bit integer.

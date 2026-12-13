@@ -104,8 +104,9 @@ explicit `e as T`, and container elements (checked on read, per the owner direct
   `tc`) or a `tc` that stops trusting inferred element types; `tc` also accepts
   `push(xs, "s")` into an inferred `List[i64]` as legal gradual code, so checking those reads
   would break programs that are legal today. An owner call.
-- **Escaping fns not wrapped**: a fn with type params (evidence-carrying shapes) or a declared
-  effect row, used as a value, still gets no entry check. Instance-method bodies (`@iops`) are
+- ~~**Escaping fns not wrapped**: a fn with type params (evidence-carrying shapes) or a declared
+  effect row, used as a value, still gets no entry check.~~ Closed by round 3 (below), except
+  the evidence-carrying (dimension/nat) generics. Instance-method bodies (`@iops`) are
   not walked by the pass at all (no Cast of any kind inside them).
 - **Loop-helper state params** (the variables a loop assigns) stay unknown kinds inside the body;
   only pass-through params inherit their entry kind. This drops no check (unknown is checked).
@@ -196,3 +197,34 @@ summing 0.34 s before and 0.35 s after (not measurable: the read check is the `a
 the result is then integer proof); `List[f64]` (accumulating `ftoi(x)`, so no float boxing)
 0.51 s before, 0.58 s after (+0.35 ns per element: one header load and compare that the
 following unbox repeats). A float-accumulating loop is dominated by boxing either way.
+
+## Implemented, round 3 (2026-12-13): conditions, generic and row-declared escapes
+
+Status: proposed — implemented in the working tree (claude-opus-5.5, tier-agreement lane; ADR-0152's
+"agree or die named" applied to the differences the documentation probes measured).
+
+1. **A condition is a boundary into Bool.** An `if`/`while` condition, a match guard, the operand
+   of `!` (parsed as `if e { false } else { true }`) and each operand of `&&`/`||` get
+   `@cast:b(e, "Bool", "<site>")` when `ck_k` does not prove the operand a Bool (or an `i64` the
+   checker let through — kind 3 is left alone, the builtin-int-in-Bool-position precedent). Sites:
+   "a condition", "the operand of `!`", "an operand of `&&`", "an operand of `||`", "a match
+   guard". Before, each tier read truthiness its own way (native: any word but T(0); interpreter:
+   `AVInt != 0`, every non-int false), so a Dyn `"s"` was true natively and false interpreted.
+2. **What a Bool is at run time: exactly the fixnum 0 or 1.** Every producer (literals,
+   comparisons, `&&`/`||`, Bool-typed builtins) yields those two words on both tiers, so the Bool
+   kind's check is now STRICT — `(v | 2) == 3` natively (T(0)=1, T(1)=3), `AVInt(0|1)` interpreted —
+   for every Bool target, not only conditions: a declared `Bool` parameter, `let`, return, field or
+   `List[Bool]` element given a Dyn `5` now dies ("... expects `Bool`, but the Dyn value is an
+   i64"). Before, the Bool kind shared the i64 fixnum test. `&&`/`||` results are now proved
+   Bools (kind 9) since their operands are checked. Cost: the compiler's own source has 7 such
+   sites (of 2,573 Casts); self-compile within noise of the other changes (see ADR-0152 ledger).
+3. **Generic and row-declared fns escape through the wrapper.** The escape candidate (cx[15]) no
+   longer excludes fns with type parameters or a declared `performs` row: a generic fn's
+   type-parameter params are kind 0 (passed through), its other params are Cast at entry; a
+   declared row is copied onto the wrapper (`@row:$cast$<f>`). Only evidence-carrying generics
+   (a dimension/nat type param, `ev_collect`'s set — their records gain evidence params) stay
+   unwrapped. A performing fn used as a value still has no native form (artex-j8g4); its refusal
+   now names the user's fn, not the wrapper (llvm.ax `ll_fnref`).
+
+Pinned on both tiers by `tieragree_tests.ax`.
+
