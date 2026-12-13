@@ -90,6 +90,16 @@ These are load-bearing. A design that violates one has failed the thesis, howeve
    A new substrate must be describable *in the language* (its resources as grades, its
    operations as effects, its device as a handler, its cost as a quantale) without changing
    the compiler's core. A design that bakes in one machine model has failed the thesis.
+7. **A kit, not a fixed language.** How the language checks, proves, manages memory, and
+   compiles is chosen, not imposed: each such concern is a named axis with levels (typing
+   from `Dyn` to typed, the tier, the proof level, the memory mode, the ownership level), set
+   per project and overridable per build, with a checked boundary wherever two settings
+   meet. A new paradigm should be addable as a new axis or a new level, written in the
+   language, without rewriting the core — so that building one's own language out of this
+   one is ordinary, fast work. The discipline that keeps this from becoming a pile of
+   dialects is invariant 2: every axis is a facet of the one binder, every combination has a
+   stated meaning, and no setting may silently weaken a guarantee another setting relies on
+   (ADR-0167, ADR-0168).
 
 ## 3. Where we stand (measured map — 2026-12-13)
 
