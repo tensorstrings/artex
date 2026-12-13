@@ -12,9 +12,9 @@ It drives the native compiler `axc`, which is built once with `scripts/rebuild-n
 | `ax run f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. Effect shapes that cannot be compiled natively run on the interpreter after a `note:` line. |
 | `ax build f.ax` | same compile, no run. Leaves the executable `f` and the files `f.ll` and `f.rt.ll` beside the source. |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
-| `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED line per call-site and result refinement (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED. `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
+| `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED. `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax test f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. A test whose body stops with a run-time error is a failure: natively the test program stops there (exit status nonzero); on the interpreter tier that test prints `FAIL ... (the body died ...)` and the others still run. A test body that calls `exit(0)` fails the run (`the test run ended before its verdict`), and so does a unit that does not parse or whose import cannot be found. |
-| `ax doc f.ax` | list the file's functions with their `///` doc comments. Parameter types are not shown. |
+| `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas with their `///` doc comments. Parameter types are not shown. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
 | `ax fmt [--check\|--verify] path...` | zero-configuration formatter, in place. `--check` exits 1 if any file would change; a directory argument walks its `.ax` files. |
 | `ax explain AXnnnn` | a paragraph on an error code; with no argument, list the codes. A bare number such as `10` means `AX0010`. |
@@ -126,13 +126,14 @@ error[AX0005]: type error in `double`: ...
 | AX0031 | function name collides with a runtime symbol (for example `render`) |
 | AX0032 | a value born in a `region` escapes it |
 | AX0033 | the allocation-row rule (`performs !Alloc`) |
-| AX0034 | a proof-authoring rule: a `pure fn` that is not pure, an impure call in a predicate or `assert`, a lemma used as a value, a recursive lemma without `decreases` ([verification](verification.md)) |
+| AX0034 | a proof-authoring rule: a `pure fn` that is not pure, an impure call in a predicate or `assert`, a lemma used as a value, a recursive lemma without `decreases`, a `spec fn` called from run-time code, an `unfold` the rules refuse ([verification](verification.md)) |
 
 `ax explain AXnnnn` gives the longer text. Run-time deaths are not coded; they print
 `error: ...` and, where the position is known, the source line with a caret. Examples:
 `error: integer overflow in `+` ...`, `error: index 7 out of bounds ...`,
-`error: key "b" is not in the dict ...`, `error: no `match` arm matched ...`, `panic`, `assert`.
-A run-time death exits with status 1.
+`error: key "b" is not in the dict ...`, `error: no `match` arm matched ...`. A run-time
+death exits with status 1, except `panic(..)` and a failed `assert(..)`, which exit with
+status 101 ([control](control.md)).
 
 A few `ax explain` texts are out of date (the compiler's behaviour is what these pages
 describe):

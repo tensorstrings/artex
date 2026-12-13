@@ -2,10 +2,12 @@
 
 What a plain Artex *program* — as opposed to the compiler or a library — reaches for when it
 writes output, reads input, or gives up. Landed by artex-msvc.59 / .61 / .56 (+ .93 for the
-interpreter tier); it will fold into the reference manual when that lands (msvc W5).
+interpreter tier). The reference manual now covers the same ground
+([control](reference/control.md), [stdlib](reference/stdlib.md)); where the two differ, the manual is newer.
 
 Everything here works **identically on both tiers** — the AOT native binary (`ax run`,
-`ax build`) and the interpreter (`axc interp-run`, the `ax run` fallback, the REPL).
+`ax build`) and the interpreter (`axc interp-run`, the `ax run` fallback, the REPL) — except
+the two differences named below (`assert`'s message evaluation, and what `argv` reads).
 
 ## Output — `print` and `eprint`
 

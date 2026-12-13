@@ -312,8 +312,9 @@ Output:
 `ax run` compiles natively when it can. Some effect shapes (for example a `try` around a
 row-polymorphic call that is given a raising lambda, as in the example above) are not
 native-compilable yet; the driver then prints the `note:` line shown above and runs the
-program on the interpreter tier. Results are the same; speed is not (see
-[tooling](tooling.md) and [pitfalls](pitfalls.md)).
+program on the interpreter tier. It is much slower there, and a few results differ: code
+before a non-tail-resumed operation runs twice, and an operation named like a builtin calls
+the builtin (see [tooling](tooling.md) and [pitfalls](pitfalls.md), items 8 and 11).
 
 ## Not yet available
 

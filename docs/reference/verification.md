@@ -502,6 +502,12 @@ ok
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
 ```
 
+**Known bug (2026-12-13).** The compiler at `490c59b` does not print the block above for this
+snippet: because `count_down` is a `pure fn`, the refine line reads `PROVED [native, checked]
+modulo the contract of `count_down` as used in ghost code ...` and the count is `0 fn
+refinement(s) proved`, although the measure itself is PROVED. Exit status is still 0. Without
+`pure`, the same function prints the block above. The block shows the intended result.
+
 Without the `decreases n` clause the refine line reads `PROVED [native, checked] (assuming termination —
 the recursive call(s) assume this postcondition; no termination argument)`. Mutually recursive
 functions keep that label even with a measure: only direct self-calls are measured.
@@ -887,7 +893,8 @@ ok
   certs      1 native verdict(s) certificate-checked (0 proved, 1 refuted), 0 rejected
 ```
 
-`ax check` accepts `risky`; the report is advice. Adding `performs raise` to `risky`, or
+`ax check` accepts `risky`; the report is advice. The `1 refuted` on the `certs` line is the
+certificate behind the `CAN FAIL` claim, not a refuted obligation, so the headline stays `ok`. Adding `performs raise` to `risky`, or
 handling the Failure, clears it.
 
 ## `ax spec`
@@ -1309,7 +1316,8 @@ installed.
 
 ## Not yet available
 
-- Lean interop as a user-facing command (the Lean oracle checks certificates only), and model
+- Writing or importing Lean proofs (`ax verify --lean dir` only exports obligations and
+  certificate replays for Lean to judge), and model
   checking as syntax: `std::mc` is a library; there is no `spec` block, no `always`/`eventually`
   operators, no fairness, and no `ax model` command.
 - Reusable refinement aliases: a refinement is written on each parameter or result.

@@ -52,7 +52,7 @@ the resolver defers to it). The names below are canonical; do not introduce syno
 | empty list / append / index | `list()` / `push` / `get` | `push` returns the list |
 | empty dict / insert / lookup / test / keys / copy | `dict()` / `insert` / `get` / `has` / `keys` / `dict_copy` | `get` is the one lookup name for lists *and* dicts; dict keys must be `Str` — any other key kind dies named at run time (ADR-0152) |
 | total lookup | `get_or(c, k, default)` | `get`/`xs[i]`/`s[i]`/dict lookup **die named** on a miss (ADR-0154 F2); `get_or` answers `default` instead; `std::list::get_opt` is the `Option` form |
-| string equality | `==` | `streq` (returns `i64`) exists only for `Dyn`-fetched strings, where `==` compares handles — **avoid** in typed code |
+| string equality | `==` | compares contents, also for `Dyn`-fetched strings on both tiers; there is no `streq` builtin any more |
 | I/O | `print`, `read_file`, `write_file`, `getenv`, `system` | `read_file` dies named on a missing file (ADR-0154 F2); `std::io::read_file_opt` / `path_exists` are the total forms |
 | floats / rationals | `fadd`, `fmul`, `flt`, `ftoi`, `itof`… / `rat`, `rat_add`, `rat_num`… | prefixed families |
 | modular (wrapping) int arithmetic | `wrapping_add` / `wrapping_sub` / `wrapping_mul` | `+ - *` trap on leaving the i64 fixnum range (ADR-0154); hashes/PRNGs spell their wrap with these |
@@ -95,8 +95,8 @@ compound passes `ax check` and dies named when run (ordering is a future `Ord` s
 
 A type **overloads** equality by declaring an `eq` instance — `structure Eqm { eq(a, b) }` then
 `instance Eqm[V] { eq(a, b) = ... }` (spell the op `eq` *inside* the instance; a bare top-level
-`fn eq` collides with the runtime export, AX0031). The op must return a Bool (`i64` 0/1) — a
-non-Bool body is refused at check. A typed `V(1) == V(2)` then dispatches to the instance;
+`fn eq` collides with the runtime export, AX0031). The op must return a `Bool` — a
+non-Bool body is refused at check (ADR-0160). A typed `V(1) == V(2)` then dispatches to the instance;
 `!=` is its negation. A type with *no* instance keeps the derived compare.
 
 **THE DISPATCH LAW: die named on `Dyn` for overriding types.** The instance fires only on
@@ -216,8 +216,8 @@ As observed across the corpus:
 - **Braces on the same line** (`fn f(x: i64) -> i64 {`, `} else {`); a genuinely small body may
   sit on one line (`pub fn f_gen() -> i64 { 31 }`).
 - One declaration per line; enum variants one per line with trailing commas when multi-line.
-- Signatures read: params `->` return type, then `performs` row, then `where` refinement
-  (ADR-0014/0110). `performs` is the only row spelling on signatures. Row aliases
+- Signatures read: params `->` return type, then `performs` row, then `where` refinement,
+  then `decreases` (ADR-0014/0110/0161). `performs` is the only row spelling on signatures. Row aliases
   (`type Parse = <peek, fail, choice>`) are planned, not yet available: the form does not parse today.
 - `~100`-col lines; comment rules (`// ─── section ───`) are fine for long files.
 - **Avoid** imitating `eval.ax`'s dense `else { if ... } }`-chain style — it predates string

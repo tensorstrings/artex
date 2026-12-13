@@ -143,6 +143,11 @@ error: no `match` arm matched the value `5` - add a `_ =>` arm (ADR-0154 F2)
   |           ^
 ```
 
+That is the native result. On the interpreter (`axc interp-run`, and so a program `ax run`
+hands to the interpreter) a non-matching `match` that is a function's **result** answers `0`
+instead of dying; this snippet prints `two` then `0` there. A `match` bound by a `let` dies on
+both tiers. This is a known bug.
+
 ## Loops
 
 `while` and `for` are **statements**, not expressions; results come out through `var`s that
@@ -205,7 +210,10 @@ Output:
 A loop body is type-checked like any other code: the variables it uses keep their types inside
 it, and a `var` the loop updates keeps its type after the loop. A `var` that the body
 reassigns to a value of a different type is `Dyn` inside the loop (as a rebinding of a
-different type would make it outside one).
+different type would make it outside one). Two exceptions: in a loop that uses `break` or
+`continue`, a `var` the loop updates usually comes back as `Dyn`, so after such a loop
+`flag + 1` with `flag: Bool` passes `ax check`; and loops inside `instance` method bodies are
+not typed.
 
 ```artex
 // Expected to FAIL `ax check`: a loop body is checked like any other code.

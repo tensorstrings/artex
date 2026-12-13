@@ -244,7 +244,8 @@ error: index 5 out of bounds for a Str of length 3 - get_or(s, i, default) is th
 ```
 
 A constant tuple index past the arity (`t.5` on a pair) is an `ax check` error. When the
-arity is only known at run time, the access dies:
+arity is only known at run time, the value is checked where it meets the declared tuple type,
+so a pair passed for `(i64, i64, i64)` stops at the call, before `t.2` runs:
 
 ```artex
 // A tuple index past the end of a value whose arity is only known at run time dies named.
@@ -260,11 +261,19 @@ fn main() -> i64 {
 
 *Snippet: `snippets/data_7_die.ax`*
 
-`ax run` output (no position is given for this one):
+`ax run` output:
 
 ```
-error: field/tuple index out of range - positional access past the value's arity refuses named (ADR-0152)
+error: type mismatch at the dynamic-to-typed boundary: argument 1 of `third` expects `(i64,i64,i64)`, but the Dyn value is a tuple (ADR-0159)
+ --> docs/reference/snippets/data_7_die.ax:7:17
+  |
+7 |     print(third(get(ys, 1)))
+  |                 ^
 ```
+
+The message says "a tuple" without the arity it found. Writing the parameter untyped does not
+get past this: `t.2` on a `Dyn` receiver is refused by `ax check` (the receiver's type is
+unknown).
 
 A dict key must be a `Str`; `insert`, `has` and `get` refuse any other kind:
 

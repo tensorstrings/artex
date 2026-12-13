@@ -168,7 +168,7 @@ A value permitted to appear in a type from a restricted decidable domain (e.g. a
 _Avoid_: type parameter, type-level value (too broad)
 
 **Proof tier**:
-The pure, non-gradual proof layer reached by **Promotion**, where obligations the decidable floor can't discharge are proved. Now *native*, not external Lean (epic `artex-s7c` reversed ADR-0001/0046's external posture): the L1 Fourier–Motzkin decidable floor (`lia.ax`, Z3-free), Z3 as an external *subprocess* with the driver in Artex (`smt.ax`, ADR-0099 step 3), the self-hosted **Kernel checker** (`proofck.ax`), and the **Model-checking tier**; proof *authoring* in `.ax` is open work (`artex-s7c.3`). Kept separate from the **Core**'s gradual sort because a gradual dependent theory is logically unsound as a proof assistant (error/unknown terms would prove anything).
+The pure, non-gradual proof layer reached by **Promotion**, where obligations the decidable floor can't discharge are proved. Now *native*, not external Lean (epic `artex-s7c` reversed ADR-0001/0046's external posture): the L1 Fourier–Motzkin decidable floor (`lia.ax`, Z3-free), Z3 as an external *subprocess* with the driver in Artex (`smt.ax`, ADR-0099 step 3), the self-hosted **Kernel checker** (`cert.ax`, which re-checks every native verdict), and the **Model-checking tier**; proof *authoring* in `.ax` has a first surface over integers — `pure fn`, `lemma`, `assert p`, `decreases`, `spec fn`, `unfold` (ADR-0161) — with quantifiers and collections still open. Kept separate from the **Core**'s gradual sort because a gradual dependent theory is logically unsound as a proof assistant (error/unknown terms would prove anything).
 _Avoid_: dependent core, Layer 2 (informal only)
 
 **Promotion**:
@@ -190,11 +190,11 @@ The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the ro
 _Avoid_: bootstrap binary (it is IR, not a binary), snapshot
 
 **Kernel checker**:
-The trusted core of the native **Proof tier** residue (ADR-0054): a small self-hosted checker (`proofck.ax`) that accepts or rejects proof *certificates* — the search may be untrusted and native, the check is the soundness floor (ADR-0046's honest-floor split: the search stays native, the check can be Artex). Runs natively end-to-end (a valid certificate accepts; a tampered certificate or a right-certificate-wrong-theorem rejects).
+The trusted core of the native **Proof tier** residue (ADR-0054): a small self-hosted checker that accepts or rejects proof *certificates* — the search may be untrusted and native, the check is the soundness floor (ADR-0046's honest-floor split: the search stays native, the check can be Artex). Today that is `cert.ax` (ADR-0164): every native PROVED/REFUTED in `ax verify` carries a certificate it checks, and a missing or rejected certificate fails the run; Lean 4 replays the same certificates as an outside judge. The older `proofck.ax` is a tracer that runs in a demo.
 _Avoid_: prover (the kernel checks; search is elsewhere), verifier (overloaded with the ZK sense)
 
 **Model-checking tier**:
-Temporal-property checking as shipped native mechanism (ADR-0055, `mc.ax`): reachability/safety over explicit state spaces — invariant violations found or exhausted, naive-mutex violation traces produced — an Artex program checking Artex-shaped models with no external checker.
+Explicit-state checking of Artex state machines (ADR-0055, ADR-0164 step 3), shipped as the library `std::mc` (`lib/std/mc.ax`): a breadth-first search that reports HOLDS (exhausted), VIOLATED with a shortest trace, or BOUND (a cap hit, never a proof), plus a deadlock check and a fairness-free "eventually". Quint's simulator is the outside judge. No `spec` syntax and no fairness yet.
 _Avoid_: verification (the pillar; this is one tier of it), TLA (inspiration, not the mechanism)
 
 **Hackability ladder**:

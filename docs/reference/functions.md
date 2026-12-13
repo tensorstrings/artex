@@ -14,8 +14,10 @@ with `break`.
 Annotations may be left off; the result is then `Dyn`. `main() -> i64` is the entry point
 of a program and its result is the process exit code.
 
-Recursion is the basic repetition. A self call in tail position runs in constant stack, so
-a million-step loop written as recursion is fine:
+Recursion is the basic repetition. A self call in tail position runs in constant stack in a
+native program, so a million-step loop written as recursion is fine there. On the interpreter
+tier it is not: memory grows with the depth (about 8 KB per call measured), and this program's
+`count_down(1000000, 0)` runs out of a 6 GB limit ([pitfalls](pitfalls.md), item 15):
 
 ```artex
 // The body of a function is a block; its last expression is the result.
@@ -131,18 +133,24 @@ Output:
 Call syntax works on any expression that yields a function, not only on a name: a call
 result (`make_adder(2)(40)`), an index (`fs[0](1)`, `get(fs, 0)(1)`) or a parenthesised
 expression. A function stored in a struct field is called as `(r.f)(x)`; `r.f(x)` is method
-syntax and looks for a method named `f` (the error says so). The `(` must touch the
-expression before it and be on the same line ([lexical](lexical.md)). Calling a value that is
+syntax and looks for a method named `f` (the error says so). After a name, `(` is a call with
+or without a space (`g (4)` calls `g`); after any other expression it should touch it
+(`f(x)(y)`), because `f(x) (y)` with a space is two expressions, and a `(` or `[` that starts a
+line begins a new expression ([lexical](lexical.md)). Calling a value that is
 not a function (`let k = 3` then `k(4)`) is a check error.
 
 Two limits at the native tier: a function that performs effect operations cannot be passed
 by name as a value (`call the circuit by NAME` error), and a lambda that calls a performing
-function can fail to compile; see [effects](effects.md) and [pitfalls](pitfalls.md).
+function, passed to a row-polymorphic function under `try`, stops natively with an unrelated
+dict-key error (a known bug); see [effects](effects.md) and [pitfalls](pitfalls.md).
 
 A function used as a value keeps its parameter types: wherever it ends up (a list, a `Dyn`
 value, another function's parameter), a call through it checks its typed parameters when the
 function is entered. So does a lambda with typed parameters. An unannotated lambda parameter
-is not checked. A mismatch stops the program named ([types](types.md)):
+is not checked, and neither is a function with type parameters or a declared `performs` row
+used as a value: natively such a call computes on the wrong value without stopping (a `Str`
+passed through it to `n + 1` printed `<value>`), while the interpreter stops at the
+arithmetic. A mismatch stops the program named ([types](types.md)):
 
 ```artex
 // A function used as a value checks its typed parameters when it is entered.

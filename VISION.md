@@ -8,6 +8,11 @@
   points AT the ADRs/beads rather than deciding anything itself. Additions by other authors should
   carry their own provenance line in the same form (author · ISO-8601 datetime · context).
 
+  claude-opus-5.5 · 2026-12-13 · context: §3 re-measured after ADR-0154..0165 landed (probes
+  re-run on both tiers against 490c59b; holes and four compiler bugs named in place); §4's
+  critical-path paragraph updated because step (1) now holds and step (2) is next. §1, §2 and
+  the arcs untouched.
+
   fable-5.2 · 2026-12-12 · context: an independent whole-language sweep (five probe lanes,
   claims re-run against the built compiler) found §3 describing as done several things that
   are partial or unsound. §3 is rewritten as a measured map; §2 gains invariants 5–6 at the
@@ -86,63 +91,84 @@ These are load-bearing. A design that violates one has failed the thesis, howeve
    operations as effects, its device as a handler, its cost as a quantale) without changing
    the compiler's core. A design that bakes in one machine model has failed the thesis.
 
-## 3. Where we stand (measured map — 2026-12-12)
+## 3. Where we stand (measured map — 2026-12-13)
 
-Every line below was re-run against the built compiler on 2026-12-12 or is cited to the
-September audit (`docs/design/language-audit-2026-09-08.md`). "Works" means it survived
-adversarial probes, not that a demo exists.
+Every line was re-run on 2026-12-13 against the compiler built from `490c59b` (native
+`ax run`, the interpreter via `axc interp-run`, `ax check`, `ax verify` with and without
+`--no-z3`), or says "not re-measured". "Works" means it survived adversarial probes, not that a
+demo exists. Holes the probes found are named on their line.
 
 **Works.**
 - *The reflexive floor.* The compiler is Artex, rebuilds from the checked-in seed with clang
   alone, and reproduces itself byte-for-byte (ADR-0033/0098/0099/0124). The interface to LLVM
   is textual IR handed to `clang`; MLIR is a direction (ADR-0068), not yet in the compiler.
-- *Two tiers that are really used.* AOT native, plus the tree-walk interpreter as the
-  fallback for effect shapes native cannot lower (ADR-0085/0102). Integer-typed native code
-  runs at C speed. The JIT is opt-in; the bytecode VM is reachable only from demos.
-- *The effect system.* Rows, row inference and polymorphism, handler multiplicity ceilings,
-  nested handlers, and multi-shot (by replay) check and run correctly (ADR-0089/0090/0093).
-  This is the part of the binder that is real.
-- *Loop invariants.* Not-established and not-preserved are compile errors.
-- *The everyday language and tooling.* Records, enums, generics over user enums, patterns
-  with exhaustiveness, loops, modules, a small stdlib; positioned diagnostics with stable
-  codes, `ax fmt`, `ax test`, a REPL, a diagnostics-only LSP (ADR-0105–0123). A 114-unit
-  suite with a native-vs-interpreter differential gate (ADR-0152).
+- *The floor under partial operations (ADR-0154).* Overflow in `+ - *` (typed, `Dyn`, in
+  loops, in recursion), `/` and `%` by zero, and out-of-range list, string and dict reads die
+  named and positioned, exit 1, same text on both tiers. Holes: a scalar `match` with no
+  matching arm in a fn's tail position answers `0` on the interpreter (a bug; native dies);
+  narrow ints are range-checked on literals only (`u8` 200 + 100 is 300).
+- *The effect system.* Rows, inference and polymorphism, multiplicity ceilings, nested
+  handlers and multi-shot check and run on both tiers (ADR-0089/0090/0093). Hole: a handler
+  that resumes in non-tail position runs by replay, so side effects before the operation
+  happen twice (ADR-0157; the fix is native capture, ADR-0087).
+- *A verifier that can say no (ADR-0155/0158/0164).* A false postcondition, lemma or `assert`
+  and a non-decreasing measure are REFUTED and exit 1, with and without Z3; contracts compose;
+  every native verdict probed was certificate-checked, and tampered certificates are rejected
+  (`cert_tests`, 12/12; the CLI cannot feed one in). Holes: PROVED is over unbounded
+  integers (a proved `result > x` still traps at 2^62-1); `ax verify` itself dies with an
+  overflow trap when a refined call passes 2^62-1 (a bug).
+- *Loop invariants and loop bodies.* An invariant not established or not preserved is a
+  compile error; loop bodies are type-checked like straight-line code (ADR-0163). Hole: a
+  variable a `break` loop updates is `Dyn` after it (`flag + 1` with `flag: Bool` checks).
+- *The everyday language and tooling.* Records, enums, generics, patterns, loops, modules, a
+  small stdlib; positioned diagnostics, `ax fmt`, `ax test`, a REPL, a diagnostics-only LSP
+  (ADR-0105–0123); 131 test units and a native-vs-interpreter gate (ADR-0152; not run for this
+  map). Typed integer code ran at 1.2x (a `while` loop) and 1.8x (naive `fib`) the time of C.
 
 **Partial — real mechanism, porous guarantee.**
-- *Refinements.* `ax verify` proves a narrow linear fragment. It reports a false
-  postcondition as `ok` (`artex-msvc.51`), does not assume callee postconditions, and reasons
-  over unbounded integers while runtime integers are 63-bit fixnums — so a proved refinement
-  can be false at run time. Z3 escalation is code, rarely exercised.
-- *Usage grades.* `lin`/`aff`/`ghost`/`gr[n]` count occurrences of a named parameter. They
-  cannot sit on a `let`, a return, or a field, and a `lin` value escapes through an ungraded
-  parameter, a list, a tuple, or a multi-shot resumption. This is not yet linear typing.
-- *Static types.* Scalars, arity, returns, and user enums are checked. Element types
-  (`List[i64]`), function types, narrow integers, and builtin arity are not
-  (`artex-msvc.88`); the stdlib is `Dyn` throughout.
-- *The fused walk.* One walk yields the effect row, ε, and Failure-site reachability
-  (`ugrade.ax`, ADR-0076/0125). Postconditions and usage counting are separate passes.
-- *The gradient's promise of agreement.* Native code takes an integer fast path on some
-  `Dyn` values and computes garbage where the interpreter is right.
-- *The floor under partial operations.* Overflow, division by zero, out-of-bounds, and
-  missing keys return silent wrong values (ADR-0154 is the signed fix; `artex-msvc.40–42`).
-- *Memory.* Native binaries do not free unless the collector is linked; with it, the one
-  benchmark is ~4× slower. Regions work under the collector.
+- *Static types (ADR-0159/0160).* Bool, element, function-type and builtin-arity mismatches
+  are check errors; a `Dyn` value crossing into a declared type dies named on both tiers
+  (parameter, `let`, return, field, declared-container element, a fn called through a value,
+  typed lambda, `as`). Holes: a fn with type parameters or an effect row, called through a
+  value, is not checked and native computes on the wrong value silently; a `Dyn` `if`
+  condition is not checked (`"s"` is true natively, false interpreted); inferred-element
+  containers are not checked on read. 178 of 291 public stdlib signatures mention `Dyn`.
+- *Proof authoring (ADR-0161).* `pure fn`, `lemma`, `assert p`, `decreases`, `spec fn` and
+  `unfold` exist; an inductive lemma over a recursive spec fn proves natively. No quantifiers,
+  nothing about lists, strings or records, no contracts through function values. A bug:
+  marking a measured self-recursive fn `pure` turns its PROVED postcondition into "modulo".
+- *Usage grades (ADR-0157).* The five escape routes (ungraded parameter, list, tuple and
+  pattern, local lambda, multi-shot body) are check errors. Holes: a graded value returned
+  from a fn is unrestricted in the caller (checks and runs); replay repeats uses. No `let lin`,
+  linear returns or fields: this is not linear typing.
+- *Agreement between tiers.* Beyond the holes above: `"a" < 1`, `print([1.0, 2.5])` and `len`
+  of a typed `Array[f32, 3]` differ between tiers. The interpreter does not run loops or tail
+  calls in constant space (a 300k-step `while` peaked at 3.3 GB).
+- *Memory.* Native binaries free nothing unless built with `AX_GC=1` (F5 not done; 30 MB vs
+  11 MB on 300k short lists). Regions: not re-measured.
+- *Model checking (`std::mc`, ADR-0164).* A library BFS checker, both tiers: it found a mutex
+  violation (shortest trace) and a deadlock, and reports `BOUND`, never `HOLDS`, under a cap.
+  No `spec` syntax, no fairness; liveness has no oracle. Quint gate not re-run here.
+- *The fused walk.* One walk yields row, ε and Failure reachability (ADR-0076/0125);
+  postconditions and usage counting are separate passes. Not re-measured.
 
-**Tracer — runs in a demo, wired to nothing.** ε as a quantity (a user-declared integer;
-nothing computes it); the proof-certificate kernel (`proofck.ax`); the model checker; the
-STARK stack; units/laws/admit; the quantum simulator; autodiff and graph capture (real
-libraries, interpreter-bound).
+**Tracer — runs in a demo, wired to nothing.** ε as a quantity (`defect k` is a declared
+integer the grade checker adds up; nothing computes it); the older kernel `proofck.ax` (the
+live checker is `cert.ax`); the STARK stack; units/laws/admit; the quantum simulator (its
+example runs, on the interpreter); autodiff (its example runs natively); graph capture, the
+JIT and the bytecode VM (not re-measured).
 
-**Not started.** Proof *authoring* in `.ax` and spec-to-code proof (invariant 5 has no
-surface yet); a substrate description interface (invariant 6 rests on one cost-quantale
-demo); native delimited capture (ADR-0087); concurrency beyond the eager nursery; wasm;
-self-verification of the compiler (`O ≃_ε [O→O]`, `artex-kig`); any metatheory — no theorem
-about the gradual-graded core has been stated, let alone proved.
+**Not started.** A substrate description interface (invariant 6 rests on one cost-quantale
+demo); native delimited capture (ADR-0087); concurrency beyond the eager nursery; wasm; the
+`spec` surface for machines (ADR-0055); proofs over collections; self-verification of the
+compiler (`O ≃_ε [O→O]`, `artex-kig`); any metatheory — no theorem about the gradual-graded
+core has been stated, let alone proved.
 
-**The order of work this implies.** Soundness of what exists comes before reach: a verifier
-that cannot say "no", arithmetic that lies, and types that are not checked undercut every
-arc built on top of them. The floor (ADR-0154), static types that mean something, and a
-verifier whose verdicts can be trusted come first; then invariant 5's surface; then reach.
+**The order of work this implies.** The floor and the verdicts now hold under probes, and
+invariant 5 has a first surface. What still lies is narrower and named above: tiers that
+disagree, values that skip the Cast, graded values that escape by return, and PROVED over
+unbounded integers. Types and grades that hold through data, returns and values come next;
+then refinements that agree with runtime arithmetic; then reach.
 
 ## 4. The pathway — seven arcs, and the critical path
 
@@ -182,8 +208,9 @@ merely self-compile (`artex-s7c`, `artex-kig`) — correctness carried in-langua
 
 ### Arc 4 — Verification folded native *(proof as gradient)*
 The fold is well underway — native verify, the kernel checker, the model-checking tier, and an
-NL→spec tracer are Artex (`artex-s7c`, 7/10); what remains is proof *authoring* in .ax,
-multi-prover dispatch on the VC IR, and temporal liveness.
+NL→spec tracer are Artex (`artex-s7c`, 7/10), and proof authoring in .ax has a first surface
+(ADR-0161: `lemma`, `assert`, `decreases`, `spec fn`, over integers); what remains is proof
+over collections and quantifiers, multi-prover dispatch on the VC IR, and temporal liveness.
 Fold SMT/refinement, deductive (Why3/Cameleer-style), and model-checking into one Artex layer over the
 VC IR, provers as external tools (`artex-s7c`); then extend the gradient *below* code into an
 **NL ↔ code** rung — intent as the dynamic-most pole. *Payoff:* proving is climbing, not a separate
@@ -231,15 +258,20 @@ here first — and knowing where a thesis breaks is what makes it one. (`artex-3
 molecular half.)
 *Payoff:* the same wall, dissolved even where the computer is a beaker.
 
-**Critical path (corrected 2026-12-12):** make the one binder *sound* before making it
-wider. `artex-l5me` closed on 2026-08-07 with interval multiplicities on parameters, and the
-arc statuses above that read "done" for effects, dependency, and verification describe
-mechanism shipped, not guarantee delivered — §3 is the measured account and wins where the
-two disagree. In order: (1) the soundness floor (ADR-0154) and a verifier that fails on
-failure; (2) static types and usage grades that hold through data, returns, and
-resumptions; (3) refinements that agree with runtime arithmetic and compose across calls;
-(4) the proof surface invariant 5 demands. Arcs 5–7 wait on (1)–(3): a substrate described
-by grades and effects is only as trustworthy as the checker that reads them.
+**Critical path (corrected 2026-12-12; re-measured 2026-12-13):** make the one binder *sound*
+before making it wider. `artex-l5me` closed on 2026-08-07 with interval multiplicities on
+parameters, and the arc statuses above that read "done" for effects, dependency, and
+verification describe mechanism shipped, not guarantee delivered — §3 is the measured account
+and wins where the two disagree. In order: (1) the soundness floor (ADR-0154) and a verifier
+that fails on failure — held under the 2026-12-13 probes, with the residue §3 names (one
+interpreter `match` bug, a verifier crash, the F5 memory default); (2) static types and usage
+grades that hold through data, returns, and resumptions — **next**: function values and `Dyn`
+conditions that skip the Cast, the tier disagreements, and graded values escaping by return;
+(3) refinements that agree with runtime arithmetic — composition landed (ADR-0158), PROVED is
+still over unbounded integers; (4) the proof surface invariant 5 demands — begun early
+(ADR-0161: lemmas, measures, spec functions), with no quantifiers or collections yet. Arcs 5–7
+wait on (1)–(3): a substrate described by grades and effects is only as trustworthy as the
+checker that reads them.
 
 ## 5. The touchstone test
 

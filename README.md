@@ -68,31 +68,42 @@ promises yet. What works today:
 - A soundness floor for the partial operations: integer overflow and division or remainder
   by zero, an out-of-range list/string/tuple index, a missing dict key, `read_file` on a
   missing file and a scalar `match` with no matching arm stop the program with a named,
-  positioned error on both tiers instead of answering a wrong value. Total forms
+  positioned error on both tiers instead of answering a wrong value (one known exception: on
+  the interpreter, a non-matching `match` in a function's tail position answers `0`). Total forms
   (`get_or`, `has`, `std::list::get_opt`, `std::io::read_file_opt`, `path_exists`,
   `wrapping_add/sub/mul`) are there when you mean it. `i64` is a 63-bit integer today.
 - Effects and handlers with opt-in, gradual `performs` row checking, and checked handler
   multiplicity: `gr[n]` operation ceilings and the `strict effect` exactly-once default.
-- Verification: `where` refinements, loop invariants and the failure surface. `ax verify`
-  prints one PROVED / REFUTED / UNDECIDED verdict per obligation and exits 1 on a refuted
-  one (`--strict`: on an undecided one too). A built-in linear-arithmetic solver runs first,
-  escalating to Z3 as an external subprocess when it is installed; without Z3, nonlinear
-  obligations stay UNDECIDED.
+- Verification: `where` refinements, loop invariants, the failure surface, and proof steps
+  written in the source (`pure fn`, `lemma`, `assert p`, `decreases`, `spec fn`, `unfold`).
+  `ax verify` prints one PROVED / REFUTED / UNDECIDED verdict per obligation and exits 1 on a
+  refuted one (`--strict`: on an undecided one too). A built-in solver (linear arithmetic,
+  `/` and `%` by constants, some products) decides first and each of its verdicts is checked
+  by a small certificate checker; Z3, when installed, is asked only about what it leaves
+  undecided (`--no-z3` turns that off). PROVED is over unbounded integers: it means "holds
+  whenever the function returns", and overflow still traps at run time.
 - Usage grades (`lin`/`aff`/`ghost`, counted `gr[n]`/`gr[a..b]`) and the `defect` grade. A
   graded value may not be passed to an ungraded parameter, stored in a container, or used
   in a body that reaches a multi-shot operation; such flows are refused rather than tracked.
-  Linear returns and fields do not exist yet.
-- Type annotations are enforced for scalars, `List[T]`, `Dict[K, V]` and function types where
-  both sides are known; a `Dyn` value passes into a typed parameter unchecked, and the
-  general cast `x as T` is not implemented.
+  Linear returns and fields do not exist yet, so a graded value returned from a function is
+  unrestricted in the caller.
+- Type annotations are enforced at check time for scalars, `Bool`, `List[T]`, `Dict[K, V]`
+  and function types where both sides are known, including inside loop bodies. A `Dyn` value
+  that reaches a declared type (a typed parameter, `let`, return, field, an element read from
+  a declared container, or an explicit `x as T`) is checked when the program gets there and
+  stops it with a named error on both tiers. The check is shallow and has known gaps (listed
+  in [docs/reference/pitfalls.md](docs/reference/pitfalls.md)).
 - Garbage collection: default-on for the dynamic tier; a native program frees nothing
   unless built with `AX_GC=1`.
 - Tooling: positioned diagnostics with stable `error[AXnnnn]` codes, a language server
-  (`axc lsp`, diagnostics), a tree-sitter grammar, a zero-config formatter (`ax fmt`),
+  (`ax lsp`, diagnostics), a tree-sitter grammar, a zero-config formatter (`ax fmt`),
   a test runner (`ax test`), and a REPL.
 
-The tour chapters and the test suite run in CI on every commit. A reference manual that
-describes current behaviour, with every snippet run, is in [docs/reference/](docs/reference/).
+`scripts/ax-test.sh` runs the test suite, every tour chapter and the examples (not the
+reference snippets). A GitHub Actions workflow (`.github/workflows/ci.yml`) runs the fixpoint
+gate and that script on pushes to `main` and on pull requests; this repository does not record
+whether those runs pass. A reference manual that describes current behaviour, with every snippet run, is in
+[docs/reference/](docs/reference/).
 
 ## Building
 
@@ -121,8 +132,8 @@ Other verbs: `emit`, `doc`, `spec`, `lsp`.
 
 The correctness anchor is the self-host fixpoint: `rebuild-native.sh` has the freshly
 built compiler re-emit its own source, and the result must reproduce itself
-byte-for-byte (`gen2 == gen3`). The script exits nonzero on divergence, and CI runs the
-same gate on every commit.
+byte-for-byte (`gen2 == gen3`). The script exits nonzero on divergence, and the CI workflow
+runs the same gate.
 
 ## Editor support
 

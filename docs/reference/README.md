@@ -5,7 +5,7 @@ A reference for the language as it behaves today, one page per area. It compleme
 tour to learn, use these pages to look things up. Where documentation elsewhere and the
 compiler disagree, these pages describe the compiler.
 
-The pages reflect behaviour as of **2026-12-12**.
+The pages reflect behaviour as of **2026-12-13** (`490c59b`).
 
 ## How to read
 
@@ -44,7 +44,7 @@ The pages reflect behaviour as of **2026-12-12**.
 | [modules.md](modules.md) | `use`, `artex.pkg`, `pub`, flat versus module dialect |
 | [stdlib.md](stdlib.md) | builtins and one table per `lib/std` module |
 | [tooling.md](tooling.md) | every `scripts/ax` verb, environment variables, diagnostic codes |
-| [pitfalls.md](pitfalls.md) | sharp edges, each reproduced by a snippet, and a list of what changed on 2026-12-12 |
+| [pitfalls.md](pitfalls.md) | sharp edges, known holes and tier differences, and lists of what changed on 2026-12-12 and 2026-12-13 |
 
 ## A first program
 

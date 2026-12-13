@@ -1,7 +1,7 @@
 # Pitfalls
 
-Sharp edges that remain. Every item below was reproduced by running the snippet shown, with the
-compiler as of **2026-12-13**. Several older sharp edges were fixed on 2026-12-12 and
+Sharp edges that remain. Items 1–14 were reproduced by running the snippet shown, and item 15
+by small programs on both tiers, with the compiler as of **2026-12-13** (`490c59b`). Several older sharp edges were fixed on 2026-12-12 and
 2026-12-13; they are listed at the end so that a reader of older material is not confused.
 
 ## 1. `i64` is a 63-bit integer
@@ -133,7 +133,9 @@ fn main() -> i64 {
 Built plain, it reached 30 MB of resident memory (`/usr/bin/time -f %M`); built with
 `AX_GC=1 scripts/ax build`, 10.6 MB, on the machine this page was written on. A long-running
 or allocation-heavy program should be built with `AX_GC=1`, or should use `region`
-([stdlib](stdlib.md)) for scratch work. The interpreter tier collects by default.
+([stdlib](stdlib.md)) for scratch work. The interpreter tier collects by default, but its loops
+do not run in constant memory: this snippet ran out of a 6 GB address-space limit there
+(item 15).
 
 ## 5. A `Dyn` value is checked only where it meets a declared type
 
@@ -194,8 +196,10 @@ Output:
 three
 ```
 
-- An unannotated lambda parameter, a generic `T`, an `f32` and the inside of a value stored in
-  a `Dyn` are never checked.
+- An unannotated lambda parameter, a generic `T`, an `f32`, an `Array` type, and a function
+  with type parameters or a `performs` row called through a value are never checked. The
+  elements of a list held in a `Dyn` are checked only when they are read out of a declared
+  `List[T]` (item 15 has the consequences).
 
 ## 6. A Bool that lost its type prints as a number, and an integer never equals a float
 
@@ -313,7 +317,9 @@ error: `<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a futu
 ## 8. A name that matches a builtin is shadowed on the interpreter tier
 
 The effect operation `log` collides with the math builtin `log`. When the program needs the
-interpreter (here, because of the `try`), the call goes to the builtin and answers `-inf`:
+interpreter (here, because of the `try`), the call goes to the builtin and answers `-inf`
+(`work` returns `Dyn` here; declared `-> i64`, the float would stop the program at the
+`Dyn`-to-typed check on its result):
 
 ```artex
 // A program that handles an op with `try` runs on the interpreter tier, where an
@@ -333,7 +339,7 @@ handler Printer for Log {
     }
 }
 
-fn work() -> i64 performs log {
+fn work() -> Dyn performs log {
     let r = log("start")
     print("r=${r}")
     r
@@ -356,9 +362,13 @@ r=-inf
 -inf
 ```
 
+The same happens to a user **function** named like a builtin when it runs on the interpreter:
+`axc interp-run` of a file defining `fn pow(b: i64, e: i64)` calls the float builtin instead
+(`pow(2, 10)` prints `1024.0`), while `ax check` and `ax run` refuse the name (`AX0031`).
+
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
-## 9. A native compile failure for one effect shape
+## 9. A native run failure for one effect shape
 
 A lambda that calls a performing function, passed to a row-polymorphic function inside `try`,
 passes `ax check` and then misbehaves at run time. This is a bug, not a rule. Before
@@ -559,6 +569,45 @@ told:
 - A `spec fn` cannot be called from run-time code (`AX0034`); write a `pure fn` when the
   program needs the value too.
 
+## 15. Known holes and tier differences (measured 2026-12-13)
+
+Each of these was reproduced on 2026-12-13 with a small program on both tiers (native
+`ax run`, interpreter `axc interp-run`); the programs are not kept as snippets. Items marked
+*bug* contradict a decision record and are expected to be fixed.
+
+- *Bug.* On the interpreter, a scalar `match` with no matching arm that is a function's
+  result answers `0` instead of dying (`fn name(n: i64) -> i64 { match n { 1 => 10, 2 => 20 } }`,
+  then `name(5)`). Natively it dies named. A program `ax run` hands to the interpreter is
+  affected too. Bound by a `let`, the `match` dies on both tiers.
+- A function with type parameters or a declared `performs` row, called through a value, does
+  not check its typed parameters. Natively the body then computes on the wrong kind of value
+  without stopping: `fn inc(n: i64) -> i64 performs { n + 1 }` called as `let f = inc` then
+  `f(bad)` with `bad: Dyn = "s"` printed `<value>`; the interpreter stops at the `+`.
+- A `Dyn` value used as an `if` condition is not checked. `fn cond(x: Dyn) -> i64 { if x { 1 }
+  else { 0 } }` answers `1` for `cond("s")` natively and `0` on the interpreter.
+- Ordering a string against an integer through `Dyn` values (`"a" < 1`) answers `0` natively
+  and `1` on the interpreter.
+- A list of floats given to a builtin directly misprints: `print([1.0, 2.5])` prints `<value>`
+  natively and a large integer on the interpreter. `len` of an `Array[f32, 3]` bound by a typed
+  `let` answers a wrong number on both tiers (different ones).
+- A graded value returned from a function is unrestricted in the caller:
+  `fn pass(x: lin i64) -> i64 { x }`, then `let u = pass(t)` and `u + u`, passes `ax check` and
+  runs ([grades](grades.md)).
+- After a loop that uses `break` or `continue`, the variables it updated are usually `Dyn`, so
+  `flag + 1` with `flag: Bool` passes `ax check` after such a loop ([control](control.md)).
+- Narrow integers are checked on literals only: a `u8` function computing `200 + 100` returns
+  `300`.
+- `char_at(s, i)` past the end answers `""` (like `argv`, item 10), while `s[i]` dies.
+- On the interpreter, loops and tail calls do not run in constant memory: a 300,000-iteration
+  `while` with no allocation peaked at 3.3 GB, and `count_down(1000000, 0)` from
+  [functions](functions.md) ran out of a 6 GB address-space limit. Natively both are flat.
+- *Bug.* `ax verify` stops with `error: integer overflow in `+`` (no report) when a call to a
+  function with a `where` on its parameter passes the largest literal, `4611686018427387903`.
+- *Bug.* A self-recursive `pure fn` whose `decreases` measure is proved still has its
+  postcondition reported as `PROVED ... modulo the contract of `f` as used in ghost code`
+  (not counted as proved); the same function without `pure` is plainly PROVED
+  ([verification](verification.md)).
+
 ## Changed on 2026-12-13 (later)
 
 - `spec fn`, `unfold f(args)`, and calls to pure functions inside specifications (ADR-0161,
@@ -583,12 +632,11 @@ told:
   body were treated as `Dyn` there, so `flag + 1` with `flag: Bool`, or passing a `Str` to an
   `i64` parameter, was accepted inside a loop and refused outside it. Loop bodies are now
   checked exactly as the same code outside a loop ([control](control.md), ADR-0163).
-- **A `Dyn` value crossed into typed code unchecked.** A `Dyn` value passed to a typed
-  parameter, a typed `let`, a declared result or a typed field was trusted: a `Str` passed to an
-  `i64` parameter printed a meaningless number natively. It is now checked where it crosses,
-  and so are a function called through a value, a typed lambda parameter, the value a handler
-  clause ends a `with` with, an explicit `x as T`, and an element read out of (or a `Dyn` value
-  written into) a declared `List[T]` or `Dict[K, V]` (item 5, [types](types.md), ADR-0159).
+- **More `Dyn` crossings were unchecked.** Since 2026-12-12 a `Dyn` value is checked where it
+  meets a typed parameter, `let`, result or field (listed below). Now so are a function called
+  through a value, a typed lambda parameter, the value a handler clause ends a `with` with, an
+  explicit `x as T`, and an element read out of (or a `Dyn` value written into) a declared
+  `List[T]` or `Dict[K, V]` (item 5, [types](types.md), ADR-0159 round 2).
 - **`x as i64` was refused.** `as` with a named type is now the explicit, checked form of the
   same check: `get(cfg, "port") as i64` stops the program if the value is not an integer.
   `5 as f64` is still a check error: `as` converts nothing (use `itof`).
@@ -610,6 +658,13 @@ told:
   gets in any block; an empty loop body does nothing ([control](control.md)).
 - **Calling a value that is not a function passed `ax check`** (`let k = 3` then `k(4)`) and
   crashed natively. It is now a check error.
+- **A literal list's length was unknown to `ax verify`.** `at([1, 2, 3], 5)` read UNDECIDED; a
+  literal argument's length is now known, so that call is REFUTED (and a let-bound literal gives
+  `len(xs) >= 3`) ([verification](verification.md), ADR-0161).
+- **A length bound through `/` survived a `push`.** `ax verify` dropped a hypothesis such as
+  `len(xs) <= 3` once the list could have grown, but not `len(xs) / 2 <= 3`: after eight pushes
+  a false postcondition `len(xs) / 2 <= 3` read `PROVED`. Such a hypothesis is now not used
+  (the obligation reads UNDECIDED). The certificate checker found it ([verification](verification.md), ADR-0164).
 
 ## Changed on 2026-12-12
 
@@ -619,7 +674,7 @@ describe these as sharp edges. They no longer are:
 - **Out-of-range reads answered `0`.** `get(xs, 10)`, `xs[7]`, a string index past the end, a
   missing dict key, `read_file` on a missing file, `10 / 0`, `10 % 0` and an integer `match`
   with no matching arm all now stop the program with a named, positioned message on both
-  tiers. Total forms: `get_or`, `std::list::get_opt`, `has`, `std::io::read_file_opt`,
+  tiers (one interpreter exception for `match`, item 15). Total forms: `get_or`, `std::list::get_opt`, `has`, `std::io::read_file_opt`,
   `path_exists`. Slicing (`s[a:b]`) still clamps.
 - **Integers wrapped silently at 2^62.** Overflow now dies named; `wrapping_add`,
   `wrapping_sub` and `wrapping_mul` wrap on purpose. The most negative value prints correctly.
@@ -633,6 +688,10 @@ describe these as sharp edges. They no longer are:
   refinement, and ignored a refinement mentioning `len(..)`.** Every obligation now has a
   PROVED, REFUTED or UNDECIDED line and a refuted one exits `1` ([verification](verification.md)).
 - **Garbage in a `where` was accepted.** It is now a check error.
+- **A `Dyn` value crossed into typed code unchecked.** A `Dyn` value passed to a typed
+  parameter, a typed `let`, a declared result or a typed field was trusted: a `Str` passed to an
+  `i64` parameter printed a meaningless number natively. It is now checked where it crosses, on
+  both tiers ([types](types.md), ADR-0159).
 - **The same program verified differently with and without Z3.** Products such as `x * x`
   were decided only by Z3, `%` and `/` not at all, and with Z3 installed every obligation
   containing `!=` was silently undecided (the query sent to Z3 did not parse). The built-in
@@ -643,13 +702,6 @@ describe these as sharp edges. They no longer are:
   `if 5 { .. }` was a valid condition. `Bool` is now its own type at check time: arithmetic
   and ordering on a Bool, a non-Bool condition, and a Bool/`i64` mismatch are `AX0005`. Use
   `n != 0` and `bool_to_int(b)` to convert ([types](types.md), ADR-0160).
-- **A literal list's length was unknown to `ax verify`.** `at([1, 2, 3], 5)` read UNDECIDED; a
-  literal argument's length is now known, so that call is REFUTED (and a let-bound literal gives
-  `len(xs) >= 3`) ([verification](verification.md), ADR-0161).
-- **A length bound through `/` survived a `push`.** `ax verify` dropped a hypothesis such as
-  `len(xs) <= 3` once the list could have grown, but not `len(xs) / 2 <= 3`: after eight pushes
-  a false postcondition `len(xs) / 2 <= 3` read `PROVED`. Such a hypothesis is now not used
-  (the obligation reads UNDECIDED). The certificate checker found it ([verification](verification.md), ADR-0164).
 - **A `lin`, `aff` or `gr[n]` value could escape counting** by being passed to an ungraded
   parameter, stored in a list or tuple, rebound by a pattern, passed to a local lambda, or
   used in a body that can reach a multi-shot operation. Each is now a check error

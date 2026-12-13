@@ -14,7 +14,8 @@ Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 [verification](verification.md)) accepts is declared `pure fn`, so it may be called in a
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
-about. The marker changes nothing at run time. 160 of the 363 functions are pure:
+about. The marker changes nothing at run time. 160 of the 363 functions in the modules below
+are pure (`std::mc`, added the same day, is not counted: none of its 18 functions is marked):
 
 | Module | pure / all | Why the others are not |
 |---|---|---|
