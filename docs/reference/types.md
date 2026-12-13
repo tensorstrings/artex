@@ -253,8 +253,9 @@ valid:
 
 `Dyn` is the dynamic type: a value of any kind. It is the type of untyped list, dict and
 tuple contents, of many standard-library parameters, and of anything you leave unannotated.
-A `Dyn` value can be passed where a specific type is expected; the conversion is not
-checked (this is the gradient: a "Cast" boundary that is permissive today). Arithmetic and
+A `Dyn` value can be passed where a specific type is expected; `ax check` accepts it and the
+program checks it when it arrives (see [checks at the `Dyn` boundary](#checks-where-a-dyn-value-meets-a-declared-type)
+below). Arithmetic and
 ordering on `Dyn` and unannotated values follow the same rules on the native and the
 interpreter tier: integers with integers, floats with floats, mixed integer and float
 promoted to float (`plus(1, 2.5)` is `3.5`).
@@ -401,8 +402,8 @@ surface language today.
 | fn parameter types (`x: i64`, `s: Str`) | Yes at call sites with a known type: `double("five")` is a compile error (`AX0005`) |
 | fn return type | Yes: a body of the wrong type is `AX0006` |
 | `let x: T = e` for a scalar `T` | Yes: `let a: i64 = "hello"` is `AX0005` |
-| `Dyn` | Accepts anything, in either direction |
-| `List[T]`, `Dict[K, V]`, function types `(A) -> B` | Yes, when both sides' types are statically known: `let xs: List[i64] = ["a"]`, passing a `List[Str]` for a `List[i64]` parameter, and passing a function of the wrong type are `AX0005`. A `Dyn` element (or `List[Dyn]`) accepts anything |
+| `Dyn` | Accepts anything, in either direction; a `Dyn` value reaching a declared type is checked when the program runs (below) |
+| `List[T]`, `Dict[K, V]`, function types `(A) -> B` | Yes, when both sides' types are statically known: `let xs: List[i64] = ["a"]`, passing a `List[Str]` for a `List[i64]` parameter, and passing a function of the wrong type are `AX0005`. A `Dyn` element (or `List[Dyn]`) accepts anything. At run time an element read out of a declared `List[T]`/`Dict[K, V]` is checked (below) |
 | lambda arity | Yes where the expected function type is known (a parameter of type `(i64) -> i64` given a two-parameter lambda) |
 | narrow integers (`u8`, ...) | Literals only: `let b: u8 = 300` is `AX0005`; arithmetic is still on `i64` |
 | builtin calls | Arity is checked: `len([1, 2], 3)` is `AX0005` |
@@ -643,15 +644,116 @@ error[AX0005]: type error in `main`: bad call to `double`: the argument types do
   |           ^
 ```
 
+## Checks where a `Dyn` value meets a declared type
+
+`ax check` lets a `Dyn` value go wherever a type is declared. When the program runs, the value
+is checked at that point, on both tiers. The check looks at what kind of value it is: an
+integer (also for `Bool` and the narrow integers), a float, a `Str`, a list, a dict, a
+function, a tuple of the declared size, or a value of the declared enum or struct. A
+mismatch stops the program with a named, positioned message and exit code 1. The places:
+
+- an argument passed to a typed parameter, a typed `let`, a function's declared result, and a
+  typed struct field or enum payload when the value is built;
+- a function used as a value and called through it: its typed parameters are checked when
+  it is entered ([functions](functions.md)); a direct call with arguments of known type costs
+  nothing;
+- a typed lambda parameter (`fn(n: i64) => ..`), when the lambda is entered;
+- the value a handler clause ends a `with` with (when it does not resume), against the
+  enclosing function's declared result;
+- an explicit `x as T` (below);
+- an element read out of a declared `List[T]` or `Dict[K, V]` (`get`, `xs[i]`, `get_or`,
+  `for x in xs`), and a `Dyn` value written into one (`push`, `set`, `insert`).
+
+```artex
+// An element read out of a declared List[i64] is checked when it is read.
+fn total(xs: List[i64]) -> i64 {
+    var acc := 0
+    for x in xs {
+        acc := acc + x
+    }
+    acc
+}
+
+fn main() -> i64 {
+    let mixed: Dyn = [1, 2, "three"]
+    print(total(mixed))
+    0
+}
+```
+
+*Snippet: `snippets/types_20_die.ax`*
+
+`ax check` output: `ok`. `ax run` output:
+
+```
+error: type mismatch at the dynamic-to-typed boundary: an element read from `List[i64]` expects `i64`, but the Dyn value is a Str (ADR-0159)
+ --> docs/reference/snippets/types_20_die.ax:4:5
+  |
+4 |     for x in xs {
+  |     ^
+```
+
+The list itself passed the `List[i64]` parameter: a list is not walked when it is passed, its
+elements are checked as they come out. Only declared container types are checked this way; a
+list whose element type `ax check` inferred is not ([pitfalls](pitfalls.md)).
+
+`x as T`, for a named type `T` other than `f32` and the vector types, states the type of a
+`Dyn` value. It converts nothing. On a `Dyn` value it is checked like the cases above; on a
+value whose type is already known it must be `T`, so `5 as f64` is a check error (use `itof`).
+
+```artex
+// `x as T` states the type of a Dyn value; the claim is checked when the program runs.
+fn port_of(cfg: Dyn) -> i64 {
+    let port = get(cfg, "port") as i64
+    port + 1
+}
+
+fn main() -> i64 {
+    let cfg: Dyn = insert(dict(), "port", 8080)
+    print(port_of(cfg))
+    0
+}
+```
+
+*Snippet: `snippets/types_21.ax`*
+
+Output:
+
+```
+8081
+```
+
+```artex
+// Expected to FAIL `ax check`: `as` converts nothing, and 5 is not an f64 (use itof).
+fn main() -> i64 {
+    print(5 as f64)
+    0
+}
+```
+
+*Snippet: `snippets/types_22_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: cannot cast `Int` to `f64`: the value's static type does not reconcile with the cast target (ADR-0130)
+ --> docs/reference/snippets/types_22_err.ax:3:13
+  |
+3 |     print(5 as f64)
+  |             ^
+```
+
 ## Not yet available
 
-- Casts: `x as T` is accepted by the parser but only the tensor casts (`as Vec[f32, ..]`
-  and friends) and data casts are implemented; `5 as f64` is an error (use `itof`).
+- Casts with a conversion or a validating schema (`x as T via s`); `x as T` only checks.
+  `as (i64, Str)` and other non-named targets are refused.
 - Trait or typeclass bounds on generics.
 - An ordering for compound values: `[1] < [2]` passes `ax check` and dies when run
   ([pitfalls](pitfalls.md)).
-- Checking a `Dyn` value at the point where it flows into a typed parameter.
+- Checking the elements of a container whose type is inferred rather than declared, an
+  unannotated lambda parameter, or a generic `T`, at run time.
+- A recoverable form of the boundary check (a failed check always stops the program).
 - Unicode-aware strings (code points, graphemes, case mapping).
 - A full 64-bit integer.
 
-*Design notes: ADR-0128 (numeric floor), ADR-0149 (annotation enforcement), ADR-0151 (equality).*
+*Design notes: ADR-0128 (numeric floor), ADR-0149 (annotation enforcement), ADR-0151 (equality), ADR-0159 (the Dyn-to-typed boundary cast).*

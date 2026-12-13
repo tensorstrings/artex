@@ -131,6 +131,41 @@ Two limits at the native tier: a function that performs effect operations cannot
 by name as a value (`call the circuit by NAME` error), and a lambda that calls a performing
 function can fail to compile; see [effects](effects.md) and [pitfalls](pitfalls.md).
 
+A function used as a value keeps its parameter types: wherever it ends up (a list, a `Dyn`
+value, another function's parameter), a call through it checks its typed parameters when the
+function is entered. So does a lambda with typed parameters. An unannotated lambda parameter
+is not checked. A mismatch stops the program named ([types](types.md)):
+
+```artex
+// A function used as a value checks its typed parameters when it is entered.
+fn inc(x: i64) -> i64 {
+    x + 1
+}
+
+fn main() -> i64 {
+    let fs: Dyn = [inc]
+    let f = get(fs, 0)
+    print(f(1))
+    print(f("one"))
+    0
+}
+```
+
+*Snippet: `snippets/functions_5_die.ax`*
+
+`ax check` output: `ok`. `ax run` output:
+
+```
+2
+error: type mismatch at the dynamic-to-typed boundary: argument 1 of `inc` expects `i64`, but the Dyn value is a Str (ADR-0159)
+ --> docs/reference/snippets/functions_5_die.ax:2:4
+  |
+2 | fn inc(x: i64) -> i64 {
+  |    ^
+```
+
+The position is the function's declaration: the check runs when `inc` is entered.
+
 ## The pipe `->`
 
 `x -> f(a, b)` means `f(x, a, b)`: the left value becomes the **first** argument.
@@ -192,4 +227,4 @@ parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 - Methods and dot-call syntax (`xs.map(f)`); use the pipe.
 - Passing a performing function by name as a value on the native tier.
 
-*Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe).*
+*Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe), ADR-0159 (checks on function values and lambda parameters).*

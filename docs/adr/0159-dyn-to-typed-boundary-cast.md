@@ -93,17 +93,25 @@ clone-count measurement applies here too.
 
 ## Not decided here (open)
 
-- **Indirect calls are unchecked**: a top-level fn passed as a value and called through a closure,
-  lambda parameters, and loop-helper parameters (artex-i40t) get no boundary; typed lambda params
-  are trusted. A callee-entry check for escaping fns would close it.
-- **Shallow containers**: element types of `List[T]`/`Dict[K,V]` are not checked, so a `get` from a
-  `List[i64]` is still trusted by `tc`. Deep/lazy (wrapper) casts are a later design.
-- **Aborting handler clauses**: a clause value that aborts a `with` is not checked against the
-  enclosing fn's declared return; effect-op results are checked where they cross (they are Dyn).
-- **Explicit `e as T`**: `as_data` still erases to its operand; routing it through `@cast` is the
-  first step toward ADR-0007's Schema-as-Cast.
-- Raw handles declared `i64` elsewhere in lib/std (net/proc `libc`, fds) pass today because they stay
-  in typed slots; one stored in a container and read back would die at the next typed boundary.
+Closed by round 2 (below): indirect calls, typed lambda parameters, aborting handler clauses,
+explicit `e as T`, and container elements (checked on read, per the owner direction).
+
+- **Inferred container types.** Element checks on read key on a container kind that comes from a
+  DECLARATION (a typed param, `let`, return, field, payload or explicit cast) or from a loop
+  helper's entry. A container whose element type `tc` only infers (`let xs = [1, 2]`, then
+  pushes) is not checked on read, and `tc` still types such a read as the inferred element type.
+  Closing it needs `tc`'s inferred types at elaboration time (the codegen process does not run
+  `tc`) or a `tc` that stops trusting inferred element types; `tc` also accepts
+  `push(xs, "s")` into an inferred `List[i64]` as legal gradual code, so checking those reads
+  would break programs that are legal today. An owner call.
+- **Escaping fns not wrapped**: a fn with type params (evidence-carrying shapes) or a declared
+  effect row, used as a value, still gets no entry check. Instance-method bodies (`@iops`) are
+  not walked by the pass at all (no Cast of any kind inside them).
+- **Loop-helper state params** (the variables a loop assigns) stay unknown kinds inside the body;
+  only pass-through params inherit their entry kind. This drops no check (unknown is checked).
+- Raw handles declared `i64` in lib/std (net/proc `libc`, `mem_alloc` buffers) still pass,
+  because they stay in typed slots and none of them is used as a fn value or stored in a
+  declared container; the real fix is the raw-word type (ADR-0156 owner direction).
 
 ## Owner direction (2026-12-12)
 
@@ -112,3 +120,79 @@ parameters; the return check for aborting handler clauses; explicit `x as T` rou
 same check. Container elements are to be checked **when read out of a typed container**
 (constant cost per read), not by walking at the boundary and not by wrappers. `CastFail` as a
 catchable effect waits on the row question it shares with ADR-0154 rung B.
+
+## Implemented, round 2 (2026-12-13)
+
+Status: proposed — implemented in the working tree (claude-opus-5.5). Each item is the owner
+direction above; both tiers run the same elaborated tree (`elaborate_cast` in `elaborate` and
+`elaborate_run`), so deaths are byte-identical (`castbound2_tests.ax` pins each on both tiers).
+
+1. **Indirect calls.** A top-level fn with a checkable declared param, no type params and no
+   declared effect row is an escape candidate; every reference to it as a VALUE (an `AVar` that is
+   not a local) is rewritten to `$cast$<fn>`, a wrapper record made after the walks whose body is
+   `<fn>(@cast(p1), ..)`: Dyn params (the closure ABI), each checkable param Cast with the site
+   "argument <n> of `<fn>`", positioned at the fn's declaration. So a fn reached through a closure,
+   a list, a `Dyn` or a function-typed parameter checks its declared params at entry, and direct
+   calls stay free (a direct typed-to-typed call still emits nothing; the wrapper is emitted only
+   for fns that escape). A higher-order call the specializer (ADR-0139 V4) resolves to a direct
+   call keeps the call-site check. **Typed lambda params** are checked at the lambda's entry (the
+   body becomes `let p = @cast(p) ..` per checkable param; site "parameter `p` of a lambda") and
+   bound at their kind; untyped params declare nothing and stay unknown. **Function-typed
+   parameters** need nothing more: what arrives is a wrapped fn, a typed lambda (both check at
+   entry) or an untyped lambda (no declared types to enforce; a typed boundary inside it still
+   checks, its params being unknown kinds).
+   **Loop helpers (ADR-0163).** Their params stay `Dyn` in slot 4, so nothing inside a loop body
+   was ever trusted on checker types: an unknown kind is checked at every typed boundary, exactly
+   as the same code inline. Round 2 adds kind PROOF: a helper param that every self-call passes
+   unchanged (free variables, a for-loop's bound and backing list; a scan checks it, shadowing
+   included) always holds its entry value, so it gets the entry argument's kind, noted where the
+   enclosing body calls the helper (helpers are walked after their entry). That is what makes a
+   `for x in xs` over a declared `List[i64]` check its elements (item 4), and drops the Cast on
+   a free typed variable passed to a typed param inside a loop. State params stay unknown.
+2. **Aborting handler clauses.** A handler with a clause that is not tail-resumptive (an abort, or
+   a resume not in tail position) can end its `with` with the clause's value. In a fn with a
+   checkable declared return, such a scope is bound and Cast (`let $cw$ = with H { .. }
+   @cast($cw$)`), the body walked without a tail Cast; the kind inference answers unknown for such
+   a scope. A tail-resumptive handler keeps the old shape (the Cast rides into the body). The
+   let-bound scope compiles natively (checked: the abort shape still builds without the
+   interpreter).
+3. **Explicit `e as T`.** `as` with a bare named target that is not `f32` or a tensor head now
+   parses to the check-tier marker `as_data(e, "T")` (it was a positioned parse refusal for
+   primitive targets): `tc_as_data` refines a Dyn operand and refuses a statically wrong one
+   (`5 as f64`: "cannot cast `Int` to `f64`" — no numeric conversion is invented). Elaboration
+   (rw_call) turns it into `let as$v = e  @ty:T(as$v)` instead of erasing it; `elaborate_cast`
+   meets that `@ty:` outside a let initializer and inserts the Cast (site "an explicit cast")
+   when the operand's kind is not statically `T`. Data casts (`as Pair[i64]`) take the same path,
+   so a Dyn value cast to a nominal type is now checked too.
+4. **Container elements, checked on read.** A `List[T]`/`Dict[K, V]` whose element type has a
+   checkable kind gets a CONTAINER kind (an interned code carrying the element kind and type
+   text; its outer kind is still the list/dict cell). A read out of such a container — `get`,
+   `index_at` (`xs[i]`), `get_or`, and so `for x in xs` (the hoist reads `get($xs$, $i$)`), dict
+   reads, a match on a read — is Cast to the element type (site "an element read from
+   `List[i64]`"), and its result is then that kind: the read is checked once, and later
+   boundaries need nothing. A value written into one (`push`, `set`, `insert`) is Cast where it
+   enters (site "an element written to `List[i64]`") when its kind is not the element kind. The
+   container kind comes only from declarations (and helper entries, item 1), never from `tc`'s
+   inference — see "Not decided here". Nested element types recurse (`List[List[i64]]` checks
+   the inner list on the outer read and its ints on the inner read). The int test is the inline
+   `and` + branch; the tag kinds (Str, List, Dict, closure, f64) now test inline too (low bit,
+   `>= 4096`, header word) instead of calling `ax_cast_tag`, which matters for `List[f64]` loops.
+5. **Wrong declarations exposed.** None this round: the compiler's own source, lib/std, the
+   tour, the examples and all 124 test units ran green under the new checks (the compiler and the
+   stdlib declare almost no element-typed containers and pass few typed fns as values). One test
+   pin moved on purpose: polydata_tests expected the old parse refusal of `Pair(..) as i64`; it is
+   now the positioned "cannot cast `Pair` to `i64`" check error, and a bare `as Pair` is the struct
+   type instead of an erasure to Dyn. Raw handles in lib/std (net/proc `libc: i64`, `mem_alloc`
+   buffers) are not used as fn values or stored in declared containers, so nothing new reaches
+   them; they stay a raw-word-type item.
+
+Measured cost (shared machine, `axc emit selfhost/artex.ax axc_main`, three alternating runs, both
+binaries emitting the same final source): before 9.09 / 9.61 / 10.01 s, peak RSS 10.33 GB; after
+9.28 / 10.05 / 10.09 s, peak 10.34 GB (+1-3% wall, +17 MB). The compiler's IR has 14 fewer Cast
+sites (pass-through helper params prove kinds) and is 1.3% larger (the inline tag tests); no fn of
+the compiler escapes as a value with a checkable param, so no wrapper is emitted for it. Hot
+loops (a typed `for x in xs` over 2M elements, 100 passes, native, median of 5): `List[i64]`
+summing 0.34 s before and 0.35 s after (not measurable: the read check is the `and` + branch, and
+the result is then integer proof); `List[f64]` (accumulating `ftoi(x)`, so no float boxing)
+0.51 s before, 0.58 s after (+0.35 ns per element: one header load and compare that the
+following unbox repeats). A float-accumulating loop is dominated by boxing either way.

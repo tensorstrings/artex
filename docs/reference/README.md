@@ -26,7 +26,7 @@ The pages reflect behaviour as of **2026-12-12**.
   **operation** and **handler**, **resumption** (what `resume` continues), **grade** (a
   usage or multiplicity annotation), **Failure** (a recoverable error expressed as an operation
   that never resumes) versus **Panic** (an unrecoverable stop), **Dyn** (the dynamic type), and
-  **Cast** (a checked conversion at a typed/untyped boundary, mostly not implemented yet).
+  **Cast** (the run-time check where a `Dyn` value meets a declared type, see [types](types.md)).
 
 ## Pages
 
@@ -68,5 +68,5 @@ Nothing is left as an unwritten stub. Known gaps in coverage:
 - The `ax lsp` server and `ax repl` were not documented beyond one line each.
 - Generic functions with structure/instance overloading of `==` (`structure`/`instance`) are
   described in the style guide but not covered here.
-- Casts (`x as T`), `Schema`, and capability-sealing modes are language ideas that are largely
+- Schema casts (`x as T via s`), `Schema`, and capability-sealing modes are language ideas that are largely
   unimplemented; see "Not yet available" on each page.

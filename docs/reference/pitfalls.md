@@ -135,13 +135,13 @@ Built plain, it reached 30 MB of resident memory (`/usr/bin/time -f %M`); built 
 or allocation-heavy program should be built with `AX_GC=1`, or should use `region`
 ([stdlib](stdlib.md)) for scratch work. The interpreter tier collects by default.
 
-## 5. A `Dyn` value passed to an `i64` parameter is not checked
+## 5. A `Dyn` value is checked only where it meets a declared type
 
-`Dyn` converts to any type without a check. Passing a string where an integer is expected is
-accepted when the string is hidden behind `Dyn`, and the callee computes on the raw value:
+`ax check` accepts a `Dyn` value wherever a type is declared. The program checks it when it
+gets there, and stops with a named error if it is the wrong kind of value:
 
 ```artex
-// A Dyn value passed to an i64 parameter is not checked at the boundary.
+// A Dyn value is checked where it meets a declared type: here, the i64 parameter.
 fn double(n: i64) -> i64 {
     n * 2
 }
@@ -155,17 +155,47 @@ fn main() -> i64 {
 }
 ```
 
-*Snippet: `snippets/pitfalls_5.ax`*
+*Snippet: `snippets/pitfalls_5_die.ax`*
+
+`ax check` output: `ok`. `ax run` output:
+
+```
+42
+error: type mismatch at the dynamic-to-typed boundary: argument 1 of `double` expects `i64`, but the Dyn value is a Str (ADR-0159)
+  --> docs/reference/snippets/pitfalls_5_die.ax:10:18
+   |
+10 |     print(double(text))
+   |                  ^
+```
+
+The check is shallow and happens at fixed places ([types](types.md) lists them). What it does
+not see:
+
+- A list passed for a `List[i64]` parameter is checked to be a list; its elements are checked
+  one by one when they are read out, not when the list is passed.
+- Only **declared** container types are checked on read. A list whose element type `ax check`
+  inferred (`let xs = [1, 2]`) is not, so a `Str` pushed into it comes back out unchecked:
+
+```artex
+// The element type of `xs` is inferred, not declared, so nothing checks what comes out of it.
+fn main() -> i64 {
+    let xs = [1, 2]
+    push(xs, "three")
+    print(get(xs, 2))
+    0
+}
+```
+
+*Snippet: `snippets/pitfalls_15.ax`*
 
 Output:
 
 ```
-42
-100811777523856
+three
 ```
 
-The second number is meaningless and varies from run to run. See [types](types.md) for what is
-enforced.
+- An unannotated lambda parameter, a generic `T`, an `f32` and the inside of a value stored in
+  a `Dyn` are never checked.
 
 ## 6. A Bool that lost its type prints as a number, and an integer never equals a float
 
@@ -512,6 +542,15 @@ Output:
   body were treated as `Dyn` there, so `flag + 1` with `flag: Bool`, or passing a `Str` to an
   `i64` parameter, was accepted inside a loop and refused outside it. Loop bodies are now
   checked exactly as the same code outside a loop ([control](control.md), ADR-0163).
+- **A `Dyn` value crossed into typed code unchecked.** A `Dyn` value passed to a typed
+  parameter, a typed `let`, a declared result or a typed field was trusted: a `Str` passed to an
+  `i64` parameter printed a meaningless number natively. It is now checked where it crosses,
+  and so are a function called through a value, a typed lambda parameter, the value a handler
+  clause ends a `with` with, an explicit `x as T`, and an element read out of (or a `Dyn` value
+  written into) a declared `List[T]` or `Dict[K, V]` (item 5, [types](types.md), ADR-0159).
+- **`x as i64` was refused.** `as` with a named type is now the explicit, checked form of the
+  same check: `get(cfg, "port") as i64` stops the program if the value is not an integer.
+  `5 as f64` is still a check error: `as` converts nothing (use `itof`).
 
 ## Changed on 2026-12-12
 
@@ -557,4 +596,4 @@ describe these as sharp edges. They no longer are:
   used in a body that can reach a multi-shot operation. Each is now a check error
   ([grades](grades.md)).
 
-*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle), ADR-0163 (loop bodies are typed), ADR-0164 (certificates, Lean as oracle).*
+*Design notes: ADR-0154 (the soundness floor), ADR-0155 (verify verdicts), ADR-0156 (integer fast path), ADR-0157 (graded values), ADR-0159 (the Dyn-to-typed boundary cast), ADR-0119 (collector tiers), ADR-0149, ADR-0160 (Bool is a type), ADR-0161 (proof authoring), ADR-0162 (native solver, Z3 as oracle), ADR-0163 (loop bodies are typed), ADR-0164 (certificates, Lean as oracle).*
