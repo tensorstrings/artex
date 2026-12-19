@@ -1,0 +1,100 @@
+# Effects and handlers
+
+An **effect** declares operations. A function **performs** them; a **handler** decides what each
+means. Recoverable errors are effects whose operation returns `Never` (a Failure).
+
+## Errors: a Failure and `try ... handle`
+
+```artex
+effect ParseFail {
+    parse_fail(msg: Str) -> Never
+}
+
+fn digit(c: Str) -> i64 performs parse_fail {
+    let o = ord(c)
+    if o < 48 || o > 57 { parse_fail("not a digit: ${c}") } else { o - 48 }
+}
+
+fn main() -> i64 {
+    let r = try { digit("x") } handle ParseFail(m) => {
+        print(m)
+        (-1)
+    }
+    print(r)
+    0
+}
+```
+
+Rules:
+
+- The row lists **operation** names: `performs parse_fail` (several: `performs a, b`).
+- `handle` names the **effect**: `handle ParseFail(m)`. The binder takes the operation's first
+  parameter (typed when every operation of the effect has the same first parameter type).
+- The value of `try { .. } handle E(x) => h` is the body's value, or `h` if the operation was
+  performed. The body stops at the operation; nothing after it runs.
+- A function with no `performs` clause is not row-checked. A function with `performs` and a
+  missing name is `AX0010`. An operation with no handler anywhere passes `ax check` and stops the
+  program at run time ("unhandled effect op").
+- Declare operation parameters with types; a struct payload works:
+  `parse_fail(e: ParseError) -> Never`, then `handle ParseFail(e) => e.line`.
+- Both arms must have the same type. For an empty typed collection in a handler arm, bind it:
+  `handle E(e) => { let none: List[Entry] = list()` then `none` on the next line `}`.
+- A helper that always fails is declared `-> Never`:
+  `fn fail_at(pos: i64, msg: Str) -> Never performs parse_fail { parse_fail(ParseError(pos: pos, msg: msg)) }`.
+- Two effects: nest the `try`s, inner for one effect, outer for the other
+  (`docs/skills/examples/02-expression-parser`).
+
+`Option`/`Result` are the alternative for a result the caller handles right where it happens:
+`Some(v)`/`None`, `Ok(v)`/`Err(e)` need no import; `std::option` has `unwrap_or`, `map`,
+`is_some`, ...
+
+## Handlers that resume
+
+```artex
+effect Ask {
+    ask(prompt: Str) -> i64
+}
+
+handler Fixed for Ask {
+    ask(prompt) => resume(7)
+}
+
+fn total() -> i64 performs ask {
+    ask("first") + ask("second")
+}
+
+fn main() -> i64 {
+    print(with Fixed { total() })
+    0
+}
+```
+
+Prints `14`. `resume(v)` returns `v` to where the operation was performed.
+
+- An operation may be resumed at most once by default (`gr[0..1]`); a clause may also not resume
+  (it then ends the whole `with` with the clause's value). `gr[2] op()` allows two resumes;
+  `strict effect` requires exactly one. Violations are `AX0027`.
+- Named handler instances: `with c = Count { c.tick() }`.
+
+## What stays native
+
+`ax build`/`ax run` compile natively unless an effect region cannot be; then the **whole
+program** runs on the interpreter, 100-2000x slower, after a one-line `note: not AOT-native ...`
+naming the cause. `scripts/ax check --native f.ax` lists every cause without building.
+
+- `try ... handle`: always native, whatever the body calls.
+- A handler whose clauses all end with `resume(..)` in tail position: native.
+- A clause that does work after `resume` (`let r = resume(1)  r + 100`) or resumes twice:
+  the body is **replayed** from its start for each resume, on both tiers, so side effects before
+  the operation happen again (`print("start")` prints twice). It is native only if the body has
+  no I/O and mutates no list that existed before the handler; otherwise it runs on the
+  interpreter.
+- A lambda that performs an operation, passed to another function inside a `try`, sends the
+  program to the interpreter. Call the performing function directly inside the `try` instead.
+
+Prefer `try`/`handle` for errors and tail-resumptive handlers for everything else.
+
+## Names
+
+Do not name an operation or a function after a builtin (`log`, `print`, `len`, ...). On the
+interpreter tier the builtin wins.
