@@ -614,3 +614,13 @@ is not added); `@t:f` entries for spec fns named in parameter `where`s (call-sit
 may mention them); positions mapped to the module file (`path:L:C`); loop-helper failure
 surfaces under the enclosing fn's row; can-fail witnesses counted apart on the `certs` line;
 `--cert`/`--receipt` honoured next to `--lean`/`--oracle`.
+
+## Owner rulings on state machines as data (2026-12-19; design in docs/design/machines-2026-12-19/)
+
+- **Data first, then syntax**: a machine is a library value with an inspectable expression
+  type; the block form is sugar over it.
+- **Apalache is installed** (0.62.4, fetched by `quint verify` on 2026-12-19), so the Quint
+  oracle can decide bounded HOLDS and temporal properties instead of only failing to
+  contradict. The gate skips loudly where it is absent.
+- **Keyword: open** (`machine` proposed; the owner asked for the alternatives).
+

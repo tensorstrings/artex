@@ -89,3 +89,24 @@ works this way through `mem_alloc` and friends):
   this is the run-time-check counterpart of what the Owned mode proves at compile time;
 - a rule for where Manual code may appear when the rest of a program is Collected or Owned
   (a marked region or module), and what crosses that boundary.
+
+## Owner rulings on the design pass (2026-12-19; design in docs/design/ownership-2026-12-19/)
+
+- **Borrows are spelled `ref` and `mut`**, in the slot grades already use.
+- **`strict` does not forbid regions or manual-memory modules**; the receipt records them.
+- **Owned mode per build: leaning yes**, pending the case for per-module (below, "Open").
+- **Replay and drops: open.** The owner asked why not build native continuation capture
+  (ADR-0087) now instead of a deferred-drop rule; see "Open".
+- **Ideas adopted from Rattle** (docs/design/rattle-comparison-2026-12-19.md), all of them:
+  totality, panic-freedom and I/O as labels in the effect row; operators as proof obligations
+  so a proved check disappears (ADR-0167 section 2); ownership classes (linear, affine, copy)
+  and `old`/`new` views of a mutable borrow in contracts; a written threat model and
+  trusted-base list; instruction packs so a language model can write Artex and its proofs.
+- **Priority:** catch up on memory safety (this ADR's staged plan) and on depth of proof (the
+  verifier reasoning about data structures, not only integers).
+
+### Open
+
+- Owned mode per build or per module.
+- Deferred drops inside replay extents versus native capture first.
+
