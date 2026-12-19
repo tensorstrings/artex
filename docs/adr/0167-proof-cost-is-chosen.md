@@ -79,3 +79,16 @@ check it makes redundant.
 - The same switchability applies to ownership and borrow checking: see ADR-0168.
 - "No unchecked switch" (Proposed §2) is not yet ruled on: the question is whether a build
   may turn the floor's run-time checks off without a proof that they are redundant.
+
+## Owner rulings (2026-12-19, by delegation: "go with the recommended")
+
+- **No unchecked build switch.** A build may not turn the floor's run-time checks off by flag.
+  A check is removed only where a certificate-checked proof shows it cannot fire (Proposed §2).
+- **A mismatched `push` into a typed or inferred list is a check error** (`AX_STRICT_PUSH`
+  becomes the default; measured: zero sites rejected in 244 files).
+- **Bool gets its own run-time representation** (ADR-0160 addendum has the cost), as its own
+  change.
+- **State machines described as data** are to be designed as the `spec` surface (ADR-0055,
+  ADR-0164 step 3 recommendation): a design pass first.
+- **Ownership and the three memory modes** (ADR-0168) begin with a design pass the owner reviews
+  before any implementation.

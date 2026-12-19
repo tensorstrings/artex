@@ -7,7 +7,7 @@
 
 # ADR-0170: Typed Data in Everyday Use — Field Resolution From the Checker, the Dynamic Field Read, Typed `var`
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, by delegation 2026-12-19: "go with the recommended") — implemented
 - Date: 2026-12-13
 - Refines: ADR-0112 (named construction), ADR-0116 (`var`/`:=`), ADR-0130 (applied data types,
   owner decision 4: a bare type parameter has no fields), ADR-0137 X1 (clause binders typed from

@@ -6,7 +6,7 @@
 
 # ADR-0166: Native Code Under Abort Handlers, and Saying Why a Program Is Not Native
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, by delegation 2026-12-19: "go with the recommended") — implemented
 - Date: 2026-12-13
 - Refines: ADR-0085 (the effect gradient: degrade to the interpreter), ADR-0102 (`ax test`
   tiering), ADR-0135 V3/V5 (the abort cell's remainder-kill; birth-locality), ADR-0153 (regions),

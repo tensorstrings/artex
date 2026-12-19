@@ -5,7 +5,7 @@
 
 # ADR-0165: Line-Start Brackets and Postfix Calls
 
-- Status: proposed — implemented
+- Status: accepted (owner, by delegation 2026-12-19: "go with the recommended") — implemented
 - Date: 2026-12-13
 - Refines: ADR-0109 (blocks as expressions, expression statements), ADR-0116 (loops as
   statements), ADR-0128 (the `e[i]` surface), ADR-0152 (the two tiers agree)
@@ -53,3 +53,10 @@ compares the markers too, so a reformat cannot move code between the two reading
 - `ax fmt --check` reports the same files before and after.
 - Not decided here: a newline-led `(` after `]` inside a multi-line type would be marked; no
   such type exists in the corpus.
+
+## Flagged at acceptance (2026-12-19)
+
+The rule that `f(x)(y)` is a call while `f(x) (y)` (with a space) is two expressions makes
+meaning depend on a space. It exists because the compiler's own source uses two spaces as a
+statement separator in three places. It is accepted as the current behaviour, not as settled
+design: revisit when statement separation is next touched.

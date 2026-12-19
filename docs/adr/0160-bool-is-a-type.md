@@ -4,7 +4,7 @@
 
 # ADR-0160: Bool Is a Type
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, by delegation 2026-12-19: "go with the recommended") — implemented
 - Date: 2026-12-12
 - Refines: ADR-0014 (`true`/`false` literals), ADR-0106 (prefix `!`), artex-msvc.43 (Bool
   patterns), ADR-0159 (the boundary Cast: a `Bool` declaration still casts to a fixnum)

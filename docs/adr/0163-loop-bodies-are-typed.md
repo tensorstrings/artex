@@ -4,7 +4,7 @@
 
 # ADR-0163: Loop Bodies Are Typed
 
-- Status: proposed — implemented
+- Status: accepted (owner, by delegation 2026-12-19: "go with the recommended") — implemented
 - Date: 2026-12-13
 - Beads: artex-i40t (items (a), (b) and (c) close; (d) open)
 - Refines: ADR-0116 (the loop hoist), ADR-0160 (Bool; its `while`-condition re-check is

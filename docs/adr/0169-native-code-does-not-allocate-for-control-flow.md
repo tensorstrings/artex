@@ -1,6 +1,6 @@
 # ADR-0169: Native code does not allocate for control flow
 
-- Status: proposed — implemented in the working tree
+- Status: accepted (owner, by delegation 2026-12-19: "go with the recommended") — implemented
 - Date: 2026-12-13
 - Refines: ADR-0116 (the iteration hoist), ADR-0120 (loop-protocol slots), ADR-0144 (the rt.o
   cache), ADR-0154 F2 (partial operations die named), ADR-0156 (integer evidence)
