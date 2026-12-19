@@ -622,5 +622,6 @@ surfaces under the enclosing fn's row; can-fail witnesses counted apart on the `
 - **Apalache is installed** (0.62.4, fetched by `quint verify` on 2026-12-19), so the Quint
   oracle can decide bounded HOLDS and temporal properties instead of only failing to
   contradict. The gate skips loudly where it is absent.
-- **Keyword: open** (`machine` proposed; the owner asked for the alternatives).
+- **Keyword: `machine`** (owner, 2026-12-19, after seeing the alternatives `spec`, `model`,
+  `protocol`, `system`, `automaton`, `process`).
 

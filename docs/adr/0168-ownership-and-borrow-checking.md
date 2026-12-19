@@ -110,3 +110,12 @@ works this way through `mem_alloc` and friends):
 - Owned mode per build or per module.
 - Deferred drops inside replay extents versus native capture first.
 
+## Owner rulings (2026-12-19, second round)
+
+- **Owned mode is per build.** Per module may be targeted later if it is of interest; the
+  boundary rules are to be designed so that it stays possible.
+- **Native continuation capture for one-shot continuations is built now** (ADR-0087), as the
+  real fix for replay: nothing is re-run, so a drop happens once. The general (multi-shot)
+  mechanism follows later; until then multi-shot keeps replay, with drops deferred to the end
+  of a replayed extent in Owned mode.
+
