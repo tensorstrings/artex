@@ -1,160 +1,174 @@
 # Artex
 
-Artex is a programming language in which dynamic scripting, compiled native code, and
-formally verified code are points on one gradient rather than separate languages. The same
-source runs in an interpreter at one end and compiles — via LLVM IR and clang — to a
-verified native binary at the other; you move along the gradient by adding annotations,
-never by rewriting. Algebraic effects are the keystone: recoverable errors, capabilities,
-and ordinary effects travel in a single effect row on a function's type, given meaning by
-handlers. The compiler is written in Artex itself and rebuilds from a checked-in LLVM IR
-seed using clang alone — no Rust, no C runtime, no cargo, no other compiler in the loop.
+**Start with a script. Compile it to native code. Prove the properties you care about.**
 
-## A taste
+Artex is an experimental, self-hosted programming language. You can sketch a function with
+dynamic values, give it a precise interface, then ask the verifier to check a contract.
+The body stays the same. You choose how far to go, function by function.
 
-Effects and handlers ([docs/tour/06_effects.ax](docs/tour/06_effects.ax)):
+[Quick start](#quick-start) · [Language tour](docs/tour/) · [Reference](docs/reference/) ·
+[Trust model](docs/trust/) · [Benchmarks](bench/)
 
+## One function, three levels of precision
+
+Suppose you're writing a ledger. You need to know how much money remains after a withdrawal.
+Start with the arithmetic:
+
+```artex
+fn withdraw(balance, amount) { balance - amount }
 ```
+
+Use integer amounts in cents and make the interface explicit:
+
+```artex
+fn withdraw(balance: i64, amount: i64) -> i64 { balance - amount }
+```
+
+Both arguments can be integers and still leave the account overdrawn. Add a rule for callers
+and a guarantee for the result. Save this version as `withdraw.ax`:
+
+```artex
+fn withdraw(balance: i64, amount: i64 where 0 <= amount && amount <= balance)
+    -> i64 where result >= 0 {
+    balance - amount
+}
+
+fn main() -> i64 {
+    print(withdraw(1000, 250))
+    0
+}
+```
+
+The caller must show that the withdrawal fits the balance. The function must show that the
+remaining balance is nonnegative. `ax verify` checks both. The `where` clauses are proof
+obligations; use an explicit runtime check for untrusted input.
+
+## Quick start
+
+On Linux, use Bash, gzip, standard build tools and a recent clang. The compiler and runtime
+are written in Artex. The build starts from a [checked-in LLVM IR seed](compiler/seed/),
+so you don't need an existing Artex installation. Z3 is optional.
+
+```bash
+git clone https://github.com/tensorstrings/artex
+cd artex
+scripts/rebuild-native.sh
+scripts/ax run docs/tour/01_hello.ax
+```
+
+With `withdraw.ax` in the repository root:
+
+```bash
+scripts/ax check withdraw.ax
+scripts/ax run withdraw.ax                         # prints 750
+scripts/ax verify --receipt receipt.json withdraw.ax
+```
+
+Try changing `250` to `1250`. The types still check. The verifier can now refute the
+caller's obligation. This is the difference between checking that an amount is an integer
+and proving that you have enough money.
+
+For a larger example, [the double-entry ledger](apps/ledger/) parses a journal, checks that
+each transaction balances, and model-checks the lifecycle of a transaction.
+
+```bash
+scripts/ax build apps/ledger/main.ax
+apps/ledger/main balance apps/ledger/examples/sample.journal
+```
+
+## Effects and resource use
+
+An effect names an operation. A handler decides what happens when the program asks for it.
+Here `estimate` asks for a price twice. You can change the pricing policy by supplying a
+different handler.
+
+```artex
 effect Cost {
     ask() -> i64
-}
-effect Fail {
-    raise(code: i64) -> Never
 }
 
 handler Cpu for Cost {
     ask() => resume(7)
 }
 
-// `performs` declares a fn's effect row — the operations that may escape it.
 fn estimate() -> i64 performs ask {
     ask() + ask()
 }
 
-fn safe_div(x: i64, y: i64) -> i64 performs raise {
-    if y == 0 { raise(1) } else { x / y }
-}
-
-// A bare `performs` (empty row) declares an effect-free surface.
 fn run() -> i64 performs {
-    with Cpu {
-        let d = try { safe_div(10, 0) } handle Fail(e) => -1
-        estimate() + d              // 7 + 7 + (-1)
-    }
+    with Cpu { estimate() }  // 14
 }
 ```
 
-Refinements and usage grades ([docs/tour/07_grades.ax](docs/tour/07_grades.ax)) — all
-opt-in; `ax verify` discharges the `where` proofs:
+`performs ask` lets `ask` escape to the caller. The bare `performs` on `run` declares that
+no operation escapes. The [effects tour](docs/tour/06_effects.ax) also shows recoverable
+errors and handlers that resume a computation more than once.
 
-```
-fn inc(x: i64 where 0 <= x) -> i64 where 0 <= result {
-    x + 1
-}
+[Usage grades](docs/tour/07_grades.ax) constrain how often a value can be used: `lin` means
+exactly once, `aff` at most once, and `ghost` only in specifications. Counted grades such as
+`gr[2]` express a specific budget.
 
-fn consume(t: lin i64) -> i64 {
-    t + 1                           // exactly one use of `t`
-}
-```
+## What does a proof cover?
 
-## Status
+| Command | What you learn |
+| --- | --- |
+| `scripts/ax check withdraw.ax` | Do names, declared types, effect rows and usage grades check? |
+| `scripts/ax verify withdraw.ax` | Which source-level obligations were proved, refuted or left open? |
+| `scripts/ax verify --profile` | Which language constructs does the verifier model? |
+| `scripts/ax verify --receipt receipt.json withdraw.ax` | Which results have checked certificates, which depend on assumptions, and what remains unproved? |
 
-Artex is early and pre-1.0. The language and tooling move fast, and there are no stability
-promises yet. What works today:
+The built-in solver produces certificates that a separate checker validates. Optional Z3
+can settle additional questions; the receipt marks Z3-only results as assumptions.
+Use `--strict` to fail verification on undecided and out-of-profile obligations as well
+as refutations.
 
-- Native compilation: the self-hosted compiler emits LLVM IR and drives clang itself.
-- The dynamic end of the gradient: a tree-walking interpreter, a bytecode VM (written in
-  Artex), and an adaptive JIT tier (opt-in, `AX_JIT=1`). A few effect shapes still run on the
-  interpreter instead of compiling natively, and are much slower there.
-- A soundness floor for the partial operations: integer overflow and division or remainder
-  by zero, an out-of-range list/string/tuple index, a missing dict key, `read_file` on a
-  missing file and a scalar `match` with no matching arm stop the program with a named,
-  positioned error on both tiers instead of answering a wrong value (one known exception: on
-  the interpreter, a non-matching `match` in a function's tail position answers `0`). Total forms
-  (`get_or`, `has`, `std::list::get_opt`, `std::io::read_file_opt`, `path_exists`,
-  `wrapping_add/sub/mul`) are there when you mean it. `i64` is a 63-bit integer today.
-- Effects and handlers with opt-in, gradual `performs` row checking, and checked handler
-  multiplicity: `gr[n]` operation ceilings and the `strict effect` exactly-once default.
-- Verification: `where` refinements, loop invariants, the failure surface, and proof steps
-  written in the source (`pure fn`, `lemma`, `assert p`, `decreases`, `spec fn`, `unfold`).
-  `ax verify` prints one PROVED / REFUTED / UNDECIDED verdict per obligation and exits 1 on a
-  refuted one (`--strict`: on an undecided one too). A built-in solver (linear arithmetic,
-  `/` and `%` by constants, some products) decides first and each of its verdicts is checked
-  by a small certificate checker; Z3, when installed, is asked only about what it leaves
-  undecided (`--no-z3` turns that off). PROVED is over unbounded integers: it means "holds
-  whenever the function returns", and overflow still traps at run time.
-- Usage grades (`lin`/`aff`/`ghost`, counted `gr[n]`/`gr[a..b]`) and the `defect` grade. A
-  graded value may not be passed to an ungraded parameter, stored in a container, or used
-  in a body that reaches a multi-shot operation; such flows are refused rather than tracked.
-  Linear returns and fields do not exist yet, so a graded value returned from a function is
-  unrestricted in the caller.
-- Type annotations are enforced at check time for scalars, `Bool`, `List[T]`, `Dict[K, V]`
-  and function types where both sides are known, including inside loop bodies. A `Dyn` value
-  that reaches a declared type (a typed parameter, `let`, return, field, an element read from
-  a declared container, or an explicit `x as T`) is checked when the program gets there and
-  stops it with a named error on both tiers. The check is shallow and has known gaps (listed
-  in [docs/reference/pitfalls.md](docs/reference/pitfalls.md)).
-- Garbage collection: default-on for the dynamic tier; a native program frees nothing
-  unless built with `AX_GC=1`.
-- Tooling: positioned diagnostics with stable `error[AXnnnn]` codes, a language server
-  (`ax lsp`, diagnostics), a tree-sitter grammar, a zero-config formatter (`ax fmt`),
-  a test runner (`ax test`), and a REPL.
+**Proofs concern the source program as the verifier models it.** Arithmetic proofs use
+unbounded integers and describe normal returns. At runtime, `i64` currently holds a signed
+63-bit value, and overflow traps. The code generator and LLVM/clang are trusted: Artex
+doesn't prove that the executable preserves the source semantics.
 
-`scripts/ax-test.sh` runs the test suite, every tour chapter and the examples (not the
-reference snippets). A GitHub Actions workflow (`.github/workflows/ci.yml`) runs the fixpoint
-gate and that script on pushes to `main` and on pull requests; this repository does not record
-whether those runs pass. A reference manual that describes current behaviour, with every snippet run, is in
-[docs/reference/](docs/reference/).
+See [what a green result means](docs/trust/), the [trusted components](docs/trust/trusted-base.md)
+and [known limitations](docs/trust/threat-model.md#known-holes).
 
-## Building
+## Running and measuring Artex
 
-The only prerequisite is `clang` — that is the point. The compiler is reborn from a
-checked-in seed (`compiler/seed/axc.ll.gz`, the compiler's own LLVM IR) every build:
+Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
 
-```bash
-git clone https://github.com/tensorstrings/artex
-cd artex
-scripts/rebuild-native.sh     # clang + seed + source -> the native compiler `axc`
-```
+- **Execution:** Explore code in `scripts/ax repl` or compile it through LLVM IR and clang.
+  The dynamic tier includes a tree-walking interpreter, a bytecode VM and an opt-in adaptive
+  JIT (`AX_JIT=1`).
+  Some handler patterns still require the interpreter. `scripts/ax check --native file.ax`
+  explains what prevents native compilation.
+- **Memory:** The dynamic tier collects garbage by default. Native builds retain allocations
+  until exit unless you opt into collection with `AX_GC=1 scripts/ax build file.ax`.
+  [Ownership and borrowing](docs/adr/0168-ownership-and-borrow-checking.md) are design work.
+- **Performance:** Native code uses stack slots for control-flow updates and can read individual
+  bytes without allocating strings. The [benchmark suite](bench/) compares typed and dynamic
+  Artex across execution modes with C, Rust, Python and JavaScript. See the
+  [implementation notes](docs/adr/0169-native-code-does-not-allocate-for-control-flow.md).
+- **Bootstrapping:** The build compiles the compiler with itself and compares the LLVM IR
+  from two successive generations byte for byte. This checks reproducibility. See the
+  [compiler architecture](ARCHITECTURE.md) and [CI workflow](.github/workflows/ci.yml).
 
-Then:
+## Related languages
 
-```bash
-scripts/ax check  file.ax     # typecheck + grade-check — names the error, with position
-scripts/ax build  file.ax     # compile to a native executable
-scripts/ax run    file.ax     # build, then execute (exit code = main's i64)
-scripts/ax verify file.ax     # prove `where` refinements + the failure surface
-scripts/ax test   file.ax     # run a *_tests.ax unit's test_* fns
-scripts/ax fmt    file.ax     # zero-config formatter (--check to verify, not rewrite)
-scripts/ax repl               # the interpreter, interactively
-```
+| Project | Design focus |
+| --- | --- |
+| **Artex** | Progressively add types, effects, usage rules and source-level proofs to dynamic code. |
+| [Rattle](https://github.com/anthropics/rattle) · Anthropic | Carry proofs from a Rust-like language's intermediate representation through a verified backend to executable bytes. |
+| [Blood](https://blood-lang.org/) · Kit Langton and Anomaly | Build memory-safe systems software with value semantics, typed effects and refinement types, without a garbage collector. |
 
-Other verbs: `emit`, `doc`, `spec`, `lsp`.
+The [Rattle design comparison](docs/design/rattle-comparison-2026-12-19.md) looks more
+closely at the two verification models and where their guarantees end.
 
-The correctness anchor is the self-host fixpoint: `rebuild-native.sh` has the freshly
-built compiler re-emit its own source, and the result must reproduce itself
-byte-for-byte (`gen2 == gen3`). The script exits nonzero on divergence, and the CI workflow
-runs the same gate.
+## Explore and contribute
 
-## Editor support
-
-Neovim gets diagnostics through the language server (`scripts/ax lsp`) and highlighting
-through the tree-sitter grammar (`editors/tree-sitter-artex/`). Setup instructions:
-[docs/editors/neovim.md](docs/editors/neovim.md).
-
-## Documentation
-
-- [docs/tour/](docs/tour/) — eleven small runnable programs that teach the language; start here.
-- [docs/reference/](docs/reference/) — a reference manual, one page per area, every snippet run.
-- [CONTEXT.md](CONTEXT.md) — the language glossary: gradient, grades, effect rows, casts.
-- [VISION.md](VISION.md) — the intent and the pathway.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — how the self-hosted compiler is put together.
-- [docs/adr/](docs/adr/) — the decision record; every significant design has an ADR.
-
-## Contributing
-
-See [CONTRIBUTING.md](CONTRIBUTING.md). The short version: build with
-`rebuild-native.sh`, test with `scripts/ax-test.sh`, and any change to the compiler must
-pass the self-host fixpoint gate.
+- [Eleven runnable tour chapters](docs/tour/) · [Language reference](docs/reference/) · [Common pitfalls](docs/reference/pitfalls.md)
+- [CLI and tooling](docs/reference/tooling.md) · [Neovim setup](docs/editors/neovim.md) · [Standard library](lib/std/)
+- [Writing proofs](docs/reference/verification.md) — loop invariants, lemmas, assertions and termination measures.
+- [Vision](VISION.md) · [Glossary](CONTEXT.md) · [Design decisions](docs/adr/)
+- [Contributing](CONTRIBUTING.md) — run `scripts/ax-test.sh` for the suite. Compiler changes
+  must also pass the self-hosting check in `scripts/rebuild-native.sh`.
 
 ## License
 
