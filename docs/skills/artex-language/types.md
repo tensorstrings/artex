@@ -27,8 +27,8 @@ error.
   `std::mc` that returns a list of states.
 
 Spell type names exactly: `i64`, `f64`, `Bool`, `Str`, `List[T]`, `Dict[Str, V]`, `Option[T]`,
-`Result[T, E]`, `Dyn`, your own struct and enum names. **An unknown type name is not an error**:
-`fn f(x: int)` or `fn f(x: Strng)` is accepted and checks nothing (measured). Narrow integer names
+`Result[T, E]`, `Dyn`, your own struct and enum names. Unknown names are errors even inside
+type arguments, tuples and function types. Narrow integer names
 (`u8`, `i32`, ...) are checked on literals only; arithmetic is 63-bit (`u8` 200 + 100 is 300).
 
 ## What `ax check` enforces

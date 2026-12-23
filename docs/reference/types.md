@@ -255,6 +255,17 @@ valid:
 
 ## `Dyn`
 
+`ax check` and `ax verify` resolve names inside type arguments, tuples and
+function types. This covers named function signatures, struct fields, enum
+payloads, aliases, and typed locals and lambda parameters in function bodies.
+For example, `fn f(xs: List[Strng]) { xs }` reports `AX0005` at `Strng`.
+Use `List[Str]` for strings or `List[Dyn]` for intentionally dynamic elements.
+Type parameters are scoped to their declaration. A type declared later in
+the same unit is visible. Dimension expressions have their own checks.
+
+Resolving the names in `List[Str]` is separate from inspecting the contents
+of a list received through `Dyn`. The runtime boundary check is shallow.
+
 `Dyn` is the dynamic type: a value of any kind. It is the type of untyped list, dict and
 tuple contents, of many standard-library parameters, and of anything you leave unannotated.
 A `Dyn` value can be passed where a specific type is expected; `ax check` accepts it and the

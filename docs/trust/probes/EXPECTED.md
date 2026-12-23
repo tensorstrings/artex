@@ -4,6 +4,10 @@ Each `.ax` file here is a small program that backs a claim in `docs/trust/` or `
 Outcomes recorded on 2026-12-19 against commit `e65c34a` (`axc` rebuilt from that commit,
 fixpoint byte-for-byte), on a shared machine.
 
+**Update (artex-820.2):** `m01_region_escape` now fails `check`, `verify` and
+`build` with `AX0032` for both `AX_GC=0` and `AX_GC=1`. The row below records
+the historical behavior.
+
 How they were run (copy them outside the repository first; build products land beside the
 source), each under `ulimit -v 6000000` and `timeout 120`:
 

@@ -18,6 +18,11 @@ obligation, so none of this is a cliff.
 The keywords are named points of one scale: `ghost` is `gr[0]`, `lin` is `gr[1]`, `aff` is
 `gr[0..1]`. The annotation goes before the type: `t: lin i64`, `x: gr[2] i64`.
 
+Usage grades on function returns and struct fields are rejected. For example,
+`fn take(x: lin i64) -> i64 { x }` checks how `take` uses `x`. Its caller can use
+the returned integer more than once. Writing `-> lin i64` cannot yet impose a
+usage rule on that caller.
+
 A function-typed parameter may carry a grade too. A parameter `g: gr[1] () -> i64` is called
 exactly once, so a `lin` value captured by a lambda passed for `g` is still used exactly
 once. Without the grade, the checker must assume the lambda may run any number of times and

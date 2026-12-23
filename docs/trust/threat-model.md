@@ -5,6 +5,17 @@ while this was written. Every "dies named" and every hole below was reproduced b
 tiers (native `scripts/ax run`, interpreter `axc interp-run`) unless the line says otherwise;
 probes are in [`probes/`](probes/), outcomes in [`probes/EXPECTED.md`](probes/EXPECTED.md).
 
+**Update (artex-820.1 and artex-820.7):** the `e09` and `e09b` examples in this
+snapshot now fail `ax check`. The checker also rejects unknown names inside
+annotations such as `List[Strng]`. See [type name checks](../reference/types.md#dyn)
+for coverage and the limits of runtime checks through `Dyn`.
+
+**Update (artex-820.2, artex-820.8 and artex-820.9):** `m01` now fails with `AX0032` before
+execution. The checker follows named helpers, including returned aliases
+and stores of freshly allocated cells under known Boolean guards. It can
+miss stores inside helpers when it cannot resolve the guard.
+See [region limits](../reference/stdlib.md#stdregion).
+
 Artex is a pre-1.0 research language. Nothing here has been security-audited. This page says what
 the existing mechanisms are meant to stop, what they do not stop, and what is out of scope.
 

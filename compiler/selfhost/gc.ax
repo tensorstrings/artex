@@ -3,13 +3,13 @@
 // `axc emit-gc` (compile_ll_gclib) into gc.ll, one module together with the hand-IR floor
 // llvm.ax::ll_gc_floor_defs appends: the three INTERPOSED allocator symbols (@malloc/@free/
 // @realloc), the @g_gcs cell, the gc_on latch, @ax_gc_default, @ax_stack_lo (llvm.frameaddress),
-// @ax_gci_spill (_setjmp) and @ax_gci_stack_top (pthread_getattr_np — glibc, the ADR-0067 §5d
-// debt). Same-module so -O2 inlines these helpers into the interposer hot path.
+// @ax_gci_spill (target assembly) and @ax_gci_stack_top (host pthread API).
+// Same-module so -O2 inlines these helpers into the interposer hot path.
 //
 // RULES OF THIS MODULE (the untracked-alloc recursion trap, puxf.1):
 //   - NO string literals (a literal lowers to @ax_str_new -> the interposed malloc — recursion;
 //     emit-gc declares no @ax_str_new, so an accidental literal fails the clang parse loudly);
-//   - NO list()/dict()/mem_alloc — every allocation here is ax_raw_* (__libc_*, gc.ll hand-IR);
+//   - NO list()/dict()/mem_alloc — every allocation here is ax_raw_* (gc.ll hand-IR);
 //   - loops are TAIL recursion (clang -O2 TCO — gc.ll always links into -O2 products).
 //
 // STATE (rt.ax owns the layout — GcState @ ax_gcs(), 176 bytes, all slots RAW at rest):
@@ -89,7 +89,8 @@ fn ax_gci_thresh_env() -> i64 {
 // ─── the header back-pointer protocol (artex-zyqi): interposed free/realloc's O(1) entry lookup ──
 // the tracked registry index of raw pointer p, or -1 — validated EXACTLY: idx in range AND the
 // entry's p equals this p iff p is tracked at idx (entries are unique by p, so garbage cannot
-// fake it). Reading p[-1] is as safe as free(p) itself (glibc reads its chunk header below p).
+// fake it). glibc reads its own chunk header below p. On Darwin a foreign pointer can
+// start at a mapping boundary; the interposers route page starts to the exact scan below.
 // A pointer whose validation fails (calloc/aligned bypass, pre-state allocation) forwards
 // verbatim to libc — the bypass tolerance the old hash-find gave, kept. A loader-window
 // (bxnr.11) suppressed block is exactly this foreign shape: its p[-8] is glibc's own chunk
@@ -107,6 +108,20 @@ fn ax_gci_hdr_idx(p: i64) -> i64 {
             if ax_gci_ptreq(load64(load64(st, 0), idx * 24), p) { idx } else { 0 - 1 }
         } else { 0 - 1 }
     } else { 0 - 1 }
+}
+// Darwin only: avoid touching the previous page even for a tracked payload that happens
+// to start a page. The registry is unsorted outside collection; the snapshot is stale.
+fn ax_gci_page_find(reg: i64, n: i64, p: i64) -> i64 {
+    if n < 1 { 0 - 1 }
+    else if ax_gci_ptreq(load64(reg, (n - 1) * 24), p) { n - 1 }
+    else { ax_gci_page_find(reg, n - 1, p) }
+}
+fn ax_gci_darwin_idx(p: i64) -> i64 {
+    if tag(p) % 16384 { ax_gci_hdr_idx(p) } else {
+        let st = ax_gcs()
+        if ax_gci_nn(st) { ax_gci_page_find(load64(st, 0), tag(load64(st, 8)), p) }
+        else { 0 - 1 }
+    }
 }
 
 // ─── the threshold trigger (B-step-2; artex-zyqi: ADAPTIVE) ──────────────────────────────────────
@@ -445,7 +460,7 @@ fn ax_gci_stats_line(c: i64, pre: i64, post: i64, ns: i64, rs: i64, sn: i64, mk:
 
 // ─── collect (B-step-2): conservative machine-stack/register roots, then sweep ───────────────────
 // the cached stack top (slot 72; the HIGH end — stacks grow down), discovered once via
-// gc.ll's @ax_gci_stack_top (pthread_getattr_np); 0 = discovery failed, retried next collect.
+// gc.ll's @ax_gci_stack_top; 0 = discovery failed, retried next collect.
 fn ax_gci_top(st: i64) -> i64 {
     let t = load64(st, 72)
     if ax_gci_nn(t) { t } else {
@@ -484,17 +499,15 @@ fn ax_gc_collect_auto() -> i64 {
             let t1 = if so { tag(ax_gci_now_ns()) } else { 0 }
             ax_gc_snapb()
             let t2 = if so { tag(ax_gci_now_ns()) } else { 0 }
-            // the register spill: _setjmp writes the callee-saved registers (raw rbx/r12..r15 in
-            // glibc's jmp_buf) into a 256-byte UNTRACKED HEAP buffer. Off-stack, the range scan
-            // below cannot see it — so its 8 words are scanned EXPLICITLY as roots (the ADR-0124
-            // root-loss fix): a mutator value living only in a callee-saved register survives.
+            // The target spill returns the tagged count of saved words. Scan these explicitly:
+            // the untracked heap buffer is outside the stack range (ADR-0124).
             let buf = ax_raw_alloc(256)
-            ax_gci_spill(buf)
+            let saved = ax_gci_spill(buf)
             let snap = load64(st, 24)
             let slen = tag(load64(st, 40))
             let reg = load64(st, 0)
             let rlen = tag(load64(st, 8))
-            ax_gci_words(snap, slen, reg, rlen, buf, 0, 8)
+            ax_gci_words(snap, slen, reg, rlen, buf, 0, saved)
             // the machine stack, [lo, top): lo = @ax_stack_lo's own frame (deeper than every live
             // mutator frame; 16-aligned, so the 8-step walk stays aligned like gc.c's round-up).
             let lo = ax_stack_lo()

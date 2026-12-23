@@ -2,12 +2,19 @@
 
 ## Build and test loop
 
-The only build prerequisite is `clang`. From the repo root:
+Build with `clang` on x86-64 Linux or Apple Silicon macOS (Xcode Command Line
+Tools). Use a native arm64 shell on macOS. From the repo root:
 
 ```bash
 scripts/rebuild-native.sh     # rebuild the compiler `axc` from the checked-in seed + source
+scripts/native-smoke.sh       # native and interpreter checks, file I/O, proofs and GC
 scripts/ax-test.sh            # the .ax test suite (every *_tests.ax unit + the examples sweep)
 ```
+
+For the full suite on Apple Silicon, install Bash 5 and GNU `timeout`
+(`brew install bash coreutils`). If `/bin/bash` comes first on your path, run
+`PATH="$(brew --prefix)/bin:$PATH" AX_TEST_J=1 scripts/ax-test.sh`.
+The bootstrap and native smoke test also work with the system Bash.
 
 Convention: wrap gate and suite runs in a memory guard. Some failure modes interpret
 large workloads and can exhaust a development machine before they fail:
@@ -27,18 +34,10 @@ that divergence is exactly the class of self-compilation bug the gate exists to 
 
 After **any** change to `compiler/selfhost/*.ax` or codegen:
 
-1. Run `scripts/rebuild-native.sh` — it exits nonzero on fixpoint divergence.
-2. **Re-bless the seed.** The checked-in seed is the compiler's own LLVM IR
-   (`compiler/seed/axc.ll.gz`); a change to what the compiler emits stabilizes one
-   generation later, so the seed must be refreshed to the new fixpoint:
-
-   ```bash
-   gzip -c compiler/target/native/gen2.ll > compiler/seed/axc.ll.gz
-   gzip -c compiler/target/native/rt.ll  > compiler/seed/rt.ll.gz
-   ```
-
-3. Run `scripts/rebuild-native.sh` again to confirm the fresh seed converges.
-4. Run `scripts/ax-test.sh`.
+1. Run `scripts/rebuild-native.sh --refresh-seed`. This checks the fixpoint and
+   refreshes both [bootstrap seeds](compiler/seed/) in their canonical Linux ABI.
+2. Run `scripts/rebuild-native.sh` again to confirm the fresh seed converges.
+3. Run `scripts/native-smoke.sh` and `scripts/ax-test.sh`.
 
 CI runs the same gate (plus the demo sweep and a GC smoke test) on every commit — a PR
 that skips it locally will fail there.

@@ -5,6 +5,10 @@ Measured on 2026-12-19 against commit `e65c34a`, with `axc` rebuilt from that co
 compiler while this was written. Treat every line as true of `e65c34a` only, and re-measure after
 a guarantee changes (ADR-0174 says how).
 
+**Update (artex-820.1):** `ax check` now rejects probes `e09` and `e09b` with
+`AX0005` at the parameter type. The historical results below predate this fix.
+See [which declarations are checked](../reference/types.md#dyn).
+
 Every claim below is backed by a probe (a small program run on both tiers, kept in
 [`probes/`](probes/), outcomes in [`probes/EXPECTED.md`](probes/EXPECTED.md)), by a gate, or by a
 decision record. "Not measured" means what it says.
@@ -183,8 +187,9 @@ test does not check.
 zero, no index or key miss, no failed `Dyn` boundary check.
 
 **Does not establish:** that its answer is right (see the holes: an ordering of a list against a
-number answers differently per tier, a narrow `u8` sum answers 300, a region escape under
-`AX_GC=1` answers garbage), or anything about memory. A native build without `AX_GC=1` never
+number answers differently per tier, a narrow `u8` sum answers 300), or anything about memory.
+The historical region escape `m01` now fails with `AX0032`, but [some escapes
+remain unchecked](../reference/stdlib.md#stdregion). A native build without `AX_GC=1` never
 frees memory: a program that ran fine on a small input can run out of memory on a large one
 (300,000 short lists: 29.9 MB without the collector, 11.2 MB with it, probe `h27`). A stack
 overflow is a bare `SIGSEGV`, exit 139, on both tiers (probe `h29`).

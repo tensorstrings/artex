@@ -73,8 +73,8 @@ the checked-in seed + current source with **clang alone**, and verifies the fixp
 self-hosted compiler re-emits itself and must reproduce `gen2.ll` byte-for-byte (`gen2 == gen3`). It
 exits nonzero on divergence and runs in CI (`.github/workflows/ci.yml`). Run it — plus
 `scripts/ax-test.sh` (the `.ax` test suite, ADR-0097) — after any change to `compiler/selfhost/*.ax`
-or codegen. **Re-bless rule:** after a selfhost edit, `gzip -c compiler/target/native/gen2.ll >
-compiler/seed/axc.ll.gz` (same `rt.ll` → `rt.ll.gz`) then re-run `rebuild-native.sh`.
+or codegen. **Re-bless rule:** after a selfhost edit, run `scripts/rebuild-native.sh --refresh-seed`
+then re-run `scripts/rebuild-native.sh` from the canonical seeds.
 
 **The native self-hosted toolchain (`artex-0tb.14`).** The compile path runs the self-hosted
 compiler as a standalone native binary — Artex → LLVM IR → clang, **no Rust** (ADR-0036).

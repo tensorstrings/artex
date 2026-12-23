@@ -1,8 +1,33 @@
 # Tooling
 
-Everything goes through one script, `scripts/ax <verb> ...`, run from the repository root.
-It drives the native compiler `axc`, which is built once with `scripts/rebuild-native.sh`
-(needs only `clang`).
+Run `ax <verb> ...` with an installed toolchain or `scripts/ax <verb> ...`
+from the repository root. Both launch the native compiler `axc`.
+
+On Apple Silicon, build from a native arm64 shell using the Xcode Command Line
+Tools. `scripts/native-smoke.sh` exercises the CLI after a rebuild. The wrapper
+and bootstrap select the host ABI automatically. When invoking the internal
+`compiler/target/native/axc` directly for compiler development, first run
+`source scripts/native-host.sh` from the repository root in Bash.
+
+## Installing a local toolchain
+
+From the repository root, run `scripts/package-native.sh "$HOME/artex-tools"`.
+The destination must be new and its parent must exist. The script rebuilds
+from the seeds in a temporary directory, compares the second and third compiler
+generations, and tests the relocated package with write permissions removed.
+It leaves the checkout's build products alone.
+
+Add `export PATH="$HOME/artex-tools/bin:$PATH"` to your shell configuration.
+Use the entire directory on the same operating system and architecture. The
+launcher locates `lib/std` and `libexec/artex` relative to `bin/ax`; copying or
+symlinking just the launcher will break lookup. Install updates into a new
+directory and switch `PATH` after testing. Remove the old directory to uninstall.
+
+Use simple paths (letters, digits, `_`, `-`, `.`, `/`, `+`) for the installation
+and build inputs. The compiler invokes shell commands for linking and running
+programs. Build in a writable project directory with Bash and clang available.
+The package can be read-only. The host check distinguishes Apple Silicon macOS
+and x86-64 Linux; it does not check OS versions or libc compatibility.
 
 ## Verbs
 
@@ -11,7 +36,7 @@ It drives the native compiler `axc`, which is built once with `scripts/rebuild-n
 | `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
 | `ax run [--native-only] f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
-| `ax build [--native-only] f.ax` | same compile, no run. Leaves the executable `f` and the files `f.ll` and `f.rt.ll` beside the source. |
+| `ax build [--native-only] f.ax` | same compile, no run. Leaves `f` and `f.ll` beside the source. Checkout builds also emit `f.rt.ll`; installed builds link the packaged runtime object. |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
@@ -32,6 +57,8 @@ Because `run` and `build` write build products beside the source, run them on a 
 
 | Variable | Effect |
 |---|---|
+| `AX_HOST` | Set by the scripts to `linux-x86_64` or `darwin-arm64`. Selects host-specific code generation and linker flags. |
+| `AX_BLAS_LIB` | Library providing `cblas_sgemm` for `matmul_blas`. Defaults to `libopenblas.so.0`. On Apple Silicon set it to `/System/Library/Frameworks/Accelerate.framework/Accelerate` when running the program. The macOS suite selects Accelerate automatically. |
 | `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. Without it a native program never frees memory. |
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
 | `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB; `0` turns automatic collection off). |

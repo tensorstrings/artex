@@ -57,7 +57,7 @@ The seed links to `axc_seed`, which re-emits the compiler from current source (g
 re-emits it (gen2); gen2 re-emits *itself* (gen3) and must equal gen2 **byte-for-byte** — the
 self-compile fixpoint (ADR-0033), CI-gated (`.github/workflows/ci.yml`, a clang-only job).
 Run the gate after any change to `compiler/selfhost/*.ax` or codegen, and apply the
-**re-bless rule**: `gzip -c compiler/target/native/gen2.ll > compiler/seed/axc.ll.gz`, then
+**re-bless rule**: `scripts/rebuild-native.sh --refresh-seed`, then
 re-run `rebuild-native.sh`. `ax test` compiles each test unit and runs it natively; units
 whose effect shape the native tier can't lower fall back to the interpreter (ADR-0102).
 

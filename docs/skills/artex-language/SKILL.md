@@ -79,12 +79,12 @@ fn main() -> i64 {
 ## Types in one paragraph
 
 Scalars: `i64`, `f64`, `Bool`, `Str`. Collections: `List[T]`, `Dict[Str, V]`, tuples `(A, B)`,
-`Option[T]` (`Some`/`None`) and `Result[T, E]` (`Ok`/`Err`), which need no import.
+`Option[T]` (`Some`/`None`) and `Result[T, E]` (`Ok`/`Err`) come from `std::option`.
 Functions: `(i64) -> Bool`. Generics: `fn first[T](xs: List[T]) -> T`. User types: `struct` and
 `enum` (variants used bare: `Circle(2)`, not `Shape::Circle(2)`). `Dyn` is any value; a `Dyn`
 value is checked when it reaches a declared type, and only its outer shape is checked. A
-misspelled type name (`int`, `Strng`) is NOT an error: it silently checks nothing, so spell
-types exactly. Details and costs: [`types.md`](types.md).
+misspelled type name is an error even inside `List[Strng]`.
+Details and costs: [`types.md`](types.md).
 
 ## Control flow in one paragraph
 

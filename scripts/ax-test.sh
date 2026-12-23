@@ -7,8 +7,59 @@
 set -uo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
+source "$root/scripts/native-host.sh" || exit 2
+default_jobs=8
+if [[ "$AX_HOST" == darwin-arm64 ]]; then
+  # Both this gate and ax-verify-fuzz require associative arrays. Re-exec before
+  # launching any jobs: Apple's Bash 3.2 also lacks wait -n, defeating the cap.
+  if (( BASH_VERSINFO[0] < 5 )); then
+    for candidate in "$(type -P bash)" /opt/homebrew/bin/bash /opt/homebrew/opt/bash/bin/bash; do
+      if [[ -x "$candidate" ]] && "$candidate" -c '(( BASH_VERSINFO[0] >= 5 ))'; then
+        exec "$candidate" "$root/scripts/ax-test.sh" "$@"
+      fi
+    done
+    echo "ax-test: macOS requires Bash 5+ (brew install bash)" >&2
+    exit 2
+  fi
+  export PATH="$(dirname "$BASH"):$PATH"
+  # Exercise the native CBLAS bridge with the platform library.
+  export AX_BLAS_LIB="${AX_BLAS_LIB:-/System/Library/Frameworks/Accelerate.framework/Accelerate}"
+  default_jobs=1
+  ulimit -Ss "$(ulimit -Hs)" || exit 2
+fi
+J="${AX_TEST_J:-$default_jobs}"
+if [[ ! "$J" =~ ^[1-9][0-9]*$ ]]; then
+  echo "ax-test: AX_TEST_J must be a positive integer" >&2
+  exit 2
+fi
+axcbin="$root/compiler/target/native/axc"
+if [[ ! -x "$axcbin" ]]; then
+  echo "ax-test: missing native compiler; run scripts/rebuild-native.sh first" >&2
+  exit 2
+fi
 # the fmt guarantee sweep below uses repo-root-relative paths (ADR-0114) — run from the root.
-cd "$root"
+cd "$root" || exit 2
+work="$(mktemp -d)" || exit 2
+trap 'rm -rf "$work"' EXIT
+# LSP tests invoke timeout through system(), so a shell alias isn't sufficient.
+if ! type -P timeout >/dev/null; then
+  gtimeout="$(type -P gtimeout || true)"
+  if [[ "$AX_HOST" == darwin-arm64 && -z "$gtimeout" ]]; then
+    gtimeout=/opt/homebrew/bin/gtimeout
+  fi
+  if [[ ! -x "$gtimeout" ]]; then
+    echo "ax-test: timeout or gtimeout required (on macOS: brew install coreutils)" >&2
+    exit 2
+  fi
+  mkdir "$work/bin" && ln -s "$gtimeout" "$work/bin/timeout" || exit 2
+  export PATH="$work/bin:$PATH"
+fi
+if [[ "$AX_HOST" == darwin-arm64 ]]; then
+  echo "ax-test: Darwin lacks ulimit -v; running up to $J job(s) without a virtual memory cap" >&2
+fi
+cap_vmem() {
+  if [[ "$AX_HOST" != darwin-arm64 ]]; then ulimit -v "$1" 2>/dev/null; fi
+}
 fail=0
 
 shopt -s nullglob
@@ -38,8 +89,8 @@ fi
 # a builtin call; smt/eps/verifybare only pin strings — no z3/gappa subprocess — so all three are
 # pure.) Post-L1 the biggest unit peaks ~7.8GB (ad_tests); at AX_TEST_J=8 worst-case concurrent RSS
 # ~62GB « the 122GB machine, each job under the standing 26GB per-process vmem cap. Override AX_TEST_J.
-J="${AX_TEST_J:-8}"
-resdir="$(mktemp -d)"
+resdir="$work/results"
+mkdir "$resdir" || exit 2
 # the serial class — every unit that writes shared /tmp state (write_file/system) or drives the jit
 # /tmp cache; their fixed /tmp names race under concurrency (lsp_tests + lspdiag_tests share the
 # /tmp/axc_lsp_<g> per-process counter; readn_poll_tests is fifo-timing-sensitive). NAMED so the set
@@ -53,10 +104,10 @@ serial_set=" diag_tests overlay_tests lsp_tests lspdiag_tests readn_poll_tests l
 run_unit() {
   local f="$1" base t
   base="$(basename "$f")"
-  t="$(mktemp -d)"
+  t="$(mktemp -d "$work/unit.XXXXXX")" || return 2
   {
     echo "==> ax test $base"
-    ( ulimit -v 27262976 2>/dev/null; export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=0; "$root/scripts/ax" test "$f" )
+    ( cap_vmem 27262976; export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=0; "$root/scripts/ax" test "$f" )
     local rc=$?
     if [[ $rc -ne 0 ]]; then
       echo "==> FAIL: ax test $base exited nonzero (possibly with no output — memory-kill or compile crash; see artex-1fn5)"
@@ -116,7 +167,6 @@ done
 # Consequence: the clean-return ratchet for timeout-family entries fires only under
 # AX_DIFFTIER_FULL=1 (the opt-UP pass that runs EVERY quarantined unit) or when the line is
 # removed. Every non-timeout entry, and the whole red/clean machinery, runs unconditionally.
-axcbin="$root/compiler/target/native/axc"
 dt_quar="$root/compiler/selfhost/tests/difftier_quarantine.txt"
 declare -A dt_qref=() dt_qwhy=() dt_qseen=()
 if [[ -f "$dt_quar" ]]; then
@@ -129,11 +179,11 @@ dt_norm() { grep -v -e '^==>' -e '^note: ' -e '^warning:' -e ' warning generated
 dt_interp() {   # one unit's interp-tier run: isolated TMPDIR, capped, timed, buffered
   local f="$1" base t t0 rc
   base="$(basename "$f")"
-  t="$(mktemp -d)"
+  t="$(mktemp -d "$work/interp.XXXXXX")" || return 2
   t0="$(date +%s)"
   # the brace redirect swallows the SHELL's job-kill notice ("Segmentation fault ...") — the
   # child's own output + rc are captured intact; a signal death is still visible as irc 139.
-  { ( ulimit -s unlimited 2>/dev/null; ulimit -v 27262976 2>/dev/null
+  { ( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 27262976
       export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=1 AX_STD_DIR="$root/lib/std"
       timeout 300 "$axcbin" interp-test "$f" ) > "$resdir/$base.ilog" 2>&1
     rc=$?; } 2>/dev/null
@@ -146,7 +196,7 @@ dt_diff_par=(); dt_diff_ser=(); dt_covered=(); dt_skipped=()
 for f in "${units[@]}"; do
   base="$(basename "$f")"; b="${base%.ax}"
   if grep -q '^note: ' "$resdir/$base.log" 2>/dev/null; then dt_covered+=("$b")
-  elif [[ "${AX_DIFFTIER_FULL:-0}" != "1" && -v "dt_qwhy[$b]" ]] && [[ "${dt_qwhy[$b]}" == interp-timeout* ]]; then
+  elif [[ "${AX_DIFFTIER_FULL:-0}" != "1" && "${dt_qwhy[$b]:-}" == interp-timeout* ]]; then
     dt_skipped+=("$b"); dt_qseen["$b"]=1   # the scope knob: known-timeout family, beaded — skip
   elif [[ "$serial_set" == *" ${b} "* ]]; then dt_diff_ser+=("$f")
   else dt_diff_par+=("$f"); fi
@@ -162,6 +212,11 @@ for f in "${dt_diff_ser[@]}"; do dt_interp "$f"; done
 dt_clean=0; dt_qdiv=0; dt_red=0; dt_qflaky=0; dt_maxsec=0
 for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
   base="$(basename "$f")"; stem="${base%.ax}"
+  if [[ ! -s "$resdir/$base.irc" || ! -f "$resdir/$base.ilog" ]]; then
+    echo "==> FAIL: difftier — missing interpreter result for $stem"
+    dt_red=$((dt_red + 1)); fail=1
+    continue
+  fi
   nrc="$(cat "$resdir/$base.rc" 2>/dev/null || echo 1)"
   irc="$(cat "$resdir/$base.irc" 2>/dev/null || echo 1)"
   isec="$(cat "$resdir/$base.isec" 2>/dev/null || echo 0)"
@@ -170,7 +225,7 @@ for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
   # divergence is NONDETERMINISTIC (e.g. the ezm0-family GC/loader interaction) — the diff runs
   # and is reported, but NEITHER outcome is red (a clean pass would flap CI 4-in-5). Burns down
   # ONLY by line removal, when the named root bead closes. Flaky ALWAYS carries a bead ref.
-  if [[ -v "dt_qref[$stem]" && "${dt_qwhy[$stem]}" == flaky:* ]]; then
+  if [[ "${dt_qwhy[$stem]:-}" == flaky:* ]]; then
     dt_qseen["$stem"]=1
     if [[ "$nrc" == "$irc" ]] && diff -q <(dt_norm "$resdir/$base.log") <(dt_norm "$resdir/$base.ilog") >/dev/null 2>&1; then
       echo "    difftier quarantined-flaky (clean this run): $stem — ${dt_qref[$stem]}: ${dt_qwhy[$stem]}"
@@ -181,13 +236,20 @@ for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
     continue
   fi
   if [[ "$nrc" == "$irc" ]] && diff -q <(dt_norm "$resdir/$base.log") <(dt_norm "$resdir/$base.ilog") >/dev/null 2>&1; then
-    if [[ -v "dt_qref[$stem]" ]]; then
+    # Only the BLAS call is quarantined. When both tiers explicitly skipped
+    # that optional call, their agreement says nothing about call_sgemm.
+    if [[ "$stem" == std_mat_tests && "${dt_qref[$stem]:-}" == artex-bxnr.8 && "$nrc" == 0 ]] &&
+       grep -q '^  skip: libopenblas.so.0 absent' "$resdir/$base.log"; then
+      dt_qseen["$stem"]=1
+      dt_clean=$((dt_clean + 1))
+      echo "    difftier: std_mat_tests agreed; optional BLAS unavailable (artex-bxnr.8)"
+    elif [[ ${dt_qref[$stem]+x} ]]; then
       dt_qseen["$stem"]=1
       echo "==> FAIL: difftier — $stem is quarantined (${dt_qref[$stem]}) but came back CLEAN: remove $stem from difftier_quarantine.txt (the ratchet only burns down)"
       dt_red=$((dt_red + 1)); fail=1
     else dt_clean=$((dt_clean + 1)); fi
   else
-    if [[ -v "dt_qref[$stem]" ]]; then
+    if [[ ${dt_qref[$stem]+x} ]]; then
       dt_qseen["$stem"]=1
       echo "    difftier quarantined-divergent: $stem — ${dt_qref[$stem]}: ${dt_qwhy[$stem]} (native rc=$nrc, interp rc=$irc)"
       dt_qdiv=$((dt_qdiv + 1))
@@ -199,7 +261,7 @@ for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
   fi
 done
 for qu in "${!dt_qref[@]}"; do
-  if [[ ! -v "dt_qseen[$qu]" ]]; then
+  if [[ ! ${dt_qseen[$qu]+x} ]]; then
     echo "==> FAIL: difftier — quarantine entry '$qu' has no diff signal (covered-by-construction or not a unit): remove it from difftier_quarantine.txt"
     dt_red=$((dt_red + 1)); fail=1
   fi
@@ -228,9 +290,9 @@ fi
 # (`ax check` — parse + typecheck + grade-check). This replaces the retired Rust-host oracle
 # harness (tests/ax_examples.rs); host-dialect files live in examples/history/, not here.
 for f in "$root"/compiler/examples/*.ax; do
-  if "$root/scripts/ax" check "$f" >/dev/null 2>&1; then :; else
+  if timeout 120 "$root/scripts/ax" check "$f" >"$work/check.log" 2>&1; then :; else
     echo "==> FAIL: ax check $(basename "$f")"
-    "$root/scripts/ax" check "$f" 2>&1 | head -2
+    head -2 "$work/check.log"
     fail=1
   fi
 done
@@ -242,9 +304,9 @@ echo "==> ax check examples: swept $(ls "$root"/compiler/examples/*.ax | wc -l) 
 # multi-file module chapter: its entry point is 08_modules/main.ax (shapes.ax is its library).
 tour_n=0
 for f in "$root"/docs/tour/*.ax "$root"/docs/tour/08_modules/main.ax; do
-  if ( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" run "$f" >/dev/null 2>&1 ); then :; else
-    echo "==> FAIL: ax run ${f#"$root"/} (tour chapter did not exit 0)"
-    "$root/scripts/ax" run "$f" 2>&1 | grep -v -i warning | head -3
+  if ( cap_vmem 4194304; timeout 120 "$root/scripts/ax" run "$f" ) >"$work/tour.log" 2>&1; then :; else
+    echo "==> FAIL: ax run ${f#"$root"/} (tour chapter exited $?)"
+    grep -v -i warning "$work/tour.log" | head -3
     fail=1
   fi
   tour_n=$((tour_n + 1))
@@ -267,8 +329,8 @@ declare -A example_exit=(
 ex_n=0
 for f in "$root"/compiler/examples/*.ax; do
   name="$(basename "$f" .ax)"
-  [[ -v "example_exit[$name]" ]] || continue
-  ( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" run "$f" >/dev/null 2>&1 )
+  [[ ${example_exit[$name]+x} ]] || continue
+  ( cap_vmem 4194304; timeout 120 "$root/scripts/ax" run "$f" >/dev/null 2>&1 )
   got=$?
   if [[ "$got" -ne "${example_exit[$name]}" ]]; then
     echo "==> FAIL: ax run compiler/examples/$name.ax (exit $got, pinned ${example_exit[$name]})"
@@ -281,13 +343,13 @@ echo "==> ax run examples: swept $ex_n pinned examples"
 # Modules corpus pins (ADR-0122, artex-cr8r): case (c) — qualified coexistence — RUNS to 42
 # through the native driver (the collision-only rewrite at unit assembly), and case (b) stays
 # refused with the visibility reason (AX0007), proving the rewrite cannot bypass `pub`.
-( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" run "$root/compiler/examples/modules/resolution_use.ax" >/dev/null 2>&1 )
+( cap_vmem 4194304; timeout 120 "$root/scripts/ax" run "$root/compiler/examples/modules/resolution_use.ax" >/dev/null 2>&1 )
 if [[ $? -ne 42 ]]; then
   echo "==> FAIL: ax run compiler/examples/modules/resolution_use.ax (expected 42 — ADR-0122 coexistence)"
   fail=1
 fi
-priv_out=$( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" check "$root/compiler/examples/modules/private_access_use.ax" 2>&1 || true )
-if grep -q 'error\[AX0007\]' <<<"$priv_out"; then :; else
+priv_out=$( cap_vmem 4194304; timeout 120 "$root/scripts/ax" check "$root/compiler/examples/modules/private_access_use.ax" 2>&1 )
+if [[ $? -eq 1 ]] && grep -q 'error\[AX0007\]' <<<"$priv_out"; then :; else
   echo "==> FAIL: ax check compiler/examples/modules/private_access_use.ax (expected AX0007 refusal)"
   fail=1
 fi
@@ -297,12 +359,12 @@ echo "==> modules corpus: coexistence + visibility pins OK-checked"
 # the slicing units capturing output and pin the message. slicing_tests runs NATIVE (selector
 # imports); slicingdyn_tests interprets wholesale (its un-native try shape), so the same grep
 # pins eval.ax's do_get arm. Both runs must also stay green (tier parity).
-sl_native=$( ulimit -s unlimited 2>/dev/null; ulimit -v 8388608 2>/dev/null; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicing_tests.ax" 2>&1 )
+sl_native=$( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 8388608; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicing_tests.ax" 2>&1 )
 if [[ $? -ne 0 ]] || ! grep -q 'no index semantics' <<<"$sl_native"; then
   echo "==> FAIL: the native-tier get-on-Str death is not loud (ADR-0128 regression)"
   fail=1
 fi
-sl_dyn=$( ulimit -s unlimited 2>/dev/null; ulimit -v 8388608 2>/dev/null; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicingdyn_tests.ax" 2>&1 )
+sl_dyn=$( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 8388608; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicingdyn_tests.ax" 2>&1 )
 if [[ $? -ne 0 ]] || ! grep -q 'error: interpreter: get on Str: no index semantics' <<<"$sl_dyn"; then
   echo "==> FAIL: the interpreter-tier get-on-Str death is not loud (ADR-0128 regression)"
   fail=1
@@ -313,9 +375,9 @@ echo "==> ADR-0128: the get-on-Str death pinned LOUD on both tiers"
 # directed perform on a Dyn-parameter receiver is check-lenient (the pinned gradual residue,
 # decision 1), runs on the dynamic tier, prints the loud death — and the PROCESS must fail.
 # Pre-M1 it printed `error:` and exited 0 (CI/shell-invisible failure).
-px_tmp="$(mktemp -d)"
+px_tmp="$(mktemp -d "$work/perform.XXXXXX")" || exit 2
 printf 'fn use_it(x: Dyn) -> i64 { x.norm(1) }\nfn main() -> i64 { use_it(7) }\n' > "$px_tmp/pdeath.ax"
-px_out=$( ulimit -v 8388608 2>/dev/null; timeout 300 "$root/scripts/ax" run "$px_tmp/pdeath.ax" 2>&1 )
+px_out=$( cap_vmem 8388608; timeout 300 "$root/scripts/ax" run "$px_tmp/pdeath.ax" 2>&1 )
 px_rc=$?
 rm -rf "$px_tmp"
 if [[ $px_rc -eq 0 ]] || ! grep -q 'error: interpreter: directed perform' <<<"$px_out"; then
@@ -330,9 +392,9 @@ echo "==> ADR-0134 M1: the interp perform-death exits nonzero (artex-1x3e)"
 # (the shared frame cell carries the region-close mark THROUGH capture; eval.ax:1308-1311).
 # This is the escape pin behind examples/nursery.ax's doctrine; it runs on the dynamic tier
 # (a post-close directed perform is not AOT-native) and, like ADR-0134 M1, must EXIT NONZERO.
-nz_tmp="$(mktemp -d)"
+nz_tmp="$(mktemp -d "$work/nursery.XXXXXX")" || exit 2
 printf 'effect Nursery { spawn(f: Dyn) -> i64  wait(h: i64) -> i64 }\nhandler Crib for Nursery { spawn(f) => resume(f())  wait(h) => resume(h) }\nfn work() -> i64 { 40 }\nfn main() -> i64 {\n  let box = list()\n  let u = with n = Crib { push(box, n)  n.spawn(fn() => work()) }\n  let leaked = get(box, 0)\n  leaked.spawn(fn() => work())\n}\n' > "$nz_tmp/nursery_escape.ax"
-nz_out=$( ulimit -v 8388608 2>/dev/null; timeout 300 "$root/scripts/ax" run "$nz_tmp/nursery_escape.ax" 2>&1 )
+nz_out=$( cap_vmem 8388608; timeout 300 "$root/scripts/ax" run "$nz_tmp/nursery_escape.ax" 2>&1 )
 nz_rc=$?
 rm -rf "$nz_tmp"
 if [[ $nz_rc -eq 0 ]] || ! grep -q 'directed perform `.spawn(..)` on a capability of handler `Crib`.*region CLOSED' <<<"$nz_out"; then
@@ -347,8 +409,7 @@ echo "==> ADR-0143 N1: the nursery laundered-handle death is loud and exits nonz
 # with the unrelated artex-17n0 "main has no native form" message (it once cost a confused
 # regression sweep when /tmp probes were wiped). Pin `run` and `check`; the gate is shared
 # by all file-taking subcommands (llvm.ax::axc_src_arg).
-nf_path="/tmp/ax_no_such_file_$$.ax"
-rm -f "$nf_path"
+nf_path="$work/ax_no_such_file.ax"
 nf_out=$( timeout 60 "$root/scripts/ax" run "$nf_path" 2>&1 )
 nf_rc=$?
 if [[ $nf_rc -ne 1 ]] || ! grep -q "error: no such file: $nf_path" <<<"$nf_out"; then
@@ -444,7 +505,7 @@ for f in "$root"/compiler/selfhost/*.ax "$root"/compiler/selfhost/tests/*.ax \
          "$root"/compiler/selfhost/demos/*.ax "$root"/compiler/examples/*.ax \
          "$root"/compiler/examples/modules/*.ax "$root"/lib/std/*.ax \
          "$root"/docs/tour/*.ax "$root"/docs/tour/08_modules/*.ax; do
-  if ( ulimit -v 4194304 2>/dev/null; timeout 120 "$root/scripts/ax" fmt --verify "$f" ); then :; else
+  if ( cap_vmem 4194304; timeout 120 "$root/scripts/ax" fmt --verify "$f" ); then :; else
     echo "==> FAIL: ax fmt --verify ${f#"$root"/}"
     fail=1
   fi
@@ -501,7 +562,7 @@ fi
 # collections mid-run, so the mark/sweep path is exercised, not just the link.
 if [[ "${AX_GC_SMOKE:-0}" == "1" ]]; then
   echo "==> AX_GC=1 smoke (opt-in collector, ADR-0067 / artex-8uye)"
-  gctmp="$(mktemp -d)"
+  gctmp="$(mktemp -d "$work/gc.XXXXXX")" || exit 2
   cat > "$gctmp/gcsmoke.ax" <<'EOF'
 // allocate-per-iteration under a forced-collection threshold: result must stay correct.
 fn work(i: i64) -> i64 {
@@ -516,8 +577,8 @@ fn main() -> i64 {
     if acc == 199990000 { 0 } else { 1 }
 }
 EOF
-  if AX_GC=1 "$root/scripts/ax" build "$gctmp/gcsmoke.ax" >/dev/null 2>&1 \
-     && AX_GC_THRESHOLD=1048576 "$gctmp/gcsmoke"; then
+  if AX_GC=1 timeout 300 "$root/scripts/ax" build "$gctmp/gcsmoke.ax" >/dev/null 2>&1 \
+     && AX_GC_THRESHOLD=1048576 timeout 120 "$gctmp/gcsmoke"; then
     echo "==> AX_GC smoke: build + forced-collection run OK"
   else
     echo "==> FAIL: AX_GC=1 smoke (link or collection regression — see artex-8uye)"
@@ -539,9 +600,9 @@ fuzz_dir="$root/compiler/selfhost/tests/fuzz"
 fuzz_n=0; fuzz_bad=0
 fuzz_check() {   # $1 = source text; asserts a signal-free `ax check` exit
   local src="$1" ft rc
-  ft="$(mktemp --suffix=.ax)"
-  printf '%s\n' "$src" > "$ft"
-  ( ulimit -v 4194304 2>/dev/null; timeout 30 "$root/scripts/ax" check "$ft" >/dev/null 2>&1 )
+  ft="$work/check.ax"
+  printf '%s\n' "$src" > "$ft" || exit 2
+  ( cap_vmem 4194304; timeout 30 "$root/scripts/ax" check "$ft" >/dev/null 2>&1 )
   rc=$?
   rm -f "$ft"
   fuzz_n=$((fuzz_n + 1))
@@ -564,7 +625,10 @@ if [[ -f "$fuzz_dir/truncate_seeds.txt" ]]; then
     for ((k=1; k<=${#ftoks[@]}; k++)); do fuzz_check "${ftoks[*]:0:k}"; done
   done < "$fuzz_dir/truncate_seeds.txt"
 fi
-if [[ $fuzz_bad -eq 0 ]]; then
+if [[ $fuzz_n -eq 0 ]]; then
+  echo "==> FAIL: fuzz gate ran no inputs"
+  fail=1
+elif [[ $fuzz_bad -eq 0 ]]; then
   echo "==> artex-7r03 fuzz gate: $fuzz_n malformed inputs, ZERO front-end crashes (no-segfault invariant holds)"
 else
   echo "==> FAIL: artex-7r03 fuzz gate — $fuzz_bad of $fuzz_n inputs crashed the front end"
@@ -576,13 +640,12 @@ fi
 # short, dropped `main`, and null-dereferenced get(get(ft,"main"),1) → SIGSEGV (exit 139) with ZERO
 # output — invisible to the check-path fuzz gate. This arm runs a CURATED SUBSET of malformed
 # top-level shapes (use variants, truncated + clean-parse/no-main decls) through `axc interp-run`
-# and pins the SAME no-signal invariant (rc not in 132..139). A DELIBERATE SUBSET, not the full
+# and accepts only normal success or a named refusal (rc 0 or 1). A DELIBERATE SUBSET, not the full
 # crash corpus: the valid-parsing shapes there EXECUTE (slow, and the check gate already covers the
 # parse surface), so the arm stays a fraction of a second. Output is DISCARDED (the flood law:
 # malformed-program interp output must NEVER attach to a terminal); each shape is timeout+ulimit
 # bounded. interp-run is an internal axc subcommand (scripts/ax has no route) — the native binary
 # is called directly, with AX_STD_DIR so a std import resolves rather than trip the honesty floor.
-axcbin="$root/compiler/target/native/axc"
 iz_shapes=(
   'use zzz/nope::{qq}'          # the msvc.12 minimal repro — a stranded '/'
   'use a/b'
@@ -605,39 +668,40 @@ iz_shapes=(
 iz_n=0; iz_bad=0
 fuzz_interp() {   # $1 = source text; asserts a signal-free `axc interp-run` exit
   local src="$1" ft rc
-  ft="$(mktemp --suffix=.ax)"
-  printf '%s\n' "$src" > "$ft"
-  ( ulimit -v 4194304 2>/dev/null; timeout 10 env AX_STD_DIR="$root/lib/std" "$axcbin" interp-run "$ft" >/dev/null 2>&1 )
+  ft="$work/interp.ax"
+  printf '%s\n' "$src" > "$ft" || exit 2
+  ( cap_vmem 4194304; timeout 10 env AX_STD_DIR="$root/lib/std" "$axcbin" interp-run "$ft" >/dev/null 2>&1 )
   rc=$?
   rm -f "$ft"
   iz_n=$((iz_n + 1))
-  if [[ $rc -ge 132 && $rc -le 139 ]]; then
-    echo "==> FAIL: interp-run fuzz arm — a signal killed the interpreter (rc=$rc):"
+  if [[ $rc -ne 0 && $rc -ne 1 ]]; then
+    echo "==> FAIL: interp-run fuzz arm — unexpected exit (rc=$rc, expected 0 or 1):"
     printf '            %s\n' "$src"
     iz_bad=$((iz_bad + 1)); fail=1
   fi
 }
-if [[ -x "$axcbin" ]]; then
-  for sh in "${iz_shapes[@]}"; do fuzz_interp "$sh"; done
-fi
-if [[ $iz_bad -eq 0 ]]; then
+for sh in "${iz_shapes[@]}"; do fuzz_interp "$sh"; done
+if [[ $iz_n -eq 0 ]]; then
+  echo "==> FAIL: interp-run fuzz arm ran no inputs"
+  fail=1
+elif [[ $iz_bad -eq 0 ]]; then
   echo "==> artex-msvc.12 interp-run arm: $iz_n malformed inputs, ZERO interpreter crashes (no-segfault invariant holds)"
 else
-  echo "==> FAIL: artex-msvc.12 interp-run arm — $iz_bad of $iz_n inputs crashed the interpreter"
+  echo "==> FAIL: artex-msvc.12 interp-run arm — $iz_bad of $iz_n inputs had unexpected exits"
 fi
 # wording pins: the minimal crash repro NAMES its parse error (exit 1, not 139), and the honesty
 # floor (artex-msvc.13) refuses an unresolvable import up front rather than spamming unknown-fn.
 if [[ -x "$axcbin" ]]; then
-  mp_tmp="$(mktemp --suffix=.ax)"; printf 'use zzz/nope::{qq}\nfn main() -> i64 { 0 }\n' > "$mp_tmp"
-  mp_out=$( ulimit -v 4194304 2>/dev/null; timeout 10 env AX_STD_DIR="$root/lib/std" "$axcbin" interp-run "$mp_tmp" 2>&1 ); mp_rc=$?
+  mp_tmp="$work/malformed.ax"; printf 'use zzz/nope::{qq}\nfn main() -> i64 { 0 }\n' > "$mp_tmp" || exit 2
+  mp_out=$( cap_vmem 4194304; timeout 10 env AX_STD_DIR="$root/lib/std" "$axcbin" interp-run "$mp_tmp" 2>&1 ); mp_rc=$?
   rm -f "$mp_tmp"
   if [[ $mp_rc -eq 1 && "$mp_out" == *"unexpected token '/'"* ]]; then
     echo "==> artex-msvc.12 repro pin: interp-run NAMES the malformed use (exit 1, not 139)"
   else
     echo "==> FAIL: artex-msvc.12 repro pin — rc=$mp_rc out: $mp_out"; fail=1
   fi
-  fl_tmp="$(mktemp --suffix=.ax)"; printf 'use std::option::{is_some}\nfn main() -> i64 { 0 }\n' > "$fl_tmp"
-  fl_out=$( ulimit -v 4194304 2>/dev/null; timeout 10 env -u AX_STD_DIR "$axcbin" interp-run "$fl_tmp" 2>&1 ); fl_rc=$?
+  fl_tmp="$work/floor.ax"; printf 'use std::option::{is_some}\nfn main() -> i64 { 0 }\n' > "$fl_tmp" || exit 2
+  fl_out=$( cap_vmem 4194304; timeout 10 env -u AX_STD_DIR "$axcbin" interp-run "$fl_tmp" 2>&1 ); fl_rc=$?
   rm -f "$fl_tmp"
   if [[ $fl_rc -eq 1 && "$fl_out" == *"cannot resolve the import"* ]]; then
     echo "==> artex-msvc.13 floor pin: interp-run refuses an unresolvable import up front (exit 1)"

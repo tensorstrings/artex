@@ -45,7 +45,9 @@ obligations; use an explicit runtime check for untrusted input.
 
 ## Quick start
 
-On Linux, use Bash, gzip, standard build tools and a recent clang. The compiler and runtime
+On x86-64 Linux, use Bash, gzip, standard build tools and a recent clang. On Apple
+Silicon macOS (experimental), use a native arm64 shell and the Xcode Command Line
+Tools. The compiler and runtime
 are written in Artex. The build starts from a [checked-in LLVM IR seed](compiler/seed/),
 so you don't need an existing Artex installation. Z3 is optional.
 
@@ -55,6 +57,20 @@ cd artex
 scripts/rebuild-native.sh
 scripts/ax run docs/tour/01_hello.ax
 ```
+
+To use `ax` outside the checkout, build a self-contained directory and add its
+`bin` directory to your path:
+
+```bash
+scripts/package-native.sh "$HOME/artex-tools"
+export PATH="$HOME/artex-tools/bin:$PATH"
+ax run docs/tour/01_hello.ax
+```
+
+Choose a new directory with no spaces or shell metacharacters. The package
+includes the compiler, runtime, collector, interpreter and standard library.
+Keep the directory together when moving it. You still need clang to link programs.
+See [tooling](docs/reference/tooling.md) for platform and installation details.
 
 With `withdraw.ax` in the repository root:
 

@@ -22,12 +22,16 @@
 # -DAX_GC_DEFAULT_OFF replacement; per-allocation tracking is ~1.6x on whole-compiler emits).
 #
 # axc resolves its own `use` graph from the entry file (ADR-0064 b2) — no external module
-# concatenation, no hand-maintained list. To REFRESH the seeds (host-free): run this script,
-# then `gzip -c compiler/target/native/gen2.ll > compiler/seed/axc.ll.gz` and
-# `gzip -c compiler/target/native/rt.ll > compiler/seed/rt.ll.gz`.
+# concatenation, no hand-maintained list. Pass --refresh-seed to update the canonical pair
+# after a successful build. A plain rebuild never edits tracked files.
 set -euo pipefail
+if [[ $# -gt 1 || ( $# == 1 && "$1" != --refresh-seed ) ]]; then
+  echo "usage: $0 [--refresh-seed]" >&2
+  exit 2
+fi
 
 cd "$(dirname "$0")/../compiler"
+source ../scripts/native-host.sh
 command -v clang >/dev/null || { echo "rebuild-native: clang not found (the compiled foundation)"; exit 2; }
 
 # Emitting the whole compiler is deeply recursive. Lift the stack limit so axc's recursive
@@ -52,10 +56,12 @@ gcoff="$out/gcoff.ll"
 # --export-dynamic (ADR-0100): axc's own @ax_* runtime symbols must be dlopen-visible so the
 # interpreter tier (axc test/repl) can run JIT'd objects that call back into the value model.
 # -O2: LLVM tail-call elimination is the compiler's own O(1)-stack floor (ADR-0116 gate 2).
+export_dynamic=-Wl,--export-dynamic
+if [[ "$AX_HOST" == darwin-arm64 ]]; then export_dynamic=-Wl,-export_dynamic; fi
 link() {
   local log
   # -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) resolve from libm at link.
-  if ! log=$(clang -O2 -Wl,--export-dynamic "$@" -lm 2>&1); then
+  if ! log=$(clang -O2 "$export_dynamic" "$@" -lm 2>&1); then
     printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
     echo "rebuild-native: FAIL — clang link failed for ${*: -1}"; exit 1
   fi
@@ -102,14 +108,31 @@ fi
 # A local build artifact (like axc itself), not shipped — .o is not portable; the source is the seed.
 echo "==> stage E2: interpreter -> interp.o (effect gradient's axc build embeds it, ADR-0085)"
 "$out/axc" emit-applib "$entry" > "$out/interp.ll"
-clang -O2 -c "$out/interp.ll" -o "$out/interp.o" 2>&1 | grep -v 'overriding the module target triple\|warning generated' || true
+clang -O2 -Wno-override-module -c "$out/interp.ll" -o "$out/interp.o"
 
 echo "==> stage F: smoke test — axc build fib(10) -> 55 (pure emitted IR, no C anywhere)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 printf 'fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } } fn main() -> i64 { fib(10) }' > "$tmp/p.ax"
-AX_RT_LIB="$(pwd)/$rt" "$out/axc" build "$tmp/p.ax" 2>&1 | grep -v 'overriding the module target triple\|warning generated' || true
+AX_RT_LIB="$(pwd)/$rt" "$out/axc" build "$tmp/p.ax"
 set +e; "$tmp/p"; code=$?; set -e
 [[ "$code" == "55" ]] || { echo "rebuild-native: FAIL — fib(10) = $code, expected 55"; exit 1; }
 
 echo "==> OK: axc rebuilt from source with clang + the checked-in seeds — NO Rust, NO cargo, NO C."
 echo "        fixpoint byte-for-byte; -> $out/axc"
+
+if [[ "${1:-}" == --refresh-seed ]]; then
+  # The seeds only read sources and emit to stdout. Keep a single Linux-ABI pair
+  # in Git even when re-blessing from Darwin (open flags differ between hosts).
+  if [[ "$AX_HOST" == darwin-arm64 ]]; then
+    AX_HOST=linux-x86_64 "$out/axc" emit "$entry" axc_main > "$tmp/axc.ll"
+    AX_HOST=linux-x86_64 "$out/axc" emit-lib selfhost/rt.ax > "$tmp/rt.ll"
+    gzip -nc "$tmp/axc.ll" > "$tmp/axc.ll.gz"
+    gzip -nc "$tmp/rt.ll" > "$tmp/rt.ll.gz"
+  else
+    gzip -nc "$out/gen2.ll" > "$tmp/axc.ll.gz"
+    gzip -nc "$rt" > "$tmp/rt.ll.gz"
+  fi
+  mv -f "$tmp/axc.ll.gz" "$seed"
+  mv -f "$tmp/rt.ll.gz" "$rtseed"
+  echo "==> Refreshed seeds; rerun scripts/rebuild-native.sh to validate the new pair."
+fi

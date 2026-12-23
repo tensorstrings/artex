@@ -48,8 +48,10 @@ typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnos
 | `error[AX0031]: fn \`len\` collides with the runtime export \`ax_len\` ...` | a function named like a builtin | rename it |
 | `error[AX0034]: ...` | a proof rule (`pure fn` that is not pure, a `spec fn` called at run time, a recursive lemma without `decreases`) | see the `artex-proofs` skill |
 
-Silently accepted (no error, so check by reading): a misspelled type name (`x: int`,
-`x: Strng`) checks nothing; a second `fn f` in the same file replaces the first; `print("a", 1)`
+`AX0005` on `fn f(x: Strng)` or `fn f(x: List[Strng])` points at the unknown
+name `Strng`. Use `Str` or declare the type.
+
+Silently accepted (no error, so check by reading): a second `fn f` in the same file replaces the first; `print("a", 1)`
 prints only `"a"`; `if (c) { }` with parentheses is fine.
 
 ## Run-time deaths

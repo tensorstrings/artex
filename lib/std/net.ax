@@ -4,13 +4,13 @@
 // hardened from the C3 critic's proven echo-server probe (multi-client echo + real fd readiness).
 //
 // THE SEAM (same as std/proc): posix socket/bind/listen/accept/connect/read/write/close/poll enter
-// by dlopen("libc.so.6") + dlsym + call3/call6, exactly as call_sgemm enters cblas. Callers thread
+// by dlopen + dlsym + call3/call6, exactly as call_sgemm enters cblas. Callers thread
 // the libc handle (proc_libc from std/proc, or a bare dlopen) — net.ax opens nothing itself, so it
 // carries no cross-module dependency.
 //
 // RAW vs TAGGED (the ONE discipline that keeps this sound): call3/call6 take RAW i64 args and return
 // a RAW i64. A posix fd is a small int; net.ax lifts every fd to a TAGGED fixnum at the boundary
-// (tag(call3(...))) so an fd is an ordinary printable/comparable value the whole way through — fd
+// (net_int below) so an fd is an ordinary printable/comparable value the whole way through — fd
 // lists, readiness sets and == all run the normal fixnum path, NEVER a raw word smuggled into a Dyn
 // list. The conversion back to raw is confined to the syscall edge (untag(fd) into call3) and the
 // caller-owned buffer edge (mem_alloc'd RAW buffers, the ADR-0135 floor — no allocation is hidden
@@ -29,14 +29,25 @@
 
 use std::option::{Result, Ok, Err}
 
+// call3 reads a whole register, but C int results define only the low 32 bits.
+// In particular, -1 can arrive as 4294967295. read/write return full-width ssize_t.
+fn net_int(raw: i64) -> i64 {
+    let low = tag(raw) % 4_294_967_296
+    if low > 2_147_483_647 { low - 4_294_967_296 }
+    else if low < 0 - 2_147_483_648 { low + 4_294_967_296 }
+    else { low }
+}
+
+// Probe the caller's handle so standalone binaries don't depend on a build environment.
+fn net_darwin(libc: i64) -> Bool { !is_null(dlsym(libc, "mach_absolute_time")) }
+
 // ── the sockaddr_in packer (16 bytes, network byte order) ──────────────────────────────────────
-// struct sockaddr_in { u16 sin_family; u16 sin_port; u32 sin_addr; u8 pad[8]; } = 16 bytes.
-// sin_family = AF_INET (2) in host order (low byte 2, high byte 0 on x86-64 LE); sin_port and
+// Linux starts with u16 sin_family (AF_INET = 2); Darwin uses u8 sin_len, u8 sin_family. sin_port and
 // sin_addr are NETWORK order (big-endian) — so the port high byte lands first and the address is
 // the dotted quad in order. a0.a1.a2.a3 = 0.0.0.0 is INADDR_ANY (bind); 127.0.0.1 is loopback.
-fn net_pack_sockaddr(sa: i64, port: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
-    let f0 = store8(sa, 0, 2)               // sin_family = AF_INET, low byte
-    let f1 = store8(sa, 1, 0)
+fn net_pack_sockaddr(sa: i64, darwin: Bool, port: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> i64 {
+    let f0 = store8(sa, 0, if darwin { 16 } else { 2 })
+    let f1 = store8(sa, 1, if darwin { 2 } else { 0 })
     let ph = store8(sa, 2, port / 256)      // sin_port high byte (network order)
     let pl = store8(sa, 3, port % 256)      // sin_port low byte
     let x0 = store8(sa, 4, a0)              // sin_addr, network order (dotted quad in order)
@@ -50,7 +61,7 @@ fn net_pack_sockaddr(sa: i64, port: i64, a0: i64, a1: i64, a2: i64, a3: i64) -> 
 /// Create an AF_INET SOCK_STREAM (TCP) socket. Returns a TAGGED fd (>= 0). Dies named if the kernel
 /// refuses (out of fds, etc.) — a server cannot proceed without its socket.
 pub fn net_socket(libc: i64) -> i64 {
-    let fd = tag(call3(dlsym(libc, "socket"), untag(2), untag(1), untag(0)))   // AF_INET, SOCK_STREAM
+    let fd = net_int(call3(dlsym(libc, "socket"), untag(2), untag(1), untag(0)))   // AF_INET, SOCK_STREAM
     if fd < 0 { print("std/net: REFUSE — socket() failed") sys_exit(74) 0 } else { fd }
 }
 
@@ -59,14 +70,20 @@ pub fn net_socket(libc: i64) -> i64 {
 /// the listen queue depth. Returns the TAGGED listener fd. Dies named on bind/listen failure.
 pub fn net_listen(libc: i64, port: i64, backlog: i64) -> i64 {
     let fd = net_socket(libc)
-    let one = mem_alloc(4)
+    let darwin = net_darwin(libc)
+    let level = if darwin { 65535 } else { 1 }   // SOL_SOCKET
+    let reuse = if darwin { 4 } else { 2 }       // SO_REUSEADDR
+    let one = mem_alloc(8)
     let so = store64(one, 0, untag(1))
-    let opt = call6(dlsym(libc, "setsockopt"), untag(fd), untag(1), untag(2), one, untag(4), untag(0))   // SOL_SOCKET=1, SO_REUSEADDR=2
+    let opt = net_int(call6(dlsym(libc, "setsockopt"), untag(fd), untag(level), untag(reuse), one, untag(4), untag(0)))
+    let fo = mem_free(one)
+    if opt < 0 { print("std/net: REFUSE — setsockopt(SO_REUSEADDR) failed") sys_exit(74) 0 } else { 0 }
     let sa = mem_alloc(16)
-    let pk = net_pack_sockaddr(sa, port, 0, 0, 0, 0)   // INADDR_ANY
-    let br = tag(call3(dlsym(libc, "bind"), untag(fd), sa, untag(16)))
+    let pk = net_pack_sockaddr(sa, darwin, port, 0, 0, 0, 0)   // INADDR_ANY
+    let br = net_int(call3(dlsym(libc, "bind"), untag(fd), sa, untag(16)))
+    let fs = mem_free(sa)
     if br < 0 { print("std/net: REFUSE — bind() failed (port in use?)") sys_exit(75) 0 } else {
-        let lr = tag(call3(dlsym(libc, "listen"), untag(fd), untag(backlog), untag(0)))
+        let lr = net_int(call3(dlsym(libc, "listen"), untag(fd), untag(backlog), untag(0)))
         if lr < 0 { print("std/net: REFUSE — listen() failed") sys_exit(76) 0 } else { fd }
     }
 }
@@ -74,7 +91,7 @@ pub fn net_listen(libc: i64, port: i64, backlog: i64) -> i64 {
 /// Accept one pending connection on listener `lfd` (blocks unless a prior poll_ready reported it).
 /// Returns the TAGGED client fd. Dies named on accept failure.
 pub fn net_accept(libc: i64, lfd: i64) -> i64 {
-    let cfd = tag(call3(dlsym(libc, "accept"), untag(lfd), untag(0), untag(0)))
+    let cfd = net_int(call3(dlsym(libc, "accept"), untag(lfd), untag(0), untag(0)))
     if cfd < 0 { print("std/net: REFUSE — accept() failed") sys_exit(77) 0 } else { cfd }
 }
 
@@ -86,8 +103,9 @@ pub fn net_accept(libc: i64, lfd: i64) -> i64 {
 pub fn net_connect(libc: i64, port: i64) -> Dyn {
     let fd = net_socket(libc)
     let sa = mem_alloc(16)
-    let pk = net_pack_sockaddr(sa, port, 127, 0, 0, 1)   // 127.0.0.1
-    let cr = tag(call3(dlsym(libc, "connect"), untag(fd), sa, untag(16)))
+    let pk = net_pack_sockaddr(sa, net_darwin(libc), port, 127, 0, 0, 1)   // 127.0.0.1
+    let cr = net_int(call3(dlsym(libc, "connect"), untag(fd), sa, untag(16)))
+    let fs = mem_free(sa)
     if cr < 0 {
         let cl = call3(dlsym(libc, "close"), untag(fd), untag(0), untag(0))
         let d = dict()
@@ -127,7 +145,7 @@ pub fn net_write(libc: i64, fd: i64, buf: i64, n: i64) -> i64 {
 
 /// Close tagged fd `fd`. Returns the TAGGED return of close(2).
 pub fn net_close(libc: i64, fd: i64) -> i64 {
-    tag(call3(dlsym(libc, "close"), untag(fd), untag(0), untag(0)))
+    net_int(call3(dlsym(libc, "close"), untag(fd), untag(0), untag(0)))
 }
 
 // ── the N-fd readiness poll (a REAL pollfd array, NOT the packed-i64 single-fd trick) ──────────
@@ -166,7 +184,7 @@ pub fn poll_ready(libc: i64, fds: Dyn, timeout_ms: i64) -> Dyn {
     if n < 1 { list() } else {
         let pa = mem_alloc(n * 8)
         let fl = net_poll_fill(pa, fds, 0, n)
-        let pr = tag(call3(dlsym(libc, "poll"), pa, untag(n), untag(timeout_ms)))
+        let pr = net_int(call3(dlsym(libc, "poll"), pa, untag(n), untag(timeout_ms)))
         if pr < 0 { print("std/net: REFUSE — poll() failed") sys_exit(78) list() }
         else { net_poll_collect(pa, fds, 0, n, list()) }
     }

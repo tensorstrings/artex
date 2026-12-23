@@ -31,10 +31,14 @@ IR (it was verified byte-identical to the old Rust host's `emit-self` when the f
 landed; the host has since been deleted):
 
 ```sh
+scripts/rebuild-native.sh --refresh-seed
 scripts/rebuild-native.sh
-gzip -c compiler/target/native/gen2.ll > compiler/seed/axc.ll.gz
-gzip -c compiler/target/native/rt.ll   > compiler/seed/rt.ll.gz   # only if rt.ll changed
 ```
 
-Then re-run `scripts/rebuild-native.sh` from the blessed seeds — the fixpoint
-(`gen2 == gen3`, byte-for-byte) must hold again. CI runs the same gate.
+The refresh writes the Linux x86-64 variant on both hosts. The seed only reads
+sources and writes IR to standard output. Darwin builds re-emit the runtime and
+collector with the native ABI before linking the final compiler. The second build
+checks that the refreshed pair converges again (`gen2 == gen3`, byte-for-byte).
+Linux CI also compares both decompressed seeds with the newly emitted
+`gen2.ll` and `rt.ll`. This catches stale seeds and accidental Darwin ABI
+changes even when the compiler still converges.

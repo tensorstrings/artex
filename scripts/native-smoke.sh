@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Exercise the installed host ABI through the public CLI, outside the source tree.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+ax="${1:-$root/scripts/ax}"
+[[ "$ax" == /* ]] || ax="$PWD/$ax"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+
+cat > proof.ax <<'EOF'
+fn identity(x: i64) -> i64 where result == x { x }
+fn main() -> i64 { identity(0) }
+EOF
+"$ax" check proof.ax
+"$ax" verify --no-z3 --strict --receipt receipt.json proof.ax
+grep -q '"certificate": "checked"' receipt.json
+grep -Eq '"binary_sha256": "[0-9a-f]{64}"' receipt.json
+"$ax" run --native-only proof.ax
+
+# An unknown nested type must stop verification before any proof is reported.
+echo 'fn f(x: List[Strng]) { x } fn main() -> i64 { 0 }' > typo.ax
+status=0
+"$ax" verify --no-z3 typo.ax >typo.log 2>&1 || status=$?
+[[ "$status" == 1 ]]
+grep -Fq 'error[AX0005]' typo.log
+grep -Fq 'typo.ax:1:14' typo.log
+
+cat > escape.ax <<'EOF'
+fn stash(o: Dyn, x: Dyn) -> i64 { push(o, x)  0 }
+fn main() -> i64 {
+    let outer = list()
+    with Region { stash(outer, [11, 22, 33]) }
+}
+EOF
+cat > internal.ax <<'EOF'
+fn alias(o: Dyn) -> Dyn { o }
+fn fresh() -> Dyn { list(1) }
+fn stash(o: Dyn) -> i64 { push(alias(o), fresh())  0 }
+fn main() -> i64 { let outer = list()  with Region { stash(outer) } }
+EOF
+cat > guarded.ax <<'EOF'
+fn stash(o: Dyn, on: Bool) -> i64 { if on { push(o, list(1))  0 } else { 0 } }
+fn main() -> i64 {
+    let outer = list()
+    with Region { stash(outer, false)  stash(outer, true) }
+}
+EOF
+sed 's/stash(outer, true)/stash(outer, false)/' guarded.ax >disabled.ax
+for gc in 0 1; do
+  AX_GC="$gc" "$ax" check disabled.ax
+  for probe in escape.ax internal.ax guarded.ax; do
+    status=0
+    AX_GC="$gc" "$ax" check "$probe" >escape.log 2>&1 || status=$?
+    [[ "$status" == 1 ]]
+    grep -Fq 'error[AX0032]' escape.log
+    grep -Fq 'through helper `stash`' escape.log
+  done
+done
+
+# Exercise solver keys in the bootstrapped binary too. At x=1 these two
+# differently grouped factors have opposite signs.
+cat > product.ax <<'EOF'
+fn product(x: i64) -> i64 where result >= 0 { ((x - 1) - 1) * (x - (1 - 1)) }
+fn main() -> i64 { 0 }
+EOF
+status=0
+"$ax" verify --no-z3 --strict product.ax >product.log 2>&1 || status=$?
+[[ "$status" == 1 ]]
+grep -Fq 'REFUTED [native, checked]' product.log
+
+# Check both creation and truncation, including a rewrite shorter than the original.
+cat > host.ax <<'EOF'
+fn test_file() -> i64 {
+    write_file("value", "original")
+    write_file("value", "new")
+    if read_file("value") == "new" { 0 } else { 1 }
+}
+fn main() -> i64 { 0 }
+EOF
+"$ax" test --native-only host.ax
+[[ "$(cat value)" == new ]]
+
+# Keep a heap object live across many collections. Require a real sweep, since
+# a missing stack bound can make the collector skip work without failing a run.
+cat > roots.ax <<'EOF'
+fn main() -> i64 {
+    let roots = [concat("kept:", argv(1))]
+    var total := 0
+    for i in 0..20000 {
+        let row = [i, int_to_str(i)]
+        total := total + get(row, 0)
+    }
+    if total == 199990000 && get(roots, 0) == "kept:alive" { 0 } else { 1 }
+}
+EOF
+AX_GC=1 "$ax" build --native-only roots.ax
+AX_GC_STATS=1 AX_GC_THRESHOLD=65536 ./roots alive 2>gc.log
+grep -q '^GCSTATS n=2 ' gc.log
+
+# A non-tail handler around I/O needs the embedded interpreter. Runtime errors
+# must reach the shell even if the interpreter's value projection returns zero.
+cat > fallback.ax <<'EOF'
+effect Ask { ask() -> i64 }
+handler H for Ask { ask() => { let r = resume(1)  r + 100 } }
+fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
+fn main() -> i64 { print(with H { body() })  get([1], 4) }
+EOF
+"$ax" build fallback.ax
+status=0
+./fallback >fallback.log 2>&1 || status=$?
+[[ "$status" == 1 ]]
+grep -q 'out of bounds' fallback.log
+
+# Exercise the dynamic tier and library lookup with a real multi-module project.
+cp -R "$root/apps/ledger" ledger
+"$ax" test ledger/tests/app_tests.ax
+echo "native smoke: proof, native run, file I/O, GC and ledger tests passed"

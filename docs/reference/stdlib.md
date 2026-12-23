@@ -569,8 +569,19 @@ None
 | `region(f)` | run `f()`; memory allocated meanwhile is released when `f` returns |
 | `region_result(v)` | copy a heap value so it can leave the region |
 
-Returning a list or dict born in a region without `region_result` is a compile error
-(`AX0032`).
+`AX0032` rejects a direct return of a list or dict allocated in the region.
+It also rejects `stash(outer, xs)` when `xs` was allocated in the region and
+the named helper stores it in the pre-existing `outer` container. This check
+follows forwarding calls, helpers that return a parameter or a fresh cell,
+and straight-line stores such as `fn stash(o) { push(o, list(1))  0 }`.
+For `if on { push(o, list(1)) }`, the checker follows a known Boolean
+argument through named calls and local bindings. Calling the helper with
+`false` leaves the store inactive. Use `region_result(xs)` to copy the
+value out, or keep both containers inside the region.
+
+The check can miss a store of a helper's own allocation behind an unknown guard, an
+indirect call, or a reference extracted from another container.
+Keep region allocations local even when the checker accepts the program.
 
 ```artex
 use std::region::{region, region_result}

@@ -75,19 +75,28 @@ for seed in "${seeds[@]}"; do
   if ! ( ulimit -v 6000000 2>/dev/null; timeout 300 "$ax" build "$d/b_rt.ax" ) >"$d/build.log" 2>&1; then
     red=$((red + 1)); red_l+="  seed $seed: the twin did not build: $(grep -m1 error "$d/build.log")"$'\n'; continue
   fi
-  gt=$( ( ulimit -v 2000000 2>/dev/null; timeout 60 "$d/b_rt" ) 2>&1 )
+  if ! gt=$( ( ulimit -v 2000000 2>/dev/null; timeout 60 "$d/b_rt" ) 2>&1 ); then
+    red=$((red + 1)); red_l+="  seed $seed: the runtime twin failed or timed out"$'\n'; continue
+  fi
   printf '%s\n' "$vout" > "$d/verify.out"; printf '%s\n' "$gt" > "$d/gt.out"
   # the twin's verdict on each rejected loop invariant
   if [[ -f "$d/rejected" ]]; then
-    for l in $(cat "$d/rejected"); do
-      AXF_SEED="$seed" AXF_OUT="$d/rj" ; mkdir -p "$d/rj"
-      ( ulimit -v 2000000 2>/dev/null; AXF_SEED="$seed" AXF_OUT="$d/rj" AXF_EXCL="" timeout 60 "$work/gen" ) >/dev/null 2>&1
-      if ( ulimit -v 6000000 2>/dev/null; timeout 300 "$ax" build "$d/rj/b_rt.ax" ) >/dev/null 2>&1; then
-        if ! ( ulimit -v 2000000 2>/dev/null; timeout 60 "$d/rj/b_rt" ) 2>&1 | grep -q "^I $l\$"; then
+    # Keep the producer's exit status independent of grep -q: an early match
+    # can close a pipe before the twin finishes writing the rest of the grid.
+    mkdir -p "$d/rj"
+    if ( ulimit -v 2000000 2>/dev/null; AXF_SEED="$seed" AXF_OUT="$d/rj" AXF_EXCL="" timeout 60 "$work/gen" ) >"$d/rj/gen.log" 2>&1 &&
+       ( ulimit -v 6000000 2>/dev/null; timeout 300 "$ax" build "$d/rj/b_rt.ax" ) >"$d/rj/build.log" 2>&1 &&
+       ( ulimit -v 2000000 2>/dev/null; timeout 60 "$d/rj/b_rt" ) >"$d/rj/gt.out" 2>&1; then
+      while read -r l; do
+        if ! grep -Fxq "D $l" "$d/rj/gt.out"; then
+          red=$((red + 1)); red_l+="  seed $seed $l: rejected invariant grid did not finish"$'\n'
+        elif ! grep -Fxq "I $l" "$d/rj/gt.out"; then
           nsus=$((nsus + 1)); sus_l+="  seed $seed $l: invariant refused by ax check, yet true at every grid loop head (not inductive?)"$'\n'
         fi
-      fi
-    done
+      done < "$d/rejected"
+    else
+      red=$((red + 1)); red_l+="  seed $seed: rejected invariant replay failed or timed out"$'\n'
+    fi
   fi
   while IFS= read -r line; do
     nm=$(printf '%s' "$line" | sed -n 's/^  refine     \([fl][0-9]*\): .*/\1/p')
@@ -119,7 +128,9 @@ for seed in "${seeds[@]}"; do
       IE) red=$((red + 1)); red_l+="  seed $seed $nm: WITHDRAWN — the replay check caught a refutation the walk got wrong: $(printf '%s\n' "$vout" | grep -m1 "withdrawn for \`$nm\`" | cut -c1-200)"$'\n' ;;
     esac
   done <<< "$vout"
-  if [[ -n "$red_l" && -n "$keep" ]]; then :; fi
+  if ! grep -q '^  refine     [fl][0-9]*: ' <<< "$vout"; then
+    red=$((red + 1)); red_l+="  seed $seed: no function verdicts reported"$'\n'
+  fi
 done
 
 summary="P=${cnt[P]:-0} modulo=${cnt[MOD]:-0} REFUTED=${cnt[R]:-0} UNDECIDED=${cnt[U]:-0} OUTSIDE=${cnt[O]:-0} withdrawn=${cnt[IE]:-0} cert-rejected=${cnt[CB]:-0}"
