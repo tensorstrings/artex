@@ -112,10 +112,32 @@ offsets. Choose one width (`store8`/`load8` or `store64`/`load64`) and
 initialize each offset before reading it. A store must be a standalone
 statement because its return value aliases the buffer. The scope accepts
 simple arithmetic, comparisons, local bindings and `if` expressions.
-Passing the buffer on, returning it, freeing it again, loops, handlers
-and other calls in the scope are rejected. This first form provides no
-unwinding on traps or process termination. Raw allocation still requires
-enough available memory.
+
+Two effect patterns also support cleanup:
+
+* **Direct abort.** A zero-resume operation with zero or one argument can
+  end the function or an `if` arm in tail position. The compiler evaluates
+  the payload before freeing the buffer, then performs the operation.
+  Each alternative exit has its own release site in `ax verify`.
+* **Local one-shot handler.** Inside `with H { ... }` or `with c = H { ... }`,
+  a `lin` operation can resume the computation while the buffer is still
+  live. The clause must be a single `resume` with a call-free scalar
+  argument. In the named form, call `c.op(...)` on that binding.
+
+```ax
+effect Fail { ghost fail(code: i64) }
+fn checked(n: i64) -> i64 performs fail {
+    let p = mem_alloc(8)
+    defer mem_free(p)
+    store64(p, 0, n)
+    if n < 0 { fail(load64(p, 0)) } else { load64(p, 0) }
+}
+```
+
+Passing or returning the pointer, freeing it again, loops, nested
+handlers, replay and arbitrary helper calls in the scope are rejected.
+This form provides no general stack unwinding on traps or process
+termination. Raw allocation still requires enough available memory.
 
 ```artex
 // Builds with the collector linked in: AX_GC=1 scripts/ax build tooling_2.ax

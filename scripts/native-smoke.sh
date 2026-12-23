@@ -159,6 +159,50 @@ for cmd in check verify test build run; do
   done
 done
 
+cat > exits.ax <<'EOF'
+effect Fail { ghost fail(code: i64) }
+effect Ask { lin ask(n: i64) -> i64 }
+handler H for Ask { ask(x) => resume(x + 1) }
+fn scratch(n: i64) -> i64 performs fail {
+    let p = mem_alloc(8)
+    defer mem_free(p)
+    store64(p, 0, n)
+    if n > 0 { fail(load64(p, 0)) } else { load64(p, 0) }
+}
+fn recover(n: i64) -> i64 {
+    try { scratch(n) + 10 } handle Fail(e) => e + 100
+}
+fn resumed(n: i64) -> i64 {
+    let p = mem_alloc(8)
+    defer mem_free(p)
+    store64(p, 0, n)
+    with H { let k = ask(load64(p, 0)) load64(p, 0) + k }
+}
+fn directed(n: i64) -> i64 {
+    let p = mem_alloc(8)
+    defer mem_free(p)
+    store64(p, 0, n)
+    with c = H { let k = c.ask(load64(p, 0)) load64(p, 0) + k }
+}
+fn test_exits() -> i64 {
+    if recover(7) == 107 && recover(0) == 10 && resumed(5) == 11 && directed(6) == 13 { 0 } else { 1 }
+}
+fn main() -> i64 { test_exits() }
+EOF
+"$ax" verify exits.ax >exits.log
+grep -Fq '4/4 proved-manual obligation(s) discharged' exits.log
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only exits.ax
+done
+sed 's/fail(load64(p, 0))/fail(p)/' exits.ax >abort_alias.ax
+sed 's/lin ask/gr[2] ask/;s/resume(x + 1)/resume(x) + resume(x)/' exits.ax >replay.ax
+for cmd in check verify test build run; do
+  for bad in abort_alias replay; do
+    if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
+    grep -Fq 'deferred buffer' "$bad.log"
+  done
+done
+
 echo 'fn f(x: lin i64) { let y = x  x } fn main() { 0 }' >moved.ax
 if "$ax" check moved.ax >move.log 2>&1; then exit 1; fi
 grep -Fq 'after move' move.log

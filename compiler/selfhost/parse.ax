@@ -13,6 +13,7 @@
 // is never counted. (Finer parse errors — missing `=>`, bad params — remain future work.)
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{interp_hole_end, lex, scan_string}
+use ast::{op_direct_eligible}
 use typeck::{elaborate_evidence, elaborate_boundary, elaborate_cast, type_loops, fe_def_env, fe_clause_env, fe_let, fe_scrut, fe_arm, fe_lam, fe_try, fe_cap, fe_struct}
 use ast::{ae_dt, is_num_str, bool_sp, clause_ptypes, hclause_op, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
 
@@ -2541,7 +2542,7 @@ fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn,
         }
     }
 }
-// ADR-0168: normal-return cleanup for a single scratch allocation. Check
+// ADR-0168: checked cleanup for a single scratch allocation. Check
 // the original syntax before loop hoisting or ghost erasure can hide a
 // control transfer. Wait for forward declarations to resolve builtins.
 fn df_candidate(e: AE) -> Bool {
@@ -2558,7 +2559,8 @@ fn df_ptr(e: AE, p: Str) -> Bool { match e { AVar(x, sp) => x == p, _ => false }
 fn df_builtin(f: Str) -> Bool {
     f == "mem_alloc" || f == "mem_free" || f == "load64" || f == "store64" || f == "load8" || f == "store8"
 }
-// ctx = [owner, byte count, initialized offsets]. Use one access width
+// ctx = [owner, byte count, initialized offsets, definitions, bound names,
+// local handler, capability name (empty for ambient)]. Use one access width
 // per buffer so partial writes cannot masquerade as initialized words.
 fn df_access(f: Str, args: Dyn, ctx: Dyn, store: Bool) -> Bool {
     let width = if f == "load64" || f == "store64" { 8 } else { 1 }
@@ -2573,26 +2575,69 @@ fn df_access(f: Str, args: Dyn, ctx: Dyn, store: Bool) -> Bool {
         }
     } else { len(args) == 2 && has(seen, int_to_str(off)) }
 }
-fn df_branch(e: AE, ctx: Dyn) -> Bool {
-    df_expr(e, push(push(push(list(), get(ctx, 0)), get(ctx, 1)), dict_copy(get(ctx, 2))))
+fn df_scope(ctx: Dyn, seen: Dyn, handler: Str, cap: Str) -> Dyn {
+    let base = push(push(push(list(), get(ctx, 0)), get(ctx, 1)), seen)
+    push(push(push(push(base, get(ctx, 3)), get(ctx, 4)), handler), cap)
+}
+fn df_branch(ctx: Dyn) -> Dyn {
+    df_scope(ctx, dict_copy(get(ctx, 2)), get(ctx, 5), get(ctx, 6))
+}
+// A declaration alone cannot guarantee that a handler actually resumes.
+// Check the installed clause too: a single tail resume with a call-free
+// scalar argument, evaluated without access to this scratch buffer.
+fn df_op(f: Str, args: Dyn, ctx: Dyn, times: i64) -> Bool {
+    let ft = get(ctx, 3)
+    if has(ft, f) || has(get(ctx, 4), f) || !has(ft, "@mc:${f}") { false }
+    else {
+        let mc = get(ft, "@mc:${f}")
+        get(mc, 0) == times && get(mc, 1) == times && len(args) == get(ft, "@oa:${f}")
+    }
+}
+fn df_resume(f: Str, args: Dyn, ctx: Dyn) -> Bool {
+    let h = get(ctx, 5)
+    let ft = get(ctx, 3)
+    if len(h) == 0 || !df_op(f, args, ctx, 1) || !op_direct_eligible(h, f, ft) || has(ft, "@mz:${f}") { false }
+    else {
+        let clause = get(ft, "@h:${h}:${f}")
+        let valid = match get(clause, 1) {
+            ACall(r, ar, sp) => if r == "resume" && len(ar) == 1 && len(get(clause, 0)) == len(args) {
+                // No handler or capability from the caller is in scope
+                // inside the clause. Block nested installs and performs.
+                let pure = df_scope(ctx, dict(), "$pure", "")
+                let calls = dict()
+                let u = rs_walk(get(ar, 0), dict(), calls, dict())
+                len(keys(calls)) == 0 && df_expr(get(ar, 0), pure)
+            } else { false },
+            _ => false
+        }
+        var i := 0
+        while valid && i < len(args) && df_expr(get(args, i), ctx) { i := i + 1 }
+        valid && i == len(args)
+    }
+}
+fn df_binding(x: Str, v: AE, ctx: Dyn) -> Bool {
+    // Raw stores return their destination. Only a discarded statement
+    // may perform one, never a binding or a tail.
+    let ok = match v {
+        ACall(f, args, sp) => if f == "store64" || f == "store8" {
+            substr(x, 0, 6) == "$stmt$" && df_access(f, args, ctx, true)
+        } else { df_expr(v, ctx) },
+        _ => df_expr(v, ctx)
+    }
+    ok && x != get(ctx, 0) && x != get(ctx, 6) && !df_builtin(x)
 }
 fn df_expr(e: AE, ctx: Dyn) -> Bool {
     match e {
         ANum(n, sp) => true,
-        AVar(x, sp) => x != get(ctx, 0),
-        ALet(x, v, b) => {
-            // Raw stores return their destination. Only a discarded
-            // statement may perform one, never a binding or a tail.
-            let ok = match v {
-                ACall(f, args, sp) => if f == "store64" || f == "store8" {
-                    substr(x, 0, 6) == "$stmt$" && df_access(f, args, ctx, true)
-                } else { df_expr(v, ctx) },
-                _ => df_expr(v, ctx)
-            }
-            ok && x != get(ctx, 0) && !df_builtin(x) && df_expr(b, ctx)
-        },
-        AIf(c, t, el) => df_expr(c, ctx) && df_branch(t, ctx) && df_branch(el, ctx),
-        ACall(f, args, sp) => (f == "load64" || f == "load8") && df_access(f, args, ctx, false),
+        AVar(x, sp) => x != get(ctx, 0) && x != get(ctx, 6),
+        ALet(x, v, b) => df_binding(x, v, ctx) && df_expr(b, ctx),
+        AIf(c, t, el) => df_expr(c, ctx) && df_expr(t, df_branch(ctx)) && df_expr(el, df_branch(ctx)),
+        AWith(h, b) => h != "Region" && len(get(ctx, 5)) == 0 && df_expr(b, df_scope(ctx, get(ctx, 2), h, "")),
+        AWithCap(c, h, b) => h != "Region" && len(get(ctx, 5)) == 0 && c != get(ctx, 0) && !df_builtin(c)
+            && df_expr(b, df_scope(ctx, get(ctx, 2), h, c)),
+        APerform(receiver, f, args) => len(get(ctx, 6)) > 0 && df_ptr(receiver, get(ctx, 6)) && df_resume(f, args, ctx),
+        ACall(f, args, sp) => if f == "load64" || f == "load8" { df_access(f, args, ctx, false) }
+            else { len(get(ctx, 6)) == 0 && df_resume(f, args, ctx) },
         AAdd(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
         ASub(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
         AMul(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
@@ -2603,6 +2648,35 @@ fn df_expr(e: AE, ctx: Dyn) -> Bool {
         AEq(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
         ANe(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
         _ => false
+    }
+}
+fn df_error(ctx: Dyn, sp: i64) -> AE {
+    gp_perr(sp, "deferred buffer `${get(ctx, 0)}` requires initialized, in-bounds loads or standalone stores at aligned literal offsets; no aliases, unchecked calls or replay")
+}
+fn df_return(e: AE, ctx: Dyn, release: AE, sp: i64) -> AE {
+    if df_expr(e, ctx) {
+        let result = "$ret$${int_to_str(sp)}"
+        ALet(result, e, ALet("$defer$${int_to_str(sp)}", release, AVar(result, sp)))
+    } else { df_error(ctx, sp) }
+}
+// Only split the return path when a non-resuming operation is present.
+// Evaluate its payload while p is live, then free BEFORE transferring
+// control. No enclosing cleanup remains to run twice.
+fn df_exit(e: AE, ctx: Dyn, release: AE, sp: i64) -> AE {
+    match e {
+        ALet(x, v, b) => if df_binding(x, v, ctx) { ALet(x, v, df_exit(b, ctx, release, sp)) } else { df_error(ctx, sp) },
+        AIf(c, t, el) => if df_expr(c, ctx) {
+            AIf(c, df_exit(t, df_branch(ctx), release, sp), df_exit(el, df_branch(ctx), release, sp))
+        } else { df_error(ctx, sp) },
+        ACall(f, args, s) => if df_op(f, args, ctx, 0) {
+            let result = "$ret$${int_to_str(sp)}"
+            let drop = "$defer$${int_to_str(sp)}"
+            if len(args) == 0 { ALet(drop, release, e) }
+            else if len(args) == 1 && df_expr(get(args, 0), ctx) {
+                ALet(result, get(args, 0), ALet(drop, release, ACall(f, push(list(), AVar(result, s)), s)))
+            } else { df_error(ctx, s) }
+        } else { df_return(e, ctx, release, sp) },
+        _ => df_return(e, ctx, release, sp)
     }
 }
 fn df_lower(e: AE, names: Dyn, ft: Dyn) -> AE {
@@ -2619,18 +2693,20 @@ fn df_lower(e: AE, names: Dyn, ft: Dyn) -> AE {
                     let fs = keys(calls)
                     var j := 0
                     var shadow := false
+                    var abort := false
                     while j < len(fs) {
                         let f = get(fs, j)
                         if df_builtin(f) && (has(ft, f) || has(bound, f) || has(ft, "@op:${f}")) { shadow := true }
+                        if has(ft, "@mz:${f}") { abort := true }
                         j := j + 1
                     }
                     if !good || size <= 0 || shadow || substr(p, 0, 1) == "$" || df_builtin(p) {
                         gp_perr(sp, "defer requires `let p = mem_alloc(positive_literal)` followed by `defer mem_free(p)` with unshadowed builtins")
-                    } else if !df_expr(b, push(push(push(list(), p), size), dict())) {
-                        gp_perr(sp, "deferred buffer `${p}` permits only scalar expressions and initialized, in-bounds loads or standalone stores at aligned literal offsets; no aliases, other calls or early exits")
                     } else {
-                        let result = "$ret$${int_to_str(sp)}"
-                        ALet(p, init, ALet(result, b, ALet(x, get(a, 0), AVar(result, sp))))
+                        let base = push(push(push(list(), p), size), dict())
+                        let ctx = push(push(push(push(base, ft), bound), ""), "")
+                        let tail = if abort { df_exit(b, ctx, get(a, 0), sp) } else { df_return(b, ctx, get(a, 0), sp) }
+                        ALet(p, init, tail)
                     }
                 },
                 _ => e
