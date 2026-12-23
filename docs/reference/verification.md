@@ -1283,7 +1283,7 @@ and discarded writes. An unknown call could mutate a shared list through
 another parameter. For such calls, branches and other unsupported bodies,
 the verifier falls back to its ordinary mutable-length rules.
 
-The verifier can also track one fresh list through consecutive direct
+The verifier can also track independent fresh lists through consecutive direct
 calls. It checks each precondition using the length **before** the call
 and instantiates the result refinement using the length **after** it.
 
@@ -1308,9 +1308,16 @@ with a second `add(xs)` fails strict verification.
 
 The caller calculation starts with a list literal, including `[]`, and
 uses the helper body to count writes even when there is no result
-refinement. Use variables or integer literals as arguments. An alias,
-an unknown call or a branch can end tracking. The receipt lists the
+refinement. Use variables or integer literals as arguments, with one
+tracked list per call. An alias or an unknown call can end tracking.
+The receipt lists the
 builtin length model as an assumption even when all lengths fold to constants.
+
+After an `if` with a simple guard, the verifier keeps each length that
+agrees across the arms. For example, if `a` and `b` start with one item
+each and only one arm appends to `a`, `len(b) == 1` still follows.
+The exact length of `a` is unknown, although the caller may still borrow
+`a` again. If both arms append once to `a`, `len(a) == 2` follows too.
 
 ## The receipt: what a run established
 

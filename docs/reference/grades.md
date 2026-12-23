@@ -49,8 +49,14 @@ Changing the final read to `len(view)` gives `AX0013` at the call. The
 checker also rejects passing the same list in two argument positions.
 Compute other arguments that read the list before the call.
 
-This first check covers straight-line local bindings, discarded writes
-and direct calls. A local view may be read by `len` or a unary `ref`
+Direct calls can also borrow a local list in either arm of an `if`.
+After the `if`, a list can be borrowed again if both arms preserve the
+same unique owner. For example, `if k > 0 { append(xs, 2) } else { 0 }`
+allows another `append(xs, 3)` afterward. If either arm stores or returns
+an alias of `xs`, the later loan fails. A new local named `xs` inside
+one arm cannot restore ownership of the outer list.
+
+A local view may be read by `len` or a unary `ref`
 helper. Captures, storage and unknown calls can prevent a later exclusive
 borrow. Nested calls, forwarding `mut` parameters, field loans and returned
 views are unsupported. Exclusivity concerns the list itself; it does not

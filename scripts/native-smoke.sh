@@ -208,6 +208,30 @@ sed 's/^    pair(xs)/    add(3, xs)/' caller.ax >repeat.ax
 if "$ax" verify --strict --no-z3 repeat.ax >repeat.log 2>&1; then exit 1; fi
 grep -Fq '1/2 call-site' repeat.log
 
+cat > branches.ax <<'EOF'
+fn bump(xs: mut List[i64]) -> i64 { push(xs, 9) len(xs) }
+fn joined(k: i64) -> i64 where result == 5 {
+    let a = [1]
+    let b = [2, 3]
+    if k > 0 { bump(a) } else { bump(a) }
+    bump(b)
+    len(a) + len(b)
+}
+fn main() -> i64 { if joined(1) == 5 && joined(0) == 5 { 0 } else { 1 } }
+EOF
+"$ax" verify --strict --no-z3 branches.ax >branches.log
+grep -Fq 'joined: `result == 5` — PROVED [native, checked]' branches.log
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only branches.ax
+done
+sed 's/else { bump(a) }/else { 0 }/' branches.ax >unequal.ax
+if "$ax" verify --strict --no-z3 unequal.ax >unequal.log 2>&1; then exit 1; fi
+grep -Fq 'joined: `result == 5` — UNDECIDED' unequal.log
+sed 's/if k > 0 { bump(a) } else { bump(a) }/let alias = if k > 0 { a } else { b }/' branches.ax >escaped.ax
+if "$ax" check escaped.ax >escaped.log 2>&1; then exit 1; fi
+grep -Fq 'error[AX0013]' escaped.log
+grep -Fq 'exclusive borrow' escaped.log
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'
