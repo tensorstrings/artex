@@ -90,6 +90,33 @@ lifetimes. Read the [escape limits](stdlib.md#stdregion) before using it.
 Run `scripts/bench-regions.sh` to compare time and peak memory on a short-lived
 list workload on your host.
 
+For a single scratch buffer, a named function can start with
+`let p = mem_alloc(16)` followed immediately by `defer mem_free(p)`.
+For example:
+
+```ax
+fn scratch(n: i64) -> i64 {
+    let p = mem_alloc(16)
+    defer mem_free(p)
+    store64(p, 8, n)
+    if n > 0 { load64(p, 8) } else { 0 }
+}
+```
+
+On normal return the compiler saves the result, frees `p` once, then
+returns the saved value. `ax verify` counts the generated free in its
+manual memory checks. This is a token check without a proof certificate.
+
+Use a positive literal byte count and aligned, in-bounds literal byte
+offsets. Choose one width (`store8`/`load8` or `store64`/`load64`) and
+initialize each offset before reading it. A store must be a standalone
+statement because its return value aliases the buffer. The scope accepts
+simple arithmetic, comparisons, local bindings and `if` expressions.
+Passing the buffer on, returning it, freeing it again, loops, handlers
+and other calls in the scope are rejected. This first form provides no
+unwinding on traps or process termination. Raw allocation still requires
+enough available memory.
+
 ```artex
 // Builds with the collector linked in: AX_GC=1 scripts/ax build tooling_2.ax
 fn main() -> i64 {

@@ -131,6 +131,34 @@ for mode in owned typo; do
 done
 if AX_MEMORY=manual AX_GC=1 "$ax" build arena.ax >mode.log 2>&1; then exit 1; fi
 grep -Fq 'conflicts' mode.log
+
+# A deferred free follows the selected result on both normal exits.
+cat > scratch.ax <<'EOF'
+fn scratch(n: i64) -> i64 {
+    let p = mem_alloc(16)
+    defer mem_free(p)
+    store64(p, 8, n)
+    if n > 0 { load64(p, 8) } else { 0 }
+}
+fn test_scratch() -> i64 {
+    if scratch(42) == 42 && scratch(0) == 0 { 0 } else { 1 }
+}
+fn main() -> i64 { test_scratch() }
+EOF
+"$ax" verify scratch.ax >scratch.log
+grep -Fq '1/1 proved-manual obligation(s) discharged' scratch.log
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only scratch.ax
+done
+sed 's/store64(p, 8, n)/mem_free(p)/' scratch.ax >double.ax
+sed 's/if n > 0 { load64(p, 8) } else { 0 }/p/' scratch.ax >dangling.ax
+for cmd in check verify test build run; do
+  for bad in double dangling; do
+    if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
+    grep -Fq 'deferred buffer' "$bad.log"
+  done
+done
+
 echo 'fn f(x: lin i64) { let y = x  x } fn main() { 0 }' >moved.ax
 if "$ax" check moved.ax >move.log 2>&1; then exit 1; fi
 grep -Fq 'after move' move.log

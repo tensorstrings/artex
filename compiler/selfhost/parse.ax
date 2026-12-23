@@ -261,6 +261,15 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
             AR(c, j) => parse_stmt_rest_s(toks, j, n, concat("$ga$", int_to_str(i)), ACall("@assert", push(list(), ACall("@unfold", push(list(), c), i)), i))
         }
     }
+    // Keep a positioned refusal until the whole scope has been checked.
+    // In particular, an unsupported placement must never just run the
+    // cleanup immediately as an ordinary expression statement.
+    else if t == "id:defer" && i + 1 < n && is_id_tok(get(toks, i + 1)) {
+        match parse_expr(toks, i + 1, n) {
+            AR(call, j) => parse_stmt_rest_s(toks, j, n, "$defer$${int_to_str(i)}",
+                ACall("@perr:${int_to_str(i)}:place `defer mem_free(p)` immediately after `let p = mem_alloc(bytes)` at function entry", push(list(), call), i))
+        }
+    }
     else if t == "id:while" { parse_while(toks, i, n) }
     else if t == "id:for" && i + 2 < n && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "id:in" { parse_for(toks, i, n) }
     else {
@@ -1796,7 +1805,11 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                                         // simply not in the table). Real multi-file resolution is a later step.
                                         if i + 1 < n && get(toks, i) == "id:use" {
                                             parse_defs(toks, skip_use(toks, i, n), n, ftable)
-                                        } else { let g = if gp_trigger(toks, 0, n) { ghost_pass(ftable) } else { 0 }  i }
+                                        } else {
+                                            if has(ftable, "@defer:") { let d = df_finish(ftable)  0 }
+                                            let g = if gp_trigger(toks, 0, n) { ghost_pass(ftable) } else { 0 }
+                                            i
+                                        }
                                     }
                                 }
                             }
@@ -2528,6 +2541,116 @@ fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn,
         }
     }
 }
+// ADR-0168: normal-return cleanup for a single scratch allocation. Check
+// the original syntax before loop hoisting or ghost erasure can hide a
+// control transfer. Wait for forward declarations to resolve builtins.
+fn df_candidate(e: AE) -> Bool {
+    match e {
+        ALet(p, init, rest) => match rest {
+            ALet(x, mark, b) => substr(x, 0, 7) == "$defer$",
+            _ => false
+        },
+        _ => false
+    }
+}
+fn df_lit(e: AE) -> i64 { match e { ANum(n, sp) => if sp >= 0 { n } else { 0 - 1 }, _ => 0 - 1 } }
+fn df_ptr(e: AE, p: Str) -> Bool { match e { AVar(x, sp) => x == p, _ => false } }
+fn df_builtin(f: Str) -> Bool {
+    f == "mem_alloc" || f == "mem_free" || f == "load64" || f == "store64" || f == "load8" || f == "store8"
+}
+// ctx = [owner, byte count, initialized offsets]. Use one access width
+// per buffer so partial writes cannot masquerade as initialized words.
+fn df_access(f: Str, args: Dyn, ctx: Dyn, store: Bool) -> Bool {
+    let width = if f == "load64" || f == "store64" { 8 } else { 1 }
+    let seen = get(ctx, 2)
+    let off = if len(args) >= 2 { df_lit(get(args, 1)) } else { 0 - 1 }
+    if off < 0 || off > get(ctx, 1) - width || off % width != 0 || !df_ptr(get(args, 0), get(ctx, 0)) { false }
+    else if has(seen, "@width") && get(seen, "@width") != width { false }
+    else if store {
+        if len(args) != 3 || !df_expr(get(args, 2), ctx) { false } else {
+            let u = insert(insert(seen, "@width", width), int_to_str(off), 1)
+            true
+        }
+    } else { len(args) == 2 && has(seen, int_to_str(off)) }
+}
+fn df_branch(e: AE, ctx: Dyn) -> Bool {
+    df_expr(e, push(push(push(list(), get(ctx, 0)), get(ctx, 1)), dict_copy(get(ctx, 2))))
+}
+fn df_expr(e: AE, ctx: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AVar(x, sp) => x != get(ctx, 0),
+        ALet(x, v, b) => {
+            // Raw stores return their destination. Only a discarded
+            // statement may perform one, never a binding or a tail.
+            let ok = match v {
+                ACall(f, args, sp) => if f == "store64" || f == "store8" {
+                    substr(x, 0, 6) == "$stmt$" && df_access(f, args, ctx, true)
+                } else { df_expr(v, ctx) },
+                _ => df_expr(v, ctx)
+            }
+            ok && x != get(ctx, 0) && !df_builtin(x) && df_expr(b, ctx)
+        },
+        AIf(c, t, el) => df_expr(c, ctx) && df_branch(t, ctx) && df_branch(el, ctx),
+        ACall(f, args, sp) => (f == "load64" || f == "load8") && df_access(f, args, ctx, false),
+        AAdd(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        ASub(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        AMul(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        ALt(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        AGt(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        ALe(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        AGe(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        AEq(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        ANe(a, b) => df_expr(a, ctx) && df_expr(b, ctx),
+        _ => false
+    }
+}
+fn df_lower(e: AE, names: Dyn, ft: Dyn) -> AE {
+    match e {
+        ALet(p, init, rest) => match rest {
+            ALet(x, mark, b) => match mark {
+                ACall(tag, a, sp) => {
+                    let size = match init { ACall(f, ar, s) => if f == "mem_alloc" && len(ar) == 1 { df_lit(get(ar, 0)) } else { 0 }, _ => 0 }
+                    let good = len(a) == 1 && match get(a, 0) { ACall(f, ar, s) => f == "mem_free" && len(ar) == 1 && df_ptr(get(ar, 0), p), _ => false }
+                    let bound = dict()
+                    let u = rs_names(names, 0, bound)
+                    let calls = dict()
+                    let w = rs_walk(e, bound, calls, dict())
+                    let fs = keys(calls)
+                    var j := 0
+                    var shadow := false
+                    while j < len(fs) {
+                        let f = get(fs, j)
+                        if df_builtin(f) && (has(ft, f) || has(bound, f) || has(ft, "@op:${f}")) { shadow := true }
+                        j := j + 1
+                    }
+                    if !good || size <= 0 || shadow || substr(p, 0, 1) == "$" || df_builtin(p) {
+                        gp_perr(sp, "defer requires `let p = mem_alloc(positive_literal)` followed by `defer mem_free(p)` with unshadowed builtins")
+                    } else if !df_expr(b, push(push(push(list(), p), size), dict())) {
+                        gp_perr(sp, "deferred buffer `${p}` permits only scalar expressions and initialized, in-bounds loads or standalone stores at aligned literal offsets; no aliases, other calls or early exits")
+                    } else {
+                        let result = "$ret$${int_to_str(sp)}"
+                        ALet(p, init, ALet(result, b, ALet(x, get(a, 0), AVar(result, sp))))
+                    }
+                },
+                _ => e
+            },
+            _ => e
+        },
+        _ => e
+    }
+}
+fn df_finish(ft: Dyn) -> i64 {
+    let ns = keys(get(ft, "@defer:"))
+    var i := 0
+    while i < len(ns) {
+        let name = get(ns, i)
+        let fd = get(ft, name)
+        if df_candidate(get(fd, 1)) { set(fd, 1, df_lower(get(fd, 1), get(fd, 0), ft)) }
+        i := i + 1
+    }
+    0
+}
 // pack the per-param row-variable list (frows) into [[index, rowvar], ..] for the row-poly params only.
 fn prow_pairs(frows: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i >= len(frows) { acc }
@@ -2705,7 +2828,13 @@ fn finish_def(ftable: Dyn, name: Str, names: Dyn, body: AE, prefs: Dyn, rref: Dy
     let hnats = if len(keys(nats)) > 0 { nat_order(get(tp, 0), nats) } else { list() }
     // the ITERATION HOIST (ADR-0116) rewrites var/:=/loop markers before the record lands;
     // marker-free bodies (the whole selfhost unit) pass through untouched — fixpoint-neutral.
-    let body2 = hoist_body(name, names, hnats, body1, ftable)
+    // The checked scratch fragment rejects loops and rebinds. Keep its
+    // original tree for df_finish, including any unsupported markers.
+    let body2 = if df_candidate(body1) && substr(name, 0, 1) != "@" {
+        if !has(ftable, "@defer:") { let mark = insert(ftable, "@defer:", dict())  0 }
+        let saved = insert(get(ftable, "@defer:"), name, 1)
+        body1
+    } else { hoist_body(name, names, hnats, body1, ftable) }
     let prefs2 = if len(keys(nats)) > 0 { nat_fix_list(prefs, nats, 0, list()) } else { prefs }
     let rref2 = if len(keys(nats)) > 0 { nat_fix_list(rref, nats, 0, list()) } else { rref }
     let rec = push(push(push(push(push(push(push(push(push(list(), names), body2), prefs2), rref2), get(sig, 0)), get(sig, 1)), get(sig, 2)), get(tp, 0)), get(tp, 1))
