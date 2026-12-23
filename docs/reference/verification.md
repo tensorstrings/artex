@@ -1281,9 +1281,36 @@ This rule covers a single borrowed list in a straight-line helper with
 direct length reads, integer literals, variables, addition, subtraction
 and discarded writes. An unknown call could mutate a shared list through
 another parameter. For such calls, branches and other unsupported bodies,
-the verifier falls back to its ordinary mutable-length rules. The exact
-length calculation is local to the helper; callers still have to prove
-any preconditions. The receipt lists the builtin length model as an assumption.
+the verifier falls back to its ordinary mutable-length rules.
+
+The verifier can also track one fresh list through consecutive direct
+calls. It checks each precondition using the length **before** the call
+and instantiates the result refinement using the length **after** it.
+
+```artex
+fn add(xs: mut List[i64] where len(xs) == 1) -> i64 where result == len(xs) {
+    push(xs, 2)
+    len(xs)
+}
+fn pair(xs: ref List[i64] where len(xs) == 2) -> i64 { len(xs) }
+
+fn size() -> i64 where result == 4 {
+    let xs = [1]
+    let n = add(xs)
+    pair(xs)
+    len(xs) + n
+}
+```
+
+Here `add` grows the list to two elements. The call to `pair` satisfies
+its precondition, and `n` and `len(xs)` are both `2`. Replacing `pair(xs)`
+with a second `add(xs)` fails strict verification.
+
+The caller calculation starts with a list literal, including `[]`, and
+uses the helper body to count writes even when there is no result
+refinement. Use variables or integer literals as arguments. An alias,
+an unknown call or a branch can end tracking. The receipt lists the
+builtin length model as an assumption even when all lengths fold to constants.
 
 ## The receipt: what a run established
 

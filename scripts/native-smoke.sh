@@ -184,6 +184,30 @@ sed 's/result == 1/result == 0/' growth.ax >stale.ax
 if "$ax" verify --strict --no-z3 stale.ax >stale.log 2>&1; then exit 1; fi
 grep -Fq 'grow: `result == 0` — UNDECIDED' stale.log
 
+cat > caller.ax <<'EOF'
+fn add(n: i64, xs: mut List[i64] where len(xs) == 1) -> i64 where result == len(xs) {
+    push(xs, n)
+    len(xs)
+}
+fn pair(xs: ref List[i64] where len(xs) == 2) -> i64 where result == 2 { len(xs) }
+fn size() -> i64 where result == 4 {
+    let xs: List[i64] = [1]
+    let n = add(2, xs)
+    pair(xs)
+    len(xs) + n
+}
+fn main() -> i64 { if size() == 4 { 0 } else { 1 } }
+EOF
+"$ax" verify --strict --no-z3 caller.ax >caller.log
+grep -Fq '2/2 call-site' caller.log
+grep -Fq 'size: `result == 4` — PROVED [native, checked]' caller.log
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only caller.ax
+done
+sed 's/^    pair(xs)/    add(3, xs)/' caller.ax >repeat.ax
+if "$ax" verify --strict --no-z3 repeat.ax >repeat.log 2>&1; then exit 1; fi
+grep -Fq '1/2 call-site' repeat.log
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'
