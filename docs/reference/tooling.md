@@ -59,7 +59,9 @@ Because `run` and `build` write build products beside the source, run them on a 
 |---|---|
 | `AX_HOST` | Set by the scripts to `linux-x86_64` or `darwin-arm64`. Selects host-specific code generation and linker flags. |
 | `AX_BLAS_LIB` | Library providing `cblas_sgemm` for `matmul_blas`. Defaults to `libopenblas.so.0`. On Apple Silicon set it to `/System/Library/Frameworks/Accelerate.framework/Accelerate` when running the program. The macOS suite selects Accelerate automatically. |
-| `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. Without it a native program never frees memory. |
+| `AX_MEMORY=manual` | Build native code with region arenas and explicit release, without linking the collector. Reject interpreter fallback. |
+| `AX_MEMORY=collected` | Link the conservative collector. The existing runtime switch `AX_GC=0` still disables it when launching a collected binary. |
+| `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. |
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
 | `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB; `0` turns automatic collection off). |
 | `AX_GC_STATS=1` | print one line per collection to standard error. |
@@ -73,7 +75,20 @@ Because `run` and `build` write build products beside the source, run them on a 
 | `AX_LSP_OVERLAY_FILE`, `AX_LSP_OVERLAY_PATH` | used by the language server for unsaved buffers. |
 
 The interpreter tier (what `ax repl`, a `note:`-flagged `ax run`, and some tests use) collects
-garbage by default; a natively compiled program does not unless built with `AX_GC=1`.
+garbage by default; a natively compiled program collects with `AX_MEMORY=collected`
+or `AX_GC=1`.
+
+`AX_MEMORY` selects the allocator for `build`, `run` and `test`. Leave it unset
+to keep the existing defaults. Conflicting `AX_GC` settings fail the build.
+`AX_MEMORY=owned` is reserved and rejected until compiler-managed drops and
+ownership checking are available.
+
+With `AX_MEMORY=manual`, `with Region` releases its arena when the bracket
+closes, even with `AX_GC=0`. Outside regions, ordinary heap allocations can
+accumulate for the life of the process. Manual code is responsible for pointer
+lifetimes. Read the [escape limits](stdlib.md#stdregion) before using it.
+Run `scripts/bench-regions.sh` to compare time and peak memory on a short-lived
+list workload on your host.
 
 ```artex
 // Builds with the collector linked in: AX_GC=1 scripts/ax build tooling_2.ax

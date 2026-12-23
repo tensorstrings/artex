@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Exercise the installed host ABI through the public CLI, outside the source tree.
 set -euo pipefail
+unset AX_MEMORY AX_GC
 root="$(cd "$(dirname "$0")/.." && pwd)"
 ax="${1:-$root/scripts/ax}"
 [[ "$ax" == /* ]] || ax="$PWD/$ax"
@@ -98,6 +99,45 @@ AX_GC=1 "$ax" build --native-only roots.ax
 AX_GC_STATS=1 AX_GC_THRESHOLD=65536 ./roots alive 2>gc.log
 grep -q '^GCSTATS n=2 ' gc.log
 
+# Inspect the actual arena stack, including the restore after a nested region.
+# Grow the parent's list through realloc in the child, then promote it.
+cat > arena.ax <<'EOF'
+fn depth(f: i64) -> i64 { tag(call3(f, untag(0), untag(0), untag(0))) }
+fn size(xs: ref List[i64]) -> i64 { len(xs) + len(xs) }
+fn main() -> i64 {
+    let f = dlsym(sys_dlopen(untag(0)), "ax_region_cur")
+    if is_null(f) { 2 } else {
+        let kept = with Region {
+            let xs = list(1)
+            let inner = with Region {
+                for i in 0..12000 { push(xs, i) }
+                depth(f)
+            }
+            push(xs, inner)
+            push(xs, depth(f))
+            region_promote(xs)
+        }
+        if depth(f) == 0 && size(kept) == 24006 && get(kept, 12000) == 11999 && get(kept, 12001) == 2 && get(kept, 12002) == 1 { 0 } else { 3 }
+    }
+}
+EOF
+AX_GC=0 AX_MEMORY=manual "$ax" build arena.ax
+AX_GC=1 AX_GC_STATS=1 AX_GC_THRESHOLD=1 ./arena 2>arena.log
+if grep -q '^GCSTATS' arena.log; then exit 1; fi
+AX_GC=1 AX_MEMORY=collected "$ax" run arena.ax
+for mode in owned typo; do
+  if AX_MEMORY="$mode" "$ax" build arena.ax >mode.log 2>&1; then exit 1; fi
+  grep -Fq "AX_MEMORY=$mode" mode.log
+done
+if AX_MEMORY=manual AX_GC=1 "$ax" build arena.ax >mode.log 2>&1; then exit 1; fi
+grep -Fq 'conflicts' mode.log
+echo 'fn f(x: lin i64) { let y = x  x } fn main() { 0 }' >moved.ax
+if "$ax" check moved.ax >move.log 2>&1; then exit 1; fi
+grep -Fq 'after move' move.log
+echo 'fn f(xs: ref List[i64]) { push(xs, 1) } fn main() { 0 }' >alias.ax
+if "$ax" check alias.ax >alias.log 2>&1; then exit 1; fi
+grep -Fq 'shared borrow' alias.log
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'
@@ -106,6 +146,8 @@ handler H for Ask { ask() => { let r = resume(1)  r + 100 } }
 fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
 fn main() -> i64 { print(with H { body() })  get([1], 4) }
 EOF
+if AX_GC=0 AX_MEMORY=manual "$ax" build fallback.ax >mode.log 2>&1; then exit 1; fi
+grep -Fq 'AX_MEMORY=manual requires native execution' mode.log
 "$ax" build fallback.ax
 status=0
 ./fallback >fallback.log 2>&1 || status=$?
@@ -115,4 +157,4 @@ grep -q 'out of bounds' fallback.log
 # Exercise the dynamic tier and library lookup with a real multi-module project.
 cp -R "$root/apps/ledger" ledger
 "$ax" test ledger/tests/app_tests.ax
-echo "native smoke: proof, native run, file I/O, GC and ledger tests passed"
+echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC and ledger tests passed"

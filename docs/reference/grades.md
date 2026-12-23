@@ -5,6 +5,23 @@ information: how many times a value is used, how much "defect" a function contri
 many times an operation may be resumed. Grades are opt-in. An ungraded function carries no
 obligation, so none of this is a cliff.
 
+## Shared reads and moves
+
+`fn size(xs: ref List[i64]) -> i64 { len(xs) + len(xs) }` permits repeated
+reads. The caller can mutate the list after the call. The first `ref`
+implementation supports ordinary named function parameters and direct
+reads by `len`, `ord`, `has` (container argument) and `streq`. It rejects
+returning, copying, capturing or mutating the borrowed binding. Element
+extraction and forwarding a borrow to another function are unsupported.
+The check applies to the binding. It cannot exclude mutation through
+independent aliases supplied by the caller. `mut` and lifetime checking
+for returned views remain future work.
+
+For a parameter with a use ceiling of one (`lin`, `aff`, `gr[1]` or
+`gr[0..1]`), `let y = x` moves the value. Reading `x` afterwards is an
+`AX0013` error, even when `y` is never used. A new binding named `x`
+can be introduced after the move.
+
 ## Usage grades on parameters
 
 | Written | Means | Violation |

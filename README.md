@@ -156,8 +156,9 @@ Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
   Some handler patterns still require the interpreter. `scripts/ax check --native file.ax`
   explains what prevents native compilation.
 - **Memory:** The dynamic tier collects garbage by default. Native builds retain allocations
-  until exit unless you opt into collection with `AX_GC=1 scripts/ax build file.ax`.
-  [Ownership and borrowing](docs/adr/0168-ownership-and-borrow-checking.md) are design work.
+  until exit by default. Choose `AX_MEMORY=collected` for collection or `AX_MEMORY=manual`
+  for scoped arenas without a collector. [Moves and shared reads](docs/reference/grades.md)
+  are checked for annotated parameters. Full Owned mode remains under development.
 - **Performance:** Native code uses stack slots for control-flow updates and can read individual
   bytes without allocating strings. The [benchmark suite](bench/) compares typed and dynamic
   Artex across execution modes with C, Rust, Python and JavaScript. See the

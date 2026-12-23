@@ -189,8 +189,9 @@ zero, no index or key miss, no failed `Dyn` boundary check.
 **Does not establish:** that its answer is right (see the holes: an ordering of a list against a
 number answers differently per tier, a narrow `u8` sum answers 300), or anything about memory.
 The historical region escape `m01` now fails with `AX0032`, but [some escapes
-remain unchecked](../reference/stdlib.md#stdregion). A native build without `AX_GC=1` never
-frees memory: a program that ran fine on a small input can run out of memory on a large one
+remain unchecked](../reference/stdlib.md#stdregion). Native builds retain ordinary heap
+allocations by default. Manual mode can reclaim region arenas. A program that ran fine on
+a small input can run out of memory on a large one
 (300,000 short lists: 29.9 MB without the collector, 11.2 MB with it, probe `h27`). A stack
 overflow is a bare `SIGSEGV`, exit 139, on both tiers (probe `h29`).
 

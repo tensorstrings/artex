@@ -15,7 +15,7 @@ if [[ -e "$dest" || -L "$dest" || "$dest" == *[!a-zA-Z0-9_./+-]* ]]; then
 fi
 tmp="$(mktemp -d "$parent/.ax-build.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
-unset AX_RT_LIB AX_GC_LIB AX_RT_CACHE AX_INTERP_LIB AX_INTERP_SRC AX_STD_DIR AX_GC AX_RT_SRC AX_GC_SRC
+unset AX_RT_LIB AX_GC_LIB AX_RT_CACHE AX_INTERP_LIB AX_INTERP_SRC AX_STD_DIR AX_GC AX_MEMORY AX_RT_SRC AX_GC_SRC
 mkdir -p "$tmp/scripts" "$tmp/compiler/seed" "$tmp/compiler/selfhost"
 cp "$root"/scripts/{native-host,rebuild-native}.sh "$tmp/scripts/"
 cp "$root"/compiler/seed/*.ll.gz "$tmp/compiler/seed/"

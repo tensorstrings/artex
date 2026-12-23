@@ -108,7 +108,11 @@ Output:
 [j, k]
 ```
 
-## 4. Native programs do not free memory unless built with `AX_GC=1`
+## 4. Native programs do not collect garbage by default
+
+For native scratch allocations, `AX_MEMORY=manual` activates region arenas
+without a collector. `AX_MEMORY=collected` enables the collector. The
+measurements below describe the default and `AX_GC=1` builds.
 
 A natively compiled program never frees heap memory by default. This loop builds 300,000
 short-lived lists:
