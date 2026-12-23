@@ -259,6 +259,33 @@ for cmd in check verify test build run; do
   grep -Fq 'linear `b.items` used more than once' reused.log
 done
 
+cat > factory.ax <<'EOF'
+struct Batch { count: i64 }
+fn commit(b: lin Batch) -> i64 { match b { Batch(n) => n } }
+fn make(k: i64) -> Batch { if k > 0 { Batch(k) } else { Batch(0) } }
+fn relay(k: i64) -> Batch { let b: Batch = make(k) b }
+fn alias(b: Batch) -> Batch { b }
+fn test_factory() -> i64 {
+    let b = relay(3)
+    let n = commit(b)
+    if n == 3 && commit(make(0)) == 0 { 0 } else { 1 }
+}
+fn main() -> i64 { test_factory() }
+EOF
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only factory.ax
+done
+sed 's/let n = commit(b)/commit(b) let n = commit(b)/' factory.ax >repeat_factory.ax
+sed 's/let b = relay(3)/let b = alias(relay(3))/' factory.ax >alias_factory.ax
+for cmd in check verify test build run; do
+  for bad in repeat_factory alias_factory; do
+    if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
+    grep -Fq 'error[AX0013]' "$bad.log"
+  done
+  grep -Fq 'more than once' repeat_factory.log
+  grep -Fq 'fresh struct' alias_factory.log
+done
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'

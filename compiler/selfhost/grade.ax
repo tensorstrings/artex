@@ -88,11 +88,11 @@ pub fn usage(vars: Dyn, e: AE, ftable: Dyn) -> Uu {
         // The right side of a short-circuit operator may never run.
         AAnd(a, b) => seq(usage(vars, a, ftable), alt(U(0, 0), usage(vars, b, ftable))),
         AOr(a, b) => seq(usage(vars, a, ftable), alt(U(0, 0), usage(vars, b, ftable))),
-        ALet(x, v, body) => usage_let(vars, x, v, body, ftable),
+        ALet(x, v, body) => if has(vars, "@audit") { owner_let(vars, x, v, body, ftable) } else { usage_let(vars, x, v, body, ftable) },
         AIf(c, t, el) => seq(usage(vars, c, ftable), alt(usage(vars, t, ftable), usage(vars, el, ftable))),
         // a call: the callee name itself may be a graded var (host base), then each arg in
         // sequence — with the L3a u·m refinement for DIRECT lambda arguments (usage_call).
-        ACall(f, args, sp) => usage_call(vars, f, args, sp, ftable),
+        ACall(f, args, sp) => if has(vars, "@audit") { owner_call(vars, f, args, ftable) } else { usage_call(vars, f, args, sp, ftable) },
         // a constructor STORES its arguments (tuple, enum payload, struct field): a carried
         // resource inside a constructed value may be read any number of times — ω (the
         // flow-refusal law below; there are no linear fields yet).
@@ -107,12 +107,17 @@ pub fn usage(vars: Dyn, e: AE, ftable: Dyn) -> Uu {
         AWith(h, body) => uscale(awm(h, ftable), usage(vars, body, ftable)),
         // a graded var captured by a closure is UNBOUNDED — the closure may run 0..ω times
         // (host rule); the blanket is the real interval U(0, ω) since the ADR-0127 lift.
-        ALam(params, pty, body) => if whi_pos(umax(usage(lambda_vars(vars), body, ftable))) { U(0, 0 - 1) } else { U(0, 0) },
+        ALam(params, pty, body) => if has(vars, "@audit") { usage(owner_hide(vars, params), body, ftable) }
+            else if whi_pos(umax(usage(lambda_vars(vars), body, ftable))) { U(0, 0 - 1) } else { U(0, 0) },
         // `try { body } handle .. => h` — the body may abort before a use (min 0); body or handler may use it.
-        ATry(body, meta, hbody) => U(0, whi_add(umax(usage(vars, body, ftable)), umax(usage(vars, hbody, ftable)))),
+        ATry(body, meta, hbody) => {
+            let hv = if has(vars, "@audit") { set_del(vars, "@def:${get(meta, 1)}") } else { vars }
+            U(0, whi_add(umax(usage(vars, body, ftable)), umax(usage(hv, hbody, ftable))))
+        },
         // `with c = H { body }` — the IDENTICAL L3b rule: directed performs (`c.op(..)`)
         // drive the same replay machinery, so the capability spelling must not bypass m.
-        AWithCap(c, h, body) => uscale(awm(h, ftable), usage(vars, body, ftable)),
+        AWithCap(c, h, body) => if has(vars, "@audit") { usage(set_del(vars, "@def:${c}"), body, ftable) }
+            else { uscale(awm(h, ftable), usage(vars, body, ftable)) },
         APerform(capx, op, args) => usage_args(vars, args, ftable, 0, usage(vars, capx, ftable)),   // `c.op(args)`: uses c + args
     }
 }
@@ -306,15 +311,16 @@ fn usage_arms(vars: Dyn, arms: Dyn, ftable: Dyn, i: i64, acc: Uu, seen: Bool) ->
     if i < len(arms) {
         match get(arms, i) {
             Arm(pat, guards, body) => {
-                if has(vars, "@moves") && len(guards) > 0 {
-                    let scan = usage(vars, get(guards, 0), ftable)
+                let av = if has(vars, "@audit") { owner_hide(vars, rgb_pat_names(pat, list())) } else { vars }
+                if (has(vars, "@moves") || has(vars, "@audit")) && len(guards) > 0 {
+                    let scan = usage(av, get(guards, 0), ftable)
                     if (has(vars, "@field") || has(vars, "@owner")) && whi_pos(umax(scan)) && len(get(vars, "@moves")) == 0 {
                         let w = push(get(vars, "@moves"), pos_at(ae_span(get(guards, 0)), "a single-use value cannot be consumed in a fall-through match guard"))
                         0
                     }
                     0
                 }
-                let u = usage(vars, body, ftable)
+                let u = usage(av, body, ftable)
                 if seen { usage_arms(vars, arms, ftable, i + 1, alt(acc, u), true) } else { usage_arms(vars, arms, ftable, i + 1, u, true) }
             }
         }
@@ -519,56 +525,192 @@ fn grade_ok(fdef: Dyn, ftable: Dyn) -> Bool {
     grade_params(fdef, get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0) && len(local_owner_err(fdef, ftable)) == 0
 }
 
-// Opt in only when a fresh struct is actually passed to a matching
-// single-use parameter. Ordinary shared locals of the same type stay shared.
-fn local_ctor(e: AE) -> Str {
+// A factory summary is the freshly constructed shell's tag, or "" when
+// freshness is unknown. A declared return type alone proves nothing. Memoize
+// within this caller's checking region; a recursive edge sees unknown.
+fn owner_bound(fd: Dyn, calls: Dyn, refs: Dyn) -> Dyn {
+    let names = dict()
+    let u = rs_names(get(fd, 0), 0, names)
+    let w = rs_walk(get(fd, 1), names, calls, refs)
+    names
+}
+fn owner_result(e: AE, bound: Dyn, memo: Dyn, ft: Dyn) -> Str {
     match e {
         ACtor(tag, args, sp) => nlit_ref(tag),
-        ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" && len(args) == 1 { local_ctor(get(args, 0)) } else { "" },
-        _ => ""
-    }
-}
-fn local_owner_walk(e: AE, types: Dyn, ft: Dyn) -> Str {
-    match e {
-        ALet(x, v, body) => {
-            let t = local_ctor(v)
-            if len(t) > 0 && has(types, t) && has(ft, "@s:${t}") {
-                let moves = list()
-                let takes = list()
-                let vars = insert(insert(insert(insert(dict(), x, 1), "@moves", moves), "@owner", t), "@takes", takes)
-                let count = usage(vars, body, ft)
-                if len(takes) > 0 && len(moves) > 0 { get(moves, 0) }
-                else if len(takes) > 0 && !whi_le(umax(count), 1) {
-                    let sp = get(takes, if len(takes) > 1 { 1 } else { 0 })
-                    pos_at(sp, "`${x}` is passed to a single-use `${t}` parameter and may be used more than once; pass a fresh value or consume it on just one path")
+        ACall(f, args, sp) => {
+            if substr(f, 0, 4) == "@ty:" && len(args) == 1 { owner_result(get(args, 0), bound, memo, ft) }
+            else if has(bound, f) || substr(f, 0, 1) == "@" || substr(f, 0, 1) == "$" || !has(ft, f) || has(ft, "@op:${f}") { "" }
+            else {
+                let callee = get(ft, f)
+                if len(args) != len(get(callee, 0)) { "" }
+                else if has(memo, f) { get(memo, f) }
+                else {
+                    let begin = insert(memo, f, "")
+                    let tag = owner_result(get(callee, 1), owner_bound(callee, dict(), dict()), memo, ft)
+                    let end = insert(memo, f, tag)
+                    tag
                 }
-                else { local_owner_walk(body, types, ft) }
-            } else {
-                let r = local_owner_walk(v, types, ft)
-                if len(r) > 0 { r } else { local_owner_walk(body, types, ft) }
             }
         },
+        // Only an immediate return can transfer this local. An intervening
+        // use may already have published it. A fresh tail is independent.
+        ALet(x, v, b) => if mut_local(b) == x { owner_result(v, bound, memo, ft) }
+            else { owner_result(b, bound, memo, ft) },
         AIf(c, t, el) => {
-            let left = local_owner_walk(t, types, ft)
-            if len(left) > 0 { left } else { local_owner_walk(el, types, ft) }
+            let a = owner_result(t, bound, memo, ft)
+            if len(a) > 0 && owner_result(el, bound, memo, ft) == a { a } else { "" }
         },
         AMatch(s, arms) => {
+            var tag := ""
             var i := 0
-            var err := ""
-            while i < len(arms) && len(err) == 0 {
-                match get(arms, i) { Arm(pat, guards, arm) => { err := local_owner_walk(arm, types, ft)  0 } }
+            while i < len(arms) && (i == 0 || len(tag) > 0) {
+                let next = match get(arms, i) { Arm(p, guards, b) => owner_result(b, bound, memo, ft) }
+                tag := if i == 0 || tag == next { next } else { "" }
                 i := i + 1
             }
-            err
+            tag
         },
-        ALam(ps, ts, b) => local_owner_walk(b, types, ft),
-        AWith(h, b) => local_owner_walk(b, types, ft),
-        AWithCap(c, h, b) => local_owner_walk(b, types, ft),
         _ => ""
     }
 }
+// The audit uses the existing expression walk to find direct consuming
+// calls. Resolve only demanded definitions; ordinary shared locals do not
+// get a grade. A bare move shares its source's single usage check.
+// @audit = [bound names, factory summaries, errors, consumer names].
+// @def:x = [parameter type] or [local name, initializer, scope, checked type].
+fn owner_hide(vars: Dyn, names: Dyn) -> Dyn {
+    var out := vars
+    var i := 0
+    while i < len(names) {
+        out := set_del(out, "@def:${get(names, i)}")
+        i := i + 1
+    }
+    out
+}
+fn owner_let(vars: Dyn, x: Str, v: AE, body: AE, ft: Dyn) -> Uu {
+    let u = usage(vars, v, ft)
+    let from = mut_local(v)
+    let def = if len(from) > 0 && has(vars, "@def:${from}") { get(vars, "@def:${from}") }
+        else { push(push(push(push(list(), x), v), body), "") }
+    // Audit state is local to this walk. Restore the previous binding on
+    // return instead of copying an ever-growing dictionary at every let.
+    let key = "@def:${x}"
+    let saved = if has(vars, key) { get(vars, key) } else { list() }
+    let scan = usage(insert(vars, key, def), body, ft)
+    let restore = insert(vars, key, saved)
+    scan
+}
+fn owner_type(fd: Dyn, i: i64, ft: Dyn) -> Str {
+    let grades = get(fd, 6)
+    if i < len(grades) && len(get(grades, i)) > 1 && get(get(grades, i), 1) == 1 {
+        let t = get(get(fd, 4), i)
+        if has(ft, "@s:${t}") { t } else { "" }
+    } else { "" }
+}
+fn owner_arg(vars: Dyn, a: AE, t: Str, ft: Dyn) -> Str {
+    let ctx = get(vars, "@audit")
+    let name = mut_local(a)
+    let def = if len(name) > 0 && has(vars, "@def:${name}") { get(vars, "@def:${name}") } else { list() }
+    let v = if len(def) == 4 { get(def, 1) } else { a }
+    if len(def) == 1 && get(def, 0) == t { "" } // the parameter's own grade already checks it
+    else if len(def) == 4 && get(def, 3) == t { "" }
+    else if owner_result(v, get(ctx, 0), get(ctx, 1), ft) != t {
+        pos_at(ae_span(a), "single-use `${t}` requires a fresh struct or a factory that constructs one on every return path; an existing alias cannot be consumed")
+    }
+    else if len(def) == 0 { "" }
+    else {
+        let x = get(def, 0)
+        let moves = list()
+        let takes = list()
+        let tracked = insert(insert(insert(insert(dict(), x, 1), "@moves", moves), "@owner", t), "@takes", takes)
+        let count = usage(tracked, get(def, 2), ft)
+        set(def, 3, t)
+        if len(moves) > 0 { get(moves, 0) }
+        else if !whi_le(umax(count), 1) {
+            let sp = if len(takes) > 1 { get(takes, 1) } else { ae_span(a) }
+            pos_at(sp, "`${x}` is passed to a single-use `${t}` parameter and may be used more than once; pass a fresh value or consume it on just one path")
+        } else { "" }
+    }
+}
+fn owner_call(vars: Dyn, f: Str, args: Dyn, ft: Dyn) -> Uu {
+    let ctx = get(vars, "@audit")
+    let errors = get(ctx, 2)
+    if has(get(ctx, 3), f) {
+        var i := 0
+        while i < len(args) && len(errors) == 0 {
+            let t = owner_type(get(ft, f), i, ft)
+            if len(t) > 0 {
+                let err = owner_arg(vars, get(args, i), t, ft)
+                if len(err) > 0 { let u = push(errors, err)  0 }
+                0
+            }
+            i := i + 1
+        }
+    }
+    usage_args(vars, args, ft, 0, U(0, 0))
+}
+// Resolve concrete struct consumers once, after forward declarations are
+// available. Units with only scalar grades skip the caller audit entirely.
+fn owner_index(ft: Dyn) -> i64 {
+    if has(ft, "@single:") {
+        let fs = keys(get(ft, "@single:"))
+        let targets = dict()
+        var i := 0
+        while i < len(fs) {
+            let f = get(fs, i)
+            if has(ft, f) {
+                let fd = get(ft, f)
+                var j := 0
+                while j < len(get(fd, 0)) {
+                    if len(owner_type(fd, j, ft)) > 0 { let u = insert(targets, f, 1)  0 }
+                    j := j + 1
+                }
+            }
+            i := i + 1
+        }
+        let names = keys(targets)
+        if len(names) > 0 { let u = insert(ft, "@consumes:", push(push(list(), targets), names))  0 }
+    }
+    0
+}
 fn local_owner_err(fd: Dyn, ft: Dyn) -> Str {
-    if has(ft, "@single:") { local_owner_walk(get(fd, 1), get(ft, "@single:"), ft) } else { "" }
+    if !has(ft, "@consumes:") { "" } else {
+        let index = get(ft, "@consumes:")
+        let names = get(index, 1)
+        let calls = dict()
+        let refs = dict()
+        let bound = owner_bound(fd, calls, refs)
+        var check := false
+        var err := ""
+        var i := 0
+        while i < len(names) && len(err) == 0 {
+            let f = get(names, i)
+            // A later local with the same name must not hide an earlier
+            // reference to the consumer as a function value.
+            if has(refs, f) {
+                err := pos_at(get(refs, f), "single-use struct consumer `${f}` must be called directly")
+            } else if has(calls, f) {
+                if has(bound, f) { err := pos_at(get(calls, f), "single-use struct consumer `${f}` is shadowed; use a distinct local name") }
+                check := true
+            }
+            i := i + 1
+        }
+        if len(err) > 0 || !check { err } else {
+            let errors = list()
+            let ctx = push(push(push(push(list(), bound), dict()), errors), get(index, 0))
+            let vars = insert(dict(), "@audit", ctx)
+            var j := 0
+            // Handler clauses have no grade slot; all their incoming
+            // arguments start without ownership evidence.
+            while len(fd) > 6 && j < len(get(fd, 0)) {
+                let t = owner_type(fd, j, ft)
+                if len(t) > 0 { let u = insert(vars, "@def:${get(get(fd, 0), j)}", push(list(), t))  0 }
+                j := j + 1
+            }
+            let scan = usage(vars, get(fd, 1), ft)
+            if len(errors) > 0 { get(errors, 0) } else { "" }
+        }
+    }
 }
 
 // ─── the flow-refusal EXPLAINER: the first untracked flow of `p`, positioned + help ─────
@@ -1215,6 +1357,7 @@ fn check_grades(names: Dyn, ftable: Dyn, i: i64) -> Bool {
             // a user `handler Region for ..` decl refuses (mirrors check_grades_err).
             if substr(k, 0, 10) == "@h:Region:" { false }
             else if len(mut_reason(k, ftable)) > 0 { false }
+            else if len(local_owner_err(get(ftable, k), ftable)) > 0 { false }
             else if len(ms_arity_reason(k, ftable)) > 0 { false }
             else if len(resume_reason(k, ftable)) > 0 { false }
             else { check_grades(names, ftable, i + 1) }
@@ -1234,6 +1377,7 @@ pub fn gd_ok(src: Str) -> i64 {
     let toks = lex(src)
     let ftable = dict()
     parse_defs(toks, 0, len(toks), ftable)
+    let owners = owner_index(ftable)
     if check_grades(keys(ftable), ftable, 0) { 1 } else { 0 }
 }
 
@@ -2097,7 +2241,8 @@ fn check_grades_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
 // the PURE per-clause verdict (arity + realized-resume — walks + rendering only): hoisted
 // so check_grades_err runs it inside a per-iteration region bracket.
 fn gd_err1_hc(k: Str, ftable: Dyn) -> Str {
-    let mr = mut_reason(k, ftable)
+    let borrow = mut_reason(k, ftable)
+    let mr = if len(borrow) > 0 { borrow } else { local_owner_err(get(ftable, k), ftable) }
     let hr = if len(mr) > 0 { mr } else { ms_arity_reason(k, ftable) }
     if len(hr) > 0 { pos_wrap("in handler clause `${hclause_op(k)}`: ", hr) }
     else {
@@ -2126,6 +2271,7 @@ pub fn gd_err(src: Str) -> Str { gd_err_toks(lex(src)) }
 pub fn gd_err_toks(toks: Dyn) -> Str {
     let ftable = dict()
     parse_defs(toks, 0, len(toks), ftable)
+    let owners = owner_index(ftable)
     // rung B (artex-jzbq.11.3): pre-seed the seen-guard keys so the bracketed verdicts
     // above flip them alloc-free (fixnum overwrites of existing ambient keys).
     let sg = gd_seed_guards(ftable)

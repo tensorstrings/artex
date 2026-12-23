@@ -47,13 +47,41 @@ twice, reading `b.label` after the match starts, or leaving a linear
 field unused yields `AX0013`. Moving a field out with `let x = b.items`
 is unsupported.
 
-For a fresh local constructed as above, passing it directly to a matching
-single-use parameter also checks the caller. Two consecutive `commit(b)`
-calls fail; one in each arm of an `if` is fine. This check covers direct
-constructor bindings and bare transfers. It does not establish global
-uniqueness of the contents, follow values returned by factories or calls
-through function values, or generate destructors. Unannotated structs
-remain shared unless used at a single-use boundary.
+Passing a fresh struct to a single-use parameter also checks the caller.
+Two consecutive `commit(b)` calls fail; one in each arm of an `if` is fine.
+A bare transfer (`let c = b`) moves the same value to `c`.
+
+### Returning a fresh struct
+
+With `Batch` and `commit` as above, these named helpers produce a fresh
+record on every return path:
+
+```artex
+fn make(k: i64) -> Batch {
+    if k > 0 { Batch([k], "one") } else { Batch([], "empty") }
+}
+fn relay(k: i64) -> Batch {
+    let b = make(k)
+    b
+}
+fn submit(k: i64) -> i64 {
+    let b = relay(k)
+    commit(b)
+}
+```
+
+The checker follows direct calls, immediately returned locals, and `if`
+and `match` arms. `commit(make(1))` and `commit(make(2))` consume separate
+records. A helper that returns an argument, stores a record before returning
+it, or takes a recursive return path cannot establish freshness here.
+Passing such a result to `commit` fails with `AX0013`. A caller forwarding
+a parameter should declare it `lin Batch` or `aff Batch`.
+
+These checks apply to concrete struct parameters. Call the consumer and
+factory by their unshadowed names; function values do not carry this
+ownership information. Ordinary shared results remain usable as before.
+The check concerns the record itself and does not establish uniqueness of
+its contents or generate destructors.
 
 ## Exclusive list parameters
 
