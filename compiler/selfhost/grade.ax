@@ -85,8 +85,9 @@ pub fn usage(vars: Dyn, e: AE, ftable: Dyn) -> Uu {
         AGe(a, b) => seq(usage(vars, a, ftable), usage(vars, b, ftable)),
         AEq(a, b) => seq(usage(vars, a, ftable), usage(vars, b, ftable)),
         ANe(a, b) => seq(usage(vars, a, ftable), usage(vars, b, ftable)),
-        AAnd(a, b) => seq(usage(vars, a, ftable), usage(vars, b, ftable)),
-        AOr(a, b) => seq(usage(vars, a, ftable), usage(vars, b, ftable)),
+        // The right side of a short-circuit operator may never run.
+        AAnd(a, b) => seq(usage(vars, a, ftable), alt(U(0, 0), usage(vars, b, ftable))),
+        AOr(a, b) => seq(usage(vars, a, ftable), alt(U(0, 0), usage(vars, b, ftable))),
         ALet(x, v, body) => usage_let(vars, x, v, body, ftable),
         AIf(c, t, el) => seq(usage(vars, c, ftable), alt(usage(vars, t, ftable), usage(vars, el, ftable))),
         // a call: the callee name itself may be a graded var (host base), then each arg in
@@ -96,8 +97,8 @@ pub fn usage(vars: Dyn, e: AE, ftable: Dyn) -> Uu {
         // resource inside a constructed value may be read any number of times — ω (the
         // flow-refusal law below; there are no linear fields yet).
         ACtor(tag, args, sp) => usage_store_args(vars, args, ftable, 0, U(0, 0)),
-        // a carried scrutinee matched by a BINDING pattern rebinds the resource to ungraded
-        // names — ω; literal/wildcard-only arms just consume it (one use).
+        // Binding patterns cost ω unless param_usage has already split a
+        // whole-struct match. Literal/wildcard-only arms consume once.
         AMatch(scrut, arms) => seq(usage_scrut(vars, scrut, arms, ftable), usage_arms(vars, arms, ftable, 0, U(0, 0), false)),
         AField(base, fld) => usage(vars, base, ftable),   // a field access uses its base
         // `with H { body }` — the WHOLE body's usage scales by m = awm(H) (ADR-0127 L3b as
@@ -185,6 +186,10 @@ fn lambda_vars(vars: Dyn) -> Dyn {
 fn usage_arg(vars: Dyn, f: Str, i: i64, arg: AE, g: Dyn, ftable: Dyn) -> Uu {
     match arg {
         AVar(x, sp) => {
+            if has(vars, "@owner") && has(vars, x) && len(g) > 1 && get(g, 1) == 1 && get(get(get(ftable, f), 4), i) == get(vars, "@owner") {
+                let hit = push(get(vars, "@takes"), sp)
+                0
+            }
             let read = (i == 0 && (f == "len" || f == "has" || f == "ord")) || (i < 2 && f == "streq")
             if has(vars, "@reads") && read && !has(vars, "@capture") && !has(get(vars, "@reads"), f) && !has(ftable, f) { U(0, 0) }
             else if has(vars, x) { uscale(arg_mult(f, i, ftable), usage_name(vars, x, sp)) }
@@ -303,6 +308,10 @@ fn usage_arms(vars: Dyn, arms: Dyn, ftable: Dyn, i: i64, acc: Uu, seen: Bool) ->
             Arm(pat, guards, body) => {
                 if has(vars, "@moves") && len(guards) > 0 {
                     let scan = usage(vars, get(guards, 0), ftable)
+                    if (has(vars, "@field") || has(vars, "@owner")) && whi_pos(umax(scan)) && len(get(vars, "@moves")) == 0 {
+                        let w = push(get(vars, "@moves"), pos_at(ae_span(get(guards, 0)), "a single-use value cannot be consumed in a fall-through match guard"))
+                        0
+                    }
                     0
                 }
                 let u = usage(vars, body, ftable)
@@ -323,7 +332,9 @@ fn usage_let(vars: Dyn, x: Str, v: AE, body: AE, ftable: Dyn) -> Uu {
                 let moved = insert(next, a, 0)
                 0
             }
-            usage(insert(next, x, 1), body, ftable)
+            let rest = usage(insert(next, x, 1), body, ftable)
+            // Even an unused transfer requires a live source at the caller.
+            if has(vars, "@owner") && umax(rest) == 0 { U(0, 1) } else { rest }
         }
         else { seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)) },
         ANum(n, sp) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
@@ -391,14 +402,16 @@ fn grade_bound_ok(glo: i64, ghi: i64, lo: i64, hi: i64) -> Bool {
 
 // each graded parameter must satisfy its grade against the function body's usage.
 // slot-6 entries are encoded intervals ([] = ungraded — permissive, no cliff).
-fn grade_params(names: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i64) -> Bool {
+fn grade_params(fd: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i64) -> Bool {
+    let names = get(fd, 0)
     if i < len(names) {
         let g = get(grades, i)
-        if len(g) == 0 { grade_params(names, grades, body, ms, ftable, i + 1) }
+        if len(g) == 0 { grade_params(fd, grades, body, ms, ftable, i + 1) }
         else {
             let moves = list()
-            let u = param_usage(names, i, body, ms, ftable, g, moves)
-            if len(moves) == 0 && grade_bound_ok(get(g, 0), get(g, 1), umin(u), umax(u)) { grade_params(names, grades, body, ms, ftable, i + 1) } else { false }
+            let raw = param_usage(fd, i, body, ftable, g, moves)
+            let u = if len(ms) > 0 { uscale(U(0, 0 - 1), raw) } else { raw }
+            if len(moves) == 0 && grade_bound_ok(get(g, 0), get(g, 1), umin(u), umax(u)) { grade_params(fd, grades, body, ms, ftable, i + 1) } else { false }
         }
     } else { true }
 }
@@ -442,13 +455,121 @@ fn param_vars(names: Dyn, i: i64, g: Dyn, moves: Dyn, body: AE) -> Dyn {
         insert(insert(vars, "@moves", moves), "@reads", bound)
     } else if get(g, 1) == 1 { insert(vars, "@moves", moves) } else { vars }
 }
-fn param_usage(names: Dyn, i: i64, body: AE, ms: Str, ftable: Dyn, g: Dyn, moves: Dyn) -> Uu {
-    let u = usage(param_vars(names, i, g, moves, body), body, ftable)
-    if len(ms) > 0 { uscale(U(0, 0 - 1), u) } else { u }
+// An irrefutable struct match consumes the shell once. Each named field
+// inherits the parameter's interval and has its own move environment.
+// Restrict this to the entire function body: a nested match result could
+// otherwise carry a field out to an ungraded binding.
+fn field_uses(p: Str, fields: Dyn, subs: Dyn, body: AE, g: Dyn, sp: i64, moves: Dyn, ft: Dyn) -> Uu {
+    let seen = insert(dict(), p, 1)
+    let dead = insert(insert(dict(), p, 0), "@moves", moves)
+    let check = usage(dead, body, ft)
+    var j := 0
+    while j < len(fields) && len(moves) == 0 {
+        let field = get(get(fields, j), 0)
+        let path = "${p}.${field}"
+        match get(subs, j) {
+            PVar(x) => {
+                if has(seen, x) {
+                    let w = push(moves, pos_at(sp, "field `${path}` needs a distinct binding; `${x}` is already bound"))
+                    0
+                } else {
+                    let named = insert(seen, x, 1)
+                    let vars = insert(insert(insert(dict(), x, 1), "@moves", moves), "@field", 1)
+                    let count = usage(vars, body, ft)
+                    let err = grade_reason(get(g, 0), 1, umin(count), umax(count), path)
+                    if len(err) > 0 && len(moves) == 0 {
+                        let at = var_site_span(body, x)
+                        let w = push(moves, pos_at(if at < 0 { sp } else { at }, "${err} (bound as `${x}`)"))
+                        0
+                    }
+                    0
+                }
+            },
+            PWild => {
+                if get(g, 0) == 1 { let w = push(moves, pos_at(sp, "linear field `${path}` cannot be discarded; bind and consume it"))  0 }
+                0
+            },
+            _ => { let w = push(moves, pos_at(sp, "field `${path}` requires a flat binding pattern"))  0 }
+        }
+        j := j + 1
+    }
+    U(1, 1)
+}
+fn param_usage(fd: Dyn, i: i64, body: AE, ft: Dyn, g: Dyn, moves: Dyn) -> Uu {
+    let names = get(fd, 0)
+    let p = get(names, i)
+    let vars = param_vars(names, i, g, moves, body)
+    match body {
+        AMatch(scrut, arms) => if get(g, 1) == 1 && len(arms) == 1 && mut_var(scrut) == p {
+            match get(arms, 0) {
+                Arm(pat, guards, b) => match pat {
+                    PCtor(tag, subs) => if len(guards) == 0 && tag == get(get(fd, 4), i) && has(ft, "@s:${tag}") && len(subs) == len(get(ft, "@s:${tag}")) {
+                        field_uses(p, get(ft, "@s:${tag}"), subs, b, g, ae_span(scrut), moves, ft)
+                    } else { usage(vars, body, ft) },
+                    _ => usage(vars, body, ft)
+                }
+            }
+        } else { usage(vars, body, ft) },
+        _ => usage(vars, body, ft)
+    }
 }
 
 // record slot 0 = param names, slot 1 = body, slot 6 = param grades.
-fn grade_ok(fdef: Dyn, ftable: Dyn) -> Bool { grade_params(get(fdef, 0), get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0) }
+fn grade_ok(fdef: Dyn, ftable: Dyn) -> Bool {
+    grade_params(fdef, get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0) && len(local_owner_err(fdef, ftable)) == 0
+}
+
+// Opt in only when a fresh struct is actually passed to a matching
+// single-use parameter. Ordinary shared locals of the same type stay shared.
+fn local_ctor(e: AE) -> Str {
+    match e {
+        ACtor(tag, args, sp) => nlit_ref(tag),
+        ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" && len(args) == 1 { local_ctor(get(args, 0)) } else { "" },
+        _ => ""
+    }
+}
+fn local_owner_walk(e: AE, types: Dyn, ft: Dyn) -> Str {
+    match e {
+        ALet(x, v, body) => {
+            let t = local_ctor(v)
+            if len(t) > 0 && has(types, t) && has(ft, "@s:${t}") {
+                let moves = list()
+                let takes = list()
+                let vars = insert(insert(insert(insert(dict(), x, 1), "@moves", moves), "@owner", t), "@takes", takes)
+                let count = usage(vars, body, ft)
+                if len(takes) > 0 && len(moves) > 0 { get(moves, 0) }
+                else if len(takes) > 0 && !whi_le(umax(count), 1) {
+                    let sp = get(takes, if len(takes) > 1 { 1 } else { 0 })
+                    pos_at(sp, "`${x}` is passed to a single-use `${t}` parameter and may be used more than once; pass a fresh value or consume it on just one path")
+                }
+                else { local_owner_walk(body, types, ft) }
+            } else {
+                let r = local_owner_walk(v, types, ft)
+                if len(r) > 0 { r } else { local_owner_walk(body, types, ft) }
+            }
+        },
+        AIf(c, t, el) => {
+            let left = local_owner_walk(t, types, ft)
+            if len(left) > 0 { left } else { local_owner_walk(el, types, ft) }
+        },
+        AMatch(s, arms) => {
+            var i := 0
+            var err := ""
+            while i < len(arms) && len(err) == 0 {
+                match get(arms, i) { Arm(pat, guards, arm) => { err := local_owner_walk(arm, types, ft)  0 } }
+                i := i + 1
+            }
+            err
+        },
+        ALam(ps, ts, b) => local_owner_walk(b, types, ft),
+        AWith(h, b) => local_owner_walk(b, types, ft),
+        AWithCap(c, h, b) => local_owner_walk(b, types, ft),
+        _ => ""
+    }
+}
+fn local_owner_err(fd: Dyn, ft: Dyn) -> Str {
+    if has(ft, "@single:") { local_owner_walk(get(fd, 1), get(ft, "@single:"), ft) } else { "" }
+}
 
 // ─── the flow-refusal EXPLAINER: the first untracked flow of `p`, positioned + help ─────
 // The verdict is the count above (ω at every refused flow); this walk only NAMES the site,
@@ -1196,14 +1317,15 @@ fn awh(vars: Dyn, e: AE, ftable: Dyn) -> Bool {
 // name via gd_wrap. Best effort: an over-use blames the FIRST use, not the second. A violation
 // whose resource sits inside a replaying with-region carries the consume-before-the-region
 // teaching (awh above).
-fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i64) -> Str {
+fn grade_param_err(fd: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i64) -> Str {
+    let names = get(fd, 0)
     if i < len(names) {
         let g = get(grades, i)
-        if len(g) == 0 { grade_param_err(names, grades, body, ms, ftable, i + 1) }
+        if len(g) == 0 { grade_param_err(fd, grades, body, ms, ftable, i + 1) }
         else {
             let p = get(names, i)
             let moves = list()
-            let u0 = usage(param_vars(names, i, g, moves, body), body, ftable)
+            let u0 = param_usage(fd, i, body, ftable, g, moves)
             let u = if len(ms) > 0 { uscale(U(0, 0 - 1), u0) } else { u0 }
             let r = grade_reason(get(g, 0), get(g, 1), umin(u), umax(u), p)
             let gn = g_name(get(g, 0), get(g, 1))
@@ -1212,7 +1334,7 @@ fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i
             // its "not erased" reason — ANY runtime use is its violation, flow or not).
             let ex = if len(r) > 0 && umax(u0) < 0 && get(g, 1) > 0 { esc(p, gn, insert(dict(), p, 1), body, ftable) } else { "" }
             if len(moves) > 0 { get(moves, 0) }
-            else if len(r) == 0 { grade_param_err(names, grades, body, ms, ftable, i + 1) }
+            else if len(r) == 0 { grade_param_err(fd, grades, body, ms, ftable, i + 1) }
             else if len(ex) > 0 { ex }
             else if len(ms) > 0 && whi_pos(umax(u0)) && get(g, 1) > 0 { ms_msg(p, gn, ms, var_site_span(body, p)) }
             else {
@@ -1224,7 +1346,10 @@ fn grade_param_err(names: Dyn, grades: Dyn, body: AE, ms: Str, ftable: Dyn, i: i
         }
     } else { "" }
 }
-fn grade_fn_err(fdef: Dyn, ftable: Dyn) -> Str { grade_param_err(get(fdef, 0), get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0) }
+fn grade_fn_err(fdef: Dyn, ftable: Dyn) -> Str {
+    let r = grade_param_err(fdef, get(fdef, 6), get(fdef, 1), fn_ms_op(fdef, ftable), ftable, 0)
+    if len(r) > 0 { r } else { local_owner_err(fdef, ftable) }
+}
 // wrap a grade reason in its fn qualifier, position-aware (mirrors typeck.ax::def_wrap): a
 // positioned reason keeps its exact token; an unpositioned one anchors at the fn's NAME token
 // (record slot 8) so every grade diagnostic names at least a file:line:col.

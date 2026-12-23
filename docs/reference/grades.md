@@ -21,6 +21,40 @@ For a parameter with a use ceiling of one (`lin`, `aff`, `gr[1]` or
 `AX0013` error, even when `y` is never used. A new binding named `x`
 can be introduced after the move.
 
+## Consuming a struct by pattern matching
+
+Use a single, unguarded `match` as the function body to consume a
+single-use struct parameter and bind its fields in declaration order:
+
+```artex
+struct Batch { items: List[i64], label: Str }
+
+fn commit(b: lin Batch) -> i64 {
+    match b { Batch(xs, name) => len(xs) + len(name) }
+}
+
+fn main() -> i64 {
+    let b = Batch(label: "jan", items: [1, 2])
+    print(commit(b))
+    0
+}
+```
+
+The match consumes `b`. Each binder inherits the parameter grade:
+`lin` requires exactly one use on every path, and `aff` permits zero
+or one. An affine pattern can discard a field with `_`. Using `xs`
+twice, reading `b.label` after the match starts, or leaving a linear
+field unused yields `AX0013`. Moving a field out with `let x = b.items`
+is unsupported.
+
+For a fresh local constructed as above, passing it directly to a matching
+single-use parameter also checks the caller. Two consecutive `commit(b)`
+calls fail; one in each arm of an `if` is fine. This check covers direct
+constructor bindings and bare transfers. It does not establish global
+uniqueness of the contents, follow values returned by factories or calls
+through function values, or generate destructors. Unannotated structs
+remain shared unless used at a single-use boundary.
+
 ## Exclusive list parameters
 
 `mut List[T]` gives a named helper exclusive access to a fresh local list
@@ -177,8 +211,8 @@ trusted:
 
 - passed to a function whose parameter declares no grade (including `Dyn`-typed and
   unannotated parameters): an ungraded parameter may use its argument any number of times;
-- stored in a list, tuple, enum payload or struct field, or matched by a pattern that binds a
-  name (`let (a, b) = (t, 1)`);
+- stored in a list, tuple, enum payload or struct field, or matched by a binding
+  pattern outside the whole-struct case above (`let (a, b) = (t, 1)`);
 - passed to a local lambda, a function-typed parameter without a grade, or a builtin that
   is not on the checker's consume-once list;
 - used in a body that can reach a multi-shot operation (one declared `gr[2] ..`, see

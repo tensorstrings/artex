@@ -232,6 +232,33 @@ if "$ax" check escaped.ax >escaped.log 2>&1; then exit 1; fi
 grep -Fq 'error[AX0013]' escaped.log
 grep -Fq 'exclusive borrow' escaped.log
 
+cat > fields.ax <<'EOF'
+struct Batch { items: List[i64], label: Str }
+fn commit(b: lin Batch) -> i64 {
+    match b { Batch(xs, name) => len(xs) + len(name) }
+}
+fn test_batch() -> i64 {
+    let b = Batch(label: "jan", items: [1, 2])
+    let n = commit(b)
+    if n == 5 { 0 } else { 1 }
+}
+fn main() -> i64 { test_batch() }
+EOF
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only fields.ax
+done
+"$ax" test --native-only fields.ax
+sed 's/let n = commit(b)/commit(b) let n = commit(b)/' fields.ax >twice.ax
+sed 's/len(xs) + len(name)/len(xs) + len(xs) + len(name)/' fields.ax >reused.ax
+for cmd in check verify test build run; do
+  for bad in twice reused; do
+    if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
+    grep -Fq 'error[AX0013]' "$bad.log"
+  done
+  grep -Fq 'single-use `Batch`' twice.log
+  grep -Fq 'linear `b.items` used more than once' reused.log
+done
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'
