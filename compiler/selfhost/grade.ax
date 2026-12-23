@@ -137,7 +137,9 @@ fn usage_name(vars: Dyn, x: Str, sp: i64) -> Uu {
     if !has(vars, x) { U(0, 0) }
     else {
         if has(vars, "@reads") && len(get(vars, "@moves")) == 0 {
-            let u = push(get(vars, "@moves"), pos_at(sp, "shared borrow `${x}` may only be read directly by len, has, ord or streq; it cannot be stored, captured, mutated or returned"))
+            let msg = if has(vars, "@write") { "exclusive borrow `${x}` cannot escape; use push or set as a statement and return a scalar" }
+                      else { "shared borrow `${x}` may only be read directly by len, has, ord or streq; it cannot be stored, captured, mutated or returned" }
+            let u = push(get(vars, "@moves"), pos_at(sp, msg))
             0
         }
         if has(vars, "@moves") && get(vars, x) == 0 && len(get(vars, "@moves")) == 0 {
@@ -352,6 +354,10 @@ fn usage_let(vars: Dyn, x: Str, v: AE, body: AE, ftable: Dyn) -> Uu {
         // transfer as for the unannotated spelling, including stale reads.
         ACall(f, ar, sp) => if has(vars, "@moves") && substr(f, 0, 4) == "@ty:" && len(ar) == 1 {
             usage_let(vars, x, get(ar, 0), body, ftable)
+        } else if has(vars, "@write") && !has(vars, "@capture") && substr(x, 0, 6) == "$stmt$" && (f == "push" || f == "set") && !has(ftable, f) && !has(get(vars, "@reads"), f) && len(ar) > 0 && mut_var(get(ar, 0)) == get(vars, "@write") {
+            // Both builtins return the list itself. Only the parser's
+            // unnameable statement binder guarantees that result is dead.
+            seq(usage_args(vars, ar, ftable, 1, U(0, 0)), usage(vars, body, ftable))
         } else { seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)) },
         ACtor(tg, ar, sp) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
         ALam(p, pty, bd) => seq(usage(vars, v, ftable), usage(set_del(vars, x), body, ftable)),
@@ -427,11 +433,12 @@ fn fn_ms_op(fdef: Dyn, ftable: Dyn) -> Str { if any_graded(get(fdef, 6), 0) { ms
 fn param_vars(names: Dyn, i: i64, g: Dyn, moves: Dyn, body: AE) -> Dyn {
     let p = get(names, i)
     let vars = insert(dict(), p, 1)
-    if len(g) > 2 && get(g, 2) == "ref" {
+    if len(g) > 2 && (get(g, 2) == "ref" || get(g, 2) == "mut") {
         // Disqualify shadowed builtin names, including function-valued locals.
         let bound = dict()
         let u = rs_names(names, 0, bound)
         let v = rs_walk(body, bound, dict(), dict())
+        if get(g, 2) == "mut" { let w = insert(vars, "@write", p)  0 }
         insert(insert(vars, "@moves", moves), "@reads", bound)
     } else if get(g, 1) == 1 { insert(vars, "@moves", moves) } else { vars }
 }
@@ -857,6 +864,196 @@ fn awm(hname: Str, ftable: Dyn) -> Uu {
     }
 }
 
+// Exclusive list borrows (ADR-0168). Track only direct, fresh local lists.
+// Losing the evidence is permanent until a new allocation binds the name.
+// All temporary maps belong to this function's checking region.
+fn mut_var(e: AE) -> Str { match e { AVar(x, sp) => x, _ => "" } }
+fn mut_local(e: AE) -> Str {
+    match e {
+        ACall(f, ar, sp) => if substr(f, 0, 4) == "@ty:" && len(ar) == 1 { mut_var(get(ar, 0)) } else { "" },
+        _ => mut_var(e)
+    }
+}
+fn mut_kind(gs: Dyn, i: i64) -> Str {
+    if i < len(gs) && len(get(gs, i)) > 2 { get(get(gs, i), 2) } else { "" }
+}
+fn mut_fresh(e: AE, bound: Dyn, ft: Dyn) -> Bool {
+    match e {
+        ACall(f, ar, sp) => {
+            if substr(f, 0, 4) == "@ty:" && len(ar) == 1 { mut_fresh(get(ar, 0), bound, ft) }
+            else if has(bound, f) || has(ft, f) { false }
+            else if f == "push" && len(ar) == 2 { mut_fresh(get(ar, 0), bound, ft) }
+            else { f == "list" }
+        },
+        _ => false
+    }
+}
+// A unary observation cannot leak its argument: either the builtin len or
+// a named function whose ref body is checked separately. Never trust a
+// shadowed callee, or a ref prefix hidden in an unsupported declaration.
+fn mut_read(e: AE, bound: Dyn, ft: Dyn) -> Str {
+    match e {
+        ACall(f, ar, sp) => {
+            if len(ar) != 1 || has(bound, f) { "" }
+            else if substr(f, 0, 4) == "@ty:" { mut_read(get(ar, 0), bound, ft) }
+            else if f == "len" && !has(ft, f) { mut_var(get(ar, 0)) }
+            else if substr(f, 0, 1) != "@" && has(ft, f) && mut_kind(get(get(ft, f), 6), 0) == "ref" { mut_var(get(ar, 0)) }
+            else { "" }
+        },
+        _ => ""
+    }
+}
+// A local alias is a short-lived read view when all its uses are direct
+// observations before the owner is touched again. Reject captures, writes
+// and any reference after that point. Shadowing is conservative.
+fn mut_view_dead(view: Str, owner: Str, e: AE, bound: Dyn, ft: Dyn) -> Bool {
+    let calls = dict()
+    let refs = dict()
+    match e {
+        ALet(x, v, b) => {
+            if mut_read(v, bound, ft) == view { mut_view_dead(view, owner, b, bound, ft) }
+            else {
+                let u = rs_walk(v, dict(), calls, refs)
+                if has(refs, view) || has(calls, view) { false }
+                else if has(refs, owner) || has(calls, owner) {
+                    let w = rs_walk(b, dict(), calls, refs)
+                    !has(refs, view) && !has(calls, view)
+                } else { mut_view_dead(view, owner, b, bound, ft) }
+            }
+        },
+        _ => {
+            let u = rs_walk(e, dict(), calls, refs)
+            !has(refs, view) && !has(calls, view)
+        }
+    }
+}
+// Anything outside the straight-line fragment may retain its inputs. Also
+// reject indirect and nested invocations: neither has a checked loan site.
+fn mut_unknown(e: AE, live: Dyn, targets: Dyn) -> Str {
+    let calls = dict()
+    let refs = dict()
+    let u = rs_walk(e, dict(), calls, refs)
+    let ns = keys(refs)
+    var i := 0
+    var err := ""
+    while i < len(ns) && len(err) == 0 {
+        let x = get(ns, i)
+        if has(live, x) { let w = insert(live, x, 0)  0 }
+        if has(targets, x) { err := pos_at(get(refs, x), "exclusive borrow: `${x}` must be called directly, not used as a function value") }
+        i := i + 1
+    }
+    let fs = keys(calls)
+    var j := 0
+    while j < len(fs) && len(err) == 0 {
+        let f = get(fs, j)
+        if has(targets, f) { err := pos_at(get(calls, f), "exclusive borrow: bind the result of `${f}` in a separate let before using it here") }
+        j := j + 1
+    }
+    err
+}
+fn mut_call(f: Str, ar: Dyn, sp: i64, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
+    let targets = get(ft, "@mut:")
+    let gs = get(targets, f)
+    if has(bound, f) || len(gs) != len(ar) { pos_at(sp, "exclusive borrow: `${f}` needs an unshadowed direct call with all arguments") }
+    else {
+        let loans = dict()
+        var err := ""
+        var i := 0
+        while i < len(ar) && len(err) == 0 {
+            let a = get(ar, i)
+            let x = mut_var(a)
+            if mut_kind(gs, i) == "mut" {
+                if len(x) == 0 || !has(live, x) || get(live, x) == 0 {
+                    err := pos_at(ae_span(a), "exclusive borrow in `${f}` requires a fresh local list with no outstanding aliases")
+                } else if has(loans, x) {
+                    err := pos_at(ae_span(a), "exclusive borrow: `${x}` cannot be borrowed twice in one call")
+                } else { let w = insert(loans, x, ae_span(a))  0 }
+            } else { err := mut_unknown(a, live, targets) }
+            i := i + 1
+        }
+        // Check again after all arguments: a later argument may alias the loan.
+        let xs = keys(loans)
+        var j := 0
+        while j < len(xs) && len(err) == 0 {
+            let x = get(xs, j)
+            if get(live, x) == 0 { err := pos_at(get(loans, x), "exclusive borrow: another argument also uses `${x}`") }
+            j := j + 1
+        }
+        err
+    }
+}
+fn mut_step(e: AE, discarded: Bool, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
+    let targets = get(ft, "@mut:")
+    match e {
+        ACall(f, ar, sp) => {
+            if has(targets, f) { mut_call(f, ar, sp, live, bound, ft) }
+            else if substr(f, 0, 4) == "@ty:" && len(ar) == 1 { mut_step(get(ar, 0), discarded, live, bound, ft) }
+            else if discarded && (f == "push" || f == "set") && !has(bound, f) && !has(ft, f) && len(ar) > 0 && has(live, mut_var(get(ar, 0))) {
+                // The return alias dies immediately. A stored argument can
+                // still expose a live list, including the destination itself.
+                var i := 1
+                var err := ""
+                while i < len(ar) && len(err) == 0 {
+                    err := mut_unknown(get(ar, i), live, targets)
+                    i := i + 1
+                }
+                err
+            }
+            else if has(live, mut_read(e, bound, ft)) { "" }
+            else { mut_unknown(e, live, targets) }
+        },
+        _ => mut_unknown(e, live, targets)
+    }
+}
+fn mut_spine(e: AE, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
+    match e {
+        ALet(x, v, b) => {
+            let owner = mut_local(v)
+            let view = len(owner) > 0 && owner != x && has(live, owner) && get(live, owner) == 1 && !has(get(ft, "@mut:"), owner) && mut_view_dead(x, owner, b, bound, ft)
+            let r = if view { "" } else { mut_step(v, substr(x, 0, 6) == "$stmt$", live, bound, ft) }
+            if len(r) > 0 { r }
+            else {
+                if mut_fresh(v, bound, ft) { let u = insert(live, x, 1)  0 }
+                else if has(live, x) { let u = insert(live, x, 0)  0 }
+                mut_spine(b, live, bound, ft)
+            }
+        },
+        _ => mut_step(e, false, live, bound, ft)
+    }
+}
+fn mut_reason(k: Str, ft: Dyn) -> Str {
+    if !has(ft, "@mut:") { "" } else {
+        let fd = get(ft, k)
+        let targets = get(ft, "@mut:")
+        let body = get(fd, 1)
+        if substr(k, 0, 3) == "@h:" { mut_unknown(body, dict(), targets) }
+        else {
+            let gs = get(fd, 6)
+            var i := 0
+            var err := ""
+            while i < len(gs) {
+                if mut_kind(gs, i) == "mut" && substr(get(get(fd, 4), i), 0, 5) != "List[" {
+                    err := "exclusive borrow: `mut` requires a List[T] parameter"
+                }
+                i := i + 1
+            }
+            if len(err) > 0 { err } else {
+                let bound = dict()
+                let u = rs_names(get(fd, 0), 0, bound)
+                let calls = dict()
+                let refs = dict()
+                let v = rs_walk(body, bound, calls, refs)
+                // Most functions in an importing unit never mention a mut
+                // helper. Skip the second walk and its per-statement maps.
+                let ts = keys(targets)
+                var j := 0
+                while j < len(ts) && !has(calls, get(ts, j)) && !has(refs, get(ts, j)) { j := j + 1 }
+                if j == len(ts) { "" } else { mut_spine(body, dict(), bound, ft) }
+            }
+        }
+    }
+}
+
 fn check_grades(names: Dyn, ftable: Dyn, i: i64) -> Bool {
     if i < len(names) {
         let k = get(names, i)
@@ -864,6 +1061,7 @@ fn check_grades(names: Dyn, ftable: Dyn, i: i64) -> Bool {
             // the reserved-name law (jzbq.6): `Region` is the intrinsic memory handler —
             // a user `handler Region for ..` decl refuses (mirrors check_grades_err).
             if substr(k, 0, 10) == "@h:Region:" { false }
+            else if len(mut_reason(k, ftable)) > 0 { false }
             else if len(ms_arity_reason(k, ftable)) > 0 { false }
             else if len(resume_reason(k, ftable)) > 0 { false }
             else { check_grades(names, ftable, i + 1) }
@@ -872,7 +1070,7 @@ fn check_grades(names: Dyn, ftable: Dyn, i: i64) -> Bool {
             if len(mc_reason(k, ftable)) == 0 { check_grades(names, ftable, i + 1) } else { false }
         }
         else if substr(k, 0, 1) == "@" { check_grades(names, ftable, i + 1) }
-        else if grade_ok(get(ftable, k), ftable) && len(cap_region_reason(get(ftable, k), ftable)) == 0 && defect_ok(k, get(ftable, k), ftable) && len(alloc_row_reason(k, ftable)) == 0 { check_grades(names, ftable, i + 1) } else { false }
+        else if grade_ok(get(ftable, k), ftable) && len(mut_reason(k, ftable)) == 0 && len(cap_region_reason(get(ftable, k), ftable)) == 0 && defect_ok(k, get(ftable, k), ftable) && len(alloc_row_reason(k, ftable)) == 0 { check_grades(names, ftable, i + 1) } else { false }
     } else { true }
 }
 
@@ -1742,7 +1940,8 @@ fn check_grades_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
 // the PURE per-clause verdict (arity + realized-resume — walks + rendering only): hoisted
 // so check_grades_err runs it inside a per-iteration region bracket.
 fn gd_err1_hc(k: Str, ftable: Dyn) -> Str {
-    let hr = ms_arity_reason(k, ftable)
+    let mr = mut_reason(k, ftable)
+    let hr = if len(mr) > 0 { mr } else { ms_arity_reason(k, ftable) }
     if len(hr) > 0 { pos_wrap("in handler clause `${hclause_op(k)}`: ", hr) }
     else {
         let rr = resume_reason(k, ftable)
@@ -1752,7 +1951,8 @@ fn gd_err1_hc(k: Str, ftable: Dyn) -> Str {
 // the PURE per-fn verdict (grade params, cap-region, defect — no ftable writes beyond
 // pre-seeded guard flips), same bracket discipline.
 fn gd_err1_fn(k: Str, ftable: Dyn) -> Str {
-    let r = grade_fn_err(get(ftable, k), ftable)
+    let mr = mut_reason(k, ftable)
+    let r = if len(mr) > 0 { mr } else { grade_fn_err(get(ftable, k), ftable) }
     if len(r) > 0 { gd_wrap(k, r, ftable) }
     else {
         let cr = cap_region_reason(get(ftable, k), ftable)

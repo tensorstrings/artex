@@ -138,6 +138,30 @@ echo 'fn f(xs: ref List[i64]) { push(xs, 1) } fn main() { 0 }' >alias.ax
 if "$ax" check alias.ax >alias.log 2>&1; then exit 1; fi
 grep -Fq 'shared borrow' alias.log
 
+cat > borrow.ax <<'EOF'
+fn append(xs: mut List[i64], n: i64) -> i64 { push(xs, n)  len(xs) }
+fn size(xs: ref List[i64]) -> i64 { len(xs) }
+fn test_view() -> i64 {
+    let xs = [1]
+    let view = xs
+    let n = size(view)
+    append(xs, n)
+    if len(xs) == 2 { 0 } else { 1 }
+}
+fn main() -> i64 { test_view() }
+EOF
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run borrow.ax
+done
+sed 's/if len(xs)/if len(view)/' borrow.ax >late.ax
+for cmd in check verify test build; do
+  status=0
+  "$ax" "$cmd" late.ax >late.log 2>&1 || status=$?
+  [[ "$status" == 1 ]]
+  grep -Fq 'error[AX0013]' late.log
+  grep -Fq 'exclusive borrow' late.log
+done
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'

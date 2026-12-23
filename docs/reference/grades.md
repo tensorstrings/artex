@@ -14,13 +14,48 @@ reads by `len`, `ord`, `has` (container argument) and `streq`. It rejects
 returning, copying, capturing or mutating the borrowed binding. Element
 extraction and forwarding a borrow to another function are unsupported.
 The check applies to the binding. It cannot exclude mutation through
-independent aliases supplied by the caller. `mut` and lifetime checking
-for returned views remain future work.
+independent aliases supplied by the caller.
 
 For a parameter with a use ceiling of one (`lin`, `aff`, `gr[1]` or
 `gr[0..1]`), `let y = x` moves the value. Reading `x` afterwards is an
 `AX0013` error, even when `y` is never used. A new binding named `x`
 can be introduced after the move.
+
+## Exclusive list parameters
+
+`mut List[T]` gives a named helper exclusive access to a fresh local list
+for the duration of a direct call. The helper can read its length and use
+`push` and `set` as statements. Both operations return the list, so saving
+or returning their result would let the borrow escape.
+
+```artex
+fn append(xs: mut List[i64], n: i64) -> i64 {
+    push(xs, n)
+    len(xs)
+}
+
+fn main() -> i64 {
+    let xs = [1]
+    let view = xs
+    let n = len(view)
+    append(xs, n)
+    print(len(xs))
+    0
+}
+```
+
+The last read of `view` precedes `append`, so the program prints `2`.
+Changing the final read to `len(view)` gives `AX0013` at the call. The
+checker also rejects passing the same list in two argument positions.
+Compute other arguments that read the list before the call.
+
+This first check covers straight-line local bindings, discarded writes
+and direct calls. A local view may be read by `len` or a unary `ref`
+helper. Captures, storage and unknown calls can prevent a later exclusive
+borrow. Nested calls, forwarding `mut` parameters, field loans and returned
+views are unsupported. Exclusivity concerns the list itself; it does not
+establish ownership of objects stored in its elements or enable automatic
+destruction.
 
 ## Usage grades on parameters
 
