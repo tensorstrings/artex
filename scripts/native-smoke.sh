@@ -162,6 +162,28 @@ for cmd in check verify test build; do
   grep -Fq 'exclusive borrow' late.log
 done
 
+cat > growth.ax <<'EOF'
+fn grow(xs: mut List[i64]) -> i64 where result == 1 {
+    let before = len(xs)
+    push(xs, 7)
+    len(xs) - before
+}
+fn main() -> i64 {
+    let xs = [1]
+    let delta = grow(xs)
+    if delta == 1 && len(xs) == 2 { 0 } else { 1 }
+}
+EOF
+"$ax" verify --strict --no-z3 --receipt growth.json growth.ax >growth.log
+grep -Fq 'grow: `result == 1` — PROVED [native, checked]' growth.log
+grep -Fq '"certificate": "checked"' growth.json
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only growth.ax
+done
+sed 's/result == 1/result == 0/' growth.ax >stale.ax
+if "$ax" verify --strict --no-z3 stale.ax >stale.log 2>&1; then exit 1; fi
+grep -Fq 'grow: `result == 0` — UNDECIDED' stale.log
+
 # A non-tail handler around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'

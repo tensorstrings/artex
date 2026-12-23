@@ -2056,6 +2056,99 @@ fn rq_keep(rq: Dyn, i: i64, have: Dyn, acc: Dyn) -> Dyn {
 }
 // the verify-tier entry: runs the walk in CONTRACT mode ("@vmode", reset on the way out so a
 // table shared with the check tier never carries it).
+// A borrowed list's entry length is an immutable integer. Only specialize
+// a complete straight-line trace: no calls through aliases, no conditional
+// effects, no shadowed builtins. Never change the executable function record.
+fn bl_target(e: AE, x: Str) -> Bool { match e { AVar(y, sp) => x == y, _ => false } }
+fn bl_size(x: Str, n: i64) -> AE {
+    let start = AVar("$entry$${x}", 0 - 1)
+    if n == 0 { start } else { AAdd(start, ANum(n, 0 - 1)) }
+}
+fn bl_scalar(e: AE, x: Str) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AVar(y, sp) => y != x,
+        ACall(f, a, sp) => f == "len" && len(a) == 1 && bl_target(get(a, 0), x),
+        AAdd(a, b) => bl_scalar(a, x) && bl_scalar(b, x),
+        ASub(a, b) => bl_scalar(a, x) && bl_scalar(b, x),
+        _ => false
+    }
+}
+fn bl_at(e: AE, x: Str, n: i64) -> AE { subst_ae(ln_rw(e), "$len$${x}", bl_size(x, n)) }
+// [] means fall back to the ordinary mutable-length walk. Otherwise
+// [rewritten body, total pushes]; a discarded set preserves the length.
+fn bl_trace(e: AE, x: Str, write: Bool, n: i64) -> Dyn {
+    match e {
+        ALet(y, v, b) => {
+            if y == x || y == "len" || y == "push" || y == "set" { list() }
+            else {
+                let delta = match v {
+                    ACall(f, a, sp) => if write && substr(y, 0, 6) == "$stmt$" && len(a) >= 2 && bl_target(get(a, 0), x) && bl_scalar(get(a, 1), x) {
+                        if f == "push" && len(a) == 2 { 1 }
+                        else if f == "set" && len(a) == 3 && bl_scalar(get(a, 2), x) { 0 }
+                        else { 0 - 1 }
+                    } else { 0 - 1 },
+                    _ => 0 - 1
+                }
+                if delta < 0 && !bl_scalar(v, x) { list() }
+                else {
+                    let rest = bl_trace(b, x, write, if delta > 0 { n + 1 } else { n })
+                    if len(rest) > 0 {
+                        let rhs = if delta >= 0 { v } else { bl_at(v, x, n) }
+                        set(rest, 0, ALet(y, rhs, get(rest, 0)))
+                    }
+                    rest
+                }
+            }
+        },
+        _ => if bl_scalar(e, x) { push(push(list(), bl_at(e, x, n)), n) } else { list() }
+    }
+}
+fn bl_plan(fd: Dyn, ft: Dyn, post: AE) -> Dyn {
+    let names = get(fd, 0)
+    let gs = get(fd, 6)
+    var x := ""
+    var write := false
+    let seen = dict()
+    var valid := true
+    var i := 0
+    while i < len(names) {
+        let p = get(names, i)
+        if p == "len" || p == "push" || p == "set" || p == "result" || has(seen, p) { valid := false }
+        let u = insert(seen, p, 1)
+        if i < len(gs) && len(get(gs, i)) > 2 {
+            let kind = get(get(gs, i), 2)
+            if kind == "mut" || kind == "ref" {
+                if len(x) > 0 || substr(get(get(fd, 4), i), 0, 5) != "List[" { valid := false }
+                x := p
+                write := kind == "mut"
+            }
+        }
+        i := i + 1
+    }
+    var j := 0
+    while j < len(get(fd, 2)) {
+        if !ae_pred_okv(ln_rw(get(get(fd, 2), j))) { valid := false }
+        j := j + 1
+    }
+    if !valid || len(x) == 0 || has(ft, "len") || has(ft, "push") || has(ft, "set") || !ae_pred_okv(ln_rw(post)) { list() }
+    else {
+        let trace = bl_trace(get(fd, 1), x, write, 0)
+        if len(trace) == 0 { trace } else { push(trace, x) }
+    }
+}
+fn bl_path(path: Dyn, x: Str, n: i64) -> Dyn {
+    let out = list()
+    var i := 0
+    while i < len(path) {
+        let u = push(out, subst_ae(get(path, i), "$len$${x}", bl_size(x, 0)))
+        i := i + 1
+    }
+    let u = push(out, AGe(bl_size(x, 0), ANum(0, 0 - 1)))
+    // Keep the exit length for the length-model guard. Only its lower
+    // bound survives the mutable-length filter in every proof backend.
+    push(out, AGe(AVar("$len$${x}", 0 - 1), bl_size(x, n)))
+}
 pub fn vcgen_fn_vcs(fd: Dyn, ft: Dyn) -> Dyn { vcgen_fn_vcs_k(fd, ft, "") }
 // `k` = the fn's key: a lemma's body is walked in ghost context (ADR-0161).
 pub fn vcgen_fn_vcs_k(fd: Dyn, ft: Dyn, k: Str) -> Dyn {
@@ -2070,8 +2163,14 @@ pub fn vcgen_fn_vcs_k(fd: Dyn, ft: Dyn, k: Str) -> Dyn {
         let obs = list()
         let lvs = list()
         let wk = insert(ft, "@vwk", "${k}|")
-        let u2 = sw_go(get(fd, 1), env, sw_path0mk(fd, ft, k), "", obs, lvs, ft, list())
-        let r = fx_vcs(sw_leaf_vcs(lvs, 0, get(rref, 0), list(), !has(ft, "len"), ft, k), ft)
+        let path = sw_path0mk(fd, ft, k)
+        let plan = if has(ft, "@borrow:") { bl_plan(fd, ft, get(rref, 0)) } else { list() }
+        let exact = len(plan) > 0
+        let body = if exact { get(plan, 0) } else { get(fd, 1) }
+        let entry = if exact { bl_path(path, get(plan, 2), get(plan, 1)) } else { path }
+        let post = if exact { bl_at(get(rref, 0), get(plan, 2), get(plan, 1)) } else { get(rref, 0) }
+        let u2 = sw_go(body, env, entry, "", obs, lvs, ft, list())
+        let r = fx_vcs(sw_leaf_vcs(lvs, 0, post, list(), !has(ft, "len"), ft, k), ft)
         let m1 = insert(ft, "@vmode", 0)
         r
     }

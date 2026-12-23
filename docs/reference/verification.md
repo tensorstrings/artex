@@ -1259,6 +1259,32 @@ length 3` (the run-time check is the backstop the prover does not yet replace).
   above), or join more than 8 live branches of one value;
 - accept a proof step inside a loop body.
 
+### Lengths of borrowed lists
+
+In a result refinement, `len(xs)` refers to the length **at return**.
+Save the entry length in a local to express a change:
+
+```artex
+fn grow(xs: mut List[i64]) -> i64 where result == 1 {
+    let before = len(xs)
+    push(xs, 7)
+    len(xs) - before
+}
+```
+
+`ax verify --strict --no-z3` proves this refinement with a checked native
+certificate. The verifier models each `push` as adding one and each `set`
+as preserving length. A `ref List[T]` helper that only reads the list
+can also retain an upper bound from its parameter refinement.
+
+This rule covers a single borrowed list in a straight-line helper with
+direct length reads, integer literals, variables, addition, subtraction
+and discarded writes. An unknown call could mutate a shared list through
+another parameter. For such calls, branches and other unsupported bodies,
+the verifier falls back to its ordinary mutable-length rules. The exact
+length calculation is local to the helper; callers still have to prove
+any preconditions. The receipt lists the builtin length model as an assumption.
+
 ## The receipt: what a run established
 
 A green run is only as good as what it rests on. The last line of every report that judged
