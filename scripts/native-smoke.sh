@@ -232,6 +232,33 @@ if "$ax" check escaped.ax >escaped.log 2>&1; then exit 1; fi
 grep -Fq 'error[AX0013]' escaped.log
 grep -Fq 'exclusive borrow' escaped.log
 
+cat > looploan.ax <<'EOF'
+fn append(xs: mut List[i64], n: i64) -> i64 { push(xs, n) len(xs) }
+fn count(k: i64) -> i64 {
+    let xs = [0]
+    var j := 0
+    while j < k { append(xs, j) j := j + 1 }
+    for i in 0..k {
+        for n in 0..i { append(xs, n) }
+    }
+    append(xs, k)
+    len(xs)
+}
+fn test_looploan() -> i64 {
+    if count(0) == 2 && count(1) == 3 && count(5) == 17 { 0 } else { 1 }
+}
+fn main() -> i64 { test_looploan() }
+EOF
+for mode in manual collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only looploan.ax
+done
+sed 's/append(xs, j) j/append(xs, j) let escaped = list(xs) j/' looploan.ax >loopescape.ax
+for cmd in check verify test build run; do
+  if "$ax" "$cmd" loopescape.ax >loopescape.log 2>&1; then exit 1; fi
+  grep -Fq 'error[AX0013]' loopescape.log
+  grep -Fq 'across loop iterations' loopescape.log
+done
+
 cat > fields.ax <<'EOF'
 struct Batch { items: List[i64], label: Str }
 fn commit(b: lin Batch) -> i64 {

@@ -118,6 +118,31 @@ allows another `append(xs, 3)` afterward. If either arm stores or returns
 an alias of `xs`, the later loan fails. A new local named `xs` inside
 one arm cannot restore ownership of the outer list.
 
+### Repeated loans in loops
+
+An outer list can be borrowed on successive iterations of a `while` or
+integer range loop. Each call ends its loan before the next one starts:
+
+```artex
+fn fill(k: i64) -> i64 {
+    let xs = [0]
+    for i in 0..k { append(xs, i) }
+    append(xs, k)
+    len(xs)
+}
+```
+
+The checker requires a fresh owner at entry and the same unique owner
+after every path through the body, including nested loops. Storing `xs`
+in another list after `append` fails with `AX0013`: the next iteration
+could borrow an aliased list. This rule also applies when a loop might
+run zero times. The verifier drops exact length information across the
+loop because the number of mutations can vary.
+
+Keep the list binding unchanged and compute bounds that read the list
+before entering the loop. Loans of outer lists in collection iteration
+and loops with `break` or `continue` are unsupported.
+
 A local view may be read by `len` or a unary `ref`
 helper. Captures, storage and unknown calls can prevent a later exclusive
 borrow. Nested calls, forwarding `mut` parameters, field loans and returned

@@ -1227,10 +1227,17 @@ fn mut_call(f: Str, ar: Dyn, sp: i64, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
             let x = mut_var(a)
             if mut_kind(gs, i) == "mut" {
                 if len(x) == 0 || !has(live, x) || get(live, x) == 0 {
-                    err := pos_at(ae_span(a), "exclusive borrow in `${f}` requires a fresh local list with no outstanding aliases")
+                    let site = if substr(f, 0, 6) == "$loop$" { "at loop entry" } else { "in `${f}`" }
+                    err := pos_at(ae_span(a), "exclusive borrow ${site} requires a fresh local list with no outstanding aliases")
                 } else if has(loans, x) {
                     err := pos_at(ae_span(a), "exclusive borrow: `${x}` cannot be borrowed twice in one call")
-                } else { let w = insert(loans, x, ae_span(a))  0 }
+                } else {
+                    let w = insert(loans, x, ae_span(a))
+                    // Branch copies share this set: a loan on either path
+                    // needs the same owner on entry to the next iteration.
+                    if has(live, "@needs") { let note = insert(get(live, "@needs"), x, ae_span(a))  0 }
+                    0
+                }
             } else { err := mut_unknown(a, live, targets) }
             i := i + 1
         }
@@ -1264,7 +1271,7 @@ fn mut_step(e: AE, discarded: Bool, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
                     var i := 0
                     while i < len(xs) {
                         let x = get(xs, i)
-                        if x != "@alloc" && (get(left, x) != get(live, x) || get(right, x) != get(live, x)) {
+                        if substr(x, 0, 1) != "@" && (get(left, x) != get(live, x) || get(right, x) != get(live, x)) {
                             let w = insert(live, x, 0)
                             0
                         }
@@ -1275,7 +1282,18 @@ fn mut_step(e: AE, discarded: Bool, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
             }
         },
         ACall(f, ar, sp) => {
-            if has(targets, f) { mut_call(f, ar, sp, live, bound, ft) }
+            if has(live, "@back") && get(live, "@back") == f {
+                // The generated tail call forwards the capture suffix by
+                // name. State arguments must not carry an alias into it.
+                var i := 0
+                var err := ""
+                while i < get(live, "@start") && len(err) == 0 {
+                    err := mut_unknown(get(ar, i), live, targets)
+                    i := i + 1
+                }
+                err
+            }
+            else if has(targets, f) { mut_call(f, ar, sp, live, bound, ft) }
             else if substr(f, 0, 4) == "@ty:" && len(ar) == 1 { mut_step(get(ar, 0), discarded, live, bound, ft) }
             else if discarded && (f == "push" || f == "set") && !has(bound, f) && !has(ft, f) && len(ar) > 0 && has(live, mut_var(get(ar, 0))) {
                 // The return alias dies immediately. A stored argument can
@@ -1316,12 +1334,66 @@ fn mut_spine(e: AE, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
         _ => mut_step(e, false, live, bound, ft)
     }
 }
+// Infer a call signature for each generated loop that needs a loan.
+// The loop guard and zero-iteration exit participate in the ordinary if
+// join. Every borrowed capture must retain its allocation ID at that join.
+fn mut_loop(k: Str, ft: Dyn, start: i64) -> Str {
+    let fd = get(ft, k)
+    let ps = get(fd, 0)
+    let calls = dict()
+    let refs = dict()
+    let bound = owner_bound(fd, calls, refs)
+    let targets = get(ft, "@mut:")
+    let names = keys(calls)
+    var j := 0
+    while j < len(names) && !has(targets, get(names, j)) { j := j + 1 }
+    if j == len(names) { "" } else {
+        let needs = dict()
+        let live = insert(insert(insert(dict(), "@alloc", len(ps)), "@back", k), "@needs", needs)
+        let prefix = insert(live, "@start", start)
+        var i := start
+        while i < len(ps) {
+            let u = insert(live, get(ps, i), i + 1)
+            i := i + 1
+        }
+        var err := mut_spine(get(fd, 1), live, bound, ft)
+        let gs = list()
+        i := 0
+        while i < len(ps) && len(err) == 0 {
+            let x = get(ps, i)
+            if i >= start && has(needs, x) {
+                if get(live, x) != i + 1 {
+                    err := pos_at(get(needs, x), "exclusive borrow: `${x}` must remain uniquely owned across loop iterations")
+                }
+                let g = push(gs, push(push(push(list(), 0), 0 - 1), "mut"))
+                0
+            } else { let g = push(gs, list())  0 }
+            i := i + 1
+        }
+        if len(err) == 0 { let add = insert(targets, k, gs)  0 }
+        err
+    }
+}
+fn mut_loops(ft: Dyn) -> Str {
+    var err := ""
+    if has(ft, "@mut:") && has(ft, "@loopfree:") {
+        let loops = get(ft, "@loopfree:")
+        var i := 0
+        while i < len(loops) && len(err) == 0 {
+            let item = get(loops, i)
+            err := mut_loop(get(item, 0), ft, get(item, 1))
+            i := i + 1
+        }
+    }
+    err
+}
 fn mut_reason(k: Str, ft: Dyn) -> Str {
     if !has(ft, "@mut:") { "" } else {
         let fd = get(ft, k)
         let targets = get(ft, "@mut:")
         let body = get(fd, 1)
-        if substr(k, 0, 3) == "@h:" { mut_unknown(body, dict(), targets) }
+        if substr(k, 0, 6) == "$loop$" && has(targets, k) { "" }
+        else if substr(k, 0, 3) == "@h:" { mut_unknown(body, dict(), targets) }
         else {
             let gs = get(fd, 6)
             var i := 0
@@ -1378,7 +1450,7 @@ pub fn gd_ok(src: Str) -> i64 {
     let ftable = dict()
     parse_defs(toks, 0, len(toks), ftable)
     let owners = owner_index(ftable)
-    if check_grades(keys(ftable), ftable, 0) { 1 } else { 0 }
+    if len(mut_loops(ftable)) == 0 && check_grades(keys(ftable), ftable, 0) { 1 } else { 0 }
 }
 
 // ─── diagnostics (artex-0tb.14.3): gd_err mirrors gd_ok but returns a MESSAGE ("" = ok, else
@@ -2275,5 +2347,6 @@ pub fn gd_err_toks(toks: Dyn) -> Str {
     // rung B (artex-jzbq.11.3): pre-seed the seen-guard keys so the bracketed verdicts
     // above flip them alloc-free (fixnum overwrites of existing ambient keys).
     let sg = gd_seed_guards(ftable)
-    check_grades_err(keys(ftable), ftable, 0)
+    let loops = mut_loops(ftable)
+    if len(loops) > 0 { loops } else { check_grades_err(keys(ftable), ftable, 0) }
 }
