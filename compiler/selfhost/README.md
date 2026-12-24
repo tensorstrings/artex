@@ -37,7 +37,7 @@ Rooted at `artex.ax`'s `use` list (axc resolves the graph itself):
 
 Plus their transitive `use`s — among them `listops.ax` (list/str helpers), `unified.ax`
 (the product grade Q, ADR-0059), `fmt.ax` (`ax fmt`, the zero-config formatter, ADR-0114),
-`lsp.ax` (`ax lsp`, the stdio LSP server, ADR-0123), `jit.ax`, `eps.ax`, `json.ax`, and the
+`lsp.ax` (`ax lsp`, the stdio LSP server, ADR-0123), `project.ax` (`ax new` and project commands, ADR-0181), `jit.ax`, `eps.ax`, `json.ax`, and the
 **native proof stack** (`air.ax`/`air_fri.ax`/`air_stark.ax`/`stark.ax`/`cstark.ax`/
 `fri.ax`/`fri_prover.ax`/`field.ax`/`merkle.ax`/`ntt.ax`/`poseidon.ax`/`transcript.ax`/
 `mtrace.ax`/`laws.ax` — the circuit→AIR arithmetization gone native, ADR-0099 step 4).

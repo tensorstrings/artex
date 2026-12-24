@@ -40,7 +40,7 @@ current source with clang alone, and must end with `fixpoint byte-for-byte`. Abo
 | `scripts/ax check f.ax` | type, effect, grade and proof-rule checks; prints `ok` or the first error |
 | `scripts/ax check --json f.ax` | one JSON object per diagnostic |
 | `scripts/ax check --native f.ax` | also lists every construct that sends the program to the interpreter |
-| `scripts/ax run f.ax` | check, compile natively (or fall back with a `note:`), run; exit status = `main`'s result. Does not pass program arguments: `scripts/ax build f.ax` then `./f a b` |
+| `scripts/ax run f.ax` | check, compile natively (or fall back with a `note:`), run; exit status = `main`'s result. `scripts/ax run f.ax a b` passes `a` and `b` to the program |
 | `scripts/ax build f.ax` | compile only; leaves `f`, `f.ll`, `f.rt.ll` beside the source |
 | `scripts/ax test f_tests.ax` | run every `fn test_*() -> i64`; `PASS`/`FAIL` lines and a count |
 | `scripts/ax verify f.ax` | proofs; see the `artex-proofs` skill |
@@ -68,7 +68,7 @@ bash -c 'ulimit -v 6000000; timeout 300 env AX_STD_DIR=lib/std compiler/target/n
 ```
 
 `interp-run` does **not** type-check: run `scripts/ax check` first. `interp-run f.ax a b` passes
-program arguments (`argv(1)` is `a`, as in a built binary; `ax run` passes none).
+program arguments (`argv(1)` is `a`, as in a built binary).
 
 Every build prints `warning: overriding the module target triple ... [-Woverride-module]` and
 `1 warning generated.` on stderr: harmless, ignore it. Both tiers are meant to print

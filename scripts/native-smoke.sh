@@ -639,4 +639,5 @@ grep -q 'out of bounds' fallback.log
 # Exercise the dynamic tier and library lookup with a real multi-module project.
 cp -R "$root/apps/ledger" ledger
 "$ax" test ledger/tests/app_tests.ax
-echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC and ledger tests passed"
+"$root/scripts/project-smoke.sh" "$ax"
+echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC, ledger tests and projects passed"

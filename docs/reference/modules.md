@@ -12,6 +12,30 @@ upward imports.
 A project may ship its own `std/` directory; it shadows the shipped standard library of the
 same name.
 
+## The project file `artex.pkg`
+
+```
+unit
+name = hello
+entry = main.ax
+```
+
+| Line | Meaning |
+|---|---|
+| `name = ...` | the project's name, used in messages. Optional. |
+| `entry = ...` | the main file, relative to this one. Default `main.ax`. |
+| `unit` | accepted and ignored; a file holding just this word is a complete project file |
+| blank, or starting with `#` | ignored |
+
+`entry` must stay inside the project, end in `.ax`, and use only letters, digits, `_`, `-`, `.`
+and `/`. The [project commands](tooling.md#starting-a-project) reject unknown and repeated keys.
+Imports depend only on the file being present and not empty, so an error in it does not affect
+commands that name a source file.
+
+An explicit file given as a relative path is searched for `artex.pkg` only through the
+directories named in that path. From `tests/`, `ax test` finds the project; `ax test f_tests.ax`
+treats `tests/` as the root.
+
 ## `use`
 
 | Form | Effect |
@@ -190,8 +214,7 @@ Output: `42`.
 
 - Directory-nested namespace declarations (only the file path mapping exists).
 - Glob imports (`use foo::*` was not exercised).
-- Package manifests beyond the root marker: `artex.pkg` is only the marker today; the files
-  in this repository contain the single word `unit`.
+- Dependencies on other projects: `artex.pkg` has no way to declare them.
 - Re-exporting (`pub use` was not exercised and is not documented).
 
-*Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence).*
+*Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects).*

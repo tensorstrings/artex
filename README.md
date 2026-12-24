@@ -64,7 +64,8 @@ To use `ax` outside the checkout, build a self-contained directory and add its
 ```bash
 scripts/package-native.sh "$HOME/artex-tools"
 export PATH="$HOME/artex-tools/bin:$PATH"
-ax run docs/tour/01_hello.ax
+ax new hello && cd hello
+ax run && ax test && ax verify
 ```
 
 Choose a new directory with no spaces or shell metacharacters. The package

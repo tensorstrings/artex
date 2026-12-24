@@ -29,13 +29,43 @@ programs. Build in a writable project directory with Bash and clang available.
 The package can be read-only. The host check distinguishes Apple Silicon macOS
 and x86-64 Linux; it does not check OS versions or libc compatibility.
 
+## Starting a project
+
+```bash
+ax new hello
+cd hello
+ax run                 # prints "hello, world" and 4
+ax run -- Ada          # program arguments follow `--`
+ax test
+ax verify
+```
+
+`ax new <name>` creates `artex.pkg`, `main.ax`, the module `greet.ax` with a contract that
+verifies, `tests/greet_tests.ax`, and a `.gitignore` for build products. A name starts with a
+letter and uses only letters, digits, `_` and `-` (at most 64). The command refuses a directory
+that has anything in it.
+
+`check`, `run`, `build`, `test` and `verify` act on the enclosing project when you give no file.
+They use the nearest `artex.pkg` in the current directory or above it ([the
+manifest](modules.md#the-project-file-artexpkg)), so they work from any subdirectory. The program
+runs in the directory you called it from.
+
+- `check`, `run`, `build` and `verify` use the project's entry file and everything it imports. A
+  module that only a test imports is not included; name that file to check or verify it.
+- `test` runs every `*_tests.ax` file under the project root, skipping hidden directories and
+  nested projects. It runs them all even when one fails. Exit status 1 if any fails or none exist.
+- Options such as `--strict` or `--native-only` go before `--`. An unknown option is an error.
+- With no `artex.pkg` above, a missing file is a usage error. So is an empty argument
+  (`ax check "$unset"`).
+
 ## Verbs
 
 | Verb | What it does |
 |---|---|
+| `ax new <name>` | create a project (see [starting a project](#starting-a-project)). |
 | `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
-| `ax run [--native-only] f.ax` | check, compile to a native executable next to the source, run it. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
+| `ax run [--native-only] f.ax [args]` | check, compile to a native executable next to the source, run it with the arguments. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
 | `ax build [--native-only] f.ax` | same compile, no run. Leaves `f` and `f.ll` beside the source. Checkout builds also emit `f.rt.ll`; installed builds link the packaged runtime object. |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
@@ -363,10 +393,10 @@ describe):
 
 ## Not yet available
 
-- A package manager or manifest beyond the `artex.pkg` root marker.
+- A package manager: `artex.pkg` declares no dependencies.
 - Debugger, profiler, or coverage verbs.
 - A flag to force the interpreter tier for `ax run` (`--native-only` forces the other way).
 - Per-function fallback: when one region needs the interpreter, the whole program runs there
   (ADR-0166 records why).
 
-*Design notes: ADR-0098, ADR-0099 (the native toolchain), ADR-0114 (formatter), ADR-0119 (collector tiers), ADR-0123 (language server).*
+*Design notes: ADR-0098, ADR-0099 (the native toolchain), ADR-0114 (formatter), ADR-0119 (collector tiers), ADR-0123 (language server), ADR-0181 (projects).*

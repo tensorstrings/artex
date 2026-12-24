@@ -147,7 +147,7 @@ Do not run the toolchain on source you do not trust without a sandbox. In more d
   is missing, so a machine without them passes the suite with those gates skipped.
 - **The benchmarks** (`bench/`) need rustc, python3, node and bun for the comparison programs. They
   are not part of any build or test path.
-- There is no package manager; `artex.pkg` is only a root marker.
+- There is no package manager; `artex.pkg` marks the root and names the entry file.
 
 ## 6. Concurrency and memory exhaustion
 
