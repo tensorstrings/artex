@@ -124,7 +124,7 @@ Each was run on the version named above.
 |---|---|---|---|
 | F1 | An empty row accepts files, environment, shell, foreign calls and network | `a01`, `a02`, `a13` | A row is not a permission |
 | F2 | `handler H for IO` passes `ax check` and intercepts nothing, on either tier | `a03` | ADR-0011 and `program-io.md:15` are wrong today; a handler cannot be the mediator |
-| F3 | If an operation has a builtin's name, native uses the handler and the interpreter uses the builtin. An unrelated handler that forces the interpreter turns a mocked write into a real one | `a04` | The interpreter must be refused, not tolerated |
+| F3 | If an operation has a builtin's name, native uses the handler and the interpreter uses the builtin. An unrelated handler that forces the interpreter turns a mocked write into a real one | `a04` | The interpreter must be refused, not tolerated. (Fixed since for operations, artex-o9u.7; the refusal stands) |
 | F4 | `ax test` runs a program that `ax check` rejects, on the interpreter, and exits 0 | `a05` | A check is not a gate for `ax test` |
 | F5 | One action in the source happened twice, because a non-tail resume runs the body again | `a06` | Counting in the source is not a limit |
 | F6 | A program with no forbidden builtin makes native code load from a chosen address | `a09` | A static allowlist cannot be the boundary |

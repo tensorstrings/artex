@@ -326,6 +326,8 @@ Which handler shapes compile natively (ADR-0166):
 - **A handler whose clauses all end in `resume(..)`** (tail position) compiles each operation
   to a direct call of the clause. A perform used as a `match` scrutinee, or inside a loop with
   `continue`, is fine.
+- **A handler whose clauses never resume** behaves like `try`: the body runs once and stops at
+  its first perform, whose clause gives the value of the block. It may print.
 - **A handler with a clause that resumes in non-tail position, or more than once,** replays:
   for every resume the body runs again from its start, re-using the values already decided
   (on both tiers). It compiles natively only when re-running the body is unobservable: no I/O,

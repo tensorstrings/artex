@@ -17,6 +17,15 @@ use emit::{match_is_legacy}
 use llvm::{diag_render, rt_death_json}
 use listops::{file_readable, has_elem}
 
+// the value of a FATAL error (artex-dkr): poison the exit and answer the $abort signal no `try` owns
+// (id -1; real ids are stack depths). Every evaluation position hands a signal straight out, and
+// eval_args stops at one, so nothing after a death runs. A death arm must never answer an
+// ordinary placeholder value: the program would go on, side effects included.
+fn rt_dead(ft: Dyn) -> AV {
+    let dd = insert(ft, "@rtdeath", 1)
+    AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
+}
+fn is_dead(ft: Dyn) -> Bool { if has(ft, "@rtdeath") { get(ft, "@rtdeath") != 0 } else { false } }
 // the AVar miss (ADR-0139 V1 death floor + the V2 0-CAPTURE RUNG): a name missing from
 // the env used to hit the raw map get — a segfault (artex-cfbs; p1/p3/p9's interp
 // SIGSEGVs). The hit path pays one has(). A unit fn read as a VALUE now builds a
@@ -88,7 +97,7 @@ pub fn eval(e: AE, env: Dyn, ftable: Dyn) -> AV {
         // `with c = H { body }` — install H AND bind c as a Capability value referencing H.
         AWithCap(c, h, body) => eval_withcap(c, h, body, env, ftable),
         // `c.op(args)` — perform op DIRECTED at the specific capability c (not the nearest handler).
-        APerform(capx, op, args) => perform_directed(eval(capx, env, ftable), op, eval_args(args, env, ftable, 0, list()), env, ftable, ae_span(capx)),
+        APerform(capx, op, args) => { let cv = eval(capx, env, ftable)  if is_signal(cv) { cv } else { perform_directed(cv, op, eval_args(args, env, ftable, 0, list()), env, ftable, ae_span(capx)) } },
     }
 }
 
@@ -192,7 +201,8 @@ fn eval_seq_let(x: Str, v: AE, body: AE, env: Dyn, ftable: Dyn) -> AV {
     if is_signal(vt) { ev_unwind(x, body, env, ftable, vt) } else { eval(body, insert(dict_copy(env), x, vt), ftable) }
 }
 fn ev_unwind(x: Str, body: AE, env: Dyn, ft: Dyn, signal: AV) -> AV {
-    if substr(x, 0, 8) == "$unwind$" { let released = eval(unwind_release(body), env, ft)  0 }
+    // a dead program releases nothing, as natively (the process is gone)
+    if substr(x, 0, 8) == "$unwind$" && !is_dead(ft) { let released = eval(unwind_release(body), env, ft)  0 }
     signal
 }
 fn eval_ctor(tag: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
@@ -641,8 +651,8 @@ pub fn is_index_builtin(f: Str) -> Bool { f == "index_at" || f == "slice_of" || 
 // through one name at the operator level, the ax_arith_* precedent; none of these collide with an
 // i64 form). Each native def is hand IR in rt.ll (llvm.ax::ll_math_defs): tag-dispatch the arg
 // (a fixnum widens via sitofp, a boxed Flt cell unboxes), call the libm double symbol, box the
-// result — so `sqrt(25)` and `sqrt(25.0)` are both `5.0`. These names are RESERVED like every
-// builtin (a unit fn/effect op of the same name is shadowed on this tier — builtin-first dispatch).
+// result — so `sqrt(25)` and `sqrt(25.0)` are both `5.0`. A unit fn of such a
+// name is refused (AX0031); an effect op of such a name wins over the builtin (bi_class_of).
 pub fn is_math_builtin(f: Str) -> Bool {
     f == "sqrt" || f == "cbrt" || f == "exp" || f == "log" || f == "log2" || f == "log10"
     || f == "pow" || f == "sin" || f == "cos" || f == "tan" || f == "asin" || f == "acos"
@@ -750,22 +760,18 @@ fn bufwit_n(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 1)), _ => 0 
 // offset past count*4 dies named + poisons the exit, exactly the eval_arrf_at posture.
 fn bufwit_oob_av(off: i64, n: i64, ftable: Dyn, sp: i64) -> AV {
     print(rt_die_msg(ftable, sp, "byte offset ${off} out of bounds for the witnessed handle's ${n} f32 elements (the transparent floor, ADR-0147)"))
-    let dd = insert(ftable, "@rtdeath", 1)
-    mkf(itof(0))
+    rt_dead(ftable)
 }
 // the GUARDED dim-carried read (ADR-0136 L3) — the interpreter twin of the native arrf_at
 // intrinsic: 0 <= i < n against the carried element count, else the loud death (the same
-// message the native @ax_arrf_oob prints) + the "@rtdeath" exit poison (ADR-0134 M1 /
-// ADR-0135 V1: the loud-death family keeps evaluating on a safe 0.0 float, the PROCESS
-// exits nonzero). In bounds it is exactly the load_f32 passthrough (through the floor: a
+// message the native @ax_arrf_oob prints) and the program is dead (rt_dead). In bounds it is exactly the load_f32 passthrough (through the floor: a
 // boxed $buf index unboxes here too — ADR-0147).
 fn eval_arrf_at(argv: Dyn, ftable: Dyn, sp: i64) -> AV {
     let i = as_i(get(argv, 1))
     let n = as_i(get(argv, 2))
     if i < 0 || n <= i {
         print(rt_die_msg(ftable, sp, "index ${i} out of bounds for the dim-carried length ${n} (runtime bounds guard, ADR-0136 L3)"))
-        let dd = insert(ftable, "@rtdeath", 1)
-        mkf(itof(0))
+        rt_dead(ftable)
     } else { mkf(load_f32(bufwit_p(get(argv, 0)), i * 4)) }
 }
 // ─── THE MACHINE-WORD LAW (ADR-0152, artex-bxnr.10; forge twin: the cell_val arm below) ──────────
@@ -891,8 +897,7 @@ fn eval_mem(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
         else if tg == 6 { mkf(w) }
         else {
             print(rt_die_msg(ftable, sp, "cell_val: the word is not an adoptable value cell (model tag ${int_to_str(tg)}; only Str = 1 and boxed-f64 = 6 adopt — ADR-0152, artex-bxnr.10)"))
-            let dd = insert(ftable, "@rtdeath", 1)
-            AVInt(0)
+            rt_dead(ftable)
         }
     }
     // region_enter/region_exit (ADR-0153 jzbq.3): the semantic-no-op twin (see is_mem_builtin's
@@ -1757,7 +1762,7 @@ fn js_expr(e: AE, ft: Dyn, bound: Dyn, calls: Dyn) -> Bool {
         AIf(c, t, e2) => if js_expr(c, ft, bound, calls) { js2(t, e2, ft, bound, calls) } else { false },
         // the typed-let `@ty:<T>` wrapper (W1a) is runtime-transparent — classify AS its initializer
         // (without this arm an annotation inside a hot fn/loop body silently de-JITs it).
-        ACall(f2, args, sp) => if substr(f2, 0, 4) == "@ty:" || substr(f2, 0, 6) == "@cast:" { js_expr(get(args, 0), ft, bound, calls) } else if js_pure_builtin(f2) { js_args(args, ft, bound, calls, 0) } else if js_call_ok(f2, ft) { let u = insert(calls, f2, 1)  js_args(args, ft, bound, calls, 0) } else { false },
+        ACall(f2, args, sp) => if substr(f2, 0, 4) == "@ty:" || substr(f2, 0, 6) == "@cast:" { js_expr(get(args, 0), ft, bound, calls) } else if js_pure_builtin(f2) && !has(ft, concat("@op:", f2)) { js_args(args, ft, bound, calls, 0) } else if js_call_ok(f2, ft) { let u = insert(calls, f2, 1)  js_args(args, ft, bound, calls, 0) } else { false },
         ACtor(t, a, sp) => false,
         AMatch(s, arms) => false,
         AStr(s, sp) => true,
@@ -2163,7 +2168,8 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     // "$kont", so resume is the identity substitution (resume(e) = e — the performed op's value).
     else if f == "resume" {
         let v = eval(get(args, 0), env, ftable)
-        if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(as_i(get(k, 0)), as_i(get(k, 1)), v, env, ftable) } else { v }
+        if is_signal(v) { v }   // never recorded on the trail: the body must not run again on a death
+        else if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(as_i(get(k, 0)), as_i(get(k, 1)), v, env, ftable) } else { v }
     }
     else {
         let argv = eval_args(args, env, ftable, 0, list())
@@ -2195,20 +2201,18 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
             // a closure carrier coerced by fold-clause arithmetic lands here — `let f = r.bp
             // f(d)` on the coerced int used to fall through to the unknown-fn wording and
             // then SIGSEGV downstream). Named + abort-unwound (the L6 placeholder
-            // discipline); the V1 unknown-fn keep-evaluating posture below is untouched.
+            // discipline).
             print("error: interpreter: `${f}` holds a non-closure value — cannot call it (a coerced carrier? see artex-cjtb)")
             let dd = insert(ftable, "@rtdeath", 1)
             AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
         } else {
             // an unknown name would deref a missing ftable row — a SEGFAULT (the artex-cfbs class;
-            // `tag()` reaching the interpreter from jit.ax was the third hit). Name it and yield 0:
-            // the caller's checks fail loudly with the message on record instead of the process dying.
+            // `tag()` reaching the interpreter from jit.ax was the third hit). Name it and die.
             // POSITIONED (artex-6bih): the call site's span rides rt_die_msg, so the death names
             // WHERE, not only what. call_sgemm is the one native-only intrinsic this tier refuses
             // by law (ADR-0136 L8 — see is_mem_builtin): say so, instead of implying a typo.
             print(rt_die_msg(ftable, sp, if f == "call_sgemm" { "interpreter: `call_sgemm` is native-only (the ADR-0136 L8 sgemm extern bridge has no interpreter arm) — this call needs the native tier" } else { "interpreter: unknown fn `${f}` (not a builtin, io op, effect op, or unit fn)" }))
-            let dd = insert(ftable, "@rtdeath", 1)   // ADR-0135 V1: the degrade ladder is exit-honest — outside the floor the PROCESS dies at 1, never a garbage clean exit
-            AVInt(0)
+            rt_dead(ftable)
         }
         }
     }
@@ -2235,16 +2239,20 @@ fn bi_hot(f: Str) -> i64 {
 }
 fn bi_class_of(f: Str, ftable: Dyn) -> i64 {
     let k = concat("@bic:", f)
-    if has(ftable, k) { get(ftable, k) } else { let c = bi_class(f)  let u = insert(ftable, k, c)  c }
+    // a DECLARED effect operation binds before a builtin of its name (artex-o9u.7), as natively: a
+    // handler that stands in for `write_file` must never let the real one run.
+    if has(ftable, k) { get(ftable, k) } else { let c = if has(ftable, concat("@op:", f)) { 0 } else { bi_class(f) }  let u = insert(ftable, k, c)  c }
 }
 // tce_selfcall's reading: a builtin/arrf_at/mem/io name is never a plain user self-call; a death
 // builtin (4) and a non-builtin (0) fall through to the op/ftable checks (the former chain).
 fn bi_not_user(c: i64) -> Bool { c != 0 && c != 4 }
 
-// the first unwinding SIGNAL ($abort or multi-shot $mcap) among the evaluated arguments (or
-// a non-signal placeholder) — so a perform in an argument position propagates outward.
+// the unwinding SIGNAL ($abort or multi-shot $mcap) that ended the evaluated arguments (or a
+// non-signal placeholder) — so a perform in an argument position propagates outward. eval_args
+// stops AT the signal, so only the last value can be one.
 fn arg_abort(argv: Dyn, i: i64) -> AV {
-    if i < len(argv) { if is_signal(get(argv, i)) { get(argv, i) } else { arg_abort(argv, i + 1) } } else { AVInt(0) }
+    let n = len(argv)
+    if i < n && is_signal(get(argv, n - 1)) { get(argv, n - 1) } else { AVInt(0) }
 }
 
 // apply a value bound to a local name: a closure runs its body in its captured env extended
@@ -2624,7 +2632,7 @@ fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64)
             // bug, not a semantics to preserve). The frame's env keys are the liveness
             // witness: inside the region (and every seeded callee/clause) they are carried;
             // after close they are gone. The ADR-0128 loud-death family: name the
-            // capability's handler and the rule, answer 0 — never a plausible value.
+            // capability's handler and the rule, and die — never a plausible value.
             if has(env, framekey(cap_frame(cap))) && frame_closed(get(env, framekey(cap_frame(cap)))) {
                 let e = print(rt_die_msg(ftable, sp, "directed perform `.${op}(..)` on a capability of handler `${h}` after its region closed — capabilities are region-scoped (artex-sal9; the ADR-0133 E2 escape lineage dies loud); a value that must legally carry an effect world is the capability-object rung (planned)"))
                 let dd = insert(ftable, "@rtdeath", 1)
@@ -2632,8 +2640,7 @@ fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64)
             }
             else if !has(env, framekey(cap_frame(cap))) {
                 let e = print("error: interpreter: directed perform `.${op}(..)` on a capability of handler `${h}` whose region frame is not carried here — either the region CLOSED (capabilities are region-scoped; `with c = ${h} { .. }` invalidates at close) or a closure crossed INTO the region without its effect context (artex-j8g4 — fill-gaps seeding arrives at V2; call the circuit by NAME meanwhile; first-class capability objects are a planned rung)")
-                let dd = insert(ftable, "@rtdeath", 1)   // ADR-0134 M1 (artex-1x3e): the death is process-visible
-                AVInt(0)
+                rt_dead(ftable)
             }
             // the per-op fast path gates on the SHARED eligibility predicate (ADR-0133 E1:
             // ast.ax::op_direct_eligible — the same read the native compile-away gates on,
@@ -2648,8 +2655,7 @@ fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64)
             // caller's checks fail with the message on record instead of a plausible value.
             let what = if len(h) == 0 { "a non-capability receiver" } else { "handler `${h}` (no clause for `${op}`)" }
             print("error: interpreter: directed perform `.${op}(..)` on ${what} — the receiver must be a capability bound by `with c = H { .. }`")
-            let dd = insert(ftable, "@rtdeath", 1)   // ADR-0134 M1 (artex-1x3e): the death is process-visible
-            AVInt(0)
+            rt_dead(ftable)
         }
     }
 }
@@ -2711,9 +2717,13 @@ fn eval_try(body: AE, eff: Str, binder: Str, hbody: AE, env: Dyn, ftable: Dyn) -
     } else { r }
 }
 
+// left to right, stopping AT the first unwinding signal: what follows it never runs (artex-dkr).
 fn eval_args(args: Dyn, env: Dyn, ftable: Dyn, i: i64, out: Dyn) -> Dyn {
-    if i < len(args) { eval_args(args, env, ftable, i + 1, push(out, eval(get(args, i), env, ftable))) }
-    else { out }
+    if i < len(args) {
+        let v = eval(get(args, i), env, ftable)
+        let o = push(out, v)
+        if is_signal(v) { o } else { eval_args(args, env, ftable, i + 1, o) }
+    } else { out }
 }
 
 fn bind_params(names: Dyn, argv: Dyn, i: i64, env: Dyn) -> Dyn {
@@ -2758,10 +2768,9 @@ pub fn run_program(src: Str) -> i64 { as_i(run_program_av(src)) }
 pub fn run_program_str(src: Str) -> Str { str_of(run_program_av(src)) }
 
 // `axc interp-run`'s exit-honest twin (ADR-0134 M1, artex-1x3e): a runtime perform-death
-// prints `error:` and answers 0 MID-program (the loud-death family keeps evaluating — that
-// semantics is unchanged), but the PROCESS used to report success. perform_directed records
-// the reserved "@rtdeath" ftable key at each death arm; after main() returns, that record
-// turns the exit hard-1. run_program (the VALUE projection tests read) is untouched.
+// prints `error:` and unwinds main() with the $abort signal (rt_dead), but the PROCESS used to
+// report success. Each death arm records the reserved "@rtdeath" ftable key; after main()
+// returns, that record turns the exit hard-1. run_program (the VALUE projection tests read) is untouched.
 pub fn run_program_exit(src: Str) -> i64 {
     let toks = read(lex(src))
     let n = len(toks)
@@ -2814,8 +2823,7 @@ pub fn run_program_jit(src: Str) -> i64 { as_i(run_unit_av_tier(src, "main", tru
 // A test PASSES only on a clean 0. A body that DIED — every runtime death arm (named, partial op,
 // boundary cast, unknown fn, unhandled effect, ...) records "@rtdeath" and/or unwinds a $abort/$mcap
 // signal to the top — is a FAIL even when its placeholder value reads 0. The verdict used to be
-// `as_i(value) == 0` alone, so every keep-evaluating death (unknown fn answers 0, an unwound abort
-// projects to 0) printed PASS: the false-pass hole. "@rtdeath" is re-armed to 0 per test so one
+// `as_i(value) == 0` alone, so every death (an unwound abort projects to 0) printed PASS: the false-pass hole. "@rtdeath" is re-armed to 0 per test so one
 // test's death never taints the next (the ftable side channel is otherwise sticky).
 fn tst_each(ks: Dyn, ft: Dyn, i: i64, pass: i64, fail: i64) -> Dyn {
     if i < len(ks) {

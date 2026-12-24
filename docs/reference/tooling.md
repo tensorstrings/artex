@@ -401,7 +401,7 @@ error[AX0005]: type error in `double`: ...
 | AX0028 | operation multiplicity and result type disagree |
 | AX0029 | multi-shot operation with more than three arguments |
 | AX0030 | integer literal beyond the 63-bit range |
-| AX0031 | function name collides with a runtime symbol (for example `render`) |
+| AX0031 | function name collides with a runtime symbol (for example `render`), or an effect operation has the name of a builtin that no handler can stand in for (for example `push`, `sys_exit`) |
 | AX0032 | a value born in a `region` escapes it |
 | AX0033 | the allocation-row rule (`performs !Alloc`) |
 | AX0034 | a proof-authoring rule: a `pure fn` that is not pure, an impure call in a predicate or `assert`, a lemma used as a value, a recursive lemma without `decreases`, a `spec fn` called from run-time code, an `unfold` the rules refuse ([verification](verification.md)) |

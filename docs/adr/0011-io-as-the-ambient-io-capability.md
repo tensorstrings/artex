@@ -51,6 +51,11 @@ the handler stack is searched, so such a handler never ran. It is now a check er
 unless the unit declares its own `effect IO`, which is an ordinary effect. This is the owner's
 tentative ruling until the seam is built; the rest of the decision stands.
 
+An operation the unit declares binds before a builtin of the same name, on both tiers (artex-o9u.7),
+as this ADR's last section says. The interpreter used to run the builtin, so a mocked `write_file`
+wrote the file. Where that rule cannot hold the declaration is refused (`AX0031`): names the
+language's own syntax calls (`push`, `len`, `get`, ..) and raw runtime calls (`sys_exit`, ..).
+
 ## Consequences / open
 
 - `print`/`read_file`/`write_file` are reserved operation names at the dynamic tier; a

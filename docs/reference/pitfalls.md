@@ -341,18 +341,20 @@ error: `<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a futu
   |            ^
 ```
 
-## 8. A name that matches a builtin is shadowed on the interpreter tier
+## 8. An operation named like a builtin hides the builtin
 
-The effect operation `log` collides with the math builtin `log`. When the program needs the
-interpreter (here, because the clause resumes in non-tail position and the body prints, see
-[effects](effects.md)), the call goes to the builtin and answers `-inf` (`work` returns `Dyn`
-here; declared `-> i64`, the float would stop the program at the `Dyn`-to-typed check on its
-result):
+Once a program declares the effect operation `log`, every call `log(..)` in it performs the
+operation, on both tiers, and the math builtin `log` is out of reach. A mock such as
+`effect Files { write_file(..) }` therefore never runs the real builtin. (Before 2026-12-24 the
+interpreter called the builtin, so this program printed `-inf` and a mocked write was real.)
+A few names cannot be operations and are refused (`AX0031`): `list`, `push`, `len`, `get`,
+`concat`, `to_str`, `index_at`, `slice_of`, `slice_from`, `fval` and `assert`, which the language's
+own syntax calls, and the raw runtime calls such as `sys_exit`, `mem_alloc` and `fadd`:
 
 ```artex
 // A program that runs on the interpreter tier (here: `Printer` resumes in non-tail position and
-// the body prints, so the body cannot be replayed natively), where an operation named like a
-// builtin (`log` is the math function) is shadowed.
+// the body prints, so the body cannot be replayed natively), with an operation named like a
+// builtin (`log` is the math function). The operation wins, as it does natively.
 effect Log {
     log(msg: Str) -> i64
 }
@@ -384,8 +386,9 @@ Output:
 
 ```
 note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with Printer` block in `main` — handler `Printer` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `work`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_8.ax:18:5)
-r=-inf
--inf
+log: start
+r=5
+5
 ```
 
 (Until ADR-0166 a `try` was enough to send a program to the interpreter; it no longer is, and
