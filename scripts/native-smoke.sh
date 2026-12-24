@@ -99,6 +99,40 @@ AX_GC=1 "$ax" build --native-only roots.ax
 AX_GC_STATS=1 AX_GC_THRESHOLD=65536 ./roots alive 2>gc.log
 grep -q '^GCSTATS n=2 ' gc.log
 
+# Conservative roots can look like a List header followed by arbitrary
+# bytes. The word "@row:chk" triggered a false buffer hit on Darwin.
+cat > gcwords.ax <<'EOF'
+fn main() -> i64 {
+    let h = sys_dlopen(untag(0))
+    let snap = dlsym(h, "ax_gc_snapb")
+    let find = dlsym(h, "ax_gc_snapfind")
+    let mark = dlsym(h, "ax_gc_mark_val")
+    let fake = mem_alloc(32)
+    store64(fake, 0, untag(2))
+    store64(fake, 8, untag(1))
+    store64(fake, 16, untag(1))
+    store8(fake, 24, 64)
+    store8(fake, 25, 114)
+    store8(fake, 26, 111)
+    store8(fake, 27, 119)
+    store8(fake, 28, 58)
+    store8(fake, 29, 99)
+    store8(fake, 30, 104)
+    store8(fake, 31, 107)
+    if is_null(snap) || is_null(find) || is_null(mark) { 2 } else {
+        call3(snap, 0, 0, 0)
+        let base = call3(find, fake, 0, 0)
+        let last = call3(find, untag(tag(fake) + 31), 0, 0)
+        let end = call3(find, untag(tag(fake) + 32), 0, 0)
+        let bogus = call3(find, load64(fake, 24), 0, 0)
+        if base < 0 || last != base || end >= 0 { 3 }
+        else if bogus >= 0 { 4 }
+        else { call3(mark, fake, 0, 0) 0 }
+    }
+}
+EOF
+AX_MEMORY=collected "$ax" run --native-only gcwords.ax
+
 # Inspect the actual arena stack, including the restore after a nested region.
 # Grow the parent's list through realloc in the child, then promote it.
 cat > arena.ax <<'EOF'
