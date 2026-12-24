@@ -178,13 +178,17 @@ fn main() -> i64 {
 ```
 
 `bump(p.left)` must follow the last read of `view`. The rule covers
-direct fields of local constructors. It does not infer separate ownership
-from a struct parameter or from two fields initialized with the same list.
+fields of local constructors, including nested paths such as `p.left.rows`
+when each intermediate struct was constructed inline. It does not infer
+separate ownership from a struct parameter, an existing child record or
+two fields initialized with the same list.
 
-An element binding such as `let row = rows[0]` or `let row = get(rows, 0)`
-can be a short-lived view of a fresh local list. Use a nonnegative literal
-index and finish reading `row` before borrowing `rows` for mutation.
-The index still needs to be in bounds at runtime.
+An element binding such as `let row = rows[i]` or `let row = get(p.left.rows, i + 1)`
+can be a short-lived view of a fresh list. Indices may use integer literals,
+local variables, parameters and `+`, `-` or `*`. Compute calls in a separate
+binding first. Finish reading `row` before borrowing its list for mutation.
+The index still needs to be in bounds at runtime. Two runtime indices are
+never assumed to select distinct elements.
 
 A local view may be read by `len` or a unary `ref` helper. Captures,
 storage and unknown calls can prevent a later exclusive borrow. Nested

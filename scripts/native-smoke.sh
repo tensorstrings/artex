@@ -379,6 +379,34 @@ for bad in overlap live_element; do
   done
 done
 
+cat > nested.ax <<'EOF'
+struct Table { rows: List[List[i64]] }
+struct Book { left: Table, right: Table }
+fn add(rows: mut List[List[i64]]) -> i64 { push(rows, [9]) len(rows) }
+fn probe(i: i64) -> i64 {
+    let p = Book(right: Table([[2]]), left: Table(rows: [[1], [3, 4]]))
+    let row = p.left.rows[i + 1]
+    let m = add(p.right.rows)
+    let n = len(row)
+    let k = add(p.left.rows)
+    m * 100 + n * 10 + k
+}
+fn test_nested() -> i64 { if probe(0) == 223 && probe(0 - 1) == 213 { 0 } else { 1 } }
+fn main() -> i64 { test_nested() }
+EOF
+for mode in manual manual-debug collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only nested.ax
+done
+sed 's/let m = add(p.right.rows)/let m = add(p.left.rows)/' nested.ax >nested_alias.ax
+sed 's/rows\[i + 1\]/rows[add(p.left.rows)]/' nested.ax >nested_index.ax
+for bad in nested_alias nested_index; do
+  if "$ax" check "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
+  grep -Fq 'exclusive borrow' "$bad.log"
+done
+sed 's/{ test_nested() }/{ probe(3) }/' nested.ax >nested_oob.ax
+if "$ax" run --native-only nested_oob.ax >nested_oob.log 2>&1; then exit 1; fi
+grep -Ei 'out of bounds|out of range' nested_oob.log >/dev/null
+
 cat > growth.ax <<'EOF'
 fn grow(xs: mut List[i64]) -> i64 where result == 1 {
     let before = len(xs)
