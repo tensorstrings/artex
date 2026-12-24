@@ -115,29 +115,31 @@ reads, or run a leak check on abrupt termination.
 
 ### Automatic scratch buffer cleanup
 
-Start a named function with `let aff p = mem_alloc(16)` to give the
-function responsibility for releasing one scratch buffer. The compiler
-inserts the release, including when the buffer goes unused.
+Start a named function with one or more `let aff` allocations. The compiler
+releases them in reverse order, including buffers that go unused.
 
 ```ax
 fn scratch(n: i64) -> i64 {
     let aff p = mem_alloc(16)
+    let aff flag = mem_alloc(1)
     store64(p, 8, n)
-    if n > 0 { load64(p, 8) } else { 0 }
+    store8(flag, 0, 1)
+    if n > 0 { load64(p, 8) } else { load8(flag, 0) }
 }
 ```
 
-This has the same behavior as `let p = mem_alloc(16)` followed immediately
-by `defer mem_free(p)`. Choose one form. A plain `let` alone keeps its
-existing allocation behavior. This first `let aff` form only accepts
-`mem_alloc` at function entry; it works in all supported memory modes.
+Each `let aff` has the same behavior as a plain allocation followed
+immediately by `defer mem_free` on that binding. You can mix the two forms.
+Give each buffer a distinct name and finish all acquisitions before the
+first store or other computation. A plain `let` alone keeps its existing
+allocation behavior. This works in all supported memory modes.
 
-On normal return the compiler saves the result, frees `p` once, then
-returns the saved value. `ax verify` counts the generated free in its
+On normal return the compiler saves the result, frees `flag` then `p`,
+and returns the saved value. `ax verify` counts each generated free in its
 manual memory checks. This is a token check without a proof certificate.
 
 Use a positive literal byte count and aligned, in-bounds literal byte
-offsets. Choose one width (`store8`/`load8` or `store64`/`load64`) and
+offsets. Choose one width per buffer (`store8`/`load8` or `store64`/`load64`) and
 initialize each offset before reading it. A store must be a standalone
 statement because its return value aliases the buffer. The scope accepts
 simple arithmetic, comparisons, local bindings and `if` expressions.
@@ -146,7 +148,7 @@ Three effect patterns also support cleanup:
 
 * **Direct abort.** A zero-resume operation with zero or one argument can
   end the function or an `if` arm in tail position. The compiler evaluates
-  the payload before freeing the buffer, then performs the operation.
+  the payload before releasing the buffers in reverse order, then performs the operation.
   Each alternative exit has its own release site in `ax verify`.
 * **Local one-shot handler.** Inside `with H { ... }` or `with c = H { ... }`,
   a `lin` operation can resume the computation while the buffer is still
@@ -156,10 +158,10 @@ Three effect patterns also support cleanup:
   and result can take a loaded value. The compiler checks each reachable
   helper body for scalar expressions and zero-resume operations. On success
   the caller can keep using its buffer. If an abort propagates through the
-  call, the caller releases the buffer before passing the abort on.
+  call, the caller releases its buffers in reverse order before passing the abort on.
   `ax verify` counts the normal release; the exceptional cleanup generated
   by the execution tier has no separate proof. Keep these calls outside
-  local handlers and in functions without direct aborts or other defers.
+  local handlers and in functions without direct aborts.
 
 ```ax
 effect Fail { ghost fail(code: i64) }

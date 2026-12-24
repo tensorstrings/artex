@@ -306,6 +306,42 @@ for mode in manual manual-debug collected; do
   AX_MEMORY="$mode" "$ax" run --native-only affine.ax
 done
 AX_MEMORY=manual-debug "$ax" test affine.ax
+cat > drops.ax <<'EOF'
+effect Fail { ghost fail(code: i64) }
+fn check_value(n: i64) -> i64 performs fail {
+    if n > 0 { fail(n) } else { 2 }
+}
+fn checked(n: i64) -> i64 performs fail {
+    let aff a = mem_alloc(8)
+    let b = mem_alloc(16)
+    defer mem_free(b)
+    let aff c = mem_alloc(1)
+    store64(a, 0, n)
+    store64(b, 8, load64(a, 0) + 1)
+    store8(c, 0, 10)
+    let k = check_value(load64(b, 8))
+    k + load8(c, 0) + load64(a, 0)
+}
+fn direct(n: i64) -> i64 performs fail {
+    let aff a = mem_alloc(8)
+    let aff b = mem_alloc(16)
+    store64(a, 0, n)
+    store64(b, 8, load64(a, 0) + 1)
+    if n > 0 { fail(load64(b, 8)) } else { load64(a, 0) }
+}
+fn caught(n: i64) -> i64 { try { checked(n) } handle Fail(e) => e + 100 }
+fn recover(n: i64) -> i64 { try { direct(n) } handle Fail(e) => e + 100 }
+fn test_drops() -> i64 {
+    if caught(4) == 105 && caught(0 - 1) == 11 && recover(3) == 104 && recover(0) == 0 { 0 } else { 1 }
+}
+fn main() -> i64 { test_drops() }
+EOF
+"$ax" verify drops.ax >drops.log
+grep -Fq '7/7 proved-manual obligation(s) discharged' drops.log
+for mode in manual manual-debug collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only drops.ax
+done
+AX_MEMORY=manual-debug "$ax" test drops.ax
 echo 'fn main() -> i64 { let aff p = mem_alloc(8) mem_free(p) 0 }' >affine_double.ax
 sed 's/fail(load64(p, 0))/fail(p)/' exits.ax >abort_alias.ax
 sed 's/lin ask/gr[2] ask/;s/resume(x + 1)/resume(x) + resume(x)/' exits.ax >replay.ax

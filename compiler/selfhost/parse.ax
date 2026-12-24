@@ -2574,21 +2574,24 @@ fn df_ptr(e: AE, p: Str) -> Bool { match e { AVar(x, sp) => x == p, _ => false }
 fn df_builtin(f: Str) -> Bool {
     f == "mem_alloc" || f == "mem_free" || f == "load64" || f == "store64" || f == "load8" || f == "store8"
 }
-// ctx = [owner, byte count, initialized offsets, definitions, bound names,
+// ctx = [first owner, sizes by owner, initialized offsets, definitions, bound names,
 // local handler, capability name (empty for ambient)]. Use one access width
 // per buffer so partial writes cannot masquerade as initialized words.
 fn df_access(f: Str, args: Dyn, ctx: Dyn, store: Bool) -> Bool {
     let width = if f == "load64" || f == "store64" { 8 } else { 1 }
     let seen = get(ctx, 2)
+    let sizes = get(ctx, 1)
+    let p = if len(args) >= 2 { match get(args, 0) { AVar(x, sp) => x, _ => "" } } else { "" }
     let off = if len(args) >= 2 { df_lit(get(args, 1)) } else { 0 - 1 }
-    if off < 0 || off > get(ctx, 1) - width || off % width != 0 || !df_ptr(get(args, 0), get(ctx, 0)) { false }
-    else if has(seen, "@width") && get(seen, "@width") != width { false }
+    let key = "${p}:${int_to_str(off)}"
+    if !has(sizes, p) || off < 0 || off > get(sizes, p) - width || off % width != 0 { false }
+    else if has(seen, p) && get(seen, p) != width { false }
     else if store {
         if len(args) != 3 || !df_expr(get(args, 2), ctx) { false } else {
-            let u = insert(insert(seen, "@width", width), int_to_str(off), 1)
+            let u = insert(insert(seen, p, width), key, 1)
             true
         }
-    } else { len(args) == 2 && has(seen, int_to_str(off)) }
+    } else { len(args) == 2 && has(seen, key) }
 }
 fn df_scope(ctx: Dyn, seen: Dyn, handler: Str, cap: Str) -> Dyn {
     let base = push(push(push(list(), get(ctx, 0)), get(ctx, 1)), seen)
@@ -2639,7 +2642,7 @@ fn df_binding(x: Str, v: AE, ctx: Dyn) -> Bool {
         } else { df_expr(v, ctx) },
         _ => df_expr(v, ctx)
     }
-    ok && x != get(ctx, 0) && x != get(ctx, 6) && !df_builtin(x)
+    ok && !has(get(ctx, 1), x) && x != get(ctx, 6) && !df_builtin(x)
 }
 // A helper sees scalar values, never the caller's allocation. Inspect the
 // body even with a declared effect row. A pending memo entry rejects a
@@ -2659,7 +2662,7 @@ fn df_helper(f: Str, args: Dyn, ctx: Dyn) -> Bool {
                 let bound = dict()
                 let u = rs_names(get(fd, 0), 0, bound)
                 let walk = rs_walk(get(fd, 1), bound, dict(), dict())
-                let base = push(push(push(list(), "$scalar"), 0), dict())
+                let base = push(push(push(list(), "$scalar"), dict()), dict())
                 let inner = push(push(push(push(base, ft), bound), "$helper"), "")
                 var j := 0
                 while j < len(args) && get(get(fd, 4), j) == "i64" { j := j + 1 }
@@ -2690,11 +2693,11 @@ fn df_call(f: Str, args: Dyn, ctx: Dyn) -> Bool {
 fn df_expr(e: AE, ctx: Dyn) -> Bool {
     match e {
         ANum(n, sp) => true,
-        AVar(x, sp) => x != get(ctx, 0) && x != get(ctx, 6),
+        AVar(x, sp) => !has(get(ctx, 1), x) && x != get(ctx, 6),
         ALet(x, v, b) => df_binding(x, v, ctx) && df_expr(b, ctx),
         AIf(c, t, el) => df_expr(c, ctx) && df_expr(t, df_branch(ctx)) && df_expr(el, df_branch(ctx)),
         AWith(h, b) => h != "Region" && len(get(ctx, 5)) == 0 && df_expr(b, df_scope(ctx, get(ctx, 2), h, "")),
-        AWithCap(c, h, b) => h != "Region" && len(get(ctx, 5)) == 0 && c != get(ctx, 0) && !df_builtin(c)
+        AWithCap(c, h, b) => h != "Region" && len(get(ctx, 5)) == 0 && !has(get(ctx, 1), c) && !df_builtin(c)
             && df_expr(b, df_scope(ctx, get(ctx, 2), h, c)),
         APerform(receiver, f, args) => len(get(ctx, 6)) > 0 && df_ptr(receiver, get(ctx, 6)) && df_resume(f, args, ctx),
         ACall(f, args, sp) => df_call(f, args, ctx),
@@ -2711,7 +2714,8 @@ fn df_expr(e: AE, ctx: Dyn) -> Bool {
     }
 }
 fn df_error(ctx: Dyn, sp: i64) -> AE {
-    gp_perr(sp, "deferred buffer `${get(ctx, 0)}` requires initialized, in-bounds loads or standalone stores at aligned literal offsets; no aliases, unchecked calls or replay")
+    let label = if len(keys(get(ctx, 1))) == 1 { "deferred buffer `${get(ctx, 0)}`" } else { "deferred buffer scope" }
+    gp_perr(sp, "${label} requires initialized, in-bounds loads or standalone stores at aligned literal offsets; no aliases, unchecked calls or replay")
 }
 fn df_return(e: AE, ctx: Dyn, release: AE, sp: i64) -> AE {
     if df_expr(e, ctx) {
@@ -2742,35 +2746,47 @@ fn df_exit(e: AE, ctx: Dyn, release: AE, sp: i64) -> AE {
     }
 }
 fn df_lower(e: AE, names: Dyn, ft: Dyn) -> AE {
+    let bound = dict()
+    let u = rs_names(names, 0, bound)
+    let calls = dict()
+    let w = rs_walk(e, bound, calls, dict())
+    let fs = keys(calls)
+    var j := 0
+    var shadow := false
+    while j < len(fs) {
+        let f = get(fs, j)
+        if df_builtin(f) && (has(ft, f) || has(bound, f) || has(ft, "@op:${f}")) { shadow := true }
+        if has(ft, "@mz:${f}") { let direct = insert(bound, "@direct", 1)  0 }
+        j := j + 1
+    }
+    let first = match e { ALet(p, init, rest) => p, _ => "" }
+    let base = push(push(push(list(), first), dict()), dict())
+    let ctx = push(push(push(push(base, ft), bound), ""), "")
+    df_acquire(e, ctx, shadow, ANum(0, 0 - 1))
+}
+// Keep acquisitions in source order. Prepend each release to the one
+// expression shared by normal exits and the two tiers' unwind edges.
+// Only literal allocation calls are allowed before the full stack is live.
+fn df_acquire(e: AE, ctx: Dyn, shadow: Bool, previous: AE) -> AE {
     match e {
         ALet(p, init, rest) => match rest {
             ALet(x, mark, b) => match mark {
                 ACall(tag, a, sp) => {
                     let size = match init { ACall(f, ar, s) => if f == "mem_alloc" && len(ar) == 1 { df_lit(get(ar, 0)) } else { 0 }, _ => 0 }
                     let good = len(a) == 1 && match get(a, 0) { ACall(f, ar, s) => f == "mem_free" && len(ar) == 1 && df_ptr(get(ar, 0), p), _ => false }
-                    let bound = dict()
-                    let u = rs_names(names, 0, bound)
-                    let calls = dict()
-                    let w = rs_walk(e, bound, calls, dict())
-                    let fs = keys(calls)
-                    var j := 0
-                    var shadow := false
-                    var abort := false
-                    while j < len(fs) {
-                        let f = get(fs, j)
-                        if df_builtin(f) && (has(ft, f) || has(bound, f) || has(ft, "@op:${f}")) { shadow := true }
-                        if has(ft, "@mz:${f}") { abort := true }
-                        j := j + 1
-                    }
-                    if !good || size <= 0 || shadow || substr(p, 0, 1) == "$" || df_builtin(p) {
+                    let sizes = get(ctx, 1)
+                    if has(sizes, p) { gp_perr(sp, "deferred buffer `${p}` already owns a buffer; use a distinct binding") }
+                    else if !good || size <= 0 || shadow || substr(p, 0, 1) == "$" || df_builtin(p) {
                         if substr(x, 0, 11) == "$defer$aff$" {
                             gp_perr(sp, "`let aff` requires `let aff p = mem_alloc(positive_literal)` with unshadowed mem_alloc and mem_free")
                         } else { gp_perr(sp, "defer requires `let p = mem_alloc(positive_literal)` followed by `defer mem_free(p)` with unshadowed builtins") }
                     } else {
-                        let base = push(push(push(list(), p), size), dict())
-                        let ctx = push(push(push(push(base, ft), bound), ""), "")
-                        if abort { let u = insert(bound, "@direct", 1)  0 }
-                        let tail = if abort { df_exit(b, ctx, get(a, 0), sp) } else { df_return(b, ctx, get(a, 0), sp) }
+                        let release = if p == get(ctx, 0) { get(a, 0) }
+                            else { ALet("$drop$${int_to_str(sp)}", get(a, 0), previous) }
+                        let own = insert(sizes, p, size)
+                        let tail = if df_candidate(b) { df_acquire(b, ctx, shadow, release) }
+                            else if has(get(ctx, 4), "@direct") { df_exit(b, ctx, release, sp) }
+                            else { df_return(b, ctx, release, sp) }
                         ALet(p, init, tail)
                     }
                 },
