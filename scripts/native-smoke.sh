@@ -156,9 +156,67 @@ fn main() -> i64 {
 }
 EOF
 AX_GC=0 AX_MEMORY=manual "$ax" build arena.ax
+if grep -q '@md_' arena.ll arena.manual.ll; then exit 1; fi
 AX_GC=1 AX_GC_STATS=1 AX_GC_THRESHOLD=1 ./arena 2>arena.log
 if grep -q '^GCSTATS' arena.log; then exit 1; fi
 AX_GC=1 AX_MEMORY=collected "$ax" run arena.ax
+AX_MEMORY=manual-debug "$ax" run arena.ax
+
+# Test the compiled binary itself. A front-end rejection or a segmentation
+# fault must never count as a successful allocator diagnostic.
+debug_error() {
+  echo "fn main() -> i64 { $2 }" >problem.ax
+  AX_MEMORY=manual-debug "$ax" build problem.ax >/dev/null
+  local rc=0
+  ./problem >problem.log 2>&1 || rc=$?
+  if [[ $rc != 1 ]] || ! grep -Fq "manual-debug: $1" problem.log; then
+    cat problem.log >&2
+    echo "expected manual-debug: $1 (exit $rc): $2" >&2
+    exit 1
+  fi
+}
+debug_error 'double free' 'let p = mem_alloc(8) let alias = p mem_free(p) mem_free(alias) 0'
+debug_error 'use after free' 'let p = mem_alloc(8) mem_free(p) load8(p, 0)'
+debug_error 'leak:' 'let p = mem_alloc(8) store64(p, 0, 42) 0'
+debug_error 'foreign pointer' 'mem_free(untag(42)) 0'
+debug_error 'foreign pointer' 'let p = mem_realloc(untag(42), 8) 0'
+debug_error 'foreign pointer' 'let p = mem_alloc(8) mem_free(untag(tag(p) + 1)) 0'
+debug_error 'foreign pointer' 'let x = load_f32(untag(42), 0) 0'
+debug_error 'stale pointer after realloc' 'let p = mem_alloc(8) let q = mem_realloc(p, 16) store8(p, 0, 1) 0'
+debug_error 'use after region exit' 'region_enter() let p = mem_alloc(8) region_exit() region_enter() load64(p, 0)'
+debug_error 'out-of-bounds' 'let p = mem_alloc(8) store8(p, 0 - 1, 1) 0'
+debug_error 'out-of-bounds' 'let p = mem_alloc(16) store64(p, 1, 1) 0'
+debug_error 'out-of-bounds' 'let p = mem_alloc(4) store_f32(p, 4, 1.5) 0'
+debug_error 'out-of-bounds' 'let p = mem_alloc(8) let q = mem_alloc(4) memcopy(p, 0, q, 0, 8) 0'
+debug_error 'out-of-bounds' 'let p = mem_alloc(8) let q = mem_alloc(4) memcopy(q, 0, p, 0, 8) 0'
+cat > debug.ax <<'EOF'
+fn read_buf(p: Dyn) -> i64 { ftoi(load_f32(p, 4)) }
+fn test_debug() -> i64 {
+    let second = with Region { let a = [1.0, 2.0] read_buf(a) }
+    let a = mem_realloc(untag(0), 4)
+    store_f32(a, 0, 1.5)
+    region_enter()
+    let p = mem_alloc(8)
+    store64(p, 0, 42)
+    region_enter()
+    let q = mem_realloc(p, 16)
+    let b = mem_realloc(a, 8)
+    region_exit()
+    let k = load64(q, 0)
+    memcopy(q, 8, b, 0, 4)
+    let x = load_f32(q, 8)
+    region_exit()
+    mem_free(b)
+    mem_free(untag(0))
+    if k == 42 && x == 1.5 && second == 2 { 0 } else { 1 }
+}
+fn main() -> i64 { test_debug() }
+EOF
+AX_MEMORY=manual-debug "$ax" run debug.ax
+AX_MEMORY=manual-debug "$ax" test debug.ax
+echo 'fn test_bad() -> i64 { let p = mem_alloc(8) 0 } fn main() -> i64 { 0 }' >leak.ax
+if AX_MEMORY=manual-debug "$ax" test leak.ax >leak.log 2>&1; then exit 1; fi
+grep -Fq 'manual-debug: leak:' leak.log
 for mode in owned typo; do
   if AX_MEMORY="$mode" "$ax" build arena.ax >mode.log 2>&1; then exit 1; fi
   grep -Fq "AX_MEMORY=$mode" mode.log
@@ -240,7 +298,7 @@ fn main() -> i64 { test_exits() }
 EOF
 "$ax" verify exits.ax >exits.log
 grep -Fq '5/5 proved-manual obligation(s) discharged' exits.log
-for mode in manual collected; do
+for mode in manual manual-debug collected; do
   AX_MEMORY="$mode" "$ax" run --native-only exits.ax
 done
 sed 's/fail(load64(p, 0))/fail(p)/' exits.ax >abort_alias.ax
@@ -445,6 +503,8 @@ fn main() -> i64 { print(with H { body() })  get([1], 4) }
 EOF
 if AX_GC=0 AX_MEMORY=manual "$ax" build fallback.ax >mode.log 2>&1; then exit 1; fi
 grep -Fq 'AX_MEMORY=manual requires native execution' mode.log
+if AX_MEMORY=manual-debug "$ax" build fallback.ax >mode.log 2>&1; then exit 1; fi
+grep -Fq 'AX_MEMORY=manual-debug requires native execution' mode.log
 "$ax" build fallback.ax
 status=0
 ./fallback >fallback.log 2>&1 || status=$?

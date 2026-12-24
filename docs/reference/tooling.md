@@ -60,6 +60,7 @@ Because `run` and `build` write build products beside the source, run them on a 
 | `AX_HOST` | Set by the scripts to `linux-x86_64` or `darwin-arm64`. Selects host-specific code generation and linker flags. |
 | `AX_BLAS_LIB` | Library providing `cblas_sgemm` for `matmul_blas`. Defaults to `libopenblas.so.0`. On Apple Silicon set it to `/System/Library/Frameworks/Accelerate.framework/Accelerate` when running the program. The macOS suite selects Accelerate automatically. |
 | `AX_MEMORY=manual` | Build native code with region arenas and explicit release, without linking the collector. Reject interpreter fallback. |
+| `AX_MEMORY=manual-debug` | Instrument explicit raw allocations in native programs. Exit with status 1 on a detected memory error. |
 | `AX_MEMORY=collected` | Link the conservative collector. The existing runtime switch `AX_GC=0` still disables it when launching a collected binary. |
 | `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. |
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
@@ -89,6 +90,28 @@ accumulate for the life of the process. Manual code is responsible for pointer
 lifetimes. Read the [escape limits](stdlib.md#stdregion) before using it.
 Run `scripts/bench-regions.sh` to compare time and peak memory on a short-lived
 list workload on your host.
+
+Use `AX_MEMORY=manual-debug scripts/ax run program.ax` for a short diagnostic
+run. The same setting works with `build` and `test`. Checks are compiled into
+the executable. Rebuild with `AX_MEMORY=manual` for production.
+
+* `mem_free` and `mem_realloc` require a live allocation base or null.
+  Reallocation always moves the block and preserves its original region.
+  Stale addresses remain reserved until the process exits, so memory use
+  grows with total allocations. An explicit free inside a region invalidates
+  that pointer immediately in this mode.
+* Byte, word and float loads and stores check lifetime, alignment and extent.
+  `memcopy` checks both ranges. Pass a base and byte offset separately;
+  interior addresses and foreign allocations are rejected.
+* Returning from `main` with live explicit heap buffers or an open region
+  reports a leak. Region exit retires its remaining buffers automatically.
+  This includes raw buffers allocated by library code and compiler-generated
+  array helpers. Runtime objects such as lists and strings are outside the
+  leak count.
+
+These checks cover executed paths in single-threaded code. They do not
+inspect accesses inside foreign functions or system calls, detect uninitialized
+reads, or run a leak check on abrupt termination.
 
 For a single scratch buffer, a named function can start with
 `let p = mem_alloc(16)` followed immediately by `defer mem_free(p)`.
