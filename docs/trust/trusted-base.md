@@ -279,8 +279,9 @@ container), a check is inserted and a mismatch dies named on both tiers (ADR-015
 type. Elements are not walked: a `Dyn` list of strings passes a `List[i64]` parameter (probe
 `h12b`), and each element is checked only when it is read out of a container whose type was
 *declared* (probe `h12`). A container whose element type was inferred is never checked on read
-(probe `h06`). Not checked at all: type parameters, `f32`, `Array[..]`, unannotated lambda
-parameters, and in-place writes into an inferred container. The legacy bytecode VM lowers casts
+(`docs/reference/snippets/pitfalls_15.ax`). Not checked at all: type parameters, `f32`, `Array[..]`, unannotated lambda
+parameters, and in-place writes of a `Dyn` value into an inferred container (a write whose value
+type is known is refused at check time, ADR-0167). The legacy bytecode VM lowers casts
 unchecked.
 
 ## 11. The standard library

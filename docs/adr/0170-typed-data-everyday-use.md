@@ -83,7 +83,8 @@ VISION invariant 1 (no cliffs).
    born empty (`list()`, element type unknown, never refused) or from homogeneous literals. The
    measurement also found that the same leniency holds for DECLARED lists today
    (`let ys: List[Str] = list()` then `push(ys, 3)` checks), which the flag covers too. The owner
-   rules; the flag is off.
+   rules; the flag is off. *Superseded: ADR-0167's 2026-12-19 ruling makes the refusal the
+   default (built 2026-12-24, artex-o9u.5); the flag is gone.*
 6. **Failed reads are named.** `read_file` probes with a one-byte read before trusting the
    size, reads the rest in a loop that stops short only at EOF and fails on any negative count;
    every failure is the ADR-0154 F2 named death. `read_file_opt` answers `None` for anything

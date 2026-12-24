@@ -180,13 +180,15 @@ not see:
 - A list passed for a `List[i64]` parameter is checked to be a list; its elements are checked
   one by one when they are read out, not when the list is passed.
 - Only **declared** container types are checked on read. A list whose element type `ax check`
-  inferred (`let xs = [1, 2]`) is not, so a `Str` pushed into it comes back out unchecked:
+  inferred (`let xs = [1, 2]`) is not, so a `Dyn` holding a `Str` pushed into it comes back out
+  unchecked (pushing `"three"` directly is a check error, see [types](types.md)):
 
 ```artex
 // The element type of `xs` is inferred, not declared, so nothing checks what comes out of it.
 fn main() -> i64 {
     let xs = [1, 2]
-    push(xs, "three")
+    let v: Dyn = "three"
+    push(xs, v)
     print(get(xs, 2))
     0
 }
@@ -735,6 +737,17 @@ notice. Fixed ([verification](verification.md), "What a path knows"):
   on a string) makes no refutation on its path (OUTSIDE PROFILE, naming it), and every REFUTED
   postcondition over `i64` parameters is replayed by running the function on the counterexample;
   one that does not replay is an `INTERNAL ERROR`, never a REFUTED.
+
+## Changed on 2026-12-24 (element writes, ADR-0167)
+
+- **`push`, `set` and `insert` check the value against a known element type.** `push(ys, 3)`
+  with `ys: List[Str]`, `insert(d, "k", "v")` with `d: Dict[Str, i64]`, and
+  `push(xs, "three")` with `let xs = [1, 2]` are `AX0005`. They passed `ax check` before. To hold
+  mixed values, declare the container `List[Dyn]` or `Dict[Str, Dyn]`
+  ([types](types.md)).
+- **A builtin given a `Dyn` of the wrong kind stops the program with a named message.**
+  `len(v)`, `concat(v, "x")`, `push(v, 1)`, `keys(v)` and similar with `v` the integer `4096`
+  crashed natively and gave a made-up answer (`0`, `"x"`, `[1]`) on the interpreter.
 
 ## Changed on 2026-12-13 (typed data, ADR-0170)
 

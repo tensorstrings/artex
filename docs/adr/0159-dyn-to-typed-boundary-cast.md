@@ -228,3 +228,45 @@ Status: proposed — implemented in the working tree (claude-opus-5.5, tier-agre
 
 Pinned on both tiers by `tieragree_tests.ax`.
 
+## Implemented, round 4 (2026-12-24): builtin operands
+
+Status: proposed — implemented in the working tree (artex-o9u.6; needs the owner's sign-off because
+the interpreter's made-up answers below become deaths).
+
+**The hole.** The native value-model builtins read the operand's cell without a tag test. A `Dyn` of
+the wrong kind was therefore used as an address: `fn f(v) { len(v) }`, `f(4096)` passed `ax check`
+and faulted natively, while the interpreter answered `0`. It was found through a list whose element
+type was inferred (`let xs = ["a", "b"]`, a pushed `4096`, `len(get(xs, 2))`), but codegen never
+used the inferred type: no container is needed. Checking reads from inferred containers, widening
+the inferred type, or refusing the push would each have closed one route to the builtin, not the
+builtin.
+
+**The rule.** An operand of these builtins is a boundary like a typed parameter. `elaborate_cast`
+inserts the Cast when `ck_k` does not prove the operand's kind (typeck.ax `ck_bops`, one table):
+
+| Operand | Builtins |
+|---|---|
+| Str, List or Dict (the new kind `@cast:h`) | `len`, `slice_of`, `slice_from` (`e[a:b]`, `e[a:]`) |
+| Str | `ord`, `str_to_int`, `char_at`, `substr`, `fval`, `read_file`, `getenv`, `system` (operand 1); `concat`, `write_file` (both) |
+| List | `push`, `set` (operand 1) |
+| Dict | `insert`, `has`, `keys`, `dict_copy` (operand 1) |
+| f64 | `ftoi`, `fstr` (operand 1); `fadd`, `fsub`, `fmul`, `fdiv`, `flt`, `fle`, `feq` (both) |
+
+A call through a value that is not a closure also dies (rt.ax `ax_closure_fn` tests the tag; it read
+the callee's bytes as a code address). It reuses the wrong-arity message.
+
+**What changes for programs.** On the interpreter, `len(4096)` was `0`, `concat(4096, "x")` was
+`"x"`, `push(4096, 1)` was `[1]`, `ftoi(4096)` was `4096`; all now die with the round 1 message and
+position, on both tiers. Natively each of them faulted, or read past a cell. An operand of proved
+kind inserts nothing, so code over declared types is unchanged.
+
+**Still trusted.** `Array[..]` and `f32` (the ADR-0147 witness floor), the raw-memory intrinsics, and
+integer operands (`int_to_str("zz")` renders an address; it does not dereference it).
+
+Measured cost (macOS arm64, three alternating runs, `ax emit` of the same `artex.ax`): 1.76-1.79 s
+user before, 1.81-1.82 s after (+2%); peak RSS 1670 MB before, 1748 MB after (+5%); the compiler
+binary is 4.14 MB before, 4.65 MB after (+12%), since most of its lists are `Dyn`. A loop of 30
+passes over 1M strings doing `len`, `ord` and a dict read per element: 0.22 s before and after,
+both with declared container types (the user functions' IR is identical) and without them.
+
+Pinned on both tiers by `builtinops_tests.ax`.

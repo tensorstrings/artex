@@ -556,6 +556,37 @@ error[AX0005]: type error in `main`: in call to `total`: argument 1 is `List[Str
 help: the element types are statically known and differ — convert the elements, or declare the parameter `Dyn` / `List[Dyn]` to accept any list
 ```
 
+The same holds for writes. `push(xs, v)`, `set(xs, i, v)` and `insert(d, k, v)` are check errors
+when the container's element type is known, whether declared or inferred from a list literal,
+and the type of `v` is known and does not match it:
+
+```artex
+// Expected to FAIL `ax check`: an i64 pushed onto a List[Str].
+fn main() -> i64 {
+    let ys: List[Str] = list()
+    push(ys, 3)
+    print(len(ys))
+    0
+}
+```
+
+*Snippet: `snippets/types_23_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: `push` writes a value of type `Int` into a `List[Str]` — the value must match the element type `Str` (ADR-0167)
+ --> docs/reference/snippets/types_23_err.ax:4:14
+  |
+4 |     push(ys, 3)
+  |              ^
+help: convert the value, or declare the container's element type `Dyn` to hold mixed values
+```
+
+A `Dyn` value is accepted and checked when the program runs, if the element type was declared. A
+list born empty without an annotation (`let xs = list()`), a `List[Dyn]` and a mixed literal
+(`[1, "a"]`) have no single element type and accept any value.
+
 ```artex
 // Expected to FAIL `ax check`: a Dict[Str, i64] holding the wrong value type.
 fn main() -> i64 {
@@ -727,7 +758,10 @@ mismatch stops the program with a named, positioned message and exit code 1. The
   enclosing function's declared result;
 - an explicit `x as T` (below);
 - an element read out of a declared `List[T]` or `Dict[K, V]` (`get`, `xs[i]`, `get_or`,
-  `for x in xs`), and a `Dyn` value written into one (`push`, `set`, `insert`).
+  `for x in xs`), and a `Dyn` value written into one (`push`, `set`, `insert`);
+- an operand of a builtin that needs a particular kind of value, such as `len`, `concat`,
+  `substr`, `push`, `insert` or `keys`: `len(v)` with `v` a `Dyn` `4096` stops with
+  `` argument 1 of `len` expects `Str, List or Dict` ``.
 
 ```artex
 // An element read out of a declared List[i64] is checked when it is read.

@@ -57,7 +57,7 @@ for the classes below; the next list is where it does not.
 | missing dict key | `p07` | 1 |
 | a dict key that is not a `Str` | `p08` | 1 |
 | scalar `match` with no matching arm (also in a function's result position) | `p09` | 1 |
-| `Dyn` value of the wrong kind meeting a declared type | `p10`, `h11`, `h12`, `h06b` | 1 |
+| `Dyn` value of the wrong kind meeting a declared type | `p10`, `h11`, `h12` | 1 |
 | `Dyn` non-Bool used as a condition | `p11` | 1 |
 | ordering a `Str` against a number, or a compound value against anything | `p12`, `p13`, `h01` | 1 |
 | `read_file` of a missing or unreadable path | `p14` | 1 |
@@ -75,8 +75,8 @@ Each was reproduced; tracker references are in the holes table.
 
 - A narrow integer inside a declared tuple or a generic type argument (`-> (u8, u8)`,
   `Option[u8]`) is not range-checked there. Other declared narrow places are (probe `h04`).
-- A list whose element type was inferred (`let xs = [1, 2]`) accepts a pushed `Str`, and reads
-  come back unchecked (probe `h06`).
+- A list whose element type was inferred (`let xs = [1, 2]`) accepts a pushed `Dyn` holding a
+  `Str`, and reads come back unchecked. (Pushing a `Str` directly is a check error, probe `h06`.)
 - `char_at(s, i)` and `argv(i)` past the end answer `""` (probe `h05`). This is their documented
   total contract, unlike `s[i]`.
 - A stack overflow (deep non-tail recursion) is a bare `SIGSEGV`, exit 139, no message, on both
@@ -205,8 +205,7 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 | A second definition of a function silently replaces the first | two `fn f` in one flat file: check ok, the last wins (probe `e26`); modules.md says AX0009 | both | low | none found | not known |
 | An untyped `main` returning a non-integer | `fn main() { print("hi") }` prints `hi` twice natively, once interpreted; `fn main() { "result" }` prints `result` natively only (probes `e17`, `e17b`) | both, differ | low | none found | not known |
 | Narrow integers unchecked inside tuples and generic arguments | `fn f(n: i64) -> (u8, u8) { (n, 1) }`, `f(300)` holds 300; `add8(200, 100)` now dies named (probe `h04`) | both | low | artex-o9u.3 (the declared-slot check) | not known |
-| Inferred container elements unchecked | `let xs = [1, 2]`, `push(xs, "three")`, `get(xs, 2)` is `three` (probe `h06`) | both | medium | artex-w8oo | not known |
-| A mismatched `push` into a declared list passes `ax check` | `let ys: List[Str] = list()`, `push(ys, 3)`: check ok, run dies named (probe `h06b`); ADR-0167 ruled it should be a check error | both | low | ADR-0167 owner ruling (not yet built) | not known |
+| Inferred container elements unchecked for `Dyn` values | `let xs = [1, 2]`, `let v: Dyn = "three"`, `push(xs, v)`, `get(xs, 2)` is `three` (`docs/reference/snippets/pitfalls_15.ax`; a direct `push(xs, "three")` is refused at check time, probe `h06`) | both | medium | artex-w8oo | not known |
 | A graded value returned from a function is unrestricted | `fn pass(x: lin i64) -> i64 { x }`, `let u = pass(t)`, `u + u` (probe `h02`) | both | medium | artex-ek33 | not known |
 | `var`s updated in a `break`/`continue` loop are `Dyn` after it | `flag + 1` with `flag: Bool` after a `break` loop checks and prints 2 (probe `h03`) | both | medium | artex-i40t (related) | not known |
 | A `-> Never` function that returns | `fn bug() -> Never { 5 }`, `print(bug())` prints 5 (probe `h14`); `ax verify` does not trust it (probe `v05`) | both | medium | none found | not known |

@@ -59,8 +59,8 @@ it changes, update the documents (ADR-0174).
 | `h03_break_dyn` | `flag + 1` (`flag: Bool`) after a `break` loop: check ok, prints 2, both |
 | `h04_narrow` | `u8` 200 + 100: dies named (integer out of range), both |
 | `h05_char_at` | `char_at("abc", 9)` and `argv(7)`: length 0, both (total by design) |
-| `h06_inferred_elem` | `push(xs, "three")` into `let xs = [1, 2]`: check ok, reads back `three`, both |
-| `h06b_declared_push` | `push(ys, 3)` into `let ys: List[Str]`: check ok; dies named at the write, both |
+| `h06_inferred_elem` | `push(xs, "three")` into `let xs = [1, 2]`: refused by `ax check`, `AX0005` at the pushed value (artex-o9u.5; before: check ok, read back `three`) |
+| `h06b_declared_push` | `push(ys, 3)` into `let ys: List[Str]`: refused by `ax check`, `AX0005` at the pushed value (artex-o9u.5; before: check ok, died named at the write) |
 | `h07_replay` | non-tail resume: `start` printed twice; native falls back to the interpreter with a `note:`; both agree |
 | `h08_proved_traps` | `inc(x where x >= 0) -> where result > x` is PROVED; `inc(2^62-1)` dies with overflow, both |
 | `h09_no_handler_name` | `with NoSuchHandler { 1 }`: check ok, prints 1, both |

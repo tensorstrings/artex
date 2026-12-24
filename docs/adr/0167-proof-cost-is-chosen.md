@@ -86,6 +86,8 @@ check it makes redundant.
   A check is removed only where a certificate-checked proof shows it cannot fire (Proposed §2).
 - **A mismatched `push` into a typed or inferred list is a check error** (`AX_STRICT_PUSH`
   becomes the default; measured: zero sites rejected in 244 files).
+  *Built 2026-12-24 (artex-o9u.5):* always on, the flag is gone. `set` and `insert` follow the
+  same rule for the written value. A `Dyn` value is accepted.
 - **Bool gets its own run-time representation** (ADR-0160 addendum has the cost), as its own
   change.
 - **State machines described as data** are to be designed as the `spec` surface (ADR-0055,
