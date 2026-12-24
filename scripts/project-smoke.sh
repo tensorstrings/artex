@@ -52,7 +52,7 @@ mkdir -p hello/deep/er
 for dir in hello hello/deep/er hello/tests; do
   (
     cd "$dir"
-    "$ax" check | grep -Fxq ok || die "check in $dir"
+    "$ax" check | grep -Fx ok >/dev/null || die "check in $dir"
     [[ "$("$ax" run)" == $'hello, world\n4' ]] || die "run in $dir"
     [[ "$("$ax" run --native-only -- 'Ada  L' ignored)" == $'hello, Ada  L\n4' ]] || die "run with arguments in $dir"
     "$ax" test >"$tmp/log" || die "test in $dir"
@@ -61,7 +61,7 @@ for dir in hello hello/deep/er hello/tests; do
     grep -Fq 'PROVED [native, checked]' "$tmp/log" || die "nothing proved in $dir"
     "$ax" build
   )
-  hello/main Bo | grep -Fxq 'hello, Bo' || die "built program from $dir"
+  hello/main Bo | grep -Fx 'hello, Bo' >/dev/null || die "built program from $dir"
   rm hello/main
 done
 
@@ -99,8 +99,8 @@ grep -Fq artex-receipt-1 out.json
 
 # Manifests: the bare marker works with the default entry; malformed ones name the line.
 echo unit >artex.pkg
-"$ax" check | grep -Fxq ok
-(cd tests && "$ax" test | grep -Fq 'project: 1 test file(s) passed') || die 'bare marker test'
+"$ax" check | grep -Fx ok >/dev/null
+(cd tests && "$ax" test | grep -F 'project: 1 test file(s) passed' >/dev/null) || die 'bare marker test'
 manifest() { printf "$1" >artex.pkg; refused 1 "$2" check; }
 manifest 'unit\nentyr = main.ax\n' 'artex.pkg line 2: unknown key `entyr`'
 manifest 'unit\nmain.ax\n' 'artex.pkg line 2: expected `key = value`'
