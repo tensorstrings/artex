@@ -35,7 +35,8 @@ use ugrade
 use lexer::{lex}
 use listops::{has_elem}
 use ast::{ae_span, ae_tail_span, cap_evpassed, cap_names_add, fv_collect, is_tail_resume, nlit_ref, op_direct_eligible, pos_at, pos_wrap, streq, surface_fn, var_site_span}
-use parse::{parse, parse_defs}
+use parse::{named_fix, parse, parse_defs}
+use ast::{nlit_is}
 use ugrade::{body_grade, body_row_deep, gd_seed_guards, ug_eps}
 
 // ─── the counted-interval use algebra (ADR-0127): Uu = U(lo, hi), hi ∈ ℕ ∪ {ω} ──────
@@ -1205,11 +1206,80 @@ fn mut_fresh(e: AE, bound: Dyn, ft: Dyn) -> Bool {
     match e {
         ACall(f, ar, sp) => {
             if substr(f, 0, 4) == "@ty:" && len(ar) == 1 { mut_fresh(get(ar, 0), bound, ft) }
-            else if has(bound, f) || has(ft, f) { false }
+            else if has(bound, f) || has(ft, f) || has(ft, "@op:${f}") { false }
             else if f == "push" && len(ar) == 2 { mut_fresh(get(ar, 0), bound, ft) }
             else { f == "list" }
         },
         _ => false
+    }
+}
+// Paths use a dot, which cannot occur in a local identifier. Only a fresh
+// initializer proves disjointness: distinct field names alone prove nothing.
+fn mut_place(e: AE) -> Str {
+    match e {
+        AField(base, name) => {
+            let x = mut_var(base)
+            if len(x) > 0 { "${x}.${name}" } else { "" }
+        },
+        _ => mut_var(e)
+    }
+}
+fn mut_kill(x: Str, live: Dyn) -> i64 {
+    if has(live, x) { let u = insert(live, x, 0)  0 }
+    if has(live, "@fields:${x}") {
+        let paths = get(live, "@fields:${x}")
+        var i := 0
+        while i < len(paths) {
+            insert(live, get(paths, i), 0)
+            i := i + 1
+        }
+        0
+    }
+    0
+}
+fn mut_fields(x: Str, v: AE, live: Dyn, bound: Dyn, ft: Dyn) -> i64 {
+    match v {
+        ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" && len(a) == 1 {
+            mut_fields(x, get(a, 0), live, bound, ft)
+        } else { 0 },
+        ACtor(tag, args, sp) => if nlit_is(tag) { mut_fields(x, named_fix(tag, args, ft), live, bound, ft) }
+        else if has(ft, "@s:${tag}") {
+            let fields = get(ft, "@s:${tag}")
+            let paths = list()
+            var i := 0
+            while len(fields) == len(args) && i < len(fields) {
+                if mut_fresh(get(args, i), bound, ft) {
+                    let path = "${x}.${get(get(fields, i), 0)}"
+                    let id = get(live, "@alloc") + 1
+                    insert(insert(live, "@alloc", id), path, id)
+                    push(paths, path)
+                    0
+                }
+                i := i + 1
+            }
+            if len(paths) > 0 { let u = insert(live, "@fields:${x}", paths)  0 }
+            0
+        } else { 0 },
+        _ => 0
+    }
+}
+// A constant-index element view may be observed but never becomes a
+// unique owner. The index cannot hide another use or a nested mutation.
+fn mut_view_base(v: AE, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
+    match v {
+        ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" && len(a) == 1 {
+            mut_view_base(get(a, 0), live, bound, ft)
+        } else if (f == "get" || f == "index_at") && len(a) == 2 && !has(bound, f) && !has(ft, f) && !has(ft, "@op:${f}") {
+            match get(a, 1) {
+                ANum(n, s) => if n >= 0 { mut_var(get(a, 0)) } else { "" },
+                _ => ""
+            }
+        } else { "" },
+        AField(base, name) => {
+            let path = mut_place(v)
+            if has(live, path) && get(live, path) > 0 { mut_var(base) } else { "" }
+        },
+        _ => mut_var(v)
     }
 }
 // A unary observation cannot leak its argument: either the builtin len or
@@ -1218,31 +1288,60 @@ fn mut_fresh(e: AE, bound: Dyn, ft: Dyn) -> Bool {
 fn mut_read(e: AE, bound: Dyn, ft: Dyn) -> Str {
     match e {
         ACall(f, ar, sp) => {
-            if len(ar) != 1 || has(bound, f) { "" }
+            if len(ar) != 1 || has(bound, f) || has(ft, "@op:${f}") { "" }
             else if substr(f, 0, 4) == "@ty:" { mut_read(get(ar, 0), bound, ft) }
-            else if f == "len" && !has(ft, f) { mut_var(get(ar, 0)) }
-            else if substr(f, 0, 1) != "@" && has(ft, f) && mut_kind(get(get(ft, f), 6), 0) == "ref" { mut_var(get(ar, 0)) }
+            else if f == "len" && !has(ft, f) { mut_place(get(ar, 0)) }
+            else if substr(f, 0, 1) != "@" && has(ft, f) && mut_kind(get(get(ft, f), 6), 0) == "ref" { mut_place(get(ar, 0)) }
             else { "" }
         },
+        _ => ""
+    }
+}
+// A call on other fields does not end the observation window for this
+// field. The normal loan walk still checks every argument for uniqueness.
+fn mut_siblings(v: AE, owner: Str, path: Str, ft: Dyn) -> Bool {
+    match v {
+        ACall(f, a, sp) => if has(get(ft, "@mut:"), f) && len(a) > 0 {
+            var i := 0
+            var ok := true
+            while i < len(a) && ok {
+                let arg = get(a, i)
+                ok := match arg {
+                    AField(base, field) => mut_var(base) == owner && mut_place(arg) != path,
+                    ANum(n, s) => true,
+                    _ => false
+                }
+                i := i + 1
+            }
+            ok
+        } else { false },
+        _ => false
+    }
+}
+fn mut_view_path(v: AE) -> Str {
+    match v {
+        ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" && len(a) == 1 { mut_view_path(get(a, 0)) } else { "" },
+        AField(base, field) => mut_place(v),
         _ => ""
     }
 }
 // A local alias is a short-lived read view when all its uses are direct
 // observations before the owner is touched again. Reject captures, writes
 // and any reference after that point. Shadowing is conservative.
-fn mut_view_dead(view: Str, owner: Str, e: AE, bound: Dyn, ft: Dyn) -> Bool {
+fn mut_view_dead(view: Str, owner: Str, path: Str, e: AE, bound: Dyn, ft: Dyn) -> Bool {
     let calls = dict()
     let refs = dict()
     match e {
         ALet(x, v, b) => {
-            if mut_read(v, bound, ft) == view { mut_view_dead(view, owner, b, bound, ft) }
+            if mut_read(v, bound, ft) == view { mut_view_dead(view, owner, path, b, bound, ft) }
             else {
                 let u = rs_walk(v, dict(), calls, refs)
                 if has(refs, view) || has(calls, view) { false }
+                else if len(path) > 0 && mut_siblings(v, owner, path, ft) { mut_view_dead(view, owner, path, b, bound, ft) }
                 else if has(refs, owner) || has(calls, owner) {
                     let w = rs_walk(b, dict(), calls, refs)
                     !has(refs, view) && !has(calls, view)
-                } else { mut_view_dead(view, owner, b, bound, ft) }
+                } else { mut_view_dead(view, owner, path, b, bound, ft) }
             }
         },
         _ => {
@@ -1254,6 +1353,20 @@ fn mut_view_dead(view: Str, owner: Str, e: AE, bound: Dyn, ft: Dyn) -> Bool {
 // Anything outside the straight-line fragment may retain its inputs. Also
 // reject indirect and nested invocations: neither has a checked loan site.
 fn mut_unknown(e: AE, live: Dyn, targets: Dyn) -> Str {
+    // Exposing one independently allocated field cannot expose a sibling.
+    // Keep the ordinary walk for untracked bases and consumer references.
+    match e {
+        AField(base, name) => {
+            let path = mut_place(e)
+            if has(live, path) && !has(targets, mut_var(base)) {
+                let u = insert(live, path, 0)
+                ""
+            } else { mut_unknown_walk(e, live, targets) }
+        },
+        _ => mut_unknown_walk(e, live, targets)
+    }
+}
+fn mut_unknown_walk(e: AE, live: Dyn, targets: Dyn) -> Str {
     let calls = dict()
     let refs = dict()
     let u = rs_walk(e, dict(), calls, refs)
@@ -1262,7 +1375,7 @@ fn mut_unknown(e: AE, live: Dyn, targets: Dyn) -> Str {
     var err := ""
     while i < len(ns) && len(err) == 0 {
         let x = get(ns, i)
-        if has(live, x) { let w = insert(live, x, 0)  0 }
+        mut_kill(x, live)
         if has(targets, x) { err := pos_at(get(refs, x), "exclusive borrow: `${x}` must be called directly, not used as a function value") }
         i := i + 1
     }
@@ -1285,7 +1398,7 @@ fn mut_call(f: Str, ar: Dyn, sp: i64, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
         var i := 0
         while i < len(ar) && len(err) == 0 {
             let a = get(ar, i)
-            let x = mut_var(a)
+            let x = mut_place(a)
             if mut_kind(gs, i) == "mut" {
                 if len(x) == 0 || !has(live, x) || get(live, x) == 0 {
                     let site = if substr(f, 0, 6) == "$loop$" { "at loop entry" } else { "in `${f}`" }
@@ -1376,11 +1489,13 @@ fn mut_step(e: AE, discarded: Bool, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
 fn mut_spine(e: AE, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
     match e {
         ALet(x, v, b) => {
-            let owner = mut_local(v)
-            let view = len(owner) > 0 && owner != x && has(live, owner) && get(live, owner) > 0 && !has(get(ft, "@mut:"), owner) && mut_view_dead(x, owner, b, bound, ft)
+            let owner = mut_view_base(v, live, bound, ft)
+            let known = (has(live, owner) && get(live, owner) > 0) || has(live, "@fields:${owner}")
+            let view = len(owner) > 0 && owner != x && known && !has(get(ft, "@mut:"), owner) && mut_view_dead(x, owner, mut_view_path(v), b, bound, ft)
             let r = if view { "" } else { mut_step(v, substr(x, 0, 6) == "$stmt$", live, bound, ft) }
             if len(r) > 0 { r }
             else {
+                mut_kill(x, live)
                 if mut_fresh(v, bound, ft) {
                     // Only incoming bindings can survive a branch, so each
                     // arm may count independently from its copied counter.
@@ -1388,7 +1503,7 @@ fn mut_spine(e: AE, live: Dyn, bound: Dyn, ft: Dyn) -> Str {
                     let u = insert(insert(live, "@alloc", id), x, id)
                     0
                 }
-                else if has(live, x) { let u = insert(live, x, 0)  0 }
+                else { mut_fields(x, v, live, bound, ft) }
                 mut_spine(b, live, bound, ft)
             }
         },

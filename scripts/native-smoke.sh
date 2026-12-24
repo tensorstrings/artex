@@ -342,6 +342,43 @@ for cmd in check verify test build; do
   grep -Fq 'exclusive borrow' late.log
 done
 
+cat > disjoint.ax <<'EOF'
+struct Pair { left: List[i64], right: List[i64] }
+fn both(a: mut List[i64], b: mut List[i64]) -> i64 {
+    push(a, 4)
+    push(b, 5)
+    len(a) + len(b)
+}
+fn bump(xs: mut List[i64]) -> i64 { push(xs, 7) len(xs) }
+fn grow(rows: mut List[List[i64]]) -> i64 { push(rows, [2]) len(rows) }
+fn test_disjoint() -> i64 {
+    let p: Pair = Pair(right: [3], left: [1, 2])
+    let n = both(p.left, p.right)
+    let left = p.left
+    let m = bump(p.right)
+    let old = len(left)
+    let after = bump(p.left)
+    let rows = [[1, 2]]
+    let first = rows[0]
+    let size = len(first)
+    let count = grow(rows)
+    if n == 5 && m == 3 && old == 3 && after == 4 && size == 2 && count == 2 { 0 } else { 1 }
+}
+fn main() -> i64 { test_disjoint() }
+EOF
+for mode in manual manual-debug collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only disjoint.ax
+done
+sed 's/both(p.left, p.right)/both(p.left, p.left)/' disjoint.ax >overlap.ax
+sed 's/size == 2/len(first) == 2/' disjoint.ax >live_element.ax
+for bad in overlap live_element; do
+  for cmd in check verify build test run; do
+    if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
+    grep -Fq 'error[AX0013]' "$bad.log"
+    grep -Fq 'exclusive borrow' "$bad.log"
+  done
+done
+
 cat > growth.ax <<'EOF'
 fn grow(xs: mut List[i64]) -> i64 where result == 1 {
     let before = len(xs)

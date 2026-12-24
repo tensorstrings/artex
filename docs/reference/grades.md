@@ -158,10 +158,38 @@ Keep the list binding unchanged and compute bounds that read the list
 before entering the loop. Loans of outer lists in collection iteration
 and loops with `break` or `continue` are unsupported.
 
-A local view may be read by `len` or a unary `ref`
-helper. Captures, storage and unknown calls can prevent a later exclusive
-borrow. Nested calls, forwarding `mut` parameters, field loans and returned
-views are unsupported. Exclusivity concerns the list itself; it does not
+### Disjoint fields and element views
+
+A local struct can lend two list fields to the same call if each field
+was initialized with a separate fresh list. The checker follows the
+declared field names even when the constructor arguments are reordered.
+
+```artex
+struct Pair { left: List[i64], right: List[i64] }
+fn bump(xs: mut List[i64]) -> i64 { push(xs, 7) len(xs) }
+fn main() -> i64 {
+    let p = Pair(right: [3], left: [1, 2])
+    let view = p.left
+    bump(p.right)
+    let n = len(view)
+    bump(p.left)
+    n - 2
+}
+```
+
+`bump(p.left)` must follow the last read of `view`. The rule covers
+direct fields of local constructors. It does not infer separate ownership
+from a struct parameter or from two fields initialized with the same list.
+
+An element binding such as `let row = rows[0]` or `let row = get(rows, 0)`
+can be a short-lived view of a fresh local list. Use a nonnegative literal
+index and finish reading `row` before borrowing `rows` for mutation.
+The index still needs to be in bounds at runtime.
+
+A local view may be read by `len` or a unary `ref` helper. Captures,
+storage and unknown calls can prevent a later exclusive borrow. Nested
+calls, forwarding `mut` parameters, borrowing the element itself for
+mutation and returned views are unsupported. Exclusivity concerns the list itself; it does not
 establish ownership of objects stored in its elements or enable automatic
 destruction.
 
