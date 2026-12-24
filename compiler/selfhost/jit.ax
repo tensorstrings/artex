@@ -7,7 +7,7 @@
 // (the shared rt.ax ABI — no marshaling across the boundary).
 //
 // The .so cache is CONTENT-ADDRESSED by a hash of the source: the same unit compiles once per
-// machine ever (/tmp scope for now — the cross-run cache policy is artex-wk0.7). The cache probe
+// machine and user (per-boot scope for now — the cross-run cache policy is artex-wk0.7). The cache probe
 // is dlopen itself (a missing path yields handle 0), so the hit path costs one dlopen. Loaded
 // objects are process-lifetime by design: installed code must stay valid, so nothing dlcloses.
 //
@@ -19,27 +19,37 @@
 // emitter dependency is a proper selector import; the driver builtins (write_file/system) and the
 // JIT floor (dlopen/dlsym) are ambient.
 use llvm::{compile_ll_applib}
+use listops::{sh_path}
 
 // a simple polynomial rolling hash over the source (33·h + byte, windowed under 2^40 so the
 // 33· step stays far inside the tagged-i64 range). Collisions only cost a stale .so name for
-// DIFFERENT source — acceptable for a /tmp cache; wk0.7's persistent cache hardens the key.
+// DIFFERENT source — acceptable for a per-boot cache; wk0.7's persistent cache hardens the key.
 fn jit_hash_go(s: Str, i: i64, h: i64) -> i64 {
     if i < len(s) { jit_hash_go(s, i + 1, (h * 33 + ord(char_at(s, i))) % 0x100_0000_0000) } else { h }
 }
 // the cache EPOCH rides the hashed content: bump it when the BUILD RECIPE changes meaning (the
-// J(a) -O2 line — a pre-epoch /tmp .so of the same source is -O0, and a $loop$ helper dlsym'd out
+// J(a) -O2 line — a pre-epoch cached .so of the same source is -O0, and a $loop$ helper dlsym'd out
 // of it has no tail-call elimination: SIGSEGV at depth). Source staleness needs no epoch (a
 // different unit is a different key); wk0.7's persistent cache upgrades this to a compiler-build-id.
 fn jit_hash(s: Str) -> i64 { jit_hash_go(concat("axjit:O2|", s), 0, 5381) }
-// the cache DIRECTORY (artex-wk0.7 policy): $AX_JIT_DIR when set (the caller owns creation and
-// eviction — e.g. a project-local dir for a persistent PGO-like cache), else /tmp (per-boot
-// persistence, OS-owned eviction). Keys are content hashes, so staleness is impossible — an
-// edited unit is a different key; eviction only ever costs a recompile.
+// the cache DIRECTORY (artex-wk0.7 policy): $AX_JIT_DIR when set (the caller owns creation, eviction
+// and PRIVACY — e.g. a project-local dir for a persistent PGO-like cache), else a per-user directory
+// under $TMPDIR or /tmp (OS-owned eviction). A loaded object is executed, so the default is used only
+// when it is a real directory (no symlink) owned by us with mode 0700 — then nobody else can have
+// planted a file in it. $USER only picks the name; the check is what is trusted. "" = refused: the
+// reason goes to stderr and the caller stays on the interpreter.
+// Keys are content hashes, so staleness is impossible — an edited unit is a different key; eviction
+// only ever costs a recompile.
 fn jit_dir() -> Str {
     let d = getenv("AX_JIT_DIR")
-    if len(d) == 0 { "/tmp" } else { d }
+    if len(d) > 0 { d } else {
+        let t = getenv("TMPDIR")
+        let p = "${if len(t) > 0 { t } else { "/tmp" }}/ax_jit_${getenv("USER")}"
+        let ok = system("d=${sh_path(p)}; mkdir -m 700 \"$d\" 2>/dev/null; [ -n \"$(find \"$d\" -prune -type d -user \"$(id -u)\" -perm 700 2>/dev/null)\" ] || { printf 'ax: JIT off: %s is not a directory owned by you with mode 0700; remove it or set AX_JIT_DIR\\n' \"$d\" >&2; exit 1; }")
+        if ok == 0 { p } else { "" }
+    }
 }
-fn jit_so_path(h: i64) -> Str { concat(jit_dir(), concat("/ax_jit_", concat(int_to_str(h), ".so"))) }
+fn jit_so_path(dir: Str, h: i64) -> Str { "${dir}/ax_jit_${int_to_str(h)}.so" }
 
 // compile `src` to a shared object at `so` and open it: raw handle, 0 on any failure.
 fn jit_build(src: Str, so: Str) -> i64 {
@@ -51,7 +61,7 @@ fn jit_build(src: Str, so: Str) -> i64 {
     // $loop$ helper's million self-calls are a million real frames — SIGSEGV.
     // Mach-O bundles resolve the host's exported @ax_* symbols at load time.
     let flags = if getenv("AX_HOST") == "darwin-arm64" { "-bundle -Wl,-undefined,dynamic_lookup" } else { "-shared -fPIC" }
-    let cmd = "clang -O2 ${flags} ${ll} -o ${so} -lm 2>/dev/null"
+    let cmd = "clang -O2 ${flags} ${sh_path(ll)} -o ${sh_path(so)} -lm 2>/dev/null"
     if system(cmd) == 0 { dlopen(so) } else { 0 }
 }
 
@@ -60,10 +70,18 @@ fn jit_build(src: Str, so: Str) -> i64 {
 // NULL checks are `< 1`, not `tag(x) == 0`: tagging is monotone, so `< 1` reads as "the NULL
 // handle" identically under BOTH value reps (compiled raw 0 < rep(1); interpreted payload 0 < 1)
 // — jit.ax must run on either tier, and `tag` is a rep-level intrinsic the interpreter refuses.
-pub fn jit_compile(src: Str, name: Str) -> i64 {
-    let so = jit_so_path(jit_hash(src))
-    let cached = dlopen(so)
-    let h = if cached < 1 { jit_build(src, so) } else { cached }
+pub fn jit_compile(src: Str, name: Str) -> i64 { jit_sym(jit_open(src), name) }
+// the unit's shared object, from the cache or freshly built (0 on failure). Split from jit_sym so a
+// caller installing many fns of one unit checks the cache directory once.
+pub fn jit_open(src: Str) -> i64 {
+    let dir = jit_dir()
+    if len(dir) == 0 { 0 } else {
+        let so = jit_so_path(dir, jit_hash(src))
+        let cached = dlopen(so)
+        if cached < 1 { jit_build(src, so) } else { cached }
+    }
+}
+pub fn jit_sym(h: i64, name: Str) -> i64 {
     if h < 1 { 0 } else {
         let a = dlsym(h, concat("ax_", name))
         if a < 1 { 0 } else { a }      // normalize raw NULL to a proper source 0 (it decodes as -1 raw)

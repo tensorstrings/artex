@@ -112,16 +112,18 @@ Do not run the toolchain on source you do not trust without a sandbox. In more d
 - **`ax run`, `ax test`, `ax repl`** execute the program. They are as dangerous as running any
   program.
 - **`ax build`** compiles with clang and does not run the program.
-- **File names are passed to a shell.** `ax run`, `ax build`, `ax test`, `ax check --native` and
-  the interpreter child pass the source path unquoted to `system()`. A file named
-  `a$(touch PWNED).ax` makes `ax run` execute `touch PWNED` (probe `inj`, reproduced; `ax check`
-  is not affected). Never run these commands on a file name you did not choose. Not tracked in
-  the issue tracker as of this writing.
-- **The JIT** (`AX_JIT=1`, off by default) writes generated IR to `/tmp/ax_jit_<hash>.so.ll`,
-  compiles it with clang, and `dlopen`s `/tmp/ax_jit_<hash>.so`, reusing an existing file of that
-  name. The hash is a function of the source, so on a machine shared with other users, another
-  user can plant that file. Set `AX_JIT_DIR` to a directory only you can write. (From reading
-  `jit.ax`; not probed.)
+- **File names are quoted.** The compiler runs `clang`, `find`, `z3`, itself and the built program
+  through `system()`; every path it puts in those commands is one quoted shell word, and
+  `scripts/hostile-names.sh` runs `check`, `verify`, `test`, `run`, `build` and `fmt` on names
+  such as `a$(touch PWNED).ax`. A name that starts with `--` is read as a flag: write `./--x.ax`.
+- **The JIT** (`AX_JIT=1`, off by default) compiles generated IR with clang and `dlopen`s
+  `ax_jit_<hash>.so` from a cache, reusing an existing file of that name. The default cache is
+  `$TMPDIR/ax_jit_$USER` (or `/tmp/ax_jit_$USER`), used only if it is a real directory owned by you
+  with mode 0700; otherwise the JIT stays off and says so on standard error. `AX_JIT_DIR` is not
+  checked: point it at a directory only you can write.
+- **Fixed names in `/tmp`.** `ax fmt <dir>`, `ax lsp`, the optional `gappa` check and the internal
+  `run_native` helper still use predictable temporary file names, so another user of the same
+  machine can interfere with them.
 - **`ax lsp`** runs `axc check` on each edit in a child process, with the same exposure as
   `ax check`.
 
@@ -200,7 +202,6 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 | Hole | Minimal example | Tiers | Severity | Tracker | Lane |
 |---|---|---|---|---|---|
 | Region escape through a helper is a use-after-free under `AX_GC=1` | `fn stash(o, x) { push(o, x) }` called inside `with Region { let xs = [11, 22, 33] .. }`, then a second region; `get(outer, 0)` prints `7` (probe `m01`) | native with `AX_GC=1` | high | artex-x42m (P0, open); artex-msvc.52 | not known |
-| Shell injection through source file names | `ax run 'a$(touch PWNED).ax'` creates `PWNED` (probe `inj`) | toolchain | high (for untrusted file names) | none found | not known |
 | An unknown type name is accepted and checks nothing | `fn f(x: Strng) -> Strng { x + 1 }` checks; `f(1)` prints 2 (probes `e09`, `e09b`) | both | medium (a typo turns checking off silently) | none found (ownership design pass, finding 2) | not known |
 | A second definition of a function silently replaces the first | two `fn f` in one flat file: check ok, the last wins (probe `e26`); modules.md says AX0009 | both | low | none found | not known |
 | An untyped `main` returning a non-integer | `fn main() { print("hi") }` prints `hi` twice natively, once interpreted; `fn main() { "result" }` prints `result` natively only (probes `e17`, `e17b`) | both, differ | low | none found | not known |
@@ -221,5 +222,4 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 | `ax verify` names the wrong construct | `get(xs, 0)` against `result > 0` reads UNDECIDED about `len(xs)`, not OUTSIDE PROFILE (probe `v07`) | verify | low | artex-b29k (related) | not known |
 | `axc interp-run` skips the type checker | `if 1 { print("x") }` fails `ax check` but runs on `interp-run` (probe `h21`) | interpreter | low | none found | not known |
 | A Bool whose type is lost prints `1`/`0` | `print(pass(true))` with `pass(x: Dyn)`, `print([true])`, an `==` overloaded by `instance` (probes `h15`, `h23`) | both | low (documented) | ADR-0160 addendum | not known |
-| JIT loads a shared object from a predictable `/tmp` path | `AX_JIT=1` reuses `/tmp/ax_jit_<hash>.so` if present (from reading `jit.ax`; not probed) | interpreter with JIT | medium on shared machines | none found | not known |
 | Raw memory is unchecked and the tiers differ | probes `h25`, `h26` | both, differ | by design (escape hatch) | artex-msvc.91, artex-l6u5 | not known |

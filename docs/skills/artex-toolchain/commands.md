@@ -46,7 +46,7 @@ Call `compiler/target/native/axc` directly, with `AX_STD_DIR=lib/std` so `use st
 | `AX_NATIVE_ONLY=1` | same as `--native-only` |
 | `AX_NO_Z3=1` | same as `verify --no-z3` |
 | `AX_LEAN=<path>` | the `lean` binary the Lean oracle script uses |
-| `AX_JIT=1` / `AX_JIT_DIR=<dir>` | interpreter JIT and its cache directory (default `/tmp`: set a private directory on a shared machine) |
+| `AX_JIT=1` / `AX_JIT_DIR=<dir>` | interpreter JIT and its cache directory (default: a private per-user directory; an explicit one must be writable only by you) |
 | `AX_DEATH_JSON=1` | interpreter-tier deaths as one JSON object |
 | `AX_STD_DIR=<dir>` | where `use std::..` looks (set by `scripts/ax`) |
 | `AX_PHASE_MEM=1`, `AX_DFE_STATS=1` | compiler diagnostics |

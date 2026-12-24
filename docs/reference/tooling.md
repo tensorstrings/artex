@@ -97,7 +97,7 @@ Because `run` and `build` write build products beside the source, run them on a 
 | `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB; `0` turns automatic collection off). |
 | `AX_GC_STATS=1` | print one line per collection to standard error. |
 | `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. |
-| `AX_JIT_DIR=<dir>` | where the JIT cache lives. |
+| `AX_JIT_DIR=<dir>` | where the JIT cache lives; use a directory only you can write. Default: `ax_jit_$USER` under `$TMPDIR` or `/tmp`, refused unless you own it with mode 0700. |
 | `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
 | `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter (the same as `--native-only`). |
 | `AX_STD_DIR=<dir>` | where `use std::...` looks for the shipped library (set by `scripts/ax`). |

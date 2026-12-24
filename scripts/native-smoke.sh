@@ -640,4 +640,5 @@ grep -q 'out of bounds' fallback.log
 cp -R "$root/apps/ledger" ledger
 "$ax" test ledger/tests/app_tests.ax
 "$root/scripts/project-smoke.sh" "$ax"
-echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC, ledger tests and projects passed"
+"$root/scripts/hostile-names.sh" "$ax"
+echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC, ledger tests, projects and hostile names passed"

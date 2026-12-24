@@ -306,5 +306,5 @@ trusted and nothing checks it.
 - `proofck.ax` (184 lines): an older proof kernel, wired to no verdict.
 - The ε (defect) quantity: a declared integer the grade checker adds up; nothing computes it.
 - The JIT (`AX_JIT=1`): off by default. When on, it compiles with clang and loads a shared object
-  from a content-addressed path in `/tmp` (or `$AX_JIT_DIR`), reusing an existing file; see the
+  from a content-addressed path in a private per-user directory (or `$AX_JIT_DIR`), reusing an existing file; see the
   threat model.
