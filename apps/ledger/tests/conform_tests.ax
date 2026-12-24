@@ -1,0 +1,725 @@
+// apps/ledger/tests/conform_tests.ax - the ledger's code run against its lifecycle model
+// (bead artex-58f.4): the same actions drive lifecycle.ax::next and the real parser and book, and
+// the two are compared after every step.
+//   scripts/ax test apps/ledger/tests/conform_tests.ax
+//   AX_PROP_REPLAY='<token>' scripts/ax test apps/ledger/tests/conform_tests.ax
+//
+// WHAT IS REAL. The ledger has no lifecycle code: it reads a journal, refuses a transaction that
+// does not balance, and computes balances. So the actions map onto it like this:
+//   balance    app: `parse_result` (what `ledger check` runs) accepts the draft's text
+//   post       app: `parse_result` accepts the journal with the draft's text added at the end; the
+//              account balances are then the app's own (`balances`, `register`, `ledger_total`)
+//   edit       INPUT, not an app action: the adapter rewrites the amount in the text, as a person
+//              with an editor would. Once posted, that text is in the journal, and the app reads it
+//   reverse    UNSUPPORTED: the app has no such operation. A run that needs it stops there and is
+//              INCONCLUSIVE, by name
+// The adapter keeps three things the app has nowhere to store: the draft's amounts, the answer of
+// the last `balance`, and the journal's text. It never refuses an action on the app's behalf.
+//
+// VERDICTS of one run: AGREES; DISAGREES (the first difference, by identity); KNOWN (it met only
+// differences listed in `known_ids`, each tried for real, counted and then undone in the adapter);
+// INCONCLUSIVE (an unsupported action, or a model search that came back BOUND). Only AGREES is
+// agreement.
+
+use std::mc::{McOpts, McResult, mc_check, mc_graph}
+use std::option::{Ok, Err}
+use std::prop::{PropOpts, PropResult, PropToken, prop_find, prop_adopt, prop_replay, prop_pin, prop_test, prop_decode, prop_error, prop_build, prop_path_choices, gen_list, gen_weighted, gen_const, gen_path}
+use app::{parse_result}
+use book::{RegRow, balances, register, ledger_total}
+use lifecycle::{Life, start, next, broken_next, reopen_next, draft, balanced, posted, reversed, books_balance, posted_frozen, reversal_restores, check_lifecycle}
+use model::{Txn, Posting, ParseError, txn_sum}
+
+fn check(name: Str, ok: Bool) -> i64 {
+    if ok {
+        0
+    } else {
+        print("  check failed: ${name}")
+        1
+    }
+}
+
+fn check_eq(name: Str, got: Str, want: Str) -> i64 {
+    if got == want {
+        0
+    } else {
+        print("  check failed: ${name}")
+        print("    got:  ${got}")
+        print("    want: ${want}")
+        1
+    }
+}
+
+// ─── the actions ─────────────────────────────────────────────────────────────────────────────
+
+fn actions() -> Dyn {
+    ["edit_a_up", "edit_a_down", "edit_b_up", "edit_b_down", "balance", "post", "reverse"]
+}
+
+fn life(x: Dyn) -> Life {
+    x
+}
+
+/// The name of the model's step from `s` to `t`. The model has no labels, so they are read off the
+/// two states; the guards and the updates stay in lifecycle.ax alone.
+fn label(s: Life, t: Life) -> Str {
+    if t.a > s.a { "edit_a_up" }
+    else if t.a < s.a { "edit_a_down" }
+    else if t.b > s.b { "edit_b_up" }
+    else if t.b < s.b { "edit_b_down" }
+    else if t.status == balanced() { "balance" }
+    else if t.status == posted() { "post" }
+    else if t.status == reversed() { "reverse" }
+    else { "unknown" }
+}
+
+/// The model's successors of `s` by action `act`: one state, or none when the model refuses it.
+fn model_step(g: Rig, s: Life, act: Str) -> Dyn {
+    let k = "${act} ${s.status} ${s.a} ${s.b} ${s.frozen_a} ${s.frozen_b} ${s.led_a} ${s.led_b}"
+    if !has(g.steps, k) { insert(g.steps, k, fresh_step(s, act)) }
+    get(g.steps, k)
+}
+
+fn fresh_step(s: Life, act: Str) -> Dyn {
+    let out = list()
+    for t in next(s) {
+        if label(s, life(t)) == act { push(out, t) }
+    }
+    out
+}
+
+fn labels(trace: Dyn) -> Dyn {
+    let out = list()
+    for i in 1..len(trace) { push(out, label(life(get(trace, i - 1)), life(get(trace, i)))) }
+    out
+}
+
+// ─── the application side ────────────────────────────────────────────────────────────────────
+
+/// `marked` is the app's last answer to `balance` for these amounts; `entries` counts the times
+/// the app accepted the transaction into `journal`.
+struct App {
+    a: i64,
+    b: i64,
+    marked: Bool,
+    entries: i64,
+    journal: Str,
+}
+
+/// An unrelated first transaction, so that a refused journal cannot look like an empty one.
+fn opening() -> Str {
+    "2024-01-01 Opening\n    assets:other   7\n    equity:opening\n"
+}
+
+fn txn_text(a: i64, b: i64) -> Str {
+    "2024-01-02 T\n    side:a   ${a}\n    side:b   ${b}\n"
+}
+
+/// How the app is told to post: the text appended to the journal for amounts `a` and `b`.
+fn honest(a: i64, b: i64) -> Str {
+    txn_text(a, b)
+}
+
+/// THE DELIBERATE BUG (test code only): each amount is booked to the other account. The entry still
+/// balances, so neither the parser nor `books_balance` can notice.
+fn swapped(a: i64, b: i64) -> Str {
+    txn_text(b, a)
+}
+
+/// What one property runs with: how a posting is written, the differences to step over, the
+/// counters of what became of each step, and the answers of the app and the model so far. Both
+/// are functions of their input alone, so each distinct input goes through them once: runs repeat
+/// the same few, and the interpreter tier needs about 10 ms for a journal.
+struct Rig {
+    entry: (i64, i64) -> Str,
+    known: Dyn,
+    tally: Dyn,
+    parsed: Dyn,
+    views: Dyn,
+    steps: Dyn,
+}
+
+fn rig(entry: (i64, i64) -> Str, known: Dyn) -> Rig {
+    Rig(entry: entry, known: known, tally: dict(), parsed: dict(), views: dict(), steps: dict())
+}
+
+/// "" when the app accepts `text`, else the kind of its parse error.
+fn refusal(g: Rig, text: Str) -> Str {
+    if !has(g.parsed, text) {
+        insert(g.parsed, text, match parse_result(text) {
+            Ok(ts) => "",
+            Err(e) => error_kind(e),
+        })
+    }
+    get(g.parsed, text)
+}
+
+fn error_kind(e: ParseError) -> Str {
+    e.kind
+}
+
+fn edited(p: App, a: i64, b: i64) -> App {
+    if p.entries == 0 {
+        App(a: a, b: b, marked: false, entries: 0, journal: p.journal)
+    } else {
+        App(a: a, b: b, marked: p.marked, entries: p.entries, journal: opening() + txn_text(a, b))
+    }
+}
+
+/// Do `act` to the application.
+fn app_step(g: Rig, p: App, act: Str) -> App {
+    if act == "edit_a_up" { edited(p, p.a + 1, p.b) }
+    else if act == "edit_a_down" { edited(p, p.a - 1, p.b) }
+    else if act == "edit_b_up" { edited(p, p.a, p.b + 1) }
+    else if act == "edit_b_down" { edited(p, p.a, p.b - 1) }
+    else if act == "balance" {
+        App(a: p.a, b: p.b, marked: refusal(g, txn_text(p.a, p.b)) == "", entries: p.entries, journal: p.journal)
+    } else if act == "post" {
+        let entry = g.entry
+        let j = p.journal + entry(p.a, p.b)
+        if refusal(g, j) == "" { App(a: p.a, b: p.b, marked: p.marked, entries: p.entries + 1, journal: j) } else { p }
+    } else { panic("no application action `${act}`")  p }
+}
+
+// ─── what is compared ────────────────────────────────────────────────────────────────────────
+
+/// The state both sides can show: the status, the booked amounts of the transaction and the two
+/// account balances. `error` is not "" when the app refuses its journal or its reports disagree.
+/// The amounts of a draft are not here: the app never sees them unless they balance.
+struct View {
+    status: Str,
+    booked_a: i64,
+    booked_b: i64,
+    led_a: i64,
+    led_b: i64,
+    error: Str,
+}
+
+fn status_name(st: i64) -> Str {
+    if st == draft() { "draft" } else if st == balanced() { "balanced" } else if st == posted() { "posted" } else { "reversed" }
+}
+
+fn model_view(s: Life) -> View {
+    View(status: status_name(s.status), booked_a: s.frozen_a, booked_b: s.frozen_b, led_a: s.led_a, led_b: s.led_b, error: "")
+}
+
+fn bad_view(why: Str) -> View {
+    View(status: "none", booked_a: 0, booked_b: 0, led_a: 0, led_b: 0, error: why)
+}
+
+fn app_view(g: Rig, p: App) -> View {
+    let k = "${p.marked} ${p.entries} ${p.journal}"
+    if !has(g.views, k) { insert(g.views, k, fresh_view(p)) }
+    get(g.views, k)
+}
+
+fn fresh_view(p: App) -> View {
+    match parse_result(p.journal) {
+        Err(e) => bad_view("journal-refused-${error_kind(e)}"),
+        Ok(ts) => book_view(p, ts),
+    }
+}
+
+/// The last running total of the register of `acct`, 0 without postings.
+fn running(txns: List[Txn], acct: Str) -> i64 {
+    let rows = register(txns, acct)
+    if len(rows) == 0 { 0 } else {
+        let r: RegRow = get(rows, len(rows) - 1)
+        r.running
+    }
+}
+
+/// The amount the last transaction books to its posting `i`.
+fn last_amount(txns: List[Txn], i: i64) -> i64 {
+    let t: Txn = get(txns, len(txns) - 1)
+    let ps: List[Posting] = t.postings
+    let q: Posting = get(ps, i)
+    q.amount
+}
+
+fn book_view(p: App, txns: List[Txn]) -> View {
+    let bal = balances(txns)
+    let a = get_or(bal, "side:a", 0)
+    let b = get_or(bal, "side:b", 0)
+    let n = len(txns) - 1
+    // (before `ledger_total`, which stops the program on such a journal)
+    if txn_sum(get(txns, n)) != 0 { bad_view("unbalanced-entry") }
+    else if n != p.entries { bad_view("entry-count") }
+    else if running(txns, "side:a") != a || running(txns, "side:b") != b { bad_view("register-differs") }
+    else if ledger_total(txns) != 0 || get_or(bal, "assets:other", 0) != 7 { bad_view("other-accounts") }
+    else if n == 0 { View(status: if p.marked { "balanced" } else { "draft" }, booked_a: 0, booked_b: 0, led_a: a, led_b: b, error: "") }
+    else { View(status: "posted", booked_a: last_amount(txns, 0), booked_b: last_amount(txns, 1), led_a: a, led_b: b, error: "") }
+}
+
+fn show_view(v: View) -> Str {
+    if v.error != "" { v.error } else { "${v.status} booked ${v.booked_a}/${v.booked_b} books A=${v.led_a} B=${v.led_b}" }
+}
+
+/// What kind of difference: `want` is the model's view, `was` the view both sides had before.
+fn kind(was: View, want: View, got: View) -> Str {
+    if got.error != "" { got.error }
+    else if want == was { "app-moves" }
+    else if got == was { "app-stays" }
+    else if got.led_a != want.led_a || got.led_b != want.led_b { "balances" }
+    else if got.status != want.status { "status" }
+    else { "booked-amounts" }
+}
+
+/// The amounts of the state in which an action was tried.
+fn amounts_class(s: Life) -> Str {
+    if s.a + s.b != 0 { "unbalanced" } else if s.a == 0 { "zero" } else { "nonzero" }
+}
+
+/// A difference is named <action>.<model status>.<amounts>.<kind>, all from before the step.
+fn diff_id(s: Life, act: Str, k: Str) -> Str {
+    let verb = if len(act) > 4 && act[0:4] == "edit" { "edit" } else { act }
+    "${verb}.${status_name(s.status)}.${amounts_class(s)}.${k}"
+}
+
+/// The real disagreements between the app and the model (README, "The app and its lifecycle
+/// model"). Each has a test below with its smallest run. `test_every_state_and_action` fails when
+/// one is missing here and when one listed here no longer happens.
+fn known_ids() -> Dyn {
+    [
+        "balance.draft.zero.app-moves",
+        "edit.posted.nonzero.journal-refused-unbalanced",
+        "post.draft.nonzero.app-moves",
+        "post.draft.zero.app-moves",
+        "post.posted.nonzero.app-moves",
+    ]
+}
+
+// ─── one run ─────────────────────────────────────────────────────────────────────────────────
+
+/// `diff` is the identity of the first difference that is not known, `detail` says what both sides
+/// showed; `compared` counts the steps after which the two states were compared.
+struct Run {
+    verdict: Str,
+    diff: Str,
+    detail: Str,
+    compared: i64,
+    known: Dyn,
+    unsupported: Dyn,
+}
+
+fn bump(d: Dyn, k: Str) -> i64 {
+    insert(d, k, get_or(d, k, 0) + 1)
+    0
+}
+
+/// Drive both sides through `acts`. `g.tally` counts every step by what became of it.
+fn run_actions(g: Rig, acts: Dyn) -> Run {
+    var s := start()
+    var p := App(a: 0, b: 0, marked: false, entries: 0, journal: opening())
+    var diff := ""
+    var detail := ""
+    var stop := false
+    var compared := 0
+    let met = list()
+    let unsup = list()
+    for i in 0..len(acts) {
+        if !stop {
+            let act: Str = get(acts, i)
+            let succ = model_step(g, s, act)
+            let to = if len(succ) == 0 { s } else { life(get(succ, 0)) }
+            if act == "reverse" {
+                push(unsup, "reverse")
+                bump(g.tally, if len(succ) == 0 { "unsupported: reverse (the model refuses it here too)" } else { "unsupported: reverse (the run ends)" })
+                stop := len(succ) > 0
+            } else if len(succ) == 0 && at_limit(s, act) {
+                // -2..2 keeps the model finite; it is not a rule about transactions.
+                push(unsup, "edit beyond the model's -2..2")
+                bump(g.tally, "unsupported: edit beyond the model's -2..2")
+            } else {
+                let q = app_step(g, p, act)
+                let was = model_view(s)
+                let want = model_view(to)
+                let got = app_view(g, q)
+                compared := compared + 1
+                if got == want {
+                    bump(g.tally, "agree: ${act}${if len(succ) == 0 { " changes nothing" } else { "" }}${if act[0:4] == "edit" { " (input: the app has no edit)" } else { "" }}")
+                    s := to
+                    p := q
+                } else {
+                    let id = diff_id(s, act, kind(was, want, got))
+                    if contains(g.known, id) {
+                        // tried for real, counted, and undone, so that the run can go on.
+                        bump(g.tally, "known: ${id}")
+                        push(met, id)
+                    } else {
+                        diff := id
+                        detail := "step ${i + 1} (${act}): model ${show_view(want)}; app ${show_view(got)}"
+                        stop := true
+                    }
+                }
+            }
+        }
+    }
+    let verdict = if diff != "" { "DISAGREES" } else if len(unsup) > 0 { "INCONCLUSIVE" } else if len(met) > 0 { "KNOWN" } else { "AGREES" }
+    Run(verdict: verdict, diff: diff, detail: detail, compared: compared, known: met, unsupported: unsup)
+}
+
+fn contains(xs: Dyn, x: Str) -> Bool {
+    var hit := false
+    for y in xs { hit := hit || y == x }
+    hit
+}
+
+/// Would `act` leave the model's range of amounts, in a state where the model allows edits?
+fn at_limit(s: Life, act: Str) -> Bool {
+    if s.status != draft() && s.status != balanced() { false }
+    else if act == "edit_a_up" { s.a == 2 }
+    else if act == "edit_a_down" { s.a == -2 }
+    else if act == "edit_b_up" { s.b == 2 }
+    else if act == "edit_b_down" { s.b == -2 }
+    else { false }
+}
+
+/// "AGREES", "KNOWN: <ids>", "DISAGREES: <id>: <detail>" or "INCONCLUSIVE: unsupported <actions>".
+fn run_line(r: Run) -> Str {
+    if r.verdict == "DISAGREES" { "DISAGREES: ${r.diff}: ${r.detail}" }
+    else if r.verdict == "INCONCLUSIVE" { "INCONCLUSIVE: unsupported ${to_str(r.unsupported)} after ${r.compared} compared steps" }
+    else if r.verdict == "KNOWN" { "KNOWN: ${to_str(r.known)}" }
+    else { "AGREES" }
+}
+
+fn print_tally(t: Dyn) -> i64 {
+    for k in keys(t) { print("    ${pad5(get(t, k))}  ${k}") }
+    0
+}
+
+fn pad5(n: i64) -> Str {
+    var s := "${n}"
+    while len(s) < 5 { s := " " + s }
+    s
+}
+
+fn count(t: Dyn, k: Str) -> i64 {
+    get_or(t, k, 0)
+}
+
+// ─── as std::prop properties ─────────────────────────────────────────────────────────────────
+
+/// Sequences of up to 16 action names, legal or not, weighted so that many runs reach `post`.
+fn gen_actions() -> (Dyn) -> Dyn {
+    let w = [2, 2, 2, 2, 7, 4, 1]
+    let gs = list()
+    let acts = actions()
+    for i in 0..len(acts) { push(gs, [get(w, i), gen_const(get(acts, i))]) }
+    gen_list(0, 16, gen_weighted(gs))
+}
+
+/// The judge of a sequence of actions. "" means no unknown difference was found, not that the
+/// run was conclusive: `g.tally` has the rest.
+fn judge(g: Rig) -> (Dyn) -> Str {
+    fn(acts) => diff_of(run_actions(g, acts))
+}
+
+fn diff_of(r: Run) -> Str {
+    r.diff
+}
+
+/// The choices that make `gen_actions` produce `acts`: a 1 and the index of each action, then the
+/// 0 that ends the list. A model trace becomes a case of the same property this way.
+fn action_choices(acts: Dyn) -> Dyn {
+    let out = list()
+    let names = actions()
+    for act in acts {
+        push(out, 1)
+        for i in 0..len(names) { if get(names, i) == act { push(out, i) } }
+    }
+    push(out, 0)
+}
+
+/// Does AX_PROP_REPLAY hold a token of the property `name`?
+fn replaying(name: Str) -> Bool {
+    match prop_decode(getenv("AX_PROP_REPLAY")) {
+        Err(e) => false,
+        Ok(t) => token_name(t) == name,
+    }
+}
+
+fn token_name(t: PropToken) -> Str {
+    t.name
+}
+
+/// Is AX_PROP_REPLAY for another property of this file than `name`? Then the long tests say so
+/// and do not run, which keeps a replay short. A malformed or foreign token skips nothing.
+fn replaying_other(name: Str) -> Bool {
+    match prop_decode(getenv("AX_PROP_REPLAY")) {
+        Err(e) => false,
+        Ok(t) => {
+            let n = token_name(t)
+            let other = n != name && len(n) > 7 && n[0:7] == "ledger-"
+            if other { print("  not run: ${name} (AX_PROP_REPLAY is for ${n})") }
+            other
+        },
+    }
+}
+
+/// `known_ids` without `id`: a judge with it finds that one disagreement.
+fn known_but(id: Str) -> Dyn {
+    let out = list()
+    for k in known_ids() { if k != id { push(out, k) } }
+    out
+}
+
+fn opts(cases: i64) -> PropOpts {
+    PropOpts(seed: 58, cases: cases, max_shrinks: 2000, tier: "", announce: false)
+}
+
+/// Random runs: every difference is a known one. The counts are the same for a given seed; the
+/// checks on them fail if a change of the generator leaves nothing worth comparing.
+fn test_random_actions() -> i64 {
+    if replaying_other("ledger-lifecycle") { 0 } else { random_actions() }
+}
+
+fn random_actions() -> i64 {
+    let g = rig(honest, known_ids())
+    let tally = g.tally
+    let bad = prop_test("ledger-lifecycle", gen_actions(), judge(g), opts(400))
+    if getenv("AX_PROP_REPLAY") != "" { bad } else {
+        print("  400 random runs, by step:")
+        print_tally(tally)
+        bad
+        + check("postings were compared", count(tally, "agree: post") >= 10)
+        + check("refused postings were compared", count(tally, "agree: post changes nothing") >= 30)
+        + check("edits of a balanced draft were compared", count(tally, "agree: edit_a_up (input: the app has no edit)") >= 30)
+    }
+}
+
+// ─── every state, every action ───────────────────────────────────────────────────────────────
+
+fn caps(states: i64) -> McOpts {
+    McOpts(max_states: states, max_depth: 60, max_ms: 0, deadlock: false)
+}
+
+/// The path to state `i` of an `mc_graph`, as states.
+fn path_to(g: Dyn, i: i64) -> Dyn {
+    let back = list()
+    var k := i
+    while k >= 0 {
+        push(back, get(get(g, 0), k))
+        k := get(get(g, 1), k)
+    }
+    let out = list()
+    for j in 0..len(back) { push(out, get(back, len(back) - 1 - j)) }
+    out
+}
+
+/// The model is finite, so this is exhaustive over one step from each of its states: each action,
+/// legal or not, tried once at the end of a shortest run to that state. So the lengths checked at
+/// the end are the shortest possible, which shrinking alone does not promise.
+fn test_every_state_and_action() -> i64 {
+    if replaying_other("every state and action") { 0 } else { every_state_and_action() }
+}
+
+fn every_state_and_action() -> i64 {
+    let g = mc_graph([start()], next, caps(20000))
+    let on = rig(honest, known_ids())
+    let verdicts = dict()
+    let ids = dict()
+    var bad := 0
+    for i in 0..len(get(g, 0)) {
+        for act in actions() {
+            let acts = labels(path_to(g, i))
+            push(acts, act)
+            let r = run_actions(on, acts)
+            bump(verdicts, r.verdict)
+            for k in r.known { insert(ids, k, min(get_or(ids, k, 99), len(acts))) }
+            if r.verdict == "DISAGREES" {
+                print("  ${to_str(acts)}: ${run_line(r)}")
+                bad := bad + 1
+            }
+        }
+    }
+    let lengths = list()
+    for k in keys(ids) { push(lengths, get(ids, k)) }
+    print("  ${len(get(g, 0))} model states x ${len(actions())} actions:")
+    print_tally(verdicts)
+    bad
+    + check("the model was explored completely", get(g, 5) == "")
+    + check_eq("the known differences are the ones that happen", to_str(keys(ids)), to_str(known_ids()))
+    + check_eq("the length of the shortest run to each", to_str(lengths), "[1, 5, 3, 1, 5]")
+}
+
+// ─── the real disagreements, each with its smallest run ──────────────────────────────────────
+
+/// Look for the known difference `id` as if it were not known: it must be found, and shrink to
+/// exactly `smallest`. With a token of it in AX_PROP_REPLAY, only that run is made, and fails.
+fn pin_difference(id: Str, smallest: Dyn, detail: Str) -> i64 {
+    let name = "ledger-without-${id}"
+    let j = judge(rig(honest, known_but(id)))
+    if replaying(name) { prop_pin(getenv("AX_PROP_REPLAY"), name, gen_actions(), j) }
+    else if replaying_other(name) { 0 }
+    else { find_difference(name, j, id, smallest, detail) }
+}
+
+fn find_difference(name: Str, j: (Dyn) -> Str, id: Str, smallest: Dyn, detail: Str) -> i64 {
+    let r = prop_find(name, gen_actions(), j, opts(300))
+    let k = run_actions(rig(honest, known_but(id)), smallest)
+    print("  ${id}")
+    print("    smallest run: ${to_str(r.value)}")
+    print("    ${k.detail}")
+    print("    token: ${r.token}")
+    check_eq("${id} is found", r.id, id)
+    + check("${id}: shrinking finished", r.complete)
+    + check_eq("${id}: the smallest run", to_str(r.value), to_str(smallest))
+    + check_eq("${id}: what both sides show", k.detail, detail)
+}
+
+fn test_disagreement_zero_amounts() -> i64 {
+    pin_difference("balance.draft.zero.app-moves", ["balance"], "step 1 (balance): model draft booked 0/0 books A=0 B=0; app balanced booked 0/0 books A=0 B=0")
+    + pin_difference("post.draft.zero.app-moves", ["post"], "step 1 (post): model draft booked 0/0 books A=0 B=0; app posted booked 0/0 books A=0 B=0")
+}
+
+fn test_disagreement_post_without_balance() -> i64 {
+    pin_difference("post.draft.nonzero.app-moves", ["edit_a_up", "edit_b_down", "post"], "step 3 (post): model draft booked 0/0 books A=0 B=0; app posted booked 1/-1 books A=1 B=-1")
+}
+
+fn test_disagreement_post_twice() -> i64 {
+    pin_difference("post.posted.nonzero.app-moves", ["edit_a_up", "edit_b_down", "balance", "post", "post"], "step 5 (post): model posted booked 1/-1 books A=1 B=-1; app posted booked 1/-1 books A=2 B=-2")
+}
+
+/// One edit unbalances the journal, which the app refuses; a second one that balances it again is
+/// accepted, and the books have changed after posting with no trace of it.
+fn test_disagreement_edit_after_post() -> i64 {
+    let g = rig(honest, known_ids())
+    var p := App(a: 0, b: 0, marked: false, entries: 0, journal: opening())
+    for act in ["edit_a_up", "edit_b_down", "balance", "post", "edit_a_up", "edit_b_down"] { p := app_step(g, p, act) }
+    pin_difference("edit.posted.nonzero.journal-refused-unbalanced", ["edit_a_up", "edit_b_down", "balance", "post", "edit_a_up"], "step 5 (edit_a_up): model posted booked 1/-1 books A=1 B=-1; app journal-refused-unbalanced")
+    + check_eq("editing both postings goes unnoticed", show_view(app_view(g, p)), "posted booked 2/-2 books A=2 B=-2")
+}
+
+// ─── the traces of the model checker ─────────────────────────────────────────────────────────
+
+/// Replay one std::mc result against the app, as a line. HOLDS has no trace to run. BOUND is
+/// INCONCLUSIVE whatever the reason: nothing was found in a part of the states.
+fn replay_result(r: McResult, step: (Dyn) -> Dyn, known: Dyn) -> Str {
+    if r.verdict == "HOLDS" { "HOLDS: no trace to replay" }
+    else if r.verdict == "BOUND" { "INCONCLUSIVE: BOUND (${r.reason})" }
+    else {
+        match prop_path_choices([start()], step, 12, r.trace) {
+            Err(e) => "DISAGREES: not a trace of its machine: ${prop_error(e)}",
+            Ok(cs) => match prop_build(gen_path([start()], step, 12), cs) {
+                Err(e) => "DISAGREES: ${prop_error(e)}",
+                Ok(trace) => run_line(run_actions(rig(honest, known), labels(trace))),
+            },
+        }
+    }
+}
+
+fn never_posted(s: Life) -> Bool {
+    s.status != posted()
+}
+
+fn never_posted_two(s: Life) -> Bool {
+    s.status != posted() || s.a != -2
+}
+
+fn never_reversed(s: Life) -> Bool {
+    s.status != reversed()
+}
+
+/// Reachability questions to the real protocol: the checker's answer to "never posted" is a
+/// shortest legal run that posts, which the app must follow step by step.
+fn probes(states: i64) -> Dyn {
+    mc_check([start()], next, [["never_posted", never_posted], ["never_posted_two", never_posted_two], ["never_reversed", never_reversed]], caps(states))
+}
+
+fn result_at(rs: Dyn, i: i64) -> McResult {
+    get(rs, i)
+}
+
+fn test_model_traces() -> i64 {
+    let rs = probes(20000)
+    let r0 = result_at(rs, 0)
+    check("a run that posts takes 4 steps", len(r0.trace) == 5)
+    + check_eq("posting", replay_result(r0, next, []), "AGREES")
+    + check_eq("posting -2/2", replay_result(result_at(rs, 1), next, []), "AGREES")
+    + check_eq("reversing", replay_result(result_at(rs, 2), next, []), "INCONCLUSIVE: unsupported [reverse] after 4 compared steps")
+}
+
+/// `check_reopen` with a smaller cap: its states never end, so a larger one only costs time.
+fn reopen(states: i64) -> Dyn {
+    mc_check([start()], reopen_next, [["books_balance", books_balance], ["posted_frozen", posted_frozen], ["reversal_restores", reversal_restores]], caps(states))
+}
+
+/// The traces of the two faulty models. Both edit a posted transaction, which the app cannot
+/// refuse, and the replay stops at that step.
+fn test_faulty_model_traces() -> i64 {
+    let want = "DISAGREES: edit.posted.nonzero.journal-refused-unbalanced"
+    let broken = check_lifecycle(true)
+    var bad := 0
+    for i in 0..3 {
+        let line = replay_result(result_at(broken, i), broken_next, [])
+        bad := bad + check_eq("broken_next, property ${i}", line[0:min(len(line), len(want))], want)
+    }
+    let line = replay_result(result_at(reopen(400), 2), reopen_next, [])
+    bad + check_eq("reopen_next", line[0:min(len(line), len(want))], want)
+}
+
+/// BOUND never turns into agreement: not for the infinite faulty model, and not for the real one
+/// when its search is cut short.
+fn test_bound_is_inconclusive() -> i64 {
+    let good = check_lifecycle(false)
+    let open = reopen(400)
+    let cut = probes(5)
+    let r = result_at(cut, 0)
+    check_eq("the real protocol holds", replay_result(result_at(good, 0), next, []), "HOLDS: no trace to replay")
+    + check_eq("reopen_next, books_balance", replay_result(result_at(open, 0), reopen_next, []), "INCONCLUSIVE: BOUND (state cap 400)")
+    + check_eq("reopen_next, posted_frozen", replay_result(result_at(open, 1), reopen_next, []), "INCONCLUSIVE: BOUND (state cap 400)")
+    + check_eq("a search cut at 5 states", replay_result(r, next, []), "INCONCLUSIVE: BOUND (state cap 5)")
+}
+
+// ─── the test can fail ───────────────────────────────────────────────────────────────────────
+
+fn broken_name() -> Str {
+    "ledger-broken-post"
+}
+
+/// `swapped` books each amount to the other account. It must be caught, shrunk to the shortest run
+/// that posts, and replayed from its token; the same token must pass with the honest adapter.
+/// scripts/native-smoke.sh replays the printed token in a new process.
+fn test_broken_post_is_caught() -> i64 {
+    let j = judge(rig(swapped, known_ids()))
+    if replaying(broken_name()) { prop_pin(getenv("AX_PROP_REPLAY"), broken_name(), gen_actions(), j) } else { find_broken_post(j) }
+}
+
+fn find_broken_post(j: (Dyn) -> Str) -> i64 {
+    let r = prop_find(broken_name(), gen_actions(), j, opts(300))
+    let k = run_actions(rig(swapped, known_ids()), r.value)
+    print("  broken post: ${to_str(r.value)}")
+    print("    ${k.detail}")
+    print("  broken post token: ${r.token}")
+    check_eq("the identity", r.id, "post.balanced.nonzero.balances")
+    + check("shrinking finished", r.complete)
+    + check_eq("the smallest run", to_str(r.value), "[edit_a_up, edit_b_down, balance, post]")
+    + check_eq("replayed, broken", replayed(r.token, swapped), "FAILED")
+    + check_eq("replayed, honest", replayed(r.token, honest), "PASSED")
+}
+
+fn replayed(token: Str, entry: (i64, i64) -> Str) -> Str {
+    match prop_replay(token, broken_name(), gen_actions(), judge(rig(entry, known_ids()))) {
+        Ok(r) => verdict_of(r),
+        Err(e) => prop_error(e),
+    }
+}
+
+fn verdict_of(r: PropResult) -> Str {
+    r.verdict
+}
+
+/// The model checker's own trace catches it too: the 6-step run that posts -2/2 shrinks to 4.
+fn test_broken_post_fails_a_model_trace() -> i64 {
+    let acts = labels(result_at(probes(20000), 1).trace)
+    match prop_adopt("ledger-broken-trace", gen_actions(), judge(rig(swapped, known_ids())), action_choices(acts), opts(1)) {
+        Err(e) => check(prop_error(e), false),
+        Ok(r) => trace_checks(r, len(acts)),
+    }
+}
+
+fn trace_checks(r: PropResult, before: i64) -> i64 {
+    check_eq("the identity", r.id, "post.balanced.nonzero.balances")
+    + check("the trace had 6 steps", before == 6)
+    + check_eq("it shrinks to 4", to_str(r.value), "[edit_a_up, edit_b_down, balance, post]")
+}

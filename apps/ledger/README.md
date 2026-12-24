@@ -34,6 +34,7 @@ scripts/ax test apps/ledger/tests/parse_tests.ax
 scripts/ax test apps/ledger/tests/book_tests.ax
 scripts/ax test apps/ledger/tests/app_tests.ax
 scripts/ax test apps/ledger/tests/lifecycle_tests.ax
+scripts/ax test apps/ledger/tests/conform_tests.ax   # the app against its lifecycle model
 scripts/ax verify --no-z3 apps/ledger/main.ax     # the proofs (split.ax, dates.ax, book.ax)
 ```
 
@@ -135,6 +136,36 @@ month, every call to `encode_date` from the parser satisfies its preconditions, 
 generator, explained in `gen.ax`). The solver cannot see inside lists, so "every transaction in
 the parsed journal sums to zero" is checked at run time (by the parser, and again by
 `ledger_total`), not proved.
+
+## The app and its lifecycle model
+
+`lifecycle.ax` describes a protocol; the app has no lifecycle code. `tests/conform_tests.ax` drives
+both with the same actions and compares status, booked amounts and balances after every step: over
+random runs, over every action in every state of the model, and over the traces `std::mc` finds.
+`balance` is the parser accepting the transaction, `post` is the app accepting a journal with the
+transaction added to it, and an edit is made to the journal's text by the test, because the app
+has no edit command. `reverse` has no counterpart in the app: a run that needs it is
+reported INCONCLUSIVE, by name, and so is a model search that stops at a cap (BOUND).
+
+Where both sides can be compared, they differ in these cases only. The test keeps the smallest
+run of each, and fails if one disappears or a new one turns up:
+
+| Smallest run | The model | The app |
+|---|---|---|
+| `balance` | refuses amounts 0 and 0 | accepts the transaction |
+| `post` | refuses amounts 0 and 0 | accepts the transaction (the books do not change) |
+| `edit_a_up, edit_b_down, post` | refuses to post before `balance` | books it: there is no separate mark |
+| `edit_a_up, edit_b_down, balance, post, post` | posts once | books it twice: equal transactions are not duplicates to it |
+| `edit_a_up, edit_b_down, balance, post, edit_a_up` | refuses to edit after posting | reads the edited text: it refuses the unbalanced journal, and accepts it once the other posting is edited too |
+
+So the model's safety rule, "a posted transaction is never edited", is not something this app
+enforces; its journal is a text file that it only reads.
+
+A failing run prints a token. To run that one case again:
+
+```
+AX_PROP_REPLAY='<token>' scripts/ax test apps/ledger/tests/conform_tests.ax
+```
 
 ## Workarounds in this code, and why
 

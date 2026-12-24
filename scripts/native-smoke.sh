@@ -639,6 +639,35 @@ grep -q 'out of bounds' fallback.log
 # Exercise the dynamic tier and library lookup with a real multi-module project.
 cp -R "$root/apps/ledger" ledger
 "$ax" test ledger/tests/app_tests.ax
+"$ax" test ledger/tests/lifecycle_tests.ax
+
+# The ledger against its lifecycle model, on both tiers. The unit catches a bug planted in its own
+# adapter and prints the token; here the token must reproduce it in a new process on each tier.
+conform=ledger/tests/conform_tests.ax
+axc="$(dirname "$ax")/../libexec/artex/axc"
+[[ -x "$axc" ]] || axc="$root/compiler/target/native/axc"
+interp_conform() {
+  ( ulimit -s unlimited 2>/dev/null || ulimit -s 1048576 2>/dev/null || true
+    AX_GC=1 AX_STD_DIR="$root/lib/std" "$axc" interp-test "$conform" )
+}
+"$ax" test --native-only "$conform" >conform.log 2>&1 || { cat conform.log; exit 1; }
+interp_conform >conform.interp.log 2>&1 || { cat conform.interp.log; exit 1; }
+diff <(grep -v -e '^warning:' -e 'warnings\{0,1\} generated\.$' conform.log) conform.interp.log
+token="$(sed -n 's/^  broken post token: //p' conform.log)"
+[[ "$token" == prop1/ledger-broken-post/* ]]
+for tier in native interp; do
+  status=0
+  if [[ "$tier" == native ]]; then
+    AX_PROP_REPLAY="$token" "$ax" test --native-only "$conform" >replay.log 2>&1 || status=$?
+  else
+    AX_PROP_REPLAY="$token" interp_conform >replay.log 2>&1 || status=$?
+  fi
+  [[ "$status" != 0 ]]
+  grep -Fq 'FAIL: property `ledger-broken-post`: post.balanced.nonzero.balances (case 1, 0 shrinking runs)' replay.log
+  grep -Fq 'counterexample: [edit_a_up, edit_b_down, balance, post]' replay.log
+  grep -Fq 'FAIL test_broken_post_is_caught' replay.log
+  grep -Eq '10 passed, 1 failed' replay.log
+done
 "$root/scripts/project-smoke.sh" "$ax"
 "$root/scripts/hostile-names.sh" "$ax"
 echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC, ledger tests, projects and hostile names passed"
