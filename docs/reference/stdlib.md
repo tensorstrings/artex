@@ -79,7 +79,7 @@ Output: `[6, 4, 2]`.
 | `get(x, i)` | list element or dict value; an index out of range or a missing key **dies** with a named error |
 | `get_or(x, i, default)` | the total form of `get`: the element or value, or `default` when absent |
 | `push(xs, v)` | append in place, return the same list |
-| `set(xs, i, v)` | replace an element in place |
+| `set(xs, i, v)` | replace an element in place; an index out of range (including `len(xs)`) **dies** with a named error |
 | `list()` / `dict()` | empty list / empty dict |
 | `insert(d, k, v)` | set a key in place (key must be a `Str`), returns `d` |
 | `has(d, k)` / `keys(d)` / `dict_copy(d)` | membership (a `Bool`) / sorted key list / shallow copy |

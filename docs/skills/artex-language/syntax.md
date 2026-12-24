@@ -17,7 +17,7 @@ Each row was checked with `scripts/ax check` (and run where it matters) at `e65c
 | `return x` | the last expression of the block | no `return` [AX0003] |
 | a block ending in `let y = ..` | add the value after it | [AX0002] "a block cannot end with a `let`" |
 | `p.x = 5`, `p.x := 5` | `P(x: 5, y: p.y)` | no field assignment; no struct update `..p` |
-| `xs[i] = v` | `set(xs, i, v)` | in place; out of range is a silent no-op |
+| `xs[i] = v` | `set(xs, i, v)` | in place; out of range dies named |
 
 A block `{ ... }` is an expression whose value is its last expression. Write one statement per
 line (the compiler's own source sometimes puts two statements on one line separated by two

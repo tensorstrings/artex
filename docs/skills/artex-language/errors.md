@@ -51,8 +51,8 @@ typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnos
 `AX0005` on `fn f(x: Strng)` or `fn f(x: List[Strng])` points at the unknown
 name `Strng`. Use `Str` or declare the type.
 
-Silently accepted (no error, so check by reading): a second `fn f` in the same file replaces the first; `print("a", 1)`
-prints only `"a"`; `if (c) { }` with parentheses is fine.
+Silently accepted (no error, so check by reading): a second `fn f` in the same file replaces the first;
+`if (c) { }` with parentheses is fine.
 
 ## Run-time deaths
 
@@ -64,6 +64,7 @@ and exits 1 (`panic` and failed `assert(c, msg)`: 101). Both tiers print the sam
 | `error: integer overflow in \`+\` - the result leaves the i64 fixnum range ...` | bound the inputs; `wrapping_add` if wrapping is intended |
 | `error: integer division by zero in \`/\` (ADR-0154)` | test the divisor |
 | `error: index 7 out of bounds for a list of length 3 - get_or(xs, i, default) is the total form ...` | test `i < len(xs)` or use `get_or` |
+| `error: index 3 out of bounds for a list of length 3 - set replaces an existing slot, push(xs, v) appends ...` | `push` to append |
 | `error: index 3 out of bounds for a Str of length 3 ...` | test the index; `char_at` answers `""` instead |
 | `error: key "b" is not in the dict - has(d, k) / get_or(d, k, default) are the total forms ...` | `has(d, k)` first, or `get_or` |
 | `error: dict key must be a Str ...` | convert keys with `int_to_str` |

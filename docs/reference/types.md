@@ -813,7 +813,7 @@ error[AX0005]: type error in `main`: cannot cast `Int` to `f64`: the value's sta
 - Casts with a conversion or a validating schema (`x as T via s`); `x as T` only checks.
   `as (i64, Str)` and other non-named targets are refused.
 - Trait or typeclass bounds on generics.
-- An ordering for compound values: `[1] < [2]` passes `ax check` and dies when run
+- An ordering for compound values: `[1] < [2]` and `[1] < 5` pass `ax check` and die when run
   ([pitfalls](pitfalls.md)).
 - Checking the elements of a container whose type is inferred rather than declared, an
   unannotated lambda parameter, a generic `T`, or an `Array` type, at run time.

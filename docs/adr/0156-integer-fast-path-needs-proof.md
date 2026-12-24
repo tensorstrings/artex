@@ -89,3 +89,25 @@ Not decided: a compound value ordered against a scalar (`[1] < 5`) keeps the raw
 (native: the address; interpreter: the compound reads as `0`) — rt.ax relies on a fixnum sentinel
 compared with a cell in places; refusing it needs that audit first.
 
+## Addendum (2026-12-24): a compound value is not ordered against anything
+
+Status: proposed — implemented in the working tree (artex-o9u.4); the owner has not signed it.
+
+This closes the "Not decided" paragraph above. An ordering is defined for number against number
+and Str against Str only. When either operand is a list, dict, struct, enum, tuple or closure,
+`<`, `<=`, `>` and `>=` die named on both tiers with the wording ADR-0151 gave two compounds:
+`` error: `<`/`<=`/`>`/`>=` on a compound value is not defined - ordering is a future session (ADR-0151) ``
+plus the ADR-0148 position. Before, `[1] < 5` compared the cell address natively (`0`) and read
+the list as `0` on the interpreter (`1`).
+
+The sentinel question: `rt.ax` and `gc.ax` compile as library units, whose orderings are raw word
+compares unless an operand has float, string, list or `Dyn` evidence. This was checked by running,
+not by reading every compare: the runtime and collector ran the compiler's self-emit and 19 test units on
+macOS arm64 and Linux x86-64 without reaching the refusal.
+In program modules the refusal is its own probe: the compiler re-emits itself to the fixpoint
+without reaching it. A word that is neither a fixnum nor a cell of a known tag (a raw machine
+word) keeps the raw compare.
+
+Native: rt.ax `ax_ord_cls` classifies the pair on the cold arms of `ax_ord_lt`/`ax_ord_le` (after
+the fixnum, float and Str·Str hits) and answers `ax_arith_ok`'s ordering kind. Interpreter:
+eval.ax `av_lt`/`av_le`. Pinned by `tieragree_tests.ax`.

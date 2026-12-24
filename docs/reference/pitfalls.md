@@ -592,10 +592,6 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
 `ax run`, interpreter `axc interp-run`); the programs are not kept as snippets. Items marked
 *bug* contradict a decision record and are expected to be fixed.
 
-- Ordering a list, dict or other compound value against a number or a string through `Dyn`
-  values (`[1] < 5`) is not refused: natively it compares the value's address, on the
-  interpreter the compound reads as `0`. (Two compound values die named, item 7; a string
-  against a number dies named.)
 - A graded value returned from a function is unrestricted in the caller:
   `fn pass(x: lin i64) -> i64 { x }`, then `let u = pass(t)` and `u + u`, passes `ax check` and
   runs ([grades](grades.md)).

@@ -14,7 +14,7 @@ Import module functions by name: `use std::list::{map, filter}`; builtins need n
 | `get(x, i)`, `x[i]` | list element, dict value, string byte; dies if absent |
 | `get_or(x, i, d)` | the same, or `d` when absent |
 | `push(xs, v)` | append in place; returns the same list |
-| `set(xs, i, v)` | replace in place (out of range: nothing happens) |
+| `set(xs, i, v)` | replace in place (out of range: dies named; it never appends) |
 | `list()`, `dict()` | empty list, empty dict |
 | `insert(d, k, v)` / `has(d, k)` / `keys(d)` / `dict_copy(d)` | dict write (key `Str`) / membership / sorted keys / shallow copy |
 | `concat(a, b)`, `a + b` | join strings |

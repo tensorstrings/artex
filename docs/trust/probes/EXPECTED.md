@@ -50,7 +50,7 @@ it changes, update the documents (ADR-0174).
 
 | Probe | Outcome |
 |---|---|
-| `h01_compound_vs_num` | `lt([1], 5)`, `lt(5, [1])`: check ok; native prints `0`, `1`; interpreter prints `1`, `0` |
+| `h01_compound_vs_num` | `lt([1], 5)`: check ok; dies named and positioned, exit 1, both (artex-o9u.4; it printed `0` natively and `1` interpreted) |
 | `h02_lin_return` | a `lin` value returned and used twice by the caller: check ok, prints 42, both |
 | `h03_break_dyn` | `flag + 1` (`flag: Bool`) after a `break` loop: check ok, prints 2, both |
 | `h04_narrow` | `u8` 200 + 100: dies named (integer out of range), both |
@@ -79,9 +79,9 @@ it changes, update the documents (ADR-0174).
 | `h25_raw_literal_store` | `store8` into a literal's cell: native prints `hello`, interpreter prints blanks |
 | `h26_mem` | `load64` far past a 16-byte block: native prints 0, interpreter `SIGSEGV` (139) |
 | `h27_gc_leak`, `h27b_gc_on` | 300,000 short lists: 29.9 MB peak RSS native default, 11.2 MB with `AX_GC=1` |
-| `h30_print_arity` | `print("a", 1)`: check ok; native prints `a` without a newline, interpreter `a` and a newline |
+| `h30_print_arity` | `print("a", 1)`: `AX0005`, the builtin `print` takes 1 argument (artex-o9u.4; the extra argument was dropped). `axc interp-run` alone does not run the check and still prints `a` |
 | `h31_handler_missing_clause` | handler with no clause for `two`: check ok; dies `unhandled effect op \`two\`` on both (native after a fallback note) |
-| `h32_set_oob` | `set(xs, 10, 99)` on a 3-list: silent no-op, both |
+| `h32_set_oob` | `set(xs, 10, 99)` on a 3-list: dies named and positioned, exit 1, both (artex-o9u.4; it was a silent no-op) |
 | `m01_region_escape` | region-born list stored outward through a helper: native default prints `[11, 22, 33]`, interpreter `[11, 22, 33]`, native `AX_GC=1` prints `7` |
 | `m02_memtok` | use after `mem_free`: `ax verify` prints a `manual ... use of \`p\` after free` line, headline `ok`, exit 0; run prints 0 |
 | `t01_run_args` | `scripts/ax run t01_run_args.ax A B` prints the program path and two empty lines; the built binary and `axc interp-run` print `A`, `B` |

@@ -25,7 +25,7 @@ What each mechanism catches, and when:
 
 | Mechanism | Catches | When | Does not catch |
 |---|---|---|---|
-| Type checker (`ax check`) | a mismatch between two statically known types (`double("five")`, `true + 3`, `if 5`, a wrong field name on a typed receiver, a non-exhaustive `match` on an enum, a wrong builtin arity for most builtins) | compile time | anything typed `Dyn` or unannotated; a misspelled type name, which is accepted and checks nothing (probe `e09b`); `print("a", 1)` (probe `h30`) |
+| Type checker (`ax check`) | a mismatch between two statically known types (`double("five")`, `true + 3`, `if 5`, a wrong field name on a typed receiver, a non-exhaustive `match` on an enum, a wrong builtin arity for most builtins) | compile time | anything typed `Dyn` or unannotated; a misspelled type name, which is accepted and checks nothing (probe `e09b`) |
 | Effect rows (`performs`) | an operation escaping a function that declares its row | compile time | functions without a `performs` clause (opt-in); an operation with no handler at all (probe `p15`); a handler missing a clause (probe `h31`); an unknown handler name (probe `h09`) |
 | Usage grades (`lin`, `aff`, `gr[n]`) | using a graded parameter the wrong number of times, or passing, storing or rebinding it where uses cannot be counted | compile time | a graded value returned from a function (probe `h02`); repetition by replay |
 | `pure fn` | effects, I/O, mutation of arguments in a function marked pure | compile time | nothing outside functions marked `pure` |
@@ -47,14 +47,14 @@ for the classes below; the next list is where it does not.
 |---|---|---|
 | integer overflow in `+`, `-`, `*`, typed or `Dyn` | `p01`, `p02`, `p20` | 1 |
 | integer division or remainder by zero | `p03`, `p04` | 1 |
-| list index out of range (negative included) | `p05` | 1 |
+| list index out of range (negative included), read or `set` | `p05`, `h32` | 1 |
 | string index out of range | `p06` | 1 |
 | missing dict key | `p07` | 1 |
 | a dict key that is not a `Str` | `p08` | 1 |
 | scalar `match` with no matching arm (also in a function's result position) | `p09` | 1 |
 | `Dyn` value of the wrong kind meeting a declared type | `p10`, `h11`, `h12`, `h06b` | 1 |
 | `Dyn` non-Bool used as a condition | `p11` | 1 |
-| ordering a `Str` against a number, or two compound values | `p12`, `p13` | 1 |
+| ordering a `Str` against a number, or a compound value against anything | `p12`, `p13`, `h01` | 1 |
 | `read_file` of a missing or unreadable path | `p14` | 1 |
 | an operation with no handler | `p15` (no position on either tier) | 1 |
 | a field read on a value that has no such field | `p16` | 1 |
@@ -68,14 +68,10 @@ Named deaths are printed on standard output, not standard error (ADR-0170).
 
 Each was reproduced; tracker references are in the holes table.
 
-- Ordering a list or dict against a number through `Dyn` (`[1] < 5`): native compares an
-  address, the interpreter reads the compound as 0. The two tiers print different answers
-  (probe `h01`).
 - A narrow integer inside a declared tuple or a generic type argument (`-> (u8, u8)`,
   `Option[u8]`) is not range-checked there. Other declared narrow places are (probe `h04`).
 - A list whose element type was inferred (`let xs = [1, 2]`) accepts a pushed `Str`, and reads
   come back unchecked (probe `h06`).
-- `set(xs, i, v)` with `i` out of range does nothing, silently (probe `h32`).
 - `char_at(s, i)` and `argv(i)` past the end answer `""` (probe `h05`). This is their documented
   total contract, unlike `s[i]`.
 - A stack overflow (deep non-tail recursion) is a bare `SIGSEGV`, exit 139, no message, on both
@@ -91,7 +87,6 @@ Each was reproduced; tracker references are in the holes table.
 - A handler that resumes in non-tail position re-runs the body from its start for each resume,
   so side effects before the operation happen again (probe `h07`). This is the defined semantics
   of the replay lowering on both tiers, not a crash, but it surprises.
-- `print` with extra arguments prints only the first, with different bytes per tier (probe `h30`).
 
 ## 3. Malicious source code given to the toolchain
 
@@ -201,7 +196,6 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 |---|---|---|---|---|---|
 | Region escape through a helper is a use-after-free under `AX_GC=1` | `fn stash(o, x) { push(o, x) }` called inside `with Region { let xs = [11, 22, 33] .. }`, then a second region; `get(outer, 0)` prints `7` (probe `m01`) | native with `AX_GC=1` | high | artex-x42m (P0, open); artex-msvc.52 | not known |
 | Shell injection through source file names | `ax run 'a$(touch PWNED).ax'` creates `PWNED` (probe `inj`) | toolchain | high (for untrusted file names) | none found | not known |
-| Compound ordered against a scalar through `Dyn` | `fn lt(a, b) { a < b }`, `lt([1], 5)`: native `0`, interp `1` (probe `h01`) | both, different answers | high (silent, tiers disagree) | none found; ADR-0156 "not decided" | not known |
 | An unknown type name is accepted and checks nothing | `fn f(x: Strng) -> Strng { x + 1 }` checks; `f(1)` prints 2 (probes `e09`, `e09b`) | both | medium (a typo turns checking off silently) | none found (ownership design pass, finding 2) | not known |
 | A second definition of a function silently replaces the first | two `fn f` in one flat file: check ok, the last wins (probe `e26`); modules.md says AX0009 | both | low | none found | not known |
 | An untyped `main` returning a non-integer | `fn main() { print("hi") }` prints `hi` twice natively, once interpreted; `fn main() { "result" }` prints `result` natively only (probes `e17`, `e17b`) | both, differ | low | none found | not known |
@@ -211,14 +205,12 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 | A graded value returned from a function is unrestricted | `fn pass(x: lin i64) -> i64 { x }`, `let u = pass(t)`, `u + u` (probe `h02`) | both | medium | artex-ek33 | not known |
 | `var`s updated in a `break`/`continue` loop are `Dyn` after it | `flag + 1` with `flag: Bool` after a `break` loop checks and prints 2 (probe `h03`) | both | medium | artex-i40t (related) | not known |
 | A `-> Never` function that returns | `fn bug() -> Never { 5 }`, `print(bug())` prints 5 (probe `h14`); `ax verify` does not trust it (probe `v05`) | both | medium | none found | not known |
-| `set` out of range is a silent no-op | `set([1, 2, 3], 10, 99)` (probe `h32`) | both | medium | artex-bxnr.9 | not known |
 | Stack overflow is a bare `SIGSEGV` | non-tail recursion to depth 10^7 under `ulimit -s 8192`: rc 139 (probe `h29`) | both | medium | artex-msvc.66 | not known |
 | PROVED does not mean "cannot overflow" | `fn inc(x: i64 where x >= 0) -> i64 where result > x { x + 1 }` PROVED; `inc(2^62 - 1)` dies (probe `h08`) | both | medium (by design; misread) | ADR-0154 F1 item 4, ADR-0167 | not known |
 | The memory-token report does not fail `ax verify` | `mem_free(p)` then `load64(p, 0)`: a `manual` line, headline `ok`, exit 0 (probe `m02`) | verify | medium | artex-biky | not known |
 | Non-tail resume repeats side effects (replay) | `ask() => { let r = resume(1)  r + 100 }` with `print("start")` before `ask()` prints `start` twice (probe `h07`) | both (native falls back) | medium (documented) | artex-puxf.3 (ADR-0087) | not known |
 | An operation with no handler, or a handler missing a clause, passes `ax check` | probes `p15`, `h31`: dies named at run time | both | low | artex-msvc.54 | not known |
 | An unknown handler name in `with` is ignored | `with NoSuchHandler { 1 }` prints 1 (probe `h09`) | both | low | none found | not known |
-| `print` arity unchecked; extra arguments dropped, bytes differ per tier | `print("a", 1)`: native `a` without newline, interp `a\n` (probe `h30`) | both, differ | low | artex-msvc.49 | not known |
 | Casts are shallow | a `Dyn` `["a", "b"]` passes a `List[i64]` parameter; `len` works (probe `h12b`); elements die only when read from a declared container (`h12`) | both | low (documented) | ADR-0159 | not known |
 | Some native deaths have no position | `t.2` on a `Dyn` pair (probe `p18`); a wrong-arity function value (probe `h13`): the interpreter prints a position and other wording | native | low | artex-rvv3 (related) | not known |
 | `AX0022` prints an invariant without its parentheses | `2 * s == i * (i + 1)` is shown as `2 * s == i * i + 1` (probe `q02`) | check | low | none found | not known |
