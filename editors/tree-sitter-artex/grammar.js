@@ -43,6 +43,11 @@ module.exports = grammar({
     $.doc_comment,
   ],
 
+  conflicts: $ => [
+    [$._assert_arguments, $.paren_expression],
+    [$._assert_arguments, $.tuple_expression],
+  ],
+
   rules: {
     // ─── module surface: declarations only (parse_defs) ────────────────────
     source_file: $ => repeat($._declaration),
@@ -50,6 +55,8 @@ module.exports = grammar({
     _declaration: $ => choice(
       $.use_declaration,
       $.function_definition,
+      $.lemma_definition,
+      $.type_alias_declaration,
       $.enum_declaration,
       $.struct_declaration,
       $.effect_declaration,
@@ -63,7 +70,7 @@ module.exports = grammar({
     visibility: $ => 'pub',
 
     // `use m` / `use a::b` / `use a::b::{x, y}` / `use a as f` (skip_use)
-    use_declaration: $ => seq('use', field('path', $.use_path)),
+    use_declaration: $ => seq(optional($.visibility), 'use', field('path', $.use_path)),
     use_path: $ => seq(
       $.identifier,
       repeat(seq('::', choice($.identifier, $.use_list))),
@@ -72,15 +79,38 @@ module.exports = grammar({
     use_list: $ => seq('{', commaSep($.identifier), '}'),
 
     // fn NAME [T: Bound, ..] ( params ) -> T <Row> where P performs .. defect .. { body }
+    // `pure fn` / `spec fn` (ADR-0161): the prefix words are keywords only here.
     function_definition: $ => seq(
       optional($.visibility),
+      optional(field('modifier', $.function_modifier)),
       'fn',
       field('name', $.identifier),
       optional(field('type_parameters', $.type_parameters)),
       field('parameters', $.parameters),
-      optional(seq('->', field('return_type', $._type))),
+      optional(seq('->', optional($._type_prefix), field('return_type', $._type))),
       repeat($._signature_clause),
       field('body', $.block),
+    ),
+    function_modifier: $ => choice('pure', 'spec'),
+
+    // `lemma NAME(params) where POST decreases E { steps }` (parse_lemma, ADR-0161).
+    // No generic header and no return type; an empty body is legal.
+    lemma_definition: $ => seq(
+      optional($.visibility),
+      'lemma',
+      field('name', $.identifier),
+      field('parameters', $.parameters),
+      repeat($._signature_clause),
+      field('body', $.block),
+    ),
+
+    // `type Name = T` (parse_alias_def, ADR-0149)
+    type_alias_declaration: $ => seq(
+      optional($.visibility),
+      'type',
+      field('name', alias($.identifier, $.type_identifier)),
+      '=',
+      field('type', $._type),
     ),
 
     _signature_clause: $ => choice(
@@ -88,6 +118,7 @@ module.exports = grammar({
       $.where_clause,
       $.performs_clause,
       $.defect_clause,
+      $.decreases_clause,
     ),
 
     where_clause: $ => seq('where', field('predicate', $._expression)),
@@ -97,10 +128,18 @@ module.exports = grammar({
     performs_clause: $ => prec.right(seq(
       'performs',
       optional('<='),
-      optional(commaSep1(prec.right(seq($.identifier, optional($.where_clause))))),
+      optional(commaSep1(choice(
+        prec.right(seq($.identifier, optional($.where_clause))),
+        $.alloc_free_assertion,
+      ))),
     )),
+    // `performs !Alloc` - the body allocates nothing (collect_row, ADR-0153)
+    alloc_free_assertion: $ => seq('!', 'Alloc'),
 
     defect_clause: $ => seq('defect', optional('<='), field('value', $.integer)),
+
+    // `decreases E` - the termination measure (ADR-0161)
+    decreases_clause: $ => seq('decreases', field('measure', $._expression)),
 
     // `-> T <Cost, CastFail>` (history/kernel-era effect row annotation)
     effect_row: $ => seq('<', commaSep1($._type), '>'),
@@ -114,9 +153,19 @@ module.exports = grammar({
     parameters: $ => seq('(', commaSep($.parameter), ')'),
     parameter: $ => seq(
       field('name', $.identifier),
-      optional(seq(':', optional($.grade), field('type', $._type))),
+      optional(seq(':', optional($._type_prefix), field('type', $._type))),
       optional($.where_clause),
     ),
+    // What may stand between a `:` or `->` and the type. The parser skips a signature type
+    // loosely (skip_type / skip_to_brace), so a prefix it does not know, or a grade on a
+    // return or field type, still parses; the checker refuses it by name (AX0005).
+    _type_prefix: $ => choice(
+      $.grade,
+      $.borrow,
+      alias($.identifier, $.unknown_type_prefix),
+    ),
+    // `xs: ref List[T]` / `xs: mut List[T]` - a borrowed parameter (parse_def_body)
+    borrow: $ => choice('ref', 'mut'),
     // lin/aff/ghost, plus the counted intervals gr[n] / gr[a..b] / gr[*] (ADR-0127 L2 —
     // keywords are normalization points of the one interval form).
     grade: $ => choice('lin', 'aff', 'ghost', $.grade_interval),
@@ -129,12 +178,13 @@ module.exports = grammar({
     // ─── types (skip_type territory: shapes the corpus writes) ─────────────
     _type: $ => choice(
       $.function_type,
+      $.tuple_type,
       $.generic_type,
       alias($.identifier, $.type_identifier),
     ),
     generic_type: $ => prec(1, seq(
       field('name', alias($.identifier, $.type_identifier)),
-      '[',
+      $._open_bracket,
       commaSep1($.generic_argument),
       ']',
     )),
@@ -151,11 +201,14 @@ module.exports = grammar({
     ),
     // `(Dyn, Dyn) -> Dyn performs E` — a function-typed param, with an
     // optional row variable / strict row (rh1a, ADR-0093).
-    function_type: $ => prec.right(seq(
+    function_type: $ => prec.right(1, seq(
       '(', commaSep($._type), ')',
       '->', $._type,
       optional($.performs_clause),
     )),
+
+    // `(i64, Str)` - with no `->` after the `)` it is a tuple, not a function (paren_is_fn)
+    tuple_type: $ => seq('(', commaSep($._type), ')'),
 
     // ─── data declarations ─────────────────────────────────────────────────
     // `enum List[T] { Nil, Cons(T, List[T]) }` — polymorphic data (ADR-0130 era);
@@ -185,6 +238,7 @@ module.exports = grammar({
     field_declaration: $ => seq(
       field('name', $.identifier),
       ':',
+      optional($._type_prefix),
       field('type', $._type),
     ),
 
@@ -264,7 +318,21 @@ module.exports = grammar({
       'instance',
       field('name', alias($.identifier, $.type_identifier)),
       '[', field('carrier', $._type), ']',
-      '{', repeat(seq($.instance_operation, optional(','))), '}',
+      '{',
+      repeat(choice(
+        $.law_defect_clause,
+        seq($.instance_operation, optional(',')),
+      )),
+      '}',
+    ),
+    // `law assoc defect <= 0.001 within 100.0` - a per-law error bound (ldc_at, ADR-0131)
+    law_defect_clause: $ => seq(
+      'law',
+      field('name', $.identifier),
+      'defect', '<=',
+      field('bound', $.float),
+      'within',
+      field('within', $.float),
     ),
     instance_operation: $ => seq(
       field('name', $.identifier),
@@ -284,6 +352,10 @@ module.exports = grammar({
       $.rebind_statement,
       $.while_statement,
       $.for_statement,
+      $.assert_statement,
+      alias($._assert_call, $.call_expression),
+      $.unfold_statement,
+      $.defer_statement,
       $._expression,
     ),
 
@@ -291,30 +363,36 @@ module.exports = grammar({
       'let',
       choice(
         seq('aff', field('name', $.identifier)),
-        field('name', choice($.identifier, alias('aff', $.identifier))),
+        seq(
+          field('name', choice($.identifier, alias('aff', $.identifier))),
+          optional(seq(':', field('type', $._type))),
+        ),
+        // `let (a, b) = e` - tuple destructuring (ADR-0149)
+        field('pattern', choice($.tuple_pattern, $.paren_pattern)),
       ),
       '=',
       field('value', $._expression),
     ),
 
-    // `var x := e` — a rebindable local (ADR-0116)
+    // `var x := e` / `var x: T := e` — a rebindable local (ADR-0116, ADR-0170)
     var_statement: $ => seq(
       'var',
       field('name', $.identifier),
+      optional(seq(':', field('type', $._type))),
       ':=',
       field('value', $._expression),
     ),
 
     // `x := e` — rebind an in-scope `var`
     rebind_statement: $ => seq(
-      field('name', $.identifier),
+      field('name', $._name),
       ':=',
       field('value', $._expression),
     ),
 
     while_statement: $ => seq(
       'while',
-      field('condition', $._expression),
+      field('condition', choice($._expression, $.let_condition)),
       optional(seq('where', field('invariant', $._expression))),
       field('body', $.block),
     ),
@@ -330,9 +408,49 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
+    // `PAT = e` after `if let` / `while let` (parse_if_let, parse_while_let; ADR-0149)
+    let_condition: $ => seq(
+      'let',
+      field('pattern', $._pattern),
+      '=',
+      field('value', $._expression),
+    ),
+
+    // `assert P` - a static proof step (ADR-0161). `assert(cond, msg)` is the run-time builtin,
+    // an ordinary call. When P opens with `(`, the parser takes the static reading only if a
+    // binary operator follows the matching `)` (as_paren_pred). Keeping the call form out of
+    // _expression gives the same answer: a call cannot be the operator's left operand.
+    assert_statement: $ => seq('assert', field('predicate', $._expression)),
+    _assert_call: $ => prec.dynamic(1, seq(
+      field('function', alias('assert', $.identifier)),
+      field('arguments', alias($._assert_arguments, $.arguments)),
+    )),
+    _assert_arguments: $ => seq('(', commaSep($._expression), ')'),
+
+    // `unfold f(args)` - unfold a spec function's definition here (ADR-0161)
+    unfold_statement: $ => prec(1, seq('unfold', field('call', $._expression))),
+
+    // `defer mem_free(p)` - release at the end of the scope
+    defer_statement: $ => prec(1, seq('defer', field('call', $._expression))),
+
     // ─── expressions ───────────────────────────────────────────────────────
-    _expression: $ => choice(
+    // `unfold` and `defer` are keywords only when a name follows them at a statement's start;
+    // anywhere else they are ordinary names.
+    _name: $ => choice(
       $.identifier,
+      alias('unfold', $.identifier),
+      alias('defer', $.identifier),
+    ),
+
+    // The bracket that continues an expression or a type. A `(` or `[` that opens a line starts
+    // a new expression, and so does a `(` after a gap behind a `)` (lexer.ax lex_punct).
+    // A grammar without an external scanner cannot tell a space from a newline here, so the
+    // bracket must touch: `f (x)` and `xs [0]`, which the parser continues, are not covered.
+    _open_paren: $ => token.immediate('('),
+    _open_bracket: $ => token.immediate('['),
+
+    _expression: $ => choice(
+      $._name,
       $.scoped_identifier,
       $.integer,
       $.float,
@@ -353,6 +471,7 @@ module.exports = grammar({
       $.lambda_expression,
       $.block,
       $.array_expression,
+      $.tuple_expression,
       $.paren_expression,
       $.at_expression,
       $.break_expression,
@@ -360,7 +479,7 @@ module.exports = grammar({
     ),
 
     scoped_identifier: $ => prec.left(seq(
-      field('path', choice($.identifier, $.scoped_identifier)),
+      field('path', choice($._name, $.scoped_identifier)),
       '::',
       field('name', $.identifier),
     )),
@@ -393,15 +512,16 @@ module.exports = grammar({
       field('target', $._expression),
     )),
 
-    // Only a (possibly qualified) NAME can head a call (parse_id_factor).
+    // Any expression can head a call: `f(x)`, `mk(2)(40)`, `fs[0](1)`, `(r.f)(1)`
+    // (parse_id_factor, parse_postfix_tail).
     call_expression: $ => prec(PREC.call, seq(
-      field('function', choice($.identifier, $.scoped_identifier)),
+      field('function', $._expression),
       field('arguments', $.arguments),
     )),
-    arguments: $ => seq('(', commaSep(choice($.named_argument, $._expression)), ')'),
+    arguments: $ => seq($._open_paren, commaSep(choice($.named_argument, $._expression)), ')'),
     // `P(x: 3, y: 4)` — named struct construction (ADR-0112)
     named_argument: $ => seq(
-      field('name', $.identifier),
+      field('name', $._name),
       ':',
       field('value', $._expression),
     ),
@@ -417,13 +537,14 @@ module.exports = grammar({
     field_expression: $ => prec(PREC.postfix, seq(
       field('receiver', $._expression),
       '.',
-      field('field', $.identifier),
+      // `t.0` - positional tuple access (ADR-0149)
+      field('field', choice($.identifier, $.integer)),
     )),
 
     // `e[i]` index, or an ADR-0128 slice: `e[a:b]` / `e[:b]` / `e[a:]` / `e[:]`.
     index_expression: $ => prec(PREC.postfix, seq(
       field('receiver', $._expression),
-      '[',
+      $._open_bracket,
       choice(
         field('index', $._expression),
         seq(
@@ -449,7 +570,7 @@ module.exports = grammar({
     // `else` to the nearest `if` (the dangling-else rule the parser already has).
     if_expression: $ => prec.right(seq(
       'if',
-      field('condition', $._expression),
+      field('condition', choice($._expression, $.let_condition)),
       field('consequence', $.block),
       optional(seq(
         'else',
@@ -473,14 +594,24 @@ module.exports = grammar({
     _pattern: $ => choice(
       $.or_pattern,
       $.constructor_pattern,
+      $.tuple_pattern,
+      $.paren_pattern,
       $.identifier,
       $.integer,
+      $.float,
+      $.string,
+      $.boolean,
     ),
     or_pattern: $ => prec.left(seq($._pattern, '|', $._pattern)),
     constructor_pattern: $ => seq(
       field('name', alias($.identifier, $.constructor_identifier)),
       '(', commaSep($._pattern), ')',
     ),
+    // `(a, b)` is a tuple pattern; `(p)` is grouping (parse_tup_pat)
+    tuple_pattern: $ => seq(
+      '(', $._pattern, repeat1(seq(',', $._pattern)), optional(','), ')',
+    ),
+    paren_pattern: $ => seq('(', $._pattern, optional(','), ')'),
 
     // `with H { .. }` / directed `with c = H { .. }`
     with_expression: $ => seq(
@@ -512,6 +643,10 @@ module.exports = grammar({
     array_expression: $ => seq('[', commaSep($._expression), ']'),
 
     paren_expression: $ => seq('(', $._expression, ')'),
+    // two or more elements, optional trailing comma (parse_tuple, ADR-0149)
+    tuple_expression: $ => seq(
+      '(', $._expression, repeat1(seq(',', $._expression)), optional(','), ')',
+    ),
 
     // `@name e` — an annotation macro (`@ocap { .. }`, `@inbounds { a + b }`)
     at_expression: $ => prec(PREC.unary, seq(
@@ -526,13 +661,15 @@ module.exports = grammar({
     // ─── literals ──────────────────────────────────────────────────────────
     boolean: $ => choice('true', 'false'),
 
-    // decimal + `_` separators (ADR-0107), and lowercase `0x` hex
+    // decimal, lowercase `0x` hex and `0b` binary; a `_` separator needs a digit after it
+    // (scan_numrun / scan_hexrun / scan_binrun, ADR-0107, ADR-0149)
     integer: $ => token(choice(
-      /0x[0-9a-fA-F_]+/,
-      /[0-9][0-9_]*/,
+      /0x(_?[0-9a-fA-F])+/,
+      /0b(_?[01])+/,
+      /[0-9](_?[0-9])*/,
     )),
     // a `.` needs a digit on both sides to make a float (artex-qqb.1)
-    float: $ => token(/[0-9][0-9_]*\.[0-9][0-9_]*/),
+    float: $ => token(/[0-9](_?[0-9])*\.[0-9](_?[0-9])*/),
 
     // Cooked escapes are \" \\ \n \t \$ (lexer.ax); any other backslash pair
     // stays verbatim but still tokenizes as an escape node for coloring.
@@ -569,7 +706,20 @@ module.exports = grammar({
     // corpus uses no nested block comments — noted in README.md.
     doc_comment: $ => token(prec(2, /\/\/\/([^/\n][^\n]*)?/)),
     line_comment: $ => token(prec(1, /\/\/[^\n]*/)),
-    block_comment: $ => token(/\/\*([^*]|\*+[^/*])*\*+\//),
+    // `/* .. */` nests (scan_block_comment). The content token takes everything that neither
+    // opens nor closes a level, and out-ranks the `//` tokens so a URL inside stays text.
+    block_comment: $ => seq('/*', $._block_comment_tail),
+    _block_comment_tail: $ => seq(
+      repeat(choice(
+        token.immediate(prec(3, /([^*\/]|\/+[^*\/]|\*+[^*\/])+/)),
+        alias($._nested_block_comment, $.block_comment),
+      )),
+      alias(token.immediate(prec(3, /\*+\//)), '*/'),
+    ),
+    _nested_block_comment: $ => seq(
+      alias(token.immediate(prec(3, /\/+\*/)), '/*'),
+      $._block_comment_tail,
+    ),
   },
 });
 

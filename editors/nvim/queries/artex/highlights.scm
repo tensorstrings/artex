@@ -50,12 +50,19 @@
   "try"
   "handle"
   "gr"
+  "lemma"
+  "decreases"
+  "within"
+  "assert"
+  "unfold"
+  "defer"
 ] @keyword
 
 "fn" @keyword.function
 [
   "enum"
   "struct"
+  "type"
 ] @keyword.type
 
 [
@@ -78,8 +85,12 @@
 
 [
   "defect"
+  "strict"
+  "release"
   (visibility)
   (grade)
+  (borrow)
+  (function_modifier)
 ] @keyword.modifier
 (operation_grade "ghost" @keyword.modifier)
 
@@ -87,6 +98,8 @@
 
 ; ── functions ───────────────────────────────────────────────────────────────
 (function_definition
+  name: (identifier) @function)
+(lemma_definition
   name: (identifier) @function)
 (macro_definition
   name: (identifier) @function.macro)
@@ -132,6 +145,9 @@
 
 (field_expression
   field: (identifier) @variable.member)
+; positional tuple access, `t.0`
+(field_expression
+  field: (integer) @variable.member)
 (field_declaration
   name: (identifier) @variable.member)
 (named_argument
@@ -155,6 +171,9 @@
 ((identifier) @variable.builtin
   (#eq? @variable.builtin "result"))
 
+; `performs !Alloc`
+(alloc_free_assertion "Alloc" @type)
+
 ; ── operators & punctuation ─────────────────────────────────────────────────
 [
   "+"
@@ -177,6 +196,7 @@
   ":="
   ".."
   "..="
+  "|"
 ] @operator
 
 [
