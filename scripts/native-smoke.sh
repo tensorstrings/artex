@@ -298,14 +298,20 @@ fn main() -> i64 { test_exits() }
 EOF
 "$ax" verify exits.ax >exits.log
 grep -Fq '5/5 proved-manual obligation(s) discharged' exits.log
+sed -e 's/let p = mem_alloc/let aff p = mem_alloc/g' -e '/defer mem_free(p)/d' exits.ax >affine.ax
+"$ax" verify affine.ax >affine.log
+grep -Fq '5/5 proved-manual obligation(s) discharged' affine.log
 for mode in manual manual-debug collected; do
   AX_MEMORY="$mode" "$ax" run --native-only exits.ax
+  AX_MEMORY="$mode" "$ax" run --native-only affine.ax
 done
+AX_MEMORY=manual-debug "$ax" test affine.ax
+echo 'fn main() -> i64 { let aff p = mem_alloc(8) mem_free(p) 0 }' >affine_double.ax
 sed 's/fail(load64(p, 0))/fail(p)/' exits.ax >abort_alias.ax
 sed 's/lin ask/gr[2] ask/;s/resume(x + 1)/resume(x) + resume(x)/' exits.ax >replay.ax
 sed 's/relay(load64(p, 0))/relay(p)/' exits.ax >helper_alias.ax
 for cmd in check verify test build run; do
-  for bad in abort_alias replay helper_alias; do
+  for bad in abort_alias replay helper_alias affine_double; do
     if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
     grep -Fq 'deferred buffer' "$bad.log"
   done

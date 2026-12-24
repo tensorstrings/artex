@@ -21,6 +21,14 @@ For a parameter with a use ceiling of one (`lin`, `aff`, `gr[1]` or
 `AX0013` error, even when `y` is never used. A new binding named `x`
 can be introduced after the move.
 
+## Affine scratch buffers
+
+`let aff p = mem_alloc(8)` at the start of a named function gives the
+compiler responsibility for the single release. Reads and writes borrow
+the buffer. It cannot be copied, returned or explicitly freed.
+See [automatic scratch buffer cleanup](tooling.md#automatic-scratch-buffer-cleanup)
+for checked exits and restrictions. Other local types cannot yet use `let aff`.
+
 ## Consuming a struct by field
 
 Use a single, unguarded `match` as the function body to consume a

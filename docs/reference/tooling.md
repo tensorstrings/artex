@@ -113,18 +113,24 @@ These checks cover executed paths in single-threaded code. They do not
 inspect accesses inside foreign functions or system calls, detect uninitialized
 reads, or run a leak check on abrupt termination.
 
-For a single scratch buffer, a named function can start with
-`let p = mem_alloc(16)` followed immediately by `defer mem_free(p)`.
-For example:
+### Automatic scratch buffer cleanup
+
+Start a named function with `let aff p = mem_alloc(16)` to give the
+function responsibility for releasing one scratch buffer. The compiler
+inserts the release, including when the buffer goes unused.
 
 ```ax
 fn scratch(n: i64) -> i64 {
-    let p = mem_alloc(16)
-    defer mem_free(p)
+    let aff p = mem_alloc(16)
     store64(p, 8, n)
     if n > 0 { load64(p, 8) } else { 0 }
 }
 ```
+
+This has the same behavior as `let p = mem_alloc(16)` followed immediately
+by `defer mem_free(p)`. Choose one form. A plain `let` alone keeps its
+existing allocation behavior. This first `let aff` form only accepts
+`mem_alloc` at function entry; it works in all supported memory modes.
 
 On normal return the compiler saves the result, frees `p` once, then
 returns the saved value. `ax verify` counts the generated free in its

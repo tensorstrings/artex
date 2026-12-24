@@ -288,7 +288,10 @@ module.exports = grammar({
 
     let_statement: $ => seq(
       'let',
-      field('name', $.identifier),
+      choice(
+        seq('aff', field('name', $.identifier)),
+        field('name', choice($.identifier, alias('aff', $.identifier))),
+      ),
       '=',
       field('value', $._expression),
     ),
