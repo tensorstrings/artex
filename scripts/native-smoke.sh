@@ -218,20 +218,36 @@ fn directed(n: i64) -> i64 {
     store64(p, 0, n)
     with c = H { let k = c.ask(load64(p, 0)) load64(p, 0) + k }
 }
+fn inner(n: i64) -> i64 performs fail {
+    if n > 0 { fail(n) } else { n }
+}
+fn relay(n: i64) -> i64 performs fail { inner(n) + 1 }
+fn guarded(n: i64) -> i64 performs fail {
+    let p = mem_alloc(8)
+    defer mem_free(p)
+    store64(p, 0, n)
+    let k = relay(load64(p, 0))
+    relay(k) + load64(p, 0)
+}
+fn caught(n: i64) -> i64 {
+    try { guarded(n) + 10 } handle Fail(e) => e + 100
+}
 fn test_exits() -> i64 {
-    if recover(7) == 107 && recover(0) == 10 && resumed(5) == 11 && directed(6) == 13 { 0 } else { 1 }
+    if recover(7) == 107 && recover(0) == 10 && resumed(5) == 11 && directed(6) == 13
+        && caught(7) == 107 && caught(0) == 101 && caught(0 - 2) == 8 { 0 } else { 1 }
 }
 fn main() -> i64 { test_exits() }
 EOF
 "$ax" verify exits.ax >exits.log
-grep -Fq '4/4 proved-manual obligation(s) discharged' exits.log
+grep -Fq '5/5 proved-manual obligation(s) discharged' exits.log
 for mode in manual collected; do
   AX_MEMORY="$mode" "$ax" run --native-only exits.ax
 done
 sed 's/fail(load64(p, 0))/fail(p)/' exits.ax >abort_alias.ax
 sed 's/lin ask/gr[2] ask/;s/resume(x + 1)/resume(x) + resume(x)/' exits.ax >replay.ax
+sed 's/relay(load64(p, 0))/relay(p)/' exits.ax >helper_alias.ax
 for cmd in check verify test build run; do
-  for bad in abort_alias replay; do
+  for bad in abort_alias replay helper_alias; do
     if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
     grep -Fq 'deferred buffer' "$bad.log"
   done

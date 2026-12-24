@@ -113,7 +113,7 @@ initialize each offset before reading it. A store must be a standalone
 statement because its return value aliases the buffer. The scope accepts
 simple arithmetic, comparisons, local bindings and `if` expressions.
 
-Two effect patterns also support cleanup:
+Three effect patterns also support cleanup:
 
 * **Direct abort.** A zero-resume operation with zero or one argument can
   end the function or an `if` arm in tail position. The compiler evaluates
@@ -123,6 +123,14 @@ Two effect patterns also support cleanup:
   a `lin` operation can resume the computation while the buffer is still
   live. The clause must be a single `resume` with a call-free scalar
   argument. In the named form, call `c.op(...)` on that binding.
+* **Named helpers.** A nonrecursive helper with explicit `i64` arguments
+  and result can take a loaded value. The compiler checks each reachable
+  helper body for scalar expressions and zero-resume operations. On success
+  the caller can keep using its buffer. If an abort propagates through the
+  call, the caller releases the buffer before passing the abort on.
+  `ax verify` counts the normal release; the exceptional cleanup generated
+  by the execution tier has no separate proof. Keep these calls outside
+  local handlers and in functions without direct aborts or other defers.
 
 ```ax
 effect Fail { ghost fail(code: i64) }
