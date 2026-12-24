@@ -1,0 +1,314 @@
+// std/hashdict — a dict whose keys may be ANY value `==` can compare: i64, Bool, f64, Str, tuples,
+// lists, enums, structs, and nestings of them (bead artex-o58). The builtin dict stays Str-keyed
+// (ADR-0152); this is a separate type, `HashDict[K, V]`, in plain Artex over the builtin containers.
+//
+// KEY EQUALITY is `==` on the stored values (ADR-0151): structural, so two separately built
+// `(1, "a")` are one key. An i64 never equals an f64 (`1` and `1.0` are two keys); `0.0` and `-0.0`
+// are equal and are one key; at run time a Bool IS the integer 1/0, so in a dict that mixes them
+// `true` and `1` are one key.
+//
+// HASHING. A key's hash is computed from its rendered text (`to_str`). Two keys that are `==` always
+// render the same text: `==` compares name, arity, elements and leaves, and rendering reads exactly
+// those. The one exception is `-0.0`, which `hd_hash` reads as `0.0`. The converse does not hold
+// (`1` and "1"; `("a", "b, c")` and `("a, b", "c")`; every dict of the same size), so an equal hash
+// only makes a CANDIDATE, which is then compared with `==`. A collision costs time, never
+// correctness. (The table is this module's own rather than a Str dict keyed by the text: that would
+// keep every text alive, could not delete, and slows down on long runs of decimal numbers.)
+//
+// ITERATION ORDER is INSERTION ORDER, always: `hd_keys`, `hd_values`, `hd_to_list` and `hd_fold`
+// visit entries in the order their keys were first inserted. Overwriting a key keeps its place and
+// the originally stored key; removing it and inserting it again puts it last. (The builtin dict's
+// `keys` sorts instead; there is no order on arbitrary keys to sort by.)
+//
+// COST. `hd_insert`, `hd_get_opt`, `hd_has`, `hd_remove` are O(size of the key) expected, amortised
+// for the two that write; hashing a key allocates its text. m keys with the SAME text cost O(m)
+// each. `hd_copy` and the walks are O(n).
+//
+// NOT USABLE AS KEYS (each is a limit of `==` or of rendering, not a collision problem):
+//   - a function or a raw buffer handle: `==` refuses it, so the program dies named, but only once
+//     the dict already holds an entry to compare it with. A list literal that starts with a float
+//     literal, written directly inside another value (`(1, [0.5])`, `[[0.5]]`), is such a buffer
+//     today; `(1, push(list(), 0.5))` is not;
+//   - a type with its own `eq` instance: `==` on it from library code dies named (ADR-0151's
+//     dispatch law), again from the second operation on. Nested inside a larger key it may instead
+//     go unnoticed and be treated as different;
+//   - NaN: it is not equal to itself, so it is never found again;
+//   - a cyclic value: rendering it recurses until the stack overflows (`print` does the same);
+//   - a container that is mutated afterwards: the entry stays filed under its old hash.
+//
+// Every name carries the `hd_` prefix: `insert`, `has`, `keys` are builtins, and a module fn of the
+// same name would shadow them in a flat unit (std/dict's header has the story).
+
+use std::option::{Option, Some, None}
+
+// `hd_st` is one mutable list, because struct fields cannot be assigned:
+//   0 keys   1 values   2 hash of each key, or -1 once removed   3 next entry in the bucket, or -1
+//   4 buckets: the newest entry of each, or -1; their number is a power of two
+//   5 how many entries are live
+// Entries are append-only; a removed one is unlinked and marked, and the lists are rebuilt without
+// the removed entries once those outnumber the live ones.
+// The type parameters are spelled `HdK`/`HdV` rather than `K`/`V` because a parameter that a call
+// leaves undetermined is not kept apart from a user type of the same name: with `K`, a program that
+// declares `struct K` would see `hd_keys(d)` of an unannotated `d` as a list of its own `K`.
+/// a dict from `HdK` to `HdV`; make one with `hd_new` or `hd_from_list`. The field is private.
+pub struct HashDict[HdK, HdV] {
+    hd_st: Dyn,
+}
+
+// the parts of an empty dict with `size` buckets.
+pure fn hd_parts(size: i64) -> Dyn {
+    var st := list()
+    st := push(st, list())
+    st := push(st, list())
+    st := push(st, list())
+    st := push(st, list())
+    st := push(st, hd_buckets(size))
+    st := push(st, 0)
+    st
+}
+
+pure fn hd_buckets(size: i64) -> Dyn {
+    var out := list()
+    for i in 0..size {
+        out := push(out, -1)
+    }
+    out
+}
+
+// a hash >= 0 of a key: a polynomial over the bytes of its text, then one more multiplication whose
+// low bits (the weak ones) are dropped. `0.0 == -0.0` but they render differently, at any depth, so
+// the `-` of every "-0.0" is skipped; doing that inside a Str or a longer number only makes a
+// collision.
+pure fn hd_hash(k: Dyn) -> i64 {
+    let s = to_str(k)
+    let n = len(s)
+    var h := 1469598103934665603
+    var i := 0
+    while i < n {
+        let c = ord(s[i])
+        let minus_zero = c == 45 && i + 3 < n && s[i + 1] == "0" && s[i + 2] == "." && s[i + 3] == "0"
+        if minus_zero { 0 } else { h := wrapping_mul(wrapping_add(h, c), 1099511628211) }
+        i := i + 1
+    }
+    let m = wrapping_mul(h, 2862933555777941757)
+    let p = if m < 0 { m + 4611686018427387903 + 1 } else { m }
+    p / 1048576
+}
+
+// the live entry holding `k` (whose hash is `h`), or -1. `k` is compared with entry 0 before its
+// bucket is walked: a kind of key that `==` refuses dies there, by name, instead of being reported
+// absent because no other key happens to share its hash.
+pure fn hd_find(st: Dyn, k: Dyn, h: i64) -> i64 {
+    let ks = get(st, 0)
+    let hs = get(st, 2)
+    if len(ks) > 0 && get(ks, 0) == k && get(hs, 0) >= 0 { 0 } else {
+        let nx = get(st, 3)
+        let bs = get(st, 4)
+        var e := get(bs, h % len(bs))
+        while e >= 0 && !(get(hs, e) == h && get(ks, e) == k) {
+            e := get(nx, e)
+        }
+        e
+    }
+}
+
+// append an entry known to be absent, doubling the buckets when entries outnumber them.
+fn hd_append(st: Dyn, k: Dyn, v: Dyn, h: i64) -> i64 {
+    let e = len(get(st, 0))
+    push(get(st, 0), k)
+    push(get(st, 1), v)
+    push(get(st, 2), h)
+    push(get(st, 3), -1)
+    set(st, 5, get(st, 5) + 1)
+    let size = len(get(st, 4))
+    if e < size { hd_link(st, e) } else {
+        set(st, 4, hd_buckets(size * 2))
+        for i in 0..e + 1 {
+            if get(get(st, 2), i) >= 0 { hd_link(st, i) } else { 0 }
+        }
+        0
+    }
+}
+
+// put entry `e` at the front of its bucket.
+fn hd_link(st: Dyn, e: i64) -> i64 {
+    let bs = get(st, 4)
+    let b = get(get(st, 2), e) % len(bs)
+    set(get(st, 3), e, get(bs, b))
+    set(bs, b, e)
+    0
+}
+
+// take entry `e` out of its bucket.
+fn hd_unlink(st: Dyn, e: i64) -> i64 {
+    let nx = get(st, 3)
+    let bs = get(st, 4)
+    let b = get(get(st, 2), e) % len(bs)
+    var p := get(bs, b)
+    if p == e { set(bs, b, get(nx, e)) } else {
+        while get(nx, p) != e {
+            p := get(nx, p)
+        }
+        set(nx, p, get(nx, e))
+    }
+    0
+}
+
+// a separate copy of the parts holding the live entries only, in order.
+fn hd_live(st: Dyn) -> Dyn {
+    let out = hd_parts(8)
+    let ks = get(st, 0)
+    let vs = get(st, 1)
+    let hs = get(st, 2)
+    for e in 0..len(ks) {
+        if get(hs, e) >= 0 { hd_append(out, get(ks, e), get(vs, e), get(hs, e)) } else { 0 }
+    }
+    out
+}
+
+/// a new empty dict. Annotate the binding to fix the types: `let d: HashDict[i64, Str] = hd_new()`.
+pub pure fn hd_new() -> HashDict {
+    HashDict(hd_st: hd_parts(8))
+}
+
+/// build a dict from a list of pairs, `(k, v)` or `[k, v]`; a later pair wins on a duplicate key.
+pub fn hd_from_list(pairs: Dyn) -> HashDict {
+    let d = hd_new()
+    for p in pairs {
+        hd_insert(d, get(p, 0), get(p, 1))
+    }
+    d
+}
+
+/// set `k` to `v` IN PLACE and return `d`. A key already present keeps its place in the order.
+pub fn hd_insert[HdK, HdV](d: HashDict[HdK, HdV], k: HdK, v: HdV) -> HashDict[HdK, HdV] {
+    let st = d.hd_st
+    let h = hd_hash(k)
+    let e = hd_find(st, k, h)
+    if e >= 0 { set(get(st, 1), e, v) } else { hd_append(st, k, v, h) }
+    d
+}
+
+/// is `k` a key of `d`?
+pub pure fn hd_has[HdK, HdV](d: HashDict[HdK, HdV], k: HdK) -> Bool {
+    hd_find(d.hd_st, k, hd_hash(k)) >= 0
+}
+
+/// the value at `k` as `Some(v)`, or `None` when `k` is absent.
+pub pure fn hd_get_opt[HdK, HdV](d: HashDict[HdK, HdV], k: HdK) -> Option[HdV] {
+    let st = d.hd_st
+    let e = hd_find(st, k, hd_hash(k))
+    if e >= 0 { Some(get(get(st, 1), e)) } else { None }
+}
+
+/// the value at `k`, or `default` when `k` is absent.
+pub pure fn hd_get_or[HdK, HdV](d: HashDict[HdK, HdV], k: HdK, default: HdV) -> HdV {
+    let st = d.hd_st
+    let e = hd_find(st, k, hd_hash(k))
+    if e >= 0 { get(get(st, 1), e) } else { default }
+}
+
+/// the value at `k`; an absent key stops the program with a message naming it.
+pub fn hd_get[HdK, HdV](d: HashDict[HdK, HdV], k: HdK) -> HdV {
+    let st = d.hd_st
+    let e = hd_find(st, k, hd_hash(k))
+    if e >= 0 { 0 } else { panic("hd_get: key ${k} is not in the dict - hd_get_or / hd_get_opt are the total forms") }
+    get(get(st, 1), e)
+}
+
+/// remove `k` IN PLACE and return `d`; an absent key is a no-op. (Unlike `std::dict::delete`, which
+/// copies: use `hd_remove(hd_copy(d), k)` for that.)
+pub fn hd_remove[HdK, HdV](d: HashDict[HdK, HdV], k: HdK) -> HashDict[HdK, HdV] {
+    let st = d.hd_st
+    let e = hd_find(st, k, hd_hash(k))
+    if e >= 0 {
+        hd_unlink(st, e)
+        set(get(st, 2), e, -1)
+        set(st, 5, get(st, 5) - 1)
+        if len(get(st, 0)) > 2 * get(st, 5) + 8 {
+            let fresh = hd_live(st)
+            for i in 0..6 {
+                set(st, i, get(fresh, i))
+            }
+        } else { 0 }
+    } else { 0 }
+    d
+}
+
+/// replace the value at `k` by `f(value)` IN PLACE and return `d`; an absent key is a no-op.
+pub fn hd_update[HdK, HdV, HdE](d: HashDict[HdK, HdV], k: HdK, f: (HdV) -> HdV performs HdE) -> HashDict[HdK, HdV] performs HdE {
+    match hd_get_opt(d, k) {
+        Some(v) => hd_insert(d, k, f(v)),
+        None => d,
+    }
+}
+
+/// the number of entries, O(1).
+pub pure fn hd_len[HdK, HdV](d: HashDict[HdK, HdV]) -> i64 {
+    get(d.hd_st, 5)
+}
+
+/// the keys, in insertion order.
+pub pure fn hd_keys[HdK, HdV](d: HashDict[HdK, HdV]) -> List[HdK] {
+    hd_column(d.hd_st, 0)
+}
+
+/// the values, in insertion order of their keys.
+pub pure fn hd_values[HdK, HdV](d: HashDict[HdK, HdV]) -> List[HdV] {
+    hd_column(d.hd_st, 1)
+}
+
+// the live elements of part `c` (0 keys, 1 values), as a new list.
+pure fn hd_column(st: Dyn, c: i64) -> Dyn {
+    let xs = get(st, c)
+    let hs = get(st, 2)
+    var out := list()
+    for e in 0..len(xs) {
+        if get(hs, e) >= 0 { out := push(out, get(xs, e)) } else { 0 }
+    }
+    out
+}
+
+/// the entries as `(k, v)` tuples, in insertion order (`hd_from_list`'s inverse).
+pub pure fn hd_to_list[HdK, HdV](d: HashDict[HdK, HdV]) -> List[(HdK, HdV)] {
+    let ks = hd_keys(d)
+    let vs = hd_values(d)
+    var out := list()
+    for i in 0..len(ks) {
+        out := push(out, (get(ks, i), get(vs, i)))
+    }
+    out
+}
+
+/// reduce the entries in insertion order: `f(acc, k, v)`.
+pub pure fn hd_fold[HdK, HdV, HdA, HdE](d: HashDict[HdK, HdV], init: HdA, f: (HdA, HdK, HdV) -> HdA performs HdE) -> HdA performs HdE {
+    let ks = hd_keys(d)
+    let vs = hd_values(d)
+    var acc := init
+    for i in 0..len(ks) {
+        acc := f(acc, get(ks, i), get(vs, i))
+    }
+    acc
+}
+
+/// a separate dict with the same entries in the same order (keys and values are shared).
+pub fn hd_copy[HdK, HdV](d: HashDict[HdK, HdV]) -> HashDict[HdK, HdV] {
+    HashDict(hd_st: hd_live(d.hd_st))
+}
+
+/// do `a` and `b` hold the same keys with `==` values, in any order? Use this and not `a == b`,
+/// which compares the internal lists and so depends on the history of both dicts.
+pub pure fn hd_equal[HdK, HdV](a: HashDict[HdK, HdV], b: HashDict[HdK, HdV]) -> Bool {
+    let ks = hd_keys(a)
+    let vs = hd_values(a)
+    let st = b.hd_st
+    var same := hd_len(a) == hd_len(b)
+    var i := 0
+    while same && i < len(ks) {
+        let k = get(ks, i)
+        let e = hd_find(st, k, hd_hash(k))
+        same := e >= 0 && get(get(st, 1), e) == get(vs, i)
+        i := i + 1
+    }
+    same
+}

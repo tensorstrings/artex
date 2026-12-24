@@ -275,7 +275,8 @@ The message says "a tuple" without the arity it found. Writing the parameter unt
 get past this: `t.2` on a `Dyn` receiver is refused by `ax check` (the receiver's type is
 unknown).
 
-A dict key must be a `Str`; `insert`, `has` and `get` refuse any other kind:
+A dict key must be a `Str`; `insert`, `has` and `get` refuse any other kind (`std::hashdict`,
+[stdlib](stdlib.md), is the dict for other keys):
 
 ```artex
 // A dict key must be a Str; any other key kind dies named.

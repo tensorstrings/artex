@@ -15,8 +15,8 @@ Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 225 of the 381
-functions are pure (160 before):
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 247 of the 423
+functions are pure:
 
 | Module | pure / all | Why the others are not |
 |---|---|---|
@@ -24,7 +24,9 @@ functions are pure (160 before):
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `io` | 1/7 | reading input and files is I/O |
 | `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
-| `list` | 29/29 | |
+| `hashdict` | 15/25 | `hd_insert`, `hd_remove` and `hd_update` mutate the dict; `hd_from_list` and `hd_copy` fill a fresh one through helpers that do |
+| `hashset` | 6/13 | `hs_add` and `hs_remove` mutate the set; the functions that build one call them on a fresh set |
+| `list` | 30/30 | |
 | `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
 | `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
 | `net` | 2/19 | sockets, raw memory |
@@ -116,8 +118,9 @@ returns a list returns a **new** one (the inputs are not mutated).
 | `flatten(xss)` / `flat_map(xs, f)` | remove one nesting level / map then flatten |
 | `take(xs, n)` / `drop(xs, n)` | first `n` / all but the first `n` |
 | `zip(xs, ys)` | list of `[x, y]` pairs, truncated to the shorter |
-| `sort(xs)` | ascending, stable, O(n^2) |
-| `sort_by(xs, cmp)` | sort with `cmp(a, b)` returning negative, zero or positive |
+| `sort(xs)` | ascending by `<` (numbers or strings), stable, O(n log n) |
+| `sort_by(xs, cmp)` | the same with `cmp(a, b)` returning negative, zero or positive |
+| `sort_by_key(xs, key)` | the same, ordered by `key(x)` (a number or a `Str`); `key` is called once per element |
 | `max_by(xs, cmp)` / `min_by(xs, cmp)` | extreme element as an `Option` |
 | `join(xs, sep) -> Str` | text join of printable elements |
 | `index_map(xs, f)` | like `map` but `f(i, x)` |
@@ -125,10 +128,43 @@ returns a list returns a **new** one (the inputs are not mutated).
 | `enumerate(xs)` | list of `(index, element)` tuples |
 | `get_opt(xs, i) -> Option` | `Some(x)` or `None` for an index out of range; the total twin of `get` |
 
+```artex
+// The three sorts: by `<`, by a key, by a comparator. All are stable and return a new list.
+use std::list::{sort, sort_by, sort_by_key}
+
+struct Emp {
+    name: Str,
+    age: i64,
+}
+
+fn main() -> i64 {
+    print(sort([3, 1, 2]))
+    print(sort(["pear", "fig", "apple"]))
+    let es = [Emp(name: "Ann", age: 41), Emp(name: "Bo", age: 29), Emp(name: "Cy", age: 41)]
+    // Ann stays before Cy: equal keys keep their input order
+    print(sort_by_key(es, fn(e) => e.age))
+    // descending age, then name
+    print(sort_by(es, fn(a, b) => if a.age != b.age { b.age - a.age } else if a.name < b.name { -1 } else { 1 }))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_12.ax`*
+
+Output:
+
+```
+[1, 2, 3]
+[apple, fig, pear]
+[Emp(Bo, 29), Emp(Ann, 41), Emp(Cy, 41)]
+[Emp(Ann, 41), Emp(Cy, 41), Emp(Bo, 29)]
+```
+
 ## `std::dict`
 
 The runtime dict is an insertion-ordered hash map: `insert`, `has` and lookup are O(1)
-expected; `keys(d)` returns keys **sorted**. Keys must be `Str`.
+expected; `keys(d)` returns keys **sorted**. Keys must be `Str`; `std::hashdict`
+(below) takes any other key.
 
 | Function | Meaning |
 |---|---|
@@ -319,7 +355,8 @@ half is 3
 
 ## `std::set`
 
-A set is a dict with a dummy value, so elements must be `Str`. `add` mutates the set;
+A set is a dict with a dummy value, so elements must be `Str` (`std::hashset`, below,
+takes any other). `add` mutates the set;
 `union`, `intersect`, `difference` and `remove` return fresh sets.
 
 | Function | Meaning |
@@ -373,6 +410,109 @@ true
 true
 2
 [x, y, z]
+```
+
+## `std::hashdict` and `std::hashset`: any key
+
+`HashDict[K, V]` is a dict whose keys may be any value `==` can compare: `i64`, `Bool`, `f64`,
+`Str`, tuples, lists, enums, structs, and nestings of them. `HashSet[T]` is the set over the same
+table. They are separate types from the builtin dict and `std::set`, with their own functions.
+
+| Function | Meaning |
+|---|---|
+| `hd_new()` | empty dict; annotate the binding to fix the types: `let d: HashDict[i64, Str] = hd_new()` |
+| `hd_from_list(pairs)` | build from `(k, v)` or `[k, v]` pairs (later pairs win) |
+| `hd_insert(d, k, v)` / `hd_remove(d, k)` | set / remove **in place**, return `d`; removing an absent key does nothing |
+| `hd_update(d, k, f)` | replace an existing value by `f(value)` in place; absent key is a no-op |
+| `hd_get(d, k)` | the value; an absent key stops the program with a panic naming it |
+| `hd_get_or(d, k, default)` / `hd_get_opt(d, k) -> Option` | the total forms |
+| `hd_has(d, k)` / `hd_len(d)` | membership / number of entries (O(1)) |
+| `hd_keys(d)`, `hd_values(d)`, `hd_to_list(d)` | keys, values, `(k, v)` tuples, in insertion order |
+| `hd_fold(d, init, f)` | `f(acc, k, v)` in insertion order |
+| `hd_copy(d)` / `hd_equal(a, b)` | separate copy / same keys with equal values, in any order |
+| `hs_new()`, `hs_from_list(xs)`, `hs_to_list(s)`, `hs_copy(s)` | the set's constructors; `hs_to_list` is in insertion order |
+| `hs_add(s, x)` / `hs_remove(s, x)` | **in place**, return `s` |
+| `hs_has(s, x)`, `hs_len(s)`, `hs_subset(a, b)`, `hs_equal(a, b)` | tests |
+| `hs_union(a, b)`, `hs_intersect(a, b)`, `hs_difference(a, b)` | new sets, `a`'s order first |
+
+- **Equality** of keys is `==` ([types](types.md)): two separately built `(1, "a")` are one key,
+  `1` and `1.0` are two, `0.0` and `-0.0` are one. A `Bool` is the integer `1` or `0` at run
+  time, so in a dict that mixes the two, `true` and `1` are one key.
+- **Iteration order** is insertion order, always. Overwriting keeps a key's place; removing and
+  re-inserting moves it to the end. (`keys` of a builtin dict sorts instead.)
+- **Cost**: insert, lookup and remove are O(1) expected in the number of entries, plus the
+  rendering of the key. Keys that render alike (`1` and `"1"`, or two dicts of equal size) share a
+  bucket: always told apart correctly, but many of them are slow.
+- Compare with `hd_equal` / `hs_equal`, not `==`, which sees the internal table. `print` shows the
+  table too; print `hd_to_list(d)`.
+- **Not usable as keys**: functions, and types with their own `eq` instance (both stop the
+  program with a named error at the second operation; an `eq` type nested inside a larger key can
+  instead go unnoticed and be treated as different), NaN (never found again), cyclic values (hashing one
+  overflows the stack), and a list or dict that you mutate after inserting it. A list literal
+  starting with a float literal inside another literal, as in `(1, [0.5])`, is a raw buffer and is
+  refused like a function.
+
+```artex
+use std::hashdict::{HashDict, hd_new, hd_insert, hd_get, hd_get_or, hd_get_opt, hd_has, hd_remove, hd_update, hd_len, hd_keys, hd_to_list}
+use std::hashset::{hs_from_list, hs_add, hs_has, hs_to_list, hs_union, hs_difference}
+
+enum Piece {
+    Pawn,
+    King(Str),
+}
+
+fn main() -> i64 {
+    let names: HashDict[i64, Str] = hd_new()
+    hd_insert(names, 7, "seven")
+    hd_insert(names, -1, "minus one")
+    print(hd_get(names, 7))
+    print(hd_get_or(names, 8, "?"))
+    print(hd_get_opt(names, 8))
+
+    // tuples and enums as keys and values
+    let board: HashDict[(i64, i64), Piece] = hd_new()
+    hd_insert(board, (4, 0), King("white"))
+    hd_insert(board, (0, 1), Pawn)
+    hd_insert(board, (4, 7), King("black"))
+    print(hd_get(board, (4, 0)))
+    hd_remove(board, (0, 1))
+    print(hd_keys(board))
+
+    // counting by an enum key; order is first insertion
+    let counts: HashDict[Piece, i64] = hd_new()
+    for p in [Pawn, King("white"), Pawn, Pawn] {
+        hd_insert(counts, p, hd_get_or(counts, p, 0) + 1)
+    }
+    hd_update(counts, Pawn, fn(n) => n * 10)
+    print(hd_to_list(counts))
+    print(hd_len(counts))
+
+    let seen = hs_from_list([(1, 2), (3, 4), (1, 2)])
+    print(hs_to_list(seen))
+    print(hs_has(seen, (3, 4)))
+    let more = hs_add(hs_from_list([(3, 4)]), (5, 6))
+    print(hs_to_list(hs_union(seen, more)))
+    print(hs_to_list(hs_difference(seen, more)))
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_13.ax`*
+
+Output:
+
+```
+seven
+?
+None
+King(white)
+[(4, 0), (4, 7)]
+[(Pawn, 30), (King(white), 1)]
+2
+[(1, 2), (3, 4)]
+true
+[(1, 2), (3, 4), (5, 6)]
+[(1, 2)]
 ```
 
 ## `std::sb`: string builder
@@ -653,7 +793,6 @@ headers.
 
 ## Not yet available
 
-- Sorting beyond O(n^2) `sort`; hash sets of non-`Str` elements; dicts with non-`Str` keys.
 - Date and time formatting; `sleep`.
 - Unicode string functions.
 - A `prelude`: everything outside the builtins needs a `use`.

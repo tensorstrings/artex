@@ -37,8 +37,8 @@ Import module functions by name: `use std::list::{map, filter}`; builtins need n
 `find_opt(xs, f)`, `find_index(xs, f)`, `any(xs, f)`, `all(xs, f)`, `contains(xs, x)`,
 `reverse(xs)`, `append(xs, ys)` (new list; `append(xs, [])` copies), `flatten`, `flat_map`,
 `take(xs, n)`, `drop(xs, n)`, `zip(xs, ys)` (pairs as 2-lists), `sort(xs)` (ascending, stable,
-O(n^2)), `sort_by(xs, cmp)` (`cmp(a, b)` negative/zero/positive; both return a new list and
-leave `xs` unchanged, measured), `max_by`, `min_by`,
+O(n log n)), `sort_by(xs, cmp)` (`cmp(a, b)` negative/zero/positive), `sort_by_key(xs, key)` (all
+three return a new list and leave `xs` unchanged, measured), `max_by`, `min_by`,
 `join(xs, sep)`, `index_map(xs, f)` (`f(i, x)`), `range_list(a, b)`, `enumerate(xs)` (tuples),
 `get_opt(xs, i)`.
 
@@ -72,6 +72,8 @@ newline adds no empty element), `split_whitespace(s)`, `chars(s)`,
   `path_exists(path)`.
 - `std::sb`: string builder for long strings: `sb_new(cap)`, `sb_push(b, s)`,
   `sb_push_i64(b, n)`, `sb_build(b)`, `sb_join(xs, sep)`.
+- `std::hashdict`, `std::hashset`: dict and set with keys of any type `==` compares (`hd_new`,
+  `hd_insert`, `hd_get_or`, `hs_add`, `hs_has`, ...), in insertion order.
 - `std::set` (string sets over dicts), `std::rand`, `std::time`, `std::json`.
 - `std::region`: `region(f)`, `region_result(v)`; and the `with Region { .. }` form.
 - `std::mc`: model checking (see the `artex-machines` skill).
