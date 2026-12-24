@@ -1,0 +1,356 @@
+// selfhost/core.ax — the TYPED CORE for integer arithmetic and branches (ADR-0178, artex-05l.1):
+// data types, a structural checker, and a reference evaluator. The specification is
+// docs/trust/typed-core.md; the rule numbers (C01..C12) below are the ones it lists.
+//
+// NOT part of the compile path: nothing in artex.ax `use`s this file. It is the proposed validation
+// point between the front end and native emission. The checker says a function is WELL FORMED; it
+// does not say the function means what the source meant (ADR-0178 keeps those two claims apart).
+//
+// The shape. A function is a list of blocks. A block sees its own parameters and nothing else, runs
+// its instructions in order, and ends by returning, jumping or branching to a LATER block, passing
+// arguments. So a join is a block with a parameter, evaluation order is list order, there are no
+// loops, and every run ends. An arithmetic instruction states the traps it tests (`guards`).
+//
+// This file imports nothing, so the checker can be read alone.
+
+/// The two types. At run time both are fixnums; the core still keeps them apart.
+pub enum CoreTy { CoreInt, CoreBool }
+
+/// An operand: a register of the current block, or a literal. Operands never compute.
+pub enum CoreArg { ArgReg(i64), ArgInt(i64), ArgBool(Bool) }
+
+pub enum CoreOp { OpAdd, OpSub, OpMul, OpDiv, OpRem, OpLt, OpLe, OpGt, OpGe, OpEq, OpNe }
+
+/// The traps an instruction tests before it defines its register.
+pub struct CoreGuards { overflow: Bool, div_zero: Bool }
+
+/// `dst = left op right`. `site` is the source token index, carried for diagnostics only.
+pub struct CoreInstr { dst: i64, op: CoreOp, left: CoreArg, right: CoreArg, guards: CoreGuards, site: i64 }
+
+pub struct CoreParam { reg: i64, ty: CoreTy }
+
+/// Go to block `target` (an index into the function's block list), binding its parameters to `args`.
+pub struct CoreEdge { target: i64, args: List[CoreArg] }
+
+pub enum CoreTerm { TermRet(CoreArg), TermJump(CoreEdge), TermBranch(CoreArg, CoreEdge, CoreEdge) }
+
+pub struct CoreBlock { params: List[CoreParam], instrs: List[CoreInstr], term: CoreTerm }
+
+/// Block 0 is the entry; its parameters are the function's parameters.
+pub struct CoreFn { name: Str, ret: CoreTy, blocks: List[CoreBlock] }
+
+pub enum CoreVal { ValInt(i64), ValBool(Bool) }
+
+pub enum CoreTrap { TrapOverflow, TrapDivZero }
+
+/// The result of a run. `OutStuck` means the function was malformed: the core gives it no meaning.
+/// A function `core_check` accepts, run on arguments of its parameter types, is never stuck.
+pub enum CoreOut { OutVal(CoreVal), OutTrap(CoreTrap, CoreOp, i64), OutStuck(Str) }
+
+// ─── names, for messages ─────────────────────────────────────────────────────────────────────────
+pub fn core_op_text(op: CoreOp) -> Str {
+    match op {
+        OpAdd => "+", OpSub => "-", OpMul => "*", OpDiv => "/", OpRem => "%",
+        OpLt => "<", OpLe => "<=", OpGt => ">", OpGe => ">=", OpEq => "==", OpNe => "!=",
+    }
+}
+pub fn core_ty_text(t: CoreTy) -> Str { match t { CoreInt => "i64", CoreBool => "Bool" } }
+
+/// An outcome as one line: `value 3`, `value true`, `trap overflow +`, `trap div-zero %`, `stuck ..`.
+pub fn core_out_text(o: CoreOut) -> Str {
+    match o {
+        OutVal(v) => match v { ValInt(n) => "value ${int_to_str(n)}", ValBool(b) => if b { "value true" } else { "value false" } },
+        OutTrap(k, op, site) => match k {
+            TrapOverflow => "trap overflow ${core_op_text(op)}",
+            TrapDivZero => "trap div-zero ${core_op_text(op)}",
+        },
+        OutStuck(why) => "stuck ${why}",
+    }
+}
+
+fn is_arith(op: CoreOp) -> Bool {
+    match op { OpAdd => true, OpSub => true, OpMul => true, OpDiv => true, OpRem => true, _ => false }
+}
+
+/// The type an instruction gives its register.
+pub fn core_result_ty(op: CoreOp) -> CoreTy { if is_arith(op) { CoreInt } else { CoreBool } }
+
+/// The traps `op` can raise given what its right operand could be. Only a literal divisor narrows
+/// the set: a divisor that cannot be 0 cannot divide by zero, one that cannot be -1 cannot overflow.
+pub fn core_required_guards(op: CoreOp, right: CoreArg) -> CoreGuards {
+    match op {
+        OpAdd => CoreGuards(true, false),
+        OpSub => CoreGuards(true, false),
+        OpMul => CoreGuards(true, false),
+        OpDiv => CoreGuards(may_be(right, 0 - 1), may_be(right, 0)),
+        OpRem => CoreGuards(false, may_be(right, 0)),
+        _ => CoreGuards(false, false),
+    }
+}
+fn may_be(a: CoreArg, n: i64) -> Bool { match a { ArgInt(k) => k == n, _ => true } }
+
+// ─── the structural checker ──────────────────────────────────────────────────────────────────────
+// One pass, no search, no fixpoint: each block is checked against its own parameters, and each edge
+// against the parameters its target declares. "" = accepted, else "Cnn: reason".
+
+/// Is `f` well formed? "" when it is, else the first broken rule.
+pub fn core_check(f: CoreFn) -> Str {
+    if len(f.blocks) == 0 { "C01: `${f.name}` has no blocks" } else { ck_blocks(f, 0) }
+}
+fn ck_blocks(f: CoreFn, i: i64) -> Str {
+    if i < len(f.blocks) {
+        let e = ck_block(f, i)
+        if len(e) > 0 { "${e} (block ${int_to_str(i)} of `${f.name}`)" } else { ck_blocks(f, i + 1) }
+    } else { "" }
+}
+fn ck_block(f: CoreFn, i: i64) -> Str {
+    let b: CoreBlock = f.blocks[i]
+    let regs = dict()   // register -> its type; everything this block may mention
+    let e = ck_params(b.params, 0, regs)
+    if len(e) > 0 { e } else {
+        let e2 = ck_instrs(b.instrs, 0, regs)
+        if len(e2) > 0 { e2 } else { ck_term(f, i, b.term, regs) }
+    }
+}
+fn ck_define(reg: i64, ty: CoreTy, regs: Dyn) -> Str {
+    let k = int_to_str(reg)
+    if has(regs, k) { "C02: register %${k} is defined twice" } else { insert(regs, k, ty)  "" }
+}
+fn ck_params(ps: List[CoreParam], i: i64, regs: Dyn) -> Str {
+    if i < len(ps) {
+        let p: CoreParam = ps[i]
+        let e = ck_define(p.reg, p.ty, regs)
+        if len(e) > 0 { e } else { ck_params(ps, i + 1, regs) }
+    } else { "" }
+}
+
+// an operand's type, or why it has none.
+enum ArgTy { ArgHas(CoreTy), ArgBad(Str) }
+fn arg_ty(a: CoreArg, regs: Dyn) -> ArgTy {
+    match a {
+        ArgReg(r) => if has(regs, int_to_str(r)) { ArgHas(get(regs, int_to_str(r))) } else { ArgBad("C03: register %${int_to_str(r)} is not defined here") },
+        ArgInt(n) => ArgHas(CoreInt),
+        ArgBool(b) => ArgHas(CoreBool),
+    }
+}
+// `a` must have type `want`; `rule` heads the message when it has the other one.
+fn ck_arg(a: CoreArg, want: CoreTy, regs: Dyn, rule: Str) -> Str {
+    match arg_ty(a, regs) {
+        ArgBad(e) => e,
+        ArgHas(t) => if t == want { "" } else { "${rule} must be ${core_ty_text(want)}, found ${core_ty_text(t)}" },
+    }
+}
+
+fn ck_instrs(xs: List[CoreInstr], i: i64, regs: Dyn) -> Str {
+    if i < len(xs) {
+        let x: CoreInstr = xs[i]
+        let e = ck_operands(x, regs)
+        if len(e) > 0 { e } else {
+            let e2 = ck_guards(x)
+            if len(e2) > 0 { e2 } else {
+                let e3 = ck_define(x.dst, core_result_ty(x.op), regs)
+                if len(e3) > 0 { e3 } else { ck_instrs(xs, i + 1, regs) }
+            }
+        }
+    } else { "" }
+}
+// `==` and `!=` compare two values of one type; every other operator takes two integers.
+fn ck_operands(x: CoreInstr, regs: Dyn) -> Str {
+    match x.op {
+        OpEq => ck_same(x, regs),
+        OpNe => ck_same(x, regs),
+        _ => ck_both(x, CoreInt, regs, "C04: an operand of `${core_op_text(x.op)}`"),
+    }
+}
+fn ck_same(x: CoreInstr, regs: Dyn) -> Str {
+    match arg_ty(x.left, regs) {
+        ArgBad(e) => e,
+        ArgHas(t) => ck_both(x, t, regs, "C05: the right operand of `${core_op_text(x.op)}`"),
+    }
+}
+fn ck_both(x: CoreInstr, want: CoreTy, regs: Dyn, rule: Str) -> Str {
+    let e = ck_arg(x.left, want, regs, rule)
+    if len(e) > 0 { e } else { ck_arg(x.right, want, regs, rule) }
+}
+// the stated guards are EXACTLY the required ones: a missing one could compute a value the core does
+// not have, an extra one means the producer misread the operator.
+fn ck_guards(x: CoreInstr) -> Str {
+    let need = core_required_guards(x.op, x.right)
+    let o = ck_guard("overflow", x.guards.overflow, need.overflow, x.op)
+    if len(o) > 0 { o } else { ck_guard("division-by-zero", x.guards.div_zero, need.div_zero, x.op) }
+}
+fn ck_guard(what: Str, stated: Bool, needed: Bool, op: CoreOp) -> Str {
+    if needed && !stated { "C06: `${core_op_text(op)}` lacks its ${what} guard" }
+    else if stated && !needed { "C07: `${core_op_text(op)}` states a ${what} guard it cannot need" }
+    else { "" }
+}
+
+fn ck_term(f: CoreFn, at: i64, t: CoreTerm, regs: Dyn) -> Str {
+    match t {
+        TermRet(a) => ck_arg(a, f.ret, regs, "C12: the returned value"),
+        TermJump(e) => ck_edge(f, at, e, regs),
+        TermBranch(c, yes, no) => {
+            let e = ck_arg(c, CoreBool, regs, "C11: a branch condition")
+            if len(e) > 0 { e } else {
+                let e2 = ck_edge(f, at, yes, regs)
+                if len(e2) > 0 { e2 } else { ck_edge(f, at, no, regs) }
+            }
+        },
+    }
+}
+fn ck_edge(f: CoreFn, at: i64, e: CoreEdge, regs: Dyn) -> Str {
+    if e.target < 0 || e.target >= len(f.blocks) { "C08: block ${int_to_str(e.target)} does not exist" }
+    else if e.target <= at { "C09: an edge must go to a later block, not to ${int_to_str(e.target)}" }
+    else {
+        let t: CoreBlock = f.blocks[e.target]
+        if len(e.args) != len(t.params) { "C10: block ${int_to_str(e.target)} takes ${int_to_str(len(t.params))} arguments, given ${int_to_str(len(e.args))}" }
+        else { ck_args(e, t.params, 0, regs) }
+    }
+}
+fn ck_args(e: CoreEdge, ps: List[CoreParam], i: i64, regs: Dyn) -> Str {
+    if i < len(ps) {
+        let p: CoreParam = ps[i]
+        let r = ck_arg(e.args[i], p.ty, regs, "C10: argument ${int_to_str(i + 1)} of block ${int_to_str(e.target)}")
+        if len(r) > 0 { r } else { ck_args(e, ps, i + 1, regs) }
+    } else { "" }
+}
+
+// ─── the reference evaluator ─────────────────────────────────────────────────────────────────────
+// Written from the specification. It decides whether a result fits BEFORE computing it, so its own
+// arithmetic never leaves the range (the interpreter computes with wrap and inspects the result; the
+// native tier uses LLVM's overflow intrinsics). It does not call the checker: a malformed function
+// is `OutStuck` when the run reaches the fault.
+
+pub fn core_max() -> i64 { 4611686018427387903 }          // 2^62 - 1
+pub fn core_min() -> i64 { 0 - 4611686018427387903 - 1 }  // -2^62
+
+fn add_fits(a: i64, b: i64) -> Bool { if b >= 0 { a <= core_max() - b } else { a >= core_min() - b } }
+fn sub_fits(a: i64, b: i64) -> Bool { if b >= 0 { a >= core_min() + b } else { a <= core_max() + b } }
+// a * b lies in [min, max] exactly when a lies between min / b and max / b (truncated toward zero,
+// which rounds each bound inward). b = -1 is separate because min / -1 is itself out of range.
+fn mul_fits(a: i64, b: i64) -> Bool {
+    if b == 0 { true }
+    else if b == 0 - 1 { a != core_min() }
+    else if b > 0 { a >= core_min() / b && a <= core_max() / b }
+    else { a >= core_max() / b && a <= core_min() / b }
+}
+// the remainder takes the dividend's sign: a = (a / b) * b + (a % b). For b = -1 it is always 0.
+fn rem_of(a: i64, b: i64) -> i64 { if b == 0 - 1 { 0 } else { a - (a / b) * b } }
+
+// a trap condition holds: the run traps when the instruction states the guard, and is stuck when not.
+fn trap_or_stuck(k: CoreTrap, stated: Bool, x: CoreInstr) -> CoreOut {
+    if stated { OutTrap(k, x.op, x.site) } else { OutStuck("`${core_op_text(x.op)}` reached an unguarded trap") }
+}
+fn overflows(x: CoreInstr) -> CoreOut { trap_or_stuck(TrapOverflow, x.guards.overflow, x) }
+fn by_zero(x: CoreInstr) -> CoreOut { trap_or_stuck(TrapDivZero, x.guards.div_zero, x) }
+fn int_out(n: i64) -> CoreOut { OutVal(ValInt(n)) }
+fn bool_out(b: Bool) -> CoreOut { OutVal(ValBool(b)) }
+fn ev_ints(x: CoreInstr, a: i64, b: i64) -> CoreOut {
+    match x.op {
+        OpAdd => if add_fits(a, b) { int_out(a + b) } else { overflows(x) },
+        OpSub => if sub_fits(a, b) { int_out(a - b) } else { overflows(x) },
+        OpMul => if mul_fits(a, b) { int_out(a * b) } else { overflows(x) },
+        // zero is tested before the quotient, so `/` by 0 is never an overflow.
+        OpDiv => if b == 0 { by_zero(x) } else if a == core_min() && b == 0 - 1 { overflows(x) } else { int_out(a / b) },
+        OpRem => if b == 0 { by_zero(x) } else { int_out(rem_of(a, b)) },
+        OpLt => bool_out(a < b),
+        OpLe => bool_out(a <= b),
+        OpGt => bool_out(a > b),
+        OpGe => bool_out(a >= b),
+        OpEq => bool_out(a == b),
+        OpNe => bool_out(a != b),
+    }
+}
+fn ev_bools(x: CoreInstr, a: Bool, b: Bool) -> CoreOut {
+    match x.op {
+        OpEq => bool_out(a == b),
+        OpNe => bool_out(a != b),
+        _ => OutStuck("`${core_op_text(x.op)}` on two Bools"),
+    }
+}
+fn ev_instr(x: CoreInstr, env: Dyn) -> CoreOut {
+    match ev_arg(x.left, env) {
+        OutVal(a) => match ev_arg(x.right, env) {
+            OutVal(b) => ev_values(x, a, b),
+            other => other,
+        },
+        other => other,
+    }
+}
+fn ev_values(x: CoreInstr, a: CoreVal, b: CoreVal) -> CoreOut {
+    match a {
+        ValInt(m) => match b { ValInt(n) => ev_ints(x, m, n), ValBool(q) => ev_mixed(x) },
+        ValBool(p) => match b { ValInt(n) => ev_mixed(x), ValBool(q) => ev_bools(x, p, q) },
+    }
+}
+fn ev_mixed(x: CoreInstr) -> CoreOut { OutStuck("`${core_op_text(x.op)}` on an i64 and a Bool") }
+fn ev_arg(a: CoreArg, env: Dyn) -> CoreOut {
+    match a {
+        ArgReg(r) => if has(env, int_to_str(r)) { OutVal(get(env, int_to_str(r))) } else { OutStuck("register %${int_to_str(r)} has no value") },
+        ArgInt(n) => OutVal(ValInt(n)),
+        ArgBool(b) => OutVal(ValBool(b)),
+    }
+}
+
+/// Run `f` on `args`. Always ends: every step goes to a later instruction or a later block.
+pub fn core_eval(f: CoreFn, args: List[CoreVal]) -> CoreOut {
+    if len(f.blocks) == 0 { OutStuck("no blocks") } else { ev_enter(f, 0, args) }
+}
+fn val_ty(v: CoreVal) -> CoreTy { match v { ValInt(n) => CoreInt, ValBool(b) => CoreBool } }
+fn ev_enter(f: CoreFn, at: i64, args: List[CoreVal]) -> CoreOut {
+    let b: CoreBlock = f.blocks[at]
+    if len(args) != len(b.params) { OutStuck("block ${int_to_str(at)} entered with ${int_to_str(len(args))} arguments") }
+    else {
+        let env = dict()
+        let e = ev_bind(b.params, args, 0, env)
+        if len(e) > 0 { OutStuck(e) } else { ev_from(f, at, b, 0, env) }
+    }
+}
+fn ev_bind(ps: List[CoreParam], args: List[CoreVal], i: i64, env: Dyn) -> Str {
+    if i < len(ps) {
+        let p: CoreParam = ps[i]
+        if val_ty(args[i]) != p.ty { "parameter %${int_to_str(p.reg)} given the wrong type" }
+        else { insert(env, int_to_str(p.reg), args[i])  ev_bind(ps, args, i + 1, env) }
+    } else { "" }
+}
+fn ev_from(f: CoreFn, at: i64, b: CoreBlock, i: i64, env: Dyn) -> CoreOut {
+    if i < len(b.instrs) {
+        let x: CoreInstr = b.instrs[i]
+        match ev_instr(x, env) {
+            OutVal(v) => { insert(env, int_to_str(x.dst), v)  ev_from(f, at, b, i + 1, env) },
+            other => other,
+        }
+    } else {
+        match b.term {
+            TermRet(a) => match ev_arg(a, env) {
+                OutVal(v) => if val_ty(v) == f.ret { OutVal(v) } else { OutStuck("returned the wrong type") },
+                other => other,
+            },
+            TermJump(e) => ev_go(f, at, e, env),
+            TermBranch(c, yes, no) => match ev_arg(c, env) {
+                OutVal(v) => match v {
+                    ValBool(q) => if q { ev_go(f, at, yes, env) } else { ev_go(f, at, no, env) },
+                    ValInt(n) => OutStuck("branch on an i64"),
+                },
+                other => other,
+            },
+        }
+    }
+}
+fn ev_go(f: CoreFn, at: i64, e: CoreEdge, env: Dyn) -> CoreOut {
+    if e.target <= at || e.target >= len(f.blocks) { OutStuck("no later block ${int_to_str(e.target)}") }
+    else {
+        let vals: List[CoreVal] = list()
+        let bad = ev_edge_args(e.args, 0, env, vals)
+        if len(bad) > 0 { OutStuck(bad) } else { ev_enter(f, e.target, vals) }
+    }
+}
+fn ev_edge_args(xs: List[CoreArg], i: i64, env: Dyn, vals: List[CoreVal]) -> Str {
+    if i < len(xs) {
+        match ev_arg(xs[i], env) {
+            OutVal(v) => { push(vals, v)  ev_edge_args(xs, i + 1, env, vals) },
+            OutStuck(why) => why,
+            OutTrap(k, op, s) => "an operand trapped",
+        }
+    } else { "" }
+}

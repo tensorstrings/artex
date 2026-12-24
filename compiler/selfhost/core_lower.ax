@@ -1,0 +1,190 @@
+// selfhost/core_lower.ax — lowers the arithmetic-and-branch subset of the real AST to the typed core
+// (core.ax, ADR-0178). Used by the fixtures only; the compile path does not call it.
+//
+// THIS IS THE UNTRUSTED PART. core_check looks at the result and catches a malformed one, but a
+// well-formed function with the wrong meaning (say `a - b` lowered as `b - a`) passes the checker.
+// Only the tier fixtures (tests/core_tiers_tests.ax) speak to meaning, and only on the inputs they run.
+//
+// The subset: i64 and Bool parameters and results, integer and Bool literals, variables, `let`
+// (typed or not), + - * / %, the six comparisons, `&&` `||` `!`, unary minus, and `if`. Anything else
+// is refused by name. Nothing is lowered in part.
+//
+// Order: the left operand is lowered completely, then the right one, then the operator — so the
+// instruction list is the source's left-to-right order. `a && b` IS `if a { b } else { false }` and
+// `a || b` IS `if a { true } else { b }`.
+
+use ast::{ae_span2, bool_sp, is_bool_sp}
+use core::{ArgBool, ArgInt, ArgReg, CoreArg, CoreBlock, CoreBool, CoreEdge, CoreFn, CoreInstr, CoreInt, CoreOp, CoreParam, CoreTerm, CoreTy, OpAdd, OpDiv, OpEq, OpGe, OpGt, OpLe, OpLt, OpMul, OpNe, OpRem, OpSub, TermBranch, TermJump, TermRet, core_required_guards, core_result_ty}
+
+pub enum CoreLowered { Lowered(CoreFn), NotLowered(Str) }
+
+// a lowered expression: its operand and type, or the reason there is none.
+enum LowArg { LowOk(CoreArg, CoreTy), LowNo(Str) }
+
+// ─── the blocks under construction ───────────────────────────────────────────────────────────────
+// st: "blocks" [[params, instrs, term]..] in index order, "cur" the open block, "live" every
+// register it defines so far (as CoreParams), "next" the next register number.
+//
+// A block sees only its parameters, so an edge hands over every live register, under the same
+// number. That is wasteful and needs no liveness analysis; a production lowering would prune.
+fn open_block(st: Dyn, params: List[CoreParam]) -> i64 {
+    let at = len(get(st, "blocks"))
+    push(get(st, "blocks"), [copy_params(params), list(), 0])   // a copy: a join grows its own list
+    insert(st, "cur", at)
+    insert(st, "live", copy_params(params))
+    at
+}
+fn close_block(st: Dyn, at: i64, t: CoreTerm) -> i64 { set(get(get(st, "blocks"), at), 2, t)  0 }
+fn copy_params(ps: List[CoreParam]) -> List[CoreParam] {
+    let out: List[CoreParam] = list()
+    for i in 0..len(ps) { push(out, ps[i]) }
+    out
+}
+fn fresh(st: Dyn, ty: CoreTy) -> i64 {
+    let r: i64 = get(st, "next")
+    insert(st, "next", r + 1)
+    push(get(st, "live"), CoreParam(r, ty))
+    r
+}
+fn regs_of(ps: List[CoreParam]) -> List[CoreArg] {
+    let out: List[CoreArg] = list()
+    for i in 0..len(ps) {
+        let p: CoreParam = ps[i]
+        push(out, ArgReg(p.reg))
+    }
+    out
+}
+
+// ─── expressions ─────────────────────────────────────────────────────────────────────────────────
+fn low(e: AE, scope: Dyn, st: Dyn) -> LowArg {
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) { LowOk(ArgBool(n == 1), CoreBool) } else { LowOk(ArgInt(n), CoreInt) },
+        AVar(x, sp) => if has(scope, x) { get(scope, x) } else { LowNo("the name `${x}` is not a parameter or a `let`") },
+        AAdd(a, b) => low_op(OpAdd, a, b, scope, st),
+        ASub(a, b) => low_op(OpSub, a, b, scope, st),
+        AMul(a, b) => low_op(OpMul, a, b, scope, st),
+        ADiv(a, b) => low_op(OpDiv, a, b, scope, st),
+        AMod(a, b) => low_op(OpRem, a, b, scope, st),
+        ALt(a, b) => low_op(OpLt, a, b, scope, st),
+        ALe(a, b) => low_op(OpLe, a, b, scope, st),
+        AGt(a, b) => low_op(OpGt, a, b, scope, st),
+        AGe(a, b) => low_op(OpGe, a, b, scope, st),
+        AEq(a, b) => low_op(OpEq, a, b, scope, st),
+        ANe(a, b) => low_op(OpNe, a, b, scope, st),
+        AAnd(a, b) => low_if(a, b, ANum(0, bool_sp(0)), scope, st),
+        AOr(a, b) => low_if(a, ANum(1, bool_sp(0)), b, scope, st),
+        AIf(c, t, el) => low_if(c, t, el, scope, st),
+        ALet(x, v, b) => match low(v, scope, st) {
+            LowNo(why) => LowNo(why),
+            LowOk(a, ty) => low(b, insert(dict_copy(scope), x, LowOk(a, ty)), st),
+        },
+        // the annotation on `let x: T = e`; the front end has already checked it against `e`.
+        ACall(f, args, sp) => if (f == "@ty:i64" || f == "@ty:Bool") && len(args) == 1 { low(get(args, 0), scope, st) } else { LowNo("a call of `${f}`") },
+        AStr(s, sp) => LowNo("a string"),
+        ACtor(t, args, sp) => LowNo("a constructor `${t}`"),
+        AMatch(s, arms) => LowNo("a `match`"),
+        AField(b, f) => LowNo("a field read `.${f}`"),
+        ALam(p, pty, b) => LowNo("a closure"),
+        _ => LowNo("an effect form"),
+    }
+}
+fn low_op(op: CoreOp, a: AE, b: AE, scope: Dyn, st: Dyn) -> LowArg {
+    match low(a, scope, st) {
+        LowNo(why) => LowNo(why),
+        LowOk(x, tx) => match low(b, scope, st) {
+            LowNo(why) => LowNo(why),
+            LowOk(y, ty) => {
+                let r = fresh(st, core_result_ty(op))
+                push(get(get(get(st, "blocks"), get(st, "cur")), 1), CoreInstr(r, op, x, y, core_required_guards(op, y), ae_span2(a, b)))
+                LowOk(ArgReg(r), core_result_ty(op))
+            },
+        },
+    }
+}
+// c, then a branch to two blocks that meet in a third, whose last parameter is the value.
+fn low_if(c: AE, t: AE, el: AE, scope: Dyn, st: Dyn) -> LowArg {
+    match low(c, scope, st) {
+        LowNo(why) => LowNo(why),
+        LowOk(cond, tc) => {
+            let from: i64 = get(st, "cur")
+            let live: List[CoreParam] = copy_params(get(st, "live"))
+            let yes = open_block(st, live)
+            match low(t, scope, st) {
+                LowNo(why) => LowNo(why),
+                LowOk(tv, tt) => {
+                    let yes_end: i64 = get(st, "cur")
+                    let no = open_block(st, live)
+                    match low(el, scope, st) {
+                        LowNo(why) => LowNo(why),
+                        LowOk(ev, te) => {
+                            let no_end: i64 = get(st, "cur")
+                            let join = open_block(st, live)
+                            let r = fresh(st, tt)
+                            push(get(get(get(st, "blocks"), join), 0), CoreParam(r, tt))
+                            close_block(st, from, TermBranch(cond, CoreEdge(yes, regs_of(live)), CoreEdge(no, regs_of(live))))
+                            close_block(st, yes_end, TermJump(CoreEdge(join, push(regs_of(live), tv))))
+                            close_block(st, no_end, TermJump(CoreEdge(join, push(regs_of(live), ev))))
+                            LowOk(ArgReg(r), tt)
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+// ─── functions ───────────────────────────────────────────────────────────────────────────────────
+fn is_core_ty(t: Str) -> Bool { t == "i64" || t == "Bool" }
+fn ty_named(t: Str) -> CoreTy { if t == "Bool" { CoreBool } else { CoreInt } }
+
+// why the header is outside the subset, or "". rec = ast fn record: [names, body, param contracts,
+// return contracts, param types, return type, param grades, type params, name token].
+fn header_err(name: Str, rec: Dyn, ftable: Dyn) -> Str {
+    let ptys = get(rec, 4)
+    var why := ""
+    for i in 0..len(ptys) {
+        if !is_core_ty(get(ptys, i)) { why := "a parameter of type `${get(ptys, i)}`" }
+    }
+    if len(why) > 0 { why }
+    else if !is_core_ty(get(rec, 5)) { "the return type `${get(rec, 5)}`" }
+    else if len(get(rec, 2)) > 0 || len(get(rec, 3)) > 0 { "a `where` contract" }
+    else if len(get(rec, 7)) > 0 { "type parameters" }
+    else if has(ftable, "@row:${name}") { "a `performs` clause" }
+    else { "" }
+}
+
+/// Lower the fn `name` of a parsed table (`parse_defs`, before elaboration), or say what in it the
+/// subset does not cover. The caller must still run `core_check` on the result.
+pub fn core_lower(name: Str, ftable: Dyn) -> CoreLowered {
+    if !has(ftable, name) { NotLowered("no fn `${name}`") } else {
+        let rec = get(ftable, name)
+        let why = header_err(name, rec, ftable)
+        if len(why) > 0 { NotLowered(why) } else { low_fn(name, rec) }
+    }
+}
+fn low_fn(name: Str, rec: Dyn) -> CoreLowered {
+    let st = dict()
+    insert(st, "blocks", list())
+    insert(st, "next", 0)
+    let entry: List[CoreParam] = list()
+    let scope = dict()
+    for i in 0..len(get(rec, 0)) {
+        let ty = ty_named(get(get(rec, 4), i))
+        push(entry, CoreParam(i, ty))
+        insert(scope, get(get(rec, 0), i), LowOk(ArgReg(i), ty))
+    }
+    insert(st, "next", len(entry))
+    let b0 = open_block(st, entry)
+    match low(get(rec, 1), scope, st) {
+        LowNo(why) => NotLowered(why),
+        LowOk(a, ty) => {
+            close_block(st, get(st, "cur"), TermRet(a))
+            let out: List[CoreBlock] = list()
+            for i in 0..len(get(st, "blocks")) {
+                let b = get(get(st, "blocks"), i)
+                push(out, CoreBlock(get(b, 0), get(b, 1), get(b, 2)))
+            }
+            Lowered(CoreFn(name, ty_named(get(rec, 5)), out))
+        },
+    }
+}
