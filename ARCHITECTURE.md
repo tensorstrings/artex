@@ -15,6 +15,7 @@ One unit split into modules (`artex-9iz.2`), wired by `use`, sharing one flat na
 | `lexer.ax` | source → token list (ADR-0025) |
 | `ast.ax` | the AST as recursive enums + token helpers (ADR-0013) |
 | `listops.ax` | the shared list kernels — `has_elem`/`elem_index`/`join_sep`/`join_nl`, written once for every module (`artex-vglz.6`; not `std/list` — the stdlib stays out of the fixpoint) |
+| `shadow.ax` | scope for the checker: gives a local that shares a top-level fn's name a name of its own, so the type, effect and grade walks never confuse them |
 | `parse.ax` | recursive-descent parser for real Artex block syntax (ADR-0026) |
 | `eval.ax` | tree-walk evaluator + builtins (the dynamic pole; the `ax test` fallback tier) |
 | `emit.ax` | the bytecode emitter (ADR-0031) |

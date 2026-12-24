@@ -9,7 +9,8 @@
 //
 // Precedence ladder mined from parse.ax (low → high):
 //   pipe `->`  <  `||`  <  `&&`  <  comparisons  <  `+ -`  <  `* / %`
-//   <  unary `- !` / `@ann`  <  `as` cast  <  postfix `.f` `.op()` `[i]`  <  call
+//   <  `!` / `@ann`  <  `as` cast  <  unary `-`  <  postfix `.f` `.op()` `[i]`  <  call
+//   (`-x as T` is `(-x) as T`, `!x as T` is `!(x as T)`: ADR-0184)
 //
 // Deliberate coarseness (documented in README.md):
 //   * Blocks list statements; the trailing expression is not distinguished
@@ -27,8 +28,9 @@ const PREC = {
   mul: 6,
   unary: 7,
   cast: 8,
-  postfix: 9,
-  call: 10,
+  neg: 9,
+  postfix: 10,
+  call: 11,
 };
 
 module.exports = grammar({
@@ -484,10 +486,10 @@ module.exports = grammar({
       field('name', $.identifier),
     )),
 
-    unary_expression: $ => prec(PREC.unary, seq(
-      field('operator', choice('-', '!')),
-      field('operand', $._expression),
-    )),
+    unary_expression: $ => choice(
+      prec(PREC.neg, seq(field('operator', '-'), field('operand', $._expression))),
+      prec(PREC.unary, seq(field('operator', '!'), field('operand', $._expression))),
+    ),
 
     binary_expression: $ => {
       const table = [
