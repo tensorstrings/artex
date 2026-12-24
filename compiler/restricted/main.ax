@@ -1,0 +1,527 @@
+// `ax restricted run`: build and run one Artex program with nothing granted (ADR-0176).
+//
+// The program's text is untrusted. It is compiled in one host sandbox and the native binary runs in a
+// stricter one: no files, network, environment, processes or foreign services; one optional input on
+// stdin; capped output; CPU, wall time and memory limits. If any part of that cannot be set up on this
+// host, the run is REFUSED. There is no unsandboxed fallback, and there must never be one.
+//
+// TWO PROCESSES. The front process owns the terminal, the exit status and the cleanup. It forks a
+// worker that does everything else. Each watches the other through a pipe, so if either is killed,
+// even with SIGKILL, the other kills the program and removes the workspace. The split also means that
+// an unexpected stop inside the worker (Artex panics cannot be caught) still ends in a known way: once
+// a run with a private input has started, the front process says and returns the same thing whatever
+// the worker did.
+//
+// The worker reports in lines: G<pid> a command's session began, g it ended, S<results> a private
+// program is about to start, M<text> a message for the user, E<status> the result.
+//
+// Exit status: 0 the program exited 0 (or its result was withheld); 2 refused, no program code ran;
+// 3 the program did not build; 10 it exited non-zero; 11 it was stopped by a limit or a signal; 70 the
+// launcher itself failed.
+use std::str::{split, starts_with}
+use std::time::{mono_ms, now_ns}
+use host::{Host, Tools, backend, build, build_file_bytes, check_containment, enter_scope_child, find_tools, memory_kind, open_host, own_path, parent_of, run_contained, sha256_file}
+use job::{Limits, Link, Outcome, abandon, describe, front_is_gone, mib, tool_output}
+use snapshot::{Source, manifest, module_name, source_name, take_snapshot, write_snapshot}
+use sys::{Refuse, blob_of, c_array, c_text, close_fd, close_inherited, executable, exists, get32, get8, int3, int6, make_directory, new_pipe, num3, on_mac, open_read, put32, put64, random_hex, read_regular, real_path, remove_tree, set_file, small_file, text_at, text_from_c, why, write_blob, write_new, write_text, zeroed}
+use text::{escaped, one_line}
+
+fn profile() -> Str { "artex-restricted-1" }
+fn systemd_run() -> Str { "/usr/bin/systemd-run" }
+fn max_input_bytes() -> i64 { 64 * mib() }
+
+struct Opts {
+    entry: Str,
+    root: Str,
+    has_input: Bool,
+    input: Str,
+    public: Bool,
+    firm: Bool,
+    results: Str,
+    limits: Limits,
+}
+
+fn say(text: Str) -> i64 {
+    write_text(2, "restricted: ${text}\n")
+    0
+}
+
+// ── options ─────────────────────────────────────────────────────────────────────────────────────
+
+fn usage() -> Str {
+    std::str::join([
+        "usage: ax restricted run [options] FILE.ax",
+        "",
+        "Run an untrusted Artex program with nothing granted (ADR-0176).",
+        "",
+        "  --root DIR            directory whose .ax files may be used (default: the entry's directory)",
+        "  --input FILE          file given to the program on stdin; private unless --input-public",
+        "  --input-public        the input is not secret: return the output",
+        "  --cpu SECONDS         CPU time (10)",
+        "  --wall SECONDS        elapsed time (30)",
+        "  --memory MIB          memory (512)",
+        "  --memory-firm         refuse if the memory limit can be outrun",
+        "  --stdout-bytes N      output beyond this stops the program (65536)",
+        "  --stderr-bytes N      the same for its error output (16384)",
+        "  --results NEW_DIR     where to keep the output and the run record",
+        "",
+    ], "\n")
+}
+
+fn bad_option(msg: Str) -> Never performs refuse { refuse("${msg} (see `ax restricted --help`)") }
+
+fn positive(name: Str, s: Str) -> i64 performs refuse {
+    var v := 0
+    var ok := len(s) > 0 && len(s) < 14
+    for i in 0..len(s) {
+        let c = ord(char_at(s, i))
+        if c < 48 || c > 57 { ok := false } else if ok { v := v * 10 + c - 48 }
+    }
+    if !ok || v < 1 || v > 1099511627776 { bad_option("${name} must be a positive whole number") } else { v }
+}
+
+fn parse(args: List[Str]) -> Opts performs refuse {
+    if len(args) == 0 || args[0] != "run" { bad_option("the only command is `run`") }
+    let given: Dict[Str, Str] = dict()
+    let files: List[Str] = list()
+    var only_files := false
+    var i := 1
+    while i < len(args) {
+        let word = args[i]
+        i := i + 1
+        if only_files || !starts_with(word, "-") { push(files, word) }
+        else if word == "--" { only_files := true }
+        else if word == "--input-public" || word == "--memory-firm" { insert(given, word, "yes") }
+        else {
+            let cut = equals_at(word)
+            let name = substr(word, 0, cut)
+            if !(name == "--root" || name == "--input" || name == "--cpu" || name == "--wall" || name == "--memory" || name == "--stdout-bytes" || name == "--stderr-bytes" || name == "--results") {
+                bad_option("unknown option ${one_line(word)}")
+            }
+            if cut < len(word) { insert(given, name, substr(word, cut + 1, len(word) - cut - 1)) }
+            else {
+                if i >= len(args) || starts_with(args[i], "-") { bad_option("${name} needs a value") }
+                insert(given, name, args[i])
+                i := i + 1
+            }
+        }
+    }
+    if len(files) != 1 { bad_option("give exactly one program file") }
+    for name in ["--root", "--input", "--results"] {
+        if has(given, name) && given[name] == "" { bad_option("${name} needs a value") }
+    }
+    if has(given, "--input-public") && !has(given, "--input") { refuse("--input-public needs --input") }
+    let limits = Limits(cpu_s: positive("--cpu", get_or(given, "--cpu", "10")), wall_s: positive("--wall", get_or(given, "--wall", "30")), memory_mb: positive("--memory", get_or(given, "--memory", "512")), stdout_bytes: positive("--stdout-bytes", get_or(given, "--stdout-bytes", "65536")), stderr_bytes: positive("--stderr-bytes", get_or(given, "--stderr-bytes", "16384")))
+    Opts(entry: files[0], root: get_or(given, "--root", ""), has_input: has(given, "--input"), input: get_or(given, "--input", ""), public: has(given, "--input-public"), firm: has(given, "--memory-firm"), results: get_or(given, "--results", ""), limits: limits)
+}
+fn equals_at(word: Str) -> i64 {
+    var at := len(word)
+    for i in 0..len(word) {
+        if at == len(word) && char_at(word, i) == "=" { at := i }
+    }
+    at
+}
+
+fn all_args() -> List[Str] {
+    // argv(i) is "" past the end and for an empty argument alike, so the count comes from the system
+    let out: List[Str] = list()
+    for i in 1..arg_count() { push(out, argv(i)) }
+    out
+}
+fn arg_count() -> i64 {
+    if on_mac() { get32(num3("_NSGetArgc", 0, 0, 0), 0) } else {
+        let line = small_file("/proc/self/cmdline")
+        var n := 0
+        for i in 0..len(line) {
+            if ord(char_at(line, i)) == 0 { n := n + 1 }
+        }
+        // a command line too long for small_file is refused below, because its last argument is cut off
+        if len(line) == 0 || ord(char_at(line, len(line) - 1)) != 0 {
+            say("refused: the command line is too long")
+            sys_exit(2)
+        }
+        n
+    }
+}
+
+// ── the worker ──────────────────────────────────────────────────────────────────────────────────
+
+fn tell(link: Link, line: Str) -> i64 {
+    write_text(link.report, "${line}\n")
+    0
+}
+
+// The result directory must be new, so nothing already there is overwritten or joined.
+fn results_directory(chosen: Str) -> Str performs refuse {
+    let path = if chosen == "" {
+        let home = getenv("HOME")
+        if !starts_with(home, "/") { refuse("HOME is not set; pass --results") }
+        var folder := home
+        for part in [".local", "state", "artex", "restricted"] {
+            folder := "${folder}/${part}"
+            if !exists(folder) { make_directory(folder) }
+        }
+        let clock = zeroed(8)
+        put64(clock, 0, now_ns() / 1000000000)
+        let parts = zeroed(128)
+        num3("localtime_r", clock, parts, 0)
+        let stamp = zeroed(64)
+        int6("strftime", stamp, 64, c_text("%Y%m%d-%H%M%S"), parts, 0, 0)
+        "${folder}/${text_from_c(stamp)}-${random_hex(4)}"
+    } else if starts_with(chosen, "/") { chosen } else {
+        let p = zeroed(8192)
+        if num3("getcwd", p, 8192, 0) == 0 { refuse("cannot find the current directory") }
+        "${text_from_c(p)}/${chosen}"
+    }
+    if !make_directory(path) { refuse("cannot create the results directory ${one_line(path)}: ${why()}") }
+    path
+}
+
+// milliseconds, or microseconds rounded to them, as JSON seconds
+fn seconds(ms: i64) -> Str {
+    let part = ms % 1000
+    let pad = if part < 10 { "00" } else if part < 100 { "0" } else { "" }
+    "${ms / 1000}.${pad}${part}"
+}
+
+struct Hashes {
+    source: Str,
+    compiler: Str,
+    program: Str,
+    input: Str,
+}
+
+// Every string here is this launcher's own or a hex digest, so none needs JSON escaping.
+fn record(o: Opts, h: Hashes, r: Outcome) -> Str {
+    let label = if o.has_input && !o.public { "private" } else { "public" }
+    let input = if o.has_input { "{\"sha256\": \"${h.input}\", \"label\": \"${label}\"}" } else { "null" }
+    let code = if r.code >= 0 { int_to_str(r.code) } else { "null" }
+    let signal = if r.signal > 0 { int_to_str(r.signal) } else { "null" }
+    let doubt = if r.ambiguous { "true" } else { "false" }
+    std::str::join([
+        "{",
+        "  \"profile\": \"${profile()}\",",
+        "  \"backend\": \"${backend()}\",",
+        "  \"source_sha256\": \"${h.source}\",",
+        "  \"compiler_sha256\": \"${h.compiler}\",",
+        "  \"program_sha256\": \"${h.program}\",",
+        "  \"input\": ${input},",
+        "  \"limits\": {",
+        "    \"cpu_s\": ${o.limits.cpu_s},",
+        "    \"wall_s\": ${o.limits.wall_s},",
+        "    \"memory_mb\": ${o.limits.memory_mb},",
+        "    \"stdout_bytes\": ${o.limits.stdout_bytes},",
+        "    \"stderr_bytes\": ${o.limits.stderr_bytes}",
+        "  },",
+        "  \"memory_limit\": \"${memory_kind()}\",",
+        "  \"output_label\": \"${label}\",",
+        "  \"result\": {",
+        "    \"reason\": \"${r.reason}\",",
+        "    \"exit_code\": ${code},",
+        "    \"signal\": ${signal},",
+        "    \"signal_or_exit_code\": ${doubt},",
+        "    \"cpu_s\": ${seconds((r.cpu_us + 500) / 1000)},",
+        "    \"wall_s\": ${seconds(r.wall_ms)},",
+        "    \"peak_memory_bytes\": ${r.peak}",
+        "  }",
+        "}",
+        "",
+    ], "\n")
+}
+
+struct Ready {
+    host: Host,
+    exe: Str,
+    stdin: i64,
+    results: Str,
+    hashes: Hashes,
+    // the exit status if the program did not build; otherwise 0
+    status: i64,
+}
+
+// Everything up to the moment the program could start. A refusal here means that no program code ran.
+fn prepare(o: Opts, tools: Tools, link: Link, scope: Str) -> Ready performs refuse {
+    let work = link.work
+    let host = open_host(tools, link, scope)
+    check_containment(host)
+
+    let folder = if has_slash(o.entry) { parent_of(o.entry) } else { "." }
+    let name = base_name(o.entry)
+    let parent = real_path(folder)
+    let root = if o.root == "" { parent } else { real_path(o.root) }
+    if parent == "" || root == "" { refuse("cannot open the source root") }
+    let above = if root == "/" { "/" } else { "${root}/" }
+    if parent != root && !starts_with(parent, above) { refuse("the entry file is not under --root") }
+    if !source_name(name) { refuse("unsafe source file name: ${one_line(name)}") }
+    let inside = if parent == root { "" } else { "${substr(parent, len(above), len(parent) - len(above))}/" }
+    let parts: List[Str] = split(inside, "/")
+    for i in 0..(len(parts) - 1) {
+        if !module_name(parts[i]) { refuse("the entry's directory name cannot be part of a module path; pass it as --root") }
+    }
+    let files = take_snapshot(root, inside, name)
+    let data = if o.has_input { read_regular(o.input, max_input_bytes(), "the input file") } else { blob_of("") }
+
+    // hashed before the build sandbox, which may write in the workspace, has run anything
+    write_new("${work}/manifest", 0x180, manifest(files))
+    let source_sum = sha256_file("${work}/manifest", link)
+    let compiler_sum = sha256_file(tools.axc, link)
+    if !make_directory("${work}/src") || !make_directory("${work}/tmp") { refuse("cannot create the workspace") }
+    write_snapshot(files, "${work}/src")
+    let built = build(host, "${inside}unit.ax")
+    if built.reason != "exited" || built.code != 0 {
+        write_blob(2, escaped(built.out, "program: "))
+        write_blob(2, escaped(built.err, "program: "))
+        tell(link, "Mnot built (${describe(built)}); no program code ran")
+        Ready(host: host, exe: "", stdin: 0, results: "", hashes: Hashes(source: "", compiler: "", program: "", input: ""), status: 3)
+    } else {
+        // copied out of the directory the build could write, then hashed and run from the copy
+        let exe = "${work}/program"
+        write_new(exe, 0x140, read_regular("${work}/src/${inside}unit", build_file_bytes(), "the built program"))       // 0500
+        remove_tree("${work}/src")
+        let input = "${work}/input"
+        write_new(input, 0x180, data)
+        let hashes = Hashes(source: source_sum, compiler: compiler_sum, program: sha256_file(exe, link), input: if o.has_input { sha256_file(input, link) } else { "" })
+        let stdin = open_read(if o.has_input { input } else { "/dev/null" })
+        if stdin < 0 { refuse("cannot open the program's input") }
+        Ready(host: host, exe: exe, stdin: stdin, results: results_directory(o.results), hashes: hashes, status: 0)
+    }
+}
+
+// From here on the program may have run, so a failure is the launcher's and never a refusal.
+fn execute(o: Opts, r: Ready, link: Link) -> i64 performs refuse {
+    let none: List[Str] = list()
+    let done = run_contained(r.host, "program", r.exe, none, r.stdin, o.limits)
+    write_new("${r.results}/stdout", 0x180, done.out)
+    write_new("${r.results}/stderr", 0x180, done.err)
+    write_new("${r.results}/record.json", 0x180, blob_of(record(o, r.hashes, done)))
+    // with a private input these two go to /dev/null, and the front process ignores the rest
+    if !write_blob(1, escaped(done.out, "")) || !write_blob(2, escaped(done.err, "program: ")) { refuse("cannot write the program's output") }
+    let soft = if done.reason == "memory" && memory_kind() == "soft" { " (soft limit)" } else { "" }
+    tell(link, "M${describe(done)}${soft}; output is untrusted program text; record: ${one_line(r.results)}")
+    if done.reason != "exited" { 11 } else if done.code != 0 { 10 } else { 0 }
+}
+
+fn has_slash(path: Str) -> Bool { base_name(path) != path }
+fn base_name(path: Str) -> Str {
+    var from := 0
+    for i in 0..len(path) {
+        if char_at(path, i) == "/" { from := i + 1 }
+    }
+    substr(path, from, len(path) - from)
+}
+
+fn stage_one(o: Opts, tools: Tools, link: Link, scope: Str) -> Option[Ready] {
+    try { Some(prepare(o, tools, link, scope)) } handle Refuse(m) => {
+        tell(link, "Mrefused: ${m}")
+        None
+    }
+}
+
+fn worker(o: Opts, tools: Tools, link: Link, scope: Str) -> i64 {
+    int3("setsid", 0, 0, 0)             // a kill of the caller's group must leave one of us
+    num3("signal", 13, 1, 0)            // SIGPIPE ignored: a lost reader is a failed write
+    let private = o.has_input && !o.public
+    if private {
+        // the runtime's own error text could describe the input
+        let quiet = int3("open", c_text("/dev/null"), 1, 0)
+        if quiet < 0 || int3("dup2", quiet, 1, 0) != 1 || int3("dup2", quiet, 2, 0) != 2 {
+            tell(link, "Mrefused: cannot open /dev/null")
+            tell(link, "E2")
+            num3("_exit", 0, 0, 0)
+        }
+    }
+    let status = match stage_one(o, tools, link, scope) {
+        None => 2,
+        Some(r) => if r.status != 0 { r.status } else {
+            if private { tell(link, "S${one_line(r.results)}") }
+            try { execute(o, r, link) } handle Refuse(m) => {
+                tell(link, "Minternal error: ${m}; treat the run as failed")
+                70
+            }
+        },
+    }
+    if front_is_gone(link) { abandon(link) }
+    tell(link, "E${status}")
+    0
+}
+
+// ── the front process ───────────────────────────────────────────────────────────────────────────
+
+// SIGHUP, SIGINT, SIGQUIT and SIGTERM, blocked and polled for: Artex has no signal handlers.
+fn hold_signals() -> i64 {
+    let set = zeroed(128)
+    put32(set, 0, 0x4007)
+    int3("sigprocmask", if on_mac() { 1 } else { 0 }, set, 0)
+}
+fn asked_to_stop(set: i64) -> Bool {
+    int3("sigpending", set, 0, 0)
+    let bits = get32(set, 0)
+    bits % 8 != 0 || (bits / 16384) % 2 != 0
+}
+
+struct Ending {
+    interrupted: Bool,
+    // the results path once a private program was about to start, or ""
+    private_results: Str,
+    status: i64,
+    groups: List[i64],
+}
+
+// Relay the worker's lines until it is gone. An interruption is passed on by closing the lifeline.
+fn attend(pid: i64, lifeline: i64, report: i64) -> Ending {
+    let polls = zeroed(8)
+    let piece = zeroed(4096)
+    let pending_set = zeroed(128)
+    let groups: List[i64] = list()
+    var text := ""
+    var private_results := ""
+    var status := 0 - 1
+    var stopping := 0 - 1
+    var open := true
+    while open {
+        if stopping < 0 && status < 0 && asked_to_stop(pending_set) {
+            stopping := mono_ms()
+            close_fd(lifeline)
+        }
+        if stopping >= 0 && mono_ms() - stopping > 10000 { int3("kill", pid, 9, 0) }
+        put32(polls, 0, report)
+        put32(polls, 4, 1)
+        int3("poll", polls, 1, 50)
+        if get8(polls, 6) != 0 {
+            let got = num3("read", report, piece, 4096)
+            if got <= 0 { open := false } else {
+                text := concat(text, text_at(piece, got))
+                let lines: List[Str] = split(text, "\n")
+                for i in 0..(len(lines) - 1) {
+                    let line = lines[i]
+                    let kind = substr(line, 0, 1)
+                    let rest = substr(line, 1, len(line) - 1)
+                    if kind == "G" { push(groups, str_to_int(rest)) }
+                    else if kind == "g" { set(groups, len(groups) - 1, 0) }
+                    else if kind == "S" { private_results := rest }
+                    else if kind == "E" { status := str_to_int(rest) }
+                    else if private_results == "" && stopping < 0 { say(rest) }
+                }
+                text := lines[len(lines) - 1]
+            }
+        }
+    }
+    Ending(interrupted: stopping >= 0, private_results: private_results, status: status, groups: groups)
+}
+
+fn front(o: Opts, scope: Str) -> i64 performs refuse {
+    if on_mac() && o.firm { refuse("macOS cannot enforce a firm memory limit; use Linux, or drop --memory-firm") }
+    let tools = find_tools()
+    let scope_path = if on_mac() { "" } else { enter_scope_child(scope) }
+    let base = temp_base()
+    let work = text_from_c(made_directory(c_text("${base}/axr-XXXXXX")))
+    let (life_r, life_w) = new_pipe()
+    let (report_r, report_w) = new_pipe()
+    hold_signals()
+    let pid = int3("fork", 0, 0, 0)
+    if pid == 0 {
+        close_fd(life_w)
+        close_fd(report_r)
+        worker(o, tools, Link(lifeline: life_r, report: report_w, work: work), scope)
+        num3("_exit", 0, 0, 0)
+    }
+    close_fd(life_r)
+    close_fd(report_w)
+    if pid < 0 {
+        remove_tree(work)
+        refuse("cannot start another process")
+    }
+    let end = attend(pid, life_w, report_r)
+    int6("wait4", pid, zeroed(8), 0, 0, 0, 0)
+    for group in end.groups {
+        if group > 0 { int3("killpg", group, 9, 0) }
+    }
+    if scope_path != "" {
+        for child in ["check1", "check2", "build", "program"] {
+            if exists("${scope_path}/${child}") { set_file("${scope_path}/${child}/cgroup.kill", "1") }
+        }
+    }
+    remove_tree(work)
+    if end.interrupted {
+        say("interrupted")
+        70
+    } else if end.private_results != "" {
+        // one message and one status for every ending: success, failure, crash, limit or launcher fault
+        say("finished; output withheld because the input is private; record: ${end.private_results}")
+        0
+    } else if end.status < 0 {
+        say("internal error: the launcher stopped unexpectedly; treat the run as failed")
+        70
+    } else { end.status }
+}
+
+fn made_directory(template: i64) -> i64 performs refuse {
+    if num3("mkdtemp", template, 0, 0) == 0 { refuse("cannot create a workspace: ${why()}") }
+    template
+}
+
+// On macOS a program can see its own path, so use the per-user temporary directory and never one the
+// caller names. On Linux the program only ever sees /program.
+fn temp_base() -> Str performs refuse {
+    let named = if on_mac() {
+        let p = zeroed(4096)
+        num3("confstr", 65537, p, 4096)        // _CS_DARWIN_USER_TEMP_DIR
+        text_from_c(p)
+    } else if getenv("TMPDIR") != "" { getenv("TMPDIR") } else { "/tmp" }
+    let path = if named == "" { "" } else { real_path(named) }
+    if path == "" { refuse("there is no temporary directory to work in") }
+    path
+}
+
+// Linux: restart this launcher inside a delegated cgroup scope of its own. Returns only by refusing.
+fn enter_scope(args: List[Str]) -> i64 performs refuse {
+    if !executable(systemd_run()) { refuse("${systemd_run()} is missing, so memory cannot be bounded") }
+    let base = [systemd_run(), "--user", "--scope", "--quiet", "--collect", "-p", "Delegate=yes"]
+    let env: List[Str] = list()
+    for name in ["HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+        if getenv(name) != "" { push(env, "${name}=${getenv(name)}") }
+    }
+    let nobody = Link(lifeline: 0 - 1, report: 0 - 1, work: "")
+    let probe: List[Str] = std::list::append(base, ["/usr/bin/true"])
+    try { tool_output(probe, env, "/dev/null", nobody) } handle Refuse(m) => refuse("no user cgroup scope is available, so memory cannot be bounded: ${one_line(m)}")
+    let name = "ax-restricted-${random_hex(8)}.scope"
+    let again: List[Str] = std::list::append(base, ["--unit", name, own_path(), "--in-scope=${name}"])
+    num3("execv", c_text(systemd_run()), c_array(std::list::append(again, args)), 0)
+    refuse("cannot start ${systemd_run()}: ${why()}")
+}
+
+fn wants_help(args: List[Str]) -> Bool {
+    var found := false
+    for word in args {
+        if word == "--" { break }
+        if word == "--help" || word == "-h" { found := true }
+    }
+    found
+}
+
+fn start(words: List[Str]) -> i64 performs refuse {
+    close_inherited()
+    let scoped = len(words) > 0 && starts_with(words[0], "--in-scope=")
+    let scope = if scoped { substr(words[0], 11, len(words[0]) - 11) } else { "" }
+    let args: List[Str] = if scoped { std::list::drop(words, 1) } else { words }
+    if wants_help(args) {
+        write_text(1, usage())
+        0
+    } else {
+        let o = parse(args)
+        if int3("geteuid", 0, 0, 0) == 0 { refuse("do not run this as root") }
+        if !on_mac() && !scoped { enter_scope(args) }
+        front(o, scope)
+    }
+}
+
+fn main() -> i64 {
+    // descriptors 0 to 2 must exist, or a pipe could take one of their numbers
+    var fd := open_read("/dev/null")
+    while fd >= 0 && fd < 3 { fd := open_read("/dev/null") }
+    int3("umask", 0x3F, 0, 0)           // 077
+    try { start(all_args()) } handle Refuse(m) => {
+        say("refused: ${m}")
+        2
+    }
+}

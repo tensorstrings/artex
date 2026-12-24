@@ -16,10 +16,12 @@ fi
 tmp="$(mktemp -d "$parent/.ax-build.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 unset AX_RT_LIB AX_GC_LIB AX_RT_CACHE AX_INTERP_LIB AX_INTERP_SRC AX_STD_DIR AX_GC AX_MEMORY AX_RT_SRC AX_GC_SRC
-mkdir -p "$tmp/scripts" "$tmp/compiler/seed" "$tmp/compiler/selfhost"
-cp "$root"/scripts/{native-host,rebuild-native}.sh "$tmp/scripts/"
+mkdir -p "$tmp/scripts" "$tmp/compiler/seed" "$tmp/compiler/selfhost" "$tmp/compiler/restricted" "$tmp/lib"
+cp "$root"/scripts/{native-host,rebuild-native,build-restricted}.sh "$tmp/scripts/"
 cp "$root"/compiler/seed/*.ll.gz "$tmp/compiler/seed/"
 cp "$root"/compiler/selfhost/{*.ax,artex.pkg} "$tmp/compiler/selfhost/"
+cp "$root"/compiler/restricted/*.ax "$tmp/compiler/restricted/"
+cp -R "$root/lib/std" "$tmp/lib/"
 "$tmp/scripts/rebuild-native.sh"
 
 pkg="$tmp/package"
@@ -29,7 +31,7 @@ mkdir -p "$pkg/bin" "$lib" "$pkg/lib/std"
 cp "$root/scripts/ax" "$pkg/bin/"
 cp "$tmp/scripts/native-host.sh" "$lib/"
 printf '%s\n' "$AX_HOST" > "$lib/host"
-cp "$out"/{axc,interp.o} "$lib/"
+cp "$out"/{axc,interp.o,ax-restricted} "$lib/"
 cp "$tmp/compiler/selfhost"/{rt,gc}.ax "$lib/"
 for name in rt gc; do
   clang -O2 -Wno-override-module -c "$out/$name.ll" -o "$lib/$name.o"

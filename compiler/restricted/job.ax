@@ -1,0 +1,372 @@
+// Running one command under limits (ADR-0176 section 6): new session, exact output caps, deadlines,
+// a kill for the whole process tree, and a wait status that is never guessed.
+use std::time::{mono_ms}
+use sys::{Blob, Refuse, blob_text, c_array, c_text, close_fd, close_on_exec, get32, get64, get8, int3, int6, make_directory, new_pipe, num3, num6, on_mac, open_read, put32, put64, regrown, release, remove_tree, set_file, small_file, write_text, zeroed}
+
+pub struct Limits {
+    cpu_s: i64,
+    wall_s: i64,
+    memory_mb: i64,
+    stdout_bytes: i64,
+    stderr_bytes: i64,
+}
+
+/// This worker's two pipes to the front process (see main.ax), or -1 before there is one, and the
+/// workspace to remove if the front process disappears.
+pub struct Link {
+    lifeline: i64,
+    report: i64,
+    work: Str,
+}
+
+pub struct Job {
+    argv: List[Str],
+    env: List[Str],
+    cwd: Str,
+    stdin: i64,
+    // one more descriptor the command may keep, or -1
+    keep: i64,
+    limits: Limits,
+    // largest file it may write, in bytes
+    file_bytes: i64,
+    // stack limit in bytes; 0 leaves it alone, -1 is unlimited
+    stack_bytes: i64,
+    // the command's own cgroup directory (Linux), or "" for a process group
+    cgroup: Str,
+}
+
+pub struct Outcome {
+    out: Blob,
+    err: Blob,
+    // exited, cpu, time, memory, output or signal
+    reason: Str,
+    code: i64,
+    // 0 when no signal was involved
+    signal: i64,
+    // bubblewrap exits 128+n for signal n, so such a status can also be a plain exit
+    ambiguous: Bool,
+    cpu_us: i64,
+    wall_ms: i64,
+    peak: i64,
+}
+
+pub fn mib() -> i64 { 1048576 }
+
+// ── cgroup v2 (Linux) ───────────────────────────────────────────────────────────────────────────
+
+/// A child cgroup with a firm memory limit, one CPU and a process cap. Every limit is read back.
+pub fn limited_cgroup(path: Str, memory_mb: i64, pids: i64) -> Str performs refuse {
+    if !make_directory(path) { refuse("cannot create a cgroup, so memory would not be bounded") }
+    let wanted = [("memory.max", "${memory_mb * mib()}"), ("memory.swap.max", "0"), ("memory.oom.group", "1"), ("pids.max", "${pids}"), ("cpu.max", "100000 100000")]
+    for w in wanted {
+        let (name, value) = w
+        if !set_file("${path}/${name}", value) || small_file("${path}/${name}") != "${value}\n" {
+            refuse("the kernel did not accept the ${name} limit, so the program would not be bounded")
+        }
+    }
+    path
+}
+
+// The number after `key ` at the start of a line in a cgroup statistics file, or -1.
+fn cgroup_number(path: Str, key: Str) -> i64 {
+    let text = "\n${small_file(path)}"
+    let mark = "\n${key} "
+    var i := 0
+    var found := 0 - 1
+    while found < 0 && i + len(mark) < len(text) {
+        if substr(text, i, len(mark)) == mark { found := leading_number(text, i + len(mark)) }
+        i := i + 1
+    }
+    found
+}
+// CPU time used so far, from the first line of an open cpu.stat, or -1. This runs every few
+// milliseconds for as long as the program does, so it must not allocate.
+fn cgroup_cpu_us(stat_fd: i64, buf: i64) -> i64 {
+    let got = num6("pread", stat_fd, buf, 64, 0, 0, 0)
+    var i := 11                                              // after "usage_usec "
+    var v := 0
+    while i < got && get8(buf, i) >= 48 && get8(buf, i) <= 57 {
+        v := v * 10 + get8(buf, i) - 48
+        i := i + 1
+    }
+    if got < 12 || get8(buf, 0) != 117 || get8(buf, 10) != 32 || i == 11 { 0 - 1 } else { v }
+}
+fn leading_number(text: Str, from: i64) -> i64 {
+    var i := from
+    var v := 0
+    while i < len(text) && ord(char_at(text, i)) >= 48 && ord(char_at(text, i)) <= 57 {
+        v := v * 10 + ord(char_at(text, i)) - 48
+        i := i + 1
+    }
+    v
+}
+
+// ── measuring and killing the whole tree ────────────────────────────────────────────────────────
+
+pub fn kill_tree(cgroup: Str, pid: i64) -> i64 {
+    // the group too: a child that failed before joining its cgroup is still in its own session
+    int3("killpg", pid, 9, 0)
+    if cgroup != "" && !set_file("${cgroup}/cgroup.kill", "1") {
+        eprint("restricted: internal error: cannot kill the program's cgroup")
+    }
+    0
+}
+
+// macOS: physical footprint of every process in the group. There is no usable memory rlimit there.
+fn group_footprint(pid: i64, pids: i64, usage: i64) -> i64 {
+    let count = int3("proc_listpgrppids", pid, pids, 4096)
+    var total := 0
+    for i in 0..max(0, min(count, 1024)) {
+        let member = get32(pids, 4 * i)
+        if member > 0 && int3("proc_pid_rusage", member, 0, usage) == 0 {
+            total := total + get64(usage, 72)          // rusage_info_v0.ri_phys_footprint
+        }
+    }
+    total
+}
+
+// struct rusage: ru_utime and ru_stime are timevals at 0 and 16. macOS has a 32-bit tv_usec.
+fn usage_us(usage: i64) -> i64 {
+    let user = if on_mac() { get32(usage, 8) } else { get64(usage, 8) }
+    let system_part = if on_mac() { get32(usage, 24) } else { get64(usage, 24) }
+    (get64(usage, 0) + get64(usage, 16)) * 1000000 + user + system_part
+}
+
+// ── the child side ──────────────────────────────────────────────────────────────────────────────
+
+fn child_fails(status: i64, msg: Str) -> i64 {
+    write_text(status, msg)
+    num3("_exit", 126, 0, 0)
+    0
+}
+
+// Lower a limit. The new hard limit never exceeds the old one. -1 is "unlimited" on both hosts: every
+// bit that survives tagging is set in both hosts' RLIM_INFINITY.
+fn put_limit(status: i64, which: i64, soft: i64, hard: i64) -> i64 {
+    let r = zeroed(16)
+    if int3("getrlimit", which, r, 0) != 0 { child_fails(status, "cannot read a resource limit") }
+    let top = get64(r, 8)
+    put64(r, 0, within(soft, top))
+    put64(r, 8, within(hard, top))
+    if int3("setrlimit", which, r, 0) != 0 { child_fails(status, "cannot set resource limit ${which}") }
+    0
+}
+fn within(want: i64, top: i64) -> i64 { if top < 0 { want } else if want < 0 { top } else { min(want, top) } }
+
+// Never returns: it becomes the command or exits. Nothing here may fail quietly.
+fn become(job: Job, out: i64, err: i64, status: i64, report: i64) -> i64 {
+    int3("setsid", 0, 0, 0)
+    let me = int3("getpid", 0, 0, 0)
+    if report >= 0 && !write_text(report, "G${me}\n") { child_fails(status, "the launcher is gone") }
+    if job.cgroup != "" && !set_file("${job.cgroup}/cgroup.procs", "0") { child_fails(status, "cannot enter its cgroup") }
+    put_limit(status, 4, 0, 0)                                                                 // CORE
+    put_limit(status, 0, job.limits.cpu_s, job.limits.cpu_s + 1)                               // CPU
+    put_limit(status, 1, job.file_bytes, job.file_bytes)                                       // FSIZE
+    put_limit(status, if on_mac() { 8 } else { 7 }, 256, 256)                                  // NOFILE
+    if job.stack_bytes != 0 { put_limit(status, 3, job.stack_bytes, job.stack_bytes) }         // STACK
+    int3("umask", 0x3F, 0, 0)                                                                  // 077
+    for s in 1..32 { num3("signal", s, 0, 0) }
+    int3("sigprocmask", if on_mac() { 3 } else { 2 }, zeroed(128), 0)                  // SIG_SETMASK, empty
+    if int3("dup2", job.stdin, 0, 0) != 0 { child_fails(status, "cannot set its input") }
+    if int3("dup2", out, 1, 0) != 1 { child_fails(status, "cannot set its output") }
+    if int3("dup2", err, 2, 0) != 2 { child_fails(status, "cannot set its error output") }
+    if int3("chdir", c_text(job.cwd), 0, 0) != 0 { child_fails(status, "cannot enter its directory") }
+    let path = c_text(job.argv[0])
+    let argv_block = c_array(job.argv)
+    let env_block = c_array(job.env)
+    for fd in 3..256 {
+        if fd != status && fd != job.keep { close_fd(fd) }
+    }
+    num3("execve", path, argv_block, env_block)
+    child_fails(status, "cannot start it")
+}
+
+// ── the parent side ─────────────────────────────────────────────────────────────────────────────
+
+struct Stream {
+    p: i64,
+    n: i64,
+    room: i64,
+}
+// Keep at most `cap` bytes; anything past that is dropped (the caller stops the command).
+fn keep_bytes(s: Stream, from: i64, count: i64, cap: i64) -> Stream {
+    let take = min(count, cap - s.n)
+    var room := s.room
+    while room < s.n + take { room := room * 2 }
+    let p = if room > s.room { regrown(s.p, room) } else { s.p }
+    num3("memcpy", p + s.n, from, take)
+    Stream(p: p, n: s.n + take, room: room)
+}
+
+/// The front process has gone: nothing will clean up after this worker, so do it here.
+pub fn abandon(link: Link) -> i64 {
+    remove_tree(link.work)
+    num3("_exit", 70, 0, 0)
+    0
+}
+
+/// True once the front process has closed its end or died.
+pub fn front_is_gone(link: Link) -> Bool {
+    if link.lifeline < 0 { false } else {
+        let p = zeroed(8)
+        put32(p, 0, link.lifeline)
+        put32(p, 4, 1)
+        let ready = int3("poll", p, 1, 0) != 0
+        release(p)
+        ready
+    }
+}
+
+/// Run a command until it ends or crosses a limit, then kill whatever is left of its process tree.
+pub fn supervise(job: Job, link: Link) -> Outcome performs refuse {
+    let (out_r, out_w) = new_pipe()
+    let (err_r, err_w) = new_pipe()
+    let (status_r, status_w) = new_pipe()
+    if !close_on_exec(status_w) { refuse("cannot mark a pipe close-on-exec") }
+    let started = mono_ms()
+    let pid = int3("fork", 0, 0, 0)
+    if pid == 0 { become(job, out_w, err_w, status_w, link.report) }
+    close_fd(out_w)
+    close_fd(err_w)
+    close_fd(status_w)
+    if pid < 0 { refuse("cannot start another process") }
+
+    let piece = zeroed(65536)
+    let usage = zeroed(512)
+    let wait_word = zeroed(8)
+    // the start pipe closes by itself when the command begins; bytes on it mean that it did not
+    let trouble = num3("read", status_r, piece, 256)
+    close_fd(status_r)
+    if trouble != 0 {
+        kill_tree(job.cgroup, pid)
+        int6("wait4", pid, wait_word, 0, usage, 0, 0)
+        refuse("could not run ${job.argv[0]}: ${blob_text(Blob(p: piece, n: max(trouble, 0)))}")
+    }
+
+    let limits = job.limits
+    let stat_fd = if job.cgroup != "" { open_read("${job.cgroup}/cpu.stat") } else { 0 - 1 }
+    let info = zeroed(256)
+    let pids = zeroed(4096)
+    let polls = zeroed(24)
+    put32(polls, 0, out_r)
+    put32(polls, 8, err_r)
+    put32(polls, 16, link.lifeline)
+    var out: Stream := Stream(p: zeroed(4096), n: 0, room: 4096)
+    var err: Stream := Stream(p: zeroed(4096), n: 0, room: 4096)
+    var open := 2
+    var running := true
+    var stopped := ""
+    var peak := 0
+    var cpu_us := 0
+    var ended := started
+    while running || open > 0 {
+        let now = mono_ms()
+        if running && stopped == "" {
+            if now - started >= limits.wall_s * 1000 { stopped := "time" }
+            else if job.cgroup != "" {
+                cpu_us := cgroup_cpu_us(stat_fd, piece)
+                if cpu_us >= limits.cpu_s * 1000000 { stopped := "cpu" }
+                if cpu_us < 0 {
+                    kill_tree(job.cgroup, pid)
+                    refuse("cannot measure the program's CPU time")
+                }
+            } else if on_mac() {
+                let used = group_footprint(pid, pids, usage)
+                peak := max(peak, used)
+                if used > limits.memory_mb * mib() { stopped := "memory" }
+            }
+            if stopped != "" { kill_tree(job.cgroup, pid) }
+        }
+        // killed long ago and still not reported dead: stop rather than wait for ever
+        if running && now - started > limits.wall_s * 1000 + 15000 {
+            kill_tree(job.cgroup, pid)
+            refuse("lost track of a command")
+        }
+        for k in 0..3 { put32(polls, 8 * k + 4, 1) }         // events = POLLIN, revents = 0
+        int3("poll", polls, 3, 10)
+        if link.lifeline >= 0 && get8(polls, 22) != 0 {
+            kill_tree(job.cgroup, pid)
+            int6("wait4", pid, wait_word, 0, usage, 0, 0)
+            abandon(link)
+        }
+        for k in 0..2 {
+            if get8(polls, 8 * k + 6) != 0 {
+                let fd = if k == 0 { out_r } else { err_r }
+                let cap = if k == 0 { limits.stdout_bytes } else { limits.stderr_bytes }
+                let got = num3("read", fd, piece, 65536)
+                if got <= 0 {
+                    put32(polls, 8 * k, 0 - 1)               // poll skips a negative descriptor
+                    open := open - 1
+                } else {
+                    let before = if k == 0 { out.n } else { err.n }
+                    if k == 0 { out := keep_bytes(out, piece, got, cap) } else { err := keep_bytes(err, piece, got, cap) }
+                    if before + got > cap && stopped == "" {
+                        stopped := "output"
+                        kill_tree(job.cgroup, pid)
+                    }
+                }
+            }
+        }
+        if running {
+            // Look without reaping (WNOWAIT), so the process number still belongs to the command when its
+            // group is killed. si_pid is at 12 on macOS and 16 on Linux; WEXITED|WNOHANG is 5 on both.
+            let pid_at = if on_mac() { 12 } else { 16 }
+            put32(info, pid_at, 0)
+            let options = 5 + (if on_mac() { 0x20 } else { 0x1000000 })
+            int6("waitid", 1, pid, info, options, 0, 0)
+            if get32(info, pid_at) == pid {
+                kill_tree(job.cgroup, pid)                   // nothing may outlive the command
+                if int6("wait4", pid, wait_word, 0, usage, 0, 0) != pid {
+                    refuse("lost track of a command")
+                }
+                ended := mono_ms()
+                running := false
+            }
+        } else if open > 0 && now - ended > 5000 { open := 0 }  // something escaped and holds the pipe
+    }
+    close_fd(out_r)
+    close_fd(err_r)
+    if stat_fd >= 0 { close_fd(stat_fd) }
+    if link.report >= 0 { write_text(link.report, "g\n") }
+
+    let low = get8(wait_word, 0)
+    var signal := low % 128
+    let code = if signal == 0 { get8(wait_word, 1) } else { 0 - 1 }
+    var ambiguous := false
+    var oom := false
+    if job.cgroup != "" {
+        if code > 128 && code < 193 {
+            signal := code - 128
+            ambiguous := true
+        }
+        cpu_us := cgroup_number("${job.cgroup}/cpu.stat", "usage_usec")
+        peak := leading_number(small_file("${job.cgroup}/memory.peak"), 0)
+        oom := cgroup_number("${job.cgroup}/memory.events", "oom_kill") != 0
+    } else {
+        cpu_us := usage_us(usage)
+        peak := max(peak, get64(usage, 32) * (if on_mac() { 1 } else { 1024 }))              // ru_maxrss
+    }
+    let by_cpu = (signal == 24 || signal == 9) && cpu_us >= limits.cpu_s * 1000000 - 200000   // SIGXCPU, SIGKILL
+    let reason = if stopped != "" { stopped } else if oom { "memory" } else if by_cpu { "cpu" } else if signal != 0 { "signal" } else { "exited" }
+    Outcome(out: Blob(p: out.p, n: out.n), err: Blob(p: err.p, n: err.n), reason: reason, code: code, signal: signal, ambiguous: ambiguous, cpu_us: cpu_us, wall_ms: ended - started, peak: peak)
+}
+
+pub fn describe(o: Outcome) -> Str {
+    if o.reason == "exited" { "exited ${o.code}" }
+    else if o.reason == "signal" {
+        let doubt = if o.ambiguous { " (or exit status ${o.code})" } else { "" }
+        "stopped: signal ${o.signal}${doubt}"
+    }
+    else { "stopped: ${o.reason}" }
+}
+
+/// Run a trusted system tool to its end; its output, or a refusal.
+pub fn tool_output(argv: List[Str], env: List[Str], stdin_path: Str, link: Link) -> Str performs refuse {
+    let stdin = open_read(stdin_path)
+    if stdin < 0 { refuse("cannot open ${stdin_path}") }
+    let limits = Limits(cpu_s: 60, wall_s: 60, memory_mb: 4096, stdout_bytes: 65536, stderr_bytes: 65536)
+    let done = supervise(Job(argv: argv, env: env, cwd: "/", stdin: stdin, keep: 0 - 1, limits: limits, file_bytes: 1024 * mib(), stack_bytes: 0, cgroup: ""), link)
+    close_fd(stdin)
+    if done.reason != "exited" || done.code != 0 { refuse("${argv[0]} failed: ${blob_text(done.err)}") }
+    blob_text(done.out)
+}

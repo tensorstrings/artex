@@ -73,6 +73,7 @@ runs in the directory you called it from.
 | `ax test [--native-only] f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. A test whose body stops with a run-time error is a failure: natively the test program stops there (exit status nonzero); on the interpreter tier that test prints `FAIL ... (the body died ...)` and the others still run. A test body that calls `exit(0)` fails the run (`the test run ended before its verdict`), and so does a unit that does not parse or whose import cannot be found. |
 | `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas with their `///` doc comments. Parameter types are not shown. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
+| `ax restricted run [options] f.ax` | build and run an untrusted program in a host sandbox with nothing granted and hard limits, or refuse. See [below](#running-untrusted-programs). |
 | `ax fmt [--check\|--verify] path...` | zero-configuration formatter, in place. `--check` exits 1 if any file would change; a directory argument walks its `.ax` files. |
 | `ax explain AXnnnn` | a paragraph on an error code; with no argument, list the codes. A bare number such as `10` means `AX0010`. |
 | `ax repl` | an interactive session reading expressions from standard input (`:quit` or Ctrl-D exits). |
@@ -82,6 +83,37 @@ runs in the directory you called it from.
 
 Because `run` and `build` write build products beside the source, run them on a copy or add
 `*.ll` and the executable to your ignore file.
+
+## Running untrusted programs
+
+`ax restricted run f.ax` is for a program you did not write and have not read, such as one from an
+AI agent. It copies the `.ax` files under the entry's directory (or `--root DIR`), compiles the
+copy in one host sandbox, and runs the native binary in a stricter one. The program gets no files,
+network, environment or processes. It may have one input, on stdin.
+
+```
+ax restricted run --input numbers.txt --input-public --cpu 5 sum.ax
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--input FILE` | none | given to the program on stdin, and treated as private |
+| `--input-public` | off | the input is not secret, so return the output |
+| `--cpu`, `--wall` | 10, 30 | seconds |
+| `--memory` | 512 | MiB. Firm on Linux. On macOS a watcher kills the program, which can briefly pass the limit |
+| `--memory-firm` | off | refuse to run where the limit is not firm |
+| `--stdout-bytes`, `--stderr-bytes` | 65536, 16384 | output beyond this stops the program |
+| `--results NEW_DIR` | under `~/.local/state/artex/restricted` | output and a `record.json`, readable only by you |
+
+With a private input nothing the program produced is returned, not even how it ended: the message
+and exit status are the same for every ending. Read the results directory yourself. How long the run
+took is still visible.
+
+Exit status: 0 the program exited 0, or its output was withheld; 2 refused; 3 it did not build;
+10 it exited with another status; 11 a limit or signal stopped it; 70 the launcher failed.
+
+It needs `sandbox-exec` (macOS), or `bwrap`, `dash` and a systemd user session with cgroup v2 (Linux). If any of these is missing the run is refused. Programs that need the interpreter are
+refused too. ADR-0176 lists what is not contained.
 
 ## Environment variables
 

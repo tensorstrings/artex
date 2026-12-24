@@ -95,7 +95,10 @@ Each was reproduced; tracker references are in the holes table.
 
 ## 3. Malicious source code given to the toolchain
 
-Do not run the toolchain on source you do not trust without a sandbox. In more detail:
+Do not run the toolchain on source you do not trust without a sandbox. `ax restricted run` provides
+one for a single program, or refuses
+([ADR-0176](../adr/0176-restricted-execution-for-agent-programs.md) says what it does not contain).
+The ordinary commands do not. In more detail:
 
 - **`ax check`** parses and type-checks in the same process. By reading `axc_check`
   (`llvm.ax`) it calls no shell command and runs no user code; this was not audited exhaustively.

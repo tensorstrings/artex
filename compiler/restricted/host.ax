@@ -1,0 +1,322 @@
+// The two host sandboxes (ADR-0176 section 6): sandbox-exec on macOS; bubblewrap, seccomp and a
+// cgroup v2 scope on Linux. Anything missing is a refusal. There is no unsandboxed fallback.
+use std::list::{append}
+use std::str::{ends_with, split, trim}
+use job::{Job, Limits, Link, Outcome, limited_cgroup, mib, supervise, tool_output}
+use sys::{Blob, Refuse, blob_of, blob_text, close_fd, executable, exists, here, hex, int3, make_directory, new_pipe, num3, on_mac, open_read, put32, put8, read_regular, real_path, release, set_file, small_file, text_from_c, write_blob, write_new, zeroed}
+use text::{one_line}
+
+fn sandbox_exec() -> Str { "/usr/bin/sandbox-exec" }
+fn xcrun() -> Str { "/usr/bin/xcrun" }
+fn bwrap() -> Str { "/usr/bin/bwrap" }
+fn clang_linux() -> Str { "/usr/bin/clang" }
+fn sha256sum() -> Str { "/usr/bin/sha256sum" }
+// a small shell that needs only libc: the known program for the self-check
+fn canary() -> Str { if on_mac() { "/bin/dash" } else { "/usr/bin/dash" } }
+
+pub fn build_limits() -> Limits { Limits(cpu_s: 120, wall_s: 180, memory_mb: 4096, stdout_bytes: 262144, stderr_bytes: 262144) }
+pub fn build_file_bytes() -> i64 { 256 * mib() }
+
+/// The compiler, runtime source and library of this checkout or package; never the caller's AX_*.
+pub struct Tools {
+    axc: Str,
+    runtime: Str,
+    library: Str,
+}
+
+pub struct Host {
+    tools: Tools,
+    link: Link,
+    // macOS: the C toolchain
+    sdk: Str,
+    toolbin: Str,
+    toolchain: Str,
+    // Linux: this launcher's delegated cgroup, and the shared objects a program needs (source, target)
+    scope: Str,
+    libs: List[Str],
+}
+
+pub fn backend() -> Str { if on_mac() { "macos-sandbox-exec" } else { "linux-bubblewrap" } }
+pub fn memory_kind() -> Str { if on_mac() { "soft" } else { "firm" } }
+
+/// The directory part of a path that contains a `/`.
+pub fn parent_of(path: Str) -> Str {
+    var cut := 0
+    for i in 0..len(path) {
+        if char_at(path, i) == "/" { cut := i }
+    }
+    if cut == 0 { "/" } else { substr(path, 0, cut) }
+}
+
+/// This launcher's own canonical path, from the kernel or loader and not from argv.
+pub fn own_path() -> Str performs refuse {
+    let p = zeroed(8192)
+    if on_mac() {
+        let size = zeroed(8)
+        put32(size, 0, 8000)
+        if int3("_NSGetExecutablePath", p, size, 0) != 0 { refuse("cannot find this launcher's own path") }
+        real_path(text_from_c(p))
+    } else { real_path("/proc/self/exe") }
+}
+
+pub fn find_tools() -> Tools performs refuse {
+    let here = parent_of(own_path())
+    let packaged = exists("${here}/host")                    // <root>/libexec/artex, else <root>/compiler/target/native
+    let root = if packaged { parent_of(parent_of(here)) } else { parent_of(parent_of(parent_of(here))) }
+    var plain := true
+    for i in 0..len(root) {
+        let c = ord(char_at(root, i))
+        if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || (c >= 45 && c <= 47) || c == 43) { plain := false }
+    }
+    if !plain { refuse("use an installation path without spaces or shell metacharacters") }
+    let tools = Tools(axc: "${here}/axc", runtime: if packaged { "${here}/rt.ax" } else { "${root}/compiler/selfhost/rt.ax" }, library: "${root}/lib/std")
+    for path in [tools.axc, tools.runtime, tools.library] {
+        if real_path(path) == "" { refuse("missing ${path}; build the compiler with scripts/rebuild-native.sh") }
+    }
+    tools
+}
+
+// The runtime is emitted afresh each time, so no shared object cache is read or written.
+fn compiler_env(runtime: Str, library: Str) -> List[Str] {
+    ["AX_HOST=${if on_mac() { "darwin-arm64" } else { "linux-x86_64" }}", "AX_RT_SRC=${runtime}", "AX_STD_DIR=${library}", "AX_RT_CACHE=/dev/null/disabled", "AX_NATIVE_ONLY=1", "LC_ALL=C"]
+}
+
+fn need(paths: List[Str]) -> i64 performs refuse {
+    for path in paths {
+        if !executable(path) { refuse("${path} is missing, so this program cannot be contained") }
+    }
+    0
+}
+
+fn tool_env() -> List[Str] { ["PATH=/usr/bin:/bin", "LC_ALL=C"] }
+
+pub fn open_host(tools: Tools, link: Link, scope_name: Str) -> Host performs refuse {
+    if on_mac() {
+        need([sandbox_exec(), xcrun(), canary()])
+        let clang = real_path(trim(tool_output([xcrun(), "-f", "clang"], tool_env(), "/dev/null", link)))
+        let sdk = real_path(trim(tool_output([xcrun(), "--show-sdk-path"], tool_env(), "/dev/null", link)))
+        if clang == "" || sdk == "" { refuse("the C toolchain was not found (xcode-select --install)") }
+        let toolbin = parent_of(clang)
+        Host(tools: tools, link: link, sdk: sdk, toolbin: toolbin, toolchain: parent_of(toolbin), scope: "", libs: [])
+    } else {
+        need([bwrap(), clang_linux(), sha256sum(), canary()])
+        let scope = own_scope(scope_name, "/launcher")
+        let libs: List[Str] = list()
+        for name in ["libc.so.6", "libm.so.6"] {
+            let multiarch = "/usr/lib/x86_64-linux-gnu/${name}"
+            let found = if real_path(multiarch) != "" { multiarch } else { "/usr/lib64/${name}" }
+            if real_path(found) == "" { refuse("${name} was not found in a known place") }
+            push(libs, real_path(found))
+            push(libs, found)
+        }
+        let loader = "/lib64/ld-linux-x86-64.so.2"
+        if real_path(loader) == "" { refuse("${loader} is missing") }
+        push(libs, real_path(loader))
+        push(libs, loader)
+        Host(tools: tools, link: link, sdk: "", toolbin: "", toolchain: "", scope: scope, libs: libs)
+    }
+}
+
+// ── macOS profiles ──────────────────────────────────────────────────────────────────────────────
+
+// Only the program file, the dynamic loader and the system libraries. No metadata elsewhere, no Mach
+// services, no sysctl, no signals, no fork, no network, no writes: all by `deny default`, except the
+// existence test, which `deny default` leaves open (measured on macOS 26.5).
+fn mac_run_profile() -> Str {
+    std::str::join([
+        "(version 1)",
+        "(deny default)",
+        "(deny file-test-existence)",
+        "(allow process-exec (literal (param \"EXE\")))",
+        "(allow file-read* file-test-existence (literal (param \"EXE\")) (literal \"/\") (subpath \"/usr/lib\"))",
+    ], "\n")
+}
+
+fn mac_build_profile() -> Str {
+    std::str::join([
+        "(version 1)",
+        "(deny default)",
+        "(allow process-fork)",
+        "(allow signal (target same-sandbox))",
+        "(allow process-exec (literal (param \"AXC\")) (literal \"/bin/sh\") (literal \"/bin/bash\")",
+        "  (literal \"/bin/rm\") (subpath (param \"TOOLBIN\")))",
+        "(allow file-read-metadata)",
+        "(allow file-read* (literal \"/\") (literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\")",
+        "  (subpath \"/usr/lib\") (subpath \"/bin\") (subpath \"/private/var/select\")",
+        "  (subpath \"/System/Library\") (literal (param \"AXC\")) (literal (param \"RT\")) (subpath (param \"STD\"))",
+        "  (subpath (param \"TOOLCHAIN\")) (subpath (param \"SDK\")) (subpath (param \"WORK\")))",
+        "(allow file-write* (subpath (param \"WORK\")) (literal \"/dev/null\"))",
+        "(allow sysctl-read)",
+    ], "\n")
+}
+
+// ── Linux: scope, filter and mounts ─────────────────────────────────────────────────────────────
+
+// This process's own delegated cgroup. `below` is "" for the front process and "/launcher" for the
+// worker, which starts inside the child cgroup that the front process moved to.
+fn own_scope(name: Str, below: Str) -> Str performs refuse {
+    let place = scope_path()
+    let path = if ends_with(place, below) { substr(place, 0, len(place) - len(below)) } else { "" }
+    if name == "" || path == "" || !ends_with(path, "/${name}") { refuse("not running in the cgroup scope this launcher asked for") }
+    path
+}
+
+// The unified-hierarchy cgroup of this process, or "".
+fn scope_path() -> Str {
+    var path := ""
+    let lines: List[Str] = split(small_file("/proc/self/cgroup"), "\n")
+    for line in lines {
+        if substr(line, 0, 3) == "0::" { path := "/sys/fs/cgroup${substr(line, 3, len(line) - 3)}" }
+    }
+    path
+}
+
+/// Front process, before the worker exists: check the scope, move into a `launcher` child and turn the
+/// controllers on for its siblings. Returns the scope's directory.
+pub fn enter_scope_child(name: Str) -> Str performs refuse {
+    let path = own_scope(name, "")
+    if !make_directory("${path}/launcher") || !set_file("${path}/launcher/cgroup.procs", "0") || !set_file("${path}/cgroup.subtree_control", "+memory +pids +cpu") {
+        refuse("the cgroup scope is not delegated to this user")
+    }
+    path
+}
+
+// x86-64 system calls a program may make, in ascending order. Anything else, sockets and process
+// creation included, gets EPERM. execve stays because the filter is installed before the program
+// starts; the only files it can name are the program and its loader. wait4 and prctl are for
+// bubblewrap's own init.
+fn allowed_calls() -> List[i64] {
+    [
+        // read write open close stat fstat lstat poll lseek mmap mprotect munmap brk
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+        // rt_sigaction rt_sigprocmask rt_sigreturn pread64 readv writev access
+        13, 14, 15, 17, 19, 20, 21,
+        // sched_yield mremap madvise dup2 nanosleep getpid execve exit wait4 kill uname
+        24, 25, 28, 33, 35, 39, 59, 60, 61, 62, 63,
+        // fcntl getcwd readlink getrlimit getrusage sysinfo getuid getgid geteuid getegid getppid
+        72, 79, 89, 97, 98, 99, 102, 104, 107, 108, 110,
+        // sigaltstack prctl arch_prctl gettid futex set_tid_address clock_gettime clock_getres
+        131, 157, 158, 186, 202, 218, 228, 229,
+        // clock_nanosleep exit_group tgkill openat newfstatat readlinkat faccessat ppoll
+        230, 231, 234, 257, 262, 267, 269, 271,
+        // set_robust_list prlimit64 getrandom statx rseq faccessat2
+        273, 302, 318, 332, 334, 439,
+    ]
+}
+
+/// The classic BPF program for bwrap --seccomp: struct sock_filter { u16 code; u8 jt; u8 jf; u32 k; }.
+pub fn seccomp_filter() -> Blob {
+    let calls = allowed_calls()
+    let steps = 7 + 2 * len(calls)
+    let p = zeroed(8 * steps)
+    let kill = 0x80000000                                    // SECCOMP_RET_KILL_PROCESS
+    step(p, 0, 0x20, 0, 0, 4)                                // load the architecture
+    step(p, 1, 0x15, 1, 0, 0xC000003E)                       // x86-64: skip the kill
+    step(p, 2, 0x06, 0, 0, kill)
+    step(p, 3, 0x20, 0, 0, 0)                                // load the call number
+    step(p, 4, 0x35, 0, 1, 0x40000000)                       // an x32 number: fall into the kill
+    step(p, 5, 0x06, 0, 0, kill)
+    var at := 6
+    for number in calls {
+        step(p, at, 0x15, 0, 1, number)
+        step(p, at + 1, 0x06, 0, 0, 0x7FFF0000)              // SECCOMP_RET_ALLOW
+        at := at + 2
+    }
+    step(p, at, 0x06, 0, 0, 0x50001)                         // SECCOMP_RET_ERRNO | EPERM
+    Blob(p: p, n: 8 * steps)
+}
+fn step(p: i64, index: i64, code: i64, jump_true: i64, jump_false: i64, value: i64) -> i64 {
+    let at = 8 * index
+    put8(p, at, code)
+    put8(p, at + 2, jump_true)
+    put8(p, at + 3, jump_false)
+    put32(p, at + 4, value)
+}
+
+fn bwrap_base() -> List[Str] {
+    [bwrap(), "--unshare-all", "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--hostname", "restricted"]
+}
+
+// ── the two stages ──────────────────────────────────────────────────────────────────────────────
+
+/// Compile `unit` (a path below WORK/src) inside the build sandbox.
+pub fn build(h: Host, unit: Str) -> Outcome performs refuse {
+    let work = h.link.work
+    let stdin = open_read("/dev/null")
+    let limits = build_limits()
+    let job = if on_mac() {
+        let argv = [sandbox_exec(), "-DAXC=${h.tools.axc}", "-DRT=${h.tools.runtime}", "-DSTD=${h.tools.library}", "-DWORK=${work}", "-DTOOLBIN=${h.toolbin}", "-DTOOLCHAIN=${h.toolchain}", "-DSDK=${h.sdk}", "-p", mac_build_profile(), h.tools.axc, "build", "--native-only", unit]
+        let env: List[Str] = append(compiler_env(h.tools.runtime, h.tools.library), ["PATH=${h.toolbin}:/bin", "SDKROOT=${h.sdk}", "TMPDIR=${work}/tmp"])
+        Job(argv: argv, env: env, cwd: "${work}/src", stdin: stdin, keep: 0 - 1, limits: limits, file_bytes: build_file_bytes(), stack_bytes: 0, cgroup: "")
+    } else {
+        let argv: List[Str] = append(bwrap_base(), ["--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64", "--ro-bind-try", "/etc/alternatives", "/etc/alternatives", "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache", "--proc", "/proc", "--dev", "/dev", "--ro-bind", h.tools.axc, "/ax/axc", "--ro-bind", h.tools.runtime, "/ax/rt.ax", "--ro-bind", h.tools.library, "/ax/std", "--bind", work, "/work", "--remount-ro", "/", "--chdir", "/work/src", "/ax/axc", "build", "--native-only", unit])
+        let env: List[Str] = append(compiler_env("/ax/rt.ax", "/ax/std"), ["PATH=/usr/bin", "TMPDIR=/work/tmp"])
+        Job(argv: argv, env: env, cwd: "/", stdin: stdin, keep: 0 - 1, limits: limits, file_bytes: build_file_bytes(), stack_bytes: 0 - 1, cgroup: limited_cgroup("${h.scope}/build", limits.memory_mb, 128))
+    }
+    let done = supervise(job, h.link)
+    close_fd(stdin)
+    done
+}
+
+/// Run `exe` inside the run sandbox: no files, network, environment, processes or services. `name` names
+/// this run's cgroup on Linux.
+pub fn run_contained(h: Host, name: Str, exe: Str, args: List[Str], stdin: i64, limits: Limits) -> Outcome performs refuse {
+    let none: List[Str] = list()
+    if on_mac() {
+        let argv: List[Str] = append([sandbox_exec(), "-DEXE=${exe}", "-p", mac_run_profile(), exe], args)
+        supervise(Job(argv: argv, env: none, cwd: "/", stdin: stdin, keep: 0 - 1, limits: limits, file_bytes: 0, stack_bytes: 0, cgroup: ""), h.link)
+    } else {
+        let argv: List[Str] = append(bwrap_base(), [])
+        var i := 0
+        while i < len(h.libs) {
+            for part in ["--ro-bind", h.libs[i], h.libs[i + 1]] { push(argv, part) }
+            i := i + 2
+        }
+        let (filter_r, filter_w) = new_pipe()
+        let sent = write_blob(filter_w, seccomp_filter())     // well under one pipe buffer
+        close_fd(filter_w)
+        if !sent { refuse("cannot pass the system call filter") }
+        for part in ["--ro-bind", exe, "/program", "--remount-ro", "/", "--chdir", "/", "--seccomp", "${filter_r}", "/program"] { push(argv, part) }
+        let whole: List[Str] = append(argv, args)
+        let done = supervise(Job(argv: whole, env: none, cwd: "/", stdin: stdin, keep: filter_r, limits: limits, file_bytes: 0, stack_bytes: 1024 * mib(), cgroup: limited_cgroup("${h.scope}/${name}", limits.memory_mb, 8)), h.link)
+        close_fd(filter_r)
+        done
+    }
+}
+
+/// Run a known program under the real run sandbox. It must start, and must not read a file here.
+pub fn check_containment(h: Host) -> i64 performs refuse {
+    let bait = "${h.link.work}/bait"
+    write_new(bait, 0x180, blob_of("bait\n"))
+    let limits = Limits(cpu_s: 5, wall_s: 20, memory_mb: 256, stdout_bytes: 64, stderr_bytes: 4096)
+    let open_bait = open_read(bait)
+    let alive = run_contained(h, "check1", canary(), ["-c", "read -r x; echo \"$x\""], open_bait, limits)
+    close_fd(open_bait)
+    if alive.reason != "exited" || alive.code != 0 || blob_text(alive.out) != "bait\n" {
+        refuse("the sandbox could not run a test program (${canary()}): ${one_line(trim(blob_text(alive.err)))}")
+    }
+    let empty = open_read("/dev/null")
+    let leaked = run_contained(h, "check2", canary(), ["-c", "read -r x < \"$1\" && echo \"$x\"", "canary", bait], empty, limits)
+    close_fd(empty)
+    if leaked.out.n > 0 || leaked.code == 0 { refuse("the sandbox did not stop a test program from reading a file") }
+    0
+}
+
+/// SHA-256 of a file, by the system's own implementation: CommonCrypto in libSystem on macOS, coreutils
+/// on Linux.
+pub fn sha256_file(path: Str, link: Link) -> Str performs refuse {
+    let sum = if on_mac() {
+        let data = read_regular(path, 1024 * mib(), "a file to hash")
+        let out = zeroed(32)
+        num3("CC_SHA256", data.p, data.n, out)
+        release(data.p)
+        hex(out, 32)
+    } else { substr(tool_output([sha256sum()], tool_env(), path, link), 0, 64) }
+    var good := len(sum) == 64
+    for i in 0..len(sum) {
+        let c = ord(char_at(sum, i))
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { good := false }
+    }
+    if !good { refuse("cannot compute a file hash") }
+    sum
+}

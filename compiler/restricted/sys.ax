@@ -1,0 +1,387 @@
+// The system calls the restricted launcher needs (ADR-0176), over the dlsym seam that std/proc and
+// std/net already use. No C, no shell.
+//
+// WORD RULE. The foreign-call builtins pass and return RAW machine words, which the value model would
+// misread. Only this file touches them: every address and number outside it is an ordinary i64, and
+// `word`/`tag` convert here. A C `int` result defines only the low 32 bits, so `int3` and `int6`
+// decode it; `num3` and `num6` return the whole word (sizes and addresses).
+//
+// VARIADIC RULE. Apple arm64 takes variadic arguments on the stack, where call3/call6 cannot put
+// them. So open/openat are used only without O_CREAT, files are made with creat(2), and close-on-exec
+// is set with ioctl(FIOCLEX), whose two arguments are both named.
+//
+// LAYOUT RULE. Structure offsets and constants differ between the two supported hosts,
+// macOS arm64 and Linux x86-64 (glibc). Each place that differs asks `on_mac()`.
+use std::sb::{sb_build, sb_new, sb_push_char}
+
+/// Stop before any program code runs, with a reason for the user.
+pub effect Refuse {
+    refuse(msg: Str) -> Never
+}
+
+/// Bytes held outside the string model: an address and a length.
+pub struct Blob {
+    p: i64,
+    n: i64,
+}
+
+/// What a file is, as far as the launcher cares. `kind` is "file", "dir", "link", "other", or "" if missing.
+pub struct Meta {
+    kind: Str,
+    size: i64,
+}
+
+/// True on macOS arm64, false on Linux x86-64. The compiler builds for nothing else.
+pub fn on_mac() -> Bool { !is_null(dlsym(sys_dlopen(untag(0)), "mach_absolute_time")) }
+
+// A missing function stops the launcher. sys_dlopen(null) is this process, libc or libSystem included.
+fn need_symbol(name: Str) -> i64 {
+    if is_null(dlsym(sys_dlopen(untag(0)), name)) {
+        eprint("restricted: internal error: this system has no ${name}")
+        sys_exit(70)
+    }
+    0
+}
+
+/// Call a libc function with up to three arguments; the whole result word.
+pub fn num3(name: Str, a: i64, b: i64, c: i64) -> i64 {
+    need_symbol(name)
+    tag(call3(dlsym(sys_dlopen(untag(0)), name), untag(a), untag(b), untag(c)))
+}
+/// The same with up to six arguments.
+pub fn num6(name: Str, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    need_symbol(name)
+    tag(call6(dlsym(sys_dlopen(untag(0)), name), untag(a), untag(b), untag(c), untag(d), untag(e), untag(f)))
+}
+fn c_int(whole: i64) -> i64 {
+    let low = whole % 4294967296
+    let word = if low < 0 { low + 4294967296 } else { low }
+    if word > 2147483647 { word - 4294967296 } else { word }
+}
+/// Call a libc function whose result is a C `int`.
+pub fn int3(name: Str, a: i64, b: i64, c: i64) -> i64 { c_int(num3(name, a, b, c)) }
+pub fn int6(name: Str, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 { c_int(num6(name, a, b, c, d, e, f)) }
+
+pub fn get8(p: i64, off: i64) -> i64 { load8(untag(p), off) }
+pub fn put8(p: i64, off: i64, v: i64) -> i64 {
+    store8(untag(p), off, v)
+    0
+}
+
+/// `n` zero bytes. Allocation failure stops the launcher.
+pub fn zeroed(n: i64) -> i64 {
+    let p = tag(mem_alloc(n))
+    if p == 0 {
+        eprint("restricted: internal error: out of memory")
+        sys_exit(70)
+    }
+    num3("memset", p, 0, n)
+    p
+}
+
+/// Grow a block from `zeroed`, keeping its contents.
+pub fn regrown(p: i64, n: i64) -> i64 {
+    let q = tag(mem_realloc(untag(p), n))
+    if q == 0 {
+        eprint("restricted: internal error: out of memory")
+        sys_exit(70)
+    }
+    q
+}
+pub fn release(p: i64) -> i64 {
+    mem_free(untag(p))
+    0
+}
+
+/// A NUL-terminated copy of `s`. A NUL inside `s` would silently shorten it, so that stops the launcher.
+pub fn c_text(s: Str) -> i64 {
+    let n = len(s)
+    let p = zeroed(n + 1)
+    memcopy(untag(p), 0, load64(s, 16), 0, n)
+    if num3("strlen", p, 0, 0) != n {
+        eprint("restricted: internal error: NUL byte in a system string")
+        sys_exit(70)
+    }
+    p
+}
+
+/// The string at address `p`, `n` bytes long.
+pub fn text_at(p: i64, n: i64) -> Str {
+    let b = sb_new(n + 1)
+    var i := 0
+    while i < n {
+        sb_push_char(b, get8(p, i))
+        i := i + 1
+    }
+    let s: Str = sb_build(b)
+    s
+}
+
+/// The NUL-terminated string at address `p`.
+pub fn text_from_c(p: i64) -> Str { text_at(p, num3("strlen", p, 0, 0)) }
+
+pub fn blob_text(b: Blob) -> Str { text_at(b.p, b.n) }
+
+/// The bytes of `s`, not copied.
+pub fn blob_of(s: Str) -> Blob { Blob(p: tag(load64(s, 16)), n: len(s)) }
+
+/// A NULL-terminated char* array.
+pub fn c_array(xs: List[Str]) -> i64 {
+    let p = zeroed(8 * (len(xs) + 1))
+    var i := 0
+    while i < len(xs) {
+        put64(p, 8 * i, c_text(xs[i]))
+        i := i + 1
+    }
+    p
+}
+
+pub fn get16(p: i64, off: i64) -> i64 { get8(p, off) + 256 * get8(p, off + 1) }
+pub fn get32(p: i64, off: i64) -> i64 { get16(p, off) + 65536 * get16(p, off + 2) }
+pub fn get64(p: i64, off: i64) -> i64 { tag(load64(untag(p), off)) }
+pub fn put32(p: i64, off: i64, v: i64) -> i64 {
+    // two's complement for a negative v (used for the pollfd "ignore this entry" mark)
+    var rest := if v < 0 { v + 4294967296 } else { v }
+    for i in 0..4 {
+        put8(p, off + i, rest % 256)
+        rest := rest / 256
+    }
+    0
+}
+pub fn put64(p: i64, off: i64, v: i64) -> i64 {
+    store64(untag(p), off, untag(v))
+    0
+}
+
+fn errno_at() -> i64 { num3(if on_mac() { "__error" } else { "__errno_location" }, 0, 0, 0) }
+pub fn errno() -> i64 { get32(errno_at(), 0) }
+/// The last system error as text.
+pub fn why() -> Str { text_from_c(num3("strerror", errno(), 0, 0)) }
+
+// ── descriptors and files ───────────────────────────────────────────────────────────────────────
+
+pub fn close_fd(fd: i64) -> i64 { int3("close", fd, 0, 0) }
+pub fn close_on_exec(fd: i64) -> Bool {
+    int3("ioctl", fd, if on_mac() { 0x20006601 } else { 0x5451 }, 0) == 0
+}
+
+fn flag_nofollow() -> i64 { if on_mac() { 0x100 } else { 0x20000 } }
+fn flag_nonblock() -> i64 { if on_mac() { 0x4 } else { 0x800 } }
+fn flag_directory() -> i64 { if on_mac() { 0x100000 } else { 0x10000 } }
+
+/// Open for reading, following symlinks. -1 on failure.
+pub fn open_read(path: Str) -> i64 { int3("open", c_text(path), 0, 0) }
+/// Open an existing file for writing, without creating or truncating it (cgroup files).
+pub fn open_existing_write(path: Str) -> i64 { int3("open", c_text(path), 1, 0) }
+/// Open a directory, refusing a final symlink.
+pub fn open_directory(path: Str) -> i64 {
+    int3("open", c_text(path), flag_nofollow() + flag_directory(), 0)
+}
+pub fn open_directory_at(dir: i64, name: Str) -> i64 {
+    int3("openat", dir, c_text(name), flag_nofollow() + flag_directory())
+}
+/// AT_FDCWD, for the `_at` calls that take a directory descriptor.
+pub fn here() -> i64 { if on_mac() { 0 - 2 } else { 0 - 100 } }
+
+/// Read up to `most` bytes, or fewer at the end of the file.
+fn read_up_to(fd: i64, most: i64, guess: i64) -> Blob {
+    var room := max(min(guess, most), 4096)
+    var p := zeroed(room)
+    var n := 0
+    var open := true
+    while open && n < most {
+        if n == room {
+            room := room * 2
+            p := regrown(p, room)
+        }
+        let got = num3("read", fd, p + n, min(room - n, most - n))
+        if got > 0 { n := n + got } else { open := false }
+        if got < 0 { n := 0 - 1 }
+    }
+    Blob(p: p, n: n)
+}
+
+/// Read a regular file without following a final symlink, refusing anything larger than `limit`.
+pub fn read_regular_at(dir: i64, name: Str, limit: i64, what: Str) -> Blob performs refuse {
+    let fd = int3("openat", dir, c_text(name), flag_nofollow() + flag_nonblock())
+    if fd < 0 { refuse("cannot open ${what} (symlinks are not followed): ${why()}") }
+    let meta = meta_open(fd)
+    if meta.kind != "file" { refuse("${what} is not a regular file") }
+    let data = read_up_to(fd, limit + 1, meta.size + 1)
+    close_fd(fd)
+    if data.n < 0 { refuse("cannot read ${what}") }
+    if data.n > limit { refuse("${what} is larger than ${limit} bytes") }
+    data
+}
+pub fn read_regular(path: Str, limit: i64, what: Str) -> Blob performs refuse { read_regular_at(here(), path, limit, what) }
+
+/// The text of a small system file (/proc, cgroup), or "" if it cannot be read.
+pub fn small_file(path: Str) -> Str {
+    let fd = open_read(path)
+    if fd < 0 { "" } else {
+        let data = read_up_to(fd, 65536, 4096)
+        close_fd(fd)
+        if data.n < 0 { "" } else { blob_text(data) }
+    }
+}
+
+/// Write all of `b`. False if the descriptor stopped accepting bytes.
+pub fn write_blob(fd: i64, b: Blob) -> Bool {
+    var done := 0
+    var ok := true
+    while ok && done < b.n {
+        let put = num3("write", fd, b.p + done, b.n - done)
+        if put > 0 { done := done + put } else { ok := false }
+    }
+    ok
+}
+pub fn write_text(fd: i64, s: Str) -> Bool { write_blob(fd, blob_of(s)) }
+
+/// Write a new file readable only by this user. It must not exist: callers write into directories they
+/// have just made, where an existing name means two names the file system does not tell apart.
+pub fn write_new(path: Str, mode: i64, b: Blob) -> i64 performs refuse {
+    if exists(path) { refuse("two files cannot both be named ${path}") }
+    let fd = int3("creat", c_text(path), mode, 0)
+    if fd < 0 { refuse("cannot create ${path}: ${why()}") }
+    let ok = write_blob(fd, b)
+    if close_fd(fd) != 0 || !ok { refuse("cannot write ${path}") }
+    0
+}
+
+/// Write one short value to an existing system file.
+pub fn set_file(path: Str, value: Str) -> Bool {
+    let fd = open_existing_write(path)
+    if fd < 0 { false } else {
+        let ok = write_text(fd, value)
+        close_fd(fd)
+        ok
+    }
+}
+
+/// True if something has this name, a dangling symlink included.
+pub fn exists(path: Str) -> Bool { meta_at(here(), path).kind != "" }
+pub fn executable(path: Str) -> Bool { int3("access", c_text(path), 1, 0) == 0 }
+pub fn make_directory(path: Str) -> Bool { int3("mkdir", c_text(path), 0x1C0, 0) == 0 }     // 0700
+
+fn meta_from(result: i64, sb: i64) -> Meta {
+    if result != 0 { Meta(kind: "", size: 0) } else {
+        // struct stat: st_mode is a u16 at 4 on macOS and a u32 at 24 on Linux; st_size is at 96 and 48
+        let form = if on_mac() { get16(sb, 4) / 4096 } else { get16(sb, 24) / 4096 }
+        let kind = match form {
+            8 => "file",
+            4 => "dir",
+            10 => "link",
+            _ => "other",
+        }
+        Meta(kind: kind, size: get64(sb, if on_mac() { 96 } else { 48 }))
+    }
+}
+fn meta_open(fd: i64) -> Meta {
+    let sb = zeroed(256)
+    meta_from(int3("fstat", fd, sb, 0), sb)
+}
+/// lstat, relative to an open directory.
+pub fn meta_at(dir: i64, name: Str) -> Meta {
+    let sb = zeroed(256)
+    let no_follow = if on_mac() { 0x20 } else { 0x100 }
+    meta_from(int6("fstatat", dir, c_text(name), sb, no_follow, 0, 0), sb)
+}
+
+/// The names in an open directory, without `.` and `..`, in system order. Refuses more than `most`.
+pub fn names_in(dir: i64, most: i64) -> List[Str] performs refuse {
+    let names: List[Str] = list()
+    let stream = num3("fdopendir", int3("dup", dir, 0, 0), 0, 0)
+    if stream == 0 { refuse("cannot list a directory: ${why()}") }
+    num3("rewinddir", stream, 0, 0)
+    let name_offset = if on_mac() { 21 } else { 19 }       // struct dirent: d_name
+    var more := true
+    while more {
+        put32(errno_at(), 0, 0)
+        let item = num3("readdir", stream, 0, 0)
+        if item == 0 {
+            if errno() != 0 { refuse("cannot list a directory: ${why()}") }
+            more := false
+        } else {
+            let name = text_from_c(item + name_offset)
+            if name != "." && name != ".." { push(names, name) }
+            if len(names) > most { refuse("the source tree has too many entries; pass a smaller --root") }
+        }
+    }
+    int3("closedir", stream, 0, 0)
+    names
+}
+
+/// Delete a directory tree without following symlinks. Errors are ignored: the caller is cleaning up.
+pub fn remove_tree(path: Str) -> i64 {
+    let dir = open_directory(path)
+    if dir >= 0 {
+        empty_directory(dir)
+        close_fd(dir)
+    }
+    int3("rmdir", c_text(path), 0, 0)
+}
+fn empty_directory(dir: i64) -> i64 {
+    let nothing: List[Str] = list()
+    let names: List[Str] = try { names_in(dir, 1000000) } handle Refuse(m) => nothing
+    for name in names {
+        if meta_at(dir, name).kind == "dir" {
+            let sub = open_directory_at(dir, name)
+            if sub >= 0 {
+                empty_directory(sub)
+                close_fd(sub)
+            }
+            int3("unlinkat", dir, c_text(name), if on_mac() { 0x80 } else { 0x200 })
+        } else { int3("unlinkat", dir, c_text(name), 0) }
+    }
+    0
+}
+
+/// The canonical absolute path, or "" if it does not exist.
+pub fn real_path(path: Str) -> Str {
+    let p = num3("realpath", c_text(path), 0, 0)
+    if p == 0 { "" } else { text_from_c(p) }
+}
+
+/// `count` random bytes as lower-case hex.
+pub fn random_hex(count: i64) -> Str performs refuse {
+    let fd = open_read("/dev/urandom")
+    let p = zeroed(count)
+    if fd < 0 || num3("read", fd, p, count) != count { refuse("cannot read /dev/urandom") }
+    close_fd(fd)
+    hex(p, count)
+}
+pub fn hex(p: i64, n: i64) -> Str {
+    let digits = "0123456789abcdef"
+    let b = sb_new(2 * n + 1)
+    for i in 0..n {
+        sb_push_char(b, ord(char_at(digits, get8(p, i) / 16)))
+        sb_push_char(b, ord(char_at(digits, get8(p, i) % 16)))
+    }
+    let s: Str = sb_build(b)
+    s
+}
+
+/// A pipe: (read end, write end).
+pub fn new_pipe() -> (i64, i64) performs refuse {
+    let p = zeroed(8)
+    if int3("pipe", p, 0, 0) != 0 { refuse("cannot create a pipe: ${why()}") }
+    (get32(p, 0), get32(p, 4))
+}
+
+/// Close every descriptor from 3 up, however high: the caller's open files are not ours to pass on.
+pub fn close_inherited() -> i64 performs refuse {
+    if on_mac() {
+        let own = num3("getpid", 0, 0, 0)
+        let size = int6("proc_pidinfo", own, 1, 0, 0, 0, 0) + 4096
+        let p = zeroed(size)
+        let got = int6("proc_pidinfo", own, 1, 0, p, size, 0)    // PROC_PIDLISTFDS
+        if got <= 0 || got >= size { refuse("cannot list this process's open files") }
+        for i in 0..(got / 8) {
+            let fd = get32(p, 8 * i)
+            if fd > 2 { close_fd(fd) }
+        }
+    } else {
+        if int3("close_range", 3, 0x7FFFFFFF, 0) != 0 { refuse("cannot close inherited files: ${why()}") }
+    }
+    0
+}

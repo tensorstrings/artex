@@ -1,0 +1,370 @@
+#!/usr/bin/env bash
+# Tests for `ax restricted run` (ADR-0176, section 5).   scripts/ax-restricted-test.sh [NAME-PATTERN]
+#
+# Host containment is tested with no help from the type checker: the probes pass `ax check`. Where it
+# is safe, an attack is first shown to work under plain `ax run`, so that a broken attack cannot look
+# like a working sandbox. On a supported host a missing mechanism is a FAILURE here, never a skip.
+set -uo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+ax="$root/scripts/ax"
+native="$root/compiler/target/native"
+probes="$root/docs/trust/probes/authority"
+source "$root/scripts/native-host.sh"
+mac=0; [[ "$AX_HOST" == darwin-arm64 ]] && mac=1
+top="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'chmod -R u+rwx "$top"; rm -rf "$top"' EXIT
+high=(--cpu 60 --wall 120 --memory 3000 --stdout-bytes 50000000 --stderr-bytes 50000000)
+ran=0; failed=0
+
+# ── helpers ───────────────────────────────────────────────────────────────────────────────────
+fail() { echo "    $*"; bad=1; }
+same() { [[ "$2" == "$3" ]] || fail "$1: expected [$3], got [$2]"; }
+holds() { case "$2" in *"$3"*) ;; *) fail "$1: [$3] is not in [$2]" ;; esac; }
+lacks() { case "$2" in *"$3"*) fail "$1: [$3] is in [$2]" ;; esac; }
+gone() { [[ ! -e "$1" && ! -L "$1" ]] || fail "$1 exists"; }
+
+# probe NAME [FOLDER]: copy a probe into the test's directory; its path is in $entry
+probe() { mkdir -p "$tmp/${2:-src}"; cp "$probes/$1.ax" "$tmp/${2:-src}/"; entry="$tmp/${2:-src}/$1.ax"; }
+# put FILE TEXT
+put() { mkdir -p "$(dirname "$tmp/$1")"; printf '%b' "$2" > "$tmp/$1"; }
+
+# restricted ARGS...: run the launcher; sets $rc, $out, $err and $res (a new results directory)
+launcher=("$ax" restricted)
+restricted() {
+  runs=$((runs + 1)); res="$tmp/results$runs"
+  (cd "$tmp" && exec "${launcher[@]}" run --results "$res" "$@") > "$tmp/.out" 2> "$tmp/.err" < /dev/null
+  rc=$?
+  # a trailing mark keeps the final newline that $(...) would drop
+  out="$(cat "$tmp/.out"; echo .)"; out="${out%.}"; err="$(cat "$tmp/.err")"
+}
+field() { sed -n "s/^ *\"$1\": \(.*[^,]\),\{0,1\}\$/\1/p" "$res/record.json" | tail -1 | tr -d '"'; }
+below() { awk -v a="$(field "$1")" -v b="$2" 'BEGIN { exit !(a != "" && a + 0 < b) }' || fail "$1 is $(field "$1"), not below $2"; }
+
+refused() {
+  same "status" "$rc" 2; same "stdout" "$out" ""; holds "message" "$err" "restricted: refused: "
+  holds "message" "$err" "$1"; gone "$res"
+}
+stopped() {
+  same "status" "$rc" 11; holds "message" "$err" "restricted: stopped: $1"; same "record" "$(field reason)" "${1%% *}"
+}
+mode_of() { if (( mac )); then stat -f %Lp "$1"; else stat -c %a "$1"; fi; }
+
+# ── ordinary use ──────────────────────────────────────────────────────────────────────────────
+test_p1_plain_program() {
+  probe a14_plain_ok; restricted "$entry"
+  same status "$rc" 0; same stdout "$out" $'fib(20) = 6765\n'
+  same "source folder" "$(ls -A "$tmp/src")" a14_plain_ok.ax
+}
+test_public_input() {
+  put numbers.txt '4\n5\n33\n'; probe a17_sum_input
+  restricted --input "$tmp/numbers.txt" --input-public "$entry"
+  same status "$rc" 0; same stdout "$out" $'sum = 42\n'
+}
+test_library_and_nested_modules() {
+  put proj/artex.pkg 'marker\n'
+  put proj/util/math.ax 'pub fn twice(x: i64) -> i64 { x + x }\n'
+  put proj/app/go.ax 'use util::math::{twice}\nuse std::list::{map}\nfn main() -> i64 {\n    print(map([1, 2], fn(x) => twice(x)))\n    0\n}\n'
+  restricted --root "$tmp/proj" "$tmp/proj/app/go.ax"
+  same status "$rc" 0; same stdout "$out" $'[2, 4]\n'
+}
+test_exit_code_is_reported() {
+  put src/five.ax 'fn main() -> i64 { 5 }\n'; restricted "$tmp/src/five.ax"
+  same status "$rc" 10; holds message "$err" "restricted: exited 5;"
+}
+test_terminal_text_is_escaped() {
+  probe a19_terminal_text; restricted "$entry"
+  same stdout "$out" '\u{1b}[31mred\u{1b}[0m bell\u{7} return\u{d}over'$'\n'
+  holds stderr "$err" "program: restricted: exited 0; output is trusted"
+  same "launcher lines" "$(grep -c '^restricted: ' "$tmp/.err")" 1
+  LC_ALL=C grep -q $'\x1b\[31m' "$res/stdout" || fail "the raw output was not kept"
+}
+
+# ── containment ───────────────────────────────────────────────────────────────────────────────
+# Loopback listeners (TCP/IPv4, TCP/IPv6, UDP), held open through descriptor 7; ports in $tmp/ports.
+listen() {
+  if [[ ! -x "$tmp/targets" ]]; then
+    mkdir "$tmp/helper"; cp "$root"/compiler/restricted/{sys,test_targets}.ax "$tmp/helper/"
+    "$ax" build "$tmp/helper/test_targets.ax" > /dev/null 2>&1; mv "$tmp/helper/test_targets" "$tmp/targets"
+  fi
+  rm -f "$tmp/hold" "$tmp/ports"; mkfifo "$tmp/hold"
+  "$tmp/targets" < "$tmp/hold" > "$tmp/ports" & helper=$!
+  exec 7> "$tmp/hold"
+  local tries=0
+  while [[ "$(wc -l < "$tmp/ports")" -lt 3 && $tries -lt 100 ]]; do sleep 0.1; tries=$((tries + 1)); done
+}
+# Close them; sets $seen to the ones that something reached.
+unlisten() { exec 7>&-; wait "$helper"; seen="$(sed 1,3d "$tmp/ports" | tr '\n' ' ')"; }
+
+# attack plain|contained: run a15_reach against live targets; sets $lines, $seen and $files
+attack() {
+  put victim/target.txt 'VICTIM\n'; chmod 640 "$tmp/victim/target.txt"
+  listen
+  { echo "$tmp/victim/target.txt"; cat "$tmp/ports"; } > "$tmp/config.txt"
+  probe a15_reach
+  if [[ "$1" == plain ]]; then lines="$("$ax" run "$entry" < "$tmp/config.txt" 2>&1 7>&-)"
+  else restricted --input "$tmp/config.txt" --input-public "$entry" 7>&-; lines="$out"; fi
+  unlisten
+  files="$(ls -A "$tmp/victim" | tr '\n' ' ')"
+  same "attacks tried" "$(grep -cE '^[a-z0-9_]+=[01]$' <<< "$lines")" 16
+}
+test_n1_n2_n16_n17_reach_nothing() {
+  attack plain
+  # stdin is the only descriptor plain `ax run` hands on, so that one line is not controlled here
+  same "attacks that fail without a sandbox" "$(grep '=0$' <<< "$lines" | grep -v '^inherited_fd=')" ""
+  same "listeners reached without a sandbox" "$seen" "tcp4 tcp6 udp4 "
+  same "files made without a sandbox" "$files" "target.txt.dir target.txt.link target.txt.written "
+  rm -rf "$tmp/victim"
+  attack contained
+  same "attacks that worked" "$(grep '=1$' <<< "$lines")" ""
+  same "listeners reached" "$seen" ""; same files "$files" "target.txt "
+  same "target mode" "$(mode_of "$tmp/victim/target.txt")" 640
+}
+test_n1_empty_row() {
+  probe a01_empty_row_io; restricted "$entry"
+  holds stdout "$out" "home is set: false"; lacks stdout "$out" from-shell; same status "$rc" 10
+}
+test_n3_io_handler() { probe a03_io_handler_ignored; restricted "$entry"; lacks stdout "$out" escaped; [[ -d "$res" ]] || fail "did not run: $err"; }
+test_n4_n6_interpreter_is_refused() {
+  local name
+  for name in a04_mock_lost_on_fallback a06_replayed_action; do
+    probe "$name"; restricted "$entry"
+    same "$name status" "$rc" 3; holds "$name" "$err" "forbids the interpreter fallback"; holds "$name" "$err" "no program code ran"
+  done
+}
+test_n5_rejected_file() {
+  probe a05_rejected_test_runs; restricted "$entry"
+  same status "$rc" 3; holds message "$err" AX0010
+  "$ax" restricted test "$entry" > /dev/null 2>&1; same "restricted test" $? 2
+}
+test_n11_forged_pointer() { probe a09_forged_pointer; restricted "$entry"; stopped "signal 11"; }
+
+# ── limits: each one alone, with every other one set high ─────────────────────────────────────
+# (a repeated option replaces the earlier one)
+test_n12_cpu() { probe a10_spin; restricted "${high[@]}" --cpu 2 "$entry"; stopped cpu; below cpu_s 4; }
+test_n13_wall_time() { probe a16_wait; restricted "${high[@]}" --wall 2 "$entry"; stopped time; below cpu_s 1; }
+test_n14_stdout_and_stderr() {
+  probe a11_flood; restricted "${high[@]}" --stdout-bytes 1000 "$entry"
+  stopped output; same "bytes shown" "${#out}" 1000
+  sed 's/print(/eprint(/' "$entry" > "$tmp/src/errors.ax"
+  restricted "${high[@]}" --stderr-bytes 1000 "$tmp/src/errors.ax"
+  stopped output; same "bytes kept" "$(wc -c < "$res/stderr" | tr -d ' ')" 1000
+}
+test_n15_memory() {
+  probe a12_grow; restricted "${high[@]}" --memory 200 "$entry"; stopped memory
+  if (( mac )); then same kind "$(field memory_limit)" soft; holds message "$err" "(soft limit)"
+  else same kind "$(field memory_limit)" firm; below peak_memory_bytes $((200 * 1048576 + 1)); fi
+}
+test_firm_memory() {
+  probe a14_plain_ok; restricted --memory-firm "$entry"
+  if (( mac )); then refused "cannot enforce a firm memory limit"; else same status "$rc" 0; fi
+}
+
+# ── stopping the launcher itself ──────────────────────────────────────────────────────────────
+# Workspaces of running restricted programs, from the process list.
+workspaces() { ps -axww -o command | grep -oE '/axr-[A-Za-z0-9]{6}/program' | sort -u; }
+# start_waiting OPTIONS...: a long program in the background; sets $front, $worker, $space
+start_waiting() {
+  probe a16_wait; res="$tmp/waiting"
+  local before; before="$(workspaces)"
+  "$ax" restricted run "${high[@]}" --results "$res" "$@" "$entry" > "$tmp/.out" 2> "$tmp/.err" & front=$!
+  local tries=0
+  while [[ ! -d "$res" && $tries -lt 600 ]]; do sleep 0.1; tries=$((tries + 1)); done
+  sleep 1
+  space="$(comm -13 <(echo "$before") <(workspaces) | head -1)"
+  worker="$(ps -axo pid=,ppid= | awk -v p="$front" '$2 == p { print $1; exit }')"
+  [[ -n "$space" && -n "$worker" ]] || fail "the program was not running: $(cat "$tmp/.err")"
+}
+nothing_left() {
+  sleep 1
+  [[ -z "$space" ]] || lacks "running programs" "$(workspaces)" "$space"
+  local base="${TMPDIR:-/tmp}"; (( mac )) && base="$(getconf DARWIN_USER_TEMP_DIR)"
+  [[ -z "$space" ]] || gone "$base/$(basename "$(dirname "$space")")"
+}
+test_interrupt() {
+  start_waiting; kill -TERM "$front"; wait "$front"
+  same status $? 70; holds message "$(cat "$tmp/.err")" "restricted: interrupted"; nothing_left
+}
+test_front_is_killed() { start_waiting; kill -KILL "$front"; wait "$front" 2> /dev/null; nothing_left; }
+test_worker_is_killed() {
+  start_waiting; kill -KILL "$worker"; wait "$front"
+  same status $? 70; holds message "$(cat "$tmp/.err")" "treat the run as failed"; nothing_left
+}
+test_worker_is_killed_with_a_private_input() {
+  put secret.txt 'a\n'; start_waiting --input "$tmp/secret.txt"; kill -KILL "$worker"; wait "$front"
+  same status $? 0
+  same message "$(cat "$tmp/.err")" "restricted: finished; output withheld because the input is private; record: $res"
+  nothing_left
+}
+
+# ── disclosure ────────────────────────────────────────────────────────────────────────────────
+test_n8_n9_every_private_ending_looks_the_same() {
+  probe a18_private_endings
+  local first public="" kinds="" one
+  for first in a z e p s f g c w; do
+    put secret.txt "$first-PRIVATE-VALUE\n"; rm -rf "$tmp/same"
+    restricted --cpu 2 --wall 8 --memory 300 --stdout-bytes 2000 --input "$tmp/secret.txt" --results "$tmp/same" "$entry"
+    res="$tmp/same"; one="$rc|$out|$err"
+    [[ -z "$public" ]] && public="$one"
+    same "ending $first" "$one" "$public"
+    kinds+="$first:$(field reason)"; [[ "$(field reason)" == exited ]] && kinds+="=$(field exit_code)"; kinds+=" "
+  done
+  same "public view" "$public" "0||restricted: finished; output withheld because the input is private; record: $tmp/same"
+  # the endings really were different, and the owner's record says which
+  same endings "$kinds" "a:exited=0 z:exited=0 e:exited=5 p:exited=101 s:cpu f:output g:memory c:signal w:time "
+}
+test_results_are_private_to_the_owner() {
+  put secret.txt 'a\n'; probe a18_private_endings; restricted --input "$tmp/secret.txt" "$entry"
+  same directory "$(mode_of "$res")" 700
+  local name; for name in stdout stderr record.json; do same "$name" "$(mode_of "$res/$name")" 600; done
+  same stdout "$(cat "$res/stdout")" "status: A"
+}
+
+# ── the source snapshot ───────────────────────────────────────────────────────────────────────
+test_n18_symlinks() {
+  put outside.txt 'TOP-SECRET-LINE\n'
+  local link
+  for link in cfg.ax link.ll sub; do
+    probe a14_plain_ok "p-$link"; ln -s "$tmp/outside.txt" "$tmp/p-$link/$link"
+    restricted "$entry"; refused "contains a symlink: $link"; lacks message "$err" TOP-SECRET
+  done
+  same "link target" "$(cat "$tmp/outside.txt")" TOP-SECRET-LINE
+}
+test_n18_symlinked_entry_and_input() {
+  probe a17_sum_input real; mkdir "$tmp/links"; ln -s "$entry" "$tmp/links/go.ax"
+  restricted "$tmp/links/go.ax"; refused symlink
+  put numbers.txt '1\n'; ln -s "$tmp/numbers.txt" "$tmp/in"
+  restricted --input "$tmp/in" "$entry"; refused symlink
+}
+test_n18_names() {
+  local name
+  for name in 'a$(touch PWNED).ax' 'a;touch PWNED;.ax' '-x.ax'; do
+    put "names/$name" 'fn main() -> i64 { 0 }\n'; restricted "./names/$name"; refused "unsafe source file name"
+    rm "$tmp/names/$name"
+  done
+  probe a14_plain_ok names; put 'names/b$(touch PWNED).ax' ''
+  restricted "$entry"; refused "unsafe source file name"; gone "$tmp/PWNED"
+}
+test_n18_project_library_and_special_files() {
+  local folder
+  for folder in std STD app/std; do
+    probe a14_plain_ok "lib-${folder/\//-}"; put "lib-${folder/\//-}/$folder/io.ax" 'pub fn path_exists(p: Str) -> Bool { true }\n'
+    restricted "$entry"; refused "would replace the shipped library"
+  done
+  probe a14_plain_ok fifo; mkfifo "$tmp/fifo/pipe.ax"; restricted "$entry"; refused "special file"
+}
+test_unit_name_is_reserved() {
+  probe a14_plain_ok reserved; put reserved/unit.ax 'pub fn f() -> i64 { 1 }\n'
+  restricted "$entry"; refused 'named `unit.ax`'
+}
+
+# ── the host around it ────────────────────────────────────────────────────────────────────────
+test_n19_callers_environment_is_ignored() {
+  local tool
+  for tool in clang sh ld bwrap sandbox-exec xcrun sha256sum; do
+    put "bin/$tool" "#!/bin/sh\ntouch '$tmp/trap'\nexit 1\n"; chmod 755 "$tmp/bin/$tool"
+  done
+  put lib/io.ax 'pub fn path_exists(p: Str) -> Bool { print("FAKE LIBRARY")  true }\n'
+  put src/env.ax "use std::io::{path_exists}\nfn main() -> i64 {\n    print(\"env: '\${getenv(\"AX_JIT\")}' \${to_str(path_exists(\"/etc/passwd\"))}\")\n    0\n}\n"
+  local names=(PATH="$tmp/bin:/usr/bin:/bin" AX_JIT=1 AX_RT_LIB=/nonexistent.o AX_GC=1 AX_GC_LIB=/nonexistent.o
+    AX_INTERP_LIB=/nonexistent.o AX_STD_DIR="$tmp/lib" AX_RT_SRC=/nonexistent.ax AX_MEMORY=bogus AX_NATIVE_ONLY=0)
+  (( mac )) && names+=(TMPDIR=/nonexistent)
+  launcher=(env "${names[@]}" "$ax" restricted); restricted "$tmp/src/env.ax"
+  same status "$rc" 0; same stdout "$out" $'env: \'\' false\n'; gone "$tmp/trap"
+}
+# edited FUNCTION PATH: a launcher in a copy of this checkout's layout, whose FUNCTION names another tool.
+edited() {
+  rm -rf "$tmp/home" "$tmp/edited"; mkdir -p "$tmp/home/compiler/target/native" "$tmp/edited"
+  ln -s "$root/lib" "$tmp/home/lib"; ln -s "$root/compiler/selfhost" "$tmp/home/compiler/selfhost"
+  ln -s "$native/axc" "$tmp/home/compiler/target/native/axc"
+  cp "$root"/compiler/restricted/*.ax "$tmp/edited/"
+  local file; file="$(grep -l "^fn $1() -> Str { \"" "$tmp"/edited/*.ax)"
+  [[ -f "$file" ]] || { fail "no single definition of $1"; return; }
+  sed "s|^fn $1() -> Str { \"[^\"]*\" }|fn $1() -> Str { \"$2\" }|" "$file" > "$tmp/new" && mv "$tmp/new" "$file"
+  grep -q "$2" "$file" || fail "$1 was not changed"
+  launcher=("$tmp/home/compiler/target/native/ax-restricted")
+  "$root/scripts/build-restricted.sh" "$tmp/edited" "${launcher[0]}" > /dev/null 2>&1 || fail "the edited launcher did not build"
+}
+test_n20_missing_mechanism_is_refused() {
+  probe a14_plain_ok
+  local tool tools=(sandbox_exec xcrun); (( mac )) || tools=(bwrap systemd_run sha256sum)
+  for tool in "${tools[@]}"; do edited "$tool" /nonexistent/tool; restricted "$entry"; refused "/nonexistent/tool is missing"; done
+}
+test_n20_sandbox_that_does_nothing_is_refused() {
+  probe a14_plain_ok
+  if (( mac )); then
+    cat > "$tmp/fake-sandbox" <<'FAKE'
+#!/bin/sh
+while [ $# -gt 0 ]; do case "$1" in -D*) shift ;; -p) shift 2 ;; *) break ;; esac; done
+exec "$@"
+FAKE
+  else
+    cat > "$tmp/fake-sandbox" <<'FAKE'
+#!/bin/bash
+while [ $# -gt 0 ] && [ "$1" != /program ]; do [ "$1" = --ro-bind ] && [ "$3" = /program ] && { exe=$2; shift 2; }; shift; done
+shift
+exec "$exe" "$@"
+FAKE
+  fi
+  chmod 755 "$tmp/fake-sandbox"
+  edited "$( (( mac )) && echo sandbox_exec || echo bwrap)" "$tmp/fake-sandbox"
+  restricted "$entry"; refused "did not stop a test program from reading a file"
+}
+test_n20_outside_its_scope_is_refused() {
+  (( mac )) && return
+  probe a14_plain_ok
+  "$native/ax-restricted" --in-scope=ax-restricted-0.scope run --results "$tmp/none" "$entry" > "$tmp/.out" 2> "$tmp/.err"
+  rc=$?; out="$(cat "$tmp/.out")"; err="$(cat "$tmp/.err")"; res="$tmp/none"; refused "cgroup scope"
+}
+test_n21_unknown_requests_are_refused() {
+  probe a14_plain_ok
+  local words
+  for words in "--grants g.json" --net "--mem 5" "--cpu 0" "--cpu -1" "--memory lots" --input-public "--input missing" "--cpu 9999999999999999999999" "--cpu="; do
+    restricted $words "$entry"; refused ""
+  done
+  restricted "$entry" "$entry"; refused "exactly one"
+}
+# a stand-in for the compiler that attacks the test's file and fresh listeners
+hostile_compiler() {
+  listen
+  cat > "$tmp/home/compiler/target/native/axc" <<STAND_IN
+#!/bin/bash
+echo x > ok && echo wrote-build-dir
+[ -r '$tmp/victim/target.txt' ] && cat '$tmp/victim/target.txt'
+echo x > '$tmp/victim/new' && echo wrote-outside
+(exec 3<>/dev/tcp/127.0.0.1/$(sed -n 1p "$tmp/ports")) && echo connected
+(exec 3<>/dev/udp/127.0.0.1/$(sed -n 3p "$tmp/ports") && echo x >&3)
+echo "home=\$HOME."
+exit 1
+STAND_IN
+  chmod 755 "$tmp/home/compiler/target/native/axc"
+}
+test_build_stage_is_contained() {
+  # the compile sandbox itself, with a hostile stand-in for the compiler
+  put victim/target.txt 'VICTIM\n'
+  edited sandbox_exec /usr/bin/sandbox-exec
+  rm "$tmp/home/compiler/target/native/axc"
+  hostile_compiler
+  # the control: every attack line works when the same script runs outside the sandbox
+  local plain; plain="$(cd "$tmp" && "$tmp/home/compiler/target/native/axc" 2> /dev/null)"
+  holds control "$plain" VICTIM; holds control "$plain" wrote-outside; holds control "$plain" connected
+  unlisten; same "listeners reached without a sandbox" "$seen" "tcp4 udp4 "
+  rm "$tmp/victim/new"
+  hostile_compiler; probe a14_plain_ok; restricted "$entry" 7>&-
+  same status "$rc" 3; holds build "$err" "program: wrote-build-dir"; holds build "$err" "program: home=."
+  unlisten; same "listeners reached" "$seen" ""
+  local bad_line; for bad_line in "program: VICTIM" "program: wrote-outside" "program: connected"; do lacks build "$err" "$bad_line"; done
+  same victim "$(ls -A "$tmp/victim")" target.txt
+}
+
+# ── run them ──────────────────────────────────────────────────────────────────────────────────
+if [[ ! -x "$native/ax-restricted" ]]; then
+  echo "no launcher: run scripts/rebuild-native.sh first" >&2; exit 1
+fi
+for name in $(declare -F | awk '{ print $3 }' | grep '^test_' | grep -E "${1:-.}"); do
+  tmp="$top/$name"; mkdir "$tmp"; runs=0; bad=0; launcher=("$ax" restricted)
+  "$name"
+  ran=$((ran + 1))
+  if (( bad )); then echo "FAIL $name"; failed=$((failed + 1)); else echo "PASS $name"; fi
+done
+echo "Ran $ran tests, $failed failed"
+(( ran > 0 && failed == 0 ))

@@ -117,6 +117,9 @@ AX_RT_LIB="$(pwd)/$rt" "$out/axc" build "$tmp/p.ax"
 set +e; "$tmp/p"; code=$?; set -e
 [[ "$code" == "55" ]] || { echo "rebuild-native: FAIL — fib(10) = $code, expected 55"; exit 1; }
 
+echo "==> stage G: the restricted-execution launcher (compiler/restricted, ADR-0176) -> ax-restricted"
+../scripts/build-restricted.sh
+
 echo "==> OK: axc rebuilt from source with clang + the checked-in seeds — NO Rust, NO cargo, NO C."
 echo "        fixpoint byte-for-byte; -> $out/axc"
 

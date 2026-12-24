@@ -587,6 +587,19 @@ EOF
   rm -rf "$gctmp"
 fi
 
+# ── restricted execution (ADR-0176): containment, limits, disclosure and refusals ─────────────
+# A host without the sandbox tools FAILS here: a skipped containment test reads as a contained one.
+# AX_RESTRICTED_TEST=0 is the explicit way to leave it out, and it says so.
+if [[ "${AX_RESTRICTED_TEST:-1}" == "0" ]]; then
+  echo "==> NOT RUN: restricted execution tests (AX_RESTRICTED_TEST=0); containment is unchecked on this host"
+elif "$root/scripts/ax-restricted-test.sh" > "$work/restricted.log" 2>&1; then
+  echo "==> restricted execution (ADR-0176): $(tail -1 "$work/restricted.log")"
+else
+  echo "==> FAIL: restricted execution (scripts/ax-restricted-test.sh)"
+  grep -v '^PASS ' "$work/restricted.log" | tail -60
+  fail=1
+fi
+
 # ── the no-segfault FUZZ GATE (artex-7r03; ADR-0149 W0) ──────────────────────────────────────
 # The recursive-descent front end used to exit 139 (SIGSEGV, ZERO output) on ~a dozen everyday
 # malformed shapes — an unguarded token-array over-read fed fixnum 0 to a string op (parse.ax).
