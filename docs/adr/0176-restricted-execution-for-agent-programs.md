@@ -100,7 +100,7 @@ Interpreted code runs inside the `axc` process. It shares that process's memory 
 | `ax build` | no | shell and clang found through `PATH`; writes `<stem>`, `<stem>.ll` and others beside the source, following symlinks; may refresh the shared `rt.o` cache | `llvm.ax:10125`, `10143`, `10092`-`10097` |
 | `ax run` | yes | build, then the native binary, or an interpreter child | `llvm.ax:10257`, `10262` |
 | `ax test` | yes | as `run`; also runs files the checker rejected | `llvm.ax:9600`, `9616`-`9635`, `9639` |
-| `ax verify` | no native code; integer functions are evaluated with a 200,000-step cap | shell, `z3`; `$TMPDIR/axc_vc.<pid>.*`; with `--receipt`, `git`, a hash tool and a look in `$HOME/.elan`; writes `--cert`, `--receipt` and `--lean` paths | `smt.ax:174`-`177`, `187`-`190`, `265`; `llvm.ax:9375`, `9401`-`9410`, `9526`-`9528`; cap `verify.ax:3880` |
+| `ax verify` | no native code; integer functions are evaluated with a 200,000-step cap | shell, `z3`; `$TMPDIR/axc.<pid>.<n>/`; with `--receipt`, `git`, a hash tool and a look in `$HOME/.elan`; writes `--cert`, `--receipt` and `--lean` paths | `smt.ax:174`-`177`, `187`-`190`, `265`; `llvm.ax:9375`, `9401`-`9410`, `9526`-`9528`; cap `verify.ax:3880` |
 | Float laws (`gappa`) | no | fixed names in `/tmp`, then a shell | `eps.ax:539`-`540` |
 | `axc interp-run` | yes | everything in 2.1; no type check | `llvm.ax:9851`-`9869` |
 | JIT (`AX_JIT=1`) | yes | clang, then `dlopen` of a predictable file, reused if present | `eval.ax:1884`; `jit.ax:47`, `55`, `65` |

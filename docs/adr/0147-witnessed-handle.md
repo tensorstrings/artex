@@ -150,3 +150,12 @@ the std unbox.
   verdict green alone (29 examples, 10 tour chapters, 228 fmt-clean files).
   RESIDUAL FILED: interprocedural witnessing (so the interp's non-$buf arm can die
   rather than trust, and the symbolic BIND gains its customer) — a census rung.
+- **Nested float-first literals** (artex-cjq): `[0.5]` inside a tuple, list, dict, struct field or enum
+  payload is an ordinary list, as is one whose declared type is not an array (`let d: Dyn = [0.5]`,
+  `-> List[f64]`), and so is any literal holding a non-number (`[0.0, "x"]`). A declared array type
+  keeps the buffer, also inside a tuple, List, Dict, struct or enum type. A plain `let a = [1.0, 2.0]`
+  and a direct operand stay buffers. The rule is one pass over the parsed unit (`nestlit.ax`).
+  Consequences: the read floor and the boundary guard accept a List, and the guard refuses one whose
+  length is not the declared count. An element of an UNtyped tuple carries no dimension, so
+  `vdot(t.0, t.1)` needs a declared type. Each read of a List packs it again (`ax_buf_open`).
+  `AX_MEMORY=manual-debug` still refuses to read a List as a buffer. Pins: `nestlit_tests.ax`.

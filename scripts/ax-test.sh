@@ -83,8 +83,8 @@ fi
 # ATOMICALLY (object-then-snapshot rename; concurrent misses write DISTINCT rt.o.tmp.<stem> temps,
 # rt_cached_object) — so pure units parallelize freely, never a corrupt link. The HAZARD is shared
 # FIXED-NAME /tmp state: ONLY a unit that reaches write_file/system (or the jit /tmp cache) can
-# create it, and those names are HARDCODED (they do NOT honor TMPDIR — rn_hash is /tmp/ax_rn_,
-# lsp is /tmp/axc_lsp_<g>, the diag/overlay/lsp fixtures are fixed), so such units run in a SERIAL
+# create it, and those names are HARDCODED in the test files (they do NOT honor TMPDIR: the
+# diag/overlay/lsp fixtures; the compiler's own scratch is private, listops.ax priv_dir), so such units run in a SERIAL
 # CLASS after the parallel batch. (native_run in dynarith/polydata is only a test-NAME suffix, not
 # a builtin call; smt/eps/verifybare only pin strings — no z3/gappa subprocess — so all three are
 # pure.) Post-L1 the biggest unit peaks ~7.8GB (ad_tests); at AX_TEST_J=8 worst-case concurrent RSS
@@ -92,8 +92,7 @@ fi
 resdir="$work/results"
 mkdir "$resdir" || exit 2
 # the serial class — every unit that writes shared /tmp state (write_file/system) or drives the jit
-# /tmp cache; their fixed /tmp names race under concurrency (lsp_tests + lspdiag_tests share the
-# /tmp/axc_lsp_<g> per-process counter; readn_poll_tests is fifo-timing-sensitive). NAMED so the set
+# /tmp cache; their fixed /tmp names race under concurrency (readn_poll_tests is fifo-timing-sensitive). NAMED so the set
 # is auditable — everything else is pure and parallelizes.
 serial_set=" diag_tests overlay_tests lsp_tests lspdiag_tests readn_poll_tests libunit_tests jit_tests jit_tier_tests std_io_tests "
 

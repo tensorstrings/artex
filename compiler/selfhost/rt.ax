@@ -530,7 +530,18 @@ fn ax_mf_loop(kp: i64, k: i64, i: i64, n: i64) -> i64 {
 fn ax_hash_go(bp: i64, i: i64, n: i64, h: i64) -> i64 {
     if i < n { ax_hash_go(bp, i + 1, n, (h + load8(bp, i)) * 1099511628211) } else { h }
 }
-fn ax_hash_str(k: i64) -> i64 { ax_hash_go(load64(k, 16), 0, tag(load64(k, 8)), 1469598103934665603) }
+fn ax_hash_str(k: i64) -> i64 { ax_hash_mix(ax_hash_go(load64(k, 16), 0, tag(load64(k, 8)), 1469598103934665603)) }
+// the finalizer (artex-2jh). The index takes the LOW bits of the hash, and the sum above is linear in
+// the key's bytes: keys that differ in a few digits ("0".."399999", "key1"..) fill long runs of
+// neighbouring slots at some table sizes, and linear probing walks each run (an average of 146 probes
+// per insert between 196,608 and 393,216 decimal keys; scattered keys need under 4). Folding or
+// multiplying by a constant keeps it linear, so the hash is multiplied by its own high half; then the
+// high bits are folded down. Division by 2^32 is the shift the systems layer has.
+// The result is in [0, 2^30): the index keeps it in the slot beside the position.
+fn ax_hash_mix(h: i64) -> i64 {
+    let a = h * (h / 4294967296 * 2 + 1)
+    ax_hmod(a + a / 4294967296, 1073741824)
+}
 // h -> a bucket in [0, c): srem then the negative-remainder fixup (no bitwise-and floor op; c is a
 // power of two but the mod stays correct for any positive c).
 fn ax_hmod(h: i64, c: i64) -> i64 {
@@ -538,15 +549,19 @@ fn ax_hmod(h: i64, c: i64) -> i64 {
     if r < 0 { r + c } else { r }
 }
 // linear-probe the index from bucket j: a slot holds 0 (empty — the key is ABSENT: no deletion
-// exists, so no tombstones) or slot-index+1 into the parallel keys/vals arrays. Load factor is
-// kept <= ~0.75 by ax_idx_note, so an empty slot always terminates the probe.
-fn ax_idx_probe(m: i64, idx: i64, c: i64, k: i64, j: i64) -> i64 {
+// exists, so no tombstones) or hash * 2^32 + slot-index+1 into the parallel keys/vals arrays. The
+// key's bytes are read only when the stored hash is the one looked for (artex-2jh), so walking past
+// other keys stays inside the index. Load factor is kept <= ~0.75 by ax_idx_note, so an empty slot
+// always terminates the probe.
+fn ax_idx_probe(m: i64, idx: i64, c: i64, k: i64, h: i64, j: i64) -> i64 {
     let e = tag(load64(idx, j * 8))
     if e {
-        if ax_str_eq(load64(load64(m, 24), (e - 1) * 8), k) { e - 1 }
-        else { ax_idx_probe(m, idx, c, k, (j + 1) % c) }
+        if e / 4294967296 - h { ax_idx_probe(m, idx, c, k, h, ax_idx_next(j, c)) }
+        else if ax_str_eq(load64(load64(m, 24), (e % 4294967296 - 1) * 8), k) { e % 4294967296 - 1 }
+        else { ax_idx_probe(m, idx, c, k, h, ax_idx_next(j, c)) }
     } else { 0 - 1 }
 }
+fn ax_idx_next(j: i64, c: i64) -> i64 { if j + 1 < c { j + 1 } else { 0 } }
 // ADR-0152 (artex-msvc.31) THE DICT KEY LAW: dict keys are Str. A non-Str key word used to be
 // dereferenced as a {len,bytes} Str cell by ax_hash_str/ax_str_eq (a fixnum's odd word or a
 // non-Str cell layout = SIGSEGV) while the interp ""-coerced every non-Str key onto ONE slot
@@ -561,7 +576,8 @@ fn ax_map_find(m: i64, k: i64) -> i64 {
     let idx = load64(m, 40)
     if ax_nn(idx) {
         let c = tag(load64(m, 48))
-        ax_idx_probe(m, idx, c, k, ax_hmod(ax_hash_str(k), c))
+        let h = ax_hash_str(k)
+        ax_idx_probe(m, idx, c, k, h, h % c)
     } else {
         ax_mf_loop(load64(m, 24), k, 0, tag(load64(m, 8)))
     }
@@ -1173,14 +1189,43 @@ fn ax_list_cat(a: i64, b: i64) -> i64 {
     out
 }
 
+// a List standing where an f32 buffer is read (llvm.ax ll_buf_open, artex-cjq): its numbers packed
+// into a fresh f32 buffer, returned as the `$buf`-shaped cell the read floor opens ({tag 4 @0, pointer
+// @24, element count @32}; ADR-0147), so the read keeps its bounds check. A non-number dies named.
+// Answers raw 0 when `l` is not a list after all: a raw buffer whose first word happens to be 2.
+fn ax_buf_pack(l: i64, p: i64, i: i64, n: i64) -> i64 {
+    if i < n {
+        let v = load64(load64(l, 24), i * 8)
+        let f = if isfix(v) { itof(v) } else if ax_isflt(v) { v } else { ax_arith_die() }
+        let w = store_f32(p, i * 4, f)
+        ax_buf_pack(l, p, i + 1, n)
+    } else { p }
+}
+fn ax_buf_open(l: i64) -> i64 {
+    let n = tag(load64(l, 8))
+    let items = tag(load64(l, 24))
+    if n < 0 { untag(0) } else if tag(load64(l, 16)) < n { untag(0) }
+    else if n < 1 { ax_buf_cell(l, 0) }
+    else if items < 4096 { untag(0) } else if items % 8 { untag(0) } else { ax_buf_cell(l, n) }
+}
+fn ax_buf_cell(l: i64, n: i64) -> i64 {
+    let p = ax_mem(if n < 1 { 4 } else { n * 4 })
+    let cell = ax_mem(40)
+    store64(cell, 0, untag(4))
+    store64(cell, 8, untag(0))
+    store64(cell, 16, untag(0))
+    store64(cell, 24, ax_buf_pack(l, p, 0, n))
+    store64(cell, 32, n)
+    cell
+}
+
 // ── maps ──  (ax_map_find/ax_has/ax_get already ported in phase 1)
 // COMPACT-DICT shape (ADR-0149 W3, artex-msvc.21): insertion stays append-to-parallel-arrays
 // (keys@24/vals@32 keep insertion order — ax_keys/equality/dict_copy/GC read them unchanged);
 // the index @40 maps hash-probe -> slot. idx is a RAW i64 array from mem_alloc (the GC map arm
 // marks it opaque, ax_gc_mark_cell); a superseded index is mem_free'd on rebuild — the same
-// transient-scratch discipline as ax_keys' sort buffer. Hashes are NOT cached per key: a rebuild
-// rehashes every key (amortized O(1) per insert; keys are short identifier-class strings, and a
-// third parallel array would cost 8 bytes/entry on every map for a rare-path win).
+// transient-scratch discipline as ax_keys' sort buffer. Each slot also holds its key's hash (30
+// bits, artex-2jh), so growing the index rehashes nothing.
 fn ax_dict() -> i64 {
     let cell = ax_mem(56)
     store64(cell, 0, untag(3))                     // T_MAP
@@ -1208,29 +1253,39 @@ fn ax_idx_zero(idx: i64, i: i64, c: i64) -> i64 {
 }
 // first empty slot from bucket j (the key is known ABSENT — insert path only).
 fn ax_idx_slot(idx: i64, c: i64, j: i64) -> i64 {
-    if tag(load64(idx, j * 8)) { ax_idx_slot(idx, c, (j + 1) % c) } else { j }
+    if tag(load64(idx, j * 8)) { ax_idx_slot(idx, c, ax_idx_next(j, c)) } else { j }
 }
-// record keys[i] in the installed index (raw slot word = i+1, never 0).
-fn ax_idx_add(m: i64, k: i64, i: i64) -> i64 {
-    let idx = load64(m, 40)
-    let c = tag(load64(m, 48))
-    let j = ax_idx_slot(idx, c, ax_hmod(ax_hash_str(k), c))
-    store64(idx, j * 8, untag(i + 1))
+// record keys[i] in the installed index (slot word = hash * 2^32 + i+1, never 0).
+fn ax_idx_add(m: i64, k: i64, i: i64) -> i64 { ax_idx_put(load64(m, 40), tag(load64(m, 48)), ax_hash_str(k), i + 1) }
+fn ax_idx_put(idx: i64, c: i64, h: i64, i1: i64) -> i64 {
+    let j = ax_idx_slot(idx, c, h % c)
+    store64(idx, j * 8, untag(h * 4294967296 + i1))
 }
 fn ax_idx_fill(m: i64, i: i64, n: i64) -> i64 {
     if i < n { let a = ax_idx_add(m, load64(load64(m, 24), i * 8), i)  ax_idx_fill(m, i + 1, n) } else { 0 }
 }
-// (re)build the index at c slots: free the superseded array, install a zeroed one, rehash every
-// key. m@40 dangles only between the free and the store — the mark walk's unregistered-buffer
-// guard (ax_gc_find -> -1 on a freed pointer) makes a collect inside mem_alloc safe.
+// refill from a superseded index: its slots already hold every key's hash.
+fn ax_idx_move(old: i64, oc: i64, i: i64, idx: i64, c: i64) -> i64 {
+    if i < oc {
+        let e = tag(load64(old, i * 8))
+        let a = if e { ax_idx_put(idx, c, e / 4294967296, e % 4294967296) } else { 0 }
+        ax_idx_move(old, oc, i + 1, idx, c)
+    } else { 0 }
+}
+// (re)build the index at c slots, install it, free the superseded array. Growing moves the stored
+// hashes; the key the caller has just appended (the last one) is not in the old index and is added
+// by hash. m@40 always names a live array, so a collect inside ax_mem is safe.
 fn ax_idx_build(m: i64, c: i64) -> i64 {
     let old = load64(m, 40)
-    let f = if ax_nn(old) { let z = mem_free(old)  0 } else { 0 }
+    let oc = tag(load64(m, 48))
+    let n = tag(load64(m, 8))
     let idx = ax_mem(c * 8)
     let zz = ax_idx_zero(idx, 0, c)
+    let mv = if ax_nn(old) { ax_idx_move(old, oc, 0, idx, c) } else { 0 }
     store64(m, 40, idx)
     store64(m, 48, untag(c))
-    ax_idx_fill(m, 0, tag(load64(m, 8)))
+    let f = if ax_nn(old) { let z = mem_free(old)  0 } else { 0 }
+    if ax_nn(old) { ax_idx_fill(m, n - 1, n) } else { ax_idx_fill(m, 0, n) }
 }
 // smallest doubling of c holding n keys at load <= ~0.75 (4n > 3c doubles).
 fn ax_icap_for(n: i64, c: i64) -> i64 { if c * 3 < n * 4 { ax_icap_for(n, c * 2) } else { c } }

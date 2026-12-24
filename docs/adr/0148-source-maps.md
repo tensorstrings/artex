@@ -166,3 +166,8 @@ already contains ~6 injected death sites that must not start embedding paths.
   — eval.ax/llvm.ax changed, gen2 differs by the new `rt_death_json`/`death_json_on` fn defs +
   string-index shifts; NO `-->` baked into the seed's own deaths, the L1 user-unit gate untouched),
   suite green (below).
+- **Imported modules** (artex-k0j; replaces the "unit-relative" scope of L0 and L1): a death inside an
+  imported module names that module's own file, line and column on both tiers, and in the
+  interpreter's `AX_DEATH_JSON`. `unit_locate` (llvm.ax) sends the offset through `dg_pos_locate`, the
+  map static diagnostics use. A `std/` module names the file it was read from, under `$AX_STD_DIR`, in
+  static diagnostics too. Pins: `deathfile_tests.ax`.

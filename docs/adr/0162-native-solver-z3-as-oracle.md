@@ -76,8 +76,8 @@ the edge): P against R is red (exit 1), as is a crashed run; "z3 decides, native
 the printed worklist; "native decides, z3 does not" is listed. It skips with exit 0 where z3 is
 absent, and is one more step of `scripts/ax-test.sh`.
 
-The query file is per process: `$TMPDIR` (else `/tmp`) `/axc_vc.<pid>.smt2`, removed after use
-(the pid is read through the shell, there being no getpid builtin); z3 runs with `-T:5`.
+The query and the answer live in a new private directory (mode 0700) under `$TMPDIR` (else `/tmp`), removed after use
+(`listops.ax` `priv_dir`, artex-69p); z3 runs with `-T:5`.
 
 Auditing the SMT side as trusted code found:
 

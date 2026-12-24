@@ -1,0 +1,236 @@
+// selfhost/nestlit.ax — what a list literal that starts with a float MEANS (artex-cjq).
+//
+// parse.ax wraps every literal whose first element is a float as `arrf_lit(..)`, a raw f32 buffer
+// with no header: the typed-array source (ADR-0129/0136). The parser cannot see types, so it did
+// this for `(2, [0.5])` too, and a buffer inside a tuple, list, dict or Dyn field has nothing that
+// says what it is: it printed as `<value>` / an address, and comparing it died. This pass runs once
+// the whole unit is parsed (parse_defs' end arm, so check, verify, both tiers and the VM see one
+// tree) and drops the wrapper where the literal's position makes it an ordinary list:
+//   - inside another value (tuple, list, dict, struct field, enum payload), and
+//   - anywhere the declared type is known and is not an array (`let d: Dyn = [0.5]`, `-> List[f64]`).
+// It keeps the buffer where a declared type says array (`Vec[f32, 2]`, also inside a tuple, List or
+// Dict type), and at a plain `let a = [1.0, 2.0]` or operand, which the array rewrite tracks.
+// A literal holding something that is not a number is never an array.
+use ast::{AAdd, AAnd, ACall, ACtor, ADiv, AE, AEq, AField, AGe, AGt, AIf, ALam, ALe, ALet, ALt, AMatch, AMod, AMul, ANe, ANum, AOr, APerform, AStr, ASub, ATry, AVar, AWith, AWithCap, Arm, is_bool_sp, is_float_tok, is_istr_tok, is_tuple_tag, nlit_fields_raw, nlit_is, nlit_tag}
+
+// a cheap token test, so a unit without such a literal (the compiler itself) skips the walk. A
+// literal inside an interpolated string is one token here: look for `[` and a decimal number in its text.
+pub fn fpl_trigger(toks: Dyn, i: i64, n: i64) -> Bool {
+    if i >= n { false }
+    else {
+        let t = get(toks, i)
+        if t == "punct:[" && i + 1 < n && is_float_tok(get(toks, i + 1)) { true }
+        else if len(t) > 5 && ord(char_at(t, 1)) == 115 && is_istr_tok(t) && fpl_txt(t, 0) { true }   // (char first: is_istr_tok allocates)
+        else { fpl_trigger(toks, i + 1, n) }
+    }
+}
+fn fpl_txt(t: Str, i: i64) -> Bool {
+    if i + 1 < len(t) {
+        if ord(char_at(t, i)) == 91 && fpl_num_after(t, i + 1, false) { true } else { fpl_txt(t, i + 1) }
+    } else { false }
+}
+// digits and then a `.` (after spaces): `[0.5`, not the `[22 x i64]` of IR text.
+fn fpl_num_after(t: Str, i: i64, dig: Bool) -> Bool {
+    if i < len(t) {
+        let o = ord(char_at(t, i))
+        if o == 46 { dig } else if o == 32 && !dig { fpl_num_after(t, i + 1, dig) } else if (o >= 48 && o <= 57) || o == 95 { fpl_num_after(t, i + 1, true) } else { false }
+    } else { false }
+}
+
+// ─── declared type TEXT (parse.ax type_name_at's canonical form) ─────────────────────────────
+fn fpl_deref(s: Str, ft: Dyn, k: i64) -> Str {
+    if k < 64 && len(s) > 0 && has(ft, concat("@alias:", s)) { fpl_deref(get(ft, concat("@alias:", s)), ft, k + 1) } else { s }
+}
+fn fpl_arr(s: Str) -> Bool { substr(s, 0, 6) == "Array:" }
+// the comma-separated parts of s[i..e), nested brackets kept whole.
+fn fpl_split(s: Str, i: i64, e: i64, st: i64, d: i64, acc: Dyn) -> Dyn {
+    if i < e {
+        let o = ord(char_at(s, i))
+        if o == 91 || o == 40 { fpl_split(s, i + 1, e, st, d + 1, acc) }
+        else if o == 93 || o == 41 { fpl_split(s, i + 1, e, st, d - 1, acc) }
+        else if o == 44 && d == 0 { fpl_split(s, i + 1, e, i + 1, d, push(acc, substr(s, st, i - st))) }
+        else { fpl_split(s, i + 1, e, st, d, acc) }
+    } else { push(acc, substr(s, st, e - st)) }
+}
+// the declared element type of a List/Dict type text, or "".
+fn fpl_elem(s0: Str, ft: Dyn) -> Str {
+    let s = fpl_deref(s0, ft, 0)
+    let k = if substr(s, 0, 5) == "List[" || substr(s, 0, 5) == "Dict[" { 5 } else { 0 }
+    if k == 0 { "" } else { let ps = fpl_split(s, k, len(s) - 1, k, 0, list())  get(ps, len(ps) - 1) }
+}
+fn fpl_at(ts: Dyn, i: i64) -> Str { if i < len(ts) { get(ts, i) } else { "" } }
+fn fpl_field_ty(fs: Dyn, name: Str, i: i64) -> Str {
+    if i < len(fs) { if get(get(fs, i), 0) == name { get(get(fs, i), 1) } else { fpl_field_ty(fs, name, i + 1) } } else { "" }
+}
+fn fpl_ftys(fs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(fs) { fpl_ftys(fs, i + 1, push(acc, get(get(fs, i), 1))) } else { acc } }
+// a named literal's field types in WRITTEN order (`P(n: 3, v: [1.0])`; ast.ax: "<field>@<tok>,..").
+fn fpl_named(names: Dyn, fs: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(names) {
+        let x = get(names, i)
+        fpl_named(names, fs, i + 1, push(acc, fpl_field_ty(fs, substr(x, 0, fpl_amp(x, 0)), 0)))
+    } else { acc }
+}
+fn fpl_amp(x: Str, i: i64) -> i64 { if i < len(x) && char_at(x, i) != "@" { fpl_amp(x, i + 1) } else { i } }
+// the declared types of a constructor's arguments; `want` = the declared type of the whole value.
+fn fpl_ctor_tys(t: Str, want: Str, ft: Dyn) -> Dyn {
+    let w = fpl_deref(want, ft, 0)
+    if is_tuple_tag(t) { if len(w) > 2 && char_at(w, 0) == "(" { fpl_split(w, 1, len(w) - 1, 1, 0, list()) } else { list() } }
+    else if nlit_is(t) {
+        let k = concat("@s:", nlit_tag(t))
+        let raw = nlit_fields_raw(t)
+        if has(ft, k) { fpl_named(fpl_split(raw, 0, len(raw), 0, 0, list()), get(ft, k), 0, list()) } else { list() }
+    }
+    else if has(ft, concat("@s:", t)) { fpl_ftys(get(ft, concat("@s:", t)), 0, list()) }
+    else if has(ft, concat("@t:", t)) { get(get(ft, concat("@t:", t)), 1) }
+    else { list() }
+}
+
+// ─── the walk ────────────────────────────────────────────────────────────────────────────────
+// `w` = the declared type of the position ("" = none known); `nst` = the position is inside another
+// value; `env` = declared variable types of the fn, by name.
+fn fpl_bad_elem(e: AE) -> Bool {
+    match e { AStr(s, sp) => true, ANum(n, sp) => is_bool_sp(sp),   // a Bool is not a number (ADR-0172)
+        AEq(x, y) => true, ANe(x, y) => true, ALt(x, y) => true, AGt(x, y) => true, ALe(x, y) => true, AGe(x, y) => true, AAnd(x, y) => true, AOr(x, y) => true,
+        ACtor(t, a, sp) => true, ACall(f, a, sp) => f == "list" || f == "push" || f == "arrf_lit" || f == "dict" || f == "insert", _ => false }
+}
+fn fpl_mixed(e: AE) -> Bool {
+    match e { ACall(f, a, sp) => if f == "push" && len(a) == 2 { if fpl_bad_elem(get(a, 1)) { true } else { fpl_mixed(get(a, 0)) } } else { false }, _ => false }
+}
+fn fpl_two(op: i64, a: AE, b: AE, env: Dyn, ft: Dyn) -> AE {
+    let x = fpl(a, "", false, env, ft)
+    let y = fpl(b, "", false, env, ft)
+    if op == 0 { AAdd(x, y) } else if op == 1 { ASub(x, y) } else if op == 2 { AMul(x, y) } else if op == 3 { ADiv(x, y) } else if op == 4 { AMod(x, y) }
+    else if op == 5 { ALt(x, y) } else if op == 6 { AGt(x, y) } else if op == 7 { ALe(x, y) } else if op == 8 { AGe(x, y) }
+    else if op == 9 { AEq(x, y) } else if op == 10 { ANe(x, y) } else if op == 11 { AAnd(x, y) } else { AOr(x, y) }
+}
+fn fpl_args(xs: Dyn, ts: Dyn, nst: Bool, i: i64, env: Dyn, ft: Dyn, acc: Dyn) -> Dyn {
+    if i < len(xs) { fpl_args(xs, ts, nst, i + 1, env, ft, push(acc, fpl(get(xs, i), fpl_at(ts, i), nst, env, ft))) } else { acc }
+}
+fn fpl_arms(arms: Dyn, w: Str, nst: Bool, i: i64, env: Dyn, ft: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => fpl_arms(arms, w, nst, i + 1, env, ft, push(acc, Arm(p, fpl_args(g, list(), false, 0, env, ft, list()), fpl(b, w, nst, env, ft)))) }
+    } else { acc }
+}
+// the declared type of a container expression a value is stored into: a typed variable's, else the position's.
+fn fpl_cont(e: AE, w: Str, env: Dyn) -> Str { match e { AVar(x, sp) => if has(env, x) { get(env, x) } else { w }, _ => w } }
+fn fpl_call(f: Str, a: Dyn, sp: i64, w: Str, nst: Bool, env: Dyn, ft: Dyn) -> AE {
+    if f == "arrf_lit" && len(a) == 1 {
+        let wd = fpl_deref(w, ft, 0)
+        let keep = !fpl_mixed(get(a, 0)) && (if len(wd) > 0 { fpl_arr(wd) } else { !nst })
+        if keep { ACall(f, a, sp) } else { fpl(get(a, 0), w, false, env, ft) }
+    }
+    else if substr(f, 0, 4) == "@ty:" && len(a) == 1 { ACall(f, fpl_args(a, push(list(), substr(f, 4, len(f) - 4)), false, 0, env, ft, list()), sp) }
+    else if f == "@vd" && len(a) == 1 { ACall(f, fpl_args(a, push(list(), w), nst, 0, env, ft, list()), sp) }
+    else if f == "as_data" && len(a) == 2 {
+        let t = match get(a, 1) { AStr(s, tsp) => s, _ => "" }
+        ACall(f, push(push(list(), fpl(get(a, 0), t, false, env, ft)), get(a, 1)), sp)
+    }
+    // (a loop helper's parameters are not typed yet — typeck.ax type_loops — so `w` says nothing there.)
+    else if has(ft, f) && substr(f, 0, 6) != "$loop$" {
+        let r = get(ft, f)
+        ACall(f, fpl_args(a, if len(r) > 4 { get(r, 4) } else { list() }, false, 0, env, ft, list()), sp)
+    }
+    // the container builtins: the stored value (the last argument) is inside another value.
+    else if (f == "push" && len(a) == 2) || ((f == "insert" || f == "set" || f == "get_or") && len(a) == 3) {
+        let c = fpl_cont(get(a, 0), w, env)
+        let h = push(list(), fpl(get(a, 0), c, false, env, ft))
+        let m = if len(a) == 3 { push(h, fpl(get(a, 1), "", false, env, ft)) } else { h }
+        ACall(f, push(m, fpl(get(a, len(a) - 1), fpl_elem(c, ft), true, env, ft)), sp)
+    }
+    else { ACall(f, fpl_args(a, list(), false, 0, env, ft, list()), sp) }
+}
+fn fpl(e: AE, w: Str, nst: Bool, env: Dyn, ft: Dyn) -> AE {
+    match e {
+        ACall(f, a, sp) => fpl_call(f, a, sp, w, nst, env, ft),
+        ACtor(t, a, sp) => ACtor(t, fpl_args(a, fpl_ctor_tys(t, w, ft), true, 0, env, ft, list()), sp),
+        ALet(x, v, b) => ALet(x, fpl(v, "", false, env, ft), fpl(b, w, nst, env, ft)),
+        AIf(c, t, el) => AIf(fpl(c, "", false, env, ft), fpl(t, w, nst, env, ft), fpl(el, w, nst, env, ft)),
+        AMatch(s, arms) => AMatch(fpl(s, "", false, env, ft), fpl_arms(arms, w, nst, 0, env, ft, list())),
+        AField(b, f) => AField(fpl(b, "", false, env, ft), f),
+        AWith(h, b) => AWith(h, fpl(b, w, nst, env, ft)),
+        AWithCap(c, h, b) => AWithCap(c, h, fpl(b, w, nst, env, ft)),
+        ATry(b, m, h) => ATry(fpl(b, w, nst, env, ft), m, fpl(h, w, nst, env, ft)),
+        ALam(p, pty, b) => ALam(p, pty, fpl(b, "", false, env, ft)),
+        APerform(c, o, a) => APerform(fpl(c, "", false, env, ft), o, fpl_args(a, list(), false, 0, env, ft, list())),
+        AAdd(a, b) => fpl_two(0, a, b, env, ft),
+        ASub(a, b) => fpl_two(1, a, b, env, ft),
+        AMul(a, b) => fpl_two(2, a, b, env, ft),
+        ADiv(a, b) => fpl_two(3, a, b, env, ft),
+        AMod(a, b) => fpl_two(4, a, b, env, ft),
+        ALt(a, b) => fpl_two(5, a, b, env, ft),
+        AGt(a, b) => fpl_two(6, a, b, env, ft),
+        ALe(a, b) => fpl_two(7, a, b, env, ft),
+        AGe(a, b) => fpl_two(8, a, b, env, ft),
+        AEq(a, b) => fpl_two(9, a, b, env, ft),
+        ANe(a, b) => fpl_two(10, a, b, env, ft),
+        AAnd(a, b) => fpl_two(11, a, b, env, ft),
+        AOr(a, b) => fpl_two(12, a, b, env, ft),
+        _ => e,
+    }
+}
+
+// ─── declared variable types, by name ────────────────────────────────────────────────────────
+// Flat per fn: a loop body is already a `$loop$<fn>$<n>` helper here, with the same variable names,
+// so the helper reads its fn's table. A name declared with two types (or shadowed by an untyped
+// `let`) is unknown.
+fn fpl_note(env: Dyn, x: Str, t: Str) -> i64 {
+    let v = if has(env, x) && get(env, x) != t { "" } else { t }
+    let u = insert(env, x, v)
+    0
+}
+fn fpl_env_ps(ns: Dyn, ts: Dyn, i: i64, env: Dyn) -> i64 {
+    if i < len(ns) { let u = fpl_note(env, get(ns, i), fpl_at(ts, i))  fpl_env_ps(ns, ts, i + 1, env) } else { 0 }
+}
+fn fpl_env_list(xs: Dyn, i: i64, env: Dyn) -> i64 { if i < len(xs) { let u = fpl_env(get(xs, i), env)  fpl_env_list(xs, i + 1, env) } else { 0 } }
+fn fpl_env_arms(xs: Dyn, i: i64, env: Dyn) -> i64 {
+    if i < len(xs) { match get(xs, i) { Arm(p, g, b) => { let u = fpl_env(b, env)  fpl_env_arms(xs, i + 1, env) } } } else { 0 }
+}
+fn fpl_let_ty(v: AE) -> Str {
+    match v { ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" { substr(f, 4, len(f) - 4) } else if f == "@vd" && len(a) == 1 { fpl_let_ty(get(a, 0)) } else { "" }, _ => "" }
+}
+fn fpl_env(e: AE, env: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => { let u = fpl_note(env, x, fpl_let_ty(v))  let u2 = fpl_env(v, env)  fpl_env(b, env) },
+        AIf(c, t, el) => { let u = fpl_env(c, env)  let u2 = fpl_env(t, env)  fpl_env(el, env) },
+        AMatch(s, arms) => { let u = fpl_env(s, env)  fpl_env_arms(arms, 0, env) },
+        ACall(f, a, sp) => fpl_env_list(a, 0, env),
+        AWith(h, b) => fpl_env(b, env),
+        AWithCap(c, h, b) => fpl_env(b, env),
+        ATry(b, m, h) => { let u = fpl_env(b, env)  fpl_env(h, env) },
+        ALam(p, pty, b) => { let u = fpl_env_ps(p, pty, 0, env)  fpl_env(b, env) },
+        _ => 0,
+    }
+}
+fn fpl_dollar(s: Str, i: i64) -> i64 { if i < len(s) && char_at(s, i) != "$" { fpl_dollar(s, i + 1) } else { i } }
+fn fpl_owner(k: Str) -> Str { if substr(k, 0, 6) == "$loop$" { substr(k, 6, fpl_dollar(k, 6) - 6) } else { k } }
+
+fn fpl_set1(r: Dyn, b: AE, i: i64, acc: Dyn) -> Dyn { if i < len(r) { fpl_set1(r, b, i + 1, push(acc, if i == 1 { b } else { get(r, i) })) } else { acc } }
+fn fpl_iops(ops: Dyn, i: i64, ft: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ops) {
+        let o = get(ops, i)
+        let b = fpl(get(o, 2), "", false, dict(), ft)
+        fpl_iops(ops, i + 1, ft, push(acc, push(push(push(list(), get(o, 0)), get(o, 1)), b)))
+    } else { acc }
+}
+fn fpl_defs(ks: Dyn, i: i64, ft: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 3) == "@h:" { let r = get(ft, k)  let w = insert(ft, k, fpl_set1(r, fpl(get(r, 1), "", false, dict(), ft), 0, list()))  0 }
+        else if substr(k, 0, 6) == "@iops:" { let w = insert(ft, k, fpl_iops(get(ft, k), 0, ft, list()))  0 }
+        else if substr(k, 0, 1) == "@" && substr(k, 0, 7) != "@lemma:" && substr(k, 0, 8) != "@specfn:" { 0 }
+        else {
+            let r = get(ft, k)
+            let o = fpl_owner(k)
+            let p = if has(ft, o) { get(ft, o) } else { r }
+            let env = dict()
+            let e1 = fpl_env_ps(get(p, 0), get(p, 4), 0, env)
+            let e2 = fpl_env(get(p, 1), env)
+            // a fn that declares no return type answers a dynamic value.
+            let rt = if len(get(r, 5)) > 0 { get(r, 5) } else { "Dyn" }
+            let w = insert(ft, k, fpl_set1(r, fpl(get(r, 1), if o == k { rt } else { "" }, false, env, ft), 0, list()))
+            0
+        }
+        fpl_defs(ks, i + 1, ft)
+    } else { 0 }
+}
+pub fn fpl_pass(ft: Dyn) -> i64 { fpl_defs(keys(ft), 0, ft) }
