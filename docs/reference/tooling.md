@@ -178,6 +178,28 @@ handlers, replay and arbitrary helper calls in the scope are rejected.
 This form provides no general stack unwinding on traps or process
 termination. Raw allocation still requires enough available memory.
 
+### Buffer structs with a release declaration
+
+Use a single `i64` field to name the buffer owned by a scratch resource:
+
+```ax
+struct Buffer release mem_free { ptr: i64 }
+
+fn read_back(n: i64) -> i64 {
+    let aff buf = Buffer(ptr: mem_alloc(8))
+    store64(buf.ptr, 0, n)
+    load64(buf.ptr, 0)
+}
+```
+
+The compiler checks the field name and erases the wrapper before code
+generation. The allocation joins the same reverse release order as other
+scratch buffers. Construct it only in the opening `let aff` bindings with
+a fresh literal-sized allocation. Use `buf.ptr` only as the buffer argument
+of a checked load or store. This form supports `mem_free` alone; arbitrary
+release functions, additional fields and transferring the wrapper are
+unsupported.
+
 ```artex
 // Builds with the collector linked in: AX_GC=1 scripts/ax build tooling_2.ax
 fn main() -> i64 {

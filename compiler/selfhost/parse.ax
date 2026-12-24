@@ -1772,6 +1772,7 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                 if i < n && get(toks, i) == "id:struct" {
                     // ADR-0130 a1: the struct's generic header, same sparse "@tp:" capture as enum's.
                     let hcap = if len(type_params_at(toks, i + 2, n)) > 0 { insert(ftable, concat("@tp:", name_of(get(toks, i + 1))), type_params_at(toks, i + 2, n)) } else { ftable }
+                    let rel = df_header(toks, i, n, ftable)
                     let j = scan_struct(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), list(), ftable)
                     // ADR-0141 E1: persist the per-struct NAT-SLOT MASK now that "@s:"/"@tp:" are set.
                     let mcap = if len(type_params_at(toks, i + 2, n)) > 0 { struct_nat_mask(ftable, name_of(get(toks, i + 1)), type_params_at(toks, i + 2, n)) } else { 0 }
@@ -2557,9 +2558,31 @@ fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn,
         }
     }
 }
-// ADR-0168: checked cleanup for a single scratch allocation. Check
+// ADR-0168: checked cleanup for scratch allocations. Check
 // the original syntax before loop hoisting or ghost erasure can hide a
 // control transfer. Wait for forward declarations to resolve builtins.
+// A release declaration is a compile-time buffer wrapper. Never silently
+// skip an unsupported destructor while scanning to the opening brace.
+fn df_header(ts: Dyn, i: i64, n: i64, ft: Dyn) -> i64 {
+    let t = tok_name(ts, i + 1, n)
+    let brace = skip_to_brace(ts, i + 2, n)
+    var j := i + 2
+    while j < brace && (get(ts, j) != "id:release" || (j > i + 2 && get(ts, j - 1) != "punct:]")) { j := j + 1 }
+    if j < brace || has(ft, "@release:${t}") {
+        if j == i + 2 && brace == i + 4 && get(ts, j + 1) == "id:mem_free"
+            && is_upper(t) && !has(ft, "@s:${t}") && brace + 4 < n
+            && is_id_tok(get(ts, brace + 1)) && get(ts, brace + 2) == "punct::"
+            && get(ts, brace + 3) == "id:i64" && skip_comma(ts, brace + 4, n) < n
+            && get(ts, skip_comma(ts, brace + 4, n)) == "punct:}" {
+            let u = insert(ft, "@release:${t}", name_of(get(ts, brace + 1)))
+            let v = insert(ft, "@release:", 1)
+            0
+        } else {
+            let u = insert(ft, "@release-error:", "@pos:${int_to_str(i)}:expected a unique `struct ${t} release mem_free { ptr: i64 }` with one buffer field")
+            0
+        }
+    } else { 0 }
+}
 fn df_candidate(e: AE) -> Bool {
     match e {
         ALet(p, init, rest) => match rest {
@@ -2577,11 +2600,26 @@ fn df_builtin(f: Str) -> Bool {
 // ctx = [first owner, sizes by owner, initialized offsets, definitions, bound names,
 // local handler, capability name (empty for ambient)]. Use one access width
 // per buffer so partial writes cannot masquerade as initialized words.
+// Erase only a validated projection in the pointer slot of a checked
+// intrinsic. All other projections remain outside the scalar language.
+fn df_pointer(args: Dyn, bound: Dyn) -> Str {
+    match get(args, 0) {
+        AVar(x, sp) => if has(bound, "@field:${x}") { "" } else { x },
+        AField(base, field) => match base {
+            AVar(x, sp) => if has(bound, "@field:${x}") && get(bound, "@field:${x}") == field {
+                let u = set(args, 0, base)
+                x
+            } else { "" },
+            _ => ""
+        },
+        _ => ""
+    }
+}
 fn df_access(f: Str, args: Dyn, ctx: Dyn, store: Bool) -> Bool {
     let width = if f == "load64" || f == "store64" { 8 } else { 1 }
     let seen = get(ctx, 2)
     let sizes = get(ctx, 1)
-    let p = if len(args) >= 2 { match get(args, 0) { AVar(x, sp) => x, _ => "" } } else { "" }
+    let p = if len(args) >= 2 { df_pointer(args, get(ctx, 4)) } else { "" }
     let off = if len(args) >= 2 { df_lit(get(args, 1)) } else { 0 - 1 }
     let key = "${p}:${int_to_str(off)}"
     if !has(sizes, p) || off < 0 || off > get(sizes, p) - width || off % width != 0 { false }
@@ -2764,14 +2802,26 @@ fn df_lower(e: AE, names: Dyn, ft: Dyn) -> AE {
     let ctx = push(push(push(push(base, ft), bound), ""), "")
     df_acquire(e, ctx, shadow, ANum(0, 0 - 1))
 }
+fn df_unwrap(e: AE, p: Str, ctx: Dyn) -> AE {
+    let ft = get(ctx, 3)
+    match e {
+        ACtor(t, args, sp) => if nlit_is(t) { df_unwrap(named_fix(t, args, ft), p, ctx) }
+        else if has(ft, "@release:${t}") && len(args) == 1 {
+            let u = insert(get(ctx, 4), "@field:${p}", get(ft, "@release:${t}"))
+            get(args, 0)
+        } else { e },
+        _ => e
+    }
+}
 // Keep acquisitions in source order. Prepend each release to the one
 // expression shared by normal exits and the two tiers' unwind edges.
 // Only literal allocation calls are allowed before the full stack is live.
 fn df_acquire(e: AE, ctx: Dyn, shadow: Bool, previous: AE) -> AE {
     match e {
-        ALet(p, init, rest) => match rest {
+        ALet(p, rhs, rest) => match rest {
             ALet(x, mark, b) => match mark {
                 ACall(tag, a, sp) => {
+                    let init = if substr(x, 0, 11) == "$defer$aff$" { df_unwrap(rhs, p, ctx) } else { rhs }
                     let size = match init { ACall(f, ar, s) => if f == "mem_alloc" && len(ar) == 1 { df_lit(get(ar, 0)) } else { 0 }, _ => 0 }
                     let good = len(a) == 1 && match get(a, 0) { ACall(f, ar, s) => f == "mem_free" && len(ar) == 1 && df_ptr(get(ar, 0), p), _ => false }
                     let sizes = get(ctx, 1)

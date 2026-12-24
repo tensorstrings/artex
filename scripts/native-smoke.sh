@@ -342,6 +342,18 @@ for mode in manual manual-debug collected; do
   AX_MEMORY="$mode" "$ax" run --native-only drops.ax
 done
 AX_MEMORY=manual-debug "$ax" test drops.ax
+sed -e '1i\
+struct Buffer release mem_free { ptr: i64 }
+' -e 's/let aff a = mem_alloc(8)/let aff a = Buffer(ptr: mem_alloc(8))/' \
+  -e 's/store64(a,/store64(a.ptr,/g' -e 's/load64(a,/load64(a.ptr,/g' drops.ax >wrapper.ax
+"$ax" verify wrapper.ax >wrapper.log
+grep -Fq '7/7 proved-manual obligation(s) discharged' wrapper.log
+for mode in manual manual-debug collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only wrapper.ax
+done
+sed 's/let aff a = Buffer/let a = Buffer/' wrapper.ax >wrapper_bad.ax
+if "$ax" check wrapper_bad.ax >wrapper_bad.log 2>&1; then exit 1; fi
+grep -Fq 'only in a function-entry' wrapper_bad.log
 echo 'fn main() -> i64 { let aff p = mem_alloc(8) mem_free(p) 0 }' >affine_double.ax
 sed 's/fail(load64(p, 0))/fail(p)/' exits.ax >abort_alias.ax
 sed 's/lin ask/gr[2] ask/;s/resume(x + 1)/resume(x) + resume(x)/' exits.ax >replay.ax

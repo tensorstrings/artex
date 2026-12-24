@@ -179,6 +179,7 @@ module.exports = grammar({
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
       optional(field('type_parameters', $.type_parameters)),
+      optional(seq('release', field('release', $.identifier))),
       '{', commaSep($.field_declaration), '}',
     ),
     field_declaration: $ => seq(

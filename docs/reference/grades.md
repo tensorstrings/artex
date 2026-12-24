@@ -28,7 +28,8 @@ compiler responsibility for the single release. Consecutive buffers are
 released in reverse order. Reads and writes borrow
 the buffer. It cannot be copied, returned or explicitly freed.
 See [automatic scratch buffer cleanup](tooling.md#automatic-scratch-buffer-cleanup)
-for checked exits and restrictions. Other local types cannot yet use `let aff`.
+for checked exits and restrictions. A [single-field buffer struct](tooling.md#buffer-structs-with-a-release-declaration)
+can declare `release mem_free` and use the same `let aff` discipline.
 
 ## Consuming a struct by field
 
