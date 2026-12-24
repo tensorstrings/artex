@@ -601,8 +601,9 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
   runs ([grades](grades.md)).
 - After a loop that uses `break` or `continue`, the variables it updated are usually `Dyn`, so
   `flag + 1` with `flag: Bool` passes `ax check` after such a loop ([control](control.md)).
-- Narrow integers are checked on literals only: a `u8` function computing `200 + 100` returns
-  `300`.
+- A narrow integer inside a declared tuple or a generic type argument (`-> (u8, u8)`,
+  `Option[u8]`) is not range-checked there; every other declared narrow place is
+  ([types](types.md#narrow-integers)).
 - `char_at(s, i)` past the end answers `""` (like `argv`, item 10), while `s[i]` dies.
 - On the interpreter, loops and tail calls run in constant memory only because the collector
   runs (it is on by default for `ax run` and `axc interp-run`; `AX_GC=0` turns it off). With

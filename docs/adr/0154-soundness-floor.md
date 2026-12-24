@@ -96,6 +96,15 @@ its header compare because `$loop$` params are seeded ORDERING-DYN (llvm.ax:4190
 the loop-header compare is worth more than every overflow check costs. **The F1 slice lands
 together with the header-compare typing so the ledger records a net win, not a tax.**
 
+**Narrow integers (artex-o9u.3).** The floor law applied to `u8 i8 u16 i16 u32 i32`: they printed
+`300` for a `u8` sum of 200 and 100. A narrow type is a range over the i64 value model, so
+arithmetic stays i64 and the check sits where a value enters a declared narrow slot. It rides the
+ADR-0159 Cast (`@cast:w<T>`, typeck.ax kinds 11..16), inserted when the source is not already
+proved in range (the same or a contained narrow type, or an in-range literal), and dies with one
+wording on both tiers (`ast.ax` `range_head`/`range_tail`, `rt.ax` `ax_range_die`). i64 code emits
+nothing new. An effect op's narrow argument is checked too, which ADR-0159 does not do for other
+kinds. Not covered: declared tuple components, generic type arguments, and an op's declared result.
+
 ### F2 — partial operations (signed (e)+(d), with two mechanism corrections)
 
 1. `get`, `s[i]`, dict lookup, tuple `.N`, `read_file`, and a non-exhaustive scalar `match`

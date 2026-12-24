@@ -118,6 +118,50 @@ error: integer division by zero in `%` (ADR-0154)
   |           ^
 ```
 
+### Narrow integers
+
+`u8`, `i8`, `u16`, `i16`, `u32` and `i32` name a range. A value of one is an ordinary `i64` when
+the program runs, and arithmetic on it is `i64` arithmetic, so `(a + b) / 2` with two `u8`
+operands does not overflow at 255. The range is checked where a value enters a place declared
+with the narrow type: a parameter, a declared result, a typed `let` or `var` (every assignment),
+a struct field or enum payload, an element of a declared `List[u8]` or `Dict[K, u8]`, an effect
+operation's argument, and `x as u8`. A value outside it stops the program with a named,
+positioned message, the same on both tiers:
+
+```artex
+// A computed value outside a narrow type's range stops the program.
+fn add8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+fn main() -> i64 {
+    print(add8(200, 55))
+    print(add8(200, 100))
+    0
+}
+```
+
+*Snippet: `snippets/types_23_die.ax`*
+
+`ax run` output:
+
+```
+255
+error: integer out of range: the return value of `add8` expects `u8` (0..255), but the value is 300 (ADR-0154)
+ --> docs/reference/snippets/types_23_die.ax:3:5
+  |
+3 |     a + b
+  |     ^
+```
+
+- An out-of-range literal in a typed `let` or a call argument is a compile error (`AX0005`).
+- There are no narrow wrapping operations. Reduce the value yourself: `(a + b) % 256`.
+- Passing a narrow value where the range is contained (`u8` to `i32`) costs nothing; an `i64`
+  result entering a narrow place costs a compare.
+- Not checked: a component of a declared tuple (`-> (u8, u8)`), a type argument of a generic
+  type (`Option[u8]`), and the result of an effect operation declared `-> u8`. Each is checked when
+  it next enters a place declared narrow.
+
 ### `f64` and `f32`
 
 A literal containing `.` is an `f64` (IEEE 754 double). `+ - * /` and the comparisons work
@@ -423,7 +467,7 @@ surface language today.
 | `Dyn` | Accepts anything, in either direction; a `Dyn` value reaching a declared type is checked when the program runs (below) |
 | `List[T]`, `Dict[K, V]`, function types `(A) -> B` | Yes, when both sides' types are statically known: `let xs: List[i64] = ["a"]`, passing a `List[Str]` for a `List[i64]` parameter, and passing a function of the wrong type are `AX0005`. A `Dyn` element (or `List[Dyn]`) accepts anything. At run time an element read out of a declared `List[T]`/`Dict[K, V]` is checked (below) |
 | lambda arity | Yes where the expected function type is known (a parameter of type `(i64) -> i64` given a two-parameter lambda) |
-| narrow integers (`u8`, ...) | Literals only: `let b: u8 = 300` is `AX0005`; arithmetic is still on `i64` |
+| narrow integers (`u8`, ...) | Yes: `let b: u8 = 300` is `AX0005`, and a computed value out of range stops the program ([above](#narrow-integers)) |
 | builtin calls | Arity is checked: `len([1, 2], 3)` is `AX0005` |
 | `Bool` | Yes: `let b: Bool = 5`, `true + 1`, `if 5 { .. }` and a Bool passed for an `i64` parameter are `AX0005` |
 | unannotated parameters and results | Not checked; arithmetic on them follows the dynamic rules (see `Dyn` above) |
@@ -614,7 +658,7 @@ error[AX0005]: type error in `main`: the literal 300 is out of range for `u8` (0
   |
 3 |     let b: u8 = 300
   |            ^
-help: narrow ints are i64 at run time — the range is checked on literals only; use `i64` for a wider value
+help: narrow ints are i64 at run time — a value outside the range stops the program; use `i64` for a wider value
 ```
 
 ```artex
@@ -666,7 +710,7 @@ error[AX0005]: type error in `main`: bad call to `double`: the argument types do
 
 `ax check` lets a `Dyn` value go wherever a type is declared. When the program runs, the value
 is checked at that point, on both tiers. The check looks at what kind of value it is: an
-integer (also for the narrow integers), exactly `0` or `1` for `Bool`, a float, a `Str`, a list, a dict, a
+integer (in range, for a narrow integer), exactly `0` or `1` for `Bool`, a float, a `Str`, a list, a dict, a
 function, a tuple of the declared size, or a value of the declared enum or struct. A
 mismatch stops the program with a named, positioned message and exit code 1. The places:
 

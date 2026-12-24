@@ -71,8 +71,8 @@ Each was reproduced; tracker references are in the holes table.
 - Ordering a list or dict against a number through `Dyn` (`[1] < 5`): native compares an
   address, the interpreter reads the compound as 0. The two tiers print different answers
   (probe `h01`).
-- Narrow integers are checked on literals only: a `u8` function computing `200 + 100` returns
-  `300` (probe `h04`).
+- A narrow integer inside a declared tuple or a generic type argument (`-> (u8, u8)`,
+  `Option[u8]`) is not range-checked there. Other declared narrow places are (probe `h04`).
 - A list whose element type was inferred (`let xs = [1, 2]`) accepts a pushed `Str`, and reads
   come back unchecked (probe `h06`).
 - `set(xs, i, v)` with `i` out of range does nothing, silently (probe `h32`).
@@ -205,7 +205,7 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 | An unknown type name is accepted and checks nothing | `fn f(x: Strng) -> Strng { x + 1 }` checks; `f(1)` prints 2 (probes `e09`, `e09b`) | both | medium (a typo turns checking off silently) | none found (ownership design pass, finding 2) | not known |
 | A second definition of a function silently replaces the first | two `fn f` in one flat file: check ok, the last wins (probe `e26`); modules.md says AX0009 | both | low | none found | not known |
 | An untyped `main` returning a non-integer | `fn main() { print("hi") }` prints `hi` twice natively, once interpreted; `fn main() { "result" }` prints `result` natively only (probes `e17`, `e17b`) | both, differ | low | none found | not known |
-| Narrow integers unchecked in arithmetic | `fn add8(a: u8, b: u8) -> u8 { a + b }`, `add8(200, 100)` is `300` (probe `h04`) | both | medium | none found | not known |
+| Narrow integers unchecked inside tuples and generic arguments | `fn f(n: i64) -> (u8, u8) { (n, 1) }`, `f(300)` holds 300; `add8(200, 100)` now dies named (probe `h04`) | both | low | artex-o9u.3 (the declared-slot check) | not known |
 | Inferred container elements unchecked | `let xs = [1, 2]`, `push(xs, "three")`, `get(xs, 2)` is `three` (probe `h06`) | both | medium | artex-w8oo | not known |
 | A mismatched `push` into a declared list passes `ax check` | `let ys: List[Str] = list()`, `push(ys, 3)`: check ok, run dies named (probe `h06b`); ADR-0167 ruled it should be a check error | both | low | ADR-0167 owner ruling (not yet built) | not known |
 | A graded value returned from a function is unrestricted | `fn pass(x: lin i64) -> i64 { x }`, `let u = pass(t)`, `u + u` (probe `h02`) | both | medium | artex-ek33 | not known |

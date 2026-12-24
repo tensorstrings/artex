@@ -53,7 +53,7 @@ it changes, update the documents (ADR-0174).
 | `h01_compound_vs_num` | `lt([1], 5)`, `lt(5, [1])`: check ok; native prints `0`, `1`; interpreter prints `1`, `0` |
 | `h02_lin_return` | a `lin` value returned and used twice by the caller: check ok, prints 42, both |
 | `h03_break_dyn` | `flag + 1` (`flag: Bool`) after a `break` loop: check ok, prints 2, both |
-| `h04_narrow` | `u8` 200 + 100: prints 300, both |
+| `h04_narrow` | `u8` 200 + 100: dies named (integer out of range), both |
 | `h05_char_at` | `char_at("abc", 9)` and `argv(7)`: length 0, both (total by design) |
 | `h06_inferred_elem` | `push(xs, "three")` into `let xs = [1, 2]`: check ok, reads back `three`, both |
 | `h06b_declared_push` | `push(ys, 3)` into `let ys: List[Str]`: check ok; dies named at the write, both |

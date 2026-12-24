@@ -46,6 +46,7 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
+use ast::{is_narrow, narrow_hi, narrow_lo}
 use ast::{ae_dt, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{elaborate_spec, ghost_view, split_csv, dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_of_ptype, nat_order, nat_set, parse, parse_defs, read, skip_to_brace, skip_type, tok_name, type_name_at, type_params_at}
 use llvm::{esc}
@@ -207,7 +208,9 @@ fn ty_of_name(s0: Str, ftable: Dyn) -> Ty {
     else if substr(s, 0, 3) == "fn(" { fn_of_name(s, dict(), ftable) }
     else if substr(s, 0, 6) == "Array:" { array_of_name(s) }   // the "Array:<elem>:<dim>" shape parse.ax encodes
     else if s == "i64" { TyInt }
-    else if is_narrow(s) { TyInt }   // u8/i8/../i32: i64 at runtime; literal range-checked at the annotation (msvc.88)
+    // u8/i8/../i32: i64 at runtime, so TyInt to the checker (a literal is range-checked at the
+    // annotation, msvc.88); elaborate_cast alone sees the name ("@nwk"), to range-check computed values.
+    else if is_narrow(s) { if has(ftable, "@nwk") && get(ftable, "@nwk") == 1 { TyEnum(s) } else { TyInt } }
     // a BARE builtin structural head (`xs: List`, `d: Dict`): the head is known, the args unknown.
     else if con_head(s, ftable) { TyCon(s, list()) }
     else if s == "Bool" { TyBool }   // ADR-0160: Bool is its own static type (runtime: the fixnums 1/0)
@@ -530,10 +533,8 @@ fn elem_join(es: Dyn, u: Ty) -> Dyn {
 }
 // the narrow-int annotation names (artex-msvc.88 item 4): ranges for a LITERAL's static check.
 // The value model has no narrow ints (they are i64 at runtime, unwrapped) — the name types as
-// TyInt and an out-of-range LITERAL is refused; a computed value is not range-checked.
-fn narrow_lo(s: Str) -> i64 { if s == "i8" { 0 - 128 } else if s == "i16" { 0 - 32768 } else if s == "i32" { 0 - 2147483648 } else { 0 } }
-fn narrow_hi(s: Str) -> i64 { if s == "u8" { 255 } else if s == "i8" { 127 } else if s == "u16" { 65535 } else if s == "i16" { 32767 } else if s == "u32" { 4294967295 } else { 2147483647 } }
-fn is_narrow(s: Str) -> Bool { s == "u8" || s == "i8" || s == "u16" || s == "i16" || s == "u32" || s == "i32" }
+// TyInt and an out-of-range LITERAL is refused here; a computed value is range-checked at run time
+// where it enters the narrow slot (elaborate_cast, kinds 11..16). Ranges: ast.ax narrow_lo/narrow_hi.
 // the literal value of an int-literal expression (`300`, `-5` = 0 - 5), or "" if not a literal.
 fn lit_int_txt(e: AE) -> Str {
     match e {
@@ -3559,7 +3560,7 @@ fn ann_diag(f: Str, e: AE, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
         let ann = substr(f, 4, len(f) - 4)
         let nb = narrow_bad(alias_deref(ann, ftable, 0), e)
         // msvc.88: an out-of-range literal for a narrow-int annotation, named with the range.
-        if len(nb) > 0 { pos_at(sp, "the literal ${nb} is out of range for `${ann}` (${int_to_str(narrow_lo(alias_deref(ann, ftable, 0)))}..${int_to_str(narrow_hi(alias_deref(ann, ftable, 0)))})\nhelp: narrow ints are i64 at run time — the range is checked on literals only; use `i64` for a wider value") }
+        if len(nb) > 0 { pos_at(sp, "the literal ${nb} is out of range for `${ann}` (${int_to_str(narrow_lo(alias_deref(ann, ftable, 0)))}..${int_to_str(narrow_hi(alias_deref(ann, ftable, 0)))})\nhelp: narrow ints are i64 at run time — a value outside the range stops the program; use `i64` for a wider value") }
         else {
             let vt = tc(e, tenv, ftable)
             let help = match vt { TyCon(h, a) => "\nhelp: a `List`/`Dict`/function type carries its element / signature types — they must reconcile (a `Dyn` element, or `List[Dyn]`, accepts any)", _ => "" }
@@ -5199,7 +5200,7 @@ pub fn elaborate_boundary(ftable: Dyn) -> Dyn {
 // KIND CODES are fixnums (a Str literal allocates on every evaluation — the walk visits every node of
 // the unit, so string kinds cost the self-compile ~350MB): 0 unknown (Dyn), 1 statically typed but
 // untracked (trusted, never checked), 2 diverges, 3 i64, 4 f64, 5 Str, 6 List, 7 Dict, 8 closure,
-// 100+n an n-tuple, 1000+id the nominal type cx[7][id]. ck_kstr spells the `@cast:` suffix.
+// 11..16 a narrow int (ck_nws: a fixnum in range), 100+n an n-tuple, 1000+id the nominal type cx[7][id]. ck_kstr spells the `@cast:` suffix.
 // CONTAINER kinds (round 2, owner direction: elements are checked WHEN READ OUT of a container whose
 // declared type says `T`): a `List[T]`/`Dict[K, V]` whose element type has a checkable kind is the code
 // 2000000 + 2*id (+1 for a Dict), id indexing the entry [base, element kind, element type text,
@@ -5263,19 +5264,38 @@ fn ck_cent(k: i64, cx: Dyn) -> Dyn { get(get(cx, 10), (k - 2000000) / 2) }
 fn ck_tyk(s: Str, tps: Dyn, ftable: Dyn, cx: Dyn, env: Dyn) -> i64 { if has_elem(tps, s) { 0 } else { ck_kind(ty_of_name(s, ftable), ftable, cx, env) } }
 fn ck_kstr(k0: i64, cx: Dyn) -> Str {
     let k = if ck_isc(k0) { ck_fx(k0) } else { k0 }
-    if k == 3 { "i" } else if k == 9 { "b" } else if k == 4 { "f" } else if k == 5 { "s" } else if k == 6 { "l" } else if k == 7 { "d" } else if k == 8 { "c" }
+    if k == 3 { "i" } else if ck_isnw(k) { concat("w", get(ck_nws(), k - 11)) } else if k == 9 { "b" } else if k == 4 { "f" } else if k == 5 { "s" } else if k == 6 { "l" } else if k == 7 { "d" } else if k == 8 { "c" }
     else if k >= 1000 { concat("n:", get(get(cx, 7), k - 1000)) }
     else { concat("t", int_to_str(k - 100)) }
 }
 // a real (checkable) target kind; does a source of kind `src` crossing into `want` need the test?
 fn ck_real(k: i64) -> Bool { k >= 3 }
-fn ck_need(src0: i64, want0: i64) -> Bool { let src = ck_fx(src0)  let want = ck_fx(want0)  want >= 3 && src != want && src != 1 && src != 2 }
+fn ck_need(src0: i64, want0: i64) -> Bool { if ck_isnw(want0) { !ck_nwin(src0, want0) } else { ck_need0(src0, want0) } }
+// the narrow int kinds: cast-equivalent to i64 (3) as a SOURCE; as a TARGET the value must be in range,
+// which only a narrow source of a contained range proves (every narrow slot is checked where it is
+// written). An arithmetic result is an i64, so `a + b` into a `u8` is always tested.
+fn ck_nws() -> Dyn { ["u8", "i8", "u16", "i16", "u32", "i32"] }
+fn ck_isnw(k: i64) -> Bool { k >= 11 && k <= 16 }
+fn ck_nwin(src: i64, want: i64) -> Bool {
+    if src == want || src == 1 || src == 2 { true }
+    else if ck_isnw(src) {
+        let s = get(ck_nws(), src - 11)
+        let w = get(ck_nws(), want - 11)
+        narrow_lo(s) >= narrow_lo(w) && narrow_hi(s) <= narrow_hi(w)
+    } else { false }
+}
+fn ck_nw_plant(d: Dyn, i: i64) -> i64 { if i < 6 { let u = insert(d, get(ck_nws(), i), 11 + i)  ck_nw_plant(d, i + 1) } else { 0 } }
+// does the expression `e` of kind `src` need the test? A literal in range proves a narrow target.
+fn ck_needx(e: AE, src: i64, want: i64) -> Bool {
+    if ck_isnw(want) && ck_need(src, want) { let t = lit_int_txt(e)  len(t) == 0 || len(narrow_bad(get(ck_nws(), want - 11), e)) > 0 } else { ck_need(src, want) }
+}
+fn ck_need0(src0: i64, want0: i64) -> Bool { let src = ck_fx(src0)  let want = ck_fx(want0)  want >= 3 && src != want && src != 1 && src != 2 }
 // the Bool kinds (ADR-0160 addendum): 9 = a Bool the kinds PROVE (a literal, a comparison, a
 // declared Bool) — a fixnum, cast-equivalent to 3; 10 = a Bool only the CHECKER knows (a typed
 // loop helper's Bool param or result, ADR-0163; `&&`/`||` over operands of unknown kind) —
 // cast-equivalent to unknown (0), so no check is dropped on checker trust. Both render
 // `true`/`false` in print/to_str/`${}` (ck_w's ACall arm).
-fn ck_fx(k: i64) -> i64 { if k == 9 { 3 } else if k == 10 { 0 } else if k >= 2000000 { if (k - 2000000) % 2 == 1 { 7 } else { 6 } } else { k } }
+fn ck_fx(k: i64) -> i64 { if k == 9 || (k >= 11 && k <= 16) { 3 } else if k == 10 { 0 } else if k >= 2000000 { if (k - 2000000) % 2 == 1 { 7 } else { 6 } } else { k } }
 fn ck_isbool(k: i64) -> Bool { k == 9 || k == 10 }
 fn ck_kinds(ts: Dyn, tps: Dyn, ftable: Dyn, cx: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(ts) { ck_kinds(ts, tps, ftable, cx, i + 1, push(acc, ck_tyk(get(ts, i), tps, ftable, cx, get(cx, 12)))) } else { acc }
@@ -5593,19 +5613,32 @@ fn ck_site_txt(sk: i64, s1: Str, s2: Str, n: i64) -> Str {
 }
 fn ck_site(a: AE, want: i64, wname: Str, sk: i64, s1: Str, s2: Str, n: i64, sp: i64, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
     let a2 = ck_w(a, env, cx, ftable, cnt)
-    if ck_real(want) && ck_need(ck_k(a, env, cx, ftable), want) { ck_mk(a2, want, wname, ck_site_txt(sk, s1, s2, n), ck_sp(a, sp), cnt, cx) } else { a2 }
+    if ck_real(want) && ck_needx(a, ck_k(a, env, cx, ftable), want) { ck_mk(a2, want, wname, ck_site_txt(sk, s1, s2, n), ck_sp(a, sp), cnt, cx) } else { a2 }
 }
 fn ck_list(xs: Dyn, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(xs) { ck_list(xs, env, cx, ftable, cnt, i + 1, push(acc, ck_w(get(xs, i), env, cx, ftable, cnt))) } else { acc }
 }
 // a direct call to a top-level fn with a declared signature: each argument is a boundary.
 fn ck_call_args(f: Str, args: Dyn, sp: i64, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> Dyn {
-    if ck_at_sign(f) || ck_local(env, f) || !has(get(cx, 0), f) { ck_list(args, env, cx, ftable, cnt, 0, list()) }
+    if ck_at_sign(f) || ck_local(env, f) { ck_list(args, env, cx, ftable, cnt, 0, list()) }
+    else if !has(get(cx, 0), f) {
+        if has(get(cx, 6), f) { ck_op_args(f, args, sp, env, cx, ftable, cnt, 0, list()) } else { ck_list(args, env, cx, ftable, cnt, 0, list()) }
+    }
     else {
         let sig = get(get(cx, 0), f)
         if len(get(sig, 1)) != len(args) { ck_list(args, env, cx, ftable, cnt, 0, list()) }
         else { ck_args_go(f, args, get(sig, 1), get(sig, 2), sp, env, cx, ftable, cnt, 0, list()) }
     }
+}
+// an effect op's arguments: a NARROW declared payload type ("@opt:") is range-checked where the op is
+// performed. The other kinds stay unchecked here, as in ADR-0159 (its boundary list has no op).
+fn ck_op_args(o: Str, args: Dyn, sp: i64, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(args) {
+        let ts = if has(ftable, concat("@opt:", o)) { get(ftable, concat("@opt:", o)) } else { list() }
+        let k = if i < len(ts) { ck_tyk(get(ts, i), get(env, "@tps"), ftable, cx, env) } else { 0 }
+        let a2 = if ck_isnw(k) { ck_site(get(args, i), k, get(ts, i), 0, o, "", i + 1, sp, env, cx, ftable, cnt) } else { ck_w(get(args, i), env, cx, ftable, cnt) }
+        ck_op_args(o, args, sp, env, cx, ftable, cnt, i + 1, push(acc, a2))
+    } else { acc }
 }
 fn ck_args_go(f: Str, args: Dyn, pks: Dyn, pns: Dyn, sp: i64, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(args) {
@@ -5702,7 +5735,7 @@ fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
             else if ck_at_sign(f) && len(args) == 1 && substr(f, 0, 4) == "@ty:" {
                 let tn = substr(f, 4, len(f) - 4)
                 let k = ck_tyk(tn, get(env, "@tps"), ftable, cx, env)
-                if ck_real(k) && ck_need(ck_k(get(args, 0), env, cx, ftable), k) { ACall(f, push(list(), ck_mk(get(a2, 0), k, tn, "an explicit cast", ck_sp(get(args, 0), sp), cnt, cx)), sp) }
+                if ck_real(k) && ck_needx(get(args, 0), ck_k(get(args, 0), env, cx, ftable), k) { ACall(f, push(list(), ck_mk(get(a2, 0), k, tn, "an explicit cast", ck_sp(get(args, 0), sp), cnt, cx)), sp) }
                 else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
             }
             else if ck_elf(f) > 0 && !ck_local(env, f) && !has(ftable, f) && !has(get(cx, 6), f) { ck_elem(ck_elf(f), e, f, args, a2, sp, n0, env, cx, ftable, cnt) }
@@ -5765,7 +5798,7 @@ fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
             let u = insert(env, c, old)
             if ck_n(cnt) == n0 { e } else { AWithCap(c, h, b2) }
         },
-        APerform(cx2, o, ar) => { let n0 = ck_n(cnt)  let c2 = ck_w(cx2, env, cx, ftable, cnt)  let a2 = ck_list(ar, env, cx, ftable, cnt, 0, list())  if ck_n(cnt) == n0 { e } else { APerform(c2, o, a2) } },
+        APerform(cx2, o, ar) => { let n0 = ck_n(cnt)  let c2 = ck_w(cx2, env, cx, ftable, cnt)  let a2 = ck_op_args(o, ar, ae_span(cx2), env, cx, ftable, cnt, 0, list())  if ck_n(cnt) == n0 { e } else { APerform(c2, o, a2) } },
         _ => e,
     }
 }
@@ -5810,7 +5843,7 @@ fn ck_elem(w: i64, e: AE, f: Str, args: Dyn, a2: Dyn, sp: i64, n0: i64, env: Dyn
         if w <= 2 { ck_mk(call, ek, get(ent, 2), "an element read from `${get(ent, 3)}`", sp, cnt, cx) }
         else {
             let vi = if w == 3 { 1 } else { 2 }
-            if ck_need(ck_k(get(args, vi), env, cx, ftable), ek) {
+            if ck_needx(get(args, vi), ck_k(get(args, vi), env, cx, ftable), ek) {
                 let u = set(a2, vi, ck_mk(get(a2, vi), ek, get(ent, 2), "an element written to `${get(ent, 3)}`", ck_sp(get(args, vi), sp), cnt, cx))
                 ACall(f, a2, sp)
             } else { call }
@@ -6092,12 +6125,15 @@ pub fn elaborate_cast(ftable: Dyn) -> Dyn {
     // 10 container entries  11 container text -> code  12 the interning env  13 aborting handlers
     // 14 helper -> entry kinds  15 escape candidates  16 escaped fns (wrappers to make)
     let cx2 = push(push(push(push(push(push(push(cx, list()), dict()), insert(dict(), "@glob", 1)), dict()), dict()), dict()), dict())
+    let nw = ck_nw_plant(get(cx, 8), 0)      // the narrow ints resolve like nominal names, to kinds 11..16
+    let nf = insert(ftable, "@nwk", 1)       // ty_of_name keeps a narrow name for the length of this pass
     let a = ck_intern(ks, ftable, 0, cx)
     let b = ck_cx_go(ks, ftable, 0, cx)
     let c = ck_cx_enums(ks, ftable, 0, cx)
     let hs = ck_defs(ks, ftable, cx, 0, list())
     let h = ck_helpers(hs, dict(), ftable, cx)
     let w = ck_wrappers(keys(get(cx, 16)), ftable, cx, 0)
+    let nr = insert(ftable, "@nwk", 0)
     ftable
 }
 

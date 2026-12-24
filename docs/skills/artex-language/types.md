@@ -29,7 +29,8 @@ error.
 Spell type names exactly: `i64`, `f64`, `Bool`, `Str`, `List[T]`, `Dict[Str, V]`, `Option[T]`,
 `Result[T, E]`, `Dyn`, your own struct and enum names. Unknown names are errors even inside
 type arguments, tuples and function types. Narrow integer names
-(`u8`, `i32`, ...) are checked on literals only; arithmetic is 63-bit (`u8` 200 + 100 is 300).
+(`u8`, `i32`, ...) name a range: arithmetic is 63-bit, and a value outside the range stops the
+program where it enters a declared narrow place (`(a + b) % 256` wraps on purpose).
 
 ## What `ax check` enforces
 

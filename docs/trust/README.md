@@ -187,7 +187,7 @@ test does not check.
 zero, no index or key miss, no failed `Dyn` boundary check.
 
 **Does not establish:** that its answer is right (see the holes: an ordering of a list against a
-number answers differently per tier, a narrow `u8` sum answers 300), or anything about memory.
+number answers differently per tier), or anything about memory.
 The historical region escape `m01` now fails with `AX0032`, but [some escapes
 remain unchecked](../reference/stdlib.md#stdregion). Native builds retain ordinary heap
 allocations by default. Manual mode can reclaim region arenas. A program that ran fine on
