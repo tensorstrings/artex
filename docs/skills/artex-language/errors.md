@@ -47,6 +47,7 @@ typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnos
 | `error[AX0030]: integer literal ... exceeds the fixnum ceiling ...` | literal beyond 2^62-1 | use a smaller value or `f64` |
 | `error[AX0031]: fn \`len\` collides with the runtime export \`ax_len\` ...` | a function named like a builtin | rename it |
 | `error[AX0034]: ...` | a proof rule (`pure fn` that is not pure, a `spec fn` called at run time, a recursive lemma without `decreases`) | see the `artex-proofs` skill |
+| `error[AX0035]: a restricted program may not use ...` | only from `ax check --restricted`: a builtin for files, processes, foreign calls or raw memory is reachable by the path shown | compute from standard input and print the result |
 
 `AX0005` on `fn f(x: Strng)` or `fn f(x: List[Strng])` points at the unknown
 name `Strng`. Use `Str` or declare the type.

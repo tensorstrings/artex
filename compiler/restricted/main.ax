@@ -1,4 +1,5 @@
-// `ax restricted run`: build and run one Artex program with nothing granted (ADR-0176).
+// `ax restricted run` and `ax restricted test`: build and run one Artex program, or the tests in one
+// file, with nothing granted (ADR-0176).
 //
 // The program's text is untrusted. It is compiled in one host sandbox and the native binary runs in a
 // stricter one: no files, network, environment, processes or foreign services; one optional input on
@@ -17,13 +18,14 @@
 //
 // Exit status: 0 the program exited 0 (or its result was withheld); 2 refused, no program code ran;
 // 3 the program did not build; 10 it exited non-zero; 11 it was stopped by a limit or a signal; 70 the
-// launcher itself failed.
+// launcher itself failed. For tests: 0 every test ran and passed; 10 one failed, or the run ended before
+// its verdict.
 use std::str::{split, starts_with}
 use std::time::{mono_ms, now_ns}
 use host::{Host, Tools, backend, build, build_file_bytes, check_containment, enter_scope_child, find_tools, memory_kind, open_host, own_path, parent_of, run_contained, sha256_file}
 use job::{Limits, Link, Outcome, abandon, describe, front_is_gone, mib, tool_output}
 use snapshot::{Source, manifest, module_name, source_name, take_snapshot, write_snapshot}
-use sys::{Refuse, blob_of, c_array, c_text, close_fd, close_inherited, executable, exists, get32, get8, int3, int6, make_directory, new_pipe, num3, on_mac, open_read, put32, put64, random_hex, read_regular, real_path, remove_tree, set_file, small_file, text_at, text_from_c, why, write_blob, write_new, write_text, zeroed}
+use sys::{Blob, Refuse, blob_of, c_array, c_text, close_fd, close_inherited, executable, exists, get32, get8, int3, int6, make_directory, new_pipe, num3, on_mac, open_read, put32, put64, random_hex, read_regular, real_path, remove_tree, set_file, small_file, text_at, text_from_c, why, write_blob, write_new, write_text, zeroed}
 use text::{escaped, one_line}
 
 fn profile() -> Str { "artex-restricted-1" }
@@ -31,6 +33,7 @@ fn systemd_run() -> Str { "/usr/bin/systemd-run" }
 fn max_input_bytes() -> i64 { 64 * mib() }
 
 struct Opts {
+    tests: Bool,
     entry: Str,
     root: Str,
     has_input: Bool,
@@ -51,8 +54,10 @@ fn say(text: Str) -> i64 {
 fn usage() -> Str {
     std::str::join([
         "usage: ax restricted run [options] FILE.ax",
+        "       ax restricted test [options] FILE.ax",
         "",
-        "Run an untrusted Artex program with nothing granted (ADR-0176).",
+        "Run an untrusted Artex program, or its test_* functions, with nothing granted (ADR-0176).",
+        "`test` takes no input, and exits 0 only if every test ran and passed.",
         "",
         "  --root DIR            directory whose .ax files may be used (default: the entry's directory)",
         "  --input FILE          file given to the program on stdin; private unless --input-public",
@@ -81,7 +86,8 @@ fn positive(name: Str, s: Str) -> i64 performs refuse {
 }
 
 fn parse(args: List[Str]) -> Opts performs refuse {
-    if len(args) == 0 || args[0] != "run" { bad_option("the only command is `run`") }
+    if len(args) == 0 || (args[0] != "run" && args[0] != "test") { bad_option("the commands are `run` and `test`") }
+    let tests = args[0] == "test"
     let given: Dict[Str, Str] = dict()
     let files: List[Str] = list()
     var only_files := false
@@ -111,8 +117,10 @@ fn parse(args: List[Str]) -> Opts performs refuse {
         if has(given, name) && given[name] == "" { bad_option("${name} needs a value") }
     }
     if has(given, "--input-public") && !has(given, "--input") { refuse("--input-public needs --input") }
+    // a verdict on private input would disclose something about it
+    if tests && has(given, "--input") { refuse("`test` takes no --input") }
     let limits = Limits(cpu_s: positive("--cpu", get_or(given, "--cpu", "10")), wall_s: positive("--wall", get_or(given, "--wall", "30")), memory_mb: positive("--memory", get_or(given, "--memory", "512")), stdout_bytes: positive("--stdout-bytes", get_or(given, "--stdout-bytes", "65536")), stderr_bytes: positive("--stderr-bytes", get_or(given, "--stderr-bytes", "16384")))
-    Opts(entry: files[0], root: get_or(given, "--root", ""), has_input: has(given, "--input"), input: get_or(given, "--input", ""), public: has(given, "--input-public"), firm: has(given, "--memory-firm"), results: get_or(given, "--results", ""), limits: limits)
+    Opts(tests: tests, entry: files[0], root: get_or(given, "--root", ""), has_input: has(given, "--input"), input: get_or(given, "--input", ""), public: has(given, "--input-public"), firm: has(given, "--memory-firm"), results: get_or(given, "--results", ""), limits: limits)
 }
 fn equals_at(word: Str) -> i64 {
     var at := len(word)
@@ -192,7 +200,8 @@ struct Hashes {
 }
 
 // Every string here is this launcher's own or a hex digest, so none needs JSON escaping.
-fn record(o: Opts, h: Hashes, r: Outcome) -> Str {
+fn record(o: Opts, h: Hashes, r: Outcome, verdict: Str) -> Str {
+    let tests = if o.tests { "\"${verdict}\"" } else { "null" }
     let label = if o.has_input && !o.public { "private" } else { "public" }
     let input = if o.has_input { "{\"sha256\": \"${h.input}\", \"label\": \"${label}\"}" } else { "null" }
     let code = if r.code >= 0 { int_to_str(r.code) } else { "null" }
@@ -217,6 +226,7 @@ fn record(o: Opts, h: Hashes, r: Outcome) -> Str {
         "  \"output_label\": \"${label}\",",
         "  \"result\": {",
         "    \"reason\": \"${r.reason}\",",
+        "    \"tests\": ${tests},",
         "    \"exit_code\": ${code},",
         "    \"signal\": ${signal},",
         "    \"signal_or_exit_code\": ${doubt},",
@@ -235,6 +245,8 @@ struct Ready {
     stdin: i64,
     results: Str,
     hashes: Hashes,
+    // the line that a finished test run ends with, or "" for `run`
+    mark: Str,
     // the exit status if the program did not build; otherwise 0
     status: i64,
 }
@@ -267,38 +279,64 @@ fn prepare(o: Opts, tools: Tools, link: Link, scope: Str) -> Ready performs refu
     let compiler_sum = sha256_file(tools.axc, link)
     if !make_directory("${work}/src") || !make_directory("${work}/tmp") { refuse("cannot create the workspace") }
     write_snapshot(files, "${work}/src")
-    let built = build(host, "${inside}unit.ax")
+    let mark = if o.tests { "tests finished ${random_hex(16)}" } else { "" }
+    let built = build(host, if o.tests { ["test-build", "${inside}unit.ax", mark] } else { ["build", "--native-only", "${inside}unit.ax"] })
+    if o.tests && built.reason == "exited" && built.code == 3 {
+        write_blob(2, escaped(built.out, "program: "))
+        write_blob(2, escaped(built.err, "program: "))
+        refuse("these tests cannot run: the file must pass `ax check`, compile natively and have a test_* function; no program code ran")
+    }
     if built.reason != "exited" || built.code != 0 {
         write_blob(2, escaped(built.out, "program: "))
         write_blob(2, escaped(built.err, "program: "))
         tell(link, "Mnot built (${describe(built)}); no program code ran")
-        Ready(host: host, exe: "", stdin: 0, results: "", hashes: Hashes(source: "", compiler: "", program: "", input: ""), status: 3)
+        Ready(host: host, exe: "", stdin: 0, results: "", hashes: Hashes(source: "", compiler: "", program: "", input: ""), mark: "", status: 3)
     } else {
         // copied out of the directory the build could write, then hashed and run from the copy
         let exe = "${work}/program"
-        write_new(exe, 0x140, read_regular("${work}/src/${inside}unit", build_file_bytes(), "the built program"))       // 0500
+        write_new(exe, 0x140, read_regular("${work}/src/${inside}${if o.tests { "unit__ntest" } else { "unit" }}", build_file_bytes(), "the built program"))       // 0500
         remove_tree("${work}/src")
         let input = "${work}/input"
         write_new(input, 0x180, data)
         let hashes = Hashes(source: source_sum, compiler: compiler_sum, program: sha256_file(exe, link), input: if o.has_input { sha256_file(input, link) } else { "" })
         let stdin = open_read(if o.has_input { input } else { "/dev/null" })
         if stdin < 0 { refuse("cannot open the program's input") }
-        Ready(host: host, exe: exe, stdin: stdin, results: results_directory(o.results), hashes: hashes, status: 0)
+        Ready(host: host, exe: exe, stdin: stdin, results: results_directory(o.results), hashes: hashes, mark: mark, status: 0)
     }
+}
+
+// Whether the output ends with the runner's last line. Only the runner prints it, and only after every
+// test has returned; its random part keeps a test from printing it by accident or by guessing.
+fn finished(out: Blob, mark: Str) -> Bool {
+    let tail = "${mark}\n"
+    let from = out.n - len(tail)
+    var same := from >= 0
+    for i in 0..len(tail) {
+        if same && get8(out.p, from + i) != ord(char_at(tail, i)) { same := false }
+    }
+    same
 }
 
 // From here on the program may have run, so a failure is the launcher's and never a refusal.
 fn execute(o: Opts, r: Ready, link: Link) -> i64 performs refuse {
     let none: List[Str] = list()
-    let done = run_contained(r.host, "program", r.exe, none, r.stdin, o.limits)
+    let ran = run_contained(r.host, "program", r.exe, none, r.stdin, o.limits)
+    let complete = o.tests && ran.reason == "exited" && finished(ran.out, r.mark)
+    let done = if complete { without_tail(ran, len(r.mark) + 1) } else { ran }
+    let verdict = if !complete { "unfinished" } else if ran.code == 0 { "passed" } else { "failed" }
     write_new("${r.results}/stdout", 0x180, done.out)
     write_new("${r.results}/stderr", 0x180, done.err)
-    write_new("${r.results}/record.json", 0x180, blob_of(record(o, r.hashes, done)))
+    write_new("${r.results}/record.json", 0x180, blob_of(record(o, r.hashes, done, verdict)))
     // with a private input these two go to /dev/null, and the front process ignores the rest
     if !write_blob(1, escaped(done.out, "")) || !write_blob(2, escaped(done.err, "program: ")) { refuse("cannot write the program's output") }
     let soft = if done.reason == "memory" && memory_kind() == "soft" { " (soft limit)" } else { "" }
-    tell(link, "M${describe(done)}${soft}; output is untrusted program text; record: ${one_line(r.results)}")
-    if done.reason != "exited" { 11 } else if done.code != 0 { 10 } else { 0 }
+    let news = if !o.tests { "" } else if complete { "tests ${verdict}; " } else { "tests FAILED: the run ended before its verdict; " }
+    tell(link, "M${news}${describe(done)}${soft}; output is untrusted program text; record: ${one_line(r.results)}")
+    if done.reason != "exited" { 11 } else if done.code != 0 || (o.tests && !complete) { 10 } else { 0 }
+}
+
+fn without_tail(r: Outcome, n: i64) -> Outcome {
+    Outcome(out: Blob(p: r.out.p, n: r.out.n - n), err: r.err, reason: r.reason, code: r.code, signal: r.signal, ambiguous: r.ambiguous, cpu_us: r.cpu_us, wall_ms: r.wall_ms, peak: r.peak)
 }
 
 fn has_slash(path: Str) -> Bool { base_name(path) != path }

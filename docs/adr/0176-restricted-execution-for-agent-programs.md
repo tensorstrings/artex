@@ -1,6 +1,6 @@
 # ADR-0176: Restricted execution for programs written by agents
 
-- Status: proposed. The first version (section 6, tasks 1-7) is implemented; the rest is design.
+- Status: proposed. The first version (section 6, tasks 1-7) and tasks 8 and 11 are implemented; the rest is design.
 - Date: 2026-12-24
 - Number: provisional. It may be renumbered when concurrent ADRs are integrated.
 - Tracker: artex-0dk
@@ -203,7 +203,7 @@ closed descriptors except 0-2, and no file, network, process or Mach access.
 ### 4.3 Refused rather than degraded
 
 - anything needing the interpreter, including a binary with it embedded; `interp-run`, `repl`, the JIT;
-- `ax test`, until a restricted form of it exists (F4);
+- plain `ax test` (F4); `ax restricted test` is its restricted form (addendum 2);
 - any requested limit the host cannot enforce;
 - any grant the launcher does not recognise.
 
@@ -280,7 +280,7 @@ Native-only already refuses `a06`: replay is allowed only when repeating the bod
 (`llvm.ax:4575`-`4590`; confirmed for `print`, `dlopen` and `sys_fwrite`). The broker must still hold
 without that check.
 
-### 4.8 The language's part (not built)
+### 4.8 The language's part (built; see addendum 2)
 
 `ax check --restricted` walks every function reachable from `main`, including library code, and
 allows only listed builtins. An unknown name or an unresolvable call is refused. The report gives the
@@ -366,10 +366,10 @@ fail to read a file placed for the purpose. A missing tool, or a tool that does 
 | 5 | Whole-run label and run record (N8, N9) | done |
 | 6 | Tests in `scripts/ax-test.sh`; a host without the tools fails | done; CI's hosted Linux runner is excluded by name, because its support was not checked |
 | 7 | Linux backend | done |
-| 8 | `ax check --restricted` | open. Done when N1-N3 are refused with a call path, `a14` passes, an unknown builtin is refused, and the self-host gate passes |
+| 8 | `ax check --restricted` | done (addendum 2). Done when N1-N3 are refused with a call path, `a14` passes, an unknown builtin is refused, and the self-host gate passes |
 | 9 | Grants file, with named inputs and outputs as copies | open. Done when N21 passes for grants, and an input swapped for a symlink after approval is not followed |
 | 10 | Broker and action journal | open. Done when N6, N7, N10, N22 pass with task 8 turned off |
-| 11 | Restricted `ax test` | open. Done when N5 stays refused and a passing pure test unit runs |
+| 11 | Restricted `ax test` | done (addendum 2). Done when N5 stays refused and a passing pure test unit runs |
 
 N6 is met only by refusing the interpreter. N7, N10 and N22 need the broker.
 
@@ -436,3 +436,50 @@ Open:
 F2 (`handler .. for IO`), F6 (the forged pointer of `a09`) and F7 (`ax run` reporting 0 after a
 signal) are fixed by artex-o9u.10, artex-o9u.6 and artex-o9u.8. The conclusion does not change: raw
 memory, foreign calls and `system` remain available to a checked program, so the host is the boundary.
+
+## Addendum 2: the static check and restricted tests (2026-12-24, proposed)
+
+### `ax check --restricted` (task 8)
+
+**It is not the boundary.** `ax restricted` does not call it, and the host sandbox is on whether or not
+the check passes. The sandbox tests still run every attack without it.
+
+The check runs the ordinary front end, then walks from `main` and every `test_*` function over the
+elaborated table, the one the native backend compiles (`compiler/selfhost/restrict.ax`). By then
+macros, notations, interpolation, methods, instance operations, generic copies and loop helpers are
+ordinary calls. The rules:
+
+- A builtin is allowed only if it is on a fixed list. A name on neither list is refused, and
+  `restrict_tests.ax` reads the compiler's own builtin predicates and fails when one is unclassified.
+- A function named as a value counts as called where it is named. A lambda's body belongs to the
+  function that creates it. Installing a handler reaches all of its clauses.
+- An operation or local function with a builtin's name is that operation or function, as in native
+  code. Raw memory and `sys_` names are refused even under a local, because native code ignores the local.
+- `tag`, `untag`, `cell_val` and direct region calls count as raw memory. `with Region { .. }` is allowed.
+  A bare `load_f32` is allowed only where the elaborator put it, for an index the checker proved.
+- Laws, lemmas, `spec fn`s and contracts are not compiled, so they are not walked. Artex has no
+  top-level evaluation.
+- `argv` is refused: a restricted program has no arguments. `read_line` is allowed: it is the one input.
+- An `ax:lib-unit` file is refused, because that comment turns type checking off.
+- A program the front end rejects also lists the refused builtins it names, so N3 shows its path.
+
+Library code is walked like the program's own. Functions built on raw memory, such as those of `std::sb` and `std::wire`,
+are therefore refused, although they work in the sandbox. Trusting them by name was not chosen: a project
+can supply its own `std/`.
+
+### `ax restricted test` (task 11)
+
+The compiler's internal `test-build` command generates the usual test runner and builds it in the compile
+sandbox without running it. The launcher runs the binary in the run sandbox. Running `ax test` itself in
+the compile sandbox was rejected, because that sandbox can start a shell and clang.
+
+- The unit must pass the whole front end, compile natively and have a test, or it is refused with
+  status 2. There is no interpreter fallback.
+- The runner cannot write a completion file there. It ends its output with a line that holds a random
+  number chosen by the launcher for that run. Status 0 needs that line and exit status 0, so `exit(0)`, a panic, a
+  crash, a limit or a printed imitation is not a pass. The line is removed from the output.
+- `--input` is refused: a verdict on private input would disclose something about it.
+- A test that uses raw memory could find the number in its own process. The author of the tests can
+  make them pass anyway, so a pass means only what the tests check.
+
+**To confirm:** `ax restricted run` does not run the check by default, so existing programs behave as before.

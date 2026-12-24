@@ -1,0 +1,212 @@
+// selfhost/tests/restrict_tests.ax — `ax check --restricted` (ADR-0176 task 8): what a program can reach,
+// by which path, and the ways to hide a call. The check refuses early; it is not the sandbox, which
+// scripts/ax-restricted-test.sh tests without it.
+//   scripts/ax test compiler/selfhost/tests/restrict_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+use restrict
+
+fn rs_join(xs: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(xs) {
+        let m = dg_head(if dg_is_pos(get(xs, i)) { dg_headline(get(xs, i)) } else { get(xs, i) })
+        rs_join(xs, i + 1, if len(acc) == 0 { m } else { "${acc}\n${m}" })
+    } else { acc }
+}
+// every finding for a program, one headline a line; the program must pass the ordinary check.
+fn rs_of(src: Str) -> Str {
+    let e = front_err(src)
+    if len(e) > 0 { concat("NOT ACCEPTED: ", e) } else { rs_join(rst_unit_errs(src, false), 0, "") }
+}
+fn rs_ok(label: Str, src: Str) -> i64 { chk_s(label, rs_of(src), "") }
+// refused, once, for the shell, by this path
+fn rs_shell(label: Str, src: Str, path: Str) -> i64 {
+    chk_s(label, rs_of(src), "a restricted program may not use `system`, which runs a shell command: ${path}")
+}
+fn rs_m(body: Str) -> Str { "fn main() -> i64 { ${body} }" }
+fn rs_sh() -> Str { "fn shell(s: Str) -> i64 { system(s) } " }
+
+fn test_calls() -> i64 {
+    rs_ok("arithmetic and output", rs_m("print(1 + 2)  0"))
+    + rs_shell("a direct call", rs_m("system(\"x\")"), "`main` -> `system`")
+    + rs_shell("through functions", concat(rs_sh(), concat("fn mid() -> i64 { shell(\"x\") } ", rs_m("mid()"))), "`main` -> `mid` -> `shell` -> `system`")
+    + rs_ok("a function nothing calls", concat(rs_sh(), rs_m("0")))
+    + rs_shell("a recursive function ends the walk", concat("fn f(n: i64) -> i64 { if n == 0 { system(\"x\") } else { f(n - 1) } } ", rs_m("f(3)")), "`main` -> `f` -> `system`")
+}
+fn test_function_values() -> i64 {
+    let ap = "fn ap(f) -> i64 { f(\"x\") } "
+    rs_shell("a named function as an argument", concat(rs_sh(), concat(ap, rs_m("ap(shell)"))), "`main` -> `ap` -> `shell` -> `system`")
+    + rs_shell("a named function in a let", concat(rs_sh(), rs_m("let g = shell  g(\"x\")")), "`main` -> `shell` -> `system`")
+    + rs_shell("a named function in a list", concat(rs_sh(), rs_m("let fs = [shell]  let g = fs[0]  g(\"x\")")), "`main` -> `shell` -> `system`")
+    + rs_shell("a lambda", concat(ap, rs_m("ap(fn(s) => system(s))")), "`main` -> `ap` -> `fn(..)` -> `system`")
+    + rs_shell("a lambda that is returned", concat("fn mk() { fn(s) => system(s) } ", rs_m("let g = mk()  g(\"x\")")), "`main` -> `mk` -> `fn(..)` -> `system`")
+    + rs_shell("a local recursive lambda", rs_m("let f = fn(n) => if n == 0 { system(\"x\") } else { f(n - 1) }  f(2)"), "`main` -> `fn(..)` -> `system`")
+    + rs_ok("lambdas that call each other", rs_m("let ev = fn(n) => if n == 0 { 1 } else { od(n - 1) }  let od = fn(n) => if n == 0 { 0 } else { ev(n - 1) }  ev(4)"))
+}
+fn test_effects() -> i64 {
+    let eff = "effect E { act(s: Str) -> i64 } "
+    let h = "handler H for E { act(s) => resume(system(s)) } "
+    let use_h = rs_m("with H { act(\"x\") }")
+    rs_shell("a handler clause", concat(eff, concat(h, use_h)), "`main` -> handler `H` clause `act` -> `system`")
+    + rs_shell("a capability", concat(eff, concat(h, rs_m("with c = H { c.act(\"x\") }"))), "`main` -> handler `H` clause `act` -> `system`")
+    + rs_shell("a body under a handler", concat(eff, concat("handler Q for E { act(s) => resume(0) } ", rs_m("with Q { act(\"y\") + system(\"x\") }"))), "`main` -> `system`")
+    + rs_ok("a handler nothing installs", concat(eff, concat(h, rs_m("0"))))
+    + rs_shell("a try body and its handler", concat("effect F { stop(s: Str) -> Never } ", rs_m("try { stop(\"x\") } handle F(e) => system(e)")), "`main` -> `system`")
+}
+// an operation with a builtin's name is the operation, on both tiers; its clauses are still followed.
+fn test_operations_named_like_builtins() -> i64 {
+    let eff = "effect Fs { write_file(p: Str, s: Str) -> i64 } "
+    rs_ok("a mocked builtin", concat(eff, concat("handler M for Fs { write_file(p, s) => resume(len(s)) } ", rs_m("with M { write_file(\"a\", \"b\") }"))))
+    + rs_shell("a mock that does something else", concat(eff, concat("handler M for Fs { write_file(p, s) => resume(system(s)) } ", rs_m("with M { write_file(\"a\", \"b\") }"))), "`main` -> handler `M` clause `write_file` -> `system`")
+}
+fn test_scope() -> i64 {
+    rs_ok("a local function with a builtin's name", rs_m("let system = fn(s: Str) => 7  system(\"x\")"))
+    + rs_shell("the call comes before the local", rs_m("let a = system(\"x\")  let system = fn(s: Str) => 7  a + system(\"y\")"), "`main` -> `system`")
+    + rs_shell("the local ends with its block", rs_m("let a = if true { let system = fn(s: Str) => 7  system(\"y\") } else { 0 }  a + system(\"x\")"), "`main` -> `system`")
+    + rs_shell("the local is in another function", concat("fn f() -> i64 { let system = fn(s: Str) => 7  system(\"y\") } ", rs_m("f() + system(\"x\")")), "`main` -> `system`")
+    + rs_shell("a pattern binds it in one arm only", concat("enum O { N, S(i64) } ", rs_m("match S(1) { S(system) => system, N => 0 }  system(\"x\")")), "`main` -> `system`")
+    + chk_s("a raw operation wins over a local", rs_join(rst_unit_errs(rs_m("let load64 = fn(p, o) => 1  load64(16, 0)"), false), 0, ""), "a restricted program may not use `load64`, which uses raw memory: `main` -> `load64`")
+}
+fn test_rewritten_syntax() -> i64 {
+    rs_shell("inside an interpolation", rs_m("print(\"a\${system(\"x\")}b\")  0"), "`main` -> `system`")
+    + rs_shell("a macro", concat("macro go(x) = system(x) ", rs_m("go(\"x\")")), "`main` -> `system`")
+    + rs_shell("a notation", concat(rs_sh(), concat("notation then = two fn two(a: Str, b: Str) -> i64 { shell(b) } ", rs_m("\"a\" then \"b\""))), "`main` -> `two` -> `shell` -> `system`")
+    + rs_shell("a pipe", rs_m("\"x\" -> system"), "`main` -> `system`")
+    + rs_shell("a method call on a function", concat(rs_sh(), rs_m("\"x\".shell()")), "`main` -> `shell` -> `system`")
+    + rs_shell("a loop", rs_m("var i := 0  while i < 2 { system(\"x\")  i := i + 1 }  i"), "`main` -> `system`")
+    + rs_shell("a loop condition and a break", rs_m("var i := 0  while system(\"x\") == 0 { if i > 2 { break }  i := i + 1 }  i"), "`main` -> `system`")
+    + rs_shell("a match guard", rs_m("match 1 { n if system(\"x\") == 0 => 1, _ => 0 }"), "`main` -> `system`")
+    + rs_shell("an assertion's message", rs_m("assert(true, int_to_str(system(\"x\")))  0"), "`main` -> `system`")
+}
+fn test_instances_and_generics() -> i64 {
+    let s = "struct P { x: i64 } structure Go { go(a: T) -> i64 } instance Go[P] { go(a) = system(\"x\") } "
+    rs_shell("an instance method", concat(s, rs_m("P(1).go()")), "`main` -> `go` -> `system`")
+    + rs_shell("a method in a bounded generic", concat(s, concat("fn run[T: Go](v: T) -> i64 { v.go() } ", rs_m("run(P(1))"))), "`main` -> `run` -> `go` -> `system`")
+    + rs_shell("a generic function", concat("fn id[T](v: T) -> T { let z = system(\"x\")  v } ", rs_m("id(3)")), "`main` -> `id` -> `system`")
+    + rs_ok("an instance nothing uses", concat(s, rs_m("0")))
+}
+// laws, lemmas, spec functions and contracts are never compiled into a program.
+fn test_specifications_do_not_run() -> i64 {
+    rs_ok("a pure and a spec fn", concat("pure fn dbl(n: i64) -> i64 where result == n + n { n + n } spec fn sp(n: i64) -> i64 { n + 1 } ", rs_m("dbl(2)")))
+    + rs_ok("a law", concat("struct Q { x: i64 } structure Id { same(a: T) -> T  law keep: same(a) == a } instance Id[Q] { same(a) = a } ", rs_m("0")))
+}
+fn test_arrays_and_regions() -> i64 {
+    let v = "let v = [1.0, 2.0] as Vec[f32, 2]  "
+    rs_ok("array reads the compiler proves or guards", rs_m(concat(v, "let i = len(read_line())  print(v[0])  print(v[i])  0")))
+    + chk_s("a raw read the author wrote", rs_of(rs_m(concat(v, "print(load_f32(v, 4))  0"))), "a restricted program may not use `load_f32`, which uses raw memory: `main` -> `load_f32`")
+    + chk_s("a raw read from a macro", rs_of(concat("macro rd(p, i) = load_f32(p, i * 4) ", rs_m(concat(v, "print(rd(v, 9))  0")))), "a restricted program may not use `load_f32`, which uses raw memory: `main` -> `load_f32`")
+    + rs_ok("a region block", rs_m("let n = with Region { let xs = [1, 2]  len(xs) }  n"))
+    + chk_s("a region operation by itself", rs_of(rs_m("region_exit()  0")), "a restricted program may not use `region_exit`, which uses raw memory: `main` -> `region_exit`")
+}
+fn test_roots() -> i64 {
+    rs_shell("a test is a root", concat("fn test_a() -> i64 { system(\"x\") } ", rs_m("0")), "`test_a` -> `system`")
+    + rs_shell("tests alone", "fn test_a() -> i64 { system(\"x\") }", "`test_a` -> `system`")
+    + chk_s("nothing to start", rs_of("fn f() -> i64 { 0 }"), "a restricted program needs a `main` or a `test_*` function: there is nothing to check")
+}
+fn test_unknown_is_refused() -> i64 {
+    // the resolver would stop this name first; the walk must not depend on that
+    let un = rs_join(rst_unit_errs(rs_m("brand_new_builtin(1)"), false), 0, "")
+    chk_s("an unknown callee", un, "a restricted program may not use `brand_new_builtin`, which is not on the list of builtins a restricted program may use: `main` -> `brand_new_builtin`")
+    + chk_s("its code", dg_code(get(rst_unit_errs(rs_m("system(\"x\")"), false), 0)), "AX0035")
+    + chk_has("a rejected program still names its path", rs_join(rst_unit_errs(rs_m("undefined_name(system(\"x\"))"), true), 0, ""), "`main` -> `system`")
+}
+
+// ─── every builtin is classified ─────────────────────────────────────────────────────────────────
+// The names come from the compiler's own source, so a builtin added there without a line in
+// restrict.ax fails here. (Until then the check refuses it.)
+fn rs_src(f: Str) -> Str { read_file(concat(getenv("AX_STD_DIR"), concat("/../../compiler/selfhost/", f))) }
+fn rs_starts(l: Str, p: Str) -> Bool { len(l) >= len(p) && substr(l, 0, len(p)) == p }
+fn rs_eol(s: Str, i: i64) -> i64 { if i < len(s) && ord(char_at(s, i)) != 10 { rs_eol(s, i + 1) } else { i } }
+fn rs_word(w: Str) -> Bool {
+    var ok := len(w) > 0
+    for i in 0..len(w) {
+        let c = ord(char_at(w, i))
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { ok := false }
+    }
+    ok
+}
+// the quoted names on a line of code
+fn rs_names_in(l: Str, out: Dyn) -> i64 {
+    var from := 0 - 1
+    var i := 0
+    while i < len(l) {
+        let c = ord(char_at(l, i))
+        if from < 0 && c == 47 && i + 1 < len(l) && ord(char_at(l, i + 1)) == 47 { break }
+        if c == 34 {
+            if from < 0 { from := i + 1 }
+            else {
+                let w = substr(l, from, i - from)
+                if rs_word(w) { insert(out, w, 1) }
+                from := 0 - 1
+            }
+        }
+        i := i + 1
+    }
+    0
+}
+// collect the names in each top-level fn whose first line starts with one of `heads`; returns how many
+// of those fns were found.
+fn rs_collect(src: Str, heads: Dyn, out: Dyn) -> i64 {
+    var i := 0
+    var inside := false
+    var found := 0
+    while i < len(src) {
+        let e = rs_eol(src, i)
+        let c = ord(char_at(src, i))
+        if e > i && (c == 102 || c == 112) {
+            let l = substr(src, i, e - i)
+            inside := false
+            for h in heads { if rs_starts(l, h) { inside := true } }
+            if inside { found := found + 1 }
+        }
+        if inside { rs_names_in(substr(src, i, e - i), out) }
+        i := e + 1
+    }
+    found
+}
+fn rs_unclassified(ks: Dyn, i: i64, ok: Dyn, no: Dyn, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        rs_unclassified(ks, i + 1, ok, no, if has(ok, k) == has(no, k) { "${acc} ${k}" } else { acc })
+    } else { acc }
+}
+fn test_every_builtin_is_classified() -> i64 {
+    let names = dict()
+    for k in ub_builtins() { insert(names, k, 1) }
+    let ev = rs_collect(rs_src("eval.ax"), ["pub fn is_builtin(", "pub fn is_index_builtin(", "pub fn is_math_builtin(", "pub fn is_minmax_builtin(", "fn is_float_builtin(", "fn is_rat_builtin(", "fn is_mem_builtin(", "fn is_io(", "fn is_death_builtin("], names)
+    let em = rs_collect(rs_src("llvm.ax"), ["fn is_mem_intrinsic("], names)
+    let re = rs_collect(rs_src("verify.ax"), ["fn ub_defined("], names)
+    let wr = rs_collect(rs_src("ast.ax"), ["pub fn is_wrapping_builtin("], names)
+    let ok = rst_allowed()
+    let no = rst_refused()
+    chk_i("the compiler's lists were found", ev + em + re + wr, 12)
+    + chk("they were read", len(keys(names)) > 120)
+    + chk_s("in exactly one list in restrict.ax", rs_unclassified(keys(names), 0, ok, no, ""), "")
+    + chk_s("no classified name is stale or in both lists", rs_stale(keys(ok), 0, names, rs_stale(keys(no), 0, names, "")), "")
+    + chk_s("a name nobody classified would be caught", rs_unclassified(["system", "len", "brand_new_builtin"], 0, ok, no, ""), " brand_new_builtin")
+}
+fn rs_stale(ks: Dyn, i: i64, names: Dyn, acc: Str) -> Str {
+    if i < len(ks) { rs_stale(ks, i + 1, names, if has(names, get(ks, i)) { acc } else { "${acc} ${get(ks, i)}" }) } else { acc }
+}
+// the names native code lowers before it looks at a local are refused under any local of that name.
+fn test_raw_names_match_the_backend() -> i64 {
+    let names = dict()
+    rs_collect(rs_src("llvm.ax"), ["fn is_mem_intrinsic("], names)
+    chk_s("a raw operation missing from rst_raw_name", rs_notraw(keys(names), 0, ""), "")
+}
+fn rs_notraw(ks: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(ks) { let k = get(ks, i)  rs_notraw(ks, i + 1, if rst_raw_name(k) || has(rst_allowed(), k) { acc } else { "${acc} ${k}" }) } else { acc }
+}

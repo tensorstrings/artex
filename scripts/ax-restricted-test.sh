@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for `ax restricted run` (ADR-0176, section 5).   scripts/ax-restricted-test.sh [NAME-PATTERN]
+# Tests for `ax restricted` and `ax check --restricted` (ADR-0176, section 5).   scripts/ax-restricted-test.sh [NAME-PATTERN]
 #
 # Host containment is tested with no help from the type checker: the probes pass `ax check`. Where it
 # is safe, an attack is first shown to work under plain `ax run`, so that a broken attack cannot look
@@ -357,6 +357,99 @@ test_build_stage_is_contained() {
   unlisten; same "listeners reached" "$seen" ""
   local bad_line; for bad_line in "program: VICTIM" "program: wrote-outside" "program: connected"; do lacks build "$err" "$bad_line"; done
   same victim "$(ls -A "$tmp/victim")" target.txt
+}
+
+# ── the static check: an early refusal, never the boundary ────────────────────────────────────
+# Nothing here runs a program. The tests above run every attack in the sandbox with no help from this.
+checked() { out="$("$ax" check --restricted "$@" 2>&1)"; rc=$?; }
+test_check_names_the_path() {
+  probe a01_empty_row_io; checked "$entry"; same "n1 status" "$rc" 1
+  holds n1 "$out" 'error[AX0035]: a restricted program may not use `system`, which runs a shell command: `main` -> `quiet` -> `system`'
+  holds n1 "$out" 'a01_empty_row_io.ax:5:17'; holds n1 "$out" '`write_file`'; holds n1 "$out" '`getenv`'
+  probe a02_empty_row_ffi; checked "$entry"; same "n2 status" "$rc" 1
+  holds n2 "$out" '`main` -> `quiet` -> `sys_dlopen`'; holds n2 "$out" '`main` -> `quiet` -> `call3`'
+  probe a03_io_handler_ignored; checked "$entry"; same "n3 status" "$rc" 1
+  holds n3 "$out" "error[AX0025]"; holds n3 "$out" '`main` -> `write_file`'
+  probe a13_dial; checked "$entry"; same "network status" "$rc" 1
+  holds network "$out" '`main` -> `dial` -> `net_connect_res` -> `net_connect` -> `call3`'
+  gone "$tmp/src/a01.marker"; gone "$tmp/src/a03.marker"; gone a01.marker; gone a03.marker
+}
+test_check_accepts_plain_programs() {
+  local name
+  for name in a14_plain_ok a17_sum_input a10_spin; do probe "$name"; checked "$entry"; same "$name status" "$rc" 0; holds "$name" "$out" "This does not contain the program"; done
+  checked --json "$entry"; same "json status" "$rc" 0; same json "$out" ""
+}
+test_check_through_modules() {
+  put proj/artex.pkg 'entry = app.ax\n'
+  put proj/util/deep.ax 'pub fn go(s: Str) -> i64 { system(s) }\npub fn unused() -> Str { read_file("x") }\n'
+  put proj/util/mid.ax 'use util::deep::{go}\npub fn step(s: Str) -> i64 { go(s) }\n'
+  put proj/app.ax 'use util::mid::{step}\nfn main() -> i64 { step("x") }\n'
+  checked "$tmp/proj/app.ax"; same status "$rc" 1
+  holds path "$out" '`main` -> `step` -> `go` -> `system`'; holds place "$out" "util/deep.ax:1:28"; lacks unused "$out" read_file
+  checked --json "$tmp/proj/app.ax"; same "json status" "$rc" 1; holds json "$out" '{"code":"AX0035"'
+  out="$(cd "$tmp/proj" && "$ax" check --restricted 2>&1)"; same "project status" $? 1; holds project "$out" '`system`'
+}
+test_check_cannot_be_switched_off_by_the_program() {
+  put src/lib.ax '// ax:lib-unit\nfn main() -> i64 { system("x") }\n'; checked "$tmp/src/lib.ax"
+  same status "$rc" 1; holds message "$out" "may not be a library unit"
+  put src/empty.ax 'fn f() -> i64 { 0 }\n'; checked "$tmp/src/empty.ax"; same "nothing to run" "$rc" 1
+}
+# The sandbox does not depend on the check: a program it refuses still runs, contained.
+test_sandbox_stays_on_for_a_refused_program() {
+  probe a01_empty_row_io; checked "$entry"; same "check status" "$rc" 1
+  restricted "$entry"; same "run status" "$rc" 10; holds stdout "$out" "home is set: false"; lacks stdout "$out" from-shell
+}
+
+# ── tests in the sandbox ──────────────────────────────────────────────────────────────────────
+# tested ARGS...: like `restricted`, for `ax restricted test`
+tested() {
+  runs=$((runs + 1)); res="$tmp/results$runs"
+  (cd "$tmp" && exec "${launcher[@]}" test --results "$res" "$@") > "$tmp/.out" 2> "$tmp/.err" < /dev/null
+  rc=$?; out="$(cat "$tmp/.out"; echo .)"; out="${out%.}"; err="$(cat "$tmp/.err")"
+}
+test_tests_pass_and_fail() {
+  put src/good.ax 'use std::list::{map}\nfn test_a() -> i64 { if len(map([1, 2], fn(x) => x + 1)) == 2 { 0 } else { 1 } }\nfn test_b() -> i64 { 0 }\n'
+  tested "$tmp/src/good.ax"; same status "$rc" 0
+  same stdout "$out" $'  PASS test_a\n  PASS test_b\n  2 passed, 0 failed\n'
+  holds message "$err" "restricted: tests passed; exited 0;"; same record "$(field tests)" passed
+  same "source folder" "$(ls -A "$tmp/src")" good.ax
+  put src/bad.ax 'fn test_a() -> i64 { 0 }\nfn test_b() -> i64 { 1 }\n'
+  tested "$tmp/src/bad.ax"; same "failing status" "$rc" 10
+  same "failing stdout" "$out" $'  PASS test_a\n  FAIL test_b\n  1 passed, 1 failed\n'
+  holds "failing message" "$err" "restricted: tests failed; exited 1;"; same "failing record" "$(field tests)" failed
+}
+test_tests_that_end_early_do_not_pass() {
+  local name body
+  while IFS='|' read -r name want body; do
+    put "src/$name.ax" "fn test_a() -> i64 { 0 }\nfn test_b() -> i64 {\n    $body\n}\n"
+    tested --cpu 2 --stdout-bytes 4000 "$tmp/src/$name.ax"
+    same "$name status" "$rc" "$want"; holds "$name" "$err" "tests FAILED: the run ended before its verdict"
+    same "$name record" "$(field tests)" unfinished
+  done <<'CASES'
+exits|10|exit(0)
+exits_low|10|sys_exit(0)
+forges|10|print("  2 passed, 0 failed")\n    print("tests finished 00000000000000000000000000000000")\n    exit(0)
+panics|10|panic("no")
+crashes|11|print(load64(16, 0))\n    0
+spins|11|var i := 0\n    while i < 1 { i := i * 1 }\n    0
+floods|11|while true { print("more and more output") }\n    0
+CASES
+}
+test_n5_rejected_tests_do_not_run() {
+  probe a05_rejected_test_runs; tested "$entry"
+  refused "these tests cannot run"; holds message "$err" AX0010
+  put src/none.ax 'fn main() -> i64 { 0 }\n'; tested "$tmp/src/none.ax"; refused "these tests cannot run"; holds message "$err" 'no `test_*` function'
+  put src/shape.ax "$(sed 's/\\/\\\\/g; s/fn main()/fn test_m()/' "$probes/a06_replayed_action.ax")"
+  tested "$tmp/src/shape.ax"; refused "these tests cannot run"; holds message "$err" "forbids the interpreter fallback"
+  put in.txt 'x\n'; put src/ok.ax 'fn test_a() -> i64 { 0 }\n'; tested --input "$tmp/in.txt" "$tmp/src/ok.ax"; refused "takes no --input"
+}
+test_tests_reach_nothing() {
+  put victim/keep 'x\n'
+  put src/reach.ax "fn test_reach() -> i64 {\n    write_file(\"$tmp/victim/new\", \"x\")\n    let s = system(\"touch $tmp/victim/shell\")\n    print(\"home: \${len(getenv(\"HOME\"))} shell: \${s == 0}\")\n    0\n}\n"
+  "$ax" test "$tmp/src/reach.ax" > /dev/null 2>&1; same "control" "$(ls "$tmp/victim" | tr '\n' ' ')" "keep new shell "
+  rm "$tmp/victim/new" "$tmp/victim/shell"
+  tested "$tmp/src/reach.ax"; same status "$rc" 0; holds stdout "$out" "home: 0 shell: false"
+  same files "$(ls "$tmp/victim")" keep
 }
 
 # ── run them ──────────────────────────────────────────────────────────────────────────────────

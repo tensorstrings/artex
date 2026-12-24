@@ -65,6 +65,7 @@ runs in the directory you called it from.
 | `ax new <name>` | create a project (see [starting a project](#starting-a-project)). |
 | `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
+| `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
 | `ax run [--native-only] f.ax [args]` | check, compile to a native executable next to the source, run it with the arguments. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
 | `ax build [--native-only] f.ax` | same compile, no run. Leaves `f` and `f.ll` beside the source. Checkout builds also emit `f.rt.ll`; installed builds link the packaged runtime object. |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
@@ -74,6 +75,7 @@ runs in the directory you called it from.
 | `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas with their `///` doc comments. Parameter types are not shown. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
 | `ax restricted run [options] f.ax` | build and run an untrusted program in a host sandbox with nothing granted and hard limits, or refuse. See [below](#running-untrusted-programs). |
+| `ax restricted test [options] f.ax` | the same for the file's `test_*` functions, native only. Exit status 0 only if every test ran and passed. |
 | `ax fmt [--check\|--verify] path...` | zero-configuration formatter, in place. `--check` exits 1 if any file would change; a directory argument walks its `.ax` files. |
 | `ax explain AXnnnn` | a paragraph on an error code; with no argument, list the codes. A bare number such as `10` means `AX0010`. |
 | `ax repl` | an interactive session reading expressions from standard input (`:quit` or Ctrl-D exits). |
@@ -111,6 +113,25 @@ took is still visible.
 
 Exit status: 0 the program exited 0, or its output was withheld; 2 refused; 3 it did not build;
 10 it exited with another status; 11 a limit or signal stopped it; 70 the launcher failed.
+
+`ax restricted test f.ax` runs the file's `test_*` functions in the same sandbox, with the same options
+except `--input`. The file must pass `ax check` and compile natively, or it is refused (2). Exit status 0
+means that every test returned 0. A failed test, or a run that ended before its verdict (`exit(0)`, a
+panic), is 10; a limit or a signal is 11. The tests are the program's own, so a pass says only what they
+check.
+
+`ax check --restricted f.ax` says early what the sandbox would otherwise stop quietly. It follows every
+call that `main` or a test can make, through library code, closures, handlers and methods, and refuses any
+builtin that is not on its list, such as files, the environment, a shell, foreign calls and raw memory:
+
+```
+error[AX0035]: a restricted program may not use `system`, which runs a shell command: `main` -> `quiet` -> `system`
+```
+
+**It is not the boundary.** `ax restricted` does not consult it, and its sandbox is on whether or not the
+check passes. Do not run a program with plain `ax run` because it passed. The check itself reads the source
+outside any sandbox, as `ax check` does. Parts of the standard library use raw memory (`std::sb` and
+`std::wire` among them) and are refused by it, though they work under `ax restricted run`.
 
 It needs `sandbox-exec` (macOS), or `bwrap`, `dash` and a systemd user session with cgroup v2 (Linux). If any of these is missing the run is refused. Programs that need the interpreter are
 refused too. ADR-0176 lists what is not contained.

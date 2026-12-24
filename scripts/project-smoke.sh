@@ -94,6 +94,16 @@ refused 1 'needs an output path' verify --cert main.ax
 refused 1 'needs an output path' verify --receipt
 cmp main.ax main.saved
 rm main.saved
+# an option a command does not have is refused, never ignored (artex-p6p)
+printf 'fn main() -> i64 { 0 }\n' > "$PWD/opt.ax"
+for bad in 'check --restrict' 'build --jsno' 'run --native' 'test --strict' 'verify --restricted'; do
+  if out="$("$ax" $bad opt.ax 2>&1)"; then die "$bad was accepted"; fi
+  grep -F 'is not an option of' <<<"$out" >/dev/null || die "$bad: $out"
+done
+if out="$("$ax" check opt.ax opt.ax 2>&1)"; then die 'a second file was ignored'; fi
+[[ "$("$ax" check opt.ax)" == ok ]] || die 'plain check'
+"$ax" run opt.ax --restrict || die "a program's own argument was refused"
+rm -f opt.ax opt opt.ll opt.rt.ll
 "$ax" verify --no-z3 --receipt out.json >/dev/null
 grep -Fq artex-receipt-1 out.json
 
