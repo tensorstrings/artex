@@ -50,8 +50,8 @@ if ! type -P timeout >/dev/null; then
   [[ -n "$gt" ]] || { echo "ax-tier-fuzz: timeout or gtimeout required (on macOS: brew install coreutils)" >&2; exit 2; }
   timeout() { "$gt" "$@"; }
 fi
-limits() {   # a memory cap where the system has one, and the deep stack `ax` uses
-  [[ "$(uname)" == Darwin ]] || ulimit -v 6000000 2>/dev/null
+limits() {   # [KB]: an address-space cap where the system has one, and the deep stack `ax` uses
+  [[ "$(uname)" == Darwin ]] || ulimit -v "${1:-6000000}" 2>/dev/null
   ulimit -Ss "$(ulimit -Hs)" 2>/dev/null
 }
 
@@ -236,7 +236,8 @@ for f in vm_loop vm_main_idx vm_pushn vm_pushframe; do
 done
 sed -E 's/^fn (vm_loop|vm_main_idx|vm_pushn|vm_pushframe)\(/pub fn \1(/' "$root/compiler/selfhost/vm.ax" > "$work/vm/vm.ax"
 for f in "$work/vm/tierdiff_vm" "$gen"; do
-  if ! ( limits; "$ax" build --native-only "$f.ax" ) > "$f.log" 2>&1; then echo "ax-tier-fuzz: $(basename "$f").ax did not build"; tail -5 "$f.log"; exit 2; fi
+  # these two compile most of the compiler: about 3 GB resident uncollected, more address space (artex-9dz)
+  if ! ( limits 14000000; "$ax" build --native-only "$f.ax" ) > "$f.log" 2>&1; then echo "ax-tier-fuzz: $(basename "$f").ax did not build"; tail -5 "$f.log"; exit 2; fi
 done
 
 # constructs with a known disagreement are left out of generated programs: `off <name> <bead> <why>`
