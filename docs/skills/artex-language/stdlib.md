@@ -76,4 +76,7 @@ newline adds no empty element), `split_whitespace(s)`, `chars(s)`,
   `hd_insert`, `hd_get_or`, `hs_add`, `hs_has`, ...), in insertion order.
 - `std::set` (string sets over dicts), `std::rand`, `std::time`, `std::json`.
 - `std::region`: `region(f)`, `region_result(v)`; and the `with Region { .. }` form.
+- `std::prop`: seeded property tests with shrinking and replay tokens:
+  `prop_check(name, gen, pred, seed)` inside a `test_*` function; generators `gen_int`, `gen_list`,
+  `gen_str`, `gen_pair`, `gen_choice`, `gen_map`, ...
 - `std::mc`: model checking (see the `artex-machines` skill).

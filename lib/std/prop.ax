@@ -1,0 +1,1016 @@
+// std/prop — seeded property testing with shrinking and replay (bead artex-58f.2).
+//
+// A GENERATOR IS A FUNCTION `(src) -> value`. It takes every decision by drawing a bounded
+// integer from the source `src` (`prop_draw`), and the source records each draw. The list of
+// draws, the CHOICE SEQUENCE, is the only thing that is shrunk, stored and replayed: a value is
+// always rebuilt by running its generator over a sequence. So a generator built with `gen_map`,
+// `gen_bind` or plain Artex code shrinks without any code of its own.
+//
+// SIMPLER MEANS SHORTLEX SMALLER: a shorter sequence first, then the one with the smaller first
+// difference. The generators here are written so that choice 0 is the simplest answer (the
+// integer nearest zero, `false`, "stop the list here", the first alternative). A hand-written
+// generator should do the same, and must terminate when every draw answers 0, because a
+// shrunken sequence that runs out answers 0.
+//
+// SHRINKING is deterministic: fixed passes in a fixed order, no randomness and no clock, until a
+// whole round changes nothing or `max_shrinks` executions are spent (`complete` says which). A
+// candidate is kept only when it fails with the SAME failure identity, so the search cannot
+// slide from one bug to another. The result is a local minimum, not a proven global one.
+//
+// FAILURE IDENTITY. A property is a judge `(value) -> Str`: "" when it holds, otherwise a short
+// stable name of what went wrong. `prop_holds(pred)` makes one from a Bool predicate, with the
+// identity "false". A judge or generator that stops the program (a panic, an index out of range,
+// an overflow) cannot be caught; `announce: true` prints each case's token before it runs, so
+// the last line printed replays the death.
+//
+// TOKENS are one line, safe in a single-quoted shell word:
+//   prop1/<name>/<identity>/<tier>/<seed>/<choices>/<checksum>
+// Names are percent-encoded; choices are decimal, joined by `.` (`-` when there are none). The
+// checksum catches a truncated or mistyped token. Replay is strict: the generator must ask for
+// exactly the recorded choices, each within its bound; otherwise it is a named `PropError`.
+//
+// TIERS: integers, strings, dicts and closures only, so native and interpreter draw the same
+// values and shrink to the same sequence. The recorded tier is information; a token replays on
+// either tier.
+//
+// Names carry a `prop_` or `gen_` prefix: words like `check` and `run` are common in user code.
+
+use std::option::{Ok, Err, Result}
+use std::rand::{new, range}
+use std::str::{split}
+
+// ─── types ───────────────────────────────────────────────────────────────────────────────────
+
+/// How to run a property. `cases` random cases from `seed`; at most `max_shrinks` executions to
+/// minimize a failure; `tier` is recorded in the token (any label, "" for not recorded);
+/// `announce` prints a token before every execution, for properties that can stop the program.
+pub struct PropOpts {
+    seed: i64,
+    cases: i64,
+    max_shrinks: i64,
+    tier: Str,
+    announce: Bool,
+}
+
+/// What a run found. `verdict` is "PASSED" or "FAILED". When FAILED: `id` is the failure
+/// identity, `value` the counterexample, `choices` the sequence that builds it, `token` its
+/// replay token, `cases` the number of the failing case (from 1), `shrinks` the executions spent
+/// minimizing, and `complete` is false when `max_shrinks` stopped the search early.
+pub struct PropResult {
+    name: Str,
+    verdict: Str,
+    id: Str,
+    value: Dyn,
+    choices: Dyn,
+    token: Str,
+    cases: i64,
+    shrinks: i64,
+    complete: Bool,
+}
+
+/// A decoded replay token.
+pub struct PropToken {
+    name: Str,
+    id: Str,
+    tier: Str,
+    seed: i64,
+    choices: Dyn,
+}
+
+/// Why a token was refused. `prop_error` renders one as text.
+///   PropMalformed      not a token: wrong shape, bad number, checksum mismatch
+///   PropVersion        a token of another format version
+///   PropWrongName      a token of another property
+///   PropChoices        the generator does not ask for the recorded choices (it has changed)
+///   PropWrongFailure   the property still fails, but with another failure identity
+pub enum PropError {
+    PropMalformed(Str),
+    PropVersion(Str),
+    PropWrongName(Str),
+    PropChoices(Str),
+    PropWrongFailure(Str),
+}
+
+/// the default options: 100 cases, up to 5000 shrinking executions, tier not recorded.
+pub pure fn prop_opts(seed: i64) -> PropOpts {
+    PropOpts(seed: seed, cases: 100, max_shrinks: 5000, tier: "", announce: false)
+}
+
+/// a `PropError` as one line of text, starting with its name.
+pub pure fn prop_error(e: Dyn) -> Str {
+    match e {
+        PropMalformed(m) => "PropMalformed: ${m}",
+        PropVersion(m) => "PropVersion: ${m}",
+        PropWrongName(m) => "PropWrongName: ${m}",
+        PropChoices(m) => "PropChoices: ${m}",
+        PropWrongFailure(m) => "PropWrongFailure: ${m}",
+    }
+}
+
+// ─── the choice source ───────────────────────────────────────────────────────────────────────
+// src = { mode, rng, in, pos, out, spans, bad }
+//   mode   0 draw from rng; 1 replay `in`, tolerantly (clamp, then answer 0); 2 replay strictly
+//   out    the choices actually made; spans  [start, end, label] of labelled parts of `out`
+//   bad    strict mode: the first disagreement, "" when none
+
+pure fn src_new(mode: i64, rng: Dyn, cs: Dyn) -> Dyn {
+    let s = dict()
+    insert(s, "mode", mode)
+    insert(s, "rng", rng)
+    insert(s, "in", cs)
+    insert(s, "pos", 0)
+    insert(s, "out", list())
+    insert(s, "spans", list())
+    insert(s, "bad", "")
+    s
+}
+
+fn src_bad(s: Dyn, m: Str) -> i64 {
+    if get(s, "bad") == "" { insert(s, "bad", m) }
+    0
+}
+
+fn src_record(s: Dyn, v: i64) -> i64 {
+    push(get(s, "out"), v)
+    v
+}
+
+// the next replayed choice, within [0, max].
+fn src_replay(s: Dyn, max: i64) -> i64 {
+    let cs = get(s, "in")
+    let p: i64 = get(s, "pos")
+    insert(s, "pos", p + 1)
+    if p >= len(cs) {
+        src_bad(s, "the generator asks for more than the ${len(cs)} recorded choices")
+        src_record(s, 0)
+    } else {
+        let c: i64 = get(cs, p)
+        if c > max { src_bad(s, "choice ${p} is ${c}, but the generator allows at most ${max}") }
+        src_record(s, if c > max { max } else { c })
+    }
+}
+
+// a choice with one possible answer. It is still recorded, so that a list element costs the same
+// number of choices whether or not the list could have stopped before it.
+fn src_forced(s: Dyn, v: i64) -> i64 {
+    if get(s, "mode") == 0 { src_record(s, v) } else {
+        let p: i64 = get(s, "pos")
+        let cs = get(s, "in")
+        insert(s, "pos", p + 1)
+        if p >= len(cs) { src_bad(s, "the generator asks for more than the ${len(cs)} recorded choices") }
+        else if get(cs, p) != v { src_bad(s, "choice ${p} is ${get(cs, p)}, but the generator allows only ${v}") }
+        src_record(s, v)
+    }
+}
+
+pure fn pow2(k: i64) -> i64 {
+    var v := 1
+    for i in 0..k { v := v * 2 }
+    v
+}
+
+pure fn bit_len(m: i64) -> i64 {
+    var k := 0
+    var v := m
+    while v > 0 {
+        v := v / 2
+        k := k + 1
+    }
+    k
+}
+
+// k uniform random bits, k <= 62.
+fn rng_bits(g: Dyn, k: i64) -> i64 {
+    var v := if k % 16 == 0 { 0 } else { range(g, 0, pow2(k % 16)) }
+    for i in 0..(k / 16) { v := v * 65536 + range(g, 0, 65536) }
+    v
+}
+
+// uniform in [0, max] for any max up to 2^62-1 (rand::range spans at most 2^31).
+fn rng_upto(g: Dyn, max: i64) -> i64 {
+    if max < 1_000_000_000 { range(g, 0, max + 1) } else {
+        let k = bit_len(max)
+        var v := rng_bits(g, k)
+        while v > max { v := rng_bits(g, k) }
+        v
+    }
+}
+
+fn need_max(max: i64) -> i64 {
+    if max < 0 { panic("std/prop: a draw needs a bound >= 0") }
+    max
+}
+
+/// draw a choice in [0, max], both ends included, uniformly when random. The primitive every
+/// generator is made of. Answer 0 should lead to the simplest value.
+pub fn prop_draw(s: Dyn, max: i64) -> i64 {
+    need_max(max)
+    if get(s, "mode") == 0 { src_record(s, rng_upto(get(s, "rng"), max)) } else { src_replay(s, max) }
+}
+
+/// draw 1 with probability `num / den`, else 0. Only the answer is recorded.
+pub fn prop_flip(s: Dyn, num: i64, den: i64) -> i64 {
+    if get(s, "mode") == 0 { src_record(s, if range(get(s, "rng"), 0, den) < num { 1 } else { 0 }) }
+    else { src_replay(s, 1) }
+}
+
+// a magnitude in [0, max], biased to the ends of a wide range: a quarter of the draws are small,
+// an eighth are near `max`, a quarter have a random bit length, the rest are uniform.
+fn draw_mag(s: Dyn, max: i64) -> i64 {
+    if get(s, "mode") != 0 || max < 32 { prop_draw(s, max) } else {
+        let g = get(s, "rng")
+        let r = range(g, 0, 8)
+        if r < 2 { src_record(s, range(g, 0, 9)) }
+        else if r == 2 { src_record(s, max - range(g, 0, 3)) }
+        else if r < 5 { src_record(s, rng_bits(g, range(g, 1, bit_len(max)))) }
+        else { src_record(s, rng_upto(g, max)) }
+    }
+}
+
+/// run `g` and mark the choices it makes as one part named `label`. The shrinker tries to delete
+/// or zero a part as a whole, to swap neighbours of the same label, and to replace a part by one
+/// of the same label inside it (a subtree by its own subtree).
+pub fn prop_span(s: Dyn, label: Str, g: (Dyn) -> Dyn) -> Dyn {
+    let a = len(get(s, "out"))
+    let v = g(s)
+    push(get(s, "spans"), [a, len(get(s, "out")), label])
+    v
+}
+
+// ─── generators ──────────────────────────────────────────────────────────────────────────────
+
+/// always `v`; makes no choice.
+pub pure fn gen_const(v: Dyn) -> (Dyn) -> Dyn {
+    fn(s) => v
+}
+
+/// an integer in [lo, hi], both ends included; any `i64` bounds. Shrinks toward 0, or toward the
+/// end nearest 0 when the range excludes it. Wide ranges favour small values and the ends.
+pub fn gen_int(lo: i64, hi: i64) -> (Dyn) -> Dyn {
+    if lo > hi { panic("std/prop: gen_int(lo, hi) needs lo <= hi") }
+    if lo >= 0 { fn(s) => lo + draw_mag(s, hi - lo) }
+    else if hi < 0 { fn(s) => hi - draw_mag(s, hi - lo) }
+    else {
+        fn(s) => if prop_flip(s, 1, 2) == 0 { draw_mag(s, hi) } else { -1 - draw_mag(s, -(lo + 1)) }
+    }
+}
+
+/// `true` or `false`; shrinks toward `false`.
+pub fn gen_bool() -> (Dyn) -> Dyn {
+    fn(s) => prop_draw(s, 1) == 1
+}
+
+/// `f` applied to a generated value.
+pub pure fn gen_map(g: (Dyn) -> Dyn, f: (Dyn) -> Dyn) -> (Dyn) -> Dyn {
+    fn(s) => f(g(s))
+}
+
+/// generate a value, then use it to pick the generator of the result.
+pub fn gen_bind(g: (Dyn) -> Dyn, f: (Dyn) -> Dyn) -> (Dyn) -> Dyn {
+    fn(s) => f(g(s))(s)
+}
+
+/// the tuple `(a, b)` of two generated values.
+pub pure fn gen_pair(a: (Dyn) -> Dyn, b: (Dyn) -> Dyn) -> (Dyn) -> Dyn {
+    fn(s) => {
+        let x = a(s)
+        let y = b(s)
+        (x, y)
+    }
+}
+
+/// one value from each generator of the list `gs`, as a list in the same order.
+pub fn gen_seq(gs: Dyn) -> (Dyn) -> Dyn {
+    fn(s) => {
+        let out = list()
+        for g in gs { push(out, g(s)) }
+        out
+    }
+}
+
+/// one of the values `xs`, equally likely; shrinks toward the first.
+pub fn gen_elem(xs: Dyn) -> (Dyn) -> Dyn {
+    if len(xs) == 0 { panic("std/prop: gen_elem needs at least one value") }
+    fn(s) => get(xs, prop_draw(s, len(xs) - 1))
+}
+
+/// a value of one of the generators `gs`, equally likely; shrinks toward the first.
+pub fn gen_choice(gs: Dyn) -> (Dyn) -> Dyn {
+    if len(gs) == 0 { panic("std/prop: gen_choice needs at least one generator") }
+    fn(s) => {
+        let g = get(gs, prop_draw(s, len(gs) - 1))
+        g(s)
+    }
+}
+
+/// like `gen_choice` over `[weight, generator]` pairs with positive integer weights. The recorded
+/// choice is the index, so weights can change without invalidating a token.
+pub fn gen_weighted(wgs: Dyn) -> (Dyn) -> Dyn {
+    var total := 0
+    for w in wgs {
+        let k: i64 = get(w, 0)
+        if k < 1 { panic("std/prop: gen_weighted needs positive weights") }
+        total := total + k
+    }
+    if total == 0 { panic("std/prop: gen_weighted needs at least one generator") }
+    let sum = total
+    fn(s) => {
+        let g = get(get(wgs, draw_weighted(s, wgs, sum)), 1)
+        g(s)
+    }
+}
+
+fn draw_weighted(s: Dyn, wgs: Dyn, sum: i64) -> i64 {
+    if get(s, "mode") != 0 { src_replay(s, len(wgs) - 1) } else {
+        var r := range(get(s, "rng"), 0, sum)
+        var pick := -1
+        for i in 0..len(wgs) {
+            let k: i64 = get(get(wgs, i), 0)
+            if pick < 0 && r < k { pick := i }
+            r := r - k
+        }
+        src_record(s, pick)
+    }
+}
+
+/// a list of `min` to `max` values of `g`. Shrinks by dropping, simplifying and reordering
+/// elements.
+pub fn gen_list(min: i64, max: i64, g: (Dyn) -> Dyn) -> (Dyn) -> Dyn {
+    if min < 0 || min > max { panic("std/prop: gen_list(min, max, g) needs 0 <= min <= max") }
+    let mean = clamp((max - min + 1) / 2, 1, 8)
+    fn(s) => {
+        let out = list()
+        var more := true
+        while more {
+            let a = len(get(s, "out"))
+            let n = len(out)
+            let go = if n < min { src_forced(s, 1) }
+            else if n >= max { src_forced(s, 0) }
+            else { prop_flip(s, mean, mean + 1) }
+            if go == 1 {
+                push(out, g(s))
+                push(get(s, "spans"), [a, len(get(s, "out")), "elem"])
+            } else { more := false }
+        }
+        out
+    }
+}
+
+/// a string of `min` to `max` characters, each a byte of `alphabet`; shrinks toward shorter
+/// strings and toward the first characters of `alphabet`.
+pub fn gen_str(alphabet: Str, min: i64, max: i64) -> (Dyn) -> Dyn {
+    if len(alphabet) == 0 { panic("std/prop: gen_str needs a nonempty alphabet") }
+    let g = gen_list(min, max, fn(s) => char_at(alphabet, prop_draw(s, len(alphabet) - 1)))
+    fn(s) => {
+        var out := ""
+        for c in g(s) { out := concat(out, c) }
+        out
+    }
+}
+
+/// an alphabet: the printable ASCII characters, lowercase letters first.
+pub pure fn prop_ascii() -> Str {
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~"
+}
+
+/// recursive values such as expression trees. `leaf` generates the base case and
+/// `step(self)` the generator of a larger value whose parts come from `self`, nested at most
+/// `depth` deep. `label` names the type; the shrinker replaces a value by a part of itself.
+pub fn gen_rec(label: Str, depth: i64, leaf: (Dyn) -> Dyn, step: (Dyn) -> Dyn) -> (Dyn) -> Dyn {
+    // the leaf level draws a choice too (always 0), so a value keeps its choices at any depth.
+    var g := gen_rec_level(label, leaf, 0, leaf)
+    for i in 0..depth {
+        let inner = g
+        g := gen_rec_level(label, leaf, 1, step(inner))
+    }
+    g
+}
+
+fn gen_rec_level(label: Str, leaf: (Dyn) -> Dyn, max: i64, big: (Dyn) -> Dyn) -> (Dyn) -> Dyn {
+    fn(s) => prop_span(s, label, fn(t) => {
+        let c = if max == 0 { src_forced(t, 0) } else { prop_flip(t, 2, 3) }
+        if c == 0 { leaf(t) } else { big(t) }
+    })
+}
+
+/// a run of a state machine in the shape `std::mc` takes (`inits` a list of states,
+/// `next(s) -> [state]`): the list of states visited, starting at an initial state, with at most
+/// `max_steps` steps. A property over it judges a whole trace.
+pub fn gen_path(inits: Dyn, next: (Dyn) -> Dyn, max_steps: i64) -> (Dyn) -> Dyn {
+    if len(inits) == 0 { panic("std/prop: gen_path needs at least one initial state") }
+    fn(s) => {
+        let first = get(inits, prop_draw(s, len(inits) - 1))
+        let out = [first]
+        var more := true
+        while more {
+            let succs = next(get(out, len(out) - 1))
+            let a = len(get(s, "out"))
+            if len(out) > max_steps || len(succs) == 0 { more := false }
+            else if prop_flip(s, 7, 8) == 0 { more := false }
+            else {
+                push(out, get(succs, prop_draw(s, len(succs) - 1)))
+                push(get(s, "spans"), [a, len(get(s, "out")), "step"])
+            }
+        }
+        out
+    }
+}
+
+// ─── choices for a known value ───────────────────────────────────────────────────────────────
+
+/// the choices that make `gen_int(lo, hi)` produce `v`, as `Ok(list)`, or `PropChoices` when `v`
+/// is outside the range.
+pub pure fn prop_int_choices(lo: i64, hi: i64, v: i64) -> Result {
+    if v < lo || v > hi { Err(PropChoices("${v} is outside [${lo}, ${hi}]")) }
+    else if lo >= 0 { Ok([v - lo]) }
+    else if hi < 0 { Ok([hi - v]) }
+    else if v >= 0 { Ok([0, v]) }
+    else { Ok([1, -1 - v]) }
+}
+
+pure fn state_index(xs: Dyn, x: Dyn) -> i64 {
+    var at := -1
+    for i in 0..len(xs) {
+        if at < 0 && get(xs, i) == x { at := i }
+    }
+    at
+}
+
+/// the choices that make `gen_path(inits, next, max_steps)` produce `trace`, for example the
+/// `trace` of a VIOLATED `std::mc` result: `Ok(list)`, or `PropChoices` naming the first state
+/// that is not reached from the one before it.
+pub pure fn prop_path_choices(inits: Dyn, next: (Dyn) -> Dyn, max_steps: i64, trace: Dyn) -> Result {
+    let out = list()
+    var bad := ""
+    if len(trace) == 0 { bad := "the trace is empty" }
+    else if len(trace) - 1 > max_steps { bad := "the trace has ${len(trace) - 1} steps, more than ${max_steps}" }
+    for i in 0..len(trace) {
+        if bad == "" {
+            let k = state_index(if i == 0 { inits } else { next(get(trace, i - 1)) }, get(trace, i))
+            if k < 0 {
+                bad := if i == 0 { "state 0 of the trace is not an initial state" }
+                else { "state ${i} of the trace is not a successor of state ${i - 1}" }
+            } else {
+                if i > 0 { push(out, 1) }
+                push(out, k)
+            }
+        }
+    }
+    if bad != "" { Err(PropChoices(bad)) } else {
+        if len(trace) - 1 < max_steps && len(next(get(trace, len(trace) - 1))) > 0 { push(out, 0) }
+        Ok(out)
+    }
+}
+
+// ─── running ─────────────────────────────────────────────────────────────────────────────────
+
+/// a judge from a Bool predicate; its failure identity is "false".
+pub pure fn prop_holds(pred: (Dyn) -> Bool) -> (Dyn) -> Str {
+    fn(v) => if pred(v) { "" } else { "false" }
+}
+
+/// the value `g` builds from `choices`, or `PropChoices` when they do not fit it exactly.
+pub pure fn prop_build(g: (Dyn) -> Dyn, choices: Dyn) -> Result {
+    let s = src_new(2, 0, choices)
+    let v = g(s)
+    let used: i64 = get(s, "pos")
+    if get(s, "bad") != "" { Err(PropChoices(get(s, "bad"))) }
+    else if used < len(choices) { Err(PropChoices("the generator used ${used} of the ${len(choices)} recorded choices")) }
+    else { Ok(v) }
+}
+
+/// the choice sequences of `n` random cases of `g` from `seed`: the inputs `prop_find` would try
+/// with that seed. Build each value with `prop_build`.
+pub pure fn prop_samples(g: (Dyn) -> Dyn, seed: i64, n: i64) -> Dyn {
+    let rng = new(seed)
+    let out = list()
+    for i in 0..n {
+        let s = src_new(0, rng, list())
+        g(s)
+        push(out, get(s, "out"))
+    }
+    out
+}
+
+fn announce(name: Str, o: PropOpts, choices: Dyn) -> i64 {
+    if o.announce {
+        print("prop `${name}` running: ${prop_encode(PropToken(name: name, id: "died", tier: o.tier, seed: o.seed, choices: choices))}")
+    }
+    0
+}
+
+/// run the property and minimize the first failure. Prints nothing (unless `announce`).
+pub fn prop_find(name: Str, g: (Dyn) -> Dyn, judge: (Dyn) -> Str, o: PropOpts) -> PropResult {
+    let rng = new(o.seed)
+    var n := 0
+    var id := ""
+    var hit: Dyn := list()
+    var spans: Dyn := list()
+    while id == "" && n < o.cases {
+        let s = src_new(0, rng, list())
+        let v = g(s)
+        announce(name, o, get(s, "out"))
+        id := judge(v)
+        hit := get(s, "out")
+        spans := get(s, "spans")
+        n := n + 1
+    }
+    if id == "" { passed(name, n) } else { minimize(name, g, judge, o, id, hit, spans, n) }
+}
+
+/// start from known `choices` instead of random ones (a solver witness, a model trace, a corpus
+/// entry): `Ok` with a PASSED or a minimized FAILED result, or `PropChoices` when they do not fit
+/// the generator.
+pub fn prop_adopt(name: Str, g: (Dyn) -> Dyn, judge: (Dyn) -> Str, choices: Dyn, o: PropOpts) -> Result {
+    match prop_build(g, choices) {
+        Err(e) => Err(e),
+        Ok(v) => {
+            announce(name, o, choices)
+            let id = judge(v)
+            let s = src_new(1, 0, choices)
+            g(s)
+            Ok(if id == "" { passed(name, 1) } else { minimize(name, g, judge, o, id, choices, get(s, "spans"), 1) })
+        },
+    }
+}
+
+pure fn passed(name: Str, n: i64) -> PropResult {
+    PropResult(name: name, verdict: "PASSED", id: "", value: "", choices: [], token: "", cases: n, shrinks: 0, complete: true)
+}
+
+fn minimize(name: Str, g: (Dyn) -> Dyn, judge: (Dyn) -> Str, o: PropOpts, id: Str, choices: Dyn, spans: Dyn, n: i64) -> PropResult {
+    let st = dict()
+    insert(st, "best", choices)
+    insert(st, "spans", spans)
+    insert(st, "runs", 0)
+    insert(st, "max", o.max_shrinks)
+    insert(st, "stop", 0)
+    insert(st, "exec", fn(c) => {
+        let s = src_new(1, 0, c)
+        let v = g(s)
+        announce(name, o, get(s, "out"))
+        if judge(v) == id { s } else { 0 }
+    })
+    shrink(st)
+    let best = get(st, "best")
+    let tok = PropToken(name: name, id: id, tier: o.tier, seed: o.seed, choices: best)
+    // the value is rebuilt: the judge may have mutated the one it was given.
+    let v = g(src_new(1, 0, best))
+    PropResult(name: name, verdict: "FAILED", id: id, value: v, choices: best, token: prop_encode(tok), cases: n, shrinks: get(st, "runs"), complete: get(st, "stop") == 0)
+}
+
+// ─── shrinking ───────────────────────────────────────────────────────────────────────────────
+// st = { best, spans, runs, max, stop, exec }; exec(choices) answers the finished source when the
+// candidate fails with the wanted identity, else 0.
+
+pure fn shortlex(a: Dyn, b: Dyn) -> Bool {
+    if len(a) != len(b) { len(a) < len(b) } else {
+        var r := 0
+        for i in 0..len(a) {
+            if r == 0 {
+                let x: i64 = get(a, i)
+                let y: i64 = get(b, i)
+                r := if x < y { -1 } else if x > y { 1 } else { 0 }
+            }
+        }
+        r < 0
+    }
+}
+
+// a[0, i) + mid + a[j, len)
+pure fn splice(a: Dyn, i: i64, j: i64, mid: Dyn) -> Dyn {
+    let out = list()
+    for k in 0..i { push(out, get(a, k)) }
+    for x in mid { push(out, x) }
+    for k in j..len(a) { push(out, get(a, k)) }
+    out
+}
+
+pure fn part(a: Dyn, i: i64, j: i64) -> Dyn {
+    let out = list()
+    for k in i..j { push(out, get(a, k)) }
+    out
+}
+
+pure fn zeros(n: i64) -> Dyn {
+    let out = list()
+    for k in 0..n { push(out, 0) }
+    out
+}
+
+pure fn with_at(a: Dyn, i: i64, v: i64) -> Dyn { splice(a, i, i + 1, [v]) }
+
+pure fn best_of(st: Dyn) -> Dyn { get(st, "best") }
+
+// run one candidate; keep it when it still fails and is simpler than the best so far.
+fn attempt(st: Dyn, c: Dyn) -> Bool {
+    let runs: i64 = get(st, "runs")
+    if !shortlex(c, best_of(st)) { false }
+    else if runs >= get(st, "max") {
+        insert(st, "stop", 1)
+        false
+    } else {
+        insert(st, "runs", runs + 1)
+        let exec = get(st, "exec")
+        let s = exec(c)
+        if s == 0 { false } else if !shortlex(get(s, "out"), best_of(st)) { false } else {
+            insert(st, "best", get(s, "out"))
+            insert(st, "spans", get(s, "spans"))
+            true
+        }
+    }
+}
+
+fn shrink(st: Dyn) -> i64 {
+    var before: Dyn := 0
+    while get(st, "stop") == 0 && before != best_of(st) {
+        before := best_of(st)
+        shrink_spans(st)
+        shrink_chunks(st)
+        shrink_counts(st)
+        shrink_values(st)
+        shrink_equal(st)
+        shrink_sums(st)
+    }
+    0
+}
+
+// labelled parts, last first: delete, zero, replace by a nested part, swap with the next.
+fn shrink_spans(st: Dyn) -> i64 {
+    var i := len(get(st, "spans")) - 1
+    while i >= 0 {
+        let sp = get(get(st, "spans"), i)
+        let a: i64 = get(sp, 0)
+        let b: i64 = get(sp, 1)
+        let c = best_of(st)
+        let hit = attempt(st, splice(c, a, b, []))
+        || attempt(st, splice(c, a, b, zeros(b - a)))
+        || hoist(st, sp)
+        || swap_next(st, sp)
+        // after a success look at the same position again: the part there is new.
+        i := min(if hit { i } else { i - 1 }, len(get(st, "spans")) - 1)
+    }
+    0
+}
+
+fn hoist(st: Dyn, sp: Dyn) -> Bool {
+    let c = best_of(st)
+    let a: i64 = get(sp, 0)
+    let b: i64 = get(sp, 1)
+    var hit := false
+    for q in get(st, "spans") {
+        let x: i64 = get(q, 0)
+        let y: i64 = get(q, 1)
+        if !hit && x >= a && y <= b && y - x < b - a && get(q, 2) == get(sp, 2) {
+            hit := attempt(st, splice(c, a, b, part(c, x, y)))
+        }
+    }
+    hit
+}
+
+fn swap_next(st: Dyn, sp: Dyn) -> Bool {
+    let c = best_of(st)
+    let a: i64 = get(sp, 0)
+    let b: i64 = get(sp, 1)
+    var hit := false
+    for q in get(st, "spans") {
+        let y: i64 = get(q, 1)
+        if !hit && b > a && get(q, 0) == b && y > b && get(q, 2) == get(sp, 2) {
+            hit := attempt(st, splice(splice(c, b, y, part(c, a, b)), a, b, part(c, b, y)))
+        }
+    }
+    hit
+}
+
+// runs of 8, 4, 2 and 1 choices, last first: delete.
+fn shrink_chunks(st: Dyn) -> i64 {
+    var k := 8
+    while k > 0 {
+        var i := len(best_of(st)) - k
+        while i >= 0 {
+            let hit = attempt(st, splice(best_of(st), i, i + k, []))
+            i := min(if hit { i } else { i - 1 }, len(best_of(st)) - k)
+        }
+        k := k / 2
+    }
+    0
+}
+
+// the smallest x in [0, v) for which `mk(x)` still fails, by trying 0 and then bisecting. With a
+// failure that is not monotone in x this finds a local minimum.
+fn bisect(st: Dyn, v: i64, mk: (i64) -> Dyn) -> i64 {
+    if v > 0 {
+        if !attempt(st, mk(0)) {
+            var lo := 0
+            var hi := v
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2
+                if attempt(st, mk(mid)) { hi := mid } else { lo := mid }
+            }
+        }
+    }
+    0
+}
+
+// each choice on its own.
+fn shrink_values(st: Dyn) -> i64 {
+    var i := 0
+    while i < len(best_of(st)) {
+        let at = i
+        bisect(st, get(best_of(st), at), fn(x) => if at < len(best_of(st)) { with_at(best_of(st), at, x) } else { best_of(st) })
+        i := i + 1
+    }
+    0
+}
+
+pure fn replace_all(a: Dyn, v: i64, x: i64) -> Dyn {
+    let out = list()
+    for y in a { push(out, if y == v { x } else { y }) }
+    out
+}
+
+pure fn count_of(a: Dyn, v: i64) -> i64 {
+    var n := 0
+    for y in a { if y == v { n := n + 1 } }
+    n
+}
+
+// equal choices together, for failures that need equal values: all of them, then each pair (a
+// value may happen to equal unrelated choices, such as the 1 before a list element).
+fn shrink_equal(st: Dyn) -> i64 {
+    var i := 0
+    while i < len(best_of(st)) {
+        let base = best_of(st)
+        let v: i64 = get(base, i)
+        if v > 0 && count_of(base, v) > 1 {
+            bisect(st, v, fn(x) => replace_all(base, v, x))
+            shrink_pairs(st, i)
+        }
+        i := i + 1
+    }
+    0
+}
+
+// choice `i` together with each of its next 8 equals.
+fn shrink_pairs(st: Dyn, i: i64) -> i64 {
+    var j := i + 1
+    var tries := 0
+    while j < len(best_of(st)) && tries < 8 {
+        let base = best_of(st)
+        let to = j
+        let v: i64 = get(base, i)
+        if v > 0 && get(base, to) == v {
+            tries := tries + 1
+            bisect(st, v, fn(x) => with_at(with_at(base, i, x), to, x))
+        }
+        j := j + 1
+    }
+    0
+}
+
+// a choice may be a count of what follows: lower it by one and delete one of the next 8 choices
+// or labelled parts.
+fn shrink_counts(st: Dyn) -> i64 {
+    var i := 0
+    while i < len(best_of(st)) {
+        i := if get(best_of(st), i) > 0 && (drop_choice(st, i) || drop_part(st, i)) { i } else { i + 1 }
+    }
+    0
+}
+
+fn drop_choice(st: Dyn, i: i64) -> Bool {
+    let c = best_of(st)
+    let low = with_at(c, i, get(c, i) - 1)
+    var hit := false
+    for j in (i + 1)..min(i + 9, len(c)) { hit := hit || attempt(st, splice(low, j, j + 1, [])) }
+    hit
+}
+
+fn drop_part(st: Dyn, i: i64) -> Bool {
+    let c = best_of(st)
+    let low = with_at(c, i, get(c, i) - 1)
+    var hit := false
+    var tries := 0
+    for q in get(st, "spans") {
+        let a: i64 = get(q, 0)
+        let b: i64 = get(q, 1)
+        if !hit && a > i && b > a && tries < 8 {
+            tries := tries + 1
+            hit := attempt(st, splice(low, a, b, []))
+        }
+    }
+    hit
+}
+
+// move an amount from one choice to one of the next four, for failures that need a sum.
+fn shrink_sums(st: Dyn) -> i64 {
+    var i := 0
+    while i < len(best_of(st)) {
+        for d in 1..5 {
+            let base = best_of(st)
+            let at = i
+            let to = i + d
+            if to < len(base) {
+                let v: i64 = get(base, at)
+                let w: i64 = get(base, to)
+                if w <= 4611686018427387903 - v {
+                    bisect(st, v, fn(x) => with_at(with_at(base, at, x), to, w + (v - x)))
+                }
+            }
+        }
+        i := i + 1
+    }
+    0
+}
+
+// ─── tokens ──────────────────────────────────────────────────────────────────────────────────
+
+pure fn plain_byte(b: i64) -> Bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45 || b == 46
+}
+
+pure fn pct_encode(t: Str) -> Str {
+    let hex = "0123456789ABCDEF"
+    var out := ""
+    for i in 0..len(t) {
+        let c = char_at(t, i)
+        let b = ord(c)
+        out := concat(out, if plain_byte(b) { c } else { "%${char_at(hex, b / 16)}${char_at(hex, b % 16)}" })
+    }
+    out
+}
+
+pure fn hex_digit(b: i64) -> i64 {
+    if b >= 48 && b <= 57 { b - 48 } else if b >= 65 && b <= 70 { b - 55 } else { -1 }
+}
+
+// [1, text] or [0, ""]; only the spelling pct_encode writes is accepted.
+pure fn pct_decode(t: Str) -> Dyn {
+    var out := ""
+    var i := 0
+    var ok := true
+    while i < len(t) {
+        let c = char_at(t, i)
+        if c == "%" && i + 2 < len(t) {
+            let h = hex_digit(ord(char_at(t, i + 1)))
+            let l = hex_digit(ord(char_at(t, i + 2)))
+            if h < 0 || l < 0 { ok := false } else { out := concat(out, chr(h * 16 + l)) }
+            i := i + 3
+        } else {
+            out := concat(out, c)
+            i := i + 1
+        }
+    }
+    if ok && pct_encode(out) == t { [1, out] } else { [0, ""] }
+}
+
+// [1, n] for the decimal spelling `int_to_str` writes of an `i64`, else [0, 0]. Accumulates
+// below zero, so the most negative value needs no special case, and never overflows.
+pure fn dec(t: Str) -> Dyn {
+    let neg = len(t) > 0 && char_at(t, 0) == "-"
+    var acc := 0
+    var ok := len(t) > (if neg { 1 } else { 0 })
+    for i in (if neg { 1 } else { 0 })..len(t) {
+        let d = ord(char_at(t, i)) - 48
+        if d < 0 || d > 9 || acc < -461168601842738790 || (acc == -461168601842738790 && d > 4) { ok := false }
+        if ok { acc := acc * 10 - d }
+    }
+    if ok && !neg && acc < -4611686018427387903 { ok := false }
+    if !ok { [0, 0] } else {
+        let n = if neg { acc } else { 0 - acc }
+        if int_to_str(n) == t { [1, n] } else { [0, 0] }
+    }
+}
+
+pure fn checksum(t: Str) -> i64 {
+    var h := 7
+    for i in 0..len(t) { h := (h * 257 + ord(char_at(t, i))) % 2147483629 }
+    h
+}
+
+/// the token text of `t`.
+pub pure fn prop_encode(t: PropToken) -> Str {
+    var cs := ""
+    for c in t.choices { cs := if cs == "" { int_to_str(c) } else { "${cs}.${int_to_str(c)}" } }
+    let body = "prop1/${pct_encode(t.name)}/${pct_encode(t.id)}/${pct_encode(t.tier)}/${int_to_str(t.seed)}/${if cs == "" { "-" } else { cs }}"
+    "${body}/${int_to_str(checksum(body))}"
+}
+
+/// read a token: `Ok(PropToken)`, or `Err` with `PropMalformed` or `PropVersion`. Total: no text
+/// stops the program.
+pub pure fn prop_decode(text: Str) -> Result {
+    let f = split(text, "/")
+    let head = get(f, 0)
+    if substr(head, 0, 4) == "prop" && head != "prop1" && get(dec(substr(head, 4, len(head) - 4)), 0) == 1 {
+        Err(PropVersion("the token has format `${head}`; this library reads `prop1`"))
+    } else if head != "prop1" { Err(PropMalformed("a token starts with `prop1/`")) }
+    else if len(f) != 7 { Err(PropMalformed("a token has 7 fields separated by `/`, this has ${len(f)}")) }
+    else {
+        let name = pct_decode(get(f, 1))
+        let id = pct_decode(get(f, 2))
+        let tier = pct_decode(get(f, 3))
+        let seed = dec(get(f, 4))
+        let cs = list()
+        var ok := true
+        if get(f, 5) != "-" {
+            for x in split(get(f, 5), ".") {
+                let n = dec(x)
+                if get(n, 0) == 0 || get(n, 1) < 0 { ok := false }
+                push(cs, get(n, 1))
+            }
+        }
+        let body = substr(text, 0, len(text) - len(get(f, 6)) - 1)
+        if get(f, 6) != int_to_str(checksum(body)) { Err(PropMalformed("the checksum does not match: the token was cut or edited")) }
+        else if get(name, 0) == 0 || get(id, 0) == 0 || get(tier, 0) == 0 { Err(PropMalformed("a name is not percent-encoded the way tokens are written")) }
+        else if get(id, 1) == "" { Err(PropMalformed("the failure identity is empty")) }
+        else if get(seed, 0) == 0 { Err(PropMalformed("the seed `${get(f, 4)}` is not an integer")) }
+        else if !ok { Err(PropMalformed("a choice is not a non-negative integer")) }
+        else { Ok(PropToken(name: get(name, 1), id: get(id, 1), tier: get(tier, 1), seed: get(seed, 1), choices: cs)) }
+    }
+}
+
+/// run the property once, on the input a token records. `Ok` with verdict "FAILED" when it fails
+/// the recorded way, `Ok` with "PASSED" when it now holds; `Err(PropError)` when the token is
+/// malformed, belongs to another property or generator, or the failure is a different one. A
+/// token printed by `announce` has the identity "died"; reproducing it stops the program again.
+pub pure fn prop_replay(token: Str, name: Str, g: (Dyn) -> Dyn, judge: (Dyn) -> Str) -> Result {
+    match prop_decode(token) {
+        Err(e) => Err(e),
+        Ok(x) => {
+            let t: PropToken = x
+            if t.name != name { Err(PropWrongName("the token is for `${t.name}`, not `${name}`")) } else {
+                match prop_build(g, t.choices) {
+                    Err(e) => Err(e),
+                    Ok(v) => {
+                        let id = judge(v)
+                        if id == "" { Ok(passed(name, 1)) }
+                        else if id != t.id { Err(PropWrongFailure("the token records `${t.id}`, the property now fails with `${id}`")) }
+                        else {
+                            let shown = g(src_new(1, 0, t.choices))
+                            Ok(PropResult(name: name, verdict: "FAILED", id: id, value: shown, choices: t.choices, token: token, cases: 1, shrinks: 0, complete: true))
+                        }
+                    },
+                }
+            }
+        },
+    }
+}
+
+// ─── use from `test_*` functions ─────────────────────────────────────────────────────────────
+
+fn report(r: PropResult) -> i64 {
+    print("    FAIL: property `${r.name}`: ${r.id} (case ${r.cases}, ${r.shrinks} shrinking runs${if r.complete { "" } else { ", stopped by max_shrinks: not minimal" }})")
+    print("      counterexample: ${to_str(r.value)}")
+    print("      replay: AX_PROP_REPLAY='${r.token}'")
+    1
+}
+
+fn report_replay(token: Str, r: Dyn) -> i64 {
+    match r {
+        Ok(x) => {
+            let p: PropResult = x
+            if p.verdict == "FAILED" { report(p) } else { 0 }
+        },
+        Err(e) => {
+            print("    FAIL: replay token refused: ${prop_error(e)}")
+            print("      token: ${token}")
+            1
+        },
+    }
+}
+
+/// run a property as a test check: 0 when it holds, 1 after printing the minimized failure and
+/// its token. When the environment variable `AX_PROP_REPLAY` holds a token for this property,
+/// only that input runs; a token for another property leaves this one alone, and a malformed
+/// token fails every property.
+pub fn prop_test(name: Str, g: (Dyn) -> Dyn, judge: (Dyn) -> Str, o: PropOpts) -> i64 {
+    let tok = getenv("AX_PROP_REPLAY")
+    let mine = if tok == "" { false } else {
+        match prop_decode(tok) {
+            Err(e) => true,
+            Ok(x) => {
+                let t: PropToken = x
+                t.name == name
+            },
+        }
+    }
+    if mine {
+        let bad = prop_pin(tok, name, g, judge)
+        if bad == 0 { print("    property `${name}`: the replayed input passes") }
+        bad
+    } else {
+        let r = prop_find(name, g, judge, o)
+        if r.verdict == "FAILED" { report(r) } else { 0 }
+    }
+}
+
+/// `prop_test` for a Bool predicate, with the default options.
+pub fn prop_check(name: Str, g: (Dyn) -> Dyn, pred: (Dyn) -> Bool, seed: i64) -> i64 {
+    prop_test(name, g, prop_holds(pred), prop_opts(seed))
+}
+
+/// a permanent regression: 0 when the recorded input now satisfies the property, 1 (printed) when
+/// it fails again or the token no longer fits the property. Paste the token of a fixed bug.
+pub fn prop_pin(token: Str, name: Str, g: (Dyn) -> Dyn, judge: (Dyn) -> Str) -> i64 {
+    report_replay(token, prop_replay(token, name, g, judge))
+}

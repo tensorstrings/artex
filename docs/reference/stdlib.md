@@ -32,6 +32,8 @@ functions are pure:
 | `net` | 2/19 | sockets, raw memory |
 | `option` | 10/11 | `unwrap` performs `opt_fail` |
 | `proc`, `region`, `time` | 0/7, 0/2, 0/5 | processes, region brackets, the clock |
+| `prop` | 33/80 | a generator draws from a source that records each choice in place; the shrinker updates its state; reports print |
+| `propcert` | 4/6 | they call the JSON parser or build generators |
 | `quantum` | 15/27 | the simulator mutates its state record in place (`qs_put`, `qs_rand01`) |
 | `rand` | 1/5 | the generator state is mutated in place; `range` prints; `seeded` reads the clock |
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
@@ -771,6 +773,131 @@ states, `next(s)` returning the list of successor states, and `[name, pred]` inv
 | `mc_report(results)` / `mc_line(r)` | print verdicts and traces (returns the number of violations) / one verdict line |
 | `mc_emit(results, render)` / `mc_emit_states(g, render)` | tab-separated output for tools |
 
+## `std::prop`: property testing
+
+A property test states a fact about every input, tries it on inputs generated from a seed, and
+reduces a failure to a small one. It needs no handler and no change to `ax test`.
+
+```artex
+// A property test: the inputs are generated from a seed, and a failure is minimized.
+//   scripts/ax test docs/reference/snippets/stdlib_14.ax
+use std::list::{any}
+use std::prop::{gen_list, gen_int, prop_check, prop_holds, prop_pin}
+
+// the bug: a list of negative numbers has no element above the starting 0.
+fn largest_from_zero(xs: Dyn) -> i64 {
+    var m := 0
+    for x in xs { m := max(m, x) }
+    m
+}
+
+fn largest(xs: Dyn) -> i64 {
+    var m := get(xs, 0)
+    for x in xs { m := max(m, x) }
+    m
+}
+
+fn lists() -> (Dyn) -> Dyn { gen_list(1, 8, gen_int(-1000, 1000)) }
+
+fn test_largest_from_zero_is_an_element() -> i64 {
+    prop_check("largest is an element", lists(), fn(xs) => any(xs, fn(x) => x == largest_from_zero(xs)), 42)
+}
+
+fn test_largest_is_an_element() -> i64 {
+    prop_check("largest is an element", lists(), fn(xs) => any(xs, fn(x) => x == largest(xs)), 42)
+}
+
+// the token printed by the failure above, kept as a regression test of the fixed function.
+fn test_all_negative_list_stays_fixed() -> i64 {
+    prop_pin("prop1/largest%20is%20an%20element/false//42/1.1.0.0/1318459354", "largest is an element", lists(), prop_holds(fn(xs) => any(xs, fn(x) => x == largest(xs))))
+}
+```
+
+*Snippet: `snippets/stdlib_14.ax`*
+
+`scripts/ax test docs/reference/snippets/stdlib_14.ax` prints (exit status 1, because the first
+property is false):
+
+```
+  PASS test_all_negative_list_stays_fixed
+    FAIL: property `largest is an element`: false (case 3, 51 shrinking runs)
+      counterexample: [-1]
+      replay: AX_PROP_REPLAY='prop1/largest%20is%20an%20element/false//42/1.1.0.0/1318459354'
+  FAIL test_largest_from_zero_is_an_element
+  PASS test_largest_is_an_element
+  2 passed, 1 failed
+```
+
+To run just that input again, in any process and on either tier, set the variable to the token:
+
+```
+AX_PROP_REPLAY='prop1/largest%20is%20an%20element/false//42/1.1.0.0/1318459354' scripts/ax test docs/reference/snippets/stdlib_14.ax
+```
+
+Properties with another name run as usual. A malformed token fails every property.
+
+| Function | Meaning |
+|---|---|
+| `prop_check(name, g, pred, seed) -> i64` | 100 cases of a Bool predicate: `0`, or `1` after printing the failure |
+| `prop_test(name, g, judge, opts) -> i64` | the same with a judge and options |
+| `prop_pin(token, name, g, judge) -> i64` | a permanent regression: `0` while the recorded input passes; `1` when it fails again or the token no longer fits the generator |
+| `prop_find(name, g, judge, opts) -> PropResult` | run and minimize without printing: `.verdict` (`"PASSED"` or `"FAILED"`), `.id`, `.value`, `.choices`, `.token`, `.cases`, `.shrinks`, `.complete` |
+| `prop_replay(token, name, g, judge) -> Result` | `Ok(PropResult)` or `Err(PropError)` |
+| `prop_adopt(name, g, judge, choices, opts) -> Result` | start from known choices and minimize |
+| `prop_holds(pred)` | a judge from a Bool predicate; its failure identity is `"false"` |
+| `prop_opts(seed)` / `PropOpts(seed:, cases:, max_shrinks:, tier:, announce:)` | defaults: 100 cases, 5000 shrinking runs, tier `""`, no announcing |
+| `prop_encode(t)` / `prop_decode(text) -> Result` / `prop_error(e)` | tokens as text / read one / a `PropError` as text |
+| `prop_build(g, choices) -> Result` / `prop_samples(g, seed, n)` | the value of a choice sequence / the sequences of `n` random cases, for feeding the same inputs to something else |
+
+A **judge** is `fn(value) -> Str`: `""` when the property holds, otherwise a short stable name of
+the failure. Shrinking only accepts inputs that fail with the same name, so give different
+failures different names.
+
+| Generator | Value | Shrinks toward |
+|---|---|---|
+| `gen_int(lo, hi)` | integer, **both ends included** | 0, or the end nearest 0 |
+| `gen_bool()` | Bool | `false` |
+| `gen_str(alphabet, min, max)` | string of `min` to `max` bytes of `alphabet` (`prop_ascii()` is printable ASCII) | short, early characters |
+| `gen_list(min, max, g)` | list | short, simple elements, ordered |
+| `gen_pair(a, b)` / `gen_seq(gs)` | tuple / list with one value per generator | each part |
+| `gen_elem(xs)` / `gen_choice(gs)` / `gen_weighted([[w, g], ..])` | one of the values / of the generators / with weights | the fewest choices, then the first |
+| `gen_const(v)` / `gen_map(g, f)` / `gen_bind(g, f)` | a constant / `f(value)` / the generator `f(value)` | through `g` |
+| `gen_rec(label, depth, leaf, step)` | nested values; `step(self)` is the generator of a larger one | a part of itself |
+| `gen_path(inits, next, max_steps)` | the states of a random run of a machine in the `std::mc` shape | short runs |
+
+**Writing a generator.** A generator is a function of a choice source, so plain code works too:
+`fn(s) => { let n = prop_draw(s, 9)  [n, n + prop_draw(s, 9)] }`. `prop_draw(s, max)` answers an
+integer in `[0, max]` and `prop_flip(s, num, den)` answers `1` with that probability. Let 0 lead to
+the simplest value, and terminate when every draw is 0. `prop_span(s, label, g)` marks a part the
+shrinker should treat as a unit. Take randomness only from the source: anything else is not
+replayed. Results keep the choices, not the value, so a judge may mutate what it is given.
+
+**Tokens** are `prop1/<name>/<identity>/<tier>/<seed>/<choices>/<checksum>`. They hold the
+minimized choices, so replay does not search again. `PropError` names why one is refused:
+`PropMalformed`, `PropVersion`, `PropWrongName`, `PropChoices` (the generator changed) and
+`PropWrongFailure` (it fails, but differently).
+
+**Counterexamples from other tools.** `std::prop::prop_path_choices(inits, next, max_steps, trace)`
+gives the choices that make `gen_path` rebuild a `std::mc` trace. `std::propcert` reads the file
+written by `ax verify --cert`: `prop_witnesses(text)` lists the refuting assignments,
+`gen_params([[name, lo, hi], ..])` generates integer parameters, and
+`prop_witness_choices(params, witness)` gives the choices for one. Pass the choices to `prop_adopt`
+with the property that runs the real code.
+
+Limits:
+
+- A property that stops the program (a panic, an index out of range, an overflow) ends the test run
+  and is not minimized. `announce: true` prints a token before each case; the last one printed
+  reproduces it.
+- The minimum is local. A failure where two choices must change together in an unusual way (a
+  product, for instance) can stop short of the smallest input.
+- There is no way for a program to ask which tier it runs on, so the tier in a token is whatever
+  label `PropOpts` was given.
+- The counterexample is printed with `to_str`: a dict shows as `{N keys}` and a Bool inside a
+  container as `1` or `0`.
+- The certificate file does not name the function or its parameters, so you supply them. Liveness
+  loops of `std::mc` replay as a finite run.
+
 ## Numeric and systems modules
 
 These modules are specialised and are only listed; read the header comment of each file in
@@ -797,4 +924,4 @@ headers.
 - Unicode string functions.
 - A `prelude`: everything outside the builtins needs a `use`.
 
-*Design notes: ADR-0117 (standard library surface), ADR-0149 (Option and Result), ADR-0150 (string builder).*
+*Design notes: ADR-0117 (standard library surface), ADR-0149 (Option and Result), ADR-0150 (string builder), ADR-0177 (property testing).*
