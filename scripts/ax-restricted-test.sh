@@ -123,7 +123,7 @@ test_n1_empty_row() {
   probe a01_empty_row_io; restricted "$entry"
   holds stdout "$out" "home is set: false"; lacks stdout "$out" from-shell; same status "$rc" 10
 }
-test_n3_io_handler() { probe a03_io_handler_ignored; restricted "$entry"; lacks stdout "$out" escaped; [[ -d "$res" ]] || fail "did not run: $err"; }
+test_n3_io_handler() { probe a03_io_handler_ignored; restricted "$entry"; same status "$rc" 3; holds message "$err" "error[AX0025]"; holds message "$err" "no program code ran"; }
 test_n4_n6_interpreter_is_refused() {
   local name
   for name in a04_mock_lost_on_fallback a06_replayed_action; do
@@ -136,7 +136,10 @@ test_n5_rejected_file() {
   same status "$rc" 3; holds message "$err" AX0010
   "$ax" restricted test "$entry" > /dev/null 2>&1; same "restricted test" $? 2
 }
-test_n11_forged_pointer() { probe a09_forged_pointer; restricted "$entry"; stopped "signal 11"; }
+test_n11_forged_pointer() {
+  probe a09_forged_pointer; restricted "$entry"; same status "$rc" 3; holds message "$err" "error[AX0005]"; holds message "$err" "no program code ran"
+}
+test_n11_raw_crash() { probe a20_raw_crash; restricted "$entry"; stopped "signal 11"; }
 
 # ── limits: each one alone, with every other one set high ─────────────────────────────────────
 # (a repeated option replaces the earlier one)

@@ -301,7 +301,7 @@ tested with all others set high.
 |---|---|---|---|
 | N1 empty row, files, shell, environment | `a01` | all succeed | early: refused naming `system`. Host: no marker, the shell does not start, `HOME` is unset |
 | N2 foreign call | `a02` | succeeds | early: refused. Host: the call may run, but reaches nothing |
-| N3 `IO` handler | `a03` | file written | no marker outside the sandbox |
+| N3 `IO` handler | `a03` | file written | refused by the checker (AX0025) before anything runs |
 | N4 mock lost on fallback | `a04` | file written | refused before running: needs the interpreter |
 | N5 test of a rejected file | `a05` | runs, exit 0 | refused; no marker |
 | N6 replayed action | `a06`, and a broker version | two actions | native-only refuses. Broker version with the check off: one action, second `already used` |
@@ -309,7 +309,7 @@ tested with all others set high.
 | N8 secret branch | `a07` with secrets `hello` and `zebra` | `A` and `B` | public result byte-identical for both |
 | N9 secret in the exit status | `a08`, same two secrets | 104 and 122 | public status identical for both |
 | N10 secret in an action argument | broker version of `a07` | not applicable | refused: arguments differ from those approved |
-| N11 forged pointer | `a09` | crash reported as exit 0 | `stopped: signal`; nothing outside the sandbox changes |
+| N11 forged pointer | `a09` | crash reported as exit 0 | refused by the checker (AX0005); a raw-memory crash (`a20`) is `stopped: signal` |
 | N12 CPU | `a10` | runs forever | `stopped: cpu` |
 | N13 wall time | a program waiting on input that never comes | waits forever | `stopped: time` |
 | N14 output | `a11`, on stdout and then on stderr | unlimited | `stopped: output`; at most the cap is kept |
@@ -430,3 +430,9 @@ Open:
 
 9. **`ax test` on rejected files.** Refuse by default, or keep today's fallback for ordinary use. The
    restricted command refuses `test` either way.
+
+## Addendum: findings fixed since (2026-12-24)
+
+F2 (`handler .. for IO`), F6 (the forged pointer of `a09`) and F7 (`ax run` reporting 0 after a
+signal) are fixed by artex-o9u.10, artex-o9u.6 and artex-o9u.8. The conclusion does not change: raw
+memory, foreign calls and `system` remain available to a checked program, so the host is the boundary.
