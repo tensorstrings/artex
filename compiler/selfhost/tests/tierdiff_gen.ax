@@ -1,0 +1,723 @@
+// tierdiff_gen.ax — generated programs for the tier comparison (scripts/ax-tier-fuzz.sh, artex-58f.3).
+//
+//   tierdiff_gen gen <seed> <count> <dir> [off]   write <dir>/p0001.ax .. , one program each
+//   tierdiff_gen show <token>                     print the program a token records
+//   tierdiff_gen min <token> <max-runs> <dir>     minimize the disagreement of a token's program
+//
+// A program is a std::prop generator's value: its text is a function of the choice sequence, so
+// std::prop minimizes and replays it. Programs are well-typed BY CONSTRUCTION (every expression is
+// asked for by type, from the variables in scope); `ax check` refusing one is a bug here or there,
+// and the runner counts it. `off` is a comma-separated list of constructs not to generate (those
+// with a known disagreement, tierdiff_known.txt); it is recorded in the token's tier field as
+// `off:<list>`, because leaving a construct out changes what the choices mean.
+//
+// Every program ends, by construction: loops have literal bounds, calls go to earlier functions,
+// and the one recursive shape counts a literal down. Run-time deaths are wanted, but rare per site.
+//
+// TYPES: i i64, b Bool, s Str, li List[i64], ls List[Str], P struct, E enum, f (i64) -> i64,
+// d Dyn. A variable is [name, type, m] with m 0 for a `let`, 1
+// for a `var`, 2 for a loop counter (rebindable, so not capturable, but not ours to assign); an operation in reach is a variable of type
+// "!fail" or "!ask".
+
+use std::prop::{prop_draw, prop_flip, prop_span, prop_samples, prop_build, prop_encode, prop_decode, prop_adopt, prop_opts, prop_error, gen_weighted, gen_const, gen_int, gen_elem, PropToken, PropOpts, PropResult}
+use std::option::{Ok, Err}
+use std::list::{append}
+use std::str::{split}
+
+// ─── drawing ─────────────────────────────────────────────────────────────────────────────────
+
+// an index into `ws`, drawn with those weights; shrinks toward 0.
+fn wp(s: Dyn, ws: List[i64]) -> i64 {
+    let gs = list()
+    for i in 0..len(ws) { push(gs, [get(ws, i), gen_const(i)]) }
+    let g = gen_weighted(gs)
+    let r: i64 = g(s)
+    r
+}
+fn one_of(s: Dyn, xs: Dyn) -> Str {
+    let g = gen_elem(xs)
+    let r: Str = g(s)
+    r
+}
+fn small(s: Dyn, lo: i64, hi: i64) -> i64 {
+    let g = gen_int(lo, hi)
+    let r: i64 = g(s)
+    r
+}
+
+// ─── generator state: { n, size, off, uses, novm, fns } ──────────────────────────────────────
+
+// what the VM profile leaves out: builtins the VM lacks, and what it answers differently by design.
+fn not_vm(tag: Str) -> Bool {
+    match tag {
+        "annot" | "tuple" | "handlercapture" | "nomatch" => true,
+        "wrapping" | "getor" | "b2i" | "set" | "stop" | "import" => true,
+        "dyncast" | "untyped" | "dynorder" | "h01" | "multishot" => true,
+        _ => false,
+    }
+}
+fn on(g: Dyn, tag: Str) -> Bool {
+    if has(get(g, "off"), tag) || (get(g, "vm") == 1 && not_vm(tag)) { false } else {
+        insert(get(g, "uses"), tag, 1)
+        true
+    }
+}
+fn need(g: Dyn, tag: Str) -> i64 {
+    insert(get(g, "uses"), tag, 1)
+    0
+}
+// this program uses something the bytecode VM cannot be asked about; say what.
+fn novm(g: Dyn, why: Str) -> i64 {
+    insert(get(g, "novm"), why, 1)
+    0
+}
+fn fresh(g: Dyn, p: Str) -> Str {
+    let n: i64 = get(g, "n")
+    insert(g, "n", n + 1)
+    "${p}${n}"
+}
+fn spend(g: Dyn) -> Bool {
+    let n: i64 = get(g, "size")
+    insert(g, "size", n - 1)
+    n > 0
+}
+fn of_type(vs: Dyn, ty: Str, mut_only: Bool) -> Dyn {
+    let out = list()
+    for v in vs { if get(v, 1) == ty && (!mut_only || get(v, 2) == 1) { push(out, get(v, 0)) } }
+    out
+}
+fn has_op(vs: Dyn, op: Str) -> Bool { len(of_type(vs, op, false)) > 0 }
+fn plus(vs: Dyn, name: Str, ty: Str, m: i64) -> Dyn { append(vs, [[name, ty, m]]) }
+// what a lambda body may mention: no rebindables, no operations.
+fn captured(vs: Dyn) -> Dyn {
+    let out = list()
+    for v in vs { if get(v, 2) == 0 && char_at(get(v, 1), 0) != "!" { push(out, v) } }
+    out
+}
+fn tyname(ty: Str) -> Str {
+    match ty { "i" => "i64", "b" => "Bool", "s" => "Str", "li" => "List[i64]", "ls" => "List[Str]", "P" => "P", "E" => "E", "f" => "(i64) -> i64", _ => "Dyn" }
+}
+fn note_ty(g: Dyn, ty: Str) -> i64 {
+    if ty == "P" || ty == "E" { need(g, ty) }
+    0
+}
+fn value_ty(s: Dyn, g: Dyn) -> Str {
+    let t = one_of(s, ["i", "b", "s", "li", "P", "E", "ls"])
+    note_ty(g, t)
+    t
+}
+
+// ─── literals ────────────────────────────────────────────────────────────────────────────────
+
+fn int_lit(n: i64) -> Str {
+    if n == -4611686018427387903 - 1 { "(-4611686018427387903 - 1)" }
+    else if n < 0 { "(-${-n})" } else { "${n}" }
+}
+fn edge_int(s: Dyn) -> Str {
+    let g = gen_elem([4611686018427387903, -4611686018427387903 - 1, 4611686018427387902, -4611686018427387903, 2305843009213693952, -2305843009213693952, 2147483648, 4294967296, -2147483648, 3037000500, 1073741824, 255, 256, 65536])
+    let n: i64 = g(s)
+    int_lit(n)
+}
+fn str_lit(s: Dyn) -> Str {
+    one_of(s, ["\"\"", "\"a\"", "\"ab\"", "\"b\"", "\"zzz\"", "\"0\"", "\"-7\"", "\"12\"", "\"é\"", "\"A b\"", "\"\\n\"", "\"q\\\"q\"", "\"\\\\\"", "\"\\\${x}\"", "\"\\0x\"", "\"\\xff\""])
+}
+fn lit(s: Dyn, g: Dyn, ty: Str) -> Str {
+    match ty {
+        "i" => if wp(s, [7, 2]) == 0 { int_lit(small(s, -9, 9)) } else { edge_int(s) },
+        "b" => if prop_draw(s, 1) == 0 { "false" } else { "true" },
+        "s" => str_lit(s),
+        "li" => one_of(s, ["[1]", "[1, 2, 3]", "[0, -5, 7, 7]", "[4611686018427387903, 1]"]),
+        "ls" => one_of(s, ["[\"a\"]", "[\"\", \"b\"]"]),
+        "P" => { need(g, "P")  "P(a: ${int_lit(small(s, -3, 3))}, t: ${str_lit(s)})" },
+        "E" => { need(g, "E")  if prop_draw(s, 1) == 0 { "Ea" } else { "Eb(${int_lit(small(s, -3, 3))})" } },
+        "f" => "fn(z: i64) => z + ${int_lit(small(s, 0, 9))}",
+        _ => int_lit(small(s, 0, 9)),
+    }
+}
+
+// ─── expressions ─────────────────────────────────────────────────────────────────────────────
+
+fn ex(s: Dyn, g: Dyn, vs: Dyn, ty: Str, d: i64) -> Str {
+    let r: Str = prop_span(s, ty, fn(t) => ex_go(t, g, vs, ty, d))
+    r
+}
+fn ex_go(s: Dyn, g: Dyn, vs: Dyn, ty: Str, d: i64) -> Str {
+    let go = spend(g) && d > 0
+    let k = if go { wp(s, [2, 5, 9, 3]) } else { wp(s, [3, 5]) }
+    let mine = of_type(vs, ty, false)
+    if k == 0 || (k == 1 && len(mine) == 0) { lit(s, g, ty) }
+    else if k == 1 { one_of(s, mine) }
+    else if k == 3 { control(s, g, vs, ty, d - 1) }
+    else {
+        match ty {
+            "i" => int_ex(s, g, vs, d - 1),
+            "b" => bool_ex(s, g, vs, d - 1),
+            "s" => str_ex(s, g, vs, d - 1),
+            "li" => list_ex(s, g, vs, d - 1),
+            "ls" => "[${ex(s, g, vs, "s", d - 1)}, ${ex(s, g, vs, "s", d - 1)}]",
+            "P" => "P(a: ${ex(s, g, vs, "i", d - 1)}, t: ${ex(s, g, vs, "s", d - 1)})",
+            "E" => if prop_draw(s, 1) == 0 { "Eb(${ex(s, g, vs, "i", d - 1)})" } else { "Ec(${ex(s, g, vs, "i", d - 1)}, ${ex(s, g, vs, "E", d - 1)})" },
+            "f" => lambda(s, g, vs, d - 1),
+            _ => ex(s, g, vs, one_of(s, ["i", "s", "li"]), d - 1),
+        }
+    }
+}
+fn lambda(s: Dyn, g: Dyn, vs: Dyn, d: i64) -> Str {
+    need(g, "closure")
+    let x = fresh(g, "z")
+    let typed = prop_draw(s, 1) == 0
+    "fn(${x}${if typed { ": i64" } else { "" }}) => ${ex(s, g, plus(captured(vs), x, if typed { "i" } else { "i" }, 0), "i", d)}"
+}
+
+// an i64 used as an index: `ax check` refuses a constant negative one, so it goes through `min`.
+fn index(s: Dyn, g: Dyn, vs: Dyn, d: i64) -> Str {
+    let e = ex(s, g, vs, "i", d)
+    if substr(e, 0, 2) == "(-" { "min(${e}, 0)" } else { e }
+}
+
+fn cmp_op(s: Dyn) -> Str { one_of(s, ["<", "==", "<=", ">", ">=", "!="]) }
+
+fn int_ex(s: Dyn, g: Dyn, vs: Dyn, d: i64) -> Str {
+    let k = wp(s, [12, 3, 3, 3, 2, 3, 2, 2, 2, 2, 2, 2, if len(of_type(vs, "d", false)) > 0 { 8 } else { 1 }, 1, 1, 1, 1])
+    if k == 0 { "(${ex(s, g, vs, "i", d)} ${one_of(s, ["+", "-", "*"])} ${ex(s, g, vs, "i", d)})" }
+    else if k == 1 {
+        // mostly a nonzero constant divisor; sometimes anything
+        let r = if wp(s, [4, 1]) == 0 { int_lit(get([2, 3, -1, -2, 7, 10], prop_draw(s, 5))) } else { ex(s, g, vs, "i", d) }
+        "(${ex(s, g, vs, "i", d)} ${one_of(s, ["/", "%"])} ${r})"
+    }
+    else if k == 2 { if !on(g, "wrapping") { "(${ex(s, g, vs, "i", d)} + ${ex(s, g, vs, "i", d)})" } else { "${one_of(s, ["wrapping_add", "wrapping_sub", "wrapping_mul"])}(${ex(s, g, vs, "i", d)}, ${ex(s, g, vs, "i", d)})" } }
+    else if k == 3 { "${one_of(s, ["min", "max"])}(${ex(s, g, vs, "i", d)}, ${ex(s, g, vs, "i", d)})" }
+    else if k == 4 {
+        let e = ex(s, g, vs, "i", d)
+        // `-(a, b).0` reads as `(-(a, b)).0`
+        let neg = if on(g, "negpostfix") { "(-${e})" } else { "(-(${e}))" }
+        one_of(s, [neg, "abs(${e})", "clamp(${e}, -5, 5)"])
+    }
+    else if k == 5 { if prop_draw(s, 1) == 0 { "len(${ex(s, g, vs, "s", d)})" } else { "len(${ex(s, g, vs, "li", d)})" } }
+    else if k == 6 {
+        let xs = ex(s, g, vs, "li", d)
+        let i = index(s, g, vs, d)
+        let r = wp(s, [3, 1, 1])
+        if r == 0 && on(g, "getor") { "get_or(${xs}, ${i}, ${int_lit(small(s, -1, 1))})" } else if r == 1 { "get(${xs}, ${i})" } else { "(${xs})[${i}]" }
+    }
+    else if k == 7 { note_ty(g, "P")  "(${ex(s, g, vs, "P", d)}).a" }
+    else if k == 8 { let c = ex(s, g, vs, "b", d)  if on(g, "b2i") { "bool_to_int(${c})" } else { "(if ${c} { 1 } else { 0 })" } }
+    else if k == 9 {
+        let fs = of_type(vs, "f", false)
+        if len(fs) == 0 { "(${lambda(s, g, vs, d)})(${ex(s, g, vs, "i", d)})" } else { "${one_of(s, fs)}(${ex(s, g, vs, "i", d)})" }
+    }
+    else if k == 10 { if on(g, "ord") { "ord(${ex(s, g, vs, "s", d)})" } else { ex(s, g, vs, "i", d) } }
+    else if k == 11 { if on(g, "str_to_int") { "str_to_int(${ex(s, g, vs, "s", d)})" } else { ex(s, g, vs, "i", d) } }
+    else if k == 12 {
+        // a Dyn value stated to be an i64: right for an integer, a named death otherwise
+        let ds = of_type(vs, "d", false)
+        if len(ds) == 0 || !on(g, "dyncast") { "0" } else {
+            need(g, "uid")
+            novm(g, "dyn-boundary")
+            let v = one_of(s, ds)
+            one_of(s, ["(${v} as i64)", "u_id(${v})", "(${v} + 1 as i64)"])
+        }
+    }
+    else if k == 13 {
+        if on(g, "float") { "ftoi(itof(${ex(s, g, vs, "i", d)}) ${one_of(s, ["+", "-", "*", "/"])} ${one_of(s, ["2.0", "0.5", "3.0", "1000000.0"])})" } else { "0" }
+    }
+    else if k == 14 {
+        if on(g, "untyped") { need(g, "uadd")  novm(g, "dyn-boundary")  "(u_op(${ex(s, g, vs, "i", d)}, ${ex(s, g, vs, "i", d)}) as i64)" } else { "0" }
+    }
+    else if k == 15 && !on(g, "tuple") { ex(s, g, vs, "i", d) }
+    else if k == 15 { "(${ex(s, g, vs, "i", d)}, ${ex(s, g, vs, "i", d)}).${prop_draw(s, 1)}" }
+    else {
+        if on(g, "multishot") {
+            need(g, "Flip")
+            novm(g, "multishot")
+            "(with Both { flip() * ${int_lit(small(s, -9, 9))} + flip() })"
+        } else { "0" }
+    }
+}
+
+fn bool_ex(s: Dyn, g: Dyn, vs: Dyn, d: i64) -> Str {
+    let k = wp(s, [8, 3, 3, 2, 2, 2, 1, 2, 1, if len(of_type(vs, "d", false)) > 0 { 4 } else { 1 }])
+    if k == 0 { "(${ex(s, g, vs, "i", d)} ${cmp_op(s)} ${ex(s, g, vs, "i", d)})" }
+    else if k == 1 { "(${ex(s, g, vs, "s", d)} ${cmp_op(s)} ${ex(s, g, vs, "s", d)})" }
+    else if k == 2 { "(${ex(s, g, vs, "b", d)} ${one_of(s, ["&&", "||"])} ${ex(s, g, vs, "b", d)})" }
+    else if k == 3 { "(!${ex(s, g, vs, "b", d)})" }
+    else if k == 4 { "(${ex(s, g, vs, "b", d)} ${one_of(s, ["==", "!="])} ${ex(s, g, vs, "b", d)})" }
+    else if k == 5 {
+        let ty = one_of(s, ["li", "P", "E", "ls"])
+        note_ty(g, ty)
+        "(${ex(s, g, vs, ty, d)} ${one_of(s, ["==", "!="])} ${ex(s, g, vs, ty, d)})"
+    }
+    else if k == 6 { if on(g, "float") { "(itof(${ex(s, g, vs, "i", d)}) ${one_of(s, ["<", "<=", "==", ">"])} ${one_of(s, ["1.0", "0.5", "-2.0", "4611686018427387904.0"])})" } else { "false" } }
+    else if k == 7 {
+        // two Dyn values ordered: like with like, or a named death
+        if on(g, "dynorder") {
+            need(g, "ult")
+            novm(g, "dyn-boundary")
+            let a = one_of(s, ["i", "s"])
+            "u_lt(${ex(s, g, vs, a, d)}, ${ex(s, g, vs, if wp(s, [3, 1]) == 0 { a } else { "s" }, d)})"
+        } else { "false" }
+    }
+    else if k == 9 {
+        // a Dyn value as a condition, or compared for equality
+        let ds = of_type(vs, "d", false)
+        if len(ds) == 0 || !on(g, "dyncast") { "true" } else {
+            novm(g, "dyn-boundary")
+            let v = one_of(s, ds)
+            if prop_draw(s, 1) == 0 { "(${v} == ${ex(s, g, vs, one_of(s, ["i", "s", "li"]), d)})" } else { "(if ${v} { true } else { false })" }
+        }
+    }
+    else {
+        // a compound value ordered against a scalar through Dyn (trust probe h01)
+        if on(g, "h01") {
+            need(g, "ult")
+            novm(g, "dyn-boundary")
+            if prop_draw(s, 1) == 0 { "u_lt(${ex(s, g, vs, "li", d)}, ${ex(s, g, vs, "i", d)})" } else { "u_lt(${ex(s, g, vs, "i", d)}, ${ex(s, g, vs, "li", d)})" }
+        } else { "false" }
+    }
+}
+
+fn str_ex(s: Dyn, g: Dyn, vs: Dyn, d: i64) -> Str {
+    let k = wp(s, [4, 3, 4, 2, 2, 2, 2, 1, 2, 1, 1])
+    if k == 0 {
+        // `ax check` types a sum of two calls such as `chr(8) + char_at(t, 0)` as an integer
+        if on(g, "strplus") { "(${ex(s, g, vs, "s", d)} + ${ex(s, g, vs, "s", d)})" } else { "(${str_lit(s)} + ${ex(s, g, vs, "s", d)})" }
+    }
+    else if k == 1 { "${one_of(s, ["int_to_str", "to_str"])}(${ex(s, g, vs, "i", d)})" }
+    else if k == 2 {
+        // an interpolated string may not hold another
+        if get(g, "interp") == 1 { "concat(${ex(s, g, vs, "s", d)}, \"!\")" } else {
+            let ty = one_of(s, if get(g, "vm") == 1 { ["i", "s", "li", "ls"] } else { ["i", "s", "li", "ls", "b", "P", "E"] })
+            note_ty(g, ty)
+            shown(g, ty)
+            insert(g, "interp", 1)
+            let e = ex(s, g, vs, ty, d)
+            insert(g, "interp", 0)
+            "\"<\${${e}}>\""
+        }
+    }
+    else if k == 3 { "(${ex(s, g, vs, "s", d)})[${index(s, g, vs, d)}:${index(s, g, vs, d)}]" }
+    else if k == 4 {
+        let t = ex(s, g, vs, "s", d)
+        let a = ex(s, g, vs, "i", d)
+        let n = ex(s, g, vs, "i", d)
+        let m = if on(g, "substrhuge") { n } else { "min(${n}, 9)" }
+        "substr(${t}, ${a}, ${m})"
+    }
+    else if k == 5 { "char_at(${ex(s, g, vs, "s", d)}, ${ex(s, g, vs, "i", d)})" }
+    else if k == 6 { note_ty(g, "P")  "(${ex(s, g, vs, "P", d)}).t" }
+    else if k == 7 { "(${ex(s, g, vs, "s", d)})[${index(s, g, vs, d)}]" }
+    else if k == 8 { "concat(${ex(s, g, vs, "s", d)}, ${ex(s, g, vs, "s", d)})" }
+    else if k == 9 { if on(g, "chr") { "chr(${ex(s, g, vs, "i", d)})" } else { "\"\"" } }
+    else {
+        let xs = ex(s, g, vs, "ls", d)
+        if on(g, "getor") { "get_or(${xs}, ${ex(s, g, vs, "i", d)}, \"none\")" } else { "get(${xs}, ${prop_draw(s, 1)})" }
+    }
+}
+// how the VM renders these differs by design: it has no types and encodes enums as lists.
+fn shown(g: Dyn, ty: Str) -> i64 {
+    if ty == "b" { novm(g, "bool-render") }
+    if ty == "P" || ty == "E" || ty == "d" { novm(g, "data-render") }
+    0
+}
+
+fn list_ex(s: Dyn, g: Dyn, vs: Dyn, d: i64) -> Str {
+    let k = if on(g, "import") { wp(s, [4, 2, 1, 1, 1]) } else { wp(s, [4, 2]) }
+    if k == 0 { "[${ex(s, g, vs, "i", d)}, ${ex(s, g, vs, "i", d)}]" }
+    else if k == 1 { "[${ex(s, g, vs, "i", d)}]" }
+    else if k == 2 { need(g, "map")  "map(${ex(s, g, vs, "li", d)}, ${lambda(s, g, vs, d)})" }
+    else if k == 3 { need(g, "append")  "append(${ex(s, g, vs, "li", d)}, ${ex(s, g, vs, "li", d)})" }
+    else {
+        need(g, "filter")
+        need(g, "closure")
+        let x = fresh(g, "z")
+        "filter(${ex(s, g, vs, "li", d)}, fn(${x}: i64) => ${ex(s, g, plus(captured(vs), x, "i", 0), "b", d)})"
+    }
+}
+
+// the forms every type has.
+fn control(s: Dyn, g: Dyn, vs: Dyn, ty: Str, d: i64) -> Str {
+    let k = wp(s, [5, 3, 3, 4, 2, 2, 2, 1])
+    if k == 0 { "(if ${ex(s, g, vs, "b", d)} { ${ex(s, g, vs, ty, d)} } else { ${ex(s, g, vs, ty, d)} })" }
+    else if k == 1 {
+        let m = fresh(g, "m")
+        let a = "match ${ex(s, g, vs, "i", d)} { 0 => ${ex(s, g, vs, ty, d)}, 1 | 2 => ${ex(s, g, vs, ty, d)}"
+        let b = ", ${m} if ${m} > ${int_lit(small(s, -3, 3))} => ${ex(s, g, plus(vs, m, "i", 0), ty, d)}"
+        // no `_` arm sometimes: a value that fits none is a named death
+        let c = if wp(s, [7, 1]) == 1 && on(g, "nomatch") {
+            novm(g, "no-match")
+            ""
+        } else { ", _ => ${ex(s, g, vs, ty, d)}" }
+        "(${a}${b}${c} })"
+    }
+    else if k == 2 {
+        need(g, "E")
+        let a = fresh(g, "m")
+        let b = fresh(g, "m")
+        let c = fresh(g, "m")
+        let nest = if prop_draw(s, 1) == 0 { "" } else { "Ec(_, Eb(${a})) => ${ex(s, g, plus(vs, a, "i", 0), ty, d)}, " }
+        "(match ${ex(s, g, vs, "E", d)} { ${nest}Ea => ${ex(s, g, vs, ty, d)}, Eb(${a}) => ${ex(s, g, plus(vs, a, "i", 0), ty, d)}, Ec(${b}, ${c}) => ${ex(s, g, plus(plus(vs, b, "i", 0), c, "E", 0), ty, d)} })"
+    }
+    else if k == 3 { call(s, g, vs, ty, d) }
+    else if k == 4 {
+        let x = fresh(g, "v")
+        let t = value_ty(s, g)
+        "({ let ${x} = ${ex(s, g, vs, t, d)}\n ${ex(s, g, plus(vs, x, t, 0), ty, d)} })"
+    }
+    else if k == 5 {
+        if !on(g, "try") { lit(s, g, ty) } else {
+            let c = fresh(g, "c")
+            // the VM compiles the arm without the variables around the `try`
+            let cap = on(g, "handlercapture")
+            if cap { novm(g, "handler-capture") }
+            "(try { ${ex(s, g, plus(vs, "fail", "!fail", 0), ty, d)} } handle Fail(${c}) => ${ex(s, g, plus(if cap { vs } else { [] }, c, "i", 0), ty, d)})"
+        }
+    }
+    else if k == 6 {
+        // an operation in reach, else a handler around the expression
+        if has_op(vs, "!fail") && prop_draw(s, 1) == 0 { "(if ${ex(s, g, vs, "b", d)} { fail(${ex(s, g, vs, "i", d)}) } else { ${ex(s, g, vs, ty, d)} })" }
+        else if ty == "i" && has_op(vs, "!ask") { "ask(${ex(s, g, vs, "i", d)})" }
+        else if !on(g, "with") { lit(s, g, ty) }
+        else {
+            let h = one_of(s, ["Plus", "Quit"])
+            // a function that prints, called under a handler that never resumes, has no native form
+            let was = get(g, "nocall")
+            if h == "Quit" && !on(g, "abortcall") { insert(g, "nocall", 1) }
+            let body = ex(s, g, plus(vs, "ask", "!ask", 0), "i", d)
+            insert(g, "nocall", was)
+            "(with ${h} { ${body} } ${one_of(s, ["==", "<"])} ${ex(s, g, vs, "i", d)})" -> as_type(s, g, vs, ty, d, _) }
+    }
+    else {
+        "(match ${ex(s, g, vs, "s", d)} { \"\" => ${ex(s, g, vs, ty, d)}, \"a\" | \"b\" => ${ex(s, g, vs, ty, d)}, _ => ${ex(s, g, vs, ty, d)} })"
+    }
+}
+// turn a Bool expression into one of type `ty`.
+fn as_type(s: Dyn, g: Dyn, vs: Dyn, ty: Str, d: i64, c: Str) -> Str {
+    if ty == "b" { c } else { "(if ${c} { ${ex(s, g, vs, ty, d)} } else { ${ex(s, g, vs, ty, d)} })" }
+}
+// a call of an earlier function answering `ty` whose operation, if any, is in reach.
+fn call(s: Dyn, g: Dyn, vs: Dyn, ty: Str, d: i64) -> Str {
+    let fs = list()
+    for f in get(g, "fns") {
+        if get(f, 2) == ty && (get(f, 3) == "" || has_op(vs, "!${get(f, 3)}")) { push(fs, f) }
+    }
+    if len(fs) == 0 || get(g, "nocall") == 1 { lit(s, g, ty) } else {
+        let f = get(fs, prop_draw(s, len(fs) - 1))
+        var as_ := ""
+        for t in get(f, 1) {
+            let a = ex(s, g, vs, t, d)
+            as_ := if as_ == "" { a } else { "${as_}, ${a}" }
+        }
+        "${get(f, 0)}(${as_})"
+    }
+}
+
+// ─── statements ──────────────────────────────────────────────────────────────────────────────
+
+fn pad(n: i64) -> Str { substr("                                        ", 0, 4 * n) }
+
+fn print_of(s: Dyn, g: Dyn, vs: Dyn) -> Str {
+    let fl = wp(s, [15, 1])
+    if fl == 1 && on(g, "float") { "print(itof(${ex(s, g, vs, "i", 2)}) ${one_of(s, ["+", "-", "*", "/"])} ${one_of(s, ["2.0", "0.1", "3.0", "0.0"])})" }
+    else { print_typed(s, g, vs) }
+}
+fn print_typed(s: Dyn, g: Dyn, vs: Dyn) -> Str {
+    let ty = one_of(s, if get(g, "vm") == 1 { ["i", "s", "b", "li", "ls"] } else { ["i", "s", "b", "li", "P", "E", "ls", "d"] })
+    let t = if ty == "d" && len(of_type(vs, "d", false)) == 0 { "i" } else { ty }
+    note_ty(g, t)
+    if t == "b" && (get(g, "vm") == 1 || prop_draw(s, 1) == 0) { "print(if ${ex(s, g, vs, "b", 3)} { \"T\" } else { \"F\" })" }
+    // a Dyn variable, not a Dyn expression: its arms would have different types
+    else { shown(g, t)  "print(${if t == "d" { one_of(s, of_type(vs, "d", false)) } else { ex(s, g, vs, t, 3) }})" }
+}
+
+// a block of statements: [text, variables in scope after it].
+fn stmts(s: Dyn, g: Dyn, vs0: Dyn, ind: i64, min_n: i64, max_n: i64, in_loop: Bool) -> Dyn {
+    var out := ""
+    var vs: Dyn := vs0
+    var n := 0
+    var more := true
+    var last := ""
+    while more {
+        let go = if n < min_n { prop_draw(s, 0) + 1 } else if n >= max_n { prop_draw(s, 0) } else { wp(s, [1, 3]) }
+        n := n + 1
+        if go == 0 { more := false } else {
+            let r: Dyn = stmt(s, g, vs, ind, in_loop)
+            out := concat(out, "${pad(ind)}${get(r, 0)}\n")
+            // a nested block may not end with a `let`: show the variable it bound
+            last := if substr(get(r, 0), 0, 4) == "let " { "${pad(ind)}print(${seen(g, get(r, 1))})\n" } else { "" }
+            vs := get(r, 1)
+        }
+    }
+    [if ind > 1 { concat(out, last) } else { out }, vs]
+}
+// an expression that shows the newest variable.
+fn seen(g: Dyn, vs: Dyn) -> Str {
+    if len(vs) == 0 { "0" } else {
+        let v = get(vs, len(vs) - 1)
+        if get(v, 1) == "f" { "${get(v, 0)}(1)" }
+        else if get(g, "vm") == 1 && get(v, 1) != "i" && get(v, 1) != "s" && get(v, 1) != "li" { "0" }
+        else {
+            shown(g, get(v, 1))
+            get(v, 0)
+        }
+    }
+}
+fn stmt(s: Dyn, g: Dyn, vs: Dyn, ind: i64, in_loop: Bool) -> Dyn {
+    prop_span(s, "stmt", fn(t) => stmt_go(t, g, vs, ind, in_loop))
+}
+fn stmt_go(s: Dyn, g: Dyn, vs: Dyn, ind: i64, in_loop: Bool) -> Dyn {
+    let deep = ind < 4
+    let k = if deep { wp(s, [6, 5, 4, 5, 3, 2, 2, 2, 2, 1, 1, 2, 1, 1]) } else { wp(s, [6, 5, 4, 5]) }
+    if k == 0 { [print_of(s, g, vs), vs] }
+    else if k == 1 {
+        let t = one_of(s, if get(g, "vm") == 1 { ["i", "b", "s", "li", "P", "E", "ls", "f"] } else { ["i", "b", "s", "li", "P", "E", "ls", "f", "d", "d", "d"] })
+        note_ty(g, if t == "d" { "E" } else { t })
+        let x = fresh(g, "v")
+        let ann = if t == "d" || (prop_draw(s, 1) == 1 && on(g, "annot")) { ": ${tyname(t)}" } else { "" }
+        ["let ${x}${ann} = ${ex(s, g, vs, if t == "d" { one_of(s, ["i", "s", "li", "b", "E"]) } else { t }, 3)}", plus(vs, x, t, 0)]
+    }
+    else if k == 2 {
+        let t = value_ty(s, g)
+        let x = fresh(g, "w")
+        let ann = if prop_draw(s, 1) == 1 && on(g, "annot") { ": ${tyname(t)}" } else { "" }
+        ["var ${x}${ann} := ${ex(s, g, vs, t, 3)}", plus(vs, x, t, 1)]
+    }
+    else if k == 3 {
+        let t = value_ty(s, g)
+        let ms = of_type(vs, t, true)
+        if len(ms) == 0 { [print_of(s, g, vs), vs] } else { ["${one_of(s, ms)} := ${ex(s, g, vs, t, 3)}", vs] }
+    }
+    else if k == 4 {
+        let c = ex(s, g, vs, "b", 2)
+        let a: Dyn = stmts(s, g, vs, ind + 1, 1, 3, in_loop)
+        let els = if prop_draw(s, 1) == 0 { "" } else {
+            let b: Dyn = stmts(s, g, vs, ind + 1, 1, 3, in_loop)
+            " else {\n${get(b, 0)}${pad(ind)}}"
+        }
+        ["if ${c} {\n${get(a, 0)}${pad(ind)}}${els}", vs]
+    }
+    else if k == 5 {
+        need(g, "while")
+        let i = fresh(g, "n")
+        let hi = small(s, 0, 4)
+        let b: Dyn = stmts(s, g, plus(vs, i, "i", 2), ind + 1, 1, 3, true)
+        ["var ${i} := 0\n${pad(ind)}while ${i} < ${hi} {\n${pad(ind + 1)}${i} := ${i} + 1\n${get(b, 0)}${pad(ind)}}", vs]
+    }
+    else if k == 6 {
+        need(g, "for")
+        let i = fresh(g, "k")
+        let lo = small(s, -2, 3)
+        let b: Dyn = stmts(s, g, plus(vs, i, "i", 0), ind + 1, 1, 3, true)
+        ["for ${i} in ${int_lit(lo)}${one_of(s, ["..", "..="])}${lo + small(s, 0, 4)} {\n${get(b, 0)}${pad(ind)}}", vs]
+    }
+    else if k == 7 {
+        need(g, "forin")
+        let x = fresh(g, "k")
+        let b: Dyn = stmts(s, g, plus(vs, x, "i", 0), ind + 1, 1, 3, true)
+        ["for ${x} in ${ex(s, g, vs, "li", 2)} {\n${get(b, 0)}${pad(ind)}}", vs]
+    }
+    else if k == 8 {
+        let xs = of_type(vs, "li", false)
+        if len(xs) == 0 { [print_of(s, g, vs), vs] }
+        else if prop_draw(s, 1) == 0 { need(g, "push")
+            ["push(${one_of(s, xs)}, ${ex(s, g, vs, "i", 2)})", vs] }
+        // in range or not: out of range is one of the known silent answers (artex-o9u.4)
+        else if on(g, "set") { let x = one_of(s, xs)
+            ["if len(${x}) > 0 { set(${x}, len(${x}) - 1, ${ex(s, g, vs, "i", 2)}) }", vs] }
+        else { [print_of(s, g, vs), vs] }
+    }
+    else if k == 9 {
+        need(g, "dict")
+        let x = fresh(g, "t")
+        let q = pad(ind)
+        let read = one_of(s, [if on(g, "getor") { "get_or(${x}, \"a\", 5)" } else { "if has(${x}, \"a\") { 1 } else { 0 }" }, "get(${x}, \"b\")", "len(keys(${x}))", "get(${x}, \"a\")"])
+        ["let ${x} = dict()\n${q}insert(${x}, ${ex(s, g, vs, "s", 1)}, ${ex(s, g, vs, "i", 2)})\n${q}insert(${x}, \"b\", ${ex(s, g, vs, "i", 1)})\n${q}print(keys(${x}))\n${q}print(${read})", vs]
+    }
+    else if k == 10 && !on(g, "tuple") { [print_of(s, g, vs), vs] }
+    else if k == 10 {
+        let a = fresh(g, "v")
+        let b = fresh(g, "v")
+        ["let (${a}, ${b}) = (${ex(s, g, vs, "i", 2)}, ${ex(s, g, vs, "s", 2)})", plus(plus(vs, a, "i", 0), b, "s", 0)]
+    }
+    else if k == 11 {
+        if in_loop { need(g, "break")
+            ["if ${ex(s, g, vs, "b", 2)} { ${one_of(s, ["break", "continue"])} }", vs] }
+        else { [print_of(s, g, vs), vs] }
+    }
+    else if k >= 12 && !on(g, "stop") { [print_of(s, g, vs), vs] }
+    else if k == 12 {
+        ["if ${ex(s, g, vs, "b", 2)} { ${one_of(s, ["panic(\"p\")", "exit(3)", "assert(false, \"no\")"])} }", vs]
+    }
+    else { ["assert(${ex(s, g, vs, "b", 2)}, \"m\")", vs] }
+}
+// ─── programs ────────────────────────────────────────────────────────────────────────────────
+
+fn param_list(ps: Dyn, tys: Dyn) -> Str {
+    var out := ""
+    for i in 0..len(ps) {
+        let one = "${get(ps, i)}: ${tyname(get(tys, i))}"
+        out := if i == 0 { one } else { "${out}, ${one}" }
+    }
+    out
+}
+fn function(s: Dyn, g: Dyn) -> Str {
+    let r: Str = prop_span(s, "fn", fn(t) => function_go(t, g))
+    r
+}
+fn function_go(s: Dyn, g: Dyn) -> Str {
+    let name = fresh(g, "f")
+    let kind = wp(s, [6, 2, 1, 1])
+    if kind == 1 {
+        // counts a literal down; tail or not
+        let acc = "acc"
+        let vs = [["n", "i", 0], ["acc", "i", 0]]
+        let step = ex(s, g, vs, "i", 2)
+        let base = ex(s, g, vs, "i", 1)
+        let again = if prop_draw(s, 1) == 0 { "${name}_go(n - 1, ${step})" } else { "(${name}_go(n - 1, acc) + ${step})" }
+        push(get(g, "fns"), [name, ["i"], "i", ""])
+        "fn ${name}_go(n: i64, acc: i64) -> i64 {\n    if n <= 0 { ${base} } else { ${again} }\n}\nfn ${name}(x: i64) -> i64 { ${name}_go(${small(s, 0, 6)}, x) }\n"
+    } else {
+        let op = if kind == 2 && on(g, "try") { "fail" } else if kind == 3 && on(g, "with") { "ask" } else { "" }
+        let np = prop_draw(s, 3)
+        let ps = list()
+        let tys = list()
+        var vs: Dyn := if op == "" { [] } else { [[op, "!${op}", 0]] }
+        for i in 0..np {
+            let p = "a${i}"
+            let t = one_of(s, ["i", "s", "b", "li", "E", "P", "f"])
+            note_ty(g, t)
+            push(ps, p)
+            push(tys, t)
+            vs := plus(vs, p, t, 0)
+        }
+        let ret = one_of(s, ["i", "s", "b", "li", "E", "P"])
+        note_ty(g, ret)
+        let b: Dyn = stmts(s, g, vs, 1, 0, 3, false)
+        let e = ex(s, g, get(b, 1), ret, 3)
+        push(get(g, "fns"), [name, tys, ret, op])
+        let row = if op == "" { "" } else { " performs ${op}" }
+        "fn ${name}(${param_list(ps, tys)}) -> ${tyname(ret)}${row} {\n${get(b, 0)}    ${e}\n}\n"
+    }
+}
+
+fn joined(d: Dyn) -> Str {
+    var out := ""
+    for k in keys(d) { out := if out == "" { k } else { "${out},${k}" } }
+    if out == "" { "-" } else { out }
+}
+fn off_dict(off: Str) -> Dyn {
+    let d = dict()
+    for w in split(off, ",") { if len(w) > 0 { insert(d, w, 1) } }
+    d
+}
+fn has_use(g: Dyn, t: Str) -> Bool { has(get(g, "uses"), t) }
+
+fn program(s: Dyn, off: Dyn) -> Str {
+    let g = dict()
+    insert(g, "n", 0)
+    insert(g, "size", 90)
+    insert(g, "nocall", 0)
+    insert(g, "interp", 0)
+    insert(g, "off", off)
+    insert(g, "uses", dict())
+    insert(g, "novm", dict())
+    insert(g, "fns", list())
+    var fns := ""
+    // two profiles: programs the VM can also run, and everything
+    insert(g, "vm", prop_flip(s, 1, 2))
+    let nf = wp(s, [2, 3, 3, 1])
+    for i in 0..nf { fns := concat(fns, function(s, g)) }
+    let b: Dyn = stmts(s, g, [], 1, 1, 6, false)
+    let code = prop_draw(s, 3)
+    let main = "fn main() -> i64 {\n${get(b, 0)}    ${if code == 0 { "0" } else if code == 1 { "7" } else { "200" }}\n}\n"
+    var pre := ""
+    var lst := ""
+    for w in ["map", "append", "filter"] { if has_use(g, w) { lst := if lst == "" { w } else { "${lst}, ${w}" } } }
+    if lst != "" { pre := concat(pre, "use std::list::{${lst}}\n")  novm(g, "import") }
+    if has_use(g, "P") { pre := concat(pre, "struct P {\n    a: i64,\n    t: Str,\n}\n") }
+    if has_use(g, "E") { pre := concat(pre, "enum E {\n    Ea,\n    Eb(i64),\n    Ec(i64, E),\n}\n") }
+    if has_use(g, "try") { pre := concat(pre, "effect Fail {\n    fail(c: i64) -> Never\n}\n") }
+    if has_use(g, "with") { pre := concat(pre, "effect Ask {\n    ask(n: i64) -> i64\n}\nhandler Plus for Ask {\n    ask(n) => resume(n + 3)\n}\nhandler Quit for Ask {\n    ask(n) => n\n}\n") }
+    if has_use(g, "Flip") { pre := concat(pre, "effect Flip {\n    gr[2] flip() -> i64\n}\nhandler Both for Flip {\n    flip() => resume(1) + resume(10)\n}\n") }
+    if has_use(g, "uid") { pre := concat(pre, "fn u_id(x: i64) -> i64 { x }\n") }
+    if has_use(g, "uadd") { pre := concat(pre, "fn u_op(x, y) { x * y - x }\n") }
+    if has_use(g, "ult") { pre := concat(pre, "fn u_lt(x: Dyn, y: Dyn) -> Bool { x < y }\n") }
+    "// uses: ${joined(get(g, "uses"))}\n// novm: ${joined(get(g, "novm"))}\n${pre}${fns}${main}"
+}
+
+// ─── the commands ────────────────────────────────────────────────────────────────────────────
+
+fn token_of(id: Str, off: Str, seed: i64, choices: Dyn) -> Str {
+    prop_encode(PropToken(name: "tierdiff", id: id, tier: "off:${off}", seed: seed, choices: choices))
+}
+fn off_of(tier: Str) -> Str { if substr(tier, 0, 4) == "off:" { substr(tier, 4, len(tier) - 4) } else { "" } }
+
+fn cmd_gen(seed: i64, n: i64, dir: Str, off: Str) -> i64 {
+    let o = off_dict(off)
+    let g = fn(s) => program(s, o)
+    var i := 0
+    for cs in prop_samples(g, seed, n) {
+        i := i + 1
+        let num = "${10000 + i}"
+        match prop_build(g, cs) {
+            Ok(src) => write_file("${dir}/p${substr(num, 1, 4)}.ax", "// replay: ${token_of("sample", off, seed, cs)}\n${src}"),
+            Err(e) => panic("tierdiff_gen: a sample does not rebuild: ${prop_error(e)}"),
+        }
+    }
+    0
+}
+
+fn cmd_show(token: Str) -> i64 {
+    match prop_decode(token) {
+        Err(e) => { print(prop_error(e))  1 },
+        Ok(x) => {
+            let t: PropToken = x
+            let o = off_dict(off_of(t.tier))
+            match prop_build(fn(s) => program(s, o), t.choices) {
+                Err(e) => { print(prop_error(e))  1 },
+                Ok(src) => { print("// replay: ${token}\n${src}")  0 },
+            }
+        },
+    }
+}
+
+// the identity of a program's disagreement, "" when the tiers agree: the runner's own verdict on
+// one file (`$TD_RUNNER --one <file> <dir>` writes it to <dir>/verdict).
+fn verdict(src: Str, dir: Str) -> Str {
+    write_file("${dir}/m.ax", src)
+    let rc = system("${getenv("TD_RUNNER")} --one ${dir}/m.ax ${dir}/run > /dev/null 2>&1")
+    let v = split(read_file("${dir}/run/verdict"), "\n")
+    let head: Str = get(v, 0)
+    if substr(head, 0, 5) == "DIFF " { substr(head, 5, len(head) - 5) } else { "" }
+}
+
+fn cmd_min(token: Str, runs: i64, dir: Str) -> i64 {
+    match prop_decode(token) {
+        Err(e) => { print(prop_error(e))  1 },
+        Ok(x) => {
+            let t: PropToken = x
+            let off = off_of(t.tier)
+            let o = off_dict(off)
+            let base = prop_opts(t.seed)
+            let opts = PropOpts(seed: t.seed, cases: 1, max_shrinks: runs, tier: t.tier, announce: false)
+            match prop_adopt("tierdiff", fn(s) => program(s, o), fn(src) => verdict(src, dir), t.choices, opts) {
+                Err(e) => { print(prop_error(e))  1 },
+                Ok(y) => {
+                    let r: PropResult = y
+                    if r.verdict == "PASSED" { print("the tiers agree on this program")  3 } else {
+                        write_file("${dir}/min.ax", "// tierdiff: ${r.id}\n// replay: ${r.token}\n${r.value}")
+                        print("${r.id}: ${r.shrinks} runs, ${if r.complete { "a local minimum" } else { "stopped by the run limit" }}")
+                        0
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn main() -> i64 {
+    let c = argv(1)
+    if c == "gen" { cmd_gen(str_to_int(argv(2)), str_to_int(argv(3)), argv(4), argv(5)) }
+    else if c == "show" { cmd_show(argv(2)) }
+    else if c == "min" { cmd_min(argv(2), str_to_int(argv(3)), argv(4)) }
+    else { print("usage: tierdiff_gen gen <seed> <count> <dir> [off] | show <token> | min <token> <runs> <dir>")  2 }
+}
