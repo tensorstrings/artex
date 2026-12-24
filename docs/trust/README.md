@@ -37,8 +37,8 @@ run-time floor is the backstop the proofs do not yet remove (ADR-0154, ADR-0167)
 are both known and differ are a compile error.
 
 **Does not establish:** anything about `Dyn` values (they are checked when the program runs, and
-only shallowly), that an operation has a handler (an unhandled operation passes `ax check` and dies
-at run time, probe `p15`), that the handler name in `with H` exists (probe `h09`), that a type
+only shallowly), that every operation has a handler (one reached through a function without a
+`performs` clause or a lambda passes `ax check` and dies at run time), that a type
 name you wrote exists (a misspelled one, `x: Strng`, is accepted and checks nothing, probe
 `e09b`), that the program
 terminates, or that it is memory-safe under every build. The known places where `ax check` says ok

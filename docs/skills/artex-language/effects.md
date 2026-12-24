@@ -33,8 +33,10 @@ Rules:
 - The value of `try { .. } handle E(x) => h` is the body's value, or `h` if the operation was
   performed. The body stops at the operation; nothing after it runs.
 - A function with no `performs` clause is not row-checked. A function with `performs` and a
-  missing name is `AX0010`. An operation with no handler anywhere passes `ax check` and stops the
-  program at run time ("unhandled effect op").
+  missing name is `AX0010`. `AX0010` also covers an operation that reaches `main` unhandled,
+  performed there or declared by a function it calls. Reached only through a function with no
+  `performs` clause or a lambda, it still passes and stops the program at run time ("unhandled
+  effect op").
 - Declare operation parameters with types; a struct payload works:
   `parse_fail(e: ParseError) -> Never`, then `handle ParseFail(e) => e.line`.
 - Both arms must have the same type. For an empty typed collection in a handler arm, bind it:

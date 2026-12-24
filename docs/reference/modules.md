@@ -124,7 +124,7 @@ error[AX0007]: visibility error in `modules_2_err`: `scale` is not pub in `modul
   |                          ^
 ```
 
-Duplicate definitions of a name inside one module are a hard error (`AX0009`). Two modules in
+Two functions of the same name inside one file are a hard error (`AX0009`), in either dialect. Two modules in
 one unit must not declare a type, enum, constructor, effect or handler of the same name
 (`AX0026`).
 

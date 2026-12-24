@@ -11,8 +11,10 @@ the two differences named below (`assert`'s message evaluation, and what `argv` 
 
 ## Output — `print` and `eprint`
 
-Both are **ambient `io` builtins** (ADR-0011): nothing to import, no effect row to declare, and
-a `with H { .. }` whose `H for IO` provides a clause intercepts either one.
+Both are **ambient `io` builtins** (ADR-0011): nothing to import, no effect row to declare.
+They cannot be intercepted yet: `handler H for IO` is an error (`AX0025`) unless the program
+declares its own `effect IO`. To capture or mock output, declare an effect with its own operation
+names (`effect Console { say(s: Str) -> i64 }`), perform that, and let one handler call `print`.
 
 | call | fd | shape |
 |---|---|---|

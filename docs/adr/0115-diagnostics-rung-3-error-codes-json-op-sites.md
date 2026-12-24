@@ -47,11 +47,11 @@ class-prefix catch-alls (`"grade error "`, `"type error "`). The registry:
 | AX0003 | unbound variable                        | `unbound variable`              | `typeck.ax`, `verify.ax::ub_vars` |
 | AX0004 | unbound / unknown function              | `unbound fn`/`unknown function` | `verify.ax::unbound_err`, `typeck.ax` |
 | AX0005 | type mismatch (class catch-all)         | `type error ` prefix            | `typeck.ax` |
-| AX0006 | return-type mismatch                    | `returns `                      | `typeck.ax::def_reason` |
+| AX0006 | return-type mismatch                    | `returns `                      | `typeck.ax::def_reason`, `reach.ax::never_reason` |
 | AX0007 | visibility (not pub)                    | `visibility error`              | `resolve.ax` |
 | AX0008 | not imported                            | `not imported from`             | `resolve.ax::res_refs` |
 | AX0009 | duplicate definition                    | `duplicate definition`          | `resolve.ax::res_dup_name` |
-| AX0010 | effect-row violation                    | `not in declared effect row`    | `typeck.ax::row_reason` |
+| AX0010 | effect-row violation                    | `not in declared effect row` / `` `main` has no caller to install one `` | `typeck.ax::row_reason`, `reach.ax::main_reach_reason` |
 | AX0011 | strict param-row violation              | `outside its strict param row`  | `ugrade.ax::sc_call` |
 | AX0012 | failure-precondition violation          | `failure precondition`          | `verify.ax::pre_scan` |
 | AX0013 | usage-grade violation                   | `grade error ` prefix           | `grade.ax` |
@@ -66,7 +66,7 @@ class-prefix catch-alls (`"grade error "`, `"type error "`). The registry:
 | AX0022 | loop-invariant fault (ADR-0116 slice 3) | `loop invariant` (`not established on entry` / `not preserved by the iteration` / `names \`x\`, which is not in the loop's state set`) | `verify.ax::loopinv_reason` |
 | AX0023 | cross-module name ambiguity (artex-a1t3) | `ambiguous name` (a reference meaning a LOSING module's definition of a name the flat unit binds elsewhere; a bare name imported twice / colliding with a local) | `resolve.ax::res_ref_one`, `res_quals` |
 | AX0024 | pipe misuse (ADR-0118)                  | `must be a call or a function name` (the RHS restriction) / ``at most one `_` hole`` | `parse.ax::pipe_desugar` |
-| AX0025 | directed-perform receiver (artex-vkj8)  | `must be a capability` (a `recv.op(..)` whose receiver has definite non-capability evidence — literal/arith/lambda/ctor/list-builtin/let-bound thereof; Dyn receivers stay gradual and fail loudly at the interpreter instead of the former silent 0) | `typeck.ax::dperf_reason` |
+| AX0025 | directed-perform receiver (artex-vkj8)  | `must be a capability` (a `recv.op(..)` whose receiver has definite non-capability evidence — literal/arith/lambda/ctor/list-builtin/let-bound thereof; Dyn receivers stay gradual and fail loudly at the interpreter instead of the former silent 0) / `must be a static handler name` (`with` on an undeclared handler) / `builtin IO cannot be intercepted` (`handler H for IO`, ADR-0011) | `typeck.ax::dperf_reason`, `grade.ax::cap_region_walk`, `reach.ax::handler_err` |
 | AX0026 | cross-module TYPE collision (artex-zhok, ADR-0122 slice 1) | `is defined in both` (a struct/enum/ctor/effect/effect-op/handler name declared in two DIFFERENT modules of one unit — the flat parse's last decl wins and field elaboration bakes the winner's positional slot order into every module's reads, a memory-level misbind) | `resolve.ax::res_ty_mods` |
 | AX0027 | realized-resume ceiling violation (ADR-0126 S2) | `exceeds the multiplicity ceiling` (a clause's realized resume interval above the op's `@mc:`) / `may drop the resumption` (realized lo below a floor >= 1 — gr[1]/lin/strict-bare) | `grade.ax::resume_reason` |
 | AX0028 | ceiling/resume-type incoherence (ADR-0126) | `a mult-0 op never resumes` (gr[0]/ghost with a non-`Never` resume type) / ``a `Never` op cannot resume`` (`-> Never` with ceiling hi > 0) | `grade.ax::mc_reason` |

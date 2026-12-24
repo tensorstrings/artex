@@ -248,12 +248,12 @@ true
 
 ## 7. `ax check` passes programs that fail when run
 
-An operation performed with no handler anywhere is not reported by `ax check`, and neither is
-an unknown handler name in `with`. `ax run` of the first stops with a named error:
+`ax check` reports an operation that reaches `main` with no handler around it, whether `main`
+performs it directly or calls a function that declares it in `performs`:
 
 ```artex
-// `ax run` of a program whose `main` performs an op nobody handles: `ax check` says ok,
-// the run stops with a named error.
+// Expected to FAIL `ax check`: `main` calls a function that performs `ask`, and no handler
+// encloses the call.
 effect Ask {
     ask() -> i64
 }
@@ -268,20 +268,30 @@ fn main() -> i64 {
 }
 ```
 
-*Snippet: `snippets/pitfalls_7_die.ax`*
+*Snippet: `snippets/pitfalls_7_err.ax`*
 
-`ax check` output: `ok`. `ax run` output (the same line on the interpreter, which prints it when
-the operation is performed; the native build refuses before anything runs):
+`ax check` output:
 
 ```
-error: unhandled effect op `ask` — no enclosing `try`/`with` region handles it
+error[AX0010]: type error in `main`: unhandled effect `ask` (performed by `needs`): no handler encloses it, and `main` has no caller to install one
+  --> docs/reference/snippets/pitfalls_7_err.ax:12:11
+   |
+12 |     print(needs())
+   |           ^
+help: wrap the call in `with H { .. }`, where handler `H` has a clause for `ask`
 ```
 
-The second case is quieter still: the unknown handler name is simply ignored.
+It does **not** report the operation when the path to it goes through a function without a
+`performs` clause, a lambda, or a handler's own clause. Those are the unchecked end of the
+gradient, and the program stops when the operation is performed:
+`` error: unhandled effect op `ask` — no enclosing `try`/`with` region handles it ``. A Failure
+(an operation of type `-> Never`) that reaches `main` is accepted too: stopping the program is
+what it means there.
+
+An unknown handler name in `with` is an error:
 
 ```artex
-// `ax check` does not look up the handler name in `with`: an unknown handler is accepted
-// and the body just runs.
+// Expected to FAIL `ax check`: `with` must name a declared handler.
 fn main() -> i64 {
     let r = with NoSuchHandler { 1 }
     print(r)
@@ -289,15 +299,20 @@ fn main() -> i64 {
 }
 ```
 
-*Snippet: `snippets/pitfalls_14.ax`*
+*Snippet: `snippets/pitfalls_14_err.ax`*
 
-Output:
+`ax check` output:
 
 ```
-1
+error[AX0025]: `with NoSuchHandler`: the handler position must be a static handler name — `NoSuchHandler` is not a declared handler
+ --> docs/reference/snippets/pitfalls_14_err.ax:3:18
+  |
+3 |     let r = with NoSuchHandler { 1 }
+  |                  ^
+help: declare it with `handler NoSuchHandler for E { .. }`, or import the module that does
 ```
 
-Ordering a compound value is also only caught when the program runs:
+Ordering a compound value is only caught when the program runs:
 
 ```artex
 // `ax check` accepts ordering on compound values; the run dies named.

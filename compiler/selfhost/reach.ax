@@ -1,0 +1,312 @@
+// selfhost/reach.ax — three whole-body questions the front end asks before accepting a unit:
+//   never_reason        can the body of a `-> Never` fn return?                     (AX0006)
+//   main_reach_reason   does `main` perform an operation that nothing handles?      (AX0010)
+//   handler_err         does every `with H { .. }` name a handler that can run?     (AX0025)
+// All three read the PRE-elaboration ftable and write nothing into it, so typeck.ax may call them
+// inside its per-def region brackets.
+
+use ast
+use ast::{ae_span, dym_best, is_bool_sp, is_id_tok, name_of, pos_at, rs_names, rs_walk}
+use ugrade::{ug_h_effect, ug_h_handler}
+
+// the direct subexpressions of `e`, in evaluation order (match guards precede their arm's body).
+fn rch_kids(e: AE) -> Dyn {
+    match e {
+        AAdd(a, b) => [a, b], ASub(a, b) => [a, b], AMul(a, b) => [a, b], ADiv(a, b) => [a, b], AMod(a, b) => [a, b],
+        ALt(a, b) => [a, b], AGt(a, b) => [a, b], ALe(a, b) => [a, b], AGe(a, b) => [a, b],
+        AEq(a, b) => [a, b], ANe(a, b) => [a, b], AAnd(a, b) => [a, b], AOr(a, b) => [a, b],
+        ALet(x, v, b) => [v, b],
+        AIf(c, t, el) => [c, t, el],
+        ACall(f, args, sp) => args,
+        ACtor(t, args, sp) => args,
+        AMatch(s, arms) => rch_arm_kids(arms, 0, push(list(), s)),
+        AField(b, f) => [b],
+        AWith(h, b) => [b],
+        AWithCap(c, h, b) => [b],
+        ALam(p, pty, b) => [b],
+        ATry(b, m, h) => [b, h],
+        APerform(cx, o, args) => rch_append(push(list(), cx), args, 0),
+        _ => list(),
+    }
+}
+fn rch_append(acc: Dyn, xs: Dyn, i: i64) -> Dyn { if i < len(xs) { rch_append(push(acc, get(xs, i)), xs, i + 1) } else { acc } }
+fn rch_arm_kids(arms: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => rch_arm_kids(arms, i + 1, push(rch_append(acc, g, 0), b)) }
+    } else { acc }
+}
+fn rch_has(d: Dyn, a: Str, b: Str) -> Bool { has(d, concat(a, b)) }
+
+// ─── `-> Never`: the body must not return ────────────────────────────────────────────────────────
+// `nvr` answers "evaluating `e` never yields a value". A body that ends in a death (`panic`, `exit`),
+// a `-> Never` operation, a call that itself never returns, or `while true` without `break` qualifies.
+// `st` maps a fn to 1 (assumed not to return) or 0 (it can). A recursive call is ASSUMED not to
+// return, which is right for the greatest fixpoint: a fn returns only through some path that does not
+// go back through itself. A 0 found late can invalidate a 1 used earlier, so nvr_top repeats the walk
+// until no new 0 appears. `loc` = the locally bound names (a local shadows a fn), plus "@resume"
+// inside a handler clause and "@nobreak" inside a loop helper that contains no `break`.
+fn nvr_any(xs: Dyn, i: i64, loc: Dyn, st: Dyn, ft: Dyn) -> Bool {
+    if i < len(xs) { if nvr(get(xs, i), loc, st, ft) { true } else { nvr_any(xs, i + 1, loc, st, ft) } } else { false }
+}
+fn nvr_arms(arms: Dyn, i: i64, loc: Dyn, st: Dyn, ft: Dyn) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => if nvr(b, nvr_arm_loc(p, loc), st, ft) { nvr_arms(arms, i + 1, loc, st, ft) } else { false } }
+    } else { true }
+}
+fn nvr_bind(loc: Dyn, x: Str) -> Dyn { insert(dict_copy(loc), x, 1) }
+// the pattern's binders, via rs_walk over a synthetic one-arm match.
+fn nvr_arm_loc(p: APat, loc: Dyn) -> Dyn {
+    let l = dict_copy(loc)
+    rs_walk(AMatch(ANum(0, 0 - 1), push(list(), Arm(p, list(), ANum(0, 0 - 1)))), l, dict(), dict())
+    l
+}
+fn nvr_lit(e: AE, v: i64) -> Bool { match e { ANum(n, sp) => n == v && is_bool_sp(sp), _ => false } }
+// the hoisted loop's "did the body break?" test: `get($lr$k, m) == 1` (parse.ax::hz_loop).
+fn nvr_brk_test(c: AE) -> Bool {
+    match c {
+        AEq(a, b) => match a {
+            ACall(f, args, sp) => f == "get" && len(args) == 2 && nvr_is_lr(get(args, 0)),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+fn nvr_is_lr(e: AE) -> Bool { match e { AVar(x, sp) => substr(x, 0, 4) == "$lr$", _ => false } }
+// does a loop helper's body `break`? (parse.ax::hz_break: a perform of its `$lx$` op whose carrier
+// ends in the flag 1; `continue` carries 0.) An inner loop is its own helper, so never seen here.
+fn nvr_breaks(e: AE) -> Bool {
+    let own = match e { ACall(f, args, sp) => substr(f, 0, 4) == "$lx$" && len(args) == 1 && nvr_flag1(get(args, 0)), _ => false }
+    if own { true } else { nvr_breaks_l(rch_kids(e), 0) }
+}
+fn nvr_breaks_l(xs: Dyn, i: i64) -> Bool { if i < len(xs) { if nvr_breaks(get(xs, i)) { true } else { nvr_breaks_l(xs, i + 1) } } else { false } }
+fn nvr_flag1(c: AE) -> Bool {
+    match c {
+        ACall(f, args, sp) => if len(args) == 2 { match get(args, 1) { ANum(n, s2) => n == 1, _ => false } } else { false },
+        _ => false,
+    }
+}
+fn nvr_call(f: Str, args: Dyn, loc: Dyn, st: Dyn, ft: Dyn) -> Bool {
+    if has(loc, f) { false }
+    else if f == "resume" { has(loc, "@resume") }
+    else if rch_has(ft, "@mz:", f) { true }
+    else if rch_has(ft, "@op:", f) { false }
+    else if substr(f, 0, 1) == "@" { false }
+    else if has(ft, f) {
+        if has(st, f) { get(st, f) == 1 }
+        else {
+            insert(st, f, 1)
+            let fd = get(ft, f)
+            // a callee that is itself declared `-> Never` is held to it by its own check.
+            if get(fd, 5) == "Never" { true }
+            else {
+                let l0 = dict()
+                rs_names(get(fd, 0), 0, l0)
+                let l = if substr(f, 0, 6) == "$loop$" && !nvr_breaks(get(fd, 1)) { insert(l0, "@nobreak", 1) } else { l0 }
+                let r = nvr(get(fd, 1), l, st, ft)
+                insert(st, f, if r { 1 } else { 0 })
+                r
+            }
+        }
+    }
+    else { f == "panic" || f == "exit" || f == "sys_exit" || (f == "assert" && len(args) > 0 && nvr_lit(get(args, 0), 0)) }
+}
+// a `with H` ends with a CLAUSE's value when the clause does not resume, so every clause of H must
+// not return either; `resume` counts as not returning, because the body it re-enters does not.
+fn nvr_clauses(ks: Dyn, pre: Str, i: i64, st: Dyn, ft: Dyn) -> Bool {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, len(pre)) == pre {
+            let row = get(ft, k)
+            let l = insert(dict(), "@resume", 1)
+            rs_names(get(row, 0), 0, l)
+            if nvr(get(row, 1), l, st, ft) { nvr_clauses(ks, pre, i + 1, st, ft) } else { false }
+        } else { nvr_clauses(ks, pre, i + 1, st, ft) }
+    } else { true }
+}
+fn nvr(e: AE, loc: Dyn, st: Dyn, ft: Dyn) -> Bool {
+    match e {
+        AAnd(a, b) => nvr(a, loc, st, ft),       // the right operand may be skipped
+        AOr(a, b) => nvr(a, loc, st, ft),
+        ALet(x, v, b) => if nvr(v, loc, st, ft) { true } else { nvr(b, nvr_bind(loc, x), st, ft) },
+        AIf(c, t, el) => {
+            if nvr(c, loc, st, ft) { true }
+            else if nvr_lit(c, 1) { nvr(t, loc, st, ft) }
+            else if nvr_lit(c, 0) || (has(loc, "@nobreak") && nvr_brk_test(c)) { nvr(el, loc, st, ft) }
+            else if nvr(t, loc, st, ft) { nvr(el, loc, st, ft) } else { false }
+        },
+        AMatch(s, arms) => if nvr(s, loc, st, ft) { true } else { nvr_arms(arms, 0, loc, st, ft) },
+        ACall(f, args, sp) => if nvr_any(args, 0, loc, st, ft) { true } else { nvr_call(f, args, loc, st, ft) },
+        ALam(p, pty, b) => false,
+        AWith(h, b) => if nvr(b, loc, st, ft) { nvr_clauses(keys(ft), "@h:${h}:", 0, st, ft) } else { false },
+        AWithCap(c, h, b) => if nvr(b, nvr_bind(loc, c), st, ft) { nvr_clauses(keys(ft), "@h:${h}:", 0, st, ft) } else { false },
+        ATry(b, m, h) => if nvr(b, loc, st, ft) { nvr(h, nvr_bind(loc, get(m, 1)), st, ft) } else { false },
+        APerform(cx, o, args) => if nvr_any(rch_kids(e), 0, loc, st, ft) { true } else { nvr_call(o, args, dict(), st, ft) },
+        _ => nvr_any(rch_kids(e), 0, loc, st, ft),
+    }
+}
+// the token of the first tail expression that does return: where the diagnostic points.
+fn nvr_site(e: AE, loc: Dyn, st: Dyn, ft: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => nvr_site(b, nvr_bind(loc, x), st, ft),
+        AIf(c, t, el) => if nvr(t, loc, st, ft) || nvr_lit(c, 0) { nvr_site(el, loc, st, ft) } else { nvr_site(t, loc, st, ft) },
+        AMatch(s, arms) => nvr_site_arms(s, arms, 0, loc, st, ft),
+        _ => ae_span(e),
+    }
+}
+fn nvr_site_arms(s: AE, arms: Dyn, i: i64, loc: Dyn, st: Dyn, ft: Dyn) -> i64 {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, b) => {
+                let l = nvr_arm_loc(p, loc)
+                if nvr(b, l, st, ft) { nvr_site_arms(s, arms, i + 1, loc, st, ft) } else { nvr_site(b, l, st, ft) }
+            }
+        }
+    } else { ae_span(s) }
+}
+// the entries of `st` proved able to return, kept for the next round.
+fn nvr_zeros(st: Dyn, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) { nvr_zeros(st, ks, i + 1, if get(st, get(ks, i)) == 0 { insert(acc, get(ks, i), 0) } else { acc }) } else { acc }
+}
+fn nvr_top(body: AE, loc: Dyn, known: Dyn, ft: Dyn) -> Str {
+    let st = dict_copy(known)
+    let r = nvr(body, loc, st, ft)
+    let z = nvr_zeros(st, keys(st), 0, dict())
+    if !r {
+        pos_at(nvr_site(body, loc, st, ft), "returns a value, but the function is declared `-> Never`\nhelp: a `-> Never` function must not return: end every path with `panic(..)`, `exit(..)`, a `-> Never` operation or another `-> Never` call, or declare the type it returns")
+    }
+    else if len(keys(z)) > len(keys(known)) { nvr_top(body, loc, z, ft) }
+    else { "" }
+}
+// "" unless `fdef` (declared `-> Never`) has a body that can return.
+pub fn never_reason(fdef: Dyn, ft: Dyn) -> Str {
+    let loc = dict()
+    rs_names(get(fdef, 0), 0, loc)
+    nvr_top(get(fdef, 1), loc, dict(), ft)
+}
+
+// ─── `main` is the outermost frame: an operation that escapes it has no handler ──────────────────
+// Definite performs only, so a program with a handler in place is never refused: the operations `main`
+// (or a loop in it) performs directly, and the DECLARED rows of the functions it calls. Not followed:
+// a callee with no `performs` clause (the gradual hole, ADR-0089 / VISION.md §5), a lambda (it runs
+// where it is called, perhaps under a handler), a directed perform (its capability carries the
+// handler), a row variable, and a handler clause's own performs. Those still die named at run time.
+// A Failure (`-> Never`) is excluded: dying at `main` is its meaning when unhandled (ADR-0154).
+fn mrc_open(op: Str, hs: Dyn, ft: Dyn) -> Bool { rch_has(ft, "@op:", op) && !rch_has(ft, "@mz:", op) && !has(hs, op) && substr(op, 0, 1) != "$" }
+fn mrc_row(row: Dyn, i: i64, hs: Dyn, ft: Dyn) -> Str {
+    if i < len(row) { if mrc_open(get(row, i), hs, ft) { get(row, i) } else { mrc_row(row, i + 1, hs, ft) } } else { "" }
+}
+fn mrc_list(xs: Dyn, i: i64, bd: Dyn, hs: Dyn, seen: Dyn, ft: Dyn) -> Dyn {
+    if i < len(xs) {
+        let r = mrc_walk(get(xs, i), bd, hs, seen, ft)
+        if len(r) > 0 { r } else { mrc_list(xs, i + 1, bd, hs, seen, ft) }
+    } else { list() }
+}
+// [op, token, callee] of the first unhandled perform, or []. `bd` = names bound anywhere in the body:
+// a local may shadow an operation, so those are left alone.
+fn mrc_walk(e: AE, bd: Dyn, hs: Dyn, seen: Dyn, ft: Dyn) -> Dyn {
+    match e {
+        ALam(p, pty, b) => list(),
+        AWith(h, b) => mrc_walk(b, bd, ug_h_handler(h, ft, hs), seen, ft),
+        AWithCap(c, h, b) => mrc_walk(b, bd, ug_h_handler(h, ft, hs), seen, ft),
+        ATry(b, m, h) => {
+            let r = mrc_walk(b, bd, ug_h_effect(get(m, 0), ft, hs), seen, ft)
+            if len(r) > 0 { r } else { mrc_walk(h, bd, hs, seen, ft) }
+        },
+        ACall(f, args, sp) => {
+            let r = mrc_list(args, 0, bd, hs, seen, ft)
+            if len(r) > 0 || has(bd, f) { r }
+            else if mrc_open(f, hs, ft) { [f, sp, ""] }
+            else if rch_has(ft, "@row:", f) {
+                let op = mrc_row(get(ft, concat("@row:", f)), 0, hs, ft)
+                if len(op) > 0 { [op, sp, f] } else { list() }
+            }
+            else if substr(f, 0, 6) == "$loop$" && has(ft, f) && !has(seen, f) { mrc_fn(f, hs, insert(seen, f, 1), ft) }
+            else { list() }
+        },
+        _ => mrc_list(rch_kids(e), 0, bd, hs, seen, ft),
+    }
+}
+fn mrc_fn(f: Str, hs: Dyn, seen: Dyn, ft: Dyn) -> Dyn {
+    let fd = get(ft, f)
+    let bd = dict()
+    rs_names(get(fd, 0), 0, bd)
+    rs_walk(get(fd, 1), bd, dict(), dict())
+    mrc_walk(get(fd, 1), bd, hs, seen, ft)
+}
+pub fn main_reach_reason(ft: Dyn) -> Str {
+    let r = mrc_fn("main", dict(), dict(), ft)
+    if len(r) == 0 { "" }
+    else {
+        let via = if get(r, 2) == "" { "" } else { " (performed by `${get(r, 2)}`)" }
+        pos_at(get(r, 1), "unhandled effect `${get(r, 0)}`${via}: no handler encloses it, and `main` has no caller to install one\nhelp: wrap the call in `with H { .. }`, where handler `H` has a clause for `${get(r, 0)}`")
+    }
+}
+
+// ─── `with H { .. }`: H must be declared ─────────────────────────────────────────────────────────
+// `with c = H { .. }` has the same rule in grade.ax::cap_region_walk (AX0025). The token scan gives
+// the exact position and reaches every body; the AST pass catches a `with` inside a `${..}` hole,
+// which is one opaque token. Handler names come from the `handler NAME` tokens because a handler
+// without clauses leaves no "@h:" key.
+fn uhn_decls(toks: Dyn) -> Dyn {
+    let ds = dict()
+    var i := 0
+    while i + 1 < len(toks) {
+        if get(toks, i) == "id:handler" && is_id_tok(get(toks, i + 1)) { insert(ds, name_of(get(toks, i + 1)), 1) }
+        i := i + 1
+    }
+    ds
+}
+fn uhn_msg(h: Str, ds: Dyn) -> Str {
+    let s = dym_best(h, keys(ds))
+    let hint = if len(s) > 0 { "a handler `${s}` is declared — did you mean that?" } else { "declare it with `handler ${h} for E { .. }`, or import the module that does" }
+    "`with ${h}`: the handler position must be a static handler name — `${h}` is not a declared handler\nhelp: ${hint}"
+}
+fn uhn_holes(e: AE, ds: Dyn) -> Str {
+    match e {
+        AWith(h, b) => if has(ds, h) { uhn_holes(b, ds) } else { pos_at(ae_span(b), uhn_msg(h, ds)) },
+        _ => uhn_holes_l(rch_kids(e), 0, ds),
+    }
+}
+fn uhn_holes_l(xs: Dyn, i: i64, ds: Dyn) -> Str {
+    if i < len(xs) { let r = uhn_holes(get(xs, i), ds)  if len(r) > 0 { r } else { uhn_holes_l(xs, i + 1, ds) } } else { "" }
+}
+fn uhn_defs(ft: Dyn, ks: Dyn, i: i64, ds: Dyn) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let r = if substr(k, 0, 1) == "@" && substr(k, 0, 3) != "@h:" { "" } else { uhn_holes(get(get(ft, k), 1), ds) }
+        if len(r) > 0 { r } else { uhn_defs(ft, ks, i + 1, ds) }
+    } else { "" }
+}
+// `handler H for IO` over the BUILTIN io (`print`, `read_file`, ..) intercepts nothing on either
+// tier: ADR-0011's seam is not implemented, so it is refused. An `effect IO { .. }` declared in the
+// unit is an ordinary effect.
+fn uhn_io(toks: Dyn) -> Str {
+    var i := 0
+    var at := 0 - 1
+    var own := false
+    while i + 3 < len(toks) {
+        if get(toks, i) == "id:effect" && get(toks, i + 1) == "id:IO" { own := true }
+        if at < 0 && get(toks, i) == "id:handler" && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "id:for" && get(toks, i + 3) == "id:IO" { at := i + 3 }
+        i := i + 1
+    }
+    if at < 0 || own { "" }
+    else { pos_at(at, "builtin IO cannot be intercepted yet: `handler ${name_of(get(toks, at - 2))} for IO` would never run (ADR-0011)\nhelp: declare your own effect with its own operation names, such as `effect Console { say(s: Str) -> i64 }`, and call `say` where you now call `print`") }
+}
+// the handler checks over a unit: `toks` is its raw lex, `ft` its parsed table.
+pub fn handler_err(toks: Dyn, ft: Dyn) -> Str {
+    let io = uhn_io(toks)
+    if len(io) > 0 { io } else { unknown_handler_err(toks, ft) }
+}
+fn unknown_handler_err(toks: Dyn, ft: Dyn) -> Str {
+    let ds = uhn_decls(toks)
+    var i := 0
+    var bad := 0 - 1
+    while i + 2 < len(toks) && bad < 0 {
+        if get(toks, i) == "id:with" && is_id_tok(get(toks, i + 1)) && get(toks, i + 2) == "punct:{" {
+            let h = name_of(get(toks, i + 1))
+            if h != "Region" && !has(ds, h) { bad := i + 1 }
+        }
+        i := i + 1
+    }
+    if bad >= 0 { pos_at(bad, uhn_msg(name_of(get(toks, bad)), ds)) } else { uhn_defs(ft, keys(ft), 0, ds) }
+}

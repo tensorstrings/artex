@@ -226,8 +226,8 @@ to the path; a branch that never returns ends it:
 - **A branch that never returns** — `panic(..)`, `exit(..)`, `assert(false, ..)`, an operation
   declared `-> Never` (a Failure), or a call to a function declared `-> Never` whose body never
   returns — proves any postcondition on its path: PROVED means "holds whenever the function
-  returns normally". A function declared `-> Never` whose body can return a value is not
-  trusted. After a run-time `assert(c, msg)` returns, `c` holds.
+  returns normally". A function declared `-> Never` whose body can return a value is an
+  error (`AX0006`). After a run-time `assert(c, msg)` returns, `c` holds.
 - **A `let` bound to an `if`, a `match` or a block** knows which branch produced the value:
   after `let m = if a > b { a } else { b }`, the path holds `(a > b && m == a) || (a <= b && m == b)`.
   The same join applies to a statement-position `if`: after `if c { A } else { B }` the known

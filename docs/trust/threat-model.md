@@ -16,6 +16,11 @@ and stores of freshly allocated cells under known Boolean guards. It can
 miss stores inside helpers when it cannot resolve the guard.
 See [region limits](../reference/stdlib.md#stdregion).
 
+**Update (artex-o9u.2):** `h14` (`AX0006`), `h09` (`AX0025`), `e26` (`AX0009`), `p15` and `h31`
+(`AX0010`) now fail `ax check`. An unhandled operation is still found only at run time when it is
+reached through a function without a `performs` clause, a lambda, a capability, or a handler's own
+clause. The rows below record the earlier behavior.
+
 Artex is a pre-1.0 research language. Nothing here has been security-audited. This page says what
 the existing mechanisms are meant to stop, what they do not stop, and what is out of scope.
 

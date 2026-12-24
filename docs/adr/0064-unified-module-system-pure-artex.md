@@ -177,6 +177,11 @@ native-seed-chain migration vehicle at work, not an exception to it; `scripts/re
 then runs green from the new seed permanently. (Resolved during artex-zqxv; recorded here so the
 decision's home is the ADR, per the decision-log rule.)
 
+## Amendment (2026-12-24, artex-o9u.2): in-file duplicates are an error in flat units too
+
+Two `fn`s of one name in ONE file are `AX0009` in either dialect; `ax test` applies the rule to the
+test file. The flat unit's last-wins rule now covers only names defined in different files.
+
 ## Pointers
 ADR-0012 (revised), ADR-0033 (fixpoint), ADR-0036 (honest floor), ADR-0061 (`0tb.4` registry),
 `artex-ypp` (off-Rust tail), `bd memories prefer-ax-and-unify`.

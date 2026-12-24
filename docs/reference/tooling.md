@@ -314,11 +314,11 @@ error[AX0005]: type error in `double`: ...
 | AX0003 | unbound variable (including a name in a `where` that is not a parameter) |
 | AX0004 | unbound function |
 | AX0005 | type mismatch (also non-exhaustive enum `match`, no such field, `List`/`Dict`/function-type and arity mismatches, an out-of-range narrow-int literal, wrong builtin arity) |
-| AX0006 | return type mismatch |
+| AX0006 | return type mismatch (also a `-> Never` function that can return) |
 | AX0007 | visibility: the name exists but is not `pub` |
 | AX0008 | name not imported |
 | AX0009 | duplicate definition |
-| AX0010 | effect row violation |
+| AX0010 | effect row violation (also an operation that reaches `main` with no handler) |
 | AX0011 | strict parameter row violation |
 | AX0012 | failure-precondition violation |
 | AX0013 | usage-grade violation (`lin`, `aff`, `ghost`, `gr[n]`): used the wrong number of times, or passed, stored or rebound where its uses cannot be counted |
@@ -333,7 +333,7 @@ error[AX0005]: type error in `double`: ...
 | AX0022 | loop invariant not established or not preserved |
 | AX0023 | ambiguous bare name imported from two modules |
 | AX0024 | pipe misuse |
-| AX0025 | directed-perform receiver is not a capability |
+| AX0025 | directed-perform receiver is not a capability, `with` names an undeclared handler, or a handler is for the builtin `IO` |
 | AX0026 | the same type name declared in two modules |
 | AX0027 | handler clause resumes more or fewer times than the operation allows |
 | AX0028 | operation multiplicity and result type disagree |

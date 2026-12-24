@@ -97,3 +97,12 @@ first-class type error naming the enclosing function and the operation (classifi
   variables) so higher-order code composes; capability-directed rows (tie `c.op` to `c`'s installed
   handler, not just the ambient stack); wiring the row into `ax verify`'s obligations so a mult-0
   Failure surface becomes a checked pre/post (ADR-0003's temporal `(Φμ, Φν)` horizon).
+
+## Amendment (2026-12-24, artex-o9u.2): `main` is closed
+
+Nothing can handle an operation that leaves `main`, so an ordinary operation that `main` performs,
+or that the `performs` row of a function it calls declares, must be handled there: `AX0010`
+otherwise, with or without a row on `main`. This stays inside the gradual rule of ADR-0089: a callee
+with no `performs` clause is not walked, and neither are lambdas, directed performs, row variables
+or handler clauses. Those still die named at run time. A Failure (`-> Never`) is exempt, because
+ending the program at `main` is its meaning (ADR-0154).

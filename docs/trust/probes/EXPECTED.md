@@ -8,6 +8,10 @@ fixpoint byte-for-byte), on a shared machine.
 `build` with `AX0032` for both `AX_GC=0` and `AX_GC=1`. The row below records
 the historical behavior.
 
+**Update (artex-o9u.2):** `check` now rejects `h14_never_returns` and `v05_never_trusted` (`AX0006`),
+`h09_no_handler_name` (`AX0025`), `e26_dup` (`AX0009`), `p15_unhandled_op` and
+`h31_handler_missing_clause` (`AX0010`). Their rows below record the earlier behavior.
+
 How they were run (copy them outside the repository first; build products land beside the
 source), each under `ulimit -v 6000000` and `timeout 120`:
 

@@ -44,6 +44,13 @@ one mechanism the thesis claims spans all side effects.
   write") rides the capability-reification surface (`artex-vd6`) and escape soundness
   (ADR-0010 / `artex-l5p`); nothing here precludes it.
 
+## Status note (2026-12-24, artex-o9u.10): interception is not implemented
+
+The `handler H for IO` seam described above exists on neither tier: builtin IO is dispatched before
+the handler stack is searched, so such a handler never ran. It is now a check error (`AX0025`)
+unless the unit declares its own `effect IO`, which is an ordinary effect. This is the owner's
+tentative ruling until the seam is built; the rest of the decision stands.
+
 ## Consequences / open
 
 - `print`/`read_file`/`write_file` are reserved operation names at the dynamic tier; a

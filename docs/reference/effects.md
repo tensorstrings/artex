@@ -72,7 +72,9 @@ asked: second
 checker infers the body's row and requires it to fit the declaration (`AX0010` if an
 operation escapes). The row is **opt-in**: a function with no `performs` clause is not
 checked (the gradual end), and an empty clause `performs` says the function is effect-free,
-so everything is handled inside.
+so everything is handled inside. `main` is the exception: nothing can handle an operation that
+leaves it, so an operation it performs, or that a function it calls declares, must be handled
+there (`AX0010`). A Failure (`-> Never`, below) may still end the program at `main`.
 
 ```artex
 // Expected to FAIL `ax check`: `bump` performs `tick` but declares an
