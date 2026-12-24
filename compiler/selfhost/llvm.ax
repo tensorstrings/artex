@@ -12,7 +12,7 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_err, lex_pos}
-use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, dynfld_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, ord_mix_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
+use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, cast_hint, dynfld_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, ord_bool_msg, is_bool_sp, ord_mix_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{decl_trunc_err, elaborate, macros_of, parse_defs, parse_err, parse_tail_err, parse_tail_into, read, skip_use}
 use ast::{unwind_release}
 use ast::{narrow_hi, narrow_lo, range_head}
@@ -51,6 +51,47 @@ fn ll_retag(v: Str, buf: Dyn, ctr: Dyn) -> Str {
     push(buf, "${t} = or i64 ${s}, 1")
     t
 }
+
+// ─── ADR-0172: Bool has its own run-time value ───────────────────────────────────────────────
+// A PROGRAM module (cabi 0) gives `true`/`false` their own words: two immediates below the first
+// mappable page, false = 2 and true = 6. They are neither fixnums (low bit clear) nor cell pointers
+// (< 4096 — every rt.ax tag probe tests ax_imm first, the collector's lookup misses them), they
+// differ in bit 2 only (the Cast is `(v | 4) == 6`, `!b` is `xor b, 4`), and a condition is the one
+// compare `icmp eq v, 6`. A Bool is MATERIALISED only where it is stored, passed or returned: a
+// comparison is an `icmp` + `select` that LLVM folds straight into the branch that tests it. A LIB
+// unit (rt.ax/gc.ax, cabi 1 — Dyn is a raw word there) keeps the raw fixnum truth T(0)=1/T(1)=3,
+// and every rt.ax truth answer (ax_eq, ax_ord_*, ax_has, ax_flt/fle/feq, the fused byte compares)
+// is that raw truth: the program side converts it at the call (ll_b_rt), never inside rt.ax.
+fn ll_tw(ctr: Dyn) -> Str { if ll_chk_on(ctr) { "6" } else { "3" } }
+fn ll_fw(ctr: Dyn) -> Str { if ll_chk_on(ctr) { "2" } else { "1" } }
+fn ll_blit(k: i64, ctr: Dyn) -> Str { if k == 1 { ll_tw(ctr) } else { ll_fw(ctr) } }
+// an i1 -> this module's Bool word.
+fn ll_b_i1(c: Str, buf: Dyn, ctr: Dyn) -> Str {
+    if ll_chk_on(ctr) {
+        let b = lltmp(ctr)
+        push(buf, "${b} = select i1 ${c}, i64 6, i64 2")
+        b
+    } else {
+        let z = lltmp(ctr)
+        push(buf, "${z} = zext i1 ${c} to i64")
+        ll_retag(z, buf, ctr)
+    }
+}
+// this module's Bool word -> the i1 a branch tests (lib: any word but T(0) is true).
+fn ll_i1_b(v: Str, buf: Dyn, ctr: Dyn) -> Str {
+    let c = lltmp(ctr)
+    push(buf, if ll_chk_on(ctr) { "${c} = icmp eq i64 ${v}, 6" } else { "${c} = icmp ne i64 ${v}, 1" })
+    c
+}
+// an rt.ax raw truth word (T(0)=1 / T(1)=3) -> this module's Bool word (identity in a lib unit).
+fn ll_b_rt(r: Str, buf: Dyn, ctr: Dyn) -> Str {
+    if ll_chk_on(ctr) {
+        let c = lltmp(ctr)
+        push(buf, "${c} = icmp ne i64 ${r}, 1")
+        ll_b_i1(c, buf, ctr)
+    } else { r }
+}
+fn ll_is_truth_rt(rt: Str) -> Bool { rt == "ax_eq" || rt == "ax_ne" || rt == "ax_ord_lt" || rt == "ax_ord_le" || rt == "ax_ord_gt" || rt == "ax_ord_ge" }
 
 // `+`/`-` on tagged fixnums: T(a+b) = ta+tb-1 ; T(a-b) = ta-tb+1 (fixup = "-1" / "1").
 fn ll_addsub(a: AE, b: AE, op: Str, fixup: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
@@ -232,9 +273,9 @@ fn fs_ret_int(f: Str, ctr: Dyn) -> Bool {
 }
 fn fs_int(e: AE, ctr: Dyn) -> Bool {
     match e {
-        ANum(n, sp) => true,
+        ANum(n, sp) => !is_bool_sp(sp) || !ll_chk_on(ctr),   // a Bool literal is a Bool word in a program (ADR-0172)
         AVar(x, sp) => has(ctr, "$fsh") && has(get(ctr, "$fsh"), x) && get(get(ctr, "$fsh"), x) == 6,
-        ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" { int_tyname(substr(f, 4, len(f) - 4)) } else if f == "@cast:i" || f == "@cast:b" || substr(f, 0, 7) == "@cast:w" { true } else { is_int_builtin(f) || fs_ret_int(f, ctr) },   // ADR-0159: a passed int Cast IS integer proof
+        ACall(f, args, sp) => if substr(f, 0, 4) == "@ty:" { int_tyname(substr(f, 4, len(f) - 4)) } else if f == "@cast:i" || substr(f, 0, 7) == "@cast:w" { true } else if f == "@cast:b" { !ll_chk_on(ctr) } else if ll_chk_on(ctr) && ll_truth_bi(f, len(args)) { false } else { is_int_builtin(f) || fs_ret_int(f, ctr) },   // ADR-0159: a passed int Cast IS integer proof
         ALet(x, v, b) => fs_int(b, ctr),
         AIf(c, t, el) => fs_int(t, ctr) && fs_int(el, ctr),
         AAdd(a, b) => fs_int(a, ctr) && fs_int(b, ctr),
@@ -242,13 +283,30 @@ fn fs_int(e: AE, ctr: Dyn) -> Bool {
         AMul(a, b) => fs_int(a, ctr) && fs_int(b, ctr),
         ADiv(a, b) => fs_int(a, ctr) && fs_int(b, ctr),
         AMod(a, b) => fs_int(a, ctr) && fs_int(b, ctr),
-        // every comparison / logic op yields a tagged 0/1 on both tiers (ax_eq/ax_ord_* included)
+        // a comparison / logic op yields a Bool in a program (ADR-0172) — not integer proof; in a lib
+        // unit it is the raw fixnum truth 0/1 (ax_eq/ax_ord_* included)
+        ALt(a, b) => !ll_chk_on(ctr), AGt(a, b) => !ll_chk_on(ctr), ALe(a, b) => !ll_chk_on(ctr), AGe(a, b) => !ll_chk_on(ctr),
+        AEq(a, b) => !ll_chk_on(ctr), ANe(a, b) => !ll_chk_on(ctr), AAnd(a, b) => !ll_chk_on(ctr), AOr(a, b) => !ll_chk_on(ctr),
+        _ => false,
+    }
+}
+fn fs_int2(a: AE, b: AE, ctr: Dyn) -> Bool { fs_int(a, ctr) && fs_int(b, ctr) }
+// the truth-valued builtins (typeck: `-> Bool`): rt.ax answers them as raw truth, a program converts
+// at the call (ll_call, ADR-0172). isfix/is_null/bufwit_bad lower inline (ll_mem) to the same truth.
+fn ll_truth_bi(f: Str, n: i64) -> Bool {
+    ((f == "has" || f == "flt" || f == "fle" || f == "feq") && n == 2) || ((f == "isfix" || f == "is_null" || f == "bufwit_bad") && n == 1)
+}
+// is `e` STATICALLY a Bool (ADR-0172)? A literal, a comparison/logic op, a passed Bool Cast, a truth
+// builtin: two such words are equal iff identical, so `==`/`!=` over them is an inline icmp.
+fn fs_bool(e: AE, ctr: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => is_bool_sp(sp),
+        ACall(f, args, sp) => f == "@cast:b" || (ll_truth_bi(f, len(args)) && !has(get(ctr, "$ft"), f)),
         ALt(a, b) => true, AGt(a, b) => true, ALe(a, b) => true, AGe(a, b) => true,
         AEq(a, b) => true, ANe(a, b) => true, AAnd(a, b) => true, AOr(a, b) => true,
         _ => false,
     }
 }
-fn fs_int2(a: AE, b: AE, ctr: Dyn) -> Bool { fs_int(a, ctr) && fs_int(b, ctr) }
 // a USER unit (the ADR-0148 L1 gate: ftable carries @smsrc) with a real span.
 fn ll_user_pos(sp: i64, ctr: Dyn) -> Bool { sp >= 0 && has(ctr, "$ft") && has(get(ctr, "$ft"), "@smsrc") }
 // a dispatcher call over emitted operands. In a USER unit the dispatcher's own death (non-numeric
@@ -259,7 +317,8 @@ fn ll_disp_v(la: Str, lb: Str, rt: Str, kind: i64, sp: i64, buf: Dyn, ctr: Dyn) 
         let ok = lltmp(ctr)
         push(buf, "${ok} = call i64 @ax_arith_ok(i64 ${lltag(kind)}, i64 ${la}, i64 ${lb})")
         let bad = lltmp(ctr)
-        // an ordering answers T(1)=3 ok, T(0)=1 a compound operand, T(2)=5 Str·number (rt.ax ax_arith_ok)
+        // an ordering answers T(1)=3 ok, T(0)=1 a compound operand, T(2)=5 Str·number, T(3)=7 a Bool
+        // operand (ADR-0172) (rt.ax ax_arith_ok)
         push(buf, if kind == 2 { "${bad} = icmp ne i64 ${ok}, 3" } else { "${bad} = icmp eq i64 ${ok}, 1" })
         let k = int_to_str(alloc(ctr))
         push(buf, "br i1 ${bad}, label %axdtrap${k}, label %axdok${k}")
@@ -267,7 +326,16 @@ fn ll_disp_v(la: Str, lb: Str, rt: Str, kind: i64, sp: i64, buf: Dyn, ctr: Dyn) 
         let mx = if kind == 2 {
             let isc = lltmp(ctr)
             push(buf, "${isc} = icmp eq i64 ${ok}, 1")
-            push(buf, "br i1 ${isc}, label %axdcpd${k}, label %axdmix${k}")
+            push(buf, "br i1 ${isc}, label %axdcpd${k}, label %axdnc${k}")
+            push(buf, "axdnc${k}:")
+            let isb = lltmp(ctr)
+            push(buf, "${isb} = icmp eq i64 ${ok}, 7")
+            push(buf, "br i1 ${isb}, label %axdbool${k}, label %axdmix${k}")
+            push(buf, "axdbool${k}:")
+            let m3 = ll_str(concat(sm_death(get(ctr, "$ft"), concat("error: ", ord_bool_msg()), sp), "\n"), buf, ctr)
+            let d3 = lltmp(ctr)
+            push(buf, "${d3} = call i64 @ax_cap_dead(i64 ${m3})")
+            push(buf, "unreachable")
             push(buf, "axdmix${k}:")
             let m2 = ll_str(concat(sm_death(get(ctr, "$ft"), concat("error: ", ord_mix_msg()), sp), "\n"), buf, ctr)
             let d2 = lltmp(ctr)
@@ -318,15 +386,14 @@ fn ll_guard(a: AE, b: AE, op: Str, rt: Str, kind: i64, buf: Dyn, ctr: Dyn, scope
         else {
             let c = lltmp(ctr)
             push(buf, "${c} = icmp ${op} i64 ${la}, ${lb}")
-            let z = lltmp(ctr)
-            push(buf, "${z} = zext i1 ${c} to i64")
-            ll_retag(z, buf, ctr)
+            ll_b_i1(c, buf, ctr)
         }
     push(buf, "br label %gfe${k}")
     push(buf, "gfe${k}:")
     push(buf, "br label %gj${k}")
     push(buf, "gdy${k}:")
-    let r2 = ll_disp_v(la, lb, rt, kind, sp, buf, ctr)
+    let r2d = ll_disp_v(la, lb, rt, kind, sp, buf, ctr)
+    let r2 = if kind == 2 { ll_b_rt(r2d, buf, ctr) } else { r2d }   // an ordering's rt truth -> a Bool (ADR-0172)
     push(buf, "br label %gde${k}")
     push(buf, "gde${k}:")
     push(buf, "br label %gj${k}")
@@ -356,7 +423,7 @@ fn ll_arith(a: AE, b: AE, op: Str, rt: Str, kind: i64, nonint: Bool, dynev: Bool
 // the four ordering arms, same shape (kind 2: the compound-ordering death).
 fn ll_order(a: AE, b: AE, pred: Str, rt: Str, nonint: Bool, dynev: Bool, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     if ll_chk_on(ctr) {
-        if nonint { ll_disp(a, b, rt, 2, buf, ctr, scope) }
+        if nonint { ll_b_rt(ll_disp(a, b, rt, 2, buf, ctr, scope), buf, ctr) }
         else if fs_int2(a, b, ctr) { ll_cmp(a, b, pred, buf, ctr, scope) }
         else { ll_guard(a, b, pred, rt, 2, buf, ctr, scope) }
     } else if nonint || dynev { ll_eq(a, b, rt, buf, ctr, scope) }
@@ -662,9 +729,7 @@ fn ll_cmp(a: AE, b: AE, pred: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let lb = emit_ll(b, buf, ctr, scope)
     let c = lltmp(ctr)
     let i1 = push(buf, "${c} = icmp ${pred} i64 ${la}, ${lb}")
-    let z = lltmp(ctr)
-    push(buf, "${z} = zext i1 ${c} to i64")
-    ll_retag(z, buf, ctr)
+    ll_b_i1(c, buf, ctr)
 }
 
 // a polymorphic runtime comparison: a call that branches on the tag. `rt` is "ax_eq"/"ax_ne"
@@ -680,7 +745,7 @@ fn ll_eq_call(a: AE, b: AE, rt: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let lb = emit_ll(b, buf, ctr, scope)
     let t = lltmp(ctr)
     push(buf, "${t} = call i64 @${rt}(i64 ${la}, i64 ${lb})")
-    t
+    if ll_is_truth_rt(rt) { ll_b_rt(t, buf, ctr) } else { t }
 }
 
 // ─── byte reads without a one-byte Str (ADR-0169) ───────────────────────────────────────────────
@@ -709,13 +774,52 @@ fn ll_ord_fused(src: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     else { push(buf, "${t} = call i64 @ax_ord_char_at(${argstr})") }
     t
 }
+// `ord(@cast:s(e[k]))`: the Cast an unproved receiver's element gets (ADR-0159 round 4) must not cost
+// the fusion. A Str receiver's element IS a Str, so the byte is read in place; any other receiver
+// takes the unfused path: the element, its Cast, ord.
+fn ll_ord_cast_src(e: AE, ctr: Dyn) -> Bool {
+    match e { ACall(f, args, sp) => f == "@cast:s" && len(args) == 3 && ll_byte_src(get(args, 0), ctr) == 1, _ => false }
+}
+fn ll_ord_cast(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let ca = ll_byte_args(e)
+    let src = get(ca, 0)
+    if !ll_chk_on(ctr) { ll_ord_fused(src, buf, ctr, scope) } else {
+        let c = emit_ll(get(ll_byte_args(src), 0), buf, ctr, scope)
+        let k = emit_ll(get(ll_byte_args(src), 1), buf, ctr, scope)
+        let pos = ll_pf_pos(ll_byte_sp(src), ctr)
+        let n = int_to_str(alloc(ctr))
+        push(buf, "%ordr${n} = alloca i64")
+        let i = ll_cast_tag_inline(1, c, n, false, buf, ctr)      // castok = the receiver is a Str
+        push(buf, "castok${n}:")
+        let t = lltmp(ctr)
+        push(buf, "${t} = call i64 @ax_ord_index_p(i64 ${c}, i64 ${k}, ${pos})")
+        push(buf, "store i64 ${t}, i64* %ordr${n}")
+        push(buf, "br label %orde${n}")
+        push(buf, "castbad${n}:")
+        let v = lltmp(ctr)
+        push(buf, "${v} = call i64 @ax_index_at_p(i64 ${c}, i64 ${k}, ${pos})")
+        let w = ll_cast_v("s", v, ca, ll_byte_sp(e), buf, ctr)
+        let u = lltmp(ctr)
+        push(buf, "${u} = call i64 @ax_ord(i64 ${w})")
+        push(buf, "store i64 ${u}, i64* %ordr${n}")
+        push(buf, "br label %orde${n}")
+        push(buf, "orde${n}:")
+        let r = lltmp(ctr)
+        push(buf, "${r} = load i64, i64* %ordr${n}")
+        r
+    }
+}
 fn ll_eq1(src: AE, lit: AE, rt: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let argstr = ll_args(ll_byte_args(src), 0, buf, ctr, scope, "")
     let lv = emit_ll(lit, buf, ctr, scope)
     let t = lltmp(ctr)
     if ll_byte_src(src, ctr) == 1 { push(buf, "${t} = call i64 @ax_index_eq1_p(${argstr}, i64 ${lv}, ${ll_pf_pos(ll_byte_sp(src), ctr)})") }
     else { push(buf, "${t} = call i64 @ax_char_eq1(${argstr}, i64 ${lv})") }
-    if rt == "ax_ne" { let r = lltmp(ctr)  push(buf, "${r} = xor i64 ${t}, 2")  r } else { t }
+    if ll_chk_on(ctr) {
+        let b = ll_b_rt(t, buf, ctr)
+        if rt == "ax_ne" { let r = lltmp(ctr)  push(buf, "${r} = xor i64 ${b}, 4")  r } else { b }   // !b flips bit 2 (ADR-0172)
+    }
+    else if rt == "ax_ne" { let r = lltmp(ctr)  push(buf, "${r} = xor i64 ${t}, 2")  r } else { t }
 }
 
 // if: branch on `cond != 0`, each arm stores its value into a result alloca, then load.
@@ -763,8 +867,7 @@ fn ll_ltb_inc(a: AE, b: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 fn ll_if(c: AE, t: AE, el: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let lx = ll_ltb_var(c, ctr, scope)
     let cv = emit_ll(c, buf, ctr, scope)
-    let ci = lltmp(ctr)
-    push(buf, "${ci} = icmp ne i64 ${cv}, 1")   // truthy: tagged != T(0)=1
+    let ci = ll_i1_b(cv, buf, ctr)   // a program: `== true` (ADR-0172); a lib unit: tagged != T(0)=1
     let k = int_to_str(alloc(ctr))
     let res = concat("%res", k)
     let tl = concat("then", k)
@@ -904,13 +1007,13 @@ fn lpi_unk() -> Dyn { push(list(), 0) }
 // cenv: "$"-carrier name -> shape.
 fn lpi_int(e: AE, env: Dyn, cenv: Dyn, st: Dyn) -> Bool {
     match e {
-        ANum(n, sp) => true,
+        ANum(n, sp) => !is_bool_sp(sp),   // a Bool literal is a Bool word (ADR-0172; lpi runs on programs only)
         AVar(x, sp) => has(env, x) && get(env, x) == 6,
         ACall(f, args, sp) =>
         if lpi_is_hlp(f) { lpi_r(f, st) }
         else if substr(f, 0, 4) == "@ty:" { int_tyname(substr(f, 4, len(f) - 4)) }
         else if f == "get" && len(args) == 2 { lpi_slot(get(args, 0), get(args, 1), cenv) }
-        else { is_int_builtin(f) || lpi_ret_int(f, lpi_ft(st)) },
+        else { (is_int_builtin(f) && !ll_truth_bi(f, len(args))) || lpi_ret_int(f, lpi_ft(st)) },
         ALet(x, v, b) => {
             let prev = if has(env, x) { get(env, x) } else { 0 }
             insert(env, x, if lpi_int(v, env, cenv, st) { 6 } else { 0 })
@@ -925,8 +1028,7 @@ fn lpi_int(e: AE, env: Dyn, cenv: Dyn, st: Dyn) -> Bool {
         AMul(a, b) => lpi_int(a, env, cenv, st) && lpi_int(b, env, cenv, st),
         ADiv(a, b) => lpi_int(a, env, cenv, st) && lpi_int(b, env, cenv, st),
         AMod(a, b) => lpi_int(a, env, cenv, st) && lpi_int(b, env, cenv, st),
-        ALt(a, b) => true, AGt(a, b) => true, ALe(a, b) => true, AGe(a, b) => true,
-        AEq(a, b) => true, ANe(a, b) => true, AAnd(a, b) => true, AOr(a, b) => true,
+        // comparisons / logic ops are Bools, not ints (ADR-0172)
         _ => false,
     }
 }
@@ -1978,7 +2080,14 @@ fn ll_call_dbl(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     push(buf, "${t} = call i64 @${ll_sym(f, cabi_of(ctr))}(${argstr})")
     t
 }
+// a truth builtin (has/flt/fle/feq/isfix/is_null/bufwit_bad) answers rt.ax's raw truth; a program
+// gives it back as a Bool word (ADR-0172). A user fn, local or effect op of the same name is a call.
 fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    if ll_chk_on(ctr) && ll_truth_bi(f, len(args)) && !has(scope, f) && (!has(ctr, "$ft") || (!has(get(ctr, "$ft"), f) && !has(get(ctr, "$ft"), concat("@op:", f)))) {
+        ll_b_rt(ll_call0(f, args, sp, buf, ctr, scope), buf, ctr)
+    } else { ll_call0(f, args, sp, buf, ctr, scope) }
+}
+fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // a TYPED-`let` annotation wrapper `@ty:<T>` (ADR-0149 W1) is transparent at emit: lower the
     // initializer. (ll_let strips it before shape analysis; this arm covers any residual site.)
     if substr(f, 0, 4) == "@ty:" && len(args) == 1 { emit_ll(get(args, 0), buf, ctr, scope) }
@@ -2018,6 +2127,7 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     else if substr(f, 0, 7) == "@lpscl:" { ll_lpsc_mat(f, buf, ctr) }               // ADR-0169 loop exit
     else if substr(f, 0, 7) == "@lvrst:" || substr(f, 0, 7) == "@lvrlr:" || substr(f, 0, 6) == "@lvrv:" { lvr_store(f, args, buf, ctr, scope) }
     else if f == "ord" && len(args) == 1 && !has(get(ctr, "$ft"), f) && ll_byte_src(get(args, 0), ctr) > 0 { ll_ord_fused(get(args, 0), buf, ctr, scope) }
+    else if f == "ord" && len(args) == 1 && !has(get(ctr, "$ft"), f) && ll_ord_cast_src(get(args, 0), ctr) { ll_ord_cast(get(args, 0), buf, ctr, scope) }
     else if f == "@rgncext" {
         let sv = emit_ll(get(args, 0), buf, ctr, scope)
         let t = lltmp(ctr)
@@ -2097,7 +2207,7 @@ fn ll_call(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         let cv = emit_ll(get(args, 0), buf, ctr, scope)
         let k = int_to_str(alloc(ctr))
         let bad = lltmp(ctr)
-        push(buf, "${bad} = icmp eq i64 ${cv}, 1")
+        push(buf, if ll_chk_on(ctr) { "${bad} = icmp ne i64 ${cv}, 6" } else { "${bad} = icmp eq i64 ${cv}, 1" })
         push(buf, "br i1 ${bad}, label %asrtdie${k}, label %asrtok${k}")
         push(buf, "asrtdie${k}:")
         let mv = if len(args) == 2 { emit_ll(get(args, 1), buf, ctr, scope) } else { ll_str("", buf, ctr) }
@@ -2260,10 +2370,17 @@ fn ll_cast_ok(k: Str, v: Str, buf: Dyn, ctr: Dyn) -> Str {
         push(buf, "${o} = icmp ne i64 ${r}, 0")
         o
     } else if k == "b" {
-        // a Bool is exactly T(0)=1 or T(1)=3: `(v | 2) == 3` (typeck.ax ck_cond; eval.ax av_cast_ok)
-        push(buf, "${r} = or i64 ${v}, 2")
+        // a Bool is exactly false = 2 or true = 6 (ADR-0172): `(v | 4) == 6` (typeck.ax ck_cond;
+        // eval.ax av_cast_ok — an AVBool). Casts lower only in program modules.
+        push(buf, "${r} = or i64 ${v}, 4")
         let o = lltmp(ctr)
-        push(buf, "${o} = icmp eq i64 ${r}, 3")
+        push(buf, "${o} = icmp eq i64 ${r}, 6")
+        o
+    } else if k == "a" {
+        // a raw address: any word but a Bool's (ADR-0172; no mapping holds 2 or 6)
+        push(buf, "${r} = or i64 ${v}, 4")
+        let o = lltmp(ctr)
+        push(buf, "${o} = icmp ne i64 ${r}, 6")
         o
     } else if substr(k, 0, 1) == "w" {
         // a narrow int `w<T>`: a fixnum whose distance from T(lo) is at most T(hi) - T(lo), one
@@ -2298,9 +2415,15 @@ fn ll_cast_ok(k: Str, v: Str, buf: Dyn, ctr: Dyn) -> Str {
 fn ll_cast_tagk(k: Str) -> i64 {
     if len(k) != 1 { 0 } else if k == "s" { 1 } else if k == "l" { 2 } else if k == "d" { 3 } else if k == "c" { 5 } else if k == "f" { 6 } else if k == "h" { 9 } else { 0 }
 }
-fn ll_cast_tag_inline(t: i64, v: Str, n: Str, buf: Dyn, ctr: Dyn) -> i64 {
+fn ll_cast_tag_inline(t: i64, v: Str, n: Str, num: Bool, buf: Dyn, ctr: Dyn) -> i64 {
     let a = lltmp(ctr)
     push(buf, "${a} = and i64 ${v}, 1")
+    if num {      // `m`, an i64 or an f64: a fixnum passes before the cell test
+        let x = lltmp(ctr)
+        push(buf, "${x} = icmp ne i64 ${a}, 0")
+        push(buf, "br i1 ${x}, label %castok${n}, label %castnf${n}")
+        push(buf, "castnf${n}:")
+    } else { 0 }
     let z = lltmp(ctr)
     push(buf, "${z} = icmp eq i64 ${a}, 0")
     let g = lltmp(ctr)
@@ -2323,12 +2446,20 @@ fn ll_cast_tag_inline(t: i64, v: Str, n: Str, buf: Dyn, ctr: Dyn) -> i64 {
     push(buf, "br i1 ${o}, label %castok${n}, label %castbad${n}")
     0
 }
+fn ll_cast_const(t: Str, ctr: Dyn) -> Str {
+    let hkey = concat("@chd:", t)
+    if has(get(ctr, "$ft"), hkey) { get(get(ctr, "$ft"), hkey) } else { let h0 = ll_cbytes(t, ctr)  let u = insert(get(ctr, "$ft"), hkey, h0)  h0 }
+}
 fn ll_cast(k: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
-    let v = emit_ll(get(args, 0), buf, ctr, scope)
+    ll_cast_v(k, emit_ll(get(args, 0), buf, ctr, scope), args, sp, buf, ctr)
+}
+// the Cast of an already emitted value `v`.
+fn ll_cast_v(k: Str, v: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn) -> Str {
     if !ll_chk_on(ctr) { v } else {
+        insert(ctr, "$cst", 1)   // ll_func: this body's slots go to its entry block
         let n = int_to_str(alloc(ctr))
-        let tk = ll_cast_tagk(k)
-        let br = if tk > 0 { ll_cast_tag_inline(tk, v, n, buf, ctr) } else {
+        let tk = if k == "m" { 6 } else { ll_cast_tagk(k) }
+        let br = if tk > 0 { ll_cast_tag_inline(tk, v, n, k == "m", buf, ctr) } else {
             let ok = ll_cast_ok(k, v, buf, ctr)
             let u = push(buf, "br i1 ${ok}, label %castok${n}, label %castbad${n}")
             0
@@ -2336,14 +2467,16 @@ fn ll_cast(k: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         push(buf, "castbad${n}:")
         // one constant per distinct head per MODULE (the @cnom cache idiom): many sites share a head.
         let htxt = concat("error: ", cast_head(ll_ae_str(get(args, 2)), ll_ae_str(get(args, 1))))
-        let hkey = concat("@chd:", htxt)
-        let hd = if has(get(ctr, "$ft"), hkey) { get(get(ctr, "$ft"), hkey) } else { let h0 = ll_cbytes(htxt, ctr)  let u = insert(get(ctr, "$ft"), hkey, h0)  h0 }
+        let hd = ll_cast_const(htxt, ctr)
+        let ht = cast_hint(k)
         let d = lltmp(ctr)
         // a narrow target has two deaths: an integer out of range, else the kind mismatch
         if substr(k, 0, 1) == "w" {
             let rd = ll_cbytes(concat("error: ", range_head(ll_ae_str(get(args, 2)), ll_ae_str(get(args, 1)), substr(k, 1, len(k) - 1))), ctr)
             push(buf, "${d} = call i64 @ax_range_die(i64 ${v}, ${hd}, ${rd}, ${ll_pf_pos(sp, ctr)})")
-        } else { push(buf, "${d} = call i64 @ax_cast_die(i64 ${v}, ${hd}, ${ll_pf_pos(sp, ctr)})") }
+        }
+        else if len(ht) > 0 { push(buf, "${d} = call i64 @ax_cast_dieh(i64 ${v}, ${hd}, ${ll_cast_const(ht, ctr)}, ${ll_pf_pos(sp, ctr)})") }
+        else { push(buf, "${d} = call i64 @ax_cast_die(i64 ${v}, ${hd}, ${ll_pf_pos(sp, ctr)})") }
         push(buf, "unreachable")
         push(buf, "castok${n}:")
         v
@@ -2399,13 +2532,7 @@ fn ll_die_now(head: Str, v: Str, sp: i64, buf: Dyn, ctr: Dyn) -> Str {
 }
 
 // normalize a tagged value to a tagged boolean T(0/1): retag(value != T(0)).
-fn ll_truth(v: Str, buf: Dyn, ctr: Dyn) -> Str {
-    let c = lltmp(ctr)
-    push(buf, "${c} = icmp ne i64 ${v}, 1")
-    let z = lltmp(ctr)
-    push(buf, "${z} = zext i1 ${c} to i64")
-    ll_retag(z, buf, ctr)
-}
+fn ll_truth(v: Str, buf: Dyn, ctr: Dyn) -> Str { ll_b_i1(ll_i1_b(v, buf, ctr), buf, ctr) }
 
 // short-circuit `&&`/`||` via branches + a result alloca (mirrors ll_if). `&&`: if a is
 // falsey, T(0); else b-as-bool. `||`: if a is truthy, T(1); else b-as-bool. ("on" = the
@@ -2418,8 +2545,7 @@ fn ll_andor(a: AE, b: AE, on: Str, a_true_branch: i64, buf: Dyn, ctr: Dyn, scope
     let sL = concat("lsc", k)
     let en = concat("lend", k)
     push(buf, concat(res, " = alloca i64"))
-    let ci = lltmp(ctr)
-    push(buf, "${ci} = icmp ne i64 ${av}, 1")
+    let ci = ll_i1_b(av, buf, ctr)
     // for &&: a truthy -> eval b, a falsey -> short-circuit. for ||: swap the targets.
     let t1 = if a_true_branch == 1 { bL } else { sL }
     let t2 = if a_true_branch == 1 { sL } else { bL }
@@ -2734,13 +2860,13 @@ fn ll_test_vsubs(subs: Dyn, i: i64, v: Str, failL: Str, buf: Dyn, ctr: Dyn) -> i
                 push(buf, concat(okL, ":"))
                 ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
             },
-            // a bool-literal sub (`Some(true)`, artex-msvc.43): the payload word is a tagged i64 0/1 —
+            // a bool-literal sub (`Some(true)`, artex-msvc.43): the payload word is a Bool word (ADR-0172) —
             // the exact PInt compare above.
             PBool(k) => {
                 let fld = lltmp(ctr)
                 push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
                 let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp eq i64 ${fld}, ${lltag(k)}")
+                push(buf, "${ci} = icmp eq i64 ${fld}, ${ll_blit(k, ctr)}")
                 let okL = concat("msub", int_to_str(alloc(ctr)))
                 push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
                 push(buf, concat(okL, ":"))
@@ -2811,9 +2937,9 @@ fn ll_or_alts(alts: Dyn, i: i64, saddr: Str, bodyL: Str, nextL: Str, buf: Dyn, c
                 push(buf, "${ci} = icmp eq i64 ${s}, ${lltag(k)}")
                 push(buf, "br i1 ${ci}, label %${bodyL}, label %${contL}")
             },
-            PBool(k) => {                                    // `true | false` — an int compare (artex-msvc.43)
+            PBool(k) => {                                    // `true | false` — a Bool-word compare (ADR-0172)
                 let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp eq i64 ${s}, ${lltag(k)}")
+                push(buf, "${ci} = icmp eq i64 ${s}, ${ll_blit(k, ctr)}")
                 push(buf, "br i1 ${ci}, label %${bodyL}, label %${contL}")
             },
             PCtor(tag, subs) => {
@@ -2867,8 +2993,7 @@ fn ll_arm_body(pat: APat, guards: Dyn, body: AE, saddr: Str, mres: Str, endL: St
     ll_bind(pat, saddr, sc, buf, ctr)
     let gok = if len(guards) == 0 { 0 } else {
         let g = emit_ll(get(guards, 0), buf, ctr, sc)
-        let gc = lltmp(ctr)
-        push(buf, "${gc} = icmp ne i64 ${g}, 1")   // truthy: tagged != T(0)=1
+        let gc = ll_i1_b(g, buf, ctr)   // a Bool guard (ADR-0172)
         let okL = concat("mok", int_to_str(alloc(ctr)))
         let br = push(buf, "br i1 ${gc}, label %${okL}, label %${nextL}")
         push(buf, concat(okL, ":"))
@@ -2934,13 +3059,13 @@ fn ll_arms(arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: D
                     push(buf, concat(nextL, ":"))
                     ll_arms(arms, i + 1, saddr, mres, endL, buf, ctr, scope, msp)
                 }
-                // a bool-literal arm (artex-msvc.43): `true`/`false` are the tagged i64 1/0 — the same
+                // a bool-literal arm (artex-msvc.43): `true`/`false` are the Bool words 6/2 (ADR-0172) — the same
                 // direct compare as PInt. Before this they parsed as PVar and swallowed every scrutinee.
                 PBool(k) => {
                     let s = lltmp(ctr)
                     push(buf, "${s} = load i64, i64* ${saddr}")
                     let ci = lltmp(ctr)
-                    push(buf, "${ci} = icmp eq i64 ${s}, ${lltag(k)}")
+                    push(buf, "${ci} = icmp eq i64 ${s}, ${ll_blit(k, ctr)}")
                     let kk = int_to_str(alloc(ctr))
                     let thenL = concat("marm", kk)
                     let nextL = concat("mnext", kk)
@@ -4489,7 +4614,7 @@ fn fr_fresh(e: AE, born: Dyn, ctr: Dyn, frseen: Dyn) -> Bool {
         AIf(c, t, el) => fr_fresh(t, born, ctr, frseen) && fr_fresh(el, born, ctr, frseen),
         ACall(f, args, sp) => {
             if fr_birth_builtin(f) { true }
-            else if fr_mut(f) { if len(args) > 0 { fr_fresh(get(args, 0), born, ctr, frseen) } else { false } }
+            else if fr_mut(f) || substr(f, 0, 6) == "@cast:" { if len(args) > 0 { fr_fresh(get(args, 0), born, ctr, frseen) } else { false } }   // a Cast returns its operand or dies
             else { fr_returning(f, ctr, frseen) }
         },
         _ => false
@@ -4923,12 +5048,13 @@ fn ms_emit_clauses(h: Str, ops: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
     if i < len(ops) { ms_emit_clauses(h, ops, i + 1, ctr, push(acc, ms_emit_clause(h, get(ops, i), ctr))) } else { acc }
 }
 // the dispatcher body AST: at the frontier the driver runs this; it reads the recorded op index and
-// fans out to the matching clause. `frop - i` is T(0) iff equal, so the else arm is the match.
+// fans out to the matching clause. `frop == i` is a real Bool condition (ADR-0172: a program
+// module's condition is a Bool; the old `if frop - i` lib idiom tested an integer).
 fn ms_dispatch_ast(cnames: Dyn, i: i64, n: i64) -> AE {
     if i + 1 < n {
-        AIf(ASub(ACall("ms_frop", push(list(), AVar("$ms", 0 - 1)), 0 - 1), ANum(i, 0 - 1)),
-            ms_dispatch_ast(cnames, i + 1, n),
-            ACall(get(cnames, i), push(list(), AVar("$ms", 0 - 1)), 0 - 1))
+        AIf(AEq(ACall("ms_frop", push(list(), AVar("$ms", 0 - 1)), 0 - 1), ANum(i, 0 - 1)),
+            ACall(get(cnames, i), push(list(), AVar("$ms", 0 - 1)), 0 - 1),
+            ms_dispatch_ast(cnames, i + 1, n))
     } else { ACall(get(cnames, i), push(list(), AVar("$ms", 0 - 1)), 0 - 1) }
 }
 fn ms_emit_dispatch(h: Str, cnames: Dyn, ctr: Dyn) -> Str {   // -> the dispatcher fn-pointer
@@ -5810,7 +5936,7 @@ fn lltag(n: i64) -> Str {
 // lower one AE node to LLVM IR (appending to buf), returning its i64 operand string.
 fn emit_ll(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     match e {
-        ANum(n, sp) => lltag(n),   // a tagged-fixnum literal (decimal-string 2n+1; see lltag)
+        ANum(n, sp) => if is_bool_sp(sp) { ll_blit(n, ctr) } else { lltag(n) },   // a Bool literal is a Bool word (ADR-0172); else a tagged fixnum (2n+1; see lltag)
         // a local loads its slot; a TOP-LEVEL FN NAME in value position becomes a 0-capture
         // closure over a synthesized wrapper (artex-wk0.8; locals shadow fn names).
         AVar(x, sp) => {
@@ -5868,16 +5994,16 @@ fn emit_ll(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // `==`/`!=` over two PROVEN-int operands (the sound fast-path rule's evidence): fixnum
         // encodings are unique, so tagged-word equality IS value equality — an inline icmp, not the
         // structural @ax_eq/@ax_ne call. Program modules only (lib units keep the call verbatim).
-        AEq(a, b) => if ll_chk_on(ctr) && fs_int2(a, b, ctr) { ll_cmp(a, b, "eq", buf, ctr, scope) } else { ll_eq(a, b, "ax_eq", buf, ctr, scope) },
-        ANe(a, b) => if ll_chk_on(ctr) && fs_int2(a, b, ctr) { ll_cmp(a, b, "ne", buf, ctr, scope) } else { ll_eq(a, b, "ax_ne", buf, ctr, scope) },
+        AEq(a, b) => if ll_chk_on(ctr) && (fs_int2(a, b, ctr) || (fs_bool(a, ctr) && fs_bool(b, ctr))) { ll_cmp(a, b, "eq", buf, ctr, scope) } else { ll_eq(a, b, "ax_eq", buf, ctr, scope) },
+        ANe(a, b) => if ll_chk_on(ctr) && (fs_int2(a, b, ctr) || (fs_bool(a, ctr) && fs_bool(b, ctr))) { ll_cmp(a, b, "ne", buf, ctr, scope) } else { ll_eq(a, b, "ax_ne", buf, ctr, scope) },
         AIf(c, t, el) => ll_if(c, t, el, buf, ctr, scope),
         ACall(f, args, sp) => ll_call(f, args, sp, buf, ctr, scope),
         ALet(x, v, b) => ll_let(x, v, b, buf, ctr, scope),
         AStr(s, sp) => ll_str(s, buf, ctr),
         ACtor(t, a, sp) => ll_ctor(t, a, buf, ctr, scope),
         AMatch(s, a) => ll_match(s, a, buf, ctr, scope),
-        AAnd(a, b) => ll_andor(a, b, "1", 1, buf, ctr, scope),   // a falsey -> T(0)=1
-        AOr(a, b) => ll_andor(a, b, "3", 0, buf, ctr, scope),    // a truthy -> T(1)=3
+        AAnd(a, b) => ll_andor(a, b, ll_fw(ctr), 1, buf, ctr, scope),   // a falsey -> false
+        AOr(a, b) => ll_andor(a, b, ll_tw(ctr), 0, buf, ctr, scope),    // a truthy -> true
         // a struct field access, ELABORATED to a positional index (parse.ax elaborate_fields):
         // lower the base, then ax_field(value, i*2+1) — the same slot encoding ll_ctor/ll_bind
         // use. If `f` is still a NAME here, elaboration could not statically type the base —
@@ -5938,6 +6064,20 @@ fn ll_uid(ctr: Dyn) -> Str {
     int_to_str(len(get(ctr, "$syn")))
 }
 
+// A body with a Cast gets its stack slots in the ENTRY block. LLVM promotes only entry slots
+// reliably; the blocks a Cast adds can leave one behind mid-body, a dynamic alloca blocks tail-call
+// elimination, and the loop (a self tail call, ADR-0116) then overflows the stack. A body without a
+// Cast is emitted as before.
+fn ll_is_slot(l: Str) -> Bool {
+    let n = len(l)
+    (n > 13 && substr(l, n - 13, 13) == " = alloca i64") || (n > 16 && substr(l, n - 16, 16) == " = alloca double")
+}
+fn ll_body_slots(bb: Dyn, i: i64, buf: Dyn) -> i64 {
+    if i < len(bb) { if ll_is_slot(get(bb, i)) { push(buf, get(bb, i))  0 } else { 0 }  ll_body_slots(bb, i + 1, buf) } else { 0 }
+}
+fn ll_body_copy(bb: Dyn, i: i64, moved: Bool, buf: Dyn) -> i64 {
+    if i < len(bb) { if moved && ll_is_slot(get(bb, i)) { 0 } else { push(buf, get(bb, i))  0 }  ll_body_copy(bb, i + 1, moved, buf) } else { 0 }
+}
 fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: i64, syn: Dyn) -> Dyn {
     let params = get(fdef, 0)
     let body = get(fdef, 1)
@@ -5978,7 +6118,9 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     push(buf, "entry:")
     ll_param_allocas(params, ptypes, 0, buf, ctr, scope)
     let lvm = if dbl > 0 { lvr_m(lvr_base(name), ctr) } else { 0 }
-    let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else { body }, buf, ctr, scope)
+    let bb = list()
+    let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else { body }, bb, ctr, scope)
+    if has(ctr, "$cst") { ll_body_slots(bb, 0, buf)  ll_body_copy(bb, 0, true, buf) } else { ll_body_copy(bb, 0, false, buf) }
     push(buf, concat("ret i64 ", bv))
     push(buf, "}")
 }
@@ -6388,6 +6530,7 @@ fn ll_declares(buf: Dyn) -> Dyn {
     push(buf, "declare i64 @ax_cast_nom(i64, i64, i64) memory(read) nounwind willreturn")
     push(buf, "declare i64 @ax_cast_die(i64, i64, i64, i64, i64)")
     push(buf, "declare i64 @ax_range_die(i64, i64, i64, i64, i64, i64, i64)")
+    push(buf, "declare i64 @ax_cast_dieh(i64, i64, i64, i64, i64, i64, i64)")
     // the ADR-0128 index/slice kernels (`e[i]` / `e[a:b]` desugars) — defined in rt.ax.
     push(buf, "declare i64 @ax_index_at(i64, i64)")
     push(buf, "declare i64 @ax_slice_of(i64, i64, i64)")
@@ -6888,6 +7031,15 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     // CONTRACT: main's result must be a well-formed tagged VALUE (every .ax value is —
     // raw systems-intrinsic words are runtime-internal); a raw low-bit-0 word here would
     // be displayed as a heap cell.
+    // a `-> Bool` main keeps its status, true = 1 / false = 0 (ADR-0172; eval.ax av_status)
+    push(buf, "%bm = or i64 %r, 4")
+    push(buf, "%isbool = icmp eq i64 %bm, 6")
+    push(buf, "br i1 %isbool, label %exit_bool, label %exit_val")
+    push(buf, "exit_bool:")
+    push(buf, "%bt = icmp eq i64 %r, 6")
+    push(buf, "%bs = zext i1 %bt to i32")
+    push(buf, "ret i32 %bs")
+    push(buf, "exit_val:")
     push(buf, "%b = and i64 %r, 1")        // tag bit: 1 = fixnum, 0 = heap value
     push(buf, "%isfix = icmp eq i64 %b, 1")
     push(buf, "br i1 %isfix, label %exit_fix, label %exit_show")

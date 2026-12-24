@@ -147,3 +147,17 @@ Cast test exactly that, and makes every condition position (`if`/`while`, a matc
 a condition dies named and positioned on both tiers. The representation question above (a
 distinct immediate tag) is unchanged; the check is a two-value test on the existing words.
 
+
+## Addendum (2026-12-19): the run-time Bool is its own value (ADR-0172)
+
+Owner ruling 2026-12-19 (ADR-0167): Bool gets its own run-time representation. Implemented by
+ADR-0172 (proposed, in the working tree): natively `false`/`true` are the immediates `2`/`6`
+(neither fixnums nor cell pointers), on the interpreter `AVBool`. Consequences for this ADR:
+Decision 1's "only a static type" and the first addendum's static rendering rewrite are
+superseded (the rewrite is removed — a Bool prints itself in every position, so the "cases that
+still print `1`/`0`" list is empty); the second addendum's "exactly the fixnum 0 or 1" becomes
+"exactly `true` or `false`", so a `Dyn` `0`/`1` no longer passes the Bool Cast and a `Dyn` Bool
+no longer passes the `i64` Cast; Decision 5 changes for `isfix`/`is_null`, which now answer a
+Bool in programs (the lib units rt.ax/gc.ax still see raw 0/1 truth words, ADR-0172 §"the raw
+floor"). The cost list of the first addendum was accurate in shape; the measured change is in
+ADR-0172.

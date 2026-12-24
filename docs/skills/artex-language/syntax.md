@@ -38,7 +38,7 @@ result of `f(x)`; `f(x) (y)` with a space is two expressions.
 | floats | `2.5`, `-0.75` | no exponent form (`1.5e3` is an error) |
 | strings | `"text"`, `"a\tb\n"`, `"\x41"` | double quotes only; `'x'` is [AX0001] |
 | interpolation | `"n=${n + 1} xs=${xs}"` | `{n}` without `$` is literal text |
-| Bool | `true`, `false` | prints `true`/`false` where its type is known |
+| Bool | `true`, `false` | prints `true`/`false` |
 | list | `[1, 2, 3]`, `list()` | |
 | dict | `dict()` then `insert(d, "k", v)` | no `{"k": v}` literal [AX0002] |
 | tuple | `(1, "a")`, `t.0` | |

@@ -209,17 +209,18 @@ three
   exactly `true` or `false` (the integers `1`/`0`): `if x` with `x` a `Dyn` `5` or `"s"` stops
   the program (`` a condition expects `Bool` ``). There is no truthiness.
 
-## 6. A Bool that lost its type prints as a number, and an integer never equals a float
+## 6. A Bool is not a number, and an integer never equals a float
 
-`print`, `to_str` and `${}` show a Bool as `true` or `false` when its type is known where it
-is rendered. At run time a Bool is the integer `1` or `0`, so a Bool whose type the compiler
-cannot see prints as `1` or `0`: one passed through a `Dyn` value or parameter, an element of a
-list or other container, or a generic `T` instantiated at `Bool`. (A Bool is not a number to
-the type checker: arithmetic on it is an error; see [types](types.md).) An integer is never
-`==` a float, although arithmetic and ordering mix them.
+A Bool is its own value when the program runs (ADR-0172), so it prints as `true` or `false`
+wherever it appears, including after passing through a `Dyn` value, inside a list and as a
+generic `T`, and it is never `==` an integer: through `Dyn`, `true == 1` is `false`. Ordering
+or arithmetic on a Bool that passed through `Dyn` stops the program with a named error (the
+checker already refuses the typed forms; see [types](types.md)). `bool_to_int(b)` is the one
+conversion to a number. Likewise an integer is never `==` a float, although arithmetic and
+ordering mix them.
 
 ```artex
-// A Bool prints as true/false only where its type is known; an int never equals a float.
+// A Bool prints as true/false everywhere and never equals an integer; an int never equals a float.
 fn pass(x: Dyn) -> Dyn {
     x
 }
@@ -228,6 +229,7 @@ fn main() -> i64 {
     print(1 < 2)
     print("flag=${2 > 3}")
     print(pass(true))
+    print(pass(true) == pass(1))
     print([true, false])
     print(2 == 2.0)
     print(itof(2) == 2.0)
@@ -242,8 +244,9 @@ Output:
 ```
 true
 flag=false
-1
-[1, 0]
+true
+false
+[true, false]
 false
 true
 ```
@@ -613,7 +616,8 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
   `fn pass(x: lin i64) -> i64 { x }`, then `let u = pass(t)` and `u + u`, passes `ax check` and
   runs ([grades](grades.md)).
 - After a loop that uses `break` or `continue`, the variables it updated are usually `Dyn`, so
-  `flag + 1` with `flag: Bool` passes `ax check` after such a loop ([control](control.md)).
+  `flag + 1` with `flag: Bool` passes `ax check` after such a loop ([control](control.md)); since
+  ADR-0172 it stops with a named error when it runs.
 - A narrow integer inside a declared tuple or a generic type argument (`-> (u8, u8)`,
   `Option[u8]`) is not range-checked there; every other declared narrow place is
   ([types](types.md#narrow-integers)).
@@ -678,6 +682,23 @@ and is not a `pure fn` over integers, a call under a `with` handler, and a branc
 match arm built from any of these: no refutation is made on a path that passes one. Read the `receipt` line
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
+
+## Changed on 2026-12-19 (Bool has its own run-time value, ADR-0172)
+
+- **A Bool that lost its type printed as `1` or `0`.** A Bool is now its own value on both
+  tiers, not the integer `1`/`0`: it prints `true`/`false` after passing through `Dyn`, inside a
+  list, tuple, struct or enum printed whole (`print([true])` shows `[true]`, `print(Some(true))`
+  shows `Some(true)`), and as a generic `T` (item 6).
+- **`true == 1` was true through `Dyn`.** A Bool never equals an integer now, and ordering or
+  arithmetic on a Bool that passed through `Dyn` stops with a named error (`<`/`<=`/`>`/`>=` on a
+  Bool is not defined; arithmetic on a non-numeric value) instead of computing on `1`/`0`. This
+  also catches `flag + 1` after a loop with `break`/`continue` (item 15) when it runs.
+- **The boundary Cast could not tell a Bool from `0`/`1`.** A `Dyn` `1` crossing into a `Bool`
+  parameter, `let`, result, field or element dies named ("the Dyn value is an i64"), and a `Dyn`
+  `true` crossing into an `i64` dies named ("the Dyn value is a Bool"). A `Dyn` `0`/`1` used as a
+  condition dies the same way (it used to pass).
+- `isfix(v)` and `is_null(h)` answer a `Bool` (they answered an integer-shaped `Dyn`), so
+  `isfix(v) == 1` is now a type error; write `isfix(v)`.
 
 ## Changed on 2026-12-13 (native code stops allocating for control flow)
 

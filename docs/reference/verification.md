@@ -1553,11 +1553,11 @@ Output (exit status 1, the number of violations):
 
 ```
 VIOLATED mutual_exclusion at depth 4 (13 states explored)
-  0: St(0, 0, 0)
-  1: St(1, 0, 0)
-  2: St(1, 1, 0)
-  3: St(2, 1, 1)
-  4: St(2, 2, 1)
+  0: St(0, 0, false)
+  1: St(1, 0, false)
+  2: St(1, 1, false)
+  3: St(2, 1, true)
+  4: St(2, 2, true)
 ```
 
 Read the trace as an interleaving: process 0 sees the lock free (state 1), process 1 sees it
@@ -1623,8 +1623,8 @@ Output:
 HOLDS mutual_exclusion (3 states, depth 1, exhausted)
 HOLDS deadlock (3 states, depth 1, exhausted)
 VIOLATED p0_gets_in: lasso of 2 states, loops back to step 0 (3 states explored)
-  0: St(0, 0, 0)  <- loop target
-  1: St(0, 2, 1)
+  0: St(0, 0, false)  <- loop target
+  1: St(0, 2, true)
   (step 1 -> 0)
 BOUND small: depth cap 100 hit (101 states, depth 100) - not exhausted, not a proof
 BOUND deadlock: depth cap 100 hit (101 states, depth 100) - not exhausted, not a proof
@@ -1694,11 +1694,11 @@ Output (exit status 1):
 ```
 note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
 VIOLATED mutex at depth 4 (13 states explored)
-  0: St(0, 0, 0)
-  1: St(1, 0, 0)
-  2: St(1, 1, 0)
-  3: St(2, 1, 1)
-  4: St(2, 2, 1)
+  0: St(0, 0, false)
+  1: St(1, 0, false)
+  2: St(1, 1, false)
+  3: St(2, 1, true)
+  4: St(2, 2, true)
 ```
 
 ### Limits

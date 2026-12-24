@@ -215,10 +215,11 @@ ceil round trunc hypot` accept an integer or a float and return a float. `abs`, 
 `Bool` has the values `true` and `false`. Comparisons (`== != < > <= >=`) produce Bools;
 `&&`, `||` and `!` take Bools and produce a Bool. `if` and `while` conditions and match
 guards must be Bools. `has(c, k)` and the float predicates `flt`, `fle`, `feq` answer a Bool.
-When the program runs, a Bool is the integer `1` or `0` and nothing else. A `Dyn` value used as
-an `if`/`while` condition, a match guard, or an operand of `!`, `&&` or `||` is checked to be
-one of those two (the [`Dyn` boundary](#checks-where-a-dyn-value-meets-a-declared-type)): a
-`Dyn` string, list, float or any other integer stops the program with a named error, on both tiers.
+When the program runs, a Bool is its own value, `true` or `false`, on both tiers: it is not an
+integer. A `Dyn` value used as an `if`/`while` condition, a match guard, or an operand of `!`,
+`&&` or `||` is checked to be a Bool (the
+[`Dyn` boundary](#checks-where-a-dyn-value-meets-a-declared-type)): a `Dyn` integer (including
+`0` and `1`), string, list or float stops the program with a named error, on both tiers.
 
 `Bool` is its own type at check time, not a number:
 
@@ -230,13 +231,15 @@ one of those two (the [`Dyn` boundary](#checks-where-a-dyn-value-meets-a-declare
 - A `true`/`false` pattern needs a Bool scrutinee; an integer pattern cannot match a Bool.
 
 The conversions are explicit: `n != 0` turns an integer into a Bool, and `bool_to_int(b)`
-turns a Bool into `1` or `0`.
+turns a Bool into `1` or `0`. `bool_to_int` is the only way from a Bool to a number.
 
-`print`, `to_str` and `${}` render a value whose static type is `Bool` as `true` or `false`.
-At run time a Bool is still the integer `1` or `0`; the compiler rewrites the rendering where
-it can see the type. A Bool it cannot see renders as `1` or `0`: one that passed through a
-`Dyn` value or parameter, a container element (`print([true])` shows `[1]`), or a generic `T`
-instantiated at `Bool` (see [pitfalls](pitfalls.md)).
+A Bool prints as `true` or `false` wherever it appears: `print(b)`, `to_str(b)`, `${b}`, inside
+a list (`print([true])` shows `[true]`), a tuple, a struct field or an enum payload printed
+whole (`print(Some(false))` shows `Some(false)`), after passing through `Dyn`, and as a generic
+`T` instantiated at `Bool`. Through `Dyn`, `true == 1` is `false` (a Bool never equals an
+integer), and ordering or arithmetic on a Bool stops the program with a named error, as the
+checker refuses the typed forms. A Bool can be a dict value but not a dict key (keys are `Str`,
+see [data](data.md)). `isfix(v)` and `is_null(h)` answer a Bool too (ADR-0172).
 
 ```artex
 // Bool is a type of its own: conversions are explicit, and it prints as true or false.
@@ -741,7 +744,7 @@ error[AX0005]: type error in `main`: bad call to `double`: the argument types do
 
 `ax check` lets a `Dyn` value go wherever a type is declared. When the program runs, the value
 is checked at that point, on both tiers. The check looks at what kind of value it is: an
-integer (in range, for a narrow integer), exactly `0` or `1` for `Bool`, a float, a `Str`, a list, a dict, a
+integer (in range, for a narrow integer), a Bool for `Bool` (a `Dyn` `1` is not a Bool, and a `Dyn` `true` is not an integer), a float, a `Str`, a list, a dict, a
 function, a tuple of the declared size, or a value of the declared enum or struct. A
 mismatch stops the program with a named, positioned message and exit code 1. The places:
 

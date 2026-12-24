@@ -143,7 +143,6 @@ signal) is `docs/skills/examples/04-level-crossing`.
   fairness, no `spec` syntax yet.
 - Speed: about 200,000 states a second natively for small struct states; the interpreter is about
   200 times slower. A native build never frees memory: for big searches build with `AX_GC=1`.
-- A Bool field prints as `0`/`1` in traces (states are held as `Dyn`).
 - `choose`-style successor functions (a multi-shot effect that enumerates choices) work but run on
   the interpreter only.
 - Quint is used as an outside judge of the checker in the repository's test gate

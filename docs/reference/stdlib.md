@@ -73,7 +73,7 @@ Output: `[6, 4, 2]`.
 
 | Function | Meaning |
 |---|---|
-| `print(v)` | render any value and write it with a newline (a Bool shows as `true`/`false`, or `1`/`0` once its type is lost) |
+| `print(v)` | render any value and write it with a newline (a Bool shows as `true`/`false`) |
 | `eprint(v)` | like `print`, to standard error |
 | `len(x)` | length of a `Str` (bytes) or list |
 | `get(x, i)` | list element or dict value; an index out of range or a missing key **dies** with a named error |
@@ -438,8 +438,8 @@ table. They are separate types from the builtin dict and `std::set`, with their 
 | `hs_union(a, b)`, `hs_intersect(a, b)`, `hs_difference(a, b)` | new sets, `a`'s order first |
 
 - **Equality** of keys is `==` ([types](types.md)): two separately built `(1, "a")` are one key,
-  `1` and `1.0` are two, `0.0` and `-0.0` are one. A `Bool` is the integer `1` or `0` at run
-  time, so in a dict that mixes the two, `true` and `1` are one key.
+  `1` and `1.0` are two, `0.0` and `-0.0` are one. A `Bool` never equals an integer
+  (ADR-0172), so `true` and `1` are two keys.
 - **Iteration order** is insertion order, always. Overwriting keeps a key's place; removing and
   re-inserting moves it to the end. (`keys` of a builtin dict sorts instead.)
 - **Cost**: insert, lookup and remove are O(1) expected in the number of entries, plus the

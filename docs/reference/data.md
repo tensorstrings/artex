@@ -276,7 +276,8 @@ get past this: `t.2` on a `Dyn` receiver is refused by `ax check` (the receiver'
 unknown).
 
 A dict key must be a `Str`; `insert`, `has` and `get` refuse any other kind (`std::hashdict`,
-[stdlib](stdlib.md), is the dict for other keys):
+[stdlib](stdlib.md), is the dict for other keys). A Bool is a fine dict value, and prints as
+`true`/`false` when read back (ADR-0172). A set (`std::set`) is a dict, so its elements are `Str` too:
 
 ```artex
 // A dict key must be a Str; any other key kind dies named.

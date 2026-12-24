@@ -69,7 +69,6 @@ checked only when it is read out. Type parameters (`T`), unannotated lambda para
 - Speed: integer arithmetic on unknown values takes a run-time tag test; typed integer loops are
   up to 2.2x faster than the same loop on `Dyn` (bench `intloop`). For most other workloads the
   measured difference is small (bench/README.md "Dyn / typed").
-- Rendering: a `Bool` that passed through `Dyn` prints `1`/`0`, not `true`/`false`.
 - Field reads on an untyped receiver are resolved by name at run time and die named if the field
   is missing.
 
