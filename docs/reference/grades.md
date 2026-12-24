@@ -21,7 +21,7 @@ For a parameter with a use ceiling of one (`lin`, `aff`, `gr[1]` or
 `AX0013` error, even when `y` is never used. A new binding named `x`
 can be introduced after the move.
 
-## Consuming a struct by pattern matching
+## Consuming a struct by field
 
 Use a single, unguarded `match` as the function body to consume a
 single-use struct parameter and bind its fields in declaration order:
@@ -44,8 +44,23 @@ The match consumes `b`. Each binder inherits the parameter grade:
 `lin` requires exactly one use on every path, and `aff` permits zero
 or one. An affine pattern can discard a field with `_`. Using `xs`
 twice, reading `b.label` after the match starts, or leaving a linear
-field unused yields `AX0013`. Moving a field out with `let x = b.items`
-is unsupported.
+field unused yields `AX0013`.
+
+You can also start the function with consecutive field moves in any order:
+
+```artex
+fn commit_by_name(b: lin Batch) -> i64 {
+    let name: Str = b.label
+    let xs = b.items
+    len(xs) + len(name)
+}
+```
+
+Move each field into a distinct binding. With `lin`, bind every field and
+consume it exactly once on each path. With `aff`, you may omit fields.
+After the first move, only the remaining moves in that opening sequence
+can refer to `b`. Once another statement runs, the whole record and any
+unbound fields are unavailable.
 
 Passing a fresh struct to a single-use parameter also checks the caller.
 Two consecutive `commit(b)` calls fail; one in each arm of an `if` is fine.

@@ -455,15 +455,21 @@ for mode in manual collected; do
   AX_MEMORY="$mode" "$ax" run --native-only fields.ax
 done
 "$ax" test --native-only fields.ax
+sed 's/match b { Batch(xs, name) => len(xs) + len(name) }/let name: Str = b.label let xs = b.items len(xs) + len(name)/' fields.ax >project.ax
+for mode in manual manual-debug collected; do
+  AX_MEMORY="$mode" "$ax" run --native-only project.ax
+done
+sed 's/let xs = b.items/let other = b.items let xs = b.items/' project.ax >repeat.ax
 sed 's/let n = commit(b)/commit(b) let n = commit(b)/' fields.ax >twice.ax
 sed 's/len(xs) + len(name)/len(xs) + len(xs) + len(name)/' fields.ax >reused.ax
 for cmd in check verify test build run; do
-  for bad in twice reused; do
+  for bad in twice reused repeat; do
     if "$ax" "$cmd" "$bad.ax" >"$bad.log" 2>&1; then exit 1; fi
     grep -Fq 'error[AX0013]' "$bad.log"
   done
   grep -Fq 'single-use `Batch`' twice.log
   grep -Fq 'linear `b.items` used more than once' reused.log
+  grep -Fq '`b.items` used after move' repeat.log
 done
 
 cat > factory.ax <<'EOF'
