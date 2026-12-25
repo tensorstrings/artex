@@ -1,5 +1,8 @@
 # A closure-generating evaluator over native values: prototype and measurements
 
+*The owner ruled for it: [ADR-0198](../adr/0198-a-prepared-evaluator-over-native-values.md). The prototype described
+here has been replaced.*
+
 Date: 2026-12-25. Worktree at `5a14e19`, nothing committed. This is evidence for a ruling (proposal 1 of
 [sota-interpreters.md](sota-interpreters.md)). It is connected to no command, and `eval.ax` is unchanged.
 

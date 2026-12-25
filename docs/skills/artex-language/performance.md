@@ -36,7 +36,7 @@ against C `-O2`, ns per unit of work). Treat differences under ~10% as noise.
     stored outward; `ax check` refuses the rest (`AX0032`) except behind indirect calls and unknown
     guards in helpers.
 
-## What forces the interpreter (100-2000x slower)
+## What forces the interpreter (2-100x slower)
 
 The whole program runs on the interpreter when one effect region cannot be compiled:
 

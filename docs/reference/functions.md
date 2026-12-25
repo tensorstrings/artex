@@ -16,9 +16,7 @@ of a program and its result is the process exit code.
 
 Recursion is the basic repetition. A self call in tail position runs in constant stack in a
 native program, so a million-step loop written as recursion is fine there. On the interpreter
-tier it runs in constant memory too, because the collector frees each call's environment
-(`count_down(1000000, 0)` below peaks at about 23 MB there; with `AX_GC=0` memory grows with the
-depth, [pitfalls](pitfalls.md) item 15), but it is far slower than native code:
+tier it runs in constant memory too, but it is slower than native code:
 
 ```artex
 // The body of a function is a block; its last expression is the result.

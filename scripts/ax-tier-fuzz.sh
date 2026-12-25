@@ -6,7 +6,9 @@
 # writes well-typed programs; each runs on
 #   native   `ax build --native-only`, collector off, the executable run directly
 #   gc       the same with AX_GC=1 and the collector under stress (AX_GC_STRESS, ADR-0192)
-#   interp   `axc interp-run`, the tree-walking interpreter
+#   interp   `axc interp-run` with AX_INTERP=eval, the tree-walking interpreter (eval.ax, the reference)
+#   prep     the same with AX_INTERP=prep, the prepared evaluator (prep.ax, ADR-0198): it must answer
+#            exactly as the reference does, and a program it refuses is a finding (`prep:norun`)
 #   vm       tierdiff_vm.ax: compile_bc + the bytecode VM, stepped from outside
 # and the printed lines, the exit status and the kind of run-time death are compared.
 #
@@ -29,7 +31,7 @@
 #   TD_J   parallel programs (default: 6, or fewer cores)
 #   TD_OFF the constructs not to generate, instead of the listed ones (TD_OFF= generates all)
 #   TD_STRESS         bytes between collections on the gc tier (default 200; 1 = every allocation)
-#   TD_STRESS_INTERP  the same for the interpreter (default: not stressed; 1048576 is practical)
+#   TD_STRESS_INTERP  the same for both interpreters (default: not stressed; 1048576 is practical)
 #   TD_OUT where findings are written (default: a fresh temporary directory, printed)
 #
 # Each distinct disagreement is minimized by std::prop (`--runs` executions, default 150; a kept
@@ -117,12 +119,13 @@ run_native() {   # <tier> <AX_GC value or "">
   record "$t" "$rc"
   rm -rf "${d:?}/$t"
 }
-run_interp() {
-  local rc
-  mkdir -p "$d/interp"
-  planted interp "$d/p.ax" "$d/interp/p.ax"
-  { ( cd "$d/interp" && limits && export AX_GC=1 AX_STD_DIR="$root/lib/std" && { [[ -z "${TD_STRESS_INTERP:-}" ]] || export AX_GC_STRESS="$TD_STRESS_INTERP"; } && timed 10 "$d/interp.out" "$d/interp.err" "$axc" interp-run p.ax ); rc=$?; } 2>/dev/null
-  record interp "$rc"
+run_interp() {   # <tier> <evaluator>
+  local t="$1" rc
+  mkdir -p "$d/$t"
+  planted "$t" "$d/p.ax" "$d/$t/p.ax"
+  { ( cd "$d/$t" && limits && export AX_INTERP="$2" AX_GC=1 AX_STD_DIR="$root/lib/std" && { [[ -z "${TD_STRESS_INTERP:-}" ]] || export AX_GC_STRESS="$TD_STRESS_INTERP"; } && timed 10 "$d/$t.out" "$d/$t.err" "$axc" interp-run p.ax ); rc=$?; } 2>/dev/null
+  if [[ "$rc" -eq 3 ]] && grep -aq '^error: prep: not covered' "$d/$t.out"; then norun "$t" "$(grep -a -m1 '^error' "$d/$t.out" | cut -c1-160)"; return; fi
+  record "$t" "$rc"
 }
 run_vm() {
   local rc why
@@ -174,7 +177,7 @@ accepted() {   # <identity>: does a pattern of TD_ACCEPT match it?
   return 1
 }
 run_one() {   # <file> <dir>: writes <dir>/verdict (REJECT .. | DIFF <identity> | SAME, then one line a tier)
-  local t x y id="" kn="" tiers="${TD_TIERS:-native gc interp vm}"
+  local t x y id="" kn="" tiers="${TD_TIERS:-native gc interp prep vm}"
   d="$2"; rm -rf "$d"; mkdir -p "$d"
   d="$(cd "$d" && pwd)"
   cp "$1" "$d/p.ax"
@@ -182,12 +185,13 @@ run_one() {   # <file> <dir>: writes <dir>/verdict (REJECT .. | DIFF <identity> 
     echo "REJECT $(grep -a -m1 '^error' "$d/check" | cut -c1-200)" > "$d/verdict"; return
   fi
   for t in $tiers; do
-    case "$t" in native) run_native native "" ;; gc) run_native gc 1 ;; interp) run_interp ;; vm) run_vm ;; esac
+    case "$t" in native) run_native native "" ;; gc) run_native gc 1 ;; interp) run_interp interp eval ;; prep) run_interp prep prep ;; vm) run_vm ;; esac
   done
   if [[ "$tiers" == *native* && "$(cat "$d/native.st")" != ran ]]; then id="native:norun"
   elif [[ "$tiers" == *gc* && "$(cat "$d/gc.st")" != ran ]]; then id="gc:norun"
+  elif [[ "$tiers" == *prep* && "$(cat "$d/prep.st")" != ran ]]; then id="prep:norun"
   else
-    for x in "native gc" "native interp" "native vm"; do
+    for x in "native gc" "native interp" "interp prep" "native vm"; do
       # shellcheck disable=SC2086
       set -- $x
       if [[ -z "$id" && -f "$d/$1.st" && -f "$d/$2.st" && "$(cat "$d/$1.st")$(cat "$d/$2.st")" == ranran ]]; then
@@ -210,7 +214,7 @@ show_one() {   # <file>: every tier's answer
   local w="$work/show" t
   run_one "$1" "$w"
   cat "$w/verdict"
-  for t in native gc interp vm; do
+  for t in native gc interp prep vm; do
     [[ -s "$w/$t.out" ]] && { echo "--- $t"; cat "$w/$t.out"; }
   done
   grep -q '^SAME' "$w/verdict"
@@ -273,8 +277,8 @@ corpus() {
 # ── the self-test: the harness must see planted disagreements ────────────────────────────────
 
 st_expect() {   # <name> <pattern the first verdict line must match> <plant> <file>
-  local got tiers="native gc interp vm"
-  case "$3" in native:*|gc:*) tiers="native gc" ;; interp:*) tiers="native interp" ;; vm:*) tiers="native vm" ;; esac
+  local got tiers="native gc interp prep vm"
+  case "$3" in native:*|gc:*) tiers="native gc" ;; interp:*) tiers="native interp" ;; prep:*) tiers="interp prep" ;; vm:*) tiers="native vm" ;; esac
   TD_TIERS="$tiers" TD_PLANT="$3" run_one "$4" "$work/st"
   got="$(head -1 "$work/st/verdict")"
   # shellcheck disable=SC2254
@@ -290,6 +294,7 @@ selftest() {
   st_expect "no plant" SAME "" "$f"
   st_expect "output, gc" "DIFF native/gc:output" 'gc:s/print(f(10))/print(f(11))/' "$f"
   st_expect "output, interp" "DIFF native/interp:output" 'interp:s/zero/nought/' "$f"
+  st_expect "output, prep" "DIFF interp/prep:output" 'prep:s/zero/nought/' "$f"
   st_expect "output, vm" "DIFF native/vm:output" 'vm:s/zero/nought/' "$f"
   st_expect "status, interp" "DIFF native/interp:status:0:4" 'interp:s/^    0$/    4/' "$f"
   st_expect "status, vm" "DIFF native/vm:status:0:4" 'vm:s/^    0$/    4/' "$f"
@@ -297,6 +302,8 @@ selftest() {
   st_expect "death, vm" "DIFF native/vm:death:none:div0" 'vm:s/f(4)/f(3)/' "$f"
   sed 's/f(4)/f(3)/' "$f" > "$p"
   st_expect "position of a death" "DIFF native/interp:position:div0" 'interp:s/print(100/print( 100/' "$p"
+  st_expect "position of a death, prep" "DIFF interp/prep:position:div0" 'prep:s/print(100/print( 100/' "$p"
+  st_expect "a program prep refuses" "DIFF prep:norun" 'prep:s/^    0$/    mem_alloc(8)  0/' "$f"
   # a program that needs the interpreter is not a native pass
   st_expect "no silent fallback" "DIFF native:norun" "" "$root/docs/reference/snippets/pitfalls_9.ax"
   # the VM refuses a builtin it does not have, instead of answering something else
@@ -319,7 +326,7 @@ selftest() {
   if [[ -f "$e/min.ax" ]] && grep -q ' + ' "$e/min.ax" && [[ "$(wc -l < "$e/min.ax")" -lt "$(wc -l < "$p")" ]]; then
     st_ok=$((st_ok + 1)); [[ -z "${TD_VERBOSE:-}" ]] || cat "$e/min.ax"
   else echo "==> FAIL: self-test: a planted wrong operator was not found and minimized"; cat "$e/min.ax" 2>/dev/null; fail=1; fi
-  echo "==> ax-tier-fuzz self-test: $st_ok of 14 checks passed"
+  echo "==> ax-tier-fuzz self-test: $st_ok of 17 checks passed"
 }
 
 # ── generated programs ───────────────────────────────────────────────────────────────────────
@@ -353,7 +360,7 @@ batch() {   # <seed> <count> <minimizer runs> <programs minimized per identity>
     [[ "${n:-0}" -lt "$4" ]] || continue
     echo "$id" >> "$work/minimized"
     tok="$(sed -n 's/^\/\/ replay: //p' "$f")"
-    case "$id" in native/gc*) tiers="native gc" ;; native/interp*) tiers="native interp" ;; native/vm*) tiers="native vm" ;; gc*) tiers="native gc" ;; *) tiers="native" ;; esac
+    case "$id" in native/gc*) tiers="native gc" ;; native/interp*) tiers="native interp" ;; interp/prep*|prep*) tiers="interp prep" ;; native/vm*) tiers="native vm" ;; gc*) tiers="native gc" ;; *) tiers="native" ;; esac
     n="$(echo "$id" | tr -c 'a-zA-Z0-9\n' '_')_s${seed}_$(basename "$f" .ax)"
     mkdir -p "$b/min_$n"
     echo "==> DISAGREE $id  (seed $seed, $(basename "$f"))"
@@ -370,7 +377,7 @@ batch() {   # <seed> <count> <minimizer runs> <programs minimized per identity>
 summary() {
   local t ran no vmran collected
   echo "==> ax-tier-fuzz: $tot program(s) in $((SECONDS - start))s — $same agree, $knowns differ in an accepted way, $diffs disagree, $rej refused by \`ax check\`$( [[ -z "$off" ]] || echo "; not generated: $off")"
-  for t in native gc interp vm; do
+  for t in native gc interp prep vm; do
     ran="$(grep -c "^$t ran" "$work/tiers" || true)"; no="$(grep -c "^$t norun" "$work/tiers" || true)"
     echo "    $t: ran $ran, did not run $no; deaths: $(sed -n "s/^$t ran .*death=\([^ ]*\).*/\1/p" "$work/tiers" | sort | uniq -c | sort -rn | awk '{ printf "%s%s %s", s, $2, $1; s = ", " }')"
   done

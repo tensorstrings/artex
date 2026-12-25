@@ -668,6 +668,15 @@ else
   echo "==> FAIL: artex-7r03 fuzz gate — $fuzz_bad of $fuzz_n inputs crashed the front end"
 fi
 
+# ── the two evaluators (ADR-0198) ─────────────────────────────────────────────────────────────
+# prep.ax must answer as eval.ax does, deaths and their positions included, and refuse by name.
+if bash "$root/compiler/selfhost/tests/prep/diff.sh" "$axcbin" > "$work/prep.log" 2>&1; then
+  echo "==> prepared evaluator (ADR-0198): $(tail -1 "$work/prep.log")"
+else
+  echo "==> FAIL: the prepared evaluator disagrees with eval.ax (compiler/selfhost/tests/prep/diff.sh)"
+  tail -40 "$work/prep.log"; fail=1
+fi
+
 # ── the interp-run arm (artex-msvc.12) ────────────────────────────────────────────────────────
 # The gate above exercises the CHECK path; interp-run is a SEPARATE entry that walked straight into
 # eval with no front end, so a malformed top-level decl (`use zzz/nope::{qq}`) stopped parse_defs

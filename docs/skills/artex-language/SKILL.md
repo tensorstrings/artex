@@ -153,7 +153,7 @@ Quick reference: [`stdlib.md`](stdlib.md).
 
 Typed native code runs within 1-2.3x of C on scalar and string loops. Allocation is the cost:
 a native build frees nothing unless built with `AX_GC=1`. Effects with non-tail `resume` send the
-whole program to the interpreter (100-2000x slower). Check with
+whole program to the interpreter (2-100x slower). Check with
 `scripts/ax check --native f.ax`. Details: [`performance.md`](performance.md).
 
 ## Before you say it works

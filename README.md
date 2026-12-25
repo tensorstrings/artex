@@ -161,8 +161,8 @@ and [known limitations](docs/trust/threat-model.md#known-holes).
 Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
 
 - **Execution:** Explore code in `scripts/ax repl` or compile it through LLVM IR and clang.
-  The dynamic tier includes a tree-walking interpreter, a bytecode VM and an opt-in adaptive
-  JIT (`AX_JIT=1`).
+  The dynamic tier prepares a program into native closures and runs those, with a tree-walking
+  interpreter as its reference, a bytecode VM and an opt-in adaptive JIT (`AX_JIT=1`).
   Some handler patterns still require the interpreter. `scripts/ax check --native file.ax`
   explains what prevents native compilation.
 - **Memory:** The dynamic tier collects garbage by default. Native builds retain allocations

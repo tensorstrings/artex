@@ -20,7 +20,8 @@ Rooted at `artex.ax`'s `use` list (axc resolves the graph itself):
 | `lexer.ax`  | source → `"kind:lexeme"` token list (escape-aware strings) |
 | `ast.ax`    | the AST sum types (`AE`/`AV`/`APat`/`AArm`/…) + token helpers |
 | `parse.ax`  | recursive-descent parser for real Artex block syntax |
-| `eval.ax`   | tree-walk evaluator + builtins (the dynamic pole) |
+| `prep.ax`   | the interpreter: a program prepared into native closures over native values (ADR-0198) |
+| `eval.ax`   | tree-walk evaluator + builtins (the reference; runs what `prep.ax` refuses) |
 | `emit.ax`   | the bytecode emitter (ADR-0031) |
 | `llvm.ax`   | the native backend — textual LLVM IR + the `axc` drivers (`emit_ll`/`emit_self`/`axc_main`, ADR-0034) |
 | `vm.ax`     | the bytecode VM, itself in Artex (artex-bj6.12) |

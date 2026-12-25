@@ -163,7 +163,7 @@ fn main() -> i64 {
 Output (the first line is printed by the compiler driver; see [tooling](tooling.md)):
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the perform of `raise` in `main` — no handler the native tier can resolve at compile time encloses it (a perform inside a closure called away from its handler's body, or an op whose handler is installed in a shape only the effect runtime carries) (at docs/reference/snippets/effects_2.ax:23:33)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the perform of `raise` in `main` — no handler the native tier can resolve at compile time encloses it (a perform inside a closure called away from its handler's body, or an op whose handler is installed in a shape only the effect runtime carries) (at docs/reference/snippets/effects_2.ax:23:33)
 5
 -1
 999
@@ -312,7 +312,7 @@ Output:
 ## Native and interpreter tiers
 
 `ax run` compiles natively when it can. When one region of a program cannot be compiled
-natively, the whole program runs on the interpreter tier, typically 100 to 2,000 times
+natively, the whole program runs on the interpreter tier, typically 2 to 100 times
 slower, after a one-line `note:` that names the region, the construct that forced it, its
 position and the reason (the example above: a raising lambda passed to a row-polymorphic
 function inside a `try`). `ax check --native f.ax` lists every such construct without building,

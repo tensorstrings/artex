@@ -18,7 +18,7 @@ Written against commit `e65c34a` (2026-12-19). Commands run from the repository 
 - **Never run the full suite `scripts/ax-test.sh` uncapped**, and in a shared session not at all
   unless asked: it runs every unit on both tiers and takes tens of minutes and many GB.
 - Never run `axc interp-run` or `interp-test` on the compiler's own sources or on units that
-  import the compiler: the interpreter is 100-2000x slower and has used many GB.
+  import the compiler: the interpreter is 2-100x slower (2000x where it falls back to `eval.ax`) and has used many GB.
 - `ax run` and `ax build` write `f`, `f.ll`, `f.rt.ll` next to the source. Work on copies outside
   the repository (`$TMPDIR`), never leave build products in the tree.
 - Do not pass a file name you did not choose to `ax run`/`ax build`/`ax test`: the driver passes

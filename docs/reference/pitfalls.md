@@ -385,7 +385,7 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with Printer` block in `main` — handler `Printer` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `work`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_8.ax:18:5)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Printer` block in `main` — handler `Printer` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `work`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_8.ax:18:5)
 log: start
 r=5
 5
@@ -436,7 +436,7 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): `safe_div` performs the unhandled effect op `raise` — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0. (the native code would call a fn that has no native form here)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): `safe_div` performs the unhandled effect op `raise` — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0. (the native code would call a fn that has no native form here)
 8
 ```
 
@@ -477,11 +477,14 @@ lists all of them; `ax build --native-only` refuses instead, [tooling](tooling.m
 follow. Where a handler clause does
 not resume in tail position (here `resume(1)` is followed by `+ 100`), the interpreter re-runs
 the body from its start to rebuild the continuation, so side effects before the operation
-happen twice: `start` prints twice below. And the same source is much slower than native code.
+happen twice: `start` prints twice below. And the same source is slower than native code: about 8
+times for the `fib` below, and more where native code can keep a loop in registers. A program that
+uses raw memory or a foreign call falls back further, to the reference evaluator, which is 20 to
+200 times slower again ([tooling](tooling.md), `AX_INTERP`).
 
 ```artex
 // A non-tail-resumed operation on the interpreter tier re-runs the code before it:
-// "start" prints twice. The same program is also far slower than native code.
+// "start" prints twice. The same program is also slower than native code.
 effect Ask {
     ask() -> i64
 }
@@ -515,7 +518,7 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with H` block in `main` — handler `H` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `body`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_11.ax:12:5)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with H` block in `main` — handler `H` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `body`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_11.ax:12:5)
 start
 start
 46469
@@ -625,10 +628,10 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
   `Option[u8]`) is not range-checked there; every other declared narrow place is
   ([types](types.md#narrow-integers)).
 - `char_at(s, i)` past the end answers `""` (like `argv`, item 10), while `s[i]` dies.
-- On the interpreter, loops and tail calls run in constant memory only because the collector
-  runs (it is on by default for `ax run` and `axc interp-run`; `AX_GC=0` turns it off). With
-  `AX_GC=0` each loop iteration still leaks its environment and argument cells (about 3 KB per
-  iteration of a small `while`). The interpreter is also still far slower than native code.
+- On the interpreter, loops and tail calls run in constant memory. The reference evaluator
+  (`AX_INTERP=eval`, and programs with raw memory or foreign calls) does so only because the
+  collector runs, which is the default there; with `AX_GC=0` it leaks about 1.3 KB per
+  iteration of a small `while`. The interpreter is also still slower than native code.
 
 ## 16. `ax verify` models a declared fragment, and says when you leave it
 

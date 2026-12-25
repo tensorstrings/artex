@@ -66,6 +66,8 @@ unchanged-unit re-check with no hash skip.
   filed for a future rung with the jt_ok_ty/slot-4 interaction called out.
 - NOT done here: the JIT F64 row; SIMD; distributed perf; the interp itself
   (the JIT is the answer to interp speed, not interp micro-optimization).
+  *Superseded on this point by [ADR-0198](0198-a-prepared-evaluator-over-native-values.md): the
+  interpreter itself is now a prepared evaluator over native values.*
 
 ## Execution ledger
 

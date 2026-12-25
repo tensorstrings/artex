@@ -81,7 +81,7 @@ Prints `14`. `resume(v)` returns `v` to where the operation was performed.
 ## What stays native
 
 `ax build`/`ax run` compile natively unless an effect region cannot be; then the **whole
-program** runs on the interpreter, 100-2000x slower, after a one-line `note: not AOT-native ...`
+program** runs on the interpreter, 2-100x slower, after a one-line `note: not AOT-native ...`
 naming the cause. `scripts/ax check --native f.ax` lists every cause without building.
 
 - `try ... handle`: always native, whatever the body calls.

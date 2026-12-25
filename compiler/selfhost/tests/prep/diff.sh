@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The prepared evaluator (prep.ax) against the reference (eval.ax): standard output, standard error and
-# exit status must be equal for ok_* and die_*; no_* must be refused at preparation with a position, and
+# exit status must be equal for ok_* and die_*, and for the tests of tst_*; no_* must be refused at
+# preparation with a position, and
 # still run on the reference when no evaluator is forced.
 #   diff.sh [axc]          default: compiler/target/native/axc
 set -u
@@ -8,7 +9,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
 root="$(cd ../../../.. && pwd)"
 axc="$(realpath "${1:-$root/compiler/target/native/axc}")"
 export AX_ALGEBRA=0 AX_GC=1 AX_STD_DIR="$root/lib/std"
-run() { AX_INTERP="$1" "$axc" interp-run "$2" 2>&1; echo "exit $?"; }
+run() { local sub=interp-run; [[ "$2" != tst_* ]] || sub=interp-test; AX_INTERP="$1" "$axc" $sub "$2" 2>&1; echo "exit $?"; }
 bad=0; n=0
 for f in *.ax; do
   n=$((n + 1))

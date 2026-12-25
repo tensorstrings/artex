@@ -192,7 +192,8 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
 | `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB; `0` turns automatic collection off). |
 | `AX_GC_STATS=1` | print one line per collection to standard error. |
-| `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. |
+| `AX_INTERP=eval` | on the interpreter tier, use the reference tree-walking evaluator instead of the prepared one (ADR-0198). Results are the same; it is 20 to 200 times slower. `AX_INTERP=prep` does the opposite: a program the prepared evaluator does not cover is an error (exit status 3) with the place and the reason, instead of running on the reference. |
+| `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. The JIT belongs to the reference evaluator, so this also selects that one. |
 | `AX_JIT_DIR=<dir>` | where the JIT cache lives; use a directory only you can write. Default: `ax_jit_$USER` under `$TMPDIR` or `/tmp`, refused unless you own it with mode 0700. |
 | `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
 | `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter (the same as `--native-only`). |
@@ -403,7 +404,7 @@ fn main() -> i64 {
 `scripts/ax run docs/reference/snippets/tooling_3.ax` prints:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 100-2000x slower): the `with Capture` block in `main` — handler `Capture` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:15:5)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Capture` block in `main` — handler `Capture` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:15:5)
 ab!
 5
 ```
