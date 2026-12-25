@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Differential fuzz of the algebra pass (ADR-0194) and of memo tables (ADR-0205): random loops and
-recursions, run with the pass on and off, natively and interpreted. Output, deaths (message and
+"""Differential fuzz of the algebra pass (ADR-0194) of memo tables (ADR-0205) and of list fusion (ADR-0199):
+random loops, recursions and list pipelines, run with the pass on and off, natively and interpreted. Output, deaths (message and
 position) and exit codes must match.
 
-usage: ax-algebra-fuzz.py [seed] [programs] [jobs] [loops|table]"""
+usage: ax-algebra-fuzz.py [seed] [programs] [jobs] [loops|table|fuse]"""
 import concurrent.futures as cf, os, random, signal, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -164,12 +164,80 @@ def program(seed):
     ps = "  ".join(f"print({neg(c)})" for c in calls)
     return "\n".join(fns) + f"\nfn main() -> i64 {{ {ps}  0 }}\n"
 
+# ── list pipelines (ADR-0199): each stage on its own line, so a death at another stage shows ──
+BIG = [2**59, 2**60, 2**61, 2**61 - 1, 2**62 - 1, 2**62 - 5, 10**18, 2**31, 2**40]
+
+def value(r, names, depth=2):
+    """an integer expression; big factors make a stage trap on some elements and not on others"""
+    k = r.random()
+    if depth == 0 or k < .25: return r.choice(names) if r.random() < .75 else str(r.choice([0, 1, 2, 3, 7, 10, 1000]))
+    a, b = value(r, names, depth - 1), value(r, names, depth - 1)
+    if k < .55: return f"({a} {r.choice('++-')} {b})"
+    if k < .67: return f"({a} * {b})"
+    if k < .75: return f"({a} {r.choice('*+-')} {r.choice(BIG)})"
+    if k < .87: return f"({a} {r.choice('/%')} {r.choice(['m', 'm', '2', '3', '7', '10'])})"
+    if k < .95: return f"(if {test(r, names, 1)} {{ {a} }} else {{ {b} }})"
+    t = "t" + str(r.randint(0, 2))
+    return f"{{ let {t} = {a}  {value(r, names + [t], depth - 1)} }}" if depth == 2 else a
+
+def test(r, names, depth=2):
+    k = r.random()
+    if depth == 2 and k < .15: return f"({test(r, names, 1)} {r.choice(['&&', '||'])} {test(r, names, 1)})"
+    if k < .4: return f"{value(r, names, 1)} % {r.choice(['2', '3', '5', 'm'])} {r.choice(['==', '!='])} {r.choice('01')}"
+    return f"{value(r, names, depth)} {r.choice(['<', '>', '<=', '>=', '==', '!='])} {value(r, names, 1)}"
+
+def gen_pipe(r, i):
+    rng = r.random() < .2
+    src = f"range_list({r.choice(['0', '1', 'k', '3'])}, {r.choice(['n', 'n', 'n + 1'])})" if rng else "xs"
+    ty = lambda x: x + r.choice(["", "", ": i64"])
+    stages = []
+    for _ in range(r.randint(1, 4)):
+        x = r.choice("xyu")
+        if r.random() < .55: stages.append(("map", f"fn({ty(x)}) => {value(r, [x, x, x, 'k', 'm'])}"))
+        else: stages.append(("filter", f"fn({ty(x)}) => {test(r, [x, x, 'k'])}"))
+    end = r.choice(["fold", "fold", "fold", "len", "list"])
+    style = r.choice(["lets", "nest", "shadow"])
+    lines, cur = [], src
+    for j, (f, lam) in enumerate(stages):
+        call = f"{f}({cur},\n        {lam})"
+        if style == "nest": cur = call
+        else:
+            v = "xs" if style == "shadow" else f"v{j}"
+            lines.append(f"    let {v}{r.choice(['', '', ': List[i64]'])} = {call}")
+            cur = v
+    if end == "fold": last = f"fold({cur}, {r.choice(['0', '1', 'z', 'z'])},\n        fn(a, b) => {r.choice(['a + b', 'a + b', value(r, ['a', 'b', 'b', 'k']), '(a * 31 + b) % 1000003'])})"
+    elif end == "len": last = f"len({cur})"
+    else: last = cur
+    # now and then the intermediate list is used again: it must not be fused away
+    if style == "lets" and r.random() < .1: last = f"[len({cur}), {last}]"
+    if r.random() < .15: last = f"[k, {last}]" if r.random() < .5 else f"[{last}, k]"
+    return f"fn f{i}(xs, n, k, m, z) {{\n" + "\n".join(lines) + f"\n    {last}\n}}"
+
+def pipe_program(seed):
+    r = random.Random(seed)
+    fns, calls = [], []
+    tame = seed % 2 == 0                         # many calls that mostly live, or a few that mostly die
+    for i in range(4):
+        fns.append(neg(gen_pipe(r, i)))
+        for _ in range(3):
+            xs = [r.randint(-9, 30) for _ in range(r.choice([0, 1, 3, 6, 12]))]
+            if r.random() < (.2 if tame else .8):
+                for _ in range(r.randint(1, 2)):
+                    odd = r.choice([r.choice(BIG), -r.choice(BIG), r.choice(BIG), '"s"', "1.5", "true", "[1]"])
+                    xs.insert(r.randint(0, len(xs)), odd)
+            arg = lambda: r.choice([0, 1, 2, 3, 5, -4, 9] + ([] if tame else [r.choice(BIG), '"s"', "2.5"]))
+            lst = "[" + ", ".join(map(str, xs)) + "]" if r.random() < .97 else r.choice(['"ab"', "7"])
+            calls.append(f"f{i}({lst}, {r.randint(-1, 12)}, {arg()}, {r.choice([0, 1, 2, 3, 7, 2, 3, 7])}, {arg()})")
+    if not tame: calls = r.sample(calls, 2)
+    ps = "\n".join(f"    print({neg(c)})" for c in calls)
+    return "use std::list::{map, filter, fold, range_list}\n" + "\n".join(fns) + f"\nfn main() -> i64 {{\n{ps}\n    0\n}}\n"
+
 MEMORY_KB = 4000000   # per process; a program that needs more gives no comparison
 
 # In a session of its own, so that a timeout kills everything the command started.
 def run(cmd, env, cwd):
     p = subprocess.Popen(["bash", "-c", f"ulimit -v {MEMORY_KB}; ulimit -s unlimited; ulimit -c 0; exec \"$@\"", "x", *cmd], cwd=cwd,
-                         env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+                         env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
         out, err = p.communicate(timeout=40)
     except subprocess.TimeoutExpired:
@@ -180,7 +248,7 @@ def run(cmd, env, cwd):
     return p.returncode, out, "\n".join(l for l in err.splitlines() if "warning" not in l and l.strip())
 
 def one(seed):
-    src = (table_program if MODE == "table" else program)(seed)
+    src = {"table": table_program, "fuse": pipe_program}.get(MODE, program)(seed)
     with tempfile.TemporaryDirectory() as d:
         open(d + f"/p{seed}.ax", "w").write(src)
         res = {}
@@ -188,7 +256,7 @@ def one(seed):
             for v in "01":
                 cmd = AX + ["run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
                 res[tier, v] = run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std"}, d)
-        n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count("`t" if MODE == "table" else "`f")
+        n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count({"table": "`t", "fuse": "one loop, no list"}.get(MODE, "`f"))
         # without the pass a long loop may not end in time: then only native can say what is right.
         # A run that hit the memory limit (a stack that cannot grow is a SIGSEGV) says nothing.
         void = lambda x: x[0] in ("timeout", "memory", -11, 139)

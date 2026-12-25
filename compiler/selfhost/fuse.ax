@@ -1,0 +1,712 @@
+// selfhost/fuse.ax — list pipelines as one loop, with replay (ADR-0199).
+//
+// A table -> table pass at the START of `elaborate` / `elaborate_run`, before call-site specialization,
+// so both tiers run its output and every later pass (casts, loop typing) sees ordinary code.
+//
+//   fold(filter(map(xs, f), p), z, g)   becomes   { let r = <one loop over xs>
+//                                                   if r is an answer { r } else { the same expression } }
+//
+// REPLAY. The loop answers only when every value it met is an integer (or a Bool) inside bounds within
+// which no operator of any stage can trap; otherwise it says "failed" and the ORIGINAL expression runs
+// from the start and dies, or not, exactly as written. Nothing in a stage can have an effect or run
+// forever: a body is integers, Bools, `let` and `if`, no calls. So running it twice is not observable.
+//
+// SEARCH AND CHECK ARE SEPARATE (ADR-0046). `fz_step` composes the stages and `fz_bounds` picks the
+// bounds; both may be wrong. `fz_check` reads the original again, recomposes the stages symbolically,
+// compares normal forms, and proves by magnitudes that no operator can trap inside the bounds. The loop
+// around the step and the code at the call site are templates (`fz_loop`, `fz_site`), part of the
+// trusted code.
+//
+// The std functions are recognized by what they DO: `fz_role` compares the definition the call reaches
+// with the known text of `map`, `filter`, `fold` and `range_list`. A user's own `map` is one of them only
+// when it is the same function. `AX_ALGEBRA=0` turns the pass off.
+
+use ast::{ae_span, bool_sp, is_bool_sp, surface_fn}
+
+fn fz2(a: Dyn, b: Dyn) -> Dyn { push(push(list(), a), b) }
+fn fz3(a: Dyn, b: Dyn, c: Dyn) -> Dyn { push(fz2(a, b), c) }
+fn fz4(a: Dyn, b: Dyn, c: Dyn, d: Dyn) -> Dyn { push(fz3(a, b, c), d) }
+fn fz_num(n: i64) -> AE { ANum(n, 0 - 1) }
+fn fz_var(x: Str) -> AE { AVar(x, 0 - 1) }
+fn fz_bad(st: Dyn, why: Str) -> i64 { let u = if has(st, "bad") { st } else { insert(st, "bad", why) }  0 }
+fn fz_ok(st: Dyn) -> Bool { !has(st, "bad") }
+
+// ─── recognizing the std functions by definition (TRUSTED) ────────────────────────────────────────
+// a definition as text: bound names by position, the one loop helper as `L`, builtins by name. A name
+// that the unit defines, or that is an operation, is not a builtin and spoils the text.
+fn fz_txl(xs: Dyn, env: Dyn, ft: Dyn, lp: Dyn) -> Str { var s := ""  for x in xs { s := "${s} ${fz_tx(x, env, ft, lp)}" }  s }
+fn fz_bi(f: Str, ft: Dyn) -> Bool { !has(ft, f) && !has(ft, "@op:${f}") }
+// every binder gets the next number, a shadowing one too ("#" counts them; it is no name).
+fn fz_lv(env: Dyn) -> Str { let n: i64 = get(env, "#")  "v${int_to_str(n)}" }
+fn fz_bind(env: Dyn, x: Str) -> Dyn { let r = insert(dict_copy(env), x, fz_lv(env))  insert(r, "#", get(env, "#") + 1) }
+fn fz_tx(e: AE, env: Dyn, ft: Dyn, lp: Dyn) -> Str {
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) { "b${int_to_str(n)}" } else { int_to_str(n) },
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { "?" },
+        AAdd(a, b) => "(+ ${fz_tx(a, env, ft, lp)} ${fz_tx(b, env, ft, lp)})",
+        ALt(a, b) => "(< ${fz_tx(a, env, ft, lp)} ${fz_tx(b, env, ft, lp)})",
+        ALet(x, v, b) => {
+            let t = fz_tx(v, env, ft, lp)
+            let n = fz_lv(env)
+            let rest = fz_tx(b, fz_bind(env, x), ft, lp)
+            "(let ${n} ${t} ${rest})"
+        },
+        AIf(c, t, el) => "(if ${fz_tx(c, env, ft, lp)} ${fz_tx(t, env, ft, lp)} ${fz_tx(el, env, ft, lp)})",
+        ACall(f, args, sp) => {
+            let as = fz_txl(args, env, ft, lp)
+            if has(env, f) { "(${get(env, f)}${as})" }
+            else if substr(f, 0, 6) == "$loop$" && has(ft, f) { if len(lp) == 0 { let u = push(lp, f)  "(L${as})" } else if get(lp, 0) == f { "(L${as})" } else { "?" } }
+            else if fz_bi(f, ft) { "(${f}${as})" } else { "?" }
+        },
+        _ => "?",
+    }
+}
+fn fz_pe(ps: Dyn) -> Dyn { var e := insert(dict(), "#", 0)  for p in ps { e := fz_bind(e, p) }  e }
+fn fz_plain(rec: Dyn) -> Bool { len(get(rec, 2)) == 0 && len(get(rec, 3)) == 0 }
+fn fz_def(ft: Dyn, f: Str) -> Str {
+    let rec = get(ft, f)
+    let lp = list()
+    let b = fz_tx(get(rec, 1), fz_pe(get(rec, 0)), ft, lp)
+    var ts := ""
+    for t in get(rec, 4) { ts := "${ts} ${t}" }
+    if !fz_plain(rec) || len(lp) != 1 { "?" } else {
+        let h = get(ft, get(lp, 0))
+        "${ts} -> ${get(rec, 5)} : ${b} ; L${int_to_str(len(get(h, 0)))} ${fz_tx(get(h, 1), fz_pe(get(h, 0)), ft, lp)}"
+    }
+}
+// a definition's role: "map", "filter", "fold", "range" or "".
+fn fz_role(ft: Dyn, f: Str) -> Str {
+    let d = fz_def(ft, f)
+    if d == " Dyn fn(Dyn)->Dyn -> Dyn : (let v2 (list) (let v3 (L 0 (len v0) v0 v2 v1 v0) v3)) ; L6 (if (< v0 v1) (let v6 (get v2 v0) (let v7 (push v3 (v4 v6)) (let v8 0 (L (+ v0 1) v1 v2 v7 v4 v5)))) v3)" { "map" }
+    else if d == " Dyn fn(Dyn)->Bool -> Dyn : (let v2 (list) (let v3 (L 0 (len v0) v0 v2 v1 v0) v3)) ; L6 (if (< v0 v1) (let v6 (get v2 v0) (let v7 (if (v4 v6) (let v7 (push v3 v6) (let v8 0 v7)) (let v7 0 v3)) (L (+ v0 1) v1 v2 v7 v4 v5))) v3)" { "filter" }
+    else if d == " Dyn Dyn fn(Dyn,Dyn)->Dyn -> Dyn : (let v3 v1 (let v4 (L 0 (len v0) v0 v3 v2 v0) v4)) ; L6 (if (< v0 v1) (let v6 (get v2 v0) (let v7 (v4 v3 v6) (let v8 0 (L (+ v0 1) v1 v2 v7 v4 v5)))) v3)" { "fold" }
+    else if d == " i64 i64 -> Dyn : (let v2 (list) (let v3 (L v0 v1 v2 v0 v1) v3)) ; L5 (if (< v0 v1) (let v5 v0 (let v6 (push v2 v5) (let v7 0 (L (+ v0 1) v1 v6 v3 v4)))) v2)" { "range" }
+    else { "" }
+}
+// every fn with a role; only a fn returning `Dyn` with a function or two integers can have one.
+fn fz_roles(ft: Dyn) -> Dyn {
+    let out = dict()
+    for k in keys(ft) {
+        if ord(k) != 64 && ord(k) != 36 && !has(ft, "@op:${k}") {
+            let rec = get(ft, k)
+            let ts = get(rec, 4)
+            let n = len(ts)
+            if get(rec, 5) == "Dyn" && n >= 2 && n <= 3 {
+                if substr(get(ts, n - 1), 0, 7) == "fn(Dyn)" || substr(get(ts, n - 1), 0, 7) == "fn(Dyn," || get(ts, n - 1) == "i64" {
+                    let r = fz_role(ft, k)
+                    if r != "" { insert(out, k, r) }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ─── reading a pipeline (TRUSTED) ─────────────────────────────────────────────────────────────────
+// cx : "roles", "ft", "n" (a counter), "log", "sites". A call's role at a place where `bound` are the
+// local names: a local called `map` is not the function.
+fn fz_call(cx: Dyn, f: Str, args: Dyn, bound: Dyn) -> Str {
+    if has(bound, f) { "" }
+    else if f == "len" && len(args) == 1 { "len" }
+    else if has(get(cx, "roles"), f) { get(get(cx, "roles"), f) }
+    else { "" }
+}
+// an ascription of a list: the element kind it promises ("" = none), or "?" for any other type.
+fn fz_asc(f: Str) -> Str { if f == "@ty:Dyn" || f == "@ty:List" || f == "@ty:List[Dyn]" { "" } else if f == "@ty:List[i64]" { "i" } else if f == "@ty:List[Bool]" { "b" } else { "?" } }
+fn fz_is_asc(f: Str, args: Dyn) -> Bool { substr(f, 0, 4) == "@ty:" && len(args) == 1 }
+// the stages of `e`, first to last: ["map"|"filter", param names, types, body], ["fold", .., z],
+// ["asc", kind], ["len"]; the first entry is ["src", expression] or ["range", a, b]. `lets` : the
+// lets that hold the intermediate lists, [[name, value]..]. `e` stands below the first `i` of them, and
+// only the last of those can be its source: a list may shadow the one it is made from.
+fn fz_prev(x: Str, lets: Dyn, i: i64) -> Bool { i > 0 && get(get(lets, i - 1), 0) == x }
+fn fz_read(st: Dyn, cx: Dyn, e: AE, lets: Dyn, i: i64, bound: Dyn) -> Dyn {
+    match e {
+        AVar(x, sp) => if fz_prev(x, lets, i) { fz_read(st, cx, get(get(lets, i - 1), 1), lets, i - 1, bound) } else { push(list(), fz2("src", e)) },
+        ACall(f, args, sp) => {
+            let r = fz_call(cx, f, args, bound)
+            if r == "range" { push(list(), fz3("range", get(args, 0), get(args, 1))) }
+            else if r == "len" { push(fz_read(st, cx, get(args, 0), lets, i, bound), push(list(), "len")) }
+            else if r != "" {
+                let up = fz_read(st, cx, get(args, 0), lets, i, bound)
+                match get(args, len(args) - 1) {
+                    ALam(ps, pty, b) => push(up, push(fz4(r, ps, pty, b), if r == "fold" { get(args, 1) } else { fz_num(0) })),
+                    _ => { let u = fz_bad(st, "a stage is not given a lambda")  up },
+                }
+            }
+            else if fz_is_asc(f, args) && fz_asc(f) != "?" && fz_staged(cx, get(args, 0), lets, i, bound) { push(fz_read(st, cx, get(args, 0), lets, i, bound), fz2("asc", fz_asc(f))) }
+            else { push(list(), fz2("src", e)) }
+        },
+        _ => push(list(), fz2("src", e)),
+    }
+}
+// is `e` a stage, or a name bound to one?
+fn fz_staged(cx: Dyn, e: AE, lets: Dyn, i: i64, bound: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => fz_prev(x, lets, i),
+        ACall(f, args, sp) => fz_call(cx, f, args, bound) != "" || (fz_is_asc(f, args) && fz_staged(cx, get(args, 0), lets, i, bound)),
+        _ => false,
+    }
+}
+
+// ─── the evaluator (TRUSTED): what an expression computes, and that it cannot trap ─────────────────
+// Answers [normal form, kind, magnitude, never zero]. kind "i" = an integer with |value| <= magnitude,
+// "b" = a Bool. Lets are inlined, so the normal form does not depend on names. Everything outside
+// integers, Bools, `let` and `if` marks `st`: no calls, so no effect, no recursion, no loop.
+fn fz_lim() -> i64 { 2305843009213693951 }
+fn fz_abs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+fn fz_none() -> Dyn { fz4("?", "?", 0, false) }
+fn fz_val(st: Dyn, t: Str, m: i64) -> Dyn {
+    if m > fz_lim() { fz_bad(st, "a result may leave the integer range") } else { 0 }
+    if len(t) > 6000 { fz_bad(st, "a stage is too large") } else { 0 }
+    fz4(t, "i", m, false)
+}
+fn fz_ints(st: Dyn, a: Dyn, b: Dyn) -> i64 { if get(a, 1) == "i" && get(b, 1) == "i" { 0 } else { fz_bad(st, "not integer arithmetic") } }
+fn fz_ev2(st: Dyn, op: Str, a: AE, b: AE, env: Dyn) -> Dyn {
+    let x = fz_ev(st, a, env)
+    let y = fz_ev(st, b, env)
+    let t = "(${op} ${get(x, 0)} ${get(y, 0)})"
+    if !fz_ok(st) { fz_none() }
+    else if op == "&&" || op == "||" { if get(x, 1) == "b" && get(y, 1) == "b" { fz4(t, "b", 0, false) } else { let u = fz_bad(st, "not a Bool")  fz_none() } }
+    else if (op == "==" || op == "!=") && get(x, 1) == "b" && get(y, 1) == "b" { fz4(t, "b", 0, false) }
+    else {
+        fz_ints(st, x, y)
+        let m: i64 = get(x, 2)
+        let n: i64 = get(y, 2)
+        if op == "+" || op == "-" { fz_val(st, t, m + n) }
+        else if op == "*" { if n > 0 && m > fz_lim() / n { let u = fz_bad(st, "a result may leave the integer range")  fz_none() } else { fz_val(st, t, m * n) } }
+        else if op == "/" || op == "%" {
+            if get(y, 3) { fz_val(st, t, if op == "%" && n - 1 < m { n - 1 } else { m }) } else { let u = fz_bad(st, "a divisor may be zero")  fz_none() }
+        }
+        else { if len(t) > 6000 { fz_bad(st, "a stage is too large") } else { 0 }  fz4(t, "b", 0, false) }
+    }
+}
+fn fz_ev(st: Dyn, e: AE, env: Dyn) -> Dyn {
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) { fz4("b${int_to_str(n)}", "b", 0, false) } else if n > fz_lim() || n < 0 - fz_lim() { let u = fz_bad(st, "a literal is too large")  fz_none() } else { fz4(int_to_str(n), "i", fz_abs(n), n != 0) },
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { let u = fz_bad(st, "`${x}` is not a local integer")  fz_none() },
+        AAdd(a, b) => fz_ev2(st, "+", a, b, env), ASub(a, b) => fz_ev2(st, "-", a, b, env), AMul(a, b) => fz_ev2(st, "*", a, b, env),
+        ADiv(a, b) => fz_ev2(st, "/", a, b, env), AMod(a, b) => fz_ev2(st, "%", a, b, env),
+        ALt(a, b) => fz_ev2(st, "<", a, b, env), AGt(a, b) => fz_ev2(st, ">", a, b, env),
+        ALe(a, b) => fz_ev2(st, "<=", a, b, env), AGe(a, b) => fz_ev2(st, ">=", a, b, env),
+        AEq(a, b) => fz_ev2(st, "==", a, b, env), ANe(a, b) => fz_ev2(st, "!=", a, b, env),
+        AAnd(a, b) => fz_ev2(st, "&&", a, b, env), AOr(a, b) => fz_ev2(st, "||", a, b, env),
+        ALet(x, v, b) => { let p = fz_ev(st, v, env)  if fz_ok(st) { fz_ev(st, b, insert(dict_copy(env), x, p)) } else { p } },
+        AIf(c, t, el) => {
+            let q = fz_ev(st, c, env)
+            let x = fz_ev(st, t, env)
+            let y = fz_ev(st, el, env)
+            if get(q, 1) != "b" || get(x, 1) != get(y, 1) { fz_bad(st, "an `if` of another shape") } else { 0 }
+            if fz_ok(st) {
+                let m: i64 = get(x, 2)
+                let n: i64 = get(y, 2)
+                let r = fz_val(st, "(if ${get(q, 0)} ${get(x, 0)} ${get(y, 0)})", if m > n { m } else { n })
+                if get(x, 1) == "b" { fz4(get(r, 0), "b", 0, false) } else { r }
+            } else { fz_none() }
+        },
+        ACall(f, args, sp) => if fz_is_asc(f, args) {
+            let p = fz_ev(st, get(args, 0), env)
+            if fz_fits(substr(f, 4, len(f) - 4), get(p, 1)) { p } else { let u = fz_bad(st, "an ascription to another type")  fz_none() }
+        } else { let u = fz_bad(st, "a stage calls `${f}`")  fz_none() },
+        _ => { let u = fz_bad(st, "a stage is not integer arithmetic")  fz_none() },
+    }
+}
+// does a value of kind `k` pass a slot declared `t` unchanged?
+fn fz_fits(t: Str, k: Str) -> Bool { t == "Dyn" || (t == "i64" && k == "i") || (t == "Bool" && k == "b") }
+
+// ─── the checker (TRUSTED) ────────────────────────────────────────────────────────────────────────
+// bounds b = [acc, element, capture]. The environment of the captured names, `nz` those the call site
+// tests against 0. `pre` renames them ("$fzc0" ..) for the fused step.
+fn fz_env(caps: Dyn, nz: Dyn, b: Dyn, fused: Bool) -> Dyn {
+    let env = dict()
+    for i in 0..len(caps) { insert(env, if fused { "$fzc${int_to_str(i)}" } else { get(caps, i) }, fz4("c${int_to_str(i)}", "i", get(b, 2), has(nz, get(caps, i)))) }
+    env
+}
+// the original stages from `i` on, composed: what one element does. Every stage body is evaluated
+// here, so a value that a later stage ignores is still shown not to trap.
+// The text is the next accumulator; for a list, `(put v)` or `a`, the list unchanged.
+fn fz_comp(st: Dyn, stages: Dyn, i: i64, v: Dyn, env: Dyn, b: Dyn) -> Str {
+    if !fz_ok(st) { "?" }
+    else if i >= len(stages) { "(put ${get(v, 0)})" }
+    else {
+        let s = get(stages, i)
+        let k = get(s, 0)
+        if k == "asc" { if get(s, 1) == "" || get(s, 1) == get(v, 1) { fz_comp(st, stages, i + 1, v, env, b) } else { let u = fz_bad(st, "an ascription to another type")  "?" } }
+        else if k == "len" { if i + 1 != len(stages) { fz_bad(st, "a fold in the middle") } else { 0 }  "(+ a 1)" }
+        else {
+            let ps = get(s, 1)
+            let e = dict_copy(env)
+            let want = if k == "fold" { 2 } else { 1 }
+            if len(ps) != want || len(get(s, 2)) != want { fz_bad(st, "a lambda of another arity")  "?" } else {
+                if k == "fold" { insert(e, get(ps, 0), fz4("a", "i", get(b, 0), false)) } else { e }
+                insert(e, get(ps, want - 1), v)
+                if !fz_fits(get(get(s, 2), want - 1), get(v, 1)) || (k == "fold" && !fz_fits(get(get(s, 2), 0), "i")) { fz_bad(st, "a parameter of another type") } else { 0 }
+                let r = fz_ev(st, get(s, 3), e)
+                if k == "map" { fz_comp(st, stages, i + 1, r, env, b) }
+                else if k == "filter" {
+                    if get(r, 1) != "b" { fz_bad(st, "a filter that is not a Bool") } else { 0 }
+                    let rest = fz_comp(st, stages, i + 1, v, env, b)
+                    "(if ${get(r, 0)} ${rest} a)"
+                }
+                else {
+                    if i + 1 != len(stages) || get(r, 1) != "i" { fz_bad(st, "a fold that is not an integer, or in the middle") } else { 0 }
+                    get(r, 0)
+                }
+            }
+        }
+    }
+}
+// what the proposed step does. Its leaves are `@next(acc)`, `@put(element)` and `@skip()`.
+fn fz_does(st: Dyn, e: AE, env: Dyn) -> Str {
+    if !fz_ok(st) { "?" } else {
+        match e {
+            ALet(x, v, b) => { let p = fz_ev(st, v, env)  fz_does(st, b, insert(dict_copy(env), x, p)) },
+            AIf(c, t, el) => {
+                let q = fz_ev(st, c, env)
+                if get(q, 1) != "b" { fz_bad(st, "a test that is not a Bool") } else { 0 }
+                let x = fz_does(st, t, env)
+                let y = fz_does(st, el, env)
+                "(if ${get(q, 0)} ${x} ${y})"
+            },
+            ACall(f, args, sp) => if f == "@skip" { "a" }
+                else if f == "@next" { let p = fz_ev(st, get(args, 0), env)  if get(p, 1) != "i" { fz_bad(st, "a state that is not an integer") } else { 0 }  get(p, 0) }
+                else if f == "@put" { let p = fz_ev(st, get(args, 0), env)  "(put ${get(p, 0)})" }
+                else { let u = fz_bad(st, "a step of another shape")  "?" },
+            _ => { let u = fz_bad(st, "a step of another shape")  "?" },
+        }
+    }
+}
+// "" when `step` does to one element what the stages do, and no operator of either can trap while the
+// accumulator, the element and the captures are inside `b`; else the reason.
+pub fn fz_check(stages: Dyn, step: AE, caps: Dyn, nz: Dyn, b: Dyn) -> Str {
+    let st = dict()
+    let v = fz4("x", "i", get(b, 1), false)
+    let want = fz_comp(st, stages, 1, v, fz_env(caps, nz, b, false), b)
+    let env = fz_env(caps, nz, b, true)
+    insert(env, "$fza", fz4("a", "i", get(b, 0), false))
+    insert(env, "$fzx", v)
+    let got = fz_does(st, step, env)
+    if !fz_ok(st) { get(st, "bad") } else if want == got { "" } else { "the fused step is not the composition" }
+}
+
+// ─── the templates (TRUSTED) ──────────────────────────────────────────────────────────────────────
+// the answer that means "failed": outside every accumulator the checker allows.
+fn fz_sent() -> AE { fz_num(2305843009213693952) }
+fn fz_within(e: AE, m: i64) -> AE { AAnd(ALe(e, fz_num(m)), AGe(e, fz_num(0 - m))) }
+fn fz_c1(f: Str, a: AE) -> AE { ACall(f, push(list(), a), 0 - 1) }
+fn fz_close(e: AE, h: Str, pre: Dyn, post: Dyn) -> AE {
+    match e {
+        ALet(x, v, b) => ALet(x, v, fz_close(b, h, pre, post)),
+        AIf(c, t, el) => AIf(c, fz_close(t, h, pre, post), fz_close(el, h, pre, post)),
+        ACall(f, args, sp) => {
+            let as = list()
+            for p in pre { push(as, p) }
+            push(as, if f == "@skip" { fz_var("$fza") } else if f == "@put" { ACall("push", fz2(fz_var("$fza"), get(args, 0)), 0 - 1) } else { get(args, 0) })
+            for p in post { push(as, p) }
+            ACall(h, as, 0 - 1)
+        },
+        _ => e,
+    }
+}
+fn fz_rec(ps: Dyn, b: AE, ts: Dyn, ret: Str, sp: i64) -> Dyn {
+    let gr = list()
+    for p in ps { push(gr, list()) }
+    push(push(push(push(push(push(push(push(push(list(), ps), b), list()), list()), ts), ret), gr), list()), sp)
+}
+// `isl`: the result is a list. `rng`: the source is a range, whose elements are the index itself.
+fn fz_loop(h: Str, step: AE, ncap: i64, b: Dyn, isl: Bool, rng: Bool, sp: i64) -> Dyn {
+    let ps = fz2("$fzi", "$fzn")
+    let ts = fz2("i64", "i64")
+    let ae = if isl { "Dyn" } else { "i64" }
+    if !rng { push(ps, "$fzs")  push(ts, "Dyn") } else { ps }
+    push(ps, "$fza")
+    push(ts, ae)
+    let pre = fz2(AAdd(fz_var("$fzi"), fz_num(1)), fz_var("$fzn"))
+    if !rng { push(pre, fz_var("$fzs")) } else { pre }
+    let post = list()
+    for i in 0..ncap { let c = "$fzc${int_to_str(i)}"  push(ps, c)  push(ts, "i64")  push(post, fz_var(c)) }
+    let fail = if isl { fz_num(0) } else { fz_sent() }
+    let go = fz_close(step, h, pre, post)
+    let acc = fz_within(fz_var("$fza"), get(b, 0))
+    let body = if rng { ALet("$fzx", fz_var("$fzi"), if isl { go } else { AIf(acc, go, fail) }) }
+        else {
+            let el = fz_within(fz_var("$fzx"), get(b, 1))
+            let ok = if isl { el } else { AAnd(el, acc) }
+            ALet("$fze", ACall("get", fz2(fz_var("$fzs"), fz_var("$fzi")), 0 - 1),
+                AIf(fz_c1("isfix", fz_var("$fze")), ALet("$fzx", fz_c1("@ty:i64", fz_var("$fze")), AIf(ok, go, fail)), fail))
+        }
+    fz_rec(ps, AIf(ALt(fz_var("$fzi"), fz_var("$fzn")), body, fz_var("$fza")), ts, "", sp)   // no declared result: a Cast around the self-call would end the tail call
+}
+fn fz_int_in(e: AE, m: i64) -> AE {
+    match e {
+        ANum(n, sp) => ANum(if !is_bool_sp(sp) && n <= m && n >= 0 - m { 1 } else { 0 }, bool_sp(0 - 1)),
+        _ => AAnd(fz_c1("isfix", e), fz_within(e, m)),
+    }
+}
+// the code at the call site. `src` is the evaluated source (a name) or the two ends of the range, `z`
+// the start value, `slow` the original over that source.
+fn fz_site(h: Str, src: Dyn, z: AE, caps: Dyn, nz: Dyn, b: Dyn, isl: Bool, slow: AE, r: Str) -> AE {
+    let rng = len(src) == 2
+    var g := if rng { AAnd(fz_int_in(get(src, 0), get(b, 1)), fz_int_in(get(src, 1), get(b, 1))) } else { fz_c1("bufwit_lst", get(src, 0)) }
+    let args = if rng { fz2(fz_c1("@ty:i64", get(src, 0)), fz_c1("@ty:i64", get(src, 1))) } else { fz3(fz_num(0), fz_c1("len", get(src, 0)), get(src, 0)) }
+    if isl { push(args, ACall("list", list(), 0 - 1)) } else { g := AAnd(g, fz_int_in(z, get(b, 0)))  push(args, fz_c1("@ty:i64", z)) }
+    for c in caps {
+        let v = fz_var(c)
+        g := AAnd(g, fz_int_in(v, get(b, 2)))
+        g := if has(nz, c) { AAnd(g, ANe(v, fz_num(0))) } else { g }
+        push(args, fz_c1("@ty:i64", v))
+    }
+    let call = AIf(g, if isl { ACall(h, args, 0 - 1) } else { fz_c1("@ty:i64", ACall(h, args, 0 - 1)) }, if isl { fz_num(0) } else { fz_sent() })
+    ALet(r, call, if isl { AIf(fz_c1("isfix", fz_var(r)), slow, fz_var(r)) } else { AIf(ANe(fz_var(r), fz_sent()), fz_var(r), slow) })
+}
+// `e` with its source replaced: the same stages, wrappers and lambdas (the cases of `fz_read`).
+fn fz_resrc(cx: Dyn, e: AE, src: Dyn, bound: Dyn) -> AE {
+    match e {
+        ACall(f, args, sp) => {
+            let r = fz_call(cx, f, args, bound)
+            if r == "range" { ACall(f, src, sp) }
+            else if r != "" || (fz_is_asc(f, args) && fz_asc(f) != "?" && fz_staged(cx, get(args, 0), list(), 0, bound)) {
+                let as = list()
+                for i in 0..len(args) { let a = if i == 0 { fz_resrc(cx, get(args, 0), src, bound) } else { get(args, i) }  push(as, a) }
+                ACall(f, as, sp)
+            }
+            else { get(src, 0) }
+        },
+        _ => get(src, 0),
+    }
+}
+
+// ─── the search (UNTRUSTED) ───────────────────────────────────────────────────────────────────────
+fn fz_ren(e: AE, m: Dyn, ctr: Dyn) -> AE {
+    match e {
+        AVar(x, sp) => if has(m, x) { fz_var(get(m, x)) } else { e },
+        AAdd(a, b) => AAdd(fz_ren(a, m, ctr), fz_ren(b, m, ctr)), ASub(a, b) => ASub(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        AMul(a, b) => AMul(fz_ren(a, m, ctr), fz_ren(b, m, ctr)), ADiv(a, b) => ADiv(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        AMod(a, b) => AMod(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        ALt(a, b) => ALt(fz_ren(a, m, ctr), fz_ren(b, m, ctr)), AGt(a, b) => AGt(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        ALe(a, b) => ALe(fz_ren(a, m, ctr), fz_ren(b, m, ctr)), AGe(a, b) => AGe(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        AEq(a, b) => AEq(fz_ren(a, m, ctr), fz_ren(b, m, ctr)), ANe(a, b) => ANe(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        AAnd(a, b) => AAnd(fz_ren(a, m, ctr), fz_ren(b, m, ctr)), AOr(a, b) => AOr(fz_ren(a, m, ctr), fz_ren(b, m, ctr)),
+        AIf(c, t, el) => AIf(fz_ren(c, m, ctr), fz_ren(t, m, ctr), fz_ren(el, m, ctr)),
+        ALet(x, v, b) => {
+            let v2 = fz_ren(v, m, ctr)
+            let n = fz_fresh(ctr, "$fzl")
+            ALet(n, v2, fz_ren(b, insert(dict_copy(m), x, n), ctr))
+        },
+        ACall(f, args, sp) => if fz_is_asc(f, args) { fz_c1(f, fz_ren(get(args, 0), m, ctr)) } else { e },
+        _ => e,
+    }
+}
+fn fz_fresh(cx: Dyn, p: Str) -> Str { let n: i64 = get(cx, "n")  let u = insert(cx, "n", n + 1)  "${p}${int_to_str(n)}" }
+// the composed step: a map binds its value, a filter tests, the last stage gives the next accumulator.
+// For a fold it is one expression, so a cheap test compiles to a select and not to a branch.
+fn fz_step(stages: Dyn, i: i64, x: Str, m: Dyn, ctr: Dyn, isl: Bool) -> AE {
+    if i >= len(stages) { fz_c1("@put", fz_var(x)) }
+    else {
+        let s = get(stages, i)
+        let k = get(s, 0)
+        if k == "asc" { fz_step(stages, i + 1, x, m, ctr, isl) }
+        else if k == "len" { AAdd(fz_var("$fza"), fz_num(1)) }
+        else {
+            let ps = get(s, 1)
+            let m2 = dict_copy(m)
+            if k == "fold" && len(ps) == 2 { insert(m2, get(ps, 0), "$fza") } else { m2 }
+            if len(ps) > 0 { insert(m2, get(ps, len(ps) - 1), x) } else { m2 }
+            let e = fz_ren(get(s, 3), m2, ctr)
+            if k == "map" { let n = fz_fresh(ctr, "$fzv")  ALet(n, e, fz_step(stages, i + 1, n, m, ctr, isl)) }
+            else if k == "filter" { AIf(e, fz_step(stages, i + 1, x, m, ctr, isl), if isl { ACall("@skip", list(), 0 - 1) } else { fz_var("$fza") }) }
+            else { e }
+        }
+    }
+}
+// the free names of the bodies, and which of them divide.
+fn fz_free(e: AE, own: Dyn, caps: Dyn, nz: Dyn) -> i64 {
+    match e {
+        AVar(x, sp) => { if !has(own, x) { insert(caps, x, 1) } else { caps }  0 },
+        AAdd(a, b) => fz_free2(a, b, own, caps, nz), ASub(a, b) => fz_free2(a, b, own, caps, nz), AMul(a, b) => fz_free2(a, b, own, caps, nz),
+        ADiv(a, b) => fz_free_d(a, b, own, caps, nz), AMod(a, b) => fz_free_d(a, b, own, caps, nz),
+        ALt(a, b) => fz_free2(a, b, own, caps, nz), AGt(a, b) => fz_free2(a, b, own, caps, nz), ALe(a, b) => fz_free2(a, b, own, caps, nz),
+        AGe(a, b) => fz_free2(a, b, own, caps, nz), AEq(a, b) => fz_free2(a, b, own, caps, nz), ANe(a, b) => fz_free2(a, b, own, caps, nz),
+        AAnd(a, b) => fz_free2(a, b, own, caps, nz), AOr(a, b) => fz_free2(a, b, own, caps, nz),
+        AIf(c, t, el) => { fz_free2(c, t, own, caps, nz)  fz_free(el, own, caps, nz) },
+        ALet(x, v, b) => { fz_free(v, own, caps, nz)  fz_free(b, insert(dict_copy(own), x, 1), caps, nz) },
+        ACall(f, args, sp) => { for a in args { fz_free(a, own, caps, nz) }  0 },
+        _ => 0,
+    }
+}
+fn fz_free2(a: AE, b: AE, own: Dyn, caps: Dyn, nz: Dyn) -> i64 { fz_free(a, own, caps, nz)  fz_free(b, own, caps, nz) }
+fn fz_free_d(a: AE, b: AE, own: Dyn, caps: Dyn, nz: Dyn) -> i64 {
+    match b { AVar(x, sp) => { if !has(own, x) { insert(nz, x, 1) } else { nz }  0 }, _ => 0 }
+    fz_free2(a, b, own, caps, nz)
+}
+// bounds that pass the check: the smallest of the three as large as possible, then each one raised.
+fn fz_bounds(stages: Dyn, step: AE, caps: Dyn, nz: Dyn, why: Dyn) -> Dyn {
+    let sizes = [1152921504606846976, 36028797018963968, 1125899906842624, 1099511627776, 34359738368, 2147483648, 268435456, 16777216, 1048576, 65536, 1024]
+    var b := list()
+    for m in sizes {
+        if len(b) == 0 { let t = fz3(m, m, m)  let w = fz_check(stages, step, caps, nz, t)  if w == "" { b := t } else { insert(why, "bad", w) } }
+    }
+    if len(b) == 0 { b } else {
+        for i in [0, 1, 2] {
+            var done := false
+            for m in sizes {
+                if !done && m > get(b, i) {
+                    let t = fz3(if i == 0 { m } else { get(b, 0) }, if i == 1 { m } else { get(b, 1) }, if i == 2 { m } else { get(b, 2) })
+                    if fz_check(stages, step, caps, nz, t) == "" { b := t  done := true }
+                }
+            }
+        }
+        b
+    }
+}
+
+// ─── one pipeline ─────────────────────────────────────────────────────────────────────────────────
+fn fz_atom(e: AE) -> Bool { match e { ANum(n, sp) => true, AVar(x, sp) => true, _ => false } }
+fn fz_lit(e: AE) -> Bool { match e { ANum(n, sp) => !is_bool_sp(sp), _ => false } }
+// a name of the call site's scope, not an intermediate list: usable in the loop once tested.
+fn fz_outer(x: Str, binds: Dyn, bound: Dyn) -> Bool { has(bound, x) && !has(binds, x) }
+// `t` : the last call; `lets` : [[name, value]..], the intermediate lists bound before it. Answers the
+// new code, or [] with the reason in `st`.
+fn fz_one(cx: Dyn, t: AE, lets: Dyn, bound: Dyn, me: Str) -> Dyn {
+    let st = dict()
+    let binds = dict()
+    for l in lets { insert(binds, get(l, 0), 1) }
+    let stages = fz_read(st, cx, t, lets, len(lets), bound)
+    var n := if get(get(stages, 0), 0) == "range" { 1 } else { 0 }
+    for s in stages { if get(s, 0) == "map" || get(s, 0) == "filter" || get(s, 0) == "fold" || get(s, 0) == "len" { n := n + 1 } }
+    let last = get(stages, len(stages) - 1)
+    let isl = get(last, 0) != "fold" && get(last, 0) != "len"
+    if !fz_ok(st) || n < 2 || (n == 2 && get(last, 0) == "len" && get(get(stages, 0), 0) == "range") { list() } else {
+        let cs = dict()
+        let nz = dict()
+        for s in stages { if len(s) == 5 { let own = dict()  for p in get(s, 1) { insert(own, p, 1) }  fz_free(get(s, 3), own, cs, nz) } }
+        let caps = keys(cs)
+        for c in caps { if !fz_outer(c, binds, bound) { fz_bad(st, "`${c}` is not a local integer") } }
+        let z = if get(last, 0) == "fold" { get(last, 4) } else { fz_num(0) }
+        // the start value is evaluated after the first stages: a name or a literal cannot die there.
+        match z { AVar(x, sp) => if fz_outer(x, binds, bound) { 0 } else { fz_bad(st, "the start value is not a local integer") }, _ => if fz_lit(z) { 0 } else { fz_bad(st, "the start value is not a name or a literal") } }
+        let m = dict()
+        for i in 0..len(caps) { insert(m, get(caps, i), "$fzc${int_to_str(i)}") }
+        let sv = fz_step(stages, 1, "$fzx", m, cx, isl)
+        let step = if isl { sv } else { fz_c1("@next", sv) }
+        let b = if fz_ok(st) { fz_bounds(stages, step, caps, nz, st) } else { list() }
+        let s0 = get(stages, 0)
+        let rng = get(s0, 0) == "range"
+        // a range's ends are evaluated, then tested, in order: only the second may be more than an atom,
+        // and then the first must be a literal.
+        if len(b) == 0 || (rng && !fz_lit(get(s0, 1)) && !(fz_atom(get(s0, 1)) && fz_atom(get(s0, 2)))) { list() }
+        else if fz_check(stages, step, caps, nz, b) != "" { list() }
+        else {
+            let h = fz_fresh(cx, "$loop$${surface_fn(me)}$fz")
+            insert(get(cx, "ft"), h, fz_loop(h, step, len(caps), b, isl, rng, ae_span(t)))
+            let e0 = if rng { get(s0, 2) } else { get(s0, 1) }
+            let nm = fz_fresh(cx, "$fzs")
+            let v0 = if fz_isvar(e0) || (rng && fz_atom(e0)) { e0 } else { AVar(nm, ae_span(e0)) }
+            let src = if rng { fz2(get(s0, 1), v0) } else { push(list(), v0) }
+            var slow := if len(lets) == 0 { fz_resrc(cx, t, src, bound) } else { t }
+            for i in 0..len(lets) { let l = get(lets, len(lets) - 1 - i)  slow := ALet(get(l, 0), if i == len(lets) - 1 { fz_resrc(cx, get(l, 1), src, bound) } else { get(l, 1) }, slow) }
+            let site = fz_site(h, src, z, caps, nz, b, isl, slow, fz_fresh(cx, "$fzr"))
+            push(get(cx, "log"), fz4(me, stages, b, len(caps)))
+            push(list(), if fz_atom(v0) && fz_same(v0, nm) { ALet(nm, fz_w(cx, e0, bound, me), site) } else { site })
+        }
+    }
+}
+fn fz_isvar(e: AE) -> Bool { match e { AVar(x, sp) => true, _ => false } }
+fn fz_same(e: AE, x: Str) -> Bool { match e { AVar(y, sp) => x == y, _ => false } }
+
+// ─── finding them (TRUSTED where marked) ──────────────────────────────────────────────────────────
+// Two functions here are trusted: `fz_uses`, which `fz_chain` asks again after the rewrite that no
+// intermediate list is still named, and `fz_go`, which decides that moving the stages keeps the order.
+// free uses of `x` in `e`; a rebinding `let` or lambda hides it, a pattern's does not (that only
+// counts too many).
+fn fz_uses_l(xs: Dyn, x: Str) -> i64 { var n := 0  for e in xs { n := n + fz_uses(e, x) }  n }
+fn fz_uses2(a: AE, b: AE, x: Str) -> i64 { fz_uses(a, x) + fz_uses(b, x) }
+fn fz_uses(e: AE, x: Str) -> i64 {
+    match e {
+        ANum(n, sp) => 0, AStr(s, sp) => 0, AVar(y, sp) => if x == y { 1 } else { 0 },
+        AAdd(a, b) => fz_uses2(a, b, x), ASub(a, b) => fz_uses2(a, b, x), AMul(a, b) => fz_uses2(a, b, x), ADiv(a, b) => fz_uses2(a, b, x), AMod(a, b) => fz_uses2(a, b, x),
+        ALt(a, b) => fz_uses2(a, b, x), AGt(a, b) => fz_uses2(a, b, x), ALe(a, b) => fz_uses2(a, b, x), AGe(a, b) => fz_uses2(a, b, x),
+        AEq(a, b) => fz_uses2(a, b, x), ANe(a, b) => fz_uses2(a, b, x), AAnd(a, b) => fz_uses2(a, b, x), AOr(a, b) => fz_uses2(a, b, x),
+        ALet(y, v, b) => fz_uses(v, x) + (if x == y { 0 } else { fz_uses(b, x) }),
+        AIf(c, t, el) => fz_uses2(c, t, x) + fz_uses(el, x),
+        ACall(f, args, sp) => (if f == x { 1 } else { 0 }) + fz_uses_l(args, x),
+        ACtor(t, args, sp) => fz_uses_l(args, x),
+        AMatch(s, arms) => { var n := fz_uses(s, x)  for a in arms { n := n + (match a { Arm(p, g, b) => fz_uses_l(g, x) + fz_uses(b, x) }) }  n },
+        AField(b, f) => fz_uses(b, x),
+        AWith(h, b) => fz_uses(b, x), AWithCap(c, h, b) => fz_uses(b, x),
+        ALam(ps, pty, b) => { var hid := false  for p in ps { if p == x { hid := true } }  if hid { 0 } else { fz_uses(b, x) } },
+        ATry(b, mt, hb) => fz_uses2(b, hb, x),
+        APerform(c, o, args) => fz_uses(c, x) + fz_uses_l(args, x),
+    }
+}
+// the name a chain of stages starts from, "" when it is not one.
+fn fz_base(cx: Dyn, e: AE, bound: Dyn) -> Str {
+    match e {
+        AVar(x, sp) => x,
+        ACall(f, args, sp) => if fz_call(cx, f, args, bound) == "range" { "" } else if fz_call(cx, f, args, bound) != "" || (fz_is_asc(f, args) && fz_asc(f) != "?") { fz_base(cx, get(args, 0), bound) } else { "" },
+        _ => "",
+    }
+}
+// the stage call over `x` that `e` evaluates FIRST: only names and literals may come before it, so
+// moving the bound stages down to it changes no order. Pushed to `out`; replaced by `new[0]` if given.
+fn fz_go(cx: Dyn, e: AE, x: Str, new: Dyn, out: Dyn, bound: Dyn) -> AE {
+    match e {
+        ACall(f, args, sp) =>
+        if fz_call(cx, f, args, bound) != "" && fz_base(cx, e, bound) == x { let u = push(out, e)  if len(new) > 0 { get(new, 0) } else { e } }
+        else { ACall(f, fz_go_l(cx, args, x, new, out, bound), sp) },
+        ACtor(t, args, sp) => ACtor(t, fz_go_l(cx, args, x, new, out, bound), sp),
+        ALet(y, v, b) => ALet(y, fz_go(cx, v, x, new, out, bound), b),
+        AIf(c, t, el) => AIf(fz_go(cx, c, x, new, out, bound), t, el),
+        AMatch(s, arms) => AMatch(fz_go(cx, s, x, new, out, bound), arms),
+        AAdd(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  AAdd(get(p, 0), get(p, 1)) },
+        ASub(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  ASub(get(p, 0), get(p, 1)) },
+        AMul(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  AMul(get(p, 0), get(p, 1)) },
+        ADiv(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  ADiv(get(p, 0), get(p, 1)) },
+        AMod(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  AMod(get(p, 0), get(p, 1)) },
+        ALt(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  ALt(get(p, 0), get(p, 1)) },
+        AGt(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  AGt(get(p, 0), get(p, 1)) },
+        ALe(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  ALe(get(p, 0), get(p, 1)) },
+        AGe(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  AGe(get(p, 0), get(p, 1)) },
+        AEq(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  AEq(get(p, 0), get(p, 1)) },
+        ANe(a, b) => { let p = fz_go_l(cx, fz2(a, b), x, new, out, bound)  ANe(get(p, 0), get(p, 1)) },
+        _ => e,
+    }
+}
+fn fz_go_l(cx: Dyn, xs: Dyn, x: Str, new: Dyn, out: Dyn, bound: Dyn) -> Dyn {
+    let r = list()
+    var first := true
+    for e in xs {
+        if first && !fz_atom(e) { first := false  let y = fz_go(cx, e, x, new, out, bound)  push(r, y) } else { push(r, e) }
+    }
+    r
+}
+// `let x = <stage>  b`: follow the single-use lets as far as they are stages, and fuse the longest run
+// that passes. Answers the rest of the block with the pipeline replaced, or [].
+fn fz_chain(cx: Dyn, x: Str, v: AE, b: AE, bound: Dyn, me: Str) -> Dyn {
+    let cands = list()
+    let lets = list()
+    var nm := x
+    var cur := b
+    var more := fz_staged(cx, v, list(), 0, bound)
+    push(lets, fz2(x, v))
+    let bd = insert(dict_copy(bound), x, 1)
+    while more {
+        more := false
+        let out = list()
+        if fz_uses(cur, nm) == 1 { fz_go(cx, cur, nm, list(), out, bd) } else { cur }
+        if len(out) == 1 {
+            let ls = list()
+            for l in lets { push(ls, l) }
+            push(cands, fz3(ls, cur, nm))
+            match cur {
+                ALet(y, w, rest) => if fz_whole(w, get(out, 0)) { push(lets, fz2(y, w))  insert(bd, y, 1)  nm := y  cur := rest  more := true } else { more := false },
+                _ => 0,
+            }
+        }
+    }
+    var res := list()
+    for i in 0..len(cands) {
+        if len(res) == 0 {
+            let c = get(cands, len(cands) - 1 - i)
+            let out = list()
+            fz_go(cx, get(c, 1), get(c, 2), list(), out, bd)
+            // `bound`, not `bd`: the lets are gone at the new place. A name they shadow is refused.
+            let s = fz_one(cx, get(out, 0), get(c, 0), bound, me)
+            if len(s) == 1 {
+                let k = fz_fresh(cx, "")
+                insert(get(cx, "sites"), k, get(s, 0))
+                let e = fz_go(cx, get(c, 1), get(c, 2), push(list(), ACall("@fzsite", push(list(), AStr(k, 0 - 1)), 0 - 1)), list(), bd)
+                // the intermediate lists must be gone: nothing outside the pipeline may still name one.
+                var left := 0
+                for l in get(c, 0) { left := left + fz_uses(e, get(l, 0)) }
+                if left == 0 { push(res, e) } else { res }
+            }
+        }
+    }
+    res
+}
+// is `w` the call itself, or ascriptions of it?
+fn fz_whole(w: AE, t: AE) -> Bool { match w { ACall(f, args, sp) => if fz_is_asc(f, args) { fz_whole(get(args, 0), t) } else { sp == ae_span(t) && fz_cname(t) == f }, _ => false } }
+fn fz_cname(e: AE) -> Str { match e { ACall(f, args, sp) => f, _ => "" } }
+
+fn fz_w_l(cx: Dyn, xs: Dyn, bound: Dyn, me: Str) -> Dyn { let out = list()  for x in xs { let y = fz_w(cx, x, bound, me)  push(out, y) }  out }
+fn fz_with(bound: Dyn, xs: Dyn) -> Dyn { let r = dict_copy(bound)  for x in xs { insert(r, x, 1) }  r }
+fn fz_pat(p: APat, out: Dyn) -> i64 {
+    match p { PVar(x) => { let u = insert(out, x, 1)  0 }, PCtor(t, ps) => fz_pats(ps, out), POr(ps) => fz_pats(ps, out), _ => 0 }
+}
+fn fz_pats(ps: Dyn, out: Dyn) -> i64 { for p in ps { fz_pat(p, out) }  0 }
+fn fz_arm(cx: Dyn, a: AArm, bound: Dyn, me: Str) -> AArm {
+    match a { Arm(p, g, b) => { let bd = dict_copy(bound)  let u = fz_pat(p, bd)  Arm(p, fz_w_l(cx, g, bd, me), fz_w(cx, b, bd, me)) } }
+}
+fn fz_w(cx: Dyn, e: AE, bound: Dyn, me: Str) -> AE {
+    match e {
+        AAdd(a, b) => { let x = fz_w(cx, a, bound, me)  AAdd(x, fz_w(cx, b, bound, me)) },
+        ASub(a, b) => { let x = fz_w(cx, a, bound, me)  ASub(x, fz_w(cx, b, bound, me)) },
+        AMul(a, b) => { let x = fz_w(cx, a, bound, me)  AMul(x, fz_w(cx, b, bound, me)) },
+        ADiv(a, b) => { let x = fz_w(cx, a, bound, me)  ADiv(x, fz_w(cx, b, bound, me)) },
+        AMod(a, b) => { let x = fz_w(cx, a, bound, me)  AMod(x, fz_w(cx, b, bound, me)) },
+        ALt(a, b) => { let x = fz_w(cx, a, bound, me)  ALt(x, fz_w(cx, b, bound, me)) },
+        AGt(a, b) => { let x = fz_w(cx, a, bound, me)  AGt(x, fz_w(cx, b, bound, me)) },
+        ALe(a, b) => { let x = fz_w(cx, a, bound, me)  ALe(x, fz_w(cx, b, bound, me)) },
+        AGe(a, b) => { let x = fz_w(cx, a, bound, me)  AGe(x, fz_w(cx, b, bound, me)) },
+        AEq(a, b) => { let x = fz_w(cx, a, bound, me)  AEq(x, fz_w(cx, b, bound, me)) },
+        ANe(a, b) => { let x = fz_w(cx, a, bound, me)  ANe(x, fz_w(cx, b, bound, me)) },
+        AAnd(a, b) => { let x = fz_w(cx, a, bound, me)  AAnd(x, fz_w(cx, b, bound, me)) },
+        AOr(a, b) => { let x = fz_w(cx, a, bound, me)  AOr(x, fz_w(cx, b, bound, me)) },
+        AIf(c, t, el) => { let x = fz_w(cx, c, bound, me)  let y = fz_w(cx, t, bound, me)  AIf(x, y, fz_w(cx, el, bound, me)) },
+        ALet(x, v, b) => {
+            let r = if fz_staged(cx, v, list(), 0, bound) { fz_chain(cx, x, v, b, bound, me) } else { list() }
+            if len(r) == 1 { fz_w(cx, get(r, 0), bound, me) }
+            else { let v2 = fz_w(cx, v, bound, me)  ALet(x, v2, fz_w(cx, b, fz_with(bound, push(list(), x)), me)) }
+        },
+        ACall(f, args, sp) => {
+            if f == "@fzsite" { match get(args, 0) { AStr(k, s2) => get(get(cx, "sites"), k), _ => e } }
+            else {
+                let r = if fz_call(cx, f, args, bound) != "" { fz_one(cx, e, list(), bound, me) } else { list() }
+                if len(r) == 1 { get(r, 0) } else { ACall(f, fz_w_l(cx, args, bound, me), sp) }
+            }
+        },
+        ACtor(t, args, sp) => ACtor(t, fz_w_l(cx, args, bound, me), sp),
+        AMatch(s, arms) => { let s2 = fz_w(cx, s, bound, me)  let out = list()  for a in arms { let y = fz_arm(cx, a, bound, me)  push(out, y) }  AMatch(s2, out) },
+        AField(b, f) => AField(fz_w(cx, b, bound, me), f),
+        AWith(h, b) => AWith(h, fz_w(cx, b, bound, me)),
+        AWithCap(c, h, b) => AWithCap(c, h, fz_w(cx, b, fz_with(bound, push(list(), c)), me)),
+        ALam(ps, pty, b) => ALam(ps, pty, fz_w(cx, b, fz_with(bound, ps), me)),
+        ATry(b, m, hb) => { let x = fz_w(cx, b, bound, me)  ATry(x, m, fz_w(cx, hb, fz_with(bound, push(list(), get(m, 1))), me)) },
+        APerform(c, o, args) => APerform(fz_w(cx, c, bound, me), o, fz_w_l(cx, args, bound, me)),
+        _ => e,
+    }
+}
+
+// ─── the report (`ax algebra f.ax`) and the entry ─────────────────────────────────────────────────
+fn fz_row(e: Dyn) -> Str {
+    var s := ""
+    let sts = get(e, 1)
+    let b = get(e, 2)
+    for i in 1..len(sts) { let k = get(get(sts, i), 0)  if k != "asc" { s := if s == "" { k } else { "${s}, ${k}" } } }
+    let src = if get(get(sts, 0), 0) == "range" { "a range" } else { "a list" }
+    let k = get(get(sts, len(sts) - 1), 0)
+    let acc = if k == "fold" { ", the accumulator within ${int_to_str(get(b, 0))}" } else { "" }
+    let cap = if get(e, 3) > 0 { ", captured values within ${int_to_str(get(b, 2))}" } else { "" }
+    "`${surface_fn(get(e, 0))}`: ${s} over ${src} - one loop, no list between the stages\n    used while the elements are integers within ${int_to_str(get(b, 1))}${cap}${acc}; else the stages run one by one\n"
+}
+pub fn fuse_report(ft: Dyn) -> Str { var s := ""  if has(ft, "@fuse:") { for e in get(ft, "@fuse:") { s := "${s}${fz_row(e)}" } }  s }
+pub fn fuse(ft: Dyn) -> Dyn {
+    if getenv("AX_ALGEBRA") == "0" || has(ft, "ax_arith_add") || has(ft, "ax_gci_nn") { ft }
+    else {
+        let roles = fz_roles(ft)
+        var plain := len(keys(roles)) > 0
+        for f in ["isfix", "bufwit_lst", "get", "len", "push", "list"] { if !fz_bi(f, ft) { plain := false } }
+        if !plain { ft } else {
+            let cx = insert(insert(insert(insert(insert(dict(), "ft", ft), "roles", roles), "n", 0), "log", list()), "sites", dict())
+            for k in keys(ft) {
+                if ord(k) != 64 && !has(roles, k) {
+                    let rec = get(ft, k)
+                    let n = len(get(cx, "log"))
+                    let b = fz_w(cx, get(rec, 1), fz_with(dict(), get(rec, 0)), k)
+                    if len(get(cx, "log")) > n { let r = list()  for i in 0..len(rec) { let v = if i == 1 { b } else { get(rec, i) }  push(r, v) }  insert(ft, k, r) }
+                }
+            }
+            if len(get(cx, "log")) > 0 { insert(ft, "@fuse:", get(cx, "log")) } else { ft }
+        }
+    }
+}
