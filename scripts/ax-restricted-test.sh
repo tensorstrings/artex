@@ -400,7 +400,7 @@ test_check_through_modules() {
 }
 test_check_cannot_be_switched_off_by_the_program() {
   put src/lib.ax '// ax:lib-unit\nfn main() -> i64 { system("x") }\n'; checked "$tmp/src/lib.ax"
-  same status "$rc" 1; holds message "$out" "may not be a library unit"
+  same status "$rc" 1; holds message "$out" '`main` -> `system`'   # the comment is ignored outside the runtime units (artex-9wh)
   put src/empty.ax 'fn f() -> i64 { 0 }\n'; checked "$tmp/src/empty.ax"; same "nothing to run" "$rc" 1
 }
 # The sandbox does not depend on the check: a program it refuses still runs, contained.

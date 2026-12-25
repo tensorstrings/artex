@@ -7,6 +7,9 @@ unset AX_MEMORY AX_GC AX_JIT AX_JIT_DIR AX_NATIVE_ONLY
 root="$(cd "$(dirname "$0")/.." && pwd)"
 ax="${1:-$root/scripts/ax}"
 [[ "$ax" == /* ]] || ax="$PWD/$ax"
+source "$root/scripts/native-host.sh"
+axc="$root/compiler/target/native/axc"
+[[ "$ax" == "$root/scripts/ax" ]] || axc="$(dirname "$ax")/../libexec/artex/axc"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 cd "$tmp"
@@ -27,6 +30,17 @@ fn id(x: i64) -> i64 where result == x { x }
 fn test_id() -> i64 { id(0) }
 fn main() -> i64 { print("ran:native")  id(7) }
 EOF
+echo 'fn main() -> i64 { print("arg:${argv(1)}.")  0 }' > args.src
+# One LSP session over the file $1, its URI percent-encoded byte by byte.
+lsp() {
+  local uri body
+  uri="file://$(printf %s "$PWD/$1" | od -An -v -tx1 | tr -d '\n' | tr ' ' '%')"
+  for body in '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+    '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","languageId":"artex","version":1,"text":"fn main() -> i64 { nope() }"}}}' \
+    '{"jsonrpc":"2.0","id":2,"method":"shutdown"}' '{"jsonrpc":"2.0","method":"exit"}'; do
+    printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body"
+  done | "$ax" lsp
+}
 # A non-tail resume around I/O needs the interpreter: the embedded build and the interpreter child.
 cat > dynamic.src <<'EOF'
 effect Ask { ask() -> i64 }
@@ -63,6 +77,11 @@ for name in "${names[@]}"; do
   cp native.src "./$f"
   expect 0 "$ax" check "$f"
   expect 0 "$ax" check --native "$f";     has 'compiles natively'
+  expect 0 "$ax" check --restricted "$f"
+  expect 0 "$ax" emit "$f";               has '@ax_main'
+  expect 0 "$ax" doc "$f";                has 'fn id(x'
+  expect 0 "$ax" spec "$f"
+  expect 0 lsp "$f";                      has 'nope'
   expect 0 "$ax" verify --strict "$f";    has 'PROVED'
   expect 0 "$ax" test --native-only "$f"; has '1 passed, 0 failed'
   expect 7 "$ax" run --native-only "$f";  has 'ran:native'
@@ -74,7 +93,17 @@ for name in "${names[@]}"; do
   expect 1 "$ax" fmt --check "$f";        has 'would reformat'
   expect 0 "$ax" fmt "$f"
   [[ "$(cat "./$f")" == 'fn main() -> i64 { 0 }' ]] || fail "fmt did not format: $name"
-  rm -f "./$name" "./$name".*
+  # The name as a program argument, a test selector and a directory in front of a used module.
+  cp args.src args.ax
+  expect 0 "$ax" run args.ax "$name";     has "arg:${name%%$'\n'*}"
+  cp native.src sel.ax
+  expect 1 "$ax" test --only="$name" sel.ax
+  mkdir "./dir$name"
+  echo 'pub fn seven() -> i64 { 7 }' > "./dir$name/m.ax"
+  printf 'use m::{seven}\nfn main() -> i64 { seven() }\n' > "./dir$name/main.ax"
+  expect 7 "$ax" run "dir$name/main.ax"
+  expect 1 "$ax" new "$name;"
+  rm -rf "./dir$name" "./$name" "./$name".*
 done
 
 for name in 'd$(touch PWNED) x' "d';touch PWNED;'" '-dyn'; do
@@ -103,6 +132,23 @@ for d in 'dir $(touch PWNED)' "dir';touch PWNED;'" '-delete' '(paren'; do
   expect 0 "$ax" fmt "$d"
   expect 0 "$ax" fmt --check "$d"
 done
+# A newline in a directory name must not split a path in two: the second half here is victim.ax.
+echo 'fn main()->i64 { 0 }' > victim.ax
+mkdir -p "$tmp/tree/x"$'\n'"$tmp"
+cp victim.ax "$tmp/tree/x"$'\n'"$tmp/victim.ax"
+expect 0 "$ax" fmt tree
+expect 1 "$ax" fmt --check victim.ax;  has 'would reformat'
+# Nor may it end the comment that names a call site in the Lean export, whose `#eval` runs.
+d=$'lean\n#eval 1\n'
+mkdir "./$d" lean.out
+echo 'pub fn pos(x: i64 where x > 0) -> i64 { x } pub fn c() -> i64 { pos(3) }' > "./$d/m.ax"
+printf 'use m::{c}\nfn main() -> i64 { c() }\n' > "./$d/main.ax"
+expect 0 "$ax" verify --lean lean.out "$d/main.ax"
+grep -Fq 'lean\n#eval 1\n' lean.out/main.lean || fail 'the Lean export does not name the call site'
+if grep -q '^#eval 1$' lean.out/main.lean; then fail 'a directory name became Lean code'; fi
+# Or break the certificate file's JSON.
+expect 0 "$ax" verify --cert cert.json "$d/m.ax"
+grep -Fq '"file": "lean\n#eval 1\n/m.ax"' cert.json || fail 'a file name broke the certificate JSON'
 expect 1 "$ax" fmt --bogus;  has 'no such file or directory: --bogus'
 
 # A program's own system() call stays a shell command.
@@ -115,12 +161,19 @@ mkdir "$odd"
 echo 'fn sq(x: i64 where x >= 0 && x <= 9) -> i64 where result >= 0 { x * x * x } fn main() -> i64 { 0 }' > nonlinear.ax
 TMPDIR="$odd" expect 0 "$ax" verify nonlinear.ax
 
+# Paths from the environment: the runtime's sources, the object cache, prebuilt runtime objects.
+# rt.o counts only next to a copy of the rt.ax it was built from; without it, env.rt.ll is emitted.
+cp "$root"/compiler/selfhost/{rt,gc}.ax "$(dirname "$axc")/rt.o" "$odd/"
+cp native.src env.ax
+expect 0 env AX_GC=1 AX_RT_SRC="$odd/rt.ax" AX_GC_SRC="$odd/gc.ax" AX_RT_CACHE="$odd" "$axc" build env.ax
+[[ ! -e env.rt.ll ]] || fail 'the prebuilt runtime was not used'
+mv env.gc.ll "$odd/gc.ll"
+expect 0 env AX_GC=1 AX_RT_LIB="$odd/rt.o" AX_GC_LIB="$odd/gc.ll" AX_RT_CACHE=/dev/null/disabled "$axc" build env.ax
+expect 7 ./env
+
 # The JIT executes what it loads: its default cache must be a directory only this user can write.
 # interp-run is the interpreter child itself; a unit that falls back from `ax run` has a function with
 # no native form, which the whole-unit JIT cannot compile.
-source "$root/scripts/native-host.sh"
-axc="$root/compiler/target/native/axc"
-[[ "$ax" == "$root/scripts/ax" ]] || axc="$(dirname "$ax")/../libexec/artex/axc"
 cat > jit.ax <<'EOF'
 fn hot(n: i64) -> i64 { n * 3 + 1 }
 fn main() -> i64 {
@@ -143,4 +196,4 @@ jit;  has 'JIT off'
 [[ -z "$(ls -A "$tmp/elsewhere")" ]] || fail 'the JIT followed a planted symlink'
 rm "$cache"
 
-echo "hostile names: ${#names[@]} names through check, verify, test, run, build and fmt; nothing executed"
+echo "hostile names: ${#names[@]} names through every command; nothing executed"

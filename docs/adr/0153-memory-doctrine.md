@@ -292,3 +292,16 @@ the monotone live set, contingent on jzbq.7/.8 making front-half references dead
   are what paid (GC=0 peak 10.78 → 9.85GB, the first GC=0 peak cut of the program). The
   evidence pass stays ungated (its trigger set needs tc-level carrier typing under
   `@opinst` — a gate would degenerate or risk a silent seam miss).
+- Escape-law amendment (dated 2026-12-25, artex-c6p, artex-55c, artex-msvc.52). (1) GROWTH IS
+  LEGAL: an outer list or dict may grow inside a region. `@realloc` already kept a block in its
+  birth arena; the blocks with no predecessor (first items/keys/values array, hash index) are now
+  allocated where the container lives, and a region-born dict KEY is copied there (rt.ax
+  `ax_rg_mem`, `ax_rg_key`). Growing an existing array is unchanged; a new key pays one test of
+  its own header word. Each arena block's header names its arena, so the lookup does not scan chunks. This
+  supersedes the row-14 remark that an in-region insert into an ambient container plants
+  arena-born interior nodes; the stored VALUE must still outlive the region. (2) VALUES ARE
+  REFUSED, not copied (a run-time copy would tax every store): AX0032 now also counts built
+  strings, floats and other fresh builtin results as births, and follows what unit functions return
+  through recursion, loops, `match` and nested brackets. A tail or stored value refuses when it is
+  region-born on SOME path; `mem_free` and trail crossings still need EVERY path. A constructor
+  without fields and a string literal are constants and may leave.

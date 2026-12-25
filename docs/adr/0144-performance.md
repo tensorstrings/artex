@@ -164,3 +164,8 @@ rebuild (typeck.ax:3290-3300, runs in elaborate).
   (~3.0×); 89 per-unit verdict lines byte-identical across the serial baseline and
   BOTH parallel runs (the no-race proof). ax-test.sh only — no selfhost change, no
   re-bless.
+- G1 replaced (2026-12-25): the cache still paid for emitting rt.ll (0.08 s) to find out that nothing
+  had changed, and three phases of a small build each parsed all of rt.ax (0.05 s) to make the
+  inlinable copies of ADR-0169 fix 4. `scripts/rebuild-native.sh` now builds rt.o, gc.o, rt.inl and
+  rt.dyn once beside axc, with copies of the rt.ax and gc.ax they came from; `rt_built` in llvm.ax uses
+  them while the sources equal those copies, and otherwise makes each piece from the source.

@@ -89,10 +89,9 @@ fi
 # collector is still exercised every gate run: the loopdyn dynamic-tier smoke below, the
 # AX_GC_SMOKE section, and rebuild-native.sh's gen3-under-AX_GC=1 fixpoint stage.
 # ── ADR-0144 G2 (artex-cws5): the unit sweep runs in PARALLEL, memory- and race-aware. ──
-# The native `axc test` path is per-unit isolated already: it writes <unit>__ntest.{ax,ll,rt.ll}
-# + the exe NEXT TO the (unique) unit source (llvm.ax::axc_test), and the G1 rt.o cache publishes
-# ATOMICALLY (object-then-snapshot rename; concurrent misses write DISTINCT rt.o.tmp.<stem> temps,
-# rt_cached_object) — so pure units parallelize freely, never a corrupt link. The HAZARD is shared
+# The native `axc test` path is per-unit isolated already: it writes <unit>__ntest.{ax,ll}
+# + the exe NEXT TO the (unique) unit source (llvm.ax::axc_test), and only reads the runtime pieces
+# built beside axc (rt_built) — so pure units parallelize freely, never a corrupt link. The HAZARD is shared
 # FIXED-NAME /tmp state: ONLY a unit that reaches write_file/system (or the jit /tmp cache) can
 # create it, and those names are HARDCODED in the test files (they do NOT honor TMPDIR: the
 # diag/overlay/lsp fixtures; the compiler's own scratch is private, listops.ax priv_dir), so such units run in a SERIAL
@@ -194,7 +193,7 @@ dt_interp() {   # one unit's interp-tier run: isolated TMPDIR, capped, timed, bu
   # the brace redirect swallows the SHELL's job-kill notice ("Segmentation fault ...") — the
   # child's own output + rc are captured intact; a signal death is still visible as irc 139.
   { ( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 27262976
-      export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=1 AX_STD_DIR="$root/lib/std"
+      export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=1 AX_STD_DIR="$root/lib/std" AX_RT_CACHE="$root/compiler/target/native"
       timeout 300 "$axcbin" interp-test "$f" ) > "$resdir/$base.ilog" 2>&1
     rc=$?; } 2>/dev/null
   echo "$rc" > "$resdir/$base.irc"
@@ -364,6 +363,18 @@ if [[ $? -eq 1 ]] && grep -q 'error\[AX0007\]' <<<"$priv_out"; then :; else
   fail=1
 fi
 echo "==> modules corpus: coexistence + visibility pins OK-checked"
+
+# A replaying `with` inside a loop of a million iterations stays off the stack (artex-8b2y).
+rl_tmp="$(mktemp -d "$work/replayloop.XXXXXX")" || exit 2
+cp "$root/compiler/selfhost/tests/replayloop_probe.ax" "$rl_tmp/loop.ax"
+if ( cap_vmem 8388608; timeout 120 "$root/scripts/ax" build "$rl_tmp/loop.ax" ) >/dev/null 2>&1 &&
+   [[ "$( ulimit -Ss 8192; cap_vmem 8388608; timeout 120 "$rl_tmp/loop" 2>/dev/null )" == 999985 ]]; then
+  echo "==> artex-8b2y: a replaying with in a 1M loop runs on an 8 MB stack"
+else
+  echo "==> FAIL: a replaying with in a loop overflows an 8 MB stack or gives a wrong value (artex-8b2y)"
+  fail=1
+fi
+rm -rf "$rl_tmp"
 
 # The silent-0 get-on-Str death is LOUD on BOTH runtime tiers (ADR-0128 campaign B): re-run
 # the slicing units capturing output and pin the message. slicing_tests runs NATIVE (selector

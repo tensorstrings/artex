@@ -330,7 +330,8 @@ Which handler shapes compile natively (ADR-0166):
   its first perform, whose clause gives the value of the block. It may print.
 - **A handler with a clause that resumes in non-tail position, or more than once,** replays:
   for every resume the body runs again from its start, re-using the values already decided
-  (on both tiers). It compiles natively only when re-running the body is unobservable: no I/O,
+  (on both tiers). An operation the body performs on a handler *outside* this one happens once:
+  its result is recorded and read back. It compiles natively only when re-running the body is unobservable: no I/O,
   and no `push`/`insert`/`set` on a value that existed before the handler was installed.
   Otherwise it runs on the interpreter, where the repetition is visible (item 11 of
   [pitfalls](pitfalls.md)). Typed `let`s, boundary casts and `panic` are allowed.
