@@ -27,11 +27,22 @@ if [[ "$AX_HOST" == darwin-arm64 ]]; then
   default_jobs=1
   ulimit -Ss "$(ulimit -Hs)" || exit 2
 fi
+# One job per 3 GB on a small machine: a unit's largest process peaks below 2 GB (artex-9dz), but
+# eight at once shut down GitHub's 16 GB runner (artex-au7).
+if [[ "$AX_HOST" == darwin-arm64 ]]; then mem_gb=$(( $(sysctl -n hw.memsize) / 1073741824 ))
+else mem_gb=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1048576 )); fi
+if (( mem_gb < 64 )); then
+  cap=$(( mem_gb / 3 )); cpus="$(getconf _NPROCESSORS_ONLN)"
+  if (( cpus < cap )); then cap="$cpus"; fi
+  if (( cap < 1 )); then cap=1; fi
+  if (( cap < default_jobs )); then default_jobs="$cap"; fi
+fi
 J="${AX_TEST_J:-$default_jobs}"
 if [[ ! "$J" =~ ^[1-9][0-9]*$ ]]; then
   echo "ax-test: AX_TEST_J must be a positive integer" >&2
   exit 2
 fi
+echo "ax-test: $J job(s), ${mem_gb} GB of memory"
 axcbin="$root/compiler/target/native/axc"
 if [[ ! -x "$axcbin" ]]; then
   echo "ax-test: missing native compiler; run scripts/rebuild-native.sh first" >&2
