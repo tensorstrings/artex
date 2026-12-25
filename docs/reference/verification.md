@@ -412,7 +412,9 @@ not prove, it is dropped and the report is as before. A loop with an effect or a
 `break` still needs a written invariant (ADR-0194).
 
 Some loops have no formula but still obey a law. Extended Euclid keeps `a * x + b * y == g`; `ax verify`
-finds that equation, proves it, and uses it. `ax algebra f.ax` prints every law it found.
+finds that equation, proves it, and uses it. The loop may have an `if` or `match` in its body: a law
+has to hold on every branch. The bound that the loop condition gives (`i <= n` after `while i < n`) is
+added when it proves. `ax algebra f.ax` prints every law it found.
 
 ## Writing proofs: `pure fn`, `assert`, `lemma`, `decreases`
 

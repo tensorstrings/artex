@@ -3,7 +3,7 @@
 and off, natively and interpreted. Output, deaths (message and position) and exit codes must match.
 
 usage: ax-algebra-fuzz.py [seed] [programs] [jobs]"""
-import concurrent.futures as cf, os, random, subprocess, sys, tempfile
+import signal, concurrent.futures as cf, os, random, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AXC = ROOT + "/compiler/target/native/axc"
@@ -80,14 +80,21 @@ def program(seed):
     ps = "  ".join(f"print({neg(c)})" for c in calls)
     return "\n".join(fns) + f"\nfn main() -> i64 {{ {ps}  0 }}\n"
 
+# Each program gets 4 GB: without the pass an exponential recursion can use all of the machine's memory.
+# A timeout kills the whole process group, since `ax run` starts the program through a shell.
 def run(cmd, env, cwd):
+    p = subprocess.Popen(["bash", "-c", "ulimit -s unlimited; ulimit -c 0; ulimit -v 4000000; exec \"$@\"", "x", *cmd], cwd=cwd,
+                         env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
-        p = subprocess.run(["bash", "-c", "ulimit -s unlimited; ulimit -c 0; exec \"$@\"", "x", *cmd], cwd=cwd,
-                           env={**os.environ, **env}, capture_output=True, text=True, timeout=40)
-        err = "\n".join(l for l in p.stderr.splitlines() if "warning" not in l and l.strip())
-        return p.returncode, p.stdout, err
+        out, e = p.communicate(timeout=40)
     except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL); p.communicate()
         return "timeout", "", ""
+    err = "\n".join(l for l in e.splitlines() if "warning" not in l and l.strip())
+    return p.returncode, out, err
+
+# a run that says nothing about the result: too slow, or stopped by the memory limit.
+def spent(r): return r[0] == "timeout" or r[0] in (-9, -11, 137, 139) or "out of memory" in r[1] + r[2]
 
 def one(seed):
     src = program(seed)
@@ -100,8 +107,8 @@ def one(seed):
                 res[tier, v] = run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std"}, d)
         n = run([ROOT + "/scripts/ax", "algebra", f"p{seed}.ax"], {}, d)[1].count("`f")
         # without the pass a long loop may not end in time: then only native can say what is right.
-        ref = {t: res[t, "0"] if res[t, "0"][0] != "timeout" else res["native", "0"] for t in ("native", "interp")}
-        bad = [t for t in ref if ref[t][0] != "timeout" and ref[t] != res[t, "1"]]
+        ref = {t: res[t, "0"] if not spent(res[t, "0"]) else res["native", "0"] for t in ("native", "interp")}
+        bad = [t for t in ref if not spent(ref[t]) and ref[t] != res[t, "1"]]
         return seed, src, res, bad, n, "integer overflow" in res["native", "0"][1] + res["native", "0"][2]
 
 if __name__ == "__main__":
@@ -111,7 +118,7 @@ if __name__ == "__main__":
     with cf.ThreadPoolExecutor(jobs) as ex:
         for s, src, res, b, n, d in ex.map(one, range(seed, seed + count)):
             found += n; deaths += d
-            if res["native", "0"][0] == "timeout" or "error[AX" in res["native", "0"][1] + res["native", "0"][2]: odd += 1
+            if spent(res["native", "0"]) or "error[AX" in res["native", "0"][1] + res["native", "0"][2]: odd += 1
             if b:
                 bad += 1
                 if bad <= 3:
