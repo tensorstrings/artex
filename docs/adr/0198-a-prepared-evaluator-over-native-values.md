@@ -84,17 +84,16 @@ no loop becomes a closed form. The pass mark was 20 times. `tests/prep_bench.ax`
 The replaying handler first ran 13 times faster and missed the mark: every operation built lists to look for
 enclosing frames that record it. It now looks first and builds them only when there is one.
 
-Preparing takes 24 to 48 microseconds for these programs, and 0.2 s for a program that imports the type checker.
-The interpreter's front-end checks run before both evaluators and are not faster: for such a program they take
-about 10 s and dominate.
+Preparing takes 24 to 78 microseconds for these programs. The interpreter's front-end checks run before both
+evaluators and are not faster. For a program that imports the type checker they take about 10 s and dominate:
+the whole run goes from 12.8 s to 10.9 s.
 
 ## Tests
 
-- `compiler/selfhost/tests/prep/diff.sh` (in `ax-test.sh`): programs, deaths and a dying test unit, on both
+- `compiler/selfhost/tests/prep/diff.sh` (in `ax-test.sh`): programs, deaths, refusals and a dying test unit, on both
   evaluators; output, error output and exit status must be equal.
 - `scripts/ax-tier-fuzz.sh` has a `prep` tier. It must agree with the reference exactly, and a refusal of a
   generated program is a finding.
-- `compiler/selfhost/tests/prep_tests.ax`: values, refusals, captures that outlive a frame.
 
 ## Consequences
 
