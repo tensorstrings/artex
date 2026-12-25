@@ -157,5 +157,6 @@ the std unbox.
   and a direct operand stay buffers. The rule is one pass over the parsed unit (`nestlit.ax`).
   Consequences: the read floor and the boundary guard accept a List, and the guard refuses one whose
   length is not the declared count. An element of an UNtyped tuple carries no dimension, so
-  `vdot(t.0, t.1)` needs a declared type. Each read of a List packs it again (`ax_buf_open`).
+  `vdot(t.0, t.1)` needs a declared type. A typed read of a List reads the one
+  element (ADR-0186; it used to pack the whole List on every read).
   `AX_MEMORY=manual-debug` still refuses to read a List as a buffer. Pins: `nestlit_tests.ax`.

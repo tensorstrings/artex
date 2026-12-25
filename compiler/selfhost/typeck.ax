@@ -53,9 +53,11 @@ use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
 use ugrade::{ae_pred_ok, body_grade, body_row_deep, gd_seed_guards, strict_walk, ug_row, ug_vfirst_sp, ug_vundis}
 use lia::{discharge_lia}
-use reach::{main_reach_reason, never_reason}
+use reach::{main_reach_reason, never_reason, rch_kids}
 use shadow::{unshadow, shadow_txt}
 use listops::{has_elem, join_sep}
+use nestlit::{fpl_ctor_tys}
+use visibility::{vis_setall}
 
 // the checked type. TyAny is the dynamic pole (compatible with everything, like host Dyn);
 // TyEnum(name) is a constructed value of a NOMINAL enum; TyArray(elem, dims) is a shaped
@@ -1547,6 +1549,10 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     }
     // the ONE coercion (ADR-0129 N4): all-literal casts constant-fold to a check verdict;
     // a symbolic side defers to the runtime evidence compare; the dim is TERMS only.
+    // an array read back out of another value (the boundary pass; ADR-0186): the dim rides the last arg.
+    // a boxed array keeps its static type: the evidence pass reads a struct's dims from its fields.
+    else if f == "arrf_box" && len(args) == 2 { tc(get(args, 0), tenv, ftable) }
+    else if f == "arrf_open" && len(args) == 2 { let d = ae_dt(get(args, 1))  if len(d) == 0 { TyAny } else { TyArray("f32", d) } }
     else if streq(f, "as_vec") > 0 && len(args) == 2 { tc_as_vec(get(args, 0), get(args, 1), tenv, ftable) }
     // the DATA-HEAD cast (ADR-0130 a2, owner decision 5): `e as Pair[i64]` parses to this
     // marker (parse.ax's real type-expression read in cast position); the value's static
@@ -4509,8 +4515,8 @@ fn def_err1_gd(k: Str, ftable: Dyn) -> Str {
 // appended args are its own evidence params). A unit with no dim-generic fn — the whole
 // selfhost unit — is untouched: ev_collect finds nothing and the pass is the identity (the
 // fixpoint anchor). Call-site binding REUSES infer_args (the N2 channel), so the evidence
-// the elaborator passes is exactly the binding the check gate proved inferable; the "0"
-// fallback below is unreachable behind that gate.
+// the elaborator passes is exactly the binding the check gate proved inferable; the named
+// death below is unreachable behind that gate.
 fn ev_collect(ks: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(ks) {
         let k = get(ks, i)
@@ -4528,13 +4534,11 @@ fn ev_collect(ks: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
 fn ev_args(args2: Dyn, order: Dyn, subst: Dyn, sp: i64, i: i64) -> Dyn {
     if i < len(order) {
         let key = concat("@dim:", get(order, i))
-        // the "0" fallback: unreachable for FN bodies (the N3 inferability gate), and —
-        // since ADR-0137 X1 typed clause binders from the declared payload types —
-        // unreachable for HANDLER CLAUSE bodies too (pre-X1 the TyAny binders bound no
-        // @dim: keys and every dim-generic kernel on a clause payload ran on length 0,
-        // artex-adyc; the old "unreachable" claim here was falsified by exactly that).
-        let t = if has(subst, key) { get(subst, key) } else { "0" }
-        ev_args(push(args2, dt_ae(t, sp)), order, subst, sp, i + 1)
+        // a nat no argument carries: `ax check` refuses the call, so only a run that skipped the
+        // check (`axc interp-run`) gets here. It dies named; a length of 0 answered wrong numbers.
+        let t = if has(subst, key) { dt_ae(get(subst, key), sp) }
+            else { ACall("cap_dead", push(list(), AStr("error: cannot infer nat `${get(order, i)}` in this call: no argument carries its dim (a Dyn argument has no shape) - pass a shape-typed array (ADR-0129)\n", sp)), sp) }
+        ev_args(push(args2, t), order, subst, sp, i + 1)
     } else { args2 }
 }
 fn ev_list(xs: Dyn, tenv: Dyn, evmap: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
@@ -4961,24 +4965,66 @@ fn ev_real_keys(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
 // Dyn-returning vcast_* call). Both `elaborate` (native) and `elaborate_run` (interp) run it on
 // the shared ftable, so the box (ACtor("$buf") -> AVData("$buf") on the interp) and guard
 // (AMatch -> the interp's match_data) are tier-identical by construction — no eval/llvm/rt change.
+//
+// ADR-0186: an array stored INSIDE another value (tuple, list, dict, struct field, enum payload, Dyn
+// slot, closure result) is always the box, so every generic read, print, `len` and `==` of it finds
+// its length; only variables, parameters and results of a declared array type hold the raw buffer.
+// Reading one back into such a position OPENS it once (`arrf_open`, tracked by the array rewrite).
 fn bd_f32_dims(t: Ty) -> Str { match t { TyArray(el, ds) => if streq(el, "f32") > 0 { ds } else { "" }, _ => "" } }
 fn bd_is_dyn(t: Ty) -> Bool { is_dynish(t) }   // a builtin structural value is a Dyn handle (msvc.88)
-// every axis a literal integer? The count then folds to a compile-time CONSTANT — the decidable
-// v1 floor. A SYMBOLIC dim (`Mat[f32, M, N]`, a dim-generic std kernel) has no in-scope evidence
-// at the box/guard SITE (the guard wraps the CALLER's arg, where the callee's M/N are not bound —
-// it would emit an out-of-scope AVar -> `load 0`). So box AND guard fire ONLY on literal-dim
-// crossings; a symbolic-dim crossing passes through UNCHANGED (exactly HEAD behavior — no new
-// guard, no regression). The ysw5 faces and the replay idiom are all literal-dim, fully covered;
-// the symbolic-dim rung (evidence threaded to the guard site) is filed. See STOP-HATCH in the
-// handoff: literal-boxed buffers that flow into a symbolic-dim library param (autodiff_tensor)
-// and symbolic-source buffers that reach a literal guard (graph_capture) are the residual — they
-// need the symbolic rung, which this local pass cannot supply without evidence threading.
+// every axis a literal integer? The guard on a Dyn argument fires only then: the callee's own nats are
+// not bound at the call site (ADR-0147 Amendment 1).
 fn bd_axis_lit(axes: Dyn, i: i64) -> Bool { if i < len(axes) { if dt_is_lit(get(axes, i)) { bd_axis_lit(axes, i + 1) } else { false } } else { true } }
 fn bd_dims_lit(ds: Str) -> Bool { let ax = dims_split(ds)  if len(ax) == 0 { false } else { bd_axis_lit(ax, 0) } }
-// the box at an INTO seam: wrap `e` (a literal-dim f32 buffer) as the sealed ctor carrying its
-// folded count and elemtag (f32 = 0).
-fn bd_box(e: AE, ds: Str, sp: i64) -> AE {
-    ACtor("$buf", push(push(push(list(), e), ev_count_ae(ds, sp)), ANum(0, 0 - 1)), sp)
+// can the element count be computed HERE: every axis a literal, or a term over the enclosing fn's own
+// nats (ordinary i64 values at run time)?
+fn bd_axes_here(axes: Dyn, i: i64, tenv: Dyn) -> Bool {
+    if i < len(axes) { if len(dim_term_ok(dt_ae(get(axes, i), 0 - 1), tenv)) > 0 { bd_axes_here(axes, i + 1, tenv) } else { false } } else { true }
+}
+fn bd_dims_here(ds: Str, tenv: Dyn) -> Bool { let ax = dims_split(ds)  len(ds) > 0 && len(ax) > 0 && bd_axes_here(ax, 0, tenv) }
+// the dims of `e` when it is an f32 array whose count can be computed here, else "".
+fn bd_here(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
+    let ds = bd_f32_dims(tc(e, tenv, ftable))
+    if bd_dims_here(ds, tenv) { ds } else { "" }
+}
+// the box at an INTO seam (`arrf_box`, inject_bufwit): the sealed ctor carrying the count and elemtag
+// (f32 = 0); a value that already is a box or a List passes unchanged.
+fn bd_box(e: AE, ds: Str, sp: i64) -> AE { ACall("arrf_box", push(push(list(), e), ev_count_ae(ds, sp)), sp) }
+// the way back out: the witness check of bd_guard as a call the array rewrite and tc know the dims of.
+fn bd_open(e: AE, ds: Str, sp: i64) -> AE {
+    let o = ACall("arrf_open", push(push(list(), e), ev_count_ae(ds, sp)), sp)
+    let ax = dims_split(ds)
+    if len(ax) == 2 { ACall("mat_id", push(push(push(list(), o), dt_ae(get(ax, 0), sp)), dt_ae(get(ax, 1), sp)), sp) }
+    else if len(ax) == 3 { ACall("t3_id", push(push(push(push(list(), o), dt_ae(get(ax, 0), sp)), dt_ae(get(ax, 1), sp)), dt_ae(get(ax, 2), sp)), sp) }
+    else { o }
+}
+// can `e` yield an array that sits in another value (so a box), or one the array rewrite cannot track?
+fn bd_held(e: AE, tenv: Dyn, ftable: Dyn) -> Bool {
+    match e {
+        AField(b, f) => true, AIf(c, t, el) => true, AMatch(s, arms) => true, ALet(x, v, b) => true,
+        ATry(b, m, h) => true, AWith(h, b) => true, AWithCap(c, h, b) => true, APerform(cx, o, ar) => true,
+        ACall(f, a, sp) => f == "get" || f == "index_at" || f == "get_or" || has(tenv, f) || has(ftable, concat("@op:", f)),
+        _ => false,
+    }
+}
+// `e` in a position that uses it as an array (an operand, a typed argument, a `let` value).
+fn bd_use(e: AE, tenv: Dyn, ftable: Dyn) -> AE {
+    if bd_held(e, tenv, ftable) {
+        let ds = bd_here(e, tenv, ftable)
+        if len(ds) > 0 { bd_open(bd_walk(e, tenv, ftable), ds, ae_span(e)) } else { bd_walk(e, tenv, ftable) }
+    } else { bd_walk(e, tenv, ftable) }
+}
+// a `let` value; a declared array type (`let v: Vec[f32, 2] = ps[0]`) opens a Dyn initializer.
+fn bd_let(v: AE, tenv: Dyn, ftable: Dyn) -> AE {
+    match v {
+        ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" && len(a) == 1 {
+            let at = ty_of_name(substr(f, 4, len(f) - 4), ftable)
+            let ds = bd_f32_dims(at)
+            let x = get(a, 0)
+            ACall(f, push(list(), if bd_is_dyn(at) { bd_coerce_dyn(x, tenv, ftable) } else if bd_dims_here(ds, tenv) && bd_is_dyn(tc(x, tenv, ftable)) { bd_open(bd_walk(x, tenv, ftable), ds, ae_span(x)) } else { bd_use(x, tenv, ftable) }), sp)
+        } else { bd_use(v, tenv, ftable) },
+        _ => bd_use(v, tenv, ftable),
+    }
 }
 // the guard at an OUT seam: match the sealed handle, verify count + elemtag, unbox the flat
 // pointer; a non-$buf (an int, nil, a wrong-shaped or non-buffer value) falls to the named death.
@@ -5000,29 +5046,24 @@ fn bd_guard(e: AE, ds: Str, sp: i64) -> AE {
     // ordinary list, artex-cjq, and the read floor reads it — and dies named otherwise.)
     AMatch(e, push(push(list(), arm1), arm2))
 }
-// coerce `e` into a Dyn SINK: box its f32 tail(s). A uniformly-f32 expression boxes whole; a
-// Dyn-typed if/let/match whose BRANCHES carry f32 (the `push(out, if j==i { d } else { z22() })`
-// shape — the union types Dyn, so the box must ride each f32 branch, not the outer node) pushes
-// the box down to the f32 leaves. Everything else is an ordinary walk.
-fn bd_coerce_arms(arms: Dyn, tenv: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(arms) {
-        match get(arms, i) {
-            Arm(p, g, b) => bd_coerce_arms(arms, tenv, ftable, i + 1, push(acc, Arm(p, bd_arg_list(g, tenv, ftable, 0, list()), bd_coerce_dyn(b, tenv, ftable))))
-        }
-    } else { acc }
-}
-fn bd_coerce_dyn(e: AE, tenv: Dyn, ftable: Dyn) -> AE {
-    let ds = bd_f32_dims(tc(e, tenv, ftable))
-    if len(ds) > 0 && bd_dims_lit(ds) { bd_box(bd_walk(e, tenv, ftable), ds, ae_span(e)) }
+// the value of `e` leaving through its TAILS (if/let/match branches). `md` 1 = into a Dyn slot or
+// another value: box each f32 tail (the `push(out, if j==i { d } else { z22() })` shape — the union
+// types Dyn, so the box rides each branch). `md` 2 = out of a fn declared to return an array: a tail
+// that reads one from another value opens it. `md` 0 = an ordinary walk.
+fn bd_tail(e: AE, md: i64, tenv: Dyn, ftable: Dyn) -> AE {
+    let ds = if md == 1 { bd_here(e, tenv, ftable) } else { "" }
+    if len(ds) > 0 { bd_box(bd_walk(e, tenv, ftable), ds, ae_span(e)) }
     else {
         match e {
-            AIf(c, tb, el) => AIf(bd_walk(c, tenv, ftable), bd_coerce_dyn(tb, tenv, ftable), bd_coerce_dyn(el, tenv, ftable)),
-            ALet(x, v, b) => ALet(x, bd_walk(v, tenv, ftable), bd_coerce_dyn(b, insert(dict_copy(tenv), x, tc(v, tenv, ftable)), ftable)),
-            AMatch(s, arms) => AMatch(bd_walk(s, tenv, ftable), bd_coerce_arms(arms, tenv, ftable, 0, list())),
+            AIf(c, tb, el) => AIf(bd_walk(c, tenv, ftable), bd_tail(tb, md, tenv, ftable), bd_tail(el, md, tenv, ftable)),
+            ALet(x, v, b) => ALet(x, bd_let(v, tenv, ftable), bd_tail(b, md, bd_let_env(x, v, tenv, ftable), ftable)),
+            AMatch(s, arms) => AMatch(bd_walk(s, tenv, ftable), bd_arms(arms, fe_scrut(s, tenv, ftable), md, tenv, ftable, 0, list())),
+            AField(b, f) => if md == 2 { bd_use(e, tenv, ftable) } else { bd_walk(e, tenv, ftable) },
             _ => bd_walk(e, tenv, ftable),
         }
     }
 }
+fn bd_coerce_dyn(e: AE, tenv: Dyn, ftable: Dyn) -> AE { bd_tail(e, 1, tenv, ftable) }
 // the seam at one arg position: a Dyn value into a typed f32 slot GUARDS (unbox or die named);
 // anything into a Dyn slot COERCES (box the f32 tails); else an ordinary walk. `a` is the
 // ORIGINAL arg (bd_coerce_dyn re-inspects it), `pt` its target slot's static type.
@@ -5031,16 +5072,30 @@ fn bd_seam(a: AE, pt: Ty, tenv: Dyn, ftable: Dyn) -> AE {
     let at = tc(a, tenv, ftable)
     if len(dsp) > 0 && bd_is_dyn(at) && bd_dims_lit(dsp) { bd_guard(bd_walk(a, tenv, ftable), dsp, ae_span(a)) }
     else if bd_is_dyn(pt) { bd_coerce_dyn(a, tenv, ftable) }
+    else if len(dsp) > 0 { bd_use(a, tenv, ftable) }
+    else { bd_walk(a, tenv, ftable) }
+}
+// the seam of a value stored in another value's slot of declared type `pt`: an array is boxed there
+// even when the slot is declared an array (a Dyn value for such a slot passes the guard first).
+fn bd_store(a: AE, pt: Ty, tenv: Dyn, ftable: Dyn) -> AE {
+    let dsp = bd_f32_dims(pt)
+    if len(dsp) > 0 && bd_dims_lit(dsp) && bd_is_dyn(tc(a, tenv, ftable)) { bd_box(bd_guard(bd_walk(a, tenv, ftable), dsp, ae_span(a)), dsp, ae_span(a)) }
+    else if len(dsp) > 0 || bd_is_dyn(pt) { bd_coerce_dyn(a, tenv, ftable) }
     else { bd_walk(a, tenv, ftable) }
 }
 // the container builtins whose element positions are always Dyn — the box seam infer_args
 // cannot see (typed by name in tc_call, no per-arg coercion hook — the critic's correction).
-fn bd_box_builtin(f: Str) -> Bool { f == "list" || f == "push" || f == "insert" || f == "dict" }
+fn bd_box_builtin(f: Str) -> Bool { f == "list" || f == "push" || f == "insert" || f == "dict" || f == "set" || f == "get_or" || f == "resume" }
 // the target type of arg `i` at a call to `f`: a container builtin's element slot is Dyn; a
 // user fn's slot is its declared ptype; every other callee (get/index/math/unknown) has no
 // f32 seam (TyErr — neither branch fires).
 fn bd_param_ty(f: Str, i: i64, tenv: Dyn, ftable: Dyn) -> Ty {
-    if bd_box_builtin(f) { TyAny }
+    // an effect op's payload slot: its declared type (`resume(v)` answers an op: the Dyn arm below).
+    if has(ftable, concat("@op:", f)) {
+        let ts = if has(ftable, concat("@opt:", f)) { get(ftable, concat("@opt:", f)) } else { list() }
+        if i < len(ts) { ty_of_name(get(ts, i), ftable) } else { TyAny }
+    }
+    else if bd_box_builtin(f) && !has(ftable, f) { TyAny }
     else if substr(f, 0, 1) == "@" { TyErr }
     else if has(ftable, f) && !has(tenv, f) {
         let rec = get(ftable, f)
@@ -5052,44 +5107,128 @@ fn bd_param_ty(f: Str, i: i64, tenv: Dyn, ftable: Dyn) -> Ty {
     else if has(tenv, f) { TyAny }
     else { TyErr }
 }
-// a struct/enum ctor field's declared type (positional). Named-literal markers + unknown tags
-// have no seam here (filed: the nlit box, artex-ysw5) — args just recurse.
-fn bd_ctor_fty(t: Str, i: i64, ftable: Dyn) -> Ty {
-    if has(ftable, concat("@s:", t)) { let fs = get(ftable, concat("@s:", t))  if i < len(fs) { ty_of_name(get(get(fs, i), 1), ftable) } else { TyErr } }
-    else if has(ftable, concat("@t:", t)) { let ts = get(get(ftable, concat("@t:", t)), 1)  if i < len(ts) { ty_of_name(get(ts, i), ftable) } else { TyErr } }
+// the slot types of a constructor's arguments, in written order: a tuple's are Dyn; a struct's or enum
+// variant's are declared, and one declared as the type's own parameter (`Some(T)`) is Dyn too.
+fn bd_ctor_owner(t: Str, ftable: Dyn) -> Str {
+    if nlit_is(t) { nlit_tag(t) } else if has(ftable, concat("@t:", t)) { get(get(ftable, concat("@t:", t)), 0) } else { t }
+}
+fn bd_ctor_fty(t: Str, ts: Dyn, i: i64, ftable: Dyn) -> Ty {
+    if is_tuple_tag(t) { TyAny }
+    else if i < len(ts) {
+        let k = concat("@tp:", bd_ctor_owner(t, ftable))
+        if has(ftable, k) && has_elem(get(ftable, k), get(ts, i)) { TyAny } else { ty_of_name(get(ts, i), ftable) }
+    }
     else { TyErr }
 }
 fn bd_call_args(f: Str, args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, acc: Dyn) -> Dyn {
     if i < len(args) {
-        bd_call_args(f, args, i + 1, tenv, ftable, push(acc, bd_seam(get(args, i), bd_param_ty(f, i, tenv, ftable), tenv, ftable)))
+        let a = get(args, i)
+        let pt = bd_param_ty(f, i, tenv, ftable)
+        let raw = !has(tenv, f) && (if has(ftable, f) { bd_is_dyn(pt) && has(get(ftable, "@rawp"), "${f}:${int_to_str(i)}") } else { bd_raw_op(f) })
+        bd_call_args(f, args, i + 1, tenv, ftable, push(acc, if raw { bd_raw(a, tenv, ftable) } else { bd_seam(a, pt, tenv, ftable) }))
     } else { acc }
 }
-fn bd_ctor_args(t: Str, args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, acc: Dyn) -> Dyn {
+// ── raw memory ──────────────────────────────────────────────────────────────────────────────
+// `store_f32` and its kind write through a bare pointer and cannot tell a box from uninitialized memory.
+// So an array goes bare to these operations and to any fn parameter that reaches one ("@rawp", the
+// `fill(c: Dyn)` shape of std's kernels), and one read from another value is opened first.
+fn bd_raw_op(f: Str) -> Bool {
+    f == "store_f32" || f == "store64" || f == "store8" || f == "load64" || f == "load8"
+    || f == "memcopy" || f == "mem_realloc" || f == "mem_free"
+}
+fn bd_from_value(e: AE) -> Bool {
+    match e { AField(b, f) => true, ACall(f, a, sp) => (f == "get" || f == "index_at") && len(a) == 2, _ => false }
+}
+fn bd_raw(a: AE, tenv: Dyn, ftable: Dyn) -> AE {
+    let held = match a { AVar(x, sp) => has(tenv, concat("@held:", x)), _ => bd_from_value(a) }
+    if len(bd_here(a, tenv, ftable)) > 0 || !held { bd_use(a, tenv, ftable) }
+    else {
+        let open = Arm(PCtor("$buf", push(push(push(list(), PVar("$bwp")), PVar("$bwc")), PVar("$bwt"))), list(), AVar("$bwp", 0 - 1))
+        AMatch(bd_walk(a, tenv, ftable), push(push(list(), open), Arm(PVar("$bwo"), list(), AVar("$bwo", 0 - 1))))
+    }
+}
+// the env of a `let` body; a variable holding an untyped read of another value is marked for bd_raw.
+fn bd_let_env(x: Str, v: AE, tenv: Dyn, ftable: Dyn) -> Dyn {
+    let e2 = insert(dict_copy(tenv), x, tc(v, tenv, ftable))
+    if bd_from_value(v) && bd_is_dyn(get(e2, x)) { insert(e2, concat("@held:", x), 1) } else { e2 }
+}
+// "@rawp": the "f:i" parameters that reach a raw memory operation, to a fixpoint over the call graph.
+fn bd_rawp_env(ps: Dyn, i: i64, env: Dyn) -> Dyn { if i < len(ps) { bd_rawp_env(ps, i + 1, insert(env, get(ps, i), i)) } else { env } }
+fn bd_rawp_args(f: Str, k: Str, args: Dyn, i: i64, env: Dyn, out: Dyn) -> i64 {
     if i < len(args) {
-        bd_ctor_args(t, args, i + 1, tenv, ftable, push(acc, bd_seam(get(args, i), bd_ctor_fty(t, i, ftable), tenv, ftable)))
+        let hit = match get(args, i) {
+            AVar(x, sp) => if has(env, x) && (bd_raw_op(f) || has(out, "${f}:${int_to_str(i)}")) { insert(out, "${k}:${int_to_str(get(env, x))}", 1)  1 } else { 0 },
+            _ => 0,
+        }
+        bd_rawp_args(f, k, args, i + 1, env, out)
+    } else { 0 }
+}
+fn bd_rawp_walk(k: Str, e: AE, env: Dyn, out: Dyn) -> i64 {
+    let e2 = match e {
+        ALet(x, v, b) => match v { AVar(y, sp) => if has(env, y) { insert(dict_copy(env), x, get(env, y)) } else { env }, _ => env },
+        ACall(f, args, sp) => { bd_rawp_args(f, k, args, 0, env, out)  env },
+        _ => env,
+    }
+    bd_rawp_all(k, rch_kids(e), 0, e2, out)
+}
+fn bd_rawp_all(k: Str, es: Dyn, i: i64, env: Dyn, out: Dyn) -> i64 {
+    if i < len(es) { bd_rawp_walk(k, get(es, i), env, out)  bd_rawp_all(k, es, i + 1, env, out) } else { 0 }
+}
+fn bd_rawp_fns(ks: Dyn, i: i64, ftable: Dyn, out: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 1) != "@" && len(get(ftable, k)) >= 9 {
+            let rec = get(ftable, k)
+            bd_rawp_walk(k, get(rec, 1), bd_rawp_env(get(rec, 0), 0, dict()), out)
+        } else { 0 }
+        bd_rawp_fns(ks, i + 1, ftable, out)
+    } else { 0 }
+}
+fn bd_rawp(ks: Dyn, ftable: Dyn, out: Dyn) -> Dyn {
+    let n = len(keys(out))
+    bd_rawp_fns(ks, 0, ftable, out)
+    if len(keys(out)) == n { out } else { bd_rawp(ks, ftable, out) }
+}
+fn bd_ctor_args(t: Str, ts: Dyn, args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, acc: Dyn) -> Dyn {
+    if i < len(args) {
+        bd_ctor_args(t, ts, args, i + 1, tenv, ftable, push(acc, bd_store(get(args, i), bd_ctor_fty(t, ts, i, ftable), tenv, ftable)))
     } else { acc }
 }
 fn bd_arg_list(xs: Dyn, tenv: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(xs) { bd_arg_list(xs, tenv, ftable, i + 1, push(acc, bd_walk(get(xs, i), tenv, ftable))) } else { acc }
 }
-fn bd_arms(arms: Dyn, tenv: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+// match arms: the binders take the scrutinee's component types; one that is an array is opened once at
+// the head of the arm, so the body uses it like any array variable. `md` as in bd_tail.
+fn bd_arms(arms: Dyn, st: Ty, md: i64, tenv: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(arms) {
         match get(arms, i) {
-            Arm(p, g, b) => bd_arms(arms, tenv, ftable, i + 1, push(acc, Arm(p, bd_arg_list(g, tenv, ftable, 0, list()), bd_walk(b, tenv, ftable))))
+            Arm(p, g, b) => {
+                let benv = bind_pat(p, st, dict_copy(tenv), ftable)
+                let pb = dict()
+                hz_pat_names(p, pb)
+                bd_arms(arms, st, md, tenv, ftable, i + 1, push(acc, Arm(p, bd_arg_list(g, benv, ftable, 0, list()), bd_binders(keys(pb), 0, benv, bd_tail(b, md, benv, ftable)))))
+            }
         }
     } else { acc }
 }
+fn bd_binders(xs: Dyn, i: i64, benv: Dyn, b: AE) -> AE {
+    if i < len(xs) {
+        let x = get(xs, i)
+        let ds = if has(benv, x) { bd_f32_dims(get(benv, x)) } else { "" }
+        let r = bd_binders(xs, i + 1, benv, b)
+        if bd_dims_here(ds, benv) { ALet(x, bd_open(AVar(x, ae_span(b)), ds, ae_span(b)), r) } else { r }
+    } else { b }
+}
 // the faithful reconstruct-and-rewrite walk. Non-seam nodes rebuild identically (so a
 // crossing-free body — every selfhost fn — emits byte-identically); ACall/ACtor apply the
-// box/guard per arg. Match/try/withcap binders enter the arm tenv as TyAny (untracked f32
-// binders would tc as TyErr and simply not fire a seam — the conservative direction).
+// box/guard per arg.
 fn bd_walk(e: AE, tenv: Dyn, ftable: Dyn) -> AE {
     match e {
-        AAdd(a, b) => AAdd(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
-        ASub(a, b) => ASub(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
-        AMul(a, b) => AMul(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
-        ADiv(a, b) => ADiv(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
-        AMod(a, b) => AMod(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
+        AAdd(a, b) => AAdd(bd_use(a, tenv, ftable), bd_use(b, tenv, ftable)),
+        ASub(a, b) => ASub(bd_use(a, tenv, ftable), bd_use(b, tenv, ftable)),
+        AMul(a, b) => AMul(bd_use(a, tenv, ftable), bd_use(b, tenv, ftable)),
+        ADiv(a, b) => ADiv(bd_use(a, tenv, ftable), bd_use(b, tenv, ftable)),
+        AMod(a, b) => AMod(bd_use(a, tenv, ftable), bd_use(b, tenv, ftable)),
         ALt(a, b) => ALt(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
         AGt(a, b) => AGt(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
         ALe(a, b) => ALe(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
@@ -5098,41 +5237,49 @@ fn bd_walk(e: AE, tenv: Dyn, ftable: Dyn) -> AE {
         ANe(a, b) => ANe(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
         AAnd(a, b) => AAnd(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
         AOr(a, b) => AOr(bd_walk(a, tenv, ftable), bd_walk(b, tenv, ftable)),
-        ALet(x, v, b) => { let vt = tc(v, tenv, ftable)  ALet(x, bd_walk(v, tenv, ftable), bd_walk(b, insert(dict_copy(tenv), x, vt), ftable)) },
+        ALet(x, v, b) => ALet(x, bd_let(v, tenv, ftable), bd_walk(b, bd_let_env(x, v, tenv, ftable), ftable)),
         AIf(c, t, el) => AIf(bd_walk(c, tenv, ftable), bd_walk(t, tenv, ftable), bd_walk(el, tenv, ftable)),
         ACall(f, args, sp) => ACall(f, bd_call_args(f, args, 0, tenv, ftable, list()), sp),
-        ACtor(t, args, sp) => ACtor(t, bd_ctor_args(t, args, 0, tenv, ftable, list()), sp),
-        AMatch(s, arms) => AMatch(bd_walk(s, tenv, ftable), bd_arms(arms, tenv, ftable, 0, list())),
+        ACtor(t, args, sp) => ACtor(t, bd_ctor_args(t, fpl_ctor_tys(t, "", ftable), args, 0, tenv, ftable, list()), sp),
+        AMatch(s, arms) => AMatch(bd_walk(s, tenv, ftable), bd_arms(arms, fe_scrut(s, tenv, ftable), 0, tenv, ftable, 0, list())),
         AField(b, f) => AField(bd_walk(b, tenv, ftable), f),
         AWith(h, b) => AWith(h, bd_walk(b, tenv, ftable)),
-        ALam(p, pty, b) => ALam(p, pty, bd_walk(b, lam_params(p, pty, 0, dict_copy(tenv), ftable), ftable)),
+        ALam(p, pty, b) => ALam(p, pty, bd_coerce_dyn(b, lam_params(p, pty, 0, dict_copy(tenv), ftable), ftable)),   // a closure's result is a Dyn slot
         ATry(b, m, h) => ATry(bd_walk(b, tenv, ftable), m, bd_walk(h, insert(dict_copy(tenv), get(m, 1), TyAny), ftable)),
         AWithCap(c, h, b) => AWithCap(c, h, bd_walk(b, insert(dict_copy(tenv), c, TyAny), ftable)),
-        APerform(cx, o, ar) => APerform(bd_walk(cx, tenv, ftable), o, bd_arg_list(ar, tenv, ftable, 0, list())),
+        APerform(cx, o, ar) => APerform(bd_walk(cx, tenv, ftable), o, bd_call_args(o, ar, 0, tenv, ftable, list())),
         _ => e,
     }
 }
-// the unit-level gate (the empty-blast fixpoint anchor): does any fn ptype/return, or any
-// struct field / enum payload, mention an f32 array? If not (the selfhost unit), the pass is a
-// literal no-op — ftable returned untouched, byte-identical.
+// the unit-level gate (the empty-blast fixpoint anchor): does any fn, struct or enum signature mention
+// an f32 array, or any body build one? If not (the selfhost unit), the pass is a literal no-op —
+// ftable returned untouched, byte-identical.
+fn bd_txt_f32(s: Str, i: i64) -> Bool {
+    if i + 9 > len(s) { false } else if ord(char_at(s, i)) == 65 && substr(s, i, 9) == "Array:f32" { true } else { bd_txt_f32(s, i + 1) }
+}
 fn bd_strs_f32(xs: Dyn, i: i64) -> Bool {
-    if i < len(xs) { if substr(get(xs, i), 0, 9) == "Array:f32" { true } else { bd_strs_f32(xs, i + 1) } } else { false }
+    if i < len(xs) { if bd_txt_f32(get(xs, i), 0) { true } else { bd_strs_f32(xs, i + 1) } } else { false }
 }
 fn bd_sfields_f32(fs: Dyn, i: i64) -> Bool {
-    if i < len(fs) { if substr(get(get(fs, i), 1), 0, 9) == "Array:f32" { true } else { bd_sfields_f32(fs, i + 1) } } else { false }
+    if i < len(fs) { if bd_txt_f32(get(get(fs, i), 1), 0) { true } else { bd_sfields_f32(fs, i + 1) } } else { false }
 }
-fn unit_has_f32(ks: Dyn, ftable: Dyn, i: i64) -> Bool {
+fn unit_has_f32(ks: Dyn, ftable: Dyn, i: i64, bs: Dyn, gt: Dyn) -> Bool {
     if i < len(ks) {
         let k = get(ks, i)
-        if substr(k, 0, 3) == "@s:" { if bd_sfields_f32(get(ftable, k), 0) { true } else { unit_has_f32(ks, ftable, i + 1) } }
-        else if substr(k, 0, 3) == "@t:" { if bd_strs_f32(get(get(ftable, k), 1), 0) { true } else { unit_has_f32(ks, ftable, i + 1) } }
-        else if substr(k, 0, 1) == "@" { unit_has_f32(ks, ftable, i + 1) }
+        if substr(k, 0, 3) == "@s:" { if bd_sfields_f32(get(ftable, k), 0) { true } else { unit_has_f32(ks, ftable, i + 1, bs, gt) } }
+        else if substr(k, 0, 3) == "@t:" || substr(k, 0, 4) == "@vt:" { if bd_strs_f32(get(get(ftable, k), 1), 0) { true } else { unit_has_f32(ks, ftable, i + 1, bs, gt) } }
+        else if substr(k, 0, 3) == "@h:" { if bd_any(get(get(ftable, k), 1), bs, gt) { true } else { unit_has_f32(ks, ftable, i + 1, bs, gt) } }
+        else if substr(k, 0, 1) == "@" { unit_has_f32(ks, ftable, i + 1, bs, gt) }
         else {
             let rec = get(ftable, k)
-            if len(rec) >= 9 && (bd_strs_f32(get(rec, 4), 0) || substr(get(rec, 5), 0, 9) == "Array:f32") { true }
-            else { unit_has_f32(ks, ftable, i + 1) }
+            if len(rec) >= 9 && (bd_strs_f32(get(rec, 4), 0) || bd_txt_f32(get(rec, 5), 0) || bd_any(get(rec, 1), bs, gt)) { true }
+            else { unit_has_f32(ks, ftable, i + 1, bs, gt) }
         }
     } else { false }
+}
+// the calls that build an f32 array from nothing (literal, cast, birth and generator names).
+fn bdt_births() -> Dyn {
+    vis_setall(["arrf_lit", "as_vec", "as_mat", "as_t3", "vec_new", "mat_new", "t3_new", "vec_fill", "vec_tabulate", "mat_fill", "mat_tabulate", "t3_fill", "t3_tabulate"], 0, dict())
 }
 // ─── the per-fn identity gate for the boundary pass (artex-jzbq.11.3) ─────────────────────
 // A box/guard seam needs a typed-f32-array SOURCE or SINK visible to tc inside the fn: an
@@ -5149,13 +5296,13 @@ fn bdt_fns_go(ks: Dyn, ftable: Dyn, i: i64, out: Dyn) -> i64 {
         let k = get(ks, i)
         let u = if substr(k, 0, 1) == "@" { 0 } else {
             let rec = get(ftable, k)
-            if len(rec) >= 9 && (bd_strs_f32(get(rec, 4), 0) || substr(get(rec, 5), 0, 9) == "Array:f32") { let w = insert(out, k, 1)  0 } else { 0 }
+            if len(rec) >= 9 && (bd_strs_f32(get(rec, 4), 0) || bd_txt_f32(get(rec, 5), 0)) { let w = insert(out, k, 1)  0 } else { 0 }
         }
         bdt_fns_go(ks, ftable, i + 1, out)
     } else { 0 }
 }
 fn bdt_fns(ks: Dyn, ftable: Dyn) -> Dyn {
-    let out = insert(insert(insert(insert(dict(), "arrf_lit", 1), "as_vec", 1), "as_mat", 1), "as_t3", 1)
+    let out = vis_setall(["store_f32", "store64", "store8", "load64", "load8", "memcopy", "mem_realloc", "mem_free"], 0, bdt_births())   // (bd_raw_op)
     let u = bdt_fns_go(ks, ftable, 0, out)
     out
 }
@@ -5181,14 +5328,21 @@ fn bd_any_list(xs: Dyn, i: i64, fs: Dyn, tg: Dyn) -> Bool {
 // bd_arms walks guards AND bodies — scan both.
 fn bd_any_arms(arms: Dyn, i: i64, fs: Dyn, tg: Dyn) -> Bool {
     if i < len(arms) {
-        match get(arms, i) { Arm(p, g, b) => if bd_any(b, fs, tg) || bd_any_list(g, 0, fs, tg) { true } else { bd_any_arms(arms, i + 1, fs, tg) } }
+        match get(arms, i) { Arm(p, g, b) => if bd_any_pat(p, tg) || bd_any(b, fs, tg) || bd_any_list(g, 0, fs, tg) { true } else { bd_any_arms(arms, i + 1, fs, tg) } }
     } else { false }
+}
+// a pattern naming a variant or struct that carries an array binds one.
+fn bd_any_pat(p: APat, tg: Dyn) -> Bool {
+    match p { PCtor(t, subs) => has(tg, t) || bd_any_pats(subs, 0, tg), POr(subs) => bd_any_pats(subs, 0, tg), _ => false }
+}
+fn bd_any_pats(ps: Dyn, i: i64, tg: Dyn) -> Bool {
+    if i < len(ps) { if bd_any_pat(get(ps, i), tg) { true } else { bd_any_pats(ps, i + 1, tg) } } else { false }
 }
 fn bd_any(e: AE, fs: Dyn, tg: Dyn) -> Bool {
     match e {
         ACall(f, args, sp) => if has(fs, f) { true } else { bd_any_list(args, 0, fs, tg) },
-        ACtor(t, args, sp) => if has(tg, t) { true } else { bd_any_list(args, 0, fs, tg) },
-        AField(b, f) => true,
+        ACtor(t, args, sp) => if has(tg, t) || (nlit_is(t) && has(tg, nlit_tag(t))) { true } else { bd_any_list(args, 0, fs, tg) },
+        AField(b, f) => if has(tg, "@births") { bd_any(b, fs, tg) } else { true },   // (the unit gate asks only for births)
         ALam(p, pty, b) => if bd_strs_f32(pty, 0) { true } else { bd_any(b, fs, tg) },
         AAdd(a, b) => bd_any(a, fs, tg) || bd_any(b, fs, tg),
         ASub(a, b) => bd_any(a, fs, tg) || bd_any(b, fs, tg),
@@ -5216,8 +5370,15 @@ fn bd_any(e: AE, fs: Dyn, tg: Dyn) -> Bool {
 // the named boundary death (the arrf_oob discipline — print + sys_exit(1), one wording). Not
 // spellable-dependent: an ordinary name, injected once when the pass fires.
 fn inject_bufwit(ftable: Dyn) -> Dyn {
-    let src = "fn bufwit_die() -> Dyn { let w = print(\"error: a Dyn value crossed into a typed f32 buffer with the wrong witness — an int laundered as a buffer, or a shape/kind mismatch — and the boundary guard refused it (the witnessed handle, ADR-0147)\") sys_exit(1) } fn bufwit_len(v: Dyn, n: i64) -> Dyn { if isfix(v) { v } else { if tag(load64(v, 0)) == 2 { if len(v) == n { v } else { bufwit_die() } } else { v } } }"
+    let src = "fn bufwit_die() -> Dyn { let w = print(\"error: a Dyn value crossed into a typed f32 buffer with the wrong witness — an int laundered as a buffer, or a shape/kind mismatch — and the boundary guard refused it (the witnessed handle, ADR-0147)\") sys_exit(1) } fn bufwit_len(v: Dyn, n: i64) -> Dyn { if bufwit_lst(v) { if len(v) == n { v } else { bufwit_die() } } else { v } } fn arrf_box(v: Dyn, n: i64) -> Dyn { v } fn arrf_open(v: Dyn, n: i64) -> Dyn { v }"
     parse_defs(lex(src), 0, len(lex(src)), ftable)
+    // the two bodies that name the sealed ctor, which no source text can spell.
+    let v = AVar("v", 0 - 1)
+    let isb = PCtor("$buf", push(push(push(list(), PWild), PWild), PWild))
+    let mk = ACtor("$buf", push(push(push(list(), v), AVar("n", 0 - 1)), ANum(0, 0 - 1)), 0 - 1)
+    let bx = AIf(ACall("bufwit_lst", push(list(), v), 0 - 1), v, mk)
+    let w1 = insert(ftable, "arrf_box", ev_set_body(get(ftable, "arrf_box"), AMatch(v, push(push(list(), Arm(isb, list(), v)), Arm(PWild, list(), bx)))))
+    let w2 = insert(ftable, "arrf_open", ev_set_body(get(ftable, "arrf_open"), bd_guard(v, "n", 0 - 1)))
     ftable
 }
 fn bd_defs(ks: Dyn, ftable: Dyn, i: i64, fs: Dyn, tg: Dyn) -> i64 {
@@ -5245,13 +5406,14 @@ fn bd_defs(ks: Dyn, ftable: Dyn, i: i64, fs: Dyn, tg: Dyn) -> i64 {
         } else if substr(k, 0, 1) == "@" { 0 } else {
             let rec = get(ftable, k)
             if len(rec) >= 9 {
-                let trig = with Region { region_promote(if bd_strs_f32(get(rec, 4), 0) || substr(get(rec, 5), 0, 9) == "Array:f32" || bd_any(get(rec, 1), fs, tg) { 1 } else { 0 }) }
+                let trig = with Region { region_promote(if bd_strs_f32(get(rec, 4), 0) || bd_txt_f32(get(rec, 5), 0) || bd_any(get(rec, 1), fs, tg) { 1 } else { 0 }) }
                 if trig == 1 {
                     let nrec = with Region {
-                        let tenv = def_tenv(rec, ftable)
+                        let tenv = def_tenv_k(k, rec, ftable)   // (a loop helper's params and nats at their inferred types)
                         // a `-> Dyn` fn's body is itself an INTO seam (a returned f32 buffer becomes Dyn):
                         // coerce its tail; a typed-return fn just walks (its body stays the typed value).
-                        let body2 = if bd_is_dyn(ty_of_name(get(rec, 5), ftable)) { bd_coerce_dyn(get(rec, 1), tenv, ftable) } else { bd_walk(get(rec, 1), tenv, ftable) }
+                        let rt = ty_of_name(get(rec, 5), ftable)
+                        let body2 = bd_tail(get(rec, 1), if bd_is_dyn(rt) { 1 } else if len(bd_f32_dims(rt)) > 0 { 2 } else { 0 }, tenv, ftable)
                         region_promote(ev_set_body(rec, body2))
                     }
                     let w = insert(ftable, k, nrec)
@@ -5262,11 +5424,25 @@ fn bd_defs(ks: Dyn, ftable: Dyn, i: i64, fs: Dyn, tg: Dyn) -> i64 {
         bd_defs(ks, ftable, i + 1, fs, tg)
     } else { 0 }
 }
+// the emit path has the variants' payload types under "@vt:" only (parse.ax scan_enum); tc and this
+// pass read them under "@t:" (scan_enums), so give them that name before asking about types.
+fn bd_vts(ks: Dyn, ftable: Dyn, i: i64) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if substr(k, 0, 4) == "@vt:" {
+            let t = concat("@t:", substr(k, 4, len(k) - 4))
+            if !has(ftable, t) { insert(ftable, t, get(ftable, k)) } else { 0 }
+        } else { 0 }
+        bd_vts(ks, ftable, i + 1)
+    } else { 0 }
+}
 pub fn elaborate_boundary(ftable: Dyn) -> Dyn {
-    if !unit_has_f32(keys(ftable), ftable, 0) { ftable }
+    if !unit_has_f32(keys(ftable), ftable, 0, bdt_births(), insert(dict(), "@births", 1)) { ftable }
     else {
         let d = if has(ftable, "bufwit_die") { ftable } else { inject_bufwit(ftable) }
+        bd_vts(keys(ftable), ftable, 0)
         let ks = keys(ftable)
+        insert(ftable, "@rawp", bd_rawp(ks, ftable, dict()))
         bd_defs(ks, ftable, 0, bdt_fns(ks, ftable), bdt_tags(ks, ftable))
         ftable
     }
