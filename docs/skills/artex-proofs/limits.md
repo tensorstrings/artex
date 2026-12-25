@@ -39,7 +39,7 @@ proves.
 | a `Bool` variable used directly as a predicate | OUTSIDE PROFILE | compare it: `ok == true` |
 | a recursive lemma without `decreases` | `AX0034` refusal | add `decreases n` |
 | a mutually recursive pair of lemmas | `AX0034` refusal | merge them, or recurse in one |
-| a `spec fn` called from run-time code | `AX0034` refusal | declare it `pure fn` instead |
+| a `spec fn` called from run-time code | `AX0034` refusal | declare it `pure fn` instead, or prove a `pure fn` equal to it and `implement` it (ADR-0195) |
 | `pure fn` calling `print` or a non-pure function | `AX0034` refusal | keep I/O out of pure code |
 | a fact from a lemma called inside one branch of `if` | usable after the `if` only as `(c && fact) || !c` | call the lemma before the `if`, or use the fact inside the branch |
 | `unfold f(1)` when the term in scope is `f(n - 1)` | works, costs more case splits | `unfold f(n - 1)` |

@@ -607,7 +607,7 @@ told:
 - No counterexample is reported for an obligation over a function call: it is PROVED or
   UNDECIDED.
 - A `spec fn` cannot be called from run-time code (`AX0034`); write a `pure fn` when the
-  program needs the value too.
+  program needs the value too, and `implement` the `spec fn` by it (ADR-0195).
 
 ## 15. Known holes and tier differences (measured 2026-12-13)
 

@@ -165,6 +165,11 @@ A loop may state an invariant for `ax verify`: `while cond where inv { ... }` (s
 [verification](verification.md)). Loops compile to tail recursion, so they run in constant
 stack. A lambda inside a loop may capture the loop variable but not a `var`.
 
+The compiler replaces some loops by a formula it has proved equal: sums of polynomials, and updates
+that are linear modulo a number. `fib(n - 1) + fib(n - 2)` style recursion runs in linear time. The
+results and the overflow traps are the same. `ax algebra f.ax` lists what was found, and
+`AX_ALGEBRA=0` turns it off (ADR-0194).
+
 ```artex
 fn main() -> i64 {
     // while

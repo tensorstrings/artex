@@ -1,0 +1,1728 @@
+// selfhost/algebra.ax — loops and recursions as ALGEBRAIC OBJECTS (ADR-0194).
+//
+// A table -> table pass at the end of `elaborate` / `elaborate_run`, so the native code, the JIT and
+// the interpreter all run its output. Three theorems, each turned into a rewrite:
+//
+//   SUM     A loop (or a self-recursion) whose step is `c := c + k`, `s := s + p(c, s', free)` with p
+//           a polynomial and s' states already solved has a closed form: a polynomial in the
+//           iteration count, because polynomials are closed under indefinite summation (Faulhaber).
+//           O(N) iterations become O(1) arithmetic.
+//   WINDOW  A pure recursion `f(c) = E[f(c - d1), .., f(c - dk)]` with constant offsets visits only
+//           the points below c; the translations commute, so the exponential call tree collapses to a
+//           line of c points. Evaluated upwards with the last max(d) values: O(2^c) becomes O(c).
+//   POWER   A loop linear modulo m is one matrix; N steps are its N-th power: O(N) becomes O(log N).
+//
+// The closed forms also go to `ax verify` as inferred loop invariants, which it proves itself.
+//
+// SEARCH AND CHECK ARE SEPARATE (ADR-0046). `az_solve` finds a closed form and may be wrong; nothing
+// uses its answer until `az_check` has proved, by polynomial identity alone, the induction
+//     P(0) = s     and     P(t + 1) = step(P(t)).
+//
+// THE SAME DEATHS. `+ - *` trap outside [-2^62, 2^62-1] (ADR-0154), so a closed form is used only
+// behind a generated run-time guard: a box of argument sizes inside which NO intermediate value of the
+// original iterations, nor of the closed form, can leave the range (bounds by the sum of absolute
+// coefficients). Outside every box the original code runs: a loop is never changed, only entered at a
+// later step; a user recursion keeps its original body under the name `..$slow`.
+// `AX_ALGEBRA=0` turns the pass off.
+
+use ast::{ae_span, bool_sp, is_bool_sp, surface_fn}
+
+fn az2(a: Dyn, b: Dyn) -> Dyn { push(push(list(), a), b) }
+fn az3(a: Dyn, b: Dyn, c: Dyn) -> Dyn { push(az2(a, b), c) }
+fn az_num(n: i64) -> AE { ANum(n, 0 - 1) }
+fn az_var(x: Str) -> AE { AVar(x, 0 - 1) }
+
+// ─── checked integers: a computation that would leave +-2^60 marks `st` and answers 0 ─────────────
+fn az_bad(st: Dyn) -> i64 { let u = insert(st, "bad", 1)  0 }
+fn az_ok(st: Dyn) -> Bool { !has(st, "bad") }
+fn az_abs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
+fn az_lim() -> i64 { 1152921504606846976 }
+fn az_add(st: Dyn, a: i64, b: i64) -> i64 {
+    if az_abs(a) > az_lim() || az_abs(b) > az_lim() { az_bad(st) }
+    else { let r = a + b  if az_abs(r) > az_lim() { az_bad(st) } else { r } }
+}
+fn az_mul(st: Dyn, a: i64, b: i64) -> i64 {
+    if a == 0 || b == 0 { 0 } else if az_abs(a) > az_lim() / az_abs(b) { az_bad(st) } else { a * b }
+}
+fn az_gcd(a: i64, b: i64) -> i64 { if b == 0 { az_abs(a) } else { az_gcd(b, a % b) } }
+
+// ─── polynomials with rational coefficients: [den > 0, terms], terms : key -> [coeff, mono] ───────
+// mono : var -> exponent (>= 1); its key is the canonical text, `keys` being in key order.
+fn mo_key(m: Dyn) -> Str {
+    var s := ""
+    for v in keys(m) { s := "${s}${v}^${int_to_str(get(m, v))};" }
+    s
+}
+fn mo_mul(a: Dyn, b: Dyn) -> Dyn {
+    let r = dict_copy(a)
+    for v in keys(b) {
+        let e = if has(r, v) { get(r, v) + get(b, v) } else { get(b, v) }
+        insert(r, v, e)
+    }
+    r
+}
+fn po_put(st: Dyn, t: Dyn, m: Dyn, c: i64) -> i64 {
+    let k = mo_key(m)
+    let n = az_add(st, c, if has(t, k) { get(get(t, k), 0) } else { 0 })
+    let u = insert(t, k, az2(n, m))
+    0
+}
+// canonical: no zero term, den and the coefficients without a common factor.
+fn po_norm(den: i64, t: Dyn) -> Dyn {
+    var g := den
+    for k in keys(t) { g := az_gcd(g, get(get(t, k), 0)) }
+    let r = dict()
+    for k in keys(t) {
+        let e = get(t, k)
+        let c: i64 = get(e, 0)
+        if c != 0 { insert(r, k, az2(c / g, get(e, 1))) }
+    }
+    az2(if len(keys(r)) == 0 { 1 } else { den / g }, r)
+}
+fn po_den(p: Dyn) -> i64 { get(p, 0) }
+fn po_t(p: Dyn) -> Dyn { get(p, 1) }
+fn po_int(n: i64) -> Dyn { po_norm(1, insert(dict(), "", az2(n, dict()))) }
+fn po_var(x: Str) -> Dyn { let m = insert(dict(), x, 1)  az2(1, insert(dict(), mo_key(m), az2(1, m))) }
+// a + s*b
+fn po_axpy(st: Dyn, a: Dyn, b: Dyn, s: i64) -> Dyn {
+    let den = az_mul(st, po_den(a), po_den(b))
+    let r = dict()
+    for k in keys(po_t(a)) { let e = get(po_t(a), k)  po_put(st, r, get(e, 1), az_mul(st, get(e, 0), po_den(b))) }
+    for k in keys(po_t(b)) { let e = get(po_t(b), k)  po_put(st, r, get(e, 1), az_mul(st, s, az_mul(st, get(e, 0), po_den(a)))) }
+    if az_ok(st) { po_norm(den, r) } else { po_int(0) }
+}
+fn po_mul(st: Dyn, a: Dyn, b: Dyn) -> Dyn {
+    let den = az_mul(st, po_den(a), po_den(b))
+    let r = dict()
+    for k in keys(po_t(a)) {
+        let x = get(po_t(a), k)
+        for j in keys(po_t(b)) {
+            let y = get(po_t(b), j)
+            po_put(st, r, mo_mul(get(x, 1), get(y, 1)), az_mul(st, get(x, 0), get(y, 0)))
+        }
+    }
+    if az_ok(st) { po_norm(den, r) } else { po_int(0) }
+}
+fn po_divk(st: Dyn, a: Dyn, k: i64) -> Dyn { let d = az_mul(st, po_den(a), k)  if az_ok(st) { po_norm(d, po_t(a)) } else { po_int(0) } }
+fn po_pow(st: Dyn, a: Dyn, n: i64) -> Dyn { if n <= 0 { po_int(1) } else { po_mul(st, a, po_pow(st, a, n - 1)) } }
+fn po_text(p: Dyn) -> Str {
+    var s := int_to_str(po_den(p))
+    for k in keys(po_t(p)) { s := "${s}|${int_to_str(get(get(po_t(p), k), 0))}*${k}" }
+    s
+}
+fn po_same(a: Dyn, b: Dyn) -> Bool { po_text(a) == po_text(b) }
+fn po_has(p: Dyn, x: Str) -> Bool {
+    var r := false
+    for k in keys(po_t(p)) { if has(get(get(po_t(p), k), 1), x) { r := true } }
+    r
+}
+// a constant polynomial's integer value: [1, n], else [0, 0].
+fn po_const(p: Dyn) -> Dyn {
+    let ks = keys(po_t(p))
+    if len(ks) == 0 { az2(1, 0) }
+    else if len(ks) == 1 && get(ks, 0) == "" && po_den(p) == 1 { az2(1, get(get(po_t(p), ""), 0)) }
+    else { az2(0, 0) }
+}
+fn po_deg(p: Dyn, x: Str) -> i64 {
+    var d := 0
+    for k in keys(po_t(p)) { let m = get(get(po_t(p), k), 1)  if has(m, x) { if get(m, x) > d { d := get(m, x) } } }
+    d
+}
+fn po_totdeg(p: Dyn) -> i64 {
+    var d := 0
+    for k in keys(po_t(p)) {
+        let m = get(get(po_t(p), k), 1)
+        var e := 0
+        for v in keys(m) { e := e + get(m, v) }
+        if e > d { d := e }
+    }
+    d
+}
+// simultaneous substitution: every variable that `env` binds is replaced by its polynomial.
+fn po_subst(st: Dyn, p: Dyn, env: Dyn) -> Dyn {
+    var acc := po_int(0)
+    for k in keys(po_t(p)) {
+        let e = get(po_t(p), k)
+        let m = get(e, 1)
+        var q := po_int(get(e, 0))
+        for v in keys(m) {
+            let base = if has(env, v) { get(env, v) } else { po_var(v) }
+            q := po_mul(st, q, po_pow(st, base, get(m, v)))
+        }
+        acc := po_axpy(st, acc, q, 1)
+    }
+    po_divk(st, acc, po_den(p))
+}
+// the coefficient of x^d, a polynomial in the other variables.
+fn po_coeff(p: Dyn, x: Str, d: i64) -> Dyn {
+    let r = dict()
+    for k in keys(po_t(p)) {
+        let e = get(po_t(p), k)
+        let m = get(e, 1)
+        let de = if has(m, x) { get(m, x) } else { 0 }
+        if de == d {
+            let m2 = dict()
+            for v in keys(m) { if v != x { insert(m2, v, get(m, v)) } }
+            insert(r, mo_key(m2), az2(get(e, 0), m2))
+        }
+    }
+    po_norm(po_den(p), r)
+}
+
+// ─── indefinite summation ─────────────────────────────────────────────────────────────────────────
+fn az_binom(n: i64, k: i64) -> i64 { if k <= 0 { 1 } else { az_binom(n, k - 1) * (n - k + 1) / k } }
+// F_d(x) = SUM_{u=0}^{x-1} u^d, by (d+1) F_d(x) = x^(d+1) - SUM_{j<d} C(d+1, j) F_j(x). Answers [F_0 .. F_d].
+fn az_faul(st: Dyn, d: i64, x: Str) -> Dyn {
+    let fs = list()
+    for e in 0..=d {
+        var acc := po_pow(st, po_var(x), e + 1)
+        for j in 0..e { acc := po_axpy(st, acc, get(fs, j), 0 - az_binom(e + 1, j)) }
+        let q = po_divk(st, acc, e + 1)
+        push(fs, q)
+    }
+    fs
+}
+// SUM_{u=0}^{t-1} p(u), as a polynomial in the variable t.
+fn az_sum(st: Dyn, p: Dyn, u: Str, t: Str) -> Dyn {
+    let d = po_deg(p, u)
+    let fs = az_faul(st, d, t)
+    var acc := po_int(0)
+    for e in 0..=d { acc := po_axpy(st, acc, po_mul(st, po_coeff(p, u, e), get(fs, e)), 1) }
+    acc
+}
+
+// ─── the solver (UNTRUSTED) ───────────────────────────────────────────────────────────────────────
+// `step` : state name -> its next value, a polynomial over the states and the free names. Answers
+// state name -> P(t) in the iteration count "#t"; a state with no polynomial solution is missing.
+fn az_solve(st: Dyn, names: Dyn, step: Dyn) -> Dyn {
+    let sol = dict()
+    for round in 0..len(names) {
+        for x in names {
+            if !has(sol, x) {
+                let q = po_axpy(st, get(step, x), po_var(x), 0 - 1)
+                var ready := true
+                for y in names { if po_has(q, y) && !has(sol, y) { ready := false } }
+                if ready && az_ok(st) {
+                    let s = az_sum(st, po_subst(st, q, sol), "#t", "#t")
+                    insert(sol, x, po_axpy(st, po_var(x), s, 1))
+                }
+            }
+        }
+    }
+    sol
+}
+
+// ─── the checker (TRUSTED): induction by polynomial identity, nothing else ────────────────────────
+// "" when every state's P satisfies P(0) = s and P(t+1) = step_s(P(t)); else the reason.
+pub fn az_check(names: Dyn, step: Dyn, sol: Dyn) -> Str {
+    let st = dict()
+    let zero = insert(dict(), "#t", po_int(0))
+    let next = insert(dict(), "#t", po_axpy(st, po_var("#t"), po_int(1), 1))
+    var why := ""
+    for x in names {
+        if !has(sol, x) { why := "no closed form for `${x}`" }
+        else {
+            let p = get(sol, x)
+            if !po_same(po_subst(st, p, zero), po_var(x)) { why := "base case of `${x}`" }
+            if !po_same(po_subst(st, p, next), po_subst(st, get(step, x), sol)) { why := "induction step of `${x}`" }
+        }
+    }
+    if az_ok(st) { why } else { "a coefficient is out of range" }
+}
+
+// ─── reading code as polynomials ──────────────────────────────────────────────────────────────────
+// `env` : name -> polynomial. Every operator's value is recorded in `seen` (the overflow bound must
+// cover each one). Anything that is not integer `+ - *` over known names marks `st`.
+fn az_ty(f: Str) -> Bool { f == "@ty:i64" }
+fn az_note(seen: Dyn, p: Dyn) -> Dyn { let u = push(seen, p)  p }
+fn az_poly(st: Dyn, e: AE, env: Dyn, seen: Dyn) -> Dyn {
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) || az_abs(n) > az_lim() { let u = az_bad(st)  po_int(0) } else { po_int(n) },
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { let u = az_bad(st)  po_int(0) },
+        AAdd(a, b) => { let x = az_poly(st, a, env, seen)  az_note(seen, po_axpy(st, x, az_poly(st, b, env, seen), 1)) },
+        ASub(a, b) => { let x = az_poly(st, a, env, seen)  az_note(seen, po_axpy(st, x, az_poly(st, b, env, seen), 0 - 1)) },
+        AMul(a, b) => {
+            let x = az_poly(st, a, env, seen)
+            let y = az_poly(st, b, env, seen)
+            if po_totdeg(x) + po_totdeg(y) > 6 { let u = az_bad(st)  po_int(0) } else { az_note(seen, po_mul(st, x, y)) }
+        },
+        ALet(x, v, b) => { let p = az_poly(st, v, env, seen)  az_poly(st, b, insert(dict_copy(env), x, p), seen) },
+        ACall(f, args, sp) => if az_ty(f) { az_poly(st, get(args, 0), env, seen) } else { let u = az_bad(st)  po_int(0) },
+        _ => { let u = az_bad(st)  po_int(0) },
+    }
+}
+
+// ─── writing polynomials as code ──────────────────────────────────────────────────────────────────
+fn az_mono_ae(c: i64, m: Dyn) -> AE {
+    var e := az_num(c)
+    var first := if c == 1 { 1 } else { 0 }
+    for v in keys(m) {
+        for i in 0..get(m, v) {
+            if first == 1 { e := az_var(v)  first := 0 } else { e := AMul(e, az_var(v)) }
+        }
+    }
+    e
+}
+// the numerator, then one exact division: the value is an integer because it equals the loop's.
+fn az_ae(p: Dyn) -> AE {
+    let ks = keys(po_t(p))
+    if len(ks) == 0 { az_num(0) }
+    else {
+        let e0 = get(po_t(p), get(ks, 0))
+        var e := az_mono_ae(get(e0, 0), get(e0, 1))
+        for i in 1..len(ks) { let ei = get(po_t(p), get(ks, i))  e := AAdd(e, az_mono_ae(get(ei, 0), get(ei, 1))) }
+        if po_den(p) == 1 { e } else { ADiv(e, az_num(po_den(p))) }
+    }
+}
+
+// ─── overflow boxes ───────────────────────────────────────────────────────────────────────────────
+// |numerator of p| when |#t| <= t, every name in `adds` is within its own size and every other name within
+// +-m (so it also bounds each partial sum and product of az_ae, all factors being >= 1), or `st`
+// marked when that passes 2^60.
+fn az_bound(st: Dyn, p: Dyn, t: i64, m: i64, adds: Dyn) -> i64 {
+    var acc := 0
+    for k in keys(po_t(p)) {
+        let e = get(po_t(p), k)
+        let mo = get(e, 1)
+        var q := az_abs(get(e, 0))
+        for v in keys(mo) { for i in 0..get(mo, v) { q := az_mul(st, q, if v == "#t" { t } else if has(adds, v) { get(adds, v) } else { m }) } }
+        acc := az_add(st, acc, q)
+    }
+    acc
+}
+fn az_addmax() -> i64 { 1125899906842624 }
+// the names that only ever stand alone in a term (an accumulator's entry value): they get their own,
+// fixed size, so a large running total does not shrink the box of everything else.
+fn az_adds(ps: Dyn, vars: Dyn) -> Dyn {
+    let out = dict()
+    for v in vars {
+        var alone := true
+        for p in ps { for k in keys(po_t(p)) { let m = get(get(po_t(p), k), 1)  if has(m, v) { if len(keys(m)) > 1 || get(m, v) > 1 { alone := false } } } }
+        if alone { insert(out, v, az_addmax()) }
+    }
+    out
+}
+// `slack` 8 for a linear recursion: it adds from the bottom up, so its partial value at depth t is
+// P(N) - P(t) + base (at most 3 bounds), inside an operator that adds at most 2 more. A loop's
+// states are the closed forms themselves: 1.
+fn az_fits(ps: Dyn, t: i64, m: i64, adds: Dyn, slack: i64) -> Bool {
+    let st = dict()
+    for p in ps { if az_ok(st) { az_mul(st, slack, az_bound(st, p, t, m, adds)) } }
+    az_ok(st)
+}
+fn az_tmax(ps: Dyn, m: i64, adds: Dyn, slack: i64, lo: i64, hi: i64) -> i64 {
+    if hi - lo <= 1 { lo } else { let mid = lo + (hi - lo) / 2  if az_fits(ps, mid, m, adds, slack) { az_tmax(ps, m, adds, slack, mid, hi) } else { az_tmax(ps, m, adds, slack, lo, mid) } }
+}
+// the boxes [T, M]: the largest iteration count for each of a few argument sizes, best first.
+fn az_boxes(ps: Dyn, vars: Dyn, adds: Dyn, slack: i64) -> Dyn {
+    let out = list()
+    let sizes = if len(vars) == len(keys(adds)) { [1] } else { [1024, 1048576, 2147483648, 1099511627776] }
+    for m in sizes {
+        let t = az_tmax(ps, m, adds, slack, 0, az_lim())
+        if t >= 8 { push(out, az2(t, m)) }
+    }
+    out
+}
+fn az_and(a: AE, b: AE) -> AE { AAnd(a, b) }
+fn az_within(e: AE, m: i64) -> AE { az_and(ALe(e, az_num(m)), AGe(e, az_num(0 - m))) }
+// the arguments are inside box b.
+fn az_inbox(b: Dyn, vars: Dyn, adds: Dyn) -> AE {
+    var c := ANum(1, bool_sp(0 - 1))
+    for i in 0..len(vars) {
+        let v = get(vars, i)
+        let w = az_within(az_var(v), if has(adds, v) { get(adds, v) } else { get(b, 1) })
+        c := if i == 0 { w } else { az_and(c, w) }
+    }
+    c
+}
+// how many of the `$az$n` steps may be taken at once: all, the box's T of them, or none. A recursion
+// (`whole`) must take all of them.
+fn az_steps(bs: Dyn, vars: Dyn, adds: Dyn, whole: Bool) -> AE {
+    var out := az_num(0)
+    for i in 0..len(bs) {
+        let b = get(bs, len(bs) - 1 - i)
+        let t = az_num(get(b, 0))
+        let all = AIf(ALe(az_var("$az$n"), t), az_var("$az$n"), if whole { out } else { t })
+        out := AIf(az_inbox(b, vars, adds), all, out)
+    }
+    out
+}
+
+// ─── the shape of a loop / recursion ──────────────────────────────────────────────────────────────
+// `continue while l op r` -> [op, l, r]; op "" when the condition is not one comparison.
+fn az_cmp(c: AE) -> Dyn {
+    match c {
+        ALt(a, b) => az3("<", a, b), ALe(a, b) => az3("<=", a, b), AGt(a, b) => az3(">", a, b), AGe(a, b) => az3(">=", a, b),
+        AEq(a, b) => az3("==", a, b), ANe(a, b) => az3("!=", a, b),
+        _ => az3("", c, c),
+    }
+}
+fn az_neg(op: Str) -> Str { if op == "<" { ">=" } else if op == "<=" { ">" } else if op == ">" { "<=" } else if op == ">=" { "<" } else if op == "==" { "!=" } else if op == "!=" { "==" } else { "" } }
+fn az_flip(op: Str) -> Str { if op == "<" { ">" } else if op == "<=" { ">=" } else if op == ">" { "<" } else if op == ">=" { "<=" } else { op } }
+fn az_name(e: AE) -> Str { match e { AVar(x, sp) => x, _ => "" } }
+fn az_idx(xs: Dyn, x: Str) -> i64 { var r := 0 - 1  for i in 0..len(xs) { if get(xs, i) == x { r := i } }  r }
+
+// how often `f` is called anywhere in `e` (a lambda, handler or match counts as "too often").
+fn az_calls_l(xs: Dyn, f: Str) -> i64 { var n := 0  for x in xs { n := n + az_calls(x, f) }  n }
+fn az_calls(e: AE, f: Str) -> i64 {
+    match e {
+        ANum(n, sp) => 0, AVar(x, sp) => if x == f { 1000 } else { 0 }, AStr(s, sp) => 0,
+        AAdd(a, b) => az_calls(a, f) + az_calls(b, f), ASub(a, b) => az_calls(a, f) + az_calls(b, f),
+        AMul(a, b) => az_calls(a, f) + az_calls(b, f), ADiv(a, b) => az_calls(a, f) + az_calls(b, f),
+        AMod(a, b) => az_calls(a, f) + az_calls(b, f),
+        ALt(a, b) => az_calls(a, f) + az_calls(b, f), AGt(a, b) => az_calls(a, f) + az_calls(b, f),
+        ALe(a, b) => az_calls(a, f) + az_calls(b, f), AGe(a, b) => az_calls(a, f) + az_calls(b, f),
+        AEq(a, b) => az_calls(a, f) + az_calls(b, f), ANe(a, b) => az_calls(a, f) + az_calls(b, f),
+        AAnd(a, b) => az_calls(a, f) + az_calls(b, f), AOr(a, b) => az_calls(a, f) + az_calls(b, f),
+        ALet(x, v, b) => az_calls(v, f) + az_calls(b, f),
+        AIf(c, t, el) => az_calls(c, f) + az_calls(t, f) + az_calls(el, f),
+        ACall(g, args, sp) => (if g == f { 1 } else { 0 }) + az_calls_l(args, f),
+        ACtor(t, args, sp) => az_calls_l(args, f),
+        AField(b, fl) => az_calls(b, f),
+        _ => 1000,
+    }
+}
+// walk the continuing arm of a TAIL loop: lets, then the self-call. Answers its argument polynomials.
+fn az_tail(st: Dyn, e: AE, f: Str, env: Dyn, seen: Dyn) -> Dyn {
+    match e {
+        ALet(x, v, b) => { let p = az_poly(st, v, env, seen)  if az_ok(st) { az_tail(st, b, f, insert(dict_copy(env), x, p), seen) } else { list() } },
+        ACall(g, args, sp) => if g == f {
+            let out = list()
+            for a in args { let p = az_poly(st, a, env, seen)  push(out, p) }
+            out
+        } else { let u = az_bad(st)  list() },
+        _ => { let u = az_bad(st)  list() },
+    }
+}
+// the one self-call's arguments in a LINEAR recursion's arm, and the arm with that call as `$az$r`.
+fn az_pull_l(xs: Dyn, f: Str, got: Dyn) -> Dyn { let out = list()  for x in xs { let y = az_pull(x, f, got)  push(out, y) }  out }
+fn az_pull(e: AE, f: Str, got: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => { let x = az_pull(a, f, got)  AAdd(x, az_pull(b, f, got)) },
+        ASub(a, b) => { let x = az_pull(a, f, got)  ASub(x, az_pull(b, f, got)) },
+        AMul(a, b) => { let x = az_pull(a, f, got)  AMul(x, az_pull(b, f, got)) },
+        ALet(x, v, b) => { let y = az_pull(v, f, got)  ALet(x, y, az_pull(b, f, got)) },
+        ACall(g, args, sp) => if g == f { let u = push(got, args)  az_var("$az$r") } else { ACall(g, az_pull_l(args, f, got), sp) },
+        _ => e,
+    }
+}
+
+// ─── SUM ──────────────────────────────────────────────────────────────────────────────────────────
+// the iteration count N >= 1 of `continue while c op B`, c stepping by k ([] when the shape has none).
+// `==`-stops count exactly; the caller's guard sends N < 1 (the bound is never met) to the original.
+fn az_count(op: Str, c: AE, b: AE, k: i64) -> Dyn {
+    if op == "<" && k > 0 { push(list(), if k == 1 { ASub(b, c) } else { ADiv(AAdd(ASub(b, c), az_num(k - 1)), az_num(k)) }) }
+    else if op == "<=" && k > 0 { push(list(), AAdd(if k == 1 { ASub(b, c) } else { ADiv(ASub(b, c), az_num(k)) }, az_num(1))) }
+    else if op == ">" && k < 0 { push(list(), if k == 0 - 1 { ASub(c, b) } else { ADiv(AAdd(ASub(c, b), az_num(0 - k - 1)), az_num(0 - k)) }) }
+    else if op == ">=" && k < 0 { push(list(), AAdd(if k == 0 - 1 { ASub(c, b) } else { ADiv(ASub(c, b), az_num(0 - k)) }, az_num(1))) }
+    else if op == "!=" && k == 1 { push(list(), ASub(b, c)) }
+    else if op == "!=" && k == 0 - 1 { push(list(), ASub(c, b)) }
+    else { list() }
+}
+// the record of a found theorem: [kind, fn, text, boxes, order, terms].
+fn az_log(ft: Dyn, kind: Str, f: Str, body: Dyn) -> i64 {
+    let u = if has(ft, "@algebra:") { ft } else { insert(ft, "@algebra:", list()) }
+    let w = push(get(ft, "@algebra:"), az3(kind, f, body))
+    0
+}
+fn az_body(rec: Dyn, b: AE) -> Dyn { let r = list()  for i in 0..len(rec) { let v = if i == 1 { b } else { get(rec, i) }  push(r, v) }  r }
+
+// rename the self-calls of the slow copy, so only the entry pays for the guard.
+fn az_ren_l(xs: Dyn, f: Str, g: Str) -> Dyn { let out = list()  for x in xs { let y = az_ren(x, f, g)  push(out, y) }  out }
+fn az_ren(e: AE, f: Str, g: Str) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(az_ren(a, f, g), az_ren(b, f, g)), ASub(a, b) => ASub(az_ren(a, f, g), az_ren(b, f, g)),
+        AMul(a, b) => AMul(az_ren(a, f, g), az_ren(b, f, g)),
+        ALet(x, v, b) => ALet(x, az_ren(v, f, g), az_ren(b, f, g)),
+        AIf(c, t, el) => AIf(c, az_ren(t, f, g), az_ren(el, f, g)),
+        ACall(h, args, sp) => ACall(if h == f { g } else { h }, az_ren_l(args, f, g), sp),
+        _ => e,
+    }
+}
+
+// try the SUM theorem on `f`, whose body is `if cond { go } else { stop }` in the order `op` was
+// normalized to. `tail` says whether `go` ends in the self-call. 1 when rewritten.
+fn az_sum_try(ft: Dyn, f: Str, rec: Dyn, op: Str, l: AE, r: AE, go: AE, stop: AE) -> i64 {
+    let ps = get(rec, 0)
+    let st = dict()
+    let seen = list()
+    let env = dict()
+    for p in ps { insert(env, p, po_var(p)) }
+    let tail = az_calls(stop, f) == 0 && az_calls(go, f) == 1
+    if !tail { 0 } else {
+        // the step polynomials: a linear recursion is a tail loop with one more state, `$az$r`.
+        let names = list()
+        let step = dict()
+        let t1 = dict()
+        let s1 = list()
+        let ta = az_tail(t1, go, f, env, s1)
+        let lin = !az_ok(t1)
+        let args = if !lin { for q in s1 { push(seen, q) }  ta } else {
+            let got = list()
+            let arm = az_pull(go, f, got)
+            if len(got) != 1 { let u = az_bad(st)  list() } else {
+                let out = list()
+                for a in get(got, 0) { let q = az_poly(st, a, env, seen)  push(out, q) }
+                let v = az_poly(st, arm, insert(dict_copy(env), "$az$r", po_var("$az$r")), seen)
+                let u = insert(step, "$az$r", v)
+                push(names, "$az$r")
+                out
+            }
+        }
+        if !az_ok(st) || len(args) != len(ps) { 0 } else {
+            for i in 0..len(ps) {
+                if !po_same(get(args, i), po_var(get(ps, i))) { push(names, get(ps, i))  insert(step, get(ps, i), get(args, i)) }
+            }
+            az_sum_go(ft, f, rec, op, l, r, stop, lin, names, step, seen, env)
+        }
+    }
+}
+fn az_sum_go(ft: Dyn, f: Str, rec: Dyn, op0: Str, l: AE, r: AE, stop: AE, lin: Bool, names: Dyn, step: Dyn, seen: Dyn, env: Dyn) -> i64 {
+    let ps = get(rec, 0)
+    let st = dict()
+    // the cursor: the side of the comparison that is a state with a constant step.
+    let swap = az_idx(names, az_name(l)) < 0
+    let op = if swap { az_flip(op0) } else { op0 }
+    let c = az_name(if swap { r } else { l })
+    let bnd = if swap { l } else { r }
+    if len(c) == 0 || az_idx(names, c) < 0 { 0 } else {
+        let k = po_const(po_axpy(st, get(step, c), po_var(c), 0 - 1))
+        let bseen = list()
+        let bp = az_poly(st, bnd, env, bseen)
+        var fixed := true
+        for x in names { if po_has(bp, x) { fixed := false } }
+        // a linear recursion must be `self + p`, p free of the recursive value.
+        if lin { for q in seen { let d = po_const(po_coeff(q, "$az$r", 1))  if po_deg(q, "$az$r") > 1 || get(d, 0) == 0 || az_abs(get(d, 1)) > 1 { fixed := false } } }
+        if az_abs(get(k, 1)) > 1048576 || !az_bnd_lin(bnd) { fixed := false }
+        if lin { if !po_same(po_coeff(get(step, "$az$r"), "$az$r", 1), po_int(1)) || po_deg(get(step, "$az$r"), "$az$r") != 1 { fixed := false } }
+        let cnt = az_count(op, az_var(c), bnd, get(k, 1))
+        if !az_ok(st) || get(k, 0) == 0 || !fixed || len(cnt) == 0 || po_totdeg(bp) > 1 { 0 } else {
+            let sol = az_solve(st, names, step)
+            let why = if az_ok(st) { az_check(names, step, sol) } else { "the solver left the coefficient range" }
+            // a linear recursion's base value is part of its result, so it must be bounded too.
+            let sseen = list()
+            if lin { let q = az_poly(st, stop, env, sseen)  push(sseen, q)  0 }
+            if why != "" || !az_ok(st) { 0 }
+            else if has(ft, "@az:sol") { insert(get(ft, "@az:sol"), f, push(push(push(push(push(push(list(), names), sol), c), get(k, 1)), op), bnd))  1 }
+            else { az_sum_emit(ft, f, rec, c, bnd, bseen, get(k, 1), get(cnt, 0), stop, lin, names, step, seen, sseen, sol, op) }
+        }
+    }
+}
+fn az_sum_emit(ft: Dyn, f: Str, rec: Dyn, c: Str, bnd: AE, bseen: Dyn, k: i64, cnt: AE, stop: AE, lin: Bool, names: Dyn, step: Dyn, seen: Dyn, sseen: Dyn, sol: Dyn, op: Str) -> i64 {
+    let ps = get(rec, 0)
+    let st = dict()
+    // everything that must stay in range: each operator of the body at iteration t, the closed forms,
+    // the base value of a recursion.
+    let ps2 = list()
+    for q in seen { let z = po_subst(st, q, sol)  push(ps2, z) }
+    for x in names { push(ps2, get(sol, x)) }
+    for q in sseen { let z = po_subst(st, q, sol)  push(ps2, z) }
+    // the names those bounds speak about.
+    let used = dict()
+    for q in ps2 { for key in keys(po_t(q)) { for v in keys(get(get(po_t(q), key), 1)) { if v != "#t" && v != "$az$r" { insert(used, v, 1) } } } }
+    let vars = keys(used)
+    let adds = az_adds(ps2, vars)
+    let boxes = az_boxes(ps2, vars, adds, if lin { 8 } else { 1 })
+    if !az_ok(st) || len(boxes) == 0 { 0 } else {
+        let ts = insert(insert(dict(), "#t", po_var("$az$k")), "$az$r", po_int(0))
+        let fin = dict()
+        for x in names { let e = az_ae(po_subst(st, get(sol, x), ts))  insert(fin, x, e) }
+        // inside +-2^60 the bound (at most two atoms), the cursor and their difference are exact.
+        let near = az_and(az_within(az_var(c), az_lim()), az_bnd_ok(bnd))
+        let steps = az_steps(boxes, vars, adds, ord(f) != 36)
+        let g = az_log(ft, "sum", f, push(push(push(push(push(list(), lin), sol), boxes), names), az3(c, op, bnd)))
+        if ord(f) == 36 {
+            // a loop: its entry calls jump (az_jump); the loop itself is untouched.
+            let u = if has(ft, "@accel:") { ft } else { insert(ft, "@accel:", dict()) }
+            let w = insert(get(ft, "@accel:"), f, push(push(push(push(push(push(list(), ps), near), cnt), steps), fin), list()))
+            1
+        } else {
+            let slow = "${f}$slow"
+            // bind every final value under a fresh name first: the closed forms read the entry values.
+            var body := if lin { AAdd(stop, az_var("$az$v$$az$r")) } else { stop }
+            for x in names { if x != "$az$r" { body := ALet(x, az_var("$az$v$${x}"), body) } }
+            for x in names { body := ALet("$az$v$${x}", get(fin, x), body) }
+            let slowc = ACall(slow, az_vars(ps), 0 - 1)
+            let fast = AIf(near, ALet("$az$n", cnt, ALet("$az$k", AIf(AGe(az_var("$az$n"), az_num(1)), steps, az_num(0)), AIf(AGe(az_var("$az$k"), az_num(1)), body, slowc))), slowc)
+            let u = insert(ft, slow, az_body(rec, az_ren(get(rec, 1), f, slow)))
+            let w = insert(ft, f, az_body(rec, fast))
+            1
+        }
+    }
+}
+// ─── ACCELERATION: a loop's entry call `h(a..)` becomes `h(state after k steps)` ──────────────────
+// The arguments are bound once, in order; k is 0 (nothing changes) outside every box, so the loop
+// always finishes the remaining steps, and exits, through its own unchanged code.
+fn az_sub_l(xs: Dyn, m: Dyn) -> Dyn { let out = list()  for x in xs { let y = az_sub(x, m)  push(out, y) }  out }
+fn az_sub(e: AE, m: Dyn) -> AE {
+    match e {
+        AVar(x, sp) => if has(m, x) { az_var(get(m, x)) } else { e },
+        AAdd(a, b) => AAdd(az_sub(a, m), az_sub(b, m)), ASub(a, b) => ASub(az_sub(a, m), az_sub(b, m)),
+        AMul(a, b) => AMul(az_sub(a, m), az_sub(b, m)), ADiv(a, b) => ADiv(az_sub(a, m), az_sub(b, m)),
+        ALe(a, b) => ALe(az_sub(a, m), az_sub(b, m)), AGe(a, b) => AGe(az_sub(a, m), az_sub(b, m)),
+        AAnd(a, b) => AAnd(az_sub(a, m), az_sub(b, m)),
+        AMod(a, b) => AMod(az_sub(a, m), az_sub(b, m)), ALt(a, b) => ALt(az_sub(a, m), az_sub(b, m)),
+        AIf(c, t, el) => AIf(az_sub(c, m), az_sub(t, m), az_sub(el, m)),
+        ACall(g, args, sp) => ACall(g, az_sub_l(args, m), sp),
+        _ => e,
+    }
+}
+// `wrap` receives the new call: the let that joins the loop's result, or the bare call.
+fn az_jump(h: Str, args: Dyn, sp: i64, a: Dyn, bind: Str, rest: AE) -> AE {
+    let ps = get(a, 0)
+    let fin = get(a, 4)
+    let m = dict()
+    let pre = "$az$${h}$"
+    for p in ps { insert(m, p, "${pre}${p}") }
+    insert(m, "$az$n", "${pre}.n")
+    insert(m, "$az$k", "${pre}.k")
+    insert(m, "$az$p", "$lv$${h}.p")   // `$lv$`: a loop's result list (llvm.ax lvr_join_m)
+    let n = az_var(get(m, "$az$n"))
+    let k = az_var(get(m, "$az$k"))
+    let nargs = list()
+    for p in ps { let e = az_var(if has(fin, p) { "${pre}.${p}" } else { get(m, p) })  push(nargs, e) }
+    let call = ACall(h, nargs, sp)
+    var out := if bind == "" { call } else { ALet(bind, call, rest) }
+    for p in keys(fin) { out := ALet("${pre}.${p}", AIf(AGe(k, az_num(1)), az_sub(get(fin, p), m), az_var(get(m, p))), out) }
+    // a matrix power (POWER): its result list is bound between the step count and the final values.
+    if len(get(a, 5)) == 2 { out := ALet(get(m, "$az$p"), az_sub(ACall(get(get(a, 5), 0), get(get(a, 5), 1), 0 - 1), m), out) }
+    out := ALet(get(m, "$az$k"), AIf(AGe(n, az_num(1)), az_sub(get(a, 3), m), az_num(0)), out)
+    out := ALet(get(m, "$az$n"), AIf(az_sub(get(a, 1), m), az_sub(get(a, 2), m), az_num(0)), out)
+    for i in 0..len(ps) { let q = len(ps) - 1 - i  out := ALet(get(m, get(ps, q)), get(args, q), out) }
+    out
+}
+fn az_acc_l(xs: Dyn, ac: Dyn, me: Str) -> Dyn { let out = list()  for x in xs { let y = az_acc(x, ac, me)  push(out, y) }  out }
+fn az_acc_arms(arms: Dyn, ac: Dyn, me: Str) -> Dyn { let out = list()  for a in arms { let y = match a { Arm(p, g, b) => Arm(p, g, az_acc(b, ac, me)) }  push(out, y) }  out }
+// rewrite the entry calls on the statement spine and in every arm (`me`: a loop does not jump inside
+// itself). A call in another position keeps the plain loop.
+fn az_acc(e: AE, ac: Dyn, me: Str) -> AE {
+    match e {
+        ALet(x, v, b) => {
+            let b2 = az_acc(b, ac, me)
+            match v {
+                ACall(h, args, sp) => if h != me && has(ac, h) { az_jump(h, args, sp, get(ac, h), x, b2) } else { ALet(x, v, b2) },
+                _ => ALet(x, az_acc(v, ac, me), b2),
+            }
+        },
+        AIf(c, t, el) => AIf(c, az_acc(t, ac, me), az_acc(el, ac, me)),
+        AMatch(s, arms) => AMatch(s, az_acc_arms(arms, ac, me)),
+        AWith(h, b) => AWith(h, az_acc(b, ac, me)),
+        AWithCap(c, h, b) => AWithCap(c, h, az_acc(b, ac, me)),
+        ATry(b, m, hb) => ATry(az_acc(b, ac, me), m, az_acc(hb, ac, me)),
+        ALam(ps, ts, b) => ALam(ps, ts, az_acc(b, ac, me)),
+        ACall(h, args, sp) => if h != me && has(ac, h) { az_jump(h, args, sp, get(ac, h), "", e) } else { e },
+        _ => e,
+    }
+}
+fn az_acc_all(ft: Dyn) -> i64 {
+    let ac = get(ft, "@accel:")
+    let owners = dict()
+    for h in keys(ac) { insert(owners, surface_fn(h), 1) }
+    for k in keys(ft) {
+        if ord(k) != 64 { if has(owners, surface_fn(k)) { let rec = get(ft, k)  insert(ft, k, az_body(rec, az_acc(get(rec, 1), ac, k))) } }
+    }
+    0
+}
+fn az_vars(ps: Dyn) -> Dyn { let out = list()  for p in ps { push(out, az_var(p)) }  out }
+// each atom of the bound inside +-2^60, so the bound and its distance to the cursor are exact.
+fn az_bnd_ok(b: AE) -> AE {
+    match b {
+        ANum(n, sp) => ANum(if az_abs(n) < 36028797018963968 { 1 } else { 0 }, bool_sp(0 - 1)),
+        AVar(x, sp) => az_within(b, az_lim()),
+        AAdd(x, y) => az_and(az_bnd_ok(x), az_bnd_ok(y)),
+        ASub(x, y) => az_and(az_bnd_ok(x), az_bnd_ok(y)),
+        _ => ANum(0, bool_sp(0 - 1)),
+    }
+}
+// a bound the guard can place: a name, a literal, or one `+`/`-` of those.
+fn az_atom(e: AE) -> Bool { match e { ANum(n, sp) => true, AVar(x, sp) => true, _ => false } }
+fn az_bnd_lin(b: AE) -> Bool { match b { AAdd(x, y) => az_atom(x) && az_atom(y), ASub(x, y) => az_atom(x) && az_atom(y), _ => az_atom(b) } }
+
+// ─── WINDOW ───────────────────────────────────────────────────────────────────────────────────────
+// the guards above the recursive arm compare the cursor with literals. Answers in `ks` every literal.
+fn az_lits(e: AE, c: Str, ks: Dyn) -> Bool {
+    let m = az_cmp(e)
+    match e {
+        AOr(a, b) => az_lits(a, c, ks) && az_lits(b, c, ks),
+        AAnd(a, b) => az_lits(a, c, ks) && az_lits(b, c, ks),
+        _ => if len(get(m, 0)) > 0 && az_name(get(m, 1)) == c {
+            match get(m, 2) { ANum(n, sp) => if is_bool_sp(sp) || az_abs(n) > 1000 { false } else { let u = push(ks, n)  true }, _ => false }
+        } else { false },
+    }
+}
+fn az_holds(e: AE, n: i64) -> Bool {
+    let m = az_cmp(e)
+    match e {
+        AOr(a, b) => az_holds(a, n) || az_holds(b, n),
+        AAnd(a, b) => az_holds(a, n) && az_holds(b, n),
+        _ => {
+            let k: i64 = match get(m, 2) { ANum(j, sp) => j, _ => 0 }
+            let op = get(m, 0)
+            if op == "<" { n < k } else if op == "<=" { n <= k } else if op == ">" { n > k } else if op == ">=" { n >= k } else if op == "==" { n == k } else { n != k }
+        },
+    }
+}
+// collect the guards' literals down to the arms; false when a guard above a self-call is not one.
+fn az_tree(e: AE, f: Str, c: Str, ks: Dyn) -> Bool {
+    match e {
+        AIf(g, t, el) => if az_calls(e, f) == 0 { true } else if !az_lits(g, c, ks) { false } else { az_tree(t, f, c, ks) && az_tree(el, f, c, ks) },
+        _ => true,
+    }
+}
+// the arm the tree takes at cursor value n.
+fn az_arm(e: AE, f: Str, c: Str, n: i64) -> AE {
+    match e {
+        AIf(g, t, el) => if az_lits(g, c, list()) { if az_holds(g, n) { az_arm(t, f, c, n) } else { az_arm(el, f, c, n) } } else { e },
+        _ => e,
+    }
+}
+fn az_path(e: AE, c: Str, n: i64, acc: Str) -> Str {
+    match e {
+        AIf(g, t, el) => if az_lits(g, c, list()) { if az_holds(g, n) { az_path(t, c, n, "${acc}t") } else { az_path(el, c, n, "${acc}e") } } else { acc },
+        _ => acc,
+    }
+}
+// `st` : "first" = the offset-1 call has been evaluated; "off" = offsets seen. Marks "bad" on anything
+// that is not pure integer code, on a self-call that is conditional, or on an operator that could trap
+// before the offset-1 call (it would die at a different point of the original's evaluation order).
+fn az_win(st: Dyn, e: AE, f: Str, c: Str, ps: Dyn, bound: Dyn) -> i64 {
+    match e {
+        ANum(n, sp) => 0,
+        AVar(x, sp) => if has(bound, x) { 0 } else { az_bad(st) },
+        AAdd(a, b) => az_win2(st, a, b, f, c, ps, bound, true), ASub(a, b) => az_win2(st, a, b, f, c, ps, bound, true),
+        AMul(a, b) => az_win2(st, a, b, f, c, ps, bound, true), ADiv(a, b) => az_win2(st, a, b, f, c, ps, bound, true),
+        AMod(a, b) => az_win2(st, a, b, f, c, ps, bound, true),
+        ALt(a, b) => az_win2(st, a, b, f, c, ps, bound, false), AGt(a, b) => az_win2(st, a, b, f, c, ps, bound, false),
+        ALe(a, b) => az_win2(st, a, b, f, c, ps, bound, false), AGe(a, b) => az_win2(st, a, b, f, c, ps, bound, false),
+        AEq(a, b) => az_win2(st, a, b, f, c, ps, bound, false), ANe(a, b) => az_win2(st, a, b, f, c, ps, bound, false),
+        AAnd(a, b) => { let u = az_win(st, a, f, c, ps, bound)  if az_calls(b, f) > 0 { az_bad(st) } else { az_win(st, b, f, c, ps, bound) } },
+        AOr(a, b) => { let u = az_win(st, a, f, c, ps, bound)  if az_calls(b, f) > 0 { az_bad(st) } else { az_win(st, b, f, c, ps, bound) } },
+        ALet(x, v, b) => { let u = az_win(st, v, f, c, ps, bound)  az_win(st, b, f, if x == c { let w = az_bad(st)  bound } else { c }, ps, insert(dict_copy(bound), x, 1)) },
+        AIf(g, t, el) => {
+            let u = az_win(st, g, f, c, ps, bound)
+            if az_calls(t, f) + az_calls(el, f) > 0 { az_bad(st) } else { let w = az_win(st, t, f, c, ps, bound)  az_win(st, el, f, c, ps, bound) }
+        },
+        ACall(g, args, sp) => if az_ty(g) { az_win(st, get(args, 0), f, c, ps, bound) } else if g == f { az_win_self(st, args, c, ps) } else { az_bad(st) },
+        _ => az_bad(st),
+    }
+}
+fn az_win2(st: Dyn, a: AE, b: AE, f: Str, c: Str, ps: Dyn, bound: Dyn, traps: Bool) -> i64 {
+    let u = az_win(st, a, f, c, ps, bound)
+    let w = az_win(st, b, f, c, ps, bound)
+    if traps && !has(st, "first") { az_bad(st) } else { 0 }
+}
+// a self-call `f(c - d, p, ..)`: the offset d >= 1, or 0 when any argument has another shape.
+fn az_off(args: Dyn, c: Str, ps: Dyn) -> i64 {
+    var d := 0
+    var same := len(args) == len(ps)
+    if same {
+        for i in 0..len(ps) {
+            let a = get(args, i)
+            if get(ps, i) == c { d := match a { ASub(x, y) => if az_name(x) == c { match y { ANum(n, sp) => if is_bool_sp(sp) { 0 } else { n }, _ => 0 } } else { 0 }, _ => 0 } }
+            else if az_name(a) != get(ps, i) { same := false }
+        }
+    }
+    if same && d >= 1 && d <= 6 { d } else { 0 }
+}
+fn az_win_self(st: Dyn, args: Dyn, c: Str, ps: Dyn) -> i64 {
+    let d = az_off(args, c, ps)
+    if d == 0 { az_bad(st) } else {
+        let u = if d == 1 { insert(st, "first", 1) } else { st }
+        let m = if has(st, "max") { get(st, "max") } else { 0 }
+        let w = if d > m { insert(st, "max", d) } else { st }
+        0
+    }
+}
+fn az_put_l(xs: Dyn, f: Str, c: Str, ps: Dyn) -> Dyn { let out = list()  for x in xs { let y = az_put(x, f, c, ps)  push(out, y) }  out }
+// the arm with each self-call replaced by its window slot.
+fn az_put(e: AE, f: Str, c: Str, ps: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(az_put(a, f, c, ps), az_put(b, f, c, ps)), ASub(a, b) => ASub(az_put(a, f, c, ps), az_put(b, f, c, ps)),
+        AMul(a, b) => AMul(az_put(a, f, c, ps), az_put(b, f, c, ps)), ADiv(a, b) => ADiv(az_put(a, f, c, ps), az_put(b, f, c, ps)),
+        AMod(a, b) => AMod(az_put(a, f, c, ps), az_put(b, f, c, ps)),
+        ALt(a, b) => ALt(az_put(a, f, c, ps), az_put(b, f, c, ps)), AGt(a, b) => AGt(az_put(a, f, c, ps), az_put(b, f, c, ps)),
+        ALe(a, b) => ALe(az_put(a, f, c, ps), az_put(b, f, c, ps)), AGe(a, b) => AGe(az_put(a, f, c, ps), az_put(b, f, c, ps)),
+        AEq(a, b) => AEq(az_put(a, f, c, ps), az_put(b, f, c, ps)), ANe(a, b) => ANe(az_put(a, f, c, ps), az_put(b, f, c, ps)),
+        AAnd(a, b) => AAnd(az_put(a, f, c, ps), b), AOr(a, b) => AOr(az_put(a, f, c, ps), b),
+        ALet(x, v, b) => ALet(x, az_put(v, f, c, ps), az_put(b, f, c, ps)),
+        AIf(g, t, el) => AIf(az_put(g, f, c, ps), t, el),
+        ACall(g, args, sp) => if g == f { AVar("$az$w${int_to_str(az_off(args, c, ps))}", sp) } else { ACall(g, az_put_l(args, f, c, ps), sp) },
+        _ => e,
+    }
+}
+// a base arm the window may evaluate ahead of need: it cannot trap or have an effect.
+fn az_base_ok(e: AE, ps: Dyn) -> Bool { match e { ANum(n, sp) => true, AVar(x, sp) => az_idx(ps, x) >= 0, _ => false } }
+fn az_base_at(e: AE, c: Str, n: i64) -> AE { match e { AVar(x, sp) => if x == c { ANum(n, sp) } else { e }, _ => e } }
+
+fn az_window_try(ft: Dyn, f: Str, rec: Dyn, c: Str) -> i64 {
+    let ps = get(rec, 0)
+    let ks = list()
+    if !az_tree(get(rec, 1), f, c, ks) || len(ks) == 0 { 0 } else {
+        var top := get(ks, 0) + 1
+        for k in ks { if k + 1 > top { top := k + 1 } }
+        // above every guard literal the tree always takes the same arm; start at the lowest value from
+        // which that is so.
+        let path = az_path(get(rec, 1), c, top, "")
+        for i in 0..len(ks) * 2 + 2 { if az_path(get(rec, 1), c, top - 1, "") == path { top := top - 1 } }
+        let arm = az_arm(get(rec, 1), f, c, top)
+        let st = dict()
+        let bound = dict()
+        for p in ps { insert(bound, p, 1) }
+        let u = az_win(st, arm, f, c, ps, bound)
+        if az_calls(arm, f) < 2 || !az_ok(st) || !has(st, "first") { 0 } else {
+            let w: i64 = get(st, "max")
+            var ok := true
+            let init = list()
+            for d in 1..=w {
+                let b = az_arm(get(rec, 1), f, c, top - d)
+                if !az_base_ok(b, ps) { ok := false }
+                push(init, az_base_at(b, c, top - d))
+            }
+            if !ok { 0 } else { az_window_emit(ft, f, rec, c, top, w, arm, init) }
+        }
+    }
+}
+fn az_window_emit(ft: Dyn, f: Str, rec: Dyn, c: Str, top: i64, w: i64, arm: AE, init: Dyn) -> i64 {
+    let ps = get(rec, 0)
+    // helper params: the running index, the last w values, then f's own parameters (its cursor is the
+    // final index). Named like a loop helper, so the int proof, the JIT gate and the diagnostics
+    // treat it as the loop it is.
+    let h = "$loop$${f}$w"
+    let hp = push(list(), "$az$i")
+    for d in 1..=w { push(hp, "$az$w${int_to_str(d)}") }
+    for p in ps { push(hp, p) }
+    let rot = push(push(list(), AAdd(az_var("$az$i"), az_num(1))), az_var("$az$v"))
+    for d in 1..w { push(rot, az_var("$az$w${int_to_str(d)}")) }
+    for p in ps { push(rot, az_var(p)) }
+    // the arm reads the cursor as the running index; the original one is still in scope around it.
+    let val = ALet(c, az_var("$az$i"), az_put(arm, f, c, ps))
+    let hb = AIf(ALe(az_var("$az$i"), az_var(c)), ALet("$az$v", val, ACall(h, rot, 0 - 1)), az_var("$az$w1"))
+    let tys = list()
+    let gr = list()
+    for p in hp { push(tys, "i64")  push(gr, list()) }
+    let hrec = push(push(push(push(push(push(push(push(push(list(), hp), hb), list()), list()), tys), "i64"), gr), list()), get(rec, 8))
+    let u = insert(ft, h, hrec)
+    let ca = push(list(), az_num(top))
+    for b in init { push(ca, b) }
+    for p in ps { push(ca, az_var(p)) }
+    let g = insert(ft, f, az_body(rec, AIf(AGe(az_var(c), az_num(top)), ACall(h, ca, 0 - 1), get(rec, 1))))
+    az_log(ft, "window", f, az3(c, w, top))
+}
+
+// ─── POWER ────────────────────────────────────────────────────────────────────────────────────────
+// A loop whose states are reduced modulo one m, each next value a polynomial that is LINEAR in some
+// finite set of monomials `mu` of the states and the cursor, steps by a matrix: mu' = A mu (mod m).
+// Matrices compose, so N steps are A^N, computed by repeated squaring in about log2 N rounds.
+//   * `%` takes the dividend's sign, so the congruence is an equality only among non-negative values:
+//     the step may use `+`, `*` and `% m` alone, and the guard asks 0 <= x < m, 1 <= m <= 2^30 and
+//     non-negative free names;
+//   * the original's intermediates are bounded like SUM's (`ub`: a reduced value counts as m);
+//   * a product of two reduced values is below 2^60, and is reduced before it is added.
+// The generated squaring code is not trusted: `az_mat_check` proves, as a polynomial identity over
+// symbolic matrices, that one round keeps A^n v.
+fn az_powmin() -> i64 { 64 }
+fn az_modmax() -> i64 { 1073741824 }
+// a value: [polynomial with every `% m` erased, 1 reduced | 0 non-negative | -1 may be negative,
+// an upper bound]. `st` "mod" holds the modulus expression, "modk" its text.
+fn az_mp(st: Dyn, e: AE, env: Dyn, seen: Dyn) -> Dyn {
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) || n < 0 || n > az_lim() { az_mbad(st) } else { az3(po_int(n), 0, po_int(n)) },
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { az_mbad(st) },
+        AAdd(a, b) => az_mp2(st, az_mp(st, a, env, seen), az_mp(st, b, env, seen), seen, 0),
+        AMul(a, b) => az_mp2(st, az_mp(st, a, env, seen), az_mp(st, b, env, seen), seen, 1),
+        ASub(a, b) => match b {
+            ANum(n, sp) => if is_bool_sp(sp) || n < 0 || n > 1048576 { az_mbad(st) } else {
+                let x = az_mp(st, a, env, seen)
+                az3(po_axpy(st, get(x, 0), po_int(n), 0 - 1), 0 - 1, az_note(seen, po_axpy(st, get(x, 2), po_int(n), 1)))
+            },
+            _ => az_mbad(st),
+        },
+        AMod(a, b) => {
+            let k = match b { ANum(n, sp) => if n >= 2 && n <= az_modmax() && !is_bool_sp(sp) { int_to_str(n) } else { "" }, AVar(x, sp) => if has(env, x) { let q = get(get(env, x), 0)  if po_same(q, po_var(x)) { x } else { "" } } else { "" }, _ => "" }
+            if k == "" || (has(st, "modk") && get(st, "modk") != k) { az_mbad(st) } else {
+                insert(st, "modk", k)
+                insert(st, "mod", b)
+                let x = az_mp(st, a, env, seen)
+                if get(x, 1) < 0 { az_mbad(st) } else { az3(get(x, 0), 1, az_atom_po(b)) }
+            }
+        },
+        ALet(x, v, b) => { let p = az_mp(st, v, env, seen)  az_mp(st, b, insert(dict_copy(env), x, p), seen) },
+        ACall(f, args, sp) => if az_ty(f) { az_mp(st, get(args, 0), env, seen) } else { az_mbad(st) },
+        _ => az_mbad(st),
+    }
+}
+fn az_mbad(st: Dyn) -> Dyn { let u = az_bad(st)  az3(po_int(0), 0 - 1, po_int(0)) }
+fn az_atom_po(e: AE) -> Dyn { match e { ANum(n, sp) => po_int(n), AVar(x, sp) => po_var(x), _ => po_int(0) } }
+fn az_mp2(st: Dyn, x: Dyn, y: Dyn, seen: Dyn, mul: i64) -> Dyn {
+    if get(x, 1) < 0 || get(y, 1) < 0 || po_totdeg(get(x, 0)) + po_totdeg(get(y, 0)) > 6 || po_totdeg(get(x, 2)) + po_totdeg(get(y, 2)) > 8 { az_mbad(st) }
+    else if mul == 1 { az3(po_mul(st, get(x, 0), get(y, 0)), 0, az_note(seen, po_mul(st, get(x, 2), get(y, 2)))) }
+    else { az3(po_axpy(st, get(x, 0), get(y, 0), 1), 0, az_note(seen, po_axpy(st, get(x, 2), get(y, 2), 1))) }
+}
+fn az_mtail(st: Dyn, e: AE, f: Str, env: Dyn, seen: Dyn) -> Dyn {
+    match e {
+        ALet(x, v, b) => { let p = az_mp(st, v, env, seen)  if az_ok(st) { az_mtail(st, b, f, insert(dict_copy(env), x, p), seen) } else { list() } },
+        ACall(g, args, sp) => if g == f { let out = list()  for a in args { let p = az_mp(st, a, env, seen)  push(out, p) }  out } else { let u = az_bad(st)  list() },
+        _ => { let u = az_bad(st)  list() },
+    }
+}
+// q as SUM row[nu] * nu, nu a monomial over `vs` and row[nu] a polynomial in the other names.
+fn az_split(st: Dyn, q: Dyn, vs: Dyn) -> Dyn {
+    let row = dict()
+    for k in keys(po_t(q)) {
+        let e = get(po_t(q), k)
+        let a = dict()
+        let b = dict()
+        for v in keys(get(e, 1)) { if has(vs, v) { insert(a, v, get(get(e, 1), v)) } else { insert(b, v, get(get(e, 1), v)) } }
+        let ka = mo_key(a)
+        let term = az2(1, insert(dict(), mo_key(b), az2(get(e, 0), b)))
+        let cur = if has(row, ka) { get(get(row, ka), 1) } else { po_int(0) }
+        insert(row, ka, az2(a, po_axpy(st, cur, term, 1)))
+    }
+    row
+}
+fn az_mono_po(m: Dyn) -> Dyn { az2(1, insert(dict(), mo_key(m), az2(1, m))) }
+fn az_mij(i: i64, j: i64) -> Str { "$az$m${int_to_str(i)}_${int_to_str(j)}" }
+fn az_vi(i: i64) -> Str { "$az$x${int_to_str(i)}" }
+fn az_dot(xs: Dyn, ys: Dyn) -> AE {
+    var e := AMod(AMul(get(xs, 0), get(ys, 0)), az_var("$az$m"))
+    for i in 1..len(xs) { e := AAdd(e, AMod(AMul(get(xs, i), get(ys, i)), az_var("$az$m"))) }
+    if len(xs) == 1 { e } else { AMod(e, az_var("$az$m")) }
+}
+// the entries of M*M and M*v, as code.
+fn az_mm(r: i64) -> Dyn {
+    let out = list()
+    for i in 0..r { for j in 0..r {
+        let xs = list()
+        let ys = list()
+        for k in 0..r { push(xs, az_var(az_mij(i, k)))  push(ys, az_var(az_mij(k, j))) }
+        push(out, az_dot(xs, ys))
+    } }
+    out
+}
+fn az_mv(r: i64) -> Dyn {
+    let out = list()
+    for i in 0..r {
+        let xs = list()
+        let ys = list()
+        for k in 0..r { push(xs, az_var(az_mij(i, k)))  push(ys, az_var(az_vi(k))) }
+        push(out, az_dot(xs, ys))
+    }
+    out
+}
+// (TRUSTED) with `%` erased, the emitted square applied to v is the emitted product applied twice.
+fn az_mat_check(r: i64) -> Bool {
+    let st = dict()
+    let env = insert(dict(), "$az$m", az3(po_var("$az$m"), 0, po_int(1)))
+    for i in 0..r {
+        insert(env, az_vi(i), az3(po_var(az_vi(i)), 1, po_int(1)))
+        for j in 0..r { insert(env, az_mij(i, j), az3(po_var(az_mij(i, j)), 1, po_int(1))) }
+    }
+    let once = dict()
+    let mv = az_mv(r)
+    for i in 0..r { insert(once, az_vi(i), get(az_mp(st, get(mv, i), env, list()), 0)) }
+    let sq = dict()
+    let mm = az_mm(r)
+    for i in 0..r { for j in 0..r { insert(sq, az_mij(i, j), get(az_mp(st, get(mm, i * r + j), env, list()), 0)) } }
+    var ok := true
+    for i in 0..r {
+        let p = get(once, az_vi(i))
+        if !po_same(po_subst(st, p, sq), po_subst(st, p, once)) { ok := false }
+    }
+    ok && az_ok(st)
+}
+// `while n > 0 { if n % 2 == 1 { v := M v }  M := M M  n := n / 2 }  v`, as a loop helper of its own.
+fn az_pow_helper(ft: Dyn, h: Str, r: i64, tok: Dyn) -> i64 {
+    let ps = push(push(list(), "$az$n"), "$az$m")
+    for i in 0..r { for j in 0..r { push(ps, az_mij(i, j)) } }
+    for i in 0..r { push(ps, az_vi(i)) }
+    let args = push(push(list(), ADiv(az_var("$az$n"), az_num(2))), az_var("$az$m"))
+    for i in 0..r { for j in 0..r { push(args, az_var("${az_mij(i, j)}.n")) } }
+    for i in 0..r { push(args, az_var("${az_vi(i)}.n")) }
+    var go := ACall(h, args, 0 - 1)
+    let mm = az_mm(r)
+    let mv = az_mv(r)
+    for i in 0..r { for j in 0..r { go := ALet("${az_mij(i, j)}.n", get(mm, i * r + j), go) } }
+    for i in 0..r { go := ALet("${az_vi(i)}.n", AIf(AEq(AMod(az_var("$az$n"), az_num(2)), az_num(1)), get(mv, i), az_var(az_vi(i))), go) }
+    var out := ACall("list", list(), 0 - 1)
+    for i in 0..r { out := ACall("push", az2(out, az_var(az_vi(i))), 0 - 1) }
+    let tys = list()
+    let gr = list()
+    for p in ps { push(tys, "i64")  push(gr, list()) }
+    insert(ft, h, push(push(push(push(push(push(push(push(push(list(), ps), AIf(AGt(az_var("$az$n"), az_num(0)), go, out)), list()), list()), tys), ""), gr), list()), tok))
+    0
+}
+fn az_pow_try(ft: Dyn, f: Str, rec: Dyn, op0: Str, l: AE, r: AE, go: AE) -> i64 {
+    let ps = get(rec, 0)
+    let st = dict()
+    // the cursor steps by a constant; every other state must end reduced. Which states those are is
+    // read off a first pass with everything assumed non-negative.
+    let env0 = dict()
+    for p in ps { insert(env0, p, az3(po_var(p), 0, po_var(p))) }
+    let a0 = az_mtail(st, go, f, env0, list())
+    if !az_ok(st) || len(a0) != len(ps) || !has(st, "modk") { 0 } else {
+        let names = list()
+        for i in 0..len(ps) { if !po_same(get(get(a0, i), 0), po_var(get(ps, i))) { push(names, get(ps, i)) } }
+        let swap = az_idx(names, az_name(l)) < 0
+        let op = if swap { az_flip(op0) } else { op0 }
+        let c = az_name(if swap { r } else { l })
+        let bnd = if swap { l } else { r }
+        if len(c) == 0 || az_idx(names, c) < 0 || !az_bnd_lin(bnd) || az_idx(names, get(st, "modk")) >= 0 { 0 } else {
+            let red = dict()
+            for x in names { if x != c { insert(red, x, 1) } }
+            // the second pass: a reduced state is below m, the cursor below its value after all steps.
+            let kc = po_const(po_axpy(st, get(get(a0, az_idx(ps, c)), 0), po_var(c), 0 - 1))
+            let k: i64 = get(kc, 1)
+            let mo = get(st, "mod")
+            let st2 = dict()
+            let env = dict()
+            for p in ps {
+                insert(env, p, if has(red, p) { az3(po_var(p), 1, az_atom_po(mo)) } else if p == c { az3(po_var(c), 0, po_axpy(st2, po_var(c), po_var("#t"), az_abs(k))) } else { az3(po_var(p), 0, po_var(p)) })
+            }
+            let seen = list()
+            let a = az_mtail(st2, go, f, env, seen)
+            var fine := az_ok(st) && az_ok(st2) && get(kc, 0) == 1 && k != 0 && az_abs(k) <= 1048576
+            let bseen = list()
+            let bp = az_poly(st2, bnd, env_vars(ps), bseen)
+            for x in names { if po_has(bp, x) { fine := false } }
+            let step = dict()
+            for i in 0..len(ps) {
+                let x = get(ps, i)
+                if fine && (has(red, x) || x == c) {
+                    let v = get(a, i)
+                    insert(step, x, get(v, 0))
+                    if has(red, x) && (get(v, 1) != 1 || (k < 0 && po_has(get(v, 0), c))) { fine := false }
+                }
+            }
+            let cnt = az_count(op, az_var(c), bnd, k)
+            if !fine || len(keys(red)) == 0 || len(cnt) == 0 || !az_ok(st2) { 0 }
+            else { az_pow_go(ft, f, rec, c, k, bnd, get(cnt, 0), mo, get(st, "modk"), red, step, seen) }
+        }
+    }
+}
+// c + k*#t + (a small constant): a value the cursor itself takes, or nearly.
+fn az_only_cursor(q: Dyn, c: Str, k: i64) -> Bool {
+    let st = dict()
+    let d = po_const(po_axpy(st, po_axpy(st, q, po_var(c), 0 - 1), po_var("#t"), 0 - k))
+    get(d, 0) == 1 && az_abs(get(d, 1)) <= 4194304
+}
+fn env_vars(ps: Dyn) -> Dyn { let e = dict()  for p in ps { insert(e, p, po_var(p)) }  e }
+fn az_pow_go(ft: Dyn, f: Str, rec: Dyn, c: Str, k: i64, bnd: AE, cnt: AE, mo: AE, mk: Str, red: Dyn, step: Dyn, seen: Dyn) -> i64 {
+    let ps = get(rec, 0)
+    let st = dict()
+    // close the reduced states under one step: each new monomial joins the basis.
+    let vs = insert(dict_copy(red), c, 1)
+    let basis = list()
+    let at = dict()
+    for x in keys(red) { let m = insert(dict(), x, 1)  insert(at, mo_key(m), len(basis))  push(basis, m) }
+    let rows = list()
+    var i := 0
+    var ok := true
+    while i < len(basis) && ok {
+        let q = po_subst(st, az_mono_po(get(basis, i)), step)
+        let row = az_split(st, q, vs)
+        for nu in keys(row) { if !has(at, nu) { insert(at, nu, len(basis))  push(basis, get(get(row, nu), 0)) } }
+        // (TRUSTED) the row really is this monomial's next value.
+        var back := po_int(0)
+        for nu in keys(row) { back := po_axpy(st, back, po_mul(st, get(get(row, nu), 1), az_mono_po(get(get(row, nu), 0))), 1) }
+        if !po_same(back, q) || po_den(q) != 1 || len(basis) > 4 || !az_ok(st) { ok := false }
+        push(rows, row)
+        i := i + 1
+    }
+    let r = len(basis)
+    if !ok || !az_mat_check(r) { 0 } else {
+        // what must stay in range: the original's operators, the matrix entries and entry monomials.
+        // a cursor that only counts never leaves [entry, bound +- k], which `near` places: its own
+        // steps need no box, so the jump can cover any count.
+        var counts := false
+        for row in rows { for nu in keys(row) { if has(get(get(row, nu), 0), c) { counts := true } } }
+        let ps2 = list()
+        for q in seen { if counts || !az_only_cursor(q, c, az_abs(k)) { push(ps2, q) } }
+        for row in rows { for nu in keys(row) { push(ps2, get(get(row, nu), 1)) } }
+        for m in basis { push(ps2, az_mono_po(m)) }
+        if counts { push(ps2, po_axpy(st, po_var(c), po_var("#t"), az_abs(k))) }
+        let used = dict()
+        for q in ps2 { for key in keys(po_t(q)) { for v in keys(get(get(po_t(q), key), 1)) { if v != "#t" { insert(used, v, 1) } } } }
+        if az_name(mo) != "" { insert(used, mk, 1) }
+        // a reduced state's own monomials are bounded by m, not by a box.
+        let adds = dict()
+        for v in keys(used) { if has(red, v) || v == mk { insert(adds, v, az_modmax()) } }
+        let vars = keys(used)
+        let boxes = az_boxes(ps2, vars, adds, 1)
+        if len(boxes) == 0 || !az_ok(st) { 0 } else {
+            var ok2 := AGe(az_var("$az$n"), az_num(az_powmin()))
+            for v in vars { if v != c || counts { ok2 := az_and(ok2, AGe(az_var(v), az_num(if v == mk { 1 } else { 0 }))) } }
+            for x in keys(red) { ok2 := az_and(ok2, az_and(AGe(az_var(x), az_num(0)), ALt(az_var(x), mo))) }
+            let steps = AIf(ok2, az_steps(boxes, vars, adds, false), az_num(0))
+            let h = "${f}p"
+            // the arguments are evaluated only when the jump is taken (0 steps answer v unchanged).
+            let on = AGe(az_var("$az$k"), az_num(1))
+            let args = push(push(list(), az_var("$az$k")), mo)
+            for row in rows { for m in basis {
+                let nu = mo_key(m)
+                push(args, if has(row, nu) { AIf(on, AMod(az_ae(get(get(row, nu), 1)), mo), az_num(0)) } else { az_num(0) })
+            } }
+            for m in basis { push(args, AIf(on, AMod(az_ae(az_mono_po(m)), mo), az_num(0))) }
+            let fin = dict()
+            for j in 0..len(keys(red)) { insert(fin, get(keys(red), j), ACall("get", az2(az_var("$az$p"), az_num(j)), 0 - 1)) }
+            insert(fin, c, az_ae(po_axpy(st, po_var(c), po_var("$az$k"), k)))
+            let near = az_and(az_within(az_var(c), az_lim()), az_bnd_ok(bnd))
+            az_pow_helper(ft, h, r, get(rec, 8))
+            if !has(ft, "@accel:") { insert(ft, "@accel:", dict()) }
+            insert(get(ft, "@accel:"), f, push(push(push(push(push(push(list(), ps), near), cnt), steps), fin), az2(h, args)))
+            var shown := ""
+            for m in basis { let t = az_mono_show(1, m)  shown := if shown == "" { t } else { "${shown}, ${t}" } }
+            az_log(ft, "power", f, az3(mk, shown, r))
+            1
+        }
+    }
+}
+
+// ─── INVARIANTS: the same theorems, handed to `ax verify` ─────────────────────────────────────────
+// A closed form P(t) with t = (c - c0) / k is an invariant of the loop: D * s == num P, over the
+// loop's own names. `az_infer` writes it where the programmer would have (`while c where inv`), for
+// a loop without one, and the verifier proves it like any other: by induction, natively, with a
+// checked certificate. Nothing here is trusted: an invariant that does not prove is dropped.
+// A `for` loop is first given a `while` loop's shape in the verifier's table: its cursor becomes a
+// state variable, so the invariant can speak about it after the loop.
+fn az_forstate(ft: Dyn, f: Str, owner: Str) -> i64 {
+    let rec = get(ft, f)
+    let ps = get(rec, 0)
+    // [$i, $b, states.., free..]: the states are the parameters the self-call does not pass on.
+    let self = list()
+    az_selfargs(get(rec, 1), f, self)
+    if len(ps) < 3 || len(self) != 1 { 0 } else {
+        let ord2 = list()
+        let ss = list()
+        for i in 2..len(ps) { if az_name(get(get(self, 0), i)) != get(ps, i) || az_letbound(get(rec, 1), get(ps, i)) { push(ord2, i)  push(ss, get(ps, i)) } }
+        let m = len(ss)
+        push(ord2, 0)
+        push(ord2, 1)
+        for i in 2..len(ps) { var had := false  for j in ord2 { if j == i { had := true } }  if !had { push(ord2, i) } }
+        if m == 0 { 0 } else {
+            var ex := ACall("list", list(), 0 - 1)
+            for x in ss { ex := ACall("push", az2(ex, az_var(x)), 0 - 1) }
+            ex := ACall("push", az2(ex, az_var(get(ps, 0))), 0 - 1)
+            let body = match get(rec, 1) { AIf(c, t, el) => AIf(c, az_perm(t, f, ord2), ex), _ => get(rec, 1) }
+            let r2 = list()
+            for i in 0..len(rec) {
+                let v = get(rec, i)
+                push(r2, if i == 1 { body } else if i == 0 || i == 4 || i == 6 { az_pick(v, ord2) } else { v })
+            }
+            insert(ft, f, r2)
+            insert(ft, "@loopst:${f}", push(ss, get(ps, 0)))
+            // the join: one state was returned bare, several in a list; now always a list.
+            for k in keys(ft) { if ord(k) != 64 { if surface_fn(k) == owner && k != f { let q = get(ft, k)  insert(ft, k, az_body(q, az_rejoin(get(q, 1), f, ord2, if m == 1 { get(ss, 0) } else { "" }))) } } }
+            1
+        }
+    }
+}
+fn az_pick(xs: Dyn, o: Dyn) -> Dyn { if len(xs) != len(o) { xs } else { let out = list()  for i in o { let y = get(xs, i)  push(out, y) }  out } }
+fn az_selfargs(e: AE, f: Str, out: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => az_selfargs(b, f, out),
+        AIf(c, t, el) => { az_selfargs(t, f, out)  az_selfargs(el, f, out) },
+        ACall(g, args, sp) => if g == f { push(out, args)  0 } else { 0 },
+        _ => 0,
+    }
+}
+fn az_letbound(e: AE, x: Str) -> Bool { match e { ALet(y, v, b) => if y == x { true } else { az_letbound(b, x) }, AIf(c, t, el) => az_letbound(t, x) || az_letbound(el, x), _ => false } }
+fn az_perm(e: AE, f: Str, o: Dyn) -> AE {
+    match e {
+        ALet(x, v, b) => ALet(x, v, az_perm(b, f, o)),
+        AIf(c, t, el) => AIf(c, az_perm(t, f, o), az_perm(el, f, o)),
+        ACall(g, args, sp) => if g == f { ACall(g, az_pick(args, o), sp) } else { e },
+        _ => e,
+    }
+}
+fn az_rejoin(e: AE, f: Str, o: Dyn, one: Str) -> AE {
+    match e {
+        ALet(x, v, b) => {
+            let b2 = az_rejoin(b, f, o, one)
+            match v {
+                ACall(g, args, sp) => if g != f { ALet(x, v, b2) }
+                    else if one == "" { ALet(x, ACall(g, az_pick(args, o), sp), b2) }
+                    else { ALet("$lv$${f}", ACall(g, az_pick(args, o), sp), ALet(x, ACall("get", az2(az_var("$lv$${f}"), az_num(0)), 0 - 1), b2)) },
+                _ => ALet(x, az_rejoin(v, f, o, one), b2),
+            }
+        },
+        AIf(c, t, el) => AIf(c, az_rejoin(t, f, o, one), az_rejoin(el, f, o, one)),
+        _ => e,
+    }
+}
+// the polynomials the loop's arguments hold on entry, over names that keep their value in the loop;
+// a let the algebra cannot read is an opaque name of its own.
+fn az_entry(e: AE, f: Str, env: Dyn, out: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => {
+            match v { ACall(g, args, sp) => if g == f { push(out, az2(args, env))  0 } else { 0 }, _ => 0 }
+            let st = dict()
+            let p = az_poly(st, v, env, list())
+            az_entry(b, f, insert(dict_copy(env), x, if az_ok(st) { p } else { po_var("${x}@${int_to_str(len(keys(env)))}") }), out)
+        },
+        AIf(c, t, el) => { az_entry(t, f, env, out)  az_entry(el, f, env, out) },
+        _ => 0,
+    }
+}
+fn az_scale(e: AE, d: i64) -> AE { if d == 1 { e } else { AMul(az_num(d), e) } }
+// a name of the enclosing function the entry values speak about but the loop never reads (`var k := n`)
+// becomes one more unchanged parameter, so the invariant may name it.
+fn az_addfree(ft: Dyn, f: Str, owner: Str) -> i64 {
+    let sites = list()
+    for g in keys(ft) { if ord(g) != 64 { if surface_fn(g) == owner && g != f { let q = get(ft, g)  az_entry(get(q, 1), f, env_vars(get(q, 0)), sites) } } }
+    if len(sites) != 1 { 0 } else {
+        let ps = get(get(ft, f), 0)
+        let env = get(get(sites, 0), 1)
+        let extra = dict()
+        for a in get(get(sites, 0), 0) {
+            let sa = dict()
+            let q = az_poly(sa, a, env, list())
+            if az_ok(sa) { for key in keys(po_t(q)) { for v in keys(get(get(po_t(q), key), 1)) { if az_idx(ps, v) < 0 && has(env, v) { if po_same(get(env, v), po_var(v)) { insert(extra, v, 1) } } } } }
+        }
+        let vs = keys(extra)
+        if len(vs) > 0 {
+            for k in keys(ft) { if ord(k) != 64 { if surface_fn(k) == owner { let q = get(ft, k)  insert(ft, k, az_body(q, az_more(get(q, 1), f, vs))) } } }
+            let rec = get(ft, f)
+            let r2 = list()
+            for i in 0..len(rec) {
+                let v = list()
+                if i == 0 || i == 4 || i == 6 { for x in get(rec, i) { push(v, x) }  for x in vs { if i == 0 { push(v, x) } else if i == 4 { push(v, "i64") } else { push(v, list()) } } }
+                push(r2, if i == 0 || i == 4 || i == 6 { v } else { get(rec, i) })
+            }
+            insert(ft, f, r2)
+        }
+        1
+    }
+}
+fn az_more(e: AE, f: Str, vs: Dyn) -> AE {
+    match e {
+        ALet(x, v, b) => ALet(x, az_more(v, f, vs), az_more(b, f, vs)),
+        AIf(c, t, el) => AIf(c, az_more(t, f, vs), az_more(el, f, vs)),
+        ACall(g, args, sp) => if g == f { let out = list()  for a in args { push(out, a) }  for v in vs { push(out, az_var(v)) }  ACall(g, out, sp) } else { e },
+        _ => e,
+    }
+}
+// loop name -> what it holds at the only entry, a polynomial over names the loop does not assign.
+fn az_at(ft: Dyn, f: Str, owner: Str, names: Dyn) -> Dyn {
+    let ps = get(get(ft, f), 0)
+    let sites = list()
+    for g in keys(ft) { if ord(g) != 64 { if surface_fn(g) == owner && g != f { let q = get(ft, g)  let env = env_vars(get(q, 0))  az_entry(get(q, 1), f, env, sites) } } }
+    if len(sites) != 1 { dict() } else {
+        let args = get(get(sites, 0), 0)
+        let env = get(get(sites, 0), 1)
+        // names the loop does not assign: what they hold on entry is what they hold inside.
+        let back = dict()
+        for p in ps { if az_idx(names, p) < 0 && has(env, p) { let q = get(env, p)  let vs = keys(po_t(q))  if len(vs) == 1 { let m = get(get(po_t(q), get(vs, 0)), 1)  if len(keys(m)) == 1 && po_same(q, po_var(get(keys(m), 0))) { insert(back, get(keys(m), 0), po_var(p)) } } } }
+        let at = dict()
+        for i in 0..len(ps) {
+            let sa = dict()
+            let q = po_subst(sa, az_poly(sa, get(args, i), env, list()), back)
+            var known := az_ok(sa)
+            for key in keys(po_t(q)) { for v in keys(get(get(po_t(q), key), 1)) { if az_idx(ps, v) < 0 || az_idx(names, v) >= 0 || !has(back, v) { known := false } } }
+            if known { insert(at, get(ps, i), q) }
+        }
+        at
+    }
+}
+fn az_put_inv(ft: Dyn, f: Str, inv: AE) -> i64 {
+    // the hypothesis of the induction step (slot 2) and the claim at the exit (slot 3).
+    let rec = get(ft, f)
+    let hy = list()
+    for q in get(rec, 2) { push(hy, q) }
+    push(hy, inv)
+    let r2 = list()
+    for i in 0..len(rec) { let v = if i == 2 { hy } else if i == 3 { push(list(), inv) } else { get(rec, i) }  push(r2, v) }
+    insert(ft, f, r2)
+    insert(ft, "@loopinv:${f}", inv)
+    insert(ft, "@loopinf:${f}", 1)
+    1
+}
+// `plain`: the cursor's bound is stated outright (`c <= lim`), which needs the loop's caller to know the
+// loop does not start past it; otherwise as an either-or that always holds and says less.
+fn az_infer_one(ft: Dyn, f: Str, owner: Str, fact: Dyn, plain: Bool) -> i64 {
+    let ps = get(get(ft, f), 0)
+    let names = get(fact, 0)
+    let sol = get(fact, 1)
+    let c = get(fact, 2)
+    let k: i64 = get(fact, 3)
+    let op = get(fact, 4)
+    let st = dict()
+    let at = az_at(ft, f, owner, names)
+    {
+        if !has(at, c) { 0 } else {
+            let c0 = get(at, c)
+            let t = po_divk(st, po_axpy(st, po_var(c), c0, 0 - 1), az_abs(k))
+            let env2 = insert(dict_copy(at), "#t", if k < 0 { po_axpy(st, po_int(0), t, 0 - 1) } else { t })
+            var inv := if k > 0 { ALe(az_ae(c0), az_var(c)) } else { AGe(az_ae(c0), az_var(c)) }
+            // the cursor does not pass its bound by more than a step, unless it started there.
+            let bnd = get(fact, 5)
+            let over = az_abs(k) - 1 + (if op == "<=" || op == ">=" { 1 } else { 0 })
+            if po_den(c0) == 1 {
+                let lim = if k > 0 { AAdd(bnd, az_num(over)) } else { ASub(bnd, az_num(over)) }
+                let lm = if over == 0 { bnd } else { lim }
+                inv := AAnd(inv, if plain { if k > 0 { ALe(az_var(c), lm) } else { AGe(az_var(c), lm) } } else if k > 0 { AOr(ALt(lm, az_ae(c0)), ALe(az_var(c), lm)) } else { AOr(AGt(lm, az_ae(c0)), AGe(az_var(c), lm)) })
+            }
+            var n := 0
+            for x in names {
+                if x != c && has(at, x) {
+                    let p = get(sol, x)
+                    var closed := true
+                    for key in keys(po_t(p)) { for v in keys(get(get(po_t(p), key), 1)) { if az_idx(names, v) >= 0 && !has(at, v) { closed := false } } }
+                    let q = po_subst(st, p, env2)
+                    if closed && az_ok(st) { inv := AAnd(inv, AEq(az_scale(az_var(x), po_den(q)), az_ae(az2(1, po_t(q)))))  n := n + 1 }
+                }
+            }
+            if !az_ok(st) || n == 0 { 0 } else { 
+                az_put_inv(ft, f, inv)
+                1
+            }
+        }
+    }
+}
+// the loops of a parsed unit with a proved closed form and no invariant: helper -> its solution.
+// `ints` as in `algebra`; the table is only read.
+pub fn az_facts(ft: Dyn, ints: Dyn) -> Dyn {
+    let t = dict_copy(ft)
+    insert(t, "@az:sol", dict())
+    if getenv("AX_ALGEBRA") != "0" {
+        for k in keys(ft) {
+            if substr(k, 0, 6) == "$loop$" && has(ints, k) && !has(ft, "@loopinv:${k}") && !has(ft, "@loopbc:${k}") { az_one(t, k) }
+        }
+    }
+    get(t, "@az:sol")
+}
+// a copy of the table in which loop `f` carries its inferred invariant ("@loopinf:<f>" set), or the
+// copy without that mark when none can be written.
+pub fn az_infer(ft: Dyn, f: Str, fact: Dyn, plain: Bool) -> Dyn {
+    let t = dict_copy(ft)
+    let owner = surface_fn(f)
+    let shaped = if has(t, "@loopst:${f}") { 1 } else { az_forstate(t, f, owner) }
+    if shaped == 1 && az_addfree(t, f, owner) == 1 { az_infer_one(t, f, owner, fact, plain) }
+    t
+}
+
+// ─── LAWS: polynomial equations a loop never breaks ───────────────────────────────────────────────
+// For a loop without a closed form (a Fibonacci pair, extended Euclid). THEOREM: let B be polynomials
+// that are zero on the entry state, and let b(F(x)) be a combination of B, with coefficients in the
+// values the algebra cannot read, for every b in B and every path F of the body. Then all of B is zero
+// before and after every iteration. (Induction; the path conditions are ignored, so it holds a fortiori.)
+//   FOUND by running the loop modulo a prime from random starts along random paths: a law's
+//   coefficients are in the null space of the table of monomial values.      az_null      UNTRUSTED
+//   PROVED by the theorem, exact integer arithmetic.                         az_law_keep  TRUSTED
+// A value the algebra cannot read (`q := g / h`) is an unknown "?k", new in every iteration.
+fn az_pr() -> i64 { 1073741789 }
+fn az_mdp(n: i64) -> i64 { let r = n % az_pr()  if r < 0 { r + az_pr() } else { r } }
+fn az_mpow(b: i64, e: i64) -> i64 { if e == 0 { 1 } else { let h = az_mpow(b, e / 2)  let q = h * h % az_pr()  if e % 2 == 1 { q * b % az_pr() } else { q } } }
+fn az_inv(b: i64) -> i64 { az_mpow(b, az_pr() - 2) }
+fn az_rnd(rs: Dyn) -> i64 { let n: i64 = get(rs, 0)  let m = (n * 48271 + 11) % 2147483647  let u = set(rs, 0, m)  m }
+// the value modulo the prime of a polynomial over `at` (integer coefficients).
+fn az_ev(p: Dyn, at: Dyn) -> i64 {
+    var acc := 0
+    for k in keys(po_t(p)) {
+        let e = get(po_t(p), k)
+        let m = get(e, 1)
+        var c := az_mdp(get(e, 0))
+        for v in keys(m) { c := c * az_mpow(get(at, v), get(m, v)) % az_pr() }
+        acc := (acc + c) % az_pr()
+    }
+    acc
+}
+// a value as a polynomial, or a new unknown.
+fn az_opq(e: AE, env: Dyn, ctr: Dyn) -> Dyn {
+    let st = dict()
+    let p = az_poly(st, e, env, list())
+    if az_ok(st) && po_den(p) == 1 { p } else { push(ctr, 1)  po_var("?${int_to_str(len(ctr))}") }
+}
+// the values an expression may have, one per path: ["one", p] or ["list", [p, ..]].
+fn az_vals(e: AE, env: Dyn, ctr: Dyn, out: Dyn) -> i64 {
+    match e {
+        AIf(c, t, el) => { az_vals(t, env, ctr, out)  az_vals(el, env, ctr, out) },
+        ALet(x, v, b) => {
+            let vs = list()
+            az_vals(v, env, ctr, vs)
+            for val in vs { if len(out) <= 4 { let env2 = dict_copy(env)  if get(val, 0) == "list" { insert(env2, "#l:${x}", get(val, 1)) } else { insert(env2, x, get(val, 1)) }  az_vals(b, env2, ctr, out) } }
+            0
+        },
+        ACall(g, args, sp) => {
+            if g == "push" { let ps = list()  if az_list(e, env, ctr, ps) { push(out, az2("list", ps)) } else { push(out, az2("one", az_opq(e, env, ctr))) } }
+            else if g == "get" && len(args) == 2 {
+                let xn = az_name(get(args, 0))
+                let i = match get(args, 1) { ANum(n, s2) => n, _ => 0 - 1 }
+                let l = if has(env, "#l:${xn}") { get(env, "#l:${xn}") } else { list() }
+                push(out, az2("one", if i >= 0 && i < len(l) { get(l, i) } else { az_opq(e, env, ctr) }))
+            }
+            else { push(out, az2("one", az_opq(e, env, ctr))) }
+            0
+        },
+        _ => { push(out, az2("one", az_opq(e, env, ctr)))  0 },
+    }
+}
+fn az_list(e: AE, env: Dyn, ctr: Dyn, out: Dyn) -> Bool {
+    match e {
+        ACall(g, args, sp) => if g == "list" && len(args) == 0 { true }
+            else if g == "push" && len(args) == 2 { if az_list(get(args, 0), env, ctr, out) { let p = az_opq(get(args, 1), env, ctr)  push(out, p)  true } else { false } }
+            else { false },
+        _ => false,
+    }
+}
+// the arguments of every self-call, one entry per path of the body (past 4: not looked at).
+fn az_paths(e: AE, f: Str, env: Dyn, ctr: Dyn, out: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => {
+            // an `if` statement is a value: one variable, or a list of the ones it assigns.
+            let vs = list()
+            az_vals(v, env, ctr, vs)
+            for val in vs {
+                let env2 = dict_copy(env)
+                if len(vs) <= 4 && len(out) <= 4 {
+                    if get(val, 0) == "list" { insert(env2, "#l:${x}", get(val, 1)) } else { insert(env2, x, get(val, 1)) }
+                    az_paths(b, f, env2, ctr, out)
+                }
+            }
+            if len(vs) > 4 { push(out, 0)  push(out, 0)  push(out, 0)  push(out, 0)  push(out, 0) }
+            0
+        },
+        AIf(c, t, el) => { az_paths(t, f, env, ctr, out)  az_paths(el, f, env, ctr, out) },
+        ACall(g, args, sp) => if g == f { let r = list()  for a in args { let p = az_opq(a, env, ctr)  push(r, p) }  push(out, r)  0 } else { 0 },
+        _ => 0,
+    }
+}
+fn po_names(p: Dyn, acc: Dyn) -> Dyn { for k in keys(po_t(p)) { for v in keys(get(get(po_t(p), k), 1)) { insert(acc, v, 1) } }  acc }
+// all monomials over `vs` of degree <= d, lowest degree first.
+fn az_monos(vs: Dyn, d: i64) -> Dyn {
+    let out = push(list(), dict())
+    let last = push(list(), 0)          // the least variable each may still be multiplied by
+    var from := 0
+    for e in 0..d {
+        let to = len(out)
+        for i in from..to { for j in get(last, i)..len(vs) { let m = mo_mul(get(out, i), insert(dict(), get(vs, j), 1))  push(out, m)  push(last, j) } }
+        from := to
+    }
+    out
+}
+fn az_nmono(n: i64, d: i64) -> i64 { az_binom(n + d, d) }
+// one row into the echelon form `ech` (pivot column -> row with 1 there, zero at the other pivots).
+fn az_ech(ech: Dyn, row0: Dyn) -> i64 {
+    let n = len(row0)
+    let row = list()
+    for x in row0 { push(row, x) }
+    var piv := 0 - 1
+    for j in 0..n {
+        let key = int_to_str(j)
+        let c: i64 = get(row, j)
+        if c != 0 && has(ech, key) { let r = get(ech, key)  for t in j..n { set(row, t, az_mdp(get(row, t) - c * get(r, t) % az_pr())) } }
+        else if c != 0 && piv < 0 { piv := j }
+    }
+    if piv >= 0 {
+        let w = az_inv(get(row, piv))
+        for t in piv..n { set(row, t, get(row, t) * w % az_pr()) }
+        for key in keys(ech) { let r = get(ech, key)  let c: i64 = get(r, piv)  if c != 0 { for t in piv..n { set(r, t, az_mdp(get(r, t) - c * get(row, t) % az_pr())) } } }
+        insert(ech, int_to_str(piv), row)
+        1
+    } else { 0 }
+}
+// the null space, one [polynomial, its last monomial] per free column, with small integer coefficients.
+fn az_null(ech: Dyn, mons: Dyn) -> Dyn {
+    let out = list()
+    let n = len(mons)
+    for j in 0..n {
+        if !has(ech, int_to_str(j)) {
+            let cs = list()
+            for i in 0..n { let v = if i == j { 1 } else if has(ech, int_to_str(i)) { az_mdp(0 - get(get(ech, int_to_str(i)), j)) } else { 0 }  push(cs, v) }
+            var done := false
+            for d in 1..=24 {
+                if !done {
+                    var small := true
+                    let st = dict()
+                    let t = dict()
+                    for i in 0..n {
+                        let q: i64 = get(cs, i)
+                        let c0 = q * d % az_pr()
+                        let c = if c0 > az_pr() / 2 { c0 - az_pr() } else { c0 }
+                        if az_abs(c) > 2000 { small := false } else if c != 0 { po_put(st, t, get(mons, i), c) }
+                    }
+                    if small { done := true  push(out, az2(po_norm(1, t), mo_key(get(mons, j)))) }
+                }
+            }
+        }
+    }
+    out
+}
+// (TRUSTED) the laws of `ls` that the theorem proves: any that is not zero on entry, or whose image
+// under a path is no combination of the ones kept, is dropped, until nothing changes.
+fn az_law_keep(ls: Dyn, init: Dyn, paths: Dyn) -> Dyn {
+    let keep = list()
+    for l in ls { let st = dict()  let z = po_subst(st, get(l, 0), init)  if az_ok(st) && len(keys(po_t(z))) == 0 { push(keep, l) } }
+    var cur := keep
+    var again := true
+    while again {
+        again := false
+        let next = list()
+        for l in cur {
+            var ok := true
+            for path in paths { if ok { ok := az_in_span(get(l, 0), path, cur) } }
+            if ok { push(next, l) } else { again := true }
+        }
+        cur := next
+    }
+    cur
+}
+// is l(path) a combination of `ls`, separately for every power of the unknowns?
+fn az_in_span(l: Dyn, path: Dyn, ls: Dyn) -> Bool {
+    let st = dict()
+    let t = po_subst(st, l, path)
+    let parts = dict()
+    for k in keys(po_t(t)) {
+        let e = get(po_t(t), k)
+        let u = dict()
+        let m = dict()
+        for v in keys(get(e, 1)) { if ord(v) == 63 { insert(u, v, get(get(e, 1), v)) } else { insert(m, v, get(get(e, 1), v)) } }
+        let uk = mo_key(u)
+        if !has(parts, uk) { insert(parts, uk, dict()) }
+        po_put(st, get(parts, uk), m, get(e, 0))
+    }
+    var ok := az_ok(st) && po_den(t) == 1
+    for uk in keys(parts) {
+        var r := po_norm(1, get(parts, uk))
+        // each law's last monomial is in no other law, so its coefficient decides the multiple.
+        for b in ls {
+            let ld = get(b, 1)
+            if has(po_t(r), ld) {
+                let num: i64 = get(get(po_t(r), ld), 0)
+                let den: i64 = get(get(po_t(get(b, 0)), ld), 0)
+                let s = if den < 0 { num } else { 0 - num }
+                r := po_axpy(st, r, po_divk(st, get(b, 0), az_mul(st, az_abs(den), po_den(r))), s)      // r - (num/den) b
+            }
+        }
+        if !az_ok(st) || len(keys(po_t(r))) > 0 { ok := false }
+    }
+    ok
+}
+// the laws of one group of states: `vs` the names they may use.
+fn az_laws_of(vs: Dyn, states: Dyn, init: Dyn, paths: Dyn) -> Dyn {
+    let n = len(vs)
+    var got := list()
+    var d := 1
+    while d <= 4 && len(got) == 0 && az_nmono(n, d) <= 66 {
+        let mons = az_monos(vs, d)
+        let ech = dict()
+        let rs = push(list(), 12345)
+        var fresh := 0          // runs since the last new row
+        while fresh < 3 {
+            let par = dict()
+            for v in vs { if !has(states, v) { insert(par, v, az_rnd(rs) % az_pr()) } }
+            var at := dict_copy(par)
+            for v in keys(states) { insert(at, v, az_ev(get(init, v), par)) }
+            var new := 0
+            for step in 0..(if len(mons) > 8 { len(mons) + 4 } else { 12 }) {
+                let row = list()
+                for m in mons { let c = az_ev(az_mono_po(m), at)  push(row, c) }
+                new := new + az_ech(ech, row)
+                let path = get(paths, az_rnd(rs) / 7 % len(paths))
+                let env = dict_copy(at)
+                for v in keys(states) { for u in keys(po_names(get(path, v), dict())) { if !has(env, u) { insert(env, u, az_rnd(rs) % az_pr()) } } }
+                let nx = dict_copy(par)
+                for v in keys(states) { insert(nx, v, az_ev(get(path, v), env)) }
+                at := nx
+            }
+            fresh := if new == 0 { fresh + 1 } else { 0 }
+        }
+        got := az_law_keep(az_null(ech, mons), init, paths)
+        if az_only_sign(got) { got := list() }
+        d := d + 1
+    }
+    got
+}
+// the ghost state of `ax algebra`: +1, -1, +1, ..; laws in it alone say nothing.
+fn az_sign() -> Str { "(-1)^N" }
+fn az_signy(p: Dyn) -> Bool { let ns = po_names(p, dict())  len(keys(ns)) == 1 && has(ns, az_sign()) }
+fn az_only_sign(ls: Dyn) -> Bool { var r := true  for l in ls { if !az_signy(get(l, 0)) { r := false } }  r }
+
+// the laws of loop `f` in the shaped table `ft` (az_forstate, az_addfree). `sign`: with the ghost.
+fn az_law_try(ft: Dyn, f: Str, owner: Str, sign: Bool) -> Dyn {
+    let rec = get(ft, f)
+    let ps = get(rec, 0)
+    let raw = list()
+    az_paths(get(rec, 1), f, env_vars(ps), list(), raw)
+    let out = list()
+    if len(raw) == 0 || len(raw) > 4 { out } else {
+        let states = dict()
+        for r in raw { for i in 0..len(ps) { if !po_same(get(r, i), po_var(get(ps, i))) { insert(states, get(ps, i), 1) } } }
+        let at = az_at(ft, f, owner, keys(states))
+        let left = dict_copy(states)
+        for x0 in keys(states) {
+            if get(left, x0) == 1 {
+                // the group of x0: states joined by a step or by an unknown they share.
+                // (with several paths, all states: which path ran is shared too.)
+                let grp = if len(raw) > 1 { dict_copy(states) } else { insert(dict(), x0, 1) }
+                let use = dict()
+                var grew := true
+                while grew {
+                    grew := false
+                    for r in raw { for i in 0..len(ps) {
+                        let x = get(ps, i)
+                        if has(states, x) {
+                            let ns = po_names(get(r, i), dict())
+                            var touch := has(grp, x)
+                            for v in keys(ns) { if has(grp, v) || (ord(v) == 63 && has(use, v)) { touch := true } }
+                            if touch {
+                                if !has(grp, x) { insert(grp, x, 1)  grew := true }
+                                for v in keys(ns) { if has(states, v) { if !has(grp, v) { insert(grp, v, 1)  grew := true } } else if !has(use, v) { insert(use, v, 1)  grew := true } }
+                            }
+                        }
+                    } }
+                }
+                for x in keys(grp) { insert(left, x, 0) }
+                var known := len(keys(grp)) > 1 || !sign
+                for x in keys(grp) { if !has(at, x) { known := false } else { po_names(get(at, x), use) } }
+                if known {
+                    let vs = list()
+                    for v in ps { if has(grp, v) || has(use, v) { push(vs, v) } }
+                    let init = dict()
+                    for x in keys(grp) { insert(init, x, get(at, x)) }
+                    let paths = list()
+                    for r in raw { let p = dict()  for i in 0..len(ps) { if has(grp, get(ps, i)) { insert(p, get(ps, i), get(r, i)) } }  push(paths, p) }
+                    if sign {
+                        push(vs, az_sign())
+                        insert(grp, az_sign(), 1)
+                        insert(init, az_sign(), po_int(1))
+                        for p in paths { insert(p, az_sign(), po_axpy(dict(), po_int(0), po_var(az_sign()), 0 - 1)) }
+                    }
+                    for l in az_laws_of(vs, grp, init, paths) { if !az_signy(get(l, 0)) { push(out, get(l, 0)) } }
+                }
+            }
+        }
+        out
+    }
+}
+// `terms == constant and ghost`, the right side with a positive sign (else the first term's).
+fn az_law_show(p: Dyn) -> Str {
+    let l = dict()
+    let r = dict()
+    var sg := 0
+    for k in keys(po_t(p)) { let e = get(po_t(p), k)  if len(keys(get(e, 1))) == 0 || has(get(e, 1), az_sign()) { let c: i64 = get(e, 0)  if sg == 0 { sg := if c < 0 { 1 } else { 0 - 1 } } } }
+    if sg == 0 { let c: i64 = get(get(po_t(p), get(keys(po_t(p)), 0)), 0)  sg := if c < 0 { 0 - 1 } else { 1 } }
+    for k in keys(po_t(p)) {
+        let e = get(po_t(p), k)
+        let m = get(e, 1)
+        let c: i64 = get(e, 0)
+        if len(keys(m)) == 0 || has(m, az_sign()) { insert(r, k, az2(0 - sg * c, m)) } else { insert(l, k, az2(sg * c, m)) }
+    }
+    "${po_num_show(az2(1, l))} == ${po_num_show(az2(1, r))}"
+}
+// a loop's laws, over a copy of the table in the shape `ax verify` uses: [table, laws].
+fn az_laws_shaped(ft: Dyn, f: Str, sign: Bool) -> Dyn {
+    let t = dict_copy(ft)
+    let owner = surface_fn(f)
+    let shaped = if has(t, "@loopst:${f}") { 1 } else { az_forstate(t, f, owner) }
+    if shaped == 1 { if az_addfree(t, f, owner) == 1 { az2(t, az_law_try(t, f, owner, sign)) } else { az2(t, list()) } } else { az2(t, list()) }
+}
+fn az_lawful(ft: Dyn, ints: Dyn, k: Str) -> Bool { substr(k, 0, 6) == "$loop$" && has(ints, k) && !has(ft, "@loopinv:${k}") && !has(ft, "@loopbc:${k}") && getenv("AX_ALGEBRA") != "0" }
+// the report's lines for the laws of the parsed unit `ft`.
+pub fn law_report(ft: Dyn, ints: Dyn) -> Str {
+    let facts = az_facts(ft, ints)
+    var s := ""
+    for k in keys(ft) { if az_lawful(ft, ints, k) && !has(facts, k) {
+        for p in get(az_laws_shaped(ft, k, true), 1) { s := "${s}${az_where(k)}: after every number N of steps, proved by induction\n    ${az_law_show(p)}\n" }
+    } }
+    s
+}
+// the loops with a law and no closed form, and the table where loop `f` carries its laws as invariant.
+pub fn az_law_loops(ft: Dyn, ints: Dyn) -> Dyn { let facts = az_facts(ft, ints)  let out = list()  for k in keys(ft) { if az_lawful(ft, ints, k) && !has(facts, k) { push(out, k) } }  out }
+pub fn az_law_infer(ft: Dyn, f: Str) -> Dyn {
+    let r = az_laws_shaped(ft, f, false)
+    let t = get(r, 0)
+    let ls = get(r, 1)
+    if len(ls) > 0 && len(ls) <= 6 {
+        var inv := az_law_ae(get(ls, 0))
+        for i in 1..len(ls) { inv := AAnd(inv, az_law_ae(get(ls, i))) }
+        az_put_inv(t, f, inv)
+    }
+    t
+}
+fn az_law_ae(p: Dyn) -> AE {
+    let l = dict()
+    var c := 0
+    for k in keys(po_t(p)) { if k == "" { c := get(get(po_t(p), k), 0) } else { insert(l, k, get(po_t(p), k)) } }
+    AEq(az_ae(az2(1, l)), az_num(0 - c))
+}
+
+// ─── the pass ─────────────────────────────────────────────────────────────────────────────────────
+fn az_all_i64(ts: Dyn) -> Bool { var r := len(ts) > 0  for t in ts { if t != "i64" { r := false } }  r }
+// `ints` : loop helper -> 1 when loop typing proved every parameter an integer (typeck.ax tl_ints).
+fn az_typed(k: Str, rec: Dyn, ints: Dyn) -> Bool {
+    if substr(k, 0, 6) == "$loop$" { has(ints, k) } else { ord(k) != 36 && ord(k) != 64 && get(rec, 5) == "i64" && az_all_i64(get(rec, 4)) }
+}
+fn az_one(ft: Dyn, k: Str) -> i64 {
+    let rec = get(ft, k)
+    match get(rec, 1) {
+        AIf(c, t, el) => {
+            let m = az_cmp(c)
+            let op = get(m, 0)
+            let nt = az_calls(t, k)
+            let ne = az_calls(el, k)
+            let s0 = if op == "" { 0 }
+                else if nt == 1 && ne == 0 { az_sum_try(ft, k, rec, op, get(m, 1), get(m, 2), t, el) }
+                else if nt == 0 && ne == 1 { az_sum_try(ft, k, rec, az_neg(op), get(m, 1), get(m, 2), el, t) }
+                else { 0 }
+            let s = if s0 == 0 && op != "" && nt == 1 && ne == 0 && ord(k) == 36 { az_pow_try(ft, k, rec, op, get(m, 1), get(m, 2), t) } else { s0 }
+            if s == 1 || ord(k) == 36 || nt + ne < 2 || nt + ne >= 1000 { s } else {
+                var done := 0
+                for p in get(rec, 0) { if done == 0 { az_window_try(ft, k, rec, p)  if has(ft, "$loop$${k}$w") { az_one(ft, "$loop$${k}$w")  done := 1 } } }
+                done
+            }
+        },
+        _ => 0,
+    }
+}
+// ─── the report (`ax algebra f.ax`) ──────────────────────────────────────────────────────────────
+fn az_mono_show(c: i64, m: Dyn) -> Str {
+    var s := if c == 1 && len(keys(m)) > 0 { "" } else { int_to_str(c) }
+    for v in keys(m) { for i in 0..get(m, v) { s := if s == "" { v } else { "${s} * ${v}" } } }
+    s
+}
+fn po_num_show(p: Dyn) -> Str {
+    var s := ""
+    for k in keys(po_t(p)) {
+        let e = get(po_t(p), k)
+        let c: i64 = get(e, 0)
+        s := if s == "" { az_mono_show(c, get(e, 1)) } else if c < 0 { "${s} - ${az_mono_show(0 - c, get(e, 1))}" } else { "${s} + ${az_mono_show(c, get(e, 1))}" }
+    }
+    if s == "" { "0" } else { s }
+}
+fn po_show(p: Dyn) -> Str { if po_den(p) == 1 { po_num_show(p) } else { "(${po_num_show(p)}) / ${int_to_str(po_den(p))}" } }
+fn az_where(f: Str) -> Str { if ord(f) == 36 { "a loop in `${surface_fn(f)}`" } else { "`${f}`" } }
+fn az_row_show(e: Dyn) -> Str {
+    let b = get(e, 2)
+    if get(e, 0) == "power" {
+        "${az_where(get(e, 1))}: linear modulo ${get(b, 0)} over [${get(b, 1)}] - N steps as the N-th power of a checked ${int_to_str(get(b, 2))} x ${int_to_str(get(b, 2))} matrix, about log2 N squarings (from ${int_to_str(az_powmin())} steps)\n"
+    } else if get(e, 0) == "window" {
+        "${az_where(get(e, 1))}: overlapping recursion on `${get(b, 0)}`, offsets up to ${int_to_str(get(b, 1))} - evaluated upwards from ${int_to_str(get(b, 2))} in linear time and constant space\n"
+    } else {
+        let sol = get(b, 1)
+        let names = get(b, 3)
+        let nv = insert(insert(dict(), "#t", po_var("N")), "$az$r", po_int(0))
+        var s := "${az_where(get(e, 1))}: closed form after N steps, proved by induction\n"
+        for x in names { let nm = if x == "$az$r" { "sum added to the base value" } else { x }  s := "${s}    ${nm} = ${po_show(po_subst(dict(), get(sol, x), nv))}\n" }
+        for bx in get(b, 2) {
+            let others = if get(bx, 1) > 1 { " and the other values are within ${int_to_str(get(bx, 1))}" } else { "" }
+            s := "${s}    used when N <= ${int_to_str(get(bx, 0))}${others}\n"
+        }
+        s
+    }
+}
+pub fn algebra_report(ft: Dyn) -> Str {
+    var s := ""
+    if has(ft, "@algebra:") { for e in get(ft, "@algebra:") { s := "${s}${az_row_show(e)}" } }
+    if s == "" { "no loop or recursion with an algebraic form\n" } else { s }
+}
+pub fn algebra(ft: Dyn, ints: Dyn) -> Dyn {
+    // the runtime units compute on raw words (their arithmetic is unchecked): never touched.
+    if getenv("AX_ALGEBRA") == "0" || has(ft, "ax_arith_add") || has(ft, "ax_gci_nn") { ft }
+    else {
+        for k in keys(ft) {
+            if ord(k) != 64 { if az_typed(k, get(ft, k), ints) { az_one(ft, k) } }
+        }
+        if has(ft, "@accel:") { az_acc_all(ft) }
+        ft
+    }
+}

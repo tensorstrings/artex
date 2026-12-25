@@ -1,0 +1,281 @@
+// selfhost/tests/implement_tests.ax — `implement S by F [when G] using L` and
+// `carry T to F using L as N` (ADR-0195). An `implement` makes a `spec fn` callable at run time by
+// running a `pure fn` proved equal to it. Pins: both tiers run the implementation inside `when` and die
+// with one positioned message outside it; every refusal; that an unproved lemma stops every command
+// that would run the program; the verify lines; the carried theorem.
+//   scripts/ax test compiler/selfhost/tests/implement_tests.ax
+
+use tests::prelude
+use lexer
+use ast
+use parse
+use eval
+use emit
+use llvm
+use vm
+use verify
+use acir
+use typeck
+use resolve
+use grade
+use ugrade
+use lia
+use smt
+use fmt
+
+// ─── the verdict `ax check` prints first, without the driver ──────────────────────────────────────
+fn ck(src: Str) -> Str {
+    let se = parse_sentinel_err(src)
+    let ue = if len(se) > 0 { se } else { unbound_err(src) }
+    let te = if len(ue) > 0 { ue } else { tc_err(src) }
+    if len(te) > 0 { te } else { im_gate(lex(src)) }
+}
+fn rep(src: Str) -> Str { fail_report_nz(src) }
+fn spec() -> Str { "spec fn pages(n: i64) -> i64 decreases n {\n    if n <= 0 { 0 } else { 1 + pages(n - 10) }\n}\n" }
+fn fast() -> Str { "pure fn pages_fast(n: i64) -> i64 { (n + 9) / 10 }\n" }
+fn same() -> Str { "lemma pages_same(n: i64 where 0 <= n && n <= 1000000000) where pages(n) == pages_fast(n) decreases n {\n    if n > 10 {\n        pages_same(n - 10)\n        unfold pages_fast(n - 10)\n    } else if n > 0 { unfold pages(n - 10) }\n}\n" }
+fn impl() -> Str { "implement pages by pages_fast\n    when 0 <= n && n <= 1000000000\n    using pages_same\n" }
+fn base() -> Str { "${spec()}${fast()}${same()}" }
+fn unit(body: Str) -> Str { "${base()}${impl()}fn main() -> i64 {\n${body}    0\n}\n" }
+fn m() -> Str { "fn main() -> i64 { 0 }\n" }
+
+// ─── both tiers, as child processes (the tieragree_tests pattern, with standard error) ───────────
+fn im_root() -> Str {
+    let r = getenv("AX_RT_SRC")
+    let suf = "compiler/selfhost/rt.ax"
+    if len(r) > len(suf) && substr(r, len(r) - len(suf), len(suf)) == suf { substr(r, 0, len(r) - len(suf)) } else { "" }
+}
+fn im_tmp() -> Str { let t = getenv("TMPDIR")  if len(t) > 0 { t } else { "/tmp" } }
+fn im_file(name: Str, src: Str) -> Str { let f = "${im_tmp()}/ax_im_${name}.ax"  let w = write_file(f, src)  f }
+// "<exit code>|<captured output>"
+fn im_cap(rc: i64, out: Str) -> Str { "${int_to_str(rc)}|${read_file(out)}" }
+fn axc(args: Str, f: Str, out: Str) -> Str {
+    let rc = system("AX_GC=0 AX_RT_SRC=${im_root()}compiler/selfhost/rt.ax AX_GC_SRC=${im_root()}compiler/selfhost/gc.ax ${im_root()}compiler/target/native/axc ${args} ${f} > ${f}.${out} 2>&1")
+    im_cap(rc, "${f}.${out}")
+}
+fn tier_i(f: Str) -> Str { axc("interp-run", f, "int") }
+fn tier_n(name: Str, f: Str) -> Str {
+    let b = axc("build --native-only", f, "bld")
+    if substr(b, 0, 2) != "0|" { "(build failed) ${b}" }
+    else {
+        let rc = system("${im_tmp()}/ax_im_${name} > ${f}.nat 2>&1")
+        im_cap(rc, "${f}.nat")
+    }
+}
+fn both(name: Str, src: Str, want: Str) -> i64 {
+    let f = im_file(name, src)
+    chk_s("${name}: interpreter", tier_i(f), want) + chk_s("${name}: native", tier_n(name, f), want)
+}
+
+fn test_runs_the_implementation() -> i64 {
+    // 10^9 would take 10^8 non-tail calls by the specification.
+    both("run", unit("    print(pages(0))\n    print(pages(10))\n    print(pages(11))\n    print(pages(1000000000))\n"), "0|0\n1\n2\n100000000\n")
+}
+fn test_called_from_everywhere() -> i64 {
+    // from a pure fn, a loop, a lambda and as a function value
+    both("calls", "${base()}${impl()}pure fn twice(n: i64) -> i64 { 2 * pages(n) }\nfn ap(f: (i64) -> i64, n: i64) -> i64 { f(n) }\nfn main() -> i64 {\n    var i := 0\n    var s := 0\n    while i < 30 {\n        s := s + pages(i)\n        i := i + 1\n    }\n    print(s)\n    print(twice(25))\n    print(ap(pages, 95))\n    print(ap(fn(k: i64) => pages(k), 101))\n    0\n}\n", "0|57\n6\n10\n11\n")
+}
+fn test_dies_outside_when() -> i64 {
+    let f = im_file("out", unit("    print(pages(20))\n    print(pages(0 - 25))\n"))
+    let i = tier_i(f)
+    chk_has("dies named, after the good call", i, "101|2\nerror: panic: contract violation: `pages(-25)` is outside the `when` of `implement pages by pages_fast`")
+    + chk_has("... at the `when`", i, "ax_im_out.ax:12:5")
+    + chk_s("... and the native program says the same", tier_n("out", f), i)
+}
+fn test_bool_and_two_parameters() -> i64 {
+    let src = "spec fn sm(a: i64, b: i64, k: Bool) -> Bool { a + a > b }\npure fn sm_fast(sm: i64, b: i64, k: Bool) -> Bool { 2 * sm > b }\nlemma bp(x: i64, y: i64, s: Bool where x <= y) where sm_fast(x, y, s) == sm(x, y, s) { }\nimplement sm by sm_fast when a <= b using bp\nfn main() -> i64 {\n    print(sm(2, 3, true))\n    print(sm(0 - 1, 2, true))\n    print(sm(3, 2, false))\n    0\n}\n"
+    let f = im_file("two", src)
+    let i = tier_i(f)
+    chk_has("the lemma may name its parameters differently and be written the other way round", i, "101|true\nfalse\n")
+    + chk_has("every argument is shown", i, "`sm(3, 2, false)` is outside")
+    + chk_s("both tiers", tier_n("two", f), i)
+}
+// The native solver does not split on a `Bool` parameter, so this true lemma is z3's only: refused.
+fn test_branch_on_bool_parameter() -> i64 {
+    chk_has("a true lemma only z3 proves", ck("spec fn s(a: i64, k: Bool) -> i64 { if k { a } else { a + a } }\npure fn f(a: i64, k: Bool) -> i64 { if k { a } else { 2 * a } }\nlemma l(a: i64, k: Bool) where s(a, k) == f(a, k) { }\nimplement s by f using l\n${m()}"), "lemma `l` is not proved: UNDECIDED")
+}
+fn test_no_when() -> i64 {
+    both("nowhen", "spec fn dbl(n: i64) -> i64 { n + n }\npure fn dbl2(n: i64) -> i64 { 2 * n }\nlemma d(n: i64) where dbl(n) == dbl2(n) { }\nimplement dbl by dbl2 using d\nfn main() -> i64 {\n    print(dbl(0 - 21))\n    0\n}\n", "0|-42\n")
+}
+
+// ─── syntax ───────────────────────────────────────────────────────────────────────────────────────
+fn test_contextual_words() -> i64 {
+    let old = "fn implement(by: i64, when: i64) -> i64 { let using = by  let carry = when  using + carry }\nfn carry(to: i64) -> i64 { to }\nfn main() -> i64 { implement(1, 2) + carry(3) }\n"
+    chk_s("the words stay ordinary identifiers", ck(old), "") + chk_i("... and run", run_program(old), 6)
+}
+fn test_malformed() -> i64 {
+    chk_has("no `by`", ck("${base()}implement pages pages_fast using pages_same\n${m()}"), "expected `by` and a function name")
+    + chk_has("no `using`", ck("${base()}implement pages by pages_fast when 0 <= n\n${m()}"), "expected `when CONDITION using LEMMA`")
+    + chk_has("an empty `when`", ck("${base()}implement pages by pages_fast when using pages_same\n${m()}"), "expected a condition after `when`")
+    + chk_has("two conditions", ck("${base()}implement pages by pages_fast when 0 <= n n < 5 using pages_same\n${m()}"), "unexpected token 'n' in the `when`")
+    + chk_has("cut off at the end of the file", ck("${base()}implement pages by"), "expected `by` and a function name")
+    + chk_has("a malformed carry", ck("${base()}carry pages_same to pages_fast using pages_same\n${m()}"), "malformed `carry`")
+}
+fn test_fmt() -> i64 {
+    let want = "implement pages by pages_fast\n    when 0 <= n && n <= 9\n    using pages_same\ncarry a to b using c as d\n"
+    chk_s("clause lines are indented", fmt_src("implement pages by pages_fast\nwhen 0 <= n  &&  n <= 9\n  using pages_same\ncarry a to b using c as d\n"), want)
+    + chk_s("... and that is stable", fmt_src(want), want)
+    + chk_s("the words are plain identifiers inside a body", fmt_src("fn f() -> i64 {\n    var when := 1\n    when := 2\n    when\n}\n"), "fn f() -> i64 {\n    var when := 1\n    when := 2\n    when\n}\n")
+}
+fn test_table() -> i64 {
+    let ft = dict()
+    let toks = lex(unit(""))
+    let u = parse_defs(toks, 0, len(toks), ft)
+    let ll = compile_ll(unit("    print(pages(20))\n"))
+    chk("the table a backend reads holds a runnable `pages`", has(ft, "pages") && has(ft, "@implw:pages"))
+    + chk("the checker's view holds the specification", has(ghost_view(ft), "@isspec:pages") && len(get(get(ft, "pages"), 0)) == 1 && has(ft, "@dec:pages"))
+    + chk("the lemma leaves no code", !str_has(ll, "pages_same"))
+}
+
+// ─── refusals that need no proof ──────────────────────────────────────────────────────────────────
+fn bad(decl: Str) -> Str { ck("${base()}${decl}\n${m()}") }
+fn test_unknown_names() -> i64 {
+    let e = bad("implement page by pages_fast when 0 <= n using pages_same")
+    chk_has("the specification", e, "unknown spec fn `page` in an `implement`")
+    + chk_has("... with a suggestion", e, "did you mean `pages`?")
+    + chk_has("... positioned", e, "@pos:")
+    + chk_has("the function", bad("implement pages by pages_fats when 0 <= n using pages_same"), "unknown function `pages_fats`")
+    + chk_has("the lemma", bad("implement pages by pages_fast when 0 <= n using pages_sam"), "unknown lemma `pages_sam`")
+}
+fn test_wrong_kinds() -> i64 {
+    chk_has("replacing a function that runs is not supported", bad("implement pages_fast by pages when 0 <= n using pages_same"), "`implement` needs a `spec fn`, and `pages_fast` is not one")
+    + chk_has("a spec fn cannot implement", bad("implement pages by pages when 0 <= n using pages_same"), "it is a spec fn, which has no program to run")
+    + chk_has("an ordinary fn cannot either", bad("fn slow(n: i64) -> i64 { n }\nimplement pages by slow when 0 <= n using pages_same"), "it is not declared `pure fn`")
+    + chk_has("a function is not a lemma", bad("implement pages by pages_fast when 0 <= n using pages_fast"), "`pages_fast` is not a lemma")
+    + chk_has("outside i64 and Bool", ck("spec fn sl(s: Str) -> i64 { len(s) }\npure fn sf(s: Str) -> i64 { len(s) }\nlemma l(s: Str) where sl(s) == sf(s) { }\nimplement sl by sf using l\n${m()}"), "its signature is `(Str) -> i64`")
+}
+fn test_signature() -> i64 {
+    chk_has("arity", bad("pure fn two(n: i64, k: i64) -> i64 { n }\nimplement pages by two when 0 <= n using pages_same"), "their signatures differ, `(i64, i64) -> i64` and `(i64) -> i64`")
+    + chk_has("result", bad("pure fn yes(n: i64) -> Bool { n > 0 }\nimplement pages by yes when 0 <= n using pages_same"), "their signatures differ, `(i64) -> Bool`")
+}
+fn test_lemma_shape() -> i64 {
+    let w = "does not state that `pages` and `pages_fast` are equal"
+    chk_has("an inequality", bad("lemma le(n: i64 where 0 <= n) where pages(n) <= pages_fast(n) { }\nimplement pages by pages_fast when 0 <= n using le"), w)
+    + chk_has("different arguments", bad("lemma sh(n: i64, k: i64) where pages(n) == pages_fast(k) { }\nimplement pages by pages_fast when 0 <= n using sh"), w)
+    + chk_has("a special case", bad("lemma z(n: i64) where pages(0) == pages_fast(0) { }\nimplement pages by pages_fast when 0 <= n using z"), w)
+    + chk_has("a parameter outside the equation", bad("lemma ex(n: i64, k: i64 where k == 7) where pages(n) == pages_fast(n) { }\nimplement pages by pages_fast when 0 <= n using ex"), w)
+    + chk_has("an equation about something else", bad("pure fn other(n: i64) -> i64 { n }\nlemma o(n: i64) where pages(n) == other(n) { }\nimplement pages by pages_fast when 0 <= n using o"), w)
+    + chk_has("the equation plus more", bad("lemma pl(n: i64 where 0 <= n) where pages(n) == pages_fast(n) && 0 <= n { }\nimplement pages by pages_fast when 0 <= n using pl"), w)
+}
+fn test_when_form() -> i64 {
+    chk_has("arithmetic could trap", bad("implement pages by pages_fast when 0 <= n + 1 using pages_same"), "may only compare `i64` parameters and integer literals")
+    + chk_has("a call could die", bad("implement pages by pages_fast when pages_fast(n) >= 0 using pages_same"), "may only compare")
+    + chk_has("a name that is no parameter", bad("implement pages by pages_fast when 0 <= k using pages_same"), "unbound variable `k` in the `when` of `implement pages`")
+}
+fn test_two_implementations() -> i64 {
+    chk_has("refused at the second", ck("${base()}${impl()}${impl()}${m()}"), "`spec fn pages` already has an implementation, `pages_fast`")
+}
+fn test_circular() -> i64 {
+    // the lemma is true and proves; running `spec1` would never return.
+    let direct = "spec fn spec1(x: i64) -> i64 { x + 1 }\npure fn impl1(x: i64) -> i64 { spec1(x) }\nlemma silly(x: i64) where spec1(x) == impl1(x) { }\n"
+    chk_has("the lemma is proved", rep("${direct}${m()}"), "silly: `spec1(x) == impl1(x)` — PROVED [native, checked]")
+    + chk_has("directly", ck("${direct}implement spec1 by impl1 using silly\n${m()}"), "circular implementation: `spec1` runs `impl1`, which calls `spec1` again (`impl1` calls `spec1`)")
+    + chk_has("through a helper", ck("spec fn s1(x: i64) -> i64 { x + 1 }\npure fn h(x: i64) -> i64 { s1(x) }\npure fn f1(x: i64) -> i64 { h(x) }\nlemma l1(x: i64) where s1(x) == f1(x) { unfold h(x) }\nimplement s1 by f1 using l1\n${m()}"), "(`f1` calls `h` calls `s1`)")
+    + chk_has("through another implement", ck("spec fn a(x: i64) -> i64 { x + 1 }\nspec fn b(x: i64) -> i64 { x + 1 }\npure fn fa(x: i64) -> i64 { b(x) }\npure fn fb(x: i64) -> i64 { a(x) }\nlemma la(x: i64) where a(x) == fa(x) { unfold b(x) }\nlemma lb(x: i64) where b(x) == fb(x) { unfold a(x) }\nimplement a by fa using la\nimplement b by fb using lb\n${m()}"), "(`fa` calls `b` calls `fb` calls `a`)")
+    // a mention in ghost code runs nothing, so it is no cycle.
+    + chk_s("ghost code does not count", ck("spec fn s2(x: i64) -> i64 { x + 1 }\npure fn f2(x: i64) -> i64 {\n    assert s2(x) == s2(x)\n    1 + x\n}\nlemma l2(x: i64) where s2(x) == f2(x) { }\nimplement s2 by f2 using l2\n${m()}"), "")
+}
+fn test_chain_is_fine() -> i64 {
+    both("chain", "spec fn a(x: i64) -> i64 { x + 1 }\nspec fn b(x: i64) -> i64 { x + 2 }\npure fn fa(x: i64) -> i64 { 1 + x }\npure fn fb(x: i64) -> i64 { a(x) + 1 }\nlemma la(x: i64) where a(x) == fa(x) { }\nlemma lb(x: i64) where b(x) == fb(x) { unfold a(x) }\nimplement a by fa using la\nimplement b by fb using lb\nfn main() -> i64 {\n    print(b(40))\n    0\n}\n", "0|42\n")
+}
+fn test_still_refused_without_implement() -> i64 {
+    chk_has("a spec fn alone does not run", ck("${base()}fn main() -> i64 { pages(3) }\n"), "calls the `spec fn pages` from run-time code")
+}
+
+// ─── refusals that come from the proof ────────────────────────────────────────────────────────────
+fn off() -> Str { "${spec()}pure fn pages_fast(n: i64) -> i64 { n / 10 + 1 }\n${same()}${impl()}" }
+fn test_off_by_one() -> i64 {
+    let e = ck("${off()}${m()}")
+    chk_has("the lemma is false, with the input that shows it", e, "cannot run `pages_fast` for `pages`: lemma `pages_same` is false: `pages(0)` is 0, but `pages_fast(0)` is 1 (ADR-0195)")
+    + chk_has("a later disagreement is found too", ck("${spec()}pure fn pages_fast(n: i64) -> i64 { if n == 0 { 0 } else { n / 10 + 1 } }\n${same()}${impl()}${m()}"), "`pages(10)` is 1, but `pages_fast(10)` is 2")
+}
+fn test_true_but_unproved() -> i64 {
+    let src = "${spec()}${fast()}lemma pages_same(n: i64 where 0 <= n && n <= 1000000000) where pages(n) == pages_fast(n) { }\n${impl()}${m()}"
+    chk_has("a true equation without a proof does not count", ck(src), "lemma `pages_same` is not proved: UNDECIDED")
+}
+fn test_proof_resting_on_something_unproved() -> i64 {
+    let src = "${spec()}${fast()}lemma guess(n: i64 where 0 <= n && n <= 1000000000) where pages(n) == pages_fast(n) { }\nlemma pages_same(n: i64 where 0 <= n && n <= 1000000000) where pages(n) == pages_fast(n) { guess(n) }\n${impl()}${m()}"
+    let e = ck(src)
+    chk_has("modulo is not proved", e, "lemma `pages_same` is not proved: PROVED [native, checked] modulo the lemma `guess`")
+    + chk_has("nor is a proof resting on a bad assert", ck("${spec()}${fast()}lemma pages_same(n: i64 where 0 <= n && n <= 1000000000) where pages(n) == pages_fast(n) { assert pages(n) == pages_fast(n) }\n${impl()}${m()}"), "modulo the assert")
+}
+fn test_when_does_not_cover() -> i64 {
+    let e = ck("${base()}implement pages by pages_fast when n <= 1000000000 using pages_same\n${m()}")
+    chk_has("a `when` wider than the lemma", e, "`when n <= 1000000000` is not proved to imply the precondition of lemma `pages_same`, `0 <= n && n <= 1000000000`")
+    + chk_has("no `when` at all", ck("${base()}implement pages by pages_fast using pages_same\n${m()}"), "it has no `when`, but the precondition of lemma `pages_same` is")
+    + chk_s("a narrower one is fine", ck("${base()}implement pages by pages_fast when 5 <= n && n < 100 using pages_same\n${m()}"), "")
+    // `ic(n) == i2(n)` holds everywhere by definition, but `i2` may be called only from 0 up.
+    + chk_has("the implementation's own `where` counts", ck("pure fn i2(n: i64 where n >= 0) -> i64 { n }\nspec fn ic(n: i64) -> i64 { i2(n) }\nlemma il(n: i64) where ic(n) == i2(n) { }\nimplement ic by i2 when n >= 0 - 5 using il\n${m()}"), "is not proved to imply the `where` of `i2`, `n >= 0`")
+    + chk_s("... and is accepted when covered", ck("pure fn i2(n: i64 where n >= 0) -> i64 { n }\nspec fn i1(n: i64) -> i64 { n }\nlemma il(n: i64 where n >= 0) where i1(n) == i2(n) { }\nimplement i1 by i2 when n >= 1 using il\n${m()}"), "")
+}
+fn test_termination() -> i64 {
+    // congruence alone proves `st(x) == ft(x)`; `spin` never returns.
+    let src = "pure fn spin(x: i64) -> i64 { spin(x) }\nspec fn st(x: i64) -> i64 { spin(x) }\npure fn fin(x: i64) -> i64 { spin(x) }\nlemma sl(x: i64) where st(x) == fin(x) { }\nimplement st by fin using sl\n${m()}"
+    chk_has("a function that may not return", ck(src), "is not proved to return on every input")
+}
+fn test_every_command_refuses() -> i64 {
+    let f = im_file("gate", "${off()}fn test_it() -> i64 { pages(20) - 3 }\nfn main() -> i64 {\n    print(pages(20))\n    0\n}\n")
+    let lib = im_file("gatelib", "// ax:lib-unit\n${off()}${m()}")
+    let un = im_file("gateun", "// ax:test-unchecked: pinning the gate\n${off()}fn test_it() -> i64 { pages(20) - 3 }\n")
+    let w = "error[AX0034]: cannot run `pages_fast` for `pages`"
+    chk_has("check", axc("check", f, "o1"), w)
+    + chk_has("build", axc("build", f, "o2"), w)
+    + chk_has("run", axc("run", f, "o3"), w)
+    + chk_has("interp-run", axc("interp-run", f, "o4"), w)
+    + chk_has("test", axc("test", f, "o5"), w)
+    + chk_has("interp-test", axc("interp-test", f, "o6"), w)
+    + chk_has("emit", axc("emit", f, "o7"), "1|error: front-end check failed")
+    + chk_has("a library unit", axc("build", lib, "o8"), w)
+    + chk_has("an unchecked test unit", axc("test", un, "o9"), w)
+    + chk_has("verify reports it and fails", axc("verify --no-z3", f, "o10"), "1|verify FAILED: 1 `implement` declaration(s) not established")
+}
+
+// ─── verify ───────────────────────────────────────────────────────────────────────────────────────
+fn test_verify_line() -> i64 {
+    chk_has("established", rep(unit("")), "  implement  pages by pages_fast when `0 <= n && n <= 1000000000` using `pages_same` — PROVED [native, checked]\n")
+    + chk_has("not established", rep("${off()}${m()}"), "using `pages_same` — NOT ESTABLISHED (lemma `pages_same` is false")
+    // a caller's contract is still proved about the specification.
+    + chk_has("a run-time caller", rep("${base()}${impl()}lemma nn(n: i64) where pages(n) >= 0 decreases n { if n > 0 { nn(n - 10) } }\nfn sheets(n: i64) -> i64 where result >= 1 {\n    nn(n)\n    pages(n) + 1\n}\n${m()}"), "  refine     sheets: `result >= 1` — PROVED [native, checked]")
+}
+
+// the run-time body calls `panic`, `concat` and the implementation: a parameter may not shadow them.
+fn test_no_capture() -> i64 {
+    both("capture", "spec fn s(g: i64, concat: i64) -> i64 { g + concat }\npure fn g(a: i64, b: i64) -> i64 { b + a }\nlemma l(a: i64, b: i64 where a >= 0) where s(a, b) == g(a, b) { }\nimplement s by g when g >= 0 using l\nfn main() -> i64 {\n    print(s(1, 2))\n    0\n}\n", "0|3\n")
+    + chk_has("a program with its own `panic`", ck("${base()}${impl()}fn panic(s: Str) -> i64 { 7 }\n${m()}"), "this program defines its own")
+}
+
+// ─── carry ────────────────────────────────────────────────────────────────────────────────────────
+fn mono() -> Str { "lemma pages_nonneg(n: i64) where pages(n) >= 0 decreases n { if n > 0 { pages_nonneg(n - 10) } }\nlemma pages_mono(n: i64, k: i64 where n <= k) where pages(n) <= pages(k) decreases k {\n    if k > 0 { if n > 0 { pages_mono(n - 10, k - 10) } else { pages_nonneg(k) } }\n}\n" }
+fn test_carry() -> i64 {
+    let src = "${base()}${mono()}carry pages_mono to pages_fast using pages_same as fast_mono\nfn gap(a: i64 where 0 <= a, b: i64 where a <= b && b <= 1000) -> i64 where result >= 0 {\n    fast_mono(a, b)\n    pages_fast(b) - pages_fast(a)\n}\nfn main() -> i64 { gap(5, 95) }\n"
+    let r = rep(src)
+    chk_s("checks", ck(src), "")
+    + chk_has("the statement is about the implementation now", r, "  lemma      fast_mono: `pages_fast(n) <= pages_fast(k)` — PROVED [native, checked]\n")
+    + chk_has("the added preconditions are shown", r, "  carry      fast_mono: `pages_mono` restated for `pages_fast` using `pages_same`, where `0 <= n && n <= 1000000000 && 0 <= k && k <= 1000000000`\n")
+    + chk_i("it is erased", run_program(src), 9)
+}
+fn test_carry_a_false_equation() -> i64 {
+    let r = rep("${off()}${mono()}carry pages_mono to pages_fast using pages_same as fast_mono\n${m()}")
+    chk("nothing is moved for free", !str_has(r, "fast_mono: `pages_fast(n) <= pages_fast(k)` — PROVED [native, checked]\n"))
+}
+fn test_carry_refusals() -> i64 {
+    chk_has("unknown theorem", bad("carry nope to pages_fast using pages_same as x1"), "unknown lemma `nope` in a `carry`")
+    + chk_has("unknown equation", bad("${mono()}carry pages_mono to pages_fast using nope as x1"), "unknown lemma `nope` in a `carry`")
+    + chk_has("not an equation about the function", bad("${mono()}carry pages_mono to pages_fast using pages_nonneg as x1"), "is not an equation `SPEC(x, ..) == pages_fast(x, ..)`")
+    + chk_has("nothing to carry", bad("lemma t(n: i64) where n == n { }\ncarry t to pages_fast using pages_same as x1"), "does not mention `pages`")
+    + chk_has("a name already taken", bad("${mono()}carry pages_mono to pages_fast using pages_same as pages_nonneg"), "`carry` would define `pages_nonneg`, which already exists")
+}
+
+// ─── modules ──────────────────────────────────────────────────────────────────────────────────────
+fn test_modules() -> i64 {
+    let d = "${im_tmp()}/ax_im_mods"
+    let u = system("rm -rf ${d}; mkdir -p ${d}")
+    let a = write_file("${d}/paging.ax", "pub ${spec()}pub ${fast()}${same()}${impl()}")
+    let b = write_file("${d}/main.ax", "use paging::{pages}\nfn main() -> i64 {\n    print(pages(95))\n    print(pages(0 - 1))\n    0\n}\n")
+    let i = tier_i("${d}/main.ax")
+    let bl = axc("build --native-only", "${d}/main.ax", "bld")
+    let rc = system("${d}/main > ${d}/nat 2>&1")
+    chk_has("an imported spec fn runs", i, "101|10\nerror: panic: contract violation: `pages(-1)`")
+    + chk_has("... and its death names the declaring file", i, "paging.ax:12:5")
+    + chk_s("both tiers", im_cap(rc, "${d}/nat"), i)
+}

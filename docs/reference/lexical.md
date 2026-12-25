@@ -183,7 +183,7 @@ Reserved words used by the grammar: `fn`, `let`, `var`, `if`, `else`, `match`, `
 `aff`, `ghost`, `gr`, `defect`, `true`, `false`. `return` is not a keyword (see
 [control](control.md)).
 
-Six words are keywords only in one position each, so they remain usable as names
+These words are keywords only in one position each, so they remain usable as names
 elsewhere ([verification](verification.md)): `pure` directly before `fn`; `spec` directly
 before `fn` at the start of a declaration (`spec fn`, a function for specifications only);
 `lemma` at the start of a declaration followed by a name and `(`; `decreases` as the last
@@ -192,7 +192,8 @@ statement when it is not followed by a parenthesized argument list (`assert(cond
 still the run-time builtin; `assert x > 0` and `assert (a + b) / 2 <= b` are static proof
 steps); and `unfold` at the start of a statement followed by a name and `(` (`unfold f(x)`,
 a proof step; `unfold(x)` is an ordinary call and `let unfold = ..` an ordinary binding).
-`pub` may precede `pure fn` and `spec fn`.
+`implement` and `carry` are keywords at the start of a declaration before a name, and `by`, `when`,
+`to`, `using` and `as` only inside those two declarations. `pub` may precede `pure fn` and `spec fn`.
 
 Builtin function names (`len`, `get`, `push`, `print`, `log`, `sqrt`, `min`, `max`, ...)
 are reserved in practice: a user function or effect operation with the same name is

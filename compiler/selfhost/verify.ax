@@ -17,9 +17,9 @@
 // lower an arithmetic term (AE) to a VTerm. Non-fragment terms mark themselves "unsupported".
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{ae_span, dym_best, is_bool_sp, is_tuple_tag, is_upper, pos_at, rs_names, rs_walk, streq, surface_fn}
+use ast::{fv_collect, ae_span, dym_best, is_bool_sp, is_tuple_tag, is_upper, pos_at, rs_names, rs_walk, streq, surface_fn}
 use ugrade::{ae_pred_ok, body_grade, ug_vpre, ug_vundis, vcmp_is, vcmp_neg, vpath_add, vpath_copy}
-use parse::{ghost_view, nat_set, nlit_err, parse_defs, parse_expr, read, tok_lexeme}
+use parse::{ghost_view, gp_strip, im_eqn, nat_set, nlit_err, parse_defs, parse_expr, read, tok_lexeme}
 use eval::{bi_class, is_builtin}
 use emit::{bc1, bc2}
 use visibility::{vis_setall}
@@ -454,9 +454,14 @@ fn sw_args2(args: Dyn, i: i64, env: Dyn, ctr: Dyn, acc: Dyn, ft: Dyn) -> Dyn {
 }
 // substitute name list `ns` -> term list `ts` (position-wise) through `e`. Sequential is safe
 // here: replacement terms carry only SSA/"$"-versioned or same-variable names.
+// all names at once: a term may mention a name another one replaces (`s := s + i  i := i + 1`, or a
+// swap), so the names first become placeholders no term contains (ADR-0194).
 fn sw_subst_names(e: AE, ns: Dyn, ts: Dyn, i: i64) -> AE {
-    if i < len(ns) && i < len(ts) { sw_subst_names(subst_ae(e, get(ns, i), get(ts, i)), ns, ts, i + 1) } else { e }
+    let n = if len(ns) < len(ts) { len(ns) } else { len(ts) }
+    sw_sub_out(sw_sub_in(e, ns, i, n), ts, i, n)
 }
+fn sw_sub_in(e: AE, ns: Dyn, i: i64, n: i64) -> AE { if i < n { sw_sub_in(subst_ae(e, get(ns, i), AVar("$ss$${int_to_str(i)}", 0 - 1)), ns, i + 1, n) } else { e } }
+fn sw_sub_out(e: AE, ts: Dyn, i: i64, n: i64) -> AE { if i < n { sw_sub_out(subst_ae(e, "$ss$${int_to_str(i)}", get(ts, i)), ts, i + 1, n) } else { e } }
 fn sw_avlist(fr: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(fr) { sw_avlist(fr, i + 1, push(acc, AVar(get(fr, i), 0 - 1))) } else { acc }
 }
@@ -1938,12 +1943,41 @@ fn sw_goal_bad(hyps: Dyn, goals: Dyn, j: i64) -> Bool {
         if discharge_lia(vc) == 2 { sw_goal_bad(hyps, goals, j + 1) } else { true }
     } else { false }
 }
+// a state argument with the path's own equations applied: `i := i + 1` reaches the self-call as a
+// fresh name i' with the hypothesis i' == i + 1, and a product i' * i' in the goal does not expand
+// for the solver. Replacing x by t in the GOAL is sound because x == t is among the hypotheses.
+// Newest first, so a chain of updates unwinds to the loop-head names (ADR-0194).
+fn sw_inl(e: AE, path: Dyn, i: i64) -> AE {
+    if i < 0 { e }
+    else {
+        let e2 = match get(path, i) {
+            AEq(a, t) => match a { AVar(x, sp) => if ae_term_okv(t) && !sw_mentions(t, x) && !sw_divs(t) { subst_ae(e, x, t) } else { e }, _ => e },
+            _ => e,
+        }
+        sw_inl(e2, path, i - 1)
+    }
+}
+// (a quotient or remainder keeps its name: it is one atom there, and `g / h` is outside the fragment.)
+fn sw_divs(e: AE) -> Bool { match e { ADiv(a, b) => true, AMod(a, b) => true, AAdd(a, b) => sw_divs(a) || sw_divs(b), ASub(a, b) => sw_divs(a) || sw_divs(b), AMul(a, b) => sw_divs(a) || sw_divs(b), _ => false } }
+fn sw_mentions(e: AE, x: Str) -> Bool { let vs = dict()  let u = fv_collect(e, vs)  has(vs, x) }
+fn sw_inls(args: Dyn, path: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(args) { sw_inls(args, path, i + 1, push(acc, sw_inl(get(args, i), path, len(path) - 1))) } else { acc } }
+// the goals of one obligation: over the state args as they are when every one proves that way, else
+// over the expanded ones.
+fn sw_ob_goals(ob: Dyn, inv: AE, s: Dyn) -> Dyn {
+    let goals = list()
+    let u = sw_conj(sw_subst_names(inv, s, get(ob, 1), 0), goals)
+    if !sw_goal_bad(vpreds(get(ob, 0), 0, list()), goals, 0) { goals }
+    else {
+        let g2 = list()
+        let w = sw_conj(sw_subst_names(inv, s, sw_inls(get(ob, 1), get(ob, 0), 0, list()), 0), g2)
+        g2
+    }
+}
 // does some obligation fail to prove inv over its state args? (L1 lia; state args lead.)
 fn sw_ob_bad(obs: Dyn, i: i64, inv: AE, s: Dyn) -> Bool {
     if i < len(obs) {
         let ob = get(obs, i)
-        let goals = list()
-        let u = sw_conj(sw_subst_names(inv, s, get(ob, 1), 0), goals)
+        let goals = sw_ob_goals(ob, inv, s)
         if sw_goal_bad(vpreds(get(ob, 0), 0, list()), goals, 0) { true } else { sw_ob_bad(obs, i + 1, inv, s) }
     } else { false }
 }
@@ -1989,8 +2023,7 @@ pub fn loopinv_reason_m(k: Str, ftable: Dyn, md: i64) -> Str {
 fn li_obvcs(obs: Dyn, i: i64, inv: AE, s: Dyn, acc: Dyn) -> Dyn {
     if i < len(obs) {
         let ob = get(obs, i)
-        let goals = list()
-        let u = sw_conj(sw_subst_names(inv, s, get(ob, 1), 0), goals)
+        let goals = sw_ob_goals(ob, inv, s)
         li_obvcs(obs, i + 1, inv, s, cs_vc1(vpreds(get(ob, 0), 0, list()), goals, 0, acc))
     } else { acc }
 }
@@ -2827,8 +2860,9 @@ fn pe_call(f: Str, args: Dyn, sp: i64, md: Str, fr: Dyn, bd: Dyn, cx: Dyn) -> St
     if f == "@assert" { pe_list(args, 0, "pred", fr, bd, cx) }
     else if f == "@unfold" && len(args) == 1 { pe_unfold(get(args, 0), sp, md, fr, bd, cx) }
     // a `spec fn` (ADR-0161 round 2) exists only for specifications: run-time code — an ordinary
-    // body or a `pure fn` body, outside its asserts and lemma arguments — may not call it.
-    else if (md == "free" || md == "pure") && has(ft, concat("@isspec:", f)) && !has(bd, f) { pe_e(sp, "${pe_who(md, get(cx, 1))} calls the `spec fn ${f}` from run-time code — a spec fn exists only for specifications and is erased from both tiers", "call it only from `where` predicates, `assert` steps, lemma statements and bodies, and other spec fns; for a run-time value write a `pure fn`") }
+    // body or a `pure fn` body, outside its asserts and lemma arguments — may not call it, unless an
+    // `implement` declaration (ADR-0195) gives it a program to run.
+    else if (md == "free" || md == "pure") && has(ft, concat("@isspec:", f)) && !has(ft, concat("@implw:", f)) && !has(bd, f) { pe_e(sp, "${pe_who(md, get(cx, 1))} calls the `spec fn ${f}` from run-time code — a spec fn exists only for specifications and is erased from both tiers", "call it only from `where` predicates, `assert` steps, lemma statements and bodies, and other spec fns; for a run-time value write a `pure fn`, or prove one equal to it and declare `implement ${f} by ..`") }
     else if substr(f, 0, 4) == "@ty:" || substr(f, 0, 6) == "@cast:" { pe_list(args, 0, md, fr, bd, cx) }
     else if substr(f, 0, 1) == "@" { "" }
     else if md == "free" {
@@ -3039,6 +3073,185 @@ fn pe_unfold(c: AE, sp: i64, md: Str, fr: Dyn, bd: Dyn, cx: Dyn) -> Str {
         }
     }
 }
+
+// ─── `implement S by F [when G] using L`: the rules that need no solver (ADR-0195) ───────────────
+// The names and their signatures, the lemma's statement, the form of `when`, one implementation per
+// spec fn, and no cycle through run-time calls. That L is proved, that S and F terminate, and that G
+// implies the preconditions is llvm.ax im_prove, which `ax check` and every build run after typing.
+fn im_e(sp: i64, msg: Str, help: Str) -> Str { pos_at(sp, "${msg} (ADR-0195)\nhelp: ${help}") }
+pub fn imp_err_ft(ft: Dyn) -> Str {
+    let e = if has(ft, "@impls") { im_each(ft, get(ft, "@impls"), 0, dict()) } else { "" }
+    if len(e) > 0 { e }
+    else if has(ft, "@carryerr") { let d = get(ft, "@carryerr")  "${get(d, get(keys(d), 0))} (ADR-0195)" }
+    else { "" }
+}
+fn im_each(ft: Dyn, xs: Dyn, i: i64, seen: Dyn) -> Str {
+    if i < len(xs) {
+        let e = get(xs, i)
+        let s = get(e, 0)
+        let d = if has(seen, s) { im_e(get(e, 1), "`spec fn ${s}` already has an implementation, `${get(seen, s)}`", "keep one `implement ${s} by ..`") } else { im_one(ft, e) }
+        if len(d) > 0 { d } else { im_each(ft, xs, i + 1, insert(seen, s, get(e, 2))) }
+    } else { "" }
+}
+fn im_near(ft: Dyn, x: Str) -> Str { let b = dym_best(x, im_fnames(keys(ft), 0, list()))  if len(b) > 0 { "did you mean `${b}`?" } else { "define it, or import it" } }
+fn im_fnames(ks: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ks) { let c = substr(get(ks, i), 0, 1)  im_fnames(ks, i + 1, if c == "@" || c == "$" { acc } else { push(acc, get(ks, i)) }) } else { acc } }
+fn im_sig(ft: Dyn, f: Str) -> Str { "(${im_tys(get(get(ft, f), 4), 0, "")}) -> ${get(get(ft, f), 5)}" }
+fn im_tys(ts: Dyn, i: i64, acc: Str) -> Str { if i < len(ts) { im_tys(ts, i + 1, if i == 0 { get(ts, i) } else { "${acc}, ${get(ts, i)}" }) } else { acc } }
+fn im_plist(ns: Dyn, i: i64, acc: Str) -> Str { if i < len(ns) { im_plist(ns, i + 1, if i == 0 { get(ns, i) } else { "${acc}, ${get(ns, i)}" }) } else { acc } }
+fn im_one(ft: Dyn, e: Dyn) -> Str {
+    let s = get(e, 0)
+    let f = get(e, 2)
+    let l = get(e, 5)
+    if !has(ft, concat("@isspec:", s)) {
+        if has(ft, concat("@specfn:", s)) { "" }                       // a name clash: pf_sclash reports it
+        else if has(ft, s) { im_e(get(e, 1), "`implement` needs a `spec fn`, and `${s}` is not one", "declare it `spec fn ${s}`; replacing a function that already runs is not supported") }
+        else { im_e(get(e, 1), "unknown spec fn `${s}` in an `implement`", im_near(ft, s)) }
+    }
+    else if !has(ft, f) { im_e(get(e, 3), "unknown function `${f}` in an `implement`", im_near(ft, f)) }
+    else if has(ft, concat("@isspec:", f)) || is_lemma(ft, f) { im_e(get(e, 3), "`${f}` cannot implement `${s}`: it is a ${if is_lemma(ft, f) { "lemma" } else { "spec fn" }}, which has no program to run", "name a `pure fn`") }
+    else if !has(ft, concat("@pure:", f)) { im_e(get(e, 3), "`${f}` cannot implement `${s}`: it is not declared `pure fn`, so no lemma can speak about it", "declare it `pure fn ${f}`") }
+    else if !sp_elig(ft, s) { im_e(get(e, 1), "`spec fn ${s}` cannot be implemented: its signature is `${im_sig(ft, s)}`", "every parameter and the result must be `i64` or `Bool`, the values the solver can state equations about") }
+    else if im_sig(ft, s) != im_sig(ft, f) { im_e(get(e, 3), "`${f}` cannot implement `${s}`: their signatures differ, `${im_sig(ft, f)}` and `${im_sig(ft, s)}`", "give both the same parameter types, in the same order, and the same result type") }
+    else if len(get(e, 4)) > 0 && (has(ft, "panic") || has(ft, "@op:panic")) { im_e(get(e, 7), "an `implement` with a `when` stops the program through the builtin `panic`, and this program defines its own", "rename your `panic`") }
+    else if !has(ft, concat("@lemma:", l)) { im_e(get(e, 6), if has(ft, l) { "`${l}` is not a lemma" } else { "unknown lemma `${l}` in an `implement`" }, "state the equation as a lemma: ${im_want(ft, s, f)}") }
+    else if !im_states(get(ft, concat("@lemma:", l)), s, f) { im_e(get(e, 6), "lemma `${l}` does not state that `${s}` and `${f}` are equal", "its statement must be exactly the equation, over all its parameters in one order: ${im_want(ft, s, f)}") }
+    else {
+        let w = if len(get(e, 4)) == 0 { "" } else { im_when(get(get(e, 4), 0), get(ft, s), s, get(e, 7)) }
+        if len(w) > 0 { w }
+        else {
+            let c = im_reach(ft, f, s, dict(), "`${f}`")
+            if len(c) > 0 { im_e(get(e, 3), "circular implementation: `${s}` runs `${f}`, which calls `${s}` again (${c}), so the call might never return", "write `${f}` without calling `${s}`") } else { "" }
+        }
+    }
+}
+fn im_want(ft: Dyn, s: Str, f: Str) -> Str { let a = im_plist(get(get(ft, s), 0), 0, "")  "`where ${s}(${a}) == ${f}(${a})`" }
+fn im_states(rec: Dyn, s: Str, f: Str) -> Bool { let q = im_eqn(rec, f)  if len(q) == 0 { false } else { streq(get(q, 0), s) > 0 } }
+// `when` runs before the implementation, so it may not trap: comparisons of integer parameters and
+// literals, joined by `&&` and `||`.
+fn im_when(g: AE, rec: Dyn, s: Str, sp: i64) -> Str {
+    match g {
+        AAnd(a, b) => { let d = im_when(a, rec, s, sp)  if len(d) > 0 { d } else { im_when(b, rec, s, sp) } },
+        AOr(a, b) => { let d = im_when(a, rec, s, sp)  if len(d) > 0 { d } else { im_when(b, rec, s, sp) } },
+        ALt(a, b) => im_sides(a, b, rec, s, sp), ALe(a, b) => im_sides(a, b, rec, s, sp),
+        AGt(a, b) => im_sides(a, b, rec, s, sp), AGe(a, b) => im_sides(a, b, rec, s, sp),
+        AEq(a, b) => im_sides(a, b, rec, s, sp), ANe(a, b) => im_sides(a, b, rec, s, sp),
+        ACall(f, xs, fsp) => if substr(f, 0, 6) == "@perr:" { concat("@pos:", substr(f, 6, len(f) - 6)) } else { im_wform(if fsp >= 0 { fsp } else { sp }) },
+        _ => im_wform(if ae_span(g) >= 0 { ae_span(g) } else { sp }),
+    }
+}
+fn im_wform(sp: i64) -> Str { im_e(sp, "the `when` of an `implement` may only compare `i64` parameters and integer literals, joined by `&&` and `||`", "it is tested at every call, so it must not be able to fail; write for example `when 0 <= n && n <= 1000`") }
+fn im_sides(a: AE, b: AE, rec: Dyn, s: Str, sp: i64) -> Str { let d = im_side(a, rec, s, sp)  if len(d) > 0 { d } else { im_side(b, rec, s, sp) } }
+fn im_side(e: AE, rec: Dyn, s: Str, sp: i64) -> Str {
+    match e {
+        ANum(n, k) => if is_bool_sp(k) { im_wform(sp) } else { "" },
+        AVar(x, k) => {
+            let t = im_ptype(get(rec, 0), get(rec, 4), x, 0)
+            if len(t) == 0 { im_e(k, "unbound variable `${x}` in the `when` of `implement ${s}`", "a `when` speaks about the spec fn's parameters: ${im_plist(get(rec, 0), 0, "")}") }
+            else if t == "i64" { "" } else { im_wform(k) }
+        },
+        ASub(a, b) => match a { ANum(z, k) => match b { ANum(n, k2) => if z == 0 { "" } else { im_wform(sp) }, _ => im_wform(sp) }, _ => im_wform(sp) },
+        _ => im_wform(if ae_span(e) >= 0 { ae_span(e) } else { sp }),
+    }
+}
+fn im_ptype(ns: Dyn, ts: Dyn, x: Str, i: i64) -> Str { if i < len(ns) { if streq(get(ns, i), x) > 0 { get(ts, i) } else { im_ptype(ns, ts, x, i + 1) } } else { "" } }
+// a path of run-time calls from `x` to the spec fn `tgt`, "" when there is none. A call to another
+// implemented spec fn runs its implementation. Ghost code is not run, so it is stripped first; a name
+// used as a value counts as a call.
+fn im_reach(ft: Dyn, x: Str, tgt: Str, seen: Dyn, trail: Str) -> Str {
+    if streq(x, tgt) > 0 { trail }
+    else if has(seen, x) { "" }
+    else { let u = insert(seen, x, 1)  im_reachs(ft, im_runs(ft, x), 0, tgt, seen, trail) }
+}
+fn im_reachs(ft: Dyn, xs: Dyn, i: i64, tgt: Str, seen: Dyn, trail: Str) -> Str {
+    if i < len(xs) {
+        let x = get(xs, i)
+        let r = im_reach(ft, x, tgt, seen, if substr(x, 0, 1) == "$" { trail } else { "${trail} calls `${x}`" })
+        if len(r) > 0 { r } else { im_reachs(ft, xs, i + 1, tgt, seen, trail) }
+    } else { "" }
+}
+fn im_runs(ft: Dyn, x: Str) -> Dyn {
+    if has(ft, concat("@isspec:", x)) { if has(ft, concat("@implw:", x)) { push(list(), get(ft, concat("@implw:", x))) } else { list() } }
+    else {
+        let names = dict()
+        let ls = if has(ft, "@lemmas") { pf_lset(get(ft, "@lemmas"), 0, dict()) } else { dict() }
+        let vars = dict()
+        let ps = dict()
+        let q = rs_names(get(get(ft, x), 0), 0, ps)
+        let u = rs_walk(gp_strip(get(get(ft, x), 1), ls, dict(), 0), dict(), names, vars)
+        im_known(ft, keys(vars), 0, im_known(ft, keys(names), 0, list(), dict()), ps)
+    }
+}
+// (`ps`: the parameters of the function; a mention of one as a value is not the function of that name)
+fn im_known(ft: Dyn, ks: Dyn, i: i64, acc: Dyn, ps: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  im_known(ft, ks, i + 1, if substr(k, 0, 1) != "@" && has(ft, k) && !is_lemma(ft, k) && !has(ps, k) { push(acc, k) } else { acc }, ps) } else { acc }
+}
+
+// ── the part of the table a proof about `implement` rests on: every "@" key, and each fn, lemma and
+// loop helper that S, F or L reaches through bodies, contracts and measures. ──
+pub fn im_slice(ft: Dyn, roots: Dyn) -> Dyn {
+    let seen = dict()
+    let u = im_mark(ft, roots, 0, seen)
+    im_keep(ft, keys(ft), 0, seen, dict())
+}
+fn im_mark(ft: Dyn, xs: Dyn, i: i64, seen: Dyn) -> i64 {
+    if i < len(xs) {
+        let x = get(xs, i)
+        let u = if substr(x, 0, 1) == "@" || has(seen, x) || !has(ft, x) { 0 }
+        else {
+            let m = insert(seen, x, 1)
+            let fd = get(ft, x)
+            let names = dict()
+            let a = rs_walk(get(fd, 1), dict(), names, names)
+            let b = ws_walk(get(fd, 2), 0, names, names)
+            let c = ws_walk(get(fd, 3), 0, names, names)
+            let d = if has(ft, concat("@dec:", x)) { rs_walk(get(ft, concat("@dec:", x)), dict(), names, names) } else { 0 }
+            im_mark(ft, keys(names), 0, seen)
+        }
+        im_mark(ft, xs, i + 1, seen)
+    } else { 0 }
+}
+fn im_keep(ft: Dyn, ks: Dyn, i: i64, seen: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  im_keep(ft, ks, i + 1, seen, if substr(k, 0, 1) == "@" || has(seen, k) { insert(acc, k, get(ft, k)) } else { acc }) } else { acc }
+}
+
+// ── a concrete disagreement: S and F run on small inputs that every predicate of `ps` admits, by the
+// replay evaluator below. "" when none is found within the budget. ──
+pub fn im_cex(ft: Dyn, s: Str, f: Str, ps: Dyn) -> Str {
+    let ns = get(get(ft, s), 0)
+    let n = len(ns)
+    let b = if n == 1 { 200 } else if n == 2 { 24 } else if n == 3 { 8 } else if n == 4 { 5 } else { 2 }
+    if n > 8 { "" } else { im_cexs(ft, s, f, ps, ns, get(get(ft, s), 4), b, 0, im_pow(b, n), insert(insert(dict(), "n", 0 - 2000000), "d", 0)) }
+}
+fn im_pow(b: i64, n: i64) -> i64 { if n == 0 { 1 } else { b * im_pow(b, n - 1) } }
+fn im_cexs(ft: Dyn, s: Str, f: Str, ps: Dyn, ns: Dyn, ts: Dyn, b: i64, k: i64, top: i64, fu: Dyn) -> Str {
+    if k >= top || get(fu, "n") > 200000 { "" }
+    else {
+        let vs = im_point(ts, 0, b, k, list())
+        let r = if im_admits(ps, 0, rp_bind(ns, vs, 0, dict()), ft, fu) { im_differ(ft, s, f, ns, ts, vs, fu) } else { "" }
+        if len(r) > 0 { r } else { im_cexs(ft, s, f, ps, ns, ts, b, k + 1, top, fu) }
+    }
+}
+// the k-th point of the grid: 0, 1, -1, 2, -2, .. in each integer coordinate.
+fn im_point(ts: Dyn, i: i64, b: i64, k: i64, acc: Dyn) -> Dyn {
+    if i < len(ts) {
+        let d = k % b
+        im_point(ts, i + 1, b, k / b, push(acc, rv_i(if get(ts, i) == "Bool" { d % 2 } else if d % 2 == 1 { (d + 1) / 2 } else { 0 - d / 2 })))
+    } else { acc }
+}
+fn im_admits(ps: Dyn, i: i64, env: Dyn, ft: Dyn, fu: Dyn) -> Bool {
+    if i < len(ps) { let v = rp_eval(get(ps, i), env, ft, fu)  if rv_isi(v) && get(v, 1) != 0 { im_admits(ps, i + 1, env, ft, fu) } else { false } } else { true }
+}
+fn im_differ(ft: Dyn, s: Str, f: Str, ns: Dyn, ts: Dyn, vs: Dyn, fu: Dyn) -> Str {
+    let x = rp_eval(get(get(ft, s), 1), rp_bind(get(get(ft, s), 0), vs, 0, dict()), ft, fu)
+    let y = rp_eval(get(get(ft, f), 1), rp_bind(get(get(ft, f), 0), vs, 0, dict()), ft, fu)
+    if rv_isi(x) && rv_isi(y) && get(x, 1) != get(y, 1) {
+        let a = im_vals(vs, ts, 0, "")
+        let rt = get(get(ft, s), 5)
+        "`${s}(${a})` is ${im_val(get(x, 1), rt)}, but `${f}(${a})` is ${im_val(get(y, 1), rt)}"
+    } else { "" }
+}
+fn im_val(n: i64, t: Str) -> Str { if t == "Bool" { if n == 0 { "false" } else { "true" } } else { int_to_str(n) } }
+fn im_vals(vs: Dyn, ts: Dyn, i: i64, acc: Str) -> Str { if i < len(vs) { let v = im_val(get(get(vs, i), 1), get(ts, i))  im_vals(vs, ts, i + 1, if i == 0 { v } else { "${acc}, ${v}" }) } else { acc } }
 
 // the verify-tier entry: contract mode on for the walk (reset on the way out — see vcgen_fn_vcs).
 pub fn callsite_obls(ft: Dyn) -> Dyn {
@@ -3681,7 +3894,9 @@ fn ub_wvars(ft: Dyn, k: Str, vars: Dyn, vs: Dyn, i: i64, bound: Dyn, bis: Dyn) -
 pub fn unbound_err(src: Str) -> Str { let toks = lex(src)  unbound_err_in(toks, parse_unit_toks(toks)) }
 // the same over a unit already lexed (`toks`, raw) and parsed.
 pub fn unbound_err_in(toks: Dyn, ft: Dyn) -> Str {
-    let e0 = ub_scan(ft, keys(ft), 0, ub_biset())
+    // `implement` / `carry` first (ADR-0195): a carry that generated no lemma leaves its name unbound.
+    let ei = if has(ft, "@impls") || has(ft, "@carries") { imp_err_ft(ft) } else { "" }
+    let e0 = if len(ei) > 0 { ei } else { ub_scan(ft, keys(ft), 0, ub_biset()) }
     let e = if len(e0) > 0 { e0 } else { handler_err(toks, ft) }
     if len(e) > 0 { e } else { proof_err_ft(ft) }   // the ADR-0161 purity / ghost-code rules
 }
@@ -3727,7 +3942,7 @@ fn df_residual(ft: Dyn, refs: Dyn) -> Str {
 fn perr_scan(ft: Dyn, ks: Dyn, i: i64) -> Str {
     if i < len(ks) {
         let k = get(ks, i)
-        if k == "@release-error:" { get(ft, k) }
+        if k == "@release-error:" || k == "@implerr:" { get(ft, k) }
         else if k == "@dfcalls:" && len(keys(get(ft, k))) > 0 {
             let err = df_dispatch_err(ft)
             if len(err) > 0 { err } else { perr_scan(ft, ks, i + 1) }

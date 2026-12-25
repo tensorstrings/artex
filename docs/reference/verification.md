@@ -393,6 +393,27 @@ error[AX0022]: type error in `f`: loop invariant not established on entry: the s
   |     ^
 ```
 
+### Loops without an invariant
+
+A loop that only counts and adds polynomials needs no annotation. `ax verify` works out what it
+computes, writes that as the invariant, and proves it like a written one. For
+
+```text
+fn sum_squares(n: i64 where n >= 0) -> i64 where 6 * result == n * (n + 1) * (2 * n + 1) {
+    var s := 0
+    for i in 1..=n { s := s + i * i }
+    s
+}
+```
+
+the report has a `loopinv` line marked `(inferred)`, and the postcondition is PROVED. The names
+`$i$1` and `$b$1` in that line are the loop's cursor and its bound. If the inferred invariant does
+not prove, it is dropped and the report is as before. A loop with an effect or a
+`break` still needs a written invariant (ADR-0194).
+
+Some loops have no formula but still obey a law. Extended Euclid keeps `a * x + b * y == g`; `ax verify`
+finds that equation, proves it, and uses it. `ax algebra f.ax` prints every law it found.
+
 ## Writing proofs: `pure fn`, `assert`, `lemma`, `decreases`
 
 When the solver cannot see a property in one step, you can write the proof in the program
@@ -839,7 +860,8 @@ measure and postcondition: if those are not proved, the verdict reads `modulo` t
 
 `spec fn` declares a pure function that exists only for specifications. It is erased on both
 tiers, like a lemma, and may be called only from predicates, lemma bodies and other spec fns;
-a call from run-time code is an `AX0034` error. It can therefore be written for clarity rather
+a call from run-time code is an `AX0034` error unless the function has an
+[`implement`](#running-a-specification-implement-and-carry) declaration. It can therefore be written for clarity rather
 than speed.
 
 A spec fn and a real inductive lemma about it:
@@ -1012,7 +1034,7 @@ error[AX0034]: `main` calls the `spec fn sq` from run-time code — a spec fn ex
   |
 8 |     print(sq(3))
   |           ^
-help: call it only from `where` predicates, `assert` steps, lemma statements and bodies, and other spec fns; for a run-time value write a `pure fn`
+help: call it only from `where` predicates, `assert` steps, lemma statements and bodies, and other spec fns; for a run-time value write a `pure fn`, or prove one equal to it and declare `implement sq by ..`
 ```
 
 ```artex
@@ -1049,6 +1071,79 @@ outside the fragment, as before; the solver's case-split budget (16 cases per ob
 how many unfoldings one obligation can use; and a counterexample is never reported for an
 obligation that applies a function (a value the solver picks for `f(x)` is not the real `f`),
 so such an obligation is PROVED or UNDECIDED, never REFUTED, unless its negation is proved.
+
+## Running a specification: `implement` and `carry`
+
+A `spec fn` has no run-time code. Prove a fast `pure fn` equal to it, and `implement` lets the program
+call the specification and run the fast function (ADR-0195, proposed):
+
+```artex
+// `pages` says what is meant; `pages_fast` is what runs.
+spec fn pages(n: i64) -> i64 decreases n {
+    if n <= 0 { 0 } else { 1 + pages(n - 10) }
+}
+
+pure fn pages_fast(n: i64) -> i64 { (n + 9) / 10 }
+
+lemma pages_same(n: i64 where 0 <= n && n <= 1000000000) where pages(n) == pages_fast(n) decreases n {
+    if n > 10 {
+        pages_same(n - 10)
+        unfold pages_fast(n - 10)
+    } else if n > 0 { unfold pages(n - 10) }
+}
+
+implement pages by pages_fast
+    when 0 <= n && n <= 1000000000
+    using pages_same
+
+fn main() -> i64 {
+    print(pages(95))
+    print(pages(1000000000))
+    0
+}
+```
+
+*Snippet: `snippets/verification_31.ax`*
+
+It prints `10` and `100000000`. The second call would take a hundred million steps by the
+specification.
+
+- **`when`** is tested at every call. It may compare `i64` parameters with each other and with integer
+  literals, joined by `&&` and `||`. A call outside it ends the program on both tiers, with exit code
+  101: ``panic: contract violation: `pages(-25)` is outside the `when` of `implement pages by
+  pages_fast` ``, positioned at the `when`. Leave `when` out if the lemma has no precondition.
+- **The lemma** states exactly `pages(n) == pages_fast(n)`, over all its parameters.
+- **The proof is required to build.** `ax check`, and every command that builds or runs the program,
+  refuses unless the built-in solver proves the lemma, proves that both functions terminate, and
+  proves that `when` implies the lemma's precondition. A proof by Z3 only does not count.
+  `ax verify` prints one line for each declaration and exits 1 if one is not established.
+- **The implementation** may not reach the specification through run-time calls. A specification has
+  one implementation, and every parameter and result is `i64` or `Bool`.
+- Contracts of callers are still proved about the specification.
+
+If `pages_fast` were `n / 10 + 1`, `ax check` would report:
+
+```
+cannot run `pages_fast` for `pages`: lemma `pages_same` is false: `pages(0)` is 0, but `pages_fast(0)` is 1
+```
+
+If the lemma is true and UNDECIDED, try leaving `where` off the implementation: it adds case splits,
+and the `when` already guards the call.
+
+`carry` restates a theorem about the specification for the implementation:
+
+```
+carry pages_mono to pages_fast using pages_same as pages_fast_mono
+```
+
+From `pages(n) <= pages(m)` this makes an ordinary lemma `pages_fast(n) <= pages_fast(m)`, and proves
+it by calling `pages_same` and then `pages_mono`. The precondition of `pages_same` is added for each
+argument, and `ax verify` shows what was added.
+
+The built-in solver does not split on a `Bool` parameter, so a pair of functions that branches on one is
+refused even when Z3 proves the lemma. Use an `i64` flag.
+
+An executable function cannot be replaced this way, and an implementation can still overflow.
 
 ## The failure surface
 
@@ -1182,14 +1277,14 @@ verify FAILED: 1 refuted, 0 unparsed, 0 undecided obligation(s)
   says so:
 
 ```artex
-// x*x + y*y >= 2*x*y needs (x - y)^2 >= 0, which the built-in solver does not find.
+// The Cauchy-Schwarz inequality needs (a*y - b*x)^2 >= 0, which the built-in solver does not find.
 // With Z3 installed the verdict is `PROVED by z3 only`; without it, UNDECIDED.
-fn amgm(x: i64, y: i64) -> i64 where result >= 2 * x * y {
-    x * x + y * y
+fn cauchy(a: i64, b: i64, x: i64, y: i64) -> i64 where result <= (a * a + b * b) * (x * x + y * y) {
+    (a * x + b * y) * (a * x + b * y)
 }
 
 fn main() -> i64 {
-    print(amgm(3, 4))
+    print(cauchy(1, 2, 3, 4))
     0
 }
 ```
@@ -1201,10 +1296,10 @@ fn main() -> i64 {
 ```
 ok
   failures   no un-declared Failure surface
-  refine     amgm: `result >= 2 * x * y` — PROVED by z3 only
+  refine     cauchy: `result <= (a * a + b * b) * (x * x + y * y)` — PROVED by z3 only
   refine     1 fn refinement(s) proved (0 native, 1 by z3 only)
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
-  receipt    0 proved (checked), 1 assumed, 0 not proved — assumed: refinement `amgm`: `result >= 2 * x * y` at 3:38 (z3 only)
+  receipt    0 proved (checked), 1 assumed, 0 not proved — assumed: refinement `cauchy`: `result <= (a * a + b * b) * (x * x + y * y)` at 3:56 (z3 only)
 ```
 
   Without Z3 the line reads `UNDECIDED (the native solver cannot decide it; z3 not found)`

@@ -163,11 +163,57 @@ Verify time on the tour: 0.86 s before, 0.88–0.89 s after (10 files, noise). O
 
 ### Open
 
-- The native worklist: squares of differences / sums of squares, counterexamples outside the
-  grid and the FM witness, products with factors bounded only beyond 10^4, more than 4
-  quotients or atoms in one VC, variable divisors.
+- The native worklist: counterexamples outside the grid and the FM witness (`hard.ax` `far`,
+  `sos.ax` `no_disc`), a square of a form in degree-2 monomials the obligation does
+  not name (`sos.ax` `cauchy_full`: `(a*y - b*x)^2`), products
+  with factors bounded only beyond 10^4, more than 4 quotients in one VC, variable divisors.
+- ~~Squares of differences / sums of squares (`amgm`).~~ Done 2026-12-25, see the next section.
 - ~~The new PROVED paths are not certified by the Farkas/cutting-plane checker (it re-lowers the
   linear VC only); certificates for lowered VCs would need the side conditions in the kernel.~~
   Resolved by ADR-0164 step 1: every native PROVED (linear, case splits, `/`, `%`, products)
   and REFUTED carries a certificate that `cert.ax` checks on every `ax verify`, with the
   division side condition and the product facts as checked certificate items.
+
+## Implemented (2026-12-25): sums of squares
+
+`x*x + y*y >= 2*x*y` needs `(x - y)^2 >= 0`, a fact about no single product. `lia.ax` `sos_try`
+is a last attempt on a VC with a product, run only after every earlier attempt failed, so a VC
+that already proved is decided by the same steps as before.
+
+**Method.** Products are distributed into monomial atoms (at most 12). Facts `L*L >= 0` and
+`L1*L2 >= 0` are added, each linear in the monomials, and Fourier–Motzkin finishes.
+
+- *Completing the square.* A case of `hyps ∧ ¬goal` is a list of atoms `P <= 0`. It is impossible
+  if a non-negative combination of the `P` equals squares plus a positive constant. `sq_ldl` runs a
+  fraction-free LDLᵀ elimination on the integer matrix of a quadratic (homogenized, so linear and
+  constant terms are included) and returns the squared forms. It is applied to each quadratic atom
+  alone, then to pairs `P_i + λ·P_j` and `λ·P_i + P_j` for λ in 1, 2, 4, .., 32 (the S-procedure
+  with one hypothesis). Local names defined by an equality are substituted away first.
+- *Fixed candidates*, when that is not enough: `(x ± y)^2` for each monomial `x*y`, `(2x ± 1)^2`
+  for each `x*x`, and pairwise products of at most 6 linear bounds, including the negated goal
+  when it is a single case (`0 <= y ∧ x*x <= y*y ⇒ x <= y` needs that).
+- *Integers.* An atom is divided by the gcd of its coefficients and its constant rounded up. The
+  square of an odd form therefore gives the integer fact: `(2x - 5)^2 >= 0` is `x*x - 5x + 6 >= 0`.
+
+**Completeness.** With no hypothesis and a single-comparison goal, a quadratic that is non-negative
+over the reals always has the decomposition the elimination finds, so it is proved within the size
+limits (12 monomials; squared forms up to 2^20, matrix entries up to 2^30). Goals that need a
+hypothesis are covered only by the multipliers and products listed above.
+
+**Measured.** Oracle corpus with `tests/oracle/sos.ax` added (21 true, 12 false obligations):
+
+| | VCs | agree | RED | worklist | undecided by both |
+|---|---|---|---|---|---|
+| before | 351 | 319 | 0 | 22 | 10 |
+| after | 351 | 338 | 0 | 3 | 10 |
+
+Randomized quadratics (1440 VCs, one to three variables, about half with hypotheses): 0 RED, no
+rejected certificate, worklist 500 before and 49 after (29 z3-PROVED, 20 z3-REFUTED), and 3 proved
+natively that z3 left undecided. `ax verify --no-z3` on five of the older corpus files (`products`,
+`proof`, `specfn`, `hard`, `walk`) took the same time within 0.01 s.
+
+**Out of reach.** Two multipliers at once, or one that is not a power of two up to 32; integer facts
+that hold only because no lattice point falls in the region where the quadratic is negative;
+products of an equality with a variable; general degree-4 decompositions (a square over the names
+of `x*x` and `y*y` works, Cauchy–Schwarz over four variables does not: `(a*x)*(b*y)` and
+`(a*y)*(b*x)` are different atoms).

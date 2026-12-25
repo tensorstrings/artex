@@ -6,7 +6,7 @@
 // The address is invoked with the call3 intrinsic; args and result are ordinary tagged values
 // (the shared rt.ax ABI — no marshaling across the boundary).
 //
-// The .so cache is CONTENT-ADDRESSED by a hash of the source: the same unit compiles once per
+// The .so cache is CONTENT-ADDRESSED by a hash of the emitted IR: the same unit compiles once per
 // machine and user (per-boot scope for now — the cross-run cache policy is artex-wk0.7). The cache probe
 // is dlopen itself (a missing path yields handle 0), so the hit path costs one dlopen. Loaded
 // objects are process-lifetime by design: installed code must stay valid, so nothing dlcloses.
@@ -19,19 +19,17 @@
 // emitter dependency is a proper selector import; the driver builtins (write_file/system) and the
 // JIT floor (dlopen/dlsym) are ambient.
 use llvm::{compile_ll_applib}
-use listops::{sh_path}
+use listops::{priv_dir, priv_rm, sh_path}
 
-// a simple polynomial rolling hash over the source (33·h + byte, windowed under 2^40 so the
-// 33· step stays far inside the tagged-i64 range). Collisions only cost a stale .so name for
-// DIFFERENT source — acceptable for a per-boot cache; wk0.7's persistent cache hardens the key.
-fn jit_hash_go(s: Str, i: i64, h: i64) -> i64 {
-    if i < len(s) { jit_hash_go(s, i + 1, (h * 33 + ord(char_at(s, i))) % 0x100_0000_0000) } else { h }
+// two polynomial rolling hashes under 2^40 with different multipliers, 80 bits together. The hashed
+// text is the EMITTED IR, so everything that decides the object is in the key: the source, the
+// compiler that emitted it, and the switches the passes read (AX_ALGEBRA). Keyed by the source alone,
+// an object built by an older compiler was loaded and run by a newer one.
+fn jit_hash_go(s: Str, i: i64, h: i64, k: i64) -> i64 {
+    if i < len(s) { jit_hash_go(s, i + 1, (h * k + ord(char_at(s, i))) % 0x100_0000_0000, k) } else { h }
 }
-// the cache EPOCH rides the hashed content: bump it when the BUILD RECIPE changes meaning (the
-// J(a) -O2 line — a pre-epoch cached .so of the same source is -O0, and a $loop$ helper dlsym'd out
-// of it has no tail-call elimination: SIGSEGV at depth). Source staleness needs no epoch (a
-// different unit is a different key); wk0.7's persistent cache upgrades this to a compiler-build-id.
-fn jit_hash(s: Str) -> i64 { jit_hash_go(concat("axjit:O2|", s), 0, 5381) }
+// the build recipe rides the hashed text: change it when the clang line changes meaning.
+fn jit_key(ll: Str) -> Str { let s = concat("axjit:O2|", ll)  "${int_to_str(jit_hash_go(s, 0, 5381, 33))}_${int_to_str(jit_hash_go(s, 0, 7, 1000003))}" }
 // the cache DIRECTORY (artex-wk0.7 policy): $AX_JIT_DIR when set (the caller owns creation, eviction
 // and PRIVACY — e.g. a project-local dir for a persistent PGO-like cache), else a per-user directory
 // under $TMPDIR or /tmp (OS-owned eviction). A loaded object is executed, so the default is used only
@@ -49,20 +47,25 @@ fn jit_dir() -> Str {
         if ok == 0 { p } else { "" }
     }
 }
-fn jit_so_path(dir: Str, h: i64) -> Str { "${dir}/ax_jit_${int_to_str(h)}.so" }
+fn jit_so_path(dir: Str, key: Str) -> Str { "${dir}/ax_jit_${key}.so" }
 
-// compile `src` to a shared object at `so` and open it: raw handle, 0 on any failure.
-fn jit_build(src: Str, so: Str) -> i64 {
-    let ll = concat(so, ".ll")
-    write_file(ll, compile_ll_applib(src))
+// compile the IR `ir` to a shared object at `so` and open it: raw handle, 0 on any failure. The IR goes
+// to a private directory, and the object gets its final name only when it is complete (`mv` within
+// one directory is atomic): another process never opens half an object.
+fn jit_build(ir: Str, so: Str) -> i64 {
+  let tmp = priv_dir()
+  if len(tmp) == 0 { 0 } else {
+    let ll = concat(tmp, "/unit.ll")
+    write_file(ll, ir)
     // -lm (ADR-0128): a JIT'd body may call the libm-bridge builtins; the .so carries the dep.
     // -O2 is LOAD-BEARING, not a speed knob (J(a), artex-hsa6.1): the emitter has no musttail —
     // self-tail-call elimination is clang -O2's, exactly as the AOT link (build_ll_at). At -O0 a
     // $loop$ helper's million self-calls are a million real frames — SIGSEGV.
     // Mach-O bundles resolve the host's exported @ax_* symbols at load time.
     let flags = if getenv("AX_HOST") == "darwin-arm64" { "-bundle -Wl,-undefined,dynamic_lookup" } else { "-shared -fPIC" }
-    let cmd = "clang -O2 ${flags} ${sh_path(ll)} -o ${sh_path(so)} -lm 2>/dev/null"
+    let cmd = "s=${sh_path(so)}; clang -O2 ${flags} ${sh_path(ll)} -o \"$s.$$\" -lm 2>/dev/null && mv -f \"$s.$$\" \"$s\"; r=$?; rm -f \"$s.$$\"; ${priv_rm(tmp)}; exit $r"
     if system(cmd) == 0 { dlopen(so) } else { 0 }
+  }
 }
 
 // JIT-compile fn `name` out of unit source `src`: the raw native address of @ax_<name>, or 0 on
@@ -76,9 +79,10 @@ pub fn jit_compile(src: Str, name: Str) -> i64 { jit_sym(jit_open(src), name) }
 pub fn jit_open(src: Str) -> i64 {
     let dir = jit_dir()
     if len(dir) == 0 { 0 } else {
-        let so = jit_so_path(dir, jit_hash(src))
+        let ir = compile_ll_applib(src)
+        let so = jit_so_path(dir, jit_key(ir))
         let cached = dlopen(so)
-        if cached < 1 { jit_build(src, so) } else { cached }
+        if cached < 1 { jit_build(ir, so) } else { cached }
     }
 }
 pub fn jit_sym(h: i64, name: Str) -> i64 {

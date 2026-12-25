@@ -108,6 +108,12 @@ items (item j may cite only items < j):
        ["mc", d, s1, c1, s2, c2, i1, i2]
                                   (s1A+c1)(s2B+c2) >= 0, s = ±1, given lemma items i1, i2 that
                                   state exactly s1A+c1 >= 0 and s2B+c2 >= 0 (McCormick, signs)
+       ["sos", L]                 L*L >= 0, L a linear form over the VC's names and the defs'
+       ["prod", i1, i2]           L1*L2 >= 0, given lemma items i1: L1 <= 0 and i2: L2 <= 0
+       ["zero", i1, i2, M]        L*M >= 0, M any linear form, given lemma items i1: L <= 0 and
+                                  i2: -L <= 0, so L = 0
+                                  (all three: the product distributed into monomials x*y, each of
+                                  which must have a "mul" def; then divided by the gcd)
        ["split", d, w, lo, hi, i1, i2]
                                   OR over v in lo..hi (<= 16 values) of (X = v ∧ m = v·Y), given
                                   lemma items stating X >= lo and X <= hi
@@ -127,6 +133,25 @@ model of the hypotheses and the negated goal, extend it by evaluating every def;
 holds (by induction — a lemma's atom too, or its own cases would yield a model in which a leaf's
 premises hold, and comb/cut are sound over ℤ, so `k <= 0` with `k > 0` would hold); so some case
 of the main proof holds and its leaf derives the same impossibility.
+
+**Squares and products of forms** (`"sos"`, `"prod"`, added 2026-12-25; ADR-0162, sums of squares).
+In the extended model L has an integer value, so L·L >= 0; L1 and L2 have values <= 0 because their
+lemmas hold, so L1·L2 >= 0. The checker expands the product itself with `mul_dist`, the routine
+that lowers a product in the obligation: `(Σ cᵢxᵢ + a)(Σ dⱼyⱼ + b)` becomes a linear form in the
+names and the defs of `xᵢ·yⱼ`, an identity over ℤ. The certificate supplies only L or two indices,
+never the expansion. A missing monomial def, an unknown name, an index that is not an earlier
+lemma, or an integer past 2^60 rejects the certificate. The negated goal may appear as an item
+before the last one, so a lemma can cite it; that is the same argument, since every item is a fact
+of the assumed counter-model. In Lean the two items are `ax_sq0` (proved in the preamble from core
+`Int` lemmas) and `Int.mul_nonneg_of_nonpos_of_nonpos`, with `grind` for the expansion.
+
+**An equation times a form** (`"zero"`, added 2026-12-25; ADR-0194). The two cited lemmas must be
+exact opposites, so L has the value 0 in the extended model and L·M = 0 for every M; the expansion
+is `mul_dist` again. In Lean: `L = 0` by `omega`, then `L * M = 0` by `Int.zero_mul`.
+
+**Monomials grouped another way** (same date). When `x*y` has no `mul` def, the checker also accepts
+a def with the same factors: the factors of a name are those of both sides of its `mul` def when both
+are plain names, else the name itself, at most 16. This is associativity and commutativity over ℤ.
 
 **Function terms (ADR-0161 round 2).** A VC may apply functions — VTerm `["app", f, [t..]]` —
 and then carries a fifth slot, the definition records, plus request hypotheses:
