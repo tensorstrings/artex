@@ -170,6 +170,11 @@ that are linear modulo a number. `fib(n - 1) + fib(n - 2)` style recursion runs 
 results and the overflow traps are the same. `ax algebra f.ax` lists what was found, and
 `AX_ALGEBRA=0` turns it off (ADR-0194).
 
+A pure recursion that reaches the same integer arguments on many paths, such as
+`p(i - 1, j) + p(i, j - 1)`, longest common subsequence or knapsack, computes each point once and keeps
+it in a table during the call. Values and deaths are the same; small calls run the plain recursion.
+`ax algebra` lists these functions too (ADR-0205).
+
 ```artex
 fn main() -> i64 {
     // while
