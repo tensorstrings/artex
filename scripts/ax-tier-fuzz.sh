@@ -112,7 +112,7 @@ run_native() {   # <tier> <AX_GC value or "">
     norun "$t" "$(grep -a -m1 -E '^(error|note)' "$d/$t.build" | cut -c1-160)"; return
   fi
   if grep -aq '^note: not AOT-native' "$d/$t.build"; then norun "$t" "fell back to the interpreter"; return; fi
-  if [[ -n "$2" ]] && [[ "$(nm "$d/$t/p" 2>/dev/null | grep -c 'ax_gci_env_on')" -eq 0 ]]; then norun "$t" "the collector is not linked"; return; fi
+  if [[ -n "$2" ]] && [[ "$(nm "$d/$t/p" 2>/dev/null | grep -c 'ax_gc_sweep')" -eq 0 ]]; then norun "$t" "the collector is not linked"; return; fi
   { ( cd "$d/$t" && limits && { [[ -z "$2" ]] || export AX_GC=1 AX_GC_STRESS="${TD_STRESS:-200}" AX_GC_STATS=1; } && timed 10 "$d/$t.out" "$d/$t.err" ./p ); rc=$?; } 2>/dev/null
   record "$t" "$rc"
   rm -rf "${d:?}/$t"

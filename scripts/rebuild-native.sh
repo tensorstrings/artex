@@ -44,6 +44,9 @@ rtseed="seed/rt.ll.gz"
 
 # the unit ENTRY — axc resolves the use graph itself (ADR-0064 b2; the mods= lockstep is dead).
 entry="selfhost/artex.ax"
+# The compiler's own IR leaves out the inlinable runtime copies (ADR-0169 fix 4): they made axc a third
+# larger and doubled the CPU time clang needs, and axc is no faster with them.
+emit_self() { AX_RT_INLINE=0 "$1" emit "$entry" axc_main; }
 
 # link emitted IR against the Artex value-model library (+ optionally the collector). `$rt`
 # starts as the checked-in seed's value model (stale ok — it only has to run axc_seed and link
@@ -58,6 +61,14 @@ gcoff="$out/gcoff.ll"
 # -O2: LLVM tail-call elimination is the compiler's own O(1)-stack floor (ADR-0116 gate 2).
 export_dynamic=-Wl,--export-dynamic
 if [[ "$AX_HOST" == darwin-arm64 ]]; then export_dynamic=-Wl,-export_dynamic; fi
+# Drop unreachable code, as a user build does (llvm.ax ll_gc_flags); Darwin keeps every symbol.
+sections=(); [[ "$AX_HOST" == darwin-arm64 ]] || sections=(-ffunction-sections)
+# compile the compiler's own IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just
+# made ($4). With a fresh seed the three generations are equal and clang (28 s of CPU) runs once.
+compile() {
+  if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
+  clang -O2 ${sections[@]+"${sections[@]}"} -Wno-override-module -c "$1" -o "$2"
+}
 link() {
   local log
   # -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) resolve from libm at link.
@@ -67,18 +78,20 @@ link() {
   fi
   printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
 }
-rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc"   # never let stale binaries mask a failed stage
+rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
 echo "==> stage A: clang the checked-in seeds (axc IR + rt value model) -> axc_seed (pure IR)"
 gunzip -c "$seed" > "$out/seed.ll"
 gunzip -c "$rtseed" > "$rt"
 # seed-vintage links carry no collector: axc_seed/axc_gen1 only EMIT (untracked either way);
 # rt.ll's weak non-GC floor closes the GC symbols. The collector joins at stage D.
-link "$out/seed.ll" "$rt" -o "$out/axc_seed"
+compile "$out/seed.ll" "$out/seed.o"
+link "$out/seed.o" "$rt" -o "$out/axc_seed"
 
 echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
-"$out/axc_seed" emit "$entry" axc_main > "$out/gen1.ll"
-link "$out/gen1.ll" "$rt" -o "$out/axc_gen1"      # gen1 links the SEED rt (old value model, still correct)
+emit_self "$out/axc_seed" > "$out/gen1.ll"
+compile "$out/gen1.ll" "$out/gen1.o" "$out/seed.ll" "$out/seed.o"
+link "$out/gen1.o" "$rt" -o "$out/axc_gen1"      # gen1 links the SEED rt (old value model, still correct)
 
 echo "==> stage C2: gen1 (current codegen) re-emits rt.ll from CURRENT rt.ax"
 "$out/axc_gen1" emit-lib selfhost/rt.ax > "$rt"   # replaces the seed's; gen2/gen3/smoke link this one
@@ -87,14 +100,26 @@ echo "==> stage C2b: gen1 emits the collector from gc.ax (ADR-0124; gc.ll needs 
 printf '@ax_gc_default = global i64 0\n' > "$gcoff"   # axc's own link: collector present, default OFF
 
 echo "==> stage D (gen2): axc_gen1 re-emits it -> axc (current codegen; pure-IR link incl. the collector)"
-"$out/axc_gen1" emit "$entry" axc_main > "$out/gen2.ll"
-link "$out/gen2.ll" "$rt" "$gc" "$gcoff" -o "$out/axc"
+emit_self "$out/axc_gen1" > "$out/gen2.ll"
+compile "$out/gen2.ll" "$out/gen2.o" "$out/gen1.ll" "$out/gen1.o"
+compile "$rt" "$out/rt.o"
+compile "$gc" "$out/gc.o"
+# JIT objects (ADR-0100) call the value model and nothing else in the host: export what an application
+# module can declare and the two runtime modules define, not the compiler's own functions. The compiler
+# looks up ax_args_n itself (project.ax pj_argc).
+"$out/axc_gen1" emit-applib "$entry" > "$out/interp.ll"
+{ echo '{ ax_args_n; ax_args_p;'
+  sed -n 's/^define .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$rt" "$gc"
+  sed -n 's/^declare .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$out/interp.ll"
+  echo '};'; } > "$out/rt.dyn"
+if [[ "$AX_HOST" != darwin-arm64 ]]; then export_dynamic="-Wl,--gc-sections,--dynamic-list=$out/rt.dyn"; fi
+link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"
 
 # gen3 runs UNDER THE COLLECTOR (AX_GC=1, the heaviest compile in the repo): gen2 (untracked
 # emit) == gen3 (collected emit) byte-for-byte then continuously proves the collector never
 # perturbs compilation — the ADR-0067 §5c crux asserted by the gate on every run (ADR-0119).
 echo "==> stage E (gen3): fixpoint — axc re-emits itself under the collector, must equal gen2 byte-for-byte"
-AX_GC=1 "$out/axc" emit "$entry" axc_main > "$out/gen3.ll"
+AX_GC=1 emit_self "$out/axc" > "$out/gen3.ll"
 if ! cmp -s "$out/gen2.ll" "$out/gen3.ll"; then
   echo "rebuild-native: FAIL — fixpoint broken (gen2 != gen3); the compiler is not self-stable"
   echo "                (gen3 ran under AX_GC=1 — if an untracked re-emit matches gen2, suspect"
@@ -107,15 +132,22 @@ fi
 # tiny wrapper against it instead of re-emitting the ~95k-line interpreter per program (~8x faster build).
 # A local build artifact (like axc itself), not shipped — .o is not portable; the source is the seed.
 echo "==> stage E2: interpreter -> interp.o (effect gradient's axc build embeds it, ADR-0085)"
-"$out/axc" emit-applib "$entry" > "$out/interp.ll"
-clang -O2 -Wno-override-module -c "$out/interp.ll" -o "$out/interp.o"
+compile "$out/interp.ll" "$out/interp.o"
+
+# What a build would otherwise make from rt.ax and gc.ax every time (llvm.ax rt_built). The two source
+# copies go last: axc uses the pieces only while they equal the sources.
+echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl, rt.dyn; ADR-0144)"
+"$out/axc" emit-inl > "$out/rt.inl"
+cp selfhost/rt.ax selfhost/gc.ax "$out/"
 
 echo "==> stage F: smoke test — axc build fib(10) -> 55 (pure emitted IR, no C anywhere)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 printf 'fn fib(n: i64) -> i64 { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } } fn main() -> i64 { fib(10) }' > "$tmp/p.ax"
-AX_RT_LIB="$(pwd)/$rt" "$out/axc" build "$tmp/p.ax"
+"$out/axc" build "$tmp/p.ax"
 set +e; "$tmp/p"; code=$?; set -e
 [[ "$code" == "55" ]] || { echo "rebuild-native: FAIL — fib(10) = $code, expected 55"; exit 1; }
+cmp <("$out/axc" emit "$tmp/p.ax") <(AX_RT_CACHE=/dev/null/disabled "$out/axc" emit "$tmp/p.ax") \
+  || { echo "rebuild-native: FAIL — rt.inl changes the emitted IR"; exit 1; }
 
 echo "==> stage G: the restricted-execution launcher (compiler/restricted, ADR-0176) -> ax-restricted"
 ../scripts/build-restricted.sh
@@ -127,7 +159,7 @@ if [[ "${1:-}" == --refresh-seed ]]; then
   # The seeds only read sources and emit to stdout. Keep a single Linux-ABI pair
   # in Git even when re-blessing from Darwin (open flags differ between hosts).
   if [[ "$AX_HOST" == darwin-arm64 ]]; then
-    AX_HOST=linux-x86_64 "$out/axc" emit "$entry" axc_main > "$tmp/axc.ll"
+    AX_HOST=linux-x86_64 emit_self "$out/axc" > "$tmp/axc.ll"
     AX_HOST=linux-x86_64 "$out/axc" emit-lib selfhost/rt.ax > "$tmp/rt.ll"
     gzip -nc "$tmp/axc.ll" > "$tmp/axc.ll.gz"
     gzip -nc "$tmp/rt.ll" > "$tmp/rt.ll.gz"

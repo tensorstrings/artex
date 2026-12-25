@@ -79,6 +79,52 @@ error[AX0003]: type error in `first_positive`: unbound variable `return`
   |                ^
 ```
 
+## Named and default arguments
+
+An argument can be given by name, and a parameter can have a default value:
+
+```artex
+// Arguments can be named, and a parameter can have a default value.
+fn volume(w: i64, h: i64 = 2, d: i64 = 3) -> i64 { w * h * d }
+
+// The list is a new one at every call that leaves it out.
+fn collect(x: i64, into: List[i64] = []) -> i64 {
+    push(into, x)
+    len(into)
+}
+
+fn main() -> i64 {
+    print(volume(1))
+    print(volume(1, d: 10))
+    print(volume(d: 1, w: 5))
+    print(collect(7))
+    print(collect(8))
+    0
+}
+```
+
+*Snippet: `snippets/functions_named_args.ax`*
+
+Output:
+
+```
+6
+20
+10
+1
+2
+```
+
+- Positional arguments come first and fill the parameters from the left. Named ones follow, in any
+  order. Arguments are evaluated in the order the parameters are **declared**, as in a named struct
+  literal.
+- A default is built from literals, constructors, lists, dicts and operators. It cannot name or call
+  anything. It is evaluated anew at each call that needs it.
+- A `where` goes before the default: `n: i64 where n > 0 = 1`.
+- Only functions defined with `fn` have names to match. Pass arguments by position to builtins,
+  effect operations and function values. A function used as a value takes all its parameters.
+- Renaming a parameter of a `pub fn` can break callers that name it.
+
 ## Function references and closures
 
 Two different things are both "a function used as a value":
@@ -239,7 +285,7 @@ parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 
 ## Not yet available
 
-- Early `return`.
+- Early `return`. (`e?` leaves early when a value is absent: see [control](control.md#the--operator).)
 - Methods and dot-call syntax (`xs.map(f)`); use the pipe.
 - Passing a performing function by name as a value on the native tier.
 

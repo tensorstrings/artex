@@ -68,7 +68,9 @@ fn make_adder(n: i64) -> (i64) -> i64 {
 | multi-line lambda | `fn(x) => {` then one statement per line, then `}` |
 | `x.method()` | works when `x` has a static type and a function `method(x: T, ..)` exists: `p.norm()` calls `norm(p)`; `"hello".substr(1, 3)` works. On an untyped or literal receiver it is an error (`[3, 1].len()` is [AX0025]); write `len(xs)`. |
 | `xs.map(f).filter(g)` | `xs -> map(f) -> filter(g)` (the pipe puts the left value first) |
-| `f(*args)`, default args, keyword args | not available |
+| `f(*args)` | not available |
+| `def f(x, y=2)`, `f(1, y=3)` | `fn f(x: i64, y: i64 = 2)`, `f(1, y: 3)`; `fn` functions only |
+| `opt?` | the same, with `use std::option::{unwrap}`; performs `opt_fail` on `None`/`Err`, does not return |
 
 Calling a function stored in a field: `(r.f)(x)`; `r.f(x)` is method syntax.
 

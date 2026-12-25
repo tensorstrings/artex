@@ -2440,41 +2440,34 @@ fn clausekey(h: Str, op: Str) -> Str { "@h:${h}:${op}" }
 // operand isn't propagated — performs ride let/call/match positions (the common PPL/search shape).
 pub fn framekey(id: i64) -> Str { concat("$f:", int_to_str(id)) }
 fn tskey(id: i64) -> Str { concat("$ts:", int_to_str(id)) }
-// a frame is [body, snapshot-env, parent-baselines] — the third slot is the interp mirror of
-// llvm.ax's ms_bind_baselines/ms_reset_parents (ADR-0082, artex-u6py): each ENCLOSING frame's
-// trail handle paired with its cursor at THIS frame's build. Every re-execution of the body
-// (resume_ms) restores the parent cursors to those baselines, so an outer-frame perform
-// INSIDE the region replays its decided value consistently on every replay instead of
-// advancing the outer cursor past its trail and re-raising — the re-raise re-entered the
-// outer clause and applied its combine TWICE (interp 1522 for native's correct 1422).
-// [body, snapshot, baselines, LIVENESS] — slot 3 is the region-close flag (ADR-0139 V3,
+// a frame is [body, snapshot-env, replays, ..]: slot 2 says whether the handler can run the body again.
+// Such a frame's trail also holds the result of every operation the body performed on a handler OUTSIDE
+// it (ts_outer_*): a re-execution reads those results back, so an outer clause's effects happen once
+// and an outer multi-shot frame sees each of its decisions once (ADR-0193, artex-8lw).
+// [body, snapshot, replays, LIVENESS] — slot 3 is the region-close flag (ADR-0139 V3,
 // artex-sal9): 0 open, 1 closed. The frame LIST is a shared mutable handle (captured envs
 // hold the same cell), so eval_withcap's close-mark is visible THROUGH every capture —
 // key-removal cannot be (the capture defeats it). Ambient frames (eval_with) never set
 // it: the captured-$h semantics (p7) is the signed capture rule and stays legal.
-// [body, snapshot, baselines, LIVENESS, RGN-DEPTH] — slot 4 is the install-time open-region
+// [body, snapshot, replays, LIVENESS, RGN-DEPTH] — slot 4 is the install-time open-region
 // depth (ADR-0153 jzbq.4): the frontier's $mcap unwind skips post-perform user code on this
 // tier, so a driven body's region_exit never runs on that pass; the drivers restore "d" to
 // this baseline (perform_capture before the clause, resume_ms around every re-execution,
 // eval_with/eval_withcap at drive completion) so the depth cannot drift.
-fn mk_frame(body: AE, henv: Dyn, bls: Dyn, d0: i64) -> Dyn { push(push(push(push(push(list(), body), henv), bls), 0), d0) }
+fn mk_frame(body: AE, henv: Dyn, rp: Bool, d0: i64) -> Dyn { push(push(push(push(push(list(), body), henv), rp), 0), d0) }
 fn frame_closed(frame: Dyn) -> Bool { get(frame, 3) == 1 }
-// collect [trail-handle, cursor] for every "$ts:*" in scope at frame build (the parents —
-// the frame's own trail is created after this walk).
-fn ts_baselines(ks: Dyn, i: i64, env: Dyn, acc: Dyn) -> Dyn {
+// can handler `h` re-run its body? Only through a clause the trail driver runs (perform_walk's gate).
+fn h_replays(h: Str, ftable: Dyn) -> Bool {
+    let k = concat("@rpl:", h)
+    if has(ftable, k) { get(ftable, k) }
+    else { let r = h_replays_go(concat("@h:", concat(h, ":")), keys(ftable), 0, ftable)  insert(ftable, k, r)  r }
+}
+fn h_replays_go(pre: Str, ks: Dyn, i: i64, ftable: Dyn) -> Bool {
     if i < len(ks) {
         let k = get(ks, i)
-        if substr(k, 0, 4) == "$ts:" { ts_baselines(ks, i + 1, env, push(acc, push(push(list(), get(env, k)), ts_cur(get(env, k))))) }
-        else { ts_baselines(ks, i + 1, env, acc) }
-    } else { acc }
-}
-// restore each parent trail's cursor to its build-time baseline (shared handles — in place).
-fn ts_reset_parents(bls: Dyn, i: i64) -> i64 {
-    if i < len(bls) {
-        let b = get(bls, i)
-        let u = insert(get(b, 0), "c", get(b, 1))
-        ts_reset_parents(bls, i + 1)
-    } else { 0 }
+        if substr(k, 0, len(pre)) == pre && (is_multishot(substr(k, len(pre), len(k) - len(pre)), ftable) || !is_tail_resume(get(get(ftable, k), 1))) { true }
+        else { h_replays_go(pre, ks, i + 1, ftable) }
+    } else { false }
 }
 fn is_multishot(op: Str, ftable: Dyn) -> Bool { if has(ftable, concat("@m:", op)) { true } else { false } }
 
@@ -2540,10 +2533,9 @@ fn eval_with(h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let id = len(get_h(env))                            // frame id = install depth = H's stack index
     let henv = with_handler(env, h)                     // body env: H pushed on $h
     let ts = ts_new()                                   // this frame's shared, mutable decision trail
-    let bls = ts_baselines(keys(env), 0, env, list())   // parent-cursor baselines (ADR-0082 mirror)
     let snap = ctx_put(dict_copy(henv), tskey(id), ts)    // re-exec snapshot: handler stack + the trail
     let d0 = rgn_depth(ftable)                          // install-time region depth (jzbq.4)
-    let frame = mk_frame(body, snap, bls, d0)           // [body, snapshot, baselines, live, rgn-depth]
+    let frame = mk_frame(body, snap, h_replays(h, ftable), d0)   // [body, snapshot, replays, live, rgn-depth]
     ctx_put(snap, framekey(id), frame)        // snap carries the frame too, so a frontier
     // perform DURING a re-execution can find it
     // (mutates the shared snap handle; the cycle is
@@ -2578,9 +2570,7 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
             // clause (multi-shot, non-tail resume, or a DROP clause — whose value must become
             // the REGION's value, drop = abort-to-handler) takes the trail-replay driver, which
             // eval_with seeds for every frame.
-            if is_multishot(op, ftable) { perform_ms(op, clause, argv, i, env, ftable) }
-            else if is_tail_resume(get(clause, 1)) { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, take_n(stack, i, 0, list()))), ftable) }
-            else { perform_ms(op, clause, argv, i, env, ftable) }
+            perform_at(op, clause, argv, i, take_n(stack, i, 0, list()), !is_multishot(op, ftable) && is_tail_resume(get(clause, 1)), env, ftable)
         } else { perform_walk(op, argv, stack, i - 1, env, ftable) }
     } else {
         // ANY unhandled perform (ADR-0152, artex-y219 — closing the resumable half of the
@@ -2599,6 +2589,47 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
         AVData("$abort", push(push(list(), AVInt(0 - 1)), arg0(argv)))
     }
 }
+
+// perform an op handled at stack index `id` from inside the frames above it. Each of those that can
+// replay reads the result from its trail when it has one there, and records it otherwise.
+fn perform_at(op: Str, clause: Dyn, argv: Dyn, id: i64, cstack: Dyn, tail: Bool, env: Dyn, ftable: Dyn) -> AV {
+    let fs = ts_outer(len(get_h(env)) - 1, id, env, list())
+    let hit = ts_outer_hit(fs, 0)
+    if len(hit) > 0 { get(hit, 0) }
+    else {
+        let at = ts_outer_at(fs, 0, list())
+        let v = if tail { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, cstack)), ftable) }
+                else { perform_ms(op, clause, argv, id, env, ftable) }
+        if len(fs) == 0 || is_signal(v) { v }
+        else if rgn_val_bad(v, ftable) { rgn_trail_die(ftable) }
+        else { ts_outer_note(fs, at, 0, v)  v }
+    }
+}
+// the trails of the replaying frames between stack index `f` and the handler's `id`, innermost first.
+fn ts_outer(f: i64, id: i64, env: Dyn, acc: Dyn) -> Dyn {
+    if f > id {
+        let k = framekey(f)
+        ts_outer(f - 1, id, env, if has(env, k) && get(get(env, k), 2) { push(acc, get(env, tskey(f))) } else { acc })
+    } else { acc }
+}
+// [value] from the innermost trail that has one at its cursor, copied into the trails inside it; [] if none.
+fn ts_outer_hit(fs: Dyn, i: i64) -> Dyn {
+    if i < len(fs) {
+        let ts = get(fs, i)
+        if ts_cur(ts) < ts_len(ts) { let v = ts_val(ts, ts_cur(ts))  ts_advance(ts)  push(list(), v) }
+        else {
+            let r = ts_outer_hit(fs, i + 1)
+            if len(r) > 0 { ts_append(ts, ts_cur(ts), get(r, 0))  r } else { r }
+        }
+    } else { list() }
+}
+// the slots are taken before the clause runs: what a directed clause performed itself is part of the
+// result, not an entry of its own.
+fn ts_outer_at(fs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(fs) { ts_outer_at(fs, i + 1, push(acc, ts_cur(get(fs, i)))) } else { acc } }
+fn ts_outer_note(fs: Dyn, at: Dyn, i: i64, v: AV) -> i64 {
+    if i < len(fs) { ts_append(get(fs, i), get(at, i), v)  ts_outer_note(fs, at, i + 1, v) } else { 0 }
+}
+fn ts_append(ts: Dyn, slot: i64, v: AV) -> Dyn { insert(insert(insert(ts, int_to_str(slot), v), "n", slot + 1), "c", slot + 1) }
 
 // a multi-shot perform reaching frame `id`: REPLAY the recorded decision if the cursor sits within
 // the trail (control is retracing an already-decided prefix — hand back the value, step the cursor,
@@ -2652,10 +2683,6 @@ fn resume_ms_go(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
     let frame = get(env, framekey(frame_id))
     let ts = get(env, tskey(frame_id))
     ts_record(ts, slot, v)
-    // restore the ENCLOSING frames' cursors to their build-time baselines before every
-    // re-execution (artex-u6py, the ADR-0082 reset mirrored): a parent-frame perform inside
-    // this region must REPLAY consistently on each replay, not re-raise the parent frontier.
-    let rp = ts_reset_parents(get(frame, 2), 0)
     // every RE-EXECUTION opens a FRESH replay extent (artex-hkga): seed a new born set into the
     // snapshot env, so the born discipline (eval_mem_born) checks this run's stores against this
     // run's births. Overwriting in place is the point — a nested frame's snapshot may carry an
@@ -2682,10 +2709,9 @@ fn eval_withcap(c: Str, h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let id = len(get_h(env))                            // frame id = install depth (eval_with's rule)
     let henv = insert(with_handler(env, h), c, AVData("$cap", push(push(list(), AVStr(h)), AVInt(id))))
     let ts = ts_new()
-    let bls = ts_baselines(keys(env), 0, env, list())   // parent-cursor baselines (ADR-0082 mirror)
     let snap = ctx_put(dict_copy(henv), tskey(id), ts)
     let d0 = rgn_depth(ftable)                          // install-time region depth (jzbq.4)
-    let frame = mk_frame(body, snap, bls, d0)
+    let frame = mk_frame(body, snap, h_replays(h, ftable), d0)
     ctx_put(snap, framekey(id), frame)                   // frontier performs during re-exec find the frame
     let benv = ctx_put(ctx_put(henv, framekey(id), frame), tskey(id), ts)
     let r = eval(body, benv, ftable)
@@ -2735,9 +2761,7 @@ pub fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: 
             // the per-op fast path gates on the SHARED eligibility predicate (ADR-0133 E1:
             // ast.ax::op_direct_eligible — the same read the native compile-away gates on,
             // so the tiers cannot drift). Behavior-identical to the old inline condition.
-            else if op_direct_eligible(h, op, ftable) {
-                eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, get_h(env))), ftable)
-            } else { perform_ms(op, clause, argv, cap_frame(cap), env, ftable) }
+            else { perform_at(op, clause, argv, cap_frame(cap), get_h(env), op_direct_eligible(h, op, ftable), env, ftable) }
         } else {
             // a directed perform's receiver must CARRY the op's handler; a non-capability
             // value (or a handler with no clause for `op`) used to fall through to a SILENT

@@ -1,0 +1,194 @@
+// selfhost/namedargs.ax - named and default arguments (ADR-0196).
+//
+// `f(1, y: 2)` parses with the named argument wrapped as ACall("@kw:y", [value]), and
+// `fn f(x: i64, y: i64 = 2)` records its defaults under "@dflt:f" (one list per parameter: [] or
+// [value]). This pass runs once the whole unit is parsed (parse_defs' end arm), so the callee's
+// parameter names are known. It rewrites each such call to the plain positional one, in declaration
+// order. The checker, the verifier and every tier see only that call: nothing is left to pay at run time.
+//
+// A module parsed on its own does not have its imports: a call to an unknown name keeps its wrappers.
+// A wrapper that is still there when the unit is checked is an error (typeck.ax kw_diag).
+use ast::{AAdd, AAnd, ACall, ACtor, ADiv, AE, AEq, AField, AGe, AGt, AIf, ALam, ALe, ALet, ALt, AMatch, AMod, AMul, ANe, ANum, AOr, APerform, AStr, ASub, ATry, AVar, AWith, AWithCap, Arm, ae_span, is_id_tok, is_istr_tok, is_upper, name_of}
+use parse::{hz_pat_names}
+
+// the name of a named argument, "" for a positional one.
+pub fn kw_name(e: AE) -> Str { match e { ACall(f, a, sp) => if substr(f, 0, 4) == "@kw:" { substr(f, 4, len(f) - 4) } else { "" }, _ => "" } }
+fn kw_val(e: AE) -> AE { match e { ACall(f, a, sp) => get(a, 0), _ => e } }
+
+// A default is evaluated afresh at each call that omits it, in the caller's scope, so it may name
+// nothing: literals, constructors, lists, dicts and operators over them.
+pub fn dflt_closed(e: AE) -> Bool {
+    match e {
+        ANum(n, sp) => true,
+        AStr(s, sp) => true,
+        AAdd(a, b) => dflt_closed(a) && dflt_closed(b),
+        ASub(a, b) => dflt_closed(a) && dflt_closed(b),
+        AMul(a, b) => dflt_closed(a) && dflt_closed(b),
+        ADiv(a, b) => dflt_closed(a) && dflt_closed(b),
+        AMod(a, b) => dflt_closed(a) && dflt_closed(b),
+        ACtor(t, args, sp) => dflt_all(args, 0),
+        ACall(f, args, sp) => (f == "list" || f == "push" || f == "dict" || f == "insert" || f == "fval" || f == "arrf_lit") && dflt_all(args, 0),
+        _ => false,
+    }
+}
+fn dflt_all(xs: Dyn, i: i64) -> Bool { if i < len(xs) { dflt_closed(get(xs, i)) && dflt_all(xs, i + 1) } else { true } }
+
+// Is there anything to do? A unit without defaults or named arguments (the compiler itself) skips the
+// walk. Only a `:` after `(name` or `, name` can be a named argument; the bracket's head says whether
+// it opens a call or a signature. Inside an interpolated string any `:` in a hole counts.
+pub fn na_trigger(toks: Dyn, n: i64, ft: Dyn) -> Bool {
+    var hit := has(ft, "@dflts")
+    var i := 0
+    while i < n && !hit {
+        let t = get(toks, i)
+        if t == "punct::" { hit := i > 2 && is_id_tok(get(toks, i - 1)) && (get(toks, i - 2) == "punct:," || get(toks, i - 2) == "punct:(") && na_calls(toks, i - 2, 0) }
+        else if len(t) > 5 && ord(char_at(t, 1)) == 115 && is_istr_tok(t) { hit := na_hole(t, 5, false) }
+        i := i + 1
+    }
+    hit
+}
+fn na_calls(toks: Dyn, i: i64, depth: i64) -> Bool {
+    if i < 1 { false }
+    else {
+        let t = get(toks, i)
+        if t == "punct:(" && depth == 0 {
+            let h = get(toks, i - 1)
+            is_id_tok(h) && h != "id:fn" && !is_upper(name_of(h)) && !(i > 1 && (get(toks, i - 2) == "id:fn" || get(toks, i - 2) == "id:lemma"))
+        }
+        else if t == "punct:{" && depth == 0 { false }
+        else if t == "punct:(" || t == "punct:[" || t == "punct:{" { na_calls(toks, i - 1, depth - 1) }
+        else if t == "punct:)" || t == "punct:]" || t == "punct:}" { na_calls(toks, i - 1, depth + 1) }
+        else { na_calls(toks, i - 1, depth) }
+    }
+}
+fn na_hole(t: Str, i: i64, inside: Bool) -> Bool {
+    if i >= len(t) { false }
+    else {
+        let o = ord(char_at(t, i))
+        if inside { if o == 58 { true } else { na_hole(t, i + 1, o != 125) } }
+        else { na_hole(t, i + 1, o == 123 && ord(char_at(t, i - 1)) == 36) }
+    }
+}
+
+fn na_perr(sp: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(sp)}:${msg}", list(), sp) }
+fn na_index(xs: Dyn, x: Str, i: i64) -> i64 { if i < len(xs) { if get(xs, i) == x { i } else { na_index(xs, x, i + 1) } } else { 0 - 1 } }
+fn na_row(f: Str, ft: Dyn) -> Dyn {
+    if len(f) == 0 || ord(f) == 64 { list() }
+    else if has(ft, f) { get(ft, f) }
+    else if has(ft, concat("@specfn:", f)) { get(ft, concat("@specfn:", f)) }
+    else if has(ft, concat("@lemma:", f)) { get(ft, concat("@lemma:", f)) }
+    else { list() }
+}
+// the call's arguments in declaration order, or [error].
+fn na_args(f: Str, args: Dyn, names: Dyn, dflts: Dyn, sp: i64) -> Dyn {
+    let slots = list()
+    var err := list()
+    for p in names { push(slots, list()) }
+    var i := 0
+    while i < len(args) && len(err) == 0 {
+        let a = get(args, i)
+        let x = kw_name(a)
+        let at = if len(x) == 0 { i } else { na_index(names, x, 0) }
+        if at < 0 { err := [na_perr(ae_span(a), "`${f}` has no parameter `${x}`")] }
+        else if len(get(slots, at)) > 0 { err := [na_perr(ae_span(a), "parameter `${x}` of `${f}` is given twice")] }
+        else { push(get(slots, at), kw_val_or(a, x)) }
+        i := i + 1
+    }
+    let out = list()
+    var j := 0
+    while j < len(names) && len(err) == 0 {
+        if len(get(slots, j)) > 0 { push(out, get(get(slots, j), 0)) }
+        else if j < len(dflts) && len(get(dflts, j)) > 0 { push(out, get(get(dflts, j), 0)) }
+        else { err := [na_perr(sp, "missing argument `${get(names, j)}` in the call to `${f}`")] }
+        j := j + 1
+    }
+    if len(err) > 0 { err } else { out }
+}
+fn kw_val_or(a: AE, x: Str) -> AE { if len(x) == 0 { a } else { kw_val(a) } }
+// `args` is the call node's own list, so the call is rewritten in place. Too many positional arguments
+// are left to the arity check.
+fn na_call(f: Str, args: Dyn, sp: i64, bound: Dyn, ft: Dyn) -> i64 {
+    let named = len(args) > 0 && len(kw_name(get(args, len(args) - 1))) > 0
+    let dk = concat("@dflt:", f)
+    if (named || has(ft, dk)) && !(has(bound, f) && get(bound, f) > 0) {
+        let row = na_row(f, ft)
+        if len(row) > 0 && len(get(row, 0)) >= len(args) && (named || len(get(row, 0)) > len(args)) {
+            let out = na_args(f, args, get(row, 0), if has(ft, dk) { get(ft, dk) } else { list() }, sp)
+            var i := 0
+            while i < len(out) {
+                if i < len(args) { set(args, i, get(out, i)) } else { push(args, get(out, i)) }
+                i := i + 1
+            }
+        }
+    }
+    0
+}
+
+// `bound` counts the enclosing binders of each name: a local function value hides the unit's function.
+fn na_in(bound: Dyn, xs: Dyn, d: i64) -> i64 {
+    for x in xs { insert(bound, x, if has(bound, x) { get(bound, x) + d } else { d }) }
+    0
+}
+fn na_list(xs: Dyn, bound: Dyn, ft: Dyn) -> i64 { for x in xs { na_walk(x, bound, ft) }  0 }
+fn na_2(a: AE, b: AE, bound: Dyn, ft: Dyn) -> i64 { na_walk(a, bound, ft)  na_walk(b, bound, ft) }
+fn na_under(xs: Dyn, b: AE, bound: Dyn, ft: Dyn) -> i64 { na_in(bound, xs, 1)  na_walk(b, bound, ft)  na_in(bound, xs, 0 - 1) }
+fn na_arms(arms: Dyn, bound: Dyn, ft: Dyn) -> i64 {
+    for arm in arms {
+        match arm {
+            Arm(p, g, b) => {
+                let vs = dict()
+                hz_pat_names(p, vs)
+                na_in(bound, keys(vs), 1)
+                na_list(g, bound, ft)
+                na_walk(b, bound, ft)
+                na_in(bound, keys(vs), 0 - 1)
+            }
+        }
+    }
+    0
+}
+fn na_walk(e: AE, bound: Dyn, ft: Dyn) -> i64 {
+    match e {
+        ANum(n, sp) => 0,
+        AStr(s, sp) => 0,
+        AVar(x, sp) => 0,
+        AAdd(a, b) => na_2(a, b, bound, ft),
+        ASub(a, b) => na_2(a, b, bound, ft),
+        AMul(a, b) => na_2(a, b, bound, ft),
+        ADiv(a, b) => na_2(a, b, bound, ft),
+        AMod(a, b) => na_2(a, b, bound, ft),
+        ALt(a, b) => na_2(a, b, bound, ft),
+        AGt(a, b) => na_2(a, b, bound, ft),
+        ALe(a, b) => na_2(a, b, bound, ft),
+        AGe(a, b) => na_2(a, b, bound, ft),
+        AEq(a, b) => na_2(a, b, bound, ft),
+        ANe(a, b) => na_2(a, b, bound, ft),
+        AAnd(a, b) => na_2(a, b, bound, ft),
+        AOr(a, b) => na_2(a, b, bound, ft),
+        ALet(x, v, b) => { na_walk(v, bound, ft)  na_under([x], b, bound, ft) },
+        AIf(c, t, el) => { na_walk(c, bound, ft)  na_2(t, el, bound, ft) },
+        ACall(f, args, sp) => { na_list(args, bound, ft)  na_call(f, args, sp, bound, ft) },
+        ACtor(t, args, sp) => na_list(args, bound, ft),
+        AMatch(s, arms) => { na_walk(s, bound, ft)  na_arms(arms, bound, ft) },
+        AField(b, f) => na_walk(b, bound, ft),
+        AWith(h, b) => na_walk(b, bound, ft),
+        ALam(p, pty, b) => na_under(p, b, bound, ft),
+        ATry(b, m, h) => { na_walk(b, bound, ft)  na_under([get(m, 1)], h, bound, ft) },
+        AWithCap(c, h, b) => na_under([c], b, bound, ft),
+        APerform(c, o, args) => { na_walk(c, bound, ft)  na_list(args, bound, ft) },
+    }
+}
+pub fn na_pass(ft: Dyn) -> i64 {
+    for k in keys(ft) {
+        let r = get(ft, k)
+        if substr(k, 0, 6) == "@iops:" { for o in r { na_under(get(o, 1), get(o, 2), dict(), ft) } }
+        else if substr(k, 0, 3) == "@h:" { na_under(get(r, 0), get(r, 1), dict(), ft) }
+        else if substr(k, 0, 5) == "@dec:" { na_walk(r, dict(), ft) }
+        else if substr(k, 0, 1) != "@" || substr(k, 0, 7) == "@lemma:" || substr(k, 0, 8) == "@specfn:" {
+            na_under(get(r, 0), get(r, 1), dict(), ft)
+            na_list(get(r, 2), dict(), ft)
+            na_list(get(r, 3), dict(), ft)
+        }
+    }
+    0
+}

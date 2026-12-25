@@ -117,7 +117,7 @@ The ordinary commands do not. In more detail:
 - **`ax build`** compiles with clang and does not run the program.
 - **File names are quoted.** The compiler runs `clang`, `find`, `z3`, itself and the built program
   through `system()`; every path it puts in those commands is one quoted shell word, and
-  `scripts/hostile-names.sh` runs `check`, `verify`, `test`, `run`, `build` and `fmt` on names
+  `scripts/hostile-names.sh` runs every command that takes a file, `new` and `lsp` on names
   such as `a$(touch PWNED).ax`. A name that starts with `--` is read as a flag: write `./--x.ax`.
 - **The JIT** (`AX_JIT=1`, off by default) compiles generated IR with clang and `dlopen`s
   `ax_jit_<hash>.so` from a cache, reusing an existing file of that name. The default cache is

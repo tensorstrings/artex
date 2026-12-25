@@ -102,3 +102,12 @@ lives in), ADR-0099 (whose step 4 this completes the plan for). Beads: epic `art
   Host suite 141/0; experiments + zkstark features build. The crate's remainder is the single
   zkstark-tail cluster (see ADR-0099's step-4 status), deleting when general circuit→AIR
   arithmetization goes native (epic `artex-3p7v`).
+
+## Which symbols are exported (2026-12-25)
+
+`--export-dynamic` on every link kept the whole runtime in every program (a 176 KB hello world, 37 KB
+without). On Linux a program now exports its symbols only when loaded code can reach them: it opens an
+object other than itself, or looks up a name that is not a literal or contains `ax_` (llvm.ax
+ll_call_exports, a `; ax:exports` line in the IR). Everything else is linked with `--gc-sections`. axc and
+embedded-interpreter programs export the value model by name (`rt.dyn`), not the interpreter's own
+functions. Darwin still exports everything.

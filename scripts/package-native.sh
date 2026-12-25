@@ -31,11 +31,8 @@ mkdir -p "$pkg/bin" "$lib" "$pkg/lib/std"
 cp "$root/scripts/ax" "$pkg/bin/"
 cp "$tmp/scripts/native-host.sh" "$lib/"
 printf '%s\n' "$AX_HOST" > "$lib/host"
-cp "$out"/{axc,interp.o,ax-restricted} "$lib/"
+cp "$out"/{axc,interp.o,ax-restricted,rt.o,gc.o,rt.inl,rt.dyn} "$lib/"
 cp "$tmp/compiler/selfhost"/{rt,gc}.ax "$lib/"
-for name in rt gc; do
-  clang -O2 -Wno-override-module -c "$out/$name.ll" -o "$lib/$name.o"
-done
 cp "$root"/lib/std/*.ax "$pkg/lib/std/"
 cp "$root"/LICENSE-{APACHE,MIT} "$pkg/"
 

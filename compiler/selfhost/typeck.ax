@@ -47,7 +47,7 @@ use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
 use ast::{is_narrow, narrow_hi, narrow_lo}
-use ast::{ae_dt, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use ast::{ae_dt, hclause_op, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{elaborate_spec, ghost_view, split_csv, dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_of_ptype, nat_order, nat_set, parse, parse_defs, read, skip_to_brace, skip_type, tok_name, type_name_at, type_params_at}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
@@ -798,6 +798,27 @@ fn clause_tenv(k: Str, binders: Dyn, ftable: Dyn) -> Dyn {
     let natb = if len(keys(gs)) > 0 { nat_atoms(keys(gs), 0, dict()) } else { dict() }
     ct_go(binders, clause_ptypes(k, len(binders), ftable), 0, dict(), natb, ftable)
 }
+// The environment a clause body is CHECKED in: its binders, plus the type its op declares under
+// "@resume", which `resume(v)` answers (msvc.46). Not for the emission walks: they read binders only.
+fn clause_ckenv(k: Str, binders: Dyn, ftable: Dyn) -> Dyn {
+    let env = clause_tenv(k, binders, ftable)
+    let rk = concat("@ort:", hclause_op(k))
+    if has(ftable, rk) { insert(env, "@resume", ty_of_name(get(ftable, rk), ftable)) } else { env }
+}
+fn resume_bad(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Bool {
+    if f == "resume" && len(args) == 1 && has(tenv, "@resume") && !has(tenv, f) && !has(ftable, f) {
+        let t = tc(get(args, 0), tenv, ftable)
+        not_err(t) && !ty_compat(t, get(tenv, "@resume"))
+    } else { false }
+}
+// a clause binds exactly the parameters its op declares (msvc.54); "" = it does. `$` ops are synthesized.
+fn clause_arity_reason(k: Str, row: Dyn, ftable: Dyn) -> Str {
+    let op = hclause_op(k)
+    let want = if has(ftable, concat("@oa:", op)) { get(ftable, concat("@oa:", op)) } else { 0 - 1 }
+    let got = len(get(row, 0))
+    if want < 0 || want == got || ord(op) == 36 || ord(substr(k, 3, 1)) == 36 { "" }
+    else { pos_at(ae_span(get(row, 1)), "the clause takes ${int_to_str(got)} parameter(s), but effect op `${op}` declares ${int_to_str(want)}") }
+}
 fn ct_go(binders: Dyn, pts: Dyn, i: i64, env: Dyn, natb: Dyn, ftable: Dyn) -> Dyn {
     if i < len(binders) {
         let t = get(pts, i)
@@ -1507,6 +1528,7 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     // the tuple-destructure named-death catchall (ADR-0149 W1b): a runtime marker, never a value —
     // it types as the dynamic pole so the sibling arm's type flows unpoisoned (unify(T, TyAny) = T).
     else if f == "@tupfail" { TyAny }
+    else if len(f) > 4 && ord(f) == 64 && substr(f, 0, 4) == "@kw:" { TyErr }   // no parameter names to match (namedargs.ax)
     // the static `assert p` (ADR-0161, ghost view only): p must be a Bool; the step has no value.
     else if f == "@assert" && len(args) == 1 {
         let pt = tc(get(args, 0), tenv, ftable)
@@ -1703,6 +1725,7 @@ fn tc_call(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
         let vt = tc(get(args, 2), tenv, ftable)
         if not_err(ct) && not_err(kt) && not_err(vt) && !elw_bad(ct, vt) && !bi_bool_bad(f, 1, kt, tenv, ftable) { TyAny } else { TyErr }
     }
+    else if resume_bad(f, args, tenv, ftable) { TyErr }
     else if bi_args_ok(f, args, 0, tenv, ftable) { if has(tenv, f) || has(ftable, concat("@op:", f)) { TyAny } else { bi_ret_ty(f, args, tenv, ftable) } } else { TyErr }
 }
 // ADR-0172: is argument `i` of builtin `f` a machine number (a fixnum, a float, a raw word)? The table is
@@ -1714,17 +1737,61 @@ fn bi_num_slot(f: Str, i: i64) -> Bool {
 // args_ok for a builtin callee: each argument is well-typed, and no static Bool sits in a number slot.
 fn bi_args_ok(f: Str, args: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Bool {
     if i < len(args) {
-        let t = tc(get(args, i), tenv, ftable)
+        let t = bi_arg_ty(get(args, i), tenv, ftable)
         if !not_err(t) || bi_bool_bad(f, i, t, tenv, ftable) { false } else { bi_args_ok(f, args, i + 1, tenv, ftable) }
     } else { true }
 }
+// The argument's type as far as it can refuse: `+` over two lists or two Dyn values also types as i64,
+// so only a literal is certainly a number.
+fn bi_arg_ty(a: AE, tenv: Dyn, ftable: Dyn) -> Ty {
+    let t = tc(a, tenv, ftable)
+    match t { TyInt => match a { ANum(n, sp) => t, _ => TyAny }, _ => t }
+}
 fn bi_bool_bad(f: Str, i: i64, t: Ty, tenv: Dyn, ftable: Dyn) -> Bool {
-    match t { TyBool => bi_num_slot(f, i) && !has(tenv, f) && !has(ftable, f) && !has(ftable, concat("@op:", f)), _ => false }
+    let bad = match t { TyBool => bi_num_slot(f, i) || bi_never(bi_slot(f, i), t), TyAny => false, _ => bi_never(bi_slot(f, i), t) }
+    bad && !has(tenv, f) && !has(ftable, f) && !has(ftable, concat("@op:", f))
+}
+// The operand kind of the everyday builtins (the ck_bops codes; 0 = not judged here), by length first:
+// this runs for every builtin argument, and building that table each time would dominate the check.
+fn bi_slot(f: Str, i: i64) -> i64 {
+    let n = len(f)
+    if n == 3 {
+        if f == "len" { 17 } else if f == "ord" { 5 } else if f == "chr" { 3 }
+        else if f == "abs" || f == "min" || f == "max" || f == "pow" || f == "exp" || f == "log" || f == "sin" || f == "cos" || f == "tan" { 21 } else { 0 }
+    }
+    else if n == 4 { if f == "keys" { 7 } else if f == "itof" { 3 } else if f == "sqrt" || f == "ceil" { 21 } else { 0 } }
+    else if n == 5 { if f == "floor" || f == "round" || f == "trunc" || f == "clamp" { 21 } else { 0 } }
+    else if n == 6 { if f == "concat" { 5 } else if f == "substr" { if i == 0 { 5 } else { 3 } } else { 0 } }
+    else if n == 7 { if f == "char_at" { if i == 0 { 5 } else { 3 } } else { 0 } }
+    else if n == 10 { if f == "str_to_int" { 5 } else { 0 } }
+    else { 0 }
+}
+// can a value of static type `t` never fill a slot of kind `k`? Such a call always died when it ran.
+// Unknown types, shaped arrays, f32 and `len` of a tuple stay with the run-time test.
+fn bi_never(k: i64, t: Ty) -> Bool {
+    let num = k == 3 || k == 21
+    if k == 0 { false }
+    else {
+        match t {
+            TyBool => true,
+            TyInt => !num,
+            TyF64 => k != 21,
+            TyStr => k != 17 && k != 5,
+            TyEnum(e) => !is_narrow(e),
+            TyApp(h, a) => true,
+            TyTuple(el) => k != 17,
+            TyCon(h, a) => if h == "List" { k != 17 } else if h == "Dict" { k != 17 && k != 7 } else { true },
+            _ => false,
+        }
+    }
 }
 fn bi_bool_diag(f: Str, args: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Str {
     if i >= len(args) { "" }
-    else if bi_bool_bad(f, i, tc(get(args, i), tenv, ftable), tenv, ftable) {
-        pos_at(ae_span(get(args, i)), "argument ${int_to_str(i + 1)} of the builtin `${f}` is a number, got a Bool (ADR-0172)\nhelp: convert it with `bool_to_int(..)`")
+    else if bi_bool_bad(f, i, bi_arg_ty(get(args, i), tenv, ftable), tenv, ftable) {
+        let t = tc(get(args, i), tenv, ftable)
+        let k = bi_slot(f, i)
+        if is_boolt(t) && bi_num_slot(f, i) { pos_at(ae_span(get(args, i)), "argument ${int_to_str(i + 1)} of the builtin `${f}` is a number, got a Bool (ADR-0172)\nhelp: convert it with `bool_to_int(..)`") }
+        else { pos_at(ae_span(get(args, i)), "argument ${int_to_str(i + 1)} of the builtin `${f}` expects `${ck_slot_nm(k)}`, got `${ty_name(t)}`") }
     } else { bi_bool_diag(f, args, i + 1, tenv, ftable) }
 }
 // the result type of a value builtin (artex-ate), TyAny when it is not fixed. Without it a builtin's
@@ -2595,7 +2662,7 @@ fn ctor_args_ok(args: Dyn, types: Dyn, i: i64, tenv: Dyn, ftable: Dyn) -> Bool {
 // — if the scrutinee is a known enum with no catch-all — every variant covered (exhaustiveness).
 fn tc_match(scrut: AE, arms: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     let st = tc(scrut, tenv, ftable)
-    if not_err(st) {
+    if not_err(st) && len(arms) > 0 {
         let bt = tc_arms(arms, 0, tenv, ftable, st, TyAny)
         if not_err(bt) && exhaustive(st, arms, ftable) && len(bool_missing(arms)) == 0 { bt } else { TyErr }
     } else { TyErr }
@@ -3020,7 +3087,21 @@ fn unresolved_bound(bd: Dyn, i: i64, ftable: Dyn) -> Str {
     }
 }
 fn bounds_reason(name: Str, ftable: Dyn) -> Str {
+    if has(ftable, concat("@dflt:", name)) && has(ftable, name) && len(dflt_reason(name, get(ftable, concat("@dflt:", name)), 0, ftable)) > 0 { dflt_reason(name, get(ftable, concat("@dflt:", name)), 0, ftable) } else
     if has(ftable, concat("@bounds:", name)) { unresolved_bound(get(ftable, concat("@bounds:", name)), 0, ftable) } else { "" }
+}
+// a default must fit its parameter's type even if no call uses it (ADR-0196).
+fn dflt_reason(f: Str, ds: Dyn, i: i64, ftable: Dyn) -> Str {
+    if i >= len(ds) { "" }
+    else if len(get(ds, i)) == 0 { dflt_reason(f, ds, i + 1, ftable) }
+    else {
+        let d = get(get(ds, i), 0)
+        let pt = get(get(get(ftable, f), 4), i)
+        let t = tc(d, dict(), ftable)
+        if !not_err(t) { tc_diag(d, dict(), ftable) }
+        else if has_elem(get(get(ftable, f), 7), pt) || ty_compat(ty_of_name(pt, ftable), t) { dflt_reason(f, ds, i + 1, ftable) }
+        else { pos_at(ae_span(d), "the default of `${get(get(get(ftable, f), 0), i)}` is a value of type `${ty_name(t)}`, but the parameter is declared `${pt}`") }
+    }
 }
 fn bounds_ok(name: Str, ftable: Dyn) -> Bool { len(bounds_reason(name, ftable)) == 0 }
 
@@ -3470,7 +3551,8 @@ fn check_defs(names: Dyn, ftable: Dyn, i: i64) -> Bool {
             // grounds it and cg_prelude materializes N from the field's runtime length.
             let nats = clause_op_nats(k, get(row, 0), ftable)
             if len(keys(nats)) > 0 && len(cnat_find(get(row, 1), nats)) > 0 { false }
-            else if not_err(tc(get(row, 1), clause_tenv(k, get(row, 0), ftable), ftable)) { check_defs(names, ftable, i + 1) } else { false }
+            else if len(clause_arity_reason(k, row, ftable)) > 0 { false }
+            else if not_err(tc(get(row, 1), clause_ckenv(k, get(row, 0), ftable), ftable)) { check_defs(names, ftable, i + 1) } else { false }
         }
         else if substr(k, 0, 1) == "@" { check_defs(names, ftable, i + 1) }
         else if bounds_ok(k, ftable) && def_ok_b(k, get(ftable, k), ftable) {
@@ -3699,6 +3781,9 @@ fn assert_diag(p: AE, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
     if len(d) > 0 { d } else { pos_at(sp, "an `assert` needs a Bool predicate, but this is `${ty_name(tc(p, tenv, ftable))}`") }
 }
 fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
+    if ord(f) == 64 && substr(f, 0, 4) == "@kw:" {
+        pos_at(sp, "named argument `${substr(f, 4, len(f) - 4)}`: only a function defined with `fn` has parameter names to match - pass a builtin's, an effect op's or a function value's arguments by position")
+    } else {
     let d = args_diag(args, 0, tenv, ftable)
     if len(d) > 0 { d }
     // a mismatched element write (ADR-0167).
@@ -3773,9 +3858,13 @@ fn call_diag(f: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
         let help = if f == "argv" { "\nhelp: `argv(i)` is the i-th command-line argument (a Str, empty past the end)" } else if f == "print" || f == "eprint" { "\nhelp: print one value per call, or build one string: `${f}(\"\${a} \${b}\")`" } else { "\nhelp: builtins have a fixed arity — see docs/style-guide.md for the canonical builtin vocabulary" }
         pos_at(sp, "the builtin `${f}` takes ${int_to_str(bi_arity(f))} argument(s), got ${int_to_str(len(args))}${help}")
     }
+    else if resume_bad(f, args, tenv, ftable) {
+        pos_at(ae_tail_span(get(args, 0)), "resumes with a value of type `${ty_name(tc(get(args, 0), tenv, ftable))}`, but the effect op declares `-> ${ty_name(get(tenv, "@resume"))}`")
+    }
     else {
         let bd = bi_bool_diag(f, args, 0, tenv, ftable)
         if len(bd) > 0 { bd } else { pos_at(sp, concat("unknown function `${f}`", dym_help_fn(f, ftable))) }
+    }
     }
 }
 // why an `e as Vec[f32, D]` cast is refused (mirrors tc_as_vec, positioned at the as-site).
@@ -3940,6 +4029,7 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
             AMatch(scrut, arms) => {
                 let d = tc_diag(scrut, tenv, ftable)
                 if len(d) > 0 { d }
+                else if len(arms) == 0 { pos_at(ae_span(scrut), "this match has no arms, so no value can match - add an arm, or `_ => ..`") }
                 else {
                     // name the missing variant + the remedy, positioned at the scrutinee (ADR-0149 W2);
                     // a non-exhaustiveness fault (arm-body type disagreement / unsound pattern) keeps
@@ -4449,8 +4539,11 @@ fn def_err1_h(k: Str, ftable: Dyn) -> Str {
     if len(hit) > 0 {
         pos_wrap("in handler clause `${substr(k, 3, len(k) - 3)}`: ", cnat_refusal(k, hit, get(row, 0), ftable))
     }
+    else if len(clause_arity_reason(k, row, ftable)) > 0 {
+        pos_wrap("in handler clause `${substr(k, 3, len(k) - 3)}`: ", clause_arity_reason(k, row, ftable))
+    }
     else {
-        let ct = clause_tenv(k, get(row, 0), ftable)
+        let ct = clause_ckenv(k, get(row, 0), ftable)
         if not_err(tc(get(row, 1), ct, ftable)) { "" }
         else {
             let d = tc_diag(get(row, 1), ct, ftable)
