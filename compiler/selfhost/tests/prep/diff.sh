@@ -3,6 +3,8 @@
 # exit status must be equal for ok_* and die_*, and for the tests of tst_*; no_* must be refused at
 # preparation with a position, and
 # still run on the reference when no evaluator is forced.
+# These run with the algebra passes off. alg_* run with them on, must be programs a pass rewrites
+# (list fusion, memo tables), and must agree like ok_*: a refusal is a difference.
 #   diff.sh [axc]          default: compiler/target/native/axc
 set -u
 cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
@@ -13,6 +15,11 @@ run() { local sub=interp-run; [[ "$2" != tst_* ]] || sub=interp-test; AX_INTERP=
 bad=0; n=0
 for f in *.ax; do
   n=$((n + 1))
+  AX_ALGEBRA=0
+  if [[ $f == alg_* ]]; then
+    AX_ALGEBRA=1
+    "$axc" algebra "$f" | grep -qE 'one loop, no list|table' || { bad=$((bad + 1)); echo "NOT REWRITTEN $f"; }
+  fi
   want="$(run eval "$f")"; got="$(run prep "$f")"
   if [[ $f == no_* ]]; then
     [[ "$got" == "error: prep: not covered"*"--> $f:"*"exit 3" ]] || { bad=$((bad + 1)); echo "NOT REFUSED $f: $got"; }

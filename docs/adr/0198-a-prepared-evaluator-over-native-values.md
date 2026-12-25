@@ -59,9 +59,10 @@ process I/O, Casts, regions, and all effect forms.
 
 Refused:
 
-- raw memory and foreign calls: `mem_*`, `load64`/`store64` and the other widths, `tag`, `untag`, `isfix`,
-  `is_null`, `bufwit_*`, `dlopen`, `dlsym`, `call3`, `call6`, `arrf_at`. A raw word can equal the signal or
-  another marker;
+- raw memory and foreign calls: `mem_*`, `load64`/`store64` and the other widths, `tag`, `untag`,
+  `is_null`, `dlopen`, `dlsym`, `call3`, `call6`, `arrf_at`. A raw word can equal the signal or
+  another marker. `isfix`, `bufwit_lst` and `bufwit_bad`, which fused loops and f32 code use to test a value,
+  are covered: with raw words refused where they are made, they only ever see program values;
 - an f32 array held in another value;
 - calls no checked program has: an unknown function or operation, a wrong number of arguments, a `main` with
   parameters.

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Differential fuzz of the algebra pass (ADR-0194): random loops and recursions, run with the pass on
-and off, natively and interpreted. Output, deaths (message and position) and exit codes must match.
+"""Differential fuzz of the algebra pass (ADR-0194) of memo tables (ADR-0205) and of list fusion (ADR-0199):
+random loops, recursions and list pipelines, run with the pass on and off, natively, on eval.ax (interp) and on prep.ax (prep, where a refused program is an error). Output, deaths (message and
+position) and exit codes must match.
 
-usage: ax-algebra-fuzz.py [seed] [programs] [jobs]"""
-import concurrent.futures as cf, os, random, subprocess, sys, tempfile
+usage: ax-algebra-fuzz.py [seed] [programs] [jobs] [loops|table|fuse]"""
+import concurrent.futures as cf, os, random, signal, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-AXC = ROOT + "/compiler/target/native/axc"
+AXC = os.environ.get("AXC", ROOT + "/compiler/target/native/axc")   # the compiler under test
+AX = [os.environ["AXC"]] if "AXC" in os.environ else [ROOT + "/scripts/ax"]
 
 def poly(r, names, deg):
     def atom():
@@ -65,6 +67,88 @@ def gen_fn(r, i):
     return f"fn {f}(n: i64, a: i64) -> i64 {{ if n < 0 {{ 0 }} else if {g} {{ {base} }} else {{ ({mul}{f}{a} {op} {f}{b}){tail} }} }}" if r.random() < .5 else \
            f"fn {f}(n: i64, a: i64) -> i64 {{ if n < {w} {{ {base} }} else {{ ({mul}{f}{a} {op} {f}{b}){tail} }} }}"
 
+# calls made by the plain recursion from `at`, down to 0 or up to `top`, every self-call taken.
+def tree(at, offs, memo):
+    if min(at) <= 0: return 1
+    k = tuple(at)
+    if k not in memo:
+        memo[k] = 1 + sum(tree([a - o for a, o in zip(at, ds)], offs, memo) for ds in offs)
+    return memo[k]
+
+# a recursion over 1 to 3 points, some with reads, helpers, Bool results, effects or a mutated list.
+def gen_table(r, i):
+    f, d = f"t{i}", r.choice([1, 2, 2, 2, 2, 3, 3])
+    ks = ["i", "j", "k"][:d]
+    up = r.random() < .2                      # ascending towards n instead of down to 0
+    lists = r.random() < .6
+    end = r.choice(["n", "len(xs)"]) if lists else "n"
+    def call(ds, var=""):
+        a = []
+        for k, o in zip(ks, ds):
+            a.append(f"{k} {'+' if up else '-'} {o}" if o else k)
+        if var: a[-1] = f"{ks[-1]} {'+' if up else '-'} {var}"
+        return f"{f}({', '.join(a)}, n, xs)"
+    def off():
+        while True:
+            o = [r.choice([0, 0, 1, 1, 1, 2]) for _ in ks]
+            if any(o): return o
+    ncall = r.choice([1, 2, 2, 2, 2, 3])
+    offs = [off() for _ in range(ncall)]
+    cs = [call(o) for o in offs]
+    if d > 1 and r.random() < .25: offs[-1] = [1] + [0] * (d - 1); cs[-1] = call(offs[-1], r.choice([f"(n % 3 + 1)", f"xs[{ks[0]} % len(xs)]" if lists else "n"]))
+    rd = r.choice(["xs[i]", "xs[i]", "xs[i % len(xs)]", "xs[i % len(xs)]", f"xs[{ks[-1]} % 3]", "get(xs, i % 4)"]) if lists else "n"
+    atom = lambda: r.choice(ks + [rd, "n", str(r.randint(0, 5)), str(r.randint(1, 10**6)), f"h({r.choice(ks)}, n)"])
+    e = cs[0]
+    for c in cs[1:]:
+        k = r.random()
+        e = f"({e} {r.choice('+++-*')} {c})" if k < .6 else f"max({e}, {c})" if k < .8 else f"m2({e}, {c} + {atom()})"
+    k = r.random()
+    if k < .25: e = f"{e} % {r.choice(['1009', '97', 'n', '1000000007'])}"
+    elif k < .5: e = f"{e} + {atom()}"
+    elif k < .6: e = f"{e} * {atom()}"
+    elif k < .68: e = f"{e} + {atom()} / ({r.choice(ks)} - {r.randint(0, 9)})"
+    if r.random() < .25: e = f"let z = {atom()}  let y = {e}  y + z % 7"
+    bad = r.random()
+    if bad < .06: e = f"print({r.choice(ks)})  {e}"
+    elif bad < .12 and lists and not up: e = f"let u = push(xs, 1)  {e}"
+    elif bad < .18 and lists: e = f"let u = set(xs, 0, {r.choice(ks)})  {e}"
+    if r.random() < .3: e = f"if {atom()} % 3 == {r.randint(0, 2)} {{ {r.choice(cs)}{r.choice(['', ' + 1', ' - n'])} }} else {{ {e} }}"
+    # far enough from the edge that an offset of 2 cannot step over it, except sometimes past a list's end
+    g = [r.choice([f"{k} >= {end}", f"{k} > {end} - 1"]) if up else r.choice([f"{k} <= 0", f"{k} < 1", f"{k} < 2", f"{k} <= 1"]) for k in ks]
+    r.shuffle(g)
+    base = lambda: r.choice(["1", "0", "n", ks[0], ks[-1], rd, f"{ks[0]} * 3", "2305843009213693951", str(2 ** r.randint(48, 60))])
+    if d > 1 and r.random() < .5: head = f"if {' || '.join(g)} {{ {base()} }} else"
+    else: head = " ".join(f"if {c} {{ {base()} }} else" for c in g)
+    ps = ", ".join(f"{k}: i64" for k in ks)
+    if r.random() < .12:
+        e = " || ".join(f"{c}" for c in cs)
+        return f"fn {f}({ps}, n: i64, xs: List[i64]) -> Bool {{ if {' || '.join(g)} {{ {ks[0]} == {r.randint(0, 2)} && {rd} % 2 == 0 }} else {{ {e} }} }}", d, up, offs
+    return f"fn {f}({ps}, n: i64, xs: List[i64]) -> i64 {{ {head} {{ {e} }} }}", d, up, offs
+
+def table_program(seed):
+    r = random.Random(seed)
+    fns = ["fn h(a: i64, b: i64) -> i64 { a * a - b }", "fn m2(a: i64, b: i64) -> i64 { if a > b { a } else { b } }"]
+    calls = []
+    for i in range(4):
+        s, d, up, offs = gen_table(r, i); fns.append(s)
+        memo = {}
+        for _ in range(3):
+            top = {1: 15, 2: 9, 3: 6}[d]
+            n = r.choice([0, 1, 5, top, top, top])
+            at = [r.choice([0, 1, 2]) if up else r.choice([0, 2, 5, top, top, top, top + 1]) for _ in range(d)]
+            # `far`: the distances to the end. The plain recursion must finish on the interpreter too.
+            size = r.choice([3, 4, 8, 16, 16])
+            while True:
+                far = [max(n, size) + 1 - a for a in at] if up else at
+                if tree(far, offs, memo) <= 60000: break
+                if up: at = [a + 1 for a in at]
+                else: at = [max(a - 1, 0) for a in at]
+            calls.append(f"t{i}({', '.join(map(str, at))}, {n}, mk({size}))")
+    if seed % 3: calls = [r.choice(calls)]     # a death ends a program
+    ps = "  ".join(f"print({c})" for c in calls)
+    mk = "fn mk(n: i64) -> List[i64] { let o: List[i64] = list()  for q in 0..n { push(o, (q * 7 + 3) % 5 + 1) }  o }"
+    return "\n".join(fns + [mk]) + f"\nfn main() -> i64 {{ {ps}  0 }}\n"
+
 def program(seed):
     r = random.Random(seed)
     fns, calls = [], []
@@ -80,42 +164,125 @@ def program(seed):
     ps = "  ".join(f"print({neg(c)})" for c in calls)
     return "\n".join(fns) + f"\nfn main() -> i64 {{ {ps}  0 }}\n"
 
+# ── list pipelines (ADR-0199): each stage on its own line, so a death at another stage shows ──
+BIG = [2**59, 2**60, 2**61, 2**61 - 1, 2**62 - 1, 2**62 - 5, 10**18, 2**31, 2**40]
+
+def value(r, names, depth=2):
+    """an integer expression; big factors make a stage trap on some elements and not on others"""
+    k = r.random()
+    if depth == 0 or k < .25: return r.choice(names) if r.random() < .75 else str(r.choice([0, 1, 2, 3, 7, 10, 1000]))
+    a, b = value(r, names, depth - 1), value(r, names, depth - 1)
+    if k < .55: return f"({a} {r.choice('++-')} {b})"
+    if k < .67: return f"({a} * {b})"
+    if k < .75: return f"({a} {r.choice('*+-')} {r.choice(BIG)})"
+    if k < .87: return f"({a} {r.choice('/%')} {r.choice(['m', 'm', '2', '3', '7', '10'])})"
+    if k < .95: return f"(if {test(r, names, 1)} {{ {a} }} else {{ {b} }})"
+    t = "t" + str(r.randint(0, 2))
+    return f"{{ let {t} = {a}  {value(r, names + [t], depth - 1)} }}" if depth == 2 else a
+
+def test(r, names, depth=2):
+    k = r.random()
+    if depth == 2 and k < .15: return f"({test(r, names, 1)} {r.choice(['&&', '||'])} {test(r, names, 1)})"
+    if k < .4: return f"{value(r, names, 1)} % {r.choice(['2', '3', '5', 'm'])} {r.choice(['==', '!='])} {r.choice('01')}"
+    return f"{value(r, names, depth)} {r.choice(['<', '>', '<=', '>=', '==', '!='])} {value(r, names, 1)}"
+
+def gen_pipe(r, i):
+    rng = r.random() < .2
+    src = f"range_list({r.choice(['0', '1', 'k', '3'])}, {r.choice(['n', 'n', 'n + 1'])})" if rng else "xs"
+    ty = lambda x: x + r.choice(["", "", ": i64"])
+    stages = []
+    for _ in range(r.randint(1, 4)):
+        x = r.choice("xyu")
+        if r.random() < .55: stages.append(("map", f"fn({ty(x)}) => {value(r, [x, x, x, 'k', 'm'])}"))
+        else: stages.append(("filter", f"fn({ty(x)}) => {test(r, [x, x, 'k'])}"))
+    end = r.choice(["fold", "fold", "fold", "len", "list"])
+    style = r.choice(["lets", "nest", "shadow"])
+    lines, cur = [], src
+    for j, (f, lam) in enumerate(stages):
+        call = f"{f}({cur},\n        {lam})"
+        if style == "nest": cur = call
+        else:
+            v = "xs" if style == "shadow" else f"v{j}"
+            lines.append(f"    let {v}{r.choice(['', '', ': List[i64]'])} = {call}")
+            cur = v
+    if end == "fold": last = f"fold({cur}, {r.choice(['0', '1', 'z', 'z'])},\n        fn(a, b) => {r.choice(['a + b', 'a + b', value(r, ['a', 'b', 'b', 'k']), '(a * 31 + b) % 1000003'])})"
+    elif end == "len": last = f"len({cur})"
+    else: last = cur
+    # now and then the intermediate list is used again: it must not be fused away
+    if style == "lets" and r.random() < .1: last = f"[len({cur}), {last}]"
+    if r.random() < .15: last = f"[k, {last}]" if r.random() < .5 else f"[{last}, k]"
+    return f"fn f{i}(xs, n, k, m, z) {{\n" + "\n".join(lines) + f"\n    {last}\n}}"
+
+def pipe_program(seed):
+    r = random.Random(seed)
+    fns, calls = [], []
+    tame = seed % 2 == 0                         # many calls that mostly live, or a few that mostly die
+    for i in range(4):
+        fns.append(neg(gen_pipe(r, i)))
+        for _ in range(3):
+            xs = [r.randint(-9, 30) for _ in range(r.choice([0, 1, 3, 6, 12]))]
+            if r.random() < (.2 if tame else .8):
+                for _ in range(r.randint(1, 2)):
+                    odd = r.choice([r.choice(BIG), -r.choice(BIG), r.choice(BIG), '"s"', "1.5", "true", "[1]"])
+                    xs.insert(r.randint(0, len(xs)), odd)
+            arg = lambda: r.choice([0, 1, 2, 3, 5, -4, 9] + ([] if tame else [r.choice(BIG), '"s"', "2.5"]))
+            lst = "[" + ", ".join(map(str, xs)) + "]" if r.random() < .97 else r.choice(['"ab"', "7"])
+            calls.append(f"f{i}({lst}, {r.randint(-1, 12)}, {arg()}, {r.choice([0, 1, 2, 3, 7, 2, 3, 7])}, {arg()})")
+    if not tame: calls = r.sample(calls, 2)
+    ps = "\n".join(f"    print({neg(c)})" for c in calls)
+    return "use std::list::{map, filter, fold, range_list}\n" + "\n".join(fns) + f"\nfn main() -> i64 {{\n{ps}\n    0\n}}\n"
+
+MEMORY_KB = 4000000   # per process; a program that needs more gives no comparison
+
+# In a session of its own, so that a timeout kills everything the command started.
 def run(cmd, env, cwd):
+    p = subprocess.Popen(["bash", "-c", f"ulimit -v {MEMORY_KB}; ulimit -s unlimited; ulimit -c 0; exec \"$@\"", "x", *cmd], cwd=cwd,
+                         env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
-        p = subprocess.run(["bash", "-c", "ulimit -s unlimited; ulimit -c 0; exec \"$@\"", "x", *cmd], cwd=cwd,
-                           env={**os.environ, **env}, capture_output=True, text=True, timeout=40)
-        err = "\n".join(l for l in p.stderr.splitlines() if "warning" not in l and l.strip())
-        return p.returncode, p.stdout, err
+        out, err = p.communicate(timeout=40)
     except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL)
+        p.communicate()
         return "timeout", "", ""
+    if any(m in out + err for m in ("out of memory", "Cannot allocate memory", "std::bad_alloc", "LLVM ERROR")): return "memory", "", ""
+    return p.returncode, out, "\n".join(l for l in err.splitlines() if "warning" not in l and l.strip())
 
 def one(seed):
-    src = program(seed)
+    src = {"table": table_program, "fuse": pipe_program}.get(MODE, program)(seed)
     with tempfile.TemporaryDirectory() as d:
         open(d + f"/p{seed}.ax", "w").write(src)
         res = {}
-        for tier in ("native", "interp"):
+        for tier in TIERS:
             for v in "01":
-                cmd = [ROOT + "/scripts/ax", "run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
-                res[tier, v] = run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std"}, d)
-        n = run([ROOT + "/scripts/ax", "algebra", f"p{seed}.ax"], {}, d)[1].count("`f")
+                cmd = AX + ["run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
+                res[tier, v] = run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std", "AX_INTERP": {"interp": "eval"}.get(tier, "prep")}, d)
+        n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count({"table": "`t", "fuse": "one loop, no list"}.get(MODE, "`f"))
         # without the pass a long loop may not end in time: then only native can say what is right.
-        ref = {t: res[t, "0"] if res[t, "0"][0] != "timeout" else res["native", "0"] for t in ("native", "interp")}
-        bad = [t for t in ref if ref[t][0] != "timeout" and ref[t] != res[t, "1"]]
-        return seed, src, res, bad, n, "integer overflow" in res["native", "0"][1] + res["native", "0"][2]
+        # A run that hit the memory limit (a stack that cannot grow is a SIGSEGV) says nothing.
+        void = lambda x: x[0] in ("timeout", "memory", -11, 139)
+        ref = {t: res[t, "0"] if not void(res[t, "0"]) else res["native", "0"] for t in TIERS}
+        bad = [t for t in ref if not void(ref[t]) and res[t, "1"][0] != "memory" and ref[t] != res[t, "1"]]
+        # the two evaluators must agree with each other too, and prep.ax may not refuse the program
+        if any("prep: not covered" in res["prep", v][1] or not void(res["interp", v]) and res["prep", v][0] != "memory" and res["interp", v] != res["prep", v] for v in "01"):
+            bad = sorted({*bad, "prep"})
+        none = any(void(ref[t]) or res[t, "1"][0] == "memory" for t in ref)
+        return seed, src, res, bad, n, none, "error: " in res["native", "0"][1] + res["native", "0"][2]
+
+TIERS = ("native", "interp", "prep")
+MODE = sys.argv[4] if len(sys.argv) > 4 else "loops"
 
 if __name__ == "__main__":
-    a = [int(x) for x in sys.argv[1:]] + [None] * 3
-    seed, count, jobs = a[0] or 1, a[1] or 60, a[2] or 6
+    a = [int(x) for x in sys.argv[1:4]] + [None] * 3
+    seed, count, jobs = a[0] or 1, a[1] or 60, min(a[2] or 6, 6)
     bad = found = deaths = 0; odd = 0
     with cf.ThreadPoolExecutor(jobs) as ex:
-        for s, src, res, b, n, d in ex.map(one, range(seed, seed + count)):
+        for s, src, res, b, n, v, d in ex.map(one, range(seed, seed + count)):
             found += n; deaths += d
-            if res["native", "0"][0] == "timeout" or "error[AX" in res["native", "0"][1] + res["native", "0"][2]: odd += 1
+            if v or "error[AX" in res["native", "0"][1] + res["native", "0"][2]: odd += 1
             if b:
                 bad += 1
                 if bad <= 3:
                     print(f"RED seed {s} {b}\n{src}")
                     for k, v in res.items(): print(k, v[0], v[1][-300:].replace("\n", " "), v[2][-300:])
-    print(f"{count} programs, {found} rewrites, {deaths} overflow deaths, {odd} unusable, {bad} RED")
+    print(f"{count} programs, {found} rewrites, {deaths} deaths, {odd} without a comparison, {bad} RED")
     sys.exit(bad > 0)

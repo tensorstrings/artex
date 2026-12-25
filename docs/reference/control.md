@@ -170,6 +170,17 @@ that are linear modulo a number. `fib(n - 1) + fib(n - 2)` style recursion runs 
 results and the overflow traps are the same. `ax algebra f.ax` lists what was found, and
 `AX_ALGEBRA=0` turns it off (ADR-0194).
 
+A pure recursion that reaches the same integer arguments on many paths, such as
+`p(i - 1, j) + p(i, j - 1)`, longest common subsequence or knapsack, computes each point once and keeps
+it in a table during the call. Values and deaths are the same; small calls run the plain recursion.
+`ax algebra` lists these functions too (ADR-0205).
+
+A pipeline of `std::list` calls, `fold(filter(map(xs, f), p), z, g)`, runs as one loop that builds no
+list between the stages, when every stage is a lambda over integers and Bools without calls, and each
+intermediate list is used once. If a value is not an integer, or so large that some stage might
+overflow, the pipeline is run again stage by stage, so it dies where it always did. `ax algebra`
+lists these too, and `AX_ALGEBRA=0` turns them off (ADR-0199).
+
 ```artex
 fn main() -> i64 {
     // while

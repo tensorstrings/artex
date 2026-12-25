@@ -1,0 +1,552 @@
+// selfhost/table.ax — memo tables for recursions in several dimensions (ADR-0205).
+//
+// A pure recursion whose self-calls move integer parameters by constant offsets reaches the same point
+// on many paths: translations commute. Computing each point once turns an exponential call tree into
+// one call per distinct point. WINDOW (algebra.ax) is the one-dimensional case without a table.
+//
+//   f(..)        if the arguments are large enough: a fresh table, f$t(table, ..), release; else f$slow(..)
+//   f$t(t, ..)   the body of f, with a lookup before each arm that calls f and a store after it
+//   f$slow(..)   the original body
+//
+// The points are first evaluated in the original order, so values and the first death are the same.
+// The table is an ordinary list, private to one outer call. A hit compares the whole key, so losing an
+// entry costs time and nothing else.
+//
+// SEARCH AND CHECK ARE SEPARATE (ADR-0046). `tb_plan` proposes the keys, the entry test and the code.
+// `tb_check` decides: it proves purity from its own list of allowed operations, and erases the table
+// from the emitted code, which must give back the original body node for node, positions included.
+// `AX_ALGEBRA=0` turns the pass off.
+
+use ast::{bool_sp, is_bool_sp}
+use algebra::{az2, az3, az_num, az_var, az_name, az_cmp, az_idx, az_vars, az_body, az_log}
+
+// ─── the limits (measured, ADR-0205) ──────────────────────────────────────────────────────────────
+pub fn tb_least() -> i64 { 12 }          // the sum of the distances to the base cases from which a table is tried
+fn tb_common() -> i64 { 10 }             // the same for a parameter that every self-call moves
+fn tb_long() -> i64 { 40 }               // the same when a parameter is only 2 from its base case
+pub fn tb_slots() -> i64 { 1048576 }     // the most entries a table holds
+
+// ─── nodes in general ─────────────────────────────────────────────────────────────────────────────
+fn tb_cat(a: Dyn, b: Dyn) -> Dyn { let o = list()  for x in a { push(o, x) }  for x in b { push(o, x) }  o }
+fn tb_kids(e: AE) -> Dyn {
+    match e {
+        AAdd(a, b) => az2(a, b), ASub(a, b) => az2(a, b), AMul(a, b) => az2(a, b), ADiv(a, b) => az2(a, b), AMod(a, b) => az2(a, b),
+        ALt(a, b) => az2(a, b), AGt(a, b) => az2(a, b), ALe(a, b) => az2(a, b), AGe(a, b) => az2(a, b),
+        AEq(a, b) => az2(a, b), ANe(a, b) => az2(a, b), AAnd(a, b) => az2(a, b), AOr(a, b) => az2(a, b),
+        ALet(x, v, b) => az2(v, b),
+        AIf(c, t, el) => az3(c, t, el),
+        ACall(f, args, sp) => args,
+        ACtor(t, args, sp) => args,
+        AField(b, f) => push(list(), b),
+        AMatch(s, arms) => { let o = push(list(), s)  for a in arms { match a { Arm(p, g, b) => { for x in g { push(o, x) }  push(o, b)  0 } } }  o },
+        _ => list(),
+    }
+}
+// the node with other children, in the order of `tb_kids`.
+fn tb_with(e: AE, k: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(get(k, 0), get(k, 1)), ASub(a, b) => ASub(get(k, 0), get(k, 1)), AMul(a, b) => AMul(get(k, 0), get(k, 1)),
+        ADiv(a, b) => ADiv(get(k, 0), get(k, 1)), AMod(a, b) => AMod(get(k, 0), get(k, 1)),
+        ALt(a, b) => ALt(get(k, 0), get(k, 1)), AGt(a, b) => AGt(get(k, 0), get(k, 1)), ALe(a, b) => ALe(get(k, 0), get(k, 1)),
+        AGe(a, b) => AGe(get(k, 0), get(k, 1)), AEq(a, b) => AEq(get(k, 0), get(k, 1)), ANe(a, b) => ANe(get(k, 0), get(k, 1)),
+        AAnd(a, b) => AAnd(get(k, 0), get(k, 1)), AOr(a, b) => AOr(get(k, 0), get(k, 1)),
+        ALet(x, v, b) => ALet(x, get(k, 0), get(k, 1)),
+        AIf(c, t, el) => AIf(get(k, 0), get(k, 1), get(k, 2)),
+        ACall(f, args, sp) => ACall(f, k, sp),
+        ACtor(t, args, sp) => ACtor(t, k, sp),
+        AField(b, f) => AField(get(k, 0), f),
+        AMatch(s, arms) => {
+            let o = list()
+            var i := 1
+            for a in arms { match a { Arm(p, g, b) => {
+                let g2 = list()
+                for j in 0..len(g) { push(g2, get(k, i + j)) }
+                push(o, Arm(p, g2, get(k, i + len(g))))
+                0
+            } }  i := i + tb_armlen(a) }
+            AMatch(get(k, 0), o)
+        },
+        _ => e,
+    }
+}
+fn tb_armlen(a: AArm) -> i64 { match a { Arm(p, g, b) => len(g) + 1 } }
+fn tb_pat(p: APat) -> Str {
+    match p {
+        PWild => "_", PVar(x) => "v${x}", PInt(n) => "i${int_to_str(n)}", PStr(s) => "s${int_to_str(len(s))}:${s}", PBool(b) => "b${int_to_str(b)}",
+        PFloat(s) => "f${s}", PCtor(t, ps) => { var s := "c${t}("  for q in ps { s := "${s}${tb_pat(q)}," }  "${s})" },
+        POr(ps) => { var s := "o("  for q in ps { s := "${s}${tb_pat(q)}|" }  "${s})" },
+    }
+}
+// everything in a node that is not a child, its position included. "" for a node this pass does not read.
+fn tb_head(e: AE) -> Str {
+    match e {
+        ANum(n, sp) => "num ${int_to_str(n)} ${int_to_str(sp)}", AVar(x, sp) => "var ${x} ${int_to_str(sp)}", AStr(s, sp) => "str ${int_to_str(sp)} ${s}",
+        AAdd(a, b) => "+", ASub(a, b) => "-", AMul(a, b) => "*", ADiv(a, b) => "/", AMod(a, b) => "%",
+        ALt(a, b) => "<", AGt(a, b) => ">", ALe(a, b) => "<=", AGe(a, b) => ">=", AEq(a, b) => "==", ANe(a, b) => "!=",
+        AAnd(a, b) => "&&", AOr(a, b) => "||", ALet(x, v, b) => "let ${x}", AIf(c, t, el) => "if",
+        ACall(f, args, sp) => "call ${f} ${int_to_str(sp)}", ACtor(t, args, sp) => "ctor ${t} ${int_to_str(sp)}", AField(b, f) => "field ${f}",
+        AMatch(s, arms) => { var t := "match"  for a in arms { t := match a { Arm(p, g, b) => "${t} ${tb_pat(p)}/${int_to_str(len(g))}" } }  t },
+        _ => "",
+    }
+}
+// (TRUSTED) the same code, positions included.
+fn tb_same(a: AE, b: AE) -> Bool {
+    let h = tb_head(a)
+    let ka = tb_kids(a)
+    let kb = tb_kids(b)
+    if h == "" || h != tb_head(b) || len(ka) != len(kb) { false } else {
+        var ok := true
+        for i in 0..len(ka) { if ok { ok := tb_same(get(ka, i), get(kb, i)) } }
+        ok
+    }
+}
+// rename calls: `f` to `g`, with the arguments `pre` put first.
+pub fn tb_ren(e: AE, f: Str, g: Str, pre: Dyn) -> AE {
+    let k = list()
+    for x in tb_kids(e) { push(k, tb_ren(x, f, g, pre)) }
+    match e { ACall(h, args, sp) => if h == f { ACall(g, tb_cat(pre, k), sp) } else { ACall(h, k, sp) }, _ => tb_with(e, k) }
+}
+fn tb_calls(e: AE, f: Str) -> i64 {
+    var n := match e { ACall(g, args, sp) => if g == f { 1 } else { 0 }, _ => 0 }
+    for x in tb_kids(e) { n := n + tb_calls(x, f) }
+    n
+}
+// the arguments of every self-call.
+fn tb_selfs(e: AE, f: Str, out: Dyn) -> i64 {
+    match e { ACall(g, args, sp) => if g == f { push(out, args)  0 } else { 0 }, _ => 0 }
+    for x in tb_kids(e) { tb_selfs(x, f, out) }
+    0
+}
+// every name bound inside `e`, with its value where a `let` binds it.
+fn tb_binds(e: AE, out: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => { insert(out, x, if has(out, x) { az_num(0) } else { v })  0 },
+        AMatch(s, arms) => { for a in arms { match a { Arm(p, g, b) => tb_patnames(p, out) } }  0 },
+        _ => 0,
+    }
+    for x in tb_kids(e) { tb_binds(x, out) }
+    0
+}
+fn tb_patnames(p: APat, out: Dyn) -> i64 {
+    match p {
+        PVar(x) => { insert(out, x, az_num(0))  0 },
+        PCtor(t, ps) => { for q in ps { tb_patnames(q, out) }  0 },
+        POr(ps) => { for q in ps { tb_patnames(q, out) }  0 },
+        _ => 0,
+    }
+}
+
+// ─── purity (TRUSTED) ─────────────────────────────────────────────────────────────────────────────
+// Builtins that read their arguments, change nothing, and give the same answer or the same death each
+// time. A builtin that is not here is refused.
+fn tb_reads(f: Str) -> Bool {
+    f == "get" || f == "len" || f == "char_at" || f == "ord" || f == "substr" || f == "concat" || f == "has" || f == "get_or"
+    || f == "index_at" || f == "slice_of" || f == "slice_from" || f == "chr" || f == "int_to_str" || f == "str_to_int" || f == "to_str"
+    || f == "min" || f == "max" || f == "abs" || f == "clamp" || f == "bool_to_int" || f == "list" || f == "dict"
+    || f == "wrapping_add" || f == "wrapping_sub" || f == "wrapping_mul" || f == "panic" || f == "assert"
+    || substr(f, 0, 4) == "@ty:" || substr(f, 0, 6) == "@cast:" || f == "@tupfail"
+}
+// a collection made by this very expression: growing it is seen by nobody else.
+fn tb_fresh(e: AE) -> Bool { match e { ACall(f, args, sp) => f == "list" || f == "dict" || ((f == "push" || f == "insert") && len(args) > 0 && tb_fresh(get(args, 0))), _ => false } }
+// "" when `e` is pure; else the reason. `root` may be called only by itself, so every call of it is seen.
+fn tb_impure(ft: Dyn, e: AE, bs: Dyn, me: Str, root: Str, seen: Dyn) -> Str {
+    var why := match e {
+        AVar(x, sp) => if has(ft, x) && !has(bs, x) { "it uses the function `${x}` as a value" } else { "" },
+        ACall(g, args, sp) =>
+            if has(bs, g) { "it calls the function value `${g}`" }
+            else if has(ft, "@op:${g}") { "it performs the operation `${g}`" }
+            else if g == root { if me == root { "" } else { "`${me}` calls it back" } }
+            else if has(ft, g) { tb_impure_fn(ft, g, root, seen) }
+            else if tb_reads(g) || ((g == "push" || g == "insert") && tb_fresh(e)) { "" }
+            else { "`${g}` is not known to be pure" },
+        _ => if tb_head(e) == "" { "it has a lambda or a handler" } else { "" },
+    }
+    for x in tb_kids(e) { if why == "" { why := tb_impure(ft, x, bs, me, root, seen) } }
+    why
+}
+fn tb_impure_fn(ft: Dyn, g: Str, root: Str, seen: Dyn) -> Str {
+    if has(seen, g) { "" } else {
+        insert(seen, g, 1)
+        let rec = get(ft, g)
+        let bs = dict()
+        for p in get(rec, 0) { insert(bs, p, 1) }
+        tb_binds(get(rec, 1), bs)
+        tb_impure(ft, get(rec, 1), bs, g, root, seen)
+    }
+}
+
+// ─── the search (UNTRUSTED) ───────────────────────────────────────────────────────────────────────
+// how one argument moves parameter `p`: ["c", d] by a constant, ["v", -1 | 1] down or up by some value
+// free of self-calls, ["?", 0] otherwise.
+fn tb_int(e: AE) -> i64 { match e { ANum(n, sp) => if is_bool_sp(sp) || n < 0 - 1000000 || n > 1000000 { 0 } else { n }, _ => 0 } }
+fn tb_move(a: AE, p: Str, f: Str, lets: Dyn) -> Dyn {
+    match a {
+        AVar(x, sp) => if x == p { az2("c", 0) } else if has(lets, x) { match get(lets, x) { ANum(n, sp2) => az2("?", 0), AVar(y, sp2) => az2("?", 0), _ => tb_move(get(lets, x), p, f, dict()) } } else { az2("?", 0) },
+        ASub(x, y) => if az_name(x) != p { az2("?", 0) } else if tb_int(y) != 0 { az2("c", 0 - tb_int(y)) } else if tb_calls(y, f) == 0 { az2("v", 0 - 1) } else { az2("?", 0) },
+        AAdd(x, y) => {
+            let o = if az_name(x) == p { y } else { x }
+            if az_name(x) != p && az_name(y) != p { az2("?", 0) } else if tb_int(o) != 0 { az2("c", tb_int(o)) } else if tb_calls(o, f) == 0 { az2("v", 1) } else { az2("?", 0) }
+        },
+        _ => az2("?", 0),
+    }
+}
+// a self-call's kind: 2 all keys move by constants and one of them moves, 1 some by a value, 0 unusable.
+fn tb_kind(args: Dyn, ps: Dyn, ks: Dyn, f: Str, lets: Dyn) -> i64 {
+    var r := 2
+    var moves := false
+    for i in ks {
+        let m = tb_move(get(args, i), get(ps, i), f, lets)
+        if get(m, 0) == "?" { r := 0 }
+        if get(m, 0) == "v" && r == 2 { r := 1 }
+        if get(m, 1) != 0 { moves := true }
+    }
+    if moves { r } else { 0 }
+}
+// the most self-calls of kind >= `least` that one path evaluates.
+fn tb_path(e: AE, f: Str, least: i64, ps: Dyn, ks: Dyn, lets: Dyn) -> i64 {
+    match e {
+        AIf(c, t, el) => tb_path(c, f, least, ps, ks, lets) + max(tb_path(t, f, least, ps, ks, lets), tb_path(el, f, least, ps, ks, lets)),
+        AMatch(s, arms) => {
+            var m := 0
+            for a in arms { m := max(m, match a { Arm(p, g, b) => tb_path(b, f, least, ps, ks, lets) }) }
+            m + tb_path(s, f, least, ps, ks, lets)
+        },
+        _ => {
+            var n := match e { ACall(g, args, sp) => if g == f && tb_kind(args, ps, ks, f, lets) >= least { 1 } else { 0 }, _ => 0 }
+            for x in tb_kids(e) { n := n + tb_path(x, f, least, ps, ks, lets) }
+            n
+        },
+    }
+}
+// the comparisons that decide between a base case and a self-call.
+fn tb_tests(e: AE, f: Str, out: Dyn) -> i64 {
+    match e {
+        AIf(c, t, el) => if tb_calls(e, f) > 0 { tb_conds(c, out) } else { 0 },
+        _ => 0,
+    }
+    for x in tb_kids(e) { tb_tests(x, f, out) }
+    0
+}
+fn tb_conds(c: AE, out: Dyn) -> i64 {
+    match c {
+        AAnd(a, b) => { tb_conds(a, out)  tb_conds(b, out) },
+        AOr(a, b) => { tb_conds(a, out)  tb_conds(b, out) },
+        _ => { let m = az_cmp(c)  if get(m, 0) != "" { push(out, az2(get(m, 1), get(m, 2)))  push(out, az2(get(m, 2), get(m, 1)))  0 } else { 0 } },
+    }
+}
+// `x + 1`, `x - 1` are read as `x`: the distance is only a size estimate.
+fn tb_strip(e: AE) -> AE { match e { AAdd(a, b) => if tb_int(b) != 0 { a } else { e }, ASub(a, b) => if tb_int(b) != 0 { a } else { e }, _ => e } }
+fn tb_sized(t: Str) -> Bool { t == "Str" || t == "List" || substr(t, 0, 5) == "List[" }
+// a bound the entry test may evaluate: it cannot die.
+fn tb_bound(e: AE, ps: Dyn, tys: Dyn) -> Bool {
+    match e {
+        ANum(n, sp) => !is_bool_sp(sp),
+        AVar(x, sp) => az_idx(ps, x) >= 0 && get(tys, az_idx(ps, x)) == "i64",
+        ACall(g, args, sp) => g == "len" && len(args) == 1 && az_idx(ps, az_name(get(args, 0))) >= 0 && tb_sized(get(tys, az_idx(ps, az_name(get(args, 0))))),
+        _ => false,
+    }
+}
+// the plan: [keys (indices), weak, entry size, entry test, text], or [reason].
+fn tb_plan(ft: Dyn, f: Str) -> Dyn {
+    let rec = get(ft, f)
+    let ps = get(rec, 0)
+    let tys = get(rec, 4)
+    let body = get(rec, 1)
+    let calls = list()
+    tb_selfs(body, f, calls)
+    let lets = dict()
+    tb_binds(body, lets)
+    let ks = list()
+    var why := ""
+    for a in calls { if len(a) != len(ps) { why := "a self-call has another number of arguments" } }
+    if why == "" { for i in 0..len(ps) {
+        var same := true
+        for a in calls { if az_name(get(a, i)) != get(ps, i) { same := false } }
+        if !same { push(ks, i)  if get(tys, i) != "i64" { why := "`${get(ps, i)}` changes and is not an i64" } }
+        if has(lets, get(ps, i)) { why := "`${get(ps, i)}` is bound again" }
+    } }
+    if why == "" && (len(ks) == 0 || len(ks) > 4) { why := "it has ${int_to_str(len(ks))} changing parameters" }
+    if why == "" { for a in calls { if tb_kind(a, ps, ks, f, lets) == 0 { why := "a self-call does not move its parameters by an offset" } } }
+    if why == "" && (tb_path(body, f, 1, ps, ks, lets) < 2 || tb_path(body, f, 2, ps, ks, lets) < 1) { why := "no path has two self-calls that can meet" }
+    if why != "" { push(list(), why) } else {
+        // which way each key moves, and whether every self-call moves it.
+        let dir = dict()
+        let all = dict()
+        for i in ks {
+            var up := 0
+            var down := 0
+            var every := true
+            for a in calls { let d: i64 = get(tb_move(get(a, i), get(ps, i), f, lets), 1)  if d > 0 { up := 1 } else if d < 0 { down := 1 } else { every := false } }
+            insert(dir, get(ps, i), up - down)
+            if every && up + down == 1 { insert(all, get(ps, i), 1) }
+        }
+        let tests = list()
+        tb_tests(body, f, tests)
+        let done = dict()
+        let sizes = list()
+        let commons = list()
+        for t in tests {
+            let p = az_name(tb_strip(get(t, 0)))
+            let b = tb_strip(get(t, 1))
+            let q = az_name(b)
+            if has(dir, p) && !has(done, p) && tb_bound(b, ps, tys) && p != q && !(has(dir, q) && has(done, q)) { if get(dir, p) != 0 {
+                insert(done, p, 1)
+                if has(dir, q) { insert(done, q, 1) }
+                let d = ACall("wrapping_sub", if get(dir, p) < 0 { az2(az_var(p), b) } else { az2(b, az_var(p)) }, 0 - 1)
+                push(if has(all, p) { commons } else { sizes }, d)
+                0
+            } }
+        }
+        let weak = tb_path(body, f, 2, ps, ks, lets) < 2
+        let use = if len(commons) > 0 { commons } else { sizes }
+        if len(use) == 0 { push(list(), "no test compares a changing parameter with a known bound") } else {
+            var n := get(use, 0)
+            for i in 1..len(use) { n := ACall("wrapping_add", az2(n, get(use, i)), 0 - 1) }
+            var test := AGe(az_var("$tb$n"), az_num(if len(commons) > 0 { tb_common() } else { tb_least() }))
+            if len(use) > 1 {
+                // a strip 2 wide has few calls per point: worth a table only when it is long.
+                let wide = AGe(az_var("$tb$n"), az_num(tb_long()))
+                for i in 0..len(use) { test := AAnd(test, AGe(get(use, i), az_num(2))) }
+                var three := AGe(get(use, 0), az_num(3))
+                for i in 1..len(use) { three := AAnd(three, AGe(get(use, i), az_num(3))) }
+                test := AAnd(test, AOr(wide, three))
+            }
+            let kt = list()
+            for i in ks { push(kt, get(ps, i)) }
+            push(push(push(push(push(list(), ks), weak), n), test), kt)
+        }
+    }
+}
+
+// ─── the code (UNTRUSTED: `tb_check` reads it back) ───────────────────────────────────────────────
+fn tb_fn(what: Str, n: i64) -> Str { "$tb$${what}${int_to_str(n)}" }
+fn tb_wrap(e: AE, kv: Dyn, isb: Bool, w: Str) -> AE {
+    let n = len(kv)
+    let t = az_var("$tb$t")
+    let rd = ACall("$tb$read", az2(t, az_var("$tb$s")), 0 - 1)
+    let v = az_var("$tb$v")
+    ALet("$tb$s", ACall(tb_fn("look${w}", n), tb_cat(push(list(), t), kv), 0 - 1),
+        AIf(AGe(az_var("$tb$s"), az_num(0)), if isb { AEq(rd, az_num(1)) } else { rd },
+            ALet("$tb$v", e, ALet("$tb$u", ACall(tb_fn("put${w}", n), push(tb_cat(push(list(), t), kv), if isb { AIf(v, az_num(1), az_num(0)) } else { v }), 0 - 1), v))))
+}
+// base cases stay outside the table: only an arm that calls `f` is looked up.
+pub fn tb_emit(e: AE, f: Str, kv: Dyn, isb: Bool, w: Str) -> AE {
+    if tb_calls(e, f) == 0 { e } else {
+        match e {
+            AIf(c, t, el) => if tb_calls(c, f) == 0 { AIf(c, tb_emit(t, f, kv, isb, w), tb_emit(el, f, kv, isb, w)) } else { tb_wrap(e, kv, isb, w) },
+            ALet(x, v, b) => if tb_calls(v, f) == 0 { ALet(x, v, tb_emit(b, f, kv, isb, w)) } else { tb_wrap(e, kv, isb, w) },
+            _ => tb_wrap(e, kv, isb, w),
+        }
+    }
+}
+
+// ─── the checker (TRUSTED) ────────────────────────────────────────────────────────────────────────
+// the memo body with the table erased. A node that touches the table in any other way stays, and then
+// differs from the original.
+fn tb_erase(e: AE, f: Str, kv: Dyn, isb: Bool, w: Str) -> AE {
+    let inner = match e {
+        ALet(s, look, b) => if s == "$tb$s" { match b { AIf(c, hit, miss) => match miss { ALet(v, x, r) => push(list(), x), _ => list() }, _ => list() } } else { list() },
+        _ => list(),
+    }
+    if len(inner) == 1 && tb_same(e, tb_wrap(get(inner, 0), kv, isb, w)) { tb_erase(get(inner, 0), f, kv, isb, w) } else {
+        let k = list()
+        for x in tb_kids(e) { push(k, tb_erase(x, f, kv, isb, w)) }
+        match e {
+            ACall(g, args, sp) => if g == "${f}$t" && len(k) > 0 && az_name(get(k, 0)) == "$tb$t" { let r = list()  for i in 1..len(k) { push(r, get(k, i)) }  ACall(f, r, sp) } else { ACall(g, k, sp) },
+            _ => tb_with(e, k),
+        }
+    }
+}
+// the entry test and size read parameters and cannot die: comparisons, wrapping sums, `len` of a Str or List.
+fn tb_total(e: AE, ps: Dyn, tys: Dyn) -> Bool {
+    let ok = match e {
+        ANum(n, sp) => true, AVar(x, sp) => x == "$tb$n" || (az_idx(ps, x) >= 0 && get(tys, az_idx(ps, x)) == "i64"),
+        AGe(a, b) => true, AAnd(a, b) => true, AOr(a, b) => true,
+        ACall(g, args, sp) => g == "wrapping_add" || g == "wrapping_sub" || tb_bound(e, ps, tys),
+        _ => false,
+    }
+    match e { ACall(g, args, sp) => if g == "len" { ok } else { ok && tb_total_l(args, ps, tys) }, _ => ok && tb_total_l(tb_kids(e), ps, tys) }
+}
+fn tb_total_l(xs: Dyn, ps: Dyn, tys: Dyn) -> Bool { var r := true  for x in xs { if !tb_total(x, ps, tys) { r := false } }  r }
+// a non-exhaustive `match` in result position dies natively and answers 0 on the interpreter (a known
+// bug); under a `let` it dies on both. A result `match` is refused, so that neither tier changes.
+fn tb_tailmatch(e: AE) -> Bool { match e { AMatch(s, arms) => true, ALet(x, v, b) => tb_tailmatch(b), AIf(c, t, el) => tb_tailmatch(t) || tb_tailmatch(el), _ => false } }
+// "" when `memo` computes what `rec` does. `ks` : the key parameters.
+pub fn tb_check(ft: Dyn, f: Str, rec: Dyn, ks: Dyn, w: Str, memo: AE, slow: AE, size: AE, test: AE) -> Str {
+    let ps = get(rec, 0)
+    let tys = get(rec, 4)
+    let body = get(rec, 1)
+    let isb = get(rec, 5) == "Bool"
+    let isk = dict()
+    let kv = list()
+    for i in ks { insert(isk, get(ps, i), 1)  push(kv, az_var(get(ps, i))) }
+    let bs = dict()
+    tb_binds(body, bs)
+    var why := tb_impure_fn(ft, f, f, dict())
+    if get(rec, 5) != "i64" && !isb { why := "the result is not an i64 or a Bool" }
+    if tb_tailmatch(body) { why := "a `match` is its result" }
+    for i in 0..len(ps) {
+        let p = get(ps, i)
+        if has(bs, p) { why := "`${p}` is bound again" }
+        if has(isk, p) { if get(tys, i) != "i64" { why := "`${p}` is a key and not an i64" } }
+        else {
+            let calls = list()
+            tb_selfs(body, f, calls)
+            for a in calls { if len(a) != len(ps) { why := "a self-call has another number of arguments" } else if az_name(get(a, i)) != p { why := "`${p}` changes and is not a key" } }
+        }
+    }
+    for x in keys(bs) { if substr(x, 0, 4) == "$tb$" { why := "a name is taken" } }
+    if why == "" && !tb_same(tb_erase(memo, f, kv, isb, w), body) { why := "the table does not erase to the original body" }
+    if why == "" && !tb_same(slow, tb_ren(body, f, "${f}$slow", list())) { why := "the slow copy differs" }
+    if why == "" && !(tb_total(size, ps, tys) && tb_total(test, ps, tys)) { why := "the entry test could die" }
+    why
+}
+
+// ─── the table (TRUSTED), as ordinary Artex source for `n` keys ───────────────────────────────────
+// Both forms count calls first: a call tree that turns out small never fills a table (`new` allows 4
+// times the entry size). `lookw` and `putw` also count hits, and `quit` when points rarely meet.
+// `look` answers where the value of a point is, or -1; `read` reads it.
+fn tb_put_no(s: Str, k: Str) -> Str { var o := ""  for i in 0..len(s) { let c = char_at(s, i)  o := concat(o, if c == "#" { k } else { c }) }  o }
+fn tb_rep(n: i64, one: Str, sep: Str) -> Str { var s := ""  for i in 0..n { let x = tb_put_no(one, int_to_str(i))  s := if i == 0 { x } else { "${s}${sep}${x}" } }  s }
+// the first key of an empty slot; a point that has this key is not stored.
+fn tb_none() -> Str { "0 - 4611686018427387903" }
+fn tb_shared(fast: Bool) -> Str { if fast { tb_fast() } else { tb_plain() } }
+fn tb_src(n: i64, fast: Bool) -> Str { if fast { tb_fast_n(n) } else { tb_plain_n(n) } }
+
+// THE NATIVE FORM. t = [calls left before the table starts, slots, used, the slots, hits, entry size]. A
+// slot is the n keys and the value. Open addressing over at most 8 neighbours; it starts with 64 slots
+// and grows by 4 when half full. When the largest table is full, a new entry replaces the one at its
+// first slot. Items of a list are read and written in place (rt.ax's layout: length @8, capacity @16,
+// items @24) at offsets that are in range by construction, and freed at the end.
+fn tb_fast() -> Str {
+    "fn tbz_at(p: List[i64], o: i64) -> i64 { load64(load64(p, 24), o * 8) }
+fn tbz_num(t: List[Dyn], i: i64) -> i64 { load64(load64(t, 24), i * 8) }
+fn tbz_base(t: List[Dyn]) -> List[i64] { load64(load64(t, 24), 24) }
+fn tbz_set(p: List[i64], o: i64, v: i64) -> i64 { let u = store64(load64(p, 24), o * 8, v)  0 }
+fn tbz_put(t: List[Dyn], o: i64, v: i64) -> i64 { let u = store64(load64(t, 24), o * 8, v)  0 }
+fn tbz_drop(p: List[i64]) -> i64 { let a = mem_free(load64(p, 24))  let b = mem_free(p)  0 }
+fn tbz_end(t: List[Dyn]) -> i64 { let d = if tbz_num(t, 1) == 0 { 0 } else { tbz_drop(tbz_base(t)) }  let a = mem_free(load64(t, 24))  let b = mem_free(t)  0 }
+fn tbz_mark(b: Dyn, o: i64, e: i64, w: i64) -> i64 { if o < e { let u = store64(b, o, ${tb_none()})  tbz_mark(b, o + w, e, w) } else { 0 } }
+fn tbz_fill(p: List[i64], n: i64, w: i64) -> i64 { let b = mem_alloc(n * w * 8)  if is_null(b) { panic(\"out of memory\") } else { let m = tbz_mark(b, 0, n * w * 8, w * 8)  let c = store64(p, 24, b)  let d = store64(p, 16, untag(n * w))  let e = store64(p, 8, untag(n * w))  0 } }
+fn tbz_new(n: i64) -> List[Dyn] { let t = list()  let a = push(t, if n > 262144 { 1048576 } else { n * 4 })  let b = push(t, 0)  let c = push(t, 0)  let d = push(t, 0)  let e = push(t, 0)  let f = push(t, n)  t }
+fn tbz_read(t: List[Dyn], s: i64) -> i64 { tbz_at(tbz_base(t), s) }
+fn tbz_tick(t: List[Dyn]) -> i64 { let u = tbz_put(t, 0, tbz_num(t, 0) - 1)  0 - 1 }
+fn tbz_quit(t: List[Dyn]) -> i64 { let d = tbz_drop(tbz_base(t))  let a = set(t, 3, 0)  let b = tbz_put(t, 0, 2305843009213693952)  let c = tbz_put(t, 1, 0)  0 }
+"
+}
+fn tb_fast_n(n: i64) -> Str {
+    let ps = tb_rep(n, "k#: i64", ", ")
+    let ks = tb_rep(n, "k#", ", ")
+    let w = int_to_str(n + 1)
+    let nn = int_to_str(n)
+    let eq = tb_rep(n, "tbz_at(p, o + #) == k#", " && ")
+    var h := "k0"
+    for i in 1..n { h := "wrapping_add(wrapping_mul(${h}, 1000003), k${int_to_str(i)})" }
+    let sets = tb_rep(n, "let s# = tbz_set(p, o + #, k#)", "  ")
+    let olds = tb_rep(n, "tbz_at(p, o + #)", ", ")
+    let none = tb_none()
+    "fn tbz_slot${nn}(m: i64, ${ps}) -> i64 { hashslot(${h}, m * 2) / 2 }
+fn tbz_find${nn}(p: List[i64], s: i64, n: i64, m: i64, ${ps}) -> i64 { let o = s * ${w}  if ${eq} { o + ${nn} } else if n == 1 || tbz_at(p, o) == ${none} { 0 - 1 } else { tbz_find${nn}(p, if s + 1 == m { 0 } else { s + 1 }, n - 1, m, ${ks}) } }
+fn tbz_look${nn}(t: List[Dyn], ${ps}) -> i64 { let m = tbz_num(t, 1)  if m == 0 { tbz_tick(t) } else if k0 == ${none} { 0 - 1 } else { tbz_find${nn}(tbz_base(t), tbz_slot${nn}(m, ${ks}), 8, m, ${ks}) } }
+fn tbz_lookw${nn}(t: List[Dyn], ${ps}) -> i64 { let s = tbz_look${nn}(t, ${ks})  let u = if s >= 0 { tbz_put(t, 4, tbz_num(t, 4) + 1) } else { 0 }  s }
+fn tbz_room${nn}(p: List[i64], s: i64, n: i64, m: i64) -> i64 { if tbz_at(p, s * ${w}) == ${none} { s } else if n == 1 { 0 - 1 } else { tbz_room${nn}(p, if s + 1 == m { 0 } else { s + 1 }, n - 1, m) } }
+fn tbz_add${nn}(t: List[Dyn], p: List[i64], m: i64, ${ps}, v: i64) -> i64 { let h = tbz_slot${nn}(m, ${ks})  let f = tbz_room${nn}(p, h, 8, m)  let o = (if f < 0 { h } else { f }) * ${w}  let u = if f < 0 { 0 } else { tbz_put(t, 2, tbz_num(t, 2) + 1) }  ${sets}  let z = tbz_set(p, o + ${nn}, v)  0 }
+fn tbz_move${nn}(t: List[Dyn], p: List[i64], o: i64, e: i64, q: List[i64], m: i64) -> i64 { if o < e { let u = if tbz_at(p, o) == ${none} { 0 } else { tbz_add${nn}(t, q, m, ${olds}, tbz_at(p, o + ${nn})) }  tbz_move${nn}(t, p, o + ${w}, e, q, m) } else { 0 } }
+fn tbz_grow${nn}(t: List[Dyn], m: i64) -> i64 { let n = if m == 0 { 64 } else { m * 4 }  let q: List[i64] = list()  let a = tbz_fill(q, n, ${w})  let b = tbz_put(t, 2, 0)  let c = if m == 0 { 0 } else { tbz_move${nn}(t, tbz_base(t), 0, m * ${w}, q, n) + tbz_drop(tbz_base(t)) }  let e = tbz_put(t, 1, n)  let f = set(t, 3, q)  n }
+fn tbz_put${nn}(t: List[Dyn], ${ps}, v: i64) -> i64 { let m = tbz_num(t, 1)  if k0 == ${none} || (m == 0 && tbz_num(t, 0) > 0) { 0 } else { let n = if m == 0 || (tbz_num(t, 2) * 2 > m && m < ${int_to_str(tb_slots())}) { tbz_grow${nn}(t, m) } else { m }  tbz_add${nn}(t, tbz_base(t), n, ${ks}, v) } }
+fn tbz_putw${nn}(t: List[Dyn], ${ps}, v: i64) -> i64 { if tbz_num(t, 1) >= 16384 && tbz_num(t, 4) * 8 < tbz_num(t, 2) - tbz_num(t, 5) { tbz_quit(t) } else { tbz_put${nn}(t, ${ks}, v) } }
+"
+}
+
+// THE PLAIN FORM, for the interpreter, where one builtin call costs as much as one `+`, and for
+// manual-debug memory. t = [calls left, 1 once started, dict from the key's text to a place, values,
+// hits, entry size]. A full table is emptied. The collector owns it.
+fn tb_plain() -> Str {
+    "fn tbz_num(t: List[Dyn], i: i64) -> i64 { get(t, i) }
+fn tbz_new(n: i64) -> List[Dyn] { [if n > 262144 { 1048576 } else { n * 4 }, 0, dict(), list(), 0, n] }
+fn tbz_end(t: List[Dyn]) -> i64 { 0 }
+fn tbz_read(t: List[Dyn], s: i64) -> i64 { get(get(t, 3), s) }
+fn tbz_tick(t: List[Dyn]) -> i64 { let u = set(t, 0, get(t, 0) - 1)  0 - 1 }
+fn tbz_reset(t: List[Dyn], on: i64) -> i64 { let a = set(t, 1, on)  let b = set(t, 2, dict())  let c = set(t, 3, list())  0 }
+fn tbz_quit(t: List[Dyn]) -> i64 { let a = set(t, 0, 2305843009213693952)  tbz_reset(t, 0) }
+fn tbz_keep(t: List[Dyn], k: Str, v: i64) -> i64 { let r = if tbz_num(t, 1) == 0 || len(get(t, 3)) >= ${int_to_str(tb_slots())} { tbz_reset(t, 1) } else { 0 }  let l = get(t, 3)  let a = insert(get(t, 2), k, len(l))  let b = push(l, v)  0 }
+"
+}
+fn tb_plain_n(n: i64) -> Str {
+    let ps = tb_rep(n, "k#: i64", ", ")
+    let ks = tb_rep(n, "k#", ", ")
+    let nn = int_to_str(n)
+    var k := "int_to_str(k0)"
+    for i in 1..n { k := "concat(${k}, concat(\",\", int_to_str(k${int_to_str(i)})))" }
+    "fn tbz_look${nn}(t: List[Dyn], ${ps}) -> i64 { if get(t, 1) == 0 { tbz_tick(t) } else { get_or(get(t, 2), ${k}, 0 - 1) } }
+fn tbz_lookw${nn}(t: List[Dyn], ${ps}) -> i64 { let s = tbz_look${nn}(t, ${ks})  let u = if s >= 0 { set(t, 4, get(t, 4) + 1) } else { t }  s }
+fn tbz_put${nn}(t: List[Dyn], ${ps}, v: i64) -> i64 { if get(t, 1) == 0 && get(t, 0) > 0 { 0 } else { tbz_keep(t, ${k}, v) } }
+fn tbz_putw${nn}(t: List[Dyn], ${ps}, v: i64) -> i64 { if len(get(t, 3)) >= 8192 && tbz_num(t, 4) * 8 < len(get(t, 3)) - tbz_num(t, 5) { tbz_quit(t) } else { tbz_put${nn}(t, ${ks}, v) } }
+"
+}
+// parsed under spellable names, then renamed out of the program's reach.
+fn tb_name(f: Str) -> Str { if substr(f, 0, 4) == "tbz_" { "$tb$${substr(f, 4, len(f) - 4)}" } else { f } }
+fn tb_rename(e: AE) -> AE {
+    let k = list()
+    for x in tb_kids(e) { push(k, tb_rename(x)) }
+    match e { ACall(f, args, sp) => ACall(tb_name(f), k, 0 - 1), _ => tb_with(e, k) }
+}
+// put the parsed library `lib` into the table.
+pub fn tb_load(ft: Dyn, lib: Dyn) -> i64 {
+    for k in keys(lib) { if ord(k) != 64 { let r = get(lib, k)  insert(ft, tb_name(k), az_body(r, tb_rename(get(r, 1)))) } }
+    0
+}
+
+// ─── the pass ─────────────────────────────────────────────────────────────────────────────────────
+fn tb_able(ft: Dyn, k: Str) -> Bool {
+    ord(k) != 36 && ord(k) != 64 && !has(ft, "${k}$slow") && !has(ft, "$loop$${k}$w") && !(len(k) > 5 && substr(k, len(k) - 5, 5) == "$slow")
+}
+fn tb_text(f: Str, p: Dyn) -> Str {
+    var s := ""
+    for x in get(p, 4) { s := if s == "" { "`${x}`" } else { "${s}, `${x}`" } }
+    let weak = if get(p, 1) { " (given up if points rarely meet)" } else { "" }
+    "`${f}`: overlapping recursion on ${s} - each point is computed once, in the original order, and kept in a table of at most ${int_to_str(tb_slots())} entries${weak}\n"
+}
+// Rewrites `ft`. Answers the source of the library the new code needs, "" when nothing was tabled.
+pub fn tables(ft: Dyn, native: Bool) -> Str {
+    if getenv("AX_ALGEBRA") == "0" || has(ft, "ax_arith_add") || has(ft, "ax_gci_nn") { "" } else {
+        // purity and shape are read from the program as it was, before any function is replaced.
+        let was = dict_copy(ft)
+        let fast = native && getenv("AX_MEMORY") != "manual-debug"   // that mode accepts only its own blocks
+        var src := ""
+        let arity = dict()
+        for f in keys(was) { if tb_able(was, f) { if tb_calls(get(get(was, f), 1), f) >= 2 {
+            let rec = get(was, f)
+            let p = tb_plan(was, f)
+            if len(p) > 1 {
+                let ps = get(rec, 0)
+                let kv = list()
+                for i in get(p, 0) { push(kv, az_var(get(ps, i))) }
+                let isb = get(rec, 5) == "Bool"
+                let w = if get(p, 1) { "w" } else { "" }   // the forms that count hits, for points that need not meet
+                let memo = tb_emit(tb_ren(get(rec, 1), f, "${f}$t", push(list(), az_var("$tb$t"))), "${f}$t", kv, isb, w)
+                let slow = tb_ren(get(rec, 1), f, "${f}$slow", list())
+                if tb_check(was, f, rec, get(p, 0), w, memo, slow, get(p, 2), get(p, 3)) == "" {
+                    tb_install(ft, f, rec, p, memo, slow)
+                    if !has(arity, int_to_str(len(kv))) { insert(arity, int_to_str(len(kv)), 1)  src := concat(src, tb_src(len(kv), fast)) }
+                }
+            }
+        } } }
+        if src == "" { "" } else { concat(tb_shared(fast), src) }
+    }
+}
+fn tb_install(ft: Dyn, f: Str, rec: Dyn, p: Dyn, memo: AE, slow: AE) -> i64 {
+    let ps = get(rec, 0)
+    let hp = tb_cat(push(list(), "$tb$t"), ps)
+    let tys = tb_cat(push(list(), "List[Dyn]"), get(rec, 4))
+    let gr = list()
+    for x in hp { push(gr, list()) }
+    let t = az_var("$tb$t")
+    let run = ALet("$tb$t", ACall("$tb$new", push(list(), az_var("$tb$n")), 0 - 1),
+        ALet("$tb$v", ACall("${f}$t", tb_cat(push(list(), t), az_vars(ps)), 0 - 1),
+            ALet("$tb$u", ACall("$tb$end", push(list(), t), 0 - 1), az_var("$tb$v"))))
+    insert(ft, "${f}$t", push(push(push(push(push(push(push(push(push(list(), hp), memo), list()), list()), tys), get(rec, 5)), gr), get(rec, 7)), get(rec, 8)))
+    insert(ft, "${f}$slow", az_body(rec, slow))
+    insert(ft, f, az_body(rec, ALet("$tb$n", get(p, 2), AIf(get(p, 3), run, ACall("${f}$slow", az_vars(ps), 0 - 1)))))
+    az_log(ft, "table", f, tb_text(f, p))
+}

@@ -86,8 +86,8 @@ also gets its final name only when complete.
   that are proved integers. A law that holds only because of a path condition is missed.
 - Laws are searched up to degree 4 and 66 monomials, at most 4 paths, lowest degree with a result
   first. The search sees no further law of a higher degree.
-- An invariant of a loop with an `if` in its body is reported but usually not proved by `ax verify`:
-  its walk does not split on a statement `if` inside a loop.
+- A statement that assigns several variables in its branches reaches `ax verify` as one equation per
+  variable and branch (`verify.ax` `ph_*`), at most 8 branches. Past that the values are unknown.
 - The rewrite is checked by the compiler, not certified outside it. `az_check` and the size limits
   are trusted code.
 
