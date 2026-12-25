@@ -174,15 +174,22 @@ start_waiting() {
   "$ax" restricted run "${high[@]}" --results "$res" "$@" "$entry" > "$tmp/.out" 2> "$tmp/.err" & front=$!
   local tries=0
   while [[ ! -d "$res" && $tries -lt 600 ]]; do sleep 0.1; tries=$((tries + 1)); done
-  sleep 1
-  space="$(comm -13 <(echo "$before") <(workspaces) | head -1)"
-  worker="$(ps -axo pid=,ppid= | awk -v p="$front" '$2 == p { print $1; exit }')"
+  sleep 1; tries=0; space=""; worker=""
+  while [[ ( -z "$space" || -z "$worker" ) && $tries -lt 300 ]]; do
+    space="$(comm -13 <(echo "$before") <(workspaces) | head -1)"
+    worker="$(ps -axo pid=,ppid= | awk -v p="$front" '$2 == p { print $1; exit }')"
+    [[ -n "$space" && -n "$worker" ]] || { sleep 0.1; tries=$((tries + 1)); }
+  done
   [[ -n "$space" && -n "$worker" ]] || fail "the program was not running: $(cat "$tmp/.err")"
 }
 nothing_left() {
+  local base="${TMPDIR:-/tmp}" tries=0; (( mac )) && base="$(getconf DARWIN_USER_TEMP_DIR)"
   sleep 1
+  # a loaded host takes longer than that; what is still there after 30 s was left behind
+  while [[ -n "$space" && $tries -lt 300 ]] && { [[ "$(workspaces)" == *"$space"* ]] || [[ -e "$base/$(basename "$(dirname "$space")")" ]]; }; do
+    sleep 0.1; tries=$((tries + 1))
+  done
   [[ -z "$space" ]] || lacks "running programs" "$(workspaces)" "$space"
-  local base="${TMPDIR:-/tmp}"; (( mac )) && base="$(getconf DARWIN_USER_TEMP_DIR)"
   [[ -z "$space" ]] || gone "$base/$(basename "$(dirname "$space")")"
 }
 test_interrupt() {
