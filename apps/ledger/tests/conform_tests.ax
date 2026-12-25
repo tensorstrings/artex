@@ -4,30 +4,32 @@
 //   scripts/ax test apps/ledger/tests/conform_tests.ax
 //   AX_PROP_REPLAY='<token>' scripts/ax test apps/ledger/tests/conform_tests.ax
 //
-// WHAT IS REAL. The ledger has no lifecycle code: it reads a journal, refuses a transaction that
-// does not balance, and computes balances. So the actions map onto it like this:
+// WHAT IS REAL. The app's state is its two files, as texts. The actions map onto it like this:
 //   balance    app: `parse_result` (what `ledger check` runs) accepts the draft's text
-//   post       app: `parse_result` accepts the journal with the draft's text added at the end; the
-//              account balances are then the app's own (`balances`, `register`, `ledger_total`)
+//   post       app: `post_plan` (what `ledger post` runs), after the draft's text was added at the
+//              end of the journal. When it refuses, that text is taken out again
+//   reverse    app: `reverse_plan` (what `ledger reverse` runs) for posted transaction 1
 //   edit       INPUT, not an app action: the adapter rewrites the amount in the text, as a person
 //              with an editor would. Once posted, that text is in the journal, and the app reads it
-//   reverse    UNSUPPORTED: the app has no such operation. A run that needs it stops there and is
-//              INCONCLUSIVE, by name
-// The adapter keeps three things the app has nowhere to store: the draft's amounts, the answer of
-// the last `balance`, and the journal's text. It never refuses an action on the app's behalf.
+// After every step the app's side is what `check_texts` (what `ledger check` runs) says about the
+// two files, and then the app's own record, `balances`, `register` and `ledger_total`.
+// The adapter keeps two things the app has nowhere to store: the draft's amounts and the answer of
+// the last `balance`. It never refuses an action on the app's behalf.
 //
 // VERDICTS of one run: AGREES; DISAGREES (the first difference, by identity); KNOWN (it met only
 // differences listed in `known_ids`, each tried for real, counted and then undone in the adapter);
-// INCONCLUSIVE (an unsupported action, or a model search that came back BOUND). Only AGREES is
+// INCONCLUSIVE (an edit the model has no state for, or a model search that came back BOUND). Only AGREES is
 // agreement.
 
 use std::mc::{McOpts, McResult, mc_check, mc_graph}
 use std::option::{Ok, Err}
+use std::str::{index_of, lines}
 use std::prop::{PropOpts, PropResult, PropToken, prop_find, prop_adopt, prop_replay, prop_pin, prop_test, prop_decode, prop_error, prop_build, prop_path_choices, gen_list, gen_weighted, gen_const, gen_path}
-use app::{parse_result}
+use parse::{parse_result}
 use book::{RegRow, balances, register, ledger_total}
 use lifecycle::{Life, start, next, broken_next, reopen_next, draft, balanced, posted, reversed, books_balance, posted_frozen, reversal_restores, check_lifecycle}
 use model::{Txn, Posting, ParseError, txn_sum}
+use posting::{Entry, Plan, Problem, check_texts, post_plan, read_record, reverse_plan, reversed_by}
 
 fn check(name: Str, ok: Bool) -> i64 {
     if ok {
@@ -95,14 +97,18 @@ fn labels(trace: Dyn) -> Dyn {
 
 // ─── the application side ────────────────────────────────────────────────────────────────────
 
-/// `marked` is the app's last answer to `balance` for these amounts; `entries` counts the times
-/// the app accepted the transaction into `journal`.
+/// `marked` is the app's last answer to `balance` for these amounts; `journal` and `record` are
+/// the texts of the two files.
 struct App {
     a: i64,
     b: i64,
     marked: Bool,
-    entries: i64,
     journal: Str,
+    record: Str,
+}
+
+fn app_start() -> App {
+    App(a: 0, b: 0, marked: false, journal: opening(), record: "")
 }
 
 /// An unrelated first transaction, so that a refused journal cannot look like an empty one.
@@ -114,7 +120,7 @@ fn txn_text(a: i64, b: i64) -> Str {
     "2024-01-02 T\n    side:a   ${a}\n    side:b   ${b}\n"
 }
 
-/// How the app is told to post: the text appended to the journal for amounts `a` and `b`.
+/// What the person writes into the journal before posting amounts `a` and `b`.
 fn honest(a: i64, b: i64) -> Str {
     txn_text(a, b)
 }
@@ -134,12 +140,13 @@ struct Rig {
     known: Dyn,
     tally: Dyn,
     parsed: Dyn,
+    plans: Dyn,
     views: Dyn,
     steps: Dyn,
 }
 
 fn rig(entry: (i64, i64) -> Str, known: Dyn) -> Rig {
-    Rig(entry: entry, known: known, tally: dict(), parsed: dict(), views: dict(), steps: dict())
+    Rig(entry: entry, known: known, tally: dict(), parsed: dict(), plans: dict(), views: dict(), steps: dict())
 }
 
 /// "" when the app accepts `text`, else the kind of its parse error.
@@ -157,12 +164,38 @@ fn error_kind(e: ParseError) -> Str {
     e.kind
 }
 
+/// The amounts changed to `a` and `b`: in the journal too, if the transaction is there.
 fn edited(p: App, a: i64, b: i64) -> App {
-    if p.entries == 0 {
-        App(a: a, b: b, marked: false, entries: 0, journal: p.journal)
-    } else {
-        App(a: a, b: b, marked: p.marked, entries: p.entries, journal: opening() + txn_text(a, b))
+    App(a: a, b: b, marked: p.marked && p.record != "", journal: rewritten(p.journal, txn_text(a, b)), record: p.record)
+}
+
+/// `journal` with the text of its transaction T, if it has one, replaced by `text`.
+fn rewritten(journal: Str, text: Str) -> Str {
+    let i = index_of(journal, "2024-01-02 T\n")
+    if i < 0 { journal } else {
+        // (the header and two postings: up to the third line end)
+        var k := i
+        for n in 0..3 {
+            while journal[k] != "\n" { k := k + 1 }
+            k := k + 1
+        }
+        journal[0:i] + text + journal[k:len(journal)]
     }
+}
+
+/// `p` after the app's command `plan` for a journal `j`; `p` itself when the app refuses.
+fn carried_out(p: App, j: Str, plan: Plan) -> App {
+    if len(plan.problems) > 0 { p }
+    else { App(a: p.a, b: p.b, marked: p.marked, journal: j + plan.journal_add, record: p.record + plan.record_add) }
+}
+
+/// `ledger post` of the transaction at the end of `j`, or `ledger reverse 1`.
+fn command(g: Rig, act: Str, j: Str, record: Str) -> Plan {
+    let k = "${act} ${j} ${record}"
+    if !has(g.plans, k) {
+        insert(g.plans, k, if act == "post" { post_plan(j, record, len(lines(j))) } else { reverse_plan(j, record, 1, "") })
+    }
+    get(g.plans, k)
 }
 
 /// Do `act` to the application.
@@ -172,18 +205,19 @@ fn app_step(g: Rig, p: App, act: Str) -> App {
     else if act == "edit_b_up" { edited(p, p.a, p.b + 1) }
     else if act == "edit_b_down" { edited(p, p.a, p.b - 1) }
     else if act == "balance" {
-        App(a: p.a, b: p.b, marked: refusal(g, txn_text(p.a, p.b)) == "", entries: p.entries, journal: p.journal)
+        App(a: p.a, b: p.b, marked: refusal(g, txn_text(p.a, p.b)) == "", journal: p.journal, record: p.record)
     } else if act == "post" {
         let entry = g.entry
         let j = p.journal + entry(p.a, p.b)
-        if refusal(g, j) == "" { App(a: p.a, b: p.b, marked: p.marked, entries: p.entries + 1, journal: j) } else { p }
-    } else { panic("no application action `${act}`")  p }
+        carried_out(p, j, command(g, act, j, p.record))
+    } else if act == "reverse" { carried_out(p, p.journal, command(g, act, p.journal, p.record)) }
+    else { panic("no application action `${act}`")  p }
 }
 
 // ─── what is compared ────────────────────────────────────────────────────────────────────────
 
 /// The state both sides can show: the status, the booked amounts of the transaction and the two
-/// account balances. `error` is not "" when the app refuses its journal or its reports disagree.
+/// account balances. `error` is not "" when `check` fails or the app's reports disagree.
 /// The amounts of a draft are not here: the app never sees them unless they balance.
 struct View {
     status: Str,
@@ -207,7 +241,7 @@ fn bad_view(why: Str) -> View {
 }
 
 fn app_view(g: Rig, p: App) -> View {
-    let k = "${p.marked} ${p.entries} ${p.journal}"
+    let k = "${p.marked} ${p.journal} ${p.record}"
     if !has(g.views, k) { insert(g.views, k, fresh_view(p)) }
     get(g.views, k)
 }
@@ -215,8 +249,15 @@ fn app_view(g: Rig, p: App) -> View {
 fn fresh_view(p: App) -> View {
     match parse_result(p.journal) {
         Err(e) => bad_view("journal-refused-${error_kind(e)}"),
-        Ok(ts) => book_view(p, ts),
+        Ok(ts) => {
+            let ps = check_texts(p.journal, p.record)
+            if len(ps) > 0 { bad_view("check-${problem_kind(get(ps, 0))}") } else { book_view(p, ts) }
+        },
     }
+}
+
+fn problem_kind(p: Problem) -> Str {
+    p.kind
 }
 
 /// The last running total of the register of `acct`, 0 without postings.
@@ -228,26 +269,32 @@ fn running(txns: List[Txn], acct: Str) -> i64 {
     }
 }
 
-/// The amount the last transaction books to its posting `i`.
-fn last_amount(txns: List[Txn], i: i64) -> i64 {
-    let t: Txn = get(txns, len(txns) - 1)
-    let ps: List[Posting] = t.postings
-    let q: Posting = get(ps, i)
+/// The amount transaction 1 of the record books to its posting `i`.
+fn booked(es: List[Entry], i: i64) -> i64 {
+    let e: Entry = get(es, 0)
+    let q: Posting = get(e.postings, i)
     q.amount
+}
+
+fn unbalanced(txns: List[Txn]) -> Bool {
+    var hit := false
+    for t in txns { hit := hit || txn_sum(t) != 0 }
+    hit
 }
 
 fn book_view(p: App, txns: List[Txn]) -> View {
     let bal = balances(txns)
     let a = get_or(bal, "side:a", 0)
     let b = get_or(bal, "side:b", 0)
-    let n = len(txns) - 1
+    let es = read_record(p.record).entries
+    let n = len(es)
     // (before `ledger_total`, which stops the program on such a journal)
-    if txn_sum(get(txns, n)) != 0 { bad_view("unbalanced-entry") }
-    else if n != p.entries { bad_view("entry-count") }
+    if unbalanced(txns) { bad_view("unbalanced-entry") }
+    else if len(txns) != n + 1 { bad_view("entry-count") }
     else if running(txns, "side:a") != a || running(txns, "side:b") != b { bad_view("register-differs") }
     else if ledger_total(txns) != 0 || get_or(bal, "assets:other", 0) != 7 { bad_view("other-accounts") }
     else if n == 0 { View(status: if p.marked { "balanced" } else { "draft" }, booked_a: 0, booked_b: 0, led_a: a, led_b: b, error: "") }
-    else { View(status: "posted", booked_a: last_amount(txns, 0), booked_b: last_amount(txns, 1), led_a: a, led_b: b, error: "") }
+    else { View(status: if reversed_by(es, 1) != 0 { "reversed" } else { "posted" }, booked_a: booked(es, 0), booked_b: booked(es, 1), led_a: a, led_b: b, error: "") }
 }
 
 fn show_view(v: View) -> Str {
@@ -282,9 +329,8 @@ fn known_ids() -> Dyn {
     [
         "balance.draft.zero.app-moves",
         "edit.posted.nonzero.journal-refused-unbalanced",
+        "edit.reversed.nonzero.journal-refused-unbalanced",
         "post.draft.nonzero.app-moves",
-        "post.draft.zero.app-moves",
-        "post.posted.nonzero.app-moves",
     ]
 }
 
@@ -309,7 +355,7 @@ fn bump(d: Dyn, k: Str) -> i64 {
 /// Drive both sides through `acts`. `g.tally` counts every step by what became of it.
 fn run_actions(g: Rig, acts: Dyn) -> Run {
     var s := start()
-    var p := App(a: 0, b: 0, marked: false, entries: 0, journal: opening())
+    var p := app_start()
     var diff := ""
     var detail := ""
     var stop := false
@@ -321,11 +367,7 @@ fn run_actions(g: Rig, acts: Dyn) -> Run {
             let act: Str = get(acts, i)
             let succ = model_step(g, s, act)
             let to = if len(succ) == 0 { s } else { life(get(succ, 0)) }
-            if act == "reverse" {
-                push(unsup, "reverse")
-                bump(g.tally, if len(succ) == 0 { "unsupported: reverse (the model refuses it here too)" } else { "unsupported: reverse (the run ends)" })
-                stop := len(succ) > 0
-            } else if len(succ) == 0 && at_limit(s, act) {
+            if len(succ) == 0 && at_limit(s, act) {
                 // -2..2 keeps the model finite; it is not a rule about transactions.
                 push(unsup, "edit beyond the model's -2..2")
                 bump(g.tally, "unsupported: edit beyond the model's -2..2")
@@ -374,7 +416,7 @@ fn at_limit(s: Life, act: Str) -> Bool {
     else { false }
 }
 
-/// "AGREES", "KNOWN: <ids>", "DISAGREES: <id>: <detail>" or "INCONCLUSIVE: unsupported <actions>".
+/// "AGREES", "KNOWN: <ids>", "DISAGREES: <id>: <detail>" or "INCONCLUSIVE: unsupported <edits>".
 fn run_line(r: Run) -> Str {
     if r.verdict == "DISAGREES" { "DISAGREES: ${r.diff}: ${r.detail}" }
     else if r.verdict == "INCONCLUSIVE" { "INCONCLUSIVE: unsupported ${to_str(r.unsupported)} after ${r.compared} compared steps" }
@@ -401,7 +443,7 @@ fn count(t: Dyn, k: Str) -> i64 {
 
 /// Sequences of up to 16 action names, legal or not, weighted so that many runs reach `post`.
 fn gen_actions() -> (Dyn) -> Dyn {
-    let w = [2, 2, 2, 2, 7, 4, 1]
+    let w = [2, 2, 2, 2, 7, 4, 2]
     let gs = list()
     let acts = actions()
     for i in 0..len(acts) { push(gs, [get(w, i), gen_const(get(acts, i))]) }
@@ -482,6 +524,8 @@ fn random_actions() -> i64 {
         print_tally(tally)
         bad
         + check("postings were compared", count(tally, "agree: post") >= 10)
+        + check("reversals were compared", count(tally, "agree: reverse") >= 5)
+        + check("refused reversals were compared", count(tally, "agree: reverse changes nothing") >= 30)
         + check("refused postings were compared", count(tally, "agree: post changes nothing") >= 30)
         + check("edits of a balanced draft were compared", count(tally, "agree: edit_a_up (input: the app has no edit)") >= 30)
     }
@@ -539,7 +583,7 @@ fn every_state_and_action() -> i64 {
     bad
     + check("the model was explored completely", get(g, 5) == "")
     + check_eq("the known differences are the ones that happen", to_str(keys(ids)), to_str(known_ids()))
-    + check_eq("the length of the shortest run to each", to_str(lengths), "[1, 5, 3, 1, 5]")
+    + check_eq("the length of the shortest run to each", to_str(lengths), "[1, 5, 6, 3]")
 }
 
 // ─── the real disagreements, each with its smallest run ──────────────────────────────────────
@@ -569,25 +613,53 @@ fn find_difference(name: Str, j: (Dyn) -> Str, id: Str, smallest: Dyn, detail: S
 
 fn test_disagreement_zero_amounts() -> i64 {
     pin_difference("balance.draft.zero.app-moves", ["balance"], "step 1 (balance): model draft booked 0/0 books A=0 B=0; app balanced booked 0/0 books A=0 B=0")
-    + pin_difference("post.draft.zero.app-moves", ["post"], "step 1 (post): model draft booked 0/0 books A=0 B=0; app posted booked 0/0 books A=0 B=0")
 }
 
 fn test_disagreement_post_without_balance() -> i64 {
     pin_difference("post.draft.nonzero.app-moves", ["edit_a_up", "edit_b_down", "post"], "step 3 (post): model draft booked 0/0 books A=0 B=0; app posted booked 1/-1 books A=1 B=-1")
 }
 
-fn test_disagreement_post_twice() -> i64 {
-    pin_difference("post.posted.nonzero.app-moves", ["edit_a_up", "edit_b_down", "balance", "post", "post"], "step 5 (post): model posted booked 1/-1 books A=1 B=-1; app posted booked 1/-1 books A=2 B=-2")
+/// An edit is refused when the file is read, not when it is made. One edit unbalances the
+/// journal, which the parser refuses, before posting was recorded as after.
+fn test_disagreement_edit_after_post() -> i64 {
+    pin_difference("edit.posted.nonzero.journal-refused-unbalanced", ["edit_a_up", "edit_b_down", "balance", "post", "edit_a_up"], "step 5 (edit_a_up): model posted booked 1/-1 books A=1 B=-1; app journal-refused-unbalanced")
+    + pin_difference("edit.reversed.nonzero.journal-refused-unbalanced", ["edit_a_up", "edit_b_down", "balance", "post", "reverse", "edit_a_up"], "step 6 (edit_a_up): model reversed booked 1/-1 books A=0 B=0; app journal-refused-unbalanced")
 }
 
-/// One edit unbalances the journal, which the app refuses; a second one that balances it again is
-/// accepted, and the books have changed after posting with no trace of it.
-fn test_disagreement_edit_after_post() -> i64 {
+fn after(acts: Dyn) -> App {
     let g = rig(honest, known_ids())
-    var p := App(a: 0, b: 0, marked: false, entries: 0, journal: opening())
-    for act in ["edit_a_up", "edit_b_down", "balance", "post", "edit_a_up", "edit_b_down"] { p := app_step(g, p, act) }
-    pin_difference("edit.posted.nonzero.journal-refused-unbalanced", ["edit_a_up", "edit_b_down", "balance", "post", "edit_a_up"], "step 5 (edit_a_up): model posted booked 1/-1 books A=1 B=-1; app journal-refused-unbalanced")
-    + check_eq("editing both postings goes unnoticed", show_view(app_view(g, p)), "posted booked 2/-2 books A=2 B=-2")
+    var p := app_start()
+    for act in acts { p := app_step(g, p, act) }
+    p
+}
+
+/// Every pair of amounts a posted transaction can be edited to: `check` fails for all of them, the
+/// balanced ones included, except for the amounts that were posted.
+fn test_every_edit_after_posting_is_found() -> i64 {
+    var missed := 0
+    var tried := 0
+    let g = rig(honest, known_ids())
+    for p in [after(["edit_a_up", "edit_b_down", "post"]), after(["edit_a_up", "edit_b_down", "post", "reverse"])] {
+        for a in -2..3 {
+            for b in -2..3 {
+                let v = app_view(g, edited(p, a, b))
+                let same = a == 1 && b == -1
+                tried := tried + 1
+                if (v.error == "") != same { missed := missed + 1 }
+            }
+        }
+    }
+    let two = after(["edit_a_up", "edit_b_down", "post", "edit_a_up", "edit_b_down"])
+    check("50 edits, all judged right", tried == 50 && missed == 0)
+    + check_eq("both postings edited", show_view(app_view(g, two)), "check-edited")
+}
+
+/// The differences that posting closed (ADR-0190): the app now does what the model does.
+fn test_closed_differences() -> i64 {
+    let none = rig(honest, [])
+    check_eq("posting zero amounts", run_line(run_actions(none, ["post"])), "AGREES")
+    + check_eq("posting twice", run_line(run_actions(none, ["edit_a_up", "edit_b_down", "balance", "post", "post"])), "AGREES")
+    + check_eq("reversing twice, posting again", run_line(run_actions(none, ["reverse", "edit_a_up", "edit_b_down", "balance", "reverse", "post", "reverse", "reverse", "post", "balance"])), "AGREES")
 }
 
 // ─── the traces of the model checker ─────────────────────────────────────────────────────────
@@ -636,7 +708,7 @@ fn test_model_traces() -> i64 {
     check("a run that posts takes 4 steps", len(r0.trace) == 5)
     + check_eq("posting", replay_result(r0, next, []), "AGREES")
     + check_eq("posting -2/2", replay_result(result_at(rs, 1), next, []), "AGREES")
-    + check_eq("reversing", replay_result(result_at(rs, 2), next, []), "INCONCLUSIVE: unsupported [reverse] after 4 compared steps")
+    + check_eq("reversing", replay_result(result_at(rs, 2), next, []), "AGREES")
 }
 
 /// `check_reopen` with a smaller cap: its states never end, so a larger one only costs time.
@@ -644,8 +716,8 @@ fn reopen(states: i64) -> Dyn {
     mc_check([start()], reopen_next, [["books_balance", books_balance], ["posted_frozen", posted_frozen], ["reversal_restores", reversal_restores]], caps(states))
 }
 
-/// The traces of the two faulty models. Both edit a posted transaction, which the app cannot
-/// refuse, and the replay stops at that step.
+/// The traces of the two faulty models. Both edit a posted transaction, which the app can only
+/// refuse to accept afterwards, and the replay stops at that step.
 fn test_faulty_model_traces() -> i64 {
     let want = "DISAGREES: edit.posted.nonzero.journal-refused-unbalanced"
     let broken = check_lifecycle(true)

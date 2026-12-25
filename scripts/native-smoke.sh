@@ -640,6 +640,29 @@ grep -q 'out of bounds' fallback.log
 cp -R "$root/apps/ledger" ledger
 "$ax" test ledger/tests/app_tests.ax
 "$ax" test ledger/tests/lifecycle_tests.ax
+"$ax" test --native-only ledger/tests/files_tests.ax
+
+# Posting with the program itself: an edit of a posted transaction, a reversal, and a stop between
+# the two files (ADR-0190).
+"$ax" build ledger/main.ax
+printf '2024-01-01 Rent\n    expenses:rent   500\n    assets:bank    -500\n' >posted.journal
+[[ "$(ledger/main check posted.journal)" == 'ok: 1 transactions' && ! -e posted.journal.posted ]]
+ledger/main post posted.journal 1
+if ledger/main post posted.journal 1 2>post.log; then exit 1; fi
+grep -Fq 'error[already-posted]' post.log
+cp posted.journal before.journal
+sed 's/500/600/' before.journal >posted.journal
+if ledger/main check posted.journal 2>post.log; then exit 1; fi
+grep -Fq 'posted transaction 1 (2024-01-01 Rent) was edited, at line 1: posting 1 is expenses:rent 6.00' post.log
+cp before.journal posted.journal
+ledger/main reverse posted.journal 1
+cp posted.journal after.journal
+cp before.journal posted.journal
+if ledger/main check posted.journal 2>post.log; then exit 1; fi
+grep -Fq 'error[interrupted]' post.log
+ledger/main recover posted.journal
+cmp posted.journal after.journal
+[[ "$(ledger/main check posted.journal)" == 'ok: 2 transactions' ]]
 
 # The ledger against its lifecycle model, on both tiers. The unit catches a bug planted in its own
 # adapter and prints the token; here the token must reproduce it in a new process on each tier.
@@ -666,7 +689,7 @@ for tier in native interp; do
   grep -Fq 'FAIL: property `ledger-broken-post`: post.balanced.nonzero.balances (case 1, 0 shrinking runs)' replay.log
   grep -Fq 'counterexample: [edit_a_up, edit_b_down, balance, post]' replay.log
   grep -Fq 'FAIL test_broken_post_is_caught' replay.log
-  grep -Eq '10 passed, 1 failed' replay.log
+  grep -Eq '11 passed, 1 failed' replay.log
 done
 "$root/scripts/project-smoke.sh" "$ax"
 "$root/scripts/hostile-names.sh" "$ax"

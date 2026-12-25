@@ -1,0 +1,214 @@
+// apps/ledger/tests/posting_tests.ax - posted transactions: what `check` finds, what `post` and
+// `reverse` refuse, and that an interruption can be recovered (ADR-0190). Everything here works on
+// texts; files_tests.ax runs the commands on real files.
+//   scripts/ax test apps/ledger/tests/posting_tests.ax
+//   LEDGER_EVERY_BYTE=1 scripts/ax test --native-only apps/ledger/tests/posting_tests.ax
+// The second form damages and interrupts at every byte instead of a sample of them, which takes
+// seconds natively and minutes on the interpreter tier.
+
+use std::str::{contains, replace, lines}
+use posting::{Plan, Problem, Record, check_texts, check_unrecorded, post_plan, reverse_plan, recover_plan, read_record, posted_near}
+
+fn check(name: Str, ok: Bool) -> i64 {
+    if ok {
+        0
+    } else {
+        print("  check failed: ${name}")
+        1
+    }
+}
+
+fn check_eq(name: Str, got: Str, want: Str) -> i64 {
+    if got == want {
+        0
+    } else {
+        print("  check failed: ${name}")
+        print("    got:  ${got}")
+        print("    want: ${want}")
+        1
+    }
+}
+
+/// The two files.
+struct Pair {
+    journal: Str,
+    record: Str,
+}
+
+fn dinner() -> Str {
+    "2024-01-09 Dinner\n    food:a,food:b   1001\n    assets:bank\n"
+}
+
+fn coffee() -> Str {
+    "2024-01-10 Coffee  ; with Kim\n    food:a      3_50\n    assets:cash   -350\n"
+}
+
+fn start() -> Pair {
+    Pair(journal: dinner() + coffee(), record: "")
+}
+
+fn problems_line(ps: List[Problem]) -> Str {
+    var s := ""
+    for x in ps {
+        let p: Problem = x
+        s := s + (if s == "" { "" } else { " | " }) + "${p.kind}: ${p.msg}"
+    }
+    if s == "" { "ok" } else { s }
+}
+
+fn status(p: Pair) -> Str {
+    problems_line(check_texts(p.journal, p.record))
+}
+
+/// What the plan says, or why it refuses.
+fn says(p: Plan) -> Str {
+    if len(p.problems) > 0 { problems_line(p.problems) } else { p.note }
+}
+
+fn done(s: Pair, p: Plan) -> Pair {
+    let kept = if p.cut >= 0 { s.record[0:p.cut] } else { s.record }
+    Pair(journal: s.journal + p.journal_add, record: kept + p.record_add)
+}
+
+fn post(s: Pair, line: i64) -> Pair {
+    done(s, post_plan(s.journal, s.record, line))
+}
+
+fn reverse(s: Pair, n: i64) -> Pair {
+    done(s, reverse_plan(s.journal, s.record, n, ""))
+}
+
+/// Both transactions posted, the first one reversed.
+fn full() -> Pair {
+    reverse(post(post(start(), 1), 5), 1)
+}
+
+fn test_the_files() -> i64 {
+    let s = full()
+    check_eq("the journal", s.journal, dinner() + coffee() + "; ledger: posted 1 27c4c69a\n; ledger: posted 2 02f49533\n\n2024-01-09 Reversal of 1: Dinner\n    food:a   -501\n    food:b   -500\n    assets:bank   1001\n; ledger: posted 3 11fdf0dc\n")
+    + check_eq("the record", s.record, "ledger-record 1\n27c4c69a 1 post 2024-01-09 food:a=501 food:b=500 assets:bank=-1001 : Dinner\n02f49533 2 post 2024-01-10 food:a=350 assets:cash=-350 : Coffee\n11fdf0dc 3 reverse:1 2024-01-09 food:a=-501 food:b=-500 assets:bank=1001 : Reversal of 1: Dinner\n")
+    + check_eq("and they agree", status(s), "ok")
+}
+
+fn test_post_refuses() -> i64 {
+    let s = post(start(), 1)
+    check_eq("posted", says(post_plan(start().journal, "", 2)), "posted 1: 2024-01-09 Dinner")
+    + check_eq("twice", says(post_plan(s.journal, s.record, 1)), "already-posted: the transaction at line 1 is already posted, as 1")
+    + check_eq("no such line", says(post_plan(s.journal, s.record, 99)), "no-transaction: there is no transaction at line 99")
+    + check_eq("a zero transaction", says(post_plan("2024-01-01 Nothing\n    a   0\n    b   0\n", "", 1)), "empty: every amount of the transaction at line 1 is 0: there is nothing to post")
+    + check_eq("one that does not balance", says(post_plan("2024-01-01 x\n    a   1\n    b   0\n", "", 1)), "unbalanced: line 1, column 1: transaction does not balance: its postings sum to 0.01")
+}
+
+fn test_reverse_refuses() -> i64 {
+    let s = full()
+    let one = post(start(), 1)
+    check_eq("reversed", says(reverse_plan(one.journal, one.record, 1, "2024-02-01")), "reversed 1 with 2: 2024-02-01 Reversal of 1: Dinner")
+    + check_eq("twice", says(reverse_plan(s.journal, s.record, 1, "")), "already-reversed: posted transaction 1 (2024-01-09 Dinner) was already reversed, by 3")
+    + check_eq("a reversal", says(reverse_plan(s.journal, s.record, 3, "")), "reversal: posted transaction 3 (2024-01-09 Reversal of 1: Dinner) is itself a reversal, of 1; to book it again, write a new transaction")
+    + check_eq("never posted", says(reverse_plan(one.journal, one.record, 2, "")), "not-posted: there is no posted transaction 2")
+    + check_eq("a malformed date", says(reverse_plan(one.journal, one.record, 1, "tomorrow")), "date: expected a date YYYY-MM-DD, not `tomorrow`")
+    + check("an impossible date", contains(says(reverse_plan(one.journal, one.record, 1, "2024-02-31")), "day 31 is out of range"))
+}
+
+fn edit(s: Pair, from: Str, to: Str) -> Str {
+    status(Pair(journal: replace(s.journal, from, to), record: s.record))
+}
+
+fn test_edits_are_named() -> i64 {
+    let s = post(post(start(), 1), 5)
+    let both = replace(replace(s.journal, "3_50", "4_50"), "-350", "-450")
+    check_eq("both amounts", status(Pair(journal: both, record: s.record)), "edited: posted transaction 2 (2024-01-10 Coffee) was edited, at line 4: posting 1 is food:a 4.50, was food:a 3.50, posting 2 is assets:cash -4.50, was assets:cash -3.50")
+    + check_eq("the date", edit(s, "2024-01-10", "2024-01-11"), "edited: posted transaction 2 (2024-01-10 Coffee) was edited, at line 4: the date is 2024-01-11, was 2024-01-10")
+    + check_eq("the description", edit(s, "Coffee", "Tea"), "edited: posted transaction 2 (2024-01-10 Coffee) was edited, at line 4: the description is `Tea`, was `Coffee`")
+    + check_eq("an account", edit(s, "assets:cash", "assets:card"), "edited: posted transaction 2 (2024-01-10 Coffee) was edited, at line 4: posting 2 is assets:card -3.50, was assets:cash -3.50")
+    + check_eq("a new posting", edit(s, "-350\n", "-350\n    x   0\n"), "edited: posted transaction 2 (2024-01-10 Coffee) was edited, at line 4: posting 3 is new, x 0.00")
+    + check_eq("removed", edit(s, coffee(), ""), "removed: posted transaction 2 (2024-01-10 Coffee) is no longer in the journal; it was: 2024-01-10 food:a=350 assets:cash=-350 : Coffee")
+    + check_eq("duplicated", edit(s, coffee(), coffee() + coffee()), "duplicated: posted transaction 2 (2024-01-10 Coffee) is in the journal 2 times, at lines 4, 7; a different transaction needs a different description")
+    + check_eq("one amount, seen by the parser first", posted_near(replace(s.journal, "3_50", "4_50"), 4, s.record), "this looks like posted transaction 2 (2024-01-10 Coffee), recorded as: 2024-01-10 food:a=350 assets:cash=-350 : Coffee")
+    + check("an edited reversal", contains(edit(full(), "Reversal of 1", "Undo 1"), "edited: posted transaction 3 "))
+}
+
+fn test_what_is_not_an_edit() -> i64 {
+    let s = post(post(start(), 1), 5)
+    let moved = replace(s.journal, coffee(), "")
+    check_eq("comments, spacing and separators", edit(s, "Coffee  ; with Kim\n    food:a      3_50", "  Coffee\n; hm\n\tfood:a +350"), "ok")
+    + check_eq("an amount left out", edit(s, "   -350", ""), "ok")
+    + check_eq("another place in the file", status(Pair(journal: coffee() + moved, record: s.record)), "ok")
+    + check_eq("new transactions", status(Pair(journal: s.journal + "2024-01-11 New\n    a   1\n    b\n", record: s.record)), "ok")
+}
+
+/// Every `n`th byte, or all of them.
+fn stride(n: i64) -> i64 {
+    if getenv("LEDGER_EVERY_BYTE") != "" { 1 } else { n }
+}
+
+/// Every single-byte change, every removed line and every cut of the record is found.
+fn test_a_damaged_record() -> i64 {
+    let s = full()
+    let r = s.record
+    var missed := 0
+    let step = stride(13)
+    for k in 0..(len(r) + step - 1) / step {
+        let i = k * step
+        let other = if r[i] == "7" { "3" } else { "7" }
+        if status(Pair(journal: s.journal, record: r[0:i] + other + r[i + 1:len(r)])) == "ok" { missed := missed + 1 }
+        if status(Pair(journal: s.journal, record: r[0:i])) == "ok" { missed := missed + 1 }
+    }
+    let ls = lines(r)
+    for i in 0..len(ls) {
+        if status(Pair(journal: s.journal, record: replace(r, get(ls, i) + "\n", ""))) == "ok" { missed := missed + 1 }
+    }
+    let two = post(post(start(), 1), 5)
+    let one = post(start(), 1)
+    check("nothing was missed", missed == 0)
+    + check_eq("a shorter record", status(Pair(journal: two.journal, record: one.record)), "record-short: line 8 of the journal says that 2 transactions were posted, but the record has 1 complete entries: it was cut short, or is an older copy")
+    + check("a record of another journal", contains(status(Pair(journal: two.journal, record: post(post(start(), 5), 1).record)), "post-line: line 7 does not match entry 1"))
+    + check_eq("no record", problems_line(check_unrecorded(two.journal)), "record-missing: line 8 says that 2 transactions were posted, but the record file is missing or unreadable")
+    + check_eq("never posted", problems_line(check_unrecorded(start().journal)), "ok")
+}
+
+/// Stop `p` after each of the bytes it writes, record first; `recover` must reach a state that passes,
+/// with all of the operation or none of it.
+fn interrupted(before: Pair, p: Plan, every: i64) -> i64 {
+    let after = done(before, p)
+    var bad := 0
+    let n = stride(every)
+    for k in 0..(len(p.record_add) + n - 1) / n {
+        let i = k * n
+        let torn = Pair(journal: before.journal, record: before.record + p.record_add[0:i])
+        let r = recover_plan(torn.journal, torn.record)
+        let now = done(torn, r)
+        // (nothing written, or only the first line of a new record)
+        let clean = i > 0 && i != 16 && status(torn) == "ok"
+        if status(now) != "ok" || now.journal != before.journal || len(read_record(now.record).entries) != len(read_record(before.record).entries) || clean { bad := bad + 1 }
+    }
+    for k in 0..(len(p.journal_add) + n - 1) / n {
+        let i = k * n
+        let torn = Pair(journal: before.journal + p.journal_add[0:i], record: after.record)
+        let now = done(torn, recover_plan(torn.journal, torn.record))
+        // (the only thing missing after the last step but one is the end of the last line)
+        let early = i < len(p.journal_add) - 1 && status(torn) == "ok"
+        if early || status(now) != "ok" || now.record != after.record { bad := bad + 1 }
+    }
+    bad
+}
+
+fn test_interrupted_anywhere() -> i64 {
+    let s = start()
+    let one = post(s, 1)
+    let cut = Pair(journal: s.journal[0:len(s.journal) - 1], record: "")
+    check("the first post", interrupted(s, post_plan(s.journal, s.record, 1), 16) == 0)
+    + check("a journal without a last line end", interrupted(cut, post_plan(cut.journal, cut.record, 1), 16) == 0)
+    + check("the second post", interrupted(one, post_plan(one.journal, one.record, 5), 16) == 0)
+    + check("a reversal", interrupted(one, reverse_plan(one.journal, one.record, 1, ""), 7) == 0)
+}
+
+fn test_recover_repairs_nothing_else() -> i64 {
+    let s = full()
+    let short = post(start(), 1)
+    check_eq("a good pair", says(recover_plan(s.journal, s.record)), "nothing to recover")
+    + check("an edit", contains(says(recover_plan(replace(s.journal, "Coffee", "Tea"), s.record)), "edited: "))
+    + check("a short record", contains(says(recover_plan(s.journal, short.record)), "record-short: "))
+    + check("a damaged record", contains(says(recover_plan(s.journal, replace(s.record, "Coffee", "Tea"))), "record: line 3 was edited"))
+    + check_eq("post waits for it", says(post_plan(start().journal, short.record, 5)), "interrupted: the record has 1 entries, but the journal's last post line says 0: `post` or `reverse` was interrupted, or the line was deleted (run `ledger recover`)")
+}

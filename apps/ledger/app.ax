@@ -1,14 +1,15 @@
 // apps/ledger/app.ax - the command line, as a function of its arguments and two effects.
 //
-// `run(args)` is the whole program except for the process boundary: it reads the journal
-// through the Files effect and writes through the Console effect. main.ax installs the real
+// `run(args)` is the whole program except for the process boundary: it reads and writes
+// files through the Files effect and prints through the Console effect. main.ax installs the real
 // handlers; the tests install a fixture file system and a capturing console.
 
-use std::option::{Option, Some, None, Result, Ok, Err}
-use std::io::{read_file_opt, path_exists}
+use std::option::{Option, Some, None, Ok, Err}
 use std::str::{parse_int}
-use model::{Txn, ParseError, ParseFail, fmt_error}
-use parse::{parse_journal}
+use files::{read_text, append_file, cut_file}
+use model::{Txn, ParseError, fmt_error}
+use parse::{parse_result}
+use posting::{Plan, Problem, audit, check_unrecorded, post_plan, posted_near, recover_plan, reverse_plan}
 use report::{Console, report_balance, report_register, report_trial, report_stats}
 use gen::{generate}
 use lifecycle::{check_lifecycle, check_reopen, result_lines}
@@ -16,26 +17,27 @@ use std::mc::{McResult}
 
 pub effect Files {
     load_text(path: Str) -> Option[Str]
+    append_text(path: Str, s: Str) -> i64
+    cut_text(path: Str, n: i64) -> i64
 }
 
 pub handler RealFiles for Files {
     load_text(p) => resume(read_text(p))
-}
-
-/// The file's text, or None. A directory is refused before it is read: `read_file_opt` of a
-/// directory answers a string of length -1, and printing that string aborts the process
-/// (see the README). `p/.` exists only when `p` is a directory.
-fn read_text(p: Str) -> Option[Str] {
-    if path_exists(p + "/.") { None } else { read_file_opt(p) }
+    append_text(p, s) => resume(append_file(p, s))
+    cut_text(p, n) => resume(cut_file(p, n))
 }
 
 fn usage() -> i64 performs err_line {
     err_line("usage: ledger <command> <journal> [account]")
-    err_line("  check    FILE           parse and validate; prints the number of transactions")
+    err_line("  check    FILE           parse and validate; prints the number of transactions;")
+    err_line("                          with a record file, also compares the posted ones with it")
     err_line("  balance  FILE           balances of every account, as a tree")
     err_line("  register FILE ACCOUNT   postings to ACCOUNT and its children, with a running total")
     err_line("  trial    FILE           trial balance (debit and credit columns)")
     err_line("  stats    FILE           counts and date range")
+    err_line("  post     FILE LINE      post the transaction at LINE: record it in FILE.posted")
+    err_line("  reverse  FILE N [DATE]  cancel posted transaction N by adding its opposite")
+    err_line("  recover  FILE           finish a post or reverse that was interrupted")
     err_line("  gen      N SEED         write a generated journal of N transactions")
     err_line("  model                   model-check the transaction lifecycle (and its broken variant)")
     1
@@ -93,11 +95,6 @@ fn show_error(path: Str, e: ParseError) -> i64 performs err_line {
     1
 }
 
-/// Parse with the error channel turned into a value.
-pub fn parse_result(src: Str) -> Result[List[Txn], ParseError] {
-    try { Ok(parse_journal(src)) } handle ParseFail(e) => Err(e)
-}
-
 fn with_journal(cmd: Str, path: Str, arg: Str) -> i64 performs load_text, out_line, err_line {
     // (bound first: `match load_text(path) { .. }` passes `ax check` but `ax build` refuses it)
     let text = load_text(path)
@@ -108,18 +105,135 @@ fn with_journal(cmd: Str, path: Str, arg: Str) -> i64 performs load_text, out_li
         },
         Some(src) => {
             match parse_result(src) {
-                Err(e) => show_error(path, e),
-                Ok(txns) => dispatch(cmd, txns, arg),
+                Err(e) => {
+                    show_error(path, e)
+                    if cmd == "check" { hint(path, src, e.line) }
+                    1
+                },
+                Ok(txns) => if cmd == "check" { check(path, src, txns) } else { dispatch(cmd, txns, arg) },
             }
         },
     }
 }
 
-fn dispatch(cmd: Str, txns: List[Txn], arg: Str) -> i64 performs out_line, err_line {
-    if cmd == "check" {
+fn record_path(path: Str) -> Str {
+    path + ".posted"
+}
+
+fn say_problems(path: Str, ps: List[Problem]) -> i64 performs err_line {
+    var i := 0
+    while i < len(ps) {
+        let p: Problem = get(ps, i)
+        err_line("${path}: error[${p.kind}]: ${p.msg}")
+        i := i + 1
+    }
+    1
+}
+
+/// After a parse error: is it in a transaction that was posted?
+fn hint(path: Str, src: Str, line: i64) -> i64 performs load_text, err_line {
+    let rec = load_text(record_path(path))
+    match rec {
+        None => 0,
+        Some(r) => {
+            let s = posted_near(src, line, r)
+            if s != "" { err_line("${path}: ${s}") }
+            0
+        },
+    }
+}
+
+/// `ledger check`, for a journal that parses.
+fn check(path: Str, src: Str, txns: List[Txn]) -> i64 performs load_text, out_line, err_line {
+    let rec = load_text(record_path(path))
+    let ps = match rec {
+        None => check_unrecorded(src),
+        Some(r) => audit(src, txns, r),
+    }
+    if len(ps) > 0 {
+        say_problems(path, ps)
+    } else {
         out_line("ok: ${len(txns)} transactions")
         0
-    } else if cmd == "balance" {
+    }
+}
+
+/// `post`, `reverse` and `recover`: work out what to write, then write it.
+fn change(cmd: Str, path: Str, a: Str, b: Str) -> i64 performs load_text, append_text, cut_text, out_line, err_line {
+    let text = load_text(path)
+    let rec = load_text(record_path(path))
+    match text {
+        None => {
+            err_line("${path}: cannot read the journal (missing, unreadable, or a directory)")
+            2
+        },
+        Some(src) => {
+            let old = match rec {
+                None => "",
+                Some(r) => r,
+            }
+            let missing = match rec {
+                None => check_unrecorded(src),
+                Some(r) => list(),
+            }
+            if len(missing) > 0 {
+                say_problems(path, missing)
+            } else {
+                carry_out(path, src, old, plan(cmd, src, old, a, b))
+            }
+        },
+    }
+}
+
+fn plan(cmd: Str, src: Str, rec: Str, a: Str, b: Str) -> Plan {
+    let n = match parse_int(a) {
+        Some(k) => k,
+        None => 0,
+    }
+    if cmd == "post" {
+        post_plan(src, rec, n)
+    } else if cmd == "reverse" {
+        reverse_plan(src, rec, n, b)
+    } else {
+        recover_plan(src, rec)
+    }
+}
+
+/// Record first, then journal (ADR-0190). Each write is read back before the next one.
+fn carry_out(path: Str, src: Str, rec: Str, p: Plan) -> i64 performs load_text, append_text, cut_text, out_line, err_line {
+    let rpath = record_path(path)
+    if len(p.problems) > 0 {
+        say_problems(path, p.problems)
+    } else {
+        let kept = if p.cut >= 0 { rec[0:p.cut] } else { rec }
+        if p.cut >= 0 { cut_text(rpath, p.cut) }
+        if p.record_add != "" { append_text(rpath, p.record_add) }
+        if (p.cut >= 0 || p.record_add != "") && !holds(rpath, kept + p.record_add) {
+            err_line("${rpath}: could not be written, or another program changed it; the journal was not touched (run `ledger check`)")
+            2
+        } else {
+            if p.journal_add != "" { append_text(path, p.journal_add) }
+            if p.journal_add != "" && !holds(path, src + p.journal_add) {
+                err_line("${path}: could not be written, or another program changed it (run `ledger check`)")
+                2
+            } else {
+                out_line(p.note)
+                0
+            }
+        }
+    }
+}
+
+fn holds(path: Str, want: Str) -> Bool performs load_text {
+    let now = load_text(path)
+    match now {
+        None => false,
+        Some(s) => s == want,
+    }
+}
+
+fn dispatch(cmd: Str, txns: List[Txn], arg: Str) -> i64 performs out_line, err_line {
+    if cmd == "balance" {
         report_balance(txns)
     } else if cmd == "register" {
         if len(arg) == 0 { usage() } else { report_register(txns, arg) }
@@ -133,10 +247,11 @@ fn dispatch(cmd: Str, txns: List[Txn], arg: Str) -> i64 performs out_line, err_l
 }
 
 /// The program: `args` are the command-line arguments after the program name.
-pub fn run(args: List[Str]) -> i64 performs load_text, out_line, err_line {
+pub fn run(args: List[Str]) -> i64 performs load_text, append_text, cut_text, out_line, err_line {
     let cmd = get_or(args, 0, "")
     let a1 = get_or(args, 1, "")
     let a2 = get_or(args, 2, "")
+    let a3 = get_or(args, 3, "")
     if cmd == "gen" {
         match parse_int(a1) {
             Some(n) if n < 0 => usage(),
@@ -152,6 +267,8 @@ pub fn run(args: List[Str]) -> i64 performs load_text, out_line, err_line {
         }
     } else if cmd == "model" {
         model()
+    } else if len(a1) > 0 && (cmd == "recover" || (cmd == "post" || cmd == "reverse") && len(a2) > 0) {
+        change(cmd, a1, a2, a3)
     } else if !known(cmd) || len(a1) == 0 {
         usage()
     } else {

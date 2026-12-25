@@ -1,0 +1,807 @@
+// apps/ledger/posting.ax - posted transactions: the record file, what `check` compares, and what
+// `post`, `reverse` and `recover` would write. Text in, text out: files.ax does the writing.
+//
+// THE PROBLEM. The journal is a text file that anyone can edit, so "a posted transaction is never
+// edited" cannot be enforced. It can be detected: posting writes the transaction's content to a
+// second file, and `check` compares the two (ADR-0190).
+//
+// IDENTITY. A transaction is identified by its content: the date, the description and the postings
+// (account and amount, in order) as parsed. Comments, spacing, digit separators, the place in the
+// file and the way an amount was written (left out, or shared by several accounts) are not part of
+// it. So two transactions with equal content are the same transaction, and one that really
+// happened twice needs two descriptions. Posting also gives it a number, which is only a name.
+//
+// THE RECORD (`<journal>.posted`), appended to and never rewritten. One line per posting:
+//     ledger-record 1
+//     5f0c1a22 1 post 2024-01-05 expenses:food=8735 assets:cash=-8735 : Groceries
+//     02d1bb90 2 reverse:1 2024-01-05 expenses:food=-8735 assets:cash=8735 : Reversal of 1: Groceries
+// The first field is a checksum of the line and of the checksum before it.
+//
+// THE POST LINE. A record cut at the end of a line looks complete, so each posting also adds a
+// comment to the end of the journal, with the number and checksum of the newest record line:
+//     ; ledger: posted 2 02d1bb90
+//
+// THE ORDER is record first, then journal. A stop in between leaves the record ahead, which `check`
+// reports as `interrupted`, and the record holds everything `recover` needs to finish.
+//
+// The checksum finds accidents and careless edits. It has no secret: anyone can recompute it.
+
+use dates::{fmt_date}
+use model::{Posting, Txn, ParseError, txn_sum, fmt_amount}
+use parse::{parse_result}
+use std::option::{Result, Ok, Err}
+use std::str::{split, lines, trim, replace, rfind}
+
+/// One line of the record. `of` is 0 for a posting and the number of the reversed one for a
+/// reversal; `sum` is the line's checksum as written.
+pub struct Entry {
+    n: i64,
+    of: i64,
+    date: i64,
+    desc: Str,
+    postings: List[Posting],
+    sum: Str,
+}
+
+/// The record as read: `whole` is the length of its complete lines (shorter than the text when
+/// the last line has no end), and `damage` says what is wrong with them, or "".
+pub struct Record {
+    entries: List[Entry],
+    whole: i64,
+    damage: Str,
+}
+
+/// Something `check` refuses. `kind` is a short stable name, `msg` is for people.
+pub struct Problem {
+    kind: Str,
+    msg: Str,
+}
+
+/// What a command would do: append `record_add` to the record, then `journal_add` to the journal.
+/// `cut` is the length to cut the record to first (`recover` only), -1 for no cut. Nothing may be
+/// written when `problems` is not empty.
+pub struct Plan {
+    problems: List[Problem],
+    cut: i64,
+    record_add: Str,
+    journal_add: Str,
+    note: Str,
+}
+
+fn entry_at(xs: List[Entry], i: i64) -> Entry {
+    get(xs, i)
+}
+
+fn txn_at(xs: List[Txn], i: i64) -> Txn {
+    get(xs, i)
+}
+
+fn posting_at(xs: List[Posting], i: i64) -> Posting {
+    get(xs, i)
+}
+
+fn str_at(xs: Dyn, i: i64) -> Str {
+    get(xs, i)
+}
+
+fn problem(kind: Str, msg: Str) -> List[Problem] {
+    [Problem(kind: kind, msg: msg)]
+}
+
+fn refuse(kind: Str, msg: Str) -> Plan {
+    refuse_all(problem(kind, msg))
+}
+
+fn refuse_all(ps: List[Problem]) -> Plan {
+    Plan(problems: ps, cut: -1, record_add: "", journal_add: "", note: "")
+}
+
+// ─── the rules, with proofs ──────────────────────────────────────────────────────────────────
+
+/// The amount that cancels `x`.
+pub pure fn opposite(x: i64) -> i64 where result + x == 0 {
+    0 - x
+}
+
+/// Booking an amount and then its opposite leaves any balance as it was.
+lemma cancels_out(balance: i64, x: i64) where balance + x + opposite(x) == balance {
+    0
+}
+
+/// The opposite of a balanced pair is balanced.
+lemma opposites_balance(x: i64, y: i64 where x + y == 0) where opposite(x) + opposite(y) == 0 {
+    0
+}
+
+/// One step of the checksum: a polynomial modulo the prime 2^31 - 1. Two lines that differ in one
+/// byte never have the same checksum. The bounds are what keeps the multiplication far from the
+/// integer ceiling, where it would stop the program.
+pub pure fn mix(h: i64 where 0 <= h && h < 2147483647, b: i64) -> i64 where 0 <= result && result < 2147483647 {
+    // The remainder is in range by itself, so the first two branches are never taken; its size is
+    // beyond the built-in solver (coefficients up to 2^32), which proves this from the branches.
+    let r = remainder(h * 257 + b + 1)
+    if r < 0 { 0 } else if r >= 2147483647 { 0 } else { r }
+}
+
+pure fn remainder(x: i64) -> i64 {
+    x % 2147483647
+}
+
+/// The entry for a posting. The refinements are the rules, and `ax verify` proves them at every
+/// call: no entry is made for a transaction that does not balance (`sum`), whose amounts are all
+/// zero (`size`), or that is already in the record (`known`, its number there).
+fn posting_entry(n: i64, t: Txn, sum: i64 where sum == 0, size: i64 where size >= 1, known: i64 where known == 0) -> Entry {
+    Entry(n: n, of: 0, date: t.date, desc: t.desc, postings: t.postings, sum: "")
+}
+
+/// The entry that reverses `e`, for an entry that is a posting (`of`) and was not reversed before
+/// (`by`, the number of its reversal). Proved at every call, like `posting_entry`.
+fn reversal_entry(n: i64, e: Entry, date: i64, of: i64 where of == 0, by: i64 where by == 0) -> Entry {
+    let ps = opposites(e.postings)
+    Entry(n: n, of: e.n, date: date, desc: trim("Reversal of ${e.n}: ${e.desc}"), postings: ps, sum: "")
+}
+
+fn opposites(ps: List[Posting]) -> List[Posting] {
+    let out = list()
+    var i := 0
+    while i < len(ps) {
+        let p = posting_at(ps, i)
+        push(out, Posting(account: p.account, amount: opposite(p.amount), line: 0))
+        i := i + 1
+    }
+    out
+}
+
+/// The sum of the sizes of a transaction's amounts: 0 exactly when all of them are 0.
+fn txn_size(t: Txn) -> i64 {
+    let ps = t.postings
+    var s := 0
+    var i := 0
+    while i < len(ps) {
+        let p = posting_at(ps, i)
+        s := s + (if p.amount < 0 { 0 - p.amount } else { p.amount })
+        i := i + 1
+    }
+    s
+}
+
+// ─── the text of the record ──────────────────────────────────────────────────────────────────
+
+fn header() -> Str {
+    "ledger-record 1\n"
+}
+
+/// A transaction's identity, as text.
+fn content(date: i64, ps: List[Posting], desc: Str) -> Str {
+    var s := fmt_date(date)
+    var i := 0
+    while i < len(ps) {
+        let p = posting_at(ps, i)
+        s := s + " ${p.account}=${p.amount}"
+        i := i + 1
+    }
+    s + " : " + desc
+}
+
+fn txn_key(t: Txn) -> Str {
+    content(t.date, t.postings, t.desc)
+}
+
+fn entry_key(e: Entry) -> Str {
+    content(e.date, e.postings, e.desc)
+}
+
+/// A record line without its checksum.
+fn body(e: Entry) -> Str {
+    let what = if e.of == 0 { "post" } else { "reverse:${e.of}" }
+    "${e.n} ${what} ${entry_key(e)}"
+}
+
+fn hex8(n: i64) -> Str {
+    let digits = "0123456789abcdef"
+    var s := ""
+    var v := n
+    var i := 0
+    while i < 8 {
+        s := digits[v % 16] + s
+        v := v / 16
+        i := i + 1
+    }
+    s
+}
+
+/// The checksum of `s` after the checksum `prev`.
+fn line_sum(prev: Str, s: Str) -> Str {
+    hex8(mix_from(prev + " " + s, 0, 0))
+}
+
+// (recursion rather than a loop: the loop-invariant check does not use the contract of `mix`)
+fn mix_from(s: Str, i: i64 where i >= 0, h: i64 where 0 <= h && h < 2147483647) -> i64 where 0 <= result && result < 2147483647 decreases len(s) - i {
+    if i >= len(s) { h } else { mix_from(s, i + 1, mix(h, ord(s[i]))) }
+}
+
+/// "<checksum> <body>", checked against the checksum before it.
+fn sealed(e: Entry, prev: Str) -> Entry {
+    Entry(n: e.n, of: e.of, date: e.date, desc: e.desc, postings: e.postings, sum: line_sum(prev, body(e)))
+}
+
+fn record_line(e: Entry) -> Str {
+    "${e.sum} ${body(e)}\n"
+}
+
+/// The entry a line stands for, whatever it says: `read_record` writes the result out again and
+/// compares, so a line that is not exactly what this program writes is never accepted.
+fn read_entry(line: Str) -> Entry {
+    let w = split(line, " ")
+    let what = if len(w) > 2 { str_at(w, 2) } else { "" }
+    let of = if len(what) > 8 { str_to_int(what[8:len(what)]) } else { 0 }
+    let ps = list()
+    var at := 0
+    var i := 0
+    var open := true
+    while i < len(w) && open {
+        let tok = str_at(w, i)
+        at := at + len(tok) + 1
+        if i > 3 {
+            if tok == ":" {
+                open := false
+            } else {
+                let k = rfind(tok, "=")
+                if k > 0 {
+                    push(ps, Posting(account: tok[0:k], amount: signed(tok[k + 1:len(tok)]), line: 0))
+                }
+            }
+        }
+        i := i + 1
+    }
+    let desc = if at < len(line) { line[at:len(line)] } else { "" }
+    let n = if len(w) > 1 { str_to_int(str_at(w, 1)) } else { 0 }
+    let date = if len(w) > 3 { str_to_int(replace(str_at(w, 3), "-", "")) } else { 0 }
+    Entry(n: n, of: of, date: date, desc: desc, postings: ps, sum: str_at(w, 0))
+}
+
+fn signed(s: Str) -> i64 {
+    if len(s) > 1 && s[0:1] == "-" { 0 - str_to_int(s[1:len(s)]) } else { str_to_int(s) }
+}
+
+/// Read the record. It stops at the first line that is wrong.
+pub fn read_record(text: Str) -> Record {
+    let out = list()
+    var prev := ""
+    var damage := ""
+    var start := 0
+    var lineno := 1
+    var i := 0
+    while i < len(text) && damage == "" {
+        if ord(text[i]) == 10 {
+            let line = text[start:i]
+            if lineno == 1 {
+                if line + "\n" != header() {
+                    damage := "line 1 is not `ledger-record 1`"
+                }
+            } else {
+                let e = read_entry(line)
+                let want = sealed(e, prev)
+                if record_line(want) != line + "\n" {
+                    damage := "line ${lineno} was edited, or a line before it was removed: its checksum does not match"
+                } else {
+                    let why = misplaced(out, e)
+                    if why != "" {
+                        damage := "line ${lineno} ${why}"
+                    }
+                }
+                push(out, e)
+                prev := e.sum
+            }
+            start := i + 1
+            lineno := lineno + 1
+        }
+        i := i + 1
+    }
+    Record(entries: out, whole: start, damage: damage)
+}
+
+/// Why `e` cannot follow the entries before it, or "".
+fn misplaced(before: List[Entry], e: Entry) -> Str {
+    let n = len(before) + 1
+    if e.n != n {
+        "has number ${e.n} instead of ${n}"
+    } else if e.of < 0 || e.of >= n {
+        "reverses ${e.of}, which is not before it"
+    } else if e.of == 0 {
+        ""
+    } else {
+        let t = entry_at(before, e.of - 1)
+        if t.of != 0 {
+            "reverses ${e.of}, which is a reversal"
+        } else if reversed_by(before, e.of) != 0 {
+            "reverses ${e.of} a second time"
+        } else if content(e.date, opposites(t.postings), "") != content(e.date, e.postings, "") {
+            "does not hold the opposite of ${e.of}"
+        } else {
+            ""
+        }
+    }
+}
+
+/// The number of the entry that reverses entry `n`, or 0.
+pub fn reversed_by(es: List[Entry], n: i64) -> i64 {
+    var hit := 0
+    var i := 0
+    while i < len(es) {
+        let e = entry_at(es, i)
+        if e.of == n {
+            hit := e.n
+        }
+        i := i + 1
+    }
+    hit
+}
+
+// ─── the post line in the journal ────────────────────────────────────────────────────────────
+
+fn mark_prefix() -> Str {
+    "; ledger: posted "
+}
+
+fn mark(e: Entry) -> Str {
+    "${mark_prefix()}${e.n} ${e.sum}\n"
+}
+
+/// The post lines of a journal: the highest number among the well-formed ones (0 if none), and
+/// the first one that is malformed or does not match `es`, as a problem.
+struct Marks {
+    top: i64,
+    line: i64,
+    problems: List[Problem],
+}
+
+fn read_marks(src: Str, es: List[Entry]) -> Marks {
+    let ls = lines(src)
+    let pre = mark_prefix()
+    let k = len(pre)
+    let bad = list()
+    var top := 0
+    var at := 0
+    var i := 0
+    while i < len(ls) {
+        let s = str_at(ls, i)
+        if len(s) >= k {
+            if s[0:k] == pre {
+                let w = split(s[k:len(s)], " ")
+                let n = str_to_int(str_at(w, 0))
+                let shaped = len(w) == 2 && n >= 1 && "${n}" == str_at(w, 0) && len(str_at(w, len(w) - 1)) == 8
+                if !shaped {
+                    push(bad, Problem(kind: "post-line", msg: "line ${i + 1} was edited: it should read `${pre}<number> <checksum>`"))
+                } else {
+                    if n > top {
+                        top := n
+                        at := i + 1
+                    }
+                    if n <= len(es) {
+                        let e = entry_at(es, n - 1)
+                        if e.sum != str_at(w, 1) {
+                            push(bad, Problem(kind: "post-line", msg: "line ${i + 1} does not match entry ${n} of the record: one of the two files was edited, or they do not belong together"))
+                        }
+                    }
+                }
+            }
+        }
+        i := i + 1
+    }
+    Marks(top: top, line: at, problems: bad)
+}
+
+/// For a journal without a record: the problem that it has post lines, or nothing.
+pub fn check_unrecorded(src: Str) -> List[Problem] {
+    let m = read_marks(src, list())
+    if m.top == 0 {
+        list()
+    } else {
+        problem("record-missing", "line ${m.line} says that ${m.top} transactions were posted, but the record file is missing or unreadable")
+    }
+}
+
+// ─── check ───────────────────────────────────────────────────────────────────────────────────
+
+fn title(date: i64, desc: Str) -> Str {
+    trim("${fmt_date(date)} ${desc}")
+}
+
+fn entry_title(e: Entry) -> Str {
+    "posted transaction ${e.n} (${title(e.date, e.desc)})"
+}
+
+/// Everything `check` refuses about a journal that has a record. `txns` is `src`, parsed.
+pub fn audit(src: Str, txns: List[Txn], rec: Str) -> List[Problem] {
+    let r = read_record(rec)
+    if r.damage != "" {
+        problem("record", r.damage)
+    } else {
+        let out = audit_marks(src, rec, r)
+        let more = audit_txns(txns, r.entries)
+        var i := 0
+        while i < len(more) {
+            push(out, get(more, i))
+            i := i + 1
+        }
+        out
+    }
+}
+
+fn audit_marks(src: Str, rec: Str, r: Record) -> List[Problem] {
+    let n = len(r.entries)
+    let m = read_marks(src, r.entries)
+    let out = m.problems
+    if m.top > n {
+        push(out, Problem(kind: "record-short", msg: "line ${m.line} of the journal says that ${m.top} transactions were posted, but the record has ${n} complete entries: it was cut short, or is an older copy"))
+    } else if r.whole < len(rec) {
+        push(out, Problem(kind: "interrupted", msg: "the last line of the record is incomplete and the journal does not know it: `post` or `reverse` was interrupted (run `ledger recover`)"))
+    } else if m.top < n {
+        push(out, Problem(kind: "interrupted", msg: "the record has ${n} entries, but the journal's last post line says ${m.top}: `post` or `reverse` was interrupted, or the line was deleted (run `ledger recover`)"))
+    }
+    out
+}
+
+/// Every entry must be in the journal exactly once.
+fn audit_txns(txns: List[Txn], es: List[Entry]) -> List[Problem] {
+    let places = dict()
+    var i := 0
+    while i < len(txns) {
+        let t = txn_at(txns, i)
+        let k = txn_key(t)
+        insert(places, k, get_or(places, k, "") + " ${t.line}")
+        i := i + 1
+    }
+    let known = dict()
+    var j := 0
+    while j < len(es) {
+        insert(known, entry_key(entry_at(es, j)), 1)
+        j := j + 1
+    }
+    let out = list()
+    var n := 0
+    while n < len(es) {
+        let e = entry_at(es, n)
+        let at = split(trim(get_or(places, entry_key(e), "")), " ")
+        if len(at) > 1 {
+            push(out, Problem(kind: "duplicated", msg: "${entry_title(e)} is in the journal ${len(at)} times, at lines ${listed(at)}; a different transaction needs a different description"))
+        } else if str_at(at, 0) == "" {
+            push(out, lost(e, txns, known))
+        }
+        n := n + 1
+    }
+    out
+}
+
+fn listed(xs: Dyn) -> Str {
+    var s := str_at(xs, 0)
+    var i := 1
+    while i < len(xs) {
+        s := s + ", " + str_at(xs, i)
+        i := i + 1
+    }
+    s
+}
+
+/// The problem of an entry that is not in the journal. If an unposted transaction resembles it,
+/// that one is taken for the edited original. This only words the message: either way `check` fails.
+fn lost(e: Entry, txns: List[Txn], known: Dyn) -> Problem {
+    var best := 0
+    var at := 0
+    var i := 0
+    while i < len(txns) {
+        let t = txn_at(txns, i)
+        let s = resemblance(e, t)
+        if s > best {
+            if !has(known, txn_key(t)) {
+                best := s
+                at := i
+            }
+        }
+        i := i + 1
+    }
+    if best == 0 {
+        Problem(kind: "removed", msg: "${entry_title(e)} is no longer in the journal; it was: ${entry_key(e)}")
+    } else {
+        let t = txn_at(txns, at)
+        Problem(kind: "edited", msg: "${entry_title(e)} was edited, at line ${t.line}: ${changes(e, t)}")
+    }
+}
+
+/// 0 for transactions with nothing in common that would identify them.
+fn resemblance(e: Entry, t: Txn) -> i64 {
+    let same_date = e.date == t.date
+    let same_desc = e.desc == t.desc
+    let same_postings = content(0, e.postings, "") == content(0, t.postings, "")
+    if same_postings && (same_date || same_desc) {
+        5
+    } else if same_date && same_desc {
+        4
+    } else if same_postings {
+        3
+    } else if same_desc && e.desc != "" {
+        2
+    } else if same_date && accounts(e.postings) == accounts(t.postings) {
+        1
+    } else {
+        0
+    }
+}
+
+fn accounts(ps: List[Posting]) -> Str {
+    var s := ""
+    var i := 0
+    while i < len(ps) {
+        s := s + " " + posting_at(ps, i).account
+        i := i + 1
+    }
+    s
+}
+
+/// What differs between an entry and the transaction it became.
+fn changes(e: Entry, t: Txn) -> Str {
+    let out = list()
+    if e.date != t.date {
+        push(out, "the date is ${fmt_date(t.date)}, was ${fmt_date(e.date)}")
+    }
+    if e.desc != t.desc {
+        push(out, "the description is `${t.desc}`, was `${e.desc}`")
+    }
+    let a = e.postings
+    let b = t.postings
+    var i := 0
+    while i < len(a) || i < len(b) {
+        if i >= len(b) {
+            push(out, "posting ${i + 1} is gone, was ${show_posting(posting_at(a, i))}")
+        } else if i >= len(a) {
+            push(out, "posting ${i + 1} is new, ${show_posting(posting_at(b, i))}")
+        } else {
+            let was = show_posting(posting_at(a, i))
+            let now = show_posting(posting_at(b, i))
+            if was != now {
+                push(out, "posting ${i + 1} is ${now}, was ${was}")
+            }
+        }
+        i := i + 1
+    }
+    listed(out)
+}
+
+fn show_posting(p: Posting) -> Str {
+    "${p.account} ${fmt_amount(p.amount)}"
+}
+
+/// When the journal does not parse: the posted transaction that the error at `line` is in, as it
+/// was recorded, or "". An edit of one amount unbalances the transaction and is refused by the
+/// parser before anything can be compared.
+pub fn posted_near(src: Str, line: i64, rec: Str) -> Str {
+    let r = read_record(rec)
+    let ls = lines(src)
+    var i := min(line, len(ls)) - 1
+    while i > 0 && !starts_with_digit(str_at(ls, i)) {
+        i := i - 1
+    }
+    let head = if i >= 0 { bare(str_at(ls, i)) } else { "" }
+    var hit := ""
+    var j := 0
+    while j < len(r.entries) {
+        let e = entry_at(r.entries, j)
+        if title(e.date, e.desc) == head {
+            hit := "this looks like ${entry_title(e)}, recorded as: ${entry_key(e)}"
+        }
+        j := j + 1
+    }
+    hit
+}
+
+fn starts_with_digit(s: Str) -> Bool {
+    if len(s) == 0 { false } else { ord(s[0]) >= 48 && ord(s[0]) <= 57 }
+}
+
+/// A header line without its comment, spaced as `title` spaces it.
+fn bare(s: Str) -> Str {
+    let t = str_at(split(s, ";"), 0)
+    if len(t) > 10 { trim(t[0:10] + " " + trim(t[10:len(t)])) } else { t }
+}
+
+// ─── post, reverse, recover ──────────────────────────────────────────────────────────────────
+
+fn parse_problem(e: ParseError) -> List[Problem] {
+    problem(e.kind, "line ${e.line}, column ${e.col}: ${e.msg}")
+}
+
+/// `audit` of a journal's text; one that does not parse is a problem too.
+pub fn check_texts(src: Str, rec: Str) -> List[Problem] {
+    match parse_result(src) {
+        Err(e) => parse_problem(e),
+        Ok(txns) => audit(src, txns, rec),
+    }
+}
+
+/// A transaction as journal text.
+fn journal_text(e: Entry) -> Str {
+    var s := title(e.date, e.desc) + "\n"
+    var i := 0
+    while i < len(e.postings) {
+        let p = posting_at(e.postings, i)
+        s := s + "    ${p.account}   ${p.amount}\n"
+        i := i + 1
+    }
+    s
+}
+
+/// What the journal gets for the entry `e`: its post line, after the transaction itself and an
+/// empty line when `whole`. The first line end closes the file's last line if it is open.
+fn addition(e: Entry, whole: Bool) -> Str {
+    if whole { "\n\n" + journal_text(e) + mark(e) } else { "\n" + mark(e) }
+}
+
+/// The part of `add` that is still missing at the end of `src`: all of it, unless `src` already
+/// ends with the beginning of `add`. That is how an interrupted append is finished.
+pub fn missing_part(src: Str, add: Str) -> Str {
+    var k := min(len(src), len(add))
+    while k > 0 && src[len(src) - k:len(src)] != add[0:k] {
+        k := k - 1
+    }
+    add[k:len(add)]
+}
+
+/// Add `e` to both files, if the result passes `check`: that is what refuses a reversal on an
+/// impossible date, or one equal to a transaction already there.
+fn append_plan(src: Str, rec: Str, r: Record, e0: Entry, verb: Str) -> Plan {
+    let n = len(r.entries)
+    let prev = if n == 0 { "" } else { entry_at(r.entries, n - 1).sum }
+    let e = sealed(e0, prev)
+    let radd = (if len(rec) == 0 { header() } else { "" }) + record_line(e)
+    let jadd = missing_part(src, addition(e, e.of != 0))
+    let left = check_texts(src + jadd, rec + radd)
+    if len(left) > 0 {
+        refuse_all(left)
+    } else {
+        Plan(problems: list(), cut: -1, record_add: radd, journal_add: jadd, note: "${verb}: ${title(e.date, e.desc)}")
+    }
+}
+
+/// `ledger post`: post the transaction at `line` (its header, or one of its postings).
+pub fn post_plan(src: Str, rec: Str, line: i64) -> Plan {
+    match parse_result(src) {
+        Err(e) => refuse_all(parse_problem(e)),
+        Ok(txns) => {
+            let ps = audit(src, txns, rec)
+            let at = txn_on(txns, line)
+            if len(ps) > 0 {
+                refuse_all(ps)
+            } else if at < 0 {
+                refuse("no-transaction", "there is no transaction at line ${line}")
+            } else {
+                post_txn(src, rec, txn_at(txns, at))
+            }
+        },
+    }
+}
+
+fn post_txn(src: Str, rec: Str, t: Txn) -> Plan {
+    let r = read_record(rec)
+    let n = len(r.entries) + 1
+    let sum = txn_sum(t)
+    let size = txn_size(t)
+    let known = number_of(r.entries, txn_key(t))
+    if sum != 0 {
+        refuse("unbalanced", "the transaction at line ${t.line} does not balance")
+    } else if size < 1 {
+        refuse("empty", "every amount of the transaction at line ${t.line} is 0: there is nothing to post")
+    } else if known != 0 {
+        refuse("already-posted", "the transaction at line ${t.line} is already posted, as ${known}")
+    } else {
+        append_plan(src, rec, r, posting_entry(n, t, sum, size, known), "posted ${n}")
+    }
+}
+
+/// The index of the transaction with a line `line`, or -1.
+fn txn_on(txns: List[Txn], line: i64) -> i64 {
+    var hit := -1
+    var i := 0
+    while i < len(txns) {
+        let t = txn_at(txns, i)
+        let last = posting_at(t.postings, len(t.postings) - 1)
+        if t.line <= line && line <= last.line {
+            hit := i
+        }
+        i := i + 1
+    }
+    hit
+}
+
+/// The number of the entry with content `key`, or 0.
+fn number_of(es: List[Entry], key: Str) -> i64 {
+    var hit := 0
+    var i := 0
+    while i < len(es) {
+        let e = entry_at(es, i)
+        if entry_key(e) == key {
+            hit := e.n
+        }
+        i := i + 1
+    }
+    hit
+}
+
+/// `ledger reverse`: add the opposite of posted transaction `n`, dated `date` (YYYY-MM-DD), or as
+/// the original when `date` is "".
+pub fn reverse_plan(src: Str, rec: Str, n: i64, date: Str) -> Plan {
+    let ps = check_texts(src, rec)
+    let r = read_record(rec)
+    let code = str_to_int(replace(date, "-", ""))
+    if len(ps) > 0 {
+        refuse_all(ps)
+    } else if n < 1 || n > len(r.entries) {
+        refuse("not-posted", "there is no posted transaction ${n}")
+    } else if date != "" && fmt_date(code) != date {
+        refuse("date", "expected a date YYYY-MM-DD, not `${date}`")
+    } else {
+        let e = entry_at(r.entries, n - 1)
+        reverse_entry(src, rec, r, e, if date == "" { e.date } else { code })
+    }
+}
+
+fn reverse_entry(src: Str, rec: Str, r: Record, e: Entry, date: i64) -> Plan {
+    let n = len(r.entries) + 1
+    let of = e.of
+    let by = reversed_by(r.entries, e.n)
+    if of != 0 {
+        refuse("reversal", "${entry_title(e)} is itself a reversal, of ${of}; to book it again, write a new transaction")
+    } else if by != 0 {
+        refuse("already-reversed", "${entry_title(e)} was already reversed, by ${by}")
+    } else {
+        append_plan(src, rec, r, reversal_entry(n, e, date, of, by), "reversed ${e.n} with ${n}")
+    }
+}
+
+/// `ledger recover`: finish an interrupted `post` or `reverse`. An incomplete last line of the
+/// record that the journal does not know was never finished, and is cut off; a complete one is
+/// finished in the journal. It repairs nothing else: if a problem would be left, it refuses.
+pub fn recover_plan(src: Str, rec: Str) -> Plan {
+    let r = read_record(rec)
+    let n = len(r.entries)
+    let m = read_marks(src, r.entries)
+    if r.damage != "" {
+        refuse("record", r.damage)
+    } else if m.top > n {
+        refuse_all(audit_marks(src, rec, r))
+    } else {
+        let jadd = if m.top == n { "" } else { unfinished(src, entry_at(r.entries, n - 1)) }
+        let cut = if r.whole < len(rec) { r.whole } else { -1 }
+        let left = check_texts(src + jadd, rec[0:r.whole])
+        if len(left) > 0 {
+            refuse_all(left)
+        } else {
+            let note = if jadd != "" { "recovered: finished entry ${n}" } else if cut >= 0 { "recovered: dropped an unfinished entry, ${n} remain" } else { "nothing to recover" }
+            Plan(problems: list(), cut: cut, record_add: "", journal_add: jadd, note: note)
+        }
+    }
+}
+
+/// What the journal lacks of the newest entry `e`.
+fn unfinished(src: Str, e: Entry) -> Str {
+    let there = if e.of == 0 { true } else { holds(src, entry_key(e)) }
+    missing_part(src, addition(e, !there))
+}
+
+/// Does the journal parse, with a transaction of content `key`?
+fn holds(src: Str, key: Str) -> Bool {
+    match parse_result(src) {
+        Err(e) => false,
+        Ok(txns) => find_key(txns, key),
+    }
+}
+
+fn find_key(txns: List[Txn], key: Str) -> Bool {
+    var hit := false
+    var i := 0
+    while i < len(txns) {
+        hit := hit || txn_key(txn_at(txns, i)) == key
+        i := i + 1
+    }
+    hit
+}
