@@ -15,6 +15,7 @@
 use lexer::{interp_hole_end, lex, scan_string}
 use ast::{op_direct_eligible}
 use nestlit::{fpl_pass, fpl_trigger}
+use namedargs::{dflt_closed, kw_name, na_pass, na_trigger}
 use typeck::{elaborate_evidence, elaborate_boundary, elaborate_cast, type_loops, fe_def_env, fe_clause_env, fe_let, fe_scrut, fe_arm, fe_lam, fe_try, fe_cap, fe_struct}
 use ast::{ae_dt, is_num_str, bool_sp, clause_ptypes, hclause_op, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
 
@@ -993,6 +994,8 @@ fn parse_step_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
             ET(args, j) => parse_step_tail(toks, j, n, ALet(b, e, ACall(b, args, i)))
         }
     }
+    // `e?` is `unwrap(e)` (ADR-0154 F3, ADR-0197): the value, or a perform of `opt_fail`.
+    else if i < n && get(toks, i) == "punct:?" { parse_step_tail(toks, i + 1, n, ACall("unwrap", push(list(), e), i)) }
     // `a..b` — a RANGE, not a field access (ADR-0116): stop the postfix chain so the range
     // lands with the caller (the for-header, or parse_expr_guard's positioned error). Before
     // this, `1..5` silently parsed as AField with a garbage name cut from the `punct:.` token.
@@ -1295,7 +1298,7 @@ pub fn qual_end(toks: Dyn, i: i64, n: i64) -> i64 {
 fn parse_lambda(toks: Dyn, i: i64, n: i64) -> AP {
     match parse_params(toks, i + 1, n, list(), list(), list(), list(), list()) {
         PR(names, extras, j) => match parse_expr(toks, j + 2, n) {   // skip '=' '>'; the body
-            AR(body, k) => AR(ALam(names, get(extras, 1), body), k)
+            AR(body, k) => AR(ALam(names, get(extras, 1), if dflt_any(get(extras, 5), 0) { gp_perr(i, "a lambda's parameters cannot have default values") } else { body }), k)
         }
     }
 }
@@ -1307,9 +1310,16 @@ fn parse_call(nm: Str, ni: i64, toks: Dyn, i: i64, n: i64, acc: Dyn) -> AP {
     if i < n && get(toks, i) == "punct:)" && nm == "bool_to_int" && len(acc) == 1 { AR(AIf(get(acc, 0), ANum(1, ni), ANum(0, ni)), i + 1) }
     else if i < n && get(toks, i) == "punct:)" { AR(ACall(nm, acc, ni), i + 1) }
     else {
-        match parse_expr(toks, i, n) {
-            AR(arg, j) => if arg_gap(toks, j, n) { AR(ACall(nm, push(acc, arg_gap_perr(j)), ni), arg_resync(toks, j, n)) }
+        // `f(1, y: 2)`: the named argument keeps its name as a wrapper until the unit is complete (namedargs.ax)
+        let kw = named_arg_at(toks, i, n)
+        match parse_expr(toks, if kw { i + 2 } else { i }, n) {
+            AR(arg0, j) => {
+            let arg = if kw { ACall(concat("@kw:", name_of(get(toks, i))), push(list(), arg0), i) }
+                      else if len(acc) > 0 && len(kw_name(get(acc, len(acc) - 1))) > 0 { gp_perr(i, "a positional argument cannot follow a named one") }
+                      else { arg0 }
+            if arg_gap(toks, j, n) { AR(ACall(nm, push(acc, arg_gap_perr(j)), ni), arg_resync(toks, j, n)) }
                           else { parse_call(nm, ni, toks, skip_comma(toks, j, n), n, push(acc, arg)) }
+            }
         }
     }
 }
@@ -1895,6 +1905,7 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                                         if i + 1 < n && get(toks, i) == "id:use" {
                                             parse_defs(toks, skip_use(toks, i, n), n, ftable)
                                         } else {
+                                            if na_trigger(toks, n, ftable) { let na = na_pass(ftable)  0 }   // ADR-0196: named and default arguments
                                             if has(ftable, "@defer:") { let d = df_finish(ftable)  0 }
                                             let fl = if fpl_trigger(toks, 0, n) { fpl_pass(ftable) } else { 0 }   // artex-cjq: which float-first literals are lists
                                             let g = if gp_trigger(toks, 0, n) { ghost_pass(ftable) } else { 0 }
@@ -2568,6 +2579,12 @@ fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn,
             }
             j := j + 1
         }
+    }
+    if dflt_any(get(extras, 5), 0) {
+        let bare = if substr(name, 0, 7) == "@lemma:" { substr(name, 7, len(name) - 7) } else if substr(name, 0, 8) == "@specfn:" { substr(name, 8, len(name) - 8) } else { name }
+        insert(ftable, concat("@dflt:", bare), get(extras, 5))
+        insert(ftable, "@dflts", 1)
+        0
     }
     let sig = push(push(push(list(), get(extras, 1)), ret_type_name(toks, i, n)), get(extras, 2))   // [ptypes, rettype, pgrades]
     if has(ftable, "@annotations:") {
@@ -6309,12 +6326,12 @@ fn defect_num(toks: Dyn, j: i64) -> i64 {
 // refinement predicates (AE), each param's declared type-name, and each param's GRADE as its
 // encoded interval ([lo, hi], ω = -1; [] = ungraded) for grade.ax — all parallel lists.
 fn parse_params(toks: Dyn, i: i64, n: i64, names: Dyn, refs: Dyn, ptypes: Dyn, pgrades: Dyn, frows: Dyn) -> Pp {
-    parse_params_at(toks, i, n, names, refs, ptypes, pgrades, frows, list())
+    parse_params_at(toks, i, n, names, refs, ptypes, pgrades, frows, list(), list())
 }
-fn parse_params_at(toks: Dyn, i: i64, n: i64, names: Dyn, refs: Dyn, ptypes: Dyn, pgrades: Dyn, frows: Dyn, heads: Dyn) -> Pp {
+fn parse_params_at(toks: Dyn, i: i64, n: i64, names: Dyn, refs: Dyn, ptypes: Dyn, pgrades: Dyn, frows: Dyn, heads: Dyn, dfs: Dyn) -> Pp {
     // bundle the parallel refs + ptypes + pgrades + frows + type positions into one `extras` slot so PR stays at
     // 3 fields. `frows` (rh1a slice b) is a per-param ROW VARIABLE ("" for non-function/row-less params).
-    if get(toks, i) == "punct:)" { PR(names, push(push(push(push(push(list(), refs), ptypes), pgrades), frows), heads), i + 1) }
+    if get(toks, i) == "punct:)" { PR(names, push(push(push(push(push(push(list(), refs), ptypes), pgrades), frows), heads), dfs), i + 1) }
     else {
         let nm = name_of(get(toks, i))
         let ty = param_type_at(toks, i + 1, n)
@@ -6325,18 +6342,42 @@ fn parse_params_at(toks: Dyn, i: i64, n: i64, names: Dyn, refs: Dyn, ptypes: Dyn
         if k < n && get(toks, k) == "id:where" {
             match parse_expr(toks, k + 1, n) {
                 AR(pred, k2) =>
-                if k2 >= n || get(toks, k2) == "punct:," || get(toks, k2) == "punct:)" {
-                    parse_params_at(toks, skip_comma(toks, k2, n), n, push(names, nm), push(refs, pred), push(ptypes, ty), push(pgrades, g), push(frows, fr), hs)
+                if k2 < n && get(toks, k2) == "punct:=" {
+                    let d = param_default(toks, k2, n)
+                    parse_params_at(toks, get(d, 1), n, push(names, nm), dflt_ref(d, push(refs, pred)), push(ptypes, ty), push(pgrades, g), push(frows, fr), hs, push(dfs, get(d, 0)))
+                }
+                else if k2 >= n || get(toks, k2) == "punct:," || get(toks, k2) == "punct:)" {
+                    parse_params_at(toks, skip_comma(toks, k2, n), n, push(names, nm), push(refs, pred), push(ptypes, ty), push(pgrades, g), push(frows, fr), hs, push(dfs, list()))
                 } else {
                     // a stray tail (artex-msvc.51): sentinel the pred, resync at the param's end.
-                    parse_params_at(toks, skip_comma(toks, skip_type(toks, k2, n, 0), n), n, push(names, nm), push(refs, where_junk(toks, k2)), push(ptypes, ty), push(pgrades, g), push(frows, fr), hs)
+                    parse_params_at(toks, skip_comma(toks, skip_type(toks, k2, n, 0), n), n, push(names, nm), push(refs, where_junk(toks, k2)), push(ptypes, ty), push(pgrades, g), push(frows, fr), hs, push(dfs, list()))
                 }
             }
+        } else if k < n && get(toks, k) == "punct:=" {
+            let d = param_default(toks, k, n)
+            parse_params_at(toks, get(d, 1), n, push(names, nm), dflt_ref(d, refs), push(ptypes, ty), push(pgrades, g), push(frows, fr), hs, push(dfs, get(d, 0)))
         } else {
-            parse_params_at(toks, skip_comma(toks, k, n), n, push(names, nm), refs, push(ptypes, ty), push(pgrades, g), push(frows, fr), hs)
+            parse_params_at(toks, skip_comma(toks, k, n), n, push(names, nm), refs, push(ptypes, ty), push(pgrades, g), push(frows, fr), hs, push(dfs, list()))
         }
     }
 }
+
+// a parameter's default (ADR-0196), `i` at its `=`: [[value], next parameter], with a third item, the
+// error, when the value is not one a call can supply. The error rides the refinement list (dflt_ref),
+// where the sentinel scan finds it.
+fn param_default(toks: Dyn, i: i64, n: i64) -> Dyn {
+    match parse_expr(toks, i + 1, n) {
+        AR(v, k) => {
+            if k < n && get(toks, k) != "punct:," && get(toks, k) != "punct:)" {
+                [[v], skip_comma(toks, skip_type(toks, skip_type(toks, k, n, 0) + 1, n, 0), n), gp_perr(k, "expected `,` or `)` after a default value (a `where` goes before the `=`)")]
+            }
+            else if dflt_closed(v) { [[v], skip_comma(toks, k, n)] }
+            else { [[v], skip_comma(toks, k, n), gp_perr(i + 1, "a default value is built from literals, constructors, lists and operators; it cannot name or call anything")] }
+        }
+    }
+}
+fn dflt_ref(d: Dyn, refs: Dyn) -> Dyn { if len(d) > 2 { push(refs, get(d, 2)) } else { refs } }
+fn dflt_any(ds: Dyn, i: i64) -> Bool { if i < len(ds) { len(get(ds, i)) > 0 || dflt_any(ds, i + 1) } else { false } }
 
 // a usage GRADE precedes the type: `x: lin i64` / `x: gr[2] i64` / `x: gr[1..3] i64`. The
 // grade SPAN is og_prefix_end — the ONE scanner ADR-0126's op-prefix parser uses (ADR-0127
@@ -6749,7 +6790,17 @@ fn param_grade_at(toks: Dyn, i: i64, n: i64) -> Dyn {
 }
 
 fn skip_param_type(toks: Dyn, i: i64, n: i64) -> i64 {
-    if i < n && get(toks, i) == "punct::" { skip_type(toks, i + 1, n, 0) } else { i }
+    if i < n && get(toks, i) == "punct::" { pt_end(toks, i + 1, n, 0) } else { i }
+}
+// skip_type that also stops at a default's `=` (not the `<=` of a strict row).
+fn pt_end(toks: Dyn, i: i64, n: i64, depth: i64) -> i64 {
+    if i >= n { i }
+    else {
+        let t = get(toks, i)
+        if depth == 0 && (t == "punct:," || t == "punct:)" || t == "punct:}" || t == "id:where" || (t == "punct:=" && get(toks, i - 1) != "punct:<")) { i }
+        else if t == "punct:[" || t == "punct:(" { pt_end(toks, i + 1, n, depth + 1) }
+        else if t == "punct:]" || t == "punct:)" { pt_end(toks, i + 1, n, depth - 1) } else { pt_end(toks, i + 1, n, depth) }
+    }
 }
 
 // skip a type, stopping at a top-level ',' ')' '}' or `where` (bracket-aware, so Array[f32, 4]

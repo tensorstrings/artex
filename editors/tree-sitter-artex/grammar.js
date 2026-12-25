@@ -165,6 +165,8 @@ module.exports = grammar({
       field('name', $.identifier),
       optional(seq(':', optional($._type_prefix), field('type', $._type))),
       optional($.where_clause),
+      // `y: i64 = 2` - a default value (ADR-0196)
+      optional(seq('=', field('default', $._expression))),
     ),
     // What may stand between a `:` or `->` and the type. The parser skips a signature type
     // loosely (skip_type / skip_to_brace), so a prefix it does not know, or a grade on a
@@ -472,6 +474,7 @@ module.exports = grammar({
       $.method_call_expression,
       $.field_expression,
       $.index_expression,
+      $.unwrap_expression,
       $.cast_expression,
       $.if_expression,
       $.match_expression,
@@ -528,7 +531,7 @@ module.exports = grammar({
       field('arguments', $.arguments),
     )),
     arguments: $ => seq(continuingParen($), commaSep(choice($.named_argument, $._expression)), ')'),
-    // `P(x: 3, y: 4)` — named struct construction (ADR-0112)
+    // `P(x: 3, y: 4)` — named struct construction (ADR-0112); `f(1, y: 2)` - a named argument (ADR-0196)
     named_argument: $ => seq(
       field('name', $._name),
       ':',
@@ -549,6 +552,9 @@ module.exports = grammar({
       // `t.0` - positional tuple access (ADR-0149)
       field('field', choice($.identifier, $.integer)),
     )),
+
+    // `e?` - the value of an Option/Result, or a perform of `opt_fail` (ADR-0197)
+    unwrap_expression: $ => prec(PREC.postfix, seq(field('value', $._expression), '?')),
 
     // `e[i]` index, or an ADR-0128 slice: `e[a:b]` / `e[:b]` / `e[a:]` / `e[:]`.
     index_expression: $ => prec(PREC.postfix, seq(

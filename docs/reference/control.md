@@ -274,6 +274,46 @@ error[AX0002]: expected expression, got '}' - a block cannot end with a `let`: a
   |     ^
 ```
 
+## The `?` operator
+
+`e?` takes the value out of an `Option` or a `Result`:
+
+```artex
+// `e?` takes the value out of an Option or a Result, or leaves through `opt_fail`.
+use std::option::{unwrap, Some, None, Ok, Err}
+
+fn half(n: i64) -> Option[i64] { if n % 2 == 0 { Some(n / 2) } else { None } }
+fn positive(n: i64) -> Result[i64, Str] { if n > 0 { Ok(n) } else { Err("not positive") } }
+
+fn quarter(n: i64) -> i64 performs opt_fail { half(half(n)?)? }
+
+fn main() -> i64 {
+    print(try { quarter(12) } handle OptFail(code) => -code)
+    print(try { quarter(6) } handle OptFail(code) => -code)
+    print(try { positive(-3)? + 1 } handle OptFail(code) => -code)
+    0
+}
+```
+
+*Snippet: `snippets/errors_question.ax`*
+
+Output:
+
+```
+3
+-1
+-2
+```
+
+- `e?` means `unwrap(e)`, so `unwrap` must be imported from `std::option`.
+- On `None` it performs `opt_fail(1)`, on `Err` it performs `opt_fail(2)`. It does **not** make the
+  enclosing function return `None` or `Err`: the nearest `try ... handle OptFail(code)` takes over.
+  With no handler, the program stops with a named error.
+- The value inside `Err(e)` is not passed on. Use `match` when you need it.
+- The result has type `Dyn`: a value of the wrong type is found when the program runs, not by
+  `ax check`.
+- `?` binds like `.field` and `[i]`: `load(p)?.name`, `a()?[0]`, `-n()?`.
+
 ## `return`
 
 There is no `return`. Use expression structure (`if`/`else`, `match`) to choose a result and
