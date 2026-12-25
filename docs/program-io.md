@@ -37,7 +37,7 @@ nothing can be recovered. They are builtins, in `print`'s ambient row.
 | call | exit code | stderr |
 |---|---|---|
 | `panic(msg: Str)` | **101** | `error: panic: <msg>` + the source position |
-| `assert(cond: Bool, msg: Str)` | **101** when `cond` is false | `error: assertion failed: <msg>` + the position |
+| `assert(cond: Bool, msg: Str)` | **101** when `cond` is false | `error: assertion failed: <msg>` + the position, and both sides when `cond` is a comparison |
 | `assert(cond: Bool)` | **101** when `cond` is false | as above, with an empty message |
 | `exit(code: i64)` | `code` | nothing |
 

@@ -115,7 +115,9 @@ the unit in the module dialect, where privacy is enforced.
 ## Tests
 
 A test file has functions `fn test_name() -> i64` that return the number of failed checks (0 =
-pass). `scripts/ax test f_tests.ax` runs them and prints `PASS`/`FAIL` per test. Pattern:
+pass). `scripts/ax test f_tests.ax` checks the file, runs them and prints `PASS`/`FAIL` per test
+(`--only=NAME` runs one, `--failed` the last failures). A failing `assert(a == b)` prints both sides
+and its position, and ends that test only. Pattern:
 
 ```artex
 fn check(name: Str, ok: Bool) -> i64 {

@@ -99,7 +99,7 @@ Interpreted code runs inside the `axc` process. It shares that process's memory 
 | `ax check --native` | no | also a shell child | `llvm.ax:8114` |
 | `ax build` | no | shell and clang found through `PATH`; writes `<stem>`, `<stem>.ll` and others beside the source, following symlinks; may refresh the shared `rt.o` cache | `llvm.ax:10125`, `10143`, `10092`-`10097` |
 | `ax run` | yes | build, then the native binary, or an interpreter child | `llvm.ax:10257`, `10262` |
-| `ax test` | yes | as `run`; also runs files the checker rejected | `llvm.ax:9600`, `9616`-`9635`, `9639` |
+| `ax test` | yes | as `run`; also ran files the checker rejected (until ADR-0187) | `llvm.ax:9600`, `9616`-`9635`, `9639` |
 | `ax verify` | no native code; integer functions are evaluated with a 200,000-step cap | shell, `z3`; `$TMPDIR/axc.<pid>.<n>/`; with `--receipt`, `git`, a hash tool and a look in `$HOME/.elan`; writes `--cert`, `--receipt` and `--lean` paths | `smt.ax:174`-`177`, `187`-`190`, `265`; `llvm.ax:9375`, `9401`-`9410`, `9526`-`9528`; cap `verify.ax:3880` |
 | Float laws (`gappa`) | no | fixed names in `/tmp`, then a shell | `eps.ax:539`-`540` |
 | `axc interp-run` | yes | everything in 2.1; no type check | `llvm.ax:9851`-`9869` |
@@ -125,7 +125,7 @@ Each was run on the version named above.
 | F1 | An empty row accepts files, environment, shell, foreign calls and network | `a01`, `a02`, `a13` | A row is not a permission |
 | F2 | `handler H for IO` passes `ax check` and intercepts nothing, on either tier | `a03` | ADR-0011 and `program-io.md:15` are wrong today; a handler cannot be the mediator |
 | F3 | If an operation has a builtin's name, native uses the handler and the interpreter uses the builtin. An unrelated handler that forces the interpreter turns a mocked write into a real one | `a04` | The interpreter must be refused, not tolerated. (Fixed since for operations, artex-o9u.7; the refusal stands) |
-| F4 | `ax test` runs a program that `ax check` rejects, on the interpreter, and exits 0 | `a05` | A check is not a gate for `ax test` |
+| F4 | `ax test` runs a program that `ax check` rejects, on the interpreter, and exits 0 (fixed, ADR-0187) | `a05` | A check is not a gate for `ax test` |
 | F5 | One action in the source happened twice, because a non-tail resume runs the body again | `a06` | Counting in the source is not a limit |
 | F6 | A program with no forbidden builtin makes native code load from a chosen address | `a09` | A static allowlist cannot be the boundary |
 | F7 | `ax run` exits 0 when the program is killed by a signal, including the CPU limit: only bits 8-15 of the status survive (`llvm.ax:1726`-`1736`) | `a09`, `a10` | The launcher must run the binary itself |
@@ -429,7 +429,8 @@ Provisional, following this ADR's recommendation until the owner rules:
 Open:
 
 9. **`ax test` on rejected files.** Refuse by default, or keep today's fallback for ordinary use. The
-   restricted command refuses `test` either way.
+   restricted command refuses `test` either way. ADR-0187 proposes to refuse by default, with an
+   opt-out written in the file.
 
 ## Addendum: findings fixed since (2026-12-24)
 

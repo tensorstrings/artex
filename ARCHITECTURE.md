@@ -60,7 +60,8 @@ self-compile fixpoint (ADR-0033), CI-gated (`.github/workflows/ci.yml`, a clang-
 Run the gate after any change to `compiler/selfhost/*.ax` or codegen, and apply the
 **re-bless rule**: `scripts/rebuild-native.sh --refresh-seed`, then
 re-run `rebuild-native.sh`. `ax test` compiles each test unit and runs it natively; units
-whose effect shape the native tier can't lower fall back to the interpreter (ADR-0102).
+whose effect shape the native tier can't lower fall back to the interpreter (ADR-0102), and a
+unit the checker rejects does not run (ADR-0187).
 
 ## 3. Where the Rust host went
 

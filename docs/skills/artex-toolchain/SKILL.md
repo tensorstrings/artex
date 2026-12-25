@@ -42,7 +42,7 @@ current source with clang alone, and must end with `fixpoint byte-for-byte`. Abo
 | `scripts/ax check --native f.ax` | also lists every construct that sends the program to the interpreter |
 | `scripts/ax run f.ax` | check, compile natively (or fall back with a `note:`), run; exit status = `main`'s result. `scripts/ax run f.ax a b` passes `a` and `b` to the program |
 | `scripts/ax build f.ax` | compile only; leaves `f`, `f.ll`, `f.rt.ll` beside the source |
-| `scripts/ax test f_tests.ax` | run every `fn test_*() -> i64`; `PASS`/`FAIL` lines and a count |
+| `scripts/ax test f_tests.ax` | check the file, then run every `fn test_*() -> i64`; `PASS`/`FAIL` lines and a count. `--list`, `--only=NAME`, `--failed` choose tests |
 | `scripts/ax verify f.ax` | proofs; see the `artex-proofs` skill |
 | `scripts/ax fmt f.ax` / `--check` | format in place / exit 1 if a file would change |
 | `scripts/ax doc f.ax` | functions with their `///` comments |

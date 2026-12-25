@@ -71,7 +71,7 @@ runs in the directory you called it from.
 | `ax emit f.ax` | print the LLVM IR on standard output. |
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
-| `ax test [--native-only] f.ax` | run every `fn test_NAME() -> i64` in the file; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. A test whose body stops with a run-time error is a failure: natively the test program stops there (exit status nonzero); on the interpreter tier that test prints `FAIL ... (the body died ...)` and the others still run. A test body that calls `exit(0)` fails the run (`the test run ended before its verdict`), and so does a unit that does not parse or whose import cannot be found. |
+| `ax test [--native-only] [--list] [--only=NAME] [--failed] f.ax` | check the file, then run every `fn test_NAME() -> i64` in it; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. See [testing](#testing). |
 | `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas with their `///` doc comments. Parameter types are not shown. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
 | `ax restricted run [options] f.ax` | build and run an untrusted program in a host sandbox with nothing granted and hard limits, or refuse. See [below](#running-untrusted-programs). |
@@ -85,6 +85,49 @@ runs in the directory you called it from.
 
 Because `run` and `build` write build products beside the source, run them on a copy or add
 `*.ll` and the executable to your ignore file.
+
+## Testing
+
+`ax test f_tests.ax` checks the file as `ax check` does and runs nothing if it is rejected, except
+that a test may use another module's private and unimported names. It then runs each `test_*`
+function, in alphabetical order.
+
+```
+error: assertion failed: six
+ --> f_tests.ax:3:5
+  |
+3 |     assert(n + 1 == 7, "six")
+  |     ^
+  left: 6
+ right: 7
+  FAIL test_six (the body died - see the error above)
+  PASS test_two
+  1 passed, 1 failed
+```
+
+- `assert(cond)` or `assert(cond, msg)` stops the test. When `cond` is a comparison (`==`, `!=`, `<`,
+  `<=`, `>`, `>=`) the failure shows both sides. To count several failures in one test, return their
+  number instead.
+- A test that stops on a run-time error, crashes or calls `exit`, even `exit(0)`, fails, and the
+  tests after it still run.
+- Tests of one file share a process, so they can see each other's side effects.
+
+| Option | Effect |
+|---|---|
+| `--list` | print the names, and run nothing |
+| `--only=NAME` | run the test with this name. `test_` may be left out, and `*` matches any text: `--only='parse_*'` |
+| `--failed` | run only the tests that failed last time. Their names are kept in `f_tests__ntest.failed` beside the file until they pass |
+
+The options combine, and also work for a whole project (`ax test --failed`). It is an error if they
+select nothing, and if a file has no tests.
+
+A unit that tests how the interpreter treats code the checker refuses can opt out with a comment at
+the top of the file. It then runs on the interpreter after a `note:` that gives the reason. The line
+is an error in a file that passes the checker.
+
+```
+// ax:test-unchecked: pins the interpreter's message for an unbound name
+```
 
 ## Running untrusted programs
 

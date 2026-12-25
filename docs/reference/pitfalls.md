@@ -901,7 +901,10 @@ the same answer or the same named, positioned error (ADR-0152). `tieragree_tests
   run-time error (an unknown function, a failed `Dyn` check, `get` out of range, division by
   zero, an unhandled effect) printed `PASS`. So did every test in a unit whose import could not
   be found, and a unit that did not parse ran no tests and passed. These are now failures, and a
-  test that calls `exit(0)` fails the run on both tiers ([tooling](tooling.md)).
+  test that calls `exit(0)` fails on both tiers ([tooling](tooling.md#testing)).
+- **`ax test` ran files that `ax check` rejects**, on the interpreter, and could exit 0. It now
+  prints the diagnostic and runs nothing ([tooling](tooling.md#testing)). `assert` on a comparison
+  now shows both sides.
 - **`get(fs, 0)(10)` did not call the function.** The interpreter printed `<closure>` and a
   native program printed nothing: the `(10)` was read as a second argument to `print`. Call
   syntax now works on any expression; an argument followed by anything but `,` or `)` is a

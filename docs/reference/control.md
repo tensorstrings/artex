@@ -282,7 +282,7 @@ There is no `return`. Use expression structure (`if`/`else`, `match`) to choose 
 ## Ending the program
 
 `panic("message")` and a failing `assert(cond)` stop the program with exit code 101 and a
-positioned message. `exit(n)` stops with code `n`. A normal `main` result `n` becomes the
+positioned message. When `cond` is a comparison, a failure also prints its two sides. `exit(n)` stops with code `n`. A normal `main` result `n` becomes the
 exit code. These are not catchable; for recoverable errors use effects ([effects](effects.md))
 or `Option`/`Result` ([stdlib](stdlib.md)).
 

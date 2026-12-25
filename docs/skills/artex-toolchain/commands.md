@@ -33,7 +33,7 @@ Call `compiler/target/native/axc` directly, with `AX_STD_DIR=lib/std` so `use st
 |---|---|
 | `interp-run f.ax [args..]` | run on the interpreter. No type check. Collects garbage by default |
 | `interp-test f_tests.ax` | run a test unit on the interpreter (what the tier-difference gate does) |
-| `front-check`, `unit-check`, `emit-lib`, `emit-gc`, `emit-applib` | internal to the driver and the build |
+| `front-check`, `unit-check`, `test-check`, `interp-test-run`, `emit-lib`, `emit-gc`, `emit-applib` | internal to the driver and the build |
 
 ## Environment variables
 
@@ -64,7 +64,7 @@ Call `compiler/target/native/axc` directly, with `AX_STD_DIR=lib/std` so `use st
 | stack overflow | 139 (SIGSEGV, no message) |
 | `ax verify`: REFUTED, UNPARSED, INTERNAL ERROR | 1 |
 | `ax verify`: UNDECIDED or OUTSIDE PROFILE only | 0 (1 with `--strict`) |
-| `ax test`: any failure | 1 |
+| `ax test`: any failure, a file the checker rejects, or no test selected | 1 |
 | `std::mc::mc_report(rs)` returned from `main` | the number of violations |
 
 ## Projects

@@ -7,6 +7,7 @@
 use lexer::{lex, lex_pos}
 use ast::{unwind_release}
 use ast::{narrow_hi, narrow_lo, range_head, range_tail}
+use ast::{assert_cmp, assert_ops}
 use ast::{ae_span, ae_span2, dynfld_head, fv_collect, is_num_str, is_tail_resume, is_test_name, is_tuple_tag, is_wrapping_builtin, arith_ovf_msg, arith_div0_msg, arith_nonnum_msg, ord_cpd_msg, ord_bool_msg, ord_mix_msg, is_bool_sp, pf_list_msg, pf_set_msg, pf_noset_msg, pf_str_msg, pf_tuple_msg, pf_key_msg, pf_noidx_msg, pf_rf_msg, pf_match_msg, cast_head, cast_hint, cast_tail, cast_kind_txt, nlit_is, op_direct_eligible, rs_names, streq}
 use parse::{elaborate_run, macros_of, named_fix, parse, parse_defs, read}
 use jit::{jit_open, jit_sym}
@@ -922,7 +923,7 @@ fn eval_mem(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
     else if f == "region_exit" { AVInt(0) }
     // sys_exit(code) EXITS THE PROCESS with the code, exactly the native hard-exit floor — the
     // REFUSE paths in time/net/proc/rand depend on this being a real death, not print-and-continue.
-    else if f == "sys_exit" { AVInt(sys_exit(tst_exit_code(ftable, as_i(get(argv, 0))))) }
+    else if f == "sys_exit" { AVInt(sys_exit(as_i(get(argv, 0)))) }
     // cap_dead(msg): print + hard exit(1) via the native rt death (ax_cap_dead) — same posture.
     else if f == "cap_dead" { AVInt(cap_dead(str_of(get(argv, 0)))) }
     else if f == "hashslot" { AVInt(hashslot(as_i(get(argv, 0)), as_i(get(argv, 1)))) }
@@ -2144,20 +2145,55 @@ fn ev_die_101(ftable: Dyn, sp: i64, head: Str, msg: Str) -> AV {
     sys_exit(101)
     AVInt(0)
 }
-// a test body ending the PROCESS with code 0 (`exit(0)` / `sys_exit(0)`) would end the run before
-// its verdict and read as a clean pass — run_tests marks "@intest", and this turns the zero exit
-// into a loud run failure: the same line + exit 1 the native runner gives when the test exe ends
-// without writing its completion marker (llvm.ax axc_test). A nonzero code is already loud.
+// a test body that ends the PROCESS (`exit(0)` too) is caught by the runner's driver, llvm.ax tst_drive.
 pub fn tst_early_exit_msg() -> Str { "error: the test run ended before its verdict (a test body called exit(0)/sys_exit(0)) - counted as a FAILED run" }
-fn tst_exit_code(ftable: Dyn, code: i64) -> i64 {
-    // only in the RUNNER process: a forked child (std::proc, the net_tests servers) exits 0 by design.
-    if code == 0 && has(ftable, "@intest") && get(ftable, "@intest") == tst_pid() { let p = print(tst_early_exit_msg())  1 } else { code }
+// `assert(a == b, msg)`: bind both operands once, compare, and show them on failure (ADR-0187). The
+// message is evaluated only then, as natively.
+fn eval_assert(args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
+    let ops = assert_ops(get(args, 0))
+    let l = eval(get(ops, 0), env, ftable)
+    if is_signal(l) { l }
+    else {
+        let r = eval(get(ops, 1), env, ftable)
+        if is_signal(r) { r }
+        else {
+            let c = eval(assert_cmp(get(args, 0)), insert(insert(dict_copy(env), "$asl", l), "$asr", r), ftable)
+            if is_signal(c) || av_true(c) { c }
+            else {
+                let m = if len(args) > 1 { eval(get(args, 1), env, ftable) } else { AVStr("") }
+                if is_signal(m) { m }
+                else {
+                    let vs = if death_json_on() { "; left: ${ashow_val(l)}; right: ${ashow_val(r)}" } else { "\n  left: ${ashow_val(l)}\n right: ${ashow_val(r)}" }
+                    ev_die_101(ftable, sp, "assertion failed: ", "${av_show(m)}${vs}")
+                }
+            }
+        }
+    }
 }
-// The process already links libc / libSystem. Look up getpid there so a
-// standalone interpreter also works without the compiler driver's AX_HOST.
-fn tst_pid() -> i64 { tag(call3(dlsym(sys_dlopen(untag(0)), "getpid"), 0, 0, 0)) }
+// a value in that message (rt.ax ax_aval is the native twin).
+fn ashow_hex(d: i64) -> Str { chr(if d < 10 { d + 48 } else { d + 87 }) }
+fn ashow_esc(c: i64) -> Str {
+    if c == 10 { "\\n" } else if c == 9 { "\\t" } else if c == 13 { "\\r" } else if c == 34 { "\\\"" } else if c == 92 { "\\\\" }
+    else if c < 32 || c == 127 { "\\x${ashow_hex(c / 16)}${ashow_hex(c % 16)}" } else { "" }
+}
+fn ashow_go(s: Str, i: i64, n: i64, from: i64, acc: Str) -> Str {
+    if i < n {
+        let e = ashow_esc(ord(char_at(s, i)))
+        if len(e) > 0 { ashow_go(s, i + 1, n, i + 1, "${acc}${substr(s, from, i - from)}${e}") } else { ashow_go(s, i + 1, n, from, acc) }
+    } else { concat(acc, substr(s, from, n - from)) }
+}
+fn ashow_cut(s: Str, k: i64) -> i64 {
+    if k < 1 { 0 } else { let c = ord(char_at(s, k))  if 128 <= c && c < 192 { ashow_cut(s, k - 1) } else { k } }
+}
+fn ashow_val(v: AV) -> Str {
+    match v {
+        AVStr(s) => if len(s) < 2001 { "${ashow_go(s, 0, len(s), 0, "\"")}\"" }
+        else { "${ashow_go(s, 0, ashow_cut(s, 2000), 0, "\"")}\"... (${int_to_str(len(s))} bytes)" },
+        _ => av_show(v),
+    }
+}
 fn eval_death(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
-    if f == "exit" { sys_exit(tst_exit_code(ftable, as_i(get(argv, 0))))  AVInt(0) }
+    if f == "exit" { sys_exit(as_i(get(argv, 0)))  AVInt(0) }
     else if f == "panic" { ev_die_101(ftable, sp, "panic: ", av_show(get(argv, 0))) }
     else if !av_true(get(argv, 0)) {
         ev_die_101(ftable, sp, "assertion failed: ", if len(argv) > 1 { av_show(get(argv, 1)) } else { "" })
@@ -2186,6 +2222,7 @@ fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         if is_signal(v) { v }   // never recorded on the trail: the body must not run again on a death
         else if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(as_i(get(k, 0)), as_i(get(k, 1)), v, env, ftable) } else { v }
     }
+    else if f == "assert" && len(args) > 0 && bi_class_of(f, ftable) == 4 && !has(ftable, f) && !is_local_closure(env, f) && len(assert_ops(get(args, 0))) == 2 { eval_assert(args, env, ftable, sp) }
     else {
         let argv = eval_args(args, env, ftable, 0, list())
         let ab = arg_abort(argv, 0)                                              // a mult-0 abort or multi-shot capture in an argument propagates
@@ -2840,30 +2877,47 @@ pub fn run_program_jit(src: Str) -> i64 { as_i(run_unit_av_tier(src, "main", tru
 // signal to the top — is a FAIL even when its placeholder value reads 0. The verdict used to be
 // `as_i(value) == 0` alone, so every death (an unwound abort projects to 0) printed PASS: the false-pass hole. "@rtdeath" is re-armed to 0 per test so one
 // test's death never taints the next (the ftable side channel is otherwise sticky).
-fn tst_each(ks: Dyn, ft: Dyn, i: i64, pass: i64, fail: i64) -> Dyn {
+// `mk` (when not "") is the state file the driver reads if the process ends inside a test: before
+// each test it gets `<results so far, one 0/1 per test> <this test's name>`, and after the summary
+// `<results>.` (llvm.ax tst_drive; the native runner writes the same, tst_runner).
+fn tst_each(ks: Dyn, ft: Dyn, i: i64, mk: Str, st: Str) -> Str {
     if i < len(ks) {
         let k = get(ks, i)
-        if is_test_name(k) {   // surface suffix: a mangled loser's test_* runs too (ADR-0122)
-            let d0 = insert(ft, "@rtdeath", 0)
-            let rv = eval(get(get(ft, k), 1), dict(), ft)
-            let died = is_signal(rv) || get(ft, "@rtdeath") != 0
-            let r = if died { 1 } else { av_status(rv) }
-            let why = if died { " (the body died - see the error above)" } else { "" }
-            print(concat(if r == 0 { "  PASS " } else { "  FAIL " }, concat(k, why)))
-            if r == 0 { tst_each(ks, ft, i + 1, pass + 1, fail) } else { tst_each(ks, ft, i + 1, pass, fail + 1) }
-        } else { tst_each(ks, ft, i + 1, pass, fail) }
-    } else { push(push(list(), pass), fail) }
+        let w = if len(mk) > 0 { write_file(mk, "${st} ${k}") } else { 0 }
+        let d0 = insert(ft, "@rtdeath", 0)
+        let rv = eval(get(get(ft, k), 1), dict(), ft)
+        let died = is_signal(rv) || get(ft, "@rtdeath") != 0
+        let r = if died { 1 } else { av_status(rv) }
+        let why = if died { " (the body died - see the error above)" } else { "" }
+        print(concat(if r == 0 { "  PASS " } else { "  FAIL " }, concat(k, why)))
+        tst_each(ks, ft, i + 1, mk, concat(st, if r == 0 { "0" } else { "1" }))
+    } else { st }
+}
+/// the failures in a result string
+pub fn tst_nfail(st: Str, i: i64) -> i64 { if i < len(st) { (if char_at(st, i) == "1" { 1 } else { 0 }) + tst_nfail(st, i + 1) } else { 0 } }
+/// the test functions among names `ks`, in order. By surface suffix, so a mangled loser's test_* runs
+/// too (ADR-0122). With `sel` not empty, only those named in it.
+pub fn tst_pick(ks: Dyn, i: i64, sel: Dyn, out: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  tst_pick(ks, i + 1, sel, if is_test_name(k) && (len(sel) == 0 || has_elem(sel, k)) { push(out, k) } else { out }) } else { out }
 }
 // parse the unit once, run every test_* fn, print a per-test line + summary; 0 iff all passed.
-pub fn run_tests(src: Str) -> i64 {
+pub fn run_tests(src: Str) -> i64 { run_tests_at(src, "", "", "", list()) }
+/// run_tests with failures positioned in `path`, continuing after results `st`, over the tests named
+/// in `sel` (all when empty). See tst_each for `mk`.
+pub fn run_tests_at(src: Str, path: Str, mk: Str, st: Str, sel: Dyn) -> i64 {
     let toks = read(lex(src))
     let ft = dict()
     parse_defs(toks, 0, len(toks), ft)
     elaborate_run(ft, macros_of(ft, list()))
     let js = if jit_env_on() { jit_seed(src, ft) } else { 0 }   // AX_JIT=1 soaks the tier under axc test
-    let ks = keys(ft)
-    let it = insert(ft, "@intest", tst_pid())   // arms tst_exit_code (exit(0) inside a test is a loud fail) for THIS pid
-    let res = tst_each(ks, ft, 0, 0, 0)
-    print("  ${int_to_str(get(res, 0))} passed, ${int_to_str(get(res, 1))} failed")
-    if get(res, 1) == 0 { 0 } else { 1 }
+    let ks = tst_pick(keys(ft), 0, sel, list())
+    let ps = if len(path) > 0 { let p1 = insert(ft, "@src", src)  let p2 = insert(ft, "@path", path)  0 } else { 0 }
+    if len(ks) == 0 { let e = print("error: no `test_*` function to run")  1 }
+    else {
+    let r = tst_each(ks, ft, len(st), mk, st)
+    let bad = tst_nfail(r, 0)
+    print("  ${int_to_str(len(ks) - bad)} passed, ${int_to_str(bad)} failed")
+    let w = if len(mk) > 0 { write_file(mk, concat(r, ".")) } else { 0 }
+    if bad == 0 { 0 } else { 1 }
+    }
 }

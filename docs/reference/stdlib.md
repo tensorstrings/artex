@@ -97,7 +97,7 @@ Output: `[6, 4, 2]`.
 | `read_file(path)` / `write_file(path, text)` | whole-file I/O; `read_file` of a missing or unreadable path **dies** named (the total forms `read_file_opt` and `path_exists` are in `std::io`) |
 | `read_line()` | a line of standard input; `""` for both end of input and a blank line (use `std::io`) |
 | `getenv(name)` / `argv(i)` / `system(cmd)` | environment, arguments (`argv(0)` is the program; an `i` past the last argument answers `""`), shell command (returns its status) |
-| `panic(msg)` / `assert(cond)` / `exit(n)` | stop with exit code 101 / 101 / `n` |
+| `panic(msg)` / `assert(cond)` / `exit(n)` | stop with exit code 101 / 101 / `n`; a failed `assert` on a comparison prints both sides |
 
 ## `std::list`
 

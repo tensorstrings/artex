@@ -134,6 +134,13 @@ cp nested/tests/bad_tests.ax a_tests.ax
 refused 1 'project hello: 1 of 2 test file(s) FAILED' test
 grep -Fq '==> tests/greet_tests.ax' "$tmp/log" || die 'a failing file stopped the later ones'
 (cd nested/tests && refused 1 'project: 1 of 1 test file(s) FAILED' test)
+# Chosen tests (ADR-0187): a file with nothing selected is skipped, and selecting nothing at all fails.
+refused 1 'project hello: 1 of 1 test file(s) FAILED' test --failed
+"$ax" test --only=greeting >"$tmp/log" || die 'a test chosen by name'
+grep -Fq 'project hello: 1 test file(s) passed' "$tmp/log" || die 'only the file with the chosen test counts'
+refused 1 'no test in project hello is selected' test --only=nosuch
+"$ax" test --list | grep -Fx test_bad >/dev/null || die 'listing a project'
+refused 1 'not an option' test --onyl=x
 rm a_tests.ax tests/greet_tests.ax
 refused 1 'no test files' test
 

@@ -174,8 +174,10 @@ HOLDS.
 
 ### `ax test`: "N passed, 0 failed" and `all tests passed`
 
-**Establishes:** each `test_*` function returned 0 on the tier the test ran on. If the unit could
-not be compiled natively, it ran on the interpreter after a `note:` line.
+**Establishes:** the file passed the checker, except for the use of private and unimported names,
+and each selected `test_*` function returned 0 on the tier it ran on. If the unit could not be
+compiled natively, it ran on the interpreter after a `note:` line. A file with an
+`ax:test-unchecked` line did not pass the checker; its `note:` line says so.
 
 **Does not establish:** the other tier's answer (run `axc interp-test` to see it; the suite's
 difftier gate does this for the repository's own units, with 11 units quarantined), or anything a

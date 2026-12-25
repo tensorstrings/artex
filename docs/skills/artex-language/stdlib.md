@@ -29,7 +29,7 @@ Import module functions by name: `use std::list::{map, filter}`; builtins need n
 | `read_file(p)`, `write_file(p, s)` | whole files; `read_file` dies on a missing file |
 | `read_line()` | a line of stdin (`""` at end of input and for a blank line; see `std::io`) |
 | `argv(i)`, `getenv(name)` | arguments (`argv(0)` is the program; past the end `""`), environment |
-| `panic(msg)`, `assert(c, msg)`, `exit(n)` | stop (101, 101, n) |
+| `panic(msg)`, `assert(c, msg)`, `exit(n)` | stop (101, 101, n); a failed `assert` on a comparison prints both sides |
 
 ## `std::list`
 
