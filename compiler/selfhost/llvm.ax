@@ -1340,7 +1340,10 @@ fn ll_build_define(params: Dyn, body: AE, free: Dyn, ctr: Dyn) -> Str {
     push(fbuf, "entry:")
     ll_clos_param_allocas(params, 0, fbuf, lscope)
     ll_clos_caps(free, 0, fbuf, lctr, lscope)
-    let bv = emit_ll(body, fbuf, lctr, lscope)           // nested lambdas append their defines to `fns`
+    let bb = list()
+    let bv = emit_ll(body, bb, lctr, lscope)             // nested lambdas append their defines to `fns`
+    ll_body_slots(bb, 0, fbuf)
+    ll_body_copy(bb, 0, fbuf)
     push(fbuf, concat("ret i64 ", bv))
     push(fbuf, "}")
     let bname = concat("lam$", ll_uid(lctr))
@@ -2507,7 +2510,6 @@ fn ll_cast(k: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 // the Cast of an already emitted value `v`.
 fn ll_cast_v(k: Str, v: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn) -> Str {
     if !ll_chk_on(ctr) { v } else {
-        insert(ctr, "$cst", 1)   // ll_func: this body's slots go to its entry block
         let n = int_to_str(alloc(ctr))
         let tk = if k == "m" { 6 } else { ll_cast_tagk(k) }
         let br = if tk > 0 { ll_cast_tag_inline(tk, v, n, k == "m", buf, ctr) } else {
@@ -3783,7 +3785,7 @@ fn ll_perform(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // cross-fn abort (puxf.5.4c-abort): an active try's abort op, performed where the $ab cell is in
     // scope (a threaded helper, or the try body itself) -> store into the cell + return a placeholder;
     // the run-past value is discarded, the try checks the cell. Mirrors the ms frontier, no unwind.
-    else if has(scope, "$ab") && has(get(ctr, "$ft"), concat("@abop:", op)) { ll_perform_abort_thread(op, args, buf, ctr, scope) }
+    else if has(scope, "$ab") && perf_key_on(get(ctr, "$ft"), concat("@abop:", op)) { ll_perform_abort_thread(op, args, buf, ctr, scope) }
     // in a DRIVER body, any DRIVEN op (`@msop:` set by ms_set_ops — one-shot OR multi-shot) consults the
     // frame's trail. A non-tail-resumptive one-shot handler is just a driver that resumes once; the
     // tail-resume fast path (ll_with_oneshot) is skimmed off earlier, so only the driver case lands here.
@@ -3927,12 +3929,15 @@ fn ll_perform_directed_runtime(cx: AE, op: Str, args: Dyn, buf: Dyn, ctr: Dyn, s
 // `resume(e)` -> a fresh replay run one choice deeper. In a driver clause (the "$ms" frame is in
 // scope, puxf.5.3b) this is ax_ms_resume(frame, e) — extend the trail by e and re-drive, no runtime.
 // Otherwise the replay-runtime ax_eff_resume.
+// Only in the clause fn itself: a lambda or helper can hold the frame too (for an op it performs), but
+// it could not make the clause stop when the resumed body leaves (ll_resume_poll).
 fn ll_resume(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
-    if has(scope, "$ms") {
+    if has(scope, "$ms") && has(ctr, "$fn") && substr(get(ctr, "$fn"), 0, 9) == "msclause$" {
         let fr = ll_ms_frame_load(buf, ctr, scope)
         let v = emit_ll(e, buf, ctr, scope)
         let t = lltmp(ctr)
         push(buf, "${t} = call i64 @ax_ms_resume(i64 ${fr}, i64 ${v})")
+        ll_resume_poll(buf, ctr, scope)
         t
     } else {
         // ADR-0166: outside a runtime clause this resume is itself the cause (typically a resume
@@ -3946,6 +3951,25 @@ fn ll_resume(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         push(buf, "${t} = call i64 @ax_eff_resume(i64 ${v})")
         t
     }
+}
+
+// ADR-0185: the resumed body can leave through this clause, by aborting to a `try` outside the `with`
+// or by raising the frontier of an outer driver frame. Then nothing after the `resume` may run.
+// The abort returns from the clause even inside a `try` of the clause's own: a resumed body sees the
+// handlers around its `with`, not those around the `resume` (the interpreter's rule, eval.ax resume_ms).
+fn ll_resume_poll(buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+    if has(scope, "$ab") {
+        let flag = ll_ab_word(ll_ab_load(buf, ctr, scope), "1", buf, ctr)
+        let c = lltmp(ctr)
+        push(buf, "${c} = icmp ne i64 ${flag}, 0")
+        let k = int_to_str(alloc(ctr))
+        push(buf, "br i1 ${c}, label %rsab${k}, label %rsok${k}")
+        push(buf, "rsab${k}:")
+        ll_ab_ret(buf, ctr, scope)
+        push(buf, "rsok${k}:")
+        0
+    } else { 0 }
+    ms_guard_parent_keys(ms_parent_keys(keys(scope), 0, list()), 0, buf, ctr, scope)
 }
 
 // register one clause `op => body` on the top prompt: synthesize `@ax_<name>` at module scope
@@ -4135,6 +4159,9 @@ fn ll_with_oneshot(h: Str, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 fn ae_list_perf(args: Dyn, ft: Dyn, seen: Dyn, pfx: Str, i: i64) -> Bool {
     if i < len(args) { if ae_perf(get(args, i), ft, seen, pfx) { true } else { ae_list_perf(args, ft, seen, pfx, i + 1) } } else { false }
 }
+// is the op key set? A restored "@abop:" key stays in the ftable holding "" (ll_abop_restore), and
+// reading that as set sent a later `try` for another effect the wrong abort (ADR-0185).
+fn perf_key_on(ft: Dyn, k: Str) -> Bool { has(ft, k) && !(get(ft, k) == "") }
 fn ae_perf(e: AE, ft: Dyn, seen: Dyn, pfx: Str) -> Bool {
     match e {
         AAdd(a, b) => ae_perf(a, ft, seen, pfx) || ae_perf(b, ft, seen, pfx),
@@ -4152,8 +4179,8 @@ fn ae_perf(e: AE, ft: Dyn, seen: Dyn, pfx: Str) -> Bool {
         AOr(a, b) => ae_perf(a, ft, seen, pfx) || ae_perf(b, ft, seen, pfx),
         ALet(x, v, b) => ae_perf(v, ft, seen, pfx) || ae_perf(b, ft, seen, pfx),
         AIf(c, t, el) => ae_perf(c, ft, seen, pfx) || ae_perf(t, ft, seen, pfx) || ae_perf(el, ft, seen, pfx),
-        ACall(f, args, sp) => has(ft, concat(pfx, f)) || fn_perf(f, ft, seen, pfx) || ae_list_perf(args, ft, seen, pfx, 0),
-        APerform(cx, o, ar) => has(ft, concat(pfx, o)) || ae_perf(cx, ft, seen, pfx) || ae_list_perf(ar, ft, seen, pfx, 0),
+        ACall(f, args, sp) => perf_key_on(ft, concat(pfx, f)) || fn_perf(f, ft, seen, pfx) || ae_list_perf(args, ft, seen, pfx, 0),
+        APerform(cx, o, ar) => perf_key_on(ft, concat(pfx, o)) || ae_perf(cx, ft, seen, pfx) || ae_list_perf(ar, ft, seen, pfx, 0),
         ALam(p, pty, b) => ae_perf(b, ft, seen, pfx),
         ACtor(t, a, sp) => ae_list_perf(a, ft, seen, pfx, 0),
         AField(b, fld) => ae_perf(b, ft, seen, pfx),
@@ -4436,6 +4463,14 @@ fn ll_call_osh(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     t
 }
 
+// the abort ops with an enclosing `try` at this point of the emission.
+fn ab_ctx_sig(ks: Dyn, ft: Dyn, i: i64, acc: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        ab_ctx_sig(ks, ft, i + 1, if len(k) > 6 && substr(k, 0, 6) == "@abop:" && perf_key_on(ft, k) { "${acc}${substr(k, 6, len(k) - 6)};" } else { acc })
+    } else { acc }
+}
+
 // ─── one-way ABORT cross-function (puxf.5.4c-abort, ADR-0080's deferred item) ───────────────────────
 // An abort (`try`) op performed in a helper can't `br` to the try's exit across a fn boundary. Instead
 // it threads a small mutable CELL as evidence: a 2-word `[flag, value]` the try owns. An abort stores
@@ -4474,11 +4509,34 @@ fn ll_perform_abort_thread(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -
     let ev = if 0 < len(args) { emit_ll(get(args, 0), buf, ctr, scope) } else { "1" }
     let ab = ll_ab_load(buf, ctr, scope)
     ll_ab_store(ab, "17", ev, buf, ctr)    // value @ byte 8 (tagged offset T(8)=17)
-    ll_ab_store(ab, "1", "3", buf, ctr)    // flag  @ byte 0 (tagged offset T(0)=1) = raw 3 (nonzero)
+    // flag @ byte 0 (tagged offset T(0)=1) = the effect's id, so the right `try` takes it
+    ll_ab_store(ab, "1", ab_eff_id(get(get(ctr, "$ft"), concat("@op:", op)), ctr), buf, ctr)
     let x = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }
     if streq(x, "") == 0 { push(buf, concat("br label %", x)) } else { push(buf, "ret i64 1") }
     push(buf, "abtdead${int_to_str(alloc(ctr))}:")
     "1"
+}
+// The number an abort of `effect` leaves in the cell's flag word: raw, nonzero, one per effect and
+// module (3, 5, ..). Nested trys share one cell, so the flag says WHICH try the abort is for (ADR-0185).
+fn ab_eff_id(effect: Str, ctr: Dyn) -> Str {
+    let ft = get(ctr, "$ft")
+    let key = concat("@abid:", effect)
+    if has(ft, key) { get(ft, key) } else {
+        let n = if has(ft, "@abidn") { get(ft, "@abidn") + 2 } else { 3 }
+        insert(ft, "@abidn", n)
+        insert(ft, key, int_to_str(n))
+        int_to_str(n)
+    }
+}
+// leave this fn with the abort still in the cell: release its `defer` (`$unwind$`), return the
+// placeholder; the caller's poll goes on from there.
+fn ll_ab_ret(buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+    if has(ctr, "@unwind") && len(get(ctr, "@unwind")) > 0 {
+        let release = emit_ll(get(get(ctr, "@unwind"), 0), buf, ctr, scope)
+        0
+    }
+    push(buf, "ret i64 1")
+    0
 }
 // emit (once, cached @abv:<f>) a variant @ax_<f>$ab$K(params.., $ab) taking the abort cell as an extra
 // trailing param, so its performs thread through the cell (ll_perform_abort_thread). Cached before body.
@@ -4487,7 +4545,10 @@ fn ab_variant(f: Str, ctr: Dyn) -> Str {
     // ADR-0166: under a live one-shot `with`, the variant's body bakes that site's clause calls, so
     // the cache keys on the one-shot context too (the artex-3hr4 discipline osh_variant follows).
     let oshon = has(ft, "@osh_on") && streq(get(ft, "@osh_on"), "") == 0
-    let key = if oshon { concat("@abv:", concat(f, concat("#", osh_ctx_sig(keys(ft), ft, 0, "")))) } else { concat("@abv:", f) }
+    // The active abort ops are part of the key too: an op with no enclosing `try` here must not reuse
+    // a variant that stores it into the cell.
+    let k0 = "@abv:${f}|${ab_ctx_sig(keys(ft), ft, 0, "")}"
+    let key = if oshon { "${k0}#${osh_ctx_sig(keys(ft), ft, 0, "")}" } else { k0 }
     if has(ft, key) { get(ft, key) }
     else {
         let fdef = get(ft, f)
@@ -4524,11 +4585,7 @@ fn ll_ab_poll(ab: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
         let abr = concat("abret", kk)
         push(buf, "br i1 ${isab}, label %${abr}, label %${cont}")
         push(buf, concat(abr, ":"))
-        if has(ctr, "@unwind") && len(get(ctr, "@unwind")) > 0 {
-            let release = emit_ll(get(get(ctr, "@unwind"), 0), buf, ctr, scope)
-            0
-        }
-        push(buf, "ret i64 1")
+        ll_ab_ret(buf, ctr, scope)
     }
     push(buf, concat(cont, ":"))
     0
@@ -4573,6 +4630,19 @@ fn ll_abop_install(ops: Dyn, i: i64, ctr: Dyn) -> Dyn {
         insert(get(ctr, "$ft"), key, "1")
         push(ll_abop_install(ops, i + 1, ctr), push(push(list(), key), old))
     } else { list() }
+}
+// switch off every active abort op (a `try` that owns a new cell can only be reached by its own ops:
+// an op of a `try` around a closure must not land in a cell made inside the closure).
+fn ll_abop_clear(ks: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let ft = get(ctr, "$ft")
+        if len(k) > 6 && substr(k, 0, 6) == "@abop:" && perf_key_on(ft, k) {
+            let sv = push(push(list(), k), get(ft, k))
+            insert(ft, k, "")
+            ll_abop_clear(ks, i + 1, ctr, push(acc, sv))
+        } else { ll_abop_clear(ks, i + 1, ctr, acc) }
+    } else { acc }
 }
 fn ll_abop_restore(saves: Dyn, i: i64, ctr: Dyn) -> i64 {
     if i < len(saves) { let sv = get(saves, i)  let r = insert(get(ctr, "$ft"), get(sv, 0), get(sv, 1))  ll_abop_restore(saves, i + 1, ctr) } else { 0 }
@@ -5085,11 +5155,14 @@ fn ms_wrap_caps(caps: Dyn, i: i64, inner: AE) -> AE {
 //       snapshotted when the inner frame was built — so a() replays its decided value CONSISTENTLY on
 //       every inner replay instead of advancing the outer cursor past its trail and re-raising.
 
+// `$msf$<op>$b` holds a cursor, not a frame (ms_bind_baselines).
+fn ms_is_baseline(k: Str) -> Bool { len(k) > 7 && substr(k, len(k) - 2, 2) == "$b" }
 // the `$msf$<op>` keys already in scope (an ENCLOSING handler's op-frames) — the outer frames the inner
 // body performs against and must reset.
 fn ms_parent_keys(ks: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(ks) {
-        if substr(get(ks, i), 0, 5) == "$msf$" { ms_parent_keys(ks, i + 1, push(acc, get(ks, i))) }
+        // not an enclosing region's own baseline: a third nested `with` read that cursor as a frame
+        if substr(get(ks, i), 0, 5) == "$msf$" && !ms_is_baseline(get(ks, i)) { ms_parent_keys(ks, i + 1, push(acc, get(ks, i))) }
         else { ms_parent_keys(ks, i + 1, acc) }
     } else { acc }
 }
@@ -5143,11 +5216,22 @@ fn ms_in_clause(ctr: Dyn) -> Bool {
 }
 // emit one op's clause @ax_msclause$K($ms) — the op binders bind via the frame-slot load
 // prologue (ms_wrap_args; resume re-drives via has(scope,"$ms")); return its name.
-fn ms_emit_clause(h: Str, op: Str, ctr: Dyn) -> Str {
+// bind the frame's captured abort cell and outer op-frames for a clause (ADR-0185): a clause runs
+// outside its own `with` but inside whatever encloses it, so its performs and its `resume`s need them.
+fn ms_wrap_outer(caps: Dyn, i: i64, inner: AE) -> AE {
+    if i < len(caps) {
+        let c = get(caps, i)
+        let rest = ms_wrap_outer(caps, i + 1, inner)
+        if c == "$ab" || (substr(c, 0, 5) == "$msf$" && !ms_is_baseline(c)) {
+            ALet(c, ACall("load64", push(push(list(), ACall("load64", push(push(list(), AVar("$ms", 0 - 1)), ANum(40, 0 - 1)), 0 - 1)), ANum(i * 8, 0 - 1)), 0 - 1), rest)
+        } else { rest }
+    } else { inner }
+}
+fn ms_emit_clause(h: Str, op: Str, caps: Dyn, ctr: Dyn) -> Str {
     let cdef = get(get(ctr, "$ft"), "@h:${h}:${op}")
     let ck = ll_uid(ctr)
     let cname = "msclause$${h}$${op}$${ck}"
-    let cbody = ms_wrap_args(get(cdef, 0), 0, get(cdef, 1))
+    let cbody = ms_wrap_outer(caps, 0, ms_wrap_args(get(cdef, 0), 0, get(cdef, 1)))
     let cbuf = list()
     // mark "inside a driver clause" for the guard suppression (save/restore for nesting).
     let had = if has(get(ctr, "$ft"), "@msclause") { get(get(ctr, "$ft"), "@msclause") } else { "" }
@@ -5157,8 +5241,8 @@ fn ms_emit_clause(h: Str, op: Str, ctr: Dyn) -> Str {
     cat(get(ctr, "$fns"), cbuf)
     cname
 }
-fn ms_emit_clauses(h: Str, ops: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
-    if i < len(ops) { ms_emit_clauses(h, ops, i + 1, ctr, push(acc, ms_emit_clause(h, get(ops, i), ctr))) } else { acc }
+fn ms_emit_clauses(h: Str, ops: Dyn, caps: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ops) { ms_emit_clauses(h, ops, caps, i + 1, ctr, push(acc, ms_emit_clause(h, get(ops, i), caps, ctr))) } else { acc }
 }
 // the dispatcher body AST: at the frontier the driver runs this; it reads the recorded op index and
 // fans out to the matching clause. `frop == i` is a real Bool condition (ADR-0172: a program
@@ -5197,7 +5281,7 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) ->
     let wbody = ms_wrap_caps(caps, 0, ms_reset_parents(pks, 0, ms_wrap_opframes(ops, 0, effbody)))
     ll_func(bname, push(push(list(), push(list(), "$ms")), wbody), bbuf, get(ctr, "g"), get(ctr, "$fns"), get(ctr, "$ft"), cabi_of(ctr), get(ctr, "$syn"))
     cat(get(ctr, "$fns"), bbuf)
-    let cnames = ms_emit_clauses(h, ops, 0, ctr, list())
+    let cnames = ms_emit_clauses(h, ops, caps, 0, ctr, list())
     let cslot = if len(ops) < 2 { ll_fnptr(get(cnames, 0), 1) } else { ms_emit_dispatch(h, cnames, ctr) }
     let capsp = ll_ms_caps_arr(caps, scope2, buf, ctr)      // the captured values -> a stack array; its ptr
     let nc = int_to_str(len(caps) * 2 + 1)
@@ -5213,8 +5297,9 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) ->
     // — the enclosing body must bail, not project the placeholder. Guard the enclosing
     // fn's own frame and every captured parent op-frame in scope; suppressed inside
     // clause emission (stale-flag semantics, see ms_in_clause).
-    let ge = if has(scope, "$ms") && ms_in_clause(ctr) == false {
-        let g0 = ll_ms_guard_fr(ll_ms_frame_load(buf, ctr, scope), buf, ctr)
+    // A clause has its outer op-frames in scope too (ms_wrap_outer), and those are never stale.
+    let ge = if has(scope, "$ms") {
+        let g0 = if ms_in_clause(ctr) { 0 } else { ll_ms_guard_fr(ll_ms_frame_load(buf, ctr, scope), buf, ctr) }
         ms_guard_parent_keys(ms_parent_keys(keys(scope), 0, list()), 0, buf, ctr, scope)
     } else { 0 }
     // the region's body may also have aborted to an ENCLOSING `try` (it captures the `$ab` cell): then
@@ -5907,19 +5992,26 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
     let binder = get(meta, 1)
     let ops = ops_of_effect(get(ctr, "$ft"), effect, keys(get(ctr, "$ft")), 0, list())
     let k = int_to_str(alloc(ctr))
-    let cell = concat("%abc", k)                                       // [flag@0, value@8], a stack slot
-    push(buf, concat(cell, " = alloca i64, i64 2"))
-    let cp = concat("%abp", k)
-    push(buf, "${cp} = ptrtoint i64* ${cell} to i64")
-    push(buf, concat("store i64 0, i64* ", cell))             // flag = 0 (not aborted)
-    let abslot = concat("%$ab.a", k)                                   // $ab = the cell pointer, in a slot
-    push(buf, concat(abslot, " = alloca i64"))
-    push(buf, "store i64 ${cp}, i64* ${abslot}")
+    // ADR-0185: inside another `try` whose cell is in scope, use THAT cell. An abort for the outer
+    // effect then passes through this try (the id check at `hit`) instead of landing in it.
+    let nested = has(scope, "$ab")
+    let cp = if nested { ll_ab_load(buf, ctr, scope) } else { concat("%abp", k) }
+    let abslot = if nested { get(scope, "$ab") } else { concat("%$ab.a", k) }   // $ab = the cell pointer, in a slot
+    if !nested {
+        let cell = concat("%abc", k)                                   // [flag@0, value@8], a stack slot
+        push(buf, concat(cell, " = alloca i64, i64 2"))
+        push(buf, "${cp} = ptrtoint i64* ${cell} to i64")
+        push(buf, concat("store i64 0, i64* ", cell))         // flag = 0 (not aborted)
+        push(buf, concat(abslot, " = alloca i64"))
+        push(buf, "store i64 ${cp}, i64* ${abslot}")
+        0
+    } else { 0 }
     let rslot = concat("%tryr", k)
     push(buf, concat(rslot, " = alloca i64"))
     let rd = ll_try_rd(meta, buf, ctr)                  // ADR-0166: the entry region depth (before the body)
     let miss = concat("abmiss", k)  let hit = concat("abhit", k)  let end = concat("abend", k)
     let scope2 = insert(dict_copy(scope), "$ab", abslot)
+    let outer = if nested { list() } else { ll_abop_clear(keys(get(ctr, "$ft")), 0, ctr, list()) }
     let saves = ll_abop_install(ops, 0, ctr)                           // routing signal for the abort ops
     let hadon = if has(get(ctr, "$ft"), "@ab_on") { get(get(ctr, "$ft"), "@ab_on") } else { "" }
     insert(get(ctr, "$ft"), "@ab_on", "1")                    // cheap ll_call gate (shared $ft)
@@ -5929,6 +6021,7 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
     insert(ctr, "@abx", hadx)
     insert(get(ctr, "$ft"), "@ab_on", hadon)
     ll_abop_restore(saves, 0, ctr)
+    ll_abop_restore(outer, 0, ctr)
     let flag = ll_ab_word(cp, "1", buf, ctr)                           // cell[0]: 0 or raw-3
     let isab = lltmp(ctr)  let cmp = push(buf, "${isab} = icmp ne i64 ${flag}, 0")
     push(buf, "br i1 ${isab}, label %${hit}, label %${miss}")
@@ -5936,6 +6029,18 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
     push(buf, "store i64 ${bv}, i64* ${rslot}")
     push(buf, concat("br label %", end))
     push(buf, concat(hit, ":"))
+    if nested {
+        let fl = ll_ab_word(cp, "1", buf, ctr)
+        let mine = lltmp(ctr)
+        let own = streq(hadx, "") > 0
+        let pass = if own { concat("abpass", k) } else { hadx }
+        push(buf, "${mine} = icmp eq i64 ${fl}, ${ab_eff_id(effect, ctr)}")
+        push(buf, "br i1 ${mine}, label %abmine${k}, label %${pass}")
+        if own { push(buf, "abpass${k}:")  ll_ab_ret(buf, ctr, scope) } else { 0 }
+        push(buf, "abmine${k}:")
+        ll_ab_store(cp, "1", "0", buf, ctr)                            // taken: the outer try sees no abort
+        0
+    } else { 0 }
     let ev0 = ll_ab_word(cp, "17", buf, ctr)                           // cell[8]: the raised value -> e
     let ev = ll_try_unwind(ev0, rd, buf, ctr)                          // ADR-0166: close regions the abort skipped
     let eslot = "%${binder}.e${k}"
@@ -6178,19 +6283,21 @@ fn ll_uid(ctr: Dyn) -> Str {
     int_to_str(len(get(ctr, "$syn")))
 }
 
-// A body with a Cast gets its stack slots in the ENTRY block. LLVM promotes only entry slots
-// reliably; the blocks a Cast adds can leave one behind mid-body, a dynamic alloca blocks tail-call
-// elimination, and the loop (a self tail call, ADR-0116) then overflows the stack. A body without a
-// Cast is emitted as before.
-fn ll_is_slot(l: Str) -> Bool {
-    let n = len(l)
-    (n > 13 && substr(l, n - 13, 13) == " = alloca i64") || (n > 16 && substr(l, n - 16, 16) == " = alloca double")
+// Every stack slot goes to the ENTRY block (artex-xa5). LLVM turns a self tail call into a loop only
+// if each alloca is static, that is, in the entry block; Artex loops ARE self tail calls (ADR-0116),
+// so one slot left mid-body made a long loop overflow the stack.
+fn ll_is_slot(l: Str) -> Bool { ll_slot_at(l, 0) }
+// the emitter's slot lines are `%name = alloca i64|double[, i64 <literal>]`: find the first space.
+fn ll_slot_at(l: Str, i: i64) -> Bool {
+    if i + 9 >= len(l) || ord(l) != 37 { false }
+    else if char_at(l, i) == " " { substr(l, i, 10) == " = alloca " }
+    else { ll_slot_at(l, i + 1) }
 }
 fn ll_body_slots(bb: Dyn, i: i64, buf: Dyn) -> i64 {
     if i < len(bb) { if ll_is_slot(get(bb, i)) { push(buf, get(bb, i))  0 } else { 0 }  ll_body_slots(bb, i + 1, buf) } else { 0 }
 }
-fn ll_body_copy(bb: Dyn, i: i64, moved: Bool, buf: Dyn) -> i64 {
-    if i < len(bb) { if moved && ll_is_slot(get(bb, i)) { 0 } else { push(buf, get(bb, i))  0 }  ll_body_copy(bb, i + 1, moved, buf) } else { 0 }
+fn ll_body_copy(bb: Dyn, i: i64, buf: Dyn) -> i64 {
+    if i < len(bb) { if ll_is_slot(get(bb, i)) { 0 } else { push(buf, get(bb, i))  0 }  ll_body_copy(bb, i + 1, buf) } else { 0 }
 }
 fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: i64, syn: Dyn) -> Dyn {
     let params = get(fdef, 0)
@@ -6234,7 +6341,8 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     let lvm = if dbl > 0 { lvr_m(lvr_base(name), ctr) } else { 0 }
     let bb = list()
     let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else { body }, bb, ctr, scope)
-    if has(ctr, "$cst") { ll_body_slots(bb, 0, buf)  ll_body_copy(bb, 0, true, buf) } else { ll_body_copy(bb, 0, false, buf) }
+    ll_body_slots(bb, 0, buf)
+    ll_body_copy(bb, 0, buf)
     push(buf, concat("ret i64 ", bv))
     push(buf, "}")
 }
