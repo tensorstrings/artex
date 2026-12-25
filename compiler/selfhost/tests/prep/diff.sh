@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# The prep.ax prototype against the interpreter: standard output (values, death text and position) and
-# exit status must be equal for ok_* and die_*; no_* must be refused at preparation (exit 3), printing nothing else.
-#   diff.sh <built prep_bench> [mode..]
+# The prepared evaluator (prep.ax) against the reference (eval.ax): standard output, standard error and
+# exit status must be equal for ok_* and die_*; no_* must be refused at preparation with a position, and
+# still run on the reference when no evaluator is forced.
+#   diff.sh [axc]          default: compiler/target/native/axc
 set -u
-here="$(cd "$(dirname "$0")" && pwd)"; root="$(cd "$here/../../../.." && pwd)"
-bench="$(realpath "$1")"; shift
-export AX_ALGEBRA=0 AX_STD_DIR="$root/lib/std"
-cd "$here" || exit 2
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit 2
+root="$(cd ../../../.. && pwd)"
+axc="$(realpath "${1:-$root/compiler/target/native/axc}")"
+export AX_ALGEBRA=0 AX_GC=1 AX_STD_DIR="$root/lib/std"
+run() { AX_INTERP="$1" "$axc" interp-run "$2" 2>&1; echo "exit $?"; }
 bad=0; n=0
-for m in "${@:-prep}"; do
-  for f in *.ax; do
-    n=$((n + 1))
-    got="$("$bench" "$m" "$f" 2>/dev/null; echo "exit $?")"
-    if [[ $f == no_* ]]; then
-      [[ "$got" == *"prep: not covered"*"exit 3" ]] || { bad=$((bad + 1)); echo "NOT REFUSED $m $f: $got"; }
-    else
-      want="$("$root/compiler/target/native/axc" interp-run "$f" 2>/dev/null; echo "exit $?")"
-      [[ "$got" == "$want" ]] || { bad=$((bad + 1)); echo "DIFF $m $f"; diff <(echo "$want") <(echo "$got"); }
-    fi
-  done
+for f in *.ax; do
+  n=$((n + 1))
+  want="$(run eval "$f")"; got="$(run prep "$f")"
+  if [[ $f == no_* ]]; then
+    [[ "$got" == "error: prep: not covered"*"--> $f:"*"exit 3" ]] || { bad=$((bad + 1)); echo "NOT REFUSED $f: $got"; }
+    got="$(run "" "$f")"
+  fi
+  [[ "$want" != *"error[AX"* ]] || { bad=$((bad + 1)); echo "NOT A PROGRAM $f: $want"; }
+  [[ "$got" == "$want" ]] || { bad=$((bad + 1)); echo "DIFF $f"; diff <(echo "$want") <(echo "$got"); }
 done
-echo "$n runs, $bad bad"; [[ $bad == 0 ]]
+echo "prep: $n programs, $bad bad"; [[ $bad == 0 ]]

@@ -1,381 +1,1197 @@
-// selfhost/prep.ax — PROTOTYPE, wired into no command: a closure-generating evaluator over native
-// tagged values (docs/research/prep-prototype.md; docs/research/sota-interpreters.md proposal 1).
+// selfhost/prep.ax — the prepared evaluator (ADR-0198): the interpreter's first tier. `prep` walks an
+// AE body ONCE and returns a native closure `fn(frame) -> value` over the native tagged words, so a
+// program's list IS a native list. eval.ax is the reference, and runs whatever is refused here.
 //
-// `prep(e, scope, ..)` walks an AE body ONCE and returns a native closure `fn(frame) -> value`. Names
-// are slot numbers, callees are resolved to a function record, and values are the native tagged words
-// (a program's list IS a native list), so a value crosses to compiled code without conversion.
-// Anything outside the covered set is refused at preparation, with a position; nothing is guessed.
-// A death prints eval.ax's text (rt_die_msg over ast.ax's one wording) and ends the process, as
-// native code does; eval.ax unwinds instead.
+// What the reader must know:
+//  * A FRAME is a cell of slots: 0 the effect context, 1 the free-list link, then parameters, copied
+//    captures and lets. Names are slot numbers, fixed at preparation.
+//  * THE ESCAPE RULE: nothing ever holds a frame. A lambda, and the body of a `with` whose handler can
+//    replay, copy the slots they mention when they are made and run in a frame of their own. So a
+//    function's frames go back to its free list on return, whatever the program captured.
+//  * A SIGNAL (an abort, a captured multi-shot decision, a death) is the raw word 8 with its details in
+//    the run state; every node hands it straight out. The null word is a self tail call. No program
+//    value is either word.
+//  * A death never has its own words here: the cold path calls eval.ax's function on converted operands.
+//  * Whatever is not covered is refused at preparation, with a position and a reason.
 use lexer::{lex}
-use ast::{ae_span, ae_span2, is_bool_sp}
-use ast::{arith_div0_msg, arith_nonnum_msg, arith_ovf_msg, ord_bool_msg, ord_cpd_msg, ord_mix_msg}
-use ast::{cast_head, cast_hint, cast_kind_txt, cast_tail, pf_list_msg, pf_noidx_msg, pf_noset_msg, pf_set_msg, pf_str_msg}
-use parse::{elaborate_run, macros_of, parse_defs, read}
-use eval::{bi_class, rt_die_msg}
+use ast::{ae_span, ae_span2, assert_cmp, assert_ops, fv_collect, is_bool_sp, is_num_str, is_tail_resume, nlit_is, unwind_release}
+use emit::{match_is_legacy}
+use listops::{has_elem}
+use parse::{elaborate_run, macros_of, named_fix, parse_defs, read}
+use eval::{apply_local, assert_die, av_eq_cycle_die, av_eq_over_die, av_eq_undef_die, av_cast_die, av_match_die, av_narrow_ok, av_read_file, avar_miss, ashow_val, bi_class, do_field}
+use eval::{ei_werr, eio_argv, eio_argv_off, eval_bin1, eval_builtin, eval_call, eval_death, eval_io, gather_run, group_members, group_size, is_lam, is_signal, jit_env_on}
+use eval::{perform, perform_directed, rgn_birth, rgn_depth, rgn_enter, rgn_exit, rgn_promote, rgn_restore, rgn_trail_die, rgn_val_bad, rt_die_msg, run_main_status, struct_field_idx}
+use eval::{add_ovf, framekey, mul_ovf, sub_ovf, tst_nfail, tst_pick, tst_verdict, run_program_exit, run_program_exit_at, run_tests_at, eval_test}
 
-// ─── value words ────────────────────────────────────────────────────────────────────────────────
-// the kind of a native word: 0 fixnum, 1 Str, 2 List, 100 Bool, else the cell's tag (rt.ax).
+// ─── words and cells ────────────────────────────────────────────────────────────────────────────
+// the kind of a native word: 0 fixnum, 1 Str, 2 List, 3 Dict, 4 constructor, 5 closure, 6 float, 100 Bool (rt.ax).
 fn pw_kind(v: Dyn) -> i64 { if isfix(v) { 0 } else if tag(v) < 4096 { 100 } else { tag(load64(v, 0)) } }
 fn pw_true(v: Dyn) -> Bool { tag(v) == 6 }        // the `true` word (eval.ax av_true: only a Bool is true)
+fn pw_sig(v: Dyn) -> Bool { tag(v) == 8 }
+fn pw_same(a: Dyn, b: Dyn) -> Bool { tag(a) == tag(b) }   // the same word
 fn pw_str(v: Dyn) -> Dyn { if pw_kind(v) == 1 { v } else { "" } }   // eval.ax str_of
 fn pw_int(v: Dyn) -> Dyn { if isfix(v) { v } else { 0 } }           // eval.ax as_i
+fn pw_id(v: Dyn) -> Dyn { v }
 
-// `d` = [ftable, span]: what a death needs, captured per node.
-fn ppd_die(d: Dyn, msg: Str) -> Dyn {
-    print(rt_die_msg(get(d, 0), get(d, 1), msg))
-    sys_exit(1)
+// Every internal record is a constructor cell too (rt.ax ax_ctor's layout), so the collector walks it.
+fn pc_off(i: i64) -> i64 { 24 + i * 8 }
+fn pc_pad(p: Dyn, i: i64, n: i64) -> Dyn { if i < n { let u = store64(p, 24 + i * 8, 0)  pc_pad(p, i + 1, n) } else { p } }
+fn pc_new(nm: Dyn, n: i64) -> Dyn {
+    let m = if n < 3 { 3 } else { n }
+    let p = mem_alloc(24 + m * 8)
+    let a = store64(p, 0, untag(4))
+    let b = store64(p, 8, nm)
+    let c = store64(p, 16, untag(n))
+    pc_pad(p, 0, m)
 }
+fn pc_get(p: Dyn, i: i64) -> Dyn { load64(p, 24 + i * 8) }
+fn pc_set(p: Dyn, i: i64, v: Dyn) -> Dyn { store64(p, 24 + i * 8, v) }
+fn pc_name(p: Dyn) -> Dyn { load64(p, 8) }
+fn pc_len(p: Dyn) -> i64 { tag(load64(p, 16)) }
+fn pc_of3(nm: Dyn, a: Dyn, b: Dyn, c: Dyn) -> Dyn { let p = pc_new(nm, 3)  let x = pc_set(p, 0, a)  let y = pc_set(p, 1, b)  pc_set(p, 2, c) }
+// is `v` a constructor cell named `nm` with `n` fields? Names made here are shared, so the first compare
+// answers most tests.
+fn pc_is(v: Dyn, nm: Dyn, n: i64) -> Bool {
+    if isfix(v) { false } else if tag(v) < 4096 { false } else if tag(load64(v, 0)) != 4 { false } else if tag(load64(v, 16)) != n { false }
+    else if tag(load64(v, 8)) == tag(nm) { true } else { pc_nmeq(load64(v, 8), nm) }
+}
+fn pc_nmeq(a: Dyn, b: Dyn) -> Bool { a == b }
 
-// ─── integer arithmetic: eval.ax av_iadd's shapes, on the words ─────────────────────────────────
-fn pwi_min() -> i64 { 0 - 4611686018427387903 - 1 }
-fn pwi_add(p: i64, q: i64, d: Dyn) -> Dyn {
-    let r = wrapping_add(p, q)
-    if (q > 0 && r < p) || (q < 0 && r > p) { ppd_die(d, arith_ovf_msg("+")) } else { r }
+// to and from eval.ax's values, one level deep: a list or dict keeps its native elements, so only a
+// function that does not look into them may be called this way.
+fn pw_av(v: Dyn) -> AV {
+    let k = pw_kind(v)
+    if k == 0 { AVInt(v) } else if k == 1 { AVStr(v) } else if k == 2 { AVList(v) } else if k == 3 { AVMap(v) } else if k == 100 { AVBool(pw_true(v)) }
+    else if k == 6 { AVData("F64", push(list(), AVInt(v))) } else if k == 4 { AVData(pc_name(v), pw_avf(v, 0, pc_len(v), list())) }
+    else { AVClosure(list(), ANum(0, 0 - 1), list()) }
 }
-fn pwi_sub(p: i64, q: i64, d: Dyn) -> Dyn {
-    let r = wrapping_sub(p, q)
-    if (q > 0 && r > p) || (q < 0 && r < p) { ppd_die(d, arith_ovf_msg("-")) } else { r }
+fn pw_avf(v: Dyn, i: i64, n: i64, out: Dyn) -> Dyn {
+    if i < n { let x = pc_get(v, i)  let k = pw_kind(x)  pw_avf(v, i + 1, n, push(out, if k == 0 || k == 1 { pw_av(x) } else { AVInt(0) })) } else { out }
 }
-fn pwi_mul(p: i64, q: i64, d: Dyn) -> Dyn {
-    let r = wrapping_mul(p, q)
-    if p == 0 { r }
-    else if p == 0 - 1 { if q == pwi_min() { ppd_die(d, arith_ovf_msg("*")) } else { r } }
-    else if r / p != q { ppd_die(d, arith_ovf_msg("*")) } else { r }
+fn pw_avs(as: Dyn, i: i64, out: Dyn) -> Dyn { if i < len(as) { pw_avs(as, i + 1, push(out, pw_av(get(as, i)))) } else { out } }
+// `d` is a node's death context, a cell [ftable, span, run state].
+fn pw_of(a: AV, d: Dyn) -> Dyn {
+    if is_signal(a) { ps_dead(pc_get(d, 2)) } else { pw_ofv(a) }
 }
-fn pwi_div(p: i64, q: i64, d: Dyn) -> Dyn {
-    if q == 0 { ppd_die(d, arith_div0_msg("/")) }
-    else if q == 0 - 1 && p == pwi_min() { ppd_die(d, arith_ovf_msg("/")) }
-    else { p / q }
+fn pw_ofv(a: AV) -> Dyn {
+    match a {
+        AVInt(n) => n, AVStr(s) => pw_id(s), AVBool(b) => pw_id(b), AVList(l) => l, AVMap(m) => m, AVClosure(p, b, e) => pw_id(0),
+        AVData(t, fs) => if t == "F64" { pw_ofv0(get(fs, 0)) } else { pw_offs(pc_new(t, len(fs)), fs, 0) },
+    }
 }
-fn pwi_mod(p: i64, q: i64, d: Dyn) -> Dyn { if q == 0 { ppd_die(d, arith_div0_msg("%")) } else { p % q } }
+fn pw_ofv0(a: AV) -> Dyn { match a { AVInt(n) => n, _ => 0 } }
+fn pw_offs(p: Dyn, fs: Dyn, i: i64) -> Dyn { if i < len(fs) { let u = pc_set(p, i, pw_ofv(get(fs, i)))  pw_offs(p, fs, i + 1) } else { p } }
 
-fn pwv_add(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_add(x, y, d) } else { pwv_add_slow(x, y, d) } }
-fn pwv_add_slow(x: Dyn, y: Dyn, d: Dyn) -> Dyn {
-    let k = pw_kind(x)
-    if (k == 1 || k == 2) && pw_kind(y) == k { x + y } else { ppd_die(d, arith_nonnum_msg()) }   // Str/List concatenation
-}
-fn pwv_sub(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_sub(x, y, d) } else { ppd_die(d, arith_nonnum_msg()) } }
-fn pwv_mul(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_mul(x, y, d) } else { ppd_die(d, arith_nonnum_msg()) } }
-fn pwv_div(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_div(x, y, d) } else { ppd_die(d, arith_nonnum_msg()) } }
-fn pwv_mod(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_mod(x, y, d) } else { ppd_die(d, arith_nonnum_msg()) } }
+// ─── the run state and signals ──────────────────────────────────────────────────────────────────
+// S = [signal id, signal value, 1 a captured decision | 0 an abort or a death, regions in use, the empty
+// context, ftable]. A death is an abort to id -1, which no `try` has.
+fn ps_raise(s: Dyn, id: i64, v: Dyn, k: i64) -> Dyn { let a = pc_set(s, 0, id)  let b = pc_set(s, 1, v)  let c = pc_set(s, 2, k)  untag(8) }
+fn ps_dead(s: Dyn) -> Dyn { ps_raise(s, 0 - 1, 0, 0) }
+fn pd_ft(d: Dyn) -> Dyn { pc_get(d, 0) }
+fn pd_sp(d: Dyn) -> Dyn { pc_get(d, 1) }
+fn pd_s(d: Dyn) -> Dyn { pc_get(d, 2) }
+fn ps_ft(s: Dyn) -> Dyn { pc_get(s, 5) }
+// after a reference function printed a death
+fn pd_after(a: AV, d: Dyn) -> Dyn { ps_dead(pd_s(d)) }
 
-// ─── ordering: eval.ax av_lt/av_le, same refusals in the same order ─────────────────────────────
+// ─── arithmetic and ordering: the successful cases; the rest is eval.ax's own function ──────────
+// (eval_bin1 is eval.ax's operator dispatch: 0 + 1 - 2 * 3 / 4 % 5 < 6 > 7 <= 8 >=)
+fn pwv_cold(k: i64, x: Dyn, y: Dyn, d: Dyn) -> Dyn {
+    if pw_sig(x) { x } else if pw_sig(y) { y } else { pw_of(eval_bin1(k, pw_av(x), pw_av(y), pd_ft(d), pd_sp(d)), d) }
+}
+fn pwi_add(p: i64, q: i64, d: Dyn) -> Dyn { let r = wrapping_add(p, q)  if add_ovf(p, q, r) { pwv_cold(0, p, q, d) } else { r } }
+fn pwi_sub(p: i64, q: i64, d: Dyn) -> Dyn { let r = wrapping_sub(p, q)  if sub_ovf(p, q, r) { pwv_cold(1, p, q, d) } else { r } }
+fn pwi_mul(p: i64, q: i64, d: Dyn) -> Dyn { let r = wrapping_mul(p, q)  if mul_ovf(p, q, r) { pwv_cold(2, p, q, d) } else { r } }
+fn pwi_div(p: i64, q: i64, d: Dyn) -> Dyn { if q > 0 { p / q } else { pwv_cold(3, p, q, d) } }
+fn pwi_mod(p: i64, q: i64, d: Dyn) -> Dyn { if q > 0 { p % q } else { pwv_cold(4, p, q, d) } }
+// 6 a float pair, 0 not; a fixnum beside a float widens
+fn pw_flt2(x: Dyn, y: Dyn) -> Bool {
+    let a = pw_kind(x)
+    let b = pw_kind(y)
+    if a == 6 { b == 6 || b == 0 } else { a == 0 && b == 6 }
+}
+fn pw_f(x: Dyn) -> Dyn { if isfix(x) { pw_itof(x) } else { x } }
+fn pw_itof(x: i64) -> Dyn { itof(x) }
+fn pwv_add(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_add(x, y, d) } else if pw_flt2(x, y) { fadd(pw_f(x), pw_f(y)) } else { pwv_cold(0, x, y, d) } }
+fn pwv_sub(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_sub(x, y, d) } else if pw_flt2(x, y) { fsub(pw_f(x), pw_f(y)) } else { pwv_cold(1, x, y, d) } }
+fn pwv_mul(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_mul(x, y, d) } else if pw_flt2(x, y) { fmul(pw_f(x), pw_f(y)) } else { pwv_cold(2, x, y, d) } }
+fn pwv_div(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_div(x, y, d) } else if pw_flt2(x, y) { fdiv(pw_f(x), pw_f(y)) } else { pwv_cold(3, x, y, d) } }
+fn pwv_mod(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_mod(x, y, d) } else { pwv_cold(4, x, y, d) } }
 fn pwi_lt(p: i64, q: i64) -> Bool { p < q }
 fn pwi_le(p: i64, q: i64) -> Bool { p <= q }
-fn pwv_lt(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_lt(x, y) } else { pwv_ord_chk(x, y, d)  x < y } }
-fn pwv_le(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_le(x, y) } else { pwv_ord_chk(x, y, d)  x <= y } }
-fn pwv_ord_chk(x: Dyn, y: Dyn, d: Dyn) -> Dyn {
+fn pwv_lt(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_lt(x, y) } else if pw_flt2(x, y) { flt(pw_f(x), pw_f(y)) } else { pwv_cold(5, x, y, d) } }
+fn pwv_gt(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_lt(y, x) } else if pw_flt2(x, y) { flt(pw_f(y), pw_f(x)) } else { pwv_cold(6, x, y, d) } }
+fn pwv_le(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_le(x, y) } else if pw_flt2(x, y) { fle(pw_f(x), pw_f(y)) } else { pwv_cold(7, x, y, d) } }
+fn pwv_ge(x: Dyn, y: Dyn, d: Dyn) -> Dyn { if isfix(x) && isfix(y) { pwi_le(y, x) } else if pw_flt2(x, y) { fle(pw_f(y), pw_f(x)) } else { pwv_cold(8, x, y, d) } }
+
+// ─── equality: eval.ax av_seq over the words, with its depth limit and refusals ─────────────────
+fn pwv_eq(x: Dyn, y: Dyn, d: Dyn) -> Dyn {
+    if isfix(x) && isfix(y) { pw_same(x, y) } else if pw_sig(x) { x } else if pw_sig(y) { y } else { pwv_eqd(x, y, d, 0) }
+}
+fn pwv_ne(x: Dyn, y: Dyn, d: Dyn) -> Dyn { let r = pwv_eq(x, y, d)  if pw_sig(r) { r } else { !pw_true(r) } }
+fn pwv_eqd(x: Dyn, y: Dyn, d: Dyn, n: i64) -> Dyn {
     let k = pw_kind(x)
-    let j = pw_kind(y)
-    if k == 100 || j == 100 { ppd_die(d, ord_bool_msg()) }
-    else if k > 1 || j > 1 { ppd_die(d, ord_cpd_msg()) }
-    else if k != j { ppd_die(d, ord_mix_msg()) }
-    else { 0 }
+    if n > 10000 { pd_after(av_eq_cycle_die(pd_ft(d), pd_sp(d)), d) }
+    else if k != pw_kind(y) { false }
+    else if k == 0 || k == 100 { pw_same(x, y) }
+    else if k == 1 { pc_nmeq(x, y) }
+    else if k == 6 { feq(x, y) }
+    else if k == 2 { if len(x) == len(y) { pwv_eql(x, y, 0, d, n) } else { false } }
+    else if k == 4 { pwv_eqc(x, y, d, n) }
+    else if k == 3 { if len(x) == len(y) { pwv_eqm(x, y, keys(x), 0, d, n) } else { false } }
+    else { pd_after(av_eq_undef_die(pd_ft(d), pd_sp(d)), d) }
+}
+fn pwv_eql(x: Dyn, y: Dyn, i: i64, d: Dyn, n: i64) -> Dyn {
+    if i < len(x) { let r = pwv_eqd(get(x, i), get(y, i), d, n + 1)  if pw_true(r) { pwv_eql(x, y, i + 1, d, n) } else { r } } else { true }
+}
+fn pwv_eqc(x: Dyn, y: Dyn, d: Dyn, n: i64) -> Dyn {
+    let ft = pd_ft(d)
+    let t = pc_name(x)
+    if has(ft, "@eqinst:${t}") || has(ft, "@eqinst:${pc_name(y)}") { pd_after(av_eq_over_die(ft, pd_sp(d), t), d) }
+    else if pc_is(y, t, pc_len(x)) { pwv_eqf(x, y, 0, d, n) } else { false }
+}
+fn pwv_eqf(x: Dyn, y: Dyn, i: i64, d: Dyn, n: i64) -> Dyn {
+    if i < pc_len(x) { let r = pwv_eqd(pc_get(x, i), pc_get(y, i), d, n + 1)  if pw_true(r) { pwv_eqf(x, y, i + 1, d, n) } else { r } } else { true }
+}
+fn pwv_eqm(x: Dyn, y: Dyn, ks: Dyn, i: i64, d: Dyn, n: i64) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        if has(y, k) { let r = pwv_eqd(get(x, k), get(y, k), d, n + 1)  if pw_true(r) { pwv_eqm(x, y, ks, i + 1, d, n) } else { r } } else { false }
+    } else { true }
 }
 
-// ─── lists ──────────────────────────────────────────────────────────────────────────────────────
+// ─── containers ─────────────────────────────────────────────────────────────────────────────────
+fn pwv_ref2(f: Str, x: Dyn, y: Dyn, d: Dyn) -> Dyn { pw_of(eval_builtin(bi_class(f), f, push(push(list(), pw_av(x)), pw_av(y)), pd_ft(d), pd_sp(d)), d) }
 fn pwv_get(c: Dyn, k: Dyn, d: Dyn) -> Dyn {
     let kd = pw_kind(c)
-    if kd == 2 { if isfix(k) && k >= 0 && k < len(c) { get(c, k) } else { ppd_die(d, pf_list_msg(to_str(k), len(c))) } }
-    else if kd == 1 { let p = print("error: interpreter: get on Str: no index semantics (ADR-0128) - use s[i] / std::str")  0 }
-    else { ppd_die(d, pf_noidx_msg()) }
+    if kd == 2 && isfix(k) && k >= 0 && k < len(c) { get(c, k) }
+    else if kd == 3 && pw_kind(k) == 1 && has(c, k) { get(c, k) }
+    else if kd == 4 && isfix(k) && k >= 0 && k < pc_len(c) { pc_get(c, k) }
+    else { pwv_ref2("get", c, k, d) }
 }
 fn pwv_index(c: Dyn, k: Dyn, d: Dyn) -> Dyn {
-    if pw_kind(c) == 1 { if isfix(k) && k >= 0 && k < len(c) { char_at(c, k) } else { ppd_die(d, pf_str_msg(to_str(k), len(c))) } }
-    else { pwv_get(c, k, d) }
+    if pw_kind(c) != 1 { pwv_get(c, k, d) } else if isfix(k) && k >= 0 && k < len(c) { char_at(c, k) } else { pwv_ref2("index_at", c, k, d) }
+}
+fn pwv_get_or(c: Dyn, k: Dyn, v: Dyn, d: Dyn) -> Dyn {
+    let kd = pw_kind(c)
+    if kd == 3 { if pw_kind(k) != 1 { pwv_ref2("has", c, k, d) } else if has(c, k) { get(c, k) } else { v } }
+    else if !isfix(k) || k < 0 { v }
+    else if kd == 2 { if k < len(c) { get(c, k) } else { v } }
+    else if kd == 1 { if k < len(c) { char_at(c, k) } else { v } }
+    else if kd == 4 { if k < pc_len(c) { pc_get(c, k) } else { v } } else { v }
 }
 fn pwv_set(c: Dyn, k: Dyn, v: Dyn, d: Dyn) -> Dyn {
-    if pw_kind(c) != 2 { ppd_die(d, pf_noset_msg()) }
-    else if isfix(k) && k >= 0 && k < len(c) { set(c, k, v) } else { ppd_die(d, pf_set_msg(to_str(k), len(c))) }
+    if pw_kind(c) == 2 && isfix(k) && k >= 0 && k < len(c) { set(c, k, v) }
+    else { pw_of(eval_builtin(1, "set", push(push(push(list(), pw_av(c)), pw_av(k)), AVInt(0)), pd_ft(d), pd_sp(d)), d) }
 }
-fn pwv_push(c: Dyn, v: Dyn) -> Dyn { if pw_kind(c) == 2 { push(c, v) } else { push(list(), v) } }   // eval.ax as_list
-fn pwv_len(c: Dyn) -> Dyn { let k = pw_kind(c)  if k == 1 || k == 2 { len(c) } else { 0 } }
+fn pwv_list(c: Dyn) -> Dyn { if pw_kind(c) == 2 { c } else { list() } }   // eval.ax as_list
+fn pwv_dict(c: Dyn) -> Dyn { if pw_kind(c) == 3 { c } else { dict() } }   // eval.ax as_map
+fn pwv_len(c: Dyn) -> Dyn { let k = pw_kind(c)  if k == 1 || k == 2 || k == 3 { len(c) } else { 0 } }
+fn pwv_insert(c: Dyn, k: Dyn, v: Dyn, d: Dyn) -> Dyn { if pw_kind(k) == 1 { insert(pwv_dict(c), k, v) } else { pwv_ref2("has", c, k, d) } }
+fn pwv_has(c: Dyn, k: Dyn, d: Dyn) -> Dyn { if pw_kind(k) == 1 { has(pwv_dict(c), k) } else { pwv_ref2("has", c, k, d) } }
 
-// ─── functions and frames ───────────────────────────────────────────────────────────────────────
-// a function record: [body closure, slot count, live depth, frame pool, arity, name].
-// A frame is a list of slots. No covered construct can keep a frame after its call returns (lambdas are
-// refused), so with `pool` on, a function's frames are reused by call depth.
-fn ppf_zeros(l: Dyn, n: i64) -> Dyn { if n > 0 { ppf_zeros(push(l, 0), n - 1) } else { l } }
-fn ppf_enter(c: Dyn) -> Dyn {
-    let dp = get(c, 2)
-    let pool = get(c, 3)
-    let u = set(c, 2, dp + 1)
-    if dp < len(pool) { get(pool, dp) } else { let f = ppf_zeros(list(), get(c, 1))  let p = push(pool, f)  f }
+// ─── regions (ADR-0153): eval.ax's birth registry, asked only when the program opens a region ───
+fn pr_on(s: Dyn) -> Bool { tag(pc_get(s, 3)) != tag(0) }
+fn pr_birth(f: Str, v: Dyn, s: Dyn) -> Dyn { if pr_on(s) { let u = rgn_birth(f, pw_av(v), ps_ft(s))  v } else { v } }
+fn pr_bad(v: Dyn, s: Dyn) -> Bool { let k = pw_kind(v)  if k == 2 || k == 3 { pr_on(s) && rgn_val_bad(pw_av(v), ps_ft(s)) } else { false } }
+fn pr_any(as: Dyn, i: i64, s: Dyn) -> Bool { if i < len(as) { pr_bad(get(as, i), s) || pr_any(as, i + 1, s) } else { false } }
+fn pr_depth(s: Dyn) -> Dyn { if pr_on(s) { rgn_depth(ps_ft(s)) } else { 0 } }
+fn pr_restore(s: Dyn, d0: Dyn) -> i64 { if pr_on(s) { rgn_restore(ps_ft(s), d0) } else { 0 } }
+fn pr_trail_die(s: Dyn) -> Dyn { let a = rgn_trail_die(ps_ft(s))  ps_dead(s) }
+// region_promote: eval.ax rgn_promote over the words. 0 promotable, 1 a closure, 2 too deep.
+fn prp_bad(v: Dyn, n: i64) -> i64 {
+    let k = pw_kind(v)
+    if n > 10000 { 2 } else if k == 5 { 1 } else if k == 2 { prp_badl(v, 0, n) } else if k == 4 { prp_badf(v, 0, n) } else if k == 3 { prp_badm(v, keys(v), 0, n) } else { 0 }
 }
-// a self tail call stores its arguments and answers the null word, which no program value is.
-fn ppf_run(b: Dyn, fr: Dyn) -> Dyn { let r = b(fr)  if is_null(r) { ppf_run(b, fr) } else { r } }
-fn ppf_leave(c: Dyn, r: Dyn) -> Dyn { let u = set(c, 2, get(c, 2) - 1)  r }
-
-// call a prepared function from native code, with a list of arguments
-fn ppf_fill(fr: Dyn, args: Dyn, i: i64) -> i64 { if i < len(args) { let u = set(fr, i, get(args, i))  ppf_fill(fr, args, i + 1) } else { 0 } }
-pub fn prep_call(c: Dyn, args: Dyn) -> Dyn {
-    let fr = ppf_zeros(list(), get(c, 1))
-    ppf_fill(fr, args, 0)
-    ppf_run(get(c, 0), fr)
+fn prp_badl(l: Dyn, i: i64, n: i64) -> i64 { if i < len(l) { let r = prp_bad(get(l, i), n + 1)  if r > 0 { r } else { prp_badl(l, i + 1, n) } } else { 0 } }
+fn prp_badf(c: Dyn, i: i64, n: i64) -> i64 { if i < pc_len(c) { let r = prp_bad(pc_get(c, i), n + 1)  if r > 0 { r } else { prp_badf(c, i + 1, n) } } else { 0 } }
+fn prp_badm(m: Dyn, ks: Dyn, i: i64, n: i64) -> i64 { if i < len(ks) { let r = prp_bad(get(m, get(ks, i)), n + 1)  if r > 0 { r } else { prp_badm(m, ks, i + 1, n) } } else { 0 } }
+fn prp_copy(v: Dyn, st: Dyn, rid: i64) -> Dyn {
+    let k = pw_kind(v)
+    if k == 1 { substr(v, 0, len(v)) }
+    else if k == 2 { prp_reg(prp_copyl(v, 0, list(), st, rid), st, rid) }
+    else if k == 3 { prp_reg(prp_copym(v, keys(v), 0, dict(), st, rid), st, rid) }
+    else if k == 4 { prp_copyf(v, 0, pc_new(pc_name(v), pc_len(v)), st, rid) } else { v }
 }
-
-// ─── preparation ────────────────────────────────────────────────────────────────────────────────
-// `cx`: ft (ftable), cells (name -> function record), err (refusals), nat (name -> native address),
-// fuse / pool (0 or 1: the two optimizations measured in the report).
-fn ppx_refuse(cx: Dyn, sp: i64, why: Str) -> Dyn {
-    push(get(cx, "err"), rt_die_msg(get(cx, "ft"), sp, concat("prep: not covered: ", why)))
-    fn(fr) => 0
-}
-fn ppx_d(cx: Dyn, sp: i64) -> Dyn { push(push(list(), get(cx, "ft")), sp) }
-// scope: a list of names, innermost last; a name's slot is its index. `fnc` is the enclosing record.
-fn ppx_slot(scope: Dyn, x: Str, i: i64) -> i64 { if i < 0 { 0 - 1 } else if get(scope, i) == x { i } else { ppx_slot(scope, x, i - 1) } }
-fn ppx_find(scope: Dyn, x: Str) -> i64 { ppx_slot(scope, x, len(scope) - 1) }
-fn ppx_with(scope: Dyn, x: Str) -> Dyn { push(scope + list(), x) }
-
-fn prep(e: AE, scope: Dyn, fnc: Dyn, tail: Bool, cx: Dyn) -> Dyn {
-    match e {
-        ANum(n, sp) => if is_bool_sp(sp) { let b = n == 1  fn(fr) => b } else { fn(fr) => n },
-        AStr(s, sp) => fn(fr) => s,
-        AVar(x, sp) => {
-            let k = ppx_find(scope, x)
-            if k < 0 { ppx_refuse(cx, sp, "`${x}` is not a local (a function used as a value?)") } else { fn(fr) => get(fr, k) }
-        },
-        AAdd(a, b) => ppx_bin(0, a, b, scope, fnc, cx),
-        ASub(a, b) => ppx_bin(1, a, b, scope, fnc, cx),
-        AMul(a, b) => ppx_bin(2, a, b, scope, fnc, cx),
-        ADiv(a, b) => ppx_bin(3, a, b, scope, fnc, cx),
-        AMod(a, b) => ppx_bin(4, a, b, scope, fnc, cx),
-        ALt(a, b) => ppx_bin(5, a, b, scope, fnc, cx),
-        AGt(a, b) => ppx_bin(6, a, b, scope, fnc, cx),
-        ALe(a, b) => ppx_bin(7, a, b, scope, fnc, cx),
-        AGe(a, b) => ppx_bin(8, a, b, scope, fnc, cx),
-        AEq(a, b) => ppx_bin(9, a, b, scope, fnc, cx),
-        ANe(a, b) => ppx_bin(10, a, b, scope, fnc, cx),
-        AAnd(a, b) => {
-            let f = prep(a, scope, fnc, false, cx)
-            let g = prep(b, scope, fnc, false, cx)
-            fn(fr) => if pw_true(f(fr)) { pw_true(g(fr)) } else { false }
-        },
-        AOr(a, b) => {
-            let f = prep(a, scope, fnc, false, cx)
-            let g = prep(b, scope, fnc, false, cx)
-            fn(fr) => if pw_true(f(fr)) { true } else { pw_true(g(fr)) }
-        },
-        ALet(x, v, b) => ppx_let(x, v, b, scope, fnc, tail, cx),
-        AIf(c, t, el) => {
-            let g = prep(t, scope, fnc, tail, cx)
-            let h = prep(el, scope, fnc, tail, cx)
-            ppx_if(c, g, h, scope, fnc, cx)
-        },
-        ACall(f, args, sp) => ppx_call(f, args, sp, scope, fnc, tail, cx),
-        ACtor(t, args, sp) => ppx_refuse(cx, sp, "the constructor `${t}`"),
-        AMatch(s, arms) => ppx_refuse(cx, ae_span(s), "`match`"),
-        AField(b, f) => ppx_refuse(cx, ae_span(b), "the field read `.${f}`"),
-        AWith(h, b) => ppx_refuse(cx, ae_span(b), "`with ${h}`"),
-        ALam(p, pty, b) => ppx_refuse(cx, ae_span(b), "a lambda"),
-        ATry(b, m, h) => ppx_refuse(cx, ae_span(b), "`try` (a loop with break/continue is one)"),
-        AWithCap(c, h, b) => ppx_refuse(cx, ae_span(b), "`with ${c} = ${h}`"),
-        APerform(c, o, ar) => ppx_refuse(cx, ae_span(c), "the directed perform `.${o}`"),
-    }
-}
-fn ppx_let(x: Str, v: AE, b: AE, scope: Dyn, fnc: Dyn, tail: Bool, cx: Dyn) -> Dyn {
-    if substr(x, 0, 8) == "$unwind$" { ppx_refuse(cx, ae_span(v), "a region bracket") }
+fn prp_reg(v: Dyn, st: Dyn, rid: i64) -> Dyn { let u = insert(st, concat("b:", int_to_str(tag(v))), rid)  v }
+fn prp_copyl(l: Dyn, i: i64, out: Dyn, st: Dyn, rid: i64) -> Dyn { if i < len(l) { prp_copyl(l, i + 1, push(out, prp_copy(get(l, i), st, rid)), st, rid) } else { out } }
+fn prp_copyf(c: Dyn, i: i64, out: Dyn, st: Dyn, rid: i64) -> Dyn { if i < pc_len(c) { let u = pc_set(out, i, prp_copy(pc_get(c, i), st, rid))  prp_copyf(c, i + 1, out, st, rid) } else { out } }
+fn prp_copym(m: Dyn, ks: Dyn, i: i64, out: Dyn, st: Dyn, rid: i64) -> Dyn { if i < len(ks) { let k = get(ks, i)  prp_copym(m, ks, i + 1, insert(out, k, prp_copy(get(m, k), st, rid)), st, rid) } else { out } }
+fn prp_promote(v: Dyn, s: Dyn) -> Dyn {
+    let ft = ps_ft(s)
+    let n = rgn_depth(ft)
+    if n < 1 { v }
     else {
-        let k = len(scope)
-        if k + 1 > get(fnc, 1) { let u = set(fnc, 1, k + 1)  0 } else { 0 }
-        let f = prep(v, scope, fnc, false, cx)
-        let g = prep(b, ppx_with(scope, x), fnc, tail, cx)
-        fn(fr) => { let u = set(fr, k, f(fr))  g(fr) }
-    }
-}
-// an operand the fused nodes know: a slot number, or -1; a fixnum literal, or not
-fn ppx_vslot(e: AE, scope: Dyn, cx: Dyn) -> i64 { match e { AVar(x, sp) => if get(cx, "fuse") == 1 { ppx_find(scope, x) } else { 0 - 1 }, _ => 0 - 1 } }
-fn ppx_lit(e: AE, cx: Dyn) -> Bool { match e { ANum(n, sp) => get(cx, "fuse") == 1 && !is_bool_sp(sp), _ => false } }
-fn ppx_litv(e: AE) -> i64 { match e { ANum(n, sp) => n, _ => 0 } }
-
-fn ppx_bin(op: i64, a: AE, b: AE, scope: Dyn, fnc: Dyn, cx: Dyn) -> Dyn {
-    let d = ppx_d(cx, ae_span2(a, b))
-    let i = ppx_vslot(a, scope, cx)
-    let j = ppx_vslot(b, scope, cx)
-    if i >= 0 && ppx_lit(b, cx) { ppx_bin_vc(op, i, ppx_litv(b), d) }
-    else if i >= 0 && j >= 0 { ppx_bin_vv(op, i, j, d) }
-    else {
-        let f = prep(a, scope, fnc, false, cx)
-        if ppx_lit(b, cx) { ppx_bin_ec(op, f, ppx_litv(b), d) } else { ppx_bin_ee(op, f, prep(b, scope, fnc, false, cx), d) }
-    }
-}
-fn ppx_bin_ee(op: i64, f: Dyn, g: Dyn, d: Dyn) -> Dyn {
-    if op == 0 { fn(fr) => { let x = f(fr)  pwv_add(x, g(fr), d) } }
-    else if op == 1 { fn(fr) => { let x = f(fr)  pwv_sub(x, g(fr), d) } }
-    else if op == 2 { fn(fr) => { let x = f(fr)  pwv_mul(x, g(fr), d) } }
-    else if op == 3 { fn(fr) => { let x = f(fr)  pwv_div(x, g(fr), d) } }
-    else if op == 4 { fn(fr) => { let x = f(fr)  pwv_mod(x, g(fr), d) } }
-    else if op == 5 { fn(fr) => { let x = f(fr)  pwv_lt(x, g(fr), d) } }
-    else if op == 6 { fn(fr) => { let x = f(fr)  pwv_lt(g(fr), x, d) } }
-    else if op == 7 { fn(fr) => { let x = f(fr)  pwv_le(x, g(fr), d) } }
-    else if op == 8 { fn(fr) => { let x = f(fr)  pwv_le(g(fr), x, d) } }
-    else if op == 9 { fn(fr) => { let x = f(fr)  x == g(fr) } }
-    else { fn(fr) => { let x = f(fr)  x != g(fr) } }
-}
-fn ppx_bin_vc(op: i64, i: i64, c: Dyn, d: Dyn) -> Dyn {
-    if op == 0 { fn(fr) => pwv_add(get(fr, i), c, d) }
-    else if op == 1 { fn(fr) => pwv_sub(get(fr, i), c, d) }
-    else if op == 2 { fn(fr) => pwv_mul(get(fr, i), c, d) }
-    else if op == 3 { fn(fr) => pwv_div(get(fr, i), c, d) }
-    else if op == 4 { fn(fr) => pwv_mod(get(fr, i), c, d) }
-    else if op == 5 { fn(fr) => pwv_lt(get(fr, i), c, d) }
-    else if op == 6 { fn(fr) => pwv_lt(c, get(fr, i), d) }
-    else if op == 7 { fn(fr) => pwv_le(get(fr, i), c, d) }
-    else if op == 8 { fn(fr) => pwv_le(c, get(fr, i), d) }
-    else if op == 9 { fn(fr) => get(fr, i) == c }
-    else { fn(fr) => get(fr, i) != c }
-}
-fn ppx_bin_vv(op: i64, i: i64, j: i64, d: Dyn) -> Dyn {
-    if op == 0 { fn(fr) => pwv_add(get(fr, i), get(fr, j), d) }
-    else if op == 1 { fn(fr) => pwv_sub(get(fr, i), get(fr, j), d) }
-    else if op == 2 { fn(fr) => pwv_mul(get(fr, i), get(fr, j), d) }
-    else if op == 3 { fn(fr) => pwv_div(get(fr, i), get(fr, j), d) }
-    else if op == 4 { fn(fr) => pwv_mod(get(fr, i), get(fr, j), d) }
-    else if op == 5 { fn(fr) => pwv_lt(get(fr, i), get(fr, j), d) }
-    else if op == 6 { fn(fr) => pwv_lt(get(fr, j), get(fr, i), d) }
-    else if op == 7 { fn(fr) => pwv_le(get(fr, i), get(fr, j), d) }
-    else if op == 8 { fn(fr) => pwv_le(get(fr, j), get(fr, i), d) }
-    else if op == 9 { fn(fr) => get(fr, i) == get(fr, j) }
-    else { fn(fr) => get(fr, i) != get(fr, j) }
-}
-fn ppx_bin_ec(op: i64, f: Dyn, c: Dyn, d: Dyn) -> Dyn {
-    if op == 0 { fn(fr) => pwv_add(f(fr), c, d) }
-    else if op == 1 { fn(fr) => pwv_sub(f(fr), c, d) }
-    else if op == 4 { fn(fr) => pwv_mod(f(fr), c, d) }
-    else { ppx_bin_ee(op, f, fn(fr) => c, d) }
-}
-// `if x < y` / `if x < const` test the condition in the branch node itself when fused
-fn ppx_if(c: AE, g: Dyn, h: Dyn, scope: Dyn, fnc: Dyn, cx: Dyn) -> Dyn {
-    match c {
-        ALt(a, b) => {
-            let i = ppx_vslot(a, scope, cx)
-            let j = ppx_vslot(b, scope, cx)
-            let d = ppx_d(cx, ae_span2(a, b))
-            let n = ppx_litv(b)
-            if i >= 0 && j >= 0 { fn(fr) => if pw_true(pwv_lt(get(fr, i), get(fr, j), d)) { g(fr) } else { h(fr) } }
-            else if i >= 0 && ppx_lit(b, cx) { fn(fr) => if pw_true(pwv_lt(get(fr, i), n, d)) { g(fr) } else { h(fr) } }
-            else { ppx_if_e(prep(c, scope, fnc, false, cx), g, h) }
-        },
-        _ => ppx_if_e(prep(c, scope, fnc, false, cx), g, h),
-    }
-}
-fn ppx_if_e(f: Dyn, g: Dyn, h: Dyn) -> Dyn { fn(fr) => if pw_true(f(fr)) { g(fr) } else { h(fr) } }
-
-// ─── calls ──────────────────────────────────────────────────────────────────────────────────────
-fn ppx_args(args: Dyn, i: i64, scope: Dyn, fnc: Dyn, cx: Dyn, out: Dyn) -> Dyn {
-    if i < len(args) { ppx_args(args, i + 1, scope, fnc, cx, push(out, prep(get(args, i), scope, fnc, false, cx))) } else { out }
-}
-// evaluate argument closures left to right into a fresh list
-fn pwv_args(as: Dyn, i: i64, fr: Dyn, out: Dyn) -> Dyn {
-    if i < len(as) { let f = get(as, i)  pwv_args(as, i + 1, fr, push(out, f(fr))) } else { out }
-}
-fn ppx_strlit(e: AE) -> Str { match e { AStr(s, sp) => s, _ => "" } }
-
-fn ppx_call(f: Str, args: Dyn, sp: i64, scope: Dyn, fnc: Dyn, tail: Bool, cx: Dyn) -> Dyn {
-    let ft = get(cx, "ft")
-    if substr(f, 0, 4) == "@ty:" { prep(get(args, 0), scope, fnc, false, cx) }
-    else if substr(f, 0, 6) == "@cast:" && len(args) == 3 { ppx_cast(substr(f, 6, len(f) - 6), args, sp, scope, fnc, cx) }
-    else if substr(f, 0, 1) == "@" || f == "resume" { ppx_refuse(cx, sp, "`${f}`") }
-    else if ppx_find(scope, f) >= 0 { ppx_refuse(cx, sp, "a call of the local `${f}`") }
-    else if has(ft, concat("@op:", f)) { ppx_refuse(cx, sp, "the effect operation `${f}`") }
-    else {
-        let as = ppx_args(args, 0, scope, fnc, cx, list())
-        if bi_class(f) != 0 { ppx_builtin(f, as, sp, cx) }
-        else if has(get(cx, "nat"), f) { ppx_native(get(get(cx, "nat"), f), as, sp, cx) }
-        else if !has(ft, f) { ppx_refuse(cx, sp, "the unknown function `${f}`") }
-        else {
-            let c = ppx_fn(f, cx)
-            if get(c, 4) != len(args) { ppx_refuse(cx, sp, "a call of `${f}` with the wrong number of arguments") }
-            else if tail && f == get(fnc, 5) { ppx_self(as) }
-            else { ppx_user(c, as, get(cx, "pool") == 1) }
+        let bad = prp_bad(v, 0)
+        if bad > 0 {
+            // the reference prints the refusal, for a value of the same fault
+            let l = list()
+            let c = push(l, AVList(l))
+            let a = rgn_promote(if bad == 1 { AVClosure(list(), ANum(0, 0 - 1), list()) } else { AVList(l) }, ft)
+            ps_dead(s)
+        } else {
+            let st = get(ft, "@rgn")
+            prp_copy(v, st, if n > 1 { get(st, concat("s:", int_to_str(n - 2))) } else { 0 })
         }
     }
 }
 
-// the record of unit function `f`, prepared on first request (its record exists before its body is
-// prepared, so recursion finds it)
-fn ppx_fn(f: Str, cx: Dyn) -> Dyn {
+// ─── functions and frames ───────────────────────────────────────────────────────────────────────
+// a function record C = [body, slots, free frames, arity, name, captured outer slots, parameters,
+// first refusal, records it can reach, a code address for closure cells].
+fn pf_new(name: Str, ps: Dyn, caps: Dyn) -> Dyn {
+    let c = pc_new(0, 10)
+    let code = fn(x) => x
+    let u6 = pc_set(c, 9, load64(code, 8))
+    let u0 = pc_set(c, 1, 2 + len(ps) + len(caps))
+    let u1 = pc_set(c, 3, len(ps))
+    let u2 = pc_set(c, 4, name)
+    let u3 = pc_set(c, 5, caps)
+    let u4 = pc_set(c, 6, ps)
+    let u5 = pc_set(c, 7, "")
+    pc_set(c, 8, list())
+}
+// take a frame from the free list, or make one; give it back. The list does not need stack order.
+fn pf_enter(c: Dyn, k: Dyn) -> Dyn {
+    let f = load64(c, 40)
+    if isfix(f) { let g = pc_new(0, pc_get(c, 1))  store64(g, 24, k) }
+    else { let u = store64(c, 40, load64(f, 32))  store64(f, 24, k) }
+}
+fn pf_leave(c: Dyn, f: Dyn, r: Dyn) -> Dyn { let u = store64(f, 32, load64(c, 40))  let w = store64(c, 40, f)  r }
+// the null word asks for another turn: a self tail call has stored its arguments in the frame.
+fn pf_loop(b: Dyn, fr: Dyn) -> Dyn { let r = b(fr)  if is_null(r) { pf_loop(b, fr) } else { r } }
+fn pf_run(c: Dyn, fr: Dyn) -> Dyn { pf_leave(c, fr, pf_loop(load64(c, 24), fr)) }
+// store a list from slot `at` on
+fn pf_fill(fr: Dyn, l: Dyn, i: i64, n: i64, at: i64) -> i64 { if i < n { let u = pc_set(fr, at + i, get(l, i))  pf_fill(fr, l, i + 1, n, at) } else { 0 } }
+fn pf_call(c: Dyn, args: Dyn, k: Dyn) -> Dyn { let f = pf_enter(c, k)  let u = pf_fill(f, args, 0, pc_get(c, 3), 2)  pf_run(c, f) }
+
+// a closure value is a native closure cell (tag 5) whose captures are [record, context, value..]. Its
+// recorded arity matches no call, so compiled code that calls it stops with the arity message.
+fn pv_clo(c: Dyn, k: Dyn, n: i64) -> Dyn {
+    let q = mem_alloc(16 + n * 8)
+    let a = store64(q, 0, c)
+    let b = store64(q, 8, k)
+    let z = pv_zero(q, 0, n)
+    let p = mem_alloc(40)
+    let u = store64(p, 0, untag(5))
+    let v = store64(p, 8, pc_get(c, 9))
+    let w = store64(p, 16, untag(n + 2))
+    let x = store64(p, 24, q)
+    store64(p, 32, 1000000)
+}
+fn pv_zero(q: Dyn, i: i64, n: i64) -> i64 { if i < n { let u = store64(q, 16 + i * 8, 0)  pv_zero(q, i + 1, n) } else { 0 } }
+fn pv_caps(p: Dyn, fr: Dyn, src: Dyn, i: i64) -> Dyn { if i < len(src) { let u = store64(load64(p, 24), 16 + i * 8, pc_get(fr, get(src, i)))  pv_caps(p, fr, src, i + 1) } else { p } }
+fn pv_copy(q: Dyn, fr: Dyn, i: i64, n: i64, at: i64) -> i64 { if i < n { let u = pc_set(fr, at + i, load64(q, 16 + i * 8))  pv_copy(q, fr, i + 1, n, at) } else { 0 } }
+// the frame of a closure call, captures in place; the caller stores the arguments. The null word: wrong arity.
+fn pv_enter(f: Dyn, n: i64, k: Dyn, s: Dyn) -> Dyn {
+    let q = load64(f, 24)
+    let c = load64(q, 0)
+    if tag(load64(c, 48)) != tag(n) { untag(0) }
+    else {
+        let fr = pf_enter(c, pk_fill(load64(q, 8), k, s))
+        let u = pv_copy(q, fr, 0, len(pc_get(c, 5)), 2 + n)
+        fr
+    }
+}
+fn pv_arity_die(f: Dyn, n: i64, d: Dyn) -> Dyn {
+    let c = load64(load64(f, 24), 0)
+    let a = apply_local(AVClosure(pc_get(c, 6), ANum(0, 0 - 1), list()), pv_ints(n, list()), dict(), pd_ft(d), pd_sp(d))
+    ps_dead(pd_s(d))
+}
+fn pv_ints(n: i64, out: Dyn) -> Dyn { if n > 0 { pv_ints(n - 1, push(out, AVInt(0))) } else { out } }
+
+// ─── the effect context ─────────────────────────────────────────────────────────────────────────
+// K = [handler stack, frames by stack index, continuation, contexts of its clauses, replaying frames,
+// trail slot] is eval.ax's "$h", "$f:*"/"$ts:*" and "$kont", and never changes once made. Slot 0 of a
+// frame holds it. The continuation is the with-frame that `resume` runs again, or 0.
+//   a stack entry   [0, effect number] a `try`, or [1, handler, clause per operation number, can replay]
+//   a clause        [record, tail-resumptive, multi-shot]
+//   a with-frame F  [body record, captured values, K, can replay, closed, region depth, trail length,
+//                   trail cursor, trail, id]
+fn pk_new(h: Dyn, f: Dyn, kont: Dyn, slot: Dyn, nr: Dyn) -> Dyn { let k = pc_new(0, 6)  let a = pc_set(k, 0, h)  let b = pc_set(k, 1, f)  let c = pc_set(k, 2, kont)  let d = pc_set(k, 5, slot)  pc_set(k, 4, nr) }
+fn pk_plain(k: Dyn) -> Bool { len(pc_get(k, 0)) == 0 && len(pc_get(k, 1)) == 0 && isfix(pc_get(k, 2)) }
+fn pk_take(l: Dyn, i: i64, n: i64, out: Dyn) -> Dyn { if i < n { pk_take(l, i + 1, n, push(out, get(l, i))) } else { out } }
+fn pk_pad(l: Dyn, n: i64) -> Dyn { if len(l) < n { pk_pad(push(l, 0), n) } else { l } }
+fn pk_count(fs: Dyn, i: i64, n: i64) -> i64 { if i < len(fs) { pk_count(fs, i + 1, if pk_rep(get(fs, i)) { n + 1 } else { n }) } else { n } }
+fn pk_rep(f: Dyn) -> Bool { if isfix(f) { false } else { pw_true(pc_get(f, 3)) } }
+fn pk_frame(k: Dyn, id: i64) -> Dyn { let fs = pc_get(k, 1)  if id >= 0 && id < len(fs) { get(fs, id) } else { 0 } }
+// K with entry `e` on the stack; `f` its with-frame, or 0 for a `try` (which leaves the frames alone)
+fn pk_push(k: Dyn, e: Dyn, f: Dyn) -> Dyn {
+    let h = pc_get(k, 0)
+    let n = len(h)
+    let h2 = push(pk_take(h, 0, n, list()), e)
+    if isfix(f) { pk_new(h2, pc_get(k, 1), pc_get(k, 2), pc_get(k, 5), pc_get(k, 4)) }
+    else {
+        let fs = pk_pad(pk_take(pc_get(k, 1), 0, len(pc_get(k, 1)), list()), n + 1)
+        let u = set(fs, n, f)
+        pk_new(h2, fs, pc_get(k, 2), pc_get(k, 5), pk_count(fs, 0, 0))
+    }
+}
+// the context a clause runs in: the first `n` handlers, every frame, and no continuation. Kept in K.
+fn pk_below(k: Dyn, n: i64) -> Dyn {
+    let c0 = pc_get(k, 3)
+    let c = if isfix(c0) { let l = pk_pad(list(), len(pc_get(k, 0)) + 1)  let u = pc_set(k, 3, l)  l } else { c0 }
+    let r = get(c, n)
+    if isfix(r) { let b = pk_new(pk_take(pc_get(k, 0), 0, n, list()), pc_get(k, 1), 0, 0, pc_get(k, 4))  let u = set(c, n, b)  b } else { r }
+}
+// a closure runs in the context it captured, completed by the caller's where it has none (ADR-0139 V2)
+fn pk_fill(ck: Dyn, k: Dyn, s: Dyn) -> Dyn {
+    if pw_same(ck, k) { k } else if pw_same(k, pc_get(s, 4)) { ck } else if pw_same(ck, pc_get(s, 4)) { k } else if pk_plain(ck) { k }
+    else {
+        let fs = pk_merge(pc_get(ck, 1), pc_get(k, 1), 0, list())
+        pk_new(if len(pc_get(ck, 0)) == 0 { pc_get(k, 0) } else { pc_get(ck, 0) }, fs, if isfix(pc_get(ck, 2)) { pc_get(k, 2) } else { pc_get(ck, 2) }, if isfix(pc_get(ck, 2)) { pc_get(k, 5) } else { pc_get(ck, 5) }, pk_count(fs, 0, 0))
+    }
+}
+fn pk_merge(a: Dyn, b: Dyn, i: i64, out: Dyn) -> Dyn {
+    if i < len(a) || i < len(b) { let x = if i < len(a) { get(a, i) } else { 0 }  pk_merge(a, b, i + 1, push(out, if isfix(x) && i < len(b) { get(b, i) } else { x })) } else { out }
+}
+
+// ─── performing ─────────────────────────────────────────────────────────────────────────────────
+// `o` = [operation number, its effect's number, name, run state]
+fn pe_perform(o: Dyn, args: Dyn, k: Dyn) -> Dyn { pe_walk(o, args, k, pc_get(k, 0), len(pc_get(k, 0)) - 1) }
+fn pe_walk(o: Dyn, args: Dyn, k: Dyn, h: Dyn, i: i64) -> Dyn {
+    if i >= 0 {
+        let e = get(h, i)
+        if tag(pc_get(e, 0)) == tag(0) {
+            if pw_same(pc_get(e, 1), pc_get(o, 1)) { ps_raise(pc_get(o, 3), i, if len(args) > 0 { get(args, 0) } else { 0 }, 0) } else { pe_walk(o, args, k, h, i - 1) }
+        } else {
+            let cl = get(pc_get(e, 2), pc_get(o, 0))
+            if isfix(cl) { pe_walk(o, args, k, h, i - 1) } else { pe_at(cl, args, i, i, k, pc_get(o, 3)) }
+        }
+    } else { let a = perform(pc_get(o, 2), list(), dict(), ps_ft(pc_get(o, 3)))  ps_dead(pc_get(o, 3)) }
+}
+// eval.ax perform_at: an operation handled at index `id`, performed inside the frames above it. A frame
+// among them that can replay answers from its trail, or records the result (ADR-0193).
+// `hn` = how many handlers a tail-resumptive clause sees.
+fn pe_at(cl: Dyn, args: Dyn, id: i64, hn: i64, k: Dyn, s: Dyn) -> Dyn {
+    if tag(pc_get(k, 4)) == tag(0) || !pe_inner(pc_get(k, 1), len(pc_get(k, 0)) - 1, id) { pe_run(cl, args, id, hn, k, s) }
+    else {
+        let fs = pe_outer(pc_get(k, 1), len(pc_get(k, 0)) - 1, id, list())
+        let hit = pe_hit(fs, 0)
+        if len(hit) > 0 { get(hit, 0) }
+        else {
+            let at = pe_curs(fs, 0, list())
+            let v = pe_run(cl, args, id, hn, k, s)
+            if pw_sig(v) { v } else if pr_bad(v, s) { pr_trail_die(s) } else { let u = pe_note(fs, at, 0, v)  v }
+        }
+    }
+}
+fn pe_run(cl: Dyn, args: Dyn, id: i64, hn: i64, k: Dyn, s: Dyn) -> Dyn { if pw_true(pc_get(cl, 1)) { pf_call(pc_get(cl, 0), args, pk_below(k, hn)) } else { pe_ms(cl, args, id, k, s) } }
+fn pe_inner(fs: Dyn, i: i64, id: i64) -> Bool { if i > id { if i < len(fs) && pk_rep(get(fs, i)) { true } else { pe_inner(fs, i - 1, id) } } else { false } }
+fn pe_outer(fs: Dyn, i: i64, id: i64, out: Dyn) -> Dyn { if i > id { pe_outer(fs, i - 1, id, if i < len(fs) && pk_rep(get(fs, i)) { push(out, get(fs, i)) } else { out }) } else { out } }
+fn pt_n(f: Dyn) -> Dyn { pc_get(f, 6) }
+fn pt_cur(f: Dyn) -> Dyn { pc_get(f, 7) }
+// put `v` at trail slot `i`, dropping what followed, with the cursor at `c`
+fn pt_put(f: Dyn, i: i64, v: Dyn, c: i64) -> i64 {
+    let l = pc_get(f, 8)
+    let u = if i < len(l) { set(l, i, v) } else { push(l, v) }
+    let a = pc_set(f, 6, i + 1)
+    let b = pc_set(f, 7, c)
+    0
+}
+fn pt_next(f: Dyn, i: i64) -> Dyn { let u = pc_set(f, 7, i + 1)  get(pc_get(f, 8), i) }
+fn pe_hit(fs: Dyn, i: i64) -> Dyn {
+    if i < len(fs) {
+        let f = get(fs, i)
+        if pt_cur(f) < pt_n(f) { push(list(), pt_next(f, pt_cur(f))) }
+        else { let r = pe_hit(fs, i + 1)  let u = if len(r) > 0 { pt_put(f, pt_cur(f), get(r, 0), pt_cur(f) + 1) } else { 0 }  r }
+    } else { list() }
+}
+fn pe_curs(fs: Dyn, i: i64, out: Dyn) -> Dyn { if i < len(fs) { pe_curs(fs, i + 1, push(out, pt_cur(get(fs, i)))) } else { out } }
+fn pe_note(fs: Dyn, at: Dyn, i: i64, v: Dyn) -> i64 { if i < len(fs) { let u = pt_put(get(fs, i), get(at, i), v, get(at, i) + 1)  pe_note(fs, at, i + 1, v) } else { 0 } }
+// eval.ax perform_ms and perform_capture: read a decided value back, or run the clause and leave the
+// body with its value.
+fn pe_ms(cl: Dyn, args: Dyn, id: i64, k: Dyn, s: Dyn) -> Dyn {
+    let f = pk_frame(k, id)
+    let slot = pt_cur(f)
+    if slot < pt_n(f) { pt_next(f, slot) }
+    else if pr_any(args, 0, s) { pr_trail_die(s) }
+    else {
+        let r = pr_restore(s, pc_get(f, 5))
+        let v = pf_call(pc_get(cl, 0), args, pk_new(pc_get(pk_below(k, id), 0), pc_get(k, 1), f, slot, pc_get(k, 4)))
+        let t = pc_set(f, 6, slot)
+        if pw_sig(v) { v } else { ps_raise(s, id, v, 1) }
+    }
+}
+// resume(v): the identity in a tail-resumptive clause; else record v and run the body again.
+fn pe_resume(v: Dyn, k: Dyn, s: Dyn) -> Dyn {
+    let f = pc_get(k, 2)
+    if isfix(f) { v } else if pr_bad(v, s) { pr_trail_die(s) }
+    else {
+        let u = pt_put(f, pc_get(k, 5), v, 0)
+        let a = pr_restore(s, pc_get(f, 5))
+        let r = pe_body(f, s)
+        let b = pr_restore(s, pc_get(f, 5))
+        r
+    }
+}
+// run a with-frame's body; a decision captured for this frame is its value
+fn pe_body(f: Dyn, s: Dyn) -> Dyn {
+    let c = pc_get(f, 0)
+    let fr = pf_enter(c, pc_get(f, 2))
+    let caps = pc_get(f, 1)
+    let u = pf_fill(fr, caps, 0, len(caps), 2)
+    pe_caught(pf_run(c, fr), pc_get(f, 9), s)
+}
+fn pe_caught(r: Dyn, id: Dyn, s: Dyn) -> Dyn { if pw_sig(r) && tag(pc_get(s, 2)) == tag(1) && pw_same(pc_get(s, 0), id) { pc_get(s, 1) } else { r } }
+fn pe_directed(cv: Dyn, o: Dyn, args: Dyn, k: Dyn, hs: Dyn, d: Dyn) -> Dyn {
+    let s = pd_s(d)
+    let hr = if pc_is(cv, "$cap", 2) { get(hs, pc_get(cv, 0)) } else { 0 }
+    let cl = if isfix(hr) { 0 } else { get(pc_get(hr, 2), pc_get(o, 0)) }
+    let id = if isfix(cl) { 0 } else { pc_get(cv, 1) }
+    let f = pk_frame(k, id)
+    if isfix(cl) || isfix(f) || pw_true(pc_get(f, 4)) {
+        // the reference names the fault: no clause, no frame here, or a closed one
+        let env = if isfix(cl) || isfix(f) { dict() } else { insert(dict(), framekey(id), push(push(push(push(list(), 0), 0), 0), 1)) }
+        let a = perform_directed(pw_av(cv), pc_get(o, 2), list(), env, pd_ft(d), pd_sp(d))
+        ps_dead(s)
+    } else { pe_at(cl, args, id, len(pc_get(k, 0)), k, s) }
+}
+
+// ─── preparation ────────────────────────────────────────────────────────────────────────────────
+// `cx`: ft, s (run state), cells (function name -> record), hs (handler name -> stack entry), ops
+// (operation -> number), effs (effect -> number), opar (operation -> most clause parameters), tags
+// (constructor name -> its shared Str), cur (a one-slot list: the top-level record being prepared).
+fn px_refuse(cx: Dyn, sp: i64, why: Str) -> Dyn {
+    let c = get(get(cx, "cur"), 0)
+    let u = if len(pc_get(c, 7)) == 0 { pc_set(c, 7, rt_die_msg(get(cx, "ft"), sp, concat("prep: not covered: ", why))) } else { c }
+    fn(fr) => 0
+}
+fn px_d(cx: Dyn, sp: i64) -> Dyn { pc_of3(0, get(cx, "ft"), sp, get(cx, "s")) }
+fn px_tag(cx: Dyn, t: Str) -> Dyn { let m = get(cx, "tags")  if has(m, t) { get(m, t) } else { let u = insert(m, t, t)  t } }
+// scope: a list of names, innermost last; a name's slot is its index.
+fn px_slot(scope: Dyn, x: Str, i: i64) -> i64 { if i < 0 { 0 - 1 } else if get(scope, i) == x { i } else { px_slot(scope, x, i - 1) } }
+fn px_find(scope: Dyn, x: Str) -> i64 { px_slot(scope, x, len(scope) - 1) }
+fn px_with(scope: Dyn, x: Str, c: Dyn) -> Dyn {
+    let s = push(scope + list(), x)
+    let u = if len(s) > pc_get(c, 1) { pc_set(c, 1, len(s)) } else { c }
+    s
+}
+fn px_withs(scope: Dyn, xs: Dyn, i: i64, c: Dyn) -> Dyn { if i < len(xs) { px_withs(px_with(scope, get(xs, i), c), xs, i + 1, c) } else { scope } }
+fn px_tmps(scope: Dyn, n: i64, c: Dyn) -> Dyn { if n > 0 { px_tmps(px_with(scope, "$tmp", c), n - 1, c) } else { scope } }
+fn px_base(ps: Dyn) -> Dyn { push(push(list(), "$k"), "$next") + ps }
+
+// can `e` neither signal nor have an effect? Then an operand before it need not be tested first.
+fn px_quiet(e: AE, scope: Dyn) -> Bool {
+    match e { ANum(n, sp) => true, AStr(s, sp) => true, AVar(x, sp) => px_find(scope, x) >= 0, ALam(p, t, b) => true, ACall(f, as, sp) => substr(f, 0, 4) == "@ty:" && px_quiet(get(as, 0), scope), _ => false }
+}
+// `c` is the record whose frame the code runs in; `tail` = a self call may reuse it.
+fn prep(e: AE, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) { let b = n == 1  fn(fr) => b } else { fn(fr) => n },
+        AStr(s, sp) => fn(fr) => s,
+        AVar(x, sp) => {
+            let i = px_find(scope, x)
+            if i >= 0 { let o = pc_off(i)  fn(fr) => load64(fr, o) } else { px_free(x, sp, cx) }
+        },
+        AAdd(a, b) => px_bin(0, a, b, scope, c, cx),
+        ASub(a, b) => px_bin(1, a, b, scope, c, cx),
+        AMul(a, b) => px_bin(2, a, b, scope, c, cx),
+        ADiv(a, b) => px_bin(3, a, b, scope, c, cx),
+        AMod(a, b) => px_bin(4, a, b, scope, c, cx),
+        ALt(a, b) => px_bin(5, a, b, scope, c, cx),
+        AGt(a, b) => px_bin(6, a, b, scope, c, cx),
+        ALe(a, b) => px_bin(7, a, b, scope, c, cx),
+        AGe(a, b) => px_bin(8, a, b, scope, c, cx),
+        AEq(a, b) => px_bin(9, a, b, scope, c, cx),
+        ANe(a, b) => px_bin(10, a, b, scope, c, cx),
+        AAnd(a, b) => {
+            let f = prep(a, scope, c, false, cx)
+            let g = prep(b, scope, c, false, cx)
+            fn(fr) => { let v = f(fr)  if pw_true(v) { pw_bool(g(fr)) } else { pw_bool(v) } }
+        },
+        AOr(a, b) => {
+            let f = prep(a, scope, c, false, cx)
+            let g = prep(b, scope, c, false, cx)
+            fn(fr) => { let v = f(fr)  if pw_true(v) || pw_sig(v) { v } else { pw_bool(g(fr)) } }
+        },
+        ALet(x, v, b) => if is_lam(v) { px_letrec(x, v, b, scope, c, tail, cx) } else { px_let(x, v, b, scope, c, tail, cx) },
+        AIf(q, t, el) => {
+            let g = prep(t, scope, c, tail, cx)
+            let h = prep(el, scope, c, tail, cx)
+            px_if(q, g, h, scope, c, cx)
+        },
+        ACall(f, args, sp) => px_call(f, args, sp, scope, c, tail, cx),
+        ACtor(t, args, sp) => if nlit_is(t) { prep(named_fix(t, args, get(cx, "ft")), scope, c, tail, cx) } else { px_ctor(t, args, sp, scope, c, cx) },
+        AMatch(s, arms) => px_match(s, arms, scope, c, tail, cx),
+        AField(b, f) => px_field(b, f, scope, c, cx),
+        AWith(h, b) => px_with_h("", h, b, scope, c, cx),
+        ALam(ps, pty, b) => { let r = px_lam(ps, b, scope, cx)  let src = pc_get(r, 5)  let n = len(src)  fn(fr) => pv_caps(pv_clo(r, load64(fr, 24), n), fr, src, 0) },
+        ATry(b, m, h) => px_try(b, get(m, 0), get(m, 1), h, scope, c, cx),
+        AWithCap(v, h, b) => px_with_h(v, h, b, scope, c, cx),
+        APerform(cp, o, ar) => px_directed(cp, o, ar, scope, c, cx),
+    }
+}
+fn pw_bool(v: Dyn) -> Dyn { if pw_sig(v) { v } else { pw_true(v) } }
+// a name with no slot: a unit function as a value, or unbound
+fn px_free(x: Str, sp: i64, cx: Dyn) -> Dyn {
+    let ft = get(cx, "ft")
+    let s = get(cx, "s")
+    if has(ft, x) && substr(x, 0, 1) != "@" { let v = pv_clo(px_fn(x, cx), pc_get(s, 4), 0)  fn(fr) => v }
+    else { fn(fr) => { let a = avar_miss(x, ft)  ps_dead(s) } }
+}
+
+// ─── let, lambda, if ────────────────────────────────────────────────────────────────────────────
+fn px_let(x: Str, v: AE, b: AE, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    let o = pc_off(len(scope))
+    let f = prep(v, scope, c, false, cx)
+    let g = prep(b, px_with(scope, x, c), c, tail, cx)
+    if substr(x, 0, 8) == "$unwind$" {
+        // a region bracket: a signal releases it on the way out, a death does not (the process is gone)
+        let rel = prep(unwind_release(b), scope, c, false, cx)
+        let s = get(cx, "s")
+        fn(fr) => { let r = f(fr)  if pw_sig(r) { px_release(rel, fr, s) } else { let u = store64(fr, o, r)  g(fr) } }
+    }
+    else if px_quiet(v, scope) { fn(fr) => { let u = store64(fr, o, f(fr))  g(fr) } }
+    else { fn(fr) => { let r = f(fr)  if pw_sig(r) { r } else { let u = store64(fr, o, r)  g(fr) } } }
+}
+fn px_release(rel: Dyn, fr: Dyn, s: Dyn) -> Dyn {
+    let id = pc_get(s, 0)
+    let v = pc_get(s, 1)
+    let k = pc_get(s, 2)
+    let ft = ps_ft(s)
+    let u = if has(ft, "@rtdeath") && get(ft, "@rtdeath") != 0 { 0 } else { rel(fr) }
+    ps_raise(s, id, v, k)
+}
+// the names of `e`'s free variables (an over-approximation) that `scope` has and `ps` does not hide
+fn px_caps(e: AE, ps: Dyn, scope: Dyn) -> Dyn { let acc = dict()  let u = fv_collect(e, acc)  px_capsg(keys(acc), 0, ps, scope, list()) }
+fn px_capsg(ks: Dyn, i: i64, ps: Dyn, scope: Dyn, out: Dyn) -> Dyn {
+    if i < len(ks) { let k = get(ks, i)  px_capsg(ks, i + 1, ps, scope, if px_find(scope, k) >= 0 && !has_elem(ps, k) { push(out, k) } else { out }) } else { out }
+}
+fn px_slots(ns: Dyn, i: i64, scope: Dyn, out: Dyn) -> Dyn { if i < len(ns) { px_slots(ns, i + 1, scope, push(out, px_find(scope, get(ns, i)))) } else { out } }
+// the record of a body that runs in its own frame on copies of the slots it mentions
+fn px_lam(ps: Dyn, b: AE, scope: Dyn, cx: Dyn) -> Dyn {
+    let ns = px_caps(b, ps, scope)
+    let r = pf_new("", ps, px_slots(ns, 0, scope, list()))
+    let u = pc_set(r, 0, prep(b, px_base(ps + ns), r, false, cx))
+    r
+}
+// a run of lambda lets that mention each other is one recursive group (eval.ax eval_let)
+fn px_letrec(x: Str, v: AE, b: AE, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    let run = gather_run(x, v, b, list())
+    let n = group_size(run)
+    if n == 0 { px_let(x, v, b, scope, c, tail, cx) }
+    else {
+        let ms = group_members(run, n, 0, list())
+        let at = len(scope)
+        let sc = px_grp_names(ms, 0, scope, c)
+        let rs = px_grp_recs(ms, 0, sc, cx, list())
+        let g = prep(get(get(run, n - 1), 3), sc, c, tail, cx)
+        fn(fr) => { let a = px_grp_make(rs, fr, 0, at)  let w = px_grp_fill(rs, fr, 0, at)  g(fr) }
+    }
+}
+fn px_grp_names(ms: Dyn, i: i64, scope: Dyn, c: Dyn) -> Dyn { if i < len(ms) { px_grp_names(ms, i + 1, px_with(scope, get(get(ms, i), 0), c), c) } else { scope } }
+fn px_grp_recs(ms: Dyn, i: i64, scope: Dyn, cx: Dyn, out: Dyn) -> Dyn { if i < len(ms) { let m = get(ms, i)  px_grp_recs(ms, i + 1, scope, cx, push(out, px_lam(get(m, 1), get(m, 2), scope, cx))) } else { out } }
+fn px_grp_make(rs: Dyn, fr: Dyn, i: i64, at: i64) -> i64 { if i < len(rs) { let r = get(rs, i)  let u = pc_set(fr, at + i, pv_clo(r, load64(fr, 24), len(pc_get(r, 5))))  px_grp_make(rs, fr, i + 1, at) } else { 0 } }
+fn px_grp_fill(rs: Dyn, fr: Dyn, i: i64, at: i64) -> i64 { if i < len(rs) { let u = pv_caps(pc_get(fr, at + i), fr, pc_get(get(rs, i), 5), 0)  px_grp_fill(rs, fr, i + 1, at) } else { 0 } }
+
+// an operand the fused nodes know: a slot's offset, or -1; a fixnum literal, or not
+fn px_vslot(e: AE, scope: Dyn) -> i64 { match e { AVar(x, sp) => { let i = px_find(scope, x)  if i < 0 { i } else { pc_off(i) } }, _ => 0 - 1 } }
+fn px_lit(e: AE) -> Bool { match e { ANum(n, sp) => !is_bool_sp(sp), _ => false } }
+fn px_litv(e: AE) -> i64 { match e { ANum(n, sp) => n, _ => 0 } }
+fn px_if(q: AE, g: Dyn, h: Dyn, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    match q {
+        ALt(a, b) => {
+            let i = px_vslot(a, scope)
+            let j = px_vslot(b, scope)
+            let d = px_d(cx, ae_span2(a, b))
+            let n = px_litv(b)
+            if i >= 0 && j >= 0 { fn(fr) => { let v = pwv_lt(load64(fr, i), load64(fr, j), d)  if pw_true(v) { g(fr) } else if pw_sig(v) { v } else { h(fr) } } }
+            else if i >= 0 && px_lit(b) { fn(fr) => { let v = pwv_lt(load64(fr, i), n, d)  if pw_true(v) { g(fr) } else if pw_sig(v) { v } else { h(fr) } } }
+            else { px_if_e(prep(q, scope, c, false, cx), g, h) }
+        },
+        AEq(a, b) => {
+            let i = px_vslot(a, scope)
+            let d = px_d(cx, ae_span2(a, b))
+            let n = px_litv(b)
+            if i >= 0 && px_lit(b) { fn(fr) => { let v = pwv_eq(load64(fr, i), n, d)  if pw_true(v) { g(fr) } else if pw_sig(v) { v } else { h(fr) } } }
+            else { px_if_e(prep(q, scope, c, false, cx), g, h) }
+        },
+        _ => px_if_e(prep(q, scope, c, false, cx), g, h),
+    }
+}
+fn px_if_e(f: Dyn, g: Dyn, h: Dyn) -> Dyn { fn(fr) => { let v = f(fr)  if pw_true(v) { g(fr) } else if pw_sig(v) { v } else { h(fr) } } }
+
+// ─── binary operators ───────────────────────────────────────────────────────────────────────────
+// Operands that cannot signal are not tested: the operator's cold path tests them (pwv_cold).
+fn px_bin(op: i64, a: AE, b: AE, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let d = px_d(cx, ae_span2(a, b))
+    let i = px_vslot(a, scope)
+    let j = px_vslot(b, scope)
+    if i >= 0 && px_lit(b) { px_bin_vc(op, i, px_litv(b), d) }
+    else if i >= 0 && j >= 0 { px_bin_vv(op, i, j, d) }
+    else {
+        let f = prep(a, scope, c, false, cx)
+        if px_lit(b) { px_bin_ec(op, f, px_litv(b), d) }
+        else {
+            let g = prep(b, scope, c, false, cx)
+            if px_quiet(b, scope) { px_bin_eq(op, f, g, d) } else { px_bin_ee(op, f, g, d) }
+        }
+    }
+}
+fn px_op(op: i64, x: Dyn, y: Dyn, d: Dyn) -> Dyn {
+    if op == 0 { pwv_add(x, y, d) } else if op == 1 { pwv_sub(x, y, d) } else if op == 2 { pwv_mul(x, y, d) } else if op == 3 { pwv_div(x, y, d) } else if op == 4 { pwv_mod(x, y, d) }
+    else if op == 5 { pwv_lt(x, y, d) } else if op == 6 { pwv_gt(x, y, d) } else if op == 7 { pwv_le(x, y, d) } else if op == 8 { pwv_ge(x, y, d) } else if op == 9 { pwv_eq(x, y, d) } else { pwv_ne(x, y, d) }
+}
+fn px_bin_ee(op: i64, f: Dyn, g: Dyn, d: Dyn) -> Dyn {
+    if op == 0 { fn(fr) => { let x = f(fr)  if pw_sig(x) { x } else { pwv_add(x, g(fr), d) } } }
+    else if op == 1 { fn(fr) => { let x = f(fr)  if pw_sig(x) { x } else { pwv_sub(x, g(fr), d) } } }
+    else if op == 2 { fn(fr) => { let x = f(fr)  if pw_sig(x) { x } else { pwv_mul(x, g(fr), d) } } }
+    else { fn(fr) => { let x = f(fr)  if pw_sig(x) { x } else { px_op(op, x, g(fr), d) } } }
+}
+fn px_bin_eq(op: i64, f: Dyn, g: Dyn, d: Dyn) -> Dyn {
+    if op == 0 { fn(fr) => pwv_add(f(fr), g(fr), d) }
+    else if op == 1 { fn(fr) => pwv_sub(f(fr), g(fr), d) }
+    else if op == 2 { fn(fr) => pwv_mul(f(fr), g(fr), d) }
+    else { fn(fr) => px_op(op, f(fr), g(fr), d) }
+}
+fn px_bin_ec(op: i64, f: Dyn, n: Dyn, d: Dyn) -> Dyn {
+    if op == 0 { fn(fr) => pwv_add(f(fr), n, d) }
+    else if op == 1 { fn(fr) => pwv_sub(f(fr), n, d) }
+    else if op == 2 { fn(fr) => pwv_mul(f(fr), n, d) }
+    else if op == 4 { fn(fr) => pwv_mod(f(fr), n, d) }
+    else if op == 9 { fn(fr) => pwv_eq(f(fr), n, d) }
+    else { fn(fr) => px_op(op, f(fr), n, d) }
+}
+fn px_bin_vc(op: i64, i: i64, n: Dyn, d: Dyn) -> Dyn {
+    if op == 0 { fn(fr) => pwv_add(load64(fr, i), n, d) }
+    else if op == 1 { fn(fr) => pwv_sub(load64(fr, i), n, d) }
+    else if op == 2 { fn(fr) => pwv_mul(load64(fr, i), n, d) }
+    else if op == 3 { fn(fr) => pwv_div(load64(fr, i), n, d) }
+    else if op == 4 { fn(fr) => pwv_mod(load64(fr, i), n, d) }
+    else if op == 5 { fn(fr) => pwv_lt(load64(fr, i), n, d) }
+    else if op == 6 { fn(fr) => pwv_gt(load64(fr, i), n, d) }
+    else if op == 9 { fn(fr) => pwv_eq(load64(fr, i), n, d) }
+    else { fn(fr) => px_op(op, load64(fr, i), n, d) }
+}
+fn px_bin_vv(op: i64, i: i64, j: i64, d: Dyn) -> Dyn {
+    if op == 0 { fn(fr) => pwv_add(load64(fr, i), load64(fr, j), d) }
+    else if op == 1 { fn(fr) => pwv_sub(load64(fr, i), load64(fr, j), d) }
+    else if op == 2 { fn(fr) => pwv_mul(load64(fr, i), load64(fr, j), d) }
+    else if op == 3 { fn(fr) => pwv_div(load64(fr, i), load64(fr, j), d) }
+    else if op == 5 { fn(fr) => pwv_lt(load64(fr, i), load64(fr, j), d) }
+    else if op == 9 { fn(fr) => pwv_eq(load64(fr, i), load64(fr, j), d) }
+    else { fn(fr) => px_op(op, load64(fr, i), load64(fr, j), d) }
+}
+
+// ─── constructors, fields, match ────────────────────────────────────────────────────────────────
+fn px_ctor(t: Str, args: Dyn, sp: i64, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let nm = px_tag(cx, t)
+    let n = len(args)
+    let as = px_args(args, 0, scope, c, cx, list())
+    let a = px_nth(as, 0)
+    let b = px_nth(as, 1)
+    if t == "$buf" { px_refuse(cx, sp, "an f32 array held in another value") }
+    else if n == 0 { let v = pc_new(nm, 0)  fn(fr) => v }
+    else if n == 1 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { store64(pc_new(nm, 1), 24, x) } } }
+    else if n == 2 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { store64(store64(pc_new(nm, 2), 24, x), 32, y) } } } }
+    else { fn(fr) => { let l = pa_list(as, 0, fr, list())  if pw_sig(l) { l } else { let p = pc_new(nm, n)  let u = pf_fill(p, l, 0, n, 0)  p } } }
+}
+fn px_field(b: AE, fld: Str, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let f = prep(b, scope, c, false, cx)
+    let ft = get(cx, "ft")
+    let d = px_d(cx, ae_span(b))
+    if is_num_str(fld) { let i = str_to_int(fld)  fn(fr) => { let v = f(fr)  if pw_kind(v) == 4 && i < pc_len(v) { pc_get(v, i) } else { px_field_cold(v, fld, d) } } }
+    else {
+        // the last struct name seen here and its field's offset
+        let last = push(push(list(), 0), 0)
+        fn(fr) => {
+            let v = f(fr)
+            if pw_kind(v) != 4 { px_field_cold(v, fld, d) }
+            else if tag(load64(v, 8)) == tag(get(last, 0)) { load64(v, get(last, 1)) }
+            else {
+                let i = struct_field_idx(ft, pc_name(v), fld)
+                if i >= 0 && i < pc_len(v) { let u = set(last, 0, pc_name(v))  let w = set(last, 1, pc_off(i))  pc_get(v, i) } else { px_field_cold(v, fld, d) }
+            }
+        }
+    }
+}
+fn px_field_cold(v: Dyn, fld: Str, d: Dyn) -> Dyn { if pw_sig(v) { v } else { pd_after(do_field(pw_av(v), fld, pd_ft(d), pd_sp(d)), d) } }
+
+// the arms become one chain of closures `fn(frame, value)`, tried in order.
+fn px_match(s: AE, arms: Dyn, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    let f = prep(s, scope, c, false, cx)
+    let d = px_d(cx, ae_span(s))
+    let go = px_arms(arms, 0, scope, c, tail, cx, if match_is_legacy(arms, 0) { fn(fr, v) => 0 } else { fn(fr, v) => pd_after(av_match_die(to_str(v), pd_ft(d), pd_sp(d)), d) })
+    if px_quiet(s, scope) { fn(fr) => go(fr, f(fr)) } else { fn(fr) => { let v = f(fr)  if pw_sig(v) { v } else { go(fr, v) } } }
+}
+fn px_arms(arms: Dyn, i: i64, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn, last: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) { Arm(pat, guards, body) => px_arm1(pat, guards, body, px_arms(arms, i + 1, scope, c, tail, cx, last), scope, c, tail, cx) }
+    } else { last }
+}
+fn px_arm1(pat: APat, guards: Dyn, body: AE, next: Dyn, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    let ns = dict()
+    let u = px_pnames(pat, ns)
+    let sc = px_withs(scope, keys(ns), 0, c)
+    let b = prep(body, sc, c, tail, cx)
+    if len(guards) == 0 { px_arm(pat, sc, cx, fn(fr, v) => b(fr), next) }
+    else {
+        let q = prep(get(guards, 0), sc, c, false, cx)
+        px_arm(pat, sc, cx, fn(fr, v) => { let t = q(fr)  if pw_true(t) { b(fr) } else if pw_sig(t) { t } else { next(fr, v) } }, next)
+    }
+}
+fn px_arm(pat: APat, sc: Dyn, cx: Dyn, b: Dyn, next: Dyn) -> Dyn {
+    match pat {
+        PWild => b,
+        PVar(x) => { let o = pc_off(px_find(sc, x))  fn(fr, v) => { let u = store64(fr, o, v)  b(fr, v) } },
+        PInt(k) => fn(fr, v) => if pw_same(v, k) { b(fr, v) } else { next(fr, v) },
+        PCtor(t, subs) => {
+            let nm = px_tag(cx, t)
+            let n = len(subs)
+            let ofs = px_binds(subs, 0, sc, list())
+            if len(ofs) < n { let t2 = px_pat(pat, sc, cx)  fn(fr, v) => if t2(fr, v) { b(fr, v) } else { next(fr, v) } }
+            else if n == 0 { fn(fr, v) => if pc_is(v, nm, 0) { b(fr, v) } else { next(fr, v) } }
+            else if n == 1 { let o0 = get(ofs, 0)  fn(fr, v) => if pc_is(v, nm, 1) { let u = store64(fr, o0, load64(v, 24))  b(fr, v) } else { next(fr, v) } }
+            else if n == 2 {
+                let o0 = get(ofs, 0)
+                let o1 = get(ofs, 1)
+                fn(fr, v) => if pc_is(v, nm, 2) { let u = store64(fr, o0, load64(v, 24))  let w = store64(fr, o1, load64(v, 32))  b(fr, v) } else { next(fr, v) }
+            }
+            else { fn(fr, v) => if pc_is(v, nm, n) { let u = px_bindall(ofs, fr, v, 0)  b(fr, v) } else { next(fr, v) } }
+        },
+        _ => { let t = px_pat(pat, sc, cx)  fn(fr, v) => if t(fr, v) { b(fr, v) } else { next(fr, v) } },
+    }
+}
+// where each sub-pattern stores its field, when all are names or `_` (stored in the unused link slot 1
+// would corrupt the free list, so `_` goes to the scope's spare last slot); fewer entries otherwise
+fn px_binds(subs: Dyn, i: i64, sc: Dyn, out: Dyn) -> Dyn {
+    if i < len(subs) { match get(subs, i) { PVar(x) => px_binds(subs, i + 1, sc, push(out, pc_off(px_find(sc, x)))), PWild => px_binds(subs, i + 1, sc, push(out, pc_off(px_find(sc, "$_")))), _ => out } } else { out }
+}
+fn px_bindall(ofs: Dyn, fr: Dyn, v: Dyn, i: i64) -> i64 { if i < len(ofs) { let u = store64(fr, get(ofs, i), pc_get(v, i))  px_bindall(ofs, fr, v, i + 1) } else { 0 } }
+fn px_pnames(p: APat, out: Dyn) -> i64 {
+    match p {
+        PVar(x) => { let u = insert(out, x, 1)  0 },
+        PCtor(t, subs) => { let u = insert(out, "$_", 1)  px_pnamesl(subs, 0, out) },
+        POr(subs) => px_pnamesl(subs, 0, out),
+        _ => 0,
+    }
+}
+fn px_pnamesl(ps: Dyn, i: i64, out: Dyn) -> i64 { if i < len(ps) { let u = px_pnames(get(ps, i), out)  px_pnamesl(ps, i + 1, out) } else { 0 } }
+// the general pattern: `fn(frame, value) -> Bool`, storing what it binds
+fn px_pat(p: APat, sc: Dyn, cx: Dyn) -> Dyn {
+    match p {
+        PWild => fn(fr, v) => true,
+        PVar(x) => { let o = pc_off(px_find(sc, x))  fn(fr, v) => { let u = store64(fr, o, v)  true } },
+        PInt(k) => fn(fr, v) => pw_same(v, k),
+        PStr(k) => fn(fr, v) => if pw_kind(v) == 1 { pc_nmeq(v, k) } else { false },
+        PFloat(k) => fn(fr, v) => false,
+        PBool(k) => { let w = k == 1  fn(fr, v) => pw_same(v, w) },
+        PCtor(t, subs) => { let nm = px_tag(cx, t)  let n = len(subs)  let ts = px_pats(subs, 0, sc, cx, list())  fn(fr, v) => if pc_is(v, nm, n) { px_all(ts, fr, v, 0) } else { false } },
+        POr(subs) => { let ts = px_pats(subs, 0, sc, cx, list())  fn(fr, v) => px_any(ts, fr, v, 0) },
+    }
+}
+fn px_pats(ps: Dyn, i: i64, sc: Dyn, cx: Dyn, out: Dyn) -> Dyn { if i < len(ps) { px_pats(ps, i + 1, sc, cx, push(out, px_pat(get(ps, i), sc, cx))) } else { out } }
+fn px_all(ts: Dyn, fr: Dyn, v: Dyn, i: i64) -> Bool { if i < len(ts) { let t = get(ts, i)  if t(fr, pc_get(v, i)) { px_all(ts, fr, v, i + 1) } else { false } } else { true } }
+fn px_any(ts: Dyn, fr: Dyn, v: Dyn, i: i64) -> Bool { if i < len(ts) { let t = get(ts, i)  if t(fr, v) { true } else { px_any(ts, fr, v, i + 1) } } else { false } }
+
+// ─── handlers ───────────────────────────────────────────────────────────────────────────────────
+// the stack entry of handler `h`, with a clause per operation; made before its clauses are prepared,
+// since one may install `h` again.
+fn px_handler(h: Str, cx: Dyn) -> Dyn {
+    let hs = get(cx, "hs")
+    if has(hs, h) { let e = get(hs, h)  let u = px_reach(pc_get(e, 4), cx)  e }
+    else {
+        let e = pc_new(0, 5)
+        let cs = pk_pad(list(), len(get(cx, "ops")))
+        let r = pf_new(h, list(), list())      // stands for the handler in the reach graph
+        let u0 = pc_set(pc_set(pc_set(pc_set(pc_set(e, 0, 1), 1, h), 2, cs), 3, false), 4, r)
+        let u1 = insert(hs, h, e)
+        let u2 = px_reach(r, cx)
+        let u3 = px_clauses(h, e, keys(get(cx, "ops")), 0, cx)
+        e
+    }
+}
+fn px_clauses(h: Str, e: Dyn, ops: Dyn, i: i64, cx: Dyn) -> i64 {
+    if i < len(ops) {
+        let op = get(ops, i)
+        let ft = get(cx, "ft")
+        let u = if has(ft, "@h:${h}:${op}") {
+            let row = get(ft, "@h:${h}:${op}")
+            let ms = has(ft, concat("@m:", op))
+            let tl = !ms && is_tail_resume(get(row, 1))
+            let r = pf_new("", get(row, 0), list())
+            let a = if tl { e } else { pc_set(e, 3, true) }
+            let b = set(pc_get(e, 2), get(get(cx, "ops"), op), pc_of3(0, r, tl, ms))
+            px_under(pc_get(e, 4), r, get(row, 1), get(row, 0), false, cx)
+        } else { 0 }
+        px_clauses(h, e, ops, i + 1, cx)
+    } else { 0 }
+}
+// prepare `body` into record `r`, noting refusals and reached records on the top-level record `top`
+fn px_under(top: Dyn, r: Dyn, body: AE, ps: Dyn, tail: Bool, cx: Dyn) -> i64 {
+    let cur = get(cx, "cur")
+    let old = get(cur, 0)
+    let a = set(cur, 0, top)
+    let b = pc_set(r, 0, prep(body, px_base(ps), r, tail, cx))
+    let c = set(cur, 0, old)
+    0
+}
+fn px_reach(r: Dyn, cx: Dyn) -> i64 { let u = push(pc_get(get(get(cx, "cur"), 0), 8), r)  0 }
+// `with H { b }`, or `with v = H { b }` when `v` is not empty
+fn px_with_h(v: Str, h: Str, b: AE, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let e = px_handler(h, cx)
+    let s = get(cx, "s")
+    let cap = px_tag(cx, "$cap")
+    let isc = len(v) > 0
+    let hn = px_tag(cx, h)
+    if pw_true(px_replays(h, get(cx, "ft"), keys(get(cx, "ops")), 0)) {
+        // the body may run again: it gets a frame of its own, on copies. A capability is its parameter.
+        let ps = if isc { push(list(), v) } else { list() }
+        let ns = px_caps(b, ps, scope)
+        let src = px_slots(ns, 0, scope, list())
+        let r = pf_new("", list(), ps + ns)
+        let u = pc_set(r, 0, prep(b, px_base(ps + ns), r, false, cx))
+        fn(fr) => {
+            let k = load64(fr, 24)
+            let id = len(pc_get(k, 0))
+            let vs = px_load(src, fr, 0, if isc { push(list(), store64(store64(pc_new(cap, 2), 24, hn), 32, id)) } else { list() })
+            let f = pw_wframe(r, vs, true, pr_depth(s), id)
+            let a = pc_set(f, 2, pk_push(k, e, f))
+            pw_close(pe_body(f, s), f, isc, s)
+        }
+    } else {
+        // no clause replays, so the body runs here, in place, under a pushed context
+        let sc = if isc { px_with(scope, v, c) } else { scope }
+        let o = pc_off(len(scope))
+        let g = prep(b, sc, c, false, cx)
+        if isc {
+            fn(fr) => {
+                let k = load64(fr, 24)
+                let id = len(pc_get(k, 0))
+                let f = pw_wframe(0, 0, false, pr_depth(s), id)
+                let a = store64(fr, o, store64(store64(pc_new(cap, 2), 24, hn), 32, id))
+                let b2 = store64(fr, 24, pk_push(k, e, f))
+                let r = g(fr)
+                let z = store64(fr, 24, k)
+                pw_close(r, f, true, s)
+            }
+        } else {
+            let f = pw_wframe(0, 0, false, 0, 0 - 1)
+            let memo = push(push(list(), 0), 0)
+            fn(fr) => {
+                let k = load64(fr, 24)
+                let d0 = pr_depth(s)
+                let b2 = store64(fr, 24, px_pushed(memo, k, e, f))
+                let r = g(fr)
+                let z = store64(fr, 24, k)
+                let y = pr_restore(s, d0)
+                r
+            }
+        }
+    }
+}
+// pk_push, remembering the last context pushed on here (a loop installs the same one each turn)
+fn px_pushed(memo: Dyn, k: Dyn, e: Dyn, f: Dyn) -> Dyn {
+    if pw_same(get(memo, 0), k) { get(memo, 1) } else { let r = pk_push(k, e, f)  let a = set(memo, 0, k)  let b = set(memo, 1, r)  r }
+}
+fn px_load(src: Dyn, fr: Dyn, i: i64, out: Dyn) -> Dyn { if i < len(src) { px_load(src, fr, i + 1, push(out, pc_get(fr, get(src, i)))) } else { out } }
+fn pw_wframe(r: Dyn, vs: Dyn, rep: Bool, d0: Dyn, id: Dyn) -> Dyn {
+    let f = pc_new(0, 10)
+    pc_set(pc_set(pc_set(pc_set(pc_set(pc_set(pc_set(f, 0, r), 1, vs), 3, rep), 4, false), 5, d0), 8, list()), 9, id)
+}
+fn pw_close(r: Dyn, f: Dyn, isc: Bool, s: Dyn) -> Dyn { let a = pr_restore(s, pc_get(f, 5))  let b = if isc { pc_set(f, 4, true) } else { f }  r }
+// eval.ax h_replays (ADR-0193): has `h` a clause that can run the body again?
+fn px_replays(h: Str, ft: Dyn, ops: Dyn, i: i64) -> Bool {
+    if i < len(ops) {
+        let op = get(ops, i)
+        let k = "@h:${h}:${op}"
+        if has(ft, k) && (has(ft, concat("@m:", op)) || !is_tail_resume(get(get(ft, k), 1))) { true } else { px_replays(h, ft, ops, i + 1) }
+    } else { false }
+}
+fn px_eff(cx: Dyn, e: Str) -> i64 { let m = get(cx, "effs")  if has(m, e) { get(m, e) } else { let n = len(m)  let u = insert(m, e, n)  n } }
+fn px_try(b: AE, eff: Str, x: Str, h: AE, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let s = get(cx, "s")
+    let e = pc_of3(0, 0, px_eff(cx, eff), 0)
+    let o = pc_off(len(scope))
+    let f = prep(b, scope, c, false, cx)
+    let g = prep(h, px_with(scope, x, c), c, false, cx)
+    let memo = push(push(list(), 0), 0)
+    fn(fr) => {
+        let k = load64(fr, 24)
+        let d0 = pr_depth(s)
+        let a = store64(fr, 24, px_pushed(memo, k, e, 0))
+        let r = f(fr)
+        let z = store64(fr, 24, k)
+        if pw_sig(r) {
+            if tag(pc_get(s, 2)) == tag(0) && tag(pc_get(s, 0)) == tag(len(pc_get(k, 0))) { let y = pr_restore(s, d0)  let w = store64(fr, o, pc_get(s, 1))  g(fr) } else { r }
+        } else { r }
+    }
+}
+// an operation's record; a call with fewer arguments than some clause takes is not covered
+fn px_opr(op: Str, n: i64, sp: i64, cx: Dyn) -> Dyn {
+    let ops = get(cx, "ops")
+    let o = pc_new(0, 4)
+    if !has(ops, op) { let u = px_refuse(cx, sp, "the operation `${op}`, which no effect declares")  o }
+    else {
+        let r = if get(get(cx, "opar"), op) > n { let u = px_refuse(cx, sp, "the operation `${op}` with too few arguments")  0 } else { 0 }
+        pc_set(pc_set(pc_set(pc_set(o, 0, get(ops, op)), 1, px_eff(cx, get(get(cx, "ft"), concat("@op:", op)))), 2, op), 3, get(cx, "s"))
+    }
+}
+fn px_directed(cp: AE, op: Str, args: Dyn, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let f = prep(cp, scope, c, false, cx)
+    let as = px_args(args, 0, scope, c, cx, list())
+    let d = px_d(cx, ae_span(cp))
+    let o = px_opr(op, len(args), ae_span(cp), cx)
+    let hs = get(cx, "hs")
+    fn(fr) => { let v = f(fr)  if pw_sig(v) { v } else { let l = pa_list(as, 0, fr, list())  if pw_sig(l) { l } else { pe_directed(v, o, l, load64(fr, 24), hs, d) } } }
+}
+
+// ─── calls ──────────────────────────────────────────────────────────────────────────────────────
+fn px_args(args: Dyn, i: i64, scope: Dyn, c: Dyn, cx: Dyn, out: Dyn) -> Dyn { if i < len(args) { px_args(args, i + 1, scope, c, cx, push(out, prep(get(args, i), scope, c, false, cx))) } else { out } }
+fn px_nth(as: Dyn, i: i64) -> Dyn { if i < len(as) { get(as, i) } else { fn(fr) => 0 } }
+fn px_allq(args: Dyn, i: i64, scope: Dyn) -> Bool { if i < len(args) { px_quiet(get(args, i), scope) && px_allq(args, i + 1, scope) } else { true } }
+// the arguments, left to right, in a fresh list; the first signal instead, and nothing after it runs
+fn pa_list(as: Dyn, i: i64, fr: Dyn, out: Dyn) -> Dyn { if i < len(as) { let f = get(as, i)  let v = f(fr)  if pw_sig(v) { v } else { pa_list(as, i + 1, fr, push(out, v)) } } else { out } }
+// the arguments into slots `at`..: 0, or a signal
+fn pa_slots(as: Dyn, i: i64, fr: Dyn, at: i64) -> Dyn { if i < len(as) { let f = get(as, i)  let v = f(fr)  if pw_sig(v) { v } else { let u = pc_set(fr, at + i, v)  pa_slots(as, i + 1, fr, at) } } else { 0 } }
+fn pa_move(fr: Dyn, at: i64, to: Dyn, dst: i64, i: i64, n: i64) -> i64 { if i < n { let u = pc_set(to, dst + i, pc_get(fr, at + i))  pa_move(fr, at, to, dst, i + 1, n) } else { 0 } }
+fn px_strlit(e: AE) -> Str { match e { AStr(s, sp) => s, _ => "" } }
+
+fn px_call(f: Str, args: Dyn, sp: i64, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    let ft = get(cx, "ft")
+    let s = get(cx, "s")
+    if substr(f, 0, 4) == "@ty:" { prep(get(args, 0), scope, c, false, cx) }
+    else if substr(f, 0, 6) == "@cast:" && len(args) == 3 { px_cast(substr(f, 6, len(f) - 6), args, sp, scope, c, cx) }
+    else if f == "@tupfail" { fn(fr) => { let a = eval_call(f, list(), dict(), ft, sp)  ps_dead(s) } }
+    else if f == "resume" { let g = prep(get(args, 0), scope, c, false, cx)  fn(fr) => { let v = g(fr)  if pw_sig(v) { v } else { pe_resume(v, load64(fr, 24), s) } } }
+    else if substr(f, 0, 1) == "@" { px_refuse(cx, sp, "`${f}`") }
+    else {
+        let i = px_find(scope, f)
+        if i < 0 { px_named(f, args, sp, scope, c, tail, cx) }
+        else {
+            // a local: its closure is called; a local that holds no closure hides nothing (eval.ax eval_call).
+            // The arguments go through slots, so both ways of calling share one preparation of them.
+            let n = len(args)
+            let at = len(scope)
+            let sc = px_tmps(scope, n, c)
+            let as = px_args(args, 0, sc, c, cx, list())
+            let sa = px_withs(scope, px_argn(at, 0, n, list()), 0, c)
+            let vs = px_argv(at, 0, n, list())
+            let h = if has(ft, f) || bi_class(f) != 0 || has(ft, concat("@op:", f)) { px_named(f, vs, sp, sa, c, false, cx) } else { fn(fr) => { let a = eval_call(f, list(), insert(dict(), f, AVInt(0)), ft, sp)  ps_dead(s) } }
+            px_apply(pc_off(i), n, at, as, h, px_d(cx, sp), s)
+        }
+    }
+}
+fn px_argn(at: i64, i: i64, n: i64, out: Dyn) -> Dyn { if i < n { px_argn(at, i + 1, n, push(out, "$a${int_to_str(at + i)}")) } else { out } }
+fn px_argv(at: i64, i: i64, n: i64, out: Dyn) -> Dyn { if i < n { px_argv(at, i + 1, n, push(out, AVar("$a${int_to_str(at + i)}", 0 - 1))) } else { out } }
+// call the closure in the slot at offset `o`; `h` runs when there is none, its arguments in slots `at`..
+fn px_apply(o: i64, n: i64, at: i64, as: Dyn, h: Dyn, d: Dyn, s: Dyn) -> Dyn {
+    let a = px_nth(as, 0)
+    if n == 1 {
+        fn(fr) => {
+            let x = a(fr)
+            let f = load64(fr, o)
+            if pw_sig(x) { x } else if pw_kind(f) != 5 { let u = pc_set(fr, at, x)  h(fr) }
+            else {
+                let nf = pv_enter(f, 1, load64(fr, 24), s)
+                if is_null(nf) { pv_arity_die(f, 1, d) } else { let u = store64(nf, 40, x)  pf_run(load64(load64(f, 24), 0), nf) }
+            }
+        }
+    }
+    else {
+        fn(fr) => {
+            let x = pa_slots(as, 0, fr, at)
+            let f = load64(fr, o)
+            if pw_sig(x) { x } else if pw_kind(f) != 5 { h(fr) }
+            else {
+                let nf = pv_enter(f, n, load64(fr, 24), s)
+                if is_null(nf) { pv_arity_die(f, n, d) } else { let u = pa_move(fr, at, nf, 2, 0, n)  pf_run(load64(load64(f, 24), 0), nf) }
+            }
+        }
+    }
+}
+fn px_named(f: Str, args: Dyn, sp: i64, scope: Dyn, c: Dyn, tail: Bool, cx: Dyn) -> Dyn {
+    let ft = get(cx, "ft")
+    if has(ft, concat("@op:", f)) {
+        let as = px_args(args, 0, scope, c, cx, list())
+        let o = px_opr(f, len(args), sp, cx)
+        if len(args) == 0 { let none = list()  fn(fr) => pe_perform(o, none, load64(fr, 24)) }
+        else { fn(fr) => { let l = pa_list(as, 0, fr, list())  if pw_sig(l) { l } else { pe_perform(o, l, load64(fr, 24)) } } }
+    }
+    else if f == "assert" && len(args) > 0 && !has(ft, f) && len(assert_ops(get(args, 0))) == 2 { px_assert(args, sp, scope, c, cx) }
+    else if bi_class(f) != 0 { px_builtin(f, args, sp, scope, c, cx) }
+    else if !has(ft, f) { px_refuse(cx, sp, "the unknown function `${f}`") }
+    else {
+        let r = px_fn(f, cx)
+        if len(pc_get(r, 6)) != len(args) { px_refuse(cx, sp, "a call of `${f}` with the wrong number of arguments") }
+        else if tail && pw_same(r, c) { px_self(args, r, scope, c, cx) }
+        else { px_user(r, args, scope, c, cx) }
+    }
+}
+// the record of unit function `f`, prepared on first request (it exists before its body is prepared, so
+// recursion finds it)
+fn px_fn(f: Str, cx: Dyn) -> Dyn {
     let cells = get(cx, "cells")
-    if has(cells, f) { get(cells, f) }
+    if has(cells, f) { let r = get(cells, f)  let u = px_reach(r, cx)  r }
     else {
         let row = get(get(cx, "ft"), f)
-        let ps = get(row, 0)
-        let c = push(push(push(push(push(push(list(), 0), len(ps)), 0), list()), len(ps)), f)
-        let u = insert(cells, f, c)
-        let w = set(c, 0, prep(get(row, 1), ps + list(), c, true, cx))
-        c
+        let r = pf_new(f, get(row, 0), list())
+        let u = insert(cells, f, r)
+        let v = px_reach(r, cx)
+        let w = px_under(r, r, get(row, 1), get(row, 0), true, cx)
+        r
     }
 }
-fn ppx_nth(as: Dyn, i: i64) -> Dyn { if i < len(as) { get(as, i) } else { 0 } }
-fn ppx_self(as: Dyn) -> Dyn {
-    let n = len(as)
-    let a = ppx_nth(as, 0)
-    let b = ppx_nth(as, 1)
-    let c = ppx_nth(as, 2)
-    if n == 1 { fn(fr) => { let u = set(fr, 0, a(fr))  untag(0) } }
-    else if n == 2 { fn(fr) => { let x = a(fr)  let u = set(fr, 1, b(fr))  let w = set(fr, 0, x)  untag(0) } }
-    else if n == 3 { fn(fr) => { let x = a(fr)  let y = b(fr)  let u = set(fr, 2, c(fr))  let w = set(fr, 1, y)  let z = set(fr, 0, x)  untag(0) } }
-    else { fn(fr) => { let vs = pwv_args(as, 0, fr, list())  let u = ppf_fill(fr, vs, 0)  untag(0) } }
+// is argument `i` the parameter it would be stored in?
+fn px_keeps(e: AE, i: i64, scope: Dyn) -> Bool { match e { AVar(x, sp) => px_find(scope, x) == i + 2, _ => false } }
+fn px_moved(args: Dyn, i: i64, scope: Dyn, out: Dyn) -> Dyn { if i < len(args) { px_moved(args, i + 1, scope, if px_keeps(get(args, i), i, scope) { out } else { push(out, i) }) } else { out } }
+fn px_pick(args: Dyn, is: Dyn, i: i64, out: Dyn) -> Dyn { if i < len(is) { px_pick(args, is, i + 1, push(out, get(args, get(is, i)))) } else { out } }
+fn px_self(args: Dyn, r: Dyn, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    // the arguments that change, and their slots; all are evaluated before any is stored
+    let mv = px_moved(args, 0, scope, list())
+    let n = len(mv)
+    let at = len(scope)
+    let as = px_args(px_pick(args, mv, 0, list()), 0, px_tmps(scope, n, c), c, cx, list())
+    let a = px_nth(as, 0)
+    let b = px_nth(as, 1)
+    let e = px_nth(as, 2)
+    let o0 = if n > 0 { pc_off(get(mv, 0) + 2) } else { 0 }
+    let o1 = if n > 1 { pc_off(get(mv, 1) + 2) } else { 0 }
+    let o2 = if n > 2 { pc_off(get(mv, 2) + 2) } else { 0 }
+    if n == 0 { fn(fr) => untag(0) }
+    else if n == 1 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let u = store64(fr, o0, x)  untag(0) } } }
+    else if n == 2 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { let u = store64(fr, o0, x)  let w = store64(fr, o1, y)  untag(0) } } } }
+    else if n == 3 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { let z = e(fr)  if pw_sig(z) { z } else { let u = store64(fr, o0, x)  let w = store64(fr, o1, y)  let q = store64(fr, o2, z)  untag(0) } } } } }
+    else { fn(fr) => { let x = pa_slots(as, 0, fr, at)  if pw_sig(x) { x } else { let u = px_scatter(fr, at, mv, 0)  untag(0) } } }
 }
-fn ppx_user(c: Dyn, as: Dyn, pool: Bool) -> Dyn {
-    let n = len(as)
-    if !pool { fn(fr) => { let nf = pwv_args(as, 0, fr, list())  ppf_run(get(c, 0), ppf_zeros(nf, get(c, 1) - n)) } }
-    else if n == 1 { let a = get(as, 0)  fn(fr) => { let x = a(fr)  let nf = ppf_enter(c)  let u = set(nf, 0, x)  ppf_leave(c, ppf_run(get(c, 0), nf)) } }
-    else if n == 2 {
-        let a = get(as, 0)
-        let b = get(as, 1)
-        fn(fr) => { let x = a(fr)  let y = b(fr)  let nf = ppf_enter(c)  let u = set(nf, 0, x)  let w = set(nf, 1, y)  ppf_leave(c, ppf_run(get(c, 0), nf)) }
+fn px_scatter(fr: Dyn, at: i64, mv: Dyn, i: i64) -> i64 { if i < len(mv) { let u = pc_set(fr, get(mv, i) + 2, pc_get(fr, at + i))  px_scatter(fr, at, mv, i + 1) } else { 0 } }
+fn px_user(r: Dyn, args: Dyn, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let n = len(args)
+    let at = len(scope)
+    let as = px_args(args, 0, px_tmps(scope, n, c), c, cx, list())
+    let a = px_nth(as, 0)
+    let b = px_nth(as, 1)
+    if n == 0 { fn(fr) => pf_run(r, pf_enter(r, load64(fr, 24))) }
+    else if n == 1 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { pf_run(r, store64(pf_enter(r, load64(fr, 24)), 40, x)) } } }
+    else if n == 2 { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { pf_run(r, store64(store64(pf_enter(r, load64(fr, 24)), 40, x), 48, y)) } } } }
+    else { fn(fr) => { let x = pa_slots(as, 0, fr, at)  if pw_sig(x) { x } else { let nf = pf_enter(r, load64(fr, 24))  let u = pa_move(fr, at, nf, 2, 0, n)  pf_run(r, nf) } } }
+}
+
+// ─── builtins ───────────────────────────────────────────────────────────────────────────────────
+// `op` over evaluated arguments
+fn px_b1(a: Dyn, op: Dyn) -> Dyn { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { op(x) } } }
+fn px_b2(a: Dyn, b: Dyn, op: Dyn) -> Dyn { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { op(x, y) } } } }
+fn px_b3(a: Dyn, b: Dyn, c: Dyn, op: Dyn) -> Dyn {
+    fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { let z = c(fr)  if pw_sig(z) { z } else { op(x, y, z) } } } }
+}
+fn px_arity(f: Str) -> i64 {
+    if has_elem(["len", "to_str", "int_to_str", "print", "ord", "chr", "str_to_int", "fval", "dict_copy", "keys", "panic", "exit", "sys_exit", "region_promote", "read_file", "eprint", "argv"], f) { 1 }
+    else if has_elem(["get", "index_at", "push", "concat", "char_at", "has", "slice_from"], f) { 2 }
+    else if has_elem(["set", "substr", "insert", "get_or", "slice_of"], f) { 3 } else { 0 - 1 }
+}
+fn px_builtin(f: Str, args: Dyn, sp: i64, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let n = len(args)
+    let bc = bi_class(f)
+    let ft = get(cx, "ft")
+    let s = get(cx, "s")
+    let d = px_d(cx, sp)
+    let want = px_arity(f)
+    let as = px_args(args, 0, scope, c, cx, list())
+    let a = px_nth(as, 0)
+    let b = px_nth(as, 1)
+    let e = px_nth(as, 2)
+    if want >= 0 && n != want { px_refuse(cx, sp, "the builtin `${f}` with ${int_to_str(n)} arguments") }
+    else if f == "list" { fn(fr) => { let l = pa_list(as, 0, fr, list())  if pw_sig(l) { l } else { pr_birth("list", l, s) } } }
+    else if f == "dict" { fn(fr) => pr_birth("dict", dict(), s) }
+    else if f == "len" { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { pwv_len(x) } } }
+    else if f == "get" { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { pwv_get(x, y, d) } } } }
+    else if f == "index_at" { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { pwv_index(x, y, d) } } } }
+    else if f == "push" { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { push(pwv_list(x), y) } } } }
+    else if f == "concat" { fn(fr) => { let x = a(fr)  if pw_sig(x) { x } else { let y = b(fr)  if pw_sig(y) { y } else { concat(pw_str(x), pw_str(y)) } } } }
+    else if f == "char_at" { px_b2(a, b, fn(x, y) => char_at(pw_str(x), pw_int(y))) }
+    else if f == "has" { px_b2(a, b, fn(x, y) => pwv_has(x, y, d)) }
+    else if f == "set" { px_b3(a, b, e, fn(x, y, z) => pwv_set(x, y, z, d)) }
+    else if f == "insert" { px_b3(a, b, e, fn(x, y, z) => pwv_insert(x, y, z, d)) }
+    else if f == "get_or" { px_b3(a, b, e, fn(x, y, z) => pwv_get_or(x, y, z, d)) }
+    else if f == "substr" { px_b3(a, b, e, fn(x, y, z) => substr(pw_str(x), pw_int(y), pw_int(z))) }
+    else if f == "print" { px_b1(a, fn(x) => { let u = print(to_str(x))  x }) }
+    else if f == "eprint" { px_b1(a, fn(x) => { let u = ei_werr(to_str(x))  x }) }
+    else if f == "to_str" { px_b1(a, fn(x) => to_str(x)) }
+    else if f == "int_to_str" { px_b1(a, fn(x) => if pw_kind(x) == 100 { to_str(x) } else { int_to_str(pw_int(x)) }) }
+    else if f == "ord" { px_b1(a, fn(x) => ord(pw_str(x))) }
+    else if f == "keys" { px_b1(a, fn(x) => keys(pwv_dict(x))) }
+    else if f == "fval" { px_fval(get(args, 0), a) }
+    else if f == "argv" { let off = if has(ft, "@argoff") { get(ft, "@argoff") } else { 0 }  px_b1(a, fn(x) => if off > 0 { eio_argv_off(pw_int(x), off) } else { eio_argv(pw_int(x)) }) }
+    else if f == "read_file" { px_b1(a, fn(x) => pw_of(av_read_file(pw_str(x), ft, sp), d)) }
+    else if f == "sys_exit" || f == "exit" { px_b1(a, fn(x) => { let u = sys_exit(pw_int(x))  0 }) }
+    else if f == "region_enter" { let u = pc_set(s, 3, 1)  fn(fr) => { let v = rgn_enter(ft)  0 } }
+    else if f == "region_exit" { fn(fr) => { let v = rgn_exit(ft)  0 } }
+    else if f == "region_promote" { px_b1(a, fn(x) => prp_promote(x, s)) }
+    else if f == "panic" { px_b1(a, fn(x) => pw_of(eval_death(f, push(list(), AVStr(to_str(x))), ft, sp), d)) }
+    else if f == "assert" {
+        fn(fr) => {
+            let l = pa_list(as, 0, fr, list())
+            if pw_sig(l) { l } else if pw_true(get(l, 0)) { get(l, 0) }
+            else { pw_of(eval_death(f, push(push(list(), AVBool(false)), AVStr(if n > 1 { to_str(get(l, 1)) } else { "" })), ft, sp), d) }
+        }
     }
-    else { fn(fr) => { let vs = pwv_args(as, 0, fr, list())  let nf = ppf_enter(c)  let u = ppf_fill(nf, vs, 0)  ppf_leave(c, ppf_run(get(c, 0), nf)) } }
+    else if bc == 1 { fn(fr) => { let l = pa_list(as, 0, fr, list())  if pw_sig(l) { l } else { pw_of(eval_builtin(bc, f, pw_avs(l, 0, list()), ft, sp), d) } } }
+    else if bc == 6 && (f == "write_file" || f == "system" || f == "getenv" || f == "read_n" || f == "read_line") {
+        fn(fr) => { let l = pa_list(as, 0, fr, list())  if pw_sig(l) { l } else { pw_of(eval_io(f, pw_avs(l, 0, list())), d) } }
+    }
+    else { px_refuse(cx, sp, "the raw-memory or foreign builtin `${f}`") }
 }
-// a natively compiled function, by address: arguments and result cross as they are
-fn ppx_native(addr: Dyn, as: Dyn, sp: i64, cx: Dyn) -> Dyn {
-    if len(as) > 3 { ppx_refuse(cx, sp, "a native function of more than 3 arguments") }
-    else {
-        let vs = as + list()
-        fn(fr) => { let v = ppf_zeros(pwv_args(vs, 0, fr, list()), 3)  call3(addr, get(v, 0), get(v, 1), get(v, 2)) }
+// a float literal is `fval` of its text: read once
+fn px_fval(e: AE, a: Dyn) -> Dyn { match e { AStr(t, sp) => { let v = fval(t)  fn(fr) => v }, _ => px_b1(a, fn(x) => fval(pw_str(x))) } }
+// `assert(a == b, msg)`: the message is evaluated only on failure (eval.ax eval_assert)
+fn px_assert(args: Dyn, sp: i64, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let ops = assert_ops(get(args, 0))
+    let at = len(scope)
+    let sl = px_with(scope, "$asl", c)
+    let sr = px_with(sl, "$asr", c)
+    let f = prep(get(ops, 0), scope, c, false, cx)
+    let g = prep(get(ops, 1), px_with(scope, "$tmp", c), c, false, cx)
+    let q = prep(assert_cmp(get(args, 0)), sr, c, false, cx)
+    let m = if len(args) > 1 { prep(get(args, 1), px_tmps(scope, 2, c), c, false, cx) } else { fn(fr) => "" }
+    let d = px_d(cx, sp)
+    fn(fr) => {
+        let x = f(fr)
+        if pw_sig(x) { x }
+        else {
+            let u = pc_set(fr, at, x)
+            let y = g(fr)
+            if pw_sig(y) { y }
+            else {
+                let w = pc_set(fr, at + 1, y)
+                let r = q(fr)
+                if pw_sig(r) || pw_true(r) { r }
+                else { let t = m(fr)  if pw_sig(t) { t } else { pw_of(assert_die(pd_ft(d), pd_sp(d), to_str(t), px_show(x), px_show(y)), d) } }
+            }
+        }
     }
 }
-fn ppx_builtin(f: Str, as: Dyn, sp: i64, cx: Dyn) -> Dyn {
-    let n = len(as)
-    let d = ppx_d(cx, sp)
-    let a = ppx_nth(as, 0)
-    let b = ppx_nth(as, 1)
-    let c = ppx_nth(as, 2)
-    if f == "list" { fn(fr) => pwv_args(as, 0, fr, list()) }
-    else if f == "len" && n == 1 { fn(fr) => pwv_len(a(fr)) }
-    else if f == "print" && n == 1 { fn(fr) => { let v = a(fr)  let u = print(to_str(v))  v } }
-    else if f == "to_str" && n == 1 { fn(fr) => to_str(a(fr)) }
-    else if f == "int_to_str" && n == 1 { fn(fr) => { let v = a(fr)  if pw_kind(v) == 100 { to_str(v) } else { int_to_str(pw_int(v)) } } }
-    else if f == "get" && n == 2 { fn(fr) => { let x = a(fr)  pwv_get(x, b(fr), d) } }
-    else if f == "index_at" && n == 2 { fn(fr) => { let x = a(fr)  pwv_index(x, b(fr), d) } }
-    else if f == "push" && n == 2 { fn(fr) => { let x = a(fr)  pwv_push(x, b(fr)) } }
-    else if f == "concat" && n == 2 { fn(fr) => { let x = a(fr)  let y = b(fr)  concat(pw_str(x), pw_str(y)) } }
-    else if f == "char_at" && n == 2 { fn(fr) => { let x = a(fr)  let y = b(fr)  char_at(pw_str(x), pw_int(y)) } }
-    else if f == "set" && n == 3 { fn(fr) => { let x = a(fr)  let y = b(fr)  pwv_set(x, y, c(fr), d) } }
-    else if f == "substr" && n == 3 { fn(fr) => { let x = a(fr)  let y = b(fr)  let z = c(fr)  substr(pw_str(x), pw_int(y), pw_int(z)) } }
-    else { ppx_refuse(cx, sp, "the builtin `${f}`") }
+fn px_show(v: Dyn) -> Str { if pw_kind(v) == 1 { ashow_val(AVStr(v)) } else { to_str(v) } }
+
+// ─── the boundary Cast (ADR-0159): eval.ax av_cast_ok over the words ────────────────────────────
+fn px_cast(k: Str, args: Dyn, sp: i64, scope: Dyn, c: Dyn, cx: Dyn) -> Dyn {
+    let ft = get(cx, "ft")
+    let d = px_d(cx, sp)
+    let f = prep(get(args, 0), scope, c, false, cx)
+    let want = px_strlit(get(args, 1))
+    let site = px_strlit(get(args, 2))
+    let bad = fn(v) => if pw_sig(v) { v } else { pd_after(av_cast_die(k, want, site, pw_av(v), ft, sp), d) }
+    let k0 = substr(k, 0, 1)
+    if k == "i" { fn(fr) => { let v = f(fr)  if isfix(v) { v } else { bad(v) } } }
+    else if k == "a" { fn(fr) => { let v = f(fr)  if pw_kind(v) != 100 { v } else { bad(v) } } }
+    else if k == "m" { fn(fr) => { let v = f(fr)  if isfix(v) || pw_kind(v) == 6 { v } else { bad(v) } } }
+    else if k == "h" { fn(fr) => { let v = f(fr)  let w = pw_kind(v)  if w >= 1 && w <= 3 { v } else { bad(v) } } }
+    else if len(k) == 1 && px_ckind(k) > 0 { let w = px_ckind(k)  fn(fr) => { let v = f(fr)  if pw_kind(v) == w && !pw_sig(v) { v } else { bad(v) } } }
+    else if k0 == "w" { let t = substr(k, 1, len(k) - 1)  fn(fr) => { let v = f(fr)  if isfix(v) && av_narrow_ok(t, v) { v } else { bad(v) } } }
+    else if substr(k, 0, 2) == "n:" {
+        let h = substr(k, 2, len(k) - 2)
+        let vs = if has(ft, concat("@e:", h)) { get(ft, concat("@e:", h)) } else { push(list(), h) }
+        let last = push(list(), 0)
+        fn(fr) => {
+            let v = f(fr)
+            if pw_kind(v) != 4 { bad(v) } else if tag(load64(v, 8)) == tag(get(last, 0)) { v }
+            else if has_elem(vs, pc_name(v)) { let u = set(last, 0, pc_name(v))  v } else { bad(v) }
+        }
+    }
+    else if k0 == "t" { let n = str_to_int(substr(k, 1, len(k) - 1))  let nm = px_tag(cx, "$tuple$${int_to_str(n)}")  fn(fr) => { let v = f(fr)  if pc_is(v, nm, n) { v } else { bad(v) } } }
+    else { f }
 }
-// the boundary Cast (ADR-0159), for the kinds whose values exist here
-fn pwv_cast_ok(k: Str, w: i64) -> Bool {
-    if k == "i" || k == "m" { w == 0 } else if k == "b" { w == 100 } else if k == "s" { w == 1 } else if k == "l" { w == 2 } else if k == "h" { w == 1 || w == 2 } else { w != 100 }
-}
-fn pwv_kind_txt(w: i64) -> Str { cast_kind_txt(if w == 0 { "i" } else if w == 100 { "b" } else if w == 1 { "s" } else { "l" }) }
-fn pwv_cast_die(k: Str, v: Dyn, head: Str, d: Dyn) -> Dyn {
-    let w = pw_kind(v)
-    let hint = if w == 100 || (k == "b" && w == 0) { cast_hint(k) } else { "" }
-    ppd_die(d, concat(concat(head, pwv_kind_txt(w)), concat(cast_tail(), hint)))
-}
-fn ppx_cast(k: Str, args: Dyn, sp: i64, scope: Dyn, fnc: Dyn, cx: Dyn) -> Dyn {
-    let head = cast_head(ppx_strlit(get(args, 2)), ppx_strlit(get(args, 1)))
-    let d = ppx_d(cx, sp)
-    if k == "i" || k == "b" || k == "s" || k == "l" || k == "m" || k == "a" || k == "h" {
-        let f = prep(get(args, 0), scope, fnc, false, cx)
-        if k == "i" { fn(fr) => { let v = f(fr)  if isfix(v) { v } else { pwv_cast_die(k, v, head, d) } } }
-        else { fn(fr) => { let v = f(fr)  if pwv_cast_ok(k, pw_kind(v)) { v } else { pwv_cast_die(k, v, head, d) } } }
-    } else { ppx_refuse(cx, sp, "the cast to `${ppx_strlit(get(args, 1))}`") }
-}
+fn px_ckind(k: Str) -> i64 { if k == "b" { 100 } else if k == "s" { 1 } else if k == "l" { 2 } else if k == "d" { 3 } else if k == "c" { 5 } else if k == "f" { 6 } else { 0 } }
 
 // ─── entry ──────────────────────────────────────────────────────────────────────────────────────
 /// The unit's function table, as eval.ax run_program_exit_at builds it.
@@ -384,15 +1200,109 @@ pub fn prep_table(src: Str, path: Str) -> Dyn {
     let ft = dict()
     parse_defs(toks, 0, len(toks), ft)
     elaborate_run(ft, macros_of(ft, list()))
-    let ds = insert(ft, "@src", src)
-    let dp = insert(ft, "@path", path)
-    ft
+    if len(path) > 0 { let ds = insert(ft, "@src", src)  insert(ft, "@path", path) } else { ft }
 }
-/// Prepare `entry` and everything it reaches: [function record, refusals]. Run it with prep_call only
-/// when there are no refusals. `nat` maps names to native addresses.
-pub fn prep_unit(ft: Dyn, entry: Str, nat: Dyn, fuse: i64, pool: i64) -> Dyn {
-    let err = list()
-    let cx = insert(insert(insert(insert(insert(insert(dict(), "ft", ft), "cells", dict()), "err", err), "nat", nat), "fuse", fuse), "pool", pool)
-    let c = if has(ft, entry) { ppx_fn(entry, cx) } else { let u = push(err, "prep: no function `${entry}`")  list() }
-    push(push(list(), c), err)
+/// The preparation state of a unit; functions are prepared once, on request.
+pub fn prep_cx(ft: Dyn) -> Dyn {
+    let s = pc_new(0, 6)
+    let a = pc_set(pc_set(s, 4, pk_new(list(), list(), 0, 0, 0)), 5, ft)
+    let ops = dict()
+    let opar = dict()
+    let ks = keys(ft)
+    let b = px_scan_ops(ks, 0, ops, opar)
+    let e = px_scan_cls(ks, 0, ft, opar)
+    let cx = insert(insert(insert(insert(dict(), "ft", ft), "s", s), "cells", dict()), "hs", dict())
+    insert(insert(insert(insert(insert(cx, "ops", ops), "opar", opar), "effs", dict()), "tags", dict()), "cur", push(list(), pf_new("", list(), list())))
+}
+fn px_scan_ops(ks: Dyn, i: i64, ops: Dyn, opar: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 4) == "@op:" { let o = substr(k, 4, len(k) - 4)  let a = insert(ops, o, len(ops))  insert(opar, o, 0) } else { ops }
+        px_scan_ops(ks, i + 1, ops, opar)
+    } else { 0 }
+}
+fn px_scan_cls(ks: Dyn, i: i64, ft: Dyn, opar: Dyn) -> i64 {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let u = if substr(k, 0, 3) == "@h:" {
+            let o = px_after(k, 3)
+            let n = len(get(get(ft, k), 0))
+            if has(opar, o) && get(opar, o) < n { insert(opar, o, n) } else { opar }
+        } else { opar }
+        px_scan_cls(ks, i + 1, ft, opar)
+    } else { 0 }
+}
+fn px_after(k: Str, i: i64) -> Str { if i >= len(k) { "" } else if char_at(k, i) == ":" { substr(k, i + 1, len(k) - i - 1) } else { px_after(k, i + 1) } }
+/// Prepare unit function `f` and all it reaches: its record. prep_why says whether it can run.
+pub fn prep_fn(cx: Dyn, f: Str) -> Dyn { px_fn(f, cx) }
+/// "" when record `r` can run, else the first refusal among the records it reaches.
+pub fn prep_why(r: Dyn) -> Str { px_why(push(list(), r), dict(), 0) }
+fn px_why(todo: Dyn, seen: Dyn, i: i64) -> Str {
+    if i < len(todo) {
+        let r = get(todo, i)
+        let k = int_to_str(tag(r))
+        if has(seen, k) { px_why(todo, seen, i + 1) }
+        else if len(pc_get(r, 7)) > 0 { pc_get(r, 7) }
+        else { let u = insert(seen, k, 1)  let v = px_pushall(todo, pc_get(r, 8), 0)  px_why(todo, seen, i + 1) }
+    } else { "" }
+}
+fn px_pushall(l: Dyn, m: Dyn, i: i64) -> i64 { if i < len(m) { let u = push(l, get(m, i))  px_pushall(l, m, i + 1) } else { 0 } }
+/// Call a prepared function. The answer is the raw word 8 when it died or left by a signal.
+pub fn prep_call(cx: Dyn, r: Dyn, args: Dyn) -> Dyn { pf_call(r, args, pc_get(get(cx, "s"), 4)) }
+/// A result as a process status, as eval.ax av_status.
+pub fn prep_status(v: Dyn) -> i64 { if pw_true(v) { 1 } else if isfix(v) { px_int(v) } else { 0 } }
+fn px_int(v: i64) -> i64 { v }
+
+/// AX_INTERP: `eval` forces the reference interpreter; `prep` forbids it, so a refusal is an error.
+pub fn interp_mode() -> Str { let m = getenv("AX_INTERP")  if jit_env_on() { "eval" } else { m } }
+/// `axc interp-run`: the prepared evaluator, or eval.ax for a program it refuses.
+pub fn prep_run_at(src: Str, path: Str) -> i64 {
+    if interp_mode() == "eval" { run_program_exit_at(src, path) }
+    else {
+        let ft = insert(prep_table(src, path), "@argoff", 2)
+        prep_run_ft(ft)
+    }
+}
+/// The entry of a program built with the interpreter embedded (eval.ax run_program_exit: no positions).
+pub fn prep_run(src: Str) -> i64 { if interp_mode() == "eval" { run_program_exit(src) } else { prep_run_ft(prep_table(src, "")) } }
+fn prep_run_ft(ft: Dyn) -> i64 {
+    if !has(ft, "main") { run_main_status(ft) }
+    else {
+        let cx = prep_cx(ft)
+        let r = prep_fn(cx, "main")
+        let why = if len(pc_get(r, 6)) > 0 { "prep: not covered: a `main` with parameters" } else { prep_why(r) }
+        if len(why) == 0 { let v = prep_call(cx, r, list())  if has(ft, "@rtdeath") { 1 } else { prep_status(v) } }
+        else if interp_mode() == "prep" { let p = print(why)  3 }
+        else { run_main_status(ft) }
+    }
+}
+/// The test runner's interpreter side (eval.ax run_tests_at), with each test on the prepared evaluator
+/// when it is covered.
+pub fn prep_tests_at(src: Str, path: Str, mk: Str, st: Str, sel: Dyn) -> i64 {
+    if interp_mode() == "eval" { run_tests_at(src, path, mk, st, sel) }
+    else {
+        let ft = prep_table(src, path)
+        let ks = tst_pick(keys(ft), 0, sel, list())
+        if len(ks) == 0 { let e = print("error: no `test_*` function to run")  1 }
+        else {
+            let r = px_tests(ks, ft, prep_cx(ft), len(st), mk, st)
+            let bad = tst_nfail(r, 0)
+            print("  ${int_to_str(len(ks) - bad)} passed, ${int_to_str(bad)} failed")
+            let w = if len(mk) > 0 { write_file(mk, concat(r, ".")) } else { 0 }
+            if bad == 0 { 0 } else { 1 }
+        }
+    }
+}
+fn px_tests(ks: Dyn, ft: Dyn, cx: Dyn, i: i64, mk: Str, st: Str) -> Str {
+    if i < len(ks) {
+        let k = get(ks, i)
+        let w = if len(mk) > 0 { write_file(mk, "${st} ${k}") } else { 0 }
+        let r = prep_fn(cx, k)
+        let why = prep_why(r)
+        let z = insert(ft, "@rtdeath", 0)
+        let ok = if len(why) > 0 && interp_mode() == "prep" { let p = print(why)  tst_verdict(k, true, 0) }
+            else if len(why) > 0 { eval_test(k, ft) }
+            else { let v = prep_call(cx, r, list())  tst_verdict(k, pw_sig(v) || get(ft, "@rtdeath") != 0, prep_status(v)) }
+        px_tests(ks, ft, cx, i + 1, mk, concat(st, if ok { "0" } else { "1" }))
+    } else { st }
 }
