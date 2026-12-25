@@ -712,7 +712,10 @@ None
 | `region(f)` | run `f()`; memory allocated meanwhile is released when `f` returns |
 | `region_result(v)` | copy a heap value so it can leave the region |
 
-`AX0032` rejects a direct return of a list or dict allocated in the region.
+`AX0032` rejects a block whose value is allocated in the region: a list, a dict, a built string
+such as `"n = ${n}"`, a float, or a constructor with fields, whether written there or returned by a
+function the block calls. One such path is enough. Integers, Booleans, string literals and
+constructors without fields may leave.
 It also rejects `stash(outer, xs)` when `xs` was allocated in the region and
 the named helper stores it in the pre-existing `outer` container. This check
 follows forwarding calls, helpers that return a parameter or a fresh cell,
@@ -721,6 +724,9 @@ For `if on { push(o, list(1)) }`, the checker follows a known Boolean
 argument through named calls and local bindings. Calling the helper with
 `false` leaves the store inactive. Use `region_result(xs)` to copy the
 value out, or keep both containers inside the region.
+
+A list or dict from outside may grow inside a region: `push(outer, 7)` and
+`insert(outer, "k${i}", 7)` are fine, because only the stored value has to outlive the region.
 
 The check can miss a store of a helper's own allocation behind an unknown guard, an
 indirect call, or a reference extracted from another container.

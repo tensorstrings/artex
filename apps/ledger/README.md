@@ -21,7 +21,7 @@ apps/ledger/main gen 35000 7 > big.journal    # a generated journal (~112k posti
 apps/ledger/main model                        # the lifecycle model check
 ```
 
-`ax build` leaves `main`, `main.ll` and `main.rt.ll` next to the sources. A plain native build
+`ax build` leaves `main` and `main.ll` next to the sources. A plain native build
 never frees memory: on the 112k-posting journal it peaks at about 2.5 GB. Build with
 `AX_GC=1 scripts/ax build apps/ledger/main.ax` for a collected binary (about 340 MB, and about
 five times slower).
@@ -248,8 +248,8 @@ stands (December 2026). Each has a comment at the site.
   process, so the file handler refuses directories first.
 - The `Capture` handler resumes in non-tail position, so the tests that use it (`app_tests`)
   run on the interpreter tier (about 15 s instead of under a second). It also runs the program
-  again from the start for each line printed, which repeats file writes
-  (`repros/replayed_body_repeats_file_writes.ax`), so `files_tests` collects the output in a file.
+  again from the start for each line printed, so `files_tests` collects the output in a file. (File
+  writes made through an outer handler are no longer repeated: ADR-0193.)
 - Files are written through the C library (`files.ax`): `write_file` empties a file before it
   writes it, and cannot append.
 - Names are chosen to differ from those in other modules: a lemma named like a function of another

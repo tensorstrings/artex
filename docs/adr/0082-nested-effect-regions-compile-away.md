@@ -1,6 +1,6 @@
 # ADR-0082: Nested effect regions compile away — per-op frame evidence + parent-cursor reset
 
-- Status: Accepted
+- Status: Accepted; the parent-cursor reset is replaced by ADR-0193 (2026-12-25)
 - Date: 2026-07-11
 - Tags: effects, codegen, substrate-endgame, ADR-0006, ADR-0045, ADR-0068, ADR-0079, ADR-0080, ADR-0081
 - Beads: artex-pck4.5 (puxf.5.4 — nested regions, puxf.5.4d), artex-puxf (epic)

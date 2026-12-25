@@ -31,9 +31,10 @@ against C `-O2`, ns per unit of work). Treat differences under ~10% as noise.
     allocation-heavy work (ledger 2.8x, binary_trees 3.1x).
   - `with Region { .. }` around scratch work, returning a copy made with `region_result(v)`
     (`std::region`): cheapest (binary_trees 0.6x of the no-GC time). Regions do nothing without
-    `AX_GC=1`, and storing a region-born value into an outer list through a helper function is
-    unsafe under `AX_GC=1` (measured: garbage, no error). Return values out of a region only
-    through `region_result`.
+    `AX_GC=1` or `AX_MEMORY=manual`. An outer list or dict may grow inside one. A value built
+    inside (list, dict, string, float) leaves only through `region_result`, whether returned or
+    stored outward; `ax check` refuses the rest (`AX0032`) except behind indirect calls and unknown
+    guards in helpers.
 
 ## What forces the interpreter (100-2000x slower)
 

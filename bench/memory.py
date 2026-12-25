@@ -4,8 +4,7 @@
     python3 bench/memory.py [--axc PATH] [--runs N] [--only SUBSTRING] [--units a,b] [--gc 0|1] [--json OUT]
 
 Works on temporary copies of apps/ledger and compiler/selfhost. For the ledger and the compiler each
-command is measured cold (empty runtime cache), warm (the same input again) and after one edit (a new
-function in the entry file). A sample whose exit code, verdict text or test count is wrong is rejected
+command is measured on an unchanged input (warm) and after one edit (a new function in the entry file). A sample whose exit code, verdict text or test count is wrong is rejected
 and makes the run fail. Peaks: per program, the largest resident size of any one process running it
 (sampled, and the kernel's high-water mark where /proc has it); `tree`, the largest sum over the live
 processes. Phases are the compiler's AX_PHASE_MEM lines, timed on arrival.
@@ -113,13 +112,13 @@ def main():
     a = ap.parse_args()
     axc = os.path.abspath(a.axc)
     tmp = tempfile.mkdtemp(prefix="artex-mem-")
-    led, comp, cache = f"{tmp}/ledger", f"{tmp}/selfhost", f"{tmp}/cache"
+    led, comp = f"{tmp}/ledger", f"{tmp}/selfhost"
     shutil.copytree(f"{ROOT}/apps/ledger", led)
     shutil.copytree(f"{ROOT}/compiler/selfhost", comp)
     env = {k: v for k, v in os.environ.items() if not k.startswith("AX_")}
     host = subprocess.run(["bash", "-c", f'. "{ROOT}/scripts/native-host.sh"; echo $AX_HOST'], capture_output=True, text=True).stdout.strip()
     env.update(AX_HOST=host, AX_GC=a.gc, AX_PHASE_MEM="1", AX_RT_SRC=f"{ROOT}/compiler/selfhost/rt.ax", TMPDIR=tmp,
-               AX_GC_SRC=f"{ROOT}/compiler/selfhost/gc.ax", AX_STD_DIR=f"{ROOT}/lib/std", AX_RT_CACHE=cache,
+               AX_GC_SRC=f"{ROOT}/compiler/selfhost/gc.ax", AX_STD_DIR=f"{ROOT}/lib/std", AX_RT_CACHE=os.path.dirname(axc),
                AX_INTERP_SRC=f"{ROOT}/compiler/selfhost/artex.ax")
     interp = os.path.join(os.path.dirname(axc), "interp.o")
     if os.path.exists(interp):
@@ -151,12 +150,9 @@ def main():
         if a.only not in name:
             continue
         first = None
-        for state in ("cold", "warm", "edit") if states else ("warm",):
+        for state in ("warm", "edit") if states else ("warm",):
             runs = []
             for _ in range(a.runs):
-                if state == "cold":
-                    shutil.rmtree(cache, ignore_errors=True)
-                os.makedirs(cache, exist_ok=True)
                 if state == "edit":
                     edits += 1
                     with open(edit, "a") as f:
