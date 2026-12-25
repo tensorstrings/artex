@@ -5,7 +5,7 @@
 # programs nobody wrote. compiler/selfhost/tests/tierdiff_gen.ax (a std::prop generator, ADR-0177)
 # writes well-typed programs; each runs on
 #   native   `ax build --native-only`, collector off, the executable run directly
-#   gc       the same with AX_GC=1 and a small collection threshold
+#   gc       the same with AX_GC=1 and the collector under stress (AX_GC_STRESS, ADR-0192)
 #   interp   `axc interp-run`, the tree-walking interpreter
 #   vm       tierdiff_vm.ax: compile_bc + the bytecode VM, stepped from outside
 # and the printed lines, the exit status and the kind of run-time death are compared.
@@ -28,6 +28,8 @@
 #        scripts/ax-tier-fuzz.sh --corpus | --selftest
 #   TD_J   parallel programs (default: 6, or fewer cores)
 #   TD_OFF the constructs not to generate, instead of the listed ones (TD_OFF= generates all)
+#   TD_STRESS         bytes between collections on the gc tier (default 200; 1 = every allocation)
+#   TD_STRESS_INTERP  the same for the interpreter (default: not stressed; 1048576 is practical)
 #   TD_OUT where findings are written (default: a fresh temporary directory, printed)
 #
 # Each distinct disagreement is minimized by std::prop (`--runs` executions, default 150; a kept
@@ -111,7 +113,7 @@ run_native() {   # <tier> <AX_GC value or "">
   fi
   if grep -aq '^note: not AOT-native' "$d/$t.build"; then norun "$t" "fell back to the interpreter"; return; fi
   if [[ -n "$2" ]] && [[ "$(nm "$d/$t/p" 2>/dev/null | grep -c 'ax_gci_env_on')" -eq 0 ]]; then norun "$t" "the collector is not linked"; return; fi
-  { ( cd "$d/$t" && limits && { [[ -z "$2" ]] || export AX_GC=1 AX_GC_THRESHOLD=200 AX_GC_STATS=1; } && timed 10 "$d/$t.out" "$d/$t.err" ./p ); rc=$?; } 2>/dev/null
+  { ( cd "$d/$t" && limits && { [[ -z "$2" ]] || export AX_GC=1 AX_GC_STRESS="${TD_STRESS:-200}" AX_GC_STATS=1; } && timed 10 "$d/$t.out" "$d/$t.err" ./p ); rc=$?; } 2>/dev/null
   record "$t" "$rc"
   rm -rf "${d:?}/$t"
 }
@@ -119,7 +121,7 @@ run_interp() {
   local rc
   mkdir -p "$d/interp"
   planted interp "$d/p.ax" "$d/interp/p.ax"
-  { ( cd "$d/interp" && limits && export AX_GC=1 AX_STD_DIR="$root/lib/std" && timed 10 "$d/interp.out" "$d/interp.err" "$axc" interp-run p.ax ); rc=$?; } 2>/dev/null
+  { ( cd "$d/interp" && limits && export AX_GC=1 AX_STD_DIR="$root/lib/std" && { [[ -z "${TD_STRESS_INTERP:-}" ]] || export AX_GC_STRESS="$TD_STRESS_INTERP"; } && timed 10 "$d/interp.out" "$d/interp.err" "$axc" interp-run p.ax ); rc=$?; } 2>/dev/null
   record interp "$rc"
 }
 run_vm() {

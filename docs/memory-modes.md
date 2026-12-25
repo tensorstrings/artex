@@ -45,3 +45,12 @@ GCSTATS n=<count> reg_pre=<len> reg_post=<len> ns=<wall> rs=<reset> sn=<snapshot
 `reg_pre`/`reg_post` are registry lengths before/after the sweep; the five phase fields are
 per-collect nanoseconds. Pairs with `AX_PHASE_MEM=1` (per-phase maxrss ladder) for
 attribution. Both are measurement channels, not stable interfaces.
+
+## `AX_GC_STRESS=N` — find a lost value
+
+Collects every `N` allocated bytes (`1` = at every allocation), poisons what it frees and never
+recycles it, so a reference the collector or a region lost fails at its first use (ADR-0192). At a
+region's exit it also names, on stderr, each outer container that still refers into the region. Needs
+`AX_GC=1`. Use `1` for small programs and about `1048576` for the compiler. Nothing is ever
+returned to the allocator, so memory is that of `AX_GC=0`: a long interpreted unit reached 50 GB. Set
+`ulimit -v` first.
