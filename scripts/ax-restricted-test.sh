@@ -86,11 +86,13 @@ listen() {
     mkdir "$tmp/helper"; cp "$root"/compiler/restricted/{sys,test_targets}.ax "$tmp/helper/"
     "$ax" build "$tmp/helper/test_targets.ax" > /dev/null 2>&1; mv "$tmp/helper/test_targets" "$tmp/targets"
   fi
-  rm -f "$tmp/hold" "$tmp/ports"; mkfifo "$tmp/hold"
+  rm -f "$tmp/hold"; : > "$tmp/ports"; mkfifo "$tmp/hold"
   "$tmp/targets" < "$tmp/hold" > "$tmp/ports" & helper=$!
   exec 7> "$tmp/hold"
   local tries=0
-  while [[ "$(wc -l < "$tmp/ports")" -lt 3 && $tries -lt 100 ]]; do sleep 0.1; tries=$((tries + 1)); done
+  while [[ "$(wc -l < "$tmp/ports")" -lt 3 && $tries -lt 600 ]]; do sleep 0.1; tries=$((tries + 1)); done
+  # a loaded host can be slow to start it; without all three the attacks below would have no targets
+  [[ "$(wc -l < "$tmp/ports")" -ge 3 ]] || fail "the loopback listeners did not start in 60 s"
 }
 # Close them; sets $seen to the ones that something reached.
 unlisten() { exec 7>&-; wait "$helper"; seen="$(sed 1,3d "$tmp/ports" | tr '\n' ' ')"; }
