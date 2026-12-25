@@ -378,10 +378,20 @@ A few results differ on the interpreter tier: code before a non-tail-resumed ope
 again, and an operation named like a builtin calls the builtin (see [pitfalls](pitfalls.md),
 items 8 and 11).
 
+## Effects for the machine, and tests
+
+A handler cannot stand in for `print` or `read_file` (`AX0025`), so code that a test must run without
+touching the machine performs operations of a declared effect instead. `std::host` ships such effects
+for the clock, the console, random numbers and files, with a real and a deterministic handler for each
+([stdlib](stdlib.md#stdhost-the-machine-as-effects-with-fakes-for-tests)).
+
+A handler takes no parameters and its clauses cannot use the variables around the `with`, so a handler
+that must remember something works on a value passed as an operation argument.
+
 ## Not yet available
 
 - Effect rows as named aliases (`type Row = <a, b>` does not parse).
 - Passing a function that performs operations as a bare value on the native tier.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects).*

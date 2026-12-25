@@ -22,6 +22,7 @@ functions are pure:
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
 | `dict` | 7/8 | `update` mutates the dict it is given |
+| `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
 | `io` | 1/7 | reading input and files is I/O |
 | `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
 | `hashdict` | 15/25 | `hd_insert`, `hd_remove` and `hd_update` mutate the dict; `hd_from_list` and `hd_copy` fill a fresh one through helpers that do |
@@ -898,6 +899,115 @@ Limits:
 - The certificate file does not name the function or its parameters, so you supply them. Liveness
   loops of `std::mc` replay as a finite run.
 
+## `std::host`: the machine as effects, with fakes for tests
+
+The builtins (`print`, `read_file`) and `std::time` cannot be replaced by a handler. Code written
+against `std::host` can: its row names what it uses, `main` installs the real handlers and a test
+installs fakes that touch nothing outside the test.
+
+```artex
+// Code that names what it needs from the machine, run for real by `main` and against fakes by a
+// test.  scripts/ax run / scripts/ax test docs/reference/snippets/stdlib_15.ax
+use std::host::{Host, HostClock, HostClockReal, HostClockFake, HostConsole, HostConsoleReal, HostConsoleFake, HostFiles, HostFilesReal, HostFilesFake, host_new, host_set_clock, host_advance, host_file, host_output, host_errors}
+use std::option::{Option, Some, None}
+
+// add a line with the time to a diary, then say how long the diary is.
+fn note(h: Host, path: Str, what: Str) -> i64 performs host_now_ns, host_append, host_read, host_out, host_err {
+    if !host_append(h, path, "${host_now_ns(h) / 1_000_000_000} ${what}\n") {
+        host_err(h, "cannot write ${path}")
+        1
+    } else {
+        let text = host_read(h, path)
+        match text {
+            Some(s) => host_out(h, "${path}: ${len(s)} bytes"),
+            None => host_err(h, "cannot read ${path}"),
+        }
+    }
+}
+
+// the real clock, console and files; this path cannot be written, so nothing is left behind
+fn main() -> i64 {
+    let h = host_new()
+    with HostClockReal { with HostConsoleReal { with HostFilesReal {
+        print(note(h, "/no/such/dir/diary", "hello"))
+    } } }
+    0
+}
+
+fn test_note_appends() -> i64 {
+    let h = host_file(host_set_clock(host_new(), 60_000_000_000), "diary", "59 up\n")
+    with HostClockFake { with HostConsoleFake { with HostFilesFake {
+        note(h, "diary", "coffee")
+        host_advance(h, 5_000_000_000)
+        note(h, "diary", "work")
+        let ok = host_read(h, "diary") == Some("59 up\n60 coffee\n65 work\n")
+        if ok && host_output(h) == "diary: 16 bytes\ndiary: 24 bytes\n" { 0 } else { 1 }
+    } } }
+}
+
+// a new Host: nothing the other test wrote is here
+fn test_note_without_its_directory() -> i64 {
+    let h = host_new()
+    with HostClockFake { with HostConsoleFake { with HostFilesFake {
+        let rc = note(h, "log/diary", "lost")
+        if rc == 1 && host_errors(h) == "cannot write log/diary\n" && host_read(h, "diary") == None { 0 } else { 1 }
+    } } }
+}
+```
+
+*Snippet: `snippets/stdlib_15.ax`*
+
+`scripts/ax run docs/reference/snippets/stdlib_15.ax` prints (the first line to standard error):
+
+```
+cannot write /no/such/dir/diary
+1
+```
+
+`scripts/ax test docs/reference/snippets/stdlib_15.ax` prints:
+
+```
+  PASS test_note_appends
+  PASS test_note_without_its_directory
+  2 passed, 0 failed
+```
+
+| Effect | Operations | Handlers |
+|---|---|---|
+| `HostClock` | `host_now_ns(h)` (since the Unix epoch), `host_mono_ns(h)` (never decreases) | `HostClockReal`, `HostClockFake` |
+| `HostConsole` | `host_out(h, line)`, `host_err(h, line)`: one line each, newline added | `HostConsoleReal`, `HostConsoleFake` |
+| `HostRandom` | `host_random(h, lo, hi)`: uniform in `[lo, hi)` | `HostRandomReal`, `HostRandomFake` |
+| `HostFiles` | `host_read(h, path) -> Option[Str]`, `host_write(h, path, text) -> Bool`, `host_append(h, path, text) -> Bool`, `host_list(h, dir) -> Option[List[Str]]` | `HostFilesReal`, `HostFilesFake` |
+
+Importing an effect brings its operations with it. Install one handler for each effect the code
+performs; a missing one is `AX0010`. They can be mixed, for example a fake clock with real files.
+
+Every operation takes a `Host`, the value holding the fakes' state, because a handler cannot capture
+a variable. Make one per test with `host_new()`; two of them share nothing. The real handlers use it
+only to keep their random generator.
+
+| Function | Meaning |
+|---|---|
+| `host_new()` | clocks at 0, nothing written, seed 0, no files, the directories `/` and `.` |
+| `host_set_clock(h, ns)` / `host_advance(h, ns)` | set the wall clock / move both clocks forward; nothing else moves them |
+| `host_seed(h, seed)` | restart the random stream (the one `std::rand::new(seed)` gives, on both tiers) |
+| `host_file(h, path, text)` / `host_dir(h, path)` | put a file / a directory in place, with its parents |
+| `host_output(h)` / `host_errors(h)` | everything written to the fake standard output / error |
+| `host_paths(h)` | every file in the fake file system, sorted |
+
+The first four rows return `h`, so they chain. In both file systems `host_read` is `None` for a missing file
+or a directory; `host_write` and `host_append` create the file, and answer `false` when its directory
+does not exist or the path is a directory; `host_list` gives names sorted by byte, without `.` and
+`..`, or `None` when there is no such directory.
+
+Limits:
+
+- Code that calls `print`, `read_file` or `std::time` directly still reaches the machine.
+- The fake has no links or permissions and keeps `/a` and `a` apart. Neither handler can create or remove a directory, or remove a file.
+- An effect of your own whose operations do not take a `Host` cannot be forwarded to these handlers
+  from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
+  work outside.
+
 ## Numeric and systems modules
 
 These modules are specialised and are only listed; read the header comment of each file in
@@ -924,4 +1034,4 @@ headers.
 - Unicode string functions.
 - A `prelude`: everything outside the builtins needs a `use`.
 
-*Design notes: ADR-0117 (standard library surface), ADR-0149 (Option and Result), ADR-0150 (string builder), ADR-0177 (property testing).*
+*Design notes: ADR-0117 (standard library surface), ADR-0149 (Option and Result), ADR-0150 (string builder), ADR-0177 (property testing), ADR-0191 (host effects).*

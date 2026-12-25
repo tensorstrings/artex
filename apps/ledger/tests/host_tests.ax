@@ -1,0 +1,142 @@
+// apps/ledger/tests/host_tests.ax - the ledger program on the deterministic handlers of std::host:
+// journals are read from, and reports and generated journals written to, files that exist only in
+// the test. No host file is touched and the program prints nothing.
+//   scripts/ax test apps/ledger/tests/host_tests.ax
+//
+// The adapter. The ledger's own operations (`load_text(path)`, `out_line(s)`) do not carry a
+// `Host`, and a handler clause cannot capture one. So `ledger_to` reads the journal itself and hands
+// its text to the program where the path would be; `Inline` gives it back. The ledger's own `Capture`
+// collects the lines, and `ledger_to` writes them to the Host. `Capture` resumes in non-tail
+// position, so this unit, like app_tests.ax, runs on the interpreter.
+
+use std::option::{Option, Some, None, Ok, Err, unwrap_or}
+use std::str::{contains, starts_with}
+use std::host::{Host, HostClock, HostClockFake, HostConsole, HostConsoleFake, HostFiles, HostFilesFake, host_new, host_set_clock, host_advance, host_file, host_dir, host_output, host_errors, host_paths}
+use app::{run, parse_result, Files}
+use model::{fmt_error}
+use report::{Console, Capture}
+
+fn check(name: Str, ok: Bool) -> i64 {
+    if ok {
+        0
+    } else {
+        print("  check failed: ${name}")
+        1
+    }
+}
+
+handler Inline for Files {
+    load_text(text) => resume(Some(text))
+}
+
+/// What `ledger` prints for `args`, whose journal is given as text.
+fn printed(args: List[Str]) -> Str {
+    with Inline {
+        with Capture {
+            run(args)
+            ""
+        }
+    }
+}
+
+/// `ledger cmd path account > out`: 0, or 1 when the journal is wrong, or 2 when it is missing.
+fn ledger_to(h: Host, cmd: Str, path: Str, account: Str, out: Str) -> i64 performs host_read, host_write, host_err {
+    let text = host_read(h, path)
+    match text {
+        None => {
+            host_err(h, "${path}: cannot read the journal")
+            2
+        },
+        Some(src) => {
+            match parse_result(src) {
+                Err(e) => {
+                    host_err(h, fmt_error(path, e))
+                    1
+                },
+                Ok(_) => {
+                    if host_write(h, out, printed([cmd, src, account])) {
+                        0
+                    } else {
+                        host_err(h, "${out}: cannot write the report")
+                        2
+                    }
+                },
+            }
+        },
+    }
+}
+
+fn text_at(h: Host, path: Str) -> Str {
+    with HostFilesFake { unwrap_or(host_read(h, path), "(none)") }
+}
+
+fn sample() -> Str {
+    "2024-01-01 Opening\n    assets:bank   250000\n    equity:opening\n2024-01-09 Dinner\n    expenses:food:a,expenses:food:b   1001\n    assets:bank\n"
+}
+
+fn ledger_fake(h: Host, cmd: Str, path: Str, account: Str, out: Str) -> i64 {
+    with HostFilesFake { with HostConsoleFake { ledger_to(h, cmd, path, account, out) } }
+}
+
+fn test_balance_from_file_to_file() -> i64 {
+    let h = host_file(host_dir(host_new(), "out"), "books/2024.journal", sample())
+    let rc = ledger_fake(h, "balance", "books/2024.journal", "", "out/balance.txt")
+    let want = "         2489.99  assets\n         2489.99    bank\n        -2500.00  equity\n        -2500.00    opening\n           10.01  expenses\n           10.01    food\n            5.01      a\n            5.00      b\n----------------\n            0.00\n"
+    check("exit status", rc == 0)
+    + check("the report", text_at(h, "out/balance.txt") == want)
+    + check("the journal is unchanged", text_at(h, "books/2024.journal") == sample())
+    + check("nothing on stderr", host_errors(h) == "")
+}
+
+fn test_journal_failures() -> i64 {
+    let h = host_file(host_new(), "bad.journal", "2024-01-01 x\n    a  10\n    b  -9\n")
+    let missing = ledger_fake(h, "check", "none.journal", "", "r")
+    let bad = ledger_fake(h, "check", "bad.journal", "", "r")
+    let errs = host_errors(h)
+    host_file(h, "good.journal", sample())
+    let nowhere = ledger_fake(h, "check", "good.journal", "", "no/such/dir/r")
+    check("missing", missing == 2 && starts_with(errs, "none.journal: cannot read the journal\n"))
+    + check("bad", bad == 1 && contains(errs, "\nbad.journal:"))
+    + check("no output directory", nowhere == 2 && contains(host_errors(h), "no/such/dir/r: cannot write the report\n"))
+    + check("no report was made", text_at(h, "r") == "(none)")
+}
+
+/// Add a dated transaction to a journal, as a shell `>>` would.
+fn add_txn(h: Host, path: Str, what: Str) -> Bool performs host_now_ns, host_append {
+    let day = host_now_ns(h) / 86_400_000_000_000 - 19_722          // 1 is 2024-01-01
+    host_append(h, path, "2024-01-0${day} ${what}\n    assets:cash  100\n    equity:opening\n")
+}
+
+fn test_append_then_register() -> i64 {
+    let h = host_set_clock(host_new(), 1_704_153_600_000_000_000)   // 2024-01-02
+    let done = with HostFilesFake { with HostClockFake {
+        let a = add_txn(h, "cash.journal", "first")
+        host_advance(h, 2 * 86_400_000_000_000)
+        a && add_txn(h, "cash.journal", "second")
+    } }
+    let rc = ledger_fake(h, "register", "cash.journal", "assets", "cash.txt")
+    let got = text_at(h, "cash.txt")
+    check("both appended", done && rc == 0)
+    + check("first row", starts_with(got, "2024-01-02 first"))
+    + check("second row", contains(got, "\n2024-01-04 second"))
+    + check("running total", contains(got, "2.00\n"))
+}
+
+fn test_generated_journal_round_trip() -> i64 {
+    let h = host_new()
+    with HostFilesFake {
+        host_write(h, "a", printed(["gen", "20", "7"]))
+        host_write(h, "b", printed(["gen", "20", "7"]))
+        host_write(h, "c", printed(["gen", "20", "8"]))
+    }
+    let rc = ledger_fake(h, "check", "a", "", "a.out")
+    check("same seed, same journal", text_at(h, "a") == text_at(h, "b"))
+    + check("another seed differs", text_at(h, "a") != text_at(h, "c"))
+    + check("it parses", rc == 0 && text_at(h, "a.out") == "ok: 20 transactions\n")
+}
+
+// every test above used its own Host: the names they wrote are unknown here.
+fn test_starts_with_no_files() -> i64 {
+    let h = host_new()
+    check("no files", len(host_paths(h)) == 0) + check("no journal", text_at(h, "a") == "(none)") + check("no output", host_output(h) == "" && host_errors(h) == "")
+}

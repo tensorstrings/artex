@@ -1,0 +1,356 @@
+// std/host — a clock, a console, random numbers and files as effects, each with a real handler
+// and a deterministic one for tests (bead artex-58f.5, ADR-0191).
+//
+// The builtins (`print`, `read_file`) and `std::time` reach the machine directly and no handler
+// can stand in for them (ADR-0011). Code written against the operations here names what it uses
+// in its `performs` row, and its caller chooses the handlers: the `..Real` ones in `main`, the
+// `..Fake` ones in a test. An operation with no handler is a check error, so a test that installs
+// only `..Fake` handlers cannot reach the machine through this module by accident.
+//
+// STATE IS AN ARGUMENT. A handler clause cannot capture a variable and the language has no
+// globals, so every operation takes a `Host` first: the value that holds the fake clock, the
+// captured lines, the generator and the files. A test makes its own with `host_new()` and shares
+// nothing with any other. The `..Real` handlers use it only for their random generator.
+//
+// Every clause resumes in tail position, so an operation compiles to a direct call and the body
+// is never replayed (ADR-0166).
+//
+// Every name carries `host_` or `Host`: a unit may not declare the same type, effect or handler
+// name twice (AX0026), and `Clock`, `Console` and `Files` are what programs call their own.
+
+use std::io::{read_file_opt}
+use std::option::{Option, Some, None}
+use std::proc::{proc_libc}
+use std::rand::{new, range, seeded}
+use std::str::{ends_with, join, rfind, split, starts_with}
+use std::time::{now_ns, mono_ns}
+
+/// The state the handlers work on. Opaque: build it with `host_new` and use the `host_*`
+/// functions. Copying the value shares the state.
+pub struct Host {
+    st: Dyn,
+}
+
+// ─── the effects ─────────────────────────────────────────────────────────────────────────────
+
+/// `host_now_ns`: nanoseconds since the Unix epoch. `host_mono_ns`: nanoseconds from an arbitrary
+/// origin, never decreasing.
+pub effect HostClock {
+    host_now_ns(h: Host) -> i64
+    host_mono_ns(h: Host) -> i64
+}
+
+/// One line to standard output or standard error; the newline is added. Both answer 0.
+pub effect HostConsole {
+    host_out(h: Host, line: Str) -> i64
+    host_err(h: Host, line: Str) -> i64
+}
+
+/// A uniform integer in `[lo, hi)`. An empty range stops the program, as `std::rand::range` does.
+pub effect HostRandom {
+    host_random(h: Host, lo: i64, hi: i64) -> i64
+}
+
+/// Whole files. `host_read` is `None` when `path` is missing, unreadable or a directory.
+/// `host_write` replaces or creates; `host_append` adds at the end or creates. Both answer
+/// `false` when the file cannot be opened or written (its directory is missing, or it is a
+/// directory). `host_list` is the names in a directory, sorted by byte, without `.` and `..`, or
+/// `None` when `path` is not a readable directory.
+pub effect HostFiles {
+    host_read(h: Host, path: Str) -> Option[Str]
+    host_write(h: Host, path: Str, text: Str) -> Bool
+    host_append(h: Host, path: Str, text: Str) -> Bool
+    host_list(h: Host, path: Str) -> Option[List[Str]]
+}
+
+// ─── the real handlers ───────────────────────────────────────────────────────────────────────
+
+/// The machine's clocks (`std::time`).
+pub handler HostClockReal for HostClock {
+    host_now_ns(h) => resume(now_ns())
+    host_mono_ns(h) => resume(mono_ns())
+}
+
+/// Standard output and standard error.
+pub handler HostConsoleReal for HostConsole {
+    host_out(h, line) => {
+        print(line)
+        resume(0)
+    }
+    host_err(h, line) => {
+        eprint(line)
+        resume(0)
+    }
+}
+
+/// A generator seeded from the clocks at the first draw. Not for secrets.
+pub handler HostRandomReal for HostRandom {
+    host_random(h, lo, hi) => resume(range(real_generator(h), lo, hi))
+}
+
+/// The machine's files.
+pub handler HostFilesReal for HostFiles {
+    host_read(h, path) => resume(read_file_opt(path))
+    host_write(h, path, text) => resume(real_put(path, "w", text))
+    host_append(h, path, text) => resume(real_put(path, "a", text))
+    host_list(h, path) => resume(real_list(path))
+}
+
+// ─── the handlers for tests ──────────────────────────────────────────────────────────────────
+
+/// A clock that moves only when the test calls `host_advance` or `host_set_clock`.
+pub handler HostClockFake for HostClock {
+    host_now_ns(h) => resume(get(h.st, "now"))
+    host_mono_ns(h) => resume(get(h.st, "mono"))
+}
+
+/// Keeps every line; read them with `host_output` and `host_errors`.
+pub handler HostConsoleFake for HostConsole {
+    host_out(h, line) => {
+        push(get(h.st, "out"), line)
+        resume(0)
+    }
+    host_err(h, line) => {
+        push(get(h.st, "err"), line)
+        resume(0)
+    }
+}
+
+/// The `std::rand` stream of the seed given to `host_seed` (0 to start with).
+pub handler HostRandomFake for HostRandom {
+    host_random(h, lo, hi) => resume(range(get(h.st, "gen"), lo, hi))
+}
+
+/// Files held in the `Host`. See `host_file` and `host_dir` for what exists at the start.
+pub handler HostFilesFake for HostFiles {
+    host_read(h, path) => resume(fake_read(h, path))
+    host_write(h, path, text) => resume(fake_put(h, path, "", text))
+    host_append(h, path, text) => resume(fake_put(h, path, fake_text(h, path), text))
+    host_list(h, path) => resume(fake_list(h, path))
+}
+
+// ─── setting up and inspecting a Host ────────────────────────────────────────────────────────
+
+/// A fresh state: both clocks at 0, nothing written, seed 0, no files, and two empty directories,
+/// `/` and the current one.
+pub pure fn host_new() -> Host {
+    let st = dict()
+    insert(st, "now", 0)
+    insert(st, "mono", 0)
+    insert(st, "out", list())
+    insert(st, "err", list())
+    insert(st, "gen", new(0))
+    insert(st, "files", dict())
+    let dirs = dict()
+    insert(dirs, "/", 1)
+    insert(dirs, ".", 1)
+    insert(st, "dirs", dirs)
+    Host(st)
+}
+
+/// Set the fake wall clock, forwards or backwards. The monotonic clock does not move.
+pub fn host_set_clock(h: Host, ns: i64) -> Host {
+    insert(h.st, "now", ns)
+    h
+}
+
+/// Let `ns` nanoseconds pass on both fake clocks. A negative `ns` is a panic.
+pub fn host_advance(h: Host, ns: i64) -> Host {
+    if ns < 0 { panic("std/host: host_advance needs ns >= 0; use host_set_clock to move the wall clock back") }
+    insert(h.st, "now", get(h.st, "now") + ns)
+    insert(h.st, "mono", get(h.st, "mono") + ns)
+    h
+}
+
+/// Restart the fake random stream from `seed`.
+pub fn host_seed(h: Host, seed: i64) -> Host {
+    insert(h.st, "gen", new(seed))
+    h
+}
+
+/// Put a file in the fake file system, creating its directories. A path that cannot hold a file
+/// (it is a directory, or lies under a file) is a panic: the test's setup is wrong.
+pub fn host_file(h: Host, path: Str, text: Str) -> Host {
+    let p = file_path(h, path)
+    if len(p) > 0 { host_dir(h, parent(p)) }
+    if !fake_put(h, path, "", text) { panic("std/host: host_file cannot put a file at `${path}`") }
+    h
+}
+
+/// Create a directory and its parents in the fake file system. A file in the way is a panic.
+pub fn host_dir(h: Host, path: Str) -> Host {
+    let dirs = get(h.st, "dirs")
+    var p := clean(h, path)
+    if len(p) == 0 { panic("std/host: host_dir: `${path}` names nothing") }
+    while len(p) > 0 && !has(dirs, p) {
+        if has(get(h.st, "files"), p) { panic("std/host: host_dir: `${p}` is a file") }
+        insert(dirs, p, 1)
+        p := parent(p)
+    }
+    h
+}
+
+/// What was written to the fake standard output: every line followed by a newline.
+pub pure fn host_output(h: Host) -> Str { text_of(get(h.st, "out")) }
+
+/// What was written to the fake standard error: every line followed by a newline.
+pub pure fn host_errors(h: Host) -> Str { text_of(get(h.st, "err")) }
+
+/// The paths of every file in the fake file system, sorted by byte.
+pub pure fn host_paths(h: Host) -> List[Str] { keys(get(h.st, "files")) }
+
+pure fn text_of(lines: List[Str]) -> Str { if len(lines) == 0 { "" } else { join(lines, "\n") + "\n" } }
+
+// ─── fake paths ──────────────────────────────────────────────────────────────────────────────
+// A path is cleaned first: empty and `.` segments go, and `..` removes the segment before it,
+// which must be a directory, as on a real system. `/a` and `a` are different places. "" names
+// nothing.
+
+fn clean(h: Host, path: Str) -> Str {
+    if len(path) == 0 { "" } else {
+        let rooted = starts_with(path, "/")
+        var ok := true
+        var out := list()
+        for s in split(path, "/") {
+            if s == ".." && len(out) > 0 && !has(get(h.st, "dirs"), spelled(rooted, out)) { ok := false }
+            out := if s == "" || s == "." { out }
+            else if s != ".." { push(out, s) }
+            else if len(out) > 0 && get(out, len(out) - 1) != ".." { out[0:len(out) - 1] }
+            else if rooted { out }
+            else { push(out, s) }
+        }
+        if ok { spelled(rooted, out) } else { "" }
+    }
+}
+
+pure fn spelled(rooted: Bool, segments: List[Str]) -> Str {
+    let body = join(segments, "/")
+    if rooted { "/" + body } else if len(body) == 0 { "." } else { body }
+}
+
+// the directory holding the clean path `p`.
+pure fn parent(p: Str) -> Str {
+    let i = rfind(p, "/")
+    if i < 0 { "." } else if i == 0 { "/" } else { p[0:i] }
+}
+
+// `path` cleaned, or "" when it cannot name a file.
+fn file_path(h: Host, path: Str) -> Str {
+    if ends_with(path, "/") || ends_with(path, "/.") { "" } else { clean(h, path) }
+}
+
+// ─── fake files ──────────────────────────────────────────────────────────────────────────────
+
+fn fake_read(h: Host, path: Str) -> Option[Str] {
+    let files = get(h.st, "files")
+    let p = file_path(h, path)
+    if has(files, p) { Some(get(files, p)) } else { None }
+}
+
+fn fake_text(h: Host, path: Str) -> Str { get_or(get(h.st, "files"), file_path(h, path), "") }
+
+fn fake_put(h: Host, path: Str, before: Str, text: Str) -> Bool {
+    let p = file_path(h, path)
+    let dirs = get(h.st, "dirs")
+    if len(p) == 0 || has(dirs, p) || !has(dirs, parent(p)) { false } else {
+        insert(get(h.st, "files"), p, before + text)
+        true
+    }
+}
+
+fn fake_list(h: Host, path: Str) -> Option[List[Str]] {
+    let dir = clean(h, path)
+    if !has(get(h.st, "dirs"), dir) { None } else {
+        let names = dict()
+        add_names(names, dir, keys(get(h.st, "files")))
+        add_names(names, dir, keys(get(h.st, "dirs")))
+        Some(keys(names))
+    }
+}
+
+fn add_names(names: Dyn, dir: Str, paths: List[Str]) -> i64 {
+    for p in paths {
+        if p != dir && parent(p) == dir { insert(names, p[rfind(p, "/") + 1:len(p)], 1) }
+    }
+    0
+}
+
+// ─── the machine ─────────────────────────────────────────────────────────────────────────────
+// Appending, checked writing and listing have no builtin, so they go through libc like `std::net`.
+
+fn real_generator(h: Host) -> Dyn {
+    if !has(h.st, "real_gen") { insert(h.st, "real_gen", seeded()) }
+    get(h.st, "real_gen")
+}
+
+// a C copy of `s`, to be freed by the caller.
+fn c_text(s: Str) -> i64 {
+    let n = len(s)
+    let p = mem_alloc(n + 1)
+    var i := 0
+    while i < n {
+        store8(p, i, ord(char_at(s, i)))
+        i := i + 1
+    }
+    store8(p, n, 0)
+    p
+}
+
+// a C `int` result is its low 32 bits.
+fn c_zero(r: i64) -> Bool { tag(r) % 4_294_967_296 == 0 }
+
+// fopen, fwrite, fclose. A full disk shows as a short fwrite or a failed fclose.
+fn real_put(path: Str, mode: Str, text: Str) -> Bool {
+    let libc = proc_libc()
+    let cp = c_text(path)
+    let cm = c_text(mode)
+    let f = call3(dlsym(libc, "fopen"), cp, cm, untag(0))
+    mem_free(cp)
+    mem_free(cm)
+    if is_null(f) { false } else {
+        let n = len(text)
+        let buf = c_text(text)
+        let wrote = tag(call6(dlsym(libc, "fwrite"), buf, untag(1), untag(n), f, untag(0), untag(0)))
+        mem_free(buf)
+        let closed = call3(dlsym(libc, "fclose"), f, untag(0), untag(0))
+        c_zero(closed) && wrote == n
+    }
+}
+
+// opendir, readdir, closedir. `d_name` is at byte 21 of a Darwin dirent and byte 19 of a 64-bit
+// Linux one; Darwin on x86-64 has the 64-bit-inode readdir under its own symbol.
+fn real_list(path: Str) -> Option[List[Str]] {
+    let libc = proc_libc()
+    let cp = c_text(path)
+    let d = call3(dlsym(libc, "opendir"), cp, untag(0), untag(0))
+    mem_free(cp)
+    if is_null(d) { None } else {
+        let at = if is_null(dlsym(libc, "mach_absolute_time")) { 19 } else { 21 }
+        let wide = dlsym(libc, "readdir$INODE64")
+        let next = if is_null(wide) { dlsym(libc, "readdir") } else { wide }
+        let names = dict()
+        real_names(next, d, at, names)
+        call3(dlsym(libc, "closedir"), d, untag(0), untag(0))
+        Some(keys(names))
+    }
+}
+
+// raw words stay in typed parameters: a loop variable would hold them as `Dyn`.
+fn real_names(next: i64, d: i64, at: i64, names: Dyn) -> i64 {
+    let e = call3(next, d, untag(0), untag(0))
+    if is_null(e) { 0 } else {
+        let s = c_name(e, at)
+        if s != "." && s != ".." { insert(names, s, 1) }
+        real_names(next, d, at, names)
+    }
+}
+
+fn c_name(p: i64, at: i64) -> Str {
+    var s := ""
+    var i := at
+    while load8(p, i) != 0 {
+        s := s + chr(load8(p, i))
+        i := i + 1
+    }
+    s
+}
