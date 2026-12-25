@@ -10,7 +10,7 @@ OUT_DIR="$GRAMMAR_DIR/../nvim/parser"
 mkdir -p "$OUT_DIR"
 . "$GRAMMAR_DIR/cli.sh"
 cd "$GRAMMAR_DIR"   # the CLI resolves grammar.js from cwd
-# src/ (generated C) is NOT vendored — the repo carries no C (ADR-0124 spirit);
+# src/ is generated C and NOT vendored, except the hand-written src/scanner.c (README.md);
 # generate is idempotent and ~1s.
 ts generate
 ts build -o "$OUT_DIR/artex.so"

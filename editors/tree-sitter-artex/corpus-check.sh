@@ -28,7 +28,7 @@ sed "s|^|$REPO_ROOT/|" "$tmp/tracked" > "$tmp/paths"
 
 # cwd must be the grammar dir for the CLI to find grammar.js / src.
 cd "$GRAMMAR_DIR" || exit 1
-if ! ts generate > "$tmp/generate.log" 2>&1; then     # src/ is generated, not vendored
+if ! ts generate > "$tmp/generate.log" 2>&1; then     # all of src/ but scanner.c is generated
   cat "$tmp/generate.log" >&2
   die "\`tree-sitter generate\` failed (output above)"
 fi

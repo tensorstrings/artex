@@ -45,6 +45,14 @@ module.exports = grammar({
     $.doc_comment,
   ],
 
+  // src/scanner.c; the order is its enum TokenType.
+  externals: $ => [
+    $._continuing_paren,
+    $._continuing_bracket,
+    '(',
+    ')',
+  ],
+
   conflicts: $ => [
     [$._assert_arguments, $.paren_expression],
     [$._assert_arguments, $.tuple_expression],
@@ -186,7 +194,7 @@ module.exports = grammar({
     ),
     generic_type: $ => prec(1, seq(
       field('name', alias($.identifier, $.type_identifier)),
-      $._open_bracket,
+      continuingBracket($),
       commaSep1($.generic_argument),
       ']',
     )),
@@ -444,12 +452,11 @@ module.exports = grammar({
       alias('defer', $.identifier),
     ),
 
-    // The bracket that continues an expression or a type. A `(` or `[` that opens a line starts
-    // a new expression, and so does a `(` after a gap behind a `)` (lexer.ax lex_punct).
-    // A grammar without an external scanner cannot tell a space from a newline here, so the
-    // bracket must touch: `f (x)` and `xs [0]`, which the parser continues, are not covered.
-    _open_paren: $ => token.immediate('('),
-    _open_bracket: $ => token.immediate('['),
+    // `_continuing_paren` and `_continuing_bracket` (src/scanner.c) are the bracket that continues
+    // an expression or a type; the tree shows them as '(' and '['. A `(` or `[` that opens a line
+    // starts a new expression, and so does a `(` after a gap behind a `)` (lexer.ax lex_punct);
+    // those are the plain '(' and '['. The plain '(' and ')' are in `externals` too, so that the
+    // scanner knows when the last token was a `)`.
 
     _expression: $ => choice(
       $._name,
@@ -520,7 +527,7 @@ module.exports = grammar({
       field('function', $._expression),
       field('arguments', $.arguments),
     )),
-    arguments: $ => seq($._open_paren, commaSep(choice($.named_argument, $._expression)), ')'),
+    arguments: $ => seq(continuingParen($), commaSep(choice($.named_argument, $._expression)), ')'),
     // `P(x: 3, y: 4)` — named struct construction (ADR-0112)
     named_argument: $ => seq(
       field('name', $._name),
@@ -546,7 +553,7 @@ module.exports = grammar({
     // `e[i]` index, or an ADR-0128 slice: `e[a:b]` / `e[:b]` / `e[a:]` / `e[:]`.
     index_expression: $ => prec(PREC.postfix, seq(
       field('receiver', $._expression),
-      $._open_bracket,
+      continuingBracket($),
       choice(
         field('index', $._expression),
         seq(
@@ -724,6 +731,14 @@ module.exports = grammar({
     ),
   },
 });
+
+function continuingParen($) {
+  return alias($._continuing_paren, '(');
+}
+
+function continuingBracket($) {
+  return alias($._continuing_bracket, '[');
+}
 
 function commaSep(rule) {
   return optional(commaSep1(rule));
