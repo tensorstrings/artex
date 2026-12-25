@@ -1,3 +1,12 @@
+> [!CAUTION]
+> # ⚠️ INCOMPLETE AND EXPERIMENTAL
+>
+> **Artex is unfinished research software. Do not use it for anything that matters.**
+>
+> - It has known bugs, including some that crash, corrupt memory or silently give wrong answers.
+> - The language, library and tools change without notice, and code that works today may not tomorrow.
+> - `ax verify` and the restricted sandbox are experimental too. Do not rely on them for safety or security.
+
 # Artex
 
 **Start with a script. Compile it to native code. Prove the properties you care about.**
