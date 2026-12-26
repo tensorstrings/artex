@@ -1,0 +1,2477 @@
+// selfhost/own.ax — our own code generator: LLVM IR text in, an x86-64 ELF object out (ADR-0212).
+//
+// The input is the text llvm.ax emits, and only the forms it is known to emit. Anything else is refused
+// with its line; nothing is guessed. clang on the same text is the reference for what a program must do.
+//
+// The way through, one function at a time:
+//   1 read     each line becomes an instruction record; names become numbers
+//   2 lower    a forward pass writes the final instruction list: `alloca` slots whose address is only
+//              loaded and stored become variables, copies and address arithmetic disappear into their
+//              uses, comparisons meet their branches, phi nodes become copies on the edges, calls whose
+//              result is only returned become jumps
+//   3 dead     instructions nobody uses are dropped
+//   4 live     the exact live ranges (with holes) of every value
+//   5 allocate a linear scan over the ranges: 12 integer and 14 floating registers, else a stack slot
+//   6 emit     machine code; rax, rcx, rdx, xmm14 and xmm15 are scratch and never allocated
+//
+// THE COLLECTOR scans the machine stack and the six callee-saved registers and accepts interior
+// pointers (gc.ax). A value that lives across a call is in a callee-saved register or in a stack slot
+// here, never anywhere else, so every live pointer is visible. The red zone below rsp is not used.
+use x64::{x6_g, x6_p, x6_init, x6_need, x6_len, x6_setlen, x6_at, x6_set, x6_byte, x6_push, x6_words, x6_zero, x6_fill, x6_b, x6_w32, x6_w64, x6_put32, x6_cat, x6_str, x6_align, x6_to_str, x6_sub, x6s_text, x6s_rel, x6r_64, x6_reloc, x6_mem, x6_mem_sym, x6_rr, x6_rr8, x6_rm, x6_rmx, x6_mov, x6_load, x6_store, x6_lea, x6_movi, x6_mov64, x6_alu, x6_alu_m, x6_alu_i, x6_alu_mi, x6_store_i, x6_test, x6_test_i, x6_imul, x6_imul_m, x6_imul_i, x6_sh_i, x6_sh_cl, x6_idiv, x6_setcc, x6_cmov, x6_cmov_m, x6_push_r, x6_pop_r, x6_ret, x6_ud2, x6_jmp, x6_jcc, x6_jmp_to, x6_jcc_to, x6_call_sym, x6_call_r, x6_got, x6_tpoff, x6_fop, x6_fmov, x6_fload, x6_fstore, x6_fcmp, x6_fbits, x6_bitsf, x6_itof, x6_ftoi, x6_fcvt}
+use elf::{els_src, els_ro, els_rr, els_data, els_sym, els_fun, els_out, els_bss, els_tbss, el_text, el_ro, el_rr, el_data, el_bss, el_tbss, el_w, sy_name, sy_len, sy_kind, sy_bind, sy_sect, sy_off, sy_size, sy_tls, el_sy, el_sy_set, el_init, elf_obj}
+
+// ─── context slots (elf.ax owns those below els_end = 448) ───────────────────────────────
+fn w_pos() -> i64 { 448 }                        // the reading position
+fn w_err() -> i64 { 456 }                        // 0, or why the text is refused (ow_why)
+fn w_epos() -> i64 { 464 }                       // where
+fn w_noff() -> i64 { 472 }                       // the name last read: offset, length, hash
+fn w_nlen() -> i64 { 480 }
+fn w_nhash() -> i64 { 488 }
+fn w_fnt() -> i64 { 496 }                        // the type last read was a function type: 1, variadic: 2
+fn w_stamp() -> i64 { 504 }                      // the number of this function in the local name table
+fn w_self() -> i64 { 512 }                       // the function's symbol
+fn w_blk() -> i64 { 520 }                        // the current block, -1 = none
+fn w_loops() -> i64 { 528 }                      // 1 = a branch goes backwards
+fn w_nfr() -> i64 { 536 }                        // the number of allocas that stay in memory
+fn w_npar() -> i64 { 544 }                       // parameters: values 0..n-1
+fn w_nret() -> i64 { 552 }                       // the return type
+fn w_out() -> i64 { 560 }                        // bytes of outgoing stack arguments
+fn w_fuse() -> i64 { 568 }                       // the condition the flags hold for the next instruction, -1 = none
+fn w_frame() -> i64 { 576 }                      // bytes subtracted from rsp after the pushes
+fn w_push() -> i64 { 584 }                       // bytes pushed
+fn w_next() -> i64 { 592 }                       // the block emitted next, -1 = none
+fn w_slots() -> i64 { 600 }                      // number of spill slots
+fn w_used() -> i64 { 608 }                       // 16 words: 1 = the register is assigned to something
+fn w_instk() -> i64 { 736 }                      // stack bytes of the incoming arguments
+fn w_calls() -> i64 { 744 }                      // 1 = the function calls something
+fn w_gi() -> i64 { 752 }                         // the last getelementptr: variable index, factor, constant bytes
+fn w_gs() -> i64 { 760 }
+fn w_gd() -> i64 { 768 }
+// buffers
+fn b_cc() -> i64 { 800 }                         // character classes, 256 bytes
+fn b_loc() -> i64 { 824 }                        // local names: stamp, offset, length, number
+fn b_glo() -> i64 { 848 }                        // global names: symbol + 1
+fn b_ty() -> i64 { 872 }                         // array types: count, element type, size
+fn b_def() -> i64 { 896 }                        // functions found by the first pass: position, symbol
+fn b_ins() -> i64 { 920 }                        // instructions as read
+fn b_j() -> i64 { 944 }                          // instructions as lowered
+fn b_ext() -> i64 { 968 }                        // lists: call arguments (operand, type), phi inputs (operand, block)
+fn b_v() -> i64 { 992 }                          // values
+fn b_bk() -> i64 { 1016 }                        // blocks
+fn b_lay() -> i64 { 1040 }                       // blocks in the order of the text
+fn b_k() -> i64 { 1064 }                         // 64-bit constants, 16 bytes each
+fn b_tb() -> i64 { 1088 }                        // the bytes of one global
+fn b_tr() -> i64 { 1112 }                        // its addresses: offset, symbol, addend
+fn b_ls() -> i64 { 1136 }                        // linked lists: value, next
+fn b_rg() -> i64 { 1160 }                        // live ranges: start, end, next
+fn b_wk() -> i64 { 1184 }                        // a work stack
+fn b_hd() -> i64 { 1208 }                        // values by the start of their first range
+fn b_ra() -> i64 { 1232 }                        // what each register or slot holds: head of a list
+fn b_mv() -> i64 { 1256 }                        // a parallel move: target place, source operand or place
+fn b_fx() -> i64 { 1280 }                        // jumps to patch: place, block
+fn b_ord() -> i64 { 1304 }                       // blocks in the order of the code
+fn b_cn() -> i64 { 1328 }                        // calls before each instruction
+fn w_size() -> i64 { 1400 }
+
+// ─── records ─────────────────────────────────────────────────────────────────────────────
+// an instruction: 10 words. a, b, d are operands (below); x and y depend on the operation.
+fn i_op() -> i64 { 0 }
+fn i_ty() -> i64 { 1 }
+fn i_dst() -> i64 { 2 }                          // the value it defines, -1 = none
+fn i_a() -> i64 { 3 }
+fn i_b() -> i64 { 4 }
+fn i_d() -> i64 { 5 }
+fn i_x() -> i64 { 6 }
+fn i_y() -> i64 { 7 }
+fn i_pos() -> i64 { 8 }                          // its line
+fn i_z() -> i64 { 9 }                            // a second value it defines, -1 = none; a call: 1 = variadic
+// operations
+fn o_mov() -> i64 { 1 }                          // dst := a
+fn o_bin() -> i64 { 2 }                          // dst := a (x) b; x is a number of k_*
+fn o_icmp() -> i64 { 3 }                         // dst := a (x) b; x is a condition code
+fn o_test() -> i64 { 4 }                         // dst := (a and b) (x) 0
+fn o_sel() -> i64 { 5 }                          // dst := if a then b else d
+fn o_ovf() -> i64 { 6 }                          // dst := a (x) b, z := overflow
+fn o_load() -> i64 { 7 }                         // dst := [a + b * 2^x + y]
+fn o_store() -> i64 { 8 }                        // [a + b * 2^x + y] := d
+fn o_lea() -> i64 { 9 }                          // dst := a + b * 2^x + y (as read: x is the factor itself)
+fn o_call() -> i64 { 10 }                        // dst := a(..); x = first argument in b_ext, y = how many
+fn o_br() -> i64 { 11 }                          // to block x
+fn o_cbr() -> i64 { 12 }                         // if a then block x else block y
+fn o_ret() -> i64 { 13 }
+fn o_unr() -> i64 { 14 }
+fn o_conv() -> i64 { 15 }                        // x = c_*, y = the type of a
+fn o_fbin() -> i64 { 16 }                        // x = the SSE opcode
+fn o_fcmp() -> i64 { 17 }                        // x = 1 olt, 2 ole, 3 ogt, 4 oge, 5 oeq, 6 une
+fn o_phi() -> i64 { 18 }
+fn o_sp() -> i64 { 19 }                          // dst := the lowest address of this frame
+fn o_tail() -> i64 { 20 }                        // a call that ends the function
+// arithmetic: the x86 numbers of the ALU operations, then ours
+fn k_add() -> i64 { 0 }
+fn k_or() -> i64 { 1 }
+fn k_and() -> i64 { 4 }
+fn k_sub() -> i64 { 5 }
+fn k_xor() -> i64 { 6 }
+fn k_mul() -> i64 { 8 }
+fn k_shl() -> i64 { 9 }
+fn k_lshr() -> i64 { 10 }
+fn k_ashr() -> i64 { 11 }
+fn k_sdiv() -> i64 { 12 }
+fn k_srem() -> i64 { 13 }
+// conversions
+fn c_zext() -> i64 { 1 }
+fn c_sext() -> i64 { 2 }
+fn c_trunc() -> i64 { 3 }
+fn c_tof() -> i64 { 4 }                          // the bits as a floating number
+fn c_tobits() -> i64 { 5 }
+fn c_itof() -> i64 { 6 }
+fn c_ftoi() -> i64 { 7 }
+fn c_ext() -> i64 { 8 }
+fn c_narrow() -> i64 { 9 }
+// types: 0 void, 1/8/16/32/64 integers, 65 pointer, 4 float, 5 double, 2 {i64, i1}, 1000 + n array n of b_ty
+
+// an operand is one integer, kind + 8 * payload; 0 = none
+fn p_v(v: i64) -> i64 { v * 8 + 1 }              // a value
+fn p_i(k: i64) -> i64 { (k + 0x8000_0000) * 8 + 2 }                 // a constant that fits 32 bits, signed
+fn p_k(i: i64) -> i64 { i * 8 + 3 }              // entry i of b_k
+fn p_s(s: i64, add: i64) -> i64 { (s * 0x1_0000_0000 + add + 0x8000_0000) * 8 + 4 }   // the address of a symbol
+fn p_f(v: i64) -> i64 { v * 8 + 5 }              // the address of an alloca that stays in memory
+fn ow_pk(p: i64) -> i64 { p % 8 }
+fn ow_px(p: i64) -> i64 { p / 8 }
+fn ow_pi_of(p: i64) -> i64 { p / 8 - 0x8000_0000 }
+fn ow_ps_sym(p: i64) -> i64 { p / 0x8_0000_0000 }
+fn ow_ps_add(p: i64) -> i64 { (p / 8) % 0x1_0000_0000 - 0x8000_0000 }
+
+// a value: 40 words
+fn v_fp() -> i64 { 0 }                           // 1 = floating
+fn v_kind() -> i64 { 1 }                         // 0 defined once, 1 variable (a promoted alloca), 2 alloca in memory, 3 phi or loop parameter
+fn v_ty() -> i64 { 2 }
+fn v_db() -> i64 { 3 }                           // the block that defines it (kind 0), -1 = a parameter
+fn v_uses() -> i64 { 4 }
+fn v_loc() -> i64 { 5 }                          // -1, a register 0..15, 16 + xmm, or 64 + slot
+fn v_r1() -> i64 { 6 }                           // first live range, -1 = none
+fn v_end() -> i64 { 7 }                          // the end of the last one
+fn v_hint() -> i64 { 8 }                         // a register it would like, -1
+fn v_hv() -> i64 { 9 }                           // a value it would like to share a register with, -1
+fn v_wt() -> i64 { 10 }                          // how much a register is worth
+fn v_al() -> i64 { 11 }                          // it equals this operand (0 = no) ..
+fn v_ab() -> i64 { 12 }                          // .. -1 = always, else in this block while the variable's version is
+fn v_av() -> i64 { 13 }                          // .. this
+fn v_ver() -> i64 { 14 }                         // a variable: counts its stores
+fn v_nst() -> i64 { 15 }                         // a variable: how many stores the text has
+fn v_one() -> i64 { 16 }                         // a variable with one store: the operand stored (0 = not seen yet)
+fn v_cv() -> i64 { 17 }                          // a variable: what it holds in block v_cb
+fn v_cb() -> i64 { 18 }
+fn v_sc() -> i64 { 19 }                          // it is `if this then v_s1 else v_s2` with constants (0 = no)
+fn v_s1() -> i64 { 20 }
+fn v_s2() -> i64 { 21 }
+fn v_ba() -> i64 { 22 }                          // it is v_ba + v_ix * 2^v_sh + v_di (0 = no)
+fn v_ix() -> i64 { 23 }
+fn v_sh() -> i64 { 24 }
+fn v_di() -> i64 { 25 }
+fn v_n1() -> i64 { 26 }                          // it is v_n1 and v_n2 (0 = no)
+fn v_n2() -> i64 { 27 }
+fn v_p0() -> i64 { 28 }                          // a pair {i64, i1}: its two values
+fn v_p1() -> i64 { 29 }
+fn v_size() -> i64 { 30 }                        // an alloca in memory: bytes ..
+fn v_off() -> i64 { 31 }                         // .. and its place in the frame
+fn v_ue() -> i64 { 32 }                          // blocks that use it before they define it (a list)
+fn v_dl() -> i64 { 33 }                          // blocks that define it (a list; kinds 1 and 3)
+fn v_m1() -> i64 { 34 }                          // block + 1 last put into v_dl
+fn v_m2() -> i64 { 35 }                          // block + 1 last put into v_ue
+fn v_open() -> i64 { 36 }                        // while ranges are built: the end of the open one, 0 = closed
+fn v_cur() -> i64 { 37 }                         // the first range that is not over yet
+fn v_nx() -> i64 { 38 }                          // the next value with the same start
+
+// a block: 16 words
+fn k_i0() -> i64 { 0 }                           // its instructions as read, -1 = no such block (yet)
+fn k_i1() -> i64 { 1 }
+fn k_j0() -> i64 { 2 }                           // as lowered
+fn k_j1() -> i64 { 3 }
+fn k_seen() -> i64 { 4 }                         // 1 = something branches here
+fn k_cold() -> i64 { 5 }                         // 1 = ends in a death
+fn k_at() -> i64 { 6 }                           // its address in the code, -1
+fn k_from() -> i64 { 7 }                         // an edge made for phi copies: from this block, -1 = a real block
+fn k_to() -> i64 { 8 }
+fn k_pred() -> i64 { 9 }                         // list of predecessors
+fn k_lo() -> i64 { 10 }                          // list of values live at its end
+fn k_ms() -> i64 { 11 }                          // marks of the liveness walk, value + 1: defines it,
+fn k_mi() -> i64 { 12 }                          // live at the start,
+fn k_mo() -> i64 { 13 }                          // live at the end
+
+fn ow_ig(c: Dyn, i: i64, f: i64) -> i64 { x6_at(c, 920, i * 10 + f) }
+fn ow_jg(c: Dyn, i: i64, f: i64) -> i64 { x6_at(c, 944, i * 10 + f) }
+fn ow_jp(c: Dyn, i: i64, f: i64, v: i64) -> i64 { x6_set(c, 944, i * 10 + f, v) }
+fn ow_vg(c: Dyn, v: i64, f: i64) -> i64 { x6_at(c, 992, v * 40 + f) }
+fn ow_vp(c: Dyn, v: i64, f: i64, x: i64) -> i64 { x6_set(c, 992, v * 40 + f, x) }
+fn ow_bg(c: Dyn, b: i64, f: i64) -> i64 { x6_at(c, 1016, b * 16 + f) }
+fn ow_bp(c: Dyn, b: i64, f: i64, x: i64) -> i64 { x6_set(c, 1016, b * 16 + f, x) }
+fn ow_eg(c: Dyn, i: i64) -> i64 { x6_at(c, 968, i) }
+
+fn ow_is_f(ty: i64) -> Bool { ty == 4 || ty == 5 }
+fn ow_wide(ty: i64) -> i64 { if ty == 64 || ty == 65 { 1 } else { 0 } }
+
+// a list cell in b_ls: value, next (-1 ends)
+fn ow_ls_cons(c: Dyn, v: i64, nx: i64) -> i64 {
+    let i = x6_push(c, b_ls(), v)
+    x6_push(c, b_ls(), nx)
+    i
+}
+fn ow_ls_v(c: Dyn, i: i64) -> i64 { x6_at(c, 1136, i) }
+fn ow_ls_n(c: Dyn, i: i64) -> i64 { x6_at(c, 1136, i + 1) }
+
+// ─── refusal ─────────────────────────────────────────────────────────────────────────────
+fn ow_fail(c: Dyn, why: i64, at: i64) -> i64 {
+    if x6_g(c, w_err()) == 0 { x6_p(c, w_err(), why)  x6_p(c, w_epos(), at) }
+    0
+}
+fn ow_why(e: i64) -> Str {
+    match e {
+        1 => "this line is not one the backend knows",
+        2 => "this instruction is not one the backend knows",
+        3 => "this type is not supported here",
+        4 => "this constant is not supported",
+        5 => "this conversion is not supported",
+        6 => "inline assembly is not supported",
+        7 => "the line goes on in a way the backend does not know",
+        8 => "a `getelementptr` with more than one variable index is not supported",
+        9 => "an argument of this type is not supported",
+        10 => "a function without a closing brace",
+        11 => "this kind of global is not supported",
+        12 => "a branch to a block that does not exist",
+        13 => "a comparison of this type is not supported",
+        14 => "too many functions for one object file",
+        15 => "a phi node lacks a value for a branch into its block",
+        16 => "this name is not supported",
+        17 => "a symbol defined twice",
+        _ => "not supported",
+    }
+}
+
+// ─── 1 reading: characters and names ─────────────────────────────────────────────────────
+fn ow_ch(c: Dyn, p: i64) -> i64 { load8(load64(c, 160), p) }
+fn ow_ps(c: Dyn) -> i64 { x6_g(c, 448) }
+fn ow_ps_to(c: Dyn, p: i64) -> i64 { x6_p(c, 448, p) }
+fn ow_cur(c: Dyn) -> i64 { ow_ch(c, ow_ps(c)) }
+fn ow_adv(c: Dyn, n: i64) -> i64 { ow_ps_to(c, ow_ps(c) + n) }
+fn ow_sp_go(c: Dyn, p: i64) -> i64 { if ow_ch(c, p) == 32 { ow_sp_go(c, p + 1) } else { p } }
+fn ow_sp(c: Dyn) -> i64 { ow_ps_to(c, ow_sp_go(c, ow_ps(c))) }
+fn ow_eol_go(c: Dyn, p: i64) -> i64 { let k = ow_ch(c, p)  if k == 10 || k == 0 { p } else { ow_eol_go(c, p + 1) } }
+fn ow_is_go(c: Dyn, p: i64, s: Str, i: i64, n: i64) -> Bool {
+    if i < n { if ow_ch(c, p + i) == load8(load64(s, 16), i) { ow_is_go(c, p, s, i + 1, n) } else { false } } else { true }
+}
+// the text at the position starts with s: step over it
+fn ow_eat(c: Dyn, s: Str) -> Bool {
+    let p = ow_ps(c)
+    let n = len(s)
+    if ow_is_go(c, p, s, 0, n) { ow_ps_to(c, p + n)  true } else { false }
+}
+fn ow_want(c: Dyn, s: Str) -> i64 { if ow_eat(c, s) { 0 } else { ow_fail(c, 7, ow_ps(c)) } }
+fn ow_cc_fill(c: Dyn, i: i64) -> i64 {
+    if i < 256 {
+        let ok = (i >= 97 && i <= 122) || (i >= 65 && i <= 90) || (i >= 48 && i <= 57) || i == 95 || i == 46 || i == 36 || i == 45
+        x6_b(c, b_cc(), if ok { 1 } else { 0 })
+        ow_cc_fill(c, i + 1)
+    } else { 0 }
+}
+fn ow_nm_go(c: Dyn, p: i64, h: i64) -> i64 {
+    let k = ow_ch(c, p)
+    if x6_byte(c, 800, k) == 1 { ow_nm_go(c, p + 1, (h * 33 + k) % 0x1_0000_0000) } else { x6_p(c, 488, h)  p }
+}
+fn ow_nq_go(c: Dyn, p: i64, h: i64) -> i64 {
+    let k = ow_ch(c, p)
+    if k == 34 { x6_p(c, 488, h)  p } else if k == 10 || k == 0 || k == 92 { ow_fail(c, 16, p)  p } else { ow_nq_go(c, p + 1, (h * 33 + k) % 0x1_0000_0000) }
+}
+// read a name (after its % or @): w_noff, w_nlen, w_nhash
+fn ow_name(c: Dyn) -> i64 {
+    let p = ow_ps(c)
+    if ow_ch(c, p) == 34 {
+        let e = ow_nq_go(c, p + 1, 5381)
+        x6_p(c, w_noff(), p + 1)
+        x6_p(c, w_nlen(), e - p - 1)
+        ow_ps_to(c, e + 1)
+    } else {
+        let e = ow_nm_go(c, p, 5381)
+        if e == p { ow_fail(c, 16, p) }
+        x6_p(c, w_noff(), p)
+        x6_p(c, w_nlen(), e - p)
+        ow_ps_to(c, e)
+    }
+}
+fn ow_same(c: Dyn, a: i64, b: i64, n: i64) -> Bool { if n > 0 { if ow_ch(c, a) == ow_ch(c, b) { ow_same(c, a + 1, b + 1, n - 1) } else { false } } else { true } }
+
+// ─── global names ────────────────────────────────────────────────────────────────────────
+// the symbol with this name, or -1 - the free place where it belongs
+fn ow_gl_find(c: Dyn, i: i64, m: i64) -> i64 {
+    let s = x6_at(c, 848, i)
+    if s == 0 { 0 - i - 1 }
+    else if el_sy(c, s - 1, 1) == x6_g(c, 480) && ow_same(c, el_sy(c, s - 1, 0), x6_g(c, 472), x6_g(c, 480)) { s - 1 }
+    else { ow_gl_find(c, if i + 1 == m { 0 } else { i + 1 }, m) }
+}
+fn ow_gl_free(c: Dyn, i: i64, m: i64) -> i64 { if x6_at(c, 848, i) == 0 { i } else { ow_gl_free(c, if i + 1 == m { 0 } else { i + 1 }, m) } }
+fn ow_gl_hash(c: Dyn, p: i64, e: i64, h: i64) -> i64 { if p < e { ow_gl_hash(c, p + 1, e, (h * 33 + ow_ch(c, p)) % 0x1_0000_0000) } else { h } }
+fn ow_gl_rehash(c: Dyn, s: i64, n: i64, m: i64) -> i64 {
+    if s < n {
+        let p = el_sy(c, s, 0)
+        let h = ow_gl_hash(c, p, p + el_sy(c, s, 1), 5381)
+        x6_set(c, b_glo(), ow_gl_free(c, h % m, m), s + 1)
+        ow_gl_rehash(c, s + 1, n, m)
+    } else { 0 }
+}
+// the symbol of the name last read; a new one is undefined
+fn ow_sym(c: Dyn) -> i64 {
+    let m = x6_len(c, b_glo()) / 8
+    let r = ow_gl_find(c, x6_g(c, w_nhash()) % m, m)
+    if r >= 0 { r } else {
+        let s = x6_len(c, els_sym()) / 80
+        x6_words(c, els_sym(), (s + 1) * el_w())
+        el_sy_set(c, s, sy_name(), x6_g(c, w_noff()))
+        el_sy_set(c, s, sy_len(), x6_g(c, w_nlen()))
+        el_sy_set(c, s, sy_bind(), 2)
+        x6_set(c, b_glo(), 0 - r - 1, s + 1)
+        if s * 2 > m {
+            x6_words(c, b_glo(), m * 2)
+            x6_zero(c, b_glo(), 0, m * 2)
+            ow_gl_rehash(c, 0, s + 1, m * 2)
+        }
+        s
+    }
+}
+
+// ─── local names ─────────────────────────────────────────────────────────────────────────
+// an entry of an earlier function counts as free
+fn ow_lo_find(c: Dyn, st: i64, i: i64, m: i64) -> i64 {
+    let e = i * 4
+    let t = x6_at(c, 824, e)
+    if t / 4 != st / 4 { 0 - i - 1 }
+    else if t == st && x6_at(c, 824, e + 2) == x6_g(c, 480) && ow_same(c, x6_at(c, 824, e + 1), x6_g(c, 472), x6_g(c, 480)) { i }
+    else { ow_lo_find(c, st, if i + 1 == m { 0 } else { i + 1 }, m) }
+}
+// the number of the local name last read; kind 1 a value, 2 a block. A new name gets the next number.
+fn ow_local(c: Dyn, kind: i64) -> i64 {
+    let m = x6_len(c, b_loc()) / 32
+    let st = x6_g(c, w_stamp()) * 4 + kind
+    let r = ow_lo_find(c, st, x6_g(c, w_nhash()) % m, m)
+    if r >= 0 { x6_at(c, 824, r * 4 + 3) } else {
+        let e = (0 - r - 1) * 4
+        let n = if kind == 1 { ow_new_v(c, 0) } else { ow_new_b(c) }
+        x6_set(c, 824, e, st)
+        x6_set(c, 824, e + 1, x6_g(c, w_noff()))
+        x6_set(c, 824, e + 2, x6_g(c, w_nlen()))
+        x6_set(c, 824, e + 3, n)
+        n
+    }
+}
+fn ow_new_v(c: Dyn, ty: i64) -> i64 {
+    let n = x6_len(c, 992) / 320
+    x6_words(c, 992, (n + 1) * 40)
+    ow_vp(c, n, v_ty(), ty)
+    if ow_is_f(ty) { ow_vp(c, n, v_fp(), 1) }
+    ow_vp(c, n, v_loc(), 0 - 1)
+    ow_vp(c, n, v_r1(), 0 - 1)
+    ow_vp(c, n, v_hint(), 0 - 1)
+    ow_vp(c, n, v_hv(), 0 - 1)
+    ow_vp(c, n, v_ue(), 0 - 1)
+    ow_vp(c, n, v_dl(), 0 - 1)
+    ow_vp(c, n, v_cb(), 0 - 1)
+    n
+}
+fn ow_new_b(c: Dyn) -> i64 {
+    let n = x6_len(c, 1016) / 128
+    x6_words(c, 1016, (n + 1) * 16)
+    ow_bp(c, n, k_i0(), 0 - 1)
+    ow_bp(c, n, k_at(), 0 - 1)
+    ow_bp(c, n, k_from(), 0 - 1)
+    ow_bp(c, n, k_pred(), 0 - 1)
+    ow_bp(c, n, k_lo(), 0 - 1)
+    n
+}
+// the value a line defines (its name was just read)
+fn ow_def_v(c: Dyn, v: i64, ty: i64) -> i64 {
+    ow_vp(c, v, v_ty(), ty)
+    ow_vp(c, v, v_fp(), if ow_is_f(ty) { 1 } else { 0 })
+    ow_vp(c, v, v_db(), x6_g(c, w_blk()))
+}
+
+// ─── types ───────────────────────────────────────────────────────────────────────────────
+fn ow_int_go(c: Dyn, p: i64, v: i64) -> i64 {
+    let k = ow_ch(c, p)
+    if k >= 48 && k <= 57 { ow_int_go(c, p + 1, v * 10 + (k - 48)) } else { ow_ps_to(c, p)  v }
+}
+fn ow_paren_go(c: Dyn, p: i64, depth: i64) -> i64 {     // the position after the matching `)`
+    let k = ow_ch(c, p)
+    if k == 10 || k == 0 { ow_fail(c, 7, p)  p }
+    else if k == 40 { ow_paren_go(c, p + 1, depth + 1) }
+    else if k == 41 { if depth == 1 { p + 1 } else { ow_paren_go(c, p + 1, depth - 1) } }
+    else {
+        if k == 46 && ow_ch(c, p + 1) == 46 { x6_p(c, w_fnt(), 2) }
+        ow_paren_go(c, p + 1, depth)
+    }
+}
+fn ow_stars(c: Dyn, ty: i64) -> i64 {
+    if ow_cur(c) == 42 { ow_adv(c, 1)  ow_stars(c, 65) }
+    else if ow_cur(c) == 32 && ow_ch(c, ow_ps(c) + 1) == 40 {  // a function type: `i64 (i64, i64)`, maybe `*`
+        x6_p(c, w_fnt(), 1)
+        ow_ps_to(c, ow_paren_go(c, ow_ps(c) + 1, 0))
+        if ow_cur(c) == 42 { ow_stars(c, ty) } else { ty }
+    }
+    else { ty }
+}
+fn ow_type(c: Dyn) -> i64 {
+    x6_p(c, w_fnt(), 0)
+    let k = ow_cur(c)
+    if k == 105 {                                     // i
+        ow_adv(c, 1)
+        let n = ow_int_go(c, ow_ps(c), 0)
+        if n != 1 && n != 8 && n != 16 && n != 32 && n != 64 { ow_fail(c, 3, ow_ps(c)) }
+        ow_stars(c, n)
+    }
+    else if ow_eat(c, "double") { ow_stars(c, 5) }
+    else if ow_eat(c, "float") { ow_stars(c, 4) }
+    else if ow_eat(c, "void") { ow_stars(c, 0) }
+    else if ow_eat(c, "{i64, i1}") { 2 }
+    else if k == 91 {                                 // [N x T]
+        ow_adv(c, 1)
+        let n = ow_int_go(c, ow_ps(c), 0)
+        ow_want(c, " x ")
+        if x6_g(c, w_err()) != 0 { return 64 }
+        let e = ow_type(c)
+        ow_want(c, "]")
+        let t = x6_len(c, b_ty()) / 24
+        x6_push(c, b_ty(), n)
+        x6_push(c, b_ty(), e)
+        x6_push(c, b_ty(), n * ow_tsize(c, e))
+        ow_stars(c, 1000 + t)
+    }
+    else { ow_fail(c, 3, ow_ps(c))  64 }
+}
+fn ow_tsize(c: Dyn, t: i64) -> i64 {
+    if t >= 1000 { x6_at(c, 872, (t - 1000) * 3 + 2) }
+    else if t == 64 || t == 65 || t == 5 { 8 }
+    else if t == 32 || t == 4 { 4 }
+    else if t == 16 { 2 }
+    else { 1 }
+}
+
+// ─── constants ───────────────────────────────────────────────────────────────────────────
+// a 64-bit pattern given as two halves
+fn k_new(c: Dyn, hi: i64, lo: i64) -> i64 {
+    x6_need(c, b_k(), 16)
+    let i = x6_len(c, b_k()) / 16
+    x6_w32(c, b_k(), lo)
+    x6_w32(c, b_k(), hi)
+    x6_w64(c, b_k(), 0)
+    p_k(i)
+}
+fn ow_fits(v: i64) -> Bool { v >= 0 - 0x8000_0000 && v < 0x8000_0000 }
+fn p_int(c: Dyn, v: i64) -> i64 {
+    if ow_fits(v) { p_i(v) } else {
+        x6_need(c, b_k(), 16)
+        let i = x6_len(c, b_k()) / 16
+        x6_w64(c, b_k(), v)
+        x6_w64(c, b_k(), 0)
+        p_k(i)
+    }
+}
+fn ow_big_go(c: Dyn, p: i64, hi: i64, lo: i64, neg: Bool) -> i64 {
+    let k = ow_ch(c, p)
+    if k >= 48 && k <= 57 {
+        let l = lo * 10 + (k - 48)
+        ow_big_go(c, p + 1, (hi * 10 + l / 0x1_0000_0000) % 0x1_0000_0000, l % 0x1_0000_0000, neg)
+    } else {
+        ow_ps_to(c, p)
+        if neg == false { k_new(c, hi, lo) }
+        else if lo == 0 { k_new(c, (0x1_0000_0000 - hi) % 0x1_0000_0000, 0) }
+        else { k_new(c, 0xffff_ffff - hi, 0x1_0000_0000 - lo) }
+    }
+}
+fn ow_digits_go(c: Dyn, p: i64) -> i64 { let k = ow_ch(c, p)  if k >= 48 && k <= 57 { ow_digits_go(c, p + 1) } else { p } }
+fn ow_hex_v(k: i64) -> i64 { if k >= 48 && k <= 57 { k - 48 } else if k >= 65 && k <= 70 { k - 55 } else if k >= 97 && k <= 102 { k - 87 } else { 0 - 1 } }
+fn ow_hex_go(c: Dyn, p: i64, n: i64, v: i64) -> i64 {
+    if n == 0 { v } else {
+        let h = ow_hex_v(ow_ch(c, p))
+        if h < 0 { ow_fail(c, 4, p)  0 } else { ow_hex_go(c, p + 1, n - 1, v * 16 + h) }
+    }
+}
+// a floating constant: `0x` and 16 digits (the bits of the double), or 0.0 and 1.0. Other decimal
+// forms would need correct rounding; the emitter does not use them.
+fn ow_fconst(c: Dyn, ty: i64) -> i64 {
+    let p = ow_ps(c)
+    if ow_eat(c, "0x") {
+        let hi = ow_hex_go(c, p + 2, 8, 0)
+        let lo = if x6_g(c, w_err()) == 0 { ow_hex_go(c, p + 10, 8, 0) } else { 0 }
+        ow_ps_to(c, p + 18)
+        if ty == 4 { ow_fail(c, 4, p) }
+        k_new(c, hi, lo)
+    } else {
+        let one = ow_cur(c) == 49
+        if (ow_eat(c, "0.0") || ow_eat(c, "1.0")) == false { ow_fail(c, 4, p) }
+        let k = ow_cur(c)
+        if (k >= 48 && k <= 57) || k == 101 { ow_fail(c, 4, p) }
+        if one == false { k_new(c, 0, 0) } else if ty == 4 { k_new(c, 0, 0x3f80_0000) } else { k_new(c, 0x3ff0_0000, 0) }
+    }
+}
+fn ow_int_const(c: Dyn) -> i64 {
+    let p = ow_ps(c)
+    let neg = ow_ch(c, p) == 45
+    let q = if neg { p + 1 } else { p }
+    let n = ow_digits_go(c, q) - q
+    if n == 0 || n > 19 { ow_fail(c, 4, p)  p_i(0) }
+    else if n < 19 {
+        let v = ow_int_go(c, q, 0)
+        p_int(c, if neg { 0 - v } else { v })
+    } else { ow_big_go(c, q, 0, 0, neg) }
+}
+
+// ─── operands ────────────────────────────────────────────────────────────────────────────
+// a value of type ty at the position. An alloca used as a value stays in memory.
+fn ow_value(c: Dyn, ty: i64) -> i64 {
+    let k = ow_cur(c)
+    if k == 37 {
+        ow_adv(c, 1)
+        ow_name(c)
+        let v = ow_local(c, 1)
+        if ow_vg(c, v, v_kind()) == 1 { ow_vp(c, v, v_kind(), 2)  x6_p(c, w_nfr(), x6_g(c, w_nfr()) + 1) }
+        p_v(v)
+    }
+    else if k == 64 { ow_adv(c, 1)  ow_name(c)  p_s(ow_sym(c), 0) }
+    else if ow_is_f(ty) { ow_fconst(c, ty) }
+    else if k == 45 || (k >= 48 && k <= 57) { ow_int_const(c) }
+    else if ow_eat(c, "true") { p_i(1) }
+    else if ow_eat(c, "false") || ow_eat(c, "null") { p_i(0) }
+    else if ow_eat(c, "ptrtoint (") || ow_eat(c, "bitcast (") || ow_eat(c, "inttoptr (") {
+        let r = ow_value(c, ow_type_sp(c))
+        ow_want(c, " to ")
+        if x6_g(c, w_err()) == 0 { ow_type(c) }
+        ow_want(c, ")")
+        r
+    }
+    else if ow_eat(c, "getelementptr inbounds (") || ow_eat(c, "getelementptr (") {
+        let r = ow_gep(c)
+        ow_want(c, ")")
+        if x6_g(c, w_gi()) != 0 || ow_pk(r) != 4 { ow_fail(c, 4, ow_ps(c))  p_i(0) } else { p_s(ow_ps_sym(r), ow_ps_add(r) + x6_g(c, w_gd())) }
+    }
+    else { ow_fail(c, 4, ow_ps(c))  p_i(0) }
+}
+fn ow_type_sp(c: Dyn) -> i64 { let t = ow_type(c)  ow_want(c, " ")  t }
+// `T, T* P, i64 a, i64 b, ..`: the answer is P; the indices go to w_gi, w_gs and w_gd
+fn ow_gep(c: Dyn) -> i64 {
+    let t = ow_type(c)
+    ow_want(c, ", ")
+    let base = ow_value(c, ow_type_sp(c))
+    x6_p(c, w_gi(), 0)
+    x6_p(c, w_gs(), 1)
+    x6_p(c, w_gd(), 0)
+    ow_gep_go(c, t, true)
+    base
+}
+fn ow_gep_go(c: Dyn, t: i64, first: Bool) -> i64 {
+    if x6_g(c, w_err()) == 0 && ow_eat(c, ", ") {
+        let p = ow_ps(c)
+        if first == false && t < 1000 { ow_fail(c, 3, p) }
+        let e = if first { t } else if t < 1000 { 64 } else { x6_at(c, 872, (t - 1000) * 3 + 1) }
+        if ow_type_sp(c) != 64 { ow_fail(c, 3, p) }
+        let i = ow_value(c, 64)
+        if ow_pk(i) == 2 {
+            let d = x6_g(c, w_gd()) + ow_pi_of(i) * ow_tsize(c, e)
+            if ow_fits(d) { x6_p(c, w_gd(), d) } else { ow_fail(c, 4, p) }
+        } else {
+            if x6_g(c, w_gi()) != 0 || ow_pk(i) != 1 { ow_fail(c, 8, p) }
+            x6_p(c, w_gi(), i)
+            x6_p(c, w_gs(), ow_tsize(c, e))
+        }
+        ow_gep_go(c, e, false)
+    } else { 0 }
+}
+
+// ─── instructions as read ────────────────────────────────────────────────────────────────
+fn ow_put(c: Dyn, buf: i64, op: i64, ty: i64, dst: i64, a: i64, b: i64, d: i64, x: i64, y: i64, at: i64, z: i64) -> i64 {
+    x6_need(c, buf, 80)
+    x6_w64(c, buf, op)
+    x6_w64(c, buf, ty)
+    x6_w64(c, buf, dst)
+    x6_w64(c, buf, a)
+    x6_w64(c, buf, b)
+    x6_w64(c, buf, d)
+    x6_w64(c, buf, x)
+    x6_w64(c, buf, y)
+    x6_w64(c, buf, at)
+    x6_w64(c, buf, z)
+}
+fn ow_raw(c: Dyn, op: i64, ty: i64, dst: i64, a: i64, b: i64, d: i64, x: i64, y: i64, at: i64) -> i64 {
+    if x6_g(c, w_blk()) < 0 { ow_open_b(c, ow_new_b(c)) }
+    ow_put(c, 920, op, ty, dst, a, b, d, x, y, at, 0 - 1)
+}
+// the last instruction's z
+fn ow_raw_z(c: Dyn, z: i64) -> i64 { x6_set(c, 920, x6_len(c, 920) / 8 - 1, z) }
+// block b starts here
+fn ow_open_b(c: Dyn, b: i64) -> i64 {
+    if ow_bg(c, b, k_i0()) >= 0 { ow_fail(c, 1, ow_ps(c)) }
+    ow_bp(c, b, k_i0(), x6_len(c, b_ins()) / 80)
+    x6_push(c, b_lay(), b)
+    x6_p(c, w_blk(), b)
+}
+// a terminator was read
+fn ow_close_b(c: Dyn) -> i64 {
+    ow_bp(c, x6_g(c, w_blk()), k_i1(), x6_len(c, b_ins()) / 80)
+    x6_p(c, w_blk(), 0 - 1)
+}
+// a branch target
+fn ow_target(c: Dyn) -> i64 {
+    ow_want(c, "label %")
+    ow_name(c)
+    let b = ow_local(c, 2)
+    if ow_bg(c, b, k_i0()) >= 0 { x6_p(c, w_loops(), 1) }
+    b
+}
+// the address operand of a load or store of type ty
+fn ow_addr(c: Dyn, ty: i64) -> i64 {
+    let p = ow_ps(c)
+    if ow_cur(c) == 37 {
+        ow_adv(c, 1)
+        ow_name(c)
+        let v = ow_local(c, 1)
+        if ow_vg(c, v, v_kind()) == 1 && ow_vg(c, v, v_ty()) == ty { p_v(v) } else { ow_ps_to(c, p)  ow_value(c, 65) }
+    } else { ow_value(c, 65) }
+}
+fn ow_two(c: Dyn, ty: i64, op: i64, x: i64, v: i64, at: i64) -> i64 {
+    let a = ow_value(c, ty)
+    ow_want(c, ", ")
+    let b = ow_value(c, ty)
+    ow_raw(c, op, ty, v, a, b, 0, x, 0, at)
+}
+fn ow_arith(c: Dyn, k: i64, v: i64, at: i64) -> i64 {
+    let ty = ow_type_sp(c)
+    if ty != 64 && ty != 32 && ty != 1 { ow_fail(c, 3, at) }
+    if ty == 1 && k != 1 && k != 4 && k != 6 { ow_fail(c, 3, at) }
+    ow_def_v(c, v, ty)
+    ow_two(c, ty, o_bin(), k, v, at)
+}
+fn ow_farith(c: Dyn, k: i64, v: i64, at: i64) -> i64 {
+    let ty = ow_type_sp(c)
+    if ow_is_f(ty) == false { ow_fail(c, 3, at) }
+    ow_def_v(c, v, ty)
+    ow_two(c, ty, o_fbin(), k, v, at)
+}
+fn ow_icmp_cc(c: Dyn) -> i64 {
+    if ow_eat(c, "eq ") { 4 } else if ow_eat(c, "ne ") { 5 }
+    else if ow_eat(c, "slt ") { 12 } else if ow_eat(c, "sge ") { 13 } else if ow_eat(c, "sle ") { 14 } else if ow_eat(c, "sgt ") { 15 }
+    else if ow_eat(c, "ult ") { 2 } else if ow_eat(c, "uge ") { 3 } else if ow_eat(c, "ule ") { 6 } else if ow_eat(c, "ugt ") { 7 }
+    else { ow_fail(c, 2, ow_ps(c))  4 }
+}
+// k 0: ptrtoint, inttoptr, bitcast
+fn ow_conv(c: Dyn, k: i64, v: i64, at: i64) -> i64 {
+    let from = ow_type_sp(c)
+    let a = ow_value(c, from)
+    ow_want(c, " to ")
+    let ty = if x6_g(c, w_err()) == 0 { ow_type(c) } else { 64 }
+    ow_def_v(c, v, ty)
+    let kk = if k != 0 { k }
+        else if (from == 64 && ty == 5) || (from == 32 && ty == 4) { c_tof() }
+        else if (from == 5 && ty == 64) || (from == 4 && ty == 32) { c_tobits() }
+        else { 0 }
+    let ok = if kk == c_zext() { (from == 1 || from == 8 || from == 32) && (ty == 32 || ty == 64) && from < ty }
+        else if kk == c_sext() { (from == 8 || from == 32) && (ty == 32 || ty == 64) && from < ty }
+        else if kk == c_trunc() { (from == 32 || from == 64) && (ty == 1 || ty == 8 || ty == 32) && ty < from }
+        else if kk == c_itof() { ow_is_f(ty) && (from == 64 || from == 32) }
+        else if kk == c_ftoi() { ow_is_f(from) && (ty == 64 || ty == 32) }
+        else if kk == c_ext() { from == 4 && ty == 5 }
+        else if kk == c_narrow() { from == 5 && ty == 4 }
+        else if kk == 0 { ow_wide(from) == 1 && ow_wide(ty) == 1 }
+        else { true }
+    if ok == false { ow_fail(c, 5, at) }
+    if kk == 0 { ow_raw(c, o_mov(), ty, v, a, 0, 0, 0, 0, at) } else { ow_raw(c, o_conv(), ty, v, a, 0, 0, kk, from, at) }
+}
+fn ow_args_go(c: Dyn, n: i64) -> i64 {
+    if x6_g(c, w_err()) != 0 || ow_eat(c, ")") { n } else {
+        if n > 0 { ow_want(c, ", ") }
+        let p = ow_ps(c)
+        let t = ow_type_sp(c)
+        if (t == 64 || t == 65 || t == 32 || ow_is_f(t)) == false { ow_fail(c, 9, p) }
+        x6_push(c, b_ext(), ow_value(c, t))
+        x6_push(c, b_ext(), t)
+        ow_args_go(c, n + 1)
+    }
+}
+fn ow_call_ins(c: Dyn, v: i64, at: i64) -> i64 {
+    let ty = ow_type(c)
+    let va = if x6_g(c, w_fnt()) == 2 { 1 } else { 0 }
+    ow_want(c, " ")
+    if ow_eat(c, "asm ") { ow_fail(c, 6, at) }
+    else if ty == 2 {                                 // the overflow intrinsics
+        let k = if ow_eat(c, "@llvm.sadd.with.overflow.i64(i64 ") { k_add() }
+            else if ow_eat(c, "@llvm.ssub.with.overflow.i64(i64 ") { k_sub() }
+            else if ow_eat(c, "@llvm.smul.with.overflow.i64(i64 ") { k_mul() }
+            else { ow_fail(c, 2, at)  0 }
+        if v < 0 { ow_fail(c, 2, at)  return 0 }
+        let a = ow_value(c, 64)
+        ow_want(c, ", i64 ")
+        let b = ow_value(c, 64)
+        ow_want(c, ")")
+        ow_def_v(c, v, 2)
+        let v0 = ow_new_v(c, 64)
+        let v1 = ow_new_v(c, 1)
+        ow_vp(c, v0, v_db(), x6_g(c, w_blk()))
+        ow_vp(c, v1, v_db(), x6_g(c, w_blk()))
+        ow_vp(c, v, v_p0(), v0)
+        ow_vp(c, v, v_p1(), v1)
+        ow_raw(c, o_ovf(), 64, v0, a, b, 0, k, 0, at)
+        ow_raw_z(c, v1)
+    }
+    else if v >= 0 && ow_eat(c, "@llvm.frameaddress.p0i8(i32 0)") { ow_def_v(c, v, 65)  ow_raw(c, o_sp(), 65, v, 0, 0, 0, 0, 0, at) }
+    else if ow_is_go(c, ow_ps(c), "@llvm.", 0, 6) { ow_fail(c, 2, at) }
+    else {
+        if ty != 0 && ty != 64 && ty != 65 && ty != 32 && ow_is_f(ty) == false { ow_fail(c, 3, at) }
+        let f = ow_value(c, 65)
+        ow_want(c, "(")
+        let x = x6_len(c, b_ext()) / 8
+        let n = ow_args_go(c, 0)
+        if v >= 0 { ow_def_v(c, v, ty) }
+        ow_raw(c, o_call(), ty, v, f, 0, 0, x, n, at)
+        ow_raw_z(c, va)
+    }
+}
+fn ow_phi_go(c: Dyn, ty: i64, n: i64) -> i64 {
+    ow_want(c, "[ ")
+    let a = ow_value(c, ty)
+    ow_want(c, ", %")
+    ow_name(c)
+    let b = ow_local(c, 2)
+    ow_want(c, " ]")
+    x6_push(c, b_ext(), a)
+    x6_push(c, b_ext(), b)
+    if x6_g(c, w_err()) == 0 && ow_eat(c, ", ") { ow_phi_go(c, ty, n + 1) } else { n + 1 }
+}
+fn ow_alloca_ins(c: Dyn, v: i64, at: i64) -> i64 {
+    let ty = ow_type(c)
+    let n = if ow_eat(c, ", i64 ") { ow_int_go(c, ow_ps(c), 0) } else { 1 }
+    if ow_eat(c, ", align ") { if ow_int_go(c, ow_ps(c), 0) > 16 { ow_fail(c, 3, at) } }
+    if ty == 0 || ty == 2 { ow_fail(c, 3, at) }
+    ow_def_v(c, v, ty)
+    ow_vp(c, v, v_size(), n * ow_tsize(c, ty))
+    if ty >= 1000 || n != 1 { ow_vp(c, v, v_kind(), 2)  x6_p(c, w_nfr(), x6_g(c, w_nfr()) + 1) } else { ow_vp(c, v, v_kind(), 1) }
+}
+// `%name = ` was read; v is its value
+fn ow_def_ins(c: Dyn, v: i64, at: i64) -> i64 {
+    let k = ow_cur(c)
+    if k == 108 && ow_eat(c, "load ") {
+        let ty = ow_type(c)
+        ow_want(c, ", ")
+        ow_type_sp(c)
+        let a = ow_addr(c, ty)
+        if ty == 2 || ty == 0 || ty == 16 || ty >= 1000 { ow_fail(c, 3, at) }
+        ow_def_v(c, v, ty)
+        ow_raw(c, o_load(), ty, v, a, 0, 0, 0, 0, at)
+    }
+    else if k == 99 && ow_eat(c, "call ") { ow_call_ins(c, v, at) }
+    else if k == 97 && ow_eat(c, "alloca ") { ow_alloca_ins(c, v, at) }
+    else if k == 105 && ow_eat(c, "icmp ") {
+        let cc = ow_icmp_cc(c)
+        let ty = ow_type_sp(c)
+        if ty != 64 && ty != 65 && ty != 32 { ow_fail(c, 13, at) }
+        ow_def_v(c, v, 1)
+        ow_two(c, ty, o_icmp(), cc, v, at)
+    }
+    else if k == 101 && ow_eat(c, "extractvalue {i64, i1} %") {
+        ow_name(c)
+        let q = ow_local(c, 1)
+        if ow_vg(c, q, v_ty()) != 2 { ow_fail(c, 3, at) }
+        let zero = ow_eat(c, ", 0")
+        if zero == false { ow_want(c, ", 1") }
+        ow_def_v(c, v, if zero { 64 } else { 1 })
+        ow_vp(c, v, v_al(), p_v(ow_vg(c, q, if zero { v_p0() } else { v_p1() })))
+        ow_vp(c, v, v_ab(), 0 - 1)
+    }
+    else if k == 115 && ow_eat(c, "select i1 ") {
+        let a = ow_value(c, 1)
+        ow_want(c, ", ")
+        let ty = ow_type_sp(c)
+        let b = ow_value(c, ty)
+        ow_want(c, ", ")
+        ow_type_sp(c)
+        let d = ow_value(c, ty)
+        if ty != 64 && ty != 65 && ty != 32 { ow_fail(c, 3, at) }
+        ow_def_v(c, v, ty)
+        ow_raw(c, o_sel(), ty, v, a, b, d, 0, 0, at)
+    }
+    else if ow_eat(c, "ptrtoint ") || ow_eat(c, "inttoptr ") || ow_eat(c, "bitcast ") { ow_conv(c, 0, v, at) }
+    else if ow_eat(c, "getelementptr ") {
+        ow_eat(c, "inbounds ")
+        let a = ow_gep(c)
+        ow_def_v(c, v, 65)
+        ow_raw(c, o_lea(), 65, v, a, x6_g(c, w_gi()), 0, x6_g(c, w_gs()), x6_g(c, w_gd()), at)
+    }
+    else if ow_eat(c, "add ") { ow_arith(c, k_add(), v, at) }
+    else if ow_eat(c, "sub ") { ow_arith(c, k_sub(), v, at) }
+    else if ow_eat(c, "mul ") { ow_arith(c, k_mul(), v, at) }
+    else if ow_eat(c, "and ") { ow_arith(c, k_and(), v, at) }
+    else if ow_eat(c, "or ") { ow_arith(c, k_or(), v, at) }
+    else if ow_eat(c, "xor ") { ow_arith(c, k_xor(), v, at) }
+    else if ow_eat(c, "shl ") { ow_arith(c, k_shl(), v, at) }
+    else if ow_eat(c, "lshr ") { ow_arith(c, k_lshr(), v, at) }
+    else if ow_eat(c, "ashr ") { ow_arith(c, k_ashr(), v, at) }
+    else if ow_eat(c, "sdiv ") { ow_arith(c, k_sdiv(), v, at) }
+    else if ow_eat(c, "srem ") { ow_arith(c, k_srem(), v, at) }
+    else if ow_eat(c, "zext ") { ow_conv(c, c_zext(), v, at) }
+    else if ow_eat(c, "sext ") { ow_conv(c, c_sext(), v, at) }
+    else if ow_eat(c, "trunc ") { ow_conv(c, c_trunc(), v, at) }
+    else if ow_eat(c, "sitofp ") { ow_conv(c, c_itof(), v, at) }
+    else if ow_eat(c, "fptosi ") { ow_conv(c, c_ftoi(), v, at) }
+    else if ow_eat(c, "fpext ") { ow_conv(c, c_ext(), v, at) }
+    else if ow_eat(c, "fptrunc ") { ow_conv(c, c_narrow(), v, at) }
+    else if ow_eat(c, "fadd ") { ow_farith(c, 88, v, at) }
+    else if ow_eat(c, "fsub ") { ow_farith(c, 92, v, at) }
+    else if ow_eat(c, "fmul ") { ow_farith(c, 89, v, at) }
+    else if ow_eat(c, "fdiv ") { ow_farith(c, 94, v, at) }
+    else if ow_eat(c, "fcmp ") {
+        let x = if ow_eat(c, "olt ") { 1 } else if ow_eat(c, "ole ") { 2 } else if ow_eat(c, "ogt ") { 3 } else if ow_eat(c, "oge ") { 4 } else if ow_eat(c, "oeq ") { 5 } else if ow_eat(c, "une ") { 6 } else { ow_fail(c, 2, at)  5 }
+        let ty = ow_type_sp(c)
+        if ow_is_f(ty) == false { ow_fail(c, 3, at) }
+        ow_def_v(c, v, 1)
+        ow_two(c, ty, o_fcmp(), x, v, at)
+    }
+    else if ow_eat(c, "phi ") {
+        let ty = ow_type_sp(c)
+        if ty != 64 && ty != 65 && ty != 32 && ty != 1 && ow_is_f(ty) == false { ow_fail(c, 3, at) }
+        let x = x6_len(c, b_ext()) / 8
+        let n = ow_phi_go(c, ty, 0)
+        ow_def_v(c, v, ty)
+        ow_vp(c, v, v_kind(), 3)
+        ow_raw(c, o_phi(), ty, v, 0, 0, 0, x, n, at)
+    }
+    else { ow_fail(c, 2, at) }
+}
+// one line of a function's body
+fn ow_line(c: Dyn) -> i64 {
+    let at = ow_ps(c)
+    let k = ow_cur(c)
+    if k == 37 {
+        if x6_g(c, w_blk()) < 0 { ow_open_b(c, ow_new_b(c)) }
+        ow_adv(c, 1)
+        ow_name(c)
+        let v = ow_local(c, 1)
+        ow_want(c, " = ")
+        ow_def_ins(c, v, at)
+    }
+    else if k == 115 && ow_eat(c, "store ") {
+        let ty = ow_type_sp(c)
+        let d = ow_value(c, ty)
+        ow_want(c, ", ")
+        ow_type_sp(c)
+        let a = ow_addr(c, ty)
+        if ty == 2 || ty == 0 || ty == 16 || ty >= 1000 { ow_fail(c, 3, at) }
+        if ow_pk(a) == 1 && ow_vg(c, ow_px(a), v_kind()) == 1 { ow_vp(c, ow_px(a), v_nst(), ow_vg(c, ow_px(a), v_nst()) + 1) }
+        ow_raw(c, o_store(), ty, 0 - 1, a, 0, d, 0, 0, at)
+    }
+    else if k == 98 && ow_eat(c, "br i1 ") {
+        let a = ow_value(c, 1)
+        ow_want(c, ", ")
+        let x = ow_target(c)
+        ow_want(c, ", ")
+        let y = ow_target(c)
+        ow_raw(c, o_cbr(), 0, 0 - 1, a, 0, 0, x, y, at)
+        ow_close_b(c)
+    }
+    else if k == 98 && ow_eat(c, "br ") { let b = ow_target(c)  ow_raw(c, o_br(), 0, 0 - 1, 0, 0, 0, b, 0, at)  ow_close_b(c) }
+    else if k == 99 && ow_eat(c, "call ") { ow_call_ins(c, 0 - 1, at) }
+    else if k == 114 && ow_eat(c, "ret void") { ow_raw(c, o_ret(), 0, 0 - 1, 0, 0, 0, 0, 0, at)  ow_close_b(c) }
+    else if k == 114 && ow_eat(c, "ret ") {
+        let ty = ow_type_sp(c)
+        if ty != x6_g(c, w_nret()) { ow_fail(c, 3, at) }
+        let a = ow_value(c, ty)
+        ow_raw(c, o_ret(), ty, 0 - 1, a, 0, 0, 0, 0, at)
+        ow_close_b(c)
+    }
+    else if k == 117 && ow_eat(c, "unreachable") { ow_raw(c, o_unr(), 0, 0 - 1, 0, 0, 0, 0, 0, at)  ow_close_b(c) }
+    else if x6_byte(c, 800, k) == 1 {                 // a label
+        ow_name(c)
+        if ow_cur(c) != 58 { ow_ps_to(c, at)  ow_fail(c, 2, at) } else {
+            ow_adv(c, 1)
+            if x6_g(c, w_blk()) >= 0 { ow_fail(c, 1, at) }
+            ow_open_b(c, ow_local(c, 2))
+        }
+    }
+    else { ow_fail(c, 1, at) }
+}
+fn ow_body(c: Dyn) -> i64 {                              // lines up to `}`
+    ow_sp(c)
+    let k = ow_cur(c)
+    if x6_g(c, w_err()) != 0 { 0 }
+    else if k == 125 { if x6_g(c, w_blk()) >= 0 { ow_fail(c, 10, ow_ps(c)) } else { 0 } }
+    else if k == 0 { ow_fail(c, 10, ow_ps(c)) }
+    else if k == 10 { ow_adv(c, 1)  ow_body(c) }
+    else if k == 59 { ow_ps_to(c, ow_eol_go(c, ow_ps(c)))  ow_body(c) }
+    else {
+        ow_line(c)
+        ow_sp(c)
+        if ow_cur(c) != 10 && ow_cur(c) != 59 { ow_fail(c, 7, ow_ps(c)) }
+        ow_body(c)
+    }
+}
+
+// ─── 2 lowering: what an operand really is ───────────────────────────────────────────────
+// follow equalities that always hold
+fn ow_perm(c: Dyn, p: i64) -> i64 {
+    if ow_pk(p) != 1 { p } else {
+        let v = ow_px(p)
+        if ow_vg(c, v, v_kind()) == 2 { p_f(v) }
+        else {
+            let a = ow_vg(c, v, v_al())
+            if a != 0 && ow_vg(c, v, v_ab()) == 0 - 1 { ow_perm(c, a) } else { p }
+        }
+    }
+}
+// and those that hold here: a value loaded from a variable that nothing stored to since is the variable
+fn ow_res(c: Dyn, p: i64) -> i64 {
+    let q = ow_perm(c, p)
+    if ow_pk(q) != 1 { q } else {
+        let a = ow_vg(c, ow_px(q), v_al())
+        if a != 0 && ow_vg(c, ow_px(q), v_ab()) == x6_g(c, w_blk()) && ow_vg(c, ow_px(q), v_av()) == ow_vg(c, ow_px(a), v_ver()) { a } else { q }
+    }
+}
+fn ow_is_perm(c: Dyn, v: i64, p: i64) -> i64 { ow_vp(c, v, v_al(), p)  ow_vp(c, v, v_ab(), 0 - 1) }
+fn ow_use_of(c: Dyn, p: i64) -> i64 { if ow_pk(p) == 1 { ow_vp(c, ow_px(p), v_uses(), ow_vg(c, ow_px(p), v_uses()) + 1) } else { 0 } }
+fn ow_low(c: Dyn, op: i64, ty: i64, dst: i64, a: i64, b: i64, d: i64, x: i64, y: i64, at: i64, z: i64) -> i64 {
+    ow_use_of(c, a)
+    ow_use_of(c, b)
+    ow_use_of(c, d)
+    ow_put(c, 944, op, ty, dst, a, b, d, x, y, at, z)
+}
+fn ow_temp(c: Dyn, ty: i64) -> i64 {
+    let v = ow_new_v(c, ty)
+    ow_vp(c, v, v_db(), x6_g(c, w_blk()))
+    v
+}
+
+// ─── constants computed here ─────────────────────────────────────────────────────────────
+fn ow_pow2(n: i64) -> i64 { if n < 1 { 1 } else { 2 * ow_pow2(n - 1) } }
+fn ow_bits2(k: i64, a: i64, b: i64) -> i64 {             // and, or, xor of two numbers >= 0
+    if a == 0 && b == 0 { 0 } else {
+        let x = a % 2
+        let y = b % 2
+        let r = if k == 4 { x * y } else if k == 1 { x + y - x * y } else { (x + y) % 2 }
+        r + 2 * ow_bits2(k, a / 2, b / 2)
+    }
+}
+// a (k) b for small constants, as an operand; 0 = not computed
+fn ow_fold(c: Dyn, k: i64, a: i64, b: i64, ty: i64) -> i64 {
+    let small = a < 0x4000_0000 && a > 0 - 0x4000_0000 && b < 0x4000_0000 && b > 0 - 0x4000_0000
+    if small == false { 0 }
+    else if k == 0 || k == 5 || k == 8 {
+        let r = if k == 0 { a + b } else if k == 5 { a - b } else { a * b }
+        if ow_fits(r) || ty == 64 { p_int(c, r) } else { 0 }
+    }
+    else if k == 1 || k == 4 || k == 6 { if a >= 0 && b >= 0 { p_i(ow_bits2(k, a, b)) } else { 0 } }
+    else if k == 9 { if b >= 0 && b < 30 && ty == 64 { p_int(c, a * ow_pow2(b)) } else { 0 } }
+    else if k == 11 { if b >= 0 && b < 31 { p_i(if a >= 0 { a / ow_pow2(b) } else { 0 - (ow_pow2(b) - 1 - a) / ow_pow2(b) }) } else { 0 } }
+    else if k == 10 { if b >= 0 && b < 31 && a >= 0 { p_i(a / ow_pow2(b)) } else { 0 } }
+    else { 0 }
+}
+// the comparison a (cc) b of constants: 1, 0, or -1 = not decided (unsigned with a negative number)
+fn ow_cmpk(cc: i64, a: i64, b: i64) -> i64 {
+    let r = if cc == 4 { a == b } else if cc == 5 { a != b }
+        else if cc == 12 { a < b } else if cc == 13 { a >= b } else if cc == 14 { a <= b } else if cc == 15 { a > b }
+        else if cc == 2 { a < b } else if cc == 3 { a >= b } else if cc == 6 { a <= b } else { a > b }
+    if cc < 8 && cc != 4 && cc != 5 && (a < 0 || b < 0) { 0 - 1 } else if r { 1 } else { 0 }
+}
+// b (cc') a says the same as a (cc) b
+fn ow_mirror(cc: i64) -> i64 {
+    if cc == 12 { 15 } else if cc == 15 { 12 } else if cc == 13 { 14 } else if cc == 14 { 13 }
+    else if cc == 2 { 7 } else if cc == 7 { 2 } else if cc == 3 { 6 } else if cc == 6 { 3 } else { cc }
+}
+// p is `if s then s1 else s2` with constants: the condition s, else 0. An i1 is `if itself then 1 else 0`.
+fn ow_sel_of(c: Dyn, p: i64) -> i64 {
+    if ow_pk(p) != 1 { 0 } else {
+        let s = ow_vg(c, ow_px(p), v_sc())
+        if s != 0 { s } else if ow_vg(c, ow_px(p), v_ty()) == 1 { p } else { 0 }
+    }
+}
+fn ow_sel1(c: Dyn, p: i64) -> i64 { if ow_vg(c, ow_px(p), v_sc()) != 0 { ow_vg(c, ow_px(p), v_s1()) } else { 1 } }
+fn ow_sel2(c: Dyn, p: i64) -> i64 { if ow_vg(c, ow_px(p), v_sc()) != 0 { ow_vg(c, ow_px(p), v_s2()) } else { 0 } }
+fn ow_set_sel(c: Dyn, v: i64, s: i64, a: i64, b: i64) -> i64 {
+    ow_vp(c, v, v_sc(), s)
+    ow_vp(c, v, v_s1(), a)
+    ow_vp(c, v, v_s2(), b)
+}
+// the plain condition behind p; w_gd = 1 when it is to be negated
+fn ow_cond_of(c: Dyn, p: i64) -> i64 { x6_p(c, w_gd(), 0)  ow_cond_go(c, ow_perm(c, p)) }
+fn ow_cond_go(c: Dyn, p: i64) -> i64 {
+    if ow_pk(p) != 1 { return p }
+    let s = ow_vg(c, ow_px(p), v_sc())
+    if s == 0 { return p }
+    let a = ow_vg(c, ow_px(p), v_s1())
+    let b = ow_vg(c, ow_px(p), v_s2())
+    if a == 1 && b == 0 { ow_cond_go(c, ow_perm(c, s)) }
+    else if a == 0 && b == 1 { x6_p(c, w_gd(), 1 - x6_g(c, w_gd()))  ow_cond_go(c, ow_perm(c, s)) }
+    else { p }
+}
+
+// ─── addresses ───────────────────────────────────────────────────────────────────────────
+// the memory operand for address p: the base, with the index in w_gi, its shift in w_gs, the rest in w_gd
+fn ow_adr(c: Dyn, p: i64) -> i64 {
+    let q = ow_perm(c, p)
+    let ba = if ow_pk(q) == 1 { ow_vg(c, ow_px(q), v_ba()) } else { 0 }
+    x6_p(c, w_gi(), 0)
+    x6_p(c, w_gs(), 0)
+    x6_p(c, w_gd(), 0)
+    if ba == 0 { ow_res(c, q) } else {
+        let ix = ow_vg(c, ow_px(q), v_ix())
+        x6_p(c, w_gi(), if ix == 0 { 0 } else { ow_res(c, ix) })
+        x6_p(c, w_gs(), ow_vg(c, ow_px(q), v_sh()))
+        x6_p(c, w_gd(), ow_vg(c, ow_px(q), v_di()))
+        ow_res(c, ba)
+    }
+}
+// dst := base + ix * 2^sh + di, all but dst already followed to what always holds
+fn ow_low_lea(c: Dyn, dst: i64, base: i64, ix: i64, sh: i64, di: i64, ty: i64, at: i64) -> i64 {
+    let bv = if ow_pk(base) == 1 { ow_vg(c, ow_px(base), v_ba()) } else { 0 }
+    if ix == 0 && di == 0 { ow_is_perm(c, dst, base) }
+    else if ix == 0 && ow_pk(base) == 4 && ow_fits(ow_ps_add(base) + di) { ow_is_perm(c, dst, p_s(ow_ps_sym(base), ow_ps_add(base) + di)) }
+    else if bv != 0 && (ix == 0 || ow_vg(c, ow_px(base), v_ix()) == 0) && ow_fits(ow_vg(c, ow_px(base), v_di()) + di) {
+        let v = ow_px(base)
+        if ix == 0 { ow_low_lea2(c, dst, bv, ow_vg(c, v, v_ix()), ow_vg(c, v, v_sh()), ow_vg(c, v, v_di()) + di, ty, at) }
+        else { ow_low_lea2(c, dst, bv, ix, sh, ow_vg(c, v, v_di()) + di, ty, at) }
+    }
+    else { ow_low_lea2(c, dst, base, ix, sh, di, ty, at) }
+}
+fn ow_low_lea2(c: Dyn, dst: i64, base: i64, ix: i64, sh: i64, di: i64, ty: i64, at: i64) -> i64 {
+    ow_vp(c, dst, v_ba(), base)
+    ow_vp(c, dst, v_ix(), ix)
+    ow_vp(c, dst, v_sh(), sh)
+    ow_vp(c, dst, v_di(), di)
+    ow_low(c, o_lea(), ty, dst, ow_res(c, base), if ix == 0 { 0 } else { ow_res(c, ix) }, 0, sh, di, at, 0 - 1)
+}
+fn ow_log2(n: i64) -> i64 { if n == 1 { 0 } else if n == 2 { 1 } else if n == 4 { 2 } else if n == 8 { 3 } else { 0 - 1 } }
+fn ow_low_gep(c: Dyn, i: i64) -> i64 {
+    let dst = ow_ig(c, i, 2)
+    let base = ow_perm(c, ow_ig(c, i, 3))
+    let ix = ow_perm(c, ow_ig(c, i, 4))
+    let f = ow_ig(c, i, 6)
+    let di = ow_ig(c, i, 7)
+    let at = ow_ig(c, i, 8)
+    if ix == 0 { ow_low_lea(c, dst, base, 0, 0, di, 65, at) }
+    else if ow_pk(ix) == 2 && ow_fits(ow_pi_of(ix) * f + di) { ow_low_lea(c, dst, base, 0, 0, ow_pi_of(ix) * f + di, 65, at) }
+    else if ow_pk(ix) == 1 && ow_log2(f) >= 0 { ow_low_lea(c, dst, base, ix, ow_log2(f), di, 65, at) }
+    else {
+        let t = ow_temp(c, 64)
+        ow_low(c, o_bin(), 64, t, ow_res(c, ix), p_int(c, f), 0, k_mul(), 0, at, 0 - 1)
+        ow_low_lea(c, dst, base, p_v(t), 0, di, 65, at)
+    }
+}
+
+// ─── arithmetic and comparisons ──────────────────────────────────────────────────────────
+fn ow_low_bin(c: Dyn, i: i64) -> i64 {
+    let ty = ow_ig(c, i, 1)
+    let dst = ow_ig(c, i, 2)
+    let k = ow_ig(c, i, 6)
+    let at = ow_ig(c, i, 8)
+    let a0 = ow_perm(c, ow_ig(c, i, 3))
+    let b0 = ow_perm(c, ow_ig(c, i, 4))
+    let sw = ow_pk(a0) == 2 && ow_pk(b0) != 2 && (k == 0 || k == 1 || k == 4 || k == 6 || k == 8)
+    let a = if sw { b0 } else { a0 }
+    let b = if sw { a0 } else { b0 }
+    let bi = ow_pk(b) == 2
+    let bk = if bi { ow_pi_of(b) } else { 0 }
+    let r = if bi && ow_pk(a) == 2 { ow_fold(c, k, ow_pi_of(a), bk, ty) } else { 0 }
+    if r != 0 { return ow_is_perm(c, dst, r) }
+    if bi && ty == 64 {                               // a choice of constants stays one
+        let s = ow_sel_of(c, a)
+        if s != 0 {
+            let r1 = ow_fold(c, k, ow_sel1(c, a), bk, ty)
+            let r2 = ow_fold(c, k, ow_sel2(c, a), bk, ty)
+            if ow_pk(r1) == 2 && ow_pk(r2) == 2 { ow_set_sel(c, dst, s, ow_pi_of(r1), ow_pi_of(r2)) }
+        }
+    }
+    if ty == 64 && bi && k == k_add() { ow_low_lea(c, dst, a, 0, 0, bk, ty, at) }
+    else if ty == 64 && bi && k == k_sub() && ow_fits(0 - bk) { ow_low_lea(c, dst, a, 0, 0, 0 - bk, ty, at) }
+    else {
+        if k == k_and() { ow_vp(c, dst, v_n1(), a)  ow_vp(c, dst, v_n2(), b) }
+        ow_low(c, o_bin(), ty, dst, ow_res(c, a), ow_res(c, b), 0, k, 0, at, 0 - 1)
+    }
+}
+fn ow_low_icmp(c: Dyn, i: i64) -> i64 {
+    let ty = ow_ig(c, i, 1)
+    let dst = ow_ig(c, i, 2)
+    let at = ow_ig(c, i, 8)
+    let a0 = ow_perm(c, ow_ig(c, i, 3))
+    let b0 = ow_perm(c, ow_ig(c, i, 4))
+    let sw = ow_pk(a0) == 2 && ow_pk(b0) != 2
+    let a = if sw { b0 } else { a0 }
+    let b = if sw { a0 } else { b0 }
+    let cc = if sw { ow_mirror(ow_ig(c, i, 6)) } else { ow_ig(c, i, 6) }
+    if ow_pk(b) == 2 {
+        let bk = ow_pi_of(b)
+        if ow_pk(a) == 2 {
+            let r = ow_cmpk(cc, ow_pi_of(a), bk)
+            if r >= 0 { return ow_is_perm(c, dst, p_i(r)) }
+        }
+        let s = if ow_pk(a) == 1 { ow_sel_of(c, a) } else { 0 }
+        if s != 0 {
+            let r1 = ow_cmpk(cc, ow_sel1(c, a), bk)
+            let r2 = ow_cmpk(cc, ow_sel2(c, a), bk)
+            if r1 >= 0 && r1 == r2 { return ow_is_perm(c, dst, p_i(r1)) }
+            if r1 == 1 && r2 == 0 { return ow_is_perm(c, dst, ow_perm(c, s)) }
+            if r1 == 0 && r2 == 1 {
+                ow_set_sel(c, dst, s, 0, 1)
+                return ow_low(c, o_test(), 1, dst, ow_res(c, s), ow_res(c, s), 0, 4, 0, at, 0 - 1)
+            }
+        }
+        if bk == 0 && (cc == 4 || cc == 5) && ow_pk(a) == 1 && ow_vg(c, ow_px(a), v_n1()) != 0 {
+            return ow_low(c, o_test(), ty, dst, ow_res(c, ow_vg(c, ow_px(a), v_n1())), ow_res(c, ow_vg(c, ow_px(a), v_n2())), 0, cc, 0, at, 0 - 1)
+        }
+    }
+    ow_low(c, o_icmp(), ty, dst, ow_res(c, a), ow_res(c, b), 0, cc, 0, at, 0 - 1)
+}
+fn ow_low_sel(c: Dyn, i: i64) -> i64 {
+    let dst = ow_ig(c, i, 2)
+    let q = ow_cond_of(c, ow_ig(c, i, 3))
+    let neg = x6_g(c, w_gd()) == 1
+    let b0 = ow_perm(c, ow_ig(c, i, 4))
+    let d0 = ow_perm(c, ow_ig(c, i, 5))
+    let b = if neg { d0 } else { b0 }
+    let d = if neg { b0 } else { d0 }
+    if ow_pk(q) != 1 { ow_is_perm(c, dst, if ow_pi_of(q) == 1 { b } else { d }) }
+    else if b == d { ow_is_perm(c, dst, b) }
+    else {
+        if ow_pk(b) == 2 && ow_pk(d) == 2 { ow_set_sel(c, dst, q, ow_pi_of(b), ow_pi_of(d)) }
+        ow_low(c, o_sel(), ow_ig(c, i, 1), dst, ow_res(c, q), ow_res(c, b), ow_res(c, d), 0, 0, ow_ig(c, i, 8), 0 - 1)
+    }
+}
+fn ow_low_conv(c: Dyn, i: i64) -> i64 {
+    let dst = ow_ig(c, i, 2)
+    let k = ow_ig(c, i, 6)
+    let from = ow_ig(c, i, 7)
+    let ty = ow_ig(c, i, 1)
+    let at = ow_ig(c, i, 8)
+    let a = ow_perm(c, ow_ig(c, i, 3))
+    // an i1 is kept as 0 or 1 in the whole register. The upper bits of an i8 or i32 are unspecified, so a
+    // narrowing copy changes nothing: every instruction that reads such a value reads only its bits.
+    if k == c_zext() && from == 1 { ow_is_perm(c, dst, a) }
+    else if k == c_trunc() && ty == 1 {
+        if ow_pk(a) == 2 && ow_pi_of(a) >= 0 { ow_is_perm(c, dst, p_i(ow_pi_of(a) % 2)) } else {
+            ow_vp(c, dst, v_n1(), a)
+            ow_vp(c, dst, v_n2(), p_i(1))
+            ow_low(c, o_bin(), 32, dst, ow_res(c, a), p_i(1), 0, k_and(), 0, at, 0 - 1)
+        }
+    }
+    else if k == c_trunc() { ow_is_perm(c, dst, a) }
+    else { ow_low(c, o_conv(), ty, dst, ow_res(c, a), 0, 0, k, from, at, 0 - 1) }
+}
+
+// ─── loads and stores ────────────────────────────────────────────────────────────────────
+fn ow_is_var(c: Dyn, p: i64) -> Bool { ow_pk(p) == 1 && ow_vg(c, ow_px(p), v_kind()) == 1 }
+fn ow_low_load(c: Dyn, i: i64) -> i64 {
+    let dst = ow_ig(c, i, 2)
+    let ty = ow_ig(c, i, 1)
+    let at = ow_ig(c, i, 8)
+    let p = ow_ig(c, i, 3)
+    if ow_is_var(c, p) {
+        let v = ow_px(p)
+        let one = ow_vg(c, v, v_one())
+        if ow_vg(c, v, v_nst()) == 0 { ow_is_perm(c, dst, if ow_is_f(ty) { k_new(c, 0, 0) } else { p_i(0) }) }
+        // one store in a function without loops: whatever is loaded is what was stored
+        else if one != 0 && ow_vg(c, v, v_nst()) == 1 && x6_g(c, w_loops()) == 0 { ow_is_perm(c, dst, one) }
+        else if ow_vg(c, v, v_cb()) == x6_g(c, w_blk()) { ow_is_perm(c, dst, ow_vg(c, v, v_cv())) }
+        else {
+            ow_vp(c, dst, v_al(), p)
+            ow_vp(c, dst, v_ab(), x6_g(c, w_blk()))
+            ow_vp(c, dst, v_av(), ow_vg(c, v, v_ver()))
+            ow_low(c, o_mov(), ty, dst, p, 0, 0, 0, 0, at, 0 - 1)
+        }
+    } else {
+        let b = ow_adr(c, p)
+        ow_low(c, o_load(), ty, dst, b, x6_g(c, w_gi()), 0, x6_g(c, w_gs()), x6_g(c, w_gd()), at, 0 - 1)
+    }
+}
+fn ow_low_store(c: Dyn, i: i64) -> i64 {
+    let ty = ow_ig(c, i, 1)
+    let at = ow_ig(c, i, 8)
+    let p = ow_ig(c, i, 3)
+    let q = ow_perm(c, ow_ig(c, i, 5))
+    if ow_is_var(c, p) {
+        let v = ow_px(p)
+        ow_low(c, o_mov(), ty, v, ow_res(c, q), 0, 0, 0, 0, at, 0 - 1)
+        ow_vp(c, v, v_one(), q)
+        ow_vp(c, v, v_ver(), ow_vg(c, v, v_ver()) + 1)
+        ow_vp(c, v, v_cv(), q)
+        ow_vp(c, v, v_cb(), x6_g(c, w_blk()))
+    } else {
+        let d = ow_res(c, q)
+        let b = ow_adr(c, p)
+        ow_low(c, o_store(), ty, 0 - 1, b, x6_g(c, w_gi()), d, x6_g(c, w_gs()), x6_g(c, w_gd()), at, 0 - 1)
+    }
+}
+
+// ─── calls that end the function ─────────────────────────────────────────────────────────
+// Artex loops are calls in tail position, and the emitter writes them as call, store, branch, load, ret.
+// From instruction i on in block b: is the value v (-1 = none) returned, and nothing else done?
+fn ow_only_ret(c: Dyn, i: i64, b: i64, v: i64, fuel: i64) -> Bool {
+    if fuel == 0 { return false }
+    let op = ow_ig(c, i, 0)
+    let a = ow_ig(c, i, 3)
+    let mine = v >= 0 && a == p_v(v)
+    if op == o_ret() { if v < 0 { ow_ig(c, i, 1) == 0 } else { mine } }
+    else if op == o_br() {
+        let t = ow_ig(c, i, 6)
+        if ow_bg(c, t, k_i0()) < 0 { false } else { ow_only_ret(c, ow_bg(c, t, k_i0()), t, ow_phi_in(c, ow_bg(c, t, k_i0()), b, v), fuel - 1) }
+    }
+    else if op == o_phi() { ow_only_ret(c, i + 1, b, v, fuel - 1) }
+    else if op == o_store() && ow_is_var(c, a) { ow_only_ret(c, i + 1, b, if v >= 0 && ow_ig(c, i, 5) == p_v(v) { ow_px(a) } else if mine { 0 - 2 } else { v }, fuel - 1) }
+    else if op == o_load() && ow_is_var(c, a) { ow_only_ret(c, i + 1, b, if mine { ow_ig(c, i, 2) } else { v }, fuel - 1) }
+    else { false }
+}
+// the phi of the block starting at i that takes v from block b, else v
+fn ow_phi_in(c: Dyn, i: i64, b: i64, v: i64) -> i64 {
+    if ow_ig(c, i, 0) != 18 { v }
+    else if v >= 0 && ow_phi_val(c, ow_ig(c, i, 6), ow_ig(c, i, 7), b) == p_v(v) { ow_ig(c, i, 2) }
+    else { ow_phi_in(c, i + 1, b, v) }
+}
+fn ow_phi_val(c: Dyn, x: i64, n: i64, b: i64) -> i64 {
+    if n == 0 { 0 } else if ow_eg(c, x + 1) == b { ow_eg(c, x) } else { ow_phi_val(c, x + 2, n - 1, b) }
+}
+fn ow_n_int(c: Dyn, x: i64, n: i64) -> i64 { if n == 0 { 0 } else { (if ow_is_f(ow_eg(c, x + 1)) { 0 } else { 1 }) + ow_n_int(c, x + 2, n - 1) } }
+fn ow_over(a: i64, b: i64) -> i64 { if a > b { a - b } else { 0 } }
+fn ow_stk_bytes(c: Dyn, x: i64, n: i64) -> i64 { let k = ow_n_int(c, x, n)  8 * (ow_over(k, 6) + ow_over(n - k, 8)) }
+
+fn ow_args_res(c: Dyn, x: i64, n: i64) -> i64 {
+    if n > 0 {
+        let p = ow_res(c, ow_eg(c, x))
+        x6_set(c, b_ext(), x, p)
+        ow_use_of(c, p)
+        ow_args_res(c, x + 2, n - 1)
+    } else { 0 }
+}
+fn ow_arg_reg(k: i64) -> i64 { if k == 0 { 7 } else if k == 1 { 6 } else if k == 2 { 2 } else if k == 3 { 1 } else if k == 4 { 8 } else { 9 } }
+// the registers an argument goes to are the ones its value would like to be in
+fn ow_arg_hints(c: Dyn, x: i64, n: i64, k: i64) -> i64 {
+    if n > 0 {
+        let f = ow_is_f(ow_eg(c, x + 1))
+        let p = ow_eg(c, x)
+        if f == false && k < 6 && ow_pk(p) == 1 && ow_vg(c, ow_px(p), v_hint()) < 0 { ow_vp(c, ow_px(p), v_hint(), ow_arg_reg(k)) }
+        ow_arg_hints(c, x + 2, n - 1, if f { k } else { k + 1 })
+    } else { 0 }
+}
+// does argument j or a later one read value p?
+fn ow_later_reads(c: Dyn, x: i64, j: i64, n: i64, p: i64) -> Bool {
+    if j == n { false } else if ow_res(c, ow_eg(c, x + 2 * j)) == p { true } else { ow_later_reads(c, x, j + 1, n, p) }
+}
+// a call of the function by itself in tail position: new values for the parameters, then back to the
+// first block. A parameter a later argument still reads gets its value through a temporary.
+fn ow_self_args(c: Dyn, x: i64, k: i64, n: i64, at: i64) -> i64 {
+    if k < n {
+        let p = ow_res(c, ow_eg(c, x + 2 * k))
+        let ty = ow_eg(c, x + 2 * k + 1)
+        if p == p_v(k) { ow_self_args(c, x, k + 1, n, at) }
+        else if ow_later_reads(c, x, k + 1, n, p_v(k)) {
+            let t = ow_temp(c, ty)
+            ow_low(c, o_mov(), ty, t, p, 0, 0, 0, 0, at, 0 - 1)
+            ow_self_args(c, x, k + 1, n, at)
+            ow_low(c, o_mov(), ty, k, p_v(t), 0, 0, 0, 0, at, 0 - 1)
+        } else {
+            ow_low(c, o_mov(), ty, k, p, 0, 0, 0, 0, at, 0 - 1)
+            ow_self_args(c, x, k + 1, n, at)
+        }
+    } else { 0 }
+}
+fn ow_low_call(c: Dyn, i: i64, b: i64) -> Bool {         // true = the block ends here
+    let f = ow_perm(c, ow_ig(c, i, 3))
+    let x = ow_ig(c, i, 6)
+    let n = ow_ig(c, i, 7)
+    let dst = ow_ig(c, i, 2)
+    let ty = ow_ig(c, i, 1)
+    let at = ow_ig(c, i, 8)
+    let va = ow_ig(c, i, 9)
+    let bytes = ow_stk_bytes(c, x, n)
+    let tail = x6_g(c, w_nfr()) == 0 && ty == x6_g(c, w_nret()) && (ty == 0 || dst >= 0) && ow_only_ret(c, i + 1, b, if ty == 0 { 0 - 1 } else { dst }, 4000)
+    if tail && f == p_s(x6_g(c, w_self()), 0) && n == x6_g(c, w_npar()) && el_sy(c, x6_g(c, w_self()), 3) != 3 {
+        for k in 0..n { ow_vp(c, k, v_kind(), 3) }
+        ow_self_args(c, x, 0, n, at)
+        ow_low_br(c, b, x6_at(c, 1040, 0), at)
+        true
+    } else if tail && bytes <= x6_g(c, w_instk()) {
+        ow_args_res(c, x, n)
+        ow_arg_hints(c, x, n, 0)
+        ow_low(c, o_tail(), ty, 0 - 1, ow_res(c, f), 0, 0, x, n, at, va)
+        true
+    } else {
+        ow_args_res(c, x, n)
+        ow_arg_hints(c, x, n, 0)
+        if bytes > x6_g(c, w_out()) { x6_p(c, w_out(), bytes) }
+        x6_p(c, w_calls(), 1)
+        ow_low(c, o_call(), ty, dst, ow_res(c, f), 0, 0, x, n, at, va)
+        false
+    }
+}
+
+// ─── branches and phi nodes ──────────────────────────────────────────────────────────────
+fn ow_has_phi(c: Dyn, b: i64) -> Bool { ow_ig(c, ow_bg(c, b, k_i0()), 0) == 18 }
+// the block a branch from b to t really goes to: t, or a new block that first copies t's phi inputs
+fn ow_edge(c: Dyn, b: i64, t: i64, at: i64) -> i64 {
+    if ow_bg(c, t, k_i0()) < 0 { ow_fail(c, 12, at)  t }
+    else if ow_has_phi(c, t) {
+        let e = ow_new_b(c)
+        ow_bp(c, e, k_from(), b)
+        ow_bp(c, e, k_to(), t)
+        x6_push(c, b_lay(), e)
+        ow_pred(c, b, e)
+        ow_bp(c, t, k_seen(), 1)                      // e comes later in the list than t
+        e
+    } else { ow_pred(c, b, t)  t }
+}
+fn ow_pred(c: Dyn, b: i64, t: i64) -> i64 {
+    ow_bp(c, t, k_seen(), 1)
+    ow_bp(c, t, k_pred(), ow_ls_cons(c, b, ow_bg(c, t, k_pred())))
+}
+fn ow_low_br(c: Dyn, b: i64, t: i64, at: i64) -> i64 { ow_low(c, o_br(), 0, 0 - 1, 0, 0, 0, ow_edge(c, b, t, at), 0, at, 0 - 1) }
+fn ow_low_cbr(c: Dyn, i: i64, b: i64) -> i64 {
+    let at = ow_ig(c, i, 8)
+    let q = ow_cond_of(c, ow_ig(c, i, 3))
+    let neg = x6_g(c, w_gd()) == 1
+    let t = if neg { ow_ig(c, i, 7) } else { ow_ig(c, i, 6) }
+    let f = if neg { ow_ig(c, i, 6) } else { ow_ig(c, i, 7) }
+    if ow_pk(q) != 1 { ow_low_br(c, b, if ow_pi_of(q) == 1 { t } else { f }, at) }
+    else if t == f { ow_low_br(c, b, t, at) }
+    else {
+        let v = ow_px(q)
+        let r = if ow_vg(c, v, v_n1()) == 0 { ow_res(c, q) } else {
+            let k = ow_temp(c, 1)
+            let n1 = ow_vg(c, v, v_n1())
+            ow_low(c, o_test(), if ow_pk(n1) == 1 && ow_vg(c, ow_px(n1), v_ty()) == 1 { 1 } else { 64 }, k, ow_res(c, n1), ow_res(c, ow_vg(c, v, v_n2())), 0, 5, 0, at, 0 - 1)
+            p_v(k)
+        }
+        let et = ow_edge(c, b, t, at)
+        let ef = ow_edge(c, b, f, at)
+        ow_low(c, o_cbr(), 0, 0 - 1, r, 0, 0, et, ef, at, 0 - 1)
+    }
+}
+// the copies of an edge: every input is read before any phi is written
+fn ow_phi_copies(c: Dyn, i: i64, from: i64) -> i64 {
+    if ow_ig(c, i, 0) == 18 {
+        let p = ow_phi_val(c, ow_ig(c, i, 6), ow_ig(c, i, 7), from)
+        let ty = ow_ig(c, i, 1)
+        let at = ow_ig(c, i, 8)
+        if p == 0 { ow_fail(c, 15, at) } else {
+            if ow_ig(c, i + 1, 0) == 18 {
+                let t = ow_temp(c, ty)
+                ow_low(c, o_mov(), ty, t, ow_res(c, p), 0, 0, 0, 0, at, 0 - 1)
+                ow_phi_copies(c, i + 1, from)
+                ow_low(c, o_mov(), ty, ow_ig(c, i, 2), p_v(t), 0, 0, 0, 0, at, 0 - 1)
+            } else { ow_low(c, o_mov(), ty, ow_ig(c, i, 2), ow_res(c, p), 0, 0, 0, 0, at, 0 - 1) }
+        }
+    } else { 0 }
+}
+
+fn ow_low_ins(c: Dyn, i: i64, e: i64, b: i64) -> i64 {
+    if i < e {
+        let op = ow_ig(c, i, 0)
+        let at = ow_ig(c, i, 8)
+        if op == o_load() { ow_low_load(c, i) }
+        else if op == o_store() { ow_low_store(c, i) }
+        else if op == o_call() { if ow_low_call(c, i, b) { return 0 } }
+        else if op == o_mov() { ow_is_perm(c, ow_ig(c, i, 2), ow_perm(c, ow_ig(c, i, 3))) }
+        else if op == o_bin() { ow_low_bin(c, i) }
+        else if op == o_icmp() { ow_low_icmp(c, i) }
+        else if op == o_sel() { ow_low_sel(c, i) }
+        else if op == o_lea() { ow_low_gep(c, i) }
+        else if op == o_conv() { ow_low_conv(c, i) }
+        else if op == o_ovf() {
+            let a = ow_res(c, ow_ig(c, i, 3))
+            let q = ow_res(c, ow_ig(c, i, 4))
+            let sw = ow_pk(a) == 2 && ow_ig(c, i, 6) != 5
+            ow_low(c, op, 64, ow_ig(c, i, 2), if sw { q } else { a }, if sw { a } else { q }, 0, ow_ig(c, i, 6), 0, at, ow_ig(c, i, 9))
+        }
+        else if op == o_fbin() || op == o_fcmp() { ow_low(c, op, ow_ig(c, i, 1), ow_ig(c, i, 2), ow_res(c, ow_ig(c, i, 3)), ow_res(c, ow_ig(c, i, 4)), 0, ow_ig(c, i, 6), 0, at, 0 - 1) }
+        else if op == o_sp() { ow_low(c, op, 65, ow_ig(c, i, 2), 0, 0, 0, 0, 0, at, 0 - 1) }
+        else if op == o_br() { ow_low_br(c, b, ow_ig(c, i, 6), at) }
+        else if op == o_cbr() { ow_low_cbr(c, i, b) }
+        else if op == o_ret() { ow_low(c, op, ow_ig(c, i, 1), 0 - 1, if ow_ig(c, i, 1) == 0 { 0 } else { ow_res(c, ow_ig(c, i, 3)) }, 0, 0, 0, 0, at, 0 - 1) }
+        else if op == o_unr() { ow_low(c, op, 0, 0 - 1, 0, 0, 0, 0, 0, at, 0 - 1)  ow_bp(c, b, k_cold(), 1) }
+        else { 0 }                                    // a phi: its copies are on the edges
+        ow_low_ins(c, i + 1, e, b)
+    } else { 0 }
+}
+// all blocks; the list grows while edges are made
+fn ow_low_blocks(c: Dyn, i: i64) -> i64 {
+    if i * 8 < x6_len(c, b_lay()) && x6_g(c, w_err()) == 0 {
+        let b = x6_at(c, 1040, i)
+        let from = ow_bg(c, b, k_from())
+        x6_p(c, w_blk(), b)
+        ow_bp(c, b, k_j0(), x6_len(c, 944) / 80)
+        if from >= 0 { ow_phi_copies(c, ow_bg(c, ow_bg(c, b, k_to()), k_i0()), from)  ow_low(c, o_br(), 0, 0 - 1, 0, 0, 0, ow_bg(c, b, k_to()), 0, 0, 0 - 1)  ow_pred(c, b, ow_bg(c, b, k_to())) }
+        else if i == 0 || ow_bg(c, b, k_seen()) == 1 || x6_g(c, w_loops()) == 1 { ow_low_ins(c, ow_bg(c, b, k_i0()), ow_bg(c, b, k_i1()), b) }
+        ow_bp(c, b, k_j1(), x6_len(c, 944) / 80)
+        ow_low_blocks(c, i + 1)
+    } else { 0 }
+}
+
+// ─── 3 instructions nobody uses ──────────────────────────────────────────────────────────
+fn ow_unuse(c: Dyn, p: i64) -> i64 { if ow_pk(p) == 1 { ow_vp(c, ow_px(p), v_uses(), ow_vg(c, ow_px(p), v_uses()) - 1) } else { 0 } }
+fn ow_dead(c: Dyn, i: i64) -> i64 {
+    if i >= 0 {
+        let op = ow_jg(c, i, 0)
+        let dst = ow_jg(c, i, 2)
+        if dst >= 0 && op != o_call() {
+            let z = ow_jg(c, i, 9)
+            if ow_vg(c, dst, v_uses()) == 0 && (z < 0 || ow_vg(c, z, v_uses()) == 0) {
+                ow_jp(c, i, 0, 0)
+                ow_unuse(c, ow_jg(c, i, 3))
+                ow_unuse(c, ow_jg(c, i, 4))
+                ow_unuse(c, ow_jg(c, i, 5))
+            }
+        }
+        ow_dead(c, i - 1)
+    } else { 0 }
+}
+
+// ─── 4 live ranges ───────────────────────────────────────────────────────────────────────
+// Instruction j reads its operands at position 2j and writes at 2j + 1. A range is [start, end).
+fn ow_see_use(c: Dyn, p: i64, b: i64, w: i64) -> i64 {
+    if ow_pk(p) == 1 {
+        let v = ow_px(p)
+        ow_vp(c, v, v_wt(), ow_vg(c, v, v_wt()) + w)
+        if (ow_vg(c, v, v_kind()) != 0 || ow_vg(c, v, v_db()) != b) && ow_vg(c, v, v_m1()) != b + 1 && ow_vg(c, v, v_m2()) != b + 1 {
+            ow_vp(c, v, v_m2(), b + 1)
+            ow_vp(c, v, v_ue(), ow_ls_cons(c, b, ow_vg(c, v, v_ue())))
+        }
+    }
+    0
+}
+fn ow_see_def(c: Dyn, v: i64, b: i64, w: i64) -> i64 {
+    if v >= 0 {
+        ow_vp(c, v, v_wt(), ow_vg(c, v, v_wt()) + w)
+        if ow_vg(c, v, v_kind()) != 0 && ow_vg(c, v, v_m1()) != b + 1 {
+            ow_vp(c, v, v_m1(), b + 1)
+            ow_vp(c, v, v_dl(), ow_ls_cons(c, b, ow_vg(c, v, v_dl())))
+        }
+    }
+    0
+}
+fn ow_see_args(c: Dyn, x: i64, n: i64, b: i64, w: i64) -> i64 { if n > 0 { ow_see_use(c, ow_eg(c, x), b, w)  ow_see_args(c, x + 2, n - 1, b, w) } else { 0 } }
+fn ow_is_call(op: i64) -> Bool { op == 10 || op == 20 }
+// a second result: only the overflow operations have one (a call keeps its variadic mark there)
+fn ow_second(c: Dyn, j: i64, op: i64) -> i64 { if op == 6 { ow_jg(c, j, 9) } else { 0 - 1 } }
+fn ow_see_block(c: Dyn, j: i64, e: i64, b: i64, w: i64, calls: i64) -> i64 {
+    if j < e {
+        let op = ow_jg(c, j, 0)
+        x6_push(c, b_cn(), calls)
+        if op != 0 {
+            ow_see_use(c, ow_jg(c, j, 3), b, w)
+            ow_see_use(c, ow_jg(c, j, 4), b, w)
+            ow_see_use(c, ow_jg(c, j, 5), b, w)
+            if ow_is_call(op) { ow_see_args(c, ow_jg(c, j, 6), ow_jg(c, j, 7), b, w) }
+            ow_see_def(c, ow_jg(c, j, 2), b, w)
+            ow_see_def(c, ow_second(c, j, op), b, w)
+            if op == o_mov() && ow_pk(ow_jg(c, j, 3)) == 1 { ow_like(c, ow_jg(c, j, 2), ow_px(ow_jg(c, j, 3)))  ow_like(c, ow_px(ow_jg(c, j, 3)), ow_jg(c, j, 2)) }
+        }
+        ow_see_block(c, j + 1, e, b, w, if op == 10 { calls + 1 } else { calls })
+    } else { calls }
+}
+fn ow_like(c: Dyn, a: i64, b: i64) -> i64 { if ow_vg(c, a, v_hv()) < 0 { ow_vp(c, a, v_hv(), b) } else { 0 } }
+fn ow_see_blocks(c: Dyn, i: i64, n: i64, calls: i64) -> i64 {
+    if i < n {
+        let b = x6_at(c, 1040, i)
+        ow_see_blocks(c, i + 1, n, ow_see_block(c, ow_bg(c, b, k_j0()), ow_bg(c, b, k_j1()), b, if ow_bg(c, b, k_cold()) == 1 { 0 } else { 4 }, calls))
+    } else { x6_push(c, b_cn(), calls) }
+}
+// value v is live at the start of block b: at the end of every block before it, and so on
+fn ow_live_in(c: Dyn, v: i64, b: i64) -> i64 {
+    if ow_bg(c, b, k_mi()) != v + 1 { ow_bp(c, b, k_mi(), v + 1)  ow_live_preds(c, v, ow_bg(c, b, k_pred())) } else { 0 }
+}
+fn ow_live_preds(c: Dyn, v: i64, l: i64) -> i64 {
+    if l >= 0 {
+        let p = ow_ls_v(c, l)
+        if ow_bg(c, p, k_mo()) != v + 1 {
+            ow_bp(c, p, k_mo(), v + 1)
+            ow_bp(c, p, k_lo(), ow_ls_cons(c, v, ow_bg(c, p, k_lo())))
+            if ow_bg(c, p, k_ms()) != v + 1 { x6_push(c, b_wk(), p) }
+        }
+        ow_live_preds(c, v, ow_ls_n(c, l))
+    } else { 0 }
+}
+fn ow_mark_defs(c: Dyn, v: i64, l: i64) -> i64 { if l >= 0 { ow_bp(c, ow_ls_v(c, l), k_ms(), v + 1)  ow_mark_defs(c, v, ow_ls_n(c, l)) } else { 0 } }
+fn ow_all_ue(c: Dyn, v: i64, l: i64) -> i64 { if l >= 0 { x6_push(c, b_wk(), ow_ls_v(c, l))  ow_all_ue(c, v, ow_ls_n(c, l)) } else { 0 } }
+fn ow_drain(c: Dyn, v: i64) -> i64 {
+    let n = x6_len(c, b_wk())
+    if n > 0 {
+        let b = x6_at(c, 1184, n / 8 - 1)
+        x6_setlen(c, b_wk(), n - 8)
+        ow_live_in(c, v, b)
+        ow_drain(c, v)
+    } else { 0 }
+}
+fn ow_live_vals(c: Dyn, v: i64, n: i64) -> i64 {
+    if v < n {
+        if ow_vg(c, v, v_ue()) >= 0 {
+            if ow_vg(c, v, v_kind()) != 0 { ow_mark_defs(c, v, ow_vg(c, v, v_dl())) } else if ow_vg(c, v, v_db()) >= 0 { ow_bp(c, ow_vg(c, v, v_db()), k_ms(), v + 1) }
+            x6_setlen(c, b_wk(), 0)
+            ow_all_ue(c, v, ow_vg(c, v, v_ue()))
+            ow_drain(c, v)
+        }
+        ow_live_vals(c, v + 1, n)
+    } else { 0 }
+}
+fn ow_rg(c: Dyn, r: i64, f: i64) -> i64 { x6_at(c, 1160, r * 3 + f) }
+// ranges come from the end to the start, so a new one goes in front
+fn ow_add_range(c: Dyn, v: i64, s: i64, e: i64) -> i64 {
+    let r = ow_vg(c, v, v_r1())
+    if r >= 0 && ow_rg(c, r, 0) <= e { x6_set(c, 1160, r * 3, s) } else {
+        let n = x6_push(c, 1160, s) / 3
+        x6_push(c, 1160, e)
+        x6_push(c, 1160, r)
+        ow_vp(c, v, v_r1(), n)
+        if r < 0 { ow_vp(c, v, v_end(), e) }
+        0
+    }
+}
+fn ow_r_use(c: Dyn, p: i64, j: i64) -> i64 {
+    if ow_pk(p) == 1 && ow_vg(c, ow_px(p), v_open()) == 0 { ow_vp(c, ow_px(p), v_open(), 2 * j + 1)  x6_push(c, b_wk(), ow_px(p)) } else { 0 }
+}
+fn ow_r_args(c: Dyn, x: i64, n: i64, j: i64) -> i64 { if n > 0 { ow_r_use(c, ow_eg(c, x), j)  ow_r_args(c, x + 2, n - 1, j) } else { 0 } }
+fn ow_r_def(c: Dyn, v: i64, j: i64) -> i64 {
+    if v < 0 { 0 } else {
+        let e = ow_vg(c, v, v_open())
+        if e > 0 { ow_vp(c, v, v_open(), 0)  ow_add_range(c, v, 2 * j + 1, e) } else { ow_add_range(c, v, 2 * j + 1, 2 * j + 2) }
+    }
+}
+fn ow_r_ins(c: Dyn, j: i64, j0: i64) -> i64 {
+    if j >= j0 {
+        let op = ow_jg(c, j, 0)
+        if op != 0 {
+            ow_r_def(c, ow_jg(c, j, 2), j)
+            ow_r_def(c, ow_second(c, j, op), j)
+            ow_r_use(c, ow_jg(c, j, 3), j)
+            ow_r_use(c, ow_jg(c, j, 4), j)
+            ow_r_use(c, ow_jg(c, j, 5), j)
+            if ow_is_call(op) { ow_r_args(c, ow_jg(c, j, 6), ow_jg(c, j, 7), j) }
+        }
+        ow_r_ins(c, j - 1, j0)
+    } else { 0 }
+}
+fn ow_r_out(c: Dyn, l: i64, e: i64) -> i64 {
+    if l >= 0 {
+        ow_vp(c, ow_ls_v(c, l), v_open(), e)
+        x6_push(c, b_wk(), ow_ls_v(c, l))
+        ow_r_out(c, ow_ls_n(c, l), e)
+    } else { 0 }
+}
+fn ow_r_close(c: Dyn, i: i64, n: i64, s: i64) -> i64 {
+    if i < n {
+        let v = x6_at(c, 1184, i)
+        let e = ow_vg(c, v, v_open())
+        if e > 0 { ow_vp(c, v, v_open(), 0)  ow_add_range(c, v, s, e) }
+        ow_r_close(c, i + 1, n, s)
+    } else { 0 }
+}
+fn ow_ranges(c: Dyn, i: i64) -> i64 {
+    if i >= 0 {
+        let b = x6_at(c, 1040, i)
+        let j0 = ow_bg(c, b, k_j0())
+        let j1 = ow_bg(c, b, k_j1())
+        if j1 > j0 {
+            x6_setlen(c, b_wk(), 0)
+            ow_r_out(c, ow_bg(c, b, k_lo()), 2 * j1)
+            ow_r_ins(c, j1 - 1, j0)
+            ow_r_close(c, 0, x6_len(c, b_wk()) / 8, 2 * j0)
+        }
+        ow_ranges(c, i - 1)
+    } else { 0 }
+}
+
+// ─── 5 registers ─────────────────────────────────────────────────────────────────────────
+fn ow_saved(r: i64) -> Bool { r == 3 || r == 5 || (r >= 12 && r <= 15) }          // kept by a called function
+fn ow_allocable(r: i64) -> Bool { r == 3 || (r >= 5 && r <= 15) }
+// the order in which registers are tried
+fn ow_nth_reg(i: i64) -> i64 {
+    if i == 0 { 6 } else if i == 1 { 7 } else if i < 6 { i + 6 } else if i == 6 { 3 } else if i < 11 { i + 5 } else { 5 }
+}
+fn ow_crosses(c: Dyn, r: i64) -> Bool {
+    if r < 0 { false }
+    else if x6_at(c, 1328, ow_rg(c, r, 1) / 2) > x6_at(c, 1328, (ow_rg(c, r, 0) + 1) / 2) { true }
+    else { ow_crosses(c, ow_rg(c, r, 2)) }
+}
+fn ow_meet(c: Dyn, a: i64, b: i64) -> Bool {
+    if a < 0 || b < 0 { false }
+    else if ow_rg(c, a, 1) <= ow_rg(c, b, 0) { ow_meet(c, ow_rg(c, a, 2), b) }
+    else if ow_rg(c, b, 1) <= ow_rg(c, a, 0) { ow_meet(c, a, ow_rg(c, b, 2)) }
+    else { true }
+}
+fn ow_skip_old(c: Dyn, r: i64, s: i64) -> i64 { if ow_rg(c, r, 1) <= s && ow_rg(c, r, 2) >= 0 { ow_skip_old(c, ow_rg(c, r, 2), s) } else { r } }
+// how much the values in place r that overlap v are worth (0 = none do); values that are over leave the
+// list. `prev` is the list cell before l, -1 = the head.
+fn ow_clash(c: Dyn, r: i64, prev: i64, l: i64, v: i64, s: i64, sum: i64) -> i64 {
+    if l < 0 { sum } else {
+        let u = ow_ls_v(c, l)
+        let nx = ow_ls_n(c, l)
+        if ow_vg(c, u, v_end()) <= s {
+            if prev < 0 { x6_set(c, 1232, r, nx) } else { x6_set(c, 1136, prev + 1, nx) }
+            ow_clash(c, r, prev, nx, v, s, sum)
+        } else {
+            let q = ow_skip_old(c, ow_vg(c, u, v_cur()), s)
+            ow_vp(c, u, v_cur(), q)
+            ow_clash(c, r, l, nx, v, s, if ow_meet(c, q, ow_vg(c, v, v_r1())) { sum + 1 + ow_vg(c, u, v_wt()) } else { sum })
+        }
+    }
+}
+fn ow_clash_at(c: Dyn, r: i64, v: i64) -> i64 { ow_clash(c, r, 0 - 1, x6_at(c, 1232, r), v, ow_rg(c, ow_vg(c, v, v_r1()), 0), 0) }
+fn ow_put_in(c: Dyn, v: i64, r: i64) -> i64 {
+    ow_vp(c, v, v_loc(), r)
+    ow_vp(c, v, v_cur(), ow_vg(c, v, v_r1()))
+    x6_set(c, 1232, r, ow_ls_cons(c, v, x6_at(c, 1232, r)))
+    if r < 16 { x6_p(c, w_used() + r * 8, 1) } else { 0 }
+}
+fn ow_new_slot(c: Dyn) -> i64 {
+    let k = x6_g(c, w_slots())
+    x6_p(c, w_slots(), k + 1)
+    x6_words(c, b_ra(), 64 + k + 1)
+    x6_set(c, b_ra(), 64 + k, 0 - 1)
+    64 + k
+}
+fn ow_slot_go(c: Dyn, v: i64, k: i64, n: i64) -> i64 {
+    if k == n { ow_put_in(c, v, ow_new_slot(c)) } else if ow_clash_at(c, 64 + k, v) == 0 { ow_put_in(c, v, 64 + k) } else { ow_slot_go(c, v, k + 1, n) }
+}
+fn ow_spill(c: Dyn, v: i64) -> i64 { ow_slot_go(c, v, 0, if x6_g(c, w_slots()) < 32 { x6_g(c, w_slots()) } else { 32 }) }
+// whatever overlaps v leaves register r. Its ranges began earlier, so it gets a slot of its own.
+fn ow_evict(c: Dyn, r: i64, prev: i64, l: i64, v: i64) -> i64 {
+    if l < 0 { 0 } else {
+        let u = ow_ls_v(c, l)
+        let nx = ow_ls_n(c, l)
+        if ow_meet(c, ow_vg(c, u, v_cur()), ow_vg(c, v, v_r1())) {
+            if prev < 0 { x6_set(c, 1232, r, nx) } else { x6_set(c, 1136, prev + 1, nx) }
+            ow_put_in(c, u, ow_new_slot(c))
+            ow_evict(c, r, prev, nx, v)
+        } else { ow_evict(c, r, l, nx, v) }
+    }
+}
+// try the registers in order; best / bw: the cheapest one to empty so far
+fn ow_reg_go(c: Dyn, v: i64, i: i64, cross: Bool, best: i64, bw: i64) -> i64 {
+    if i == 12 {
+        if best >= 0 && bw < ow_vg(c, v, v_wt()) {
+            ow_evict(c, best, 0 - 1, x6_at(c, 1232, best), v)
+            ow_put_in(c, v, best)
+        } else { ow_spill(c, v) }
+    } else {
+        let r = ow_nth_reg(i)
+        if cross && ow_saved(r) == false { ow_reg_go(c, v, i + 1, cross, best, bw) } else {
+            let w = ow_clash_at(c, r, v)
+            if w == 0 { ow_put_in(c, v, r) } else if best < 0 || w < bw { ow_reg_go(c, v, i + 1, cross, r, w) } else { ow_reg_go(c, v, i + 1, cross, best, bw) }
+        }
+    }
+}
+fn ow_xmm_go(c: Dyn, v: i64, r: i64) -> i64 {
+    if r == 30 { ow_spill(c, v) } else if ow_clash_at(c, r, v) == 0 { ow_put_in(c, v, r) } else { ow_xmm_go(c, v, r + 1) }
+}
+fn ow_assign(c: Dyn, v: i64) -> i64 {
+    let cross = ow_crosses(c, ow_vg(c, v, v_r1()))
+    if ow_vg(c, v, v_fp()) == 1 { if cross { ow_spill(c, v) } else { ow_xmm_go(c, v, 16) } }
+    else {
+        let hv = ow_vg(c, v, v_hv())
+        let h1 = if hv >= 0 { ow_vg(c, hv, v_loc()) } else { 0 - 1 }
+        let h2 = ow_vg(c, v, v_hint())
+        if h1 >= 0 && h1 < 16 && (cross == false || ow_saved(h1)) && ow_clash_at(c, h1, v) == 0 { ow_put_in(c, v, h1) }
+        else if h2 >= 0 && ow_allocable(h2) && cross == false && ow_clash_at(c, h2, v) == 0 { ow_put_in(c, v, h2) }
+        else { ow_reg_go(c, v, 0, cross, 0 - 1, 0) }
+    }
+}
+fn ow_by_start(c: Dyn, v: i64, n: i64) -> i64 {
+    if v < n {
+        let r = ow_vg(c, v, v_r1())
+        if r >= 0 {
+            let s = ow_rg(c, r, 0)
+            ow_vp(c, v, v_nx(), x6_at(c, 1208, s))
+            x6_set(c, 1208, s, v)
+        }
+        ow_by_start(c, v + 1, n)
+    } else { 0 }
+}
+fn ow_assign_list(c: Dyn, v: i64) -> i64 {
+    if v >= 0 { let nx = ow_vg(c, v, v_nx())  ow_assign(c, v)  ow_assign_list(c, nx) } else { 0 }
+}
+fn ow_assign_all(c: Dyn, s: i64, n: i64) -> i64 { if s < n { ow_assign_list(c, x6_at(c, 1208, s))  ow_assign_all(c, s + 1, n) } else { 0 } }
+
+// ─── 6 machine code: operands ────────────────────────────────────────────────────────────
+// a place is a register 0..15, 16 + xmm, or 64 + slot
+fn ow_loc(c: Dyn, p: i64) -> i64 { if ow_pk(p) == 1 { ow_vg(c, ow_px(p), v_loc()) } else { 0 - 1 } }
+fn ow_is_reg(l: i64) -> Bool { l >= 0 && l < 16 }
+fn ow_slot(c: Dyn, l: i64) -> i64 { x6_mem(c, 4, 0 - 1, 0, x6_g(c, w_out()) + 8 * (l - 64)) }
+// place to place, any kinds
+fn ow_copy(c: Dyn, d: i64, s: i64) -> i64 {
+    if d == s { 0 }
+    else if d < 16 {
+        if s < 16 { x6_mov(c, 1, d, s) } else if s < 64 { x6_fbits(c, 1, d, s - 16) } else { ow_slot(c, s)  x6_load(c, d) }
+    }
+    else if d < 64 {
+        if s < 16 { x6_bitsf(c, 1, d - 16, s) } else if s < 64 { x6_fmov(c, d - 16, s - 16) } else { ow_slot(c, s)  x6_fload(c, 242, d - 16) }
+    }
+    else if s < 16 { ow_slot(c, d)  x6_store(c, s) }
+    else if s < 64 { ow_slot(c, d)  x6_fstore(c, 242, s - 16) }
+    else { ow_copy(c, 0, s)  ow_copy(c, d, 0) }
+}
+fn ow_here(c: Dyn, s: i64) -> Bool { el_sy(c, s, 4) != 0 }
+// register := operand. Leaves the flags and every other register alone.
+fn ow_into(c: Dyn, r: i64, p: i64) -> i64 {
+    let k = ow_pk(p)
+    if k == 1 { ow_copy(c, r, ow_loc(c, p)) }
+    else if k == 2 { x6_movi(c, r, ow_pi_of(p)) }
+    else if k == 3 { x6_mov64(c, r, b_k(), ow_px(p) * 16) }
+    else if k == 4 {
+        let s = ow_ps_sym(p)
+        let add = ow_ps_add(p)
+        if el_sy(c, s, 7) == 1 {                      // thread-local: the thread pointer plus a link-time offset
+            x6_mem_sym(c, 0 - 1, 0, 1)
+            x6_load(c, r)
+            x6_tpoff(c, r, s, add)
+        }
+        else if ow_here(c, s) { x6_mem_sym(c, s, add, 0)  x6_lea(c, r) }
+        else {
+            x6_got(c, r, s)
+            if add != 0 { x6_mem(c, r, 0 - 1, 0, add)  x6_lea(c, r) } else { 0 }
+        }
+    }
+    else { x6_mem(c, 4, 0 - 1, 0, ow_vg(c, ow_px(p), v_off()))  x6_lea(c, r) }
+}
+fn ow_fmt_p(ty: i64) -> i64 { if ty == 5 { 242 } else { 243 } }
+// xmm x := operand (a constant goes through rax)
+fn ow_finto(c: Dyn, x: i64, p: i64) -> i64 {
+    if ow_pk(p) == 1 { ow_copy(c, 16 + x, ow_loc(c, p)) } else { ow_into(c, 0, p)  x6_bitsf(c, 1, x, 0) }
+}
+// the register that holds p, else `t` after loading it
+fn ow_in_reg(c: Dyn, p: i64, t: i64) -> i64 { let l = ow_loc(c, p)  if ow_is_reg(l) { l } else { ow_into(c, t, p)  t } }
+fn ow_in_xmm(c: Dyn, p: i64, t: i64) -> i64 { let l = ow_loc(c, p)  if l >= 16 && l < 64 { l - 16 } else { ow_finto(c, t, p)  t } }
+// where a result is computed: its register, else t; `done` then moves it to its slot
+fn ow_out_reg(c: Dyn, v: i64, t: i64) -> i64 { let l = if v < 0 { 0 - 1 } else { ow_vg(c, v, v_loc()) }  if ow_is_reg(l) { l } else { t } }
+fn ow_done(c: Dyn, v: i64, r: i64) -> i64 { if v >= 0 && ow_vg(c, v, v_loc()) >= 0 { ow_copy(c, ow_vg(c, v, v_loc()), r) } else { 0 } }
+fn ow_out_xmm(c: Dyn, v: i64, t: i64) -> i64 { let l = ow_vg(c, v, v_loc())  if l >= 16 && l < 64 { l - 16 } else { t } }
+
+// d := d (k) operand, for the ALU operations; rcx may be used
+fn ow_alu_op(c: Dyn, w: i64, k: i64, d: i64, p: i64) -> i64 {
+    let l = ow_loc(c, p)
+    if ow_pk(p) == 2 { x6_alu_i(c, w, k, d, ow_pi_of(p)) }
+    else if ow_is_reg(l) { x6_alu(c, w, k, d, l) }
+    else if l >= 64 { ow_slot(c, l)  x6_alu_m(c, w, k, d) }
+    else { ow_into(c, 1, p)  x6_alu(c, w, k, d, 1) }
+}
+fn ow_imul_op(c: Dyn, w: i64, d: i64, p: i64) -> i64 {
+    let l = ow_loc(c, p)
+    if ow_pk(p) == 2 { x6_imul_i(c, w, d, d, ow_pi_of(p)) }
+    else if ow_is_reg(l) { x6_imul(c, w, d, l) }
+    else if l >= 64 { ow_slot(c, l)  x6_imul_m(c, w, d) }
+    else { ow_into(c, 1, p)  x6_imul(c, w, d, 1) }
+}
+fn ow_arith_op(c: Dyn, w: i64, k: i64, d: i64, p: i64) -> i64 { if k == 8 { ow_imul_op(c, w, d, p) } else { ow_alu_op(c, w, k, d, p) } }
+
+// dst := a (k) b by the ALU or imul; the flags are those of the operation
+fn ow_e_arith(c: Dyn, w: i64, k: i64, dst: i64, a: i64, b: i64) -> i64 {
+    let d = ow_out_reg(c, dst, 0)
+    let lb = ow_loc(c, b)
+    if lb == d && ow_loc(c, a) != d {
+        if k == k_sub() { ow_into(c, 0, a)  ow_alu_op(c, w, k, 0, b)  ow_done(c, dst, 0) }
+        else { ow_arith_op(c, w, k, d, a)  ow_done(c, dst, d) }
+    } else {
+        ow_into(c, d, a)
+        ow_arith_op(c, w, k, d, b)
+        ow_done(c, dst, d)
+    }
+}
+fn ow_e_bin(c: Dyn, j: i64) -> i64 {
+    let w = ow_wide(ow_jg(c, j, 1))
+    let k = ow_jg(c, j, 6)
+    let dst = ow_jg(c, j, 2)
+    let a = ow_jg(c, j, 3)
+    let b = ow_jg(c, j, 4)
+    if k <= 8 {
+        let la = ow_loc(c, a)
+        let lb = ow_loc(c, b)
+        let d = ow_out_reg(c, dst, 0)
+        if k == k_add() && w == 1 && ow_is_reg(la) && ow_is_reg(lb) && la != d && lb != d { x6_mem(c, la, lb, 0, 0)  x6_lea(c, d)  ow_done(c, dst, d) }
+        else { ow_e_arith(c, w, k, dst, a, b) }
+    }
+    else if k <= 11 {
+        let x = if k == 9 { 4 } else if k == 10 { 5 } else { 7 }
+        let d = ow_out_reg(c, dst, 0)
+        if ow_pk(b) == 2 {
+            ow_into(c, d, a)
+            let n = ow_pi_of(b) % (if w == 1 { 64 } else { 32 })
+            if n > 0 { x6_sh_i(c, w, x, d, n) }
+        } else {
+            ow_into(c, 1, b)
+            ow_into(c, d, a)
+            x6_sh_cl(c, w, x, d)
+        }
+        ow_done(c, dst, d)
+    }
+    else {
+        let s = ow_in_reg(c, b, 1)
+        ow_into(c, 0, a)
+        x6_idiv(c, w, s)
+        ow_done(c, dst, if k == 12 { 0 } else { 2 })
+    }
+}
+
+// ─── comparisons ─────────────────────────────────────────────────────────────────────────
+// Does the next instruction, and nothing else, use the condition v? Then the flags are enough.
+fn ow_next_live(c: Dyn, j: i64) -> i64 { if ow_jg(c, j, 0) == 0 { ow_next_live(c, j + 1) } else { j } }
+fn ow_fused(c: Dyn, j: i64, v: i64) -> Bool {
+    if ow_vg(c, v, v_uses()) != 1 { false } else {
+        let n = ow_next_live(c, j + 1)
+        let op = ow_jg(c, n, 0)
+        (op == 12 || op == 5) && ow_jg(c, n, 3) == p_v(v)
+    }
+}
+fn ow_flag_out(c: Dyn, j: i64, v: i64, cc: i64) -> i64 {
+    if ow_vg(c, v, v_uses()) == 0 { 0 }
+    else if ow_fused(c, j, v) { x6_p(c, w_fuse(), cc) }
+    else {
+        let d = ow_out_reg(c, v, 0)
+        x6_setcc(c, cc, d)
+        ow_done(c, v, d)
+    }
+}
+fn ow_e_icmp(c: Dyn, j: i64) -> i64 {
+    let w = ow_wide(ow_jg(c, j, 1))
+    let a = ow_jg(c, j, 3)
+    let b = ow_jg(c, j, 4)
+    let la = ow_loc(c, a)
+    if ow_pk(b) == 2 && la >= 64 { ow_slot(c, la)  x6_alu_mi(c, w, 7, ow_pi_of(b)) }
+    else {
+        let r = ow_in_reg(c, a, 0)
+        if ow_pk(b) == 2 && ow_pi_of(b) == 0 { x6_test(c, w, r, r) } else { ow_alu_op(c, w, 7, r, b) }
+    }
+    ow_flag_out(c, j, ow_jg(c, j, 2), ow_jg(c, j, 6))
+}
+fn ow_e_test(c: Dyn, j: i64) -> i64 {
+    let w = ow_wide(ow_jg(c, j, 1))
+    let b = ow_jg(c, j, 4)
+    let r = ow_in_reg(c, ow_jg(c, j, 3), 0)
+    if ow_pk(b) == 2 { x6_test_i(c, w, r, ow_pi_of(b)) } else { x6_test(c, w, r, ow_in_reg(c, b, 1)) }
+    ow_flag_out(c, j, ow_jg(c, j, 2), ow_jg(c, j, 6))
+}
+// `ucomis x, y` sets CF and ZF for "less" and "equal", and all of CF, ZF and PF when a side is NaN. So
+// "greater" (a: CF = ZF = 0) and "not below" (ae: CF = 0) are false for NaN, and `<` is asked the other way round.
+fn ow_e_fcmp(c: Dyn, j: i64) -> i64 {
+    let dbl = if ow_jg(c, j, 1) == 5 { 1 } else { 0 }
+    let x = ow_jg(c, j, 6)
+    let v = ow_jg(c, j, 2)
+    let a = ow_in_xmm(c, ow_jg(c, j, 3), 14)
+    let b = ow_in_xmm(c, ow_jg(c, j, 4), 15)
+    if x < 3 { x6_fcmp(c, dbl, b, a) } else { x6_fcmp(c, dbl, a, b) }
+    if x == 1 || x == 3 { ow_flag_out(c, j, v, 7) }
+    else if x == 2 || x == 4 { ow_flag_out(c, j, v, 3) }
+    else {                                            // equal and ordered; not equal or unordered
+        x6_setcc(c, if x == 5 { 4 } else { 5 }, 0)
+        x6_setcc(c, if x == 5 { 11 } else { 10 }, 1)
+        x6_alu(c, 0, if x == 5 { 4 } else { 1 }, 0, 1)
+        ow_done(c, v, 0)
+    }
+}
+// the condition of a branch or select as a condition code
+fn ow_cond_cc(c: Dyn, a: i64) -> i64 {
+    let f = x6_g(c, w_fuse())
+    if f >= 0 { x6_p(c, w_fuse(), 0 - 1)  f }
+    else {
+        let l = ow_loc(c, a)
+        if l >= 64 { ow_slot(c, l)  x6_alu_mi(c, 1, 7, 0) } else { let r = ow_in_reg(c, a, 0)  x6_test(c, 0, r, r) }
+        5
+    }
+}
+fn ow_e_sel(c: Dyn, j: i64) -> i64 {
+    let cc = ow_cond_cc(c, ow_jg(c, j, 3))
+    let v = ow_jg(c, j, 2)
+    let b = ow_jg(c, j, 4)
+    let d = ow_jg(c, j, 5)
+    let r = ow_out_reg(c, v, 0)
+    // r := one of them, then the other if the condition says so; nothing here changes the flags
+    let turn = ow_loc(c, b) == r
+    let p = if turn { d } else { b }
+    let l = ow_loc(c, p)
+    if ow_is_reg(l) == false && l < 64 { ow_into(c, 1, p) }
+    ow_into(c, r, if turn { b } else { d })
+    let k = if turn { if cc % 2 == 0 { cc + 1 } else { cc - 1 } } else { cc }
+    if ow_is_reg(l) { x6_cmov(c, k, r, l) } else if l >= 64 { ow_slot(c, l)  x6_cmov_m(c, k, r) } else { x6_cmov(c, k, r, 1) }
+    ow_done(c, v, r)
+}
+fn ow_e_ovf(c: Dyn, j: i64) -> i64 {
+    ow_e_arith(c, 1, ow_jg(c, j, 6), ow_jg(c, j, 2), ow_jg(c, j, 3), ow_jg(c, j, 4))
+    ow_flag_out(c, j, ow_jg(c, j, 9), 0)
+}
+
+// ─── memory ──────────────────────────────────────────────────────────────────────────────
+// set the memory operand of instruction j; rax and rcx may be used
+fn ow_e_addr(c: Dyn, j: i64) -> i64 {
+    let a = ow_jg(c, j, 3)
+    let b = ow_jg(c, j, 4)
+    let sh = ow_jg(c, j, 6)
+    let di = ow_jg(c, j, 7)
+    if b == 0 && ow_pk(a) == 4 && ow_here(c, ow_ps_sym(a)) && ow_fits(ow_ps_add(a) + di) { x6_mem_sym(c, ow_ps_sym(a), ow_ps_add(a) + di, el_sy(c, ow_ps_sym(a), 7)) }
+    else {
+        let ix = if b == 0 { 0 - 1 } else { ow_in_reg(c, b, 1) }
+        if ow_pk(a) == 5 && ow_fits(ow_vg(c, ow_px(a), v_off()) + di) { x6_mem(c, 4, ix, sh, ow_vg(c, ow_px(a), v_off()) + di) }
+        else { let r = ow_in_reg(c, a, 0)  x6_mem(c, r, ix, sh, di) }
+    }
+}
+fn ow_e_load(c: Dyn, j: i64) -> i64 {
+    let ty = ow_jg(c, j, 1)
+    let v = ow_jg(c, j, 2)
+    ow_e_addr(c, j)
+    if ow_is_f(ty) {
+        let x = ow_out_xmm(c, v, 15)
+        x6_fload(c, ow_fmt_p(ty), x)
+        ow_copy(c, ow_vg(c, v, v_loc()), 16 + x)
+    } else {
+        let d = ow_out_reg(c, v, 0)
+        if ty == 1 || ty == 8 { x6_rm(c, 0, 0, 1, 182, d, 0) } else { x6_rm(c, 0, ow_wide(ty), 0, 139, d, 0) }
+        ow_done(c, v, d)
+    }
+}
+fn ow_e_store(c: Dyn, j: i64) -> i64 {
+    let ty = ow_jg(c, j, 1)
+    let d = ow_jg(c, j, 5)
+    if ow_is_f(ty) {
+        let x = ow_in_xmm(c, d, 15)
+        ow_e_addr(c, j)
+        x6_fstore(c, ow_fmt_p(ty), x)
+    }
+    else if ow_wide(ty) == 1 && ow_pk(d) == 2 { ow_e_addr(c, j)  x6_store_i(c, ow_pi_of(d)) }
+    else {
+        let r = ow_in_reg(c, d, 2)
+        ow_e_addr(c, j)
+        if ty == 1 || ty == 8 { x6_rmx(c, 0, 0, 0, 136, r, 0, if r > 3 { 1 } else { 0 }) } else { x6_rm(c, 0, ow_wide(ty), 0, 137, r, 0) }
+    }
+}
+fn ow_e_lea(c: Dyn, j: i64) -> i64 {
+    let v = ow_jg(c, j, 2)
+    let d = ow_out_reg(c, v, 0)
+    let a = ow_jg(c, j, 3)
+    if ow_jg(c, j, 4) == 0 && ow_loc(c, a) == d && ow_is_reg(d) { x6_alu_i(c, 1, 0, d, ow_jg(c, j, 7)) }
+    else { ow_e_addr(c, j)  x6_lea(c, d) }
+    ow_done(c, v, d)
+}
+
+// ─── conversions and floating point ──────────────────────────────────────────────────────
+fn ow_e_conv(c: Dyn, j: i64) -> i64 {
+    let k = ow_jg(c, j, 6)
+    let ty = ow_jg(c, j, 1)
+    let from = ow_jg(c, j, 7)
+    let v = ow_jg(c, j, 2)
+    let a = ow_jg(c, j, 3)
+    if k == c_zext() || k == c_sext() {
+        let d = ow_out_reg(c, v, 0)
+        let r = ow_in_reg(c, a, 0)
+        if k == c_zext() { if from == 8 { x6_rr8(c, 1, 182, d, r) } else { x6_mov(c, 0, d, r) } }
+        else if from == 8 { x6_rr8(c, 1, 190, d, r)  if ty == 64 { x6_rr(c, 0, 1, 0, 99, d, d) } }
+        else { x6_rr(c, 0, 1, 0, 99, d, r) }
+        ow_done(c, v, d)
+    }
+    else if k == c_tobits() { let x = ow_in_xmm(c, a, 15)  let d = ow_out_reg(c, v, 0)  x6_fbits(c, if ty == 64 { 1 } else { 0 }, d, x)  ow_done(c, v, d) }
+    else if k == c_ftoi() { let x = ow_in_xmm(c, a, 15)  let d = ow_out_reg(c, v, 0)  x6_ftoi(c, ow_fmt_p(from), ow_wide(ty), d, x)  ow_done(c, v, d) }
+    else {
+        let x = ow_out_xmm(c, v, 15)
+        if k == c_tof() { x6_bitsf(c, if from == 64 { 1 } else { 0 }, x, ow_in_reg(c, a, 0)) }
+        else if k == c_itof() {
+            let r = ow_in_reg(c, a, 0)
+            x6_rr(c, 0, 0, 1, 87, x, x)               // xorps: the conversion leaves the upper half, and would wait for it
+            x6_itof(c, ow_fmt_p(ty), ow_wide(from), x, r)
+        }
+        else { x6_fcvt(c, ow_fmt_p(from), x, ow_in_xmm(c, a, 15)) }
+        ow_copy(c, ow_vg(c, v, v_loc()), 16 + x)
+    }
+}
+fn ow_e_fbin(c: Dyn, j: i64) -> i64 {
+    let v = ow_jg(c, j, 2)
+    let p = ow_fmt_p(ow_jg(c, j, 1))
+    let b = ow_in_xmm(c, ow_jg(c, j, 4), 14)
+    let x0 = ow_out_xmm(c, v, 15)
+    let x = if x0 == b { 15 } else { x0 }
+    ow_finto(c, x, ow_jg(c, j, 3))
+    x6_fop(c, p, ow_jg(c, j, 6), x, b)
+    ow_copy(c, ow_vg(c, v, v_loc()), 16 + x)
+}
+fn ow_e_mov(c: Dyn, j: i64) -> i64 {
+    let v = ow_jg(c, j, 2)
+    let a = ow_jg(c, j, 3)
+    let l = ow_vg(c, v, v_loc())
+    if l < 0 { 0 }
+    else if ow_pk(a) == 1 { ow_copy(c, l, ow_loc(c, a)) }
+    else if l < 16 { ow_into(c, l, a) }
+    else if l < 64 { ow_finto(c, l - 16, a) }
+    else if ow_pk(a) == 2 { ow_slot(c, l)  x6_store_i(c, ow_pi_of(a)) }
+    else { ow_into(c, 0, a)  ow_copy(c, l, 0) }
+}
+
+// ─── calls ───────────────────────────────────────────────────────────────────────────────
+// A parallel move is a table of (target place, source place or -1, operand or 0); -2 in the first
+// column: done. Targets are registers, or the values' places when parameters arrive.
+fn ow_mv_add(c: Dyn, d: i64, s: i64, p: i64) -> i64 { x6_push(c, b_mv(), d)  x6_push(c, b_mv(), s)  x6_push(c, b_mv(), p) }
+fn ow_mv_g(c: Dyn, i: i64, f: i64) -> i64 { x6_at(c, 1256, i * 3 + f) }
+// a pending move other than i still reads place d
+fn ow_mv_read(c: Dyn, i: i64, n: i64, me: i64, d: i64) -> Bool {
+    if i == n { false } else if i != me && ow_mv_g(c, i, 0) != 0 - 2 && ow_mv_g(c, i, 1) == d { true } else { ow_mv_read(c, i + 1, n, me, d) }
+}
+fn ow_mv_swap(c: Dyn, i: i64, n: i64, s: i64, t: i64) -> i64 {
+    if i < n { if ow_mv_g(c, i, 0) != 0 - 2 && ow_mv_g(c, i, 1) == s { x6_set(c, 1256, i * 3 + 1, t) }  ow_mv_swap(c, i + 1, n, s, t) } else { 0 }
+}
+fn ow_mv_go(c: Dyn, i: i64, n: i64, left: i64, moved: Bool) -> i64 {
+    if i == n {
+        if left == 0 { 0 } else if moved { ow_mv_go(c, 0, n, 0, false) } else {
+            let k = ow_mv_first(c, 0)                    // a circle: put one source aside
+            let s = ow_mv_g(c, k, 1)
+            let t = if s < 16 { 0 } else { 31 }
+            ow_copy(c, t, s)
+            ow_mv_swap(c, 0, n, s, t)
+            ow_mv_go(c, 0, n, 0, false)
+        }
+    } else {
+        let d = ow_mv_g(c, i, 0)
+        if d == 0 - 2 { ow_mv_go(c, i + 1, n, left, moved) }
+        else if ow_mv_read(c, 0, n, i, d) { ow_mv_go(c, i + 1, n, left + 1, moved) }
+        else {
+            let s = ow_mv_g(c, i, 1)
+            if s >= 0 { ow_copy(c, d, s) } else if d < 16 { ow_into(c, d, ow_mv_g(c, i, 2)) } else { ow_finto(c, d - 16, ow_mv_g(c, i, 2)) }
+            x6_set(c, 1256, i * 3, 0 - 2)
+            ow_mv_go(c, i + 1, n, left, true)
+        }
+    }
+}
+fn ow_mv_first(c: Dyn, i: i64) -> i64 { if ow_mv_g(c, i, 0) == 0 - 2 { ow_mv_first(c, i + 1) } else { i } }
+fn ow_mv_all(c: Dyn) -> i64 { ow_mv_go(c, 0, x6_len(c, b_mv()) / 24, 0, false) }
+
+// the arguments: those for the stack are stored at [rsp + base], the others enter the move table
+fn ow_e_args(c: Dyn, x: i64, n: i64, g: i64, f: i64, s: i64, base: i64) -> i64 {
+    if n == 0 { f } else {
+        let p = ow_eg(c, x)
+        let fl = ow_is_f(ow_eg(c, x + 1))
+        if fl && f < 8 { ow_mv_add(c, 16 + f, ow_loc(c, p), p)  ow_e_args(c, x + 2, n - 1, g, f + 1, s, base) }
+        else if fl == false && g < 6 { ow_mv_add(c, ow_arg_reg(g), ow_loc(c, p), p)  ow_e_args(c, x + 2, n - 1, g + 1, f, s, base) }
+        else {
+            if ow_pk(p) == 2 { x6_mem(c, 4, 0 - 1, 0, base + 8 * s)  x6_store_i(c, ow_pi_of(p)) }
+            else {
+                let l = ow_loc(c, p)
+                let r = if fl && l >= 16 && l < 64 { ow_copy(c, 0, l)  0 } else { ow_in_reg(c, p, 0) }
+                x6_mem(c, 4, 0 - 1, 0, base + 8 * s)
+                x6_store(c, r)
+            }
+            ow_e_args(c, x + 2, n - 1, g, f, s + 1, base)
+        }
+    }
+}
+fn ow_e_setup(c: Dyn, j: i64, base: i64) -> i64 {
+    let f = ow_jg(c, j, 3)
+    x6_setlen(c, b_mv(), 0)
+    let nf = ow_e_args(c, ow_jg(c, j, 6), ow_jg(c, j, 7), 0, 0, 0, base)
+    if ow_direct(f) == false { ow_mv_add(c, 10, ow_loc(c, f), f) }
+    ow_mv_all(c)
+    // a variadic function reads the number of floating registers from al
+    if ow_jg(c, j, 9) == 1 { x6_movi(c, 0, nf) } else { 0 }
+}
+fn ow_direct(f: i64) -> Bool { ow_pk(f) == 4 && ow_ps_add(f) == 0 }
+fn ow_e_call(c: Dyn, j: i64) -> i64 {
+    let f = ow_jg(c, j, 3)
+    let v = ow_jg(c, j, 2)
+    ow_e_setup(c, j, 0)
+    if ow_direct(f) { x6_call_sym(c, 232, ow_ps_sym(f)) } else { x6_call_r(c, 2, 10) }
+    if v >= 0 && ow_vg(c, v, v_uses()) > 0 { ow_copy(c, ow_vg(c, v, v_loc()), if ow_is_f(ow_jg(c, j, 1)) { 16 } else { 0 }) } else { 0 }
+}
+fn ow_e_tail(c: Dyn, j: i64) -> i64 {
+    let f = ow_jg(c, j, 3)
+    ow_e_setup(c, j, x6_g(c, w_frame()) + x6_g(c, w_push()) + 8)
+    ow_e_leave(c)
+    if ow_direct(f) { x6_call_sym(c, 233, ow_ps_sym(f)) } else { x6_call_r(c, 4, 10) }
+}
+
+// ─── the frame ───────────────────────────────────────────────────────────────────────────
+// from rsp upwards: outgoing stack arguments, spill slots, allocas that stay in memory, the saved
+// registers, the return address, incoming stack arguments
+fn ow_nth_saved(i: i64) -> i64 { if i == 0 { 3 } else if i == 1 { 5 } else { i + 10 } }
+fn ow_e_push(c: Dyn, i: i64) -> i64 {
+    if i < 6 {
+        let r = ow_nth_saved(i)
+        if x6_g(c, w_used() + r * 8) == 1 { x6_push_r(c, r)  x6_p(c, w_push(), x6_g(c, w_push()) + 8) }
+        ow_e_push(c, i + 1)
+    } else { 0 }
+}
+fn ow_e_pop(c: Dyn, i: i64) -> i64 {
+    if i >= 0 {
+        let r = ow_nth_saved(i)
+        if x6_g(c, w_used() + r * 8) == 1 { x6_pop_r(c, r) }
+        ow_e_pop(c, i - 1)
+    } else { 0 }
+}
+fn ow_e_leave(c: Dyn) -> i64 {
+    if x6_g(c, w_frame()) > 0 { x6_alu_i(c, 1, 0, 4, x6_g(c, w_frame())) }
+    ow_e_pop(c, 5)
+}
+fn ow_place_mem(c: Dyn, v: i64, n: i64, at: i64) -> i64 {
+    if v < n {
+        if ow_vg(c, v, v_kind()) == 2 {
+            let o = ((at + 15) / 16) * 16
+            ow_vp(c, v, v_off(), o)
+            ow_place_mem(c, v + 1, n, o + ow_vg(c, v, v_size()))
+        } else { ow_place_mem(c, v + 1, n, at) }
+    } else { at }
+}
+// where the parameters arrive
+fn ow_e_params(c: Dyn, k: i64, n: i64, g: i64, f: i64) -> i64 {
+    if k < n {
+        let l = ow_vg(c, k, v_loc())
+        if ow_is_f(ow_vg(c, k, v_ty())) { if f < 8 && l >= 0 { ow_mv_add(c, l, 16 + f, 0) }  ow_e_params(c, k + 1, n, g, f + 1) }
+        else { if g < 6 && l >= 0 { ow_mv_add(c, l, ow_arg_reg(g), 0) }  ow_e_params(c, k + 1, n, g + 1, f) }
+    } else { 0 }
+}
+fn ow_e_stack_params(c: Dyn, k: i64, n: i64, g: i64, f: i64, s: i64) -> i64 {
+    if k < n {
+        let fl = ow_is_f(ow_vg(c, k, v_ty()))
+        let onstk = if fl { f >= 8 } else { g >= 6 }
+        let l = ow_vg(c, k, v_loc())
+        if onstk && l >= 0 {
+            x6_mem(c, 4, 0 - 1, 0, x6_g(c, w_frame()) + x6_g(c, w_push()) + 8 + 8 * s)
+            if ow_is_reg(l) { x6_load(c, l) } else { x6_load(c, 0)  ow_copy(c, l, 0) }
+        }
+        ow_e_stack_params(c, k + 1, n, if fl { g } else { g + 1 }, if fl { f + 1 } else { f }, if onstk { s + 1 } else { s })
+    } else { 0 }
+}
+fn ow_e_enter(c: Dyn) -> i64 {
+    let nv = x6_len(c, b_v()) / 320
+    x6_p(c, w_push(), 0)
+    ow_e_push(c, 0)
+    let top = ow_place_mem(c, 0, nv, x6_g(c, w_out()) + 8 * x6_g(c, w_slots()))
+    // rsp is 8 past a multiple of 16 on entry; calls and 16-aligned allocas need it to be a multiple
+    let f8 = ((top + 7) / 8) * 8
+    let f = if (f8 + x6_g(c, w_push()) + 8) % 16 != 0 && (x6_g(c, w_calls()) == 1 || x6_g(c, w_nfr()) > 0) { f8 + 8 } else { f8 }
+    x6_p(c, w_frame(), f)
+    if f > 0 { x6_alu_i(c, 1, 5, 4, f) }
+    x6_setlen(c, b_mv(), 0)
+    let n = x6_g(c, w_npar())
+    ow_e_params(c, 0, n, 0, 0)
+    ow_mv_all(c)
+    ow_e_stack_params(c, 0, n, 0, 0, 0)
+}
+
+// ─── blocks in code order ────────────────────────────────────────────────────────────────
+fn ow_fix(c: Dyn, at: i64, b: i64) -> i64 { x6_push(c, b_fx(), at)  x6_push(c, b_fx(), b) }
+fn ow_jump(c: Dyn, b: i64) -> i64 {
+    if b == x6_g(c, w_next()) { 0 }
+    else if ow_bg(c, b, k_at()) >= 0 { x6_jmp_to(c, ow_bg(c, b, k_at())) }
+    else { ow_fix(c, x6_jmp(c), b) }
+}
+fn ow_jump_if(c: Dyn, cc: i64, b: i64) -> i64 {
+    if ow_bg(c, b, k_at()) >= 0 { x6_jcc_to(c, cc, ow_bg(c, b, k_at())) } else { ow_fix(c, x6_jcc(c, cc), b) }
+}
+fn ow_e_cbr(c: Dyn, j: i64) -> i64 {
+    let cc = ow_cond_cc(c, ow_jg(c, j, 3))
+    let t = ow_jg(c, j, 6)
+    let f = ow_jg(c, j, 7)
+    if t == x6_g(c, w_next()) { ow_jump_if(c, if cc % 2 == 0 { cc + 1 } else { cc - 1 }, f) }
+    else { ow_jump_if(c, cc, t)  ow_jump(c, f) }
+}
+fn ow_e_ret(c: Dyn, j: i64) -> i64 {
+    let ty = ow_jg(c, j, 1)
+    if ow_is_f(ty) { ow_finto(c, 0, ow_jg(c, j, 3)) } else if ty != 0 { ow_into(c, 0, ow_jg(c, j, 3)) }
+    ow_e_leave(c)
+    x6_ret(c)
+}
+fn ow_e_ins(c: Dyn, j: i64, e: i64) -> i64 {
+    if j < e {
+        x6_need(c, 64, 256)
+        let op = ow_jg(c, j, 0)
+        if op == 0 { 0 }
+        else if op == o_mov() { ow_e_mov(c, j) }
+        else if op == o_bin() { ow_e_bin(c, j) }
+        else if op == o_icmp() { ow_e_icmp(c, j) }
+        else if op == o_test() { ow_e_test(c, j) }
+        else if op == o_cbr() { ow_e_cbr(c, j) }
+        else if op == o_br() { ow_jump(c, ow_jg(c, j, 6)) }
+        else if op == o_call() { ow_e_call(c, j) }
+        else if op == o_ovf() { ow_e_ovf(c, j) }
+        else if op == o_load() { ow_e_load(c, j) }
+        else if op == o_store() { ow_e_store(c, j) }
+        else if op == o_lea() { ow_e_lea(c, j) }
+        else if op == o_sel() { ow_e_sel(c, j) }
+        else if op == o_ret() { ow_e_ret(c, j) }
+        else if op == o_tail() { ow_e_tail(c, j) }
+        else if op == o_unr() { x6_ud2(c) }
+        else if op == o_conv() { ow_e_conv(c, j) }
+        else if op == o_fbin() { ow_e_fbin(c, j) }
+        else if op == o_fcmp() { ow_e_fcmp(c, j) }
+        else { let d = ow_out_reg(c, ow_jg(c, j, 2), 0)  x6_mov(c, 1, d, 4)  ow_done(c, ow_jg(c, j, 2), d) }     // o_sp
+        ow_e_ins(c, j + 1, e)
+    } else { 0 }
+}
+// blocks that end in a death go to the end of the function
+fn ow_order(c: Dyn, i: i64, n: i64, cold: i64) -> i64 {
+    if i < n {
+        let b = x6_at(c, 1040, i)
+        if ow_bg(c, b, k_j1()) > ow_bg(c, b, k_j0()) && ow_bg(c, b, k_cold()) == cold { x6_push(c, b_ord(), b) }
+        ow_order(c, i + 1, n, cold)
+    } else { 0 }
+}
+fn ow_e_blocks(c: Dyn, i: i64, n: i64) -> i64 {
+    if i < n {
+        let b = x6_at(c, 1304, i)
+        x6_p(c, w_next(), if i + 1 < n { x6_at(c, 1304, i + 1) } else { 0 - 1 })
+        ow_bp(c, b, k_at(), x6_len(c, 64))
+        ow_e_ins(c, ow_bg(c, b, k_j0()), ow_bg(c, b, k_j1()))
+        ow_e_blocks(c, i + 1, n)
+    } else { 0 }
+}
+fn ow_e_fixes(c: Dyn, i: i64, n: i64) -> i64 {
+    if i < n {
+        let at = x6_at(c, 1280, i)
+        let to = ow_bg(c, x6_at(c, 1280, i + 1), k_at())
+        if to < 0 { ow_fail(c, 12, 0) } else { x6_put32(c, 64, at, to - at - 4) }
+        ow_e_fixes(c, i + 2, n)
+    } else { 0 }
+}
+
+// ─── one function ────────────────────────────────────────────────────────────────────────
+fn ow_par_go(c: Dyn, n: i64) -> i64 {
+    if x6_g(c, w_err()) != 0 || ow_eat(c, ")") { n } else {
+        if n > 0 { ow_want(c, ", ") }
+        let p = ow_ps(c)
+        let t = ow_type(c)
+        if (t == 64 || t == 65 || t == 32 || ow_is_f(t)) == false { ow_fail(c, 9, p) }
+        ow_want(c, " %")
+        ow_name(c)
+        let v = ow_local(c, 1)
+        ow_def_v(c, v, t)
+        ow_vp(c, v, v_db(), 0 - 1)
+        if v != n { ow_fail(c, 1, p) }
+        ow_par_go(c, n + 1)
+    }
+}
+fn ow_n_par(c: Dyn, k: i64, n: i64, g: i64, f: i64) -> i64 {
+    if k < n { if ow_is_f(ow_vg(c, k, v_ty())) { ow_n_par(c, k + 1, n, g, f + 1) } else { ow_n_par(c, k + 1, n, g + 1, f) } } else { 8 * (ow_over(g, 6) + ow_over(f, 8)) }
+}
+fn ow_clear_all(c: Dyn) -> i64 {
+    for b in [920, 944, 968, 992, 1016, 1040, 1064, 872, 1136, 1160, 1280, 1304, 1328, 1232, 1208] { x6_setlen(c, b, 0) }
+    for r in 0..16 { x6_p(c, w_used() + r * 8, 0) }
+    x6_p(c, w_blk(), 0 - 1)
+    x6_p(c, w_loops(), 0)
+    x6_p(c, w_nfr(), 0)
+    x6_p(c, w_out(), 0)
+    x6_p(c, w_fuse(), 0 - 1)
+    x6_p(c, w_slots(), 0)
+    x6_p(c, w_calls(), 0)
+    x6_p(c, w_stamp(), x6_g(c, w_stamp()) + 1)
+}
+// the position is after the name of function s in its `define` line
+fn ow_fun(c: Dyn, s: i64, bytes: i64) -> i64 {
+    ow_clear_all(c)
+    x6_p(c, w_self(), s)
+    // a name takes at least 8 bytes of text (`%t1 = ..`), and the table is to stay half empty
+    let cap = bytes / 4 + 64
+    if x6_len(c, b_loc()) < cap * 32 { x6_words(c, b_loc(), cap * 4)  x6_zero(c, b_loc(), 0, cap * 4) }
+    ow_want(c, "(")
+    let np = ow_par_go(c, 0)
+    x6_p(c, w_npar(), np)
+    x6_p(c, w_instk(), ow_n_par(c, 0, np, 0, 0))
+    ow_ps_to(c, ow_eol_go(c, ow_ps(c)))
+    ow_body(c)
+    if x6_g(c, w_err()) != 0 { return 0 }
+    ow_low_blocks(c, 0)
+    if x6_g(c, w_err()) != 0 { return 0 }
+    let nj = x6_len(c, b_j()) / 80
+    let nv = x6_len(c, b_v()) / 320
+    let nb = x6_len(c, b_lay()) / 8
+    ow_dead(c, nj - 1)
+    ow_see_blocks(c, 0, nb, 0)
+    ow_live_vals(c, 0, nv)
+    ow_ranges(c, nb - 1)
+    x6_words(c, b_hd(), 2 * nj + 2)
+    x6_fill(c, b_hd(), 0, 2 * nj + 2, 0 - 1)
+    x6_words(c, b_ra(), 64)
+    x6_fill(c, b_ra(), 0, 64, 0 - 1)
+    for k in 0..np { if k < 6 && ow_is_f(ow_vg(c, k, v_ty())) == false { ow_vp(c, k, v_hint(), ow_arg_reg(k)) } }
+    ow_by_start(c, 0, nv)
+    ow_assign_all(c, 0, 2 * nj + 2)
+    x6_align(c, 64, 16, 144)
+    let at = x6_len(c, 64)
+    x6_need(c, 64, 256 + 32 * np)
+    ow_e_enter(c)
+    ow_order(c, 0, nb, 0)
+    ow_order(c, 0, nb, 1)
+    ow_e_blocks(c, 0, x6_len(c, b_ord()) / 8)
+    ow_e_fixes(c, 0, x6_len(c, b_fx()) / 8)
+    el_sy_set(c, s, sy_off(), at)
+    el_sy_set(c, s, sy_size(), x6_len(c, 64) - at)
+    x6_push(c, els_fun(), s)
+}
+
+// ─── globals ─────────────────────────────────────────────────────────────────────────────
+fn ow_zeros(c: Dyn, n: i64) -> i64 { if n > 0 { x6_b(c, 1088, 0)  ow_zeros(c, n - 1) } else { 0 } }
+fn ow_text_go(c: Dyn, p: i64, n: i64) -> i64 {           // the bytes of c"..", with \XX
+    let k = ow_ch(c, p)
+    if k == 34 { ow_ps_to(c, p + 1)  n }
+    else if k == 10 || k == 0 { ow_fail(c, 4, p)  n }
+    else if k == 92 { x6_b(c, 1088, ow_hex_go(c, p + 1, 2, 0))  if x6_g(c, w_err()) != 0 { n } else { ow_text_go(c, p + 3, n + 1) } }
+    else { x6_b(c, 1088, k)  ow_text_go(c, p + 1, n + 1) }
+}
+fn ow_elems(c: Dyn, t: i64, i: i64, n: i64) -> i64 {
+    if i < n && x6_g(c, w_err()) == 0 {
+        if i > 0 { ow_want(c, ", ") }
+        let p = ow_ps(c)
+        if ow_type_sp(c) < 1000 && t >= 1000 { ow_fail(c, 3, p) }
+        ow_init(c, t)
+        ow_elems(c, t, i + 1, n)
+    } else { 0 }
+}
+// the bytes of a constant of type t go to b_tb, its addresses to b_tr
+fn ow_init(c: Dyn, t: i64) -> i64 {
+    x6_need(c, b_tb(), ow_tsize(c, t))
+    let p = ow_ps(c)
+    if ow_eat(c, "zeroinitializer") { ow_zeros(c, ow_tsize(c, t)) }
+    else if t >= 1000 {
+        let n = x6_at(c, 872, (t - 1000) * 3)
+        let e = x6_at(c, 872, (t - 1000) * 3 + 1)
+        if e == 8 && ow_eat(c, "c\"") { if ow_text_go(c, ow_ps(c), 0) != n { ow_fail(c, 4, p) } else { 0 } }
+        else { ow_want(c, "[")  ow_elems(c, e, 0, n)  ow_want(c, "]") }
+    }
+    else {
+        let v = ow_value(c, t)
+        let z = ow_tsize(c, t)
+        if ow_pk(v) == 2 { if z == 8 { x6_w64(c, 1088, ow_pi_of(v)) } else if z == 4 { x6_w32(c, 1088, ow_pi_of(v)) } else if z == 1 { x6_b(c, 1088, (ow_pi_of(v) + 256) % 256) } else { ow_fail(c, 3, p) } }
+        else if ow_pk(v) == 3 { x6_cat(c, 1088, b_k(), ow_px(v) * 16, z) }
+        else if ow_pk(v) == 4 && z == 8 {
+            x6_push(c, b_tr(), x6_len(c, 1088))
+            x6_push(c, b_tr(), ow_ps_sym(v))
+            x6_push(c, b_tr(), ow_ps_add(v))
+            x6_w64(c, 1088, 0)
+        }
+        else { ow_fail(c, 4, p) }
+    }
+}
+fn ow_all_zero(c: Dyn, i: i64, n: i64) -> Bool { if i == n { true } else if x6_byte(c, 1088, i) != 0 { false } else { ow_all_zero(c, i + 1, n) } }
+fn ow_place(c: Dyn, s: i64, sect: i64, d: i64, size: i64) -> i64 {
+    x6_align(c, d, if size >= 16 { 16 } else { 8 }, 0)
+    let at = x6_len(c, d)
+    x6_cat(c, d, b_tb(), 0, size)
+    let n = x6_len(c, b_tr()) / 24
+    for i in 0..n { x6_reloc(c, sect, at + x6_at(c, 1112, i * 3), x6r_64(), x6_at(c, 1112, i * 3 + 1), x6_at(c, 1112, i * 3 + 2)) }
+    el_sy_set(c, s, sy_sect(), sect)
+    el_sy_set(c, s, sy_off(), at)
+}
+fn ow_place_z(c: Dyn, s: i64, sect: i64, w: i64, size: i64) -> i64 {
+    let at = ((x6_g(c, w) + 15) / 16) * 16
+    x6_p(c, w, at + size)
+    el_sy_set(c, s, sy_sect(), sect)
+    el_sy_set(c, s, sy_off(), at)
+}
+fn ow_linkage(c: Dyn) -> i64 {                           // the numbers of sy_bind
+    if ow_eat(c, "private ") { 0 } else if ow_eat(c, "internal ") { 1 } else if ow_eat(c, "weak ") { 3 } else { 2 }
+}
+// `@name = ..` at the start of a line
+fn ow_global(c: Dyn) -> i64 {
+    let p = ow_ps(c)
+    ow_adv(c, 1)
+    ow_name(c)
+    let s = ow_sym(c)
+    ow_want(c, " = ")
+    if el_sy(c, s, 4) != 0 { ow_fail(c, 17, p) }
+    if ow_eat(c, "external global ") { ow_type(c)  0 } else {
+        el_sy_set(c, s, sy_bind(), ow_linkage(c))
+        ow_eat(c, "unnamed_addr ")
+        let tls = ow_eat(c, "thread_local ")
+        let ro = ow_eat(c, "constant ")
+        if ro == false { ow_want(c, "global ") }
+        x6_setlen(c, b_tb(), 0)
+        x6_setlen(c, b_tr(), 0)
+        x6_setlen(c, b_ty(), 0)
+        x6_setlen(c, b_k(), 0)
+        let t = ow_type_sp(c)
+        if x6_g(c, w_err()) != 0 { return 0 }
+        ow_init(c, t)
+        if ow_eat(c, ", align ") { if ow_int_go(c, ow_ps(c), 0) > 16 { ow_fail(c, 11, p) } }
+        if ow_cur(c) != 10 { ow_fail(c, 7, ow_ps(c)) }
+        if x6_g(c, w_err()) != 0 { return 0 }
+        let size = ow_tsize(c, t)
+        el_sy_set(c, s, sy_kind(), 2)
+        el_sy_set(c, s, sy_size(), size)
+        let addrs = x6_len(c, b_tr()) > 0
+        if tls {
+            if addrs || ow_all_zero(c, 0, size) == false || el_sy(c, s, 3) == 0 { ow_fail(c, 11, p) }
+            el_sy_set(c, s, sy_tls(), 1)
+            ow_place_z(c, s, el_tbss(), els_tbss(), size)
+        }
+        else if ro { if addrs { ow_place(c, s, el_rr(), els_rr(), size) } else { ow_place(c, s, el_ro(), els_ro(), size) } }
+        else if addrs == false && ow_all_zero(c, 0, size) { ow_place_z(c, s, el_bss(), els_bss(), size) }
+        else { ow_place(c, s, el_data(), els_data(), size) }
+    }
+}
+
+// ─── the whole text ──────────────────────────────────────────────────────────────────────
+// the position after the line `}` that ends a function
+fn ow_close_go(c: Dyn, p: i64) -> i64 {
+    let k = ow_ch(c, p)
+    if k == 0 { p } else if k == 10 && ow_ch(c, p + 1) == 125 { p + 2 } else { ow_close_go(c, p + 1) }
+}
+// first pass: globals are laid out, functions are only noted, so that every use knows what its symbol is
+fn ow_pass0(c: Dyn) -> i64 {
+    let p = ow_ps(c)
+    let k = ow_cur(c)
+    if x6_g(c, w_err()) != 0 || k == 0 { 0 }
+    else {
+        if k == 64 { ow_global(c) }
+        else if k == 59 || k == 10 { 0 }
+        else if ow_eat(c, "declare ") { 0 }
+        else if ow_eat(c, "define available_externally ") { ow_ps_to(c, ow_close_go(c, p)) }     // the linker has the real one
+        else if ow_eat(c, "define ") {
+            let b = ow_linkage(c)
+            let t = ow_type_sp(c)
+            if t != 0 && t != 64 && t != 65 && t != 32 && ow_is_f(t) == false { ow_fail(c, 3, p) }
+            ow_want(c, "@")
+            ow_name(c)
+            let s = ow_sym(c)
+            if el_sy(c, s, 4) != 0 { ow_fail(c, 17, p) }
+            el_sy_set(c, s, sy_sect(), el_text())
+            el_sy_set(c, s, sy_kind(), 1)
+            el_sy_set(c, s, sy_bind(), if b == 0 { 1 } else { b })
+            x6_push(c, b_def(), ow_ps(c))
+            x6_push(c, b_def(), s)
+            x6_push(c, b_def(), t)
+            let e = ow_close_go(c, ow_ps(c))
+            x6_push(c, b_def(), e - p)
+            ow_ps_to(c, e)
+        }
+        else { ow_fail(c, 1, p) }
+        ow_ps_to(c, ow_eol_go(c, ow_ps(c)))
+        if ow_cur(c) == 10 { ow_adv(c, 1) }
+        ow_pass0(c)
+    }
+}
+fn ow_pass1(c: Dyn, i: i64, n: i64) -> i64 {
+    if i < n && x6_g(c, w_err()) == 0 {
+        ow_ps_to(c, x6_at(c, 896, i))
+        x6_p(c, w_nret(), x6_at(c, 896, i + 2))
+        ow_fun(c, x6_at(c, 896, i + 1), x6_at(c, 896, i + 3))
+        ow_pass1(c, i + 4, n)
+    } else { 0 }
+}
+fn ow_new(ir: Str) -> Dyn {
+    let c = mem_alloc(w_size())
+    for i in 0..(w_size() / 8) { x6_p(c, i * 8, 0) }
+    // the text and a zero byte after it, which every scan stops at
+    let n = len(ir)
+    x6_init(c, els_src(), n + 32)
+    x6_str(c, els_src(), ir)
+    x6_b(c, els_src(), 0)
+    x6_init(c, x6s_text(), 65536)
+    x6_init(c, x6s_rel(), 65536)
+    el_init(c)
+    for b in [800, 824, 848, 872, 896, 920, 944, 968, 992, 1016, 1040, 1064, 1088, 1112, 1136, 1160, 1184, 1208, 1232, 1256, 1280, 1304, 1328] { x6_init(c, b, 4096) }
+    ow_cc_fill(c, 0)
+    x6_words(c, b_glo(), 4096)
+    c
+}
+fn ow_line_at(c: Dyn, p: i64) -> Str {
+    let n = ow_eol_go(c, p) - p
+    x6_sub(c, els_src(), p, if n > 200 { 200 } else { n })
+}
+/// Compile LLVM IR text to an x86-64 ELF object. The answer is ["", object bytes], or [why the text is
+/// refused, ""].
+pub fn ow_object(ir: Str) -> Dyn {
+    let c = ow_new(ir)
+    ow_pass0(c)
+    ow_pass1(c, 0, x6_len(c, b_def()) / 8)
+    if x6_g(c, w_err()) == 0 { if elf_obj(c) != 0 { ow_fail(c, 14, 0) } }
+    let e = x6_g(c, w_err())
+    if e == 0 { ["", x6_to_str(c, els_out())] }
+    else { ["own backend: refused, ${ow_why(e)}: `${ow_line_at(c, x6_g(c, w_epos()))}`", ""] }
+}

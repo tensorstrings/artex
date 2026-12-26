@@ -1,0 +1,329 @@
+// selfhost/x64.ax — raw buffers and the x86-64 instruction encoder of our own backend (ADR-0212).
+//
+// Used by own.ax (LLVM IR text -> machine code) and elf.ax (the object file). Everything works on ONE
+// context, a raw memory block `c` of fixed-size slots, so no list or dict is touched on the way:
+//   - a scalar slot is an 8-byte word at a byte offset from `c` (x6_g / x6_p);
+//   - a buffer is three words at an offset d: raw pointer, length, capacity (bytes); x6_need grows it.
+//     Tables of integers are buffers of 8-byte words (x6_at / x6_set).
+// Raw pointers live only inside the context. They never enter a variable typed i64: a raw pointer is
+// not a tagged integer (ADR-0159).
+//
+// Registers are numbered as in the machine: rax 0, rcx 1, rdx 2, rbx 3, rsp 4, rbp 5, rsi 6, rdi 7,
+// r8..r15; xmm0..xmm15 are 0..15 in the instructions that take them. Encodings: Intel SDM vol. 2;
+// scripts/ax-own-test.sh compares every form with the GNU assembler.
+
+// ─── context slots ───────────────────────────────────────────────────────────────────────
+pub fn x6_g(c: Dyn, o: i64) -> i64 { tag(load64(c, o)) }
+pub fn x6_p(c: Dyn, o: i64, v: i64) -> i64 { store64(c, o, untag(v))  0 }
+
+// ─── buffers ─────────────────────────────────────────────────────────────────────────────
+pub fn x6_init(c: Dyn, d: i64, cap: i64) -> i64 {
+    store64(c, d, mem_alloc(cap))
+    x6_p(c, d + 8, 0)
+    x6_p(c, d + 16, cap)
+}
+// room for n more bytes, and 16 spare ones: x6_w32 stores a whole word.
+pub fn x6_need(c: Dyn, d: i64, n: i64) -> i64 {
+    let want = x6_g(c, d + 8) + n + 16
+    if want > x6_g(c, d + 16) { x6_grow(c, d, want) } else { 0 }
+}
+fn x6_grow(c: Dyn, d: i64, want: i64) -> i64 {
+    let cap = want + want / 2
+    store64(c, d, mem_realloc(load64(c, d), cap))
+    x6_p(c, d + 16, cap)
+}
+pub fn x6_len(c: Dyn, d: i64) -> i64 { x6_g(c, d + 8) }
+pub fn x6_setlen(c: Dyn, d: i64, n: i64) -> i64 { x6_p(c, d + 8, n) }
+pub fn x6_at(c: Dyn, d: i64, i: i64) -> i64 { tag(load64(load64(c, d), i * 8)) }
+pub fn x6_set(c: Dyn, d: i64, i: i64, v: i64) -> i64 { store64(load64(c, d), i * 8, untag(v))  0 }
+pub fn x6_byte(c: Dyn, d: i64, i: i64) -> i64 { load8(load64(c, d), i) }
+// append one integer to a table; its index is the answer.
+pub fn x6_push(c: Dyn, d: i64, v: i64) -> i64 {
+    x6_need(c, d, 8)
+    let n = x6_g(c, d + 8)
+    store64(load64(c, d), n, untag(v))
+    x6_p(c, d + 8, n + 8)
+    n / 8
+}
+// make a table at least n words long; new words are zero.
+pub fn x6_words(c: Dyn, d: i64, n: i64) -> i64 {
+    let old = x6_g(c, d + 8)
+    if n * 8 > old {
+        x6_need(c, d, n * 8 - old)
+        x6_zero(c, d, old / 8, n)
+        x6_p(c, d + 8, n * 8)
+    } else { 0 }
+}
+pub fn x6_zero(c: Dyn, d: i64, a: i64, b: i64) -> i64 { x6_fill(c, d, a, b, 0) }
+pub fn x6_fill(c: Dyn, d: i64, a: i64, b: i64, v: i64) -> i64 {
+    if a < b { x6_set(c, d, a, v)  x6_fill(c, d, a + 1, b, v) } else { 0 }
+}
+pub fn x6_b(c: Dyn, d: i64, v: i64) -> i64 {
+    let n = x6_g(c, d + 8)
+    store8(load64(c, d), n, v)
+    x6_p(c, d + 8, n + 1)
+}
+// 4 and 8 bytes, little-endian (the machine's own order).
+pub fn x6_w32(c: Dyn, d: i64, v: i64) -> i64 {
+    let n = x6_g(c, d + 8)
+    store64(load64(c, d), n, untag(v))
+    x6_p(c, d + 8, n + 4)
+}
+pub fn x6_w64(c: Dyn, d: i64, v: i64) -> i64 {
+    let n = x6_g(c, d + 8)
+    store64(load64(c, d), n, untag(v))
+    x6_p(c, d + 8, n + 8)
+}
+pub fn x6_w16(c: Dyn, d: i64, v: i64) -> i64 { x6_b(c, d, v % 256)  x6_b(c, d, v / 256) }
+pub fn x6_put32(c: Dyn, d: i64, at: i64, v: i64) -> i64 {
+    let p = load64(c, d)
+    let w = if v < 0 { v + 0x1_0000_0000 } else { v }
+    store8(p, at, w % 256)
+    store8(p, at + 1, (w / 256) % 256)
+    store8(p, at + 2, (w / 65536) % 256)
+    store8(p, at + 3, w / 16777216)
+    0
+}
+// append n bytes of buffer s from offset o.
+pub fn x6_cat(c: Dyn, d: i64, s: i64, o: i64, n: i64) -> i64 {
+    x6_need(c, d, n)
+    let k = x6_g(c, d + 8)
+    if n > 0 { memcopy(load64(c, d), k, load64(c, s), o, n) }
+    x6_p(c, d + 8, k + n)
+}
+pub fn x6_str(c: Dyn, d: i64, s: Str) -> i64 {
+    let n = len(s)
+    x6_need(c, d, n)
+    let k = x6_g(c, d + 8)
+    if n > 0 { memcopy(load64(c, d), k, load64(s, 16), 0, n) }
+    x6_p(c, d + 8, k + n)
+}
+pub fn x6_align(c: Dyn, d: i64, a: i64, v: i64) -> i64 {
+    x6_need(c, d, a)
+    x6_pad(c, d, (a - x6_g(c, d + 8) % a) % a, v)
+}
+fn x6_pad(c: Dyn, d: i64, n: i64, v: i64) -> i64 {
+    if n > 0 { x6_b(c, d, v)  x6_pad(c, d, n - 1, v) } else { 0 }
+}
+// the buffer's bytes as a Str (a copy).
+pub fn x6_to_str(c: Dyn, d: i64) -> Dyn { x6_sub(c, d, 0, x6_g(c, d + 8)) }
+pub fn x6_sub(c: Dyn, d: i64, o: i64, n: i64) -> Dyn {
+    let buf = mem_alloc(n + 1)
+    if n > 0 { memcopy(buf, 0, load64(c, d), o, n) }
+    let cell = mem_alloc(24)                     // the Str cell {1, length, bytes} (rt.ax ax_str_alloc)
+    store64(cell, 0, untag(1))
+    store64(cell, 8, untag(n))
+    store64(cell, 16, buf)
+    cell
+}
+
+// ─── slots shared by the three modules ───────────────────────────────────────────────────
+pub fn x6s_text() -> i64 { 64 }                    // machine code of all functions
+pub fn x6s_rel() -> i64 { 88 }                     // relocations: 5 words each (x6_reloc)
+// the memory operand of the next instruction: base and index register (-1 = none), scale (log2),
+// displacement, symbol (-1 = none: then rip-relative, no base), 1 = thread-local (fs:)
+fn x6s_mb() -> i64 { 112 }
+fn x6s_mi() -> i64 { 120 }
+fn x6s_ms() -> i64 { 128 }
+fn x6s_md() -> i64 { 136 }
+fn x6s_my() -> i64 { 144 }
+fn x6s_mt() -> i64 { 152 }
+pub fn x6s_end() -> i64 { 160 }                    // the first slot free for the users of this module
+
+// relocation types (System V ABI for AMD64, table 4.9)
+pub fn x6r_64() -> i64 { 1 }
+pub fn x6r_pc32() -> i64 { 2 }
+pub fn x6r_plt32() -> i64 { 4 }
+pub fn x6r_tpoff32() -> i64 { 23 }
+pub fn x6r_gotpcrelx() -> i64 { 42 }               // R_X86_64_REX_GOTPCRELX
+// a relocation: section (1 = code, else a data section), offset, type, symbol, addend
+pub fn x6_reloc(c: Dyn, sec: i64, at: i64, ty: i64, sym: i64, add: i64) -> i64 {
+    x6_push(c, x6s_rel(), sec)
+    x6_push(c, x6s_rel(), at)
+    x6_push(c, x6s_rel(), ty)
+    x6_push(c, x6s_rel(), sym)
+    x6_push(c, x6s_rel(), add)
+}
+
+pub fn x6_mem(c: Dyn, b: i64, i: i64, s: i64, disp: i64) -> i64 {
+    x6_p(c, x6s_mb(), b)
+    x6_p(c, x6s_mi(), i)
+    x6_p(c, x6s_ms(), s)
+    x6_p(c, x6s_md(), disp)
+    x6_p(c, x6s_my(), 0 - 1)
+    x6_p(c, x6s_mt(), 0)
+}
+pub fn x6_mem_sym(c: Dyn, sym: i64, add: i64, tls: i64) -> i64 {
+    x6_mem(c, 0 - 1, 0 - 1, 0, add)
+    x6_p(c, x6s_my(), sym)
+    x6_p(c, x6s_mt(), tls)
+}
+
+fn x6_t(c: Dyn, v: i64) -> i64 { x6_b(c, 64, v) }
+fn x6_t32(c: Dyn, v: i64) -> i64 { x6_w32(c, 64, v) }
+fn x6_hi(r: i64) -> i64 { if r > 7 { 1 } else { 0 } }
+pub fn x6_is8(v: i64) -> Bool { v >= 0 - 128 && v < 128 }
+
+// ─── instruction forms ───────────────────────────────────────────────────────────────────
+// pfx: a mandatory prefix byte or 0; w: 1 = 64-bit operands; e: 1 = the opcode follows 0x0F;
+// rx: 1 = a REX byte even when it is empty (the byte registers spl, bpl, sil, dil).
+fn x6_head(c: Dyn, pfx: i64, w: i64, e: i64, op: i64, r: i64, x: i64, b: i64, rx: i64) -> i64 {
+    if pfx > 0 { x6_t(c, pfx) }
+    let rex = w * 8 + r * 4 + x * 2 + b
+    if rex > 0 || rx == 1 { x6_t(c, 64 + rex) }
+    if e == 1 { x6_t(c, 15) }
+    x6_t(c, op)
+}
+// register, register
+pub fn x6_rr(c: Dyn, pfx: i64, w: i64, e: i64, op: i64, reg: i64, rm: i64) -> i64 {
+    x6_head(c, pfx, w, e, op, x6_hi(reg), 0, x6_hi(rm), 0)
+    x6_t(c, 192 + (reg % 8) * 8 + rm % 8)
+}
+// the same with a byte register in rm (or reg)
+pub fn x6_rr8(c: Dyn, e: i64, op: i64, reg: i64, rm: i64) -> i64 {
+    x6_head(c, 0, 0, e, op, x6_hi(reg), 0, x6_hi(rm), if reg > 3 || rm > 3 { 1 } else { 0 })
+    x6_t(c, 192 + (reg % 8) * 8 + rm % 8)
+}
+// register, memory operand; `trail` = bytes of immediate that follow
+pub fn x6_rm(c: Dyn, pfx: i64, w: i64, e: i64, op: i64, reg: i64, trail: i64) -> i64 { x6_rmx(c, pfx, w, e, op, reg, trail, 0) }
+pub fn x6_rmx(c: Dyn, pfx: i64, w: i64, e: i64, op: i64, reg: i64, trail: i64, rx: i64) -> i64 {
+    let b = x6_g(c, x6s_mb())
+    let i = x6_g(c, x6s_mi())
+    let y = x6_g(c, x6s_my())
+    let disp = x6_g(c, x6s_md())
+    let rr = (reg % 8) * 8
+    if x6_g(c, x6s_mt()) == 1 {                    // fs:[disp32], no base and no index
+        x6_t(c, 100)
+        x6_head(c, pfx, w, e, op, x6_hi(reg), 0, 0, rx)
+        x6_t(c, rr + 4)
+        x6_t(c, 37)
+        if y >= 0 { x6_reloc(c, 1, x6_len(c, 64), x6r_tpoff32(), y, disp)  x6_t32(c, 0) } else { x6_t32(c, disp) }
+    } else if y >= 0 {                           // [rip + symbol]
+        x6_head(c, pfx, w, e, op, x6_hi(reg), 0, 0, rx)
+        x6_t(c, rr + 5)
+        x6_reloc(c, 1, x6_len(c, 64), x6r_pc32(), y, disp - 4 - trail)
+        x6_t32(c, 0)
+    } else {
+        x6_head(c, pfx, w, e, op, x6_hi(reg), if i < 0 { 0 } else { x6_hi(i) }, x6_hi(b), rx)
+        let mode = if disp == 0 && b % 8 != 5 { 0 } else if x6_is8(disp) { 64 } else { 128 }
+        if i < 0 && b % 8 != 4 { x6_t(c, mode + rr + b % 8) }
+        else {
+            x6_t(c, mode + rr + 4)
+            x6_t(c, x6_scale(x6_g(c, x6s_ms())) + (if i < 0 { 32 } else { (i % 8) * 8 }) + b % 8)
+        }
+        if mode == 64 { x6_t(c, if disp < 0 { disp + 256 } else { disp }) } else if mode == 128 { x6_t32(c, disp) } else { 0 }
+    }
+}
+fn x6_scale(s: i64) -> i64 { if s == 0 { 0 } else if s == 1 { 64 } else if s == 2 { 128 } else { 192 } }
+
+// mov reg, reg (64 or 32 bits; the 32-bit form clears the upper half)
+pub fn x6_mov(c: Dyn, w: i64, d: i64, s: i64) -> i64 { x6_rr(c, 0, w, 0, 137, s, d) }
+pub fn x6_load(c: Dyn, d: i64) -> i64 { x6_rm(c, 0, 1, 0, 139, d, 0) }
+pub fn x6_store(c: Dyn, s: i64) -> i64 { x6_rm(c, 0, 1, 0, 137, s, 0) }
+pub fn x6_lea(c: Dyn, d: i64) -> i64 { x6_rm(c, 0, 1, 0, 141, d, 0) }
+// reg := a signed 32-bit constant, in the shortest form that keeps the flags
+pub fn x6_movi(c: Dyn, d: i64, v: i64) -> i64 {
+    if v >= 0 { x6_head(c, 0, 0, 0, 184 + d % 8, 0, 0, x6_hi(d), 0)  x6_t32(c, v) }
+    else { x6_rr(c, 0, 1, 0, 199, 0, d)  x6_t32(c, v) }
+}
+// reg := the 8 bytes at offset o of buffer s
+pub fn x6_mov64(c: Dyn, d: i64, s: i64, o: i64) -> i64 {
+    x6_head(c, 0, 1, 0, 184 + d % 8, 0, 0, x6_hi(d), 0)
+    x6_cat(c, 64, s, o, 8)
+}
+// the eight ALU operations by their number: add 0, or 1, and 4, sub 5, xor 6, cmp 7
+pub fn x6_alu(c: Dyn, w: i64, k: i64, d: i64, s: i64) -> i64 { x6_rr(c, 0, w, 0, k * 8 + 1, s, d) }
+pub fn x6_alu_m(c: Dyn, w: i64, k: i64, d: i64) -> i64 { x6_rm(c, 0, w, 0, k * 8 + 3, d, 0) }
+pub fn x6_alu_i(c: Dyn, w: i64, k: i64, d: i64, v: i64) -> i64 {
+    if x6_is8(v) { x6_rr(c, 0, w, 0, 131, k, d)  x6_t(c, if v < 0 { v + 256 } else { v }) }
+    else { x6_rr(c, 0, w, 0, 129, k, d)  x6_t32(c, v) }
+}
+// the same on the memory operand
+pub fn x6_alu_mi(c: Dyn, w: i64, k: i64, v: i64) -> i64 {
+    if x6_is8(v) { x6_rm(c, 0, w, 0, 131, k, 1)  x6_t(c, if v < 0 { v + 256 } else { v }) }
+    else { x6_rm(c, 0, w, 0, 129, k, 4)  x6_t32(c, v) }
+}
+pub fn x6_store_i(c: Dyn, v: i64) -> i64 { x6_rm(c, 0, 1, 0, 199, 0, 4)  x6_t32(c, v) }
+pub fn x6_test(c: Dyn, w: i64, a: i64, b: i64) -> i64 { x6_rr(c, 0, w, 0, 133, b, a) }
+pub fn x6_test_i(c: Dyn, w: i64, a: i64, v: i64) -> i64 {
+    if v >= 0 && v < 128 { x6_head(c, 0, 0, 0, 246, 0, 0, x6_hi(a), if a > 3 { 1 } else { 0 })  x6_t(c, 192 + a % 8)  x6_t(c, v) }
+    else { x6_rr(c, 0, w, 0, 247, 0, a)  x6_t32(c, v) }
+}
+pub fn x6_imul(c: Dyn, w: i64, d: i64, s: i64) -> i64 { x6_rr(c, 0, w, 1, 175, d, s) }
+pub fn x6_imul_m(c: Dyn, w: i64, d: i64) -> i64 { x6_rm(c, 0, w, 1, 175, d, 0) }
+pub fn x6_imul_i(c: Dyn, w: i64, d: i64, s: i64, v: i64) -> i64 {
+    if x6_is8(v) { x6_rr(c, 0, w, 0, 107, d, s)  x6_t(c, if v < 0 { v + 256 } else { v }) }
+    else { x6_rr(c, 0, w, 0, 105, d, s)  x6_t32(c, v) }
+}
+// shifts by their number: shl 4, shr 5, sar 7; by a constant, or by cl
+pub fn x6_sh_i(c: Dyn, w: i64, k: i64, d: i64, n: i64) -> i64 {
+    if n == 1 { x6_rr(c, 0, w, 0, 209, k, d) } else { x6_rr(c, 0, w, 0, 193, k, d)  x6_t(c, n) }
+}
+pub fn x6_sh_cl(c: Dyn, w: i64, k: i64, d: i64) -> i64 { x6_rr(c, 0, w, 0, 211, k, d) }
+// sign-extend rax into rdx, then divide rdx:rax by a register (signed)
+pub fn x6_idiv(c: Dyn, w: i64, s: i64) -> i64 {
+    if w == 1 { x6_t(c, 72) }
+    x6_t(c, 153)
+    x6_rr(c, 0, w, 0, 247, 7, s)
+}
+// condition codes: o 0, no 1, b 2, ae 3, e 4, ne 5, be 6, a 7, s 8, ns 9, p 10, np 11, l 12, ge 13, le 14, g 15
+// (the low bit negates)
+pub fn x6_setcc(c: Dyn, cc: i64, d: i64) -> i64 {         // d := 0 or 1, all 64 bits
+    x6_rr8(c, 1, 144 + cc, 0, d)
+    x6_rr8(c, 1, 182, d, d)
+}
+pub fn x6_cmov(c: Dyn, cc: i64, d: i64, s: i64) -> i64 { x6_rr(c, 0, 1, 1, 64 + cc, d, s) }
+pub fn x6_cmov_m(c: Dyn, cc: i64, d: i64) -> i64 { x6_rm(c, 0, 1, 1, 64 + cc, d, 0) }
+pub fn x6_push_r(c: Dyn, r: i64) -> i64 { x6_head(c, 0, 0, 0, 80 + r % 8, 0, 0, x6_hi(r), 0) }
+pub fn x6_pop_r(c: Dyn, r: i64) -> i64 { x6_head(c, 0, 0, 0, 88 + r % 8, 0, 0, x6_hi(r), 0) }
+pub fn x6_ret(c: Dyn) -> i64 { x6_t(c, 195) }
+pub fn x6_ud2(c: Dyn) -> i64 { x6_t(c, 15)  x6_t(c, 11) }
+pub fn x6_xchg(c: Dyn, a: i64, b: i64) -> i64 { x6_rr(c, 0, 1, 0, 135, a, b) }
+// jumps with a 4-byte distance; the answer is where the distance stands (patched later by x6_put32)
+pub fn x6_jmp(c: Dyn) -> i64 { x6_t(c, 233)  x6_t32(c, 0)  x6_len(c, 64) - 4 }
+pub fn x6_jcc(c: Dyn, cc: i64) -> i64 { x6_t(c, 15)  x6_t(c, 128 + cc)  x6_t32(c, 0)  x6_len(c, 64) - 4 }
+// a jump back to a known place, short when it fits
+pub fn x6_jmp_to(c: Dyn, at: i64) -> i64 {
+    let n = x6_len(c, 64)
+    if at - n - 2 >= 0 - 128 { x6_t(c, 235)  x6_t(c, at - n - 2 + 256) } else { x6_t(c, 233)  x6_t32(c, at - n - 5) }
+}
+pub fn x6_jcc_to(c: Dyn, cc: i64, at: i64) -> i64 {
+    let n = x6_len(c, 64)
+    if at - n - 2 >= 0 - 128 { x6_t(c, 112 + cc)  x6_t(c, at - n - 2 + 256) } else { x6_t(c, 15)  x6_t(c, 128 + cc)  x6_t32(c, at - n - 6) }
+}
+// call or jump to a symbol (e8 / e9), or through a register
+pub fn x6_call_sym(c: Dyn, op: i64, sym: i64) -> i64 {
+    x6_t(c, op)
+    x6_reloc(c, 1, x6_len(c, 64), x6r_plt32(), sym, 0 - 4)
+    x6_t32(c, 0)
+}
+pub fn x6_call_r(c: Dyn, k: i64, r: i64) -> i64 { x6_rr(c, 0, 0, 0, 255, k, r) }      // k: 2 = call, 4 = jmp
+// reg := the address of a symbol of another object (through the table the linker makes)
+pub fn x6_got(c: Dyn, d: i64, sym: i64) -> i64 {
+    x6_head(c, 0, 1, 0, 139, x6_hi(d), 0, 0, 0)
+    x6_t(c, (d % 8) * 8 + 5)
+    x6_reloc(c, 1, x6_len(c, 64), x6r_gotpcrelx(), sym, 0 - 4)
+    x6_t32(c, 0)
+}
+
+// reg := reg + the offset of a thread-local symbol from the thread pointer (keeps the flags)
+pub fn x6_tpoff(c: Dyn, d: i64, sym: i64, add: i64) -> i64 {
+    x6_head(c, 0, 1, 0, 141, x6_hi(d), 0, x6_hi(d), 0)
+    x6_t(c, 128 + (d % 8) * 8 + d % 8)
+    if d % 8 == 4 { x6_t(c, 36) }
+    x6_reloc(c, 1, x6_len(c, 64), x6r_tpoff32(), sym, add)
+    x6_t32(c, 0)
+}
+
+// ─── SSE2 scalar floating point; p = 242 for double, 243 for float ───────────────────────
+pub fn x6_fop(c: Dyn, p: i64, op: i64, d: i64, s: i64) -> i64 { x6_rr(c, p, 0, 1, op, d, s) }   // add 88, mul 89, sub 92, div 94
+pub fn x6_fop_m(c: Dyn, p: i64, op: i64, d: i64) -> i64 { x6_rm(c, p, 0, 1, op, d, 0) }
+pub fn x6_fmov(c: Dyn, d: i64, s: i64) -> i64 { x6_rr(c, 0, 0, 1, 40, d, s) }                   // movaps
+pub fn x6_fload(c: Dyn, p: i64, d: i64) -> i64 { x6_rm(c, p, 0, 1, 16, d, 0) }
+pub fn x6_fstore(c: Dyn, p: i64, s: i64) -> i64 { x6_rm(c, p, 0, 1, 17, s, 0) }
+pub fn x6_fcmp(c: Dyn, dbl: i64, a: i64, b: i64) -> i64 { x6_rr(c, if dbl == 1 { 102 } else { 0 }, 0, 1, 46, a, b) }  // ucomis
+pub fn x6_fbits(c: Dyn, w: i64, g: i64, x: i64) -> i64 { x6_rr(c, 102, w, 1, 126, x, g) }       // general reg := bits of xmm
+pub fn x6_bitsf(c: Dyn, w: i64, x: i64, g: i64) -> i64 { x6_rr(c, 102, w, 1, 110, x, g) }
+pub fn x6_itof(c: Dyn, p: i64, w: i64, x: i64, g: i64) -> i64 { x6_rr(c, p, w, 1, 42, x, g) }   // cvtsi2sd/ss
+pub fn x6_ftoi(c: Dyn, p: i64, w: i64, g: i64, x: i64) -> i64 { x6_rr(c, p, w, 1, 44, g, x) }   // cvttsd2si/ss
+pub fn x6_fcvt(c: Dyn, p: i64, d: i64, s: i64) -> i64 { x6_rr(c, p, 0, 1, 90, d, s) }           // 242: double to float, 243: float to double
