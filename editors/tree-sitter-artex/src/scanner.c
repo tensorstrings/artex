@@ -4,12 +4,14 @@
 // This is the line-start rule of compiler/selfhost/lexer.ax (lex_punct, lx_nl_before):
 //   * a `(` or `[` with only whitespace between it and the start of its line opens a new expression;
 //   * so does a `(` directly after a space or tab, when the last token was a `)`;
+//   * so does one behind `return`: it opens the value;
 //   * any other `(` or `[` continues what it follows.
 //
 // The first case needs no memory: the parser calls the scanner again after each comment, and the
 // lexer too looks back only as far as the last comment. The second does, because a scanner cannot
 // look back. So the scanner reads each `)` itself and looks ahead: if the next token is a `(` after
-// a gap, `gap_paren` is set until that `(` is read. That one flag is the whole state.
+// a gap, `gap_paren` is set until that `(` is read. In the same way it reads each `return` itself, and
+// sets `value_bracket` when a bracket comes next. The two flags are the whole state.
 
 #include "tree_sitter/alloc.h"
 #include "tree_sitter/parser.h"
@@ -20,10 +22,13 @@ enum TokenType {
   CONTINUING_BRACKET,
   OPEN_PAREN,
   CLOSE_PAREN,
+  OPEN_BRACKET,
+  RETURN,
 };
 
 typedef struct {
   bool gap_paren;
+  bool value_bracket;
 } Scanner;
 
 void *tree_sitter_artex_external_scanner_create(void) { return ts_calloc(1, sizeof(Scanner)); }
@@ -31,11 +36,13 @@ void tree_sitter_artex_external_scanner_destroy(void *payload) { ts_free(payload
 
 unsigned tree_sitter_artex_external_scanner_serialize(void *payload, char *buffer) {
   buffer[0] = ((Scanner *)payload)->gap_paren;
-  return 1;
+  buffer[1] = ((Scanner *)payload)->value_bracket;
+  return 2;
 }
 
 void tree_sitter_artex_external_scanner_deserialize(void *payload, const char *buffer, unsigned length) {
   ((Scanner *)payload)->gap_paren = length > 0 && buffer[0];
+  ((Scanner *)payload)->value_bracket = length > 1 && buffer[1];
 }
 
 static void skip_line_comment(TSLexer *lexer) {
@@ -90,6 +97,10 @@ static bool gap_paren_follows(TSLexer *lexer) {
   }
 }
 
+static bool is_word(int32_t c) {
+  return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
 // Returning false leaves the character to the generated lexer, which also knows the plain `(`, `)`
 // and `[`.
 bool tree_sitter_artex_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
@@ -108,7 +119,25 @@ bool tree_sitter_artex_external_scanner_scan(void *payload, TSLexer *lexer, cons
     lexer->result_symbol = CLOSE_PAREN;
     return true;
   }
-  if (lexer->lookahead == '(' && scanner->gap_paren && valid_symbols[OPEN_PAREN]) {
+  if (lexer->lookahead == 'r' && valid_symbols[RETURN]) {
+    for (const char *c = "return"; *c; c++) {
+      if (lexer->lookahead != *c) return false;
+      lexer->advance(lexer, false);
+    }
+    if (is_word(lexer->lookahead)) return false;
+    lexer->mark_end(lexer);
+    while (lexer->lookahead == ' ' || lexer->lookahead == '\t') lexer->advance(lexer, false);
+    scanner->value_bracket = lexer->lookahead == '(' || lexer->lookahead == '[';
+    lexer->result_symbol = RETURN;
+    return true;
+  }
+  if (lexer->lookahead == '(' && scanner->value_bracket && valid_symbols[OPEN_PAREN]) {
+    scanner->value_bracket = false;
+    lexer->result_symbol = OPEN_PAREN;
+  } else if (lexer->lookahead == '[' && scanner->value_bracket && valid_symbols[OPEN_BRACKET]) {
+    scanner->value_bracket = false;
+    lexer->result_symbol = OPEN_BRACKET;
+  } else if (lexer->lookahead == '(' && scanner->gap_paren && valid_symbols[OPEN_PAREN]) {
     scanner->gap_paren = false;
     lexer->result_symbol = OPEN_PAREN;
   } else if (lexer->lookahead == '(' && !scanner->gap_paren && !line_start && valid_symbols[CONTINUING_PAREN]) {
