@@ -85,7 +85,7 @@ link() {
   fi
   printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
 }
-rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
 echo "==> stage A: clang the checked-in seeds (axc IR + rt value model) -> axc_seed (pure IR)"
 gunzip -c "$seed" > "$out/seed.ll"
@@ -146,6 +146,14 @@ compile "$out/interp.ll" "$out/interp.o"
 echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl, rt.dyn; ADR-0144)"
 "$out/axc" emit-inl > "$out/rt.inl"
 cp selfhost/rt.ax selfhost/gc.ax "$out/"
+# What `ax build --backend=own` appends a program to (ADR-0212, elf.ax elf_exe): the runtime and libc,
+# without and with the collector, linked once into a program with fixed addresses.
+if [[ "$AX_HOST" == linux-x86_64 ]]; then
+  "$out/axc" own-stub "$out/own.o"
+  export_dynamic="-Wl,-z,noseparate-code,--dynamic-list=$out/rt.dyn"
+  link -no-pie "$out/own.o" "$out/rt.o" -o "$out/own.exe"
+  link -no-pie "$out/own.o" "$out/rt.o" "$out/gc.o" -o "$out/owngc.exe"
+fi
 
 echo "==> stage F: smoke test — axc build fib(10) -> 55 (pure emitted IR, no C anywhere)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
