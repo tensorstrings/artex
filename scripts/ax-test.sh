@@ -551,6 +551,17 @@ if "$root/scripts/ax-lean-oracle.sh"; then :; else
   fail=1
 fi
 
+# ADR-0213: AX_MLIR=cpu is refused by name without its tools or for an unknown value; with the tools
+# (MLIR 21, AX_MLIR_BIN), its kernels agree with the interpreter and the plain native build.
+mx_src="$work/mlir_refusal.ax"; printf 'fn main() -> i64 { 0 }\n' > "$mx_src" || exit 2
+mx_try() { AX_MLIR="$1" AX_MLIR_BIN=/nonexistent "$root/scripts/ax" "$2" "$mx_src" 2>&1; echo "rc=$?"; }
+if [[ "$(mx_try cpu run)" == *"needs mlir-opt of LLVM 21"*rc=1 && "$(mx_try gpu build)" == *"AX_MLIR=gpu is not implemented"*rc=1 \
+   && "$(mx_try tpu test)" == *"unknown AX_MLIR=tpu"*rc=1 && "$(mx_try "" run)" == rc=0 ]]; then
+  echo "==> ADR-0213: AX_MLIR without its tools is refused by name"
+else echo "==> FAIL: ADR-0213 — AX_MLIR without its tools was not refused by name"; fail=1; fi
+python3 "$root/scripts/ax-mlir-fuzz.py" 1 12 "$J"; mx_rc=$?   # 3 = no MLIR tools here
+if [[ $mx_rc -ne 0 && $mx_rc -ne 3 ]]; then echo "==> FAIL: ADR-0213 — an MLIR kernel disagrees with the other tiers"; fail=1; fi
+
 # ADR-0164: the verify-walk fuzz gate (ground truth by running; a wrong verdict is red)
 # The VERIFY-WALK FUZZ GATE: generated integer programs (nested if/match, `&&`/`||`/`!`, early
 # panics, `-> Never` calls, contracts, loops with invariants) are run natively over a grid as
