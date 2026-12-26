@@ -74,6 +74,7 @@
 "while" @keyword.repeat
 (break_expression) @keyword.repeat
 (continue_expression) @keyword.repeat
+"return" @keyword.return
 (for_statement
   [
     "for"

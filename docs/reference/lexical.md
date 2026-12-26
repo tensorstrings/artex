@@ -180,8 +180,7 @@ capitalised name reads as a constructor.
 Reserved words used by the grammar: `fn`, `let`, `var`, `if`, `else`, `match`, `while`,
 `for`, `in`, `break`, `continue`, `use`, `pub`, `struct`, `enum`, `type`, `effect`,
 `handler`, `strict`, `with`, `try`, `handle`, `resume`, `performs`, `where`, `lin`,
-`aff`, `ghost`, `gr`, `defect`, `true`, `false`. `return` is not a keyword (see
-[control](control.md)).
+`aff`, `ghost`, `gr`, `defect`, `return`, `true`, `false`.
 
 These words are keywords only in one position each, so they remain usable as names
 elsewhere ([verification](verification.md)): `pure` directly before `fn`; `spec` directly

@@ -488,6 +488,7 @@ module.exports = grammar({
       $.at_expression,
       $.break_expression,
       $.continue_expression,
+      $.return_expression,
     ),
 
     scoped_identifier: $ => prec.left(seq(
@@ -672,6 +673,8 @@ module.exports = grammar({
 
     break_expression: $ => 'break',
     continue_expression: $ => 'continue',
+    // `return v`, or a bare `return` (ADR-0200)
+    return_expression: $ => prec.right(seq('return', optional(field('value', $._expression)))),
 
     // ─── literals ──────────────────────────────────────────────────────────
     boolean: $ => choice('true', 'false'),

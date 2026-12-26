@@ -99,6 +99,27 @@ AX_GC=1 "$ax" build --native-only roots.ax
 AX_GC_STATS=1 AX_GC_THRESHOLD=65536 ./roots alive 2>gc.log
 grep -q '^GCSTATS n=2 ' gc.log
 
+# Leaving `with Region` by break, continue or return closes its arena (ADR-0201). Without that, this
+# loop needs several GB.
+cat > leave.ax <<'EOF'
+fn skip(n: i64) -> i64 {
+    var c := 0
+    for i in 0..n {
+        with Region { let xs = [i, i + 1, i + 2]  if i % 2 == 0 { continue }  if i == n - 1 { break }  len(xs) }
+        c := c + 1
+    }
+    c
+}
+fn last(n: i64) -> List[i64] { with Region { let xs = [n, n + 1]  if n > 0 { return xs }  0 }  let r = [0]  r }
+fn main() -> i64 {
+    var s := skip(300000)
+    for i in 1..300000 { s := s + len(last(i)) }
+    if s == 749997 { 0 } else { print(s) 1 }
+}
+EOF
+AX_GC=1 "$ax" build --native-only leave.ax
+( [[ "$(uname)" == Darwin ]] || ulimit -v 1000000; ./leave )
+
 # Conservative roots can look like a List header followed by arbitrary
 # bytes. The word "@row:chk" triggered a false buffer hit on Darwin.
 cat > gcwords.ax <<'EOF'

@@ -21,7 +21,7 @@ inside `try` already is, given a postfix spelling". It was not built.
 
 - Unlike Rust, `?` does not return the `None` or `Err` from the enclosing function. The nearest
   `handle OptFail` receives the code; the value inside `Err` is not passed on.
-- The result is `Dyn`, because `unwrap` serves both types. Giving `e?` the type inside
-  `Option[T]`, and refusing it on a value that can never be either type, is follow-up work.
+- `unwrap` serves both types, so the library declares it `Dyn` to `Dyn`. The checker gives a call of it
+  the type inside `Option[T]` or `Result[T, E]`, and refuses a value that can be neither (artex-bzc0).
 - A unit with its own function named `unwrap` uses that function for `?`.
-- `return` stays open. This ADR does not depend on it (ADR-0154 section 5).
+- `return` is ADR-0200. This ADR does not depend on it.

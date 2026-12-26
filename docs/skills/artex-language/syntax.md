@@ -14,7 +14,7 @@ Each row was checked with `scripts/ax check` (and run where it matters) at `e65c
 | `let x: i64 = 5` | same | typed `let` is checked |
 | `var xs: List[Str] = []` | `var xs: List[Str] := list()` | typed `var`; every later `:=` is checked |
 | `let (a, b) = pair` | same | only tuples destructure in `let` |
-| `return x` | the last expression of the block | no `return` [AX0003] |
+| `return x` | same | to leave early; the last expression is the result anyway |
 | a block ending in `let y = ..` | add the value after it | [AX0002] "a block cannot end with a `let`" |
 | `p.x = 5`, `p.x := 5` | `P(x: 5, y: p.y)` | no field assignment; no struct update `..p` |
 | `xs[i] = v` | `set(xs, i, v)` | in place; out of range dies named |
@@ -176,8 +176,8 @@ fn main() -> i64 {
 
 ## Things that do not exist
 
-`return`, `loop`, `break value`, labelled breaks, struct update, field or index assignment,
+`loop`, `break value`, labelled breaks, struct update, field or index assignment,
 compound assignment, semicolons, character literals, exponent floats, a dict literal, `null`,
 exceptions (use effects), classes, inheritance, interfaces in the usual sense (there is a
-`structure`/`instance` mechanism used to overload `==`; avoid it unless asked), variadic or
-default arguments, string formatting functions (use `${}`), threads.
+`structure`/`instance` mechanism used to overload `==`; avoid it unless asked), variadic
+arguments, string formatting functions (use `${}`), threads.

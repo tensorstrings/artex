@@ -14,8 +14,8 @@ Written against commit `e65c34a` (2026-12-19). Every rule here was checked by ru
 
 ## The things you will get wrong first
 
-1. **No `return`.** A block's value is its last expression. `return x` is
-   `AX0003 unbound variable return`. Choose results with `if`/`else` or `match`.
+1. **The last expression is the result.** `return x` is only for leaving early
+   (`if n < 0 { return -1 }`). It is refused in handler clauses.
 2. **A block cannot end with `let`.** Add the result expression after it.
 3. **Bindings.** `let x = e` never changes. A rebindable local is `var x := e`, updated with
    `x := e`. `x = 2`, `x += 1` and `var x = 1` are errors. A lambda may not capture a `var`

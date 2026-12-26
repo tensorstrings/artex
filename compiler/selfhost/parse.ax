@@ -21,6 +21,7 @@ use table::{tables, tb_load}
 use fuse::{fuse}
 use typeck::{tl_ints, elaborate_evidence, elaborate_boundary, elaborate_cast, type_loops, fe_def_env, fe_clause_env, fe_let, fe_scrut, fe_arm, fe_lam, fe_try, fe_cap, fe_struct}
 use namedargs::{dflt_closed, kw_name, na_pass, na_trigger}
+use ret::{rt_body, rt_clause}
 use ast::{ae_dt, is_num_str, bool_sp, clause_ptypes, hclause_op, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
 
 // each open delimiter's TOKEN INDEX rides a parallel string stack `istk` (8-digit zero-padded
@@ -641,7 +642,9 @@ fn parse_add_tail(toks: Dyn, i: i64, n: i64, left: AE) -> AP {
         match parse_mul(toks, i + 1, n) { AR(right, j) => parse_add_tail(toks, j, n, AAdd(left, right)) }
         // the `- >` pair is the PIPE (ADR-0118), never binary minus: decline it here so it
         // reaches parse_pipe_tail. Binary `a - b` and `a - -1` fire on `-` + anything else.
-    } else if i < n && get(toks, i) == "punct:-" && !(i + 1 < n && get(toks, i + 1) == "punct:>") {
+        // An `if` without `else` has no value to subtract from: after `if c { return a }`, a `-1`
+        // is the next statement (ADR-0200). parse_step_tail does the same for `[`.
+    } else if i < n && get(toks, i) == "punct:-" && !(i + 1 < n && get(toks, i + 1) == "punct:>") && !bif_bare(left) {
         match parse_mul(toks, i + 1, n) { AR(right, j) => parse_add_tail(toks, j, n, ASub(left, right)) }
     } else { AR(left, i) }
 }
@@ -981,7 +984,7 @@ fn parse_cast_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
 
 fn parse_step_tail(toks: Dyn, i: i64, n: i64, e: AE) -> AP {
     // `e[..]` — index or slice (ADR-0128), desugared type-blind by parse_index above.
-    if i < n && get(toks, i) == "punct:[" {
+    if i < n && get(toks, i) == "punct:[" && !bif_bare(e) {
         parse_index(toks, i, n, e)
     }
     // `e(args)` — CALL SYNTAX ON ANY EXPRESSION (a call result `mk(2)(40)`, an index `fs[0](1)`,
@@ -1367,6 +1370,11 @@ fn parse_id_factor(nm: Str, toks: Dyn, i: i64, n: i64) -> AP {
         }
     }
     else if nm == "continue" { AR(ACall("@cnt", list(), i), i + 1) }
+    // `return v` (ADR-0200): ret.ax removes the marker before the hoist. A bare `return` returns 0.
+    else if nm == "return" {
+        if brk_bare_at(toks, i + 1, n) { AR(ACall("@ret", push(list(), ANum(0, i)), i), i + 1) }
+        else { match parse_expr(toks, i + 1, n) { AR(v, j) => AR(ACall("@ret", push(list(), v), i), j) } }
+    }
     else if nm == "while" || nm == "for" {
         AR(ACall("@perr:${int_to_str(i)}:a loop is a statement, not an expression — results flow out through the rebound `var`s still in scope after it", list(), i), i + 1)
     }
@@ -2198,7 +2206,7 @@ fn scan_handler(toks: Dyn, i: i64, n: i64, hname: Str, ftable: Dyn) -> i64 {
                 AR(body, k) => {
                     // the iteration hoist runs on clause bodies too (ADR-0116) — a loop in a
                     // handler clause hoists like one in a fn body (marker-free bodies pass through).
-                    insert(ftable, "@h:${hname}:${op}", push(push(list(), binders), hoist_body("${hname}$${op}", binders, list(), body, ftable)))
+                    insert(ftable, "@h:${hname}:${op}", push(push(list(), binders), hoist_body("${hname}$${op}", binders, list(), body, ftable, "@clause")))
                     scan_handler(toks, k, n, hname, ftable)
                 }
             }
@@ -3364,7 +3372,7 @@ fn finish_def(ftable: Dyn, name: Str, names: Dyn, body: AE, prefs: Dyn, rref: Dy
         if !has(ftable, "@defer:") { let mark = insert(ftable, "@defer:", dict())  0 }
         let saved = insert(get(ftable, "@defer:"), name, 1)
         body1
-    } else { hoist_body(name, names, hnats, body1, ftable) }
+    } else { hoist_body(name, names, hnats, body1, ftable, if len(get(tp, 0)) > 0 || get(sig, 1) == "Dyn" { "" } else { get(sig, 1) }) }
     let prefs2 = if len(keys(nats)) > 0 { nat_fix_list(prefs, nats, 0, list()) } else { prefs }
     let rref2 = if len(keys(nats)) > 0 { nat_fix_list(rref, nats, 0, list()) } else { rref }
     let rec = push(push(push(push(push(push(push(push(push(list(), names), body2), prefs2), rref2), get(sig, 0)), get(sig, 1)), get(sig, 2)), get(tp, 0)), get(tp, 1))
@@ -3638,11 +3646,11 @@ pub fn ghost_view(ft: Dyn) -> Dyn {
 //     so both tiers keep O(1) stacks. Loops that use neither pay no per-iteration carrier.
 // Every check error here rides the positioned `@perr:` call sentinel (artex-v68u lineage).
 
-fn hz_is_loop_tag(t: Str) -> Bool { t == "@whl" || substr(t, 0, 5) == "@for:" || substr(t, 0, 6) == "@forl:" }
+pub fn hz_is_loop_tag(t: Str) -> Bool { t == "@whl" || substr(t, 0, 5) == "@for:" || substr(t, 0, 6) == "@forl:" }
 fn hz_is_as(f: Str) -> Bool { substr(f, 0, 4) == "@as:" }
 fn hz_as_target(f: Str) -> Str { substr(f, 4, len(f) - 4) }
 fn hz_uid(hc: Dyn) -> Str { push(hc, "")  int_to_str(len(hc)) }
-fn hz_perr(sp: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(sp)}:${msg}", list(), sp) }
+pub fn hz_perr(sp: i64, msg: Str) -> AE { ACall("@perr:${int_to_str(sp)}:${msg}", list(), sp) }
 fn hz_reps(k: i64, s: Str, acc: Dyn) -> Dyn { if k > 0 { hz_reps(k - 1, s, push(acc, s)) } else { acc } }
 // k UNGRADED param-grade slots (fresh empty intervals — slot-6's [] shape, ADR-0127 L2).
 fn hz_ungraded(k: i64, acc: Dyn) -> Dyn { if k > 0 { hz_ungraded(k - 1, push(acc, list())) } else { acc } }
@@ -3679,7 +3687,7 @@ pub fn hz_any(e: AE) -> Bool {
         AOr(a, b) => hz_any2(a, b),
         ALet(x, v, b) => hz_any2(v, b),
         AIf(c, t, el) => if hz_any(c) { true } else { hz_any2(t, el) },
-        ACall(f, args, sp) => if f == "@vd" || f == "@brk" || f == "@cnt" || hz_is_as(f) { true } else { hz_any_list(args, 0) },
+        ACall(f, args, sp) => if f == "@vd" || f == "@brk" || f == "@cnt" || f == "@ret" || hz_is_as(f) { true } else { hz_any_list(args, 0) },
         ACtor(t, args, sp) => if hz_is_loop_tag(t) { true } else { hz_any_list(args, 0) },
         AMatch(s, arms) => if hz_any(s) { true } else { hz_any_arms(arms, 0) },
         AField(b, f) => hz_any(b),
@@ -3867,7 +3875,7 @@ fn hz_bc_hdr(t: Str, args: Dyn) -> Bool {
 }
 fn hz_bc(e: AE) -> Bool {
     match e {
-        ACall(f, args, sp) => if f == "@brk" || f == "@cnt" { true } else { hz_bc_list(args, 0) },
+        ACall(f, args, sp) => if f == "@brk" || f == "@cnt" || f == "@brt" { true } else { hz_bc_list(args, 0) },
         ACtor(t, args, sp) => if hz_is_loop_tag(t) { hz_bc_hdr(t, args) } else { hz_bc_list(args, 0) },
         AAdd(a, b) => hz_bc2(a, b),
         ASub(a, b) => hz_bc2(a, b),
@@ -3940,6 +3948,9 @@ fn hz_asn_of(e: AE, sc: Dyn) -> Dyn {
 fn hz_avars(names: Dyn, i: i64, sp: i64, acc: Dyn) -> Dyn {
     if i < len(names) { hz_avars(names, i + 1, sp, push(acc, AVar(get(names, i), sp))) } else { acc }
 }
+fn hz_rvars(names: Dyn, i: i64, r: Str, v: AE, sp: i64, acc: Dyn) -> Dyn {
+    if i < len(names) { hz_rvars(names, i + 1, r, v, sp, push(acc, if get(names, i) == r { v } else { AVar(get(names, i), sp) })) } else { acc }
+}
 // carrier: push(push(list(), e0).., ek) over the expr list.
 fn hz_carrier_go(es: Dyn, i: i64, acc: AE, sp: i64) -> AE {
     if i < len(es) { hz_carrier_go(es, i + 1, ACall("push", push(push(list(), acc), get(es, i)), sp), sp) } else { acc }
@@ -3977,6 +3988,8 @@ fn hz_hit(names: Dyn, i: i64, memb: Dyn) -> Str {
 // (flag 1 = break, 0 = continue); the placement errors otherwise. lp encodings:
 //   []            not inside a loop        ["!lam"]  a lambda boundary was crossed
 //   ["!hdr"]      inside a loop HEADER     [op, S]   the active loop's op + state names
+//   [op, S, R]    the same, inside `with Region` blocks opened in the loop body: R = the names each
+//                 one assigns, innermost last. The jump closes them itself (hz_leave).
 fn hz_break(flag: i64, sp: i64, lp: Dyn) -> AE {
     let what = if flag == 1 { "break" } else { "continue" }
     if len(lp) == 0 { hz_perr(sp, "`${what}` outside a loop") }
@@ -3984,8 +3997,26 @@ fn hz_break(flag: i64, sp: i64, lp: Dyn) -> AE {
     else if streq(get(lp, 0), "!hdr") > 0 { hz_perr(sp, "`${what}` cannot appear in a loop header") }
     else {
         let es = push(hz_avars(get(lp, 1), 0, sp, list()), ANum(flag, sp))
-        ACall(get(lp, 0), push(list(), hz_carrier(es, sp)), sp)
+        hz_leave(lp, hz_rgns(lp) - 1, sp, ACall(get(lp, 0), push(list(), hz_carrier(es, sp)), sp))
     }
+}
+// Leaving `with Region` blocks by a jump (artex-jzbq.12, ADR-0201): the bracket's own region_exit is
+// skipped, so it is written here, innermost first. What was assigned in the block may live in its
+// arena, so it is copied out before each exit, as an abort's payload is (ADR-0166).
+fn hz_rgns(lp: Dyn) -> i64 { if len(lp) > 2 { len(get(lp, 2)) } else { 0 } }
+fn hz_leave(lp: Dyn, i: i64, sp: i64, jump: AE) -> AE {
+    if i < 0 { jump }
+    else { hz_promote(get(lp, 1), 0, get(get(lp, 2), i), sp, ALet("$rgx$b", ACall("region_exit", list(), sp), hz_leave(lp, i - 1, sp, jump))) }
+}
+fn hz_promote(s: Dyn, i: i64, asn: Dyn, sp: i64, rest: AE) -> AE {
+    if i < len(s) {
+        let x = get(s, i)
+        let r = hz_promote(s, i + 1, asn, sp, rest)
+        if substr(x, 0, 3) == "$r$" || hz_memb(asn, 0, x) { ALet(x, ACall("region_promote", push(list(), AVar(x, sp)), sp), r) } else { r }
+    } else { rest }
+}
+fn hz_rgn_lp(x: Str, v: AE, sc: Dyn, lp: Dyn) -> Dyn {
+    if substr(x, 0, 5) == "$rgv$" && len(lp) >= 2 { push(push(push(list(), get(lp, 0)), get(lp, 1)), hz_cat(hz_cat(list(), if len(lp) > 2 { get(lp, 2) } else { list() }, 0), push(list(), hz_asn_of(v, sc)), 0)) } else { lp }
 }
 
 // ─── the EXPRESSION transformer: structural, rewriting markers wherever they sit ───────────
@@ -4049,6 +4080,17 @@ fn hz_expr(e: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn) -> AE {
         AIf(c, t, el) => AIf(hz_expr(c, sc, fname, ft, lp, hc), hz_expr(t, sc, fname, ft, lp, hc), hz_expr(el, sc, fname, ft, lp, hc)),
         ACall(f, args, sp) =>
         if f == "@brk" { hz_break(1, sp, lp) }
+        else if f == "@brt" {
+            // leave the loop with its `$r$` variable holding [v] (ret.ax)
+            match get(args, 1) {
+                AVar(r, rsp) => {
+                    let v = ACall("push", push(push(list(), ACall("list", list(), sp)), hz_expr(get(args, 0), sc, fname, ft, lp, hc)), sp)
+                    if hz_rgns(lp) > 0 { ALet(r, v, hz_break(1, sp, lp)) }
+                    else { ACall(get(lp, 0), push(list(), hz_carrier(push(hz_rvars(get(lp, 1), 0, r, v, sp, list()), ANum(1, sp)), sp)), sp) }
+                },
+                _ => e,
+            }
+        }
         else if f == "@cnt" { hz_break(0, sp, lp) }
         else if f == "@vd" { hz_perr(sp, "`var` here is not supported — lift the declaration to a statement position") }
         else if hz_is_as(f) { hz_perr(sp, "`:=` here is not supported — lift the rebind to a statement position") }
@@ -4145,16 +4187,17 @@ fn hz_stmt_gen(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, h
         ALet(x, hz_perr(ae_span(v), "cannot shadow the rebindable `${x}` with `let` — use `${x} := ...` to update it, `var ${x} := ...` to shadow it, or a new name"), hz_blk(rest, sc, fname, ft, lp, hc, tk))
     } else {
         let a = hz_asn_of(v, sc)
-        if len(a) == 0 { ALet(x, hz_expr(v, sc, fname, ft, lp, hc), hz_blk(rest, hz_sc_add(sc, x, "l"), fname, ft, lp, hc, tk)) }
+        let lv = hz_rgn_lp(x, v, sc, lp)
+        if len(a) == 0 { ALet(x, hz_expr(v, sc, fname, ft, lv, hc), hz_blk(rest, hz_sc_add(sc, x, "l"), fname, ft, lp, hc, tk)) }
         else if len(a) == 1 && hz_dead(x) {
             // SCALAR φ (artex-w4qi): the statement's value is dead by construction, so the
             // binder is dropped and the single assigned var rebinds from the arms directly.
-            ALet(get(a, 0), hz_phis(v, get(a, 0), sc, fname, ft, lp, hc), hz_blk(rest, sc, fname, ft, lp, hc, tk))
+            ALet(get(a, 0), hz_phis(v, get(a, 0), sc, fname, ft, lv, hc), hz_blk(rest, sc, fname, ft, lp, hc, tk))
         }
         else {
             let pv = concat("$phi$", hz_uid(hc))
             let sp = ae_span(v)
-            ALet(pv, hz_phi(v, a, sc, fname, ft, lp, hc),
+            ALet(pv, hz_phi(v, a, sc, fname, ft, lv, hc),
                 ALet(x, hz_get(pv, 0, sp), hz_rebinds(a, 0, pv, 1, sp, hz_blk(rest, hz_sc_add(sc, x, "l"), fname, ft, lp, hc, tk))))
         }
     }
@@ -4348,6 +4391,19 @@ fn hz_forl_subj(e: AE) -> AE {
         _ => e,
     }
 }
+// a loop that returns early carries its function's `$r$` variable (ret.ax), like an assigned one.
+fn hz_asn_r(body: AE, sc: Dyn, asn: Dyn) -> i64 {
+    let ks = keys(sc)
+    var r := ""
+    for k in ks { if substr(k, 0, 3) == "$r$" { r := k } }
+    if len(r) == 0 { 0 }
+    else {
+        let vars = dict()
+        rs_walk(body, dict(), dict(), vars)
+        for k in ks { if substr(k, 0, 3) == "$r$" && has(vars, k) { insert(asn, k, 1) } }
+        0
+    }
+}
 fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
     let kind = if streq(tag, "@whl") > 0 { 0 } else if substr(tag, 0, 5) == "@for:" { 1 } else { 2 }
     let body = if kind == 0 { get(args, 1) } else if kind == 1 { get(args, 2) } else { get(args, 1) }
@@ -4356,6 +4412,7 @@ fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn
     // the STATE SET S: in-scope vars the body assigns (ordered by scope insertion).
     let asn = dict()
     hz_asn(body, dict(), asn)
+    hz_asn_r(body, sc, asn)
     let s = hz_sel(keys(sc), 0, sc, "v", asn, list())
     let m = len(s)
     let sset = hz_set(s)
@@ -4481,14 +4538,18 @@ fn hz_loop(tag: Str, args: Dyn, csp: i64, rest: AE, sc: Dyn, fname: Str, ft: Dyn
 // A dim-generic fn's NATS enter the scope as kind "n" (immutable like "l"): every loop helper
 // takes them as params whether or not the body names them (ADR-0163), because the evidence a
 // dim-generic call inside the body needs (ADR-0129 N3) is a term over them.
-fn hoist_body(fname: Str, params: Dyn, nats: Dyn, body: AE, ft: Dyn) -> AE {
-    if hz_any(body) {
+// `rty` = the declared result type ("" = none to check against, "@clause" = a handler clause).
+fn hoist_body(fname: Str, params: Dyn, nats: Dyn, body0: AE, ft: Dyn, rty: Str) -> AE {
+    if hz_any(body0) {
+        let body = if !hz_ret(body0) { body0 } else if rty == "@clause" { rt_clause(body0, fname, ft) } else { rt_body(body0, fname, rty, ft) }
         let sc = dict()
         hz_scl_go(sc, params, 0, "l")
         hz_scl_go(sc, nats, 0, "n")
         hz_blk(body, sc, fname, ft, list(), list(), list())
-    } else { body }
+    } else { body0 }
 }
+// any `return`, those of lambdas included.
+fn hz_ret(e: AE) -> Bool { let calls = dict()  rs_walk(e, dict(), calls, dict())  has(calls, "@ret") }
 
 // ─── struct-field ELABORATION (artex-1qi): resolve `base.field` to a positional index ──────
 // The backends lower a struct field via a numeric slot (llvm: ax_field(v, i*2+1); bytecode:

@@ -6,10 +6,8 @@
 fn name(param: Type, ...) -> ReturnType { body }
 ```
 
-The body is a block and its last expression is the result. **There is no `return`
-keyword**; writing `return x` is a compile error ("unbound variable `return`"). To leave a
-function early, structure the body as an `if`/`else` or `match` expression, or use a loop
-with `break`.
+The body is a block and its last expression is the result. To leave earlier, write
+`return v` ([below](#return)).
 
 Annotations may be left off; the result is then `Dyn`. `main() -> i64` is the entry point
 of a program and its result is the process exit code.
@@ -20,7 +18,6 @@ tier it runs in constant memory too, but it is slower than native code:
 
 ```artex
 // The body of a function is a block; its last expression is the result.
-// There is no `return` keyword.
 fn add(a: i64, b: i64) -> i64 {
     a + b
 }
@@ -52,15 +49,65 @@ Output:
 500000500000
 ```
 
+## `return`
+
 ```artex
-// Expected to FAIL `ax check`: `return` is not a keyword.
+// `return v` leaves the function at once.
 fn first_positive(a: i64, b: i64) -> i64 {
     if a > 0 { return a }
-    b
+    if b > 0 { return b }
+    -1
 }
 
+// It also leaves the loops around it.
+fn index_of(xs: List[Str], want: Str) -> i64 {
+    var i := 0
+    for x in xs {
+        if x == want { return i }
+        i := i + 1
+    }
+    -1
+}
+
+// In a lambda, it leaves the lambda.
 fn main() -> i64 {
-    print(first_positive(1, 2))
+    let cap = fn(n: i64) => { if n > 10 { return 10 }  n }
+    print(first_positive(-1, 2))
+    print(index_of(["a", "b"], "b"))
+    print(cap(50) + cap(3))
+    0
+}
+```
+
+*Snippet: `snippets/functions_return.ax`*
+
+Output:
+
+```
+2
+1
+13
+```
+
+- `return v` leaves the nearest function or lambda. `v` must fit the declared result type.
+- A bare `return` gives `0`. It is only bare before `}`, `)` or `,`: otherwise the expression that
+  follows is the value, even on the next line.
+- A call after a guard is still a tail call: `if n == 0 { return acc }  go(n - 1, acc + 1)` runs in
+  constant stack. So is `return go(n - 1)` as the last thing a function does.
+- `return` inside `try` or `with H { }` leaves the function too. Leaving a `with` block that way can
+  move the program to the slower interpreter; `ax build` prints a note when it does.
+- `return` leaves a multi-shot handler's block at the first path that reaches it.
+- Out of `with Region { }`, the value is copied to the memory outside first, so no `region_result` is
+  needed. A closure cannot be copied out this way when the collector is on.
+- It is refused in a handler clause, a loop header and a match guard.
+
+```artex
+// Expected to FAIL `ax check`: a handler clause is not a function body.
+effect Ask { ask() -> i64 }
+handler Zero for Ask { ask() => { return 0 } }
+
+fn main() -> i64 {
+    print(with Zero { ask() })
     0
 }
 ```
@@ -70,11 +117,11 @@ fn main() -> i64 {
 `ax check` output:
 
 ```
-error[AX0003]: type error in `first_positive`: unbound variable `return`
- --> docs/reference/snippets/functions_4_err.ax:3:16
+error[AX0019]: `return` outside a function body - a handler clause answers with `resume(v)`, or ends without resuming to leave the `with` block
+ --> docs/reference/snippets/functions_4_err.ax:3:35
   |
-3 |     if a > 0 { return a }
-  |                ^
+3 | handler Zero for Ask { ask() => { return 0 } }
+  |                                   ^
 ```
 
 ## Named and default arguments
@@ -283,8 +330,7 @@ parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 
 ## Not yet available
 
-- Early `return`. (`e?` leaves early when a value is absent: see [control](control.md#the--operator).)
 - Methods and dot-call syntax (`xs.map(f)`); use the pipe.
 - Passing a performing function by name as a value on the native tier.
 
-*Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe), ADR-0159 (checks on function values and lambda parameters).*
+*Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe), ADR-0200 (`return`), ADR-0159 (checks on function values and lambda parameters).*

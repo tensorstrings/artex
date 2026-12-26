@@ -1,0 +1,271 @@
+// selfhost/ret.ax - early `return` (ADR-0200).
+//
+// `return v` parses as ACall("@ret", [v], tok). This pass runs on a fn body just before the loop hoist
+// (parse.ax hoist_body) and removes every marker. It has three ways, tried in this order:
+//   1. STRUCTURE. The statements after a guard move into the branch that goes on:
+//        if c { return a }  rest      ->  if c { a } else { rest }
+//      No jump is left, types are kept, and a call at the end of `rest` is still a tail call. A match
+//      works the same when at most one arm goes on.
+//   2. INSIDE A LOOP. The value goes into a variable the loop carries, `$r$k`, and the loop breaks;
+//      the statement after the loop returns it.
+//   3. ANYWHERE ELSE (two branches go on, or `return` sits inside an operand). The statement runs under
+//      a `try` for a private operation, with the loop protocol's names and shape, which every tier
+//      already lowers to a branch. The rest of the body stays outside the `try`.
+// A lambda is its own function. A handler clause and a loop header refuse `return`.
+// Leaving `with Region` blocks closes them and copies the value out first, as `raise` does (ADR-0201).
+use ast::{AAdd, AAnd, ACall, ACtor, ADiv, AE, AEq, AField, AGe, AGt, AIf, ALam, ALe, ALet, ALt, AMatch, AMod, AMul, ANe, ANum, AOr, APerform, AStr, ASub, ATry, AVar, AWith, AWithCap, Arm, ae_span, bool_sp, rs_walk}
+use parse::{hz_is_loop_tag, hz_pat_names, hz_perr}
+use reach::{rch_kids}
+
+// does `e` return from the function it is in? (a lambda's own returns do not count.)
+pub fn has_ret(e: AE) -> Bool {
+    match e {
+        ANum(n, sp) => false,
+        AStr(s, sp) => false,
+        AVar(x, sp) => false,
+        ALam(p, pty, b) => false,
+        ACall(f, a, sp) => f == "@ret" || has_ret_any(a, 0),
+        ALet(x, v, b) => has_ret(v) || has_ret(b),
+        AIf(c, t, el) => has_ret(c) || has_ret(t) || has_ret(el),
+        _ => has_ret_any(rch_kids(e), 0),
+    }
+}
+fn has_ret_any(xs: Dyn, i: i64) -> Bool { if i < len(xs) { has_ret(get(xs, i)) || has_ret_any(xs, i + 1) } else { false } }
+
+// the per-body state: [ftable, fn name, declared result type ("" = unknown), counter list].
+fn rt_uid(st: Dyn) -> Str { push(get(st, 3), 0)  int_to_str(len(get(st, 3))) }
+fn rt_a1(a: AE) -> Dyn { push(list(), a) }
+fn rt_a2(a: AE, b: AE) -> Dyn { push(push(list(), a), b) }
+fn rt_ret(v: AE, sp: i64) -> AE { ACall("@ret", rt_a1(v), sp) }
+// a value that leaves through a variable or a carrier is checked against the declared result here.
+// ("@retsp:<tok>" tells the checker that the annotation is a `return`, not a `let`.)
+fn rt_typed(v: AE, sp: i64, st: Dyn) -> AE { if len(get(st, 2)) > 0 { insert(get(st, 0), "@retsp:${int_to_str(sp)}", 1)  ACall(concat("@ty:", get(st, 2)), rt_a1(v), sp) } else { v } }
+
+pub fn rt_body(body: AE, fname: Str, rty: Str, ft: Dyn) -> AE {
+    let st = push(push(push(push(list(), ft), fname), rty), list())
+    rt_tail(rt_walk(body, push(list(), "keep"), st), st)
+}
+// a handler clause: refuse, but keep the returns of the lambdas in it.
+pub fn rt_clause(body: AE, fname: Str, ft: Dyn) -> AE {
+    rt_walk(body, rt_bad("`return` outside a function body - a handler clause answers with `resume(v)`, or ends without resuming to leave the `with` block"), push(push(push(push(list(), ft), fname), ""), list()))
+}
+fn rt_bad(msg: Str) -> Dyn { push(push(list(), "bad"), msg) }
+
+// ─── tail position ─────────────────────────────────────────────────────────────────────────
+// A returned literal of the wrong type is named at the `return`. Anything else stays as written, so a
+// call is still a tail call and the verifier can read it; a wrong type shows where the branches meet.
+fn rt_value(v: AE, sp: i64, st: Dyn) -> AE {
+    match v { ANum(n, s) => if get(st, 2) == "Str" { rt_typed(v, sp, st) } else { v }, AStr(t, s) => if get(st, 2) == "Str" { v } else { rt_typed(v, sp, st) }, _ => rt_tail(v, st) }
+}
+fn rt_tail(e: AE, st: Dyn) -> AE {
+    match e {
+        ALet(x, v, b) => if has_ret(v) { rt_stmt(x, v, b, st) } else { ALet(x, v, rt_tail(b, st)) },
+        ACall(f, a, sp) => if f == "@ret" { rt_value(get(a, 0), sp, st) } else { rt_leaf(e, st) },
+        AIf(c, t, el) =>
+        if has_ret(c) { let u = rt_tmp(st)  rt_tail(ALet(u, c, AIf(AVar(u, ae_span(c)), t, el)), st) }
+        else { AIf(c, rt_tail(t, st), rt_tail(el, st)) },
+        AMatch(s, arms) =>
+        if has_ret(s) { let u = rt_tmp(st)  rt_tail(ALet(u, s, AMatch(AVar(u, ae_span(s)), arms)), st) }
+        else { AMatch(s, rt_arms(arms, 0, st, list())) },
+        ATry(b, m, h) => ATry(rt_tail(b, st), m, rt_tail(h, st)),
+        _ => rt_leaf(e, st),
+    }
+}
+fn rt_leaf(e: AE, st: Dyn) -> AE {
+    if has_ret(e) { let t = rt_tmp(st)  rt_jump(t, e, AVar(t, ae_span(e)), st) } else { e }
+}
+// a fresh name, for a condition or scrutinee that must be evaluated first.
+fn rt_tmp(st: Dyn) -> Str { concat("$rt$", rt_uid(st)) }
+fn rt_guards(gs: Dyn, i: i64, st: Dyn, acc: Dyn) -> Dyn {
+    if i < len(gs) { rt_guards(gs, i + 1, st, push(acc, rt_walk(get(gs, i), rt_bad("`return` cannot appear in a match guard"), st))) } else { acc }
+}
+fn rt_arms(arms: Dyn, i: i64, st: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => rt_arms(arms, i + 1, st, push(acc, Arm(p, rt_guards(g, 0, st, list()), rt_tail(b, st)))) } } else { acc }
+}
+
+// does every path through `e` return?
+fn rt_all(e: AE) -> Bool {
+    match e {
+        ACall(f, a, sp) => f == "@ret",
+        ALet(x, v, b) => rt_all(v) || rt_all(b),
+        AIf(c, t, el) => rt_all(t) && rt_all(el),
+        AMatch(s, arms) => len(arms) > 0 && rt_open(arms, 0, 0) == 0,
+        _ => false,
+    }
+}
+// how many arms can go on?
+fn rt_open(arms: Dyn, i: i64, k: i64) -> i64 {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => rt_open(arms, i + 1, if rt_all(b) { k } else { k + 1 }) } } else { k }
+}
+// would moving `b` under a binder of one of `xs` change what `b` means?
+fn rt_captures(xs: Dyn, x: Str, b: AE) -> Bool {
+    if len(xs) == 0 { false }
+    else {
+        let bound = dict()
+        let calls = dict()
+        let vars = dict()
+        rs_walk(b, bound, calls, vars)
+        rt_cap(xs, 0, x, bound, calls, vars)
+    }
+}
+fn rt_cap(xs: Dyn, i: i64, x: Str, bound: Dyn, calls: Dyn, vars: Dyn) -> Bool {
+    if i < len(xs) {
+        let y = get(xs, i)
+        (y != x && (has(vars, y) || has(calls, y) || has(calls, concat("@as:", y)) || has(bound, y))) || rt_cap(xs, i + 1, x, bound, calls, vars)
+    } else { false }
+}
+fn rt_pnames(arms: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => { if !rt_all(b) { hz_pat_names(p, acc) }  rt_pnames(arms, i + 1, acc) } } } else { acc }
+}
+// the statement markers around a value: a type annotation, `var`, `:=`.
+fn rt_mark(f: Str) -> Bool { f == "@vd" || substr(f, 0, 4) == "@ty:" || substr(f, 0, 4) == "@as:" }
+fn rt_core(v: AE) -> AE { match v { ACall(f, a, sp) => if rt_mark(f) && len(a) == 1 { rt_core(get(a, 0)) } else { v }, _ => v } }
+fn rt_rewrap(v: AE, core: AE) -> AE { match v { ACall(f, a, sp) => if rt_mark(f) && len(a) == 1 { ACall(f, rt_a1(rt_rewrap(get(a, 0), core)), sp) } else { core }, _ => core } }
+
+// `let x = v; b` in tail position, where `v` returns on some path.
+fn rt_stmt(x: Str, v: AE, b: AE, st: Dyn) -> AE {
+    if substr(x, 0, 5) == "$rgv$" { rt_jump(x, v, b, st) }
+    else {
+        let core = rt_core(v)
+        match core {
+            // the statements after it are never reached; they stay in the program so they are still checked.
+            ACall(f, a, sp) => if f == "@ret" { AIf(ANum(1, bool_sp(sp)), rt_value(get(a, 0), sp, st), rt_tail(ALet(x, rt_rewrap(v, ANum(0, sp)), b), st)) } else { rt_jump(x, v, b, st) },
+            ACtor(t, a, sp) => if hz_is_loop_tag(t) { rt_tail(rt_loop(x, t, a, sp, b, st), st) } else { rt_jump(x, v, b, st) },
+            ALet(y, w, u) => if substr(y, 0, 1) != "$" && rt_captures(push(list(), y), x, b) { rt_jump(x, v, b, st) } else { rt_tail(ALet(y, w, ALet(x, rt_rewrap(v, u), b)), st) },
+            AIf(c, t, el) =>
+            if has_ret(c) { let u = rt_tmp(st)  rt_tail(ALet(u, c, ALet(x, rt_rewrap(v, AIf(AVar(u, ae_span(c)), t, el)), b)), st) }
+            else if rt_all(t) { AIf(c, rt_tail(t, st), rt_tail(ALet(x, rt_rewrap(v, el), b), st)) }
+            else if rt_all(el) { AIf(c, rt_tail(ALet(x, rt_rewrap(v, t), b), st), rt_tail(el, st)) }
+            else { rt_jump(x, v, b, st) },
+            AMatch(s, arms) =>
+            if has_ret(s) { let u = rt_tmp(st)  rt_tail(ALet(u, s, ALet(x, rt_rewrap(v, AMatch(AVar(u, ae_span(s)), arms)), b)), st) }
+            else if rt_open(arms, 0, 0) == 1 && !rt_captures(keys(rt_pnames(arms, 0, dict())), x, b) { AMatch(s, rt_marms(arms, 0, x, v, b, st, list())) }
+            else if rt_open(arms, 0, 0) == 0 { rt_tail(core, st) }
+            else { rt_jump(x, v, b, st) },
+            _ => rt_jump(x, v, b, st),
+        }
+    }
+}
+fn rt_marms(arms: Dyn, i: i64, x: Str, v: AE, b: AE, st: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        match get(arms, i) {
+            Arm(p, g, ab) => rt_marms(arms, i + 1, x, v, b, st, push(acc, Arm(p, rt_guards(g, 0, st, list()), rt_tail(if rt_all(ab) { ab } else { ALet(x, rt_rewrap(v, ab), b) }, st))))
+        }
+    } else { acc }
+}
+
+// ─── a loop ────────────────────────────────────────────────────────────────────────────────
+// `$r$k` holds [] while the loop goes on and [v] once it has returned.
+fn rt_loop(x: Str, t: Str, a: Dyn, sp: i64, b: AE, st: Dyn) -> AE {
+    let r = concat("$r$", rt_uid(st))
+    ALet(r, ACall("@vd", rt_a1(ACall("list", list(), sp)), sp),
+        ALet(x, rt_loop_in(t, a, sp, r, st), ALet(concat("$stmt$", r), rt_left(r, rt_ret(ACall("get", rt_a2(AVar(r, sp), ANum(0, sp)), sp), sp), sp), b)))
+}
+fn rt_left(r: Str, then: AE, sp: i64) -> AE { AIf(AGt(ACall("len", rt_a1(AVar(r, sp)), sp), ANum(0, sp)), then, ANum(0, sp)) }
+fn rt_loop_in(t: Str, a: Dyn, sp: i64, r: Str, st: Dyn) -> AE {
+    let k = if substr(t, 0, 5) == "@for:" { 2 } else { 1 }
+    ACtor(t, rt_loop_args(a, 0, k, r, st, list()), sp)
+}
+fn rt_loop_args(a: Dyn, i: i64, k: i64, r: Str, st: Dyn, acc: Dyn) -> Dyn {
+    if i < len(a) { rt_loop_args(a, i + 1, k, r, st, push(acc, rt_walk(get(a, i), if i == k { push(push(list(), "loop"), r) } else { rt_bad("`return` cannot appear in a loop header") }, st))) } else { acc }
+}
+
+// ─── the jump ──────────────────────────────────────────────────────────────────────────────
+// let $lr = try { let t = v  op([t, 0]) } handle E(p) => p   then return slot 0 or go on with it.
+fn rt_jump(x: Str, v: AE, b: AE, st: Dyn) -> AE {
+    let u = concat("r", rt_uid(st))
+    let sp = ae_span(v)
+    let op = "$lx$${get(st, 1)}$${u}"
+    let eff = "$le$${get(st, 1)}$${u}"
+    insert(get(st, 0), concat("@op:", op), eff)
+    insert(get(st, 0), concat("@oa:", op), 1)
+    // An exit through the operation drops the assignments made on the way, so a statement that assigns
+    // ends with the plain pair. One that does not ends with a perform, which native code turns into two
+    // slots instead of a list - only under an `$lr$` name (llvm.ax ll_let_lpsc).
+    let asn = rt_assigns(v)
+    let lr = concat(if asn { "$jr$" } else { "$lr$" }, u)
+    let lp = concat("$lp$", u)
+    let t = concat("$rt$", u)
+    let core = rt_core(v)
+    let rg = substr(x, 0, 5) == "$rgv$"
+    ALet(lr, ATry(ALet(t, rt_walk(core, rt_op(op, 0), st), if asn { rt_pair(AVar(t, sp), 0, sp) } else { rt_exit(op, AVar(t, sp), 0, sp) }), push(push(list(), eff), lp), AVar(lp, sp)),
+        AIf(AEq(ACall("get", rt_a2(AVar(lr, sp), ANum(1, sp)), sp), ANum(1, sp)),
+            if rg { rt_leave(rt_slot0(lr, sp), 1, sp, fn(r: AE) => r) } else { rt_slot0(lr, sp) },
+            // the escape check cannot follow a region's value through the pair, so it is copied out too.
+            ALet(x, rt_rewrap(v, if rg { rt_promote(rt_slot0(lr, sp), sp) } else { rt_slot0(lr, sp) }), rt_tail(b, st))))
+}
+fn rt_slot0(lr: Str, sp: i64) -> AE { ACall("get", rt_a2(AVar(lr, sp), ANum(0, sp)), sp) }
+fn rt_promote(v: AE, sp: i64) -> AE { ACall("region_promote", rt_a1(v), sp) }
+// evaluate `v`, then `d` times copy it out and close a region; `k` builds what follows from the result.
+fn rt_leave(v: AE, d: i64, sp: i64, k: (AE) -> AE) -> AE {
+    if d == 0 { k(v) } else { ALet("$rv$", rt_promote(v, sp), ALet("$rgx$r", ACall("region_exit", list(), sp), rt_leave(AVar("$rv$", sp), d - 1, sp, k))) }
+}
+fn rt_pair(v: AE, flag: i64, sp: i64) -> AE { ACall("push", rt_a2(ACall("push", rt_a2(ACall("list", list(), sp), v), sp), ANum(flag, sp)), sp) }
+fn rt_exit(op: Str, v: AE, flag: i64, sp: i64) -> AE { ACall(op, rt_a1(rt_pair(v, flag, sp)), sp) }
+fn rt_assigns(e: AE) -> Bool {
+    let calls = dict()
+    rs_walk(e, dict(), calls, dict())
+    var hit := false
+    for f in keys(calls) { if substr(f, 0, 4) == "@as:" { hit := true } }
+    hit
+}
+
+// ─── every other position: rewrite the markers in place ────────────────────────────────────
+// md: ["keep"] leave them, and finish the lambdas; ["op", o, d] close `d` regions and perform `o`; ["loop", r] leave the loop
+// with `r` = [v] (the hoist's `@brt`); ["bad", msg] refuse.
+fn rt_op(op: Str, d: i64) -> Dyn { push(push(push(list(), "op"), op), d) }
+fn rt_walks(xs: Dyn, i: i64, md: Dyn, st: Dyn, acc: Dyn) -> Dyn { if i < len(xs) { rt_walks(xs, i + 1, md, st, push(acc, rt_walk(get(xs, i), md, st))) } else { acc } }
+fn rt_warms(arms: Dyn, i: i64, md: Dyn, st: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) { match get(arms, i) { Arm(p, g, b) => rt_warms(arms, i + 1, md, st, push(acc, Arm(p, rt_walks(g, 0, md, st, list()), rt_walk(b, md, st)))) } } else { acc }
+}
+fn rt_walk(e: AE, md: Dyn, st: Dyn) -> AE {
+    let m = get(md, 0)
+    match e {
+        ANum(n, sp) => e,
+        AStr(s, sp) => e,
+        AVar(x, sp) => e,
+        ACall(f, a, sp) =>
+        if f == "@ret" {
+            let v = rt_walk(get(a, 0), md, st)
+            if m == "keep" { rt_ret(v, sp) }
+            else if m == "op" { let o: Str = get(md, 1)  rt_leave(rt_typed(v, sp, st), get(md, 2), sp, fn(r: AE) => rt_exit(o, r, 1, sp)) }
+            else if m == "loop" { ACall("@brt", rt_a2(rt_typed(v, sp, st), AVar(get(md, 1), sp)), sp) }
+            else { hz_perr(sp, get(md, 1)) }
+        }
+        else { ACall(f, rt_walks(a, 0, md, st, list()), sp) },
+        ALet(x, v, b) =>
+        if m == "keep" || !has_ret(v) { ALet(x, rt_walk(v, md, st), rt_walk(b, md, st)) }
+        else if m == "op" && substr(x, 0, 5) == "$rgv$" { ALet(x, rt_walk(v, rt_op(get(md, 1), get(md, 2) + 1), st), rt_walk(b, md, st)) }
+        else {
+            match v {
+                ACtor(t, a, sp) =>
+                if !hz_is_loop_tag(t) || m == "bad" { ALet(x, rt_walk(v, md, st), rt_walk(b, md, st)) }
+                else if m == "loop" { ALet(x, rt_loop_in(t, a, sp, get(md, 1), st), ALet("$stmt$${get(md, 1)}", rt_left(get(md, 1), ACall("@brk", list(), sp), sp), rt_walk(b, md, st))) }
+                else { rt_walk(rt_loop(x, t, a, sp, b, st), md, st) },
+                _ => ALet(x, rt_walk(v, md, st), rt_walk(b, md, st)),
+            }
+        },
+        ALam(p, pty, b) => if m == "keep" || m == "bad" { let s2 = push(push(push(push(list(), get(st, 0)), get(st, 1)), ""), get(st, 3))  ALam(p, pty, rt_tail(rt_walk(b, push(list(), "keep"), s2), s2)) } else { e },
+        AIf(c, t, el) => AIf(rt_walk(c, md, st), rt_walk(t, md, st), rt_walk(el, md, st)),
+        AMatch(s, arms) => AMatch(rt_walk(s, md, st), rt_warms(arms, 0, md, st, list())),
+        ACtor(t, a, sp) => ACtor(t, rt_walks(a, 0, md, st, list()), sp),
+        ATry(b, mt, h) => ATry(rt_walk(b, md, st), mt, rt_walk(h, md, st)),
+        AWith(h, b) => AWith(h, rt_walk(b, md, st)),
+        AWithCap(c, h, b) => AWithCap(c, h, rt_walk(b, md, st)),
+        APerform(cx, o, ar) => APerform(rt_walk(cx, md, st), o, rt_walks(ar, 0, md, st, list())),
+        AField(b, f) => AField(rt_walk(b, md, st), f),
+        AAdd(a, b) => AAdd(rt_walk(a, md, st), rt_walk(b, md, st)),
+        ASub(a, b) => ASub(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AMul(a, b) => AMul(rt_walk(a, md, st), rt_walk(b, md, st)),
+        ADiv(a, b) => ADiv(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AMod(a, b) => AMod(rt_walk(a, md, st), rt_walk(b, md, st)),
+        ALt(a, b) => ALt(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AGt(a, b) => AGt(rt_walk(a, md, st), rt_walk(b, md, st)),
+        ALe(a, b) => ALe(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AGe(a, b) => AGe(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AEq(a, b) => AEq(rt_walk(a, md, st), rt_walk(b, md, st)),
+        ANe(a, b) => ANe(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AAnd(a, b) => AAnd(rt_walk(a, md, st), rt_walk(b, md, st)),
+        AOr(a, b) => AOr(rt_walk(a, md, st), rt_walk(b, md, st)),
+    }
+}

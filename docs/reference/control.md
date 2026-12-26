@@ -326,14 +326,14 @@ Output:
   enclosing function return `None` or `Err`: the nearest `try ... handle OptFail(code)` takes over.
   With no handler, the program stops with a named error.
 - The value inside `Err(e)` is not passed on. Use `match` when you need it.
-- The result has type `Dyn`: a value of the wrong type is found when the program runs, not by
-  `ax check`.
+- `Option[T]` and `Result[T, E]` give a `T`. A `Dyn` operand gives a `Dyn`. A value that can be
+  neither, such as a number or a `Str`, is refused.
 - `?` binds like `.field` and `[i]`: `load(p)?.name`, `a()?[0]`, `-n()?`.
 
 ## `return`
 
-There is no `return`. Use expression structure (`if`/`else`, `match`) to choose a result and
-`break` to leave a loop; see [functions](functions.md).
+`return v` leaves the function, and any loop in it; `break` leaves only the loop. See
+[functions](functions.md#return).
 
 ## Ending the program
 
