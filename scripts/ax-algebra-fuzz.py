@@ -4,7 +4,7 @@ random loops, recursions and list pipelines, run with the pass on and off, nativ
 position) and exit codes must match.
 
 usage: ax-algebra-fuzz.py [seed] [programs] [jobs] [loops|table|fuse]"""
-import concurrent.futures as cf, os, random, signal, subprocess, sys, tempfile
+import concurrent.futures as cf, os, random, re, signal, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AXC = os.environ.get("AXC", ROOT + "/compiler/target/native/axc")   # the compiler under test
@@ -20,7 +20,6 @@ def poly(r, names, deg):
     return e
 
 def neg(e):  # literals below zero are written 0 - k
-    import re
     return re.sub(r"(?<![\w)] )-(\d+)", r"(0 - \1)", e)
 
 def gen_fn(r, i):
@@ -232,6 +231,23 @@ def pipe_program(seed):
     ps = "\n".join(f"    print({neg(c)})" for c in calls)
     return "use std::list::{map, filter, fold, range_list}\n" + "\n".join(fns) + f"\nfn main() -> i64 {{\n{ps}\n    0\n}}\n"
 
+# ── early `return` (ADR-0200) put into every third program: guards, jumps out of operands, exits from loops ──
+def early(src, seed):
+    r, out = random.Random(~seed), []
+    for l in src.split("\n"):
+        m = re.match(r"(fn [ft]\d+\(([^)]*)\)( -> i64)? \{)(.*)", l)
+        if not m: out.append(l); continue
+        ps = ["n", "m"] if MODE == "fuse" else [p.split(":")[0].strip() for p in m[2].split(",") if "List" not in p]
+        v, w, k = r.choice(ps), r.choice(ps), r.random()
+        c = r.choice([f"{v} == {r.choice([1, 2, 3, 5, 9])}", f"{v} > {r.choice([5, 40, 333])}", f"{v} < 0"])
+        pre = f" if {c} {{ return {w} }} " if k < .4 else f" if {c} {{ if {w} > 2 {{ return {w} + 1 }} }} " if k < .6 else \
+              f" let q0 = 1 + (if {c} {{ return {w} }} else {{ 2 }})  if q0 == 77 {{ return q0 }} " if k < .75 else ""
+        def leave(loop):
+            c, e = r.choice(["i == 7", "s > 1000", "i % 11 == 9", "s % 5 == 4", "i > 300"]), r.choice(["s", "i", "s + i", "a"])
+            return loop[0] + r.choice([f" if {c} {{ return {e} }} ", f" if {c} {{ if i % 2 == 0 {{ return {e} }} else {{ break }} }} ", f" let e0 = if {c} {{ return {e} }} else {{ i }} "])
+        out.append(m[1] + pre + (re.sub(r"(for i in|while) [^{]*\{", leave, m[4]) if r.random() < .6 else m[4]))
+    return "\n".join(out)
+
 MEMORY_KB = 4000000   # per process; a program that needs more gives no comparison
 
 # In a session of its own, so that a timeout kills everything the command started.
@@ -249,6 +265,7 @@ def run(cmd, env, cwd):
 
 def one(seed):
     src = {"table": table_program, "fuse": pipe_program}.get(MODE, program)(seed)
+    if seed % 3 == 0: src = early(src, seed)
     with tempfile.TemporaryDirectory() as d:
         open(d + f"/p{seed}.ax", "w").write(src)
         res = {}
@@ -261,11 +278,14 @@ def one(seed):
         # A run that hit the memory limit (a stack that cannot grow is a SIGSEGV) says nothing.
         void = lambda x: x[0] in ("timeout", "memory", -11, 139)
         ref = {t: res[t, "0"] if not void(res[t, "0"]) else res["native", "0"] for t in TIERS}
-        bad = [t for t in ref if not void(ref[t]) and res[t, "1"][0] != "memory" and ref[t] != res[t, "1"]]
+        # A tier that times out with the pass off and with it on was too slow to answer: no comparison.
+        # A time-out only with the pass on is still a finding.
+        mute = lambda t: res[t, "1"][0] == "memory" or res[t, "0"][0] == res[t, "1"][0] == "timeout"
+        bad = [t for t in ref if not void(ref[t]) and not mute(t) and ref[t] != res[t, "1"]]
         # the two evaluators must agree with each other too, and prep.ax may not refuse the program
         if any("prep: not covered" in res["prep", v][1] or not void(res["interp", v]) and res["prep", v][0] != "memory" and res["interp", v] != res["prep", v] for v in "01"):
             bad = sorted({*bad, "prep"})
-        none = any(void(ref[t]) or res[t, "1"][0] == "memory" for t in ref)
+        none = any(void(ref[t]) or mute(t) for t in ref)
         return seed, src, res, bad, n, none, "error: " in res["native", "0"][1] + res["native", "0"][2]
 
 TIERS = ("native", "interp", "prep")

@@ -63,11 +63,18 @@ export_dynamic=-Wl,--export-dynamic
 if [[ "$AX_HOST" == darwin-arm64 ]]; then export_dynamic=-Wl,-export_dynamic; fi
 # Drop unreachable code, as a user build does (llvm.ax ll_gc_flags); Darwin keeps every symbol.
 sections=(); [[ "$AX_HOST" == darwin-arm64 ]] || sections=(-ffunction-sections)
-# compile the compiler's own IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just
-# made ($4). With a fresh seed the three generations are equal and clang (28 s of CPU) runs once.
+# compile the IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just made ($4).
+# With a fresh seed the three generations are equal and clang (28 s of CPU) runs once.
 compile() {
   if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
   clang -O2 ${sections[@]+"${sections[@]}"} -Wno-override-module -c "$1" -o "$2"
+}
+# the compiler's own code: `optsize` makes axc 5% smaller and it is no slower. (-Os and -Oz give more code
+# than this, and -Oz is slower.) Not for the runtime, the collector or the interpreter.
+compile_self() {
+  if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
+  sed '/^define /s/ {$/ optsize {/' "$1" > "$2.ll"
+  compile "$2.ll" "$2"; rm -f "$2.ll"
 }
 link() {
   local log
@@ -85,12 +92,12 @@ gunzip -c "$seed" > "$out/seed.ll"
 gunzip -c "$rtseed" > "$rt"
 # seed-vintage links carry no collector: axc_seed/axc_gen1 only EMIT (untracked either way);
 # rt.ll's weak non-GC floor closes the GC symbols. The collector joins at stage D.
-compile "$out/seed.ll" "$out/seed.o"
+compile_self "$out/seed.ll" "$out/seed.o"
 link "$out/seed.o" "$rt" -o "$out/axc_seed"
 
 echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
 emit_self "$out/axc_seed" > "$out/gen1.ll"
-compile "$out/gen1.ll" "$out/gen1.o" "$out/seed.ll" "$out/seed.o"
+compile_self "$out/gen1.ll" "$out/gen1.o" "$out/seed.ll" "$out/seed.o"
 link "$out/gen1.o" "$rt" -o "$out/axc_gen1"      # gen1 links the SEED rt (old value model, still correct)
 
 echo "==> stage C2: gen1 (current codegen) re-emits rt.ll from CURRENT rt.ax"
@@ -101,7 +108,7 @@ printf '@ax_gc_default = global i64 0\n' > "$gcoff"   # axc's own link: collecto
 
 echo "==> stage D (gen2): axc_gen1 re-emits it -> axc (current codegen; pure-IR link incl. the collector)"
 emit_self "$out/axc_gen1" > "$out/gen2.ll"
-compile "$out/gen2.ll" "$out/gen2.o" "$out/gen1.ll" "$out/gen1.o"
+compile_self "$out/gen2.ll" "$out/gen2.o" "$out/gen1.ll" "$out/gen1.o"
 compile "$rt" "$out/rt.o"
 compile "$gc" "$out/gc.o"
 # JIT objects (ADR-0100) call the value model and nothing else in the host: export what an application
@@ -112,7 +119,7 @@ compile "$gc" "$out/gc.o"
   sed -n 's/^define .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$rt" "$gc"
   sed -n 's/^declare .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$out/interp.ll"
   echo '};'; } > "$out/rt.dyn"
-if [[ "$AX_HOST" != darwin-arm64 ]]; then export_dynamic="-Wl,--gc-sections,--dynamic-list=$out/rt.dyn"; fi
+if [[ "$AX_HOST" != darwin-arm64 ]]; then export_dynamic="-Wl,--gc-sections,-z,noseparate-code,-z,pack-relative-relocs,--dynamic-list=$out/rt.dyn"; fi
 link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"
 
 # gen3 runs UNDER THE COLLECTOR (AX_GC=1, the heaviest compile in the repo): gen2 (untracked

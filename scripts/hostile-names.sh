@@ -34,7 +34,7 @@ echo 'fn main() -> i64 { print("arg:${argv(1)}.")  0 }' > args.src
 # One LSP session over the file $1, its URI percent-encoded byte by byte.
 lsp() {
   local uri body
-  uri="file://$(printf %s "$PWD/$1" | od -An -v -tx1 | tr -d '\n' | tr ' ' '%')"
+  uri="file://$(printf %s "$PWD/$1" | od -An -v -tx1 | tr -d ' \n' | sed 's/../%&/g')"
   for body in '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
     '{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"'"$uri"'","languageId":"artex","version":1,"text":"fn main() -> i64 { nope() }"}}}' \
     '{"jsonrpc":"2.0","id":2,"method":"shutdown"}' '{"jsonrpc":"2.0","method":"exit"}'; do
