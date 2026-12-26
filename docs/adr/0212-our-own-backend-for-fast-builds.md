@@ -7,7 +7,7 @@
 ## Context
 
 `ax build` spends its time outside our code. For a small program the front-end check takes 5 ms and writing
-the LLVM IR 3 ms. Then clang needs 28 to 43 ms to compile and 30 ms to link. During development that is
+the LLVM IR 3 ms. Then clang needs 25 to 40 ms to compile and 25 ms to link. During development that is
 the wrong trade: the program is run once and changed again.
 
 ADR-0068 plans a backend of our own. This is its first step: a second backend, chosen by an option, for
@@ -51,23 +51,61 @@ The three modules are `x64.ax` (instructions), `elf.ax` (object file and executa
 
 ## What is trusted
 
-A wrong answer can come from the three modules, from the two values patched into the base, and from the
+A wrong answer can come from the three modules, from the three jumps patched into the base, and from the
 assumption that our emitter's IR has no undefined behaviour. Checked against outside programs:
 
 - each instruction form against `objdump` (129,086 instructions);
 - the files against `readelf` and, for objects, the system's linker;
-- the behaviour against clang, on every program of the repository.
+- the behaviour against clang: output, error output and exit status, without the collector and with it under
+  stress, on 266 snippets, demos, benches and apps (264 under the collector). No difference, no refusal. Four more
+  programs have undefined behaviour on purpose and differ; clang's own `-O0` and `-O2` differ on them too.
+  The test suite and the three program generators also run with `AX_BACKEND=own`;
+- two errors planted in the backend were both noticed by that comparison.
 
 ## What is refused
 
 Inline assembly (`gc.ll` has some, so the collector itself is always clang's), vectors, `switch`, `invoke`,
-atomics, unsigned division, arithmetic on i8 and i16 (they can be loaded, stored and widened), wider types than
+atomics, unsigned division, arithmetic on i8 (it can be loaded, stored and widened), most uses of i16, wider types than
 i64 except the pair of an overflow check, intrinsics other than the three overflow checks and the frame address, a
 `getelementptr` with two variable indices, and module-level assembly. No program of ours needs these today. On a platform other than x86-64 Linux the option is refused.
 
 ## Measurements
 
-@@MEASURE@@
+One x86-64 Linux machine that was also doing other work; the least of 15 interleaved builds and of 5 to 9
+interleaved runs.
+
+| Milliseconds | calls | loops | list | string |
+|---|---|---|---|---|
+| `ax build`, clang | 57 | 67 | 74 | 71 |
+| **`ax build`, own** | **9.0** | **9.3** | **10.2** | **10.0** |
+| of it: the front-end check (both) | 4.4 | 4.6 | 4.6 | 4.7 |
+| compile, `clang -O2 -c` | 25 | 30 | 40 | 34 |
+| compile, `clang -O0 -c` | 14 | 15 | 17 | 18 |
+| link by the clang driver | 25 | 26 | 26 | 27 |
+| compile and write the executable, own | 1.0 | 1.1 | 1.1 | 1.1 |
+| run, `clang -O2` | 85 | 37 | 45 | 86 |
+| run, `clang -O0` | 122 | 199 | 154 | 150 |
+| run, own | 94 | 78 | 52 | 87 |
+| code and constants, `-O2` / `-O0` / own, bytes | 1827 / 2018 / 1972 | 1875 / 2412 / 2009 | 4282 / 3934 / 3471 | 2787 / 2764 / 2549 |
+
+*calls* is a function that calls itself four times (tak), *loops* a nested loop with division (Collatz), *list*
+builds and filters lists, *string* builds strings and walks over them. Plain `fib` is no measure of a backend: the
+compiler turns it into a table (ADR-0205), and it runs in 0.4 ms with every backend. With `-O0` the programs
+*loops*, *list* and *string* crash on the usual 8 MB stack; the times are with an unlimited one.
+
+Larger programs:
+
+| | clang `-O2` | clang `-O0` | own |
+|---|---|---|---|
+| ledger (34,000 lines of IR), whole `ax build` | 1.18 s | | 0.26 s |
+| the compiler (33 MB of IR), IR to object | 19.0 s | 1.9 s | 0.27 s |
+| the compiler, code size | 3.4 MB | 6.0 MB | 4.3 MB |
+| that compiler emits its own IR | 2.99 s | 6.03 s | 3.15 s |
+
+The compiler built by our backend writes the same IR for itself, byte for byte.
+
+Linking costs as much as compiling, so an own compiler with the usual linker would still need about 35 ms.
+This is why the executable is written directly.
 
 ## Why not another way
 
@@ -76,7 +114,7 @@ i64 except the pair of an overflow check, intrinsics other than the three overfl
 - **A faster linker** still is a process that reads the runtime and libc's symbols for every build.
 - **Copy-and-patch** needs clang to make its templates and gives slower code. **Cranelift** and **QBE** are good, but
   a dependency in Rust or C is what ADR-0068 wants to remove.
-- **Our own IR instead of LLVM's text.** Reading the text costs a third of a second for the whole compiler and
+- **Our own IR instead of LLVM's text.** Reading the text and compiling it takes 0.27 s for the whole compiler and
   about a millisecond for a small program. In exchange clang can check every program. This can be changed later.
 
 ## Consequences
@@ -85,7 +123,7 @@ i64 except the pair of an overflow check, intrinsics other than the three overfl
   `scripts/ax-own-test.py` in CI shows it when it is missing.
 - An executable of this kind is about 160 KB, because it holds the whole runtime.
 - It has no unwind tables and no debug information, as before.
-- axc grows by @@GROW@@.
+- axc grows by about 120 KB (3%).
 
 ## Next stages (beads under artex-afz0)
 

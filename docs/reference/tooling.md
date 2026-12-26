@@ -436,9 +436,9 @@ scripts/ax run program.ax --backend=own
 AX_BACKEND=own scripts/ax test program_tests.ax
 ```
 
-- It is for the edit and run cycle. A small program builds in about 10 ms instead of 75 ms, and
+- It is for the edit and run cycle. A small program builds in about 10 ms instead of 60 to 75 ms, and
   neither clang nor a linker runs.
-- It has no optimizer. The measured programs run between as fast and 2.2 times slower than with clang;
+- It has no optimizer. The measured programs run between as fast and 2.1 times slower than with clang;
   use the default for a program that has to be fast.
 - Output, error messages and exit status are the same. A program with undefined behaviour, such as a raw
   load outside its block, can differ, as it can between two clang settings.
