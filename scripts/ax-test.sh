@@ -295,6 +295,16 @@ else
   fail=1
 fi
 
+# The JIT inside an interpreted compiler: compiled code answers with an address there, which must not be
+# taken for a value.
+if AX_INTERP=eval AX_GC=1 AX_STD_DIR="$root/lib/std" AX_RT_CACHE="$root/compiler/target/native" \
+    "$axcbin" interp-test "$root/compiler/selfhost/tests/jit_tier_tests.ax" >/dev/null 2>&1; then
+  echo "==> jit_tier_tests on the reference evaluator OK"
+else
+  echo "==> FAIL: jit_tier_tests on the reference evaluator (AX_INTERP=eval axc interp-test)"
+  fail=1
+fi
+
 # Examples sweep (ADR-0099 step 4): every shipped example must pass the NATIVE front end
 # (`ax check` — parse + typecheck + grade-check). This replaces the retired Rust-host oracle
 # harness (tests/ax_examples.rs); host-dialect files live in examples/history/, not here.
