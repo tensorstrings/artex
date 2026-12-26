@@ -29,6 +29,9 @@ not change.
 3. **POWER.** A loop whose states are updated linearly modulo m, with 0 < m <= 2^30 and non-negative
    states, is one matrix. From 64 steps on, N steps are its N-th power, about log2 N squarings. A
    WINDOW helper is such a loop too, so `fib(n) mod p` at n = 10^18 is immediate.
+   `compiler/proofs/matrix_power.lean` proves the jump and lists what must be checked: every variable is
+   reduced by the step, or is the cursor and moves by exactly k, or is passed on as it is. The last two are read
+   off the code, not off polynomials with `%` erased: those of `s % m + 0` and `s` are equal (artex-51ev).
 4. **The loop itself is untouched.** The call that enters a loop first jumps ahead by as many steps
    as are proved safe, then runs the loop from there. If nothing is safe, it starts at step 0.
 5. **The same deaths by overflow.** Integers trap outside [-2^62, 2^62-1]. Each formula has size
