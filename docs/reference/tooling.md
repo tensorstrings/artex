@@ -195,6 +195,9 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_GC_STATS=1` | print one line per collection to standard error. |
 | `AX_INTERP=eval` | on the interpreter tier, use the reference tree-walking evaluator instead of the prepared one (ADR-0198). Results are the same; it is 20 to 200 times slower. `AX_INTERP=prep` does the opposite: a program the prepared evaluator does not cover is an error (exit status 3) with the place and the reason, instead of running on the reference. |
 | `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. The JIT belongs to the reference evaluator, so this also selects that one. |
+| `AX_JIT=own` | the same with [our own backend](#the-two-backends), on x86-64 Linux: a hot function is compiled in about a millisecond, in memory, without clang and without a cache. What the backend refuses stays interpreted. |
+| `AX_JIT_WARMUP=<calls>` | how often a function is called before the JIT compiles it. Default: 8 for `AX_JIT=1`, 32 for `AX_JIT=own`; `1` compiles everything it can. |
+| `AX_JIT_STATS=1` | with `AX_JIT=own`: one line on standard error for each compiled region, or the reason why it was not compiled. |
 | `AX_JIT_DIR=<dir>` | where the JIT cache lives; use a directory only you can write. Default: `ax_jit_$USER` under `$TMPDIR` or `/tmp`, refused unless you own it with mode 0700. |
 | `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
 | `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter (the same as `--native-only`). |
@@ -447,6 +450,9 @@ AX_BACKEND=own scripts/ax test program_tests.ax
 - The linker still runs, through clang, in three cases: a program that needs the interpreter,
   `AX_MEMORY=manual` and `manual-debug`, and a runtime (`rt.ax`, `gc.ax`) newer than the built toolchain.
 - The executable has fixed addresses, contains the whole runtime (about 160 KB) and has no debug information.
+
+`scripts/rebuild-native.sh --dev` uses this backend to build `axc` itself from source in a few seconds, for work on
+the compiler. It checks nothing: run the full `scripts/rebuild-native.sh` before a commit.
 
 `scripts/ax-own-test.py` compares the two backends over the snippets, demos and benches of this repository.
 

@@ -28,7 +28,7 @@ MODULES = ["x64.ax", "elf.ax", "own.ax"]
 
 
 def limits():
-    resource.setrlimit(resource.RLIMIT_AS, (12 << 30, 12 << 30))
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))      # some probes allocate until they are stopped
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 

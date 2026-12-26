@@ -28,7 +28,7 @@ One unit split into modules (`artex-9iz.2`), wired by `use`, sharing one flat na
 | `lia.ax` | the native solver, Z3-free: Fourier–Motzkin over linear arithmetic, plus the `/`, `%` and product lowering, function-term reduction and the bounded counterexample search (`artex-6eq`, ADR-0162, ADR-0161) |
 | `smt.ax` | the Z3 *subprocess* driver — VC IR → SMT-LIB v2, verdict parsing (ADR-0099 step 3); Z3 is the oracle, asked only about what `lia.ax` leaves undecided (ADR-0162) |
 | `cert.ax` | the certificate checker: every native PROVED/REFUTED in `ax verify` is re-checked here, and a rejected certificate fails the run (ADR-0164); `certio.ax` exports certificates (`--cert`, `--lean`) |
-| `jit.ax` | the native adaptive JIT tier — the compiler IS the JIT (ADR-0100, `AX_JIT`) |
+| `jit.ax` | the native adaptive JIT tier — the compiler IS the JIT (ADR-0100, `AX_JIT`; with our own backend, ADR-0212) |
 | `acir.ax` | refinement → ACX-IR circuit lowering + the GF(p) flatten/range gadgets (ADR-0101 era) |
 | `artex.ax` | the entry: `use` list, self-hosted module resolution, drivers, `main` |
 | `rt.ax` | **the value model in Artex** (ADR-0050, `artex-9j2`) — emitted as `rt.ll`, linked into every binary |

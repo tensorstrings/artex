@@ -49,6 +49,27 @@ The three modules are `x64.ax` (instructions), `elf.ax` (object file and executa
 - **Overflow checks** use the flags of the operation itself, and the same message and position follow, because
   they are part of the IR.
 
+### The JIT (`AX_JIT=own`)
+
+`AX_JIT=1` runs `clang -shared` on the whole unit once a function has been called 8 times. `AX_JIT=own` uses our
+backend in the same place, and is opt-in in the same way.
+
+- **In memory, no file.** Code and constants are written into fresh pages, which are then made executable and
+  no longer writable, before the first call. Data stays in pages that cannot be executed. So no page is ever both.
+  There is no cache, no temporary file, and no directory whose owner has to be checked.
+- **A region is the hot function and what it calls**, not the whole unit. The unit is parsed and checked once;
+  every region is emitted from that.
+- **Names of the runtime** are looked up in the running process. Each gets a jump and its address behind the code, so
+  the distance to the runtime does not matter.
+- **Warmup is 32 calls** (loops: at the first entry). `AX_JIT_WARMUP=n` changes it; 1 compiles everything, which is
+  what the tests use. A unit larger than 100 KB must first have run about as long as preparing it takes.
+- **Deaths** in compiled code have their position, as in `ax build`. With `AX_DEATH_JSON=1` the JIT is off, because
+  compiled code prints a death as text only.
+- **A refused region stays interpreted.** `AX_JIT_STATS=1` prints every region with its time, or the reason for the
+  refusal; `ax-own-test.py` counts a refusal as an error.
+- When the compiler is itself interpreted (a test that imports it), the inner JIT compiles nothing and says so:
+  the backend builds strings from raw memory, which an interpreter does not see as strings.
+
 ## What is trusted
 
 A wrong answer can come from the three modules, from the three jumps patched into the base, and from the
@@ -107,6 +128,22 @@ The compiler built by our backend writes the same IR for itself, byte for byte.
 Linking costs as much as compiling, so an own compiler with the usual linker would still need about 35 ms.
 This is why the executable is written directly.
 
+The JIT, one region: clang 50 to 65 ms (then cached), own 0.3 to 0.9 ms, plus once per unit 0.1 ms for a
+small one, 10 to 20 ms for 50 to 70 KB of source, and over 2 s for a test that imports the compiler. Whole runs in
+milliseconds, warmup 32:
+
+| | reference evaluator | with clang, no cache | with own | default evaluator, no JIT |
+|---|---|---|---|---|
+| hot scalar loop | 362 | 71 | 12 | 16 |
+| merkle tests | 485 | 369 | 219 | 34 |
+| std_json tests | 96 | 334 | 107 | 33 |
+| algebra tests | 364 | 194 | 47 | 36 |
+| air_fri tests | 1943 | 1021 | 828 | 93 |
+
+Warmup 1 to 32 gives the same times where something is hot; at 128 and 512 the hot loop takes 19 and 56 ms.
+The last column matters: the JIT belongs to the reference evaluator (`eval.ax`), and the default one (`prep.ax`,
+ADR-0198) is faster without a JIT except for hot scalar loops.
+
 ## Why not another way
 
 - **A cheaper clang setting.** `clang -O0` halves the compile time but not the linking, and its programs are
@@ -124,12 +161,19 @@ This is why the executable is written directly.
 - An executable of this kind is about 160 KB, because it holds the whole runtime.
 - It has no unwind tables and no debug information, as before.
 - axc grows by about 120 KB (3%).
+- The CI step (`ax-own-test.py -j 4`) takes 3.5 minutes on the machine above and at most 6.5 GB of memory. Two probes
+  allocate until they are stopped, so every program may have at most 2 GB.
+
+## The compiler for the edit cycle
+
+`scripts/rebuild-native.sh --dev` builds axc from source with this backend: 6.5 s, of which clang does the linking only.
+The compiler of the last full build emits the source; the runtime and the collector are clang's and are only compiled
+again when they change. There is no fixpoint check, and such an axc never becomes a seed. The gate before a commit is
+still clang and the fixpoint. One full run of the test suite on such an axc passed.
 
 ## Next stages (beads under artex-afz0)
 
-1. The JIT: `jit.ax` runs `clang -shared` for each hot region, about 100 ms. The region's code can be written
-   into memory in the process. This needs position-independent references to the runtime.
+1. The JIT on the default evaluator, where it would help ordinary runs.
 2. The collector's inline assembly (saving the registers), so that the runtime can be ours too.
-3. The compiler itself with this backend, for its own edit cycle.
-4. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
-5. arm64 for Apple Silicon.
+3. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
+4. arm64 for Apple Silicon.

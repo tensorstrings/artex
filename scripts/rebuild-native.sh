@@ -100,7 +100,7 @@ if (( dev )); then
     case "$2" in
       */rt.o|*/gc.o) if cmp -s "$1" "$2.dev.ll"; then return; fi
                      clang -O2 "${sections[@]}" -Wno-override-module -c "$1" -o "$2"; cp "$1" "$2.dev.ll" ;;
-      *) "$out/axc_gen1" own-obj "$1" "$2" ;;
+      *) local why; why=$("$out/axc_gen1" own-obj "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; } ;;
     esac
   }
   compile_self() { compile "$1" "$2"; }
@@ -174,7 +174,7 @@ cp selfhost/rt.ax selfhost/gc.ax "$out/"
 # What `ax build --backend=own` appends a program to (ADR-0212, elf.ax elf_exe): the runtime and libc,
 # without and with the collector, linked once into a program with fixed addresses.
 if [[ "$AX_HOST" == linux-x86_64 ]]; then
-  "$out/axc" own-obj --stub "$out/own.o"
+  "$out/axc" own-obj --stub "$out/own.o" >/dev/null
   export_dynamic="-Wl,-z,noseparate-code,--dynamic-list=$out/rt.dyn"
   link -no-pie "$out/own.o" "$out/rt.o" -o "$out/own.exe"
   link -no-pie "$out/own.o" "$out/rt.o" "$out/gc.o" -o "$out/owngc.exe"
