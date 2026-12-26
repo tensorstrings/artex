@@ -98,7 +98,7 @@ Output:
   move the program to the slower interpreter; `ax build` prints a note when it does.
 - `return` leaves a multi-shot handler's block at the first path that reaches it.
 - Out of `with Region { }`, the value is copied to the memory outside first, so no `region_result` is
-  needed. A closure cannot be copied out this way when the collector is on.
+  needed. A closure made in the region cannot be copied out this way when the collector is on.
 - It is refused in a handler clause, a loop header and a match guard.
 
 ```artex

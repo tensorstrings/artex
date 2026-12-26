@@ -120,6 +120,26 @@ EOF
 AX_GC=1 "$ax" build --native-only leave.ax
 ( [[ "$(uname)" == Darwin ]] || ulimit -v 1000000; ./leave )
 
+# Outer variables assigned in a region (ADR-0211): the same output with and without the collector, and
+# under stress, where a value left in the arena reads as poison. Then a loop that must not grow.
+grep -v '^//' "$root/compiler/selfhost/tests/prep/ok_region_vars.ax" > rvars.ax
+"$ax" build --native-only rvars.ax
+./rvars > rvars.plain
+AX_GC=1 "$ax" build --native-only rvars.ax
+./rvars | cmp - rvars.plain
+AX_GC_STRESS=200 ./rvars | cmp - rvars.plain
+cat > rvloop.ax <<'EOF'
+fn main() -> i64 {
+    var c := 0
+    var l := [0]
+    var s := ""
+    for i in 0..3000000 { with Region { let t = [i, i, i]  c := c + len(t)  l := [i, get(l, 0)]  s := "k${i}"  if i % 5 == 0 { continue }  l := push(l, c)  0 } }
+    if c == 9000000 && len(l) == 3 && s == "k2999999" { 0 } else { 1 }
+}
+EOF
+AX_GC=1 "$ax" build --native-only rvloop.ax
+( [[ "$(uname)" == Darwin ]] || ulimit -v 1000000; ./rvloop )
+
 # Conservative roots can look like a List header followed by arbitrary
 # bytes. The word "@row:chk" triggered a false buffer hit on Darwin.
 cat > gcwords.ax <<'EOF'

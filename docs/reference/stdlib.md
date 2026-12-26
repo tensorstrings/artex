@@ -728,6 +728,18 @@ value out, or keep both containers inside the region.
 A list or dict from outside may grow inside a region: `push(outer, 7)` and
 `insert(outer, "k${i}", 7)` are fine, because only the stored value has to outlive the region.
 
+A `with Region { }` block may assign a `var` from outside. A value made in the block is copied out before
+the memory is released, so no `region_result` is needed:
+
+```
+var last := [0]
+for i in 0..n { with Region { let t = [i, i * i]  last := t  0 } }
+```
+
+A value from outside is not copied, and two names for one list stay two names for one list. A closure or
+a raw buffer made in the block cannot be assigned to an outer `var`: `AX0032` names the variable.
+`rows := push(rows, [i])` is rejected as a store into `rows`; write `push(rows, region_result([i]))`.
+
 The check can miss a store of a helper's own allocation behind an unknown guard, an
 indirect call, or a reference extracted from another container.
 Keep region allocations local even when the checker accepts the program.
