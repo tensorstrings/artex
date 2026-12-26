@@ -38,3 +38,12 @@ of the values, and lets the verifier see each path. In way 3 only the statement 
   type at the `return`, but a refinement on the result is not proved through it.
 - `return` out of `with H { }` runs on the interpreter in the cases where `break` already does.
 - A `return` in a loop sets `@loopbc:`, so nothing assumes the loop condition is false afterwards.
+
+## Correction, 2026-12-25
+
+The first version refused a plain guard in a function whose result is not a number:
+`fn f(a: i64) -> Str { if a < 8 { return "low" }  "high" }`. The `0` that ends a block without a value
+was kept as code after the `return`, and its type met the type of the result. That `0` is now dropped,
+and real code after a `return` is checked in a branch of its own. In the same way, a jump out of a
+statement that assigns took its slot's type from the way that goes on; the slot is `Dyn` now. The tests
+had covered these forms only with integer results. The tier fuzzer found it once it generated `return`.
