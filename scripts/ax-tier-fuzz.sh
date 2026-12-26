@@ -303,7 +303,7 @@ selftest() {
   sed 's/f(4)/f(3)/' "$f" > "$p"
   st_expect "position of a death" "DIFF native/interp:position:div0" 'interp:s/print(100/print( 100/' "$p"
   st_expect "position of a death, prep" "DIFF interp/prep:position:div0" 'prep:s/print(100/print( 100/' "$p"
-  st_expect "a program prep refuses" "DIFF prep:norun" 'prep:s/^    0$/    mem_alloc(8)  0/' "$f"
+  st_expect "a program prep refuses" "DIFF prep:norun" 'prep:s/^    0$/    nosuch(8)  0/' "$f"
   # a program that needs the interpreter is not a native pass
   st_expect "no silent fallback" "DIFF native:norun" "" "$root/docs/reference/snippets/pitfalls_9.ax"
   # the VM refuses a builtin it does not have, instead of answering something else

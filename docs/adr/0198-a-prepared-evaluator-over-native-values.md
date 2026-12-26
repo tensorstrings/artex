@@ -21,7 +21,7 @@ ran it 31 to 63 times faster. The owner ruled that this replaces the walker, in 
    `fn(frame) -> value`. Values are the native tagged words, so an interpreted list is a native list.
 2. **`eval.ax` stays as the reference.** It defines the behaviour, and it runs whatever `prep.ax` refuses.
    `axc interp-run`, the interpreter side of `ax run` and `ax test`, and programs built with the interpreter
-   embedded all go through `prep.ax` first. The REPL stays on `eval.ax`.
+   embedded all go through `prep.ax` first, and so does each line of the REPL.
 3. **Refusal happens at preparation**, before anything runs, with a position and a reason, for every function
    the entry can reach. `ax test` decides it for each test separately.
 4. **`AX_INTERP=eval` forces the reference. `AX_INTERP=prep` forbids it**: a refusal is then an error with exit
@@ -55,17 +55,14 @@ rules of ADR-0193. A signal is the raw word 8, which no value is; each node pass
 ## Coverage
 
 Covered: the whole language, floats, dicts, `break` and `continue`, `assert`, `panic`, `exit`, file and
-process I/O, Casts, regions, and all effect forms.
+process I/O, Casts, regions, all effect forms, f32 arrays held in other values, raw memory and foreign calls
+(`mem_*`, the loads and stores, `tag`, `untag`, `is_null`, `arrf_at`, `cell_val`, the `sys_*` calls, `dlopen`,
+`dlsym`, `call3`, `call6`). [ADR-0207](0207-raw-words-in-the-prepared-evaluator.md) says how a raw word is kept
+apart from a value and from the evaluator's own marks. `call_sgemm` dies when it is reached, as in `eval.ax`.
 
-Refused:
-
-- raw memory and foreign calls: `mem_*`, `load64`/`store64` and the other widths, `tag`, `untag`,
-  `is_null`, `dlopen`, `dlsym`, `call3`, `call6`, `arrf_at`. A raw word can equal the signal or
-  another marker. `isfix`, `bufwit_lst` and `bufwit_bad`, which fused loops and f32 code use to test a value,
-  are covered: with raw words refused where they are made, they only ever see program values;
-- an f32 array held in another value;
-- calls no checked program has: an unknown function or operation, a wrong number of arguments, a `main` with
-  parameters.
+Refused, and so run by `eval.ax`: only what no checked program has. That is an unknown function or operation, a
+wrong number of arguments, a `main` with parameters, and source that did not parse. The REPL checks nothing, so
+it meets these.
 
 ## Measurements
 
@@ -92,7 +89,8 @@ the whole run goes from 12.8 s to 10.9 s.
 ## Tests
 
 - `compiler/selfhost/tests/prep/diff.sh` (in `ax-test.sh`): programs, deaths, refusals and a dying test unit, on both
-  evaluators; output, error output and exit status must be equal.
+  evaluators; output, error output and exit status must be equal. The raw-memory programs also run without a
+  collector, and one that keeps values only in raw memory runs with a collector that works all the time.
 - `scripts/ax-tier-fuzz.sh` has a `prep` tier. It must agree with the reference exactly, and a refusal of a
   generated program is a finding.
 
@@ -106,6 +104,6 @@ the whole run goes from 12.8 s to 10.9 s.
 
 - **Widen the JIT.** It needs clang in the process and a type for each value. It does not help effects.
 - **Speed up `eval.ax`.** Its cost is the dictionary environments and boxed values, which are its design.
-- **Drop `eval.ax`.** Then nothing independent checks `prep.ax`, and raw memory has no interpreter.
+- **Drop `eval.ax`.** Then nothing independent checks `prep.ax`.
 - **Decide per function whether frames may be pooled.** It needs an escape analysis that must be right.
   Copying at capture needs none.
