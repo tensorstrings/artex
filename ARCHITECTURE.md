@@ -18,7 +18,7 @@ One unit split into modules (`artex-9iz.2`), wired by `use`, sharing one flat na
 | `shadow.ax` | scope for the checker: gives a local that shares a top-level fn's name a name of its own, so the type, effect and grade walks never confuse them |
 | `parse.ax` | recursive-descent parser for real Artex block syntax (ADR-0026) |
 | `prep.ax` | the interpreter: prepares a program into native closures over native values, and refuses what it does not cover (ADR-0198) |
-| `eval.ax` | tree-walk evaluator + builtins: the reference, and the fallback for what `prep.ax` refuses (raw memory, foreign calls) |
+| `eval.ax` | tree-walk evaluator + builtins: the reference, and the fallback for what `prep.ax` refuses (only programs that do not check) |
 | `emit.ax` | the bytecode emitter (ADR-0031) |
 | `llvm.ax` | the native backend — emits textual LLVM IR (ADR-0034) + the `axc` CLI drivers |
 | `vm.ax` | the bytecode VM, **itself written in Artex** (`artex-bj6.12`) |

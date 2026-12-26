@@ -51,6 +51,12 @@
   "handle"
   "gr"
   "lemma"
+  "implement"
+  "by"
+  "when"
+  "carry"
+  "to"
+  "using"
   "decreases"
   "within"
   "assert"
@@ -96,12 +102,17 @@
 (operation_grade "ghost" @keyword.modifier)
 
 (cast_expression "as" @keyword.operator)
+(carry_declaration "as" @keyword)
 
 ; ── functions ───────────────────────────────────────────────────────────────
 (function_definition
   name: (identifier) @function)
 (lemma_definition
   name: (identifier) @function)
+(implement_declaration
+  [specification: (identifier) function: (identifier) lemma: (identifier)] @function)
+(carry_declaration
+  [lemma: (identifier) function: (identifier) using: (identifier) name: (identifier)] @function)
 (macro_definition
   name: (identifier) @function.macro)
 (instance_operation

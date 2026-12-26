@@ -51,6 +51,8 @@ module.exports = grammar({
     $._continuing_bracket,
     '(',
     ')',
+    '[',
+    'return',
   ],
 
   conflicts: $ => [
@@ -66,6 +68,8 @@ module.exports = grammar({
       $.use_declaration,
       $.function_definition,
       $.lemma_definition,
+      $.implement_declaration,
+      $.carry_declaration,
       $.type_alias_declaration,
       $.enum_declaration,
       $.struct_declaration,
@@ -112,6 +116,29 @@ module.exports = grammar({
       field('parameters', $.parameters),
       repeat($._signature_clause),
       field('body', $.block),
+    ),
+
+    // `implement SPEC by FN [when COND] using LEMMA` (parse_implement, ADR-0195)
+    implement_declaration: $ => seq(
+      'implement',
+      field('specification', $.identifier),
+      'by',
+      field('function', $.identifier),
+      optional(seq('when', field('condition', $._expression))),
+      'using',
+      field('lemma', $.identifier),
+    ),
+
+    // `carry LEMMA to FN using LEMMA as NAME` (ADR-0195)
+    carry_declaration: $ => seq(
+      'carry',
+      field('lemma', $.identifier),
+      'to',
+      field('function', $.identifier),
+      'using',
+      field('using', $.identifier),
+      'as',
+      field('name', $.identifier),
     ),
 
     // `type Name = T` (parse_alias_def, ADR-0149)
@@ -458,7 +485,8 @@ module.exports = grammar({
     // an expression or a type; the tree shows them as '(' and '['. A `(` or `[` that opens a line
     // starts a new expression, and so does a `(` after a gap behind a `)` (lexer.ax lex_punct);
     // those are the plain '(' and '['. The plain '(' and ')' are in `externals` too, so that the
-    // scanner knows when the last token was a `)`.
+    // scanner knows when the last token was a `)`. A bracket behind `return` is plain too: it opens the
+    // value, so 'return' and '[' are external as well.
 
     _expression: $ => choice(
       $._name,

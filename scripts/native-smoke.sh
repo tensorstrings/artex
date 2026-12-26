@@ -639,11 +639,11 @@ for cmd in check verify test build run; do
   grep -Fq 'fresh struct' alias_factory.log
 done
 
-# A non-tail handler around I/O needs the embedded interpreter. Runtime errors
+# A handler that resumes twice around I/O needs the embedded interpreter. Runtime errors
 # must reach the shell even if the interpreter's value projection returns zero.
 cat > fallback.ax <<'EOF'
-effect Ask { ask() -> i64 }
-handler H for Ask { ask() => { let r = resume(1)  r + 100 } }
+effect Ask { gr[2] ask() -> i64 }
+handler H for Ask { ask() => resume(1) + resume(100) }
 fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
 fn main() -> i64 { print(with H { body() })  get([1], 4) }
 EOF

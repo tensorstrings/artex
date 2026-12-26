@@ -41,10 +41,10 @@ lsp() {
     printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body"
   done | "$ax" lsp
 }
-# A non-tail resume around I/O needs the interpreter: the embedded build and the interpreter child.
+# A handler that resumes twice around I/O needs the interpreter: the embedded build and the interpreter child.
 cat > dynamic.src <<'EOF'
-effect Ask { ask() -> i64 }
-handler H for Ask { ask() => { let r = resume(1)  r + 100 } }
+effect Ask { gr[2] ask() -> i64 }
+handler H for Ask { ask() => resume(1) + resume(99) }
 fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
 fn test_body() -> i64 { with H { body() } - 102 }
 fn main() -> i64 { print("ran:dynamic")  with H { body() } - 95 }

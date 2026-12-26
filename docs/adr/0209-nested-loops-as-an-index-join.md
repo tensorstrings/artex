@@ -47,6 +47,9 @@ A pass runs after `algebra` and `table`. For an outer loop `o` and an inner loop
    enumeration of loops and the limits in 7 are not: they decide only speed. `AX_ALGEBRA=0` turns
    the pass off.
 
+9. **A program's own function under a builtin's name turns the pass off** (`az_own`). The generated code calls builtins by
+   name and would reach the program's function. The same test now guards the memo tables (ADR-0205) and POWER (ADR-0194).
+
 ## Evidence
 
 - `tests/join_tests.ax`: 41 programs on both evaluators and natively, pass on and off, with the

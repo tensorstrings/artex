@@ -328,7 +328,12 @@ Which handler shapes compile natively (ADR-0166):
   `continue`, is fine.
 - **A handler whose clauses never resume** behaves like `try`: the body runs once and stops at
   its first perform, whose clause gives the value of the block. It may print.
-- **A handler with a clause that resumes in non-tail position, or more than once,** replays:
+- **A handler with a clause that works on after `resume`** (`let r = resume(x)  r + 1`), or that
+  resumes on some paths only, runs its body once too, whatever the body does. The clause runs at the operation,
+  up to the `resume`; the rest of it runs when the `with` block ends, the last operation's first. A path without
+  `resume` stops the block there. This needs `resume` in the clause itself, not under a `try` or a `with` of the
+  clause or in a function it calls.
+- **A handler of a multi-shot operation** (declared `gr[2]`, `gr[*]`) replays:
   for every resume the body runs again from its start, re-using the values already decided
   (on both tiers). An operation the body performs on a handler *outside* this one happens once:
   its result is recorded and read back. It compiles natively only when re-running the body is unobservable: no I/O,
@@ -375,9 +380,7 @@ Output (no `note:` line: the program is native):
 5
 ```
 
-A few results differ on the interpreter tier: code before a non-tail-resumed operation runs
-again, and an operation named like a builtin calls the builtin (see [pitfalls](pitfalls.md),
-items 8 and 11).
+Under a replaying handler the code before an operation runs again (see [pitfalls](pitfalls.md), item 11).
 
 ## Effects for the machine, and tests
 

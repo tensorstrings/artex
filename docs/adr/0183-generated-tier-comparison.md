@@ -32,6 +32,12 @@ interpreter compares the interpreter with itself.
 6. **The harness tests itself first:** planted differences in output, status, death and position on
    each tier must be reported, and one planted in a generated program must be found and minimized.
 
+7. **CI runs all of it on every push** (self-test, corpus, 120 programs from a fixed seed). A program takes under a
+   second on all tiers; the whole run took 116 s on 6 processes. It had taken 31 minutes: the planted wrong operator
+   also turned loop counters backwards, so nearly every step of its minimization waited out a 10 s limit and a 60 s
+   retry. The plant now leaves assignments alone, and minimizing a disagreement that is not a timeout does
+   not retry (`TD_RETRY=0`). Longer searches stay manual: `--seed S --seconds T` (artex-4zj5).
+
 ## Not done
 
 - The VM has no static types: Bools and enums print differently and `Dyn` boundaries are unchecked.
