@@ -11,7 +11,7 @@ use ast::{narrow_hi, narrow_lo, range_head, range_tail}
 use ast::{assert_cmp, assert_ops}
 use ast::{ae_span, ae_span2, dynfld_head, fv_collect, is_num_str, is_tail_resume, is_test_name, is_tuple_tag, is_wrapping_builtin, arith_ovf_msg, arith_div0_msg, arith_nonnum_msg, ord_cpd_msg, ord_bool_msg, ord_mix_msg, is_bool_sp, pf_arr_msg, pf_list_msg, pf_set_msg, pf_noset_msg, pf_str_msg, pf_tuple_msg, pf_key_msg, pf_noidx_msg, pf_rf_msg, pf_match_msg, cast_head, cast_hint, cast_tail, cast_kind_txt, nlit_is, op_direct_eligible, rs_names, streq}
 use parse::{elaborate_run, macros_of, named_fix, parse, parse_defs, read}
-use jit::{jit_open, jit_sym}
+use jit::{jit_note, jit_open, jit_own, jit_region, jit_sym, jit_table, jit_us}
 use emit::{match_is_legacy}
 // ADR-0148 L0 (artex-e4sf): the positioned-death renderer is the check path's diag_render,
 // reused verbatim for tier parity. eval→llvm is within the existing eval→jit→llvm→eval SCC
@@ -1965,18 +1965,22 @@ fn jit_prune(cands: Dyn) -> Dyn {
     let nxt = jit_prune_once(cands, keys(cands), 0, dict())
     if len(keys(nxt)) == len(keys(cands)) { nxt } else { jit_prune(nxt) }
 }
-fn jit_scalar_set(ft: Dyn) -> Dyn { keys(jit_prune(jit_cand_go(ft, keys(ft), 0, dict()))) }
+fn jit_scalar_set(ft: Dyn) -> Dyn { jit_prune(jit_cand_go(ft, keys(ft), 0, dict())) }
 
 // seed the tier state onto the ftable (mutating maps, so every eval_call sees updates).
 fn jit_seed(src: Str, ft: Dyn) -> i64 {
     insert(ft, "$jit:src", src)
     insert(ft, "$jit:cnt", dict())
+    insert(ft, "$jit:warm", jit_warmup())
+    insert(ft, "$jit:t0", jit_us())
     insert(ft, "$jit:addr", dict())
     insert(ft, "$jit:lm", dict())   // $loop$ return shapes (J(a)): name -> 0 (int) | m >= 2 (carrier slots)
     0
 }
-pub fn jit_env_on() -> Bool { getenv("AX_JIT") == "1" }
-fn jit_warmup() -> i64 { 8 }
+// (a compiled function prints a death as text only)
+pub fn jit_env_on() -> Bool { death_json_on() == false && (getenv("AX_JIT") == "1" || jit_own()) }
+// calls of one function before its unit is compiled. AX_JIT_WARMUP=1 makes a test compile everything.
+fn jit_warmup() -> i64 { let w = getenv("AX_JIT_WARMUP")  if len(w) > 0 { str_to_int(w) } else if jit_own() { 32 } else { 8 } }
 fn jd_bump(ft: Dyn, f: Str) -> i64 {
     let m = get(ft, "$jit:cnt")
     let c = if has(m, f) { get(m, f) + 1 } else { 1 }
@@ -1996,8 +2000,49 @@ fn jit_install_go(ft: Dyn, h: i64, scal: Dyn, i: i64) -> i64 {
 }
 fn jit_install(ft: Dyn) -> i64 {
     insert(ft, "$jit:done", 1)
-    let scal = jit_scalar_set(ft)
-    if len(scal) == 0 { 0 } else { jit_install_go(ft, jit_open(get(ft, "$jit:src")), scal, 0) }
+    let scal = keys(jit_scalar_set(ft))
+    if len(scal) == 0 { 0 } else {
+        let t0 = jit_us()
+        jit_install_go(ft, jit_open(get(ft, "$jit:src")), scal, 0)
+        jit_installed(ft, scal, t0)
+    }
+}
+fn jit_installed(ft: Dyn, fs: Dyn, t0: i64) -> i64 {
+    var n := 0
+    for f in fs { n := if has(get(ft, "$jit:addr"), f) { n + 1 } else { n } }
+    jit_note("${int_to_str(n)} of ${int_to_str(len(fs))} functions installed, ${int_to_str(jit_us() - t0)} us")
+}
+// our own backend compiles the hot function and what it calls, nothing else: a function costs well under a
+// millisecond, and a unit may hold a thousand.
+fn jit_install_own(ft: Dyn, f: Str) -> i64 {
+    let t0 = jit_us()
+    if has(ft, "$jit:set") == false { insert(ft, "$jit:set", jit_scalar_set(ft)) }
+    let set = get(ft, "$jit:set")
+    if has(set, f) {
+        // Parsing a unit again takes about half a microsecond for each byte: seconds for a test that imports
+        // the compiler. Such a unit has to run that long first, so the JIT at most doubles the time of a short
+        // run. A smaller unit does not wait: a loop that is entered once would miss its only chance.
+        let wait = len(get(ft, "$jit:src")) / 2
+        if has(ft, "$jit:table") == false && wait > 50000 && get(ft, "$jit:warm") > 1 && jit_us() - get(ft, "$jit:t0") < wait {
+            insert(get(ft, "$jit:cnt"), f, 0)
+            return 0
+        }
+        if has(ft, "$jit:table") == false {
+            insert(ft, "$jit:table", jit_table(get(ft, "$jit:src"), if has(ft, "@path") { get(ft, "@path") } else { "" }))
+            jit_note("unit of ${int_to_str(len(get(ft, "$jit:src")))} bytes prepared, ${int_to_str(jit_us() - t0)} us")
+        }
+        let t1 = jit_us()
+        let fs = [f]
+        jit_closure(set, fs, 0, insert(dict(), f, 1))
+        jit_install_go(ft, jit_region(get(ft, "$jit:table"), fs), fs, 0)
+        jit_installed(ft, fs, t1)
+    } else { 0 }
+}
+fn jit_closure(set: Dyn, fs: Dyn, i: i64, seen: Dyn) -> i64 {
+    if i < len(fs) {
+        for g in keys(get(set, fs[i])) { if has(seen, g) == false { insert(seen, g, 1)  push(fs, g) } }
+        jit_closure(set, fs, i + 1, seen)
+    } else { 0 }
 }
 // dispatch: an installed fn with all-int args runs native via call3 (missing args pad with 0 —
 // the callee reads only its own arity); otherwise interpret, counting toward the one-shot install.
@@ -2057,12 +2102,12 @@ fn jit_dispatch(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         // a $loop$ helper warms at its FIRST entry: the loop's heat is its iterations, which run
         // inside eval_tce's self-tail frame and never re-enter this dispatch — the entry-call count
         // stops at 1 forever, so an 8-call warmup would never fire for a once-entered hot loop (J(a)).
-        let w = if jsl_is_loopn(f) { 1 } else { jit_warmup() }
+        let w = if jsl_is_loopn(f) { 1 } else { get(ftable, "$jit:warm") }
         if c == w {
             // install, then RE-DISPATCH this same call: without it the triggering call runs its
             // whole (possibly 1M-iteration) body interpreted and the cold-run win is lost. Safe:
-            // "$jit:done" is set, so the re-entry either runs native or falls to eval_user (c = 0).
-            let ins = jit_install(ftable)
+            // it is installed or its count has passed w, so the re-entry runs native or falls to eval_user.
+            if jit_own() { jit_install_own(ftable, f) } else { jit_install(ftable) }
             jit_dispatch(f, argv, env, ftable, sp)
         }
         else { eval_user(f, argv, env, ftable, sp) }
