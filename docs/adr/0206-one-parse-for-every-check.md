@@ -75,10 +75,47 @@ Output and exit codes were compared for 7,000 mutated programs (`check`, `check 
   `match` arm, which compare constructor names one arm at a time, and the check that a list element is a
   syntax tree node. A `match` that switches on a number would help every program and is a change to code
   generation.
-- `interp-run` still parses the unit once more to run it (`prep.ax prep_table`).
+- `interp-run` parsed the unit once more to run it. The addition below removes that.
 
 ## Alternatives
 
 - **A cache on disk.** It must be invalidated, and does not help the first run.
 - **Taking the module tables from the unit's parse.** Renaming needs the module tables before the unit exists.
 - **Running the front end uncollected in a child process.** It costs every small program a process.
+
+## Addition, 2026-12-26: the interpreter runs the table that was checked
+
+After the decision above, `ax interp-test` still read, planned and parsed a unit twice: once in a gate
+process, once in the process that ran the tests. `interp-run` parsed twice in one process.
+
+8. **The process that interprets a unit also runs its gate, on one parse.** `u_run_table` gives the
+   preparation passes a `parsed_table` of their own and then drops the unit's modules, plan, tokens and
+   parse. The command `interp-test-gate` is gone. A test process that is started again after a crash skips
+   the gate, as before.
+9. **`test-check` checks names and then types on one parse.** The command `test-types` is gone. `test-scan`
+   lexes once, not three times.
+10. **The reserved names are read from the runtime's own declaration lines.** Every command used to emit
+    two whole modules to find them. A test in `diag_tests.ax` compares the set with the names of emitted
+    modules.
+11. **Two strings that grew by appending are built from parts**: the runtime's one-byte string constants,
+    and the snapshot `type_loops` compares between rounds.
+
+Before is 9334b18, after is this change, least wall time of interleaved runs on a shared machine. Memory is
+the peak of the largest process.
+
+| Command | Program | Before | After | Memory before | Memory after |
+|---|---|---|---|---|---|
+| `check` | tiny | 5.9 ms | 3.6 ms | 11 MB | 6 MB |
+| `run` | tiny | 7.3 ms | 4.8 ms | 11 MB | 6 MB |
+| `interp-run` | tiny | 7.1 ms | 4.8 ms | 10 MB | 7 MB |
+| `run` | `10_collections.ax` | 111 ms | 103 ms | 28 MB | 28 MB |
+| `interp-run` | `10_collections.ax` | 43 ms | 37 ms | 21 MB | 21 MB |
+| `test` | `std_json_tests.ax` | 422 ms | 422 ms | 90 MB | 91 MB |
+| `interp-test` | `std_json_tests.ax` | 33 ms | 32 ms | 17 MB | 21 MB |
+| `check` | `dynarithdyn_tests.ax` | 1045 ms | 1043 ms | 677 MB | 677 MB |
+| `test` | `dynarithdyn_tests.ax` | 11.64 s | 8.52 s | 1792 MB | 1781 MB |
+| `interp-test` | `dynarithdyn_tests.ax` | 4.95 s | 2.66 s | 1010 MB | 1073 MB |
+
+What is left in `interp-test` of the large unit is one garbage collection (about 0.74 s) and linear walks.
+The processes of `ax test` still parse separately; ADR-0188 keeps them apart for memory. `type_loops` types
+every loop again in each round (artex-cux6).

@@ -38,6 +38,9 @@ call site) found four causes.
    largest, not their sum. A phase that ends outside its protocol fails the run by name. The interpreter's
    refusals run once in `interp-test-gate`, not in the process that runs the tests. The name checks use
    one lex and one parse, in `ax check` too.
+   *(2026-12-26: `test-types` is now part of `test-check`, and `interp-test-gate` part of the process that
+   runs the tests, each on one parse; for `dynarithdyn_tests` the peak of `ax test` did not
+   rise and that of `interp-test` rose by 6%. See the addition to ADR-0206.)*
 3. **The interpreter pays for effect context only where there is one.** An environment that holds a
    multi-shot trail, frame or born set carries the key `$eff` (`ctx_put` is the only way to add one); a
    call from any other environment does not list its keys. The builtin class of a callee is memoized by

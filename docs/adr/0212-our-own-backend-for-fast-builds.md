@@ -164,6 +164,32 @@ ADR-0198) is faster without a JIT except for hot scalar loops.
 - The CI step (`ax-own-test.py -j 4`) takes 3.5 minutes on the machine above and at most 6.5 GB of memory. Two probes
   allocate until they are stopped, so every program may have at most 2 GB.
 
+## No JIT on the default evaluator (measured 2026-12-26)
+
+The next idea was to give `prep.ax` the same JIT. It was measured first, and not built. A copy of `prep.ax` timed every
+outermost call of a function that a JIT could take. *Scalar* is today's set: integers, Bools and strings. *Wide* is
+any first-order function without effects, closures, input or output, whatever its values. Both are upper bounds, as if
+compiled code took no time.
+
+| Programs | whole process | running | of it scalar | of it wide |
+|---|---|---|---|---|
+| the 29 that really run there (native code has no form for their effects) | 5695 ms | 424 ms | 5 ms | 298 ms |
+| of these without `std_hashdict_tests` | 5196 ms | 78 ms | 5 ms | 22 ms |
+| ledger, `balance` on 1000 transactions, forced onto it | about 370 ms | 140 ms | 5 ms | 56 ms |
+| 184 test files, forced onto it (`ax-test.sh` does this to compare) | | 64 s | 20 s | 49 s |
+
+So a scalar JIT saves at most 0.1% of the time of the programs that use this evaluator, and a wide one 5%, nearly all
+of it in one test file. In the test suite the bounds are 1% and 2% of its processor time. The scalar gain there comes from
+field arithmetic (`acirmod`, `acir`, `cstark`, `algebralaws`), which `ax test` runs natively anyway.
+
+The time goes elsewhere: 93% of those 5695 ms is reading, checking and preparing. A test that imports the compiler is
+read and parsed once to look for refusals and again to run, 2.3 s each time (artex-afz0.7).
+Since then it is parsed once: `dynarithdyn_tests` takes 2.7 s there and not 4.9 s (ADR-0206, addition).
+
+This would change with programs that compute much in pure functions and also need a handler that native code refuses.
+None in this repository does. Default-on would then still need: the wide set, because the scalar set misses most
+functions; a table built from the parse the evaluator already has; and deaths as JSON from compiled code.
+
 ## The compiler for the edit cycle
 
 `scripts/rebuild-native.sh --dev` builds axc from source with this backend: 6.5 s, of which clang does the linking only.
@@ -173,7 +199,6 @@ still clang and the fixpoint. One full run of the test suite on such an axc pass
 
 ## Next stages (beads under artex-afz0)
 
-1. The JIT on the default evaluator, where it would help ordinary runs.
-2. The collector's inline assembly (saving the registers), so that the runtime can be ours too.
-3. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
-4. arm64 for Apple Silicon.
+1. The collector's inline assembly (saving the registers), so that the runtime can be ours too.
+2. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
+3. arm64 for Apple Silicon.
