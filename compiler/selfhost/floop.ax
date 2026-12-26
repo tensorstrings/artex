@@ -1,0 +1,744 @@
+// selfhost/floop.ax — f32 array loops with their numbers in registers (ADR-0213).
+//
+// The value model boxes every float and the element reads test every array word, so clang can neither keep
+// a sum in a register nor vectorize. This module gives such code a second form, the FAST LOOP: raw i64
+// indexes, unboxed doubles, plain loads and stores. Two uses, both in program modules only:
+//
+//   1. `fl_plan`: a function that calls itself in tail position (every `for` and `while` is one) and
+//      reads or writes f32 elements. Its fast loop is put in front of its ordinary body.
+//   2. `fe_lower`: a tree of two or more elementwise `+ - * /` over variables, as one loop.
+//
+// SAME ANSWER. The fast loop starts only when a GUARD holds: every array is a raw f32 buffer (not a List,
+// not a `$buf` handle), every number has the kind the loop needs, every index is between 0 and 2^B. Under
+// the guard no integer operation can trap (`bits` below proves it) and no element read needs its tag test.
+// A bounds check stays, unless the loop's own condition proves it. When a check fails the loop BAILS: it
+// writes this iteration's variables back and continues in the ordinary body, which repeats the iteration
+// and dies where it always did. Repeating is harmless: a loop never reads an array that it writes (the
+// guard compares the addresses), so the stores of a repeated iteration store the same values again.
+// All floats stay f64 and every sum keeps its order; the only narrowing is the store. No fast-math flag.
+//
+// Anything outside the small language of `fl_ev` leaves the function as it was. AX_F32_LOOPS=0 turns the
+// module off (scripts/ax-f32-fuzz.py compares the two).
+use ast::{ae_dt, is_bool_sp}
+use lexer::{lex}
+use parse::{parse_defs}
+
+pub fn fl_on() -> Bool { getenv("AX_F32_LOOPS") != "0" }
+
+// ─── values: [kind, register, >= 0 ?, bits, key] ──────────────────────────────────────────────────
+// kind: "I" a raw integer, |v| <= 2^bits; "D" a double; "P" an array's word; "?" a parameter of the
+// function whose kind no use has told yet (`key` names it).
+fn fl_v(k: Str, r: Str, lo: Bool, bits: i64, key: Str) -> Dyn { push(push(push(push(push(list(), k), r), lo), bits), key) }
+fn fl_k(v: Dyn) -> Str { get(v, 0) }
+fn fl_r(v: Dyn) -> Str { get(v, 1) }
+fn fl_lo(v: Dyn) -> Bool { get(v, 2) }
+fn fl_bits(v: Dyn) -> i64 { get(v, 3) }
+fn fl_d(r: Str) -> Dyn { fl_v("D", r, false, 0, "") }
+// st: the state of one attempt. "kind", "vary" (what the passes learn), "again", "bad", "over", "B", ...
+fn fl_bad(st: Dyn) -> Dyn { insert(st, "bad", 1)  fl_v("I", "0", true, 0, "") }
+fn fl_num(st: Dyn) -> i64 { let n: i64 = get(st, "n")  insert(st, "n", n + 1)  n }
+fn fl_put(st: Dyn, s: Str) -> i64 { push(get(st, "out"), s)  0 }
+fn fl_op(st: Dyn, s: Str) -> Str { let r = "%fl${int_to_str(fl_num(st))}"  fl_put(st, "${r} = ${s}")  r }
+fn fl_slot(st: Dyn, s: Str, k: Str) -> i64 { push(get(st, "slots"), "${s} = alloca ${fl_ty(k)}")  0 }
+fn fl_ty(k: Str) -> Str { if k == "D" { "double" } else { "i64" } }
+fn fl_store(st: Dyn, v: Dyn, s: Str) -> i64 { let t = fl_ty(fl_k(v))  fl_put(st, "store ${t} ${fl_r(v)}, ${t}* ${s}") }
+fn fl_log2(n: i64) -> i64 { var b := 0  var p := 1  while p < n && b < 61 { p := p * 2  b := b + 1 }  b }
+fn fl_pow2(b: i64) -> i64 { var p := 1  for i in 0..b { p := p * 2 }  p }
+fn fl_max(a: i64, b: i64) -> i64 { if a < b { b } else { a } }
+
+// `v` as a value of kind `k`; a parameter of unknown kind learns it, and the next pass uses it.
+fn fl_want(v: Dyn, k: Str, st: Dyn) -> Dyn {
+    if fl_k(v) == k { v }
+    else if fl_k(v) != "?" { fl_bad(st) }
+    else {
+        let ks = get(st, "kind")
+        let key: Str = get(v, 4)
+        insert(st, "again", 1)
+        if has(ks, key) { if get(ks, key) == k { 0 } else { fl_bad(st)  0 } } else { insert(ks, key, k)  0 }
+        fl_v(k, if k == "D" { "0.0" } else { "0" }, true, 0, key)
+    }
+}
+// the register of `v` as a double; an integer operand of float arithmetic widens, as in the interpreter.
+fn fl_dbl(v: Dyn, st: Dyn) -> Str {
+    if fl_k(v) == "I" { fl_op(st, "sitofp i64 ${fl_r(v)} to double") } else { fl_r(fl_want(v, "D", st)) }
+}
+fn fl_fop(op: Str, a: Dyn, b: Dyn, st: Dyn) -> Dyn {
+    let x = fl_dbl(a, st)
+    let y = fl_dbl(b, st)
+    fl_d(fl_op(st, "${op} double ${x}, ${y}"))
+}
+// integer `+ - *` inside 2^61, where the tagged operation cannot trap. `env` may know that the left
+// operand is below another value: then x + 1 is no larger than that one.
+fn fl_iop(op: Str, a0: Dyn, b0: Dyn, env: Dyn, st: Dyn) -> Dyn {
+    let a = fl_want(a0, "I", st)
+    let b = fl_want(b0, "I", st)
+    let up = "#up ${fl_r(a)}"
+    let n = if op == "mul" { fl_bits(a) + fl_bits(b) } else { fl_max(fl_bits(a), fl_bits(b)) + 1 }
+    let m: i64 = if op == "add" && fl_r(b) == "1" && fl_lo(a) && has(env, up) { get(env, up) } else { n }
+    if m > 61 { insert(st, "over", 1)  0 } else { 0 }
+    let r = fl_op(st, "${op} i64 ${fl_r(a)}, ${fl_r(b)}")
+    insert(get(st, "desc"), r, push(push(push(list(), op), a), b))
+    fl_v("I", r, op != "sub" && fl_lo(a) && fl_lo(b), m, "")
+}
+fn fl_arith(op: Str, x: AE, y: AE, env: Dyn, st: Dyn) -> Dyn {
+    let a = fl_ev(x, env, st)
+    let b = fl_ev(y, env, st)
+    if fl_k(a) == "D" || fl_k(b) == "D" { fl_fop("f${op}", a, b, st) }
+    else if op == "div" { fl_bad(st) }
+    else { fl_iop(op, a, b, env, st) }
+}
+
+// ─── bounds ───────────────────────────────────────────────────────────────────────────────────────
+fn fl_lt(a: Dyn, b: Dyn, env: Dyn) -> Bool { has(env, "#lt ${fl_r(a)} ${fl_r(b)}") }
+fn fl_parts(v: Dyn, op: Str, st: Dyn) -> Dyn {
+    let ds = get(st, "desc")
+    if !has(ds, fl_r(v)) { list() } else {
+        let d = get(ds, fl_r(v))
+        if get(d, 0) == op { push(push(list(), get(d, 1)), get(d, 2)) } else { list() }
+    }
+}
+// is 0 <= i < n known? From a condition i < n, or i = x * w + z and n = y * w with x < y, z < w.
+fn fl_inside(i: Dyn, n: Dyn, env: Dyn, st: Dyn) -> Bool {
+    if !fl_lo(i) { return false }
+    if fl_lt(i, n, env) { return true }
+    let s = fl_parts(i, "add", st)
+    let q = fl_parts(n, "mul", st)
+    if len(s) == 0 || len(q) == 0 { return false }
+    for a in 0..2 {
+        let p = fl_parts(get(s, a), "mul", st)
+        let z = get(s, 1 - a)
+        if len(p) == 2 && fl_lo(z) {
+            for b in 0..2 { for c in 0..2 {
+                let x = get(p, b)
+                let w = get(p, 1 - b)
+                if fl_lo(x) && fl_lo(w) && fl_r(get(q, 1 - c)) == fl_r(w) && fl_lt(z, w, env) && fl_lt(x, get(q, c), env) { return true }
+            } }
+        }
+    }
+    false
+}
+// go on only if the i1 `c` holds; else the ordinary body takes over at the start of this iteration.
+fn fl_check(st: Dyn, c: Str) -> i64 {
+    let l = "flok${int_to_str(fl_num(st))}"
+    insert(st, "bail", 1)
+    fl_put(st, "br i1 ${c}, label %${l}, label %flbail")
+    fl_put(st, "${l}:")
+}
+// the assumption every index variable starts an iteration with: 0 <= v <= 2^B.
+fn fl_range(v: Dyn, st: Dyn) -> i64 {
+    if fl_lo(v) && fl_bits(v) <= get(st, "B") { 0 }
+    else { fl_check(st, fl_op(st, "icmp ule i64 ${fl_r(v)}, ${int_to_str(fl_pow2(get(st, "B")))}")) }
+}
+
+// ─── expressions ──────────────────────────────────────────────────────────────────────────────────
+// the byte pointer of an array: made once by the guard, from the parameter that holds it.
+fn fl_ptr(v0: Dyn, st: Dyn, use_: Str) -> Str {
+    let v = fl_want(v0, "P", st)
+    insert(get(st, use_), fl_r(v), 1)
+    "%flq${substr(fl_r(v), 2, len(fl_r(v)) - 2)}"
+}
+fn fl_load(p: Str, off: Str, st: Dyn) -> Dyn {
+    let e = fl_op(st, "getelementptr i8, i8* ${p}, i64 ${off}")
+    let q = fl_op(st, "bitcast i8* ${e} to float*")
+    let f = fl_op(st, "load float, float* ${q}")
+    fl_d(fl_op(st, "fpext float ${f} to double"))
+}
+fn fl_evs(xs: Dyn, env: Dyn, st: Dyn) -> Dyn { let r = list()  for x in xs { push(r, fl_ev(x, env, st)) }  r }
+fn fl_bind(env: Dyn, x: Str, v: Dyn) -> Dyn { insert(dict_copy(env), x, v) }
+fn fl_ev(e: AE, env: Dyn, st: Dyn) -> Dyn {
+    if has(st, "bad") { return fl_bad(st) }
+    match e {
+        ANum(n, sp) => if is_bool_sp(sp) { fl_bad(st) } else { fl_v("I", int_to_str(n), n >= 0, fl_log2(if n < 0 { 0 - n } else { n }), "") },
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { fl_bad(st) },
+        AAdd(a, b) => fl_arith("add", a, b, env, st),
+        ASub(a, b) => fl_arith("sub", a, b, env, st),
+        AMul(a, b) => fl_arith("mul", a, b, env, st),
+        ADiv(a, b) => fl_arith("div", a, b, env, st),
+        ALet(x, v, b) => { let t = fl_ev(v, env, st)  fl_ev(b, fl_bind(env, x, t), st) },
+        AIf(c, t, el) => {
+            // a function without a loop whose body is this `if`
+            let fr = fl_frame("", list(), list(), list(), "", false, st)
+            fl_tail(e, env, fr, st)
+            fl_result(fr, st)
+        },
+        ACall(f, args, sp) => fl_call(f, args, env, st),
+        _ => fl_bad(st),
+    }
+}
+fn fl_call(f: Str, args: Dyn, env: Dyn, st: Dyn) -> Dyn {
+    let ft = get(st, "ft")
+    let n = len(args)
+    if has(ft, "@op:${f}") { fl_bad(st) }
+    else if has(ft, f) { fl_inline(f, args, env, st) }
+    else if (f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv") && n == 2 {
+        let xs = fl_evs(args, env, st)
+        // the builtin takes floats only
+        let a = fl_want(get(xs, 0), "D", st)
+        let b = fl_want(get(xs, 1), "D", st)
+        fl_fop(f, a, b, st)
+    }
+    else if f == "itof" && n == 1 { fl_d(fl_dbl(fl_want(fl_ev(get(args, 0), env, st), "I", st), st)) }
+    else if f == "fval" && n == 1 { match get(args, 0) { AStr(s, sp) => fl_lit(s, st), _ => fl_bad(st) } }
+    // a Cast's kind is what the guard has tested
+    else if f == "@cast:f" { fl_want(fl_ev(get(args, 0), env, st), "D", st) }
+    else if f == "@cast:i" { fl_want(fl_ev(get(args, 0), env, st), "I", st) }
+    else if f == "@cast:a" { fl_want(fl_ev(get(args, 0), env, st), "P", st) }
+    else if f == "load_f32" && n == 2 {
+        let xs = fl_evs(args, env, st)
+        let off = fl_want(get(xs, 1), "I", st)
+        fl_load(fl_ptr(get(xs, 0), st, "loaded"), fl_r(off), st)
+    }
+    else if f == "arrf_at" && n == 3 {
+        let xs = fl_evs(args, env, st)
+        let i = fl_want(get(xs, 1), "I", st)
+        let m = fl_want(get(xs, 2), "I", st)
+        if fl_inside(i, m, env, st) { 0 } else {
+            // as unsigned numbers, a negative index is larger than every count; a count may be negative too
+            if fl_lo(m) { 0 } else { fl_check(st, fl_op(st, "icmp sge i64 ${fl_r(m)}, 0")) }
+            fl_check(st, fl_op(st, "icmp ult i64 ${fl_r(i)}, ${fl_r(m)}"))
+        }
+        fl_load(fl_ptr(get(xs, 0), st, "loaded"), fl_op(st, "mul i64 ${fl_r(i)}, 4"), st)
+    }
+    else if f == "store_f32" && n == 3 {
+        let xs = fl_evs(args, env, st)
+        let off = fl_want(get(xs, 1), "I", st)
+        let d = fl_want(get(xs, 2), "D", st)
+        let p = fl_ptr(get(xs, 0), st, "stored")
+        let t = fl_op(st, "fptrunc double ${fl_r(d)} to float")
+        let g = fl_op(st, "getelementptr i8, i8* ${p}, i64 ${fl_r(off)}")
+        let q = fl_op(st, "bitcast i8* ${g} to float*")
+        fl_put(st, "store float ${t}, float* ${q}")
+        get(xs, 0)
+    }
+    else { fl_bad(st) }
+}
+// a float literal: its value comes from the run-time conversion, once (llvm.ax fills the slot).
+fn fl_lit(s: Str, st: Dyn) -> Dyn {
+    let ls = get(st, "lits")
+    if !has(ls, s) { insert(ls, s, "%fll${int_to_str(len(keys(ls)))}")  0 } else { 0 }
+    fl_d(fl_op(st, "load double, double* ${get(ls, s)}"))
+}
+// the conditions a loop uses; answers what is known when `c` holds.
+fn fl_cond(c: AE, env: Dyn, st: Dyn, yes: Str, no: Str) -> Dyn {
+    match c {
+        ALt(a, b) => fl_cmp("slt", a, b, env, st, yes, no),
+        AGt(a, b) => fl_cmp("sgt", a, b, env, st, yes, no),
+        ALe(a, b) => fl_cmp("sle", a, b, env, st, yes, no),
+        AGe(a, b) => fl_cmp("sge", a, b, env, st, yes, no),
+        AEq(a, b) => fl_cmp("eq", a, b, env, st, yes, no),
+        ANe(a, b) => fl_cmp("ne", a, b, env, st, yes, no),
+        AAnd(a, b) => {
+            let l = "fla${int_to_str(fl_num(st))}"
+            let e1 = fl_cond(a, env, st, l, no)
+            fl_put(st, "${l}:")
+            fl_cond(b, e1, st, yes, no)
+        },
+        _ => { fl_bad(st)  env },
+    }
+}
+fn fl_cmp(pred: Str, x: AE, y: AE, env: Dyn, st: Dyn, yes: Str, no: Str) -> Dyn {
+    let a = fl_want(fl_ev(x, env, st), "I", st)
+    let b = fl_want(fl_ev(y, env, st), "I", st)
+    let c = fl_op(st, "icmp ${pred} i64 ${fl_r(a)}, ${fl_r(b)}")
+    fl_put(st, "br i1 ${c}, label %${yes}, label %${no}")
+    if pred == "slt" { fl_less(env, a, b) } else if pred == "sgt" { fl_less(env, b, a) } else { env }
+}
+fn fl_less(env: Dyn, a: Dyn, b: Dyn) -> Dyn {
+    let e = insert(dict_copy(env), "#lt ${fl_r(a)} ${fl_r(b)}", 1)
+    let up = "#up ${fl_r(a)}"
+    if has(e, up) && get(e, up) <= fl_bits(b) { e } else { insert(e, up, fl_bits(b)) }
+}
+
+// ─── functions and loops ──────────────────────────────────────────────────────────────────────────
+// a frame: the function whose tail position we are in. "cur" holds its parameters' values in this
+// iteration, "slots" the stack slots of those that change ("" for the others).
+fn fl_frame(f: Str, ps: Dyn, cur: Dyn, slots: Dyn, head: Str, top: Bool, st: Dyn) -> Dyn {
+    let k = int_to_str(fl_num(st))
+    var d := insert(insert(insert(insert(insert(dict(), "f", f), "ps", ps), "cur", cur), "slots", slots), "head", head)
+    d := insert(insert(insert(insert(d, "top", top), "r", "%flr${k}"), "exit", "flx${k}"), "k", "")
+    insert(insert(d, "lo", true), "bits", 0)
+}
+fn fl_result(fr: Dyn, st: Dyn) -> Dyn {
+    let k: Str = get(fr, "k")
+    if len(k) == 0 { return fl_bad(st) }
+    fl_put(st, "${get(fr, "exit")}:")
+    if k == "P" { return get(fr, "pv") }
+    fl_slot(st, get(fr, "r"), k)
+    fl_v(k, fl_op(st, "load ${fl_ty(k)}, ${fl_ty(k)}* ${get(fr, "r")}"), get(fr, "lo"), get(fr, "bits"), "")
+}
+// a call of a function of the unit, in value position: its body here, its loop as an inner loop.
+fn fl_inline(f: Str, args: Dyn, env: Dyn, st: Dyn) -> Dyn {
+    let rec = get(get(st, "ft"), f)
+    let up = get(st, "stack")
+    if len(up) > 3 || len(rec) < 2 { return fl_bad(st) }
+    for g in up { if g == f { return fl_bad(st) } }
+    let ps = get(rec, 0)
+    if len(ps) != len(args) { return fl_bad(st) }
+    let vs = fl_evs(args, env, st)
+    push(up, f)
+    let r = fl_fn(f, ps, vs, get(rec, 1), env, st, false)
+    let down = list()
+    for i in 0..len(up) - 1 { push(down, get(up, i)) }
+    insert(st, "stack", down)
+    r
+}
+fn fl_fn(f: Str, ps: Dyn, vs: Dyn, body: AE, out: Dyn, st: Dyn, top: Bool) -> Dyn {
+    let id = int_to_str(fl_num(st))
+    let slots = list()
+    for i in 0..len(ps) {
+        let v = get(vs, i)
+        if !has(get(st, "vary"), "${f}:${int_to_str(i)}") { push(slots, "")  0 }
+        else {
+            let s = "%fls${id}.${int_to_str(i)}"
+            push(slots, s)
+            if fl_k(v) == "?" { insert(st, "again", 1)  0 }
+            else if fl_k(v) == "P" { fl_bad(st)  0 }
+            else {
+                if fl_k(v) == "I" { fl_range(v, st) } else { 0 }
+                fl_slot(st, s, fl_k(v))
+                fl_store(st, v, s)
+            }
+        }
+    }
+    let head = "flh${id}"
+    fl_put(st, "br label %${head}")
+    fl_put(st, "${head}:")
+    let cur = list()
+    var env := dict()
+    // what the caller knows of its registers holds during the whole inner loop
+    for x in keys(out) { if ord(x) == 35 { env := insert(env, x, get(out, x))  0 } else { 0 } }
+    for i in 0..len(ps) {
+        let v = get(vs, i)
+        let s: Str = get(slots, i)
+        let c = if len(s) == 0 || fl_k(v) == "?" || fl_k(v) == "P" { v }
+        else { fl_v(fl_k(v), fl_op(st, "load ${fl_ty(fl_k(v))}, ${fl_ty(fl_k(v))}* ${s}"), true, get(st, "B"), "") }
+        push(cur, c)
+        env := insert(env, get(ps, i), c)
+    }
+    let fr = fl_frame(f, ps, cur, slots, head, top, st)
+    if top { insert(st, "top", fr)  0 } else { 0 }
+    fl_tail(body, env, fr, st)
+    if top { fl_v("I", "0", true, 0, "") } else { fl_result(fr, st) }
+}
+fn fl_tail(e: AE, env: Dyn, fr: Dyn, st: Dyn) -> i64 {
+    if has(st, "bad") { return 0 }
+    match e {
+        AIf(c, t, el) => {
+            let k = int_to_str(fl_num(st))
+            let e1 = fl_cond(c, env, st, "flt${k}", "fle${k}")
+            fl_put(st, "flt${k}:")
+            fl_tail(t, e1, fr, st)
+            fl_put(st, "fle${k}:")
+            fl_tail(el, env, fr, st)
+        },
+        ALet(x, v, b) => { let t = fl_ev(v, env, st)  fl_tail(b, fl_bind(env, x, t), fr, st) },
+        ACall(f, args, sp) => if f == get(fr, "f") { fl_again(f, args, env, fr, st) } else { fl_done(fl_ev(e, env, st), fr, st) },
+        _ => fl_done(fl_ev(e, env, st), fr, st),
+    }
+}
+// the function calls itself: the next iteration. Every check comes before the first store, so a bail
+// still finds this iteration's variables.
+fn fl_again(f: Str, args: Dyn, env: Dyn, fr: Dyn, st: Dyn) -> i64 {
+    let vs = fl_evs(args, env, st)
+    let cur = get(fr, "cur")
+    if len(vs) != len(cur) { fl_bad(st)  return 0 }
+    let next = list()
+    for i in 0..len(vs) {
+        let c = get(cur, i)
+        let v0 = get(vs, i)
+        if fl_r(v0) == fl_r(c) && fl_k(v0) == fl_k(c) { push(next, list())  0 }
+        else {
+            let key = "${f}:${int_to_str(i)}"
+            if has(get(st, "vary"), key) { 0 } else { insert(get(st, "vary"), key, 1)  insert(st, "again", 1)  0 }
+            let v = if fl_k(c) == "?" { fl_want(c, fl_k(v0), st)  v0 } else { fl_want(v0, fl_k(c), st) }
+            if fl_k(v) == "I" { fl_range(v, st) } else if fl_k(v) == "D" { 0 } else { fl_bad(st)  0 }
+            push(next, v)
+            0
+        }
+    }
+    for i in 0..len(next) {
+        let v = get(next, i)
+        let s: Str = get(get(fr, "slots"), i)
+        if len(v) > 0 && len(s) > 0 { fl_store(st, v, s) } else { 0 }
+    }
+    fl_put(st, "br label %${get(fr, "head")}")
+}
+// the function answers `v`.
+fn fl_done(v0: Dyn, fr: Dyn, st: Dyn) -> i64 {
+    if get(fr, "top") {
+        let r = if fl_k(v0) == "D" { fl_op(st, "call i64 @ax_boxf(double ${fl_r(v0)})") }
+        else if fl_k(v0) == "I" { fl_tag(st, fl_r(v0)) }
+        else { fl_r(v0) }
+        return fl_put(st, "ret i64 ${r}")
+    }
+    let k0: Str = get(fr, "k")
+    let v = if fl_k(v0) == "?" { fl_want(v0, if len(k0) > 0 { k0 } else { "I" }, st) } else { v0 }
+    if len(k0) > 0 && k0 != fl_k(v) { fl_bad(st)  return 0 }
+    if fl_k(v) == "P" {
+        if len(k0) > 0 && fl_r(get(fr, "pv")) != fl_r(v) { fl_bad(st)  0 } else { 0 }
+        insert(fr, "pv", v)
+        0
+    } else { fl_store(st, v, get(fr, "r")) }
+    insert(insert(insert(fr, "k", fl_k(v)), "lo", get(fr, "lo") && fl_lo(v)), "bits", fl_max(get(fr, "bits"), fl_bits(v)))
+    fl_put(st, "br label %${get(fr, "exit")}")
+}
+fn fl_tag(st: Dyn, r: Str) -> Str { let s = fl_op(st, "shl i64 ${r}, 1")  fl_op(st, "or i64 ${s}, 1") }
+
+// ─── the plan for one function ────────────────────────────────────────────────────────────────────
+// [stack slots, literals (text -> slot), the lines from the guard to the label `flslow`], or an empty list.
+// `dbl`: a parameter typed f64 arrives as a double (llvm.ax ll_sig).
+pub fn fl_plan(f: Str, ps: Dyn, tys: Dyn, body: AE, ft: Dyn, dbl: Bool) -> Dyn {
+    if !has(ft, "arrf_oob") || has(ft, "@manual_debug") || !fl_on() || !fl_touches(body, f) { return list() }
+    for b in [58, 28, 18] {
+        let st = insert(insert(insert(insert(dict(), "ft", ft), "B", b), "kind", dict()), "vary", dict())
+        for i in 0..len(ps) {
+            let t: Str = if i < len(tys) { get(tys, i) } else { "" }
+            let k = if t == "i64" { "I" } else if t == "f32" || t == "f64" { "D" } else { "" }
+            if len(k) > 0 { insert(get(st, "kind"), "${f}:${int_to_str(i)}", k)  0 } else { 0 }
+        }
+        var pass := 0
+        insert(st, "again", 1)
+        while pass < 12 && get(st, "again") == 1 && !has(st, "bad") { fl_pass(f, ps, tys, body, dbl, st)  pass := pass + 1 }
+        if has(st, "bad") || get(st, "again") == 1 { return list() }
+        if get(st, "over") == 0 { return fl_finish(ps, tys, dbl, st) }
+    }
+    list()
+}
+// does the body itself read or write f32 elements, and call `f`?
+fn fl_touches(body: AE, f: Str) -> Bool {
+    let acc = dict()
+    fl_calls(body, acc)
+    has(acc, f) && (has(acc, "load_f32") || has(acc, "store_f32") || has(acc, "arrf_at"))
+}
+// the names called in the nodes that `fl_ev` understands.
+fn fl_calls(e: AE, acc: Dyn) -> i64 {
+    match e {
+        AAdd(a, b) => fl_calls2(a, b, acc), ASub(a, b) => fl_calls2(a, b, acc),
+        AMul(a, b) => fl_calls2(a, b, acc), ADiv(a, b) => fl_calls2(a, b, acc),
+        ALet(x, v, b) => fl_calls2(v, b, acc),
+        AIf(c, t, el) => fl_calls2(t, el, acc),
+        ACall(f, args, sp) => { insert(acc, f, 1)  for a in args { fl_calls(a, acc)  0 }  0 },
+        _ => 0,
+    }
+}
+fn fl_calls2(a: AE, b: AE, acc: Dyn) -> i64 { fl_calls(a, acc)  fl_calls(b, acc) }
+fn fl_isdbl(tys: Dyn, i: i64, dbl: Bool) -> Bool { dbl && i < len(tys) && get(tys, i) == "f64" }
+fn fl_pass(f: Str, ps: Dyn, tys: Dyn, body: AE, dbl: Bool, st: Dyn) -> i64 {
+    insert(st, "again", 0)
+    insert(st, "over", 0)
+    insert(st, "bail", 0)
+    insert(insert(insert(insert(st, "n", 0), "out", list()), "slots", list()), "desc", dict())
+    insert(insert(insert(insert(st, "loaded", dict()), "stored", dict()), "lits", dict()), "stack", push(list(), f))
+    let vs = list()
+    for i in 0..len(ps) {
+        let n = int_to_str(i)
+        let key = "${f}:${n}"
+        let k: Str = if has(get(st, "kind"), key) { get(get(st, "kind"), key) } else { "?" }
+        let r = if k == "I" { "%fli${n}" } else if k == "D" && !fl_isdbl(tys, i, dbl) { "%fld${n}" } else { "%p${n}" }
+        push(vs, fl_v(k, r, k == "I", get(st, "B"), key))
+    }
+    fl_fn(f, ps, vs, body, dict(), st, true)
+    0
+}
+// the guard, then the loop, then the way back into the ordinary body.
+fn fl_finish(ps: Dyn, tys: Dyn, dbl: Bool, st: Dyn) -> Dyn {
+    let body = get(st, "out")
+    let out = list()
+    insert(st, "out", out)
+    let ls = get(st, "loaded")
+    let ss = get(st, "stored")
+    if len(keys(ls)) + len(keys(ss)) == 0 { return list() }
+    for s in keys(ss) { if has(ls, s) { return list() } }
+    let f: Str = get(get(st, "top"), "f")
+    // first what needs no memory, then the first word of each array and float
+    let c1 = list()
+    let c2 = list()
+    let mk = list()
+    for i in 0..len(ps) {
+        let n = int_to_str(i)
+        let p = "%p${n}"
+        let key = "${f}:${n}"
+        let k: Str = if has(get(st, "kind"), key) { get(get(st, "kind"), key) } else { "?" }
+        if k == "I" {
+            let b = fl_op(st, "and i64 ${p}, 1")
+            push(c1, fl_op(st, "icmp ne i64 ${b}, 0"))
+            fl_put(st, "%fli${n} = ashr i64 ${p}, 1")
+            push(c1, fl_op(st, "icmp ule i64 %fli${n}, ${int_to_str(fl_pow2(get(st, "B")))}"))
+            0
+        } else if (k == "D" && !fl_isdbl(tys, i, dbl)) || k == "P" {
+            let b = fl_op(st, "and i64 ${p}, 7")
+            push(c1, fl_op(st, "icmp eq i64 ${b}, 0"))
+            push(c1, fl_op(st, "icmp sge i64 ${p}, 4096"))
+            if k == "D" || has(ls, p) { push(c2, push(push(list(), k), n))  0 } else { 0 }
+            if k == "P" { push(mk, n)  0 } else { 0 }
+        } else { 0 }
+    }
+    for s in keys(ss) { for l in keys(ls) { push(c1, fl_op(st, "icmp ne i64 ${s}, ${l}"))  0 } }
+    fl_and(st, c1, if len(c2) > 0 { "flgt" } else { "flgo" })
+    if len(c2) > 0 {
+        fl_put(st, "flgt:")
+        let cs = list()
+        for x in c2 {
+            let n: Str = get(x, 1)
+            let q = fl_op(st, "inttoptr i64 %p${n} to i64*")
+            let t = fl_op(st, "load i64, i64* ${q}")
+            if get(x, 0) == "D" { push(cs, fl_op(st, "icmp eq i64 ${t}, 6"))  0 }
+            else {
+                let d = fl_op(st, "sub i64 ${t}, 2")
+                let m = fl_op(st, "and i64 ${d}, -3")   // neither 2 (List) nor 4 (handle)
+                push(cs, fl_op(st, "icmp ne i64 ${m}, 0"))
+                0
+            }
+        }
+        fl_and(st, cs, "flgo")
+    } else { 0 }
+    fl_put(st, "flgo:")
+    for n in mk { fl_put(st, "%flq${n} = inttoptr i64 %p${n} to i8*") }
+    for x in c2 {
+        if get(x, 0) == "D" {
+            let n: Str = get(x, 1)
+            let a = fl_op(st, "add i64 %p${n}, 8")
+            let q = fl_op(st, "inttoptr i64 ${a} to double*")
+            fl_put(st, "%fld${n} = load double, double* ${q}")
+        } else { 0 }
+    }
+    for l in body { push(out, l) }
+    if get(st, "bail") == 1 { fl_back(ps, tys, dbl, st) } else { 0 }
+    fl_put(st, "flslow:")
+    push(push(push(list(), get(st, "slots")), get(st, "lits")), out)
+}
+fn fl_and(st: Dyn, cs: Dyn, yes: Str) -> i64 {
+    var c := "true"
+    for x in cs { c := if c == "true" { x } else { fl_op(st, "and i1 ${c}, ${x}") } }
+    fl_put(st, "br i1 ${c}, label %${yes}, label %flslow")
+}
+fn fl_back(ps: Dyn, tys: Dyn, dbl: Bool, st: Dyn) -> i64 {
+    let fr = get(st, "top")
+    fl_put(st, "flbail:")
+    for i in 0..len(ps) {
+        let s: Str = get(get(fr, "slots"), i)
+        if len(s) > 0 {
+            let k = fl_k(get(get(fr, "cur"), i))
+            let a = "%${get(ps, i)}.a"
+            let v = fl_op(st, "load ${fl_ty(k)}, ${fl_ty(k)}* ${s}")
+            if fl_isdbl(tys, i, dbl) { fl_put(st, "store double ${v}, double* ${a}") }
+            else {
+                let w = if k == "D" { fl_op(st, "call i64 @ax_boxf(double ${v})") } else { fl_tag(st, v) }
+                fl_put(st, "store i64 ${w}, i64* ${a}")
+            }
+        } else { 0 }
+    }
+    fl_put(st, "br label %flslow")
+}
+
+// ─── elementwise trees as one loop ────────────────────────────────────────────────────────────────
+// `(((a + b) * c) - a) / b` calls four prelude loops, each with a new array. When every variable is a raw
+// buffer one loop does it, rounding to f32 after every operation as the four stores did; else the
+// original expression runs. The tree must have two operations or more: one alone is `fl_plan`'s.
+fn fe_n(n: i64) -> AE { ANum(n, 0 - 1) }
+fn fe_v(x: Str) -> AE { AVar(x, 0 - 1) }
+fn fe_opname(f: Str) -> Str { if f == "arrf_add" { "fadd" } else if f == "arrf_sub" { "fsub" } else if f == "arrf_mul" { "fmul" } else if f == "arrf_div" { "fdiv" } else { "" } }
+// the axes carriers around a nested matrix operation answer their first argument
+fn fe_peel(e: AE) -> AE { match e { ACall(f, a, sp) => if (f == "mat_id" || f == "t3_id") && fe_is_op(get(a, 0)) { get(a, 0) } else { e }, _ => e } }
+fn fe_is_op(e: AE) -> Bool { match e { ACall(f, a, sp) => len(fe_opname(f)) > 0 && len(a) == 3, _ => false } }
+// is `e` a tree of operations over variables, all with the count `cnt`? A leaf that is a call stays out:
+// moving it before an operation that dies would show.
+fn fe_ok(e0: AE, cnt: Str) -> Bool {
+    let e = fe_peel(e0)
+    match e {
+        AVar(x, sp) => true,
+        ACall(f, a, sp) => fe_is_op(e) && ae_dt(get(a, 2)) == cnt && fe_ok(get(a, 0), cnt) && fe_ok(get(a, 1), cnt),
+        _ => false,
+    }
+}
+fn fe_param(ps: Dyn, x: Str) -> i64 {
+    for i in 0..len(ps) { if get(ps, i) == x { return i } }
+    push(ps, x)
+    len(ps) - 1
+}
+// the tree as text over parameter numbers, which it collects in `ps`, and with parameters for variables.
+fn fe_sig(e0: AE, ps: Dyn) -> Str {
+    match fe_peel(e0) {
+        AVar(x, sp) => int_to_str(fe_param(ps, x)),
+        ACall(f, a, sp) => {
+            let l = fe_sig(get(a, 0), ps)
+            let r = fe_sig(get(a, 1), ps)
+            "(${fe_opname(f)} ${l} ${r})"
+        },
+        _ => "?",
+    }
+}
+fn fe_orig(e0: AE, ps: Dyn) -> AE {
+    match fe_peel(e0) {
+        AVar(x, sp) => fe_v("p${int_to_str(fe_param(ps, x))}"),
+        ACall(f, a, sp) => ACall(f, push(push(push(list(), fe_orig(get(a, 0), ps)), fe_orig(get(a, 1), ps)), fe_v("n")), sp),
+        _ => e0,
+    }
+}
+pub fn fe_with_body(rec: Dyn, b: AE) -> Dyn { let r = list()  for i in 0..len(rec) { let v = if i == 1 { b } else { get(rec, i) }  push(r, v) }  r }
+pub fn fe_call(f: Str, xs: Dyn) -> AE { ACall(f, xs, 0 - 1) }
+pub fn fe_raw(xs: Dyn) -> AE { AEq(fe_call("$fe:raw", xs), fe_n(1)) }
+pub fn fe_alloc(n: AE) -> AE { fe_call("mem_alloc", push(list(), AIf(ALt(n, fe_n(1)), fe_n(4), AMul(n, fe_n(4))))) }
+
+// has the tree a second operation?
+fn fe_deep(e: AE) -> Bool { match e { ACall(f, a, sp) => fe_is_op(fe_peel(get(a, 0))) || fe_is_op(fe_peel(get(a, 1))), _ => false } }
+
+// the function for one tree shape: { if raw(p..) { d = alloc; loop(p.., d, n); d } else { the tree } }
+fn fe_ew(st: Dyn, e: AE) -> AE {
+    let ps = list()
+    let sig = fe_sig(e, ps)
+    let sigs = get(st, "sig")
+    let args = list()
+    for x in ps { push(args, fe_v(x)) }
+    push(args, match e { ACall(f, a, sp) => get(a, 2), _ => fe_n(0) })
+    if !has(sigs, sig) {
+        let k = int_to_str(get(st, "n"))
+        insert(st, "n", get(st, "n") + 1)
+        var hd := ""
+        let xs = list()
+        for i in 0..len(ps) { hd := "${hd}p${int_to_str(i)}: Dyn, "  push(xs, fe_v("p${int_to_str(i)}")) }
+        let tmp = dict()
+        let toks = lex("fn t(${hd}n: i64) -> Dyn { 0 }")
+        parse_defs(toks, 0, len(toks), tmp)
+        let ks = list()
+        for x in xs { push(ks, x) }
+        push(push(ks, fe_v("d")), fe_v("n"))
+        let run = ALet("d", fe_alloc(fe_v("n")), ALet("$fr", fe_call("$fe:k${k}", ks), fe_v("d")))
+        insert(get(st, "ft"), "$fe$k${k}", fe_with_body(get(tmp, "t"), AIf(fe_raw(xs), run, fe_orig(e, ps))))
+        insert(get(st, "ft"), "@fe:k${k}", push(push(list(), e), ps))
+        insert(sigs, sig, "$fe$k${k}")
+    }
+    fe_call(get(sigs, sig), args)
+}
+fn fe_l(st: Dyn, xs: Dyn) -> Dyn { let r = list()  for x in xs { push(r, fe_w(st, x)) }  r }
+fn fe_arm(st: Dyn, a: AArm) -> AArm { match a { Arm(p, g, b) => Arm(p, fe_l(st, g), fe_w(st, b)) } }
+fn fe_arms(st: Dyn, xs: Dyn) -> Dyn { let r = list()  for a in xs { push(r, fe_arm(st, a)) }  r }
+fn fe_w(st: Dyn, e: AE) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(fe_w(st, a), fe_w(st, b)),
+        ASub(a, b) => ASub(fe_w(st, a), fe_w(st, b)),
+        AMul(a, b) => AMul(fe_w(st, a), fe_w(st, b)),
+        ADiv(a, b) => ADiv(fe_w(st, a), fe_w(st, b)),
+        AMod(a, b) => AMod(fe_w(st, a), fe_w(st, b)),
+        ALt(a, b) => ALt(fe_w(st, a), fe_w(st, b)),
+        AGt(a, b) => AGt(fe_w(st, a), fe_w(st, b)),
+        ALe(a, b) => ALe(fe_w(st, a), fe_w(st, b)),
+        AGe(a, b) => AGe(fe_w(st, a), fe_w(st, b)),
+        AEq(a, b) => AEq(fe_w(st, a), fe_w(st, b)),
+        ANe(a, b) => ANe(fe_w(st, a), fe_w(st, b)),
+        AAnd(a, b) => AAnd(fe_w(st, a), fe_w(st, b)),
+        AOr(a, b) => AOr(fe_w(st, a), fe_w(st, b)),
+        ALet(x, v, b) => ALet(x, fe_w(st, v), fe_w(st, b)),
+        AIf(c, t, el) => AIf(fe_w(st, c), fe_w(st, t), fe_w(st, el)),
+        ACall(f, a, sp) => {
+            if fe_is_op(e) && fe_deep(e) && fe_ok(e, ae_dt(get(a, 2))) && len(ae_dt(get(a, 2))) > 0 { fe_ew(st, e) }
+            else { ACall(f, fe_l(st, a), sp) }
+        },
+        ACtor(t, a, sp) => ACtor(t, fe_l(st, a), sp),
+        AMatch(s, arms) => AMatch(fe_w(st, s), fe_arms(st, arms)),
+        AField(b, f) => AField(fe_w(st, b), f),
+        AWith(h, b) => AWith(h, fe_w(st, b)),
+        ALam(ps, ts, b) => ALam(ps, ts, fe_w(st, b)),
+        ATry(b, m, h) => ATry(fe_w(st, b), m, fe_w(st, h)),
+        AWithCap(c, h, b) => AWithCap(c, h, fe_w(st, b)),
+        APerform(c, o, a) => APerform(fe_w(st, c), o, fe_l(st, a)),
+        _ => e,
+    }
+}
+// 1 when every word is the address of a raw buffer: a pointer whose first word is neither the tag of a
+// List (2) nor of a handle (4), the test the element reads make.
+fn fe_ir_raw(xs: Dyn, k: Str, buf: Dyn) -> Str {
+    push(buf, "%fer${k} = alloca i64")
+    push(buf, "store i64 1, i64* %fer${k}")          // tagged 0
+    for i in 0..len(xs) {
+        let q = "${k}.${int_to_str(i)}"
+        push(buf, "%fea${q} = and i64 ${get(xs, i)}, 7")
+        push(buf, "%feb${q} = icmp eq i64 %fea${q}, 0")
+        push(buf, "%fec${q} = icmp sge i64 ${get(xs, i)}, 4096")
+        push(buf, "%fed${q} = and i1 %feb${q}, %fec${q}")
+        push(buf, "br i1 %fed${q}, label %fel${q}, label %feend${k}")
+        push(buf, "fel${q}:")
+        push(buf, "%fee${q} = inttoptr i64 ${get(xs, i)} to i64*")
+        push(buf, "%fef${q} = load i64, i64* %fee${q}")
+        push(buf, "%feg${q} = sub i64 %fef${q}, 2")
+        push(buf, "%feh${q} = and i64 %feg${q}, -3")
+        push(buf, "%fei${q} = icmp eq i64 %feh${q}, 0")
+        push(buf, "br i1 %fei${q}, label %feend${k}, label %fen${q}")
+        push(buf, "fen${q}:")
+        0
+    }
+    push(buf, "store i64 3, i64* %fer${k}")          // tagged 1
+    push(buf, "br label %feend${k}")
+    push(buf, "feend${k}:")
+    push(buf, "%fev${k} = load i64, i64* %fer${k}")
+    "%fev${k}"
+}
+// the pass over the elaborated table, once, before anything is emitted.
+// st : "ft"; "sig" (a tree's text -> its function); "n"
+pub fn fe_lower(ft: Dyn) -> i64 {
+    if !has(ft, "arrf_oob") || has(ft, "@manual_debug") || !fl_on() { return 0 }
+    let st = insert(insert(insert(dict(), "ft", ft), "sig", dict()), "n", 0)
+    for f in keys(ft) {
+        if ord(f) != 64 { let rec = get(ft, f)  insert(ft, f, fe_with_body(rec, fe_w(st, get(rec, 1))))  0 } else { 0 }
+    }
+    0
+}
+// LLVM IR at the call (the intrinsics `$fe:raw` and `$fe:k<N>`). `xs`: the argument words (addresses raw,
+// the count tagged); `k`: a number no other call has.
+pub fn fe_is(f: Str) -> Bool { substr(f, 0, 4) == "$fe:" }
+pub fn fe_ir(f: Str, xs: Dyn, k: Str, buf: Dyn, ft: Dyn) -> Str {
+    if f == "$fe:raw" { fe_ir_raw(xs, k, buf) }
+    else {
+        let def = get(ft, "@fe:${substr(f, 4, len(f) - 4)}")
+        let np = len(xs) - 1
+        for i in 0..np { push(buf, "%feq${k}.${int_to_str(i)} = inttoptr i64 ${get(xs, i)} to i8*") }
+        push(buf, "%fen${k} = ashr i64 ${get(xs, np)}, 1")
+        push(buf, "%fes${k} = alloca i64")
+        push(buf, "store i64 0, i64* %fes${k}")
+        push(buf, "br label %feh${k}")
+        push(buf, "feh${k}:")
+        push(buf, "%fei${k} = load i64, i64* %fes${k}")
+        push(buf, "%fec${k} = icmp slt i64 %fei${k}, %fen${k}")
+        push(buf, "br i1 %fec${k}, label %feb${k}, label %fex${k}")
+        push(buf, "feb${k}:")
+        push(buf, "%feo${k} = mul i64 %fei${k}, 4")
+        let c = insert(insert(insert(dict(), "k", k), "n", 0), "buf", buf)
+        for i in 0..np - 1 {
+            let e = fe_op(c, "getelementptr i8, i8* %feq${k}.${int_to_str(i)}, i64 %feo${k}")
+            let q = fe_op(c, "bitcast i8* ${e} to float*")
+            let l = fe_op(c, "load float, float* ${q}")
+            insert(c, "v${int_to_str(i)}", fe_op(c, "fpext float ${l} to double"))
+            0
+        }
+        let r = fe_tree(get(def, 0), get(def, 1), c, true)
+        let g = fe_op(c, "getelementptr i8, i8* %feq${k}.${int_to_str(np - 1)}, i64 %feo${k}")
+        let q = fe_op(c, "bitcast i8* ${g} to float*")
+        push(buf, "store float ${r}, float* ${q}")
+        let j = fe_op(c, "add i64 %fei${k}, 1")
+        push(buf, "store i64 ${j}, i64* %fes${k}")
+        push(buf, "br label %feh${k}")
+        push(buf, "fex${k}:")
+        "1"
+    }
+}
+fn fe_op(c: Dyn, s: Str) -> Str {
+    let n: i64 = get(c, "n")
+    insert(c, "n", n + 1)
+    let r = "%fe${get(c, "k")}.${int_to_str(n)}"
+    push(get(c, "buf"), "${r} = ${s}")
+    r
+}
+// the tree's operations; the root answers the float to store, the others that float widened again.
+fn fe_tree(e0: AE, ps: Dyn, c: Dyn, root: Bool) -> Str {
+    match fe_peel(e0) {
+        AVar(x, sp) => get(c, "v${int_to_str(fe_param(ps, x))}"),
+        ACall(f, a, sp) => {
+            let l = fe_tree(get(a, 0), ps, c, false)
+            let r = fe_tree(get(a, 1), ps, c, false)
+            let d = fe_op(c, "${fe_opname(f)} double ${l}, ${r}")
+            let s = fe_op(c, "fptrunc double ${d} to float")
+            if root { s } else { fe_op(c, "fpext float ${s} to double") }
+        },
+        _ => "?",
+    }
+}

@@ -1,24 +1,19 @@
-// selfhost/mlir.ax — array kernels through MLIR, opt-in (ADR-0213, proposed).
+// selfhost/mlir.ax — std's matmul through MLIR, opt-in (ADR-0213, proposed).
 //
-// AX_MLIR=cpu on `ax build`, `ax run` or `ax test`: two shapes of array code are written as MLIR text
-// (the linalg dialect), lowered by the external programs mlir-opt and mlir-translate, compiled by clang
-// into one more object and linked. Unset, nothing here runs. MLIR stays a tool beside clang (ADR-0068).
+// AX_MLIR=cpu on `ax build`, `ax run` or `ax test`: std's `matmul` is written as MLIR text (the linalg
+// dialect), lowered by the external programs mlir-opt and mlir-translate, compiled by clang into one more
+// object and linked: the exact f64 sums, cut into 12 x 16 blocks with a packed copy of the right matrix.
+// Unset, nothing here runs. MLIR stays a tool beside clang (ADR-0068). Elementwise code needs no MLIR:
+// floop.ax gives clang loops that it vectorizes.
 //
-//   - a tree of elementwise f32 `+ - * /` over variables: one tensor operation each; MLIR makes one loop
-//   - std's `matmul`: the exact f64 sums, cut into 12 x 16 blocks with a packed copy of the right matrix
+// SAME ANSWER. The kernel runs only when both matrices are raw f32 buffers. For anything else (a `$buf`
+// handle, a List, a wrong word) the ORIGINAL body runs, so bounds checks and deaths stay where they were.
+// The sums keep their order; the products are exact in f64, so fusing product and sum changes nothing.
+// Only the bits inside a NaN are not promised.
 //
-// SAME ANSWER. A kernel runs only when every array argument is a raw f32 buffer. For anything else (a
-// `$buf` handle, a List, a wrong word) the ORIGINAL expression runs, so bounds checks and deaths stay
-// where they were. In a kernel each operation rounds to f32 by itself, as the prelude's loops do: they
-// compute in f64 and store f32, which for one + - * / of f32 values is the f32 operation. The sums of
-// `matmul` keep their order; its products are exact in f64, so fusing product and sum changes nothing.
-// Only the bits inside a NaN are not promised. Ordered sums (vsum, vdot) gain nothing here and stay out.
-//
-// The kernels travel inside the program's LLVM IR as comment lines (`; mx:..`), so the link step needs
+// The kernel travels inside the program's LLVM IR as comment lines (`; mx:..`), so the link step needs
 // nothing but the file.
-use lexer::{lex}
-use parse::{parse_defs}
-use ast::{ae_dt}
+use floop::{fe_alloc, fe_call, fe_raw, fe_with_body}
 use listops::{join_nl, sh_path, sh_quote}
 
 pub fn mx_on() -> Bool { getenv("AX_MLIR") == "cpu" }
@@ -99,7 +94,7 @@ fn mx_def(ft: Dyn, f: Str) -> Str {
     s
 }
 // AX_MLIR_SHOW=1 prints this text for the program's `matmul`: when std's changes, compare and copy it here
-// (scripts/ax-mlir-fuzz.py fails while the kernel goes unused).
+// (scripts/ax-array-fuzz.py fails while the kernel goes unused).
 fn mx_matmul_text() -> Str {
     let f0 = "F0/5 (let l5 (F1 v2 v4) (let l6 (F2 v0 v1 l5 0 0 v2 v3 v4) l5)); F1/2 (F3 (* v0 v1)); "
     let f2 = "F2/8 (if (< v3 v5) ( (if (< v4 v7) ( (let l8 (store_f32 (@cast:a v2) (* (+ (* v3 v7) v4) 4) (F4 v0 v1 v3 v4 0 (fval '0.0') v5 v6 v7)) (F2 v0 v1 v2 v3 (+ v4 1) v5 v6 v7)) (F2 v0 v1 v2 (+ v3 1) 0 v5 v6 v7))) 0)); "
@@ -110,113 +105,7 @@ fn mx_matmul_text() -> Str {
 }
 
 // ─── the pass over the elaborated table (called once, before anything is emitted) ─────────────────
-// st : "ft"; "sig" (a tree's text -> its function); "n"
-fn mx_opname(f: Str) -> Str { if f == "arrf_add" { "addf" } else if f == "arrf_sub" { "subf" } else if f == "arrf_mul" { "mulf" } else if f == "arrf_div" { "divf" } else { "" } }
-// the axes carriers around a nested matrix operation answer their first argument
-fn mx_peel(e: AE) -> AE { match e { ACall(f, a, sp) => if (f == "mat_id" || f == "t3_id") && mx_is_op(get(a, 0)) { get(a, 0) } else { e }, _ => e } }
-fn mx_is_op(e: AE) -> Bool { match e { ACall(f, a, sp) => len(mx_opname(f)) > 0 && len(a) == 3, _ => false } }
-// is `e` a tree of operations over variables, all with the count `cnt`? A leaf that is a call stays out:
-// moving it before an operation that dies would show.
-fn mx_tree(e0: AE, cnt: Str) -> Bool {
-    let e = mx_peel(e0)
-    match e {
-        AVar(x, sp) => true,
-        ACall(f, a, sp) => mx_is_op(e) && ae_dt(get(a, 2)) == cnt && mx_tree(get(a, 0), cnt) && mx_tree(get(a, 1), cnt),
-        _ => false,
-    }
-}
-fn mx_param(ps: Dyn, x: Str) -> i64 {
-    for i in 0..len(ps) { if get(ps, i) == x { return i } }
-    push(ps, x)
-    len(ps) - 1
-}
-// the tree as text over parameter numbers, which it collects in `ps`, and with parameters for variables.
-fn mx_sig(e0: AE, ps: Dyn) -> Str {
-    match mx_peel(e0) {
-        AVar(x, sp) => int_to_str(mx_param(ps, x)),
-        ACall(f, a, sp) => {
-            let l = mx_sig(get(a, 0), ps)
-            let r = mx_sig(get(a, 1), ps)
-            "(${mx_opname(f)} ${l} ${r})"
-        },
-        _ => "?",
-    }
-}
-fn mx_orig(e0: AE, ps: Dyn) -> AE {
-    match mx_peel(e0) {
-        AVar(x, sp) => mx_v("p${int_to_str(mx_param(ps, x))}"),
-        ACall(f, a, sp) => ACall(f, push(push(push(list(), mx_orig(get(a, 0), ps)), mx_orig(get(a, 1), ps)), mx_v("n")), sp),
-        _ => e0,
-    }
-}
-fn mx_with_body(rec: Dyn, b: AE) -> Dyn { let r = list()  for i in 0..len(rec) { let v = if i == 1 { b } else { get(rec, i) }  push(r, v) }  r }
-fn mx_call(f: Str, xs: Dyn) -> AE { ACall(f, xs, 0 - 1) }
-fn mx_raw(xs: Dyn) -> AE { AEq(mx_call("$mx:raw", xs), mx_n(1)) }
-fn mx_alloc(n: AE) -> AE { mx_call("mem_alloc", push(list(), AIf(ALt(n, mx_n(1)), mx_n(4), AMul(n, mx_n(4))))) }
-fn mx_free(x: Str, rest: AE) -> AE { ALet("$mf", mx_call("mem_free", push(list(), mx_v(x))), rest) }
-
-// the function for one tree shape: { if raw(p..) { d = alloc; kernel(p.., d, n); d } else { the tree } }
-fn mx_ew(st: Dyn, e: AE) -> AE {
-    let ps = list()
-    let sig = mx_sig(e, ps)
-    let sigs = get(st, "sig")
-    let args = list()
-    for x in ps { push(args, mx_v(x)) }
-    push(args, match e { ACall(f, a, sp) => get(a, 2), _ => mx_n(0) })
-    if !has(sigs, sig) {
-        let k = int_to_str(get(st, "n"))
-        insert(st, "n", get(st, "n") + 1)
-        var hd := ""
-        let xs = list()
-        for i in 0..len(ps) { hd := "${hd}p${int_to_str(i)}: Dyn, "  push(xs, mx_v("p${int_to_str(i)}")) }
-        let tmp = dict()
-        let toks = lex("fn t(${hd}n: i64) -> Dyn { 0 }")
-        parse_defs(toks, 0, len(toks), tmp)
-        let ks = list()
-        for x in xs { push(ks, x) }
-        push(push(ks, mx_v("d")), mx_v("n"))
-        let run = ALet("d", mx_alloc(mx_v("n")), ALet("$mr", mx_call("$mx:k${k}", ks), mx_v("d")))
-        insert(get(st, "ft"), "$mx$k${k}", mx_with_body(get(tmp, "t"), AIf(mx_raw(xs), run, mx_orig(e, ps))))
-        insert(get(st, "ft"), "@mx:k${k}", mx_ew_text("k${k}", e, ps))
-        insert(sigs, sig, "$mx$k${k}")
-    }
-    mx_call(get(sigs, sig), args)
-}
-fn mx_l(st: Dyn, xs: Dyn) -> Dyn { let r = list()  for x in xs { push(r, mx_w(st, x)) }  r }
-fn mx_arm(st: Dyn, a: AArm) -> AArm { match a { Arm(p, g, b) => Arm(p, mx_l(st, g), mx_w(st, b)) } }
-fn mx_arms(st: Dyn, xs: Dyn) -> Dyn { let r = list()  for a in xs { push(r, mx_arm(st, a)) }  r }
-fn mx_w(st: Dyn, e: AE) -> AE {
-    match e {
-        AAdd(a, b) => AAdd(mx_w(st, a), mx_w(st, b)),
-        ASub(a, b) => ASub(mx_w(st, a), mx_w(st, b)),
-        AMul(a, b) => AMul(mx_w(st, a), mx_w(st, b)),
-        ADiv(a, b) => ADiv(mx_w(st, a), mx_w(st, b)),
-        AMod(a, b) => AMod(mx_w(st, a), mx_w(st, b)),
-        ALt(a, b) => ALt(mx_w(st, a), mx_w(st, b)),
-        AGt(a, b) => AGt(mx_w(st, a), mx_w(st, b)),
-        ALe(a, b) => ALe(mx_w(st, a), mx_w(st, b)),
-        AGe(a, b) => AGe(mx_w(st, a), mx_w(st, b)),
-        AEq(a, b) => AEq(mx_w(st, a), mx_w(st, b)),
-        ANe(a, b) => ANe(mx_w(st, a), mx_w(st, b)),
-        AAnd(a, b) => AAnd(mx_w(st, a), mx_w(st, b)),
-        AOr(a, b) => AOr(mx_w(st, a), mx_w(st, b)),
-        ALet(x, v, b) => ALet(x, mx_w(st, v), mx_w(st, b)),
-        AIf(c, t, el) => AIf(mx_w(st, c), mx_w(st, t), mx_w(st, el)),
-        ACall(f, a, sp) => {
-            if mx_is_op(e) && mx_tree(e, ae_dt(get(a, 2))) && len(ae_dt(get(a, 2))) > 0 { mx_ew(st, e) }
-            else { ACall(f, mx_l(st, a), sp) }
-        },
-        ACtor(t, a, sp) => ACtor(t, mx_l(st, a), sp),
-        AMatch(s, arms) => AMatch(mx_w(st, s), mx_arms(st, arms)),
-        AField(b, f) => AField(mx_w(st, b), f),
-        AWith(h, b) => AWith(h, mx_w(st, b)),
-        ALam(ps, ts, b) => ALam(ps, ts, mx_w(st, b)),
-        ATry(b, m, h) => ATry(mx_w(st, b), m, mx_w(st, h)),
-        AWithCap(c, h, b) => AWithCap(c, h, mx_w(st, b)),
-        APerform(c, o, a) => APerform(mx_w(st, c), o, mx_l(st, a)),
-        _ => e,
-    }
-}
+fn mx_free(x: Str, rest: AE) -> AE { ALet("$mf", fe_call("mem_free", push(list(), mx_v(x))), rest) }
 // matmul(a, b, M, K, N): two scratch buffers (a packed panel of 16 columns, a panel of f64 sums).
 fn mx_mm_body(rec: Dyn) -> AE {
     let ps = get(rec, 0)
@@ -226,53 +115,19 @@ fn mx_mm_body(rec: Dyn) -> AE {
     let k = mx_v(get(ps, 3))
     let n = mx_v(get(ps, 4))
     let ks = push(push(push(push(push(push(push(push(list(), a), b), mx_v("$mc")), mx_v("$mp")), mx_v("$ms")), m), k), n)
-    let run = ALet("$mr", mx_call("$mx:matmul", ks), mx_free("$mp", mx_free("$ms", mx_v("$mc"))))
-    let scratch = ALet("$mp", mx_alloc(AMul(k, mx_n(16))), ALet("$ms", mx_alloc(AMul(m, mx_n(32))), run))
-    AIf(mx_raw(push(push(list(), a), b)), ALet("$mc", mx_alloc(AMul(m, n)), scratch), get(rec, 1))
+    let run = ALet("$mr", fe_call("$mx:matmul", ks), mx_free("$mp", mx_free("$ms", mx_v("$mc"))))
+    let scratch = ALet("$mp", fe_alloc(AMul(k, mx_n(16))), ALet("$ms", fe_alloc(AMul(m, mx_n(32))), run))
+    AIf(fe_raw(push(push(list(), a), b)), ALet("$mc", fe_alloc(AMul(m, n)), scratch), get(rec, 1))
 }
 pub fn mx_lower(ft: Dyn) -> i64 {
-    let st = insert(insert(insert(dict(), "ft", ft), "sig", dict()), "n", 0)
-    for f in keys(ft) {
-        if ord(f) != 64 {
-            let rec = get(ft, f)
-            if f == "matmul" && getenv("AX_MLIR_SHOW") == "1" { print(mx_def(ft, f))  0 } else { 0 }
-            if len(get(rec, 0)) == 5 && f == "matmul" && mx_def(ft, f) == mx_matmul_text() { insert(ft, f, mx_with_body(rec, mx_mm_body(rec)))  0 }
-            else { insert(ft, f, mx_with_body(rec, mx_w(st, get(rec, 1))))  0 }
-        } else { 0 }
-    }
-    0
+    if !has(ft, "matmul") { return 0 }
+    let rec = get(ft, "matmul")
+    if getenv("AX_MLIR_SHOW") == "1" { print(mx_def(ft, "matmul"))  0 } else { 0 }
+    if len(get(rec, 0)) == 5 && mx_def(ft, "matmul") == mx_matmul_text() { insert(ft, "matmul", fe_with_body(rec, mx_mm_body(rec)))  0 } else { 0 }
 }
 
-// ─── LLVM IR at the call (the two intrinsics `$mx:raw` and `$mx:<kernel>`) ────────────────────────
+// ─── LLVM IR at the call (the intrinsic `$mx:matmul`) ────────────────────────
 pub fn mx_is(f: Str) -> Bool { substr(f, 0, 4) == "$mx:" }
-// 1 when every word is the address of a raw buffer: a pointer whose first word is neither the tag of a
-// List (2) nor of a handle (4), the test the element reads make.
-fn mx_ir_raw(xs: Dyn, k: Str, buf: Dyn) -> Str {
-    push(buf, "%mxr${k} = alloca i64")
-    push(buf, "store i64 1, i64* %mxr${k}")          // tagged 0
-    for i in 0..len(xs) {
-        let q = "${k}.${int_to_str(i)}"
-        push(buf, "%mxa${q} = and i64 ${get(xs, i)}, 7")
-        push(buf, "%mxb${q} = icmp eq i64 %mxa${q}, 0")
-        push(buf, "%mxc${q} = icmp ugt i64 ${get(xs, i)}, 4095")
-        push(buf, "%mxd${q} = and i1 %mxb${q}, %mxc${q}")
-        push(buf, "br i1 %mxd${q}, label %mxl${q}, label %mxend${k}")
-        push(buf, "mxl${q}:")
-        push(buf, "%mxe${q} = inttoptr i64 ${get(xs, i)} to i64*")
-        push(buf, "%mxf${q} = load i64, i64* %mxe${q}")
-        push(buf, "%mxg${q} = sub i64 %mxf${q}, 2")
-        push(buf, "%mxh${q} = and i64 %mxg${q}, -3")
-        push(buf, "%mxi${q} = icmp eq i64 %mxh${q}, 0")
-        push(buf, "br i1 %mxi${q}, label %mxend${k}, label %mxn${q}")
-        push(buf, "mxn${q}:")
-        0
-    }
-    push(buf, "store i64 3, i64* %mxr${k}")          // tagged 1
-    push(buf, "br label %mxend${k}")
-    push(buf, "mxend${k}:")
-    push(buf, "%mxv${k} = load i64, i64* %mxr${k}")
-    "%mxv${k}"
-}
 // a memref argument is (pointer, pointer, offset, sizes, strides)
 fn mx_ref(p: Str, sizes: Dyn, strides: Dyn) -> Str {
     var s := "i8* ${p}, i8* ${p}, i64 0"
@@ -280,70 +135,25 @@ fn mx_ref(p: Str, sizes: Dyn, strides: Dyn) -> Str {
     for x in strides { s := "${s}, i64 ${x}" }
     s
 }
-// `xs`: the argument words (addresses raw, counts tagged); `k`: a number no other call has.
-pub fn mx_ir(f: Str, xs: Dyn, k: Str, buf: Dyn, ft: Dyn) -> Str {
-    let name = substr(f, 4, len(f) - 4)
-    if name == "raw" { mx_ir_raw(xs, k, buf) }
-    else {
-        let np = if name == "matmul" { 5 } else { len(xs) - 1 }
-        let ps = list()
-        let ns = list()
-        for i in 0..len(xs) {
-            let r = "%mxp${k}.${int_to_str(i)}"
-            if i < np { push(buf, "${r} = inttoptr i64 ${get(xs, i)} to i8*")  push(ps, r)  0 }
-            else { push(buf, "${r} = ashr i64 ${get(xs, i)}, 1")  push(ns, r)  0 }
-        }
-        var s := ""
-        if name == "matmul" {
-            let m = get(ns, 0)
-            let kk = get(ns, 1)
-            let n = get(ns, 2)
-            s := "${mx_ref(get(ps, 0), [m, kk], [kk, "1"])}, ${mx_ref(get(ps, 1), [kk, n], [n, "1"])}, ${mx_ref(get(ps, 2), [m, n], [n, "1"])}, ${mx_ref(get(ps, 3), [kk, "16"], ["16", "1"])}, ${mx_ref(get(ps, 4), [m, "16"], ["16", "1"])}"
-        } else {
-            for p in ps { s := "${s}${mx_ref(p, [get(ns, 0)], ["1"])}, " }
-            s := "${s}i64 ${get(ns, 0)}"
-        }
-        let u = if has(ft, "@mx:used") { ft } else { insert(ft, "@mx:used", dict()) }
-        // the declaration's types are the call's, without the names
-        insert(get(ft, "@mx:used"), name, s)
-        push(buf, "call void @mx_${name}(${s})")
-        "1"
+// `xs`: the argument words (five addresses, then the tagged M, K, N); `k`: a number no other call has.
+pub fn mx_ir(xs: Dyn, k: Str, buf: Dyn, ft: Dyn) -> Str {
+    let r = list()
+    for i in 0..len(xs) {
+        let t = "%mxp${k}.${int_to_str(i)}"
+        push(r, t)
+        push(buf, if i < 5 { "${t} = inttoptr i64 ${get(xs, i)} to i8*" } else { "${t} = ashr i64 ${get(xs, i)}, 1" })
     }
+    let m = get(r, 5)
+    let kk = get(r, 6)
+    let n = get(r, 7)
+    let s = "${mx_ref(get(r, 0), [m, kk], [kk, "1"])}, ${mx_ref(get(r, 1), [kk, n], [n, "1"])}, ${mx_ref(get(r, 2), [m, n], [n, "1"])}, ${mx_ref(get(r, 3), [kk, "16"], ["16", "1"])}, ${mx_ref(get(r, 4), [m, "16"], ["16", "1"])}"
+    // the declaration's types are the call's, without the names
+    insert(ft, "@mx:used", s)
+    push(buf, "call void @mx_matmul(${s})")
+    "1"
 }
 
 // ─── the MLIR text ────────────────────────────────────────────────────────────────────────────────
-fn mx_ew_ops(e0: AE, ps: Dyn, c: Dyn, out: Dyn) -> Str {
-    match mx_peel(e0) {
-        AVar(x, sp) => "%t${int_to_str(mx_param(ps, x))}",
-        ACall(f, a, sp) => {
-            let l = mx_ew_ops(get(a, 0), ps, c, out)
-            let r = mx_ew_ops(get(a, 1), ps, c, out)
-            let v = "%v${int_to_str(get(c, "n"))}"
-            insert(c, "n", get(c, "n") + 1)
-            push(out, "  ${v} = linalg.generic {indexing_maps = [#v, #v, #v], iterator_types = [\"parallel\"]} ins(${l}, ${r} : tensor<?xf32>, tensor<?xf32>) outs(%e : tensor<?xf32>) {")
-            push(out, "  ^bb0(%x: f32, %y: f32, %o: f32):")
-            push(out, "    %r = arith.${mx_opname(f)} %x, %y : f32")
-            push(out, "    linalg.yield %r : f32")
-            push(out, "  } -> tensor<?xf32>")
-            v
-        },
-        _ => "?",
-    }
-}
-// one tensor operation per operator; `linalg-fuse-elementwise-ops` makes them one loop.
-fn mx_ew_text(k: Str, e: AE, ps: Dyn) -> Str {
-    let out = list()
-    var hd := ""
-    for i in 0..len(ps) { hd := "${hd}%p${int_to_str(i)}: memref<?xf32>, " }
-    push(out, "func.func @mx_${k}(${hd}%d: memref<?xf32>, %n: index) {")
-    for i in 0..len(ps) { push(out, "  %t${int_to_str(i)} = bufferization.to_tensor %p${int_to_str(i)} restrict : memref<?xf32> to tensor<?xf32>") }
-    push(out, "  %e = tensor.empty(%n) : tensor<?xf32>")
-    let v = mx_ew_ops(e, ps, insert(dict(), "n", 0), out)
-    push(out, "  bufferization.materialize_in_destination ${v} in restrict writable %d : (tensor<?xf32>, memref<?xf32>) -> ()")
-    push(out, "  return")
-    push(out, "}")
-    join_nl(out)
-}
 // bench/mlir/matmul.mlir is this kernel with comments.
 fn mx_mm_text() -> Str {
     let out = list()
@@ -416,7 +226,6 @@ fn mx_mm_schedule() -> Str {
 }
 fn mx_maps() -> Str {
     let out = list()
-    push(out, "#v = affine_map<(i) -> (i)>")
     push(out, "#A = affine_map<(k, i, j) -> (i, k)>")
     push(out, "#B = affine_map<(k, i, j) -> (k, j)>")
     push(out, "#C = affine_map<(k, i, j) -> (i, j)>")
@@ -447,27 +256,17 @@ fn mx_types(s: Str) -> Str {
     }
     t
 }
-// what the program's IR gets besides the calls: declarations, and the kernels it uses as comments.
+// what the program's IR gets besides the call: the declaration, and the kernel as comments.
 pub fn mx_tail(ft: Dyn) -> Str {
     if !has(ft, "@mx:used") { "" } else {
-        let used = get(ft, "@mx:used")
-        var decl := ""
-        var body := mx_maps()
-        let mm = has(used, "matmul")
-        body := "${body}module attributes {transform.with_named_sequence} {\n"
-        for k in keys(used) {
-            decl := "${decl}declare void @mx_${k}(${mx_types(get(used, k))})\n"
-            body := concat(body, if k == "matmul" { mx_mm_text() } else { get(ft, "@mx:${k}") })
-        }
-        if mm { body := concat(body, mx_mm_schedule()) }
-        concat(decl, mx_comment(concat(body, "}\n")))
+        let body = "${mx_maps()}module attributes {transform.with_named_sequence} {\n${mx_mm_text()}${mx_mm_schedule()}}\n"
+        "declare void @mx_matmul(${mx_types(get(ft, "@mx:used"))})\n${mx_comment(body)}"
     }
 }
 
 // ─── the external programs ────────────────────────────────────────────────────────────────────────
-fn mx_passes(mm: Bool) -> Str {
-    let head = if mm { "transform-interpreter,canonicalize,cse," } else { "" }
-    "builtin.module(${head}linalg-fuse-elementwise-ops,canonicalize,cse,eliminate-empty-tensors,empty-tensor-to-alloc-tensor,one-shot-bufferize,canonicalize,cse,func.func(convert-linalg-to-loops,convert-vector-to-scf{full-unroll=true}),canonicalize,cse,lower-affine,convert-scf-to-cf,expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,convert-cf-to-llvm,reconcile-unrealized-casts)"
+fn mx_passes() -> Str {
+    "builtin.module(transform-interpreter,canonicalize,cse,eliminate-empty-tensors,empty-tensor-to-alloc-tensor,one-shot-bufferize,canonicalize,cse,func.func(convert-linalg-to-loops,convert-vector-to-scf{full-unroll=true}),canonicalize,cse,lower-affine,convert-scf-to-cf,expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,convert-cf-to-llvm,reconcile-unrealized-casts)"
 }
 // the machine the kernels are compiled for; the rest of the program keeps clang's default.
 fn mx_cpu() -> Str { let c = getenv("AX_MLIR_CPU")  if len(c) > 0 { c } else { "native" } }
@@ -476,9 +275,8 @@ pub fn mx_files(stem: Str) -> Str {
     for x in [".mx.mlir", ".mx.opt", ".mx.ll", ".mx.o"] { s := "${s} ${sh_path(concat(stem, x))}" }
     s
 }
-// the kernels of <stem>.ll as an object: " <path>" for the link line, "" when there are none, "!" on failure.
-// (The vectorizer drops the `contract` flag of a sum's addition; the sed puts it back on the vector sums,
-// which only `matmul` has.)
+// the kernel of <stem>.ll as an object: " <path>" for the link line, "" when there is none, "!" on failure.
+// (The vectorizer drops the `contract` flag of a sum's addition; the sed puts it back.)
 pub fn mx_object(stem: Str) -> Str {
     let ll = sh_path(concat(stem, ".ll"))
     let src = sh_path(concat(stem, ".mx.mlir"))
@@ -487,11 +285,10 @@ pub fn mx_object(stem: Str) -> Str {
     let obj = "${stem}.mx.o"
     if !mx_on() || system("grep -q '^; mx:' ${ll}") != 0 { "" }
     else {
-        let mm = system("grep -q '^; mx:func.func @mx_matmul' ${ll}") == 0
-        let c1 = "sed -n 's/^; mx://p' ${ll} > ${src} && ${mx_tool("mlir-opt")} ${src} --pass-pipeline='${mx_passes(mm)}' -o ${opt}"
+        let c1 = "sed -n 's/^; mx://p' ${ll} > ${src} && ${mx_tool("mlir-opt")} ${src} --pass-pipeline='${mx_passes()}' -o ${opt}"
         let c2 = "sed -i '/transform.named_sequence/,/^  }/d' ${opt} && ${mx_tool("mlir-translate")} --mlir-to-llvmir ${opt} -o ${kll}"
         let c3 = "sed -i 's/ fadd </ fadd contract </' ${kll} && clang -O2 -march=${sh_quote(mx_cpu())} -Wno-override-module -ffunction-sections -c ${kll} -o ${sh_path(obj)}"
         if system("${c1} && ${c2} && ${c3}") == 0 { " ${sh_path(obj)}" }
-        else { let e = print("error: AX_MLIR=cpu: the MLIR tools failed on this program's array kernels (see above); unset AX_MLIR to build without them")  "!" }
+        else { let e = print("error: AX_MLIR=cpu: the MLIR tools failed on this program's matmul (see above); unset AX_MLIR to build without it")  "!" }
     }
 }

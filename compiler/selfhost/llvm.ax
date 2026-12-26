@@ -12,6 +12,7 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use fuse::{fuse_report}
+use floop::{fe_ir, fe_is, fe_lower, fl_plan}
 use mlir::{mx_env_err, mx_files, mx_ir, mx_is, mx_lower, mx_object, mx_on, mx_tail}
 use algebra::{algebra_report, az_facts, az_infer, az_law_infer, az_law_loops, law_report}
 use lexer::{lex, lex_err, lex_err_toks, lex_pos}
@@ -1487,7 +1488,7 @@ fn ll_callclosure(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 //   load8(p, off)       -> the byte at `untag off`, TAGGED as a fixnum
 //   store8(p, off, v)   -> store `untag v` as a byte at `untag off`; returns p
 fn is_mem_intrinsic(f: Str) -> Bool {
-    f == "mem_alloc" || mx_is(f) || f == "load64" || f == "store64" || f == "load8" || f == "store8"
+    f == "mem_alloc" || mx_is(f) || fe_is(f) || f == "load64" || f == "store64" || f == "load8" || f == "store8"
     || f == "tag" || f == "untag" || f == "load_f32" || f == "store_f32" || f == "isfix"
     || f == "bufwit_lst"                   // ADR-0186: is it a List standing where an f32 array is expected?
     || f == "bufwit_bad"                   // ADR-0147: the native witness-floor predicate (= isfix; the interp twin is const 0)
@@ -1642,10 +1643,10 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // tag(untag(n)) == n for ALL n incl. zero/negatives/evens; raw-in-VALUE-position is out of
     // contract (an even raw word heap-shows and dies). The interp arm must stay the SAME single
     // op on the AVInt payload word — never a re-tagging composition (the bxnr.3 divergence).
-    if mx_is(f) {   // ADR-0213: an array kernel compiled by MLIR
+    if mx_is(f) || fe_is(f) {   // ADR-0213: an elementwise loop, or matmul compiled by MLIR
         let xs = list()
         for a in args { push(xs, emit_ll(a, buf, ctr, scope)) }
-        mx_ir(f, xs, int_to_str(alloc(ctr)), buf, get(ctr, "$ft"))
+        if fe_is(f) { fe_ir(f, xs, int_to_str(alloc(ctr)), buf, get(ctr, "$ft")) } else { mx_ir(xs, int_to_str(alloc(ctr)), buf, get(ctr, "$ft")) }
     }
     else if f == "tag" {
         let x = emit_ll(get(args, 0), buf, ctr, scope)
@@ -4909,7 +4910,7 @@ fn msw_noperf(e: AE, ctr: Dyn, bound: Dyn) -> Bool {
 // starts a NEW replay extent: its walk re-enters born-empty (an outer-born buffer is pre-existing
 // relative to the inner replays — a store there would double-apply).
 fn fr_pure_mem(f: Str) -> Bool {
-    mx_is(f) ||   // ADR-0213: a kernel writes only the buffers its caller has just made
+    mx_is(f) || fe_is(f) ||   // ADR-0213: a kernel writes only the buffers its caller has just made
     f == "load_f32" || f == "load64" || f == "load8" || f == "isfix" || f == "tag" || f == "untag"
     || f == "bufwit_lst"   // ADR-0186: a pure tag test
     || f == "bufwit_bad"   // ADR-0147: a pure tag test, replay-identical
@@ -6577,6 +6578,21 @@ fn ll_body_slots(bb: Dyn, i: i64, buf: Dyn) -> i64 {
 fn ll_body_copy(bb: Dyn, i: i64, buf: Dyn) -> i64 {
     if i < len(bb) { if ll_is_slot(get(bb, i)) { 0 } else { push(buf, get(bb, i))  0 }  ll_body_copy(bb, i + 1, buf) } else { 0 }
 }
+// ADR-0213: the function's f32 loop with unboxed numbers (floop.ax), in front of its body. It falls through
+// to the label `flslow`, the ordinary body, when its guard or one of its checks fails.
+fn ll_fast_loop(name: Str, params: Dyn, ptypes: Dyn, body: AE, dbl: Bool, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+    let pl = fl_plan(name, params, ptypes, body, get(ctr, "$ft"), dbl)
+    if len(pl) == 0 { return 0 }
+    for l in get(pl, 0) { push(buf, l) }
+    let lits = get(pl, 1)
+    for t in keys(lits) { push(buf, "${get(lits, t)} = alloca double") }
+    for t in keys(lits) {
+        let d = ll_fval_cached(AStr(t, 0 - 1), buf, ctr, scope)
+        push(buf, "store double ${d}, double* ${get(lits, t)}")
+    }
+    for l in get(pl, 2) { push(buf, l) }
+    0
+}
 fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: i64, syn: Dyn) -> Dyn {
     let params = get(fdef, 0)
     let body = get(fdef, 1)
@@ -6620,6 +6636,7 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     let bb = list()
     let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else { body }, bb, ctr, scope)
     ll_body_slots(bb, 0, buf)
+    if lvm == 0 && ll_chk_on(ctr) { ll_fast_loop(name, params, ptypes, body, dbl > 0, buf, ctr, scope) } else { 0 }
     ll_body_copy(bb, 0, buf)
     push(buf, concat("ret i64 ", bv))
     push(buf, "}")
@@ -7543,6 +7560,7 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
         0
     }
     let mx = if mx_on() { mx_lower(ftable) } else { 0 }   // ADR-0213
+    fe_lower(ftable)
     let lvo = insert(ftable, "@lvr_on", 1)            // ADR-0169 loop-exit return areas (program modules)
     // artex-5ccu: precompute the suppressed-fn verdicts ("@sup5:<f>", positive-only) so both
     // ll_funcs' skip and ll_call's plain-arm guard are one dict lookup (the effp idiom:

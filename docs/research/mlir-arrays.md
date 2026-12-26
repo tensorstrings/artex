@@ -4,18 +4,13 @@ Bead artex-q54, 2026-12-25. The proposed decision is ADR-0213. The files are in 
 
 ## Answer
 
-1. **Elementwise loops and sums: MLIR gives nothing over clang.** A plain C loop is as fast. Artex is slow
-   there because its loops box and test every element, and clang cannot vectorize them. The cure is a clean
-   loop in the LLVM IR that Artex already writes (artex-q54.1). Do this first.
-2. **Matrix product and chains: MLIR helps on the CPU.** The exact product runs about twice as fast as the
-   best simple C loop. A chain of operations becomes one loop, which is 3 to 30 times faster than one loop
-   for each operation.
+1. **Elementwise loops and sums: MLIR gives nothing over clang.** Artex was slow there because its loops
+   boxed and tested every element. It now writes loops that clang can vectorize, by default and without a
+   new tool: `a + b` takes 1.4 ns for each element instead of 53, a dot product 0.6 instead of 36.
+2. **Matrix product: MLIR helps on the CPU.** The new default is about 120 to 165 times faster than before.
+   With `AX_MLIR=cpu`, which stays an option, it is another 3 to 18 times faster.
 3. **GPU: not yet.** The results are equal bit for bit, but copying the arrays costs more than the card saves,
    or leaves no gain over 8 CPU threads.
-
-The prototype is `AX_MLIR=cpu`, off by default. Against Artex today it is about 30 to 45 times faster on `a + b`,
-150 times on a chain of four operations, and 600 to 1,900 times on `matmul`. Most of that is the clean loop,
-not MLIR.
 
 ## How it was measured
 
@@ -68,24 +63,50 @@ each block of columns together. One could write this in LLVM IR too; in MLIR it 
   it cannot be split without changing the result. Neither MLIR nor LLVM can help unless the language
   offers a sum without a fixed order.
 
-### Artex, today and with the prototype
+### Artex: before, now, and with MLIR
 
-Nanoseconds for each element, or for each multiply-add. `bench/mlir/today.ax`:
+Nanoseconds for each element, or for each multiply-add (`bench/mlir/today.ax`). "Before" is
+`AX_F32_LOOPS=0`. The first prototype's MLIR loops for elementwise code are included for comparison.
 
-| kernel | today | `AX_MLIR=cpu` |
+| kernel | n | before | now | `AX_MLIR=cpu` | MLIR elementwise (removed) |
+|---|---|---|---|---|---|
+| `a + b` | 1,024 | 52.5 | 1.38 to 1.51 | as now | 1.30 to 1.37 |
+| | 65,536 | 56.7 | 1.35 to 1.42 | as now | 1.37 to 1.39 |
+| | 4 million | 52.5 | 1.70 to 1.76 | as now | 1.70 |
+| chain | 1,024 | 223 | 1.43 to 1.50 | as now | 1.38 to 1.47 |
+| | 65,536 | 218 | 1.42 to 1.48 | as now | 1.36 to 1.39 |
+| | 4 million | 205 | 1.73 to 1.74 | as now | 1.67 to 1.70 |
+| dot product | 1,024 | 35.6 | .60 to .61 | as now | not covered |
+| | 4 million | 34.5 | .56 to .57 | as now | not covered |
+| `matmul` | m = 16 | 69.9 | .42 to .43 | .12 | |
+| | m = 64 | 67.4 | .45 to .46 | .054 | |
+| | m = 250 | 66.0 | .53 to .54 | .039 | |
+| | m = 1000 | not run | .61 | .033 | |
+
+So the elementwise half of the MLIR prototype no longer earned its place, and it is gone.
+
+Small arrays, nanoseconds for one call:
+
+| call | before | now |
 |---|---|---|
-| `a + b` | 55 to 70 | 1.5 to 2.0 |
-| chain | 217 to 252 | 1.4 to 1.9 |
-| dot product (not touched) | 37 to 57 | 35 to 39 |
-| `matmul`, m = 16 | 68 to 76 | .11 to .12 |
-| m = 64 | 68 to 76 | .054 to .060 |
-| m = 250 | 68 to 76 | .038 to .043 |
+| `a + b`, n = 1 / 4 / 16 / 64 | 67 / 224 / 903 / 3354 | 19 / 20 / 39 / 102 |
+| chain, same sizes | 278 / 947 / 3640 / 13277 | 18 / 19 / 36 / 104 |
+| dot product, same sizes | 84 / 199 / 628 / 2422 | 51 / 52 / 52 / 78 |
+| `matmul`, m = 1 / 3 / 8 | 155 / 2515 / 40899 | 26 / 45 / 293 |
 
 Elementwise code stays far from the .03 to .5 of the bare kernel. Our guess is the cost of new memory for
-each result; we did not test this. A small build takes 0.6 s instead of 0.24 s.
+each result; we did not test this.
 
-An earlier schedule handled the left-over rows with masked vectors. It needed 1.24 to 1.38 at m = 64. Taking
-those rows one at a time removed the problem, but we did not find its cause.
+What did not change:
+
+- 325 of the repository's programs, and the compiler itself, give the same LLVM IR, byte for byte. The 5
+  that differ use f32 arrays.
+- The compiler emits itself in the same time (3.1 to 3.2 s) and memory.
+- An array passed as a List (45 ns for each element) or as a handle (18 ns) is as slow as before.
+- `today.ax` builds in .22 s instead of .18 s, and in about .6 s with `AX_MLIR=cpu`.
+
+An earlier MLIR schedule handled the left-over rows with masked vectors. It needed 1.24 to 1.38 at m = 64.
+Taking those rows one at a time removed the problem, but we did not find its cause.
 
 ## GPU
 
@@ -110,34 +131,35 @@ Elementwise results equalled the CPU's bit for bit on a million elements with Na
 NaNs count as equal. So did the exact product on ordinary values. With special values every cell of the
 product was NaN, so that case shows little.
 
-## What the prototype does
+## What the compiler does
 
-`compiler/selfhost/mlir.ax` handles one expression of `+ - * /` over f32 array variables, and std's
-`matmul`. It writes MLIR text and runs `mlir-opt`, `mlir-translate` and clang. The hooks in `llvm.ax` are
-about 20 lines. A kernel runs only when all its arrays are raw buffers; otherwise the original expression
-runs, with its checks and its deaths.
+`compiler/selfhost/floop.ax` writes the fast loops, `compiler/selfhost/mlir.ax` the MLIR matmul; ADR-0213 says
+how both keep the results and the deaths. The hooks in `llvm.ax` are about 40 lines.
 
-`scripts/ax-mlir-fuzz.py` compares the interpreter, the plain build and the `AX_MLIR=cpu` build on random
-shapes and values: NaN, infinities, -0.0, tiny values, empty arrays. 407 programs agreed. With an error put in
-on purpose, 19 to 56 of 67 programs failed, so the test notices.
+`scripts/ax-array-fuzz.py` compares both interpreters, the old native path, the default and `AX_MLIR=cpu`
+on random programs: elementwise trees, hand-written loops, indexes that leave the array, matrix products,
+Lists and handles as arrays, NaN, infinities, -0.0, tiny values, empty arrays. An error put in on purpose
+makes it fail; there are six such errors to choose from.
 
 Limits:
 
-- It does not fuse across `let`, does not use threads, and leaves sums alone.
-- A kernel is compiled for the machine that builds it; `AX_MLIR_CPU` names another.
+- Fusion does not cross a `let`, and nothing uses threads (artex-q54.2).
+- Not covered: `%` on arrays, loops that call a closure (`vec_tabulate`, so also `relu` and `transpose`),
+  updates in place, and `min`, `max` or math functions inside a loop.
 - The bits inside a NaN are not promised to be equal.
-- MLIR's pass names change between releases, so only version 21 is accepted.
+- `AX_MLIR=cpu` accepts only LLVM 21. Its kernel is compiled for the machine that builds it; `AX_MLIR_CPU`
+  names another.
 
-The test also met two older bugs of Artex, which have nothing to do with MLIR: artex-q54.4 and artex-q54.5.
+The test also met two older bugs of Artex. One is fixed (artex-q54.4). The other is open: an array that starts
+with the f32 values 2^-148 or 2^-147 and then 0.0 is taken for a List or a handle (artex-q54.5).
 
 ## Recommendation
 
-1. Write clean f32 loops in plain LLVM IR (artex-q54.1). Every user gains, with no new tool.
-2. Keep `AX_MLIR=cpu` as an option for `matmul` and fusion. After step 1, measure again whether the elementwise
-   half is still worth keeping.
-3. Decide whether the language should offer a sum without a fixed order. It is worth 4 to 10 times on
-   dot products, and it is the key to a fast GPU product (artex-q54.3).
-4. Leave the GPU until that decision, or until arrays can stay on the card (artex-q54.3).
+1. Decide whether the language should offer a sum without a fixed order. It is worth 4 to 10 times on dot
+   products, and it is the key to a fast GPU product (artex-q54.3).
+2. Decide whether `AX_MLIR=cpu` should stay. It now does one thing, a `matmul` that is 3 to 18 times faster. The
+   same blocks could be written in LLVM IR, without the tool; we did not try.
+3. Leave the GPU until decision 1, or until arrays can stay on the card (artex-q54.3).
 
 ## To run it again
 
@@ -150,5 +172,5 @@ export LD_LIBRARY_PATH="$D/root/usr/lib/llvm-21/lib" MLIR_BIN="$D/root/usr/lib/l
 bench/mlir/run.sh cpu     # or: gpu
 export AX_MLIR_BIN="$MLIR_BIN"
 AX_MLIR=cpu scripts/ax run bench/mlir/today.ax
-python3 scripts/ax-mlir-fuzz.py 1 400 8
+python3 scripts/ax-array-fuzz.py 1 400 8
 ```
