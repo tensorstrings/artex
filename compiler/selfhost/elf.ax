@@ -4,7 +4,7 @@
 // by symbol number. elf_obj then writes one x86-64 `.o`: every function in its own section, so that the
 // linker can drop what a program does not reach (as `clang -ffunction-sections` does), and the data in
 // the sections clang uses. Layout and constants: System V ABI (gABI ch. 4 and 5, AMD64 psABI ch. 4).
-use x64::{x6_g, x6_p, x6_init, x6_need, x6_len, x6_setlen, x6_at, x6_set, x6_b, x6_w32, x6_w64, x6_w16, x6_cat, x6_str, x6_align, x6s_rel}
+use x64::{x6_g, x6_p, x6_init, x6_need, x6_len, x6_setlen, x6_at, x6_set, x6_byte, x6_push, x6_b, x6_w32, x6_w64, x6_w16, x6_put32, x6_put16, x6_cat, x6_str, x6_align, x6s_rel, x6r_64, x6r_tpoff32, x6r_gotpcrelx}
 
 // ─── context slots (x64.ax owns those below x6s_end) ─────────────────────────────────────
 pub fn els_src() -> i64 { 160 }                  // the IR text; symbol names are ranges of it
@@ -22,6 +22,7 @@ pub fn els_bss() -> i64 { 424 }                  // sizes
 pub fn els_tbss() -> i64 { 432 }
 fn els_loc() -> i64 { 440 }                      // number of local entries in .symtab
 pub fn els_end() -> i64 { 448 }
+pub fn els_base() -> i64 { 1352 }                // the prelinked runtime (elf_exe); above the slots of own.ax
 
 // section numbers of a symbol (0 = defined elsewhere)
 pub fn el_text() -> i64 { 1 }
@@ -30,6 +31,7 @@ pub fn el_rr() -> i64 { 3 }
 pub fn el_data() -> i64 { 4 }
 pub fn el_bss() -> i64 { 5 }
 pub fn el_tbss() -> i64 { 6 }
+pub fn el_abs() -> i64 { 7 }                     // in the prelinked runtime; sy_off is its address
 
 // a symbol record
 pub fn el_w() -> i64 { 10 }
@@ -251,4 +253,183 @@ pub fn elf_obj(c: Dyn) -> i64 {
     x6_w16(c, o, 11)
     x6_setlen(c, o, end)
     0
+}
+
+// ─── the executable, without a linker ────────────────────────────────────────────────────
+// The runtime and libc never change between builds, so they are linked ONCE, by the system's linker, into
+// a complete non-relocatable program (the base: scripts/rebuild-native.sh). A build copies that file and
+// appends the program's own code and data as two more loadable segments, at the next free addresses. All
+// addresses are then known, so every relocation is settled here and the loader has nothing to do for them.
+//   - the base defines `main`, `ax_args_n` and `ax_args_p` as empty functions: their first bytes become
+//     a jump to the program's own;
+//   - `ax.ext.F` in the base jumps to libc's F: a call of F goes there;
+//   - the program headers needed for the new segments are those of notes and unwind tables, which nothing
+//     reads in such a program.
+fn el_r16(c: Dyn, p: i64) -> i64 { x6_byte(c, 1352, p) + 256 * x6_byte(c, 1352, p + 1) }
+fn el_r32(c: Dyn, p: i64) -> i64 { el_r16(c, p) + 65536 * el_r16(c, p + 2) }
+fn el_r64(c: Dyn, p: i64) -> i64 { tag(load64(load64(c, 1352), p)) }
+// the program header table: entries of 56 bytes: type, flags, offset, address, physical address, size in
+// the file, size in memory, alignment
+fn el_ph(c: Dyn, i: i64) -> i64 { el_r64(c, 32) + i * 56 }
+fn el_top(c: Dyn, i: i64, n: i64, m: i64) -> i64 {    // the end of the highest segment
+    if i < n {
+        let h = el_ph(c, i)
+        let e = el_r64(c, h + 16) + el_r64(c, h + 40)
+        el_top(c, i + 1, n, if el_r32(c, h) == 1 && e > m { e } else { m })
+    } else { m }
+}
+fn el_spare(t: i64) -> Bool { t == 4 || t == 0x6474_e553 || t == 0x6474_e550 }   // PT_NOTE, GNU_PROPERTY, GNU_EH_FRAME
+fn el_spares(c: Dyn, i: i64, n: i64) -> i64 { if i < n { (if el_spare(el_r32(c, el_ph(c, i))) { 1 } else { 0 }) + el_spares(c, i + 1, n) } else { 0 } }
+fn el_file(c: Dyn, i: i64, n: i64, a: i64) -> i64 {   // the file offset of address a, or -1
+    if i < n {
+        let h = el_ph(c, i)
+        let d = a - el_r64(c, h + 16)
+        if el_r32(c, h) == 1 && d >= 0 && d < el_r64(c, h + 32) { el_r64(c, h + 8) + d } else { el_file(c, i + 1, n, a) }
+    } else { 0 - 1 }
+}
+fn el_section(c: Dyn, i: i64, n: i64, ty: i64) -> i64 {      // the header of the first section of this type, or -1
+    let h = el_r64(c, 40) + i * 64
+    if i == n { 0 - 1 } else if el_r32(c, h + 4) == ty { h } else { el_section(c, i + 1, n, ty) }
+}
+fn el_hash(c: Dyn, p: i64, h: i64) -> i64 { let k = x6_byte(c, 1352, p)  if k == 0 { h } else { el_hash(c, p + 1, (h * 33 + k) % 0x1_0000_0000) } }
+fn el_same(c: Dyn, a: i64, b: i64, n: i64) -> Bool {  // name a of the IR text, n bytes, is name b of the base
+    if n == 0 { x6_byte(c, 1352, b) == 0 } else if x6_byte(c, 160, a) == x6_byte(c, 1352, b) { el_same(c, a + 1, b + 1, n - 1) } else { false }
+}
+// the program's symbol with the name at p of the base, or -1; `tab` is own.ax's table of names
+fn el_find(c: Dyn, tab: i64, i: i64, m: i64, p: i64) -> i64 {
+    let s = x6_at(c, tab, i)
+    if s == 0 { 0 - 1 }
+    else if el_same(c, el_sy(c, s - 1, 0), p, el_sy(c, s - 1, 1)) { s - 1 }
+    else { el_find(c, tab, if i + 1 == m { 0 } else { i + 1 }, m, p) }
+}
+fn el_isext(c: Dyn, p: i64) -> Bool {                 // starts with "ax.ext."
+    x6_byte(c, 1352, p) == 97 && x6_byte(c, 1352, p + 1) == 120 && x6_byte(c, 1352, p + 2) == 46 && x6_byte(c, 1352, p + 3) == 101
+        && x6_byte(c, 1352, p + 4) == 120 && x6_byte(c, 1352, p + 5) == 116 && x6_byte(c, 1352, p + 6) == 46
+}
+// read the base's symbols: the program's undefined ones get their addresses, and where the base and the
+// program both define a name, the pair goes to els_shdr (address in the base, symbol)
+fn el_bind(c: Dyn, tab: i64, at: i64, end: i64, str: i64) -> i64 {
+    if at < end {
+        let kind = x6_byte(c, 1352, at + 4)
+        if kind >= 16 && el_r16(c, at + 6) != 0 {     // global or weak, and defined
+            let p0 = str + el_r32(c, at)
+            let ext = el_isext(c, p0)
+            let p = if ext { p0 + 7 } else { p0 }
+            let m = x6_len(c, tab) / 8
+            let s = el_find(c, tab, el_hash(c, p, 5381) % m, m, p)
+            if s >= 0 {
+                if el_sy(c, s, 4) == 0 { el_sy_set(c, s, 4, 7)  el_sy_set(c, s, 5, el_r64(c, at + 8)) }
+                else if ext == false && el_sy(c, s, 4) == 1 { x6_push(c, els_shdr(), el_r64(c, at + 8))  x6_push(c, els_shdr(), s) }
+            }
+        }
+        el_bind(c, tab, at + 24, end, str)
+    } else { 0 }
+}
+// every symbol the program uses has a place now?
+fn el_all(c: Dyn, i: i64, n: i64) -> Bool { if i == n { true } else if el_sy(c, x6_at(c, 88, i * 5 + 3), 4) == 0 { false } else { el_all(c, i + 1, n) } }
+
+// where the sections go: six addresses in els_symtab, by section number
+fn el_va(c: Dyn, sect: i64) -> i64 { if sect == 7 { 0 } else { x6_at(c, 376, sect) } }
+fn el_buf(sect: i64) -> i64 { if sect == 1 { 64 } else if sect == 2 { 184 } else if sect == 3 { 208 } else { 232 } }
+fn el_apply(c: Dyn, i: i64, n: i64, tls: i64) -> i64 {
+    if i < n {
+        let sec = x6_at(c, 88, i * 5)
+        let at = x6_at(c, 88, i * 5 + 1)
+        let ty = x6_at(c, 88, i * 5 + 2)
+        let s = x6_at(c, 88, i * 5 + 3)
+        let v = el_va(c, el_sy(c, s, 4)) + el_sy(c, s, 5) + x6_at(c, 88, i * 5 + 4)
+        let d = el_buf(sec)
+        if ty == x6r_64() { store64(load64(c, d), at, untag(v)) }
+        else if ty == x6r_tpoff32() { x6_put32(c, d, at, v - tls) }     // the block ends at the thread pointer
+        else {
+            // `mov r, [address table]` of a symbol whose address is known: `lea r, symbol`
+            if ty == x6r_gotpcrelx() { store8(load64(c, d), at - 2, 141) }
+            x6_put32(c, d, at, v - (el_va(c, sec) + at))
+        }
+        el_apply(c, i + 1, n, tls)
+    } else { 0 }
+}
+fn el_phdr(c: Dyn, at: i64, ty: i64, flags: i64, off: i64, va: i64, fsz: i64, msz: i64, al: i64) -> i64 {
+    let o = els_out()
+    let end = x6_len(c, o)
+    x6_setlen(c, o, at)
+    x6_w32(c, o, ty)
+    x6_w32(c, o, flags)
+    x6_w64(c, o, off)
+    x6_w64(c, o, va)
+    x6_w64(c, o, va)
+    x6_w64(c, o, fsz)
+    x6_w64(c, o, msz)
+    x6_w64(c, o, al)
+    x6_setlen(c, o, end)
+    at + 56
+}
+// copy the headers of one class: 0 = before and at the loadable ones, 1 = after them
+fn el_phcopy(c: Dyn, i: i64, n: i64, late: Bool, at: i64) -> i64 {
+    if i < n {
+        let h = el_ph(c, i)
+        let t = el_r32(c, h)
+        // PT_LOAD 1, PT_INTERP 3, PT_PHDR 6
+        if el_spare(t) || (t == 1 || t == 3 || t == 6) == late { el_phcopy(c, i + 1, n, late, at) }
+        else { el_phcopy(c, i + 1, n, late, el_phdr(c, at, t, el_r32(c, h + 4), el_r64(c, h + 8), el_r64(c, h + 16), el_r64(c, h + 32), el_r64(c, h + 40), el_r64(c, h + 48))) }
+    } else { at }
+}
+fn el_hooks(c: Dyn, i: i64, n: i64, np: i64) -> Bool {
+    if i < n {
+        let a = x6_at(c, 400, i)
+        let s = x6_at(c, 400, i + 1)
+        let f = el_file(c, 0, np, a)
+        if f < 0 { false } else {
+            store8(load64(c, els_out()), f, 233)
+            x6_put32(c, els_out(), f + 1, el_va(c, 1) + el_sy(c, s, 5) - (a + 5))
+            el_hooks(c, i + 2, n, np)
+        }
+    } else { true }
+}
+/// Write the executable into els_out: the base in els_base plus the compiled program. `tab` is the table
+/// of global names. false: this program or base does not fit the scheme; link the object instead.
+pub fn elf_exe(c: Dyn, tab: i64) -> Bool {
+    let size = x6_len(c, els_base())
+    if size < 64 || el_r32(c, 0) != 0x464c_457f || el_r16(c, 16) != 2 || el_r16(c, 18) != 62 { return false }
+    let np = el_r16(c, 56)
+    if el_spares(c, 0, np) < 3 { return false }
+    let st = el_section(c, 0, el_r16(c, 60), 2)
+    if st < 0 { return false }
+    let strh = el_r64(c, 40) + el_r32(c, st + 40) * 64
+    x6_init(c, els_shdr(), 4096)
+    x6_init(c, els_symtab(), 4096)
+    el_bind(c, tab, el_r64(c, st + 24), el_r64(c, st + 24) + el_r64(c, st + 32), el_r64(c, strh + 24))
+    let nr = x6_len(c, x6s_rel()) / 40
+    if el_all(c, 0, nr) == false { return false }
+    // one segment to read and run: code, then the constants (their addresses are settled, so nothing writes
+    // them again); one to write: data, then zeroes. File offset and address agree modulo the page.
+    let o1 = ((size + 4095) / 4096) * 4096
+    let v1 = ((el_top(c, 0, np, 0) + 4095) / 4096) * 4096
+    let ro = ((x6_len(c, 64) + 15) / 16) * 16
+    let rr = ((ro + x6_len(c, els_ro()) + 15) / 16) * 16
+    let da = ((rr + x6_len(c, els_rr()) + 15) / 16) * 16
+    let bs = ((da + x6_len(c, els_data()) + 15) / 16) * 16
+    for a in [0, v1, v1 + ro, v1 + rr, v1 + 4096 + da, v1 + 4096 + bs, 0] { x6_push(c, els_symtab(), a) }
+    let tls = ((x6_g(c, els_tbss()) + 15) / 16) * 16
+    el_apply(c, 0, nr, tls)
+    let o = els_out()
+    x6_init(c, o, o1 + bs + 4096)
+    x6_cat(c, o, els_base(), 0, size)
+    x6_align(c, o, 4096, 0)
+    x6_cat(c, o, 64, 0, x6_len(c, 64))
+    x6_align(c, o, 16, 0)
+    x6_cat(c, o, els_ro(), 0, x6_len(c, els_ro()))
+    x6_align(c, o, 16, 0)
+    x6_cat(c, o, els_rr(), 0, x6_len(c, els_rr()))
+    x6_align(c, o, 16, 0)
+    let dn = x6_len(c, els_data())
+    x6_cat(c, o, els_data(), 0, dn)
+    let ph = el_r64(c, 32)
+    let a1 = el_phcopy(c, 0, np, false, ph)
+    let a2 = el_phdr(c, a1, 1, 5, o1, v1, da, da, 4096)
+    let a3 = el_phdr(c, a2, 1, 6, o1 + da, v1 + 4096 + da, dn, bs - da + x6_g(c, els_bss()), 4096)
+    let a4 = el_phcopy(c, 0, np, true, a3)
+    let a5 = if tls > 0 { el_phdr(c, a4, 7, 4, o1 + da, v1 + 4096 + da, 0, tls, 16) } else { a4 }
+    x6_put16(c, o, 56, (a5 - ph) / 56)
+    el_hooks(c, 0, x6_len(c, els_shdr()) / 8, np)
 }
