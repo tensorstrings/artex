@@ -184,6 +184,7 @@ field arithmetic (`acirmod`, `acir`, `cstark`, `algebralaws`), which `ax test` r
 
 The time goes elsewhere: 93% of those 5695 ms is reading, checking and preparing. A test that imports the compiler is
 read and parsed once to look for refusals and again to run, 2.3 s each time (artex-afz0.7).
+Since then it is parsed once: `dynarithdyn_tests` takes 2.7 s there and not 4.9 s (ADR-0206, addition).
 
 This would change with programs that compute much in pure functions and also need a handler that native code refuses.
 None in this repository does. Default-on would then still need: the wide set, because the scalar set misses most
