@@ -3,10 +3,11 @@
 
   scripts/ax-own-test.py                all parts, over the docs snippets, demos, benches and apps
   scripts/ax-own-test.py FILE.ax ..     only compare these programs
-  options: -j N (default 8), --part forms|refuse|agree|planted, --gc-only, --no-gc, -v
+  options: -j N (default 8), --part forms|refuse|divide|agree|planted, --gc-only, --no-gc, -v
 
 forms    every instruction form the encoder writes, disassembled by objdump
 refuse   IR outside the subset is refused by name, and `ax build` does not fall back to clang
+divide   division and remainder by constants, against Python
 agree    each program built by `ax build` with clang and with --backend=own gives the same output, error
          output and exit status, without the collector and with it under stress; and readelf accepts
          every executable
@@ -17,7 +18,7 @@ around the interpreter is compared), not a program (the build with clang fails t
 of the clang build differ), timeout (both, after 20 s), clang -O0 differs from -O2 (undefined behaviour: our result differs from -O2,
 and so does that of clang without its optimizer), REFUSED, DIFFER. The last two are printed; DIFFER fails the gate, and so does
 REFUSED, because every program here is inside the subset."""
-import collections, concurrent.futures as cf, os, re, resource, shutil, signal, subprocess, sys, tempfile
+import collections, concurrent.futures as cf, os, random, re, resource, shutil, signal, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AX, NATIVE = ROOT + "/scripts/ax", ROOT + "/compiler/target/native"
@@ -78,6 +79,10 @@ REFUSED = [
     ("inline assembly", 'define i64 @f() nounwind {\n%a = call i64 asm "nop", "=r"()\nret i64 %a\n}\n', "inline assembly"),
     ("vector type", "define i64 @f(<2 x i64> %a) nounwind {\nret i64 0\n}\n", "type is not supported"),
     ("unknown instruction", "define i64 @f(i64 %a) nounwind {\n%b = frobnicate i64 %a, 1\nret i64 %b\n}\n", "instruction is not one"),
+    ("addition of bytes", "define i64 @f(i64 %a) nounwind {\n%x = trunc i64 %a to i8\n%y = add i8 %x, 1\n%r = zext i8 %y to i64\nret i64 %r\n}\n", "type is not supported here: `%y = add i8 %x, 1`"),
+    ("128 bits", "define i64 @f(i64 %a) nounwind {\n%x = zext i64 %a to i128\n%r = trunc i128 %x to i64\nret i64 %r\n}\n", "type is not supported here: `%x = zext"),
+    ("unsigned division", "define i64 @f(i64 %a) nounwind {\n%r = udiv i64 %a, %a\nret i64 %r\n}\n", "instruction is not one"),
+    ("two variable indices", "define i64 @f([4 x i64]* %p, i64 %a) nounwind {\n%q = getelementptr [4 x i64], [4 x i64]* %p, i64 %a, i64 %a\n%r = load i64, i64* %q\nret i64 %r\n}\n", "more than one variable index"),
     ("unknown line", "define i64 @f() nounwind {\nret i64 0\n}\n!llvm.module.flags = !{}\nmodule asm \"nop\"\n", "line is not one"),
     ("missing block", "define i64 @f() nounwind {\nbr label %x\n}\n", "block that does not exist"),
     ("open function", "define i64 @f() nounwind {\nret i64 0\n", "without a closing brace"),
@@ -102,6 +107,29 @@ def refuse(d):
         print(f"  an unknown backend: {r} {s}")
     print(f"refuse: {len(REFUSED)} texts and an unknown backend, {'all by name' if ok else 'NOT all as expected'}")
     return ok
+
+
+def divide(d):
+    """division and remainder by constants, against Python: powers of two have code of their own"""
+    r = random.Random(1)
+    xs = [s * (1 << k) + e for k in range(63) for s in (1, -1) for e in (-1, 0, 1)] + [-1 << 63, (1 << 63) - 1]
+    xs += [r.randint(-1 << 63, (1 << 63) - 1) for _ in range(100)]
+    ds = [1 << k for k in range(33)] + [3, 10, 1000003, -2, -4]
+    fns, tests, n = "", "", 0
+    for op in ("sdiv", "srem"):
+        for i, y in enumerate(ds):
+            fns += f"define i64 @{op}{i}(i64 %a) noinline nounwind {{\n%r = {op} i64 %a, {y}\nret i64 %r\n}}\n"
+            for x in xs:
+                q = abs(x) // abs(y) * (1 if (x < 0) == (y < 0) else -1)
+                w = q if op == "sdiv" else x - q * y
+                tests += f"%a{n} = call i64 @{op}{i}(i64 {x})\n%c{n} = icmp ne i64 %a{n}, {w}\nbr i1 %c{n}, label %bad, label %n{n}\nn{n}:\n"
+                n += 1
+    fns += "define i64 @ax_args_n() nounwind {\nret i64 0\n}\ndefine i64 @ax_args_p() nounwind {\nret i64 0\n}\n"
+    open(d + "/d.ll", "w").write(fns + "define i32 @main(i32 %x, i8** %y) nounwind {\n" + tests + "ret i32 0\nbad:\nret i32 1\n}\n")
+    a = run([d + "/own_cc", d + "/d.ll", d + "/d", NATIVE + "/own.exe"])
+    b = run([d + "/d"]) if a[0] == 0 else a
+    print(f"divide: {n} results, {'all right' if b[0] == 0 else f'WRONG: {b}'}")
+    return b[0] == 0
 
 
 def compare(d, a, b, seconds, env):
@@ -201,10 +229,10 @@ def main():
         files.remove("docs/trust/probes/authority/a11_flood.ax")   # endless output, until the memory is used up
     tmp, ok = tempfile.mkdtemp(prefix="ax-own."), True
     try:
-        if part in (None, "forms", "refuse"):
+        if part in (None, "forms", "refuse", "divide"):
             d = tools(tmp)
-            if part != "refuse": ok &= forms(d)
-            if part != "forms": ok &= refuse(d)
+            for name, f in (("forms", forms), ("refuse", refuse), ("divide", divide)):
+                if part in (None, name): ok &= f(d)
         if part in (None, "agree", "planted"):
             tree = None
             for gc in gcs:
