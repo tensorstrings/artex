@@ -8,7 +8,7 @@ code must be the same, every number exactly; a NaN's sign and payload do not cou
 contain the fast loops it is meant to test.
 
 usage: ax-array-fuzz.py [seed] [programs] [jobs] [--plant NAME]
---plant puts one error into the compiled code (see PLANT); the run must then fail."""
+--plant puts one error into the compiled code (see PLANT); the run must then fail. The error comes in through a false `clang`, so that run is always clang's."""
 import concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -135,7 +135,7 @@ def check(name, src, plant, wrap, need):
         native = lambda env: run([AX, "run", "--native-only", "p.ax"], {"AX_MLIR": "", **env}, d)
         r = {"eval": run([AXC, "interp-run", "p.ax"], {**std, "AX_INTERP": "eval"}, d), "prep": run([AXC, "interp-run", "p.ax"], {**std, "AX_INTERP": "prep"}, d),
              "old path": native({"AX_F32_LOOPS": "0"})}
-        r["default"] = native({"PATH": wrap + ":" + os.environ["PATH"]} if plant and plant != "mlir-zero" else {})
+        r["default"] = native({"PATH": wrap + ":" + os.environ["PATH"], "AX_BACKEND": "clang"} if plant and plant != "mlir-zero" else {})
         syms = ""
         if MLIR:
             r["MLIR"] = native({"AX_MLIR": "cpu", "AX_MLIR_BIN": wrap if plant == "mlir-zero" else BIN})
