@@ -7,6 +7,8 @@
 # (list fusion, memo tables), and must agree like ok_*: a refusal is a difference.
 # gc_* keep values only in raw memory: the prepared evaluator runs them collecting often, against the reference
 # without a collector (it can lose such a value: its own values hold an address in a heap cell).
+# repl_*.in are REPL sessions: the default must print what the reference prints, and so must the prepared
+# evaluator alone for repl_ok.in, where it refuses no line.
 # ok_raw*, ok_buf* and die_born* run once more without a collector.
 #   diff.sh [axc]          default: compiler/target/native/axc
 set -u
@@ -34,5 +36,11 @@ for f in *.ax; do
   fi
   [[ "$want" != *"error[AX"* ]] || { bad=$((bad + 1)); echo "NOT A PROGRAM $f: $want"; }
   [[ "$got" == "$want" ]] || { bad=$((bad + 1)); echo "DIFF $f"; diff <(echo "$want") <(echo "$got"); }
+done
+repl() { AX_INTERP="$1" "$axc" repl < "$2" 2>&1; echo "exit $?"; }
+for f in repl_*.in; do
+  n=$((n + 1)); want="$(repl eval "$f")"
+  [[ "$(repl "" "$f")" == "$want" ]] || { bad=$((bad + 1)); echo "DIFF $f"; }
+  [[ $f != repl_ok.in ]] || diff <(echo "$want") <(repl prep "$f") || { bad=$((bad + 1)); echo "DIFF prep $f"; }
 done
 echo "prep: $n programs, $bad bad"; [[ $bad == 0 ]]

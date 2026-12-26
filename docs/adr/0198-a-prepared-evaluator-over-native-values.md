@@ -90,7 +90,8 @@ the whole run goes from 12.8 s to 10.9 s.
 
 - `compiler/selfhost/tests/prep/diff.sh` (in `ax-test.sh`): programs, deaths, refusals and a dying test unit, on both
   evaluators; output, error output and exit status must be equal. The raw-memory programs also run without a
-  collector, and one that keeps values only in raw memory runs with a collector that works all the time.
+  collector, and one that keeps values only in raw memory runs with a collector that works all the time. Two REPL
+  sessions must print the same on both.
 - `scripts/ax-tier-fuzz.sh` has a `prep` tier. It must agree with the reference exactly, and a refusal of a
   generated program is a finding.
 
