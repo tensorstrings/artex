@@ -190,7 +190,7 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_MEMORY=collected` | Link the conservative collector. The existing runtime switch `AX_GC=0` still disables it when launching a collected binary. |
 | `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. |
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
-| `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB; `0` turns automatic collection off). |
+| `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB, or 128 bytes per byte of source when the interpreter runs a unit over 32 KB; `0` turns automatic collection off). |
 | `AX_GC_STATS=1` | print one line per collection to standard error. |
 | `AX_INTERP=eval` | on the interpreter tier, use the reference tree-walking evaluator instead of the prepared one (ADR-0198). Results are the same; it is 20 to 200 times slower. `AX_INTERP=prep` does the opposite: a program the prepared evaluator does not cover is an error (exit status 3) with the place and the reason, instead of running on the reference. |
 | `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. The JIT belongs to the reference evaluator, so this also selects that one. |
