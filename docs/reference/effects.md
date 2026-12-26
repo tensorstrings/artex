@@ -328,8 +328,9 @@ Output:
 ## Capabilities: named handler instances
 
 `with c = Handler { ... }` binds the installed handler to a name and `c.op(args)` performs an
-operation on exactly that instance. The ambient form (`with H { op() }`) and the named form
-are both available.
+operation on exactly that instance, past any handler of the same effect installed further in. The
+ambient form (`with H { op() }`) and the named form are both available, and a named handler also
+takes the plain performs in its block: `op()` goes to the innermost handler, named or not.
 
 ```artex
 effect Counter {

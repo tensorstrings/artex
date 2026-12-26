@@ -198,3 +198,18 @@ and E2's sanctioned defects (crash/silent shapes gaining named errors). Concrete
   3 (any per-op-arm convergence move named and re-pinned in-commit, per the F3 section),
   adr0125_tests, the full `ax-test.sh` battery, and the fixpoint gen2 == gen3 with the
   re-bless rule per slice; suite green throughout.
+
+## Correction (2026-12-26, artex-8lkd)
+
+The compile-away rewrote only the `c.op()` sites, so a plain `op()` in the block of a named handler went to
+an outer handler, or to the interpreter when there was none. Now:
+
+- A block that also performs plainly, itself or through a helper, gets the handler's clauses installed as for
+  `with H { .. }`; inside a driver that handles the same operation it takes a frame of its own.
+- A helper specialized on a capability that also performs plainly is an ordinary effectful function: each
+  call resolves its plain performs against the handlers around that call.
+- A named handler whose clause does not resume ends its block from any depth. Its frame stays among the
+  parent frames (`$msf$.<name>`) where an inner handler of the same operation hides `$msf$<op>`, and a call
+  that passes the capability checks its frame afterwards.
+
+`scripts/ax-split-fuzz.py` generates named handlers and compares them with its model.
