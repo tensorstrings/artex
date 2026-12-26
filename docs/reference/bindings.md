@@ -23,6 +23,9 @@ expression, and it only works on a name introduced with `var`.
 - `var x = 1` and `var x: T = 1` are errors: `var` declares with `:=` (`AX0018`).
 - `let x = 1` followed by `x := 2` is an error: a `let` is single-assignment forever.
 - A lambda may not capture a `var` (`AX0021`); copy it into a `let` first.
+- An assignment inside a `with H { }` or `try { }` block to a `var` from outside counts when the block
+  ends. If the block is abandoned, the `var` keeps its earlier value
+  ([effects](effects.md#assigning-in-a-with-or-try-block)).
 - You cannot assign to a field (`p.x := 5` is an error) or an index. Build a new value, or
   use `set(xs, i, v)` on a list.
 
@@ -97,4 +100,4 @@ apart with field access or `match`; there is no `let Point(a, b) = p` form. See
 - A constant keyword: a named constant is a function with no parameters
   (`fn limit() -> i64 { 100 }`).
 
-*Design notes: ADR-0116 (rebindable locals and loops).*
+*Design notes: ADR-0116 (rebindable locals and loops), ADR-0210 (assignment in a `with` block).*

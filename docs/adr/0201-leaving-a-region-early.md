@@ -23,8 +23,8 @@ a loop of 3 million short regions left by `continue` used more than 30 GB. `retu
 
 - The same loop now runs in 8 MB.
 - `return v` from a region needs no `region_result`, unlike the block's own value.
-- Copying gives a new list even if `v` was made outside the region. A closure cannot be copied, so
-  returning one from inside a region stops the program with a named error when the collector is on.
+- A value made outside the region is not copied (ADR-0211). A closure made inside cannot be copied, so
+  returning one stops the program with a named error when the collector is on.
 - When a region contains a `return`, its own value is copied out too, because the escape check cannot
   follow it.
-- Still refused: updating a variable from outside inside a region at all (artex-zemi).
+- ADR-0211 does the same for a variable from outside that the block assigns.

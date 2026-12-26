@@ -150,11 +150,25 @@ def table_program(seed):
     mk = "fn mk(n: i64) -> List[i64] { let o: List[i64] = list()  for q in 0..n { push(o, (q * 7 + 3) % 5 + 1) }  o }"
     return "\n".join(fns + [mk]) + f"\nfn main() -> i64 {{ {ps}  0 }}\n"
 
+def shade(r, l):
+    # a `let` in the loop body that shadows an outer name
+    m = re.search(r"((?:for i in|while) [^{]*\{ )([^{}]*)(\})", l)
+    if not m: return l
+    st = [x for x in m[2].strip().split("  ") if x]
+    names = ["a", "a", "n"] + (["m", "m"] if "let m =" in l else [])
+    for _ in range(r.choice([1, 1, 2])):
+        x = r.choice(names)
+        st.insert(r.randint(0, len(st)), f"let {x} = {r.choice(['s', 'i + 2', x + ' + 1', '7', x + ' * 2', x])}")
+    if st[-1].startswith("let"): st.append("0")
+    return l[:m.start()] + m[1] + "  ".join(st) + " " + m[3] + l[m.end():]
+
 def program(seed):
     r = random.Random(seed)
     fns, calls = [], []
     for i in range(6):
-        s = neg(gen_fn(r, i)); fns.append(s)
+        s = neg(gen_fn(r, i))
+        if r.random() < .3: s = shade(r, s)
+        fns.append(s)
         tree = s.count(f"f{i}(") > 2
         for _ in range(4):
             n = r.choice([0, 1, 2, 3, 7, 12, 19, 26] if tree else [0, 1, 2, 5, 9, 40, 333, 2000, 6000])

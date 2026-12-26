@@ -270,6 +270,61 @@ error[AX0027]: grade error in handler clause `now`: clause realizes [0..0] resum
 An operation declared `-> Never` is a multiplicity-0 operation (a Failure), and a
 multiplicity-0 operation with a result type other than `Never` is `AX0028`.
 
+## Assigning in a `with` or `try` block
+
+A block may assign a `var` declared outside it.
+
+- When the block ends, the `var` has the last value the block gave it. A clause that works on after
+  `resume` sees the block's value and does not see the variables.
+- When the block is abandoned, because a clause does not `resume` or a Failure is raised, the `var` keeps
+  the value it had before the block.
+- `break`, `continue` and `return` out of the block keep what was assigned so far.
+- If a clause of the handler may `resume` more than once, the assignment is refused (`AX0018`): the block
+  could end several times. Return the value from the block instead.
+
+```artex
+// Assigning a `var` from outside in a `with` block.
+effect Ask {
+    ask(n: i64) -> i64
+}
+
+handler Tenfold for Ask {
+    ask(n) => {
+        let r = resume(n + 1)
+        r * 10
+    }
+}
+
+handler Stop for Ask {
+    ask(n) => -1
+}
+
+fn main() -> i64 {
+    var seen := 0
+    let a = with Tenfold {
+        seen := ask(3)
+        seen + 1
+    }
+    print("${a} ${seen}")
+    // the block stops at `ask`, so `seen` keeps its value
+    let b = with Stop {
+        seen := 100
+        ask(3)
+    }
+    print("${b} ${seen}")
+    0
+}
+```
+
+*Snippet: `snippets/effects_8.ax`*
+
+Output:
+
+```
+50 4
+-1 4
+```
+
 ## Capabilities: named handler instances
 
 `with c = Handler { ... }` binds the installed handler to a name and `c.op(args)` performs an
@@ -398,4 +453,4 @@ that must remember something works on a value passed as an operation argument.
 - Passing a function that performs operations as a bare value on the native tier.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block).*
