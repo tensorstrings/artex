@@ -48,10 +48,11 @@ def gen_fn(r, i):
         v = ["s", "t", "i", "a", "3", "12"]
         def e():
             q = " + ".join(r.choice(["s", "t", "i", "a", "5", "s * a", "t * 3", "3 * s", "i * i", "a * t", "(s + t)", "s * i", f"(t % {m})"]) for _ in range(r.randint(1, 3)))
+            if r.random() < .15: q = r.choice(["s", "t"])        # `s := s % m`, only a reduction
             return f"({q}) % {m}" if r.random() < .95 else q
         steps = [f"s := {e()}"] + ([f"t := {r.choice([e(), 's', 't'])}"] if r.random() < .8 else [])
         if r.random() < .5: steps = [f"let o = {r.choice(['s','t'])}"] + steps[:1] + ["t := o"]
-        init = f"var s := {r.choice(['0','1','a % 7','3'])}  var t := {r.choice(['1','0','2'])}"
+        init = f"var s := {r.choice(['0','1','a % 7','3','a','a + 1012'])}  var t := {r.choice(['1','0','2','a','5000'])}"
         if r.random() < .5:
             return f"fn {f}(n: i64, a: i64) -> i64 {{ {mk}  {init}  for i in {r.choice(['0..n','1..=n','a..n'])} {{ {'  '.join(steps)} }}  s * 5 + t }}"
         up = r.random() < .5
