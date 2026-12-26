@@ -352,9 +352,7 @@ A few names cannot be operations and are refused (`AX0031`): `list`, `push`, `le
 own syntax calls, and the raw runtime calls such as `sys_exit`, `mem_alloc` and `fadd`:
 
 ```artex
-// A program that runs on the interpreter tier (here: `Printer` resumes in non-tail position and
-// the body prints, so the body cannot be replayed natively), with an operation named like a
-// builtin (`log` is the math function). The operation wins, as it does natively.
+// An operation named like a builtin (`log` is the math function). The operation wins.
 effect Log {
     log(msg: Str) -> i64
 }
@@ -385,15 +383,13 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Printer` block in `main` — handler `Printer` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `work`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_8.ax:18:5)
 log: start
 r=5
 5
 ```
 
-(Until ADR-0166 a `try` was enough to send a program to the interpreter; it no longer is, and
-the same program with a `try` and a tail-resuming `Printer` now runs natively and prints
-`log: start`, `r=5`, `5`.)
+(Until ADR-0208 this program ran on the interpreter, because `Printer` does not resume in tail
+position; a handler of ordinary operations now runs its body once, natively.)
 
 A user **function** named like a runtime export (`fn pow(b: i64, e: i64)`) is refused by `ax check`,
 `ax run` and `axc interp-run` alike (`AX0031`); before 2026-12-13 `axc interp-run` called the float
@@ -469,24 +465,23 @@ true
 
 Test `len(argv(i)) > 0` before using the result.
 
-## 11. On the interpreter tier, code before an operation runs again, and everything is slow
+## 11. Under a handler that resumes more than once, code before an operation runs again
 
 A program whose effect shape the native compiler cannot handle runs on the interpreter after a
 one-line `note: not AOT-native — ...` that names the construct responsible (`ax check --native`
-lists all of them; `ax build --native-only` refuses instead, [tooling](tooling.md)). Two things
-follow. Where a handler clause does
-not resume in tail position (here `resume(1)` is followed by `+ 100`), the interpreter re-runs
-the body from its start to rebuild the continuation, so side effects before the operation
-happen twice: `start` prints twice below. And the same source is slower than native code: about 8
+lists all of them; `ax build --native-only` refuses instead, [tooling](tooling.md)). A common one is a
+handler of a multi-shot operation around a body with side effects. Two things
+follow. Each `resume` runs the body from its start again to rebuild the continuation, so side effects
+before the operation repeat: `start` prints three times below. And the same source is slower than native code: about 8
 times for the `fib` below, and more where native code can keep a loop in registers. A program that
 uses raw memory or a foreign call falls back further, to the reference evaluator, which is 20 to
 200 times slower again ([tooling](tooling.md), `AX_INTERP`).
 
 ```artex
-// A non-tail-resumed operation on the interpreter tier re-runs the code before it:
-// "start" prints twice. The same program is also slower than native code.
+// `Twice` resumes more than once, so the code before the operation runs again: "start" prints
+// three times. The same program is also slower than native code.
 effect Ask {
-    ask() -> i64
+    gr[2] ask() -> i64
 }
 
 fn fib(n: i64) -> i64 {
@@ -499,15 +494,12 @@ fn body() -> i64 performs ask {
     fib(24) + a
 }
 
-handler H for Ask {
-    ask() => {
-        let r = resume(1)
-        r + 100
-    }
+handler Twice for Ask {
+    ask() => resume(1) + resume(100)
 }
 
 fn main() -> i64 {
-    let r = with H { body() }
+    let r = with Twice { body() }
     print(r)
     0
 }
@@ -518,20 +510,19 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with H` block in `main` — handler `H` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `body`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_11.ax:12:5)
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Twice` block in `main` — handler `Twice` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `body`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_11.ax:12:5)
 start
 start
-46469
+start
+92837
 ```
 
 The same repetition applies to mutations: under such a handler, a `push` onto a list that
-existed before the handler happens again on every resume (a body that pushes once before each
-of two operations leaves five elements, not two). That is why the native compiler refuses those
-bodies rather than replaying them itself ([effects](effects.md)); a `try` never replays.
+existed before the handler happens again on every resume. That is why the native compiler refuses those
+bodies rather than replaying them itself ([effects](effects.md)). A `try`, and a handler of ordinary
+operations, run the body once, also when the clause works on after `resume` (ADR-0208; before that they replayed it).
 
-Computing `fib(24)` inside this program took 3.4 seconds for the whole `ax run`; the plain
-native program below, which includes compiling, took 0.19 seconds. If a program feels slow,
-look for the note line.
+The plain native program below has no handler to replay. If a program feels slow, look for the note line.
 
 ```artex
 // The same fib(24), compiled natively with no effect handler involved.
@@ -556,7 +547,7 @@ Output:
 
 - `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` and exponent
   floats `1.5e3` do not exist.
-- There is no `return`, no struct update (`P(..p, x: 3)`), no field assignment (`p.x := 5`),
+- There is no struct update (`P(..p, x: 3)`), no field assignment (`p.x := 5`),
   and `match` cannot take a struct apart (see [control](control.md), [data](data.md)).
 - `ax run` and `ax build` leave `.ll` files and an executable next to your source.
 - Dicts print as `{N keys}`, not their contents; use `keys`, `get` and `std::dict::to_list`.

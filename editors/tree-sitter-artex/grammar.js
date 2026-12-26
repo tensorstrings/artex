@@ -66,6 +66,8 @@ module.exports = grammar({
       $.use_declaration,
       $.function_definition,
       $.lemma_definition,
+      $.implement_declaration,
+      $.carry_declaration,
       $.type_alias_declaration,
       $.enum_declaration,
       $.struct_declaration,
@@ -112,6 +114,28 @@ module.exports = grammar({
       field('parameters', $.parameters),
       repeat($._signature_clause),
       field('body', $.block),
+    ),
+
+    // `implement SPEC by FN [when CONDITION] using LEMMA` and `carry LEMMA to FN using LEMMA as NAME`
+    // (ADR-0195). The words are keywords only here.
+    implement_declaration: $ => seq(
+      'implement',
+      field('specification', $.identifier),
+      'by',
+      field('function', $.identifier),
+      optional(seq('when', field('condition', $._expression))),
+      'using',
+      field('lemma', $.identifier),
+    ),
+    carry_declaration: $ => seq(
+      'carry',
+      field('lemma', $.identifier),
+      'to',
+      field('function', $.identifier),
+      'using',
+      field('equation', $.identifier),
+      'as',
+      field('name', $.identifier),
     ),
 
     // `type Name = T` (parse_alias_def, ADR-0149)
@@ -674,7 +698,16 @@ module.exports = grammar({
     break_expression: $ => 'break',
     continue_expression: $ => 'continue',
     // `return v`, or a bare `return` (ADR-0200)
-    return_expression: $ => prec.right(seq('return', optional(field('value', $._expression)))),
+    // The scanner calls a bracket after `return` a continuing one, as after any expression.
+    return_expression: $ => prec.right(seq('return', optional(field('value', choice(
+      $._expression,
+      alias($._returned_array, $.array_expression),
+      alias($._returned_paren, $.paren_expression),
+      alias($._returned_tuple, $.tuple_expression),
+    ))))),
+    _returned_array: $ => seq(continuingBracket($), commaSep($._expression), ']'),
+    _returned_paren: $ => seq(continuingParen($), $._expression, ')'),
+    _returned_tuple: $ => seq(continuingParen($), $._expression, repeat1(seq(',', $._expression)), optional(','), ')'),
 
     // ─── literals ──────────────────────────────────────────────────────────
     boolean: $ => choice('true', 'false'),

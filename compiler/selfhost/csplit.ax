@@ -1,0 +1,258 @@
+// selfhost/csplit.ax — clause splitting (ADR-0208): a one-shot handler whose clause works on after
+// `resume` runs its body ONCE. The clause runs where the operation is performed, up to the `resume`; the
+// rest of the clause waits on the install as a closure, and the waiting closures run when the `with` block
+// ends, the newest first. Nothing is run again.
+//
+//   op(x) => { pre; let r = resume(e); post }   becomes   op(x) => { pre; @yield(e, fn(r) => post) }
+//   a path with no `resume`, of value v          becomes   @drop(v): the block stops with v
+//
+// This rewrite is shared by the three evaluators (llvm.ax, eval.ax, prep.ax), so they cannot disagree on
+// what comes before and after. `@yield(e, post, names..)`: the names are the clause's own variables that
+// `post` keeps; a value among them that was born in a region still open dies, as on a trail (ADR-0153).
+//
+// Not split, and so still replayed: a handler with a multi-shot operation, and a clause that has `resume`
+// under a `try`, a `with` or a lambda, in a function it calls, or beside a `defer`.
+use ast::{fv_collect, is_tail_resume}
+
+fn cs_has(e: AE) -> Bool { let d = dict()  let u = fv_collect(e, d)  has(d, "resume") }
+fn cs_any(es: Dyn, i: i64) -> Bool { if i < len(es) { cs_has(get(es, i)) || cs_any(es, i + 1) } else { false } }
+
+// ─── can this clause be split? `e` contains a `resume`. ─────────────────────────────────────────
+fn cs_ok(e: AE) -> Bool {
+    match e {
+        AAdd(a, b) => cs_one([a, b]), ASub(a, b) => cs_one([a, b]), AMul(a, b) => cs_one([a, b]), ADiv(a, b) => cs_one([a, b]), AMod(a, b) => cs_one([a, b]),
+        ALt(a, b) => cs_one([a, b]), AGt(a, b) => cs_one([a, b]), ALe(a, b) => cs_one([a, b]), AGe(a, b) => cs_one([a, b]),
+        AEq(a, b) => cs_one([a, b]), ANe(a, b) => cs_one([a, b]),
+        AAnd(a, b) => !cs_has(b) && cs_ok(a),
+        AOr(a, b) => !cs_has(b) && cs_ok(a),
+        ALet(x, v, b) => {
+            if substr(x, 0, 8) == "$unwind$" || substr(x, 0, 7) == "$defer$" { false }
+            else if cs_has(v) { !cs_has(b) && cs_ok(v) }
+            else { cs_ok(b) }
+        },
+        AIf(c, t, el) => if cs_has(c) { !cs_has(t) && !cs_has(el) && cs_ok(c) } else { cs_opt(t) && cs_opt(el) },
+        ACall(f, args, sp) => {
+            if f == "resume" { len(args) == 1 && !cs_any(args, 0) }
+            else if f == "assert" { false }
+            else if substr(f, 0, 1) == "@" && substr(f, 0, 6) != "@cast:" && substr(f, 0, 4) != "@ty:" { false }
+            else { cs_one(args) }
+        },
+        ACtor(t, args, sp) => cs_one(args),
+        AField(b, f) => cs_ok(b),
+        AMatch(s, arms) => if cs_has(s) { cs_ok(s) && cs_arms(arms, 0, true) } else { cs_arms(arms, 0, false) },
+        APerform(cx, o, args) => cs_one(cs_cat(push(list(), cx), args, 0)),
+        _ => false,
+    }
+}
+fn cs_opt(e: AE) -> Bool { !cs_has(e) || cs_ok(e) }
+// exactly one of the operands holds the resume
+fn cs_one(es: Dyn) -> Bool { let j = cs_at(es, 0)  j < len(es) && !cs_any(es, j + 1) && cs_ok(get(es, j)) }
+fn cs_at(es: Dyn, i: i64) -> i64 { if i < len(es) && !cs_has(get(es, i)) { cs_at(es, i + 1) } else { i } }
+fn cs_arms(arms: Dyn, i: i64, none: Bool) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => !cs_any(g, 0) && (if none { !cs_has(b) } else { cs_opt(b) }) && cs_arms(arms, i + 1, none) }
+    } else { true }
+}
+fn cs_cat(a: Dyn, b: Dyn, i: i64) -> Dyn { if i < len(b) { cs_cat(push(a, get(b, i)), b, i + 1) } else { a } }
+fn cs_plus(a: Dyn, x: Dyn) -> Dyn { push(cs_cat(list(), a, 0), x) }
+
+// ─── the rewrite ────────────────────────────────────────────────────────────────────────────────
+// `k` is what the clause still does with the value of `e`: [] nothing, or [x, body], `body` with `x` bound to
+// it. `bd` = the clause's variables in scope. `ct` = the fresh-name counter, and "bad" when a name clash
+// could not be resolved.
+fn cs_fresh(ct: Dyn) -> Str { let n = get(ct, "n")  let u = insert(ct, "n", n + 1)  "$cs${int_to_str(n)}" }
+fn cs_in(k: Dyn, v: AE) -> AE { if len(k) == 0 { v } else { ALet(get(k, 0), v, get(k, 1)) } }
+fn cs_to(y: Str, k: Dyn, e: AE) -> Dyn { push(push(list(), y), cs_in(k, e)) }
+fn cs_v(y: Str) -> AE { AVar(y, 0 - 1) }
+// `k` moved under binders `ns`: a binder that hides a variable `k` uses gets that variable back under a
+// second name, `out` = [[second name, name]..], to be bound outside the binder.
+fn cs_under(k: Dyn, ns: Dyn, i: i64, bd: Dyn, ct: Dyn, out: Dyn) -> Dyn {
+    if i < len(ns) && len(k) > 0 {
+        let y = get(ns, i)
+        if y == get(k, 0) || !cs_free(get(k, 1), y) { cs_under(k, ns, i + 1, bd, ct, out) }
+        else if !cs_elem(bd, y, 0) { let b = insert(ct, "bad", 1)  k }
+        else {
+            let z = cs_fresh(ct)
+            let w = push(out, push(push(list(), z), y))
+            cs_under(push(push(list(), get(k, 0)), ALet(y, AVar(z, 0 - 1), get(k, 1))), ns, i + 1, bd, ct, out)
+        }
+    } else { k }
+}
+// is `y` a free name of `e`?
+fn cs_free(e: AE, y: Str) -> Bool {
+    let ns = dict()
+    let u = fv_collect(e, ns)
+    if !has(ns, y) { false }
+    else {
+        match e {
+            ALet(x, v, b) => (if x == y && cs_lam(v) { false } else { cs_free(v, y) }) || (x != y && cs_free(b, y)),
+            ALam(ps, t, b) => !cs_elem(ps, y, 0) && cs_free(b, y),
+            AIf(c, t, el) => cs_free(c, y) || cs_free(t, y) || cs_free(el, y),
+            AAnd(a, b) => cs_free(a, y) || cs_free(b, y),
+            AOr(a, b) => cs_free(a, y) || cs_free(b, y),
+            AMatch(s, arms) => cs_free(s, y) || cs_free_arms(arms, 0, y),
+            ATry(b, m, h) => cs_free(b, y) || (get(m, 1) != y && cs_free(h, y)),
+            AWithCap(c, h, b) => c != y && cs_free(b, y),
+            AWith(h, b) => cs_free(b, y),
+            ACall(f, args, sp) => f == y || cs_free_any(args, 0, y),
+            AVar(x, sp) => true,
+            _ => cs_free_any(cs_kids(e), 0, y),
+        }
+    }
+}
+fn cs_free_any(es: Dyn, i: i64, y: Str) -> Bool { if i < len(es) { cs_free(get(es, i), y) || cs_free_any(es, i + 1, y) } else { false } }
+fn cs_free_arms(arms: Dyn, i: i64, y: Str) -> Bool {
+    if i < len(arms) {
+        match get(arms, i) { Arm(p, g, b) => (!cs_elem(cs_pat(p, list()), y, 0) && (cs_free_any(g, 0, y) || cs_free(b, y))) || cs_free_arms(arms, i + 1, y) }
+    } else { false }
+}
+fn cs_wrap(out: Dyn, i: i64, e: AE) -> AE { if i < len(out) { let p = get(out, i)  ALet(get(p, 0), AVar(get(p, 1), 0 - 1), cs_wrap(out, i + 1, e)) } else { e } }
+fn cs_wrapped(bd: Dyn, out: Dyn, i: i64) -> Dyn { if i < len(out) { cs_wrapped(cs_plus(bd, get(get(out, i), 0)), out, i + 1) } else { bd } }
+fn cs_elem(l: Dyn, x: Str, i: i64) -> Bool { if i < len(l) { get(l, i) == x || cs_elem(l, x, i + 1) } else { false } }
+
+fn cs(e: AE, k: Dyn, bd: Dyn, ct: Dyn) -> AE {
+    if !cs_has(e) { ACall("@drop", push(list(), cs_in(k, e)), 0 - 1) }
+    else if len(cs_kids(e)) > 0 { let es = cs_kids(e)  cs_args(e, es, 0, cs_at(es, 0), k, bd, ct, list()) }
+    else {
+        let y = cs_fresh(ct)
+        match e {
+            AAnd(a, b) => cs(a, cs_to(y, k, AAnd(cs_v(y), b)), bd, ct),
+            AOr(a, b) => cs(a, cs_to(y, k, AOr(cs_v(y), b)), bd, ct),
+            AIf(c, t, el) => if cs_has(c) { cs(c, cs_to(y, k, AIf(cs_v(y), t, el)), bd, ct) } else { AIf(c, cs(t, k, bd, ct), cs(el, k, bd, ct)) },
+            ALet(x, v, b) => {
+                let out = list()
+                let k2 = cs_under(k, push(list(), x), 0, bd, ct, out)
+                let bd2 = cs_wrapped(bd, out, 0)
+                let g = if len(out) > 0 && cs_lam(v) { insert(ct, "bad", 1) } else { ct }     // a group of recursive closures stays together
+                cs_wrap(out, 0, if cs_has(v) { cs(v, push(push(list(), x), cs_in(k2, b)), bd2, ct) } else { ALet(x, v, cs(b, k2, cs_plus(bd2, x), ct)) })
+            },
+            ACall(f, args, sp) => cs_yield(get(args, 0), k, bd, sp),
+            AMatch(s, arms) => {
+                if cs_has(s) { cs(s, cs_to(y, k, AMatch(cs_v(y), arms)), bd, ct) }
+                else { let out = list()  let as = cs_marms(arms, 0, k, bd, ct, out, list())  cs_wrap(out, 0, AMatch(s, as)) }
+            },
+            _ => { let b = insert(ct, "bad", 1)  e },
+        }
+    }
+}
+fn cs_lam(e: AE) -> Bool { match e { ALam(p, t, b) => true, _ => false } }
+fn cs_marms(arms: Dyn, i: i64, k: Dyn, bd: Dyn, ct: Dyn, out: Dyn, acc: Dyn) -> Dyn {
+    if i < len(arms) {
+        let a = match get(arms, i) {
+            Arm(p, g, b) => {
+                let ns = cs_pat(p, list())
+                let k2 = cs_under(k, ns, 0, bd, ct, out)
+                Arm(p, g, cs(b, k2, cs_wrapped(cs_cat(cs_cat(list(), bd, 0), ns, 0), out, 0), ct))
+            }
+        }
+        cs_marms(arms, i + 1, k, bd, ct, out, push(acc, a))
+    } else { acc }
+}
+fn cs_pat(p: APat, acc: Dyn) -> Dyn { match p { PVar(x) => push(acc, x), PCtor(t, ps) => cs_pats(ps, 0, acc), POr(ps) => cs_pats(ps, 0, acc), _ => acc } }
+fn cs_pats(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { cs_pats(ps, i + 1, cs_pat(get(ps, i), acc)) } else { acc } }
+// the operands of a node whose operands are all evaluated, left to right ([] for any other node), and the
+// node with others in their place
+fn cs_kids(e: AE) -> Dyn {
+    match e {
+        AAdd(a, b) => [a, b], ASub(a, b) => [a, b], AMul(a, b) => [a, b], ADiv(a, b) => [a, b], AMod(a, b) => [a, b],
+        ALt(a, b) => [a, b], AGt(a, b) => [a, b], ALe(a, b) => [a, b], AGe(a, b) => [a, b], AEq(a, b) => [a, b], ANe(a, b) => [a, b],
+        ACall(f, args, sp) => if f == "resume" { list() } else { args },
+        ACtor(t, args, sp) => args,
+        AField(b, f) => push(list(), b),
+        APerform(cx, o, args) => cs_cat(push(list(), cx), args, 0),
+        _ => list(),
+    }
+}
+fn cs_with(e: AE, l: Dyn) -> AE {
+    match e {
+        AAdd(a, b) => AAdd(get(l, 0), get(l, 1)), ASub(a, b) => ASub(get(l, 0), get(l, 1)), AMul(a, b) => AMul(get(l, 0), get(l, 1)),
+        ADiv(a, b) => ADiv(get(l, 0), get(l, 1)), AMod(a, b) => AMod(get(l, 0), get(l, 1)),
+        ALt(a, b) => ALt(get(l, 0), get(l, 1)), AGt(a, b) => AGt(get(l, 0), get(l, 1)), ALe(a, b) => ALe(get(l, 0), get(l, 1)),
+        AGe(a, b) => AGe(get(l, 0), get(l, 1)), AEq(a, b) => AEq(get(l, 0), get(l, 1)), ANe(a, b) => ANe(get(l, 0), get(l, 1)),
+        ACall(f, args, sp) => ACall(f, l, sp),
+        ACtor(t, args, sp) => ACtor(t, l, sp),
+        AField(b, f) => AField(get(l, 0), f),
+        APerform(cx, o, args) => APerform(get(l, 0), o, cs_cat(list(), l, 1)),
+        _ => e,
+    }
+}
+// `e` with the resume in operand `j`: the operands before it are evaluated first and kept, those after it
+// are evaluated in the rest of the clause
+fn cs_args(e: AE, es: Dyn, i: i64, j: i64, k: Dyn, bd: Dyn, ct: Dyn, pre: Dyn) -> AE {
+    let a = get(es, i)
+    if i == j { let y = cs_fresh(ct)  cs(a, cs_to(y, k, cs_with(e, cs_cat(push(pre, cs_v(y)), es, j + 1))), bd, ct) }
+    else if cs_atom(a) { cs_args(e, es, i + 1, j, k, bd, ct, push(pre, a)) }
+    else { let t = cs_fresh(ct)  ALet(t, a, cs_args(e, es, i + 1, j, k, cs_plus(bd, t), ct, push(pre, cs_v(t)))) }
+}
+fn cs_atom(e: AE) -> Bool { match e { ANum(n, sp) => true, AStr(s, sp) => true, AVar(x, sp) => true, ALam(p, t, b) => true, _ => false } }
+fn cs_yield(a: AE, k: Dyn, bd: Dyn, sp: i64) -> AE {
+    if len(k) == 0 { ACall("@yield", push(list(), a), sp) }
+    else {
+        let used = dict()
+        let u = fv_collect(get(k, 1), used)
+        let lam = ALam(push(list(), get(k, 0)), push(list(), "Dyn"), get(k, 1))
+        ACall("@yield", cs_kept(bd, 0, used, get(k, 0), push(push(list(), a), lam), dict()), sp)
+    }
+}
+fn cs_kept(bd: Dyn, i: i64, used: Dyn, x: Str, acc: Dyn, seen: Dyn) -> Dyn {
+    if i < len(bd) {
+        let y = get(bd, i)
+        if y == x || !has(used, y) || has(seen, y) { cs_kept(bd, i + 1, used, x, acc, seen) }
+        else { let u = insert(seen, y, 1)  cs_kept(bd, i + 1, used, x, push(acc, AVar(y, 0 - 1)), seen) }
+    } else { acc }
+}
+
+// ─── handlers ───────────────────────────────────────────────────────────────────────────────────
+/// The split clauses of handler `h`, op -> [parameters, body], or an empty dict when `h` is not split.
+/// Computed once per unit.
+pub fn h_split(h: Str, ft: Dyn) -> Dyn { cs_memo(concat("@split:", h), h, ft, 1) }
+/// The same for the native tier, which also splits a handler that only resumes in tail position when it
+/// has to give it a frame. The interpreters call such a clause directly.
+pub fn h_once(h: Str, ft: Dyn) -> Dyn { cs_memo(concat("@once:", h), h, ft, 0) }
+fn cs_memo(k: Str, h: Str, ft: Dyn, after: i64) -> Dyn {
+    if has(ft, k) { get(ft, k) }
+    else { let r = cs_handler(concat("@h:", concat(h, ":")), ft, after)  let u = insert(ft, k, r)  r }
+}
+fn cs_handler(pre: Str, ft: Dyn, after: i64) -> Dyn {
+    let ops = cs_ops(pre, keys(ft), 0, list())
+    let st = insert(insert(dict(), "after", 0), "resumes", 0)     // a clause that is not a tail resume; one that resumes
+    let ct = insert(insert(dict(), "n", 0), "bad", 0)
+    if !cs_fit(pre, ops, 0, ft, st) || get(st, "after") < after || get(st, "resumes") == 0 { dict() }
+    else { let r = cs_clauses(pre, ops, 0, ft, ct, dict())  if get(ct, "bad") == 0 { r } else { dict() } }
+}
+fn cs_ops(pre: Str, ks: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(ks) {
+        let k = get(ks, i)
+        cs_ops(pre, ks, i + 1, if substr(k, 0, len(pre)) == pre { push(acc, substr(k, len(pre), len(k) - len(pre))) } else { acc })
+    } else { acc }
+}
+fn cs_fit(pre: Str, ops: Dyn, i: i64, ft: Dyn, st: Dyn) -> Bool {
+    if i < len(ops) {
+        let op = get(ops, i)
+        let b = get(get(ft, concat(pre, op)), 1)
+        let r = cs_has(b)
+        let u = if r { insert(st, "resumes", 1) } else { st }
+        let w = if is_tail_resume(b) { st } else { insert(st, "after", 1) }
+        !has(ft, concat("@m:", op)) && cs_opt(b) && !cs_helper(b, ft, dict(), false) && cs_fit(pre, ops, i + 1, ft, st)
+    } else { true }
+}
+// does a unit function that `e` can reach resume on the clause's behalf?
+fn cs_helper(e: AE, ft: Dyn, seen: Dyn, inside: Bool) -> Bool {
+    let ns = dict()
+    let u = fv_collect(e, ns)
+    (inside && has(ns, "resume")) || cs_helpers(keys(ns), 0, ft, seen)
+}
+fn cs_helpers(ks: Dyn, i: i64, ft: Dyn, seen: Dyn) -> Bool {
+    if i < len(ks) {
+        let f = get(ks, i)
+        if has(seen, f) || !has(ft, f) || substr(f, 0, 1) == "@" { cs_helpers(ks, i + 1, ft, seen) }
+        else { let u = insert(seen, f, 1)  cs_helper(get(get(ft, f), 1), ft, seen, true) || cs_helpers(ks, i + 1, ft, seen) }
+    } else { false }
+}
+fn cs_clauses(pre: Str, ops: Dyn, i: i64, ft: Dyn, ct: Dyn, acc: Dyn) -> Dyn {
+    if i < len(ops) {
+        let c = get(ft, concat(pre, get(ops, i)))
+        let b = cs(get(c, 1), list(), cs_cat(list(), get(c, 0), 0), ct)
+        cs_clauses(pre, ops, i + 1, ft, ct, insert(acc, get(ops, i), push(push(list(), get(c, 0)), b)))
+    } else { acc }
+}

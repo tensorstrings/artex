@@ -6,6 +6,7 @@
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_pos}
 use ast::{unwind_release}
+use csplit::{h_split}
 use ast::{narrow_hi, narrow_lo, range_head, range_tail}
 use ast::{assert_cmp, assert_ops}
 use ast::{ae_span, ae_span2, dynfld_head, fv_collect, is_num_str, is_tail_resume, is_test_name, is_tuple_tag, is_wrapping_builtin, arith_ovf_msg, arith_div0_msg, arith_nonnum_msg, ord_cpd_msg, ord_bool_msg, ord_mix_msg, is_bool_sp, pf_arr_msg, pf_list_msg, pf_set_msg, pf_noset_msg, pf_str_msg, pf_tuple_msg, pf_key_msg, pf_noidx_msg, pf_rf_msg, pf_match_msg, cast_head, cast_hint, cast_tail, cast_kind_txt, nlit_is, op_direct_eligible, rs_names, streq}
@@ -2251,6 +2252,8 @@ pub fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         if is_signal(v) { v }   // never recorded on the trail: the body must not run again on a death
         else if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(as_i(get(k, 0)), as_i(get(k, 1)), v, env, ftable) } else { v }
     }
+    else if f == "@yield" { eval_yield(args, env, ftable) }
+    else if f == "@drop" { let v = eval(get(args, 0), env, ftable)  if is_signal(v) { v } else { AVData("$mcap", push(push(list(), get(env, "$cs")), v)) } }
     else if f == "assert" && len(args) > 0 && bi_class_of(f, ftable) == 4 && !has(ftable, f) && !is_local_closure(env, f) && len(assert_ops(get(args, 0))) == 2 { eval_assert(args, env, ftable, sp) }
     else {
         let argv = eval_args(args, env, ftable, 0, list())
@@ -2454,12 +2457,14 @@ fn tskey(id: i64) -> Str { concat("$ts:", int_to_str(id)) }
 // tier, so a driven body's region_exit never runs on that pass; the drivers restore "d" to
 // this baseline (perform_capture before the clause, resume_ms around every re-execution,
 // eval_with/eval_withcap at drive completion) so the depth cannot drift.
-fn mk_frame(body: AE, henv: Dyn, rp: Bool, d0: i64) -> Dyn { push(push(push(push(push(list(), body), henv), rp), 0), d0) }
+// slot 5: what the clauses of a split handler still have to do (csplit.ax), run by ev_posts.
+fn mk_frame(body: AE, henv: Dyn, rp: Bool, d0: i64) -> Dyn { push(push(push(push(push(push(list(), body), henv), rp), 0), d0), list()) }
 fn frame_closed(frame: Dyn) -> Bool { get(frame, 3) == 1 }
 // can handler `h` re-run its body? Only through a clause the trail driver runs (perform_walk's gate).
 fn h_replays(h: Str, ftable: Dyn) -> Bool {
     let k = concat("@rpl:", h)
     if has(ftable, k) { get(ftable, k) }
+    else if len(h_split(h, ftable)) > 0 { insert(ftable, k, false)  false }      // its body runs once (ADR-0208)
     else { let r = h_replays_go(concat("@h:", concat(h, ":")), keys(ftable), 0, ftable)  insert(ftable, k, r)  r }
 }
 fn h_replays_go(pre: Str, ks: Dyn, i: i64, ftable: Dyn) -> Bool {
@@ -2543,7 +2548,31 @@ fn eval_with(h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let benv = ctx_put(ctx_put(henv, framekey(id), frame), tskey(id), ts)   // body sees the frame + trail
     let r = eval(body, benv, ftable)
     let rd = rgn_restore(ftable, d0)                    // the drive is over: undo any frontier-skipped exits
-    if is_mcap(r) { if mcap_id(r) == id { mcap_val(r) } else { r } } else { r }
+    let v = if is_mcap(r) && mcap_id(r) == id { mcap_val(r) } else { r }
+    ev_posts(get(frame, 5), len(get(frame, 5)) - 1, v, env, ftable)
+}
+// the rest of each clause that resumed, the newest first, on the value of the `with` block (ADR-0208). One
+// that leaves by a signal takes the others with it.
+fn ev_posts(ps: Dyn, i: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
+    if i < 0 || is_signal(v) { v } else { ev_posts(ps, i - 1, apply_local(get(ps, i), push(list(), v), env, ftable, 0 - 1), env, ftable) }
+}
+// a split clause, run where its operation is performed: at the region depth of its install, outside its
+// own handler. `@yield` finds the frame through "$cs".
+fn perform_split(clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: Dyn) -> AV {
+    let d = rgn_depth(ftable)
+    let u = rgn_restore(ftable, get(get(env, framekey(id)), 4))
+    let v = eval(get(clause, 1), insert(bind_params(get(clause, 0), argv, 0, seed_clause(env, take_n(get_h(env), id, 0, list()))), "$cs", AVInt(id)), ftable)
+    let w = rgn_restore(ftable, d)
+    v
+}
+fn eval_yield(args: Dyn, env: Dyn, ftable: Dyn) -> AV {
+    let v = eval(get(args, 0), env, ftable)
+    if is_signal(v) || len(args) == 1 { v }
+    else {
+        let kept = eval_args(args, env, ftable, 2, list())
+        if rgn_any_bad(kept, 0, ftable) { rgn_trail_die(ftable) }
+        else { let u = push(get(get(env, framekey(as_i(get(env, "$cs")))), 5), eval(get(args, 1), env, ftable))  v }
+    }
 }
 
 // perform `op(argv)`: walk the handler stack from the top. The nearest entry that handles op's
@@ -2563,14 +2592,15 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
             if try_effect(entry) == op_effect(op, ftable) { AVData("$abort", push(push(list(), AVInt(try_id(entry))), arg0(argv))) }
             else { perform_walk(op, argv, stack, i - 1, env, ftable) }
         } else if has(ftable, clausekey(entry, op)) {
-            let clause = get(ftable, clausekey(entry, op))
+            let sc = h_split(entry, ftable)
+            let clause = if len(sc) > 0 { get(sc, op) } else { get(ftable, clausekey(entry, op)) }
             // the one-shot fast path mirrors the native ladder (artex-8y8i): resume-is-identity
             // is legal ONLY for a provably tail-resumptive clause of a non-multi-shot op — the
             // same ast.ax::is_tail_resume gate ll_ops_oneshot compiles away on. Every other
             // clause (multi-shot, non-tail resume, or a DROP clause — whose value must become
             // the REGION's value, drop = abort-to-handler) takes the trail-replay driver, which
             // eval_with seeds for every frame.
-            perform_at(op, clause, argv, i, take_n(stack, i, 0, list()), !is_multishot(op, ftable) && is_tail_resume(get(clause, 1)), env, ftable)
+            perform_at(op, clause, argv, i, take_n(stack, i, 0, list()), if len(sc) > 0 { 2 } else if !is_multishot(op, ftable) && is_tail_resume(get(clause, 1)) { 1 } else { 0 }, env, ftable)
         } else { perform_walk(op, argv, stack, i - 1, env, ftable) }
     } else {
         // ANY unhandled perform (ADR-0152, artex-y219 — closing the resumable half of the
@@ -2592,13 +2622,14 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
 
 // perform an op handled at stack index `id` from inside the frames above it. Each of those that can
 // replay reads the result from its trail when it has one there, and records it otherwise.
-fn perform_at(op: Str, clause: Dyn, argv: Dyn, id: i64, cstack: Dyn, tail: Bool, env: Dyn, ftable: Dyn) -> AV {
+// `how`: 1 a tail-resumptive clause, 2 a split one, 0 one that replays.
+fn perform_at(op: Str, clause: Dyn, argv: Dyn, id: i64, cstack: Dyn, how: i64, env: Dyn, ftable: Dyn) -> AV {
     let fs = ts_outer(len(get_h(env)) - 1, id, env, list())
     let hit = ts_outer_hit(fs, 0)
     if len(hit) > 0 { get(hit, 0) }
     else {
         let at = ts_outer_at(fs, 0, list())
-        let v = if tail { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, cstack)), ftable) }
+        let v = if how == 2 { perform_split(clause, argv, id, env, ftable) } else if how == 1 { eval(get(clause, 1), bind_params(get(clause, 0), argv, 0, seed_clause(env, cstack)), ftable) }
                 else { perform_ms(op, clause, argv, id, env, ftable) }
         if len(fs) == 0 || is_signal(v) { v }
         else if rgn_val_bad(v, ftable) { rgn_trail_die(ftable) }
@@ -2719,7 +2750,8 @@ fn eval_withcap(c: Str, h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     // the region CLOSES here (ADR-0139 V3): the capability's lifetime IS this extent —
     // mark the shared frame, so a captured cap's post-extent perform dies named.
     let cl = set(frame, 3, 1)
-    if is_mcap(r) { if mcap_id(r) == id { mcap_val(r) } else { r } } else { r }
+    let v = if is_mcap(r) && mcap_id(r) == id { mcap_val(r) } else { r }
+    ev_posts(get(frame, 5), len(get(frame, 5)) - 1, v, env, ftable)
 }
 // the frame id carried by a Capability value $cap(H, id); -1 for a non-capability.
 fn cap_frame(cap: AV) -> i64 {
@@ -2761,7 +2793,11 @@ pub fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: 
             // the per-op fast path gates on the SHARED eligibility predicate (ADR-0133 E1:
             // ast.ax::op_direct_eligible — the same read the native compile-away gates on,
             // so the tiers cannot drift). Behavior-identical to the old inline condition.
-            else { perform_at(op, clause, argv, cap_frame(cap), get_h(env), op_direct_eligible(h, op, ftable), env, ftable) }
+            else {
+                let sc = h_split(h, ftable)
+                if len(sc) > 0 { perform_at(op, get(sc, op), argv, cap_frame(cap), get_h(env), 2, env, ftable) }
+                else { perform_at(op, clause, argv, cap_frame(cap), get_h(env), if op_direct_eligible(h, op, ftable) { 1 } else { 0 }, env, ftable) }
+            }
         } else {
             // a directed perform's receiver must CARRY the op's handler; a non-capability
             // value (or a handler with no clause for `op`) used to fall through to a SILENT

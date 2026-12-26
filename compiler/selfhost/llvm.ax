@@ -17,6 +17,7 @@ use lexer::{lex, lex_err, lex_pos}
 use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, cast_hint, dynfld_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, ord_bool_msg, is_bool_sp, ord_mix_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{decl_trunc_err, elaborate, im_eqn, im_subs, im_zip, macros_of, parse_defs, parse_err, parse_tail_err, parse_tail_into, read, skip_use}
 use ast::{assert_cmp, assert_ops, bool_sp, unwind_release}
+use csplit::{h_once, h_split}
 use ast::{narrow_hi, narrow_lo, range_head}
 use eval::{av_show, gather_run, group_members, group_size, is_builtin, is_index_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, run_unit_av, tst_early_exit_msg, tst_nfail, tst_pick}
 use prep::{prep_run_at, prep_tests_at}
@@ -1416,7 +1417,12 @@ fn ll_make_closure_val(free: Dyn, bname: Str, np: i64, buf: Dyn, ctr: Dyn) -> St
     push(buf, "${t} = call i64 @ax_make_closure(i64 ${fp}, i64 ${int_to_str(len(free) * 2 + 1)}, i64 ${int_to_str(np * 2 + 1)})")
     t
 }
-fn ll_lam(params: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+fn ll_lam(params: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str { ll_lam_with(params, body, list(), buf, ctr, scope) }
+// the rest of a split clause also keeps the abort cell: ll_ms_posts asks after the call whether it aborted
+fn ll_lam_ab(params: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    ll_lam_with(params, body, if has(scope, "$ab") { push(list(), "$ab") } else { list() }, buf, ctr, scope)
+}
+fn ll_lam_with(params: Dyn, body: AE, more: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let free0 = free_vars_of(body, params, scope)
     // effects through a lambda (puxf.5.4c): if the lambda body performs a DRIVEN op and the frame `$ms`
     // is in the enclosing (driver-body) scope, capture the FRAME too — the closure carries it in its env,
@@ -1425,7 +1431,7 @@ fn ll_lam(params: Dyn, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // It captures the frame of every driven op it performs (`$msf$<op>`), not only the innermost one:
     // inside two nested drivers the op may belong to the outer handler (artex-aqy).
     let fks = if has(scope, "$ms") { ms_frame_keys(body, scope, ctr) } else { list() }
-    let free = if len(fks) > 0 { cat(push(free0, "$ms"), fks) } else { free0 }
+    let free = cat(if len(fks) > 0 { cat(push(free0, "$ms"), fks) } else { free0 }, more)
     let bname = ll_build_define(params, body, free, ctr)
     let t = ll_make_closure_val(free, bname, len(params) + 1, buf, ctr)
     ll_cap_sets(free, 0, t, scope, buf, ctr)
@@ -2272,6 +2278,7 @@ fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     else if has(scope, f) { ll_callclosure(f, args, buf, ctr, scope) }
     // `resume(e)` re-runs the with-body one choice deeper (replay multi-shot, see ll_with).
     else if f == "resume" { ll_resume(get(args, 0), buf, ctr, scope) }
+    else if f == "@yield" || f == "@drop" || f == "@post" { ll_ms_split_op(f, args, buf, ctr, scope) }
     // a double-ABI $loop$ helper (artex-mk35): pass its f64 params as unboxed double at BOTH the
     // entry call and the tail self-call. Placed before the perform/threaded arms — a $loop$ name
     // is never an effect op, and a float-accumulator loop lowered here is break/continue-free
@@ -3917,7 +3924,8 @@ fn ll_ms_frame_load_op(op: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 // "the body then checks ax_ms_frontier and returns" — this emits that check. The `ret i64 1` is
 // the discarded frontier-run value (ax_ms_run runs the clause instead); the dead label keeps the
 // block well-formed, like ll_perform_abort's.
-fn ll_ms_guard_fr(fr: Str, buf: Dyn, ctr: Dyn) -> i64 {
+// A `defer` of the function is released first, as when an abort leaves it (ll_ab_ret).
+fn ll_ms_guard_fr(fr: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
     let f = lltmp(ctr)
     push(buf, "${f} = call i64 @ax_ms_frontier(i64 ${fr})")
     let c = lltmp(ctr)
@@ -3925,7 +3933,7 @@ fn ll_ms_guard_fr(fr: Str, buf: Dyn, ctr: Dyn) -> i64 {
     let k = int_to_str(alloc(ctr))
     push(buf, "br i1 ${c}, label %msfr${k}, label %msok${k}")
     push(buf, "msfr${k}:")
-    push(buf, "ret i64 1")
+    ll_ab_ret(buf, ctr, scope)
     push(buf, "msok${k}:")
     0
 }
@@ -3944,7 +3952,7 @@ fn ll_perform_ms(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let a2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
     let t = lltmp(ctr)
     push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid}, i64 ${a0}, i64 ${a1}, i64 ${a2})")
-    let g = ll_ms_guard_fr(fr, buf, ctr)
+    let g = ll_ms_guard_fr(fr, buf, ctr, scope)
     t
 }
 // a lexical try/abort perform (puxf.5.2): the op is Never, so it diverts. Bind the handler's binder to
@@ -4010,7 +4018,7 @@ fn ll_perform_directed(cx: AE, op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dy
         let a2 = if 2 < len(args) { emit_ll(get(args, 2), buf, ctr, scope) } else { "1" }
         let t = lltmp(ctr)
         push(buf, "${t} = call i64 @ax_ms_perform_op(i64 ${fr}, i64 ${opid}, i64 ${a0}, i64 ${a1}, i64 ${a2})")
-        let g = ll_ms_guard_fr(fr, buf, ctr)               // frontier early-return (artex-sd0l)
+        let g = ll_ms_guard_fr(fr, buf, ctr, scope)               // frontier early-return (artex-sd0l)
         t
     } else { ll_perform_directed_runtime(cx, op, args, buf, ctr, scope) }
 }
@@ -4187,10 +4195,11 @@ fn ms_unit_replays(ft: Dyn) -> Bool {
 fn ms_unit_replays_go(ks: Dyn, i: i64, ft: Dyn) -> Bool {
     if i < len(ks) {
         let k = get(ks, i)
-        if substr(k, 0, 3) == "@h:" && (!is_tail_resume(get(get(ft, k), 1)) || has(ft, concat("@m:", ms_after_colon(k, len(k) - 1)))) { true }
+        if substr(k, 0, 3) == "@h:" && (!is_tail_resume(get(get(ft, k), 1)) || has(ft, concat("@m:", ms_after_colon(k, len(k) - 1)))) && len(h_split(ms_handler_of(k), ft)) == 0 { true }
         else { ms_unit_replays_go(ks, i + 1, ft) }
     } else { false }
 }
+fn ms_handler_of(k: Str) -> Str { substr(k, 3, len(k) - 4 - len(ms_after_colon(k, len(k) - 1))) }     // "@h:H:op" -> "H"
 fn ms_after_colon(k: Str, i: i64) -> Str { if ord(char_at(k, i)) == 58 { substr(k, i + 1, len(k) - i - 1) } else { ms_after_colon(k, i - 1) } }
 // a compiled-away clause called from inside replaying bodies that its handler encloses: a frame that
 // already holds this call's result gives it back and the clause does not run; otherwise the clause runs
@@ -5195,8 +5204,9 @@ fn ab_drivable(body: AE, ctr: Dyn) -> Bool { msw_drivable(body, ctr, list(), lis
 // pre-existing there, so only the inner region's own births license inner stores.
 fn ms_nested_ok(ih: Str, ib: AE, ctr: Dyn, seen: Dyn, bound: Dyn, wide: i64) -> Bool {
     let iops = handler_ops(ih, keys(get(ctr, "$ft")), 0, list())
-    if 0 < len(iops) && ll_all_resumptive(iops, 0, ctr) {
-        if wide == 1 && ll_never_resumes(ih, iops, 0, ctr) { msw_drivable(ib, ctr, seen, bound, list(), 1) }
+    let split = len(h_once(ih, get(ctr, "$ft"))) > 0
+    if 0 < len(iops) && (split || ll_all_resumptive(iops, 0, ctr)) {
+        if wide == 1 && (split || ll_never_resumes(ih, iops, 0, ctr)) { msw_drivable(ib, ctr, seen, bound, list(), 1) }
         else { ms_drivable(ib, ctr, seen, bound) }
     }
     else { msw_why_rec(ctr, seen, "nested `with ${ih}`", "the nested handler `${ih}` handles an abort op next to resumptive ones, which the replay driver cannot nest", 0 - 1) }
@@ -5316,8 +5326,9 @@ fn ll_ms_ok(h: Str, ops: Dyn, body: AE, ctr: Dyn, scope: Dyn) -> Bool {
     // a handler that never resumes gives the driver nothing to replay: the body runs once and stops
     // at its first perform (the frontier early-return after every perform, threaded call and nested
     // region), as under `try`. So it gets `try`'s wide gate (artex-j16).
-    0 < len(ops) && ll_all_resumptive(ops, 0, ctr)
-    && (if ll_never_resumes(h, ops, 0, ctr) { ab_drivable(body, ctr) } else { ms_drivable(body, ctr, list(), list()) })   // captures unbounded (caps array)
+    let split = len(h_once(h, get(ctr, "$ft"))) > 0       // its body runs once too (ADR-0208)
+    0 < len(ops) && (split || ll_all_resumptive(ops, 0, ctr))
+    && (if split || ll_never_resumes(h, ops, 0, ctr) { ab_drivable(body, ctr) } else { ms_drivable(body, ctr, list(), list()) })   // captures unbounded (caps array)
 }
 // does no clause of `h` resume? The clause bodies and every unit fn they can reach (a helper of a
 // clause may resume for it, eval.ax seed_call) are free of `resume`.
@@ -5445,7 +5456,8 @@ fn ms_wrap_outer(caps: Dyn, i: i64, inner: AE) -> AE {
     } else { inner }
 }
 fn ms_emit_clause(h: Str, op: Str, caps: Dyn, ctr: Dyn) -> Str {
-    let cdef = get(get(ctr, "$ft"), "@h:${h}:${op}")
+    let sc = h_once(h, get(ctr, "$ft"))
+    let cdef = if len(sc) > 0 { get(sc, op) } else { get(get(ctr, "$ft"), "@h:${h}:${op}") }
     let ck = ll_uid(ctr)
     let cname = "msclause$${h}$${op}$${ck}"
     let cbody = ms_wrap_outer(caps, 0, ms_wrap_args(get(cdef, 0), 0, get(cdef, 1)))
@@ -5495,10 +5507,11 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) ->
     let bp = ll_fnptr(bname, 1)
     let fargs = "i64 ${bp}, i64 ${cslot}, i64 ${nc}"
     let fr = lltmp(ctr)
-    push(buf, "${fr} = call i64 @ax_ms_frame(${fargs})")
+    let split = len(h_once(h, get(ctr, "$ft"))) > 0          // its body runs once (ADR-0208)
+    push(buf, "${fr} = call i64 @ax_ms_${if split { "split" } else { "frame" }}(${fargs})")
     ll_ms_caps_store(caps, fr, scope, buf, ctr)
     let r = lltmp(ctr)
-    push(buf, "${r} = call i64 @ax_ms_start(i64 ${fr})")
+    push(buf, "${r} = call i64 @ax_ms_${if split { "once" } else { "start" }}(i64 ${fr})")
     // frontier guard site (e) (artex-jgnj): a NESTED drive may have raised an ENCLOSING
     // frame's frontier (an inner body performing a parent op at the parent's frontier
     // early-returns through the inner driver, whose region value is then the placeholder)
@@ -5508,14 +5521,65 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) ->
     // the region's body may also have aborted to an ENCLOSING `try` (it captures the `$ab` cell): then
     // the rest of this fn must not run either, exactly as after a threaded call (ll_call_ab).
     let ga = if has(scope, "$ab") { ll_ab_poll(ll_ab_load(buf, ctr, scope), buf, ctr, scope) } else { 0 }
-    r
+    if split { ll_ms_posts(h, fr, r, caps, buf, ctr, scope) } else { r }
+}
+// the rest of each clause that resumed (ADR-0208): `msposts$..($ms, $v)` calls the waiting closures, the
+// newest first, on the block's value. A closure can abort or perform an outer operation, so the same
+// questions follow each call, and the call of this fn.
+fn ll_ms_posts(h: Str, fr: Str, r: Str, caps: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let name = "msposts$${h}$${ll_uid(ctr)}"
+    let ms = AVar("$ms", 0 - 1)
+    let step = ALet("$p", ACall("ms_take", push(list(), ms), 0 - 1),
+        ALet("$r", ACall("@post", push(push(list(), AVar("$p", 0 - 1)), AVar("$v", 0 - 1)), 0 - 1),
+            ACall(name, push(push(list(), ms), AVar("$r", 0 - 1)), 0 - 1)))
+    let body = AIf(AEq(ACall("ms_left", push(list(), ms), 0 - 1), ANum(0, 0 - 1)), AVar("$v", 0 - 1), ms_wrap_outer(caps, 0, step))
+    let fbuf = list()
+    ll_func(name, push(push(list(), push(push(list(), "$ms"), "$v")), body), fbuf, get(ctr, "g"), get(ctr, "$fns"), get(ctr, "$ft"), cabi_of(ctr), get(ctr, "$syn"))
+    cat(get(ctr, "$fns"), fbuf)
+    let t = lltmp(ctr)
+    push(buf, "${t} = call i64 @${ll_sym(name, cabi_of(ctr))}(i64 ${fr}, i64 ${r})")
+    if has(scope, "$ms") { ms_guard_parent_keys(ms_parent_keys(keys(scope), 0, list()), 0, buf, ctr, scope) } else { 0 }
+    if has(scope, "$ab") { ll_ab_poll(ll_ab_load(buf, ctr, scope), buf, ctr, scope) } else { 0 }
+    t
+}
+// `@yield(e, post, ..)`, `@drop(e)` and `@post(closure, v)` (csplit.ax; the last one is ll_ms_posts').
+fn ll_ms_split_op(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    if f == "@post" {
+        let t = ll_callclosure("$p", push(list(), get(args, 1)), buf, ctr, scope)
+        if has(scope, "$ab") { ll_ab_poll(ll_ab_load(buf, ctr, scope), buf, ctr, scope) } else { 0 }
+        t
+    } else {
+        let v = emit_ll(get(args, 0), buf, ctr, scope)
+        let fr = ll_ms_frame_load(buf, ctr, scope)
+        if len(args) > 1 {
+            match get(args, 1) {
+                ALam(ps, pty, b) => {
+                    ll_ms_kept(args, 2, buf, ctr, scope)
+                    let c = ll_lam_ab(ps, b, buf, ctr, scope)
+                    push(buf, "call i64 @ax_ms_post(i64 ${fr}, i64 ${c})")
+                    0
+                },
+                _ => 0,
+            }
+        } else { 0 }
+        let t = lltmp(ctr)
+        push(buf, "${t} = call i64 @ax_ms_${substr(f, 1, len(f) - 1)}(i64 ${fr}, i64 ${v})")
+        t
+    }
+}
+fn ll_ms_kept(args: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+    if i < len(args) && prog_uses_regions(ctr) {
+        let v = emit_ll(get(args, i), buf, ctr, scope)
+        push(buf, "call i64 @ax_ms_rgchk(i64 ${v})")
+        ll_ms_kept(args, i + 1, buf, ctr, scope)
+    } else { 0 }
 }
 // guard each captured parent op-frame (`$msf$<op>` in scope) after a nested drive.
 fn ms_guard_parent_keys(pks: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
     if i < len(pks) {
         let t = lltmp(ctr)
         let l = push(buf, "${t} = load i64, i64* ${get(scope, get(pks, i))}")
-        let g = ll_ms_guard_fr(t, buf, ctr)
+        let g = ll_ms_guard_fr(t, buf, ctr, scope)
         ms_guard_parent_keys(pks, i + 1, buf, ctr, scope)
     } else { 0 }
 }
@@ -7005,6 +7069,14 @@ fn ll_declares(buf: Dyn) -> Dyn {
     // the Artex multi-shot replay driver (rt.ax ax_ms_*, puxf.5.3b) a compiled `with H` calls into.
     push(buf, "declare i64 @ax_ms_frame(i64, i64, i64)")
     push(buf, "declare i64 @ax_ms_start(i64)")
+    push(buf, "declare i64 @ax_ms_once(i64)")
+    push(buf, "declare i64 @ax_ms_split(i64, i64, i64)")             // a handler whose body runs once (ADR-0208)
+    push(buf, "declare i64 @ax_ms_yield(i64, i64)")
+    push(buf, "declare i64 @ax_ms_post(i64, i64)")
+    push(buf, "declare i64 @ax_ms_drop(i64, i64)")
+    push(buf, "declare i64 @ax_ms_left(i64)")
+    push(buf, "declare i64 @ax_ms_take(i64)")
+    push(buf, "declare i64 @ax_ms_rgchk(i64)")
     push(buf, "declare i64 @ax_ms_perform(i64)")
     push(buf, "declare i64 @ax_ms_resume(i64, i64)")
     push(buf, "declare i64 @ax_ms_perform_op(i64, i64, i64, i64, i64)")   // multi-op: perform of op index + its ≤3 args (puxf.5.4, artex-caql)

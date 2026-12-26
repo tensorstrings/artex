@@ -87,11 +87,13 @@ death_of() {   # <out file> <rc>
   esac
 }
 # run a command with a time limit: its status, or 124. The first timeout is retried with six times
-# the limit, so a loaded machine is not reported as a hang.
+# the limit, so a loaded machine is not reported as a hang. TD_RETRY=0 leaves the second try out:
+# minimizing a disagreement that is not a timeout makes many programs that loop for ever, and for
+# those the first limit is enough (artex-4zj5).
 timed() {   # <seconds> <out> <err> <cmd..>
   local s="$1" o="$2" e="$3" rc; shift 3
   timeout "$s" "$@" > "$o" 2> "$e"; rc=$?
-  if [[ "$rc" -eq 124 ]]; then timeout $((s * 6)) "$@" > "$o" 2> "$e"; rc=$?; fi
+  if [[ "$rc" -eq 124 && "${TD_RETRY:-1}" != 0 ]]; then timeout $((s * 6)) "$@" > "$o" 2> "$e"; rc=$?; fi
   return "$rc"
 }
 # sed for the planted disagreement of the self-test: TD_PLANT='<tier>:<sed script>'
@@ -312,15 +314,17 @@ selftest() {
   if grep -q '^vm norun vm-unsupported: set' "$work/st/verdict"; then st_ok=$((st_ok + 1)); else echo "==> FAIL: self-test: the VM ran a program with \`set\`"; fail=1; fi
   echo 'fn main() -> i64 { "a" + 1 }' > "$p"
   st_expect "a program that does not check" "REJECT*" "" "$p"
-  # a planted wrong operator in a generated program is found and minimized
+  # a planted wrong operator in a generated program is found and minimized. Assignments are left
+  # alone: a loop counter that runs backwards never ends, and each shrink step would wait for the limit.
+  local plant='prep:/ := /!s/ + / - /g'
   mkdir -p "$e"
   "$gen" gen 5 40 "$e" "$off"
   for p in "$e"/p0*.ax; do
     grep -q ' + ' "$p" || continue
-    TD_TIERS="native interp" TD_PLANT='interp:s/ + / - /g' run_one "$p" "$work/st"
+    TD_TIERS="interp prep" TD_PLANT="$plant" run_one "$p" "$work/st"
     grep -q '^DIFF' "$work/st/verdict" || continue
     tok="$(sed -n 's/^\/\/ replay: //p' "$p")"
-    TD_TIERS="native interp" TD_PLANT='interp:s/ + / - /g' "$gen" min "$tok" 60 "$e" > "$e/min.log"
+    TD_RETRY=0 TD_TIERS="interp prep" TD_PLANT="$plant" "$gen" min "$tok" 60 "$e" > "$e/min.log"
     break
   done
   if [[ -f "$e/min.ax" ]] && grep -q ' + ' "$e/min.ax" && [[ "$(wc -l < "$e/min.ax")" -lt "$(wc -l < "$p")" ]]; then
@@ -334,7 +338,7 @@ selftest() {
 out=""
 tot=0; rej=0; same=0; diffs=0; knowns=0
 batch() {   # <seed> <count> <minimizer runs> <programs minimized per identity>
-  local seed="$1" b="$work/b$1" f id n tok tiers
+  local seed="$1" b="$work/b$1" f id n tok tiers retry
   mkdir -p "$b"
   if ! "$gen" gen "$seed" "$2" "$b" "$off" > "$b/gen.log" 2>&1; then echo "==> FAIL: the generator stopped (seed $seed)"; tail -3 "$b/gen.log"; fail=1; return; fi
   find "$b" -name 'p*.ax' | sort | xargs -P "$J" -I{} env TD_ACCEPT="$accept" bash -c '"$1" --one "$2" "${2%.ax}"' _ "$self" {}
@@ -364,7 +368,8 @@ batch() {   # <seed> <count> <minimizer runs> <programs minimized per identity>
     n="$(echo "$id" | tr -c 'a-zA-Z0-9\n' '_')_s${seed}_$(basename "$f" .ax)"
     mkdir -p "$b/min_$n"
     echo "==> DISAGREE $id  (seed $seed, $(basename "$f"))"
-    if TD_ACCEPT="$accept" TD_TIERS="$tiers" "$gen" min "$tok" "$3" "$b/min_$n" | sed 's/^/    minimized: /' && [[ -f "$b/min_$n/min.ax" ]]; then
+    retry=0; [[ "$id" != *timeout* ]] || retry=1
+    if TD_RETRY="$retry" TD_ACCEPT="$accept" TD_TIERS="$tiers" "$gen" min "$tok" "$3" "$b/min_$n" | sed 's/^/    minimized: /' && [[ -f "$b/min_$n/min.ax" ]]; then
       cp "$b/min_$n/min.ax" "$out/$n.ax"
     else cp "$f" "$out/$n.ax"; echo "    not minimized (the disagreement did not repeat?): the generated program is kept"; fi
     sed 's/^/    | /' "$out/$n.ax"

@@ -368,16 +368,17 @@ interpreter, typically 100 to 2,000 times slower, and the driver prints one line
 region, the construct that forced it with its position, and the reason:
 
 ```artex
-// A program the native tier hands to the interpreter: `Capture` resumes in non-tail position,
-// so its body is replayed on every resume, and `note` pushes onto a list made before the handler.
+// A program the native tier hands to the interpreter: `Both` resumes twice, so its body is
+// replayed on every resume, and `note` pushes onto a list made before the handler.
 effect Console {
-    out(s: Str) -> i64
+    gr[2] out(s: Str) -> i64
 }
 
-handler Capture for Console {
+handler Both for Console {
     out(s) => {
-        let rest = resume(0)
-        s + rest
+        let a = resume(0)
+        let b = resume(1)
+        s + a + b
     }
 }
 
@@ -388,7 +389,7 @@ fn note(log: List[Str], s: Str) -> i64 performs out {
 
 fn main() -> i64 {
     let log = list()
-    let t = with Capture {
+    let t = with Both {
         note(log, "a")
         note(log, "b")
         "!"
@@ -404,9 +405,9 @@ fn main() -> i64 {
 `scripts/ax run docs/reference/snippets/tooling_3.ax` prints:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Capture` block in `main` — handler `Capture` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:15:5)
-ab!
-5
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Both` block in `main` — handler `Both` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:16:5)
+ab!!b!!
+13
 ```
 
 `scripts/ax check --native docs/reference/snippets/tooling_3.ax` lists every cause without
@@ -414,7 +415,7 @@ building (exit status 1; 0 and `ok: ... compiles natively` for a native program)
 
 ```
 not native: docs/reference/snippets/tooling_3.ax would run on the dynamic tier (interpreter); 1 construct(s) prevent native compilation:
-  - the `with Capture` block in `main` — handler `Capture` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:15:5)
+  - the `with Both` block in `main` — handler `Both` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:16:5)
 ```
 
 `scripts/ax build --native-only docs/reference/snippets/tooling_3.ax` (or `AX_NATIVE_ONLY=1`)

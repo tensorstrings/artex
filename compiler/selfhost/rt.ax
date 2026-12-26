@@ -2806,7 +2806,8 @@ fn ax_gc_mark_cell(i: i64) -> i64 {
 // re-execution repeats side effects, the ADR-0045 accepted limit. The lowering (5.3b) emits the body
 // as a fn calling ax_ms_perform + a frontier br; here is the driver those emitted programs call into.
 
-// FRAME layout: bodyptr@0 clauseptr@8 trace@16 cursor@24 frontier@32 [@40 unused] ncap@48
+// FRAME layout: bodyptr@0 clauseptr@8 trace@16 cursor@24 frontier@32 split@40 ncap@48 post@56 value@64
+// (split, post and value: a handler whose body runs once, ax_ms_split below)
 // frop@72 a0@80 a1@88 a2@96 parent@104 oval@112 depth@120, then the ncap captured locals @128..
 // The lowering stores the captures right after ax_ms_frame returns, and the body reads them in a load
 // prologue: no closure, no limit on their number. frop@72 and a0..a2@80/88/96 are written by ax_ms_perform_op at the
@@ -2814,13 +2815,17 @@ fn ax_gc_mark_cell(i: i64) -> i64 {
 // stored verbatim — artex-caql: the driver dropped op payloads before these slots existed). Three
 // slots is the effect runtime's marshalling surface (the same ≤3 the ax_eff_perform path carries);
 // the front end rejects a >3-arity op that can reach the driver (grade.ax::ms_arity_reason).
-fn ax_ms_frame(bodyp: i64, clausep: i64, nc: i64) -> i64 {
+fn ax_ms_frame(bodyp: i64, clausep: i64, nc: i64) -> i64 { let f = ax_ms_frame0(bodyp, clausep, nc)  store64(f, 16, ax_list()) }
+fn ax_ms_frame0(bodyp: i64, clausep: i64, nc: i64) -> i64 {
     let f = ax_mem(128 + nc * 8)
     let a = store64(f, 0, bodyp)                           // body fn pointer (raw)
     store64(f, 8, clausep)                         // clause fn pointer (raw)
-    store64(f, 16, ax_list())                      // trace = the empty decided prefix
+    store64(f, 16, untag(0))                       // trace: ax_ms_frame adds the empty decided prefix
     store64(f, 24, untag(0))                       // cursor = 0
     store64(f, 32, untag(0))                       // frontier = 0
+    store64(f, 40, untag(0))
+    store64(f, 56, untag(0))
+    store64(f, 64, 0)
     store64(f, 48, nc)                            // capture count (record; the body knows it statically)
     store64(f, 80, untag(0))                       // op-arg slots: tagged 0 until a frontier records
     store64(f, 88, untag(0))
@@ -2847,7 +2852,11 @@ fn ax_ms_append(f: i64, v: i64) -> i64 {
 }
 // 1 = a frame inside `t` has the result, now also in `f` (@112). Frames that lacked it get it.
 fn ax_ms_seek(f: i64, t: i64) -> i64 {
-    if f == t { 0 } else {
+    if f == t { 0 } else { if tag(load64(f, 40)) {
+        // a split handler's body runs once, so its frame keeps no trace
+        let p = load64(f, 104)
+        if ax_ms_seek(p, t) { store64(f, 112, load64(p, 112))  1 } else { 0 }
+    } else {
         let cur = tag(load64(f, 24))
         if cur < tag(load64(load64(f, 16), 8)) {
             store64(f, 112, ax_get(load64(f, 16), cur))
@@ -2857,7 +2866,7 @@ fn ax_ms_seek(f: i64, t: i64) -> i64 {
             let p = load64(f, 104)
             if ax_ms_seek(p, t) { store64(f, 112, load64(p, 112))  ax_ms_append(f, load64(p, 112))  1 } else { 0 }
         }
-    }
+    } }
 }
 // `cu` = the running frame, `t` = the frame the handler was installed under. On a miss the clause runs
 // next, outside the frames it does not belong to.
@@ -2872,11 +2881,11 @@ fn ax_ms_onote(cu: i64, t: i64, v: i64) -> i64 {
     if ax_ms_inside(cu, t) { ax_ms_note_to(cu, t, v) } else { v }
 }
 fn ax_ms_note_to(f: i64, t: i64, v: i64) -> i64 {
-    if f == t { v } else {
+    if f == t { v } else { if tag(load64(f, 40)) { ax_ms_note_to(load64(f, 104), t, v) } else {
         let c = ax_ms_rgchk(v)
         ax_ms_append(f, v)
         ax_ms_note_to(load64(f, 104), t, v)
-    }
+    } }
 }
 // ── the region-born trail law (ADR-0153 rung 2 row 9, artex-jzbq.4) ──────────────────────────────
 // The trail and the frame's op-arg slots are the ONE cross-replay channel (the jzbq.2 spike's Q1):
@@ -2949,6 +2958,9 @@ fn ax_ms_perform_op(frame: i64, opid: i64, a0: i64, a1: i64, a2: i64) -> i64 {
     }
 }
 fn ax_ms_decide(frame: i64, opid: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    if tag(load64(frame, 40)) { ax_ms_now(frame, opid, a0, a1, a2) } else { ax_ms_choose(frame, opid, a0, a1, a2) }
+}
+fn ax_ms_choose(frame: i64, opid: i64, a0: i64, a1: i64, a2: i64) -> i64 {
     let cur = tag(load64(frame, 24))
     let trace = load64(frame, 16)
     if cur < tag(load64(trace, 8)) {
@@ -2971,6 +2983,56 @@ fn ax_ms_decide(frame: i64, opid: i64, a0: i64, a1: i64, a2: i64) -> i64 {
             1
         }
     }
+}
+// ── a split handler (csplit.ax, ADR-0208) ────────────────────────────────────────────────────────
+// Its body runs once. The clause runs where its operation is performed, at the allocation depth of the
+// install and outside its own frame. The frontier word is 1 while a clause runs. `@yield` clears it, so
+// the body goes on; a clause that stops the block leaves it raised, and the body returns: 2 = `@drop`, with the
+// block's value @64; 1 = the clause itself left, by an abort or an outer frontier. What the clauses still
+// have to do is called by the lowered `with` when the body is done: the first closure @56, any others in the
+// list @16 (0 while there are none). They are values the collector finds from the frame; a chain of
+// closures would be marked as deep as it is long.
+fn ax_ms_split(bodyp: i64, clausep: i64, nc: i64) -> i64 { let f = ax_ms_frame0(bodyp, clausep, nc)  store64(f, 40, untag(1)) }
+// run the body. A drop left the body's regions open: close them, moving the value out.
+fn ax_ms_once(frame: i64) -> i64 {
+    let pc = ax_ms_curg()
+    ax_ms_curs(frame)
+    let v = call3(load64(frame, 0), frame, 0, 0)
+    ax_ms_curs(pc)
+    if tag(load64(frame, 32)) - 2 { v } else { ax_region_unwind(load64(frame, 64), load64(frame, 120)) }
+}
+fn ax_ms_now(frame: i64, opid: i64, a0: i64, a1: i64, a2: i64) -> i64 {
+    store64(frame, 32, untag(1))
+    store64(frame, 72, untag(opid))
+    store64(frame, 80, a0)
+    store64(frame, 88, a1)
+    store64(frame, 96, a2)
+    let cu = ax_ms_curg()
+    let d = ax_region_set(load64(frame, 120))
+    ax_ms_curs(load64(frame, 104))
+    let v = call3(load64(frame, 8), frame, 0, 0)
+    ax_ms_curs(cu)
+    ax_region_set(d)
+    v
+}
+fn ax_ms_yield(frame: i64, v: i64) -> i64 { store64(frame, 32, untag(0))  v }
+fn ax_ms_post(frame: i64, clos: i64) -> i64 {
+    if ax_nn(load64(frame, 56)) {
+        let l = if ax_nn(load64(frame, 16)) { load64(frame, 16) } else { ax_list() }
+        store64(frame, 16, ax_push(l, clos))
+    } else { store64(frame, 56, clos) }
+}
+fn ax_ms_drop(frame: i64, v: i64) -> i64 { store64(frame, 64, v)  store64(frame, 32, untag(2))  0 }
+// does a post wait? Take the newest.
+fn ax_ms_left(frame: i64) -> i64 { if ax_nn(load64(frame, 56)) { 1 } else { 0 } }
+fn ax_ms_take(frame: i64) -> i64 {
+    let l = load64(frame, 16)
+    let n = if ax_nn(l) { tag(load64(l, 8)) } else { 0 }
+    if n {
+        let c = ax_get(l, n - 1)
+        store64(l, 8, untag(n - 1))
+        c
+    } else { let c = load64(frame, 56)  store64(frame, 56, untag(0))  c }
 }
 fn ax_ms_perform(frame: i64) -> i64 { ax_ms_perform_op(frame, 0, untag(0), untag(0), untag(0)) }   // single-op: opid 0, no payload
 fn ax_ms_frop(frame: i64) -> i64 { tag(load64(frame, 72)) }  // the frontier op index (tagged), for dispatch
