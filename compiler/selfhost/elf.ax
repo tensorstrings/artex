@@ -4,7 +4,7 @@
 // by symbol number. elf_obj then writes one x86-64 `.o`: every function in its own section, so that the
 // linker can drop what a program does not reach (as `clang -ffunction-sections` does), and the data in
 // the sections clang uses. Layout and constants: System V ABI (gABI ch. 4 and 5, AMD64 psABI ch. 4).
-use x64::{x6_g, x6_p, x6_init, x6_need, x6_len, x6_setlen, x6_at, x6_set, x6_byte, x6_push, x6_b, x6_w32, x6_w64, x6_w16, x6_put32, x6_put16, x6_cat, x6_str, x6_align, x6s_rel, x6r_64, x6r_tpoff32, x6r_gotpcrelx}
+use x64::{x6_g, x6_p, x6_init, x6_need, x6_len, x6_setlen, x6_at, x6_set, x6_byte, x6_push, x6_b, x6_w32, x6_w64, x6_w16, x6_put32, x6_put16, x6_cat, x6_str, x6_align, x6_sub, x6s_rel, x6r_64, x6r_tpoff32, x6r_gotpcrelx}
 
 // ─── context slots (x64.ax owns those below x6s_end) ─────────────────────────────────────
 pub fn els_src() -> i64 { 160 }                  // the IR text; symbol names are ranges of it
@@ -32,6 +32,7 @@ pub fn el_data() -> i64 { 4 }
 pub fn el_bss() -> i64 { 5 }
 pub fn el_tbss() -> i64 { 6 }
 pub fn el_abs() -> i64 { 7 }                     // in the prelinked runtime; sy_off is its address
+fn el_far() -> i64 { 8 }                         // elf_mem: anywhere in the process. sy_off is its jump, sy_size its address
 
 // a symbol record
 pub fn el_w() -> i64 { 10 }
@@ -337,9 +338,13 @@ fn el_apply(c: Dyn, i: i64, n: i64, tls: i64) -> i64 {
         let at = x6_at(c, 88, i * 5 + 1)
         let ty = x6_at(c, 88, i * 5 + 2)
         let s = x6_at(c, 88, i * 5 + 3)
-        let v = el_va(c, el_sy(c, s, 4)) + el_sy(c, s, 5) + x6_at(c, 88, i * 5 + 4)
+        let add = x6_at(c, 88, i * 5 + 4)
+        let far = el_sy(c, s, 4) == 8
+        let v = (if far { el_va(c, 1) } else { el_va(c, el_sy(c, s, 4)) }) + el_sy(c, s, 5) + add
         let d = el_buf(sec)
-        if ty == x6r_64() { store64(load64(c, d), at, untag(v)) }
+        if far && ty == x6r_64() { store64(load64(c, d), at, untag(el_sy(c, s, 6) + add)) }
+        else if far && ty == x6r_gotpcrelx() { x6_put32(c, d, at, v + 8 - (el_va(c, 1) + at)) }     // the word after the jump
+        else if ty == x6r_64() { store64(load64(c, d), at, untag(v)) }
         else if ty == x6r_tpoff32() { x6_put32(c, d, at, v - tls) }     // the block ends at the thread pointer
         else {
             // `mov r, [address table]` of a symbol whose address is known: `lea r, symbol`
@@ -432,4 +437,55 @@ pub fn elf_exe(c: Dyn, tab: i64) -> Bool {
     let a5 = if tls > 0 { el_phdr(c, a4, 7, 4, o1 + da, v1 + 4096 + da, 0, tls, 16) } else { a4 }
     x6_put16(c, o, 56, (a5 - ph) / 56)
     el_hooks(c, 0, x6_len(c, els_shdr()) / 8, np)
+}
+
+// ─── code for this process ───────────────────────────────────────────────────────────────
+// The compiled unit goes into fresh memory of the running program (the JIT, jit.ax). There is no linker
+// and no loader: `find` (dlsym) gives the address of each name the unit does not define. The unit can be
+// more than 2 GB away from it, so such a name gets 16 bytes after the code: a jump through the word
+// that follows it, and that word, its address. Code and constants are made read-only before the first call,
+// and memory is never writable and executable at once.
+fn el_far_go(c: Dyn, i: i64, n: i64) -> i64 {         // -1, or a symbol the process does not have
+    if i < n {
+        let s = x6_at(c, 88, i * 5 + 3)
+        if el_sy(c, s, 4) == 0 {
+            let a = tag(dlsym(sys_dlopen(untag(0)), x6_sub(c, 160, el_sy(c, s, 0), el_sy(c, s, 1))))
+            if a == 0 { return s }
+            x6_align(c, 64, 16, 204)
+            el_sy_set(c, s, 4, 8)
+            el_sy_set(c, s, 5, x6_len(c, 64))
+            el_sy_set(c, s, 6, a)
+            x6_w32(c, 64, 0x0002_25ff)                // jmp [rip+2], two bytes of padding
+            x6_w32(c, 64, 0)
+            x6_w64(c, 64, a)
+        }
+        el_far_go(c, i + 1, n)
+    } else { 0 - 1 }
+}
+fn el_page(n: i64) -> i64 { ((n + 4095) / 4096) * 4096 }
+/// Put the compiled unit into memory. 0: done, and els_symtab has the address of each section. Else 1 +
+/// the symbol that the process does not have, or -1: the system gave no memory.
+pub fn elf_mem(c: Dyn) -> i64 {
+    let nr = x6_len(c, x6s_rel()) / 40
+    let miss = el_far_go(c, 0, nr)
+    if miss >= 0 { return miss + 1 }
+    let ro = ((x6_len(c, 64) + 15) / 16) * 16
+    let rr = ((ro + x6_len(c, els_ro()) + 15) / 16) * 16
+    let da = el_page(rr + x6_len(c, els_rr()))
+    let bs = ((da + x6_len(c, els_data()) + 15) / 16) * 16
+    let size = el_page(bs + x6_g(c, els_bss()))
+    let here = sys_dlopen(untag(0))
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS
+    let m = call6(dlsym(here, "mmap"), untag(0), untag(size), untag(3), untag(34), untag(0 - 1), untag(0))
+    let v = tag(m)
+    if v == 0 - 1 { return 0 - 1 }
+    x6_init(c, els_symtab(), 4096)
+    for a in [0, v, v + ro, v + rr, v + da, v + bs, 0] { x6_push(c, els_symtab(), a) }
+    el_apply(c, 0, nr, 0)
+    memcopy(m, 0, load64(c, 64), 0, x6_len(c, 64))
+    memcopy(m, ro, load64(c, els_ro()), 0, x6_len(c, els_ro()))
+    memcopy(m, rr, load64(c, els_rr()), 0, x6_len(c, els_rr()))
+    memcopy(m, da, load64(c, els_data()), 0, x6_len(c, els_data()))
+    // PROT_READ | PROT_EXEC
+    if da > 0 && tag(call3(dlsym(here, "mprotect"), m, untag(da), untag(5))) != 0 { 0 - 1 } else { 0 }
 }

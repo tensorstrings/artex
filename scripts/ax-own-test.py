@@ -3,11 +3,12 @@
 
   scripts/ax-own-test.py                all parts, over the docs snippets, demos, benches and apps
   scripts/ax-own-test.py FILE.ax ..     only compare these programs
-  options: -j N (default 8), --part forms|refuse|divide|agree|planted, --gc-only, --no-gc, -v
+  options: -j N (default 8), --part forms|refuse|divide|jit|agree|planted, --gc-only, --no-gc, -v
 
 forms    every instruction form the encoder writes, disassembled by objdump
 refuse   IR outside the subset is refused by name, and `ax build` does not fall back to clang
 divide   division and remainder by constants, against Python
+jit      each program on the reference evaluator, with and without AX_JIT=own compiling every function
 agree    each program built by `ax build` with clang and with --backend=own gives the same output, error
          output and exit status, without the collector and with it under stress; and readelf accepts
          every executable
@@ -27,7 +28,7 @@ MODULES = ["x64.ax", "elf.ax", "own.ax"]
 
 
 def limits():
-    resource.setrlimit(resource.RLIMIT_AS, (12 << 30, 12 << 30))
+    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))      # some probes allocate until they are stopped
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
@@ -171,13 +172,18 @@ def one(tree, f, gc):
     return s, m
 
 
-def agree(tmp, files, gc, jobs, verbose):
+def copy_tree(tmp):
     tree = tempfile.mkdtemp(dir=tmp)
     names = subprocess.run(["git", "ls-files", "-z", "--", "*.ax", "docs", "bench", "apps"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
     for n in names.split("\0"):
         if n and os.path.isfile(f"{ROOT}/{n}"):
             os.makedirs(os.path.dirname(f"{tree}/{n}"), exist_ok=True)
             shutil.copy(f"{ROOT}/{n}", f"{tree}/{n}")
+    return tree
+
+
+def agree(tmp, files, gc, jobs, verbose):
+    tree = copy_tree(tmp)
     count = collections.Counter()
     with cf.ThreadPoolExecutor(jobs) as ex:
         for f, (s, m) in zip(files, ex.map(lambda f: one(tree, f, gc), files)):
@@ -186,6 +192,38 @@ def agree(tmp, files, gc, jobs, verbose):
             elif verbose or s.startswith("clang -O0"): print(f"  {s} {f}")
     print(f"agree ({'collector under stress' if gc else 'no collector'}): {len(files)} programs: {dict(count)}")
     return tree, not count["DIFFER"] and not count["REFUSED"] and count["agree"] > 0
+
+
+def jitted(tree, f):
+    """one program on the reference evaluator, then with every function compiled by the JIT (AX_JIT=own)"""
+    src = f"{tree}/{f}"
+    if run([AX, "check", src], 120)[0] != 0: return "not a program", "", 0
+    env = {"AX_STD_DIR": ROOT + "/lib/std", "AX_RT_CACHE": NATIVE, "AX_GC": "1"}
+    out = []
+    for e in ({"AX_INTERP": "eval"}, {"AX_JIT": "own", "AX_JIT_WARMUP": "1", "AX_JIT_STATS": "1", "AX_GC_STRESS": "300000"}):
+        w = tempfile.mkdtemp(dir=tree)
+        out.append(run([NATIVE + "/axc", "interp-run", src], 20, w, **env, **e))
+        shutil.rmtree(w)
+    a, b = out
+    notes = [l for l in b[2].split(b"\n") if l.startswith(b"jit: ")]
+    n = sum(int(m[1]) for l in notes if (m := re.match(rb"jit: (\d+) of (\d+) functions", l)))
+    err = b"\n".join(l for l in b[2].split(b"\n") if not l.startswith(b"jit: "))
+    if any(b"refused" in l for l in notes) or any(m[1] != m[2] for l in notes if (m := re.match(rb"jit: (\d+) of (\d+)", l))): return "REFUSED", str(notes), n
+    if a[0] == "timeout": return "timeout", "", n
+    if (a[0], a[1], a[2]) != (b[0], b[1], err): return "DIFFER", f"evaluator {a[0]} {a[1][-200:]} | jit {b[0]} {b[1][-200:]} {err[-200:]}", n
+    return ("agree" if a[0] == 0 else "agree (nonzero exit)"), "", n
+
+
+def jit(tree, files, jobs):
+    count, fns = collections.Counter(), 0
+    with cf.ThreadPoolExecutor(jobs) as ex:
+        for f, (s, m, n) in zip(files, ex.map(lambda f: jitted(tree, f), files)):
+            if s.startswith("agree") and n == 0: s = "agree, nothing to compile"
+            count[s] += 1
+            fns += n
+            if s in ("REFUSED", "DIFFER"): print(f"  {s} {f}: {m}")
+    print(f"jit: {len(files)} programs, {fns} functions compiled: {dict(count)}")
+    return not count["DIFFER"] and not count["REFUSED"] and fns > 0
 
 
 # errors that still give a program that links and starts
@@ -233,6 +271,9 @@ def main():
             d = tools(tmp)
             for name, f in (("forms", forms), ("refuse", refuse), ("divide", divide)):
                 if part in (None, name): ok &= f(d)
+        if part in (None, "jit"):
+            # this one writes into a string literal, and what it then prints depends on the heap
+            ok &= jit(copy_tree(tmp), [f for f in files if f != "docs/trust/probes/h25_raw_literal_store.ax"], jobs)
         if part in (None, "agree", "planted"):
             tree = None
             for gc in gcs:
