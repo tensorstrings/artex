@@ -218,7 +218,8 @@ error: key "b" is not in the dict - has(d, k) / get_or(d, k, default) are the to
 ```
 
 A string index past the end dies too, while a **slice** clamps to the string (`"abc"[1:10]`
-is `"bc"`):
+is `"bc"`). `get` does not read a string (use `s[i]`), and a slice takes only a string or a list: a
+`Dyn` value of the wrong kind ends the program at that place.
 
 ```artex
 // String and tuple indexes die when out of range; slices clamp instead.

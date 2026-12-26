@@ -199,7 +199,7 @@ The prototype is a small test of "a proof, then freedom". What it needed:
 - **Freedom after that.** The hash, the table layout and the thresholds were changed freely during the
   work. None of them can cause a wrong result, as long as equal keys get the same chain.
 
-What the theorem did not cover is as useful. `get` on a Str does not die: it prints an error and answers
+What the theorem did not cover is as useful. `get` on a Str did not die (it does since 2026-12-26, ADR-0128): it printed an error and answered
 0. So "reading a key again" was not silent, and leaving a pass out lost a line of output. A test found
 it, not the proof. The gap was between the program and its model. That is the general limit of the claim: a proof
 frees the compiler only as far as the model of the language is right. Differential testing stays necessary.

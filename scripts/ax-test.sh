@@ -386,21 +386,24 @@ else
 fi
 rm -rf "$rl_tmp"
 
-# The silent-0 get-on-Str death is LOUD on BOTH runtime tiers (ADR-0128 campaign B): re-run
-# the slicing units capturing output and pin the message. slicing_tests runs NATIVE (selector
-# imports); slicingdyn_tests interprets wholesale (its un-native try shape), so the same grep
-# pins eval.ax's do_get arm. Both runs must also stay green (tier parity).
-sl_native=$( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 8388608; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicing_tests.ax" 2>&1 )
-if [[ $? -ne 0 ]] || ! grep -q 'no index semantics' <<<"$sl_native"; then
-  echo "==> FAIL: the native-tier get-on-Str death is not loud (ADR-0128 regression)"
-  fail=1
-fi
-sl_dyn=$( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 8388608; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicingdyn_tests.ax" 2>&1 )
-if [[ $? -ne 0 ]] || ! grep -q 'error: interpreter: get on Str: no index semantics' <<<"$sl_dyn"; then
-  echo "==> FAIL: the interpreter-tier get-on-Str death is not loud (ADR-0128 regression)"
-  fail=1
-fi
-echo "==> ADR-0128: the get-on-Str death pinned LOUD on both tiers"
+# `get` on a Str and a slice of a Dict end the program, with one text, position and exit code on every
+# tier (ADR-0128, artex-p2eh.8). They used to print an error and go on with 0.
+sl_tmp="$(mktemp -d)"; sl_fail=0
+printf '%s\n' 'fn g(c: Dyn) -> Dyn { get(c, 0) }' 'fn main() -> i64 { print(g("abc"))  print("went on")  0 }' > "$sl_tmp/str.ax"
+printf '%s\n' 'fn g(c: Dyn) -> Dyn { c[0:1] }' 'fn main() -> i64 { print(g(dict()))  print("went on")  0 }' > "$sl_tmp/dict.ax"
+for sl in "str:get on Str: no index semantics" 'dict:expects `Str or List`, but the Dyn value is a Dict'; do
+  for sl_t in native eval prep; do
+    case $sl_t in
+      native) sl_out=$( cd "$sl_tmp" && cap_vmem 8388608 && timeout 120 "$root/scripts/ax" run "${sl%%:*}.ax" 2>&1 ); sl_rc=$? ;;
+      *) sl_out=$( cd "$sl_tmp" && cap_vmem 8388608 && AX_INTERP=$sl_t timeout 120 "$axcbin" interp-run "${sl%%:*}.ax" 2>&1 ); sl_rc=$? ;;
+    esac
+    if [[ $sl_rc != 1 || "$sl_out" != *"${sl#*:}"* || "$sl_out" != *".ax:1:23"* || "$sl_out" == *"went on"* ]]; then
+      echo "==> FAIL: ${sl%%:*} on $sl_t must die named and positioned (ADR-0128; rc=$sl_rc): $sl_out"; fail=1; sl_fail=1
+    fi
+  done
+done
+rm -rf "$sl_tmp"
+if [[ $sl_fail == 0 ]]; then echo "==> ADR-0128: get on a Str and a slice of a Dict die named on every tier"; fi
 
 # The interpreter-tier runtime perform-death EXITS NONZERO (ADR-0134 M1, artex-1x3e): a
 # directed perform on a Dyn-parameter receiver is check-lenient (the pinned gradual residue,

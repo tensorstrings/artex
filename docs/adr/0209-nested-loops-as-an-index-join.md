@@ -36,8 +36,9 @@ A pass runs after `algebra` and `table`. For an outer loop `o` and an inner loop
    key is read from a dict. If the inner list has grown, the index no longer fits and is not used.
 4. **The index is built after one pass of the outer loop has run the original inner loop.** That pass
    evaluated every key with the program's own casts, so evaluating them again cannot die.
-5. **`get` on a Str prints an error and answers 0.** It is not silent, so each `get` in a key tests what it
-   reads from first. An inner list with such an element is not indexed; such an `x` runs the original loop.
+5. **A read either succeeds or ends the program.** So a key that was read once can be read again. `get` on a
+   Str used to print an error and answer 0, and needed a test of its own; it now dies like the others
+   (ADR-0128, correction of 2026-12-26).
 6. **Kinds of keys.** All integers, or (native code only) all strings; otherwise no index is used. When
    the key of `x` is of another kind, the original loop runs for that `x`, except that an integer
    and a string are never equal.
