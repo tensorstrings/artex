@@ -51,6 +51,8 @@ module.exports = grammar({
     $._continuing_bracket,
     '(',
     ')',
+    '[',
+    'return',
   ],
 
   conflicts: $ => [
@@ -116,8 +118,7 @@ module.exports = grammar({
       field('body', $.block),
     ),
 
-    // `implement SPEC by FN [when CONDITION] using LEMMA` and `carry LEMMA to FN using LEMMA as NAME`
-    // (ADR-0195). The words are keywords only here.
+    // `implement SPEC by FN [when COND] using LEMMA` (parse_implement, ADR-0195)
     implement_declaration: $ => seq(
       'implement',
       field('specification', $.identifier),
@@ -127,13 +128,15 @@ module.exports = grammar({
       'using',
       field('lemma', $.identifier),
     ),
+
+    // `carry LEMMA to FN using LEMMA as NAME` (ADR-0195)
     carry_declaration: $ => seq(
       'carry',
       field('lemma', $.identifier),
       'to',
       field('function', $.identifier),
       'using',
-      field('equation', $.identifier),
+      field('using', $.identifier),
       'as',
       field('name', $.identifier),
     ),
@@ -482,7 +485,8 @@ module.exports = grammar({
     // an expression or a type; the tree shows them as '(' and '['. A `(` or `[` that opens a line
     // starts a new expression, and so does a `(` after a gap behind a `)` (lexer.ax lex_punct);
     // those are the plain '(' and '['. The plain '(' and ')' are in `externals` too, so that the
-    // scanner knows when the last token was a `)`.
+    // scanner knows when the last token was a `)`. A bracket behind `return` is plain too: it opens the
+    // value, so 'return' and '[' are external as well.
 
     _expression: $ => choice(
       $._name,
@@ -698,16 +702,7 @@ module.exports = grammar({
     break_expression: $ => 'break',
     continue_expression: $ => 'continue',
     // `return v`, or a bare `return` (ADR-0200)
-    // The scanner calls a bracket after `return` a continuing one, as after any expression.
-    return_expression: $ => prec.right(seq('return', optional(field('value', choice(
-      $._expression,
-      alias($._returned_array, $.array_expression),
-      alias($._returned_paren, $.paren_expression),
-      alias($._returned_tuple, $.tuple_expression),
-    ))))),
-    _returned_array: $ => seq(continuingBracket($), commaSep($._expression), ']'),
-    _returned_paren: $ => seq(continuingParen($), $._expression, ')'),
-    _returned_tuple: $ => seq(continuingParen($), $._expression, repeat1(seq(',', $._expression)), optional(','), ')'),
+    return_expression: $ => prec.right(seq('return', optional(field('value', $._expression)))),
 
     // ─── literals ──────────────────────────────────────────────────────────
     boolean: $ => choice('true', 'false'),
