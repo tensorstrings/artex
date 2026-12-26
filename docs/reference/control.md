@@ -181,6 +181,12 @@ intermediate list is used once. If a value is not an integer, or so large that s
 overflow, the pipeline is run again stage by stage, so it dies where it always did. `ax algebra`
 lists these too, and `AX_ALGEBRA=0` turns them off (ADR-0199).
 
+Two nested `for` loops whose inner body is one `if` that starts with an equality,
+`for x in xs { for y in ys { if x.id == y.id { .. } } }`, visit only the elements of `ys` with the same
+key once the lists are long enough. The order, the output and any death are those of the plain loops. The
+keys must be integers or strings, and nothing in the loops may `set` an element, perform an effect
+other than printing, or call a function value. `ax algebra` lists these too (ADR-0209).
+
 ```artex
 fn main() -> i64 {
     // while

@@ -38,3 +38,9 @@ SMT-stability infrastructure (caching/fuel/hints). Domain entry points, in rough
 fit-to-existing-strength: **Move contracts** (reuses a deployed verifier) and the **SPIR-V GPU
 rung** (a backend swap on the typed-region pipeline) are the most tractable; the **ZK bridge** is
 the deepest idea; **privacy-lib** and **metered-compute** are the boldest bets.
+
+## Later surveys
+
+- [whole-system-compiler](whole-system-compiler.md): calculated compilers, Hydro, query planning, data
+  structure synthesis and incremental computation, with ranked proposals. The first one is built as a
+  prototype (ADR-0209).
