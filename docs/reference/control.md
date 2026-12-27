@@ -172,8 +172,8 @@ stay in scope after the loop.
 - `break` exits the innermost loop; `continue` skips to the next iteration. Neither carries a
   value.
 
-A loop may state an invariant for `ax verify`: `while cond where inv { ... }` (see
-[verification](verification.md)). Loops compile to tail recursion, so they run in constant
+A loop may state an invariant for `ax verify`: `while cond where inv { ... }`, or
+`for i in a..b where inv { ... }` (see [verification](verification.md)). Loops compile to tail recursion, so they run in constant
 stack. A lambda inside a loop may capture the loop variable but not a `var`.
 
 The compiler replaces some loops by a formula it has proved equal: sums of polynomials, and updates

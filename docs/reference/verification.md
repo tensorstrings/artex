@@ -393,6 +393,32 @@ error[AX0022]: type error in `f`: loop invariant not established on entry: the s
   |     ^
 ```
 
+### An invariant on a `for` loop
+
+`for i in a..b where inv { ... }` takes one too, also with `a..=b`. In `inv`, `i` is the next number to visit: `a` on
+entry, and the first number not visited once the loop has run to its end.
+
+```artex
+fn twice(n: i64 where 0 <= n) -> i64 where result == 2 * n {
+    var s := 0
+    for i in 0..n where s == 2 * i && i <= n { s := s + 2 }
+    s
+}
+
+fn main() -> i64 {
+    print(twice(21))
+    0
+}
+```
+
+*Snippet: `snippets/verification_32.ax`*
+
+`ax run` prints `42`, and `ax verify` proves `result == 2 * n`. If the range starts at a number, that `a <= i` holds is
+known without being written. `i <= n` must be written, because it is false when `n` is below `a`. A loop
+over a list takes no `where`; loop over `0..len(xs)`.
+
+An invariant does not prove yet, on `while` or `for`, when the loop has `break`, `continue` or `return`.
+
 ### Loops without an invariant
 
 A loop that only counts and adds polynomials needs no annotation. `ax verify` works out what it
