@@ -115,12 +115,14 @@ The ordinary commands do not. In more detail:
   binary's checkout, and looks up `lean` and `quint` on the machine.
 - **`ax run`, `ax test`, `ax repl`** execute the program. They are as dangerous as running any
   program.
-- **`ax build`** compiles with clang and does not run the program.
-- **File names are quoted.** The compiler runs `clang`, `find`, `z3`, itself and the built program
+- **`ax build`** compiles and links in the compiler's own process and does not run the program (`--backend=llvm` starts
+  `opt` and `llc`; macOS starts `clang`).
+- **File names are quoted.** The compiler runs `opt`, `llc` (macOS: `clang`), `find`, `z3`, itself and the built program
   through `system()`; every path it puts in those commands is one quoted shell word, and
   `scripts/hostile-names.sh` runs every command that takes a file, `new` and `lsp` on names
   such as `a$(touch PWNED).ax`. A name that starts with `--` is read as a flag: write `./--x.ax`.
-- **The JIT** (`AX_JIT=1`, off by default) compiles generated IR with clang and `dlopen`s
+- **The JIT** (`AX_JIT=1`, off by default) writes code into the memory of its own process on
+  Linux, with no files. On macOS it compiles with clang and `dlopen`s
   `ax_jit_<hash>.so` from a cache, reusing an existing file of that name. The default cache is
   `$TMPDIR/ax_jit_$USER` (or `/tmp/ax_jit_$USER`), used only if it is a real directory owned by you
   with mode 0700; otherwise the JIT stays off and says so on standard error. `AX_JIT_DIR` is not
@@ -135,7 +137,7 @@ The ordinary commands do not. In more detail:
 
 | Dependency | What it could do if compromised or wrong | What would notice |
 |---|---|---|
-| clang/LLVM | anything: it compiles the compiler and every program | nothing inside Artex |
+| LLVM (`lli` runs the seed once; `opt`, `llc` with `--backend=llvm`), clang on macOS | anything: the compiler descends from it | nothing inside Artex |
 | the checked-in seed `axc.ll.gz` | a self-reproducing change survives the fixpoint ([trusted-base.md](trusted-base.md#1-the-seed-compiler-and-the-fixpoint)) | nothing; no second compiler exists |
 | libc, the kernel | anything | nothing |
 | Z3 | a wrong `PROVED by z3 only` / `REFUTED by z3 only` | the receipt lists z3-only verdicts as assumed; `--no-z3` excludes Z3 |
@@ -143,9 +145,9 @@ The ordinary commands do not. In more detail:
 
 ## 5. Supply chain
 
-- **A clean build** needs `clang` and this repository: `scripts/rebuild-native.sh` builds `axc`
-  from the checked-in seed with clang alone, no network, no package manager. It took 4 min 12 s
-  wall and 2.3 GB peak RSS on 2026-12-19 on a shared, heavily loaded machine.
+- **A clean build** needs LLVM's `lli` (macOS: `clang`) and this repository: `scripts/rebuild-native.sh` builds `axc`
+  from the checked-in seed, no network, no package manager. It took 1 min 39 s on 2026-12-27, and 55 s
+  when the program of the seed was still there.
 - **The oracles** need Z3 (`z3` on the path), a Lean 4 toolchain under `~/.elan/toolchains/` (the
   scripts call the binary directly and never go through the `elan` proxy, which can download), and
   Quint (Node.js; its Rust evaluator is avoided because it downloads on first use). Apalache 0.62.4

@@ -2,8 +2,8 @@
 
 ## Build and test loop
 
-Build with `clang` on x86-64 Linux or Apple Silicon macOS (Xcode Command Line
-Tools). Use a native arm64 shell on macOS. From the repo root:
+Build on x86-64 Linux with LLVM 17 or newer (`lli`, `opt`, `llc`: the package `llvm`), or on
+Apple Silicon macOS with the Xcode Command Line Tools. Use a native arm64 shell on macOS. From the repo root:
 
 ```bash
 scripts/rebuild-native.sh     # rebuild the compiler `axc` from the checked-in seed + source

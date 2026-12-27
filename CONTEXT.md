@@ -3,9 +3,9 @@
 Artex is a from-scratch programming language whose identity is a single *gradient* between traditionally-opposed poles (dynamic↔typed, boxed↔unboxed, interpreted↔compiled, unverified↔proven, CPU↔exotic hardware), reached through one mechanism rather than separate modes. This glossary fixes the project's load-bearing vocabulary so every later artifact (issues, ADRs, specs, tests) uses the same words.
 
 > This file is the **language** glossary. For the **implementation** — the one compiler (the
-> self-hosted Artex compiler, reborn each build from the checked-in **Seed** with clang alone;
+> self-hosted Artex compiler, reborn each build from the checked-in **Seed**;
 > no Rust anywhere, ADR-0098/0099, and no C either, ADR-0124 — the substrate is Artex +
-> LLVM/clang) — see [`ARCHITECTURE.md`](ARCHITECTURE.md).
+> LLVM) — see [`ARCHITECTURE.md`](ARCHITECTURE.md).
 
 ## Language
 
@@ -24,7 +24,7 @@ _Avoid_: mode, level, tier (when you mean the continuum itself)
 > static à la Enzyme or traced à la JAX/Julia). Current position: interpretation ✓,
 > bytecode/VM ✓ (ADR-0029/0030, the VM itself in Artex), JIT ✓ (ADR-0100 — **the compiler
 > is the JIT**: a running program profiles itself, emits LLVM IR for hot functions
-> in-process, shells clang, and monotonically widens its own compiled coverage, with a
+> in-process, compiles it in memory, and monotonically widens its own compiled coverage, with a
 > cross-run cache; opt-in via `AX_JIT`), AOT ✓ — the self-hosted compiler emits LLVM IR and
 > rebuilds itself with no Rust (ADR-0034/0036); differentiability is aspirational. The
 > substrate endgame — **full Artex over LLVM-IR/MLIR only, no Rust, no C** (ADR-0068) — is
@@ -186,7 +186,7 @@ The compilation unit: an entry file plus the transitive closure of its `use` gra
 _Avoid_: crate/package (the registry notion is ADR-0061, not this), project
 
 **Seed** / **Fixpoint**:
-The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the role rustc's prebuilt beta plays: clang + seed + current source rebuilds `axc` with no Rust (ADR-0036). The chain re-anchors on a byte-for-byte **fixpoint** — the compiler re-emits its own source and must reproduce itself exactly (gen2 == gen3). A change to the compiler's *own output* (codegen, or even its stdout formatting) stabilizes one generation later: verify gen3 == gen4 and bless that generation as the new seed. The native-seed-chain is the *only* migration vehicle for self-hosting changes (ADR-0064).
+The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the role rustc's prebuilt beta plays: LLVM's `lli` + seed + current source rebuilds `axc` with no Rust (ADR-0036). The chain re-anchors on a byte-for-byte **fixpoint** — the compiler re-emits its own source and must reproduce itself exactly (gen2 == gen3). A change to the compiler's *own output* (codegen, or even its stdout formatting) stabilizes one generation later: verify gen3 == gen4 and bless that generation as the new seed. The native-seed-chain is the *only* migration vehicle for self-hosting changes (ADR-0064).
 _Avoid_: bootstrap binary (it is IR, not a binary), snapshot
 
 **Kernel checker**:

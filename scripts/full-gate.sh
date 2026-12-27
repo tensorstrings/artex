@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# The full gate before a push (Linux): reseed, rebuild with the fixpoint, the test suite with clang and with
-# our own backend, every fuzzer, smoke, demos, grammar corpus, Lean proofs, containment tests (artex-j5k3).
+# The full gate before a push (Linux): reseed, rebuild with the fixpoint, the test suite with our own backend and with LLVM as
+# the backend, every fuzzer, smoke, demos, grammar corpus, Lean proofs, containment tests (artex-j5k3).
 #
 #   scripts/full-gate.sh [log directory]      default: ~/.cache/artex-gate/logs
 #
 # It rewrites compiler/seed from the current source. Both suite rounds run at once: each test unit writes
-# scratch files beside its source and some use fixed names in /tmp, so the second round has a copy of the
-# tree and a private /tmp. The containment tests have time limits and run at the end, with nothing else beside the two rounds of them.
+# scratch files beside its source, some use fixed names in /tmp and one a fixed port, so the second round has a copy of the
+# tree, a private /tmp and a network of its own. The containment tests have time limits and run at the end, with nothing else beside the two rounds of them.
 # AX_GATE_J: jobs of each suite (default: a third of the cores, at most 12). AX_GATE_MEM: memory limit of the
 # whole run (default 56G, at most half of the machine); without a systemd user session it runs without one.
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 2
-for tool in bwrap lean python3 clang; do command -v $tool >/dev/null || { echo "full-gate: $tool not found" >&2; exit 2; }; done
+for tool in bwrap lean python3; do command -v $tool >/dev/null || { echo "full-gate: $tool not found" >&2; exit 2; }; done
 half=$(( $(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 2097152 ))
 mem="${AX_GATE_MEM:-$(( half < 56 ? half : 56 ))G}"
 if [[ -z "${AX_GATE_INNER:-}" ]] && systemd-run --user --scope -q true 2>/dev/null; then
@@ -34,30 +34,30 @@ mkdir "$C/tree" "$C/tmp"; tar --exclude=.git --exclude='*__ntest*' -cf - . | tar
 # some checks ask git for the tracked files: the copy gets an index of its own with the same list
 git ls-files -z > "$C/list"; ( cd "$C/tree" && git init -q && git add -f --pathspec-from-file="$C/list" --pathspec-file-nul ) > "$L/copy.log" 2>&1 || { echo copy FAILED; tail -5 "$L/copy.log"; exit 1; }
 cmp "$C/list" <(git -C "$C/tree" ls-files -z) || exit 1
-own() { bwrap --dev-bind / / --bind "$C/tmp" /tmp --chdir "$C/tree" "$@"; }
+own() { bwrap --dev-bind / / --unshare-net --bind "$C/tmp" /tmp --chdir "$C/tree" "$@"; }
 r() { n=$1; shift; local s=$SECONDS; "$@" > "$L"/$n.log 2>&1; echo "rc $?" >> "$L"/$n.log; echo "$((SECONDS - s))" > "$L"/$n.sec; }
 export AX_RESTRICTED_TEST=0   # runs below, alone: it has time limits
 r suite env AX_TEST_J="$J" scripts/ax-test.sh &
-r ownsuite own env AX_BACKEND=own AX_TEST_J="$J" scripts/ax-test.sh &
+r llvmsuite own env AX_BACKEND=llvm AX_TEST_J="$J" scripts/ax-test.sh &
 ( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
   r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4 ) &
 r smoke scripts/native-smoke.sh &
-r ownsmoke own env AX_BACKEND=own scripts/native-smoke.sh &
+r llvmsmoke own env AX_BACKEND=llvm scripts/native-smoke.sh &
 ( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
   for f in compiler/proofs/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
 for part in forms refuse divide self jit; do r owntest-$part own python3 scripts/ax-own-test.py -j 6 --part $part & done
 r owntest-planted own python3 scripts/ax-own-test.py -j 6 --part planted --no-gc &    # the comparison without the collector, then the planted errors
 r owntest-agree-gc own python3 scripts/ax-own-test.py -j 6 --part agree --gc-only &
-( r arrays own python3 scripts/ax-array-fuzz.py; r ownarrays own env AX_BACKEND=own python3 scripts/ax-array-fuzz.py ) &
-( r ownloops own env AX_BACKEND=own python3 scripts/ax-algebra-fuzz.py 9100 200 "$F" loops; r ownjoin own env AX_BACKEND=own python3 scripts/ax-algebra-fuzz.py 9100 200 4 join ) &
+( r arrays own python3 scripts/ax-array-fuzz.py; r llvmarrays own env AX_BACKEND=llvm python3 scripts/ax-array-fuzz.py ) &
+( r llvmloops own env AX_BACKEND=llvm python3 scripts/ax-algebra-fuzz.py 9100 200 "$F" loops; r llvmjoin own env AX_BACKEND=llvm python3 scripts/ax-algebra-fuzz.py 9100 200 4 join ) &
 wait
 at "parallel part after"
 r restricted scripts/ax-restricted-test.sh &
-r ownrestricted env -C "$C/tree" AX_BACKEND=own scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
+r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
 wait
 at "all after"
-for n in suite ownsuite loops table fuse join tier split fnval smoke ownsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays ownarrays ownloops ownjoin restricted ownrestricted; do
+for n in suite llvmsuite loops table fuse join tier split fnval smoke llvmsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
   if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]

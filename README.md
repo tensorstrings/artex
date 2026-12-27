@@ -54,7 +54,7 @@ obligations; use an explicit runtime check for untrusted input.
 
 ## Quick start
 
-On x86-64 Linux, use Bash, gzip, standard build tools and a recent clang. On Apple
+On x86-64 Linux, use Bash, gzip and LLVM 17 or newer (the package `llvm`). On Apple
 Silicon macOS (experimental), use a native arm64 shell and the Xcode Command Line
 Tools. The compiler and runtime
 are written in Artex. The build starts from a [checked-in LLVM IR seed](compiler/seed/),
@@ -79,7 +79,8 @@ ax run && ax test && ax verify
 
 Choose a new directory with no spaces or shell metacharacters. The package
 includes the compiler, runtime, collector, interpreter and standard library.
-Keep the directory together when moving it. You still need clang to link programs.
+Keep the directory together when moving it. On Linux it needs no compiler and no linker;
+`--backend=llvm`, for optimized programs, needs LLVM's `opt` and `llc`. On macOS it needs clang.
 See [tooling](docs/reference/tooling.md) for platform and installation details.
 
 With `withdraw.ax` in the repository root:
@@ -194,7 +195,7 @@ as refutations.
 
 **Proofs concern the source program as the verifier models it.** Arithmetic proofs use
 unbounded integers and describe normal returns. At runtime, `i64` currently holds a signed
-63-bit value, and overflow traps. The code generator and LLVM/clang are trusted: Artex
+63-bit value, and overflow traps. The code generator (and LLVM, where you use it) is trusted: Artex
 doesn't prove that the executable preserves the source semantics.
 
 See [what a green result means](docs/trust/), the [trusted components](docs/trust/trusted-base.md)
@@ -204,7 +205,7 @@ and [known limitations](docs/trust/threat-model.md#known-holes).
 
 Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
 
-- **Execution:** Explore code in `scripts/ax repl` or compile it through LLVM IR and clang.
+- **Execution:** Explore code in `scripts/ax repl` or compile it to a native program.
   The dynamic tier prepares a program into native closures and runs those, with a tree-walking
   interpreter as its reference, a bytecode VM and an opt-in adaptive JIT (`AX_JIT=1`).
   Some handler patterns still require the interpreter. `scripts/ax check --native file.ax`

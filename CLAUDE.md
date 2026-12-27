@@ -62,33 +62,35 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 **There is no Rust in this repository** (ADR-0068 realized; ADR-0099 step 4 complete — the last
 crate cluster retired with epic `artex-3p7v` when the general circuit→AIR arithmetization went
-native). The compiler is `compiler/selfhost/*.ax`, built from the checked-in seed with clang
+native). The compiler is `compiler/selfhost/*.ax`, built from the checked-in seed
 alone; there is no cargo, no `compiler/src`.
 
 The **whole CLI is native `axc`** — use `scripts/ax <check|build|run|emit|verify|test|doc|spec|fmt|repl|lsp>`
 (ADR-0098/0099).
 
 **Self-host gate (no-Rust).** `scripts/rebuild-native.sh` (from the repo root) rebuilds `axc` from
-the checked-in seed + current source with **clang alone**, and verifies the fixpoint — the
+the checked-in seed + current source with LLVM's `lli` for the
+seed and our own backend for the rest (no C compiler, no linker; macOS: clang), and verifies the fixpoint — the
 self-hosted compiler re-emits itself and must reproduce `gen2.ll` byte-for-byte (`gen2 == gen3`). It
 exits nonzero on divergence and runs in CI (`.github/workflows/ci.yml`). Run it — plus
 `scripts/ax-test.sh` (the `.ax` test suite, ADR-0097) — after any change to `compiler/selfhost/*.ax`
 or codegen. **Re-bless rule:** after a selfhost edit, run `scripts/rebuild-native.sh --refresh-seed`
 then re-run `scripts/rebuild-native.sh` from the canonical seeds.
 
-**Full gate before a push.** `scripts/full-gate.sh` does the re-bless, both suite rounds (clang and our
-own backend), every fuzzer, smoke, demos and the Lean proofs, side by side under a memory limit
+**Full gate before a push.** `scripts/full-gate.sh` does the re-bless, both suite rounds (our own
+backend and LLVM), every fuzzer, smoke, demos and the Lean proofs, side by side under a memory limit
 (about 7 minutes on 32 cores). It rewrites `compiler/seed`; do not edit the tree while it runs.
 
 **The native self-hosted toolchain (`artex-0tb.14`).** The compile path runs the self-hosted
-compiler as a standalone native binary — Artex → LLVM IR → clang, **no Rust** (ADR-0036).
+compiler as a standalone native binary — Artex → LLVM IR → our own backend, **no Rust, no C
+compiler** (ADR-0212/0219; `--backend=llvm` = LLVM's `opt` + `llc`; macOS: clang).
 
 ```bash
-scripts/rebuild-native.sh            # build `axc` from the checked-in seed + source (clang only)
+scripts/rebuild-native.sh            # build `axc` from the checked-in seed + source
                                      # seed refresh IS this + the re-bless rule above — no Rust (ADR-0068)
 
 scripts/ax check <f.ax>              # typecheck + grade-check — the Artex front end (names the error)
-scripts/ax build <f.ax>              # compile to a native exe (axc drives clang itself)
+scripts/ax build <f.ax>              # compile to a native exe (--backend=llvm: optimized)
 scripts/ax run   <f.ax>              # build, then execute
 scripts/ax verify <f.ax>             # native verify: failure surface + L1 refinements (Z3-free
                                      #   decidable floor, ADR-0094/0098) + the native Z3 subprocess
@@ -104,7 +106,7 @@ effect-shape fallback (ADR-0102).
 
 See **`ARCHITECTURE.md`** for the implementation and **`CONTEXT.md`** for the language
 vocabulary. In one line: **one compiler** — the self-hosted Artex compiler in
-`compiler/selfhost/*.ax` (lexer → parse → typecheck/grade → eval/emit → LLVM IR → clang),
+`compiler/selfhost/*.ax` (lexer → parse → typecheck/grade → eval/emit → LLVM IR → own.ax),
 reborn each build from the checked-in seed (`compiler/seed/axc.ll.gz`); the Rust stage-0 host
 that birthed it is deleted (its history: ADR-0068/0098/0099, `git log -- compiler/src`).
 

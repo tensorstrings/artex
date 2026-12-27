@@ -1,0 +1,193 @@
+// selfhost/link.ax — our own linker for x86-64 objects that another tool wrote (ADR-0219): LLVM's llc, for
+// optimized programs and for array kernels. It reads ELF64 relocatable files (gABI ch. 4 and 5, AMD64 psABI
+// ch. 4) into the same buffers and tables that own.ax fills from IR; elf.ax then writes the program (elf_exe)
+// or the runtime under it (elf_base) exactly as for our own code.
+//
+// Taken in: sections of code, constants, data and zeroes; thread-local zeroes; the relocation types below.
+// Everything else is refused by name: initialized thread-local data, constructors, common and absolute symbols.
+use x64::{x6_g, x6_p, x6_len, x6_byte, x6_push, x6_words, x6_need, x6_b, x6_cat, x6_align, x6_to_str, x6_sub, x6s_rel, x6r_64, x6r_pc32, x6r_gotpcrelx, x6_init, x6_str}
+use elf::{els_src, els_ro, els_data, els_sym, els_out, els_bss, els_tbss, els_base, el_text, el_ro, el_data, el_bss, el_tbss, el_w, el_sy, el_sy_set, sy_name, sy_len, sy_kind, sy_bind, sy_sect, sy_off, sy_size, elf_exe, elf_base}
+use own::{ow_new, ow_no_exe, ow_object, ow_stub, b_glo}
+
+fn lk_16(c: Dyn, p: i64) -> i64 { x6_byte(c, 160, p) + 256 * x6_byte(c, 160, p + 1) }
+fn lk_32(c: Dyn, p: i64) -> i64 { lk_16(c, p) + 65536 * lk_16(c, p + 2) }
+fn lk_64(c: Dyn, p: i64) -> i64 { tag(load64(load64(c, 160), p)) }
+fn lk_name(c: Dyn, p: i64, n: i64) -> Str { if n > 0 { x6_sub(c, els_src(), p, n) } else { "" } }
+fn lk_strlen(c: Dyn, p: i64, n: i64) -> i64 { if x6_byte(c, 160, p + n) == 0 { n } else { lk_strlen(c, p, n + 1) } }
+fn lk_hash(c: Dyn, p: i64, e: i64, h: i64) -> i64 { if p < e { lk_hash(c, p + 1, e, (h * 33 + x6_byte(c, 160, p)) % 0x1_0000_0000) } else { h } }
+fn lk_same(c: Dyn, a: i64, b: i64, n: i64) -> Bool { if n == 0 { true } else if x6_byte(c, 160, a) == x6_byte(c, 160, b) { lk_same(c, a + 1, b + 1, n - 1) } else { false } }
+
+fn lk_new(c: Dyn, name: i64, n: i64, bind: i64) -> i64 {
+    let s = x6_len(c, els_sym()) / 80
+    x6_words(c, els_sym(), (s + 1) * el_w())
+    el_sy_set(c, s, sy_name(), name)
+    el_sy_set(c, s, sy_len(), n)
+    el_sy_set(c, s, sy_bind(), bind)
+    s
+}
+// the global symbol of this name; a new one is undefined. The table of names is large enough from the start.
+fn lk_global(c: Dyn, i: i64, m: i64, name: i64, n: i64) -> i64 {
+    let s = tag(load64(load64(c, b_glo()), i * 8)) - 1
+    if s < 0 {
+        let k = lk_new(c, name, n, 2)
+        store64(load64(c, b_glo()), i * 8, untag(k + 1))
+        k
+    }
+    else if el_sy(c, s, 1) == n && lk_same(c, el_sy(c, s, 0), name, n) { s }
+    else { lk_global(c, if i + 1 == m { 0 } else { i + 1 }, m, name, n) }
+}
+
+// put section `h` (its header) into a buffer; the answer is [our section number, where it starts], 0 = left out
+fn lk_section(c: Dyn, at: i64, h: i64) -> List[i64] {
+    let ty = lk_32(c, h + 4)
+    let fl = lk_64(c, h + 8)
+    let off = at + lk_64(c, h + 24)
+    let size = lk_64(c, h + 32)
+    let al = if lk_64(c, h + 48) == 0 { 1 } else { lk_64(c, h + 48) }
+    let tls = (fl / 1024) % 2 == 1
+    if (fl / 2) % 2 == 0 || size == 0 || ty == 7 || ty == 0x7000_0001 { [0, 0] }        // not in memory; notes; unwind tables
+    else if al > 64 || (ty != 1 && ty != 8) || (tls && (ty != 8 || al > 16)) { [0 - 1, 0] }
+    else if ty == 8 {
+        let w = if tls { els_tbss() } else { els_bss() }
+        let b = ((x6_g(c, w) + al - 1) / al) * al
+        x6_p(c, w, b + size)
+        [if tls { el_tbss() } else { el_bss() }, b]
+    } else {
+        let sect = if (fl / 4) % 2 == 1 { el_text() } else if fl % 2 == 1 { el_data() } else { el_ro() }
+        let d = if sect == el_text() { 64 } else if sect == el_data() { els_data() } else { els_ro() }
+        x6_align(c, d, al, if sect == el_text() { 204 } else { 0 })
+        let b = x6_len(c, d)
+        x6_cat(c, d, els_src(), off, size)
+        [sect, b]
+    }
+}
+// the symbol for entry `e` of a symbol table, or a reason
+fn lk_symbol(c: Dyn, e: i64, str: i64, secs: Dyn, m: i64) -> i64 {
+    let name = str + lk_32(c, e)
+    let n = lk_strlen(c, name, 0)
+    let info = x6_byte(c, 160, e + 4)
+    let nd = lk_16(c, e + 6)
+    if nd >= 0xff00 { return if info % 16 == 4 { lk_new(c, name, 0, 0) } else { 0 - 1 } }       // the name of the source file
+    let place = if nd == 0 { [0, 0] } else { get(secs, nd) }
+    let s = if info / 16 == 0 { lk_new(c, name, n, 1) } else { lk_global(c, lk_hash(c, name, name + n, 5381) % m, m, name, n) }
+    let weak = info / 16 == 2
+    if place[0] == 0 { return s }
+    if el_sy(c, s, 4) != 0 {                              // defined before
+        if weak { return s }
+        if el_sy(c, s, 3) != 3 { return 0 - 2 - s }
+    }
+    el_sy_set(c, s, sy_bind(), if info / 16 == 0 { 1 } else if weak { 3 } else { 2 })
+    el_sy_set(c, s, sy_kind(), if place[0] == el_text() { 1 } else { 2 })
+    el_sy_set(c, s, sy_sect(), place[0])
+    el_sy_set(c, s, sy_off(), place[1] + lk_64(c, e + 8))
+    el_sy_set(c, s, sy_size(), lk_64(c, e + 16))
+    s
+}
+fn lk_rel(c: Dyn, sect: i64, at: i64, ty: i64, s: i64, add: i64) -> i64 {
+    x6_need(c, x6s_rel(), 40)
+    for v in [sect, at, ty, s, add] { x6_push(c, x6s_rel(), v) }
+}
+// one relocation; false = a type we do not know
+fn lk_reloc(c: Dyn, r: i64, place: List[i64], syms: Dyn) -> Bool {
+    let at = place[1] + lk_64(c, r)
+    let ty = lk_32(c, r + 8)
+    let s = get(syms, lk_32(c, r + 12))
+    let add = lk_64(c, r + 16)
+    // R_X86_64_GOTPCREL 9, GOTPCRELX 41, REX_GOTPCRELX 42: a load of an address becomes that address (elf.ax
+    // el_apply); any other instruction gets a word that holds it
+    if ty == 9 || ty == 41 || ty == 42 {
+        if ty == x6r_gotpcrelx() && place[0] == el_text() && x6_byte(c, 64, at - 2) == 139 { lk_rel(c, place[0], at, ty, s, add) } else {
+            x6_align(c, els_ro(), 8, 0)
+            let w = lk_new(c, 0, 0, 0)
+            el_sy_set(c, w, sy_kind(), 2)
+            el_sy_set(c, w, sy_sect(), el_ro())
+            el_sy_set(c, w, sy_off(), x6_len(c, els_ro()))
+            lk_rel(c, el_ro(), x6_push(c, els_ro(), 0) * 8, x6r_64(), s, 0)
+            lk_rel(c, place[0], at, x6r_pc32(), w, add)
+        }
+        true
+    }
+    // 64 1, PC32 2, PLT32 4, 32 10, 32S 11, TPOFF32 23
+    else if ty == 1 || ty == 2 || ty == 4 || ty == 10 || ty == 11 || ty == 23 { lk_rel(c, place[0], at, ty, s, add)  true }
+    else { false }
+}
+// read the object that starts at `at` of the source; "" or why not
+fn lk_object(c: Dyn, at: i64, size: i64, m: i64) -> Str {
+    if size < 64 || lk_32(c, at) != 0x464c_457f || lk_16(c, at + 16) != 1 || lk_16(c, at + 18) != 62 { return "this is not an x86-64 object file" }
+    let sh = at + lk_64(c, at + 40)
+    let n = if lk_16(c, at + 60) == 0 { lk_64(c, sh + 32) } else { lk_16(c, at + 60) }
+    let names = at + lk_64(c, sh + 64 * lk_16(c, at + 62) + 24)
+    let secs = list()
+    let syms = list()
+    var tab := 0 - 1
+    for i in 0..n {
+        let h = sh + i * 64
+        let p = lk_section(c, at, h)
+        if p[0] < 0 { let q = names + lk_32(c, h)  return "the section `${lk_name(c, q, lk_strlen(c, q, 0))}`" }
+        push(secs, p)
+        if lk_32(c, h + 4) == 2 { tab := h }
+    }
+    if tab < 0 { return "" }
+    let str = at + lk_64(c, sh + 64 * lk_32(c, tab + 40) + 24)
+    let st = at + lk_64(c, tab + 24)
+    for j in 0..(lk_64(c, tab + 32) / 24) {
+        let e = st + j * 24
+        let s = lk_symbol(c, e, str, secs, m)
+        let q = str + lk_32(c, e)
+        if s == 0 - 1 { return "the symbol `${lk_name(c, q, lk_strlen(c, q, 0))}`, common or absolute" }
+        if s < 0 - 1 { return "two definitions of `${lk_name(c, q, lk_strlen(c, q, 0))}`" }
+        push(syms, s)
+    }
+    for i in 0..n {
+        let h = sh + i * 64
+        if lk_32(c, h + 4) == 4 {
+            let place = get(secs, lk_32(c, h + 44))
+            if place[0] > 0 {
+                let r = at + lk_64(c, h + 24)
+                for j in 0..(lk_64(c, h + 32) / 24) {
+                    if lk_reloc(c, r + j * 24, place, syms) == false { return "a relocation of type ${lk_32(c, r + j * 24 + 8)}" }
+                }
+            }
+        }
+    }
+    ""
+}
+// all objects in one context; [why not]
+fn lk_all(objs: List[Str]) -> List[Dyn] {
+    let c = ow_new("")
+    var total := 64
+    var nsym := 64
+    for o in objs { total := total + len(o) + 8 }
+    x6_init(c, els_src(), total)
+    let ats = list()
+    for o in objs { x6_align(c, els_src(), 8, 0)  push(ats, x6_len(c, els_src()))  x6_str(c, els_src(), o) }
+    x6_b(c, els_src(), 0)
+    // an upper bound of the symbols: 24 bytes each
+    let m = total / 24 + 64
+    x6_words(c, b_glo(), m)
+    var why := ""
+    for i in 0..len(objs) { if len(why) == 0 { why := lk_object(c, get(ats, i), len(objs[i]), x6_len(c, b_glo()) / 8) } }
+    [c, if len(why) == 0 { "" } else { "own linker: refused, ${why}" }]
+}
+/// The executable of these objects on top of the runtime `base` (elf_exe): ["", bytes] or [why not, ""].
+pub fn lk_exe(objs: List[Str], base: Str) -> List[Str] {
+    let a = lk_all(objs)
+    let c = a[0]
+    if len(a[1]) > 0 { return [a[1], ""] }
+    x6_init(c, els_base(), len(base) + 32)
+    x6_str(c, els_base(), base)
+    if elf_exe(c, b_glo()) { ["", x6_to_str(c, els_out())] } else { [ow_no_exe(c), ""] }
+}
+/// The base itself from the objects of the runtime's modules (elf_base).
+pub fn lk_base(objs: List[Str]) -> List[Str] {
+    let s = ow_object(ow_stub())
+    if len(s[0]) > 0 { return s }
+    let all = list()
+    for o in objs { push(all, o) }
+    push(all, s[1])
+    let a = lk_all(all)
+    let c = a[0]
+    if len(a[1]) > 0 { return [a[1], ""] }
+    let b = elf_base(c)
+    if len(b) == 0 { ["", x6_to_str(c, els_out())] } else { ["own linker: refused, ${b}", ""] }
+}

@@ -8,7 +8,7 @@ code must be the same, every number exactly; a NaN's sign and payload do not cou
 contain the fast loops it is meant to test.
 
 usage: ax-array-fuzz.py [seed] [programs] [jobs] [--plant NAME]
---plant puts one error into the compiled code (see PLANT); the run must then fail. The error comes in through a false `clang`, so that run is always clang's."""
+--plant puts one error into the compiled code (see PLANT); the run must then fail. The error comes in through a false `opt`, so that run is always LLVM's."""
 import concurrent.futures as cf, os, random, shutil, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -135,14 +135,14 @@ def check(name, src, plant, wrap, need):
         native = lambda env: run([AX, "run", "--native-only", "p.ax"], {"AX_MLIR": "", **env}, d)
         r = {"eval": run([AXC, "interp-run", "p.ax"], {**std, "AX_INTERP": "eval"}, d), "prep": run([AXC, "interp-run", "p.ax"], {**std, "AX_INTERP": "prep"}, d),
              "old path": native({"AX_F32_LOOPS": "0"})}
-        r["default"] = native({"PATH": wrap + ":" + os.environ["PATH"], "AX_BACKEND": "clang"} if plant and plant != "mlir-zero" else {})
+        r["default"] = native({"AX_LLVM_BIN": wrap, "AX_BACKEND": "llvm"} if plant and plant != "mlir-zero" else {})
         syms = ""
         if MLIR:
             r["MLIR"] = native({"AX_MLIR": "cpu", "AX_MLIR_BIN": wrap if plant == "mlir-zero" else BIN})
-            syms = subprocess.run(["nm", d + "/p"], capture_output=True, text=True).stdout
+            syms = subprocess.run([AX, "emit", "p.ax"], cwd=d, capture_output=True, text=True, env={**os.environ, "AX_MLIR": "cpu", "AX_MLIR_BIN": BIN}).stdout
         bad = []
         n = r["default"]
-        if n[0] in (139, 134) or "error: clang" in n[1] or "error[" in n[1]: bad.append(f"the native run is broken: {n}"[:600])
+        if n[0] in (139, 134) or "did not build" in n[1] or "error[" in n[1]: bad.append(f"the native run is broken: {n}"[:600])
         for t in r:
             if r[t][:2] != r["eval"][:2]: bad.append(f"{t} and eval differ: " + diff(r[t], r["eval"]))
         if need and not plant:
@@ -150,7 +150,7 @@ def check(name, src, plant, wrap, need):
             for f in ["$loop$m0$1", "mm_fill", "t0"]:
                 i = ir.find(f"define i64 @ax_{f}(")
                 if i < 0 or "flslow:" not in ir[i:ir.find("\n}", i)]: bad.append(f"{f} has no fast loop")
-            if MLIR and "T mx_matmul" not in syms: bad.append("the MLIR kernel is not in the program")
+            if MLIR and "call void @mx_matmul(" not in syms: bad.append("the MLIR kernel is not in the program")
         return name, bad, src
 
 def diff(a, b):
@@ -172,7 +172,10 @@ def main():
             os.symlink(f"{BIN}/mlir-translate", tb + "/mlir-translate")
             tool("mlir-opt", f"[ \"$1\" = --version ] || sed -i '{PLANT[plant]}' \"$1\"\nexec '{BIN}/mlir-opt' \"$@\"\n")
         elif plant:
-            tool("clang", f"for x in \"$@\"; do case \"$x\" in */p.ll|p.ll) sed -i '{PLANT[plant]}' \"$x\";; esac; done\nexec {shutil.which('clang')} \"$@\"\n")
+            real = next((shutil.which(f"opt{v}") for v in ("", "-22", "-21", "-20", "-19", "-18", "-17") if shutil.which(f"opt{v}") and shutil.which(f"llc{v}")), None)
+            if not real: print("ax-array-fuzz: --plant needs LLVM's opt and llc"); return 2
+            os.symlink(shutil.which(os.path.basename(real).replace("opt", "llc")), tb + "/llc")
+            tool("opt", f"for x in \"$@\"; do case \"$x\" in */p.ll|p.ll) sed -i '{PLANT[plant]}' \"$x\";; esac; done\nexec {real} \"$@\"\n")
         work = [(k, v, plant, tb, False) for k, v in FIXED.items()] + [(f"seed {s}", program(s), plant, tb, True) for s in range(seed, seed + count)]
         failed = 0
         with cf.ThreadPoolExecutor(jobs) as ex:
