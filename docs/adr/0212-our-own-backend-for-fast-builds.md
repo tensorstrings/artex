@@ -199,6 +199,9 @@ still clang and the fixpoint. One full run of the test suite on such an axc pass
 
 ## Next stages (beads under artex-afz0)
 
-1. The collector's inline assembly (saving the registers), so that the runtime can be ours too.
+1. Done 2026-12-27 (artex-afz0.2): the backend reads the one assembly text that saves the callee-saved registers,
+   and refuses it in a function that has already changed one of them. The compiler, the runtime and the collector, all
+   from this backend, emit the compiler byte for byte as clang's build does, with and without the collector. Still
+   clang's: the default build, the objects of `rebuild-native.sh`, and the link of a program with the collector's runtime.
 2. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
 3. arm64 for Apple Silicon.

@@ -76,8 +76,13 @@ def forms(d):
     return ok
 
 
+# how the collector takes the registers (llvm.ax ll_gc_linux_roots); compiled when nothing is changed before
+REGS = ('declare i64 @g(i64)\ndefine i64 @f(i64 %b) nounwind {\nCALL%q = inttoptr i64 %b to i64*\ncall void asm "movq %rbx, 0(%rdi); movq %rbp, 8(%rdi); '
+        'movq %r12, 16(%rdi); movq %r13, 24(%rdi); movq %r14, 32(%rdi); movq %r15, 40(%rdi)", "{di},~{memory},~{dirflag},~{fpsr},~{flags}"(i64* %q)\nret i64 17\n}\n')
 REFUSED = [
     ("inline assembly", 'define i64 @f() nounwind {\n%a = call i64 asm "nop", "=r"()\nret i64 %a\n}\n', "inline assembly"),
+    ("other registers saved", REGS.replace("CALL", "").replace("%rbx, 0", "%rax, 0"), "inline assembly"),
+    ("registers saved after a change", REGS.replace("CALL", "%c = call i64 @g(i64 %b)\n%d = call i64 @g(i64 %b)\n"), "already changed one"),
     ("vector type", "define i64 @f(<2 x i64> %a) nounwind {\nret i64 0\n}\n", "type is not supported"),
     ("unknown instruction", "define i64 @f(i64 %a) nounwind {\n%b = frobnicate i64 %a, 1\nret i64 %b\n}\n", "instruction is not one"),
     ("addition of bytes", "define i64 @f(i64 %a) nounwind {\n%x = trunc i64 %a to i8\n%y = add i8 %x, 1\n%r = zext i8 %y to i64\nret i64 %r\n}\n", "type is not supported here: `%y = add i8 %x, 1`"),
@@ -99,6 +104,11 @@ def refuse(d):
         good = r[0] == 1 and b"own backend: refused" in r[1] and want.encode() in r[1] and not os.path.exists(d + "/r.o")
         ok &= good
         if not good: print(f"  {name}: {r}")
+    open(d + "/r.ll", "w").write(REGS.replace("CALL", ""))
+    r = run([d + "/own_cc", d + "/r.ll", d + "/r.o"])
+    if r[0] != 0:
+        ok = False
+        print(f"  saving the registers first: {r}")
     # what the IR of no program contains, so the command line is tried with a broken setting instead
     open(d + "/p.ax", "w").write("fn main() -> i64 { print(1)  0 }\n")
     r = run([AX, "build", d + "/p.ax"], AX_BACKEND="none")
