@@ -71,6 +71,7 @@ module.exports = grammar({
       $.implement_declaration,
       $.carry_declaration,
       $.type_alias_declaration,
+      $.constant_declaration,
       $.enum_declaration,
       $.struct_declaration,
       $.effect_declaration,
@@ -148,6 +149,16 @@ module.exports = grammar({
       field('name', alias($.identifier, $.type_identifier)),
       '=',
       field('type', $._type),
+    ),
+
+    // `let LIMIT = 10`, `pub let LIMIT: i64 = 10` (consts.ax, ADR-0226)
+    constant_declaration: $ => seq(
+      optional($.visibility),
+      'let',
+      field('name', alias($.identifier, $.constant)),
+      optional(seq(':', field('type', $._type))),
+      '=',
+      field('value', $._expression),
     ),
 
     _signature_clause: $ => choice(
@@ -723,8 +734,8 @@ module.exports = grammar({
       /0b(_?[01])+/,
       /[0-9](_?[0-9])*/,
     )),
-    // a `.` needs a digit on both sides to make a float (artex-qqb.1)
-    float: $ => token(/[0-9](_?[0-9])*\.[0-9](_?[0-9])*/),
+    // a `.` needs a digit on both sides to make a float (artex-qqb.1); so does an exponent: `1e-7`
+    float: $ => token(/[0-9](_?[0-9])*(\.[0-9](_?[0-9])*([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)/),
 
     // Cooked escapes are \" \\ \n \t \$ (lexer.ax); any other backslash pair
     // stays verbatim but still tokenizes as an escape node for coloring.
