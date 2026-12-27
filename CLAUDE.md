@@ -70,7 +70,7 @@ The **whole CLI is native `axc`** — use `scripts/ax <check|build|run|emit|veri
 
 **Self-host gate (no-Rust).** `scripts/rebuild-native.sh` (from the repo root) rebuilds `axc` from
 the checked-in seed + current source with LLVM's `lli` for the
-seed and our own backend for the rest (no C compiler, no linker; macOS: clang), and verifies the fixpoint — the
+seed and our own backend for the rest (no C compiler, no linker), and verifies the fixpoint — the
 self-hosted compiler re-emits itself and must reproduce `gen2.ll` byte-for-byte (`gen2 == gen3`). It
 exits nonzero on divergence and runs in CI (`.github/workflows/ci.yml`). Run it — plus
 `scripts/ax-test.sh` (the `.ax` test suite, ADR-0097) — after any change to `compiler/selfhost/*.ax`
@@ -83,7 +83,7 @@ backend and LLVM), every fuzzer, smoke, demos and the Lean proofs, side by side 
 
 **The native self-hosted toolchain (`artex-0tb.14`).** The compile path runs the self-hosted
 compiler as a standalone native binary — Artex → LLVM IR → our own backend, **no Rust, no C
-compiler** (ADR-0212/0219; `--backend=llvm` = LLVM's `opt` + `llc`; macOS: clang).
+compiler** (ADR-0212/0219; `--backend=llvm` = LLVM's `opt` + `llc`).
 
 ```bash
 scripts/rebuild-native.sh            # build `axc` from the checked-in seed + source

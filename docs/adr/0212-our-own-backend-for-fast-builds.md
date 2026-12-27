@@ -231,4 +231,4 @@ The first program of the compiler comes from the seed, which is IR text: ADR-021
    from this backend, emit the compiler byte for byte as clang's build does, with and without the collector. The
    base is made without a linker. ADR-0219 removed the other uses of clang on Linux.
 2. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
-3. arm64 for Apple Silicon.
+3. Done 2026-12-27: arm64 for Apple Silicon (ADR-0224).
