@@ -3,8 +3,8 @@
 Run `ax <verb> ...` with an installed toolchain or `scripts/ax <verb> ...`
 from the repository root. Both launch the native compiler `axc`.
 
-On Apple Silicon, build from a native arm64 shell using the Xcode Command Line
-Tools. `scripts/native-smoke.sh` exercises the CLI after a rebuild. The wrapper
+On Apple Silicon, build from a native arm64 shell with LLVM
+(`brew install llvm`). `scripts/native-smoke.sh` exercises the CLI after a rebuild. The wrapper
 and bootstrap select the host ABI automatically. When invoking the internal
 `compiler/target/native/axc` directly for compiler development, first run
 `source scripts/native-host.sh` from the repository root in Bash.
@@ -25,7 +25,7 @@ directory and switch `PATH` after testing. Remove the old directory to uninstall
 
 Use simple paths (letters, digits, `_`, `-`, `.`, `/`, `+`) for the installation
 and build inputs. The compiler invokes shell commands for linking and running
-programs. Build in a writable project directory with Bash available (macOS: and clang).
+programs. Build in a writable project directory with Bash available.
 The package can be read-only. The host check distinguishes Apple Silicon macOS
 and x86-64 Linux; it does not check OS versions or libc compatibility.
 
@@ -450,7 +450,8 @@ AX_BACKEND=llvm scripts/ax test program_tests.ax
   the other one.
 - An executable has fixed addresses, contains the whole runtime (about 110 KB; 6 MB with the interpreter) and has
   no debug information.
-- On Apple Silicon clang compiles and links every program, and `--backend` has no other choice.
+- On Apple Silicon our backend writes arm64 code and our own linker writes the signed file (ADR-0222, ADR-0224). No
+  Xcode tools are used.
 
 `scripts/rebuild-native.sh` builds `axc` itself the same way. The very first build runs the checked-in seed with LLVM's
 `lli`. `--dev` builds `axc` from source in a few seconds, for work on the compiler. It checks nothing: run

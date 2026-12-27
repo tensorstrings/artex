@@ -2,7 +2,7 @@
 // jit_compile takes the SOURCE of a compilation unit (the hot fn + anything it calls) and a fn
 // name, and returns the raw native address of that fn — emitting LLVM IR in-process through the
 // self-hosted emitter (compile_ll_applib, the same fixpoint-trusted codegen as every AOT build),
-// shelling `clang -shared` (the ADR-0036 external backend), and dlopen/dlsym'ing the result.
+// compiling it (below), and dlopen/dlsym'ing the result.
 // The address is invoked with the call3 intrinsic; args and result are ordinary tagged values
 // (the shared rt.ax ABI — no marshaling across the boundary).
 //
@@ -13,18 +13,19 @@
 //
 // A JIT'd fn that touches the value model (lists/strings/maps) references @ax_* symbols the .so
 // leaves undefined; they resolve at dlopen against the HOST process — which is why every program
-// link now carries -Wl,--export-dynamic (build_ll_at / build_interp_at / the axc link itself).
+// of ours exports them (macho.ax).
 //
 // In the compiler unit since ADR-0100 rung 3 (eval.ax's adaptive tier drives jit_compile), so the
 // emitter dependency is a proper selector import; the driver builtins (write_file/system) and the
 // JIT floor (dlopen/dlsym) are ambient.
-use llvm::{applib_table, compile_ll_applib, compile_ll_applib_of}
+use llvm::{applib_table, compile_ll_applib, compile_ll_applib_of, base_stem, mac_lib}
 use listops::{priv_dir, priv_rm, sh_path}
 use own::{ow_fn_at, ow_mem}
 
 // Two ways (ADR-0212, ADR-0219). On x86-64 Linux our own backend writes the code into memory of this process. That
 // takes about a millisecond, so there is no cache, no file and no directory to trust. A unit it refuses stays on
-// the interpreter. What is described above, clang and a cache, is left for Apple Silicon.
+// the interpreter. What is described above, a library and a cache, is left for Apple Silicon: owa.ax compiles
+// it and macho.ax links it (ADR-0222, ADR-0224).
 pub fn jit_own() -> Bool { getenv("AX_HOST") != "darwin-arm64" }
 // AX_JIT_STATS=1: one line per compiled unit on stderr, and the reason when a unit was not compiled.
 pub fn jit_note(s: Str) -> i64 { if getenv("AX_JIT_STATS") == "1" { let p = eprint("jit: ${s}")  0 } else { 0 } }
@@ -71,8 +72,8 @@ pub fn jit_region(table: Dyn, names: List[Str]) -> i64 { jit_open_own(compile_ll
 fn jit_hash_go(s: Str, i: i64, h: i64, k: i64) -> i64 {
     if i < len(s) { jit_hash_go(s, i + 1, (h * k + ord(char_at(s, i))) % 0x100_0000_0000, k) } else { h }
 }
-// the build recipe rides the hashed text: change it when the clang line changes meaning.
-fn jit_key(ll: Str) -> Str { let s = concat("axjit:O2|", ll)  "${int_to_str(jit_hash_go(s, 0, 5381, 33))}_${int_to_str(jit_hash_go(s, 0, 7, 1000003))}" }
+// the build recipe rides the hashed text: change it when how it is compiled or linked changes.
+fn jit_key(ll: Str) -> Str { let s = concat("axjit:O2 own link|", ll)  "${int_to_str(jit_hash_go(s, 0, 5381, 33))}_${int_to_str(jit_hash_go(s, 0, 7, 1000003))}" }
 // the cache DIRECTORY (artex-wk0.7 policy): $AX_JIT_DIR when set (the caller owns creation, eviction
 // and PRIVACY — e.g. a project-local dir for a persistent PGO-like cache), else a per-user directory
 // under $TMPDIR or /tmp (OS-owned eviction). A loaded object is executed, so the default is used only
@@ -100,14 +101,13 @@ fn jit_build(ir: Str, so: Str) -> i64 {
   if len(tmp) == 0 { 0 } else {
     let ll = concat(tmp, "/unit.ll")
     write_file(ll, ir)
-    // -lm (ADR-0128): a JIT'd body may call the libm-bridge builtins; the .so carries the dep.
-    // -O2 is LOAD-BEARING, not a speed knob (J(a), artex-hsa6.1): the emitter has no musttail —
-    // self-tail-call elimination is clang -O2's, exactly as the AOT link (build_ll_at). At -O0 a
-    // $loop$ helper's million self-calls are a million real frames — SIGSEGV.
-    // Mach-O bundles resolve the host's exported @ax_* symbols at load time.
-    let flags = if getenv("AX_HOST") == "darwin-arm64" { "-bundle -Wl,-undefined,dynamic_lookup" } else { "-shared -fPIC" }
-    let cmd = "s=${sh_path(so)}; clang -O2 ${flags} ${sh_path(ll)} -o \"$s.$$\" -lm 2>/dev/null && mv -f \"$s.$$\" \"$s\"; r=$?; rm -f \"$s.$$\"; ${priv_rm(tmp)}; exit $r"
-    if system(cmd) == 0 { dlopen(so) } else { 0 }
+    // -O2 is LOAD-BEARING, not a speed knob (J(a), artex-hsa6.1): the emitter has no musttail, LLVM's
+    // self-tail-call elimination does it, as in a build. At -O0 a $loop$ helper's million self-calls are a
+    // million real frames — SIGSEGV. The library finds the host's exported @ax_* symbols when it is loaded.
+    let half = "${so}.${base_stem(tmp, 0, 0)}"
+    let ok = mac_lib(concat(tmp, "/unit"), half) && system("mv -f ${sh_path(half)} ${sh_path(so)}") == 0
+    system(priv_rm(tmp))
+    if ok { dlopen(so) } else { 0 }
   }
 }
 
