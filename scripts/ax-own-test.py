@@ -320,7 +320,7 @@ def jit(tree, files, jobs):
 # errors that still give a program that links and starts
 PLANTED = [
     ("signed less-than compiled as less-or-equal", "own.ax", '"slt ") { 12 }', '"slt ") { 14 }'),
-    ("a value left in a register that calls destroy", "own.ax", "if cross && ow_saved(r) == false {", "if cross && r < 0 {"),
+    ("a value left in a register that calls destroy", "own.ax", "if cross && ow_saved(c, r) == false {", "if cross && r < 0 {"),
 ]
 
 
