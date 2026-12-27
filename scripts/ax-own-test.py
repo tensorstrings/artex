@@ -223,6 +223,9 @@ def one(tree, f, gc):
     e = subprocess.run(["readelf", "-aW", stem + ".own"], capture_output=True, text=True)
     if e.returncode or "arning" in e.stderr or "rror" in e.stderr: return "DIFFER", "readelf: " + e.stderr[:200]
     s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
+    if s == "DIFFER" and gc and "out of memory" in m:
+        # stress never reuses freed memory, so many regions use up the 2 GB, and where that ends is chance
+        s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, env)
     if s == "DIFFER":
         # code with undefined behaviour (a raw access outside its block) is no evidence either way
         lib = [NATIVE + "/rt.o"] + ([NATIVE + "/gc.o"] if gc else [])
