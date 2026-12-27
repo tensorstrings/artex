@@ -25,7 +25,7 @@ use emit::{bc1, bc2}
 use visibility::{vis_setall}
 use lia::{discharge_lia, discharge_native, lia_witness}
 use listops::{has_elem}
-use reach::{handler_err}
+use reach::{handler_err, rch_kids}
 use shadow::{sh_bares, shadow_txt}
 
 fn vterm(e: AE) -> Dyn {
@@ -751,12 +751,13 @@ fn pv_pat(p: APat, env2: Dyn, scrut: AE, env: Dyn, ft: Dyn) -> i64 {
     }
 }
 fn pv_pats(ps: Dyn, i: i64, env2: Dyn, scrut: AE, env: Dyn, ft: Dyn) -> i64 { if i < len(ps) { let u = pv_pat(get(ps, i), env2, scrut, env, ft)  pv_pats(ps, i + 1, env2, scrut, env, ft) } else { 0 } }
-// the post-loop state names of a join: a loop with an invariant (and no break/continue) is in the
+// the post-loop state names of a join: a loop whose invariant holds after it is in the
 // profile — what the invariant leaves open is UNDECIDED ("in"); any other loop's results are not.
 fn pv_loop(ft: Dyn, f: Str, s: Dyn, fr: Dyn, j: i64, sp: i64) -> i64 {
     if pv_on(ft) && j < len(s) && j < len(fr) {
-        let inv = has(ft, concat("@loopinv:", f)) && !has(ft, concat("@loopbc:", f))
-        let what = if has(ft, concat("@loopbc:", f)) { "the value of `${get(s, j)}` after a loop with `break`/`continue`" } else if inv { "the value of `${get(s, j)}` after the loop, beyond what its invariant states" } else { "the value of `${get(s, j)}` after a loop with no `where` invariant" }
+        let bc = has(ft, concat("@loopbc:", f))
+        let inv = has(ft, concat("@loopinv:", f)) && (!bc || get(lx_post(f, ft), 0) == 1)
+        let what = if bc && !inv { "the value of `${get(s, j)}` after a loop with `break`/`continue`" } else if inv { "the value of `${get(s, j)}` after the loop, beyond what its invariant states" } else { "the value of `${get(s, j)}` after a loop with no `where` invariant" }
         let u = insert(ft, "@opq:${get(ft, "@vwk")}|${get(fr, j)}", push(push(push(push(list(), if inv { "s.loop" } else { "o.loop" }), what), sp), if inv { "in" } else { "out" }))
         pv_loop(ft, f, s, fr, j + 1, sp)
     } else { 0 }
@@ -1500,6 +1501,7 @@ fn sw_nev_s(e: AE, env: Dyn, ft: Dyn, s: Dyn) -> Bool {
         ACall(f, args, sp) => if has(env, f) { false }
             else if streq(f, "panic") > 0 || streq(f, "exit") > 0 { !has(ft, f) }
             else if streq(f, "assert") > 0 && len(args) == 2 { !has(ft, f) && ae_boollit(get(args, 0)) == 0 }
+            else if substr(f, 0, 4) == "$lx$" { true }
             else if has(ft, f) { has(s, f) && get(s, f) == 1 }
             else { has(ft, concat("@mz:", f)) },
         APerform(cx, o, ar) => has(ft, concat("@mz:", o)),
@@ -1702,6 +1704,10 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
         },
         ACall(f, args, sp) => {
             let u = sw_val_list(args, 0, env, path, tgt, obs, ft, ctr)
+            if substr(f, 0, 4) == "$lx$" { if lx_of(tgt, ft) == f { lx_rec(args, sp, env, path, tgt, obs, ft, ctr) } else { 0 } }
+            // the self-call after the body of a loop with exits: lx_rec recorded each way to it
+            else if has(env, "@lxh") && get(env, "@lxh") == f { 0 }
+            else
             // obligation record [path, ssa-args, site-sp] — sp added for artex-ct6w's call-site
             // report (positioned blame); the loopinv consumers read slots 0/1 only (additive).
             if streq(f, tgt) > 0 {
@@ -1743,6 +1749,102 @@ fn sw_val(e: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> 
         APerform(cx, o, ar) => { let u = sw_val(cx, env, path, tgt, obs, ft, ctr)  sw_val_list(ar, 0, env, path, tgt, obs, ft, ctr) },
     }
 }
+// ── loops with `break`, `continue` or `return` (ADR-0234) ──
+// The body of such a loop runs under a `try`, and each way out of it (the end of the body too) performs
+// the loop's private operation with [state.., flag]: flag 1 leaves the loop, 0 goes on. `return` is a
+// `break` that has put its value into the state `$ev$..` (ret.ax). The operation never returns, so the
+// walk knows the path and the state at each exit. There it records [path, args, position, flag, the
+// state as written], where a loop without exits records its self-call.
+fn lx_of(k: Str, ft: Dyn) -> Str { if has(ft, "@loopbc:${k}") { get(ft, "@loopbc:${k}") } else { "" } }
+// the helper when `let _ = v  b` is a body of that form with what follows it, "" otherwise
+fn lx_loop(v: AE, b: AE, ft: Dyn) -> Str {
+    match v {
+        ATry(e, m, h) => match b {
+            AIf(c, t, el) => match el { ACall(f, a, sp) => if has(ft, "@loopbc:${f}") { f } else { "" }, _ => "" },
+            _ => "",
+        },
+        _ => "",
+    }
+}
+// the elements of a carrier `push(push(list(), a), b)`
+fn lx_els(e: AE) -> Dyn { match e { ACall(f, a, sp) => if f == "push" && len(a) == 2 { push(lx_els(get(a, 0)), get(a, 1)) } else { list() }, _ => list() } }
+fn lx_rec(args: Dyn, sp: i64, env: Dyn, path: Dyn, k: Str, obs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
+    let els = lx_els(get(args, 0))
+    let ps = get(get(ft, k), 0)
+    let m = len(els) - 1
+    let st = list()
+    for i in 0..m { push(st, get(els, i)) }
+    let as2 = sw_args2(st, 0, env, ctr, list(), ft)
+    // what the loop does not assign goes on as it came in, also where the body reuses its name
+    for i in m..len(ps) { push(as2, AVar(get(ps, i), 0 - 1)) }
+    push(obs, [vpath_copy(path, 0, list()), bl_args(as2, env, ctr, false), sp, match get(els, m) { ANum(n, sp2) => n, _ => 2 }, st])
+    0
+}
+// the exits of one kind: 0 = to the next iteration, 1 = out of the loop. (Any other obligation is of kind 0.)
+fn lx_kind(obs: Dyn, w: i64) -> Dyn {
+    let out = list()
+    for o in obs { if (if len(o) > 3 { get(o, 3) } else { 0 }) == w { push(out, o) } }
+    out
+}
+// how many exits a body has: the walk must have met each, or it proves nothing
+fn lx_count(e: AE, op: Str) -> i64 {
+    var n := match e { ACall(f, a, sp) => if f == op { 1 } else { 0 }, APerform(cx, o, a) => if o == op { 1 } else { 0 }, _ => 0 }
+    for k in rch_kids(e) { n := n + lx_count(k, op) }
+    n
+}
+fn lx_all(k: Str, obs: Dyn, ft: Dyn) -> Bool {
+    let op = lx_of(k, ft)
+    len(op) == 0 || len(lx_kind(obs, 0)) + len(lx_kind(obs, 1)) >= lx_count(get(get(ft, k), 1), op)
+}
+// what is known after loop `k` with exits: [the invariant holds, the condition is false, or else the
+// state that holds a returned value ("" = not known)]. A break need not keep the invariant; it is known
+// after the loop when each one does.
+fn lx_post(k: Str, ft: Dyn) -> Dyn {
+    let key = "@lxpost:${if sw_mode(ft) { "1" } else { "0" }}:${k}"
+    if !has(ft, key) {
+        let w0 = if has(ft, "@vwk") { get(ft, "@vwk") } else { "" }
+        let obs = list()
+        sw_scan(k, k, ft, obs)
+        insert(ft, "@vwk", w0)
+        let brk = lx_kind(obs, 1)
+        let ps = get(get(ft, k), 0)
+        let all = lx_all(k, obs, ft)
+        let inv = all && has(ft, "@loopinv:${k}") && !sw_ob_bad(brk, 0, get(ft, "@loopinv:${k}"), ps, ft)
+        let rj = lx_ret(ps, 0)
+        let rv = if all && rj >= 0 && lx_rets(brk, 0, rj) { get(ps, rj) } else { "" }
+        insert(ft, key, [if inv { 1 } else { 0 }, if all && len(brk) == 0 { 1 } else { 0 }, rv])
+    }
+    get(ft, key)
+}
+fn lx_ret(ps: Dyn, i: i64) -> i64 { if i >= len(ps) { 0 - 1 } else if substr(get(ps, i), 0, 4) == "$ev$" { i } else { lx_ret(ps, i + 1) } }
+// does every break carry a value to return?
+fn lx_rets(brk: Dyn, i: i64, j: i64) -> Bool {
+    if i >= len(brk) { true }
+    else { match get(get(get(brk, i), 4), j) { ACall(f, a, sp) => f == "push" && lx_rets(brk, i + 1, j), _ => false } }
+}
+// the path after such a loop
+fn lx_path(f: Str, s: Dyn, fr: Dyn, ao: Dyn, path: Dyn, ft: Dyn) -> Dyn {
+    let po = lx_post(f, ft)
+    let p1 = if get(po, 0) == 1 { sw_post_inv(f, s, fr, ao, path, ft) } else { path }
+    if get(po, 1) == 1 { sw_post_cond(f, s, fr, ao, p1, ft) } else { p1 }
+}
+// A loop that breaks only to return ran to its end when there is no value: the condition is false in the
+// `else` of the test that follows it. The fact waits in `env` for that test (lx_end). As a fact about the
+// length of a list the solver would not use it, since a list can change.
+fn lx_note(f: Str, s: Dyn, fr: Dyn, ao: Dyn, env: Dyn, ft: Dyn) -> i64 {
+    let rv = get(lx_post(f, ft), 2)
+    let c = if len(rv) > 0 { sw_post_cond(f, s, fr, ao, list(), ft) } else { list() }
+    if len(c) > 0 { insert(env, "@lxend:${get(fr, lx_ret(s, 0))}", c)  0 } else { 0 }
+}
+fn lx_end(c: AE, env: Dyn) -> Dyn {
+    let x = match c {
+        AGt(a, b) => lx_len(a),       // the form ret.ax writes
+        _ => "",
+    }
+    let k = if len(x) > 0 { "@lxend:${sw_ref(env, x)}" } else { "" }
+    if len(k) > 0 && has(env, k) { get(env, k) } else { list() }
+}
+fn lx_len(e: AE) -> Str { match e { ACall(f, a, sp) => if f == "len" && len(a) == 1 { match get(a, 0) { AVar(x, sp2) => if substr(x, 0, 4) == "$ev$" { x } else { "" }, _ => "" } } else { "" }, _ => "" } }
 // is this let value a hoisted-loop JOIN call? (kind-0 helpers carry "@loopst:"; their state
 // params lead the param list, so invariant names map to args by position.)
 fn sw_join_p(v: AE, ft: Dyn) -> Bool { match v { ACall(f, a, sp) => has(ft, concat("@loopst:", f)), _ => false } }
@@ -1795,13 +1897,12 @@ fn sw_join(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: D
             let s = get(ft, concat("@loopst:", f))
             let fr = sw_freshes(s, 0, ctr, list())
             let pu = pv_loop(ft, f, s, fr, 0, sp)
-            // a loop containing break/continue ("@loopbc:") can exit mid-iteration: cond may
-            // still hold and inv may be unestablished — BOTH post-loop hypotheses would be
-            // false claims (the artex-w4qi soundness fix; break-site obligations are the
-            // future lift that restores them).
-            let p2 = if has(ft, concat("@loopbc:", f)) { path }
+            // a loop with exits can end with its condition true or its invariant broken: lx_path says
+            // what each exit proves
+            let p2 = if has(ft, concat("@loopbc:", f)) { lx_path(f, s, fr, ao, path, ft) }
             else { sw_post_cond(f, s, fr, ao, sw_post_inv(f, s, fr, ao, path, ft), ft) }
             let env2 = dict_copy(env)
+            if has(ft, concat("@loopbc:", f)) { lx_note(f, s, fr, ao, env2, ft) } else { 0 }
             // "@loopsc:" = the m==1 scalar convention: the join binder IS the surface state
             // var, bound identity to its post-loop fresh (no rebind chain to peel).
             if has(ft, concat("@loopsc:", f)) {
@@ -1832,7 +1933,14 @@ fn sw_let_p2(x: Str, nm: Str, v: AE, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn) -> 
 fn sw_blk_stmt(v: AE) -> Bool { match v { ALet(y, v1, b1) => substr(y, 0, 6) == "$stmt$" || substr(y, 0, 4) == "$ga$", _ => false } }
 fn sw_let(x: Str, v: AE, b: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ctr: Dyn) -> i64 {
     let ph = ph_read(v, env)
-    if len(ph) > 0 { let env2 = dict_copy(env)  let u = insert(env2, x, ph)  sw_go(b, env2, path, tgt, obs, lvs, ft, ctr) }
+    let lx = lx_loop(v, b, ft)
+    if len(lx) > 0 {
+        // the body of a loop with exits, on the spine, then what follows it
+        let bd = match v { ATry(e, m, h) => e, _ => v }
+        let u = sw_go(bd, dict_copy(env), vpath_copy(path, 0, list()), tgt, obs, list(), ft, ctr)
+        sw_go(b, insert(insert(dict_copy(env), x, sw_fresh(x, ctr)), "@lxh", lx), path, tgt, obs, lvs, ft, ctr)
+    }
+    else if len(ph) > 0 { let env2 = dict_copy(env)  let u = insert(env2, x, ph)  sw_go(b, env2, path, tgt, obs, lvs, ft, ctr) }
     else if sw_join_p(v, ft) { sw_join(x, v, b, env, path, tgt, obs, lvs, ft, ctr) }
     // a block in a discarded value position whose first step is itself a statement (a bare `if`'s
     // arm `{ L(a)  L(b) }` is `let $stmt$ = { let $stmt$ = L(a)  L(b) }  0`): contract mode walks
@@ -1915,7 +2023,10 @@ fn sw_go(raw: AE, env: Dyn, path: Dyn, tgt: Str, obs: Dyn, lvs: Dyn, ft: Dyn, ct
     let e = if has(env, "@bl") && len(get(env, "@bl")) > 0 { bl_step(raw, env, ft) } else { raw }
     match e {
         ALet(x, v, b) => sw_let(x, v, b, env, path, tgt, obs, lvs, ft, ctr),
-        AIf(c, t, el) => {
+        AIf(c, t, el) => if len(lx_end(c, env)) > 0 {
+            let u = sw_go(t, dict_copy(env), vpath_copy(path, 0, list()), tgt, obs, lvs, ft, ctr)
+            sw_go(el, dict_copy(env), bc_emit(lx_end(c, env), path), tgt, obs, lvs, ft, ctr)
+        } else {
             let u = sw_val(c, env, path, tgt, obs, ft, ctr)
             let g = sw_cmp_ok(c)
             let lz = sw_lz(c, env, ft)
@@ -2121,7 +2232,9 @@ pub fn loopinv_vcs(k: Str, ftable: Dyn) -> Dyn {
     let u1 = sw_scan_all(keys(ftable), 0, k, ftable, eobs)
     let pobs = list()
     let u2 = sw_scan(k, k, ftable, pobs)
-    let r = fx_vcs(li_obvcs(pobs, 0, inv, s, ftable, li_obvcs(eobs, 0, inv, s, ftable, list())), ftable)
+    // breaks that keep the invariant are part of its proof: what follows the loop uses them
+    let po = if has(ftable, "@loopbc:${k}") && get(lx_post(k, ftable), 0) == 0 { lx_kind(pobs, 0) } else { pobs }
+    let r = fx_vcs(li_obvcs(po, 0, inv, s, ftable, li_obvcs(eobs, 0, inv, s, ftable, list())), ftable)
     let m1 = insert(ftable, "@vmode", 0)
     r
 }
@@ -2141,7 +2254,7 @@ fn loopinv_reason_go(k: Str, ftable: Dyn) -> Str {
             else {
                 let pobs = list()
                 let u2 = sw_scan(k, k, ftable, pobs)
-                if sw_ob_bad(pobs, 0, inv, s, ftable) { "loop invariant not preserved by the iteration: the loop body may finish an iteration with `${ae_pred_str(inv)}` broken" }
+                if !lx_all(k, pobs, ftable) || sw_ob_bad(lx_kind(pobs, 0), 0, inv, s, ftable) { "loop invariant not preserved by the iteration: the loop body may finish an iteration with `${ae_pred_str(inv)}` broken" }
                 else { "" }
             }
         }

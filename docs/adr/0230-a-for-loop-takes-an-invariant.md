@@ -25,7 +25,7 @@ as a `while` with its own counter, which is longer and easy to get wrong.
 ## Consequences
 
 - `i <= n` after the loop is not free: it is false when `n` is below `a`. Write it, with a `where` on `n`.
-- As for `while`, an invariant does not prove yet when the loop has `break`, `continue` or `return` (artex-mqwp).
+- As for `while`, an invariant did not prove when the loop had `break`, `continue` or `return`; ADR-0234 changed that.
 
 ## Alternatives
 

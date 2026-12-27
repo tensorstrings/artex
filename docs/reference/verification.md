@@ -417,7 +417,39 @@ fn main() -> i64 {
 known without being written. `i <= n` must be written, because it is false when `n` is below `a`. A loop
 over a list takes no `where`; loop over `0..len(xs)`.
 
-An invariant does not prove yet, on `while` or `for`, when the loop has `break`, `continue` or `return`.
+### `break`, `continue` and `return` in a loop with an invariant
+
+`continue` must keep the invariant, like the end of the body. `break` and `return` need not. What is known after the loop
+depends on them:
+
+| the loop has | the invariant holds after it | the condition is false after it |
+|---|---|---|
+| no `break`, no `return` | yes | yes |
+| `return` only | if each `return` keeps it | yes |
+| `break` | if each `break` and `return` keeps it | no |
+
+```artex
+fn count(xs: Dyn, n: i64 where 0 <= n) -> i64 where 0 <= result {
+    var c := 0
+    for i in 0..n where 0 <= c && i <= n {
+        let x = get(xs, i)
+        if x < 0 { break }
+        if x == 0 { continue }
+        c := c + 1
+    }
+    c
+}
+
+fn main() -> i64 {
+    print(count([1, 0, 2, -1, 3], 5))
+    0
+}
+```
+
+*Snippet: `snippets/verification_33.ax`*
+
+`ax run` prints `2`, and `ax verify` proves `0 <= result`. Nothing is known yet of the value that a `return` inside a loop
+gives, so a postcondition on it stays UNDECIDED.
 
 ### Loops without an invariant
 
@@ -1543,7 +1575,7 @@ a receipt records the profile name.
 | type | floating-point values; strings (other than their `len`); the contents of lists, dicts and records |
 | expression | a record field read; a call to a fn with no in-profile contract that is not a `pure fn` over `i64`/`Bool`; a builtin other than `len`; `len` of an expression that is not a variable; `/` or `%` by a divisor that is not a nonzero constant |
 | expression | function values (a lambda, a call through a parameter or closure); an `if`, `match` or block used as a value inside an expression; a constructor or enum value; a `Bool` variable used directly as a predicate |
-| statement | effects: a call under a `with` handler, `try`, an operation; the result of a loop without a `where` invariant or with `break`/`continue` |
+| statement | effects: a call under a `with` handler, `try`, an operation; the result of a loop without a `where` invariant, or with a `break` that does not keep it |
 | function | termination of loops and of mutually recursive functions |
 
 ```artex
