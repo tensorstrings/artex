@@ -364,6 +364,61 @@ Output:
 2
 ```
 
+## Handlers that take values
+
+A handler may have parameters, written as in a function, and its clauses use them as ordinary
+locals. `with H(args)` and `with k = H(args)` supply them.
+
+```artex
+effect Log {
+    log(x: i64) -> i64
+}
+
+handler Keep(xs: List[i64]) for Log {
+    log(x) => {
+        push(xs, x)
+        resume(x)
+    }
+}
+
+handler Scale(by: i64) for Log {
+    log(x) => resume(x * by)
+}
+
+fn work() -> i64 performs log {
+    log(1) + log(2)
+}
+
+fn main() -> i64 {
+    let seen: List[i64] = list()
+    print(with Keep(seen) { work() })
+    print(seen)
+    // the inner one answers inside its block, the outer one again after it
+    print(with Scale(10) { work() + with Scale(100) { work() } + work() })
+    with k = Scale(7) { print(k.log(2)) }
+    0
+}
+```
+
+*Snippet: `snippets/effects_9.ax`*
+
+Output:
+
+```
+3
+[1, 2]
+360
+14
+```
+
+- The arguments are computed once, from left to right, when the `with` is entered. The handler is not
+  installed yet, so an operation performed in an argument goes to the next handler out.
+- Defaults, named arguments and `where` work as in a function call, and a wrong count or type is
+  `AX0005`. Leaving the arguments out, or giving some to a handler that has no parameters, is `AX0025`.
+- An operation parameter with the same name hides the handler's parameter in that clause.
+- A parameter cannot be assigned or carry a grade such as `lin`. A handler has no type parameters.
+- A program is native with such a handler if it is native with one that takes nothing.
+
 ## Native and interpreter tiers
 
 `ax run` compiles natively when it can. When one region of a program cannot be compiled
@@ -446,8 +501,8 @@ touching the machine performs operations of a declared effect instead. `std::hos
 for the clock, the console, random numbers and files, with a real and a deterministic handler for each
 ([stdlib](stdlib.md#stdhost-the-machine-as-effects-with-fakes-for-tests)).
 
-A handler takes no parameters and its clauses cannot use the variables around the `with`, so a handler
-that must remember something works on a value passed as an operation argument.
+The clauses of a handler cannot use the variables around the `with`. A handler that must remember
+something takes the value as a parameter ([above](#handlers-that-take-values)).
 
 ## Not yet available
 
@@ -455,4 +510,4 @@ that must remember something works on a value passed as an operation argument.
 - Native code for a function that performs operations and is stored (in a list or a field) before the call.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values).*
