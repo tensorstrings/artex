@@ -15,7 +15,7 @@ Artex is an experimental, self-hosted programming language. You can sketch a fun
 dynamic values, give it a precise interface, then ask the verifier to check a contract.
 The body stays the same. You choose how far to go, function by function.
 
-[Quick start](#quick-start) · [Language tour](docs/tour/) · [Reference](docs/reference/) ·
+[Quick start](#quick-start) · [Everyday code](#everyday-code) · [Language tour](docs/tour/) · [Reference](docs/reference/) ·
 [Trust model](docs/trust/) · [Benchmarks](bench/)
 
 ## One function, three levels of precision
@@ -102,6 +102,50 @@ scripts/ax build apps/ledger/main.ax
 apps/ledger/main balance apps/ledger/examples/sample.journal
 ```
 
+## Everyday code
+
+Most programs need no proofs. Constants, structs, lists and dicts look the way you would expect:
+
+```artex
+use std::list::{sum}
+
+let FREE_SHIPPING = 5000    // cents
+
+struct Item { name: Str, cents: i64, count: i64 }
+
+fn shipping(total: i64) -> i64 {
+    if total >= FREE_SHIPPING { return 0 }
+    490
+}
+
+fn main() -> i64 {
+    let cart = [Item("tea", 450, 2), Item("kettle", 3900, 1), Item("cup", 700, 0)]
+    let total = sum([it.cents * it.count for it in cart if it.count > 0])
+    for Item(name, count, ..) in cart { print("${count} x ${name}") }
+    let bill = {"goods": total, "shipping": shipping(total)}
+    print("goods ${bill["goods"]}, shipping ${bill["shipping"]}")
+    0
+}
+```
+
+It prints:
+
+```
+2 x tea
+1 x kettle
+0 x cup
+goods 4800, shipping 490
+```
+
+- **Constants cost nothing.** The compiler puts the value of `FREE_SHIPPING` at each use, also in patterns and
+  `where` clauses.
+- **A list built by a loop is that loop.** `[e for x in xs if c]` compiles like the loop with `push`, and
+  `ax check` knows the type of its elements.
+- **Failures have names.** A missing key, an index out of range or an integer overflow ends the program with a
+  message and, where known, the line. It does not go on with a wrong value.
+
+The [standard library](docs/reference/stdlib.md) has lists, dicts, sets, JSON, dates, matrices and property tests.
+
 ## Effects and resource use
 
 An effect names an operation. A handler decides what happens when the program asks for it.
@@ -169,9 +213,13 @@ Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
   until exit by default. Choose `AX_MEMORY=collected` for collection or `AX_MEMORY=manual`
   for scoped arenas without a collector. [Moves and shared reads](docs/reference/grades.md)
   are checked for annotated parameters. Full Owned mode remains under development.
+- **Two backends:** clang with `-O2` is the default. On x86-64 Linux, `--backend=own` selects a
+  [backend written in Artex](docs/reference/tooling.md#the-two-backends) that builds a small program in about 10 ms, without clang
+  or a linker. It doesn't optimize, so use it while you edit and clang when speed counts.
 - **Performance:** Native code uses stack slots for control-flow updates and can read individual
   bytes without allocating strings. The [benchmark suite](bench/) compares typed and dynamic
-  Artex across execution modes with C, Rust, Python and JavaScript. See the
+  Artex across execution modes with C, Rust, Python and JavaScript
+  ([results of 2026-12-27](bench/results/2026-12-27-658d616.md)). See the
   [implementation notes](docs/adr/0169-native-code-does-not-allocate-for-control-flow.md).
 - **Bootstrapping:** The build compiles the compiler with itself and compares the LLVM IR
   from two successive generations byte for byte. This checks reproducibility. See the
@@ -195,7 +243,7 @@ closely at the two verification models and where their guarantees end.
 - [Writing proofs](docs/reference/verification.md) — loop invariants, lemmas, assertions and termination measures.
 - [Vision](VISION.md) · [Glossary](CONTEXT.md) · [Design decisions](docs/adr/)
 - [Contributing](CONTRIBUTING.md) — run `scripts/ax-test.sh` for the suite. Compiler changes
-  must also pass the self-hosting check in `scripts/rebuild-native.sh`.
+  must also pass the self-hosting check in `scripts/rebuild-native.sh`; `scripts/full-gate.sh` runs everything.
 
 ## License
 
