@@ -91,7 +91,26 @@ def forms_arm(d):
     for w, a, b in bad[:10]: print(f"  {w!r}: LLVM {a}, ours {b}")
     if o.stderr: print(o.stderr[:500])
     print(f"forms: {len(want)} arm64 instructions, {len(asm)} assembled, {len(bad)} differ")
-    return r[0] == 0 and not bad and not o.stderr and len(want) == len(asm) == len(ours) > 40000
+    return r[0] == 0 and not bad and not o.stderr and len(want) == len(asm) == len(ours) > 40000 and mac_files(d)
+
+
+def mac_files(d):
+    """LLVM reads the program and the library we write for a Mac, and each looks for our names in the right place"""
+    env, ok = {"AX_HOST": "darwin-arm64"}, True
+    open(d + "/m.ax", "w").write("fn lsum(n: i64) -> i64 { let l = [n, 2]  l[0] + l[1] }\nfn main() -> i64 { print(lsum(4))  0 }\n")
+    for out, emit, link, src in (("m.exe", "emit", "mac-exe", [ROOT + "/" + SELF + "rt.ax"]), ("m.dylib", "emit-applib", "mac-lib", [])):
+        lls = []
+        for how, f in [(emit, d + "/m.ax")] + [("emit-lib", f) for f in src]:
+            lls.append(f"{d}/{out}.{len(lls)}.ll")
+            open(lls[-1], "wb").write(run([NATIVE + "/axc", how, f], 60, **env)[1])
+        r = run([NATIVE + "/axc", link, f"{d}/{out}", *lls], 60)
+        o = subprocess.run([llvm_tool("llvm-objdump"), "--macho", "--private-headers", "--bind", "--exports-trie", f"{d}/{out}"], capture_output=True, text=True)
+        lost = [x for x in o.stdout.split("\n") if re.search(r"libSystem +_(ax|g)_", x)]
+        good = r[0] == 0 and o.returncode == 0 and not o.stderr and not lost and "LC_BUILD_VERSION" in o.stdout and "_ax_lsum" in o.stdout
+        if not good: print(f"  {out}: link {r[0]} {r[1][-200:]}, objdump {o.returncode} {o.stderr[:300]}", *lost[:5], sep="\n    ")
+        ok &= good
+    print("mac files:", "read by LLVM" if ok else "WRONG")
+    return ok
 
 
 # how the collector takes the registers (llvm.ax ll_gc_linux_roots); compiled when nothing is changed before
