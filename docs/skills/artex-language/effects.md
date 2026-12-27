@@ -77,6 +77,8 @@ Prints `14`. `resume(v)` returns `v` to where the operation was performed.
   (it then ends the whole `with` with the clause's value). `gr[2] op()` allows two resumes;
   `strict effect` requires exactly one. Violations are `AX0027`.
 - Named handler instances: `with c = Count { c.tick() }`.
+- A handler can take values: `handler Keep(xs: List[i64]) for Log { log(x) => { push(xs, x)  resume(x) } }`,
+  then `with Keep(l) { .. }` or `with k = Keep(l) { .. }`.
 
 ## What stays native
 

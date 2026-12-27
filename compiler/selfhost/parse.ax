@@ -25,6 +25,7 @@ use namedargs::{dflt_closed, kw_name, na_pass, na_trigger}
 use ret::{rt_body, rt_clause}
 use csplit::{cs_has, cs_helper}
 use reach::{rch_kids}
+use listops::{has_elem}
 use ast::{ae_dt, is_num_str, is_tail_resume, bool_sp, clause_ptypes, hclause_op, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, istr_text, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
 
 // each open delimiter's TOKEN INDEX rides a parallel string stack `istk` (8-digit zero-padded
@@ -1304,15 +1305,11 @@ fn parse_try(toks: Dyn, i: i64, n: i64) -> AP {
 // `with H { body }`, or the DIRECTED `with c = H { body }` (binds c as a Capability value).
 fn parse_with(toks: Dyn, i: i64, n: i64) -> AP {
     if i + 1 < n && get(toks, i + 1) == "punct:=" {
-        // c at i, '=' at i+1, H at i+2, block at i+3. The handler position takes a STATIC
-        // handler NAME only (ADR-0133 — capabilities resolve at compile time): a call or
-        // expression there is a positioned refusal, not the former front-end SEGFAULT
-        // (artex-2bz7). The @perr: sentinel is the parse-error channel (AX0002 family).
-        if i + 3 < n && get(toks, i + 3) == "punct:(" {
-            AR(ACall("@perr:${int_to_str(i + 2)}:expected a static handler name in `with ${name_of(get(toks, i))} = ...` — the handler cannot come from a call or expression; capabilities resolve at compile time, so bind the region with a declared handler (`with ${name_of(get(toks, i))} = H { .. }`)", list(), i + 2), i + 4)
-        } else {
-            match parse_block(toks, i + 3, n) { AR(body, k) => AR(AWithCap(name_of(get(toks, i)), name_of(get(toks, i + 2)), body), k) }
-        }
+        // c at i, '=' at i+1, H at i+2, then the block or H's values. H is a static handler NAME
+        // (ADR-0133: capabilities resolve at compile time); reach.ax refuses any other name.
+        if i + 3 < n && get(toks, i + 3) == "punct:(" { hv_with(toks, i + 2, n, name_of(get(toks, i))) }
+        else { match parse_block(toks, i + 3, n) { AR(body, k) => AR(AWithCap(name_of(get(toks, i)), name_of(get(toks, i + 2)), body), k) } }
+    } else if i + 1 < n && is_id_tok(get(toks, i)) && get(toks, i + 1) == "punct:(" { hv_with(toks, i, n, "")
     } else {
         // `with Region { body }` — the RESERVED intrinsic memory handler (ADR-0153 rung jzbq.6).
         // `Alloc`'s handler family is intrinsic and closed (row 1), so `Region` needs NO handler
@@ -1329,6 +1326,19 @@ fn parse_with(toks: Dyn, i: i64, n: i64) -> AP {
             match parse_block(toks, i + 1, n) { AR(body, k) => AR(rgw_desugar(body, i), k) }
         } else {
             match parse_block(toks, i + 1, n) { AR(body, k) => AR(AWith(name_of(get(toks, i)), body), k) }
+        }
+    }
+}
+// `with H(args) { body }`, `i` at H; `c` names the capability, or is "" (ADR-0216, ast.ax hv_takes).
+fn hv_with(toks: Dyn, i: i64, n: i64, c: Str) -> AP {
+    let h = name_of(get(toks, i))
+    let y = "$hv$${int_to_str(i)}"
+    match parse_call(concat(h, "$with"), i, toks, i + 2, n, list()) {
+        AR(v, j) => match parse_block(toks, j, n) {
+            AR(b, k) => {
+                let body = ALet("$hv", AVar(y, i), b)
+                AR(ALet(y, v, if len(c) > 0 { AWithCap(c, h, body) } else { AWith(h, body) }), k)
+            }
         }
     }
 }
@@ -2011,7 +2021,8 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                                 // `handler H for E { op(binders) => body .. }` — record each clause under "@h:H:op" as
                                 // [binders, body] so a perform of `op` while H is installed runs that body (tail-resume).
                                 if i < n && get(toks, i) == "id:handler" {
-                                    parse_defs(toks, scan_handler(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), ftable), n, ftable)
+                                    let hv = if i + 2 < n && (get(toks, i + 2) == "punct:(" || get(toks, i + 2) == "punct:[") { hv_decl(toks, i, i + 2, n, ftable) } else { list() }
+                                    parse_defs(toks, scan_handler(toks, skip_to_brace(toks, i + 2, n) + 1, n, tok_name(toks, i + 1, n), hv, ftable), n, ftable)
                                 } else {
                                     // `macro NAME(params) = EXPR` — a user-declared ELABORATION rule (artex-4xc.7 surface).
                                     // Recorded under "@macro:NAME" as the reified descriptor the open elaborator expands; the
@@ -2294,26 +2305,62 @@ fn op_close(toks: Dyn, j: i64, n: i64, depth: i64) -> i64 {
 
 // scan a handler body (i is just past '{') recording each clause `op(binders) => body` under
 // "@h:<hname>:<op>" -> [binders, body-AE].
-fn scan_handler(toks: Dyn, i: i64, n: i64, hname: Str, ftable: Dyn) -> i64 {
+fn scan_handler(toks: Dyn, i: i64, n: i64, hname: Str, hv: Dyn, ftable: Dyn) -> i64 {
     if i < n && get(toks, i) == "punct:}" { i + 1 }
     // a comma may separate clauses or trail the last one (ADR-0109): skip it here, at the
     // clause boundary — without this it was read as an OP NAME, deranging the next clause
     // (between clauses) or recursing past `}` to a stack-overflow SIGSEGV (before it).
-    else if i < n && get(toks, i) == "punct:," { scan_handler(toks, i + 1, n, hname, ftable) }
+    else if i < n && get(toks, i) == "punct:," { scan_handler(toks, i + 1, n, hname, hv, ftable) }
     else {
         let op = name_of(get(toks, i))          // i: op name, i+1: '('
         match parse_binders(toks, i + 2, n, list()) {
-            ET(binders, j) =>                    // j: index past ')'; j,j+1: '=' '>'; body at j+2
+            ET(bs, j) =>                    // j: index past ')'; j,j+1: '=' '>'; body at j+2
             match parse_expr(toks, j + 2, n) {
-                AR(body, k) => {
+                AR(body0, k) => {
+                    let binders = if len(hv) > 0 { push(bs, "$hv") } else { bs }
+                    let body = hv_lets(hv, 0, binders, body0)
                     // the iteration hoist runs on clause bodies too (ADR-0116) — a loop in a
                     // handler clause hoists like one in a fn body (marker-free bodies pass through).
                     insert(ftable, "@h:${hname}:${op}", push(push(list(), binders), hoist_body("@h:${hname}:${op}", "${hname}$${op}", binders, list(), body, ftable, "@clause")))
-                    scan_handler(toks, k, n, hname, ftable)
+                    scan_handler(toks, k, n, hname, hv, ftable)
                 }
             }
         }
     }
+}
+// `handler H(a: A, ..) for E` (ADR-0216; ast.ax hv_takes says what it becomes): the names, `i` at `handler`, `o` at `(`.
+fn hv_decl(toks: Dyn, i: i64, o: i64, n: i64, ftable: Dyn) -> Dyn {
+    if get(toks, o) == "punct:{" { list() } else if get(toks, o) != "punct:(" { hv_decl(toks, i, o + 1, n, ftable) }
+    else { match parse_params(toks, o + 1, n, list(), list(), list(), list(), list()) {
+        PR(names, extras, j) => {
+            let h = tok_name(toks, i + 1, n)
+            let ts = get(extras, 1)
+            let ty = if len(ts) == 1 { get(ts, 0) } else { "(${hv_join(ts, 0, "")})" }
+            let vs = hz_avars(names, 0, i + 1, list())
+            var graded := 0 - 1
+            for g in get(extras, 2) { if len(g) > 0 && graded < 0 { graded := i + 3 } }
+            let body = if o > i + 2 { gp_perr(i + 2, "expected `(`: a handler that takes values has no type parameters") }
+                       else if graded >= 0 { gp_perr(graded, "expected a parameter without a usage grade: a clause of the handler runs once per operation, and each run reads the same value") }
+                       else if len(names) == 1 { get(vs, 0) } else { ACtor("$tuple$${int_to_str(len(names))}", vs, i + 1) }
+            if len(names) > 0 {
+                if annot_on(ftable) { for t in get(extras, 4) { note_annotation(ftable, toks, t, n, list(), "parameter") } }
+                insert(ftable, concat("@hp:", h), ty)
+                insert(ftable, "@hvany", 1)
+                if dflt_any(get(extras, 5), 0) { insert(ftable, "@dflt:${h}$with", get(extras, 5))  insert(ftable, "@dflts", 1)  0 }
+                finish_def(ftable, concat(h, "$with"), names, body, get(extras, 0), list(), [ts, ty, get(extras, 2)], [list(), i + 1], j)
+            }
+            names
+        }
+    } }
+}
+fn hv_join(xs: Dyn, i: i64, acc: Str) -> Str { if i < len(xs) { hv_join(xs, i + 1, if i == 0 { get(xs, i) } else { "${acc},${get(xs, i)}" }) } else { acc } }
+// the handler's parameters as locals of a clause; one with the name of a parameter of the operation is hidden.
+fn hv_lets(hv: Dyn, i: i64, bs: Dyn, body: AE) -> AE {
+    if i < len(hv) {
+        let r = hv_lets(hv, i + 1, bs, body)
+        let v = AVar("$hv", ae_span(body))
+        if has_elem(bs, get(hv, i)) { r } else { ALet(get(hv, i), if len(hv) == 1 { v } else { AField(v, int_to_str(i)) }, r) }
+    } else { body }
 }
 
 // read one structure op SIGNATURE from just past its '(' (ADR-0134 M1): params `a` (bare,
