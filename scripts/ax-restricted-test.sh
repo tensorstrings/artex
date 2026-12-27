@@ -167,16 +167,21 @@ test_firm_memory() {
 # ── stopping the launcher itself ──────────────────────────────────────────────────────────────
 # Workspaces of running restricted programs, from the process list.
 workspaces() { ps -axww -o command | grep -oE '/axr-[A-Za-z0-9]{6}/program' | sort -u; }
+# the workspace of the program that process $1 started: other tests run beside this one
+workspace_under() {
+  ps -axww -o pid=,ppid=,command= | awk -v p="$1" '{ up[$1] = $2; line[$1] = $0 }
+    END { for (k in up) for (q = k; q in up && q > 1; q = up[q]) if (q == p) { print line[k]; break } }' |
+    grep -oE '/axr-[A-Za-z0-9]{6}/program' | sort -u | head -1
+}
 # start_waiting OPTIONS...: a long program in the background; sets $front, $worker, $space
 start_waiting() {
   probe a16_wait; res="$tmp/waiting"
-  local before; before="$(workspaces)"
   "$ax" restricted run "${high[@]}" --results "$res" "$@" "$entry" > "$tmp/.out" 2> "$tmp/.err" & front=$!
   local tries=0
   while [[ ! -d "$res" && $tries -lt 600 ]]; do sleep 0.1; tries=$((tries + 1)); done
   sleep 1; tries=0; space=""; worker=""
   while [[ ( -z "$space" || -z "$worker" ) && $tries -lt 300 ]]; do
-    space="$(comm -13 <(echo "$before") <(workspaces) | head -1)"
+    space="$(workspace_under "$front")"
     worker="$(ps -axo pid=,ppid= | awk -v p="$front" '$2 == p { print $1; exit }')"
     [[ -n "$space" && -n "$worker" ]] || { sleep 0.1; tries=$((tries + 1)); }
   done
@@ -465,11 +470,23 @@ test_tests_reach_nothing() {
 if [[ ! -x "$native/ax-restricted" ]]; then
   echo "no launcher: run scripts/rebuild-native.sh first" >&2; exit 1
 fi
+# Each test has its own directory and program, so some run at once: few, since they measure time limits.
+cores="$(getconf _NPROCESSORS_ONLN)"
+jobs="${AX_RESTRICTED_J:-$(( cores >= 16 ? cores / 8 : 1 ))}"; names=(); running=0
 for name in $(declare -F | awk '{ print $3 }' | grep '^test_' | grep -E "${1:-.}"); do
-  tmp="$top/$name"; mkdir "$tmp"; runs=0; bad=0; launcher=("$ax" restricted)
-  "$name"
+  names+=("$name")
+  { ( tmp="$top/$name"; mkdir "$tmp"; runs=0; bad=0; launcher=("$ax" restricted)
+      "$name"
+      if (( bad )); then echo "FAIL $name"; else echo "PASS $name"; fi ) > "$top/$name.log" 2>&1; } &
+  running=$((running + 1))
+  if (( jobs == 1 )); then wait; running=0       # also where Bash 3.2 has no `wait -n`
+  elif (( running >= jobs )); then wait -n; running=$((running - 1)); fi
+done
+wait
+for name in ${names[@]+"${names[@]}"}; do
+  cat "$top/$name.log"
   ran=$((ran + 1))
-  if (( bad )); then echo "FAIL $name"; failed=$((failed + 1)); else echo "PASS $name"; fi
+  if [[ "$(tail -n 1 "$top/$name.log")" != "PASS $name" ]]; then failed=$((failed + 1)); fi
 done
 echo "Ran $ran tests, $failed failed"
 (( ran > 0 && failed == 0 ))

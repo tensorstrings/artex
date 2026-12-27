@@ -106,6 +106,29 @@ mkdir "$resdir" || exit 2
 # is auditable — everything else is pure and parallelizes.
 serial_set=" diag_tests overlay_tests lsp_tests lspdiag_tests readn_poll_tests libunit_tests jit_tests jit_tier_tests std_io_tests "
 
+# ── test bundles (artex-j5k3) ── the units that import the compiler share one program per group, so the
+# suite compiles the compiler twice and not seventy times. The per-unit logs and codes are as before. A
+# bundle that does not build is a failure, and its units then run alone.
+declare -A bundle_of=() bundle_units=()
+bundle_names=()
+while IFS=$'\t' read -r -a row; do
+  bundle_names+=("${row[0]}"); bundle_units["${row[0]}"]="${row[*]:1}"
+  for b in "${row[@]:1}"; do bundle_of["$b"]="${row[0]}"; done
+done < <(python3 "$root/scripts/ax-test-bundle.py" plan || echo "plan-failed")
+if [[ ${#bundle_names[@]} -eq 0 || "${bundle_names[-1]}" == plan-failed ]]; then
+  echo "==> FAIL: scripts/ax-test-bundle.py plan"; exit 1
+fi
+trap 'rm -rf "$work"; rm -f "$root"/compiler/selfhost/tests/bundle_*__ntest*' EXIT
+run_bundle() {
+  local g="$1" t b us
+  read -r -a us <<< "${bundle_units[$g]}"
+  t="$(mktemp -d "$work/bundle.XXXXXX")" || return 2
+  ( cap_vmem 27262976; export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=0
+    python3 "$root/scripts/ax-test-bundle.py" native "$resdir" "$g" "${us[@]}" ) > "$resdir/bundle.$g.log" 2>&1
+  echo $? > "$resdir/bundle.$g.rc"
+  rm -rf "$t"
+}
+
 # run ONE unit: isolate its TMPDIR/AX_JIT_DIR, cap vmem, buffer ALL output to a per-unit log, and
 # record the exit code. LOUD contract preserved: the "==> ax test <u>" header is written BEFORE the
 # run (so a SILENT vmem-kill/segfault is still attributed), and a nonzero exit writes the named FAIL
@@ -129,20 +152,65 @@ run_unit() {
 parallel_units=(); serial_units=()
 for f in "${units[@]}"; do
   b="$(basename "$f" .ax)"
-  if [[ "$serial_set" == *" ${b} "* ]]; then serial_units+=("$f"); else parallel_units+=("$f"); fi
+  if [[ ${bundle_of[$b]+x} ]]; then :
+  elif [[ "$serial_set" == *" ${b} "* ]]; then serial_units+=("$f"); else parallel_units+=("$f"); fi
 done
 
+# the interpreter's half of a bundled unit (the difftier gate below compares the two): a few units at a time,
+# beside the native half, since a bundle never falls back to the interpreter. Group `second` waits for the
+# native half: its units write files with fixed names.
+dt_quar="$root/compiler/selfhost/tests/difftier_quarantine.txt"
+declare -A dt_qref=() dt_qwhy=() dt_qseen=()
+if [[ -f "$dt_quar" ]]; then
+  while IFS=$'\t' read -r qu qb qw; do
+    [[ -z "$qu" || "${qu:0:1}" == "#" ]] && continue
+    dt_qref["$qu"]="$qb"; dt_qwhy["$qu"]="$qw"
+  done < "$dt_quar"
+fi
+dt_shard() {   # <name> <unit>..
+  local name="$1" t; shift
+  t="$(mktemp -d "$work/interp.XXXXXX")" || return 2
+  { ( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 27262976
+      export TMPDIR="$t" AX_JIT_DIR="$t" AX_GC=1 AX_STD_DIR="$root/lib/std" AX_RT_CACHE="$root/compiler/target/native"
+      python3 "$root/scripts/ax-test-bundle.py" interp "$resdir" "$name" "$@" ); } > "$resdir/shard.$name.log" 2>&1
+  rm -rf "$t"
+}
+dt_skips() { [[ "${AX_DIFFTIER_FULL:-0}" != 1 && "${dt_qwhy[$1]:-}" == interp-timeout* ]]; }
+pool() {   # run a command beside the others, at most $J at once
+  "$@" &
+  running=$((running + 1))
+  if [[ $running -ge $J ]]; then wait -n; running=$((running - 1)); fi
+}
+start_shards() {   # <group>
+  local g="$1" b n i us=()
+  for b in ${bundle_units[$g]}; do if ! dt_skips "$b"; then us+=("$b"); fi; done
+  n=$(( (${#us[@]} + 3) / 4 ))
+  for ((i = 0; i < n; i++)); do
+    local part=() k
+    for ((k = i; k < ${#us[@]}; k += n)); do part+=("${us[$k]}"); done
+    pool dt_shard "${g}_$i" "${part[@]}"
+  done
+}
+
+unit_part() (
+fail=0
 # the parallel batch — a `wait -n` counting semaphore caps concurrency at $J (AX_TEST_J=1 => fully
 # serial through the SAME isolated path, the correctness reference).
 running=0
-for f in "${parallel_units[@]}"; do
-  run_unit "$f" &
-  running=$((running + 1))
-  if [[ $running -ge $J ]]; then wait -n; running=$((running - 1)); fi
-done
+for g in "${bundle_names[@]}"; do pool run_bundle "$g"; done
+for g in "${bundle_names[@]}"; do if [[ "$g" != second ]]; then start_shards "$g"; fi; done
+for f in "${parallel_units[@]}"; do pool run_unit "$f"; done
 wait
 # the serial class — one at a time, AFTER the pool has drained (no concurrency with anything).
 for f in "${serial_units[@]}"; do run_unit "$f"; done
+for g in "${bundle_names[@]}"; do
+  cat "$resdir/bundle.$g.log"
+  rc="$(cat "$resdir/bundle.$g.rc" 2>/dev/null || echo 3)"
+  if [[ "$rc" -ne 0 ]]; then fail=1; fi
+  if [[ "$rc" -ne 0 && "$rc" -ne 1 ]]; then
+    for b in ${bundle_units[$g]}; do run_unit "$root/compiler/selfhost/tests/$b.ax"; unset "bundle_of[$b]"; done
+  fi
+done
 
 # replay every unit's buffered output IN ORDER (deterministic + diffable) and aggregate the verdict.
 for f in "${units[@]}"; do
@@ -176,14 +244,6 @@ done
 # Consequence: the clean-return ratchet for timeout-family entries fires only under
 # AX_DIFFTIER_FULL=1 (the opt-UP pass that runs EVERY quarantined unit) or when the line is
 # removed. Every non-timeout entry, and the whole red/clean machinery, runs unconditionally.
-dt_quar="$root/compiler/selfhost/tests/difftier_quarantine.txt"
-declare -A dt_qref=() dt_qwhy=() dt_qseen=()
-if [[ -f "$dt_quar" ]]; then
-  while IFS=$'\t' read -r qu qb qw; do
-    [[ -z "$qu" || "${qu:0:1}" == "#" ]] && continue
-    dt_qref["$qu"]="$qb"; dt_qwhy["$qu"]="$qw"
-  done < "$dt_quar"
-fi
 dt_norm() { grep -v -e '^==>' -e '^note: ' -e '^warning:' -e ' warning generated\.$' -e ' warnings generated\.$' "$1" || true; }
 dt_interp() {   # one unit's interp-tier run: isolated TMPDIR, capped, timed, buffered
   local f="$1" base t t0 rc
@@ -201,25 +261,28 @@ dt_interp() {   # one unit's interp-tier run: isolated TMPDIR, capped, timed, bu
   rm -rf "$t"
 }
 dt_start="$(date +%s)"
-dt_diff_par=(); dt_diff_ser=(); dt_covered=(); dt_skipped=()
+dt_diff_par=(); dt_diff_ser=(); dt_covered=(); dt_skipped=(); dt_all=()
 for f in "${units[@]}"; do
   base="$(basename "$f")"; b="${base%.ax}"
   if grep -q '^note: ' "$resdir/$base.log" 2>/dev/null; then dt_covered+=("$b")
-  elif [[ "${AX_DIFFTIER_FULL:-0}" != "1" && "${dt_qwhy[$b]:-}" == interp-timeout* ]]; then
+  elif dt_skips "$b"; then
     dt_skipped+=("$b"); dt_qseen["$b"]=1   # the scope knob: known-timeout family, beaded — skip
-  elif [[ "$serial_set" == *" ${b} "* ]]; then dt_diff_ser+=("$f")
-  else dt_diff_par+=("$f"); fi
+  else
+    dt_all+=("$f")
+    if [[ ${bundle_of[$b]+x} ]]; then :          # start_shards ran it
+    elif [[ "$serial_set" == *" ${b} "* ]]; then dt_diff_ser+=("$f")
+    else dt_diff_par+=("$f"); fi
+  fi
 done
 running=0
+if [[ -n "${bundle_units[second]:-}" ]]; then start_shards second; fi
 for f in "${dt_diff_par[@]}"; do
-  dt_interp "$f" &
-  running=$((running + 1))
-  if [[ $running -ge $J ]]; then wait -n; running=$((running - 1)); fi
+  pool dt_interp "$f"
 done
 wait
 for f in "${dt_diff_ser[@]}"; do dt_interp "$f"; done
 dt_clean=0; dt_qdiv=0; dt_red=0; dt_qflaky=0; dt_maxsec=0
-for f in "${dt_diff_par[@]}" "${dt_diff_ser[@]}"; do
+for f in "${dt_all[@]}"; do
   base="$(basename "$f")"; stem="${base%.ax}"
   if [[ ! -s "$resdir/$base.irc" || ! -f "$resdir/$base.ilog" ]]; then
     echo "==> FAIL: difftier — missing interpreter result for $stem"
@@ -278,10 +341,13 @@ done
 if [[ ${#dt_skipped[@]} -gt 0 ]]; then
   echo "    difftier quarantined-skipped (timeout family — AX_DIFFTIER_FULL=1 re-checks): ${dt_skipped[*]}"
 fi
-dt_n=$(( ${#dt_diff_par[@]} + ${#dt_diff_ser[@]} ))
+dt_n=${#dt_all[@]}
 echo "==> ADR-0152 difftier gate: $dt_n units diffed — $dt_clean clean, ${#dt_covered[@]} covered-by-construction, $dt_qdiv quarantined-divergent, $dt_qflaky quarantined-flaky, ${#dt_skipped[@]} quarantined-skipped, $dt_red red; interp max ${dt_maxsec}s, arm $(( $(date +%s) - dt_start ))s"
 
 rm -rf "$resdir"
+echo "    (test units: $((SECONDS - part_start)) s)"
+exit $fail
+)
 
 # ── the stages after the unit sweep (artex-j5k3) ─────────────────────────────────────────────
 # `sweep fn item..` runs `fn item` for many small items, at most $J at once, and replays the output in
@@ -324,13 +390,17 @@ stages_end() {
   done
 }
 
+rest_part() (
+fail=0
 # Dynamic-tier collector smoke (ADR-0119): the interpreter tier collects BY DEFAULT now — run
 # the known-leak unit (artex-8uye: 2.4GB RSS uncollected, ~30MB collected) under the default
 # env, so the GC-armed interp child (`axc interp-test`, AX_GC=1) is exercised end to end and
 # its results must be identical to the sweep's AX_GC=0 run above.
 st_gc_smoke() {
 echo "==> ax test loopdyn_tests.ax under the default-on collector (dynamic-tier smoke, ADR-0119)"
-if "$root/scripts/ax" test "$root/compiler/selfhost/tests/loopdyn_tests.ax" >/dev/null 2>&1; then
+# a copy, since `ax test` writes files beside the unit and the unit part runs the same one
+cp "$root/compiler/selfhost/tests/loopdyn_tests.ax" "$root/compiler/selfhost/tests/bundle_gc_smoke__ntest.ax"
+if "$root/scripts/ax" test "$root/compiler/selfhost/tests/bundle_gc_smoke__ntest.ax" >/dev/null 2>&1; then
   echo "==> dynamic-tier GC smoke: collected interpreter run OK"
 else
   echo "==> FAIL: loopdyn_tests under the default-on collector (ADR-0119 regression)"
@@ -723,19 +793,6 @@ EOF
   rm -rf "$gctmp"
 fi
 
-# ── restricted execution (ADR-0176): containment, limits, disclosure and refusals ─────────────
-# A host without the sandbox tools FAILS here: a skipped containment test reads as a contained one.
-# AX_RESTRICTED_TEST=0 is the explicit way to leave it out, and it says so.
-if [[ "${AX_RESTRICTED_TEST:-1}" == "0" ]]; then
-  echo "==> NOT RUN: restricted execution tests (AX_RESTRICTED_TEST=0); containment is unchecked on this host"
-elif "$root/scripts/ax-restricted-test.sh" > "$work/restricted.log" 2>&1; then
-  echo "==> restricted execution (ADR-0176): $(tail -1 "$work/restricted.log")"
-else
-  echo "==> FAIL: restricted execution (scripts/ax-restricted-test.sh)"
-  grep -v '^PASS ' "$work/restricted.log" | tail -60
-  fail=1
-fi
-
 # ── the no-segfault FUZZ GATE (artex-7r03; ADR-0149 W0) ──────────────────────────────────────
 # The recursive-descent front end used to exit 139 (SIGSEGV, ZERO output) on ~a dozen everyday
 # malformed shapes — an unguarded token-array over-read fed fixnum 0 to a string op (parse.ax).
@@ -859,6 +916,37 @@ if [[ -x "$axcbin" ]]; then
   else
     echo "==> FAIL: artex-msvc.13 floor pin — rc=$fl_rc out: $fl_out"; fail=1
   fi
+fi
+
+echo "    (everything after the test units: $((SECONDS - part_start)) s)"
+exit $fail
+)
+
+# ── the two halves (artex-j5k3) ── side by side on a machine with room for both, else one after the other.
+# The output is that of one after the other.
+part_start=$SECONDS
+if (( mem_gb >= 64 && J > 1 && $(getconf _NPROCESSORS_ONLN) >= 2 * J )); then
+  rest_part > "$work/rest.log" 2>&1 & rest_pid=$!
+  unit_part || fail=1
+  wait "$rest_pid" || fail=1
+  cat "$work/rest.log"
+else
+  unit_part || fail=1
+  part_start=$SECONDS
+  rest_part || fail=1
+fi
+
+# ── restricted execution (ADR-0176): containment, limits, disclosure and refusals ─────────────
+# A host without the sandbox tools FAILS here: a skipped containment test reads as a contained one.
+# AX_RESTRICTED_TEST=0 is the explicit way to leave it out, and it says so.
+if [[ "${AX_RESTRICTED_TEST:-1}" == "0" ]]; then
+  echo "==> NOT RUN: restricted execution tests (AX_RESTRICTED_TEST=0); containment is unchecked on this host"
+elif "$root/scripts/ax-restricted-test.sh" > "$work/restricted.log" 2>&1; then
+  echo "==> restricted execution (ADR-0176): $(tail -1 "$work/restricted.log")"
+else
+  echo "==> FAIL: restricted execution (scripts/ax-restricted-test.sh)"
+  grep -v '^PASS ' "$work/restricted.log" | tail -60
+  fail=1
 fi
 
 if [[ $fail -eq 0 ]]; then echo "==> OK: all Artex test units passed"; else echo "==> FAIL: an Artex test unit failed"; fi

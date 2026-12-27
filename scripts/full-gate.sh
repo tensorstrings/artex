@@ -6,7 +6,7 @@
 #
 # It rewrites compiler/seed from the current source. Both suite rounds run at once: each test unit writes
 # scratch files beside its source and some use fixed names in /tmp, so the second round has a copy of the
-# tree and a private /tmp. The containment tests have time limits and run alone at the end.
+# tree and a private /tmp. The containment tests have time limits and run at the end, with nothing else beside the two rounds of them.
 # AX_GATE_J: jobs of each suite (default: a third of the cores, at most 12). AX_GATE_MEM: memory limit of the
 # whole run (default 56G, at most half of the machine); without a systemd user session it runs without one.
 set -uo pipefail
@@ -21,6 +21,7 @@ cache="${XDG_CACHE_HOME:-$HOME/.cache}/artex-gate"; L="${1:-$cache/logs}"
 mkdir -p "$cache" "$L" && L="$(cd "$L" && pwd)" || exit 2
 find "$L" -maxdepth 1 \( -name '*.log' -o -name '*.sec' \) -delete
 cores="$(getconf _NPROCESSORS_ONLN)"; J=$(( cores / 3 > 12 ? 12 : cores / 3 > 0 ? cores / 3 : 1 )); J="${AX_GATE_J:-$J}"
+F=$(( J * 2 / 3 > 0 ? J * 2 / 3 : 1 ))   # jobs of the three longest fuzz runs
 if [[ -z "${AX_MLIR_BIN:-}" && -d "$HOME/.cache/artex-mlir/bin" ]]; then export AX_MLIR_BIN="$HOME/.cache/artex-mlir/bin"; fi
 ulimit -s unlimited 2>/dev/null; t0=$SECONDS; bad=""
 at() { echo "$1: $((SECONDS - t0)) s"; }
@@ -38,19 +39,24 @@ r() { n=$1; shift; local s=$SECONDS; "$@" > "$L"/$n.log 2>&1; echo "rc $?" >> "$
 export AX_RESTRICTED_TEST=0   # runs below, alone: it has time limits
 r suite env AX_TEST_J="$J" scripts/ax-test.sh &
 r ownsuite own env AX_BACKEND=own AX_TEST_J="$J" scripts/ax-test.sh &
-( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 4 loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
+( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
   r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4 ) &
-( r smoke scripts/native-smoke.sh; r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
+r smoke scripts/native-smoke.sh &
+( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
   for f in compiler/proofs/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
-( r owntest own python3 scripts/ax-own-test.py -j 6; r arrays own python3 scripts/ax-array-fuzz.py; r ownarrays own env AX_BACKEND=own python3 scripts/ax-array-fuzz.py
-  r ownloops own env AX_BACKEND=own python3 scripts/ax-algebra-fuzz.py 9100 200 4 loops; r ownjoin own env AX_BACKEND=own python3 scripts/ax-algebra-fuzz.py 9100 200 4 join ) &
+for part in forms refuse divide jit; do r owntest-$part own python3 scripts/ax-own-test.py -j 6 --part $part & done
+r owntest-planted own python3 scripts/ax-own-test.py -j 6 --part planted --no-gc &    # the comparison without the collector, then the planted errors
+r owntest-agree-gc own python3 scripts/ax-own-test.py -j 6 --part agree --gc-only &
+( r arrays own python3 scripts/ax-array-fuzz.py; r ownarrays own env AX_BACKEND=own python3 scripts/ax-array-fuzz.py ) &
+( r ownloops own env AX_BACKEND=own python3 scripts/ax-algebra-fuzz.py 9100 200 "$F" loops; r ownjoin own env AX_BACKEND=own python3 scripts/ax-algebra-fuzz.py 9100 200 4 join ) &
 wait
 at "parallel part after"
-r restricted scripts/ax-restricted-test.sh
-r ownrestricted env AX_BACKEND=own scripts/ax-restricted-test.sh
+r restricted scripts/ax-restricted-test.sh &
+r ownrestricted env -C "$C/tree" AX_BACKEND=own scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
+wait
 at "all after"
-for n in suite ownsuite loops table fuse join tier split smoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest arrays ownarrays ownloops ownjoin restricted ownrestricted; do
+for n in suite ownsuite loops table fuse join tier split smoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,jit,planted,agree-gc} arrays ownarrays ownloops ownjoin restricted ownrestricted; do
   if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]

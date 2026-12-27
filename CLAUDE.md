@@ -78,7 +78,7 @@ then re-run `scripts/rebuild-native.sh` from the canonical seeds.
 
 **Full gate before a push.** `scripts/full-gate.sh` does the re-bless, both suite rounds (clang and our
 own backend), every fuzzer, smoke, demos and the Lean proofs, side by side under a memory limit
-(about 17 minutes on 32 cores). It rewrites `compiler/seed`; do not edit the tree while it runs.
+(about 7 minutes on 32 cores). It rewrites `compiler/seed`; do not edit the tree while it runs.
 
 **The native self-hosted toolchain (`artex-0tb.14`).** The compile path runs the self-hosted
 compiler as a standalone native binary — Artex → LLVM IR → clang, **no Rust** (ADR-0036).
