@@ -452,13 +452,17 @@ module.exports = grammar({
 
     // `for x in a..b` / `for x in a..=b` / `for x in xs` — ranges are
     // loop-header-only syntax (ADR-0116), so the bounds live right here.
-    for_statement: $ => seq(
+    for_statement: $ => seq($._for_header, field('body', $.block)),
+    // the element can have a tuple's or a struct's pattern (ADR-0228)
+    _for_header: $ => seq(
       'for',
-      field('cursor', $.identifier),
+      choice(
+        field('cursor', $.identifier),
+        field('pattern', choice($.tuple_pattern, $.paren_pattern, $.constructor_pattern)),
+      ),
       'in',
       field('iterable', $._expression),
       optional(seq(choice('..', '..='), field('high', $._expression))),
-      field('body', $.block),
     ),
 
     // `PAT = e` after `if let` / `while let` (parse_if_let, parse_while_let; ADR-0149)
@@ -525,6 +529,8 @@ module.exports = grammar({
       $.lambda_expression,
       $.block,
       $.array_expression,
+      $.comprehension_expression,
+      $.dict_expression,
       $.tuple_expression,
       $.paren_expression,
       $.at_expression,
@@ -705,6 +711,15 @@ module.exports = grammar({
     ),
 
     array_expression: $ => seq('[', commaSep($._expression), ']'),
+
+    // `[e for x in xs if c]` (ADR-0228)
+    comprehension_expression: $ => seq('[', field('element', $._expression), $.for_clause, repeat(choice($.for_clause, $.if_clause)), ']'),
+    for_clause: $ => $._for_header,
+    if_clause: $ => seq('if', field('condition', $._expression)),
+
+    // `{"a": 1}` (ADR-0228): the keys are string literals
+    dict_expression: $ => seq('{', $.dict_entry, repeat(seq(',', $.dict_entry)), optional(','), '}'),
+    dict_entry: $ => seq(field('key', $.string), ':', field('value', $._expression)),
 
     paren_expression: $ => seq('(', $._expression, ')'),
     // two or more elements, optional trailing comma (parse_tuple, ADR-0149)

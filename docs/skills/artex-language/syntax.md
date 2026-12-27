@@ -39,8 +39,8 @@ result of `f(x)`; `f(x) (y)` with a space is two expressions.
 | strings | `"text"`, `"a\tb\n"`, `"\x41"` | double quotes only; `'x'` is [AX0001] |
 | interpolation | `"n=${n + 1} xs=${xs}"` | `{n}` without `$` is literal text |
 | Bool | `true`, `false` | prints `true`/`false` |
-| list | `[1, 2, 3]`, `list()` | |
-| dict | `dict()` then `insert(d, "k", v)` | no `{"k": v}` literal [AX0002] |
+| list | `[1, 2, 3]`, `list()`, `[x * 2 for x in xs if x > 0]` | |
+| dict | `{"a": 1}`, `dict()`, `insert(d, k, v)` | literal keys are strings; `{}` is an empty block |
 | tuple | `(1, "a")`, `t.0` | |
 | none / null | `None` (an `Option`) | `null` is [AX0003] |
 
@@ -101,6 +101,7 @@ fn size(n: i64) -> Str {
 - Comparisons do not chain: `0 < a < 2` is an error; write `0 < a && a < 2`.
 - `for i in 0..n { }` (n excluded), `for i in 0..=n { }`, `for x in xs { }`, `while c { }`,
   `break`, `continue`. No `loop`, no labels, no `break value`. Ranges exist only in `for`.
+- `for (a, b) in pairs { }` and `for P(x, y) in ps { }` take the element apart.
 - `for i in range(10)` is [AX0004] (`range` is not a function); `std::list::range_list(a, b)`
   builds a list.
 
@@ -178,7 +179,7 @@ fn main() -> i64 {
 ## Things that do not exist
 
 `loop`, `break value`, labelled breaks, field or index assignment,
-compound assignment, semicolons, character literals, a dict literal, `null`,
+compound assignment, semicolons, character literals, `null`,
 exceptions (use effects), classes, inheritance, interfaces in the usual sense (there is a
 `structure`/`instance` mechanism used to overload `==`; avoid it unless asked), variadic
 arguments, string formatting functions (use `${}`), threads.
