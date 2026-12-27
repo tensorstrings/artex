@@ -5,8 +5,8 @@
 #   scripts/full-gate.sh [log directory]      default: ~/.cache/artex-gate/logs
 #
 # It rewrites compiler/seed from the current source. Both suite rounds run at once: each test unit writes
-# scratch files beside its source and some use fixed names in /tmp, so the second round has a copy of the
-# tree and a private /tmp. The containment tests have time limits and run at the end, with nothing else beside the two rounds of them.
+# scratch files beside its source, some use fixed names in /tmp and one a fixed port, so the second round has a copy of the
+# tree, a private /tmp and a network of its own. The containment tests have time limits and run at the end, with nothing else beside the two rounds of them.
 # AX_GATE_J: jobs of each suite (default: a third of the cores, at most 12). AX_GATE_MEM: memory limit of the
 # whole run (default 56G, at most half of the machine); without a systemd user session it runs without one.
 set -uo pipefail
@@ -34,7 +34,7 @@ mkdir "$C/tree" "$C/tmp"; tar --exclude=.git --exclude='*__ntest*' -cf - . | tar
 # some checks ask git for the tracked files: the copy gets an index of its own with the same list
 git ls-files -z > "$C/list"; ( cd "$C/tree" && git init -q && git add -f --pathspec-from-file="$C/list" --pathspec-file-nul ) > "$L/copy.log" 2>&1 || { echo copy FAILED; tail -5 "$L/copy.log"; exit 1; }
 cmp "$C/list" <(git -C "$C/tree" ls-files -z) || exit 1
-own() { bwrap --dev-bind / / --bind "$C/tmp" /tmp --chdir "$C/tree" "$@"; }
+own() { bwrap --dev-bind / / --unshare-net --bind "$C/tmp" /tmp --chdir "$C/tree" "$@"; }
 r() { n=$1; shift; local s=$SECONDS; "$@" > "$L"/$n.log 2>&1; echo "rc $?" >> "$L"/$n.log; echo "$((SECONDS - s))" > "$L"/$n.sec; }
 export AX_RESTRICTED_TEST=0   # runs below, alone: it has time limits
 r suite env AX_TEST_J="$J" scripts/ax-test.sh &
