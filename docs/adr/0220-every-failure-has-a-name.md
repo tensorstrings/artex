@@ -32,7 +32,10 @@ it: clang, the own backend, `eval.ax` and `prep.ax`. Some deaths did not:
    Str with the ` --> file:line:col` block. Only the death reads it. `ax_rt_callee` replaces the two calls that
    a call of a function value had, so that path has one call less.
 4. **A local name wins over everything**, whatever it holds. A call through it either calls the function it
-   holds or dies, after its arguments, on every tier.
+   holds or dies, after its arguments, on every tier. Loops, literals, `${..}`, slices and regions become calls
+   of builtins such as `len` and `push`, and these must not go to a local. So `local_marks` (`shadow.ax`) adds a
+   byte that no source name holds to each local with such a name, on the tokens, before the parse. The calls
+   the parser makes keep the plain name, and messages leave the byte out.
 5. **An embedded program carries its places**: the path and length of each module, and the text of a module
    whose names were rewritten. The sources need not be there when it runs.
 6. **A `for` has its own test**: a List or an f32 array. It takes the place of the test of `len`, and there is
@@ -41,6 +44,8 @@ it: clang, the own backend, `eval.ax` and `prep.ax`. Some deaths did not:
    It is not printed: a `main` that ends in `print(..)` printed its text twice.
 8. **`axc interp-run` refuses a builtin called with the wrong number of arguments**, with the words of the
    check. The rest of the types stay unchecked there.
+9. **A lambda in a typed `let` or `var` must have the argument count of the declared type.** Only the count is
+   checked: a function type there is still `Dyn` to the checker.
 
 ## Consequences
 

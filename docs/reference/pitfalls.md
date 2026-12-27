@@ -697,6 +697,11 @@ names it.
 - **A native program printed the result of `main` when it was no integer**, so
   `fn main() { print("hi") }` printed `hi` twice. The result is dropped, as on the interpreter.
 - `axc interp-run` refuses a builtin called with the wrong number of arguments, as `ax check` does.
+- **A local named `len`, `get`, `push` or like another builtin broke the code around it.** Loops, list
+  literals, `${..}` and slices call these builtins, and the call went to the local: a check error, or a
+  wrong call. Any such name is now fine for a local. Your own call `len(x)` still means the local.
+- **`let f: (i64) -> i64 = fn(a, b) => a + b` passed the check** and died at the first call. `ax check`
+  now refuses a lambda whose number of parameters is not the one in its declared type.
 
 ## Changed on 2026-12-19 (Bool has its own run-time value, ADR-0172)
 

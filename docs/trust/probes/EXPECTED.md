@@ -68,7 +68,7 @@ it changes, update the documents (ADR-0174).
 | `h11_generic_value` | a generic function called through a `Dyn` value checks its non-`T` parameter at entry, both (VISION §3 says it does not: stale) |
 | `h12_shallow_nested` | `Dyn` `[[1, 2], ["a"]]` into `List[List[i64]]`: dies at the inner element read, both |
 | `h12b_shallow_accept` | `Dyn` `["a", "b"]` into a `List[i64]` parameter: accepted, `len` is 2, both |
-| `h13_fnlet_arity` | `let f: (i64) -> i64 = fn(a, b) => a + b`: check ok; dies named with its position, the same words on both (ADR-0220) |
+| `h13_fnlet_arity` | `let f: (i64) -> i64 = fn(a, b) => a + b`: check refuses it at the lambda, with both argument counts (ADR-0220) |
 | `h14_never_returns` | `fn bug() -> Never { 5 }`: check ok, prints 5, both |
 | `h15_bool_render` | Bool through `Dyn` prints `1`; `[true]` prints `[1]`, both |
 | `h16_struct_update` | `P(x: 5, ..p)`: prints `P(5, 2)`, both (ADR-0217; before: refused, `AX0015`) |

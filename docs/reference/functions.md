@@ -20,7 +20,8 @@ stack for each call; when the stack is full, the program ends with `error: the s
 calls are nested too deeply` and exit code 1.
 
 A call through a local name uses what that name holds, also when a function, builtin or effect
-operation has the same name. If it holds no function, the program ends with a named error:
+operation has the same name. The builtins that loops, literals and slices call are not affected by
+your names, so a parameter may be called `len`. If the local holds no function, the program ends with a named error:
 
 ```artex
 // The body of a function is a block; its last expression is the result.
