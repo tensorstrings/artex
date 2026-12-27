@@ -126,7 +126,7 @@ returns a list returns a **new** one (the inputs are not mutated).
 | `sort_by(xs, cmp)` | the same with `cmp(a, b)` returning negative, zero or positive |
 | `sort_by_key(xs, key)` | the same, ordered by `key(x)` (a number or a `Str`); `key` is called once per element |
 | `max_by(xs, cmp)` / `min_by(xs, cmp)` | extreme element as an `Option` |
-| `join(xs, sep) -> Str` | text join of printable elements |
+| `join(xs, sep) -> Str` | the elements as text with `sep` between them; any values, O(n log n) in the length of the text |
 | `index_map(xs, f)` | like `map` but `f(i, x)` |
 | `range_list(a, b)` | `[a, a+1, ..., b-1]` |
 | `enumerate(xs)` | list of `(index, element)` tuples |
@@ -635,7 +635,7 @@ interpreter).
 | `sb_push(b, s)` / `sb_push_i64(b, n)` / `sb_push_char(b, code)` | append text / a decimal integer / one byte; return `b` |
 | `sb_len(b)` | bytes so far |
 | `sb_build(b)` | the finished `Str` (no copy) |
-| `sb_join(xs, sep)` / `str_repeat(s, n)` | O(n) versions of `join` / `repeat` |
+| `sb_join(xs, sep)` / `str_repeat(s, n)` | `join` of strings / `repeat` through a builder: one copy of each byte |
 
 ## `std::rand`, `std::time`
 

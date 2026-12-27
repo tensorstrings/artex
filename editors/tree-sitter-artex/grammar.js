@@ -452,7 +452,11 @@ module.exports = grammar({
 
     // `for x in a..b` / `for x in a..=b` / `for x in xs` — ranges are
     // loop-header-only syntax (ADR-0116), so the bounds live right here.
-    for_statement: $ => seq($._for_header, field('body', $.block)),
+    for_statement: $ => seq(
+      $._for_header,
+      optional(seq('where', field('invariant', $._expression))),     // ADR-0230
+      field('body', $.block),
+    ),
     // the element can have a tuple's or a struct's pattern (ADR-0228)
     _for_header: $ => seq(
       'for',
