@@ -514,14 +514,16 @@ fn lia_core(vc: Dyn, lenok: i64) -> i64 {
         else { cases_go(dnf_prod_go(cs, get(ng, 1), 0, 0, list()), 0, get(h, 0), 2, lenok) }
     }
 }
-// the VERIFY-tier discharge (ADR-0162): the lia floor above, then — only when it is UNKNOWN — a
+// the VERIFY-tier discharge (ADR-0162): the lia floor above, then — unless it is VALID — a
 // bounded search for a concrete counterexample (cex_find), checked by evaluating every hypothesis
 // and the goal with the runtime's own integer semantics. 2 VALID / 0 INVALID / 1 UNKNOWN. The
 // check tier keeps calling discharge_lia (no search on the compile path).
 pub fn discharge_native(vc: Dyn) -> i64 {
     let r = discharge_lia(vc)
     // a function-term VC (slot 4) is never searched: an application's value is not ours to pick.
-    if r == 1 && len(vc) == 4 { if get(cex_find(vc), 0) == "some" { 0 } else { 1 } } else { r }
+    // lia's own INVALID needs the input too: there is none to show when another hypothesis speaks of
+    // a length, or when the only models lie beyond 2^60 (ev_wide). Those stay UNKNOWN.
+    if r != 2 && len(vc) == 4 { if get(cex_find(vc), 0) == "some" { 0 } else { 1 } } else { r }
 }
 
 // ═══ NON-LINEAR LOWERING (ADR-0162 §4) ═══════════════════════════════════════════════════════════
@@ -914,31 +916,34 @@ fn nl_facts(at: Dyn, hyps: Dyn, st: Dyn) -> Dyn {
 // Refused outright: a VC over a length ("$len$…": length is mutable, as lia refuses), or with a
 // shape it cannot evaluate (an "unsupported" node). Caps: <= 6 free variables, <= 4096
 // candidates, candidate values from {0, ±1, ±2, ±3} and the VC's own constants c, c±1 (|c| <= 1e6);
-// every intermediate value bounded by 2^40 (a product's operands by 2^30) — out of range is "no
-// value", never a trap. ["some", assignment] or ["none"].
+// every intermediate value bounded by 2^60, as in cert.ax — out of range is "no value",
+// never a trap. ["some", assignment] or ["none"].
 fn ev_ok(n: i64) -> Dyn { push(push(list(), 1), n) }
 fn ev_bad() -> Dyn { push(push(list(), 0), 0) }
-fn ev_big(n: i64) -> Bool { n > 1099511627776 || n < 0 - 1099511627776 }
-fn ev_chk(n: i64) -> Dyn { if ev_big(n) { ev_bad() } else { ev_ok(n) } }
+// `lim` bounds every value: 2^60 for a counterexample, 2^40 (a product's operands 2^30) for a ground
+// condition of a function-term VC. Each is the bound cert.ax has for the same thing (ev, xev).
+fn ev_wide() -> i64 { 1152921504606846976 }
+fn ev_gnd() -> i64 { 1099511627776 }
+fn ev_chk(n: i64, lim: i64) -> Dyn { if n > lim || n < 0 - lim { ev_bad() } else { ev_ok(n) } }
 fn ev_v(r: Dyn) -> i64 { get(r, 1) }
-fn ev_op(g: Dyn, x: i64, y: i64) -> Dyn {
-    if g == "add" { ev_chk(x + y) }
-    else if g == "sub" { ev_chk(x - y) }
-    else if g == "mul" { if lia_iabs(x) > 1073741824 || lia_iabs(y) > 1073741824 { ev_bad() } else { ev_chk(x * y) } }
+fn ev_op(g: Dyn, x: i64, y: i64, lim: i64) -> Dyn {
+    if g == "add" { ev_chk(x + y, lim) }
+    else if g == "sub" { ev_chk(x - y, lim) }
+    else if g == "mul" { if !mag_ok(lia_iabs(x), lia_iabs(y)) || (lim == ev_gnd() && (lia_iabs(x) > 1073741824 || lia_iabs(y) > 1073741824)) { ev_bad() } else { ev_chk(x * y, lim) } }
     else if y == 0 { ev_bad() }   // a division by zero traps at run time: no counterexample there
-    else if g == "div" { ev_chk(x / y) }
-    else { ev_chk(x % y) }
+    else if g == "div" { ev_chk(x / y, lim) }
+    else { ev_chk(x % y, lim) }
 }
-fn ev_term(t: Dyn, asg: Dyn) -> Dyn {
+fn ev_term(t: Dyn, asg: Dyn, lim: i64) -> Dyn {
     let g = get(t, 0)
-    if g == "int" { ev_chk(get(t, 1)) }
+    if g == "int" { ev_chk(get(t, 1), lim) }
     else if g == "var" { if has(asg, get(t, 1)) { ev_ok(get(asg, get(t, 1))) } else { ev_bad() } }
     else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
-        let a = ev_term(get(t, 1), asg)
+        let a = ev_term(get(t, 1), asg, lim)
         if get(a, 0) == 0 { a }
         else {
-            let b = ev_term(get(t, 2), asg)
-            if get(b, 0) == 0 { b } else { ev_op(g, ev_v(a), ev_v(b)) }
+            let b = ev_term(get(t, 2), asg, lim)
+            if get(b, 0) == 0 { b } else { ev_op(g, ev_v(a), ev_v(b), lim) }
         }
     }
     else { ev_bad() }
@@ -948,28 +953,32 @@ fn ev_cmp(op: Dyn, x: i64, y: i64) -> Bool {
     else if op == ">=" { x >= y } else if op == "==" { x == y } else { x != y }
 }
 // 1 true, 0 false, -1 cannot evaluate.
-pub fn ev_pred(p: Dyn, asg: Dyn) -> i64 {
+fn ev_pred(p: Dyn, asg: Dyn, lim: i64) -> i64 {
     let g = get(p, 0)
     if g == "cmp" {
-        let a = ev_term(get(p, 2), asg)
-        let b = ev_term(get(p, 3), asg)
+        let a = ev_term(get(p, 2), asg, lim)
+        let b = ev_term(get(p, 3), asg, lim)
         if get(a, 0) == 0 || get(b, 0) == 0 { 0 - 1 } else if ev_cmp(get(p, 1), ev_v(a), ev_v(b)) { 1 } else { 0 }
     }
     else if g == "and" {
-        let a = ev_pred(get(p, 1), asg)
-        let b = ev_pred(get(p, 2), asg)
+        let a = ev_pred(get(p, 1), asg, lim)
+        let b = ev_pred(get(p, 2), asg, lim)
         if a == 0 || b == 0 { 0 } else if a == 1 && b == 1 { 1 } else { 0 - 1 }
     }
     else if g == "or" {
-        let a = ev_pred(get(p, 1), asg)
-        let b = ev_pred(get(p, 2), asg)
+        let a = ev_pred(get(p, 1), asg, lim)
+        let b = ev_pred(get(p, 2), asg, lim)
         if a == 1 || b == 1 { 1 } else if a == 0 && b == 0 { 0 } else { 0 - 1 }
     }
     else { 0 - 1 }
 }
-fn ev_all(ps: Dyn, i: i64, asg: Dyn) -> Bool { if i < len(ps) { if ev_pred(get(ps, i), asg) == 1 { ev_all(ps, i + 1, asg) } else { false } } else { true } }
+fn ev_all(ps: Dyn, i: i64, asg: Dyn) -> Bool { if i < len(ps) { if ev_pred(get(ps, i), asg, ev_wide()) == 1 { ev_all(ps, i + 1, asg) } else { false } } else { true } }
+// does every comparison of `p` have a value? cert.ax evaluates both sides of an `or`, so a true side
+// does not excuse a division by zero in the other.
+fn ev_def(p: Dyn, asg: Dyn) -> Bool { if get(p, 0) == "cmp" { ev_pred(p, asg, ev_wide()) >= 0 } else { ev_def(get(p, 1), asg) && ev_def(get(p, 2), asg) } }
+fn ev_defs(ps: Dyn, i: i64, asg: Dyn) -> Bool { if i < len(ps) { if ev_def(get(ps, i), asg) { ev_defs(ps, i + 1, asg) } else { false } } else { true } }
 // does `w` witness that `vc` is INVALID: every hypothesis true, the goal false?
-pub fn cex_check(vc: Dyn, w: Dyn) -> Bool { if ev_all(get(vc, 0), 0, w) { ev_pred(get(vc, 1), w) == 0 } else { false } }
+pub fn cex_check(vc: Dyn, w: Dyn) -> Bool { if ev_all(get(vc, 0), 0, w) { ev_pred(get(vc, 1), w, ev_wide()) == 0 && ev_def(get(vc, 1), w) && ev_defs(get(vc, 0), 0, w) } else { false } }
 fn cx_vars_t(t: Dyn, acc: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "var" { insert(acc, get(t, 1), 1) }
@@ -983,6 +992,7 @@ fn cx_vars_p(p: Dyn, acc: Dyn) -> Dyn {
     else { acc }
 }
 fn cx_vars_ps(ps: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { cx_vars_ps(ps, i + 1, cx_vars_p(get(ps, i), acc)) } else { acc } }
+fn cx_vars(vc: Dyn) -> Dyn { keys(cx_vars_p(get(vc, 1), cx_vars_ps(get(vc, 0), 0, dict()))) }
 fn cx_consts_t(t: Dyn, acc: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "int" { if lia_iabs(get(t, 1)) <= 1000000 { insert(acc, int_to_str(get(t, 1)), get(t, 1)) } else { acc } }
@@ -1063,7 +1073,7 @@ fn cx_res1(defs: Dyn, i: i64, asg: Dyn, prog: i64) -> i64 {
         let d = get(defs, i)
         if has(asg, get(d, 0)) { cx_res1(defs, i + 1, asg, prog) }
         else {
-            let r = ev_term(get(d, 1), asg)
+            let r = ev_term(get(d, 1), asg, ev_wide())
             if get(r, 0) == 1 { let u = insert(asg, get(d, 0), ev_v(r))  cx_res1(defs, i + 1, asg, prog + 1) } else { cx_res1(defs, i + 1, asg, prog) }
         }
     } else { prog }
@@ -1083,7 +1093,7 @@ pub fn cex_find(vc: Dyn) -> Dyn {
     if len(vc) < 4 || vc_big(vc) { push(list(), "none") }
     else {
         let hyps = get(vc, 0)
-        let vs = keys(cx_vars_p(get(vc, 1), cx_vars_ps(hyps, 0, dict())))
+        let vs = cx_vars(vc)
         if has_len_var(vs, 0) || cx_unsup_p(get(vc, 1)) || cx_unsup_ps(hyps, 0) { push(list(), "none") }
         else {
             let seen = dict()
@@ -1107,25 +1117,21 @@ pub fn cex_find(vc: Dyn) -> Dyn {
 // could leave ±2^60 is skipped / abandons the candidate). For an exact elimination this IS a
 // model; otherwise it is only a guess — either way it counts only if cex_check accepts it on the
 // ORIGINAL VC. Reaches counterexamples the grid cannot (`(x + 1) / 3 == 3` needs x = 8).
-fn cx_elim(cs: Dyn, v: Str) -> Dyn { cx_pairs(select_sign(cs, v, 1, 0, list()), select_sign(cs, v, 0 - 1, 0, list()), v, 0, 0, select_sign(cs, v, 0, 0, list())) }
-fn cx_pairs(pos: Dyn, neg: Dyn, v: Str, pi: i64, ni: i64, acc: Dyn) -> Dyn {
-    if pi < len(pos) {
-        if ni < len(neg) {
-            let cp = get(pos, pi)
-            let cn = get(neg, ni)
-            cx_pairs(pos, neg, v, pi, ni + 1, if pair_small(cp, cn, v) { push(acc, cp_mk_comb(cp, cn, 0 - cn_coeff_of(cn, v), cn_coeff_of(cp, v), v)) } else { acc })
-        } else { cx_pairs(pos, neg, v, pi + 1, 0, acc) }
-    } else { acc }
-}
-// stages[i] = the set before eliminating vars[i]; [] when a stage passes 200 constraints (cap).
+// The eliminations are those of fm: same order, combine_pairs, caps. So for every case that fm calls
+// satisfiable and exact, the back-substitution finds an integer model (artex-xdie: an elimination of
+// its own, with a lower cap and no gcd step, gave up on systems of equations that fm had refuted).
+// stages[i] = the set before eliminating vars[i]; [] on a contradiction or past a cap.
 fn cx_stages(cs: Dyn, vars: Dyn, vi: i64, acc: Dyn) -> Dyn {
-    if len(cs) > 200 { list() }
-    else if vi < len(vars) {
+    if has_contradiction(cs, 0) { list() }
+    else if vi >= len(vars) { push(acc, cs) }
+    else if len(cs) > 400 { list() }
+    else {
         let v = get(vars, vi)
-        if len(select_sign(cs, v, 1, 0, list())) * len(select_sign(cs, v, 0 - 1, 0, list())) > 4000 { list() }
-        else { cx_stages(cx_elim(cs, v), vars, vi + 1, push(acc, cs)) }
+        let pos = select_sign(cs, v, 1, 0, list())
+        let neg = select_sign(cs, v, 0 - 1, 0, list())
+        if len(pos) * len(neg) > 4000 { list() }
+        else { cx_stages(combine_pairs(pos, neg, v, 0, 0, select_sign(cs, v, 0, 0, list())), vars, vi + 1, push(acc, cs)) }
     }
-    else { push(acc, cs) }
 }
 // Σ_{k≠v} c_k·asg_k + konst, guarded: [ok, value].
 fn cx_rest(c: Dyn, v: Str, asg: Dyn, ks: Dyn, i: i64, acc: i64) -> Dyn {
@@ -1159,16 +1165,28 @@ fn cx_bound(st: Dyn, v: Str, asg: Dyn, i: i64, b: Dyn) -> Dyn {
         }
     } else { b }
 }
-fn cx_backsub(stages: Dyn, vars: Dyn, idx: i64, asg: Dyn) -> Dyn {
+// each value is the lower bound (near = 0), or the one nearest 0 (near = 1: the numbers stay small).
+fn cx_backsub(stages: Dyn, vars: Dyn, idx: i64, asg: Dyn, near: i64) -> Dyn {
     if idx >= 0 {
         let v = get(vars, idx)
         let b = cx_bound(get(stages, idx), v, asg, 0, push(push(push(push(push(list(), 1), 0), 0), 0), 0))
         if get(b, 0) == 0 { insert(dict(), "@bad", 1) }
         else {
-            let val = if get(b, 1) == 1 { get(b, 2) } else if get(b, 3) == 1 { get(b, 4) } else { 0 }
-            if ev_big(val) { insert(dict(), "@bad", 1) } else { cx_backsub(stages, vars, idx - 1, insert(asg, v, val)) }
+            let val = if get(b, 1) == 1 && (near == 0 || get(b, 2) > 0) { get(b, 2) } else if get(b, 3) == 1 && (near == 0 || get(b, 4) < 0) { get(b, 4) } else { 0 }
+            if lia_iabs(val) > ev_wide() { insert(dict(), "@bad", 1) } else { cx_backsub(stages, vars, idx - 1, insert(asg, v, val), near) }
         }
     } else { asg }
+}
+// the assignment a case's stages give, completed over the VC's names; [] when cex_check refuses it.
+fn cx_guess(vc: Dyn, defs: Dyn, st: Dyn, vars: Dyn, near: i64) -> Dyn {
+    let asg = cx_backsub(st, vars, len(vars) - 1, dict(), near)
+    if has(asg, "@bad") { list() }
+    else {
+        let u = cx_resolve(defs, asg, 0)
+        // a name the case does not hold (`y == y`, an untaken disjunct) is free: 0.
+        let w = wt_fill(cx_vars(vc), 0, asg)
+        if cex_check(vc, w) { push(list(), w) } else { list() }
+    }
 }
 fn cx_fm_cases(vc: Dyn, defs: Dyn, cases: Dyn, i: i64) -> Dyn {
     if i < len(cases) {
@@ -1176,14 +1194,10 @@ fn cx_fm_cases(vc: Dyn, defs: Dyn, cases: Dyn, i: i64) -> Dyn {
         let vars = keys(collect_vars(cs, 0, dict()))
         let st = cx_stages(cs, vars, 0, list())
         if len(st) == 0 { cx_fm_cases(vc, defs, cases, i + 1) }
-        else if has_contradiction(get(st, len(vars)), 0) { cx_fm_cases(vc, defs, cases, i + 1) }
         else {
-            let asg = cx_backsub(st, vars, len(vars) - 1, dict())
-            if has(asg, "@bad") { cx_fm_cases(vc, defs, cases, i + 1) }
-            else {
-                let u = cx_resolve(defs, asg, 0)
-                if cex_check(vc, asg) { push(push(list(), "some"), asg) } else { cx_fm_cases(vc, defs, cases, i + 1) }
-            }
+            let g0 = cx_guess(vc, defs, st, vars, 0)
+            let g = if len(g0) == 0 { cx_guess(vc, defs, st, vars, 1) } else { g0 }
+            if len(g) == 0 { cx_fm_cases(vc, defs, cases, i + 1) } else { push(push(list(), "some"), get(g, 0)) }
         }
     } else { push(list(), "none") }
 }
@@ -1941,7 +1955,7 @@ fn wt_fill(vs: Dyn, i: i64, asg: Dyn) -> Dyn { if i < len(vs) { wt_fill(vs, i + 
 pub fn lia_witness(vc: Dyn) -> Dyn {
     let r = if len(vc) >= 5 || vc_big(vc) { push(list(), "none") } else { cex_find(vc) }
     if get(r, 0) == "some" {
-        let a = wt_fill(keys(cx_vars_p(get(vc, 1), cx_vars_ps(get(vc, 0), 0, dict()))), 0, dict_copy(get(r, 1)))
+        let a = wt_fill(cx_vars(vc), 0, dict_copy(get(r, 1)))
         if cex_check(vc, a) { push(push(list(), "refuted"), asg_pairs(a, keys(a), 0, list())) } else { list() }
     } else { list() }
 }
@@ -2433,21 +2447,21 @@ fn fx_eqn(a: Dyn, b: Dyn, sb: Dyn) -> Dyn {
     if g == "val" { vpc("==", a, fx_st(get(b, 1), sb)) }
     else if g == "bool" {
         let p = fx_sp(get(b, 1), sb)
-        let gv = ev_pred(p, dict())
+        let gv = ev_pred(p, dict(), ev_gnd())
         if gv == 1 { vpc("==", a, vti(1)) } else if gv == 0 { vpc("==", a, vti(0)) }
         else { vt2("or", vt2("and", p, vpc("==", a, vti(1))), vt2("and", lx_neg(p), vpc("==", a, vti(0)))) }
     }
     else {
         let c = fx_sp(get(b, 1), sb)
-        let gv = ev_pred(c, dict())
+        let gv = ev_pred(c, dict(), ev_gnd())
         if gv == 1 { fx_eqn(a, get(b, 2), sb) } else if gv == 0 { fx_eqn(a, get(b, 3), sb) }
         else { vt2("or", vt2("and", c, fx_eqn(a, get(b, 2), sb)), vt2("and", lx_neg(c), fx_eqn(a, get(b, 3), sb))) }
     }
 }
 // NOT pre_1 OR .. OR x, a ground-false disjunct dropped; a ground-true one makes the fact `0 <= 0`.
 fn fx_gdisj(ds: Dyn, x: Dyn) -> Dyn { if fx_gany(ds, 0) { vpc("<=", vti(0), vti(0)) } else { fx_disj(fx_gkeep(ds, 0, list()), 0, x) } }
-fn fx_gany(ds: Dyn, i: i64) -> Bool { if i < len(ds) { if ev_pred(get(ds, i), dict()) == 1 { true } else { fx_gany(ds, i + 1) } } else { false } }
-fn fx_gkeep(ds: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ds) { fx_gkeep(ds, i + 1, if ev_pred(get(ds, i), dict()) == 0 { acc } else { push(acc, get(ds, i)) }) } else { acc } }
+fn fx_gany(ds: Dyn, i: i64) -> Bool { if i < len(ds) { if ev_pred(get(ds, i), dict(), ev_gnd()) == 1 { true } else { fx_gany(ds, i + 1) } } else { false } }
+fn fx_gkeep(ds: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ds) { fx_gkeep(ds, i + 1, if ev_pred(get(ds, i), dict(), ev_gnd()) == 0 { acc } else { push(acc, get(ds, i)) }) } else { acc } }
 fn fx_sb(ps: Dyn, as2: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(ps) && i < len(as2) { fx_sb(ps, as2, i + 1, insert(acc, get(ps, i), get(as2, i))) } else { acc } }
 // the fact of request kind `k` at atom index `ai` (the unatomized formula), or [] when the record
 // gives none (no post / no body / a precondition outside the fragment).
