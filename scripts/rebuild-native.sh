@@ -88,6 +88,7 @@ obj=own-obj; (( own )) || obj=mac-obj
 compile() { local why; why=$("$boot" "$obj" "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; }; }
 # the program axc_seed from the seeds: LLVM's lli runs the seed, which does what is given ($1 ..)
 plain() { sed -E 's/^(@[^ ]+ = internal )thread_local /\1/' "$1"; }
+loops() { "$(llvm opt)" -passes='function(sroa,tailcallelim)' - -o -; }
 run_seed() {
   gunzip -c "$seed" > "$out/seed.ll"
   gunzip -c "$rtseed" > "$rt"
@@ -96,11 +97,12 @@ run_seed() {
   if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$out/axc_seed"; touch "$key"; return; fi
   lli="$(llvm lli)"
   echo "    $lli runs the seed; about a minute, once per seed"
-  # lli has no thread-local variables on a Mac. The compiler starts no threads, so there it runs a copy with plain ones.
+  # On a Mac it runs a copy. lli has no thread-local variables there, and the compiler starts no threads. lli also
+  # does not make loops of self-calls, and the 64 MB of stack a Mac allows are not enough without that.
   local run="$out/seed.ll" lib="$rt"
   if [[ "$AX_HOST" == darwin-arm64 ]]; then
-    run="$out/seed.run.ll"; lib="$out/rt.run.ll"
-    plain "$out/seed.ll" > "$run"; plain "$rt" > "$lib"
+    run="$out/seed.run.bc"; lib="$out/rt.run.bc"
+    { plain "$out/seed.ll" | loops > "$run" && plain "$rt" | loops > "$lib"; } || { echo "rebuild-native: FAIL — opt on the seed"; exit 1; }
   fi
   "$lli" -O0 --extra-module="$lib" "$run" "$1" "$out/axc_seed" "$out/seed.ll" "$rt" \
     || { echo "rebuild-native: FAIL — the seed did not make itself a program"; exit 1; }
