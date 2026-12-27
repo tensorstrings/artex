@@ -167,7 +167,8 @@ cp "$root"/compiler/selfhost/{rt,gc}.ax "$(dirname "$axc")/rt.o" "$odd/"
 cp native.src env.ax
 expect 0 env AX_GC=1 AX_RT_SRC="$odd/rt.ax" AX_GC_SRC="$odd/gc.ax" AX_RT_CACHE="$odd" "$axc" build env.ax
 [[ ! -e env.rt.ll ]] || fail 'the prebuilt runtime was not used'
-mv env.gc.ll "$odd/gc.ll"
+[[ ! -e env.gc.ll ]] || rm env.gc.ll
+"$axc" emit-gc "$odd/gc.ax" > "$odd/gc.ll"
 expect 0 env AX_GC=1 AX_RT_LIB="$odd/rt.o" AX_GC_LIB="$odd/gc.ll" AX_RT_CACHE=/dev/null/disabled "$axc" build env.ax
 expect 7 ./env
 
