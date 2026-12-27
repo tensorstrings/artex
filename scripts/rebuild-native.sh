@@ -111,12 +111,12 @@ link() {
 boot="$out/axc_gen1"
 if (( own )); then
   [[ "$AX_HOST" == linux-x86_64 ]] || { echo "rebuild-native: --own and --dev are for x86-64 Linux"; exit 2; }
-  [[ -x "$boot" ]] || { echo "rebuild-native: --own and --dev need one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
+  [[ -x "$boot" && -x "$out/ownaxc.exe" ]] || { echo "rebuild-native: --own and --dev need one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
   export AX_BACKEND=own
   compile() { local why; why=$("$boot" own-obj "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; }; }
-  # $1 = the IR of a compiler, $2 = the program: on top of the runtime, the collector and gcoff.ll
+  # $1 = the IR of a compiler, $2 = the program, $3 = the base to put it on
   own_axc() {
-    "$boot" own-base "$out/ownaxc.exe" "$gcoff" "$gc" "$rt" && "$boot" own-exe "$2.new" "$out/ownaxc.exe" "$1" \
+    "$boot" own-exe "$2.new" "$3" "$1" \
       || { echo "rebuild-native: FAIL — our own backend did not make $2"; exit 1; }
     mv -f "$2.new" "$2"
   }
@@ -124,10 +124,10 @@ if (( own )); then
   printf '@ax_gc_default = global i64 0\n' > "$gcoff"
   if (( !dev )); then
     echo "==> stage C (gen1): the last axc_gen1 emits the compiler from current source, and compiles it itself"
-    "$boot" emit-lib selfhost/rt.ax > "$rt"
-    "$boot" emit-gc selfhost/gc.ax > "$gc"
+    # gen1 gets the runtime of the last build, as it gets the seed's in the other chain: the current rt.ax may
+    # need a function that only the current compiler emits
     emit_self "$boot" > "$out/gen1.ll"
-    own_axc "$out/gen1.ll" "$out/axc_own1"
+    own_axc "$out/gen1.ll" "$out/axc_own1" "$out/ownaxc.exe"
     boot="$out/axc_own1"
   fi
 else
@@ -170,7 +170,11 @@ compile "$gc" "$out/gc.o"
   sed -n 's/^declare .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$out/interp.ll"
   echo '};'; } > "$out/rt.dyn"
 if [[ "$AX_HOST" != darwin-arm64 ]]; then export_dynamic="-Wl,--gc-sections,-z,noseparate-code,-z,pack-relative-relocs,--dynamic-list=$out/rt.dyn"; fi
-if (( own )); then own_axc "$out/gen2.ll" "$out/axc"; else link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"; fi
+if (( own )); then
+  "$boot" own-base "$out/ownaxc.new.exe" "$gcoff" "$gc" "$rt" || { echo "rebuild-native: FAIL — our own backend did not make the runtime"; exit 1; }
+  own_axc "$out/gen2.ll" "$out/axc" "$out/ownaxc.new.exe"
+else link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"
+fi
 
 # gen3 runs UNDER THE COLLECTOR (AX_GC=1, the heaviest compile in the repo): gen2 (untracked
 # emit) == gen3 (collected emit) byte-for-byte then continuously proves the collector never
@@ -197,6 +201,7 @@ cp selfhost/rt.ax selfhost/gc.ax "$out/"
 if [[ "$AX_HOST" == linux-x86_64 ]]; then
   "$out/axc" own-base "$out/own.exe" "$rt"
   "$out/axc" own-base "$out/owngc.exe" "$gc" "$rt"
+  "$out/axc" own-base "$out/ownaxc.new.exe" "$gcoff" "$gc" "$rt"      # what --own and --dev put a compiler on
   "$out/axc" own-base "$out/owninterp.exe" "$gc" "$rt" "$out/interp.ll"
 fi
 
@@ -222,6 +227,7 @@ fi
 
 if (( !own )) && [[ -n "$objs" ]]; then ls -t "$objs"/*.o | tail -n +9 | xargs rm -f; fi
 
+if (( !dev )); then if [[ -e "$out/ownaxc.new.exe" ]]; then mv -f "$out/ownaxc.new.exe" "$out/ownaxc.exe"; fi; fi
 if (( own && !dev )); then
   cp "$out/axc" "$boot.new"; mv -f "$boot.new" "$out/axc_gen1"; rm -f "$boot"      # the next --own starts from this one
   echo "==> OK: axc rebuilt by itself, without clang and without a linker; fixpoint byte-for-byte -> $out/axc"

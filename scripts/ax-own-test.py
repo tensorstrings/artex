@@ -164,7 +164,7 @@ def self_build(tmp):
         os.makedirs(os.path.dirname(f"{t}/{f}"), exist_ok=True)
         shutil.copy(f"{ROOT}/{f}", f"{t}/{f}")
     os.makedirs(t + "/compiler/target/native")
-    shutil.copy(NATIVE + "/axc_gen1", t + "/compiler/target/native/")
+    for f in ("axc_gen1", "ownaxc.exe"): shutil.copy(f"{NATIVE}/{f}", t + "/compiler/target/native/")
     for n in ("clang", "gcc", "cc", "c99", "as", "ld", "ld.lld", "ld.gold", "ld.bfd", "lld", "llc", "opt"):
         open(f"{no}/{n}", "w").write(f"#!/bin/sh\necho {n} was started >> {no}/started\nexit 99\n")
         os.chmod(f"{no}/{n}", 0o755)
