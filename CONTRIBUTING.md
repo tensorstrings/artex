@@ -3,7 +3,7 @@
 ## Build and test loop
 
 Build on x86-64 Linux with LLVM 17 or newer (`lli`, `opt`, `llc`: the package `llvm`), or on
-Apple Silicon macOS with the Xcode Command Line Tools. Use a native arm64 shell on macOS. From the repo root:
+Apple Silicon macOS with the same (`brew install llvm`). Use a native arm64 shell on macOS. From the repo root:
 
 ```bash
 scripts/rebuild-native.sh     # rebuild the compiler `axc` from the checked-in seed + source

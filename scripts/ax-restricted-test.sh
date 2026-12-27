@@ -303,7 +303,7 @@ edited() {
 }
 test_n20_missing_mechanism_is_refused() {
   probe a14_plain_ok
-  local tool tools=(sandbox_exec xcrun); (( mac )) || tools=(bwrap systemd_run sha256sum)
+  local tool tools=(sandbox_exec); (( mac )) || tools=(bwrap systemd_run sha256sum)
   for tool in "${tools[@]}"; do edited "$tool" /nonexistent/tool; restricted "$entry"; refused "/nonexistent/tool is missing"; done
 }
 test_n20_sandbox_that_does_nothing_is_refused() {

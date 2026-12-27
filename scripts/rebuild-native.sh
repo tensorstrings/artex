@@ -13,7 +13,7 @@
 #   gen3  axc emits current source (under AX_GC=1)           -> assert == gen2  (fixpoint)
 #
 # On x86-64 Linux the compiler turns its IR into programs itself (own.ax, elf.ax; ADR-0212, ADR-0219): no C
-# compiler and no linker runs. On Apple Silicon clang still does that.
+# compiler and no linker runs. On Apple Silicon LLVM's opt and llc compile the same IR and macho.ax links it (ADR-0221).
 #
 # Every link is emitted IR only (ADR-0124): the program module carries its own entry floor
 # (argv state + abort stubs), rt.ll the value model + the weak non-GC floor, gc.ll the
@@ -38,7 +38,14 @@ dev=0; if [[ "${1:-}" == --dev ]]; then dev=1; fi
 cd "$(dirname "$0")/../compiler"
 source ../scripts/native-host.sh
 own=0; if [[ "$AX_HOST" == linux-x86_64 ]]; then own=1; fi
-(( own )) || command -v clang >/dev/null || { echo "rebuild-native: clang not found (the compiled foundation)"; exit 2; }
+# LLVM's program $1 of version 17 or newer: from $AX_LLVM_BIN, else the PATH, else where Homebrew keeps it
+llvm() {
+  local v; for v in "${AX_LLVM_BIN:+$AX_LLVM_BIN/$1}" "$1" "$1"-{22,21,20,19,18,17} "/opt/homebrew/opt/llvm/bin/$1"; do
+    if [[ -n "$v" ]] && command -v "$v" >/dev/null; then echo "$v"; return; fi
+  done
+  echo "rebuild-native: this needs LLVM's $1: install the package llvm (17 or newer), or set AX_LLVM_BIN" >&2; return 1
+}
+if (( !own )); then opt="$(llvm opt)"; llc="$(llvm llc)"; llvm lli >/dev/null; fi
 
 # Emitting the whole compiler is deeply recursive. Lift the stack limit so axc's recursive
 # descent over its own source does not overflow.
@@ -51,7 +58,7 @@ rtseed="seed/rt.ll.gz"
 # the unit ENTRY — axc resolves the use graph itself (ADR-0064 b2; the mods= lockstep is dead).
 entry="selfhost/artex.ax"
 # The compiler's own IR leaves out the inlinable runtime copies (ADR-0169 fix 4): they made axc a third
-# larger and doubled the CPU time clang needs, and axc is no faster with them.
+# larger and doubled the CPU time LLVM needs, and axc is no faster with them.
 emit_self() { AX_RT_INLINE=0 "$1" emit "$entry" axc_main; }
 
 # link emitted IR against the Artex value-model library (+ optionally the collector). `$rt`
@@ -62,29 +69,23 @@ emit_self() { AX_RT_INLINE=0 "$1" emit "$entry" axc_main; }
 rt="$out/rt.ll"
 gc="$out/gc.ll"
 gcoff="$out/gcoff.ll"
-# --export-dynamic (ADR-0100): axc's own @ax_* runtime symbols must be dlopen-visible so the
-# interpreter tier (axc test/repl) can run JIT'd objects that call back into the value model.
-# -O2: LLVM tail-call elimination is the compiler's own O(1)-stack floor (ADR-0116 gate 2).
-export_dynamic=-Wl,--export-dynamic
-if [[ "$AX_HOST" == darwin-arm64 ]]; then export_dynamic=-Wl,-export_dynamic; fi
-# Drop unreachable code, as a user build does (llvm.ax ll_gc_flags); Darwin keeps every symbol.
-sections=(); [[ "$AX_HOST" == darwin-arm64 ]] || sections=(-ffunction-sections)
 # compile the IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just made ($4).
-# With a fresh seed the three generations are equal and clang (28 s of CPU) runs once.
+# With a fresh seed the three generations are equal and LLVM runs once.
 # Across runs too (artex-j5k3): an object is kept under the SHA-256 of its IR, the flags and the version of
-# clang, so `--refresh-seed` and the run that checks the new seeds compile the same IR once. The emitters
-# always run; only clang on known bytes is saved. AX_OBJ_CACHE=0 turns it off; the newest 8 are kept.
-clang_id=""; (( own )) || clang_id="$(clang --version | head -2) ${sections[*]:-}"
+# LLVM, so `--refresh-seed` and the run that checks the new seeds compile the same IR once. The emitters
+# always run; only LLVM on known bytes is saved. AX_OBJ_CACHE=0 turns it off; the newest 8 are kept.
+llvm_id=""; (( own )) || llvm_id="$("$llc" --version | head -4)"
 objs="$out/objs"
 if [[ "${AX_OBJ_CACHE:-1}" == 0 ]] || ! command -v sha256sum >/dev/null; then objs=""; else mkdir -p "$objs"; fi
 compile() {
   if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
   local key=""
   if [[ -n "$objs" ]]; then
-    key="$objs/$( { printf '%s\n' "$clang_id"; cat "$1"; } | sha256sum | cut -d' ' -f1).o"
+    key="$objs/$( { printf '%s\n' "$llvm_id"; cat "$1"; } | sha256sum | cut -d' ' -f1).o"
     if [[ -s "$key" ]]; then cp "$key" "$2"; touch "$key"; return; fi
   fi
-  clang -O2 ${sections[@]+"${sections[@]}"} -Wno-override-module -c "$1" -o "$2" || return
+  "$opt" -O2 "$1" -o "$2.bc" && "$llc" -O2 -filetype=obj "$2.bc" -o "$2" || return
+  rm -f "$2.bc"
   if [[ -n "$key" ]]; then cp "$2" "$key.${2##*/}" && mv "$key.${2##*/}" "$key"; fi      # no BASHPID in the bash 3.2 of macOS
 }
 # wait for each of the given jobs; one failure is a failure
@@ -96,14 +97,11 @@ compile_self() {
   sed '/^define /s/ {$/ optsize {/' "$1" > "$2.ll"
   compile "$2.ll" "$2"; rm -f "$2.ll"
 }
+# the program $1 from these objects, linked by the compiler $boot
 link() {
-  local log
-  # -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) resolve from libm at link.
-  if ! log=$(clang -O2 "$export_dynamic" "$@" -lm 2>&1); then
-    printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
-    echo "rebuild-native: FAIL — clang link failed for ${*: -1}"; exit 1
-  fi
-  printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
+  local to="$1"; shift
+  "$boot" mac-exe "$to.new" "$@" || { echo "rebuild-native: FAIL — our linker did not make $to"; exit 1; }
+  mv -f "$to.new" "$to"
 }
 boot="$out/axc_gen1"
 if (( dev && !own )); then echo "rebuild-native: --dev is for x86-64 Linux"; exit 2; fi
@@ -126,10 +124,7 @@ if (( own )); then
     gunzip -c "$rtseed" > "$rt"
     key=""; if [[ -n "$objs" ]]; then key="$objs/$(cat "$out/seed.ll" "$rt" | sha256sum | cut -d' ' -f1).seed"; fi
     if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$out/axc_seed"; touch "$key"; else
-      lli=""; for v in "${AX_LLVM_BIN:+$AX_LLVM_BIN/lli}" lli lli-22 lli-21 lli-20 lli-19 lli-18 lli-17; do
-        if [[ -n "$v" ]] && command -v "$v" >/dev/null; then lli="$v"; break; fi
-      done
-      [[ -n "$lli" ]] || { echo "rebuild-native: the first build runs the seed with LLVM's lli: install the package llvm (17 or newer), or set AX_LLVM_BIN"; exit 2; }
+      lli="$(llvm lli)"
       echo "    $lli runs the seed; about a minute, once per seed"
       "$lli" -O0 --extra-module="$rt" "$out/seed.ll" own-seed "$out/axc_seed" "$out/seed.ll" "$rt" \
         || { echo "rebuild-native: FAIL — the seed did not make itself a program"; exit 1; }
@@ -144,18 +139,19 @@ if (( own )); then
 else
 rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
-echo "==> stage A: clang the checked-in seeds (axc IR + rt value model) -> axc_seed (pure IR)"
+echo "==> stage A: LLVM compiles the checked-in seeds (axc IR + rt value model); the seed links itself -> axc_seed"
 gunzip -c "$seed" > "$out/seed.ll"
 gunzip -c "$rtseed" > "$rt"
-# seed-vintage links carry no collector: axc_seed/axc_gen1 only EMIT (untracked either way);
-# rt.ll's weak non-GC floor closes the GC symbols. The collector joins at stage D.
+# no collector here: axc_seed and axc_gen1 only emit, and rt.ll's weak floor closes its names
 compile_self "$out/seed.ll" "$out/seed.o"
-link "$out/seed.o" "$rt" -o "$out/axc_seed"
+compile "$rt" "$out/seedrt.o"
+"$(llvm lli)" -O0 --extra-module="$rt" "$out/seed.ll" mac-exe "$out/axc_seed" "$out/seed.o" "$out/seedrt.o" \
+  || { echo "rebuild-native: FAIL — the seed did not link itself"; exit 1; }
 
 echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
 emit_self "$out/axc_seed" > "$out/gen1.ll"
 compile_self "$out/gen1.ll" "$out/gen1.o" "$out/seed.ll" "$out/seed.o"
-link "$out/gen1.o" "$rt" -o "$out/axc_gen1"      # gen1 links the SEED rt (old value model, still correct)
+boot="$out/axc_seed" link "$out/axc_gen1" "$out/gen1.o" "$out/seedrt.o"      # the SEED's rt (old value model, still correct)
 fi
 
 echo "==> stage C2: gen1 (current codegen) re-emits rt.ll from CURRENT rt.ax"
@@ -173,18 +169,12 @@ compile "$out/interp.ll" "$out/interp.o" & job_interp=$!
 (( own )) || compile_self "$out/gen2.ll" "$out/gen2.o" "$out/gen1.ll" "$out/gen1.o"
 compile "$rt" "$out/rt.o"
 compile "$gc" "$out/gc.o"
-# JIT objects (ADR-0100) call the value model and nothing else in the host: export what an application
-# module can declare and the two runtime modules define, not the compiler's own functions. The compiler
-# looks up ax_args_n itself (project.ax pj_argc).
-{ echo '{ ax_args_n; ax_args_p; g_rg_any;'
-  sed -n 's/^define .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$rt" "$gc"
-  sed -n 's/^declare .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$out/interp.ll"
-  echo '};'; } > "$out/rt.dyn"
-if [[ "$AX_HOST" != darwin-arm64 ]]; then export_dynamic="-Wl,--gc-sections,-z,noseparate-code,-z,pack-relative-relocs,--dynamic-list=$out/rt.dyn"; fi
 if (( own )); then
   "$boot" own-base "$out/ownaxc.exe" "$gcoff" "$gc" "$rt" || { echo "rebuild-native: FAIL — our own backend did not make the runtime"; exit 1; }
   own_axc "$out/gen2.ll" "$out/axc" "$out/ownaxc.exe"
-else link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"
+else
+  compile "$gcoff" "$out/gcoff.o"
+  link "$out/axc" "$out/gen2.o" "$out/gcoff.o" "$out/rt.o" "$out/gc.o"
 fi
 
 # gen3 runs UNDER THE COLLECTOR (AX_GC=1, the heaviest compile in the repo): gen2 (untracked
@@ -204,7 +194,7 @@ join "$job_interp" || { echo "rebuild-native: FAIL — interp.ll was refused"; e
 
 # What a build would otherwise make from rt.ax and gc.ax every time (llvm.ax rt_built). The two source
 # copies go last: axc uses the pieces only while they equal the sources.
-echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl, rt.dyn; ADR-0144)"
+echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl; ADR-0144)"
 "$out/axc" emit-inl > "$out/rt.inl"
 cp selfhost/rt.ax selfhost/gc.ax "$out/"
 # What a build puts a program on (ADR-0212, elf.ax elf_base): the runtime as a program with fixed addresses, alone,
