@@ -10,11 +10,18 @@ The body is a block and its last expression is the result. To leave earlier, wri
 `return v` ([below](#return)).
 
 Annotations may be left off; the result is then `Dyn`. `main() -> i64` is the entry point
-of a program and its result is the process exit code.
+of a program and its result is the process exit code. A result of another kind (an unannotated
+`main` that ends in a `print`, say) is dropped, and the exit code is 0.
 
 Recursion is the basic repetition. A self call in tail position runs in constant stack in a
 native program, so a million-step loop written as recursion is fine there. On the interpreter
-tier it runs in constant memory too, but it is slower than native code:
+tier it runs in constant memory too, but it is slower than native code. Any other recursion takes
+stack for each call; when the stack is full, the program ends with `error: the stack is full: the
+calls are nested too deeply` and exit code 1.
+
+A call through a local name uses what that name holds, also when a function, builtin or effect
+operation has the same name. The builtins that loops, literals and slices call are not affected by
+your names, so a parameter may be called `len`. If the local holds no function, the program ends with a named error:
 
 ```artex
 // The body of a function is a block; its last expression is the result.

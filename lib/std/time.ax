@@ -2,8 +2,13 @@
 // the L8 dlsym seam (ADR-0100/0136, the std/proc call3 template): posix clock_gettime enters by
 // dlopen + dlsym + call3 — NO new native-floor intrinsic. The timespec is read back
 // through a caller-owned mem_alloc scratch (the ADR-0135 buffer floor) and freed after the reads
-// (the transient-scratch pattern). Scope is exactly the four reads below — no sleep, no
-// formatting, no date math (future rungs, if ever).
+// (the transient-scratch pattern).
+//
+// SLEEP AND DATES (artex-msvc.62). `sleep_ms` waits in posix poll() with no descriptors, as std/proc
+// does. Everything about dates is pure integer Artex: no localtime_r, no strftime, no time zone
+// database. A date is a `UtcTime`, in UTC only, in the proleptic Gregorian calendar (the present rules
+// extended to every year), with year 0 = 1 BC and negative years before it, and Unix time's rule that
+// every day has 86400 seconds, so leap seconds do not exist here.
 //
 // REPRESENTATION: i64 NANOSECONDS as plain fixnums, not boxed f64 seconds. timespec on 64-bit
 // Linux and Darwin is 16 bytes — tv_sec (i64) at byte 0, tv_nsec (i64) at byte 8; both load64-read RAW and
@@ -19,10 +24,11 @@
 // unrecoverable ambient breakage, so it dies NAMED with a distinct exit code (79/80) — never a
 // silent 0 masquerading as a timestamp.
 //
-// TIER STORY: native by construction, like every seam module (the proc.ax:25 law) — the
-// interpreter does not carry load64/mem_free, so a multi-shot (gr[*]) region calling these reads
-// error-prints and yields 0 today (artex-msvc.28 tracks the named-refusal fix; found by the
-// msvc.22 review pass).
+// TIER STORY: both tiers. The clocks and the sleep go through the seam, which the interpreter carries
+// too; the date functions are pure.
+
+use std::option::{Option, Some, None}
+use std::str::{is_digit, pad_start}
 
 // The process already links libc or libSystem. Probe the handle at runtime.
 // CLOCK_REALTIME is 0 on both hosts; CLOCK_MONOTONIC is Linux 1, Darwin 6.
@@ -64,3 +70,192 @@ pub fn now_ms() -> i64 { now_ns() / 1_000_000 }
 
 /// Monotonic milliseconds from an arbitrary origin — mono_ns() / 1_000_000. Non-decreasing.
 pub fn mono_ms() -> i64 { mono_ns() / 1_000_000 }
+
+/// Wait at least `n` milliseconds; returns 0. `n <= 0` returns at once. The time is measured on the
+/// monotonic clock, so a signal that interrupts the wait or a clock adjustment does not shorten it.
+pub fn sleep_ms(n: i64) -> i64 {
+    if n > 0 {
+        let end = mono_ns() + n * 1_000_000
+        let poll = dlsym(sys_dlopen(untag(0)), "poll")
+        var left := end - mono_ns()
+        while left > 0 {
+            // poll takes a C int, so a long wait is made of parts; rounded up, so as not to spin
+            let ms = if left > 1_000_000_000_000_000 { 1_000_000_000 } else { (left + 999_999) / 1_000_000 }
+            call3(poll, untag(0), untag(0), untag(ms))
+            left := end - mono_ns()
+        }
+        0
+    } else { 0 }
+}
+
+/// a date and time of day in UTC. `utc_from_secs`, `utc_from_ns` and `utc_parse` make one with every
+/// field in range: `month` 1..12, `day` 1..31, `hour` 0..23, `minute` and `second` 0..59, `nano`
+/// 0..999999999.
+pub struct UtcTime {
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nano: i64,
+}
+
+// a / b rounded down (`/` rounds toward zero), b > 0.
+pure fn time_fdiv(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b < 0 { q - 1 } else { q }
+}
+
+// days from 1970-01-01 to year y, month m (1..12), day d. The year is taken to start in March, which
+// puts the leap day last, and 400 years have exactly 146097 days (days_from_civil, H. Hinnant).
+pure fn time_days(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m > 2 { y } else { y - 1 }
+    let era = time_fdiv(yy, 400)
+    let yoe = yy - era * 400
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1
+    era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468
+}
+
+// the inverse of `time_days`, with a time of day in seconds and nanoseconds.
+pure fn time_civil(days: i64, secs: i64, nano: i64) -> UtcTime {
+    let z = days + 719_468
+    let era = time_fdiv(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400
+    UtcTime(year: if m > 2 { y } else { y + 1 }, month: m, day: doy - (153 * mp + 2) / 5 + 1, hour: secs / 3600, minute: secs / 60 % 60, second: secs % 60, nano: nano)
+}
+
+/// the date and time `secs` seconds after 1970-01-01T00:00:00Z (before it when negative).
+pub pure fn utc_from_secs(secs: i64) -> UtcTime {
+    let days = time_fdiv(secs, 86_400)
+    time_civil(days, secs - days * 86_400, 0)
+}
+
+/// the date and time `ns` nanoseconds after 1970-01-01T00:00:00Z: `utc_from_ns(now_ns())` is now.
+pub pure fn utc_from_ns(ns: i64) -> UtcTime {
+    let secs = time_fdiv(ns, 1_000_000_000)
+    let days = time_fdiv(secs, 86_400)
+    time_civil(days, secs - days * 86_400, ns - secs * 1_000_000_000)
+}
+
+/// seconds from 1970-01-01T00:00:00Z to `t`, negative before it; `nano` is dropped. A field outside its
+/// range carries into the next, as C's timegm does: month 13 is January of the next year, and day 30 of
+/// February is 1 or 2 March. So `utc_from_secs(utc_to_secs(t))` puts a computed date in order.
+pub pure fn utc_to_secs(t: UtcTime) -> i64 {
+    let years = time_fdiv(t.month - 1, 12)
+    let days = time_days(t.year + years, t.month - years * 12, t.day)
+    days * 86_400 + t.hour * 3600 + t.minute * 60 + t.second
+}
+
+/// nanoseconds from 1970-01-01T00:00:00Z to `t`, `now_ns`'s unit. They fit in an i64 for the years 1824
+/// to 2115; for a date outside, the program stops with the overflow error.
+pub pure fn utc_to_ns(t: UtcTime) -> i64 {
+    utc_to_secs(t) * 1_000_000_000 + t.nano
+}
+
+// a number >= 0 with at least `n` digits.
+pure fn time_pad(v: i64, n: i64) -> Str {
+    pad_start(int_to_str(v), n, "0")
+}
+
+/// `t` in ISO 8601: "2026-12-27T09:05:00Z". A fraction appears only when `nano` is not 0, with 3, 6 or 9
+/// digits. A year outside 0..9999 is written with a sign and at least four digits ("-0044", "+12026").
+/// The fields are written as they are.
+pub pure fn utc_iso(t: UtcTime) -> Str {
+    let y = t.year
+    let year = if y < 0 { concat("-", time_pad(0 - y, 4)) } else if y > 9999 { "+${y}" } else { time_pad(y, 4) }
+    let n = t.nano
+    let frac = if n == 0 { "" }
+    else if n % 1_000_000 == 0 { concat(".", time_pad(n / 1_000_000, 3)) }
+    else if n % 1000 == 0 { concat(".", time_pad(n / 1000, 6)) }
+    else { concat(".", time_pad(n, 9)) }
+    "${year}-${time_pad(t.month, 2)}-${time_pad(t.day, 2)}T${time_pad(t.hour, 2)}:${time_pad(t.minute, 2)}:${time_pad(t.second, 2)}${frac}Z"
+}
+
+// the number written by the two digits of `s` at `i`, or -1 when they are not two digits.
+pure fn time_two(s: Str, i: i64) -> i64 {
+    if i + 2 <= len(s) && is_digit(substr(s, i, 2)) { str_to_int(substr(s, i, 2)) } else { -1 }
+}
+
+pure fn time_at(s: Str, i: i64, c: Str) -> Bool {
+    i < len(s) && substr(s, i, 1) == c
+}
+
+pure fn time_month_len(y: i64, m: i64) -> i64 {
+    if m == 2 { if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { 29 } else { 28 } }
+    else if m == 4 || m == 6 || m == 9 || m == 11 { 30 }
+    else { 31 }
+}
+
+/// the time an ISO 8601 text names, as `Some(t)` in UTC, or `None` when it is not one. The forms read are
+/// "2026-12-27" (midnight UTC) and "2026-12-27T09:05", the latter with optional seconds and fraction
+/// (":07", ":07.25"; digits after the ninth are dropped) and always with an offset: "Z", "+02:00" or
+/// "+02". A time without an offset is `None`, because it does not say which moment it means: append "Z" if
+/// it is UTC. Years are four digits, or a sign and 4 to 9 digits. `None` also for a date that does not
+/// exist (February 29 in a common year), second 60, hour 24, and spaces.
+pub pure fn utc_parse(s: Str) -> Option[UtcTime] {
+    let signed = time_at(s, 0, "-") || time_at(s, 0, "+")
+    let y0 = if signed { 1 } else { 0 }
+    var p := y0
+    while p < len(s) && is_digit(substr(s, p, 1)) {
+        p := p + 1
+    }
+    let digits = p - y0
+    let size = if digits >= 4 && digits <= 9 { str_to_int(substr(s, y0, digits)) } else { 0 }
+    let year = if time_at(s, 0, "-") { 0 - size } else { size }
+    let month = time_two(s, p + 1)
+    let day = time_two(s, p + 4)
+    let date_ok = (digits == 4 || (signed && digits > 4 && digits <= 9))
+    && !(size == 0 && time_at(s, 0, "-"))
+    && time_at(s, p, "-") && month >= 1 && month <= 12
+    && time_at(s, p + 3, "-") && day >= 1 && day <= time_month_len(year, month)
+    if !date_ok { None }
+    else if p + 6 == len(s) { Some(UtcTime(year: year, month: month, day: day, hour: 0, minute: 0, second: 0, nano: 0)) }
+    else { time_parse_clock(s, p + 6, year, month, day) }
+}
+
+// the rest of `utc_parse`: "T", the time of day and the offset, from index `p` on.
+pure fn time_parse_clock(s: Str, p: i64, year: i64, month: i64, day: i64) -> Option[UtcTime] {
+    let hour = time_two(s, p + 1)
+    let minute = time_two(s, p + 4)
+    var ok := time_at(s, p, "T") && hour >= 0 && hour < 24 && time_at(s, p + 3, ":") && minute >= 0 && minute < 60
+    var second := 0
+    var nano := 0
+    var q := p + 6
+    if ok && time_at(s, q, ":") {
+        second := time_two(s, q + 1)
+        ok := second >= 0 && second < 60
+        q := q + 3
+        if time_at(s, q, ".") {
+            let from = q + 1
+            var unit := 100_000_000
+            q := from
+            while q < len(s) && is_digit(substr(s, q, 1)) {
+                nano := nano + str_to_int(substr(s, q, 1)) * unit
+                unit := unit / 10
+                q := q + 1
+            }
+            ok := ok && q > from
+        } else { 0 }
+    } else { 0 }
+    // the offset, in minutes east of UTC
+    var east := 0
+    if time_at(s, q, "Z") {
+        ok := ok && q + 1 == len(s)
+    } else {
+        let oh = time_two(s, q + 1)
+        let om = if q + 3 == len(s) { 0 } else if time_at(s, q + 3, ":") && q + 6 == len(s) { time_two(s, q + 4) } else { -1 }
+        ok := ok && (time_at(s, q, "+") || time_at(s, q, "-")) && oh >= 0 && oh < 24 && om >= 0 && om < 60
+        east := if time_at(s, q, "-") { 0 - (oh * 60 + om) } else { oh * 60 + om }
+    }
+    if ok {
+        let secs = utc_to_secs(UtcTime(year: year, month: month, day: day, hour: hour, minute: minute - east, second: second, nano: 0))
+        let days = time_fdiv(secs, 86_400)
+        Some(time_civil(days, secs - days * 86_400, nano))
+    } else { None }
+}

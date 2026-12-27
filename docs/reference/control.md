@@ -160,8 +160,10 @@ stay in scope after the loop.
 - `while cond { ... }`
 - `for x in a..b { ... }` walks the half-open range `a, a+1, ..., b-1`; `a..=b` includes `b`.
   Ranges exist only in this position.
-- `for x in xs { ... }` walks a list. The loop variable is a fresh immutable binding per
-  iteration.
+- `for x in xs { ... }` walks a list or an f32 array. The loop variable is a fresh immutable
+  binding per iteration. Nothing else can be walked: for a `Str` write `for i in 0..len(s)` and
+  `s[i]`, for a dict `for k in keys(d)`. The check refuses another type, and a `Dyn` that holds
+  another value ends the program with a named error.
 - `break` exits the innermost loop; `continue` skips to the next iteration. Neither carries a
   value.
 

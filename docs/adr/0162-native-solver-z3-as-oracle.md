@@ -123,6 +123,12 @@ A VC with `/`, `%` or a product of two non-constant terms is lowered before Four
   derived by evaluation. A candidate counts only if every hypothesis evaluates true and the goal
   false, with the runtime's own arithmetic (`cex_check`), values bounded by 2^40 (factors by
   2^30) and division by zero excluded. A VC over a length is never refuted this way.
+  *Changed 2026-12-27 (artex-xdie):* a REFUTED of the linear core rests on `cex_find` too. The
+  core had refuted systems of equations for which the search, with an elimination of its own (a
+  lower cap, no gcd step), found no input: an INTERNAL ERROR. The search now repeats the core's
+  eliminations, so an exact case always gives a model; values go to 2^60, the bound of `cert.ax`.
+  Where no input can be shown (the models lie beyond 2^60, or a hypothesis speaks of a length)
+  the obligation is UNDECIDED.
 - **Robustness found by randomized runs.** FM is capped (a set past 400 constraints or a round
   past 4000 pairs gives up as satisfiable-inexact), and an elimination pair whose combination
   could leave ±2^60 is skipped and marks the round inexact: before, both could kill the

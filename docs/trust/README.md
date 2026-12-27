@@ -194,8 +194,8 @@ The historical region escape `m01` now fails with `AX0032`, but [some escapes
 remain unchecked](../reference/stdlib.md#stdregion). Native builds retain ordinary heap
 allocations by default. Manual mode can reclaim region arenas. A program that ran fine on
 a small input can run out of memory on a large one
-(300,000 short lists: 29.9 MB without the collector, 11.2 MB with it, probe `h27`). A stack
-overflow is a bare `SIGSEGV`, exit 139, on both tiers (probe `h29`).
+(300,000 short lists: 29.9 MB without the collector, 11.2 MB with it, probe `h27`). A full
+stack dies named, without a position (ADR-0220).
 
 ### `ax check --native` prints `ok: … compiles natively`
 

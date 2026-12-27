@@ -44,11 +44,11 @@ it changes, update the documents (ADR-0174).
 | `p15_unhandled_op` | operation with no handler: `error: unhandled effect op \`ask\` ...`, no position, exit 1, both |
 | `p16_dynfield` | field read on an `i64` through an untyped parameter: named, positioned, exit 1, both |
 | `p17_panic` | `panic`: `error: panic: boom`, positioned, exit 101, both |
-| `p18_tuple_dyn` | `t.2` on a `Dyn` pair: `ax check` accepts; dies named, exit 1 on both, but natively without a position (the interpreter prints one) |
+| `p18_tuple_dyn` | `t.2` on a `Dyn` pair: `ax check` accepts; dies named with its position, exit 1, the same words on both (ADR-0220) |
 | `p19_assert_rt` | `assert(c, msg)` fails: named, exit 101, both |
 | `p20_neg_ovf` | `-` overflow: named, exit 1, both |
 | `h28_oom` | under `ulimit -v 300000` only: `error: out of memory - a runtime allocation failed ...`, exit 1 (native) |
-| `h29_stack` | under `ulimit -s 8192` only: depth 10^7 non-tail recursion is `Segmentation fault`, exit 139, no message, both tiers |
+| `h29_stack` | under `ulimit -s 8192` only: non-tail recursion that fills the stack: `error: the stack is full: the calls are nested too deeply`, exit 1, both tiers (ADR-0220; it was a bare `SIGSEGV`). This probe itself prints its sum natively, because the compiler finds a formula for it |
 
 ## Holes and checks
 
@@ -68,7 +68,7 @@ it changes, update the documents (ADR-0174).
 | `h11_generic_value` | a generic function called through a `Dyn` value checks its non-`T` parameter at entry, both (VISION §3 says it does not: stale) |
 | `h12_shallow_nested` | `Dyn` `[[1, 2], ["a"]]` into `List[List[i64]]`: dies at the inner element read, both |
 | `h12b_shallow_accept` | `Dyn` `["a", "b"]` into a `List[i64]` parameter: accepted, `len` is 2, both |
-| `h13_fnlet_arity` | `let f: (i64) -> i64 = fn(a, b) => a + b`: check ok; native dies without position, interpreter with position and other words |
+| `h13_fnlet_arity` | `let f: (i64) -> i64 = fn(a, b) => a + b`: check refuses it at the lambda, with both argument counts (ADR-0220) |
 | `h14_never_returns` | `fn bug() -> Never { 5 }`: check ok, prints 5, both |
 | `h15_bool_render` | Bool through `Dyn` prints `1`; `[true]` prints `[1]`, both |
 | `h16_struct_update` | `P(x: 5, ..p)`: prints `P(5, 2)`, both (ADR-0217; before: refused, `AX0015`) |
@@ -83,11 +83,11 @@ it changes, update the documents (ADR-0174).
 | `h25_raw_literal_store` | `store8` into a literal's cell: native prints `hello`, interpreter prints blanks |
 | `h26_mem` | `load64` far past a 16-byte block: native prints 0, interpreter `SIGSEGV` (139) |
 | `h27_gc_leak`, `h27b_gc_on` | 300,000 short lists: 29.9 MB peak RSS native default, 11.2 MB with `AX_GC=1` |
-| `h30_print_arity` | `print("a", 1)`: `AX0005`, the builtin `print` takes 1 argument (artex-o9u.4; the extra argument was dropped). `axc interp-run` alone does not run the check and still prints `a` |
+| `h30_print_arity` | `print("a", 1)`: `AX0005`, the builtin `print` takes 1 argument (artex-o9u.4; the extra argument was dropped). `axc interp-run` alone refuses it with the same words (ADR-0220) |
 | `h31_handler_missing_clause` | handler with no clause for `two`: check ok; dies `unhandled effect op \`two\`` on both (native after a fallback note) |
 | `h32_set_oob` | `set(xs, 10, 99)` on a 3-list: dies named and positioned, exit 1, both (artex-o9u.4; it was a silent no-op) |
 | `m01_region_escape` | region-born list stored outward through a helper: native default prints `[11, 22, 33]`, interpreter `[11, 22, 33]`, native `AX_GC=1` prints `7` |
-| `m02_memtok` | use after `mem_free`: `ax verify` prints a `manual ... use of \`p\` after free` line, headline `ok`, exit 0; run prints 0 |
+| `m02_memtok` | use after `mem_free`: `ax verify` prints a `manual ... use of \`p\` after free ... REFUTED` line, headline `verify FAILED`, exit 1; run prints 0 |
 | `t01_run_args` | `scripts/ax run t01_run_args.ax A B` prints the program path and two empty lines; the built binary and `axc interp-run` print `A`, `B` |
 | (not kept) | a file named `a$(touch PWNED).ax`: fixed: `ax run` used to create `PWNED` (the name reached a shell unquoted). Now covered by `scripts/hostile-names.sh` |
 
@@ -114,8 +114,8 @@ it changes, update the documents (ADR-0174).
 |---|---|
 | `e09_int_type`, `e09b_typo_type` | an unknown type name (`int`, `Strng`) is accepted and checks nothing: `fn f(x: Strng) -> Strng { x + 1 }`, `f(1)` prints 2, both |
 | `e13_option_noimport` | `Some`, `None`, `Option[i64]` work without `use std::option` |
-| `e17_main_noreturn` | `fn main() { print("hi") }`: native prints `hi` twice, interpreter once |
-| `e17b_main_str` | `fn main() { "result" }`: native prints `result`, interpreter nothing |
+| `e17_main_noreturn` | `fn main() { print("hi") }`: prints `hi` once, exit 0, on both: a result of `main` that is no integer is dropped (ADR-0220) |
+| `e17b_main_str` | `fn main() { "result" }`: prints nothing, exit 0, on both (ADR-0220) |
 | `e22_effect_undeclared` | `AX0010`; its help line says `handle fail(..)` where the effect name `Fail` is meant |
 | `e26_dup` | two `fn f` in one flat file: check ok, the last one wins, both |
 | `e27_cap_binder` | `AX0017` with no position printed |

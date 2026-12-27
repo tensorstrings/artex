@@ -71,7 +71,7 @@ gcoff="$out/gcoff.ll"
 export_dynamic=-Wl,--export-dynamic
 if [[ "$AX_HOST" == darwin-arm64 ]]; then export_dynamic=-Wl,-export_dynamic; fi
 # Drop unreachable code, as a user build does (llvm.ax ll_gc_flags); Darwin keeps every symbol.
-sections=(); [[ "$AX_HOST" == darwin-arm64 ]] || sections=(-ffunction-sections)
+sections=(); [[ "$AX_HOST" == darwin-arm64 ]] || sections=(-ffunction-sections -fdata-sections)
 # compile the IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just made ($4).
 # With a fresh seed the three generations are equal and clang (28 s of CPU) runs once.
 # Across runs too (artex-j5k3): an object is kept under the SHA-256 of its IR, the flags and the version of
