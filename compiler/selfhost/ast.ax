@@ -77,6 +77,9 @@ fn nlit_colon(t: Str, i: i64) -> i64 { if i < len(t) && substr(t, i, 1) != ":" {
 pub fn nlit_head(t: Str) -> i64 { str_to_int(substr(t, 7, nlit_colon(t, 7) - 7)) }   // the ctor-name token index
 pub fn nlit_tag(t: Str) -> Str { let a = nlit_colon(t, 7) + 1  substr(t, a, nlit_colon(t, a) - a) }
 pub fn nlit_fields_raw(t: Str) -> Str { let a = nlit_colon(t, nlit_colon(t, 7) + 1) + 1  substr(t, a, len(t) - a) }
+// does a marker end with `..base` (ADR-0217)? Its last entry is "..@<tok>".
+pub fn nlit_base(t: Str) -> Bool { nlit_is(t) && nlit_dots(t, len(t) - 1) }
+fn nlit_dots(t: Str, i: i64) -> Bool { if ord(char_at(t, i)) == 64 { ord(char_at(t, i - 1)) == 46 } else { nlit_dots(t, i - 1) } }
 // the tag as a NAME REFERENCE: the real struct name for a marker, the tag itself otherwise —
 // so the resolution walk (rs_walk) and visibility see `P`, not the marker string.
 pub fn nlit_ref(t: Str) -> Str { if nlit_is(t) { nlit_tag(t) } else { t } }
@@ -292,6 +295,14 @@ pub fn cast_kind_txt(k: Str) -> Str {
 pub fn bool_sp(i: i64) -> i64 { 0 - 3 - i }
 pub fn is_bool_sp(sp: i64) -> Bool { sp <= 0 - 2 }
 fn num_span(sp: i64) -> i64 { if sp <= 0 - 2 { 0 - 3 - sp } else { sp } }
+// What the cast pass knows about a container goes to native code in the span of the call (typeck.ax ck_known,
+// ADR-0221): plus 2^40 on `get(l, i)`, `l[i]` with `l` a List and on `len(x)` with `x` a Str, List or Dict;
+// plus 2^41 on `s[i]` with `s` a Str.
+pub fn lst_sp(sp: i64) -> i64 { sp + 1099511627776 }
+pub fn str_sp(sp: i64) -> i64 { sp + 2199023255552 }
+pub fn is_lst_sp(sp: i64) -> Bool { sp >= 1099511627775 && sp < 2199023255551 }
+pub fn is_str_sp(sp: i64) -> Bool { sp >= 2199023255551 }
+pub fn plain_sp(sp: i64) -> i64 { if sp < 1099511627775 { sp } else if sp < 2199023255551 { sp - 1099511627776 } else { sp - 2199023255552 } }
 // the position of an expression: an atom's own span, else its LEFTMOST spanned atom —
 // which is the subtree's first source token (modulo parens), the caret rustc/Elm land on.
 // -1 = no source position (a fully synthetic subtree).
@@ -302,7 +313,7 @@ pub fn ae_span(e: AE) -> i64 {
         ANum(n, sp) => num_span(sp),
         AStr(s, sp) => sp,
         AVar(x, sp) => sp,
-        ACall(f, a, sp) => sp,
+        ACall(f, a, sp) => plain_sp(sp),
         ACtor(t, a, sp) => if nlit_is(t) { nlit_head(t) } else { sp },   // a named-literal marker's head token
         AAdd(a, b) => ae_span2(a, b),
         ASub(a, b) => ae_span2(a, b),
@@ -352,10 +363,13 @@ fn ars_list(xs: Dyn, sp: i64, i: i64, acc: Dyn) -> Dyn {
 fn ars_arms(arms: Dyn, sp: i64, i: i64, acc: Dyn) -> Dyn {
     if i < len(arms) {
         match get(arms, i) {
-            Arm(p, g, b) => ars_arms(arms, sp, i + 1, push(acc, Arm(p, ars_list(g, sp, 0, list()), ae_respan(b, sp))))
+            Arm(p, g, b) => ars_arms(arms, sp, i + 1, push(acc, Arm(ars_pat(p, sp), ars_list(g, sp, 0, list()), ae_respan(b, sp))))
         }
     } else { acc }
 }
+// a struct pattern's marker holds token indices too (ADR-0217).
+fn ars_pat(p: APat, sp: i64) -> APat { match p { PCtor(t, subs) => PCtor(ars_tag(t, sp), ars_pats(subs, sp, 0, list())), POr(ps) => POr(ars_pats(ps, sp, 0, list())), _ => p } }
+fn ars_pats(ps: Dyn, sp: i64, i: i64, acc: Dyn) -> Dyn { if i < len(ps) { ars_pats(ps, sp, i + 1, push(acc, ars_pat(get(ps, i), sp))) } else { acc } }
 // skip a digit run (a marker's embedded token index).
 fn ars_digits(s: Str, i: i64) -> i64 {
     if i < len(s) && ord(char_at(s, i)) >= 48 && ord(char_at(s, i)) <= 57 { ars_digits(s, i + 1) } else { i }
@@ -1055,7 +1069,27 @@ fn hco_go(s: Str, i: i64) -> Str {
 pub fn clause_ptypes(k: Str, want: i64, ftable: Dyn) -> Dyn {
     let okey = concat("@opt:", hclause_op(k))
     let ts = if has(ftable, okey) { get(ftable, okey) } else { list() }
-    cpt_pad(ts, want, 0, list())
+    let ps = cpt_pad(ts, want, 0, list())
+    if want > len(ts) && hv_takes(hco_h(k), ftable) { set(ps, want - 1, get(ftable, concat("@hp:", hco_h(k)))) }
+    ps
+}
+fn hco_h(k: Str) -> Str { substr(k, 3, len(k) - len(hclause_op(k)) - 4) }
+
+// ─── handlers that take values (ADR-0216) ────────────────────────────────────────────────
+// `handler H(a: A, b: B) for E` adds a function `H$with(a: A, b: B)` that gives its arguments back as one
+// value (a tuple when there are several), and one more binder, `$hv`, at the end of every clause.
+// "@hp:H" holds the type of that value. `with H(x, y) { b }` is
+//   let $hv$<n> = H$with(x, y)  with H { let $hv = $hv$<n>  b }
+/// does handler `h` take values?
+pub fn hv_takes(h: Str, ft: Dyn) -> Bool { has(ft, concat("@hp:", h)) }
+/// `H` for the function `H$with`, any other name unchanged.
+pub fn hv_shown(f: Str) -> Str { if len(f) > 5 && substr(f, len(f) - 5, 5) == "$with" { substr(f, 0, len(f) - 5) } else { f } }
+/// the variable that holds the values of the `with` whose body is `b`, or "".
+pub fn hv_var(b: AE) -> Str {
+    match b {
+        ALet(x, v, r) => if x == "$hv" { match v { AVar(y, sp) => y, _ => "" } } else { "" },
+        _ => "",
+    }
 }
 fn cpt_pad(ts: Dyn, want: i64, i: i64, acc: Dyn) -> Dyn {
     if i < want { cpt_pad(ts, want, i + 1, push(acc, if i < len(ts) { get(ts, i) } else { "" })) } else { acc }

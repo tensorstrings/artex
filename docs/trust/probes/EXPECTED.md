@@ -71,7 +71,7 @@ it changes, update the documents (ADR-0174).
 | `h13_fnlet_arity` | `let f: (i64) -> i64 = fn(a, b) => a + b`: check ok; native dies without position, interpreter with position and other words |
 | `h14_never_returns` | `fn bug() -> Never { 5 }`: check ok, prints 5, both |
 | `h15_bool_render` | Bool through `Dyn` prints `1`; `[true]` prints `[1]`, both |
-| `h16_struct_update` | `P(x: 5, ..p)`: `AX0015 positional and named fields cannot mix` |
+| `h16_struct_update` | `P(x: 5, ..p)`: prints `P(5, 2)`, both (ADR-0217; before: refused, `AX0015`) |
 | `h17_field_assign` | `p.x := 5`: `AX0018 \`:=\` is a statement, not an expression` |
 | `h18_method` | `p.double()` with no `double` fn: `AX0005 no method \`double\` on \`P\`` (`axc interp-run` prints an interpreter error and `0`, exit 1) |
 | `h19_return` | `return a`: `AX0003 unbound variable \`return\`` |

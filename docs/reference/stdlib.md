@@ -1000,8 +1000,8 @@ cannot write /no/such/dir/diary
 Importing an effect brings its operations with it. Install one handler for each effect the code
 performs; a missing one is `AX0010`. They can be mixed, for example a fake clock with real files.
 
-Every operation takes a `Host`, the value holding the fakes' state, because a handler cannot capture
-a variable. Make one per test with `host_new()`; two of them share nothing. The real handlers use it
+Every operation takes a `Host`, the value holding the fakes' state, because a clause cannot use
+the variables around the `with`. Make one per test with `host_new()`; two of them share nothing. The real handlers use it
 only to keep their random generator.
 
 | Function | Meaning |

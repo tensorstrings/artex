@@ -87,15 +87,15 @@ error[AX0018]: cannot rebind `x`: it was bound with `let` (single-assignment for
   |     ^
 ```
 
-## Tuples
+## Tuples and structs
 
-A tuple destructures in a `let`: `let (a, b) = pair`. Struct and enum values are taken
-apart with field access or `match`; there is no `let Point(a, b) = p` form. See
+A tuple destructures in a `let`: `let (a, b) = pair`. So does a struct, by field name:
+`let Point(x, y) = p`. An enum value is taken apart with `match` or `if let`. See
 [data](data.md).
 
 ## Not yet available
 
-- Destructuring `let` for structs and enums.
+- Destructuring `let` for enums.
 - Assignment to fields and indices with `:=`.
 - A constant keyword: a named constant is a function with no parameters
   (`fn limit() -> i64 { 100 }`).
