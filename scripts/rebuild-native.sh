@@ -13,7 +13,7 @@
 #   gen3  axc emits current source (under AX_GC=1)           -> assert == gen2  (fixpoint)
 #
 # On x86-64 Linux the compiler turns its IR into programs itself (own.ax, elf.ax; ADR-0212, ADR-0219): no C
-# compiler and no linker runs. On Apple Silicon LLVM's opt and llc compile the same IR and macho.ax links it (ADR-0221).
+# compiler and no linker runs. On Apple Silicon LLVM's opt and llc compile the same IR and macho.ax links it (ADR-0222).
 #
 # Every link is emitted IR only (ADR-0124): the program module carries its own entry floor
 # (argv state + abort stubs), rt.ll the value model + the weak non-GC floor, gc.ll the

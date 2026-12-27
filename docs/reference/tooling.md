@@ -451,7 +451,7 @@ AX_BACKEND=llvm scripts/ax test program_tests.ax
 - An executable has fixed addresses, contains the whole runtime (about 110 KB; 6 MB with the interpreter) and has
   no debug information.
 - On Apple Silicon `llvm` is the default and the only choice: LLVM's `opt` and `llc` (17 or newer; `brew install
-  llvm`) compile the program and our own linker writes the signed file. No Xcode tools are used (ADR-0221).
+  llvm`) compile the program and our own linker writes the signed file. No Xcode tools are used (ADR-0222).
 
 `scripts/rebuild-native.sh` builds `axc` itself the same way. The very first build runs the checked-in seed with LLVM's
 `lli`. `--dev` builds `axc` from source in a few seconds, for work on the compiler. It checks nothing: run

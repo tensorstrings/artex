@@ -1,4 +1,4 @@
-# ADR-0221: No clang on Apple Silicon
+# ADR-0222: No clang on Apple Silicon
 
 Status: accepted; not yet run on a Mac. Issue artex-afz0.5. Follows ADR-0212 and ADR-0219.
 
