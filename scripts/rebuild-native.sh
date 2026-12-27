@@ -85,7 +85,7 @@ compile() {
     if [[ -s "$key" ]]; then cp "$key" "$2"; touch "$key"; return; fi
   fi
   clang -O2 ${sections[@]+"${sections[@]}"} -Wno-override-module -c "$1" -o "$2" || return
-  if [[ -n "$key" ]]; then cp "$2" "$key.$BASHPID" && mv "$key.$BASHPID" "$key"; fi
+  if [[ -n "$key" ]]; then cp "$2" "$key.${2##*/}" && mv "$key.${2##*/}" "$key"; fi      # no BASHPID in the bash 3.2 of macOS
 }
 # wait for each of the given jobs; one failure is a failure
 join() { local p rc=0; for p in "$@"; do wait "$p" || rc=1; done; return $rc; }
