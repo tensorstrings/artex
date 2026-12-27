@@ -682,6 +682,22 @@ match arm built from any of these: no refutation is made on a path that passes o
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
 
+## Changed on 2026-12-27 (every failure has a name, ADR-0220)
+
+- **A full stack ended the program with a bare `Segmentation fault`** (exit 139). It now prints
+  `error: the stack is full: the calls are nested too deeply` and exits with 1, on both tiers.
+- **A call through a local name that holds no function fell through on the interpreter** to a
+  function, builtin or operation of that name. Both tiers now stop with
+  `error: the called value is not a function, it is an i64`.
+- **`t.2` past the end of a `Dyn` tuple, `let (a, b) = ..` on another value, and a function value
+  called with the wrong number of arguments** now name their position natively too, in the words of
+  the interpreter. So does every error of a built program that runs on the embedded interpreter.
+- **`for x in d` on an empty `Str` or dict did nothing.** A `for` walks a list or an `f32` array;
+  anything else is a check error, or a named error when it came through `Dyn`.
+- **A native program printed the result of `main` when it was no integer**, so
+  `fn main() { print("hi") }` printed `hi` twice. The result is dropped, as on the interpreter.
+- `axc interp-run` refuses a builtin called with the wrong number of arguments, as `ax check` does.
+
 ## Changed on 2026-12-19 (Bool has its own run-time value, ADR-0172)
 
 - **A Bool that lost its type printed as `1` or `0`.** A Bool is now its own value on both

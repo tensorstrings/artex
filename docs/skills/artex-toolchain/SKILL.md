@@ -86,8 +86,8 @@ error: index 7 out of bounds for a list of length 3 - get_or(xs, i, default) is 
 ```
 
 Printed on standard output; exit status 1 (`panic` and failed `assert(c, msg)`: 101). The caret
-is where the check fired. A `Segmentation fault` with exit 139 and no message is usually a stack
-overflow (deep non-tail recursion). A list of messages with fixes is in the `artex-language`
+is where the check fired. The death of a full stack
+(deep non-tail recursion) has no place. A list of messages with fixes is in the `artex-language`
 skill (`errors.md`).
 
 ## Memory: `AX_GC`
