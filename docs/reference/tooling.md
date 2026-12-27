@@ -25,7 +25,7 @@ directory and switch `PATH` after testing. Remove the old directory to uninstall
 
 Use simple paths (letters, digits, `_`, `-`, `.`, `/`, `+`) for the installation
 and build inputs. The compiler invokes shell commands for linking and running
-programs. Build in a writable project directory with Bash available (macOS: and LLVM).
+programs. Build in a writable project directory with Bash available.
 The package can be read-only. The host check distinguishes Apple Silicon macOS
 and x86-64 Linux; it does not check OS versions or libc compatibility.
 
@@ -450,8 +450,8 @@ AX_BACKEND=llvm scripts/ax test program_tests.ax
   the other one.
 - An executable has fixed addresses, contains the whole runtime (about 110 KB; 6 MB with the interpreter) and has
   no debug information.
-- On Apple Silicon `llvm` is the default and the only choice: LLVM's `opt` and `llc` (17 or newer; `brew install
-  llvm`) compile the program and our own linker writes the signed file. No Xcode tools are used (ADR-0222).
+- On Apple Silicon our backend writes arm64 code and our own linker writes the signed file (ADR-0222, ADR-0224). No
+  Xcode tools are used.
 
 `scripts/rebuild-native.sh` builds `axc` itself the same way. The very first build runs the checked-in seed with LLVM's
 `lli`. `--dev` builds `axc` from source in a few seconds, for work on the compiler. It checks nothing: run

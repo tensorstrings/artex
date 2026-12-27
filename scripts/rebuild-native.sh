@@ -13,7 +13,7 @@
 #   gen3  axc emits current source (under AX_GC=1)           -> assert == gen2  (fixpoint)
 #
 # On x86-64 Linux the compiler turns its IR into programs itself (own.ax, elf.ax; ADR-0212, ADR-0219): no C
-# compiler and no linker runs. On Apple Silicon LLVM's opt and llc compile the same IR and macho.ax links it (ADR-0222).
+# compiler and no linker runs. On Apple Silicon owa.ax and macho.ax do the same (ADR-0222, ADR-0224).
 #
 # Every link is emitted IR only (ADR-0124): the program module carries its own entry floor
 # (argv state + abort stubs), rt.ll the value model + the weak non-GC floor, gc.ll the
@@ -45,7 +45,6 @@ llvm() {
   done
   echo "rebuild-native: this needs LLVM's $1: install the package llvm (17 or newer), or set AX_LLVM_BIN" >&2; return 1
 }
-if (( !own )); then opt="$(llvm opt)"; llc="$(llvm llc)"; llvm lli >/dev/null; fi
 
 # Emitting the whole compiler is deeply recursive. Lift the stack limit so axc's recursive
 # descent over its own source does not overflow.
@@ -69,45 +68,38 @@ emit_self() { AX_RT_INLINE=0 "$1" emit "$entry" axc_main; }
 rt="$out/rt.ll"
 gc="$out/gc.ll"
 gcoff="$out/gcoff.ll"
-# compile the IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just made ($4).
-# With a fresh seed the three generations are equal and LLVM runs once.
-# Across runs too (artex-j5k3): an object is kept under the SHA-256 of its IR, the flags and the version of
-# LLVM, so `--refresh-seed` and the run that checks the new seeds compile the same IR once. The emitters
-# always run; only LLVM on known bytes is saved. AX_OBJ_CACHE=0 turns it off; the newest 8 are kept.
-llvm_id=""; (( own )) || llvm_id="$("$llc" --version | head -4)"
+# axc_seed is kept under the SHA-256 of the seeds, so that `--refresh-seed` and the run that checks the new seeds
+# start lli once each. AX_OBJ_CACHE=0 turns it off; the newest 8 are kept.
 objs="$out/objs"
-if [[ "${AX_OBJ_CACHE:-1}" == 0 ]] || ! command -v sha256sum >/dev/null; then objs=""; else mkdir -p "$objs"; fi
-compile() {
-  if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
-  local key=""
-  if [[ -n "$objs" ]]; then
-    key="$objs/$( { printf '%s\n' "$llvm_id"; cat "$1"; } | sha256sum | cut -d' ' -f1).o"
-    if [[ -s "$key" ]]; then cp "$key" "$2"; touch "$key"; return; fi
-  fi
-  "$opt" -O2 "$1" -o "$2.bc" && "$llc" -O2 -filetype=obj "$2.bc" -o "$2" || return
-  rm -f "$2.bc"
-  if [[ -n "$key" ]]; then cp "$2" "$key.${2##*/}" && mv "$key.${2##*/}" "$key"; fi      # no BASHPID in the bash 3.2 of macOS
-}
+sha() { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1; }
+if [[ "${AX_OBJ_CACHE:-1}" == 0 ]]; then objs=""; else mkdir -p "$objs"; fi
 # wait for each of the given jobs; one failure is a failure
 join() { local p rc=0; for p in "$@"; do wait "$p" || rc=1; done; return $rc; }
-# the compiler's own code: `optsize` makes axc 5% smaller and it is no slower. (-Os and -Oz give more code
-# than this, and -Oz is slower.) Not for the runtime, the collector or the interpreter.
-compile_self() {
-  if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
-  sed '/^define /s/ {$/ optsize {/' "$1" > "$2.ll"
-  compile "$2.ll" "$2"; rm -f "$2.ll"
-}
-# the program $1 from these objects, linked by the compiler $boot
+# Apple Silicon: the program $1 from these objects and this IR, linked by the compiler $boot
 link() {
   local to="$1"; shift
-  "$boot" mac-exe "$to.new" "$@" || { echo "rebuild-native: FAIL — our linker did not make $to"; exit 1; }
+  "$boot" mac-exe "$to.new" "$@" || { echo "rebuild-native: FAIL — our own backend did not make $to"; exit 1; }
   mv -f "$to.new" "$to"
 }
 boot="$out/axc_gen1"
 if (( dev && !own )); then echo "rebuild-native: --dev is for x86-64 Linux"; exit 2; fi
+export AX_BACKEND=own
+obj=own-obj; (( own )) || obj=mac-obj
+compile() { local why; why=$("$boot" "$obj" "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; }; }
+# the program axc_seed from the seeds: LLVM's lli runs the seed, which does what is given ($1 ..)
+run_seed() {
+  gunzip -c "$seed" > "$out/seed.ll"
+  gunzip -c "$rtseed" > "$rt"
+  local key="" lli
+  if [[ -n "$objs" ]]; then key="$objs/$(cat "$out/seed.ll" "$rt" | sha).seed"; fi
+  if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$out/axc_seed"; touch "$key"; return; fi
+  lli="$(llvm lli)"
+  echo "    $lli runs the seed; about a minute, once per seed"
+  "$lli" -O0 --extra-module="$rt" "$out/seed.ll" "$1" "$out/axc_seed" "$out/seed.ll" "$rt" \
+    || { echo "rebuild-native: FAIL — the seed did not make itself a program"; exit 1; }
+  if [[ -n "$key" ]]; then cp "$out/axc_seed" "$key.new" && mv "$key.new" "$key"; fi
+}
 if (( own )); then
-  export AX_BACKEND=own
-  compile() { local why; why=$("$boot" own-obj "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; }; }
   # $1 = the IR of a compiler, $2 = the program, $3 = the runtime to put it on
   own_axc() {
     "$boot" own-exe "$2.new" "$3" "$1" || { echo "rebuild-native: FAIL — our own backend did not make $2"; exit 1; }
@@ -120,16 +112,7 @@ if (( own )); then
   else
     rm -f "$out"/axc{_seed,_gen1,} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
     echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
-    gunzip -c "$seed" > "$out/seed.ll"
-    gunzip -c "$rtseed" > "$rt"
-    key=""; if [[ -n "$objs" ]]; then key="$objs/$(cat "$out/seed.ll" "$rt" | sha256sum | cut -d' ' -f1).seed"; fi
-    if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$out/axc_seed"; touch "$key"; else
-      lli="$(llvm lli)"
-      echo "    $lli runs the seed; about a minute, once per seed"
-      "$lli" -O0 --extra-module="$rt" "$out/seed.ll" own-seed "$out/axc_seed" "$out/seed.ll" "$rt" \
-        || { echo "rebuild-native: FAIL — the seed did not make itself a program"; exit 1; }
-      if [[ -n "$key" ]]; then cp "$out/axc_seed" "$key.new" && mv "$key.new" "$key"; fi
-    fi
+    run_seed own-seed
     echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
     # gen1 gets the SEED's runtime: the current rt.ax may need a function that only the current compiler emits
     "$out/axc_seed" own-base "$out/ownseed.exe" "$rt" || { echo "rebuild-native: FAIL — the seed's runtime"; exit 1; }
@@ -139,19 +122,15 @@ if (( own )); then
 else
 rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
-echo "==> stage A: LLVM compiles the checked-in seeds (axc IR + rt value model); the seed links itself -> axc_seed"
-gunzip -c "$seed" > "$out/seed.ll"
-gunzip -c "$rtseed" > "$rt"
+echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
 # no collector here: axc_seed and axc_gen1 only emit, and rt.ll's weak floor closes its names
-compile_self "$out/seed.ll" "$out/seed.o"
-compile "$rt" "$out/seedrt.o"
-"$(llvm lli)" -O0 --extra-module="$rt" "$out/seed.ll" mac-exe "$out/axc_seed" "$out/seed.o" "$out/seedrt.o" \
-  || { echo "rebuild-native: FAIL — the seed did not link itself"; exit 1; }
-
+# the seed is the Linux one, so its flags for creating a file are Linux's; ow_write removes the old file first, and
+# what is left of them on a Mac still creates a new one
+run_seed mac-exe
 echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
+cp "$rt" "$out/seedrt.ll"                       # gen1 gets the SEED's runtime (old value model, still correct)
 emit_self "$out/axc_seed" > "$out/gen1.ll"
-compile_self "$out/gen1.ll" "$out/gen1.o" "$out/seed.ll" "$out/seed.o"
-boot="$out/axc_seed" link "$out/axc_gen1" "$out/gen1.o" "$out/seedrt.o"      # the SEED's rt (old value model, still correct)
+boot="$out/axc_seed" link "$out/axc_gen1" "$out/gen1.ll" "$out/seedrt.ll"
 fi
 
 echo "==> stage C2: gen1 (current codegen) re-emits rt.ll from CURRENT rt.ax"
@@ -166,15 +145,13 @@ echo "==> stage D (gen2): axc_gen1 re-emits it -> axc (current codegen; pure-IR 
 emit_self "$boot" > "$out/gen2.ll"
 join "${jobs_c2[@]}" || { echo "rebuild-native: FAIL — axc_gen1 could not emit the collector or the interpreter"; exit 1; }
 compile "$out/interp.ll" "$out/interp.o" & job_interp=$!
-(( own )) || compile_self "$out/gen2.ll" "$out/gen2.o" "$out/gen1.ll" "$out/gen1.o"
 compile "$rt" "$out/rt.o"
 compile "$gc" "$out/gc.o"
 if (( own )); then
   "$boot" own-base "$out/ownaxc.exe" "$gcoff" "$gc" "$rt" || { echo "rebuild-native: FAIL — our own backend did not make the runtime"; exit 1; }
   own_axc "$out/gen2.ll" "$out/axc" "$out/ownaxc.exe"
 else
-  compile "$gcoff" "$out/gcoff.o"
-  link "$out/axc" "$out/gen2.o" "$out/gcoff.o" "$out/rt.o" "$out/gc.o"
+  link "$out/axc" "$out/gen2.ll" "$gcoff" "$out/rt.o" "$out/gc.o"
 fi
 
 # gen3 runs UNDER THE COLLECTOR (AX_GC=1, the heaviest compile in the repo): gen2 (untracked

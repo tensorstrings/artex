@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The gate of our own x86-64 backend (ADR-0212). LLVM (opt and llc) and binutils are the independent judges.
+"""The gate of our own backend (ADR-0212, ADR-0224). LLVM (opt and llc) and binutils are the independent judges.
 
   scripts/ax-own-test.py                all parts, over the docs snippets, demos, benches and apps
   scripts/ax-own-test.py FILE.ax ..     only compare these programs
   options: -j N (default 8), --part forms|refuse|divide|self|jit|agree|planted, --gc-only, --no-gc, -v
 
-forms    every instruction form the encoder writes, disassembled by objdump
+forms    every instruction form the encoders write: x86-64 disassembled by objdump, arm64 against LLVM's assembler
 refuse   IR outside the subset is refused by name, and `ax build` does not fall back to another one
 divide   division and remainder by constants, against Python
 self     the compiler as LLVM compiles it, linked by link.ax, emits the compiler that our own backend built;
@@ -27,7 +27,7 @@ import collections, concurrent.futures as cf, os, random, re, resource, shutil, 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AX, NATIVE = ROOT + "/scripts/ax", ROOT + "/compiler/target/native"
 SELF = "compiler/selfhost/"
-MODULES = ["x64.ax", "elf.ax", "own.ax"]
+MODULES = ["x64.ax", "a64.ax", "elf.ax", "own.ax"]
 
 
 def limits(gb=2):
@@ -58,7 +58,7 @@ def tools(tmp, mutate=None):
             assert s.count(mutate[1]) == 1, f"planted: {mutate[1]!r} is not once in {m}"
             s = s.replace(mutate[1], mutate[2])
         open(f"{d}/{m}", "w").write(s)
-    names = ["own_cc"] if mutate else ["own_cc", "x64_forms"]
+    names = ["own_cc"] if mutate else ["own_cc", "x64_forms", "a64_forms"]
     for n in names:
         shutil.copy(f"{ROOT}/{SELF}tests/{n}.ax", d)
         r = run([AX, "build", "--native-only", f"{d}/{n}.ax"], 300)
@@ -76,7 +76,22 @@ def forms(d):
     for w, g in bad[:10]: print(f"  wanted {w!r}, objdump says {g!r}")
     ok = not bad and len(want) == len(got) > 100000
     print(f"forms: {len(want)} instructions, {len(got)} disassembled, {len(bad)} differ")
-    return ok
+    return forms_arm(d) and ok
+
+
+def forms_arm(d):
+    """the instructions for Apple Silicon, against LLVM's assembler"""
+    r = run([d + "/a64_forms", d + "/a.bin"])
+    want = r[1].decode().split("\n")[:-1]
+    o = subprocess.run([llvm_tool("llvm-mc"), "-triple=arm64-apple-macosx", "-show-encoding"], input="\n".join(want), capture_output=True, text=True)
+    asm = [bytes(int(x, 16) for x in m.split(",")) for m in re.findall(r"encoding: \[(.*?)\]", o.stdout)]
+    code = open(d + "/a.bin", "rb").read()
+    ours = [code[i:i + 4] for i in range(0, len(code), 4)]
+    bad = [(w, a.hex(), b.hex()) for w, a, b in zip(want, asm, ours) if a != b]
+    for w, a, b in bad[:10]: print(f"  {w!r}: LLVM {a}, ours {b}")
+    if o.stderr: print(o.stderr[:500])
+    print(f"forms: {len(want)} arm64 instructions, {len(asm)} assembled, {len(bad)} differ")
+    return r[0] == 0 and not bad and not o.stderr and len(want) == len(asm) == len(ours) > 40000
 
 
 # how the collector takes the registers (llvm.ax ll_gc_linux_roots); compiled when nothing is changed before

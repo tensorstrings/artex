@@ -1,6 +1,7 @@
 # ADR-0222: No clang on Apple Silicon
 
-Status: accepted; not yet run on a Mac. Issue artex-afz0.5. Follows ADR-0212 and ADR-0219.
+Status: accepted; not yet run on a Mac. Issue artex-afz0.5. Follows ADR-0212 and ADR-0219. ADR-0224 replaced `opt` and
+`llc` by our own backend as the default; the linker described here is in use.
 
 ## Decision
 

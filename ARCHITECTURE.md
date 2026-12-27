@@ -55,7 +55,7 @@ scripts/ax-test.sh            # every .ax test unit (native tier, ADR-0097/0102)
 scripts/build-demos.sh        # every demo unit builds + runs natively
 ```
 
-The seed, run once by LLVM's `lli`, makes itself the program `axc_seed` (on Apple Silicon LLVM compiles it and the seed links itself), which re-emits the compiler from current source (gen1); gen1
+The seed, run once by LLVM's `lli`, makes itself the program `axc_seed`, which re-emits the compiler from current source (gen1); gen1
 re-emits it (gen2); gen2 re-emits *itself* (gen3) and must equal gen2 **byte-for-byte** — the
 self-compile fixpoint (ADR-0033), CI-gated (`.github/workflows/ci.yml`).
 Run the gate after any change to `compiler/selfhost/*.ax` or codegen, and apply the
