@@ -34,13 +34,13 @@ can declare `release mem_free` and use the same `let aff` discipline.
 ## Consuming a struct by field
 
 Use a single, unguarded `match` as the function body to consume a
-single-use struct parameter and bind its fields in declaration order:
+single-use struct parameter and bind its fields:
 
 ```artex
 struct Batch { items: List[i64], label: Str }
 
 fn commit(b: lin Batch) -> i64 {
-    match b { Batch(xs, name) => len(xs) + len(name) }
+    match b { Batch(items: xs, label: name) => len(xs) + len(name) }
 }
 
 fn main() -> i64 {
@@ -52,7 +52,7 @@ fn main() -> i64 {
 
 The match consumes `b`. Each binder inherits the parameter grade:
 `lin` requires exactly one use on every path, and `aff` permits zero
-or one. An affine pattern can discard a field with `_`. Using `xs`
+or one. An affine pattern can discard a field with `_` or `..`. Using `xs`
 twice, reading `b.label` after the match starts, or leaving a linear
 field unused yields `AX0013`.
 

@@ -1,0 +1,215 @@
+// selfhost/structform.ax - struct patterns (ADR-0217).
+//
+// A struct pattern names fields: `P(x: 0, y, ..)`. With a `field:` or a `..` it parses to PCtor with the marker
+// tag of a named literal ("@named:<tok>:P:x@t,y@t,..@t", ast.ax); `P(x, y)` parses like an enum's. The parser
+// knows neither the structs nor their fields, so this pass runs with na_walk once the unit is parsed. It turns
+// both into the pattern by position that every tier has, and checks that the arms of a match with a struct
+// pattern cover every value.
+//
+// Trees can be shared, so a match may be seen twice. A resolved pattern keeps the tag "@done:P" until a second
+// walk (table key "@spdone") takes the prefix off: `P(y)` by position is never read as a name again.
+use ast::{ACall, AE, ANum, APat, Arm, PBool, PCtor, PFloat, POr, PVar, PWild, ae_span, bool_sp, is_istr_tok, is_tuple_tag, nlit_fields_raw, nlit_head, nlit_is, nlit_tag}
+use listops::{has_elem}
+use parse::{hz_pat_names, nf_dup, nf_find, nf_unknown, nlit_pairs, split_csv}
+
+fn sp_any(p: APat, ft: Dyn) -> Bool { match p { PCtor(t, subs) => nlit_is(t) || has(ft, "@s:${t}") || sp_any_l(subs, 0, ft), POr(ps) => sp_any_l(ps, 0, ft), _ => false } }
+fn sp_any_l(ps: Dyn, i: i64, ft: Dyn) -> Bool { if i < len(ps) { sp_any(get(ps, i), ft) || sp_any_l(ps, i + 1, ft) } else { false } }
+
+// the token of a struct pattern without a marker: the first `nm (` after the `let` or the `match` of `s`.
+fn sp_find(nm: Str, s: AE, ft: Dyn) -> i64 {
+    let toks = get(ft, "@sptoks")
+    let a = ae_span(s)
+    if a < 0 || a >= len(toks) || is_istr_tok(get(toks, a)) { return a }
+    var k := a
+    while k > 0 && get(toks, k) != "id:let" && get(toks, k) != "id:match" { k := k - 1 }
+    if get(toks, k) == "id:match" { k := a }
+    k := k + 1
+    while k + 1 < len(toks) && !(get(toks, k) == "id:${nm}" && get(toks, k + 1) == "punct:(") { k := k + 1 }
+    if k + 1 < len(toks) { k } else { a }
+}
+fn sp_tok(p: APat, s: AE, ft: Dyn) -> i64 { match p { PCtor(t, subs) => if nlit_is(t) { nlit_head(t) } else if has(ft, "@s:${t}") { sp_find(t, s, ft) } else { sp_tok_l(subs, 0, s, ft) }, POr(ps) => sp_tok_l(ps, 0, s, ft), _ => 0 - 1 } }
+fn sp_tok_l(ps: Dyn, i: i64, s: AE, ft: Dyn) -> i64 { if i < len(ps) { let k = sp_tok(get(ps, i), s, ft)  if k >= 0 { k } else { sp_tok_l(ps, i + 1, s, ft) } } else { 0 - 1 } }
+
+fn sp_err(err: Dyn, sp: i64, msg: Str) -> i64 { if len(err) == 0 { push(err, ACall("@perr:${int_to_str(sp)}:${msg}", [], sp))  0 } else { 0 } }
+
+fn sp_names(fields: Dyn) -> Str {
+    var s := ""
+    for f in fields { s := if len(s) == 0 { "`${f[0]}`" } else { "${s}, `${f[0]}`" } }
+    s
+}
+// `p` with every struct pattern by position; the first fault goes to `err`. `s` is the matched value.
+fn sp_fix(p: APat, s: AE, ft: Dyn, err: Dyn) -> APat {
+    match p {
+        POr(ps) => POr(sp_fix_l(ps, s, ft, err)),
+        PCtor(t, subs) => {
+            let mark = nlit_is(t)
+            let nm = if mark { nlit_tag(t) } else { t }
+            let ss = sp_fix_l(subs, s, ft, err)
+            if !has(ft, "@s:${nm}") {
+                if mark { sp_err(err, nlit_head(t), "named fields need a struct: `${nm}` is not a declared struct") }
+                return PCtor(t, ss)
+            }
+            let fields = get(ft, "@s:${nm}")
+            let sp = if mark { nlit_head(t) } else { sp_find(nm, s, ft) }
+            var ps := []
+            var rest := false
+            if mark {
+                let raw = nlit_fields_raw(t)
+                if len(raw) > 0 { for q in nlit_pairs(split_csv(raw, 0, "", []), 0, []) { if q[0] == ".." { rest := true } else { push(ps, q) } } }
+            } else {
+                for q in subs { match q { PVar(x) => { push(ps, [x, sp])  0 }, _ => sp_err(err, sp, "a `${nm}(..)` pattern names its fields: write `field: pattern`; the fields in struct `${nm}` are ${sp_names(fields)}") } }
+            }
+            if len(err) > 0 { return PWild }
+            let dup = nf_dup(ps, 0, dict())
+            let unk = nf_unknown(ps, fields, 0)
+            if len(dup) > 0 { sp_err(err, dup[1], "duplicate field `${dup[0]}` in a `${nm}(..)` pattern")  return PWild }
+            if len(unk) > 0 { sp_err(err, unk[1], "no field `${unk[0]}` in struct `${nm}`, whose fields are ${sp_names(fields)} - a name in the pattern is a field; `field: ${unk[0]}` gives it another name")  return PWild }
+            let out = []
+            let miss = []
+            for f in fields { let k = nf_find(ps, f[0], 0)  if k >= 0 { push(out, ss[k]) } else { push(out, PWild)  push(miss, f) } }
+            if len(miss) > 0 && !rest { sp_err(err, sp, "missing field ${sp_names(miss)} in this `${nm}(..)` pattern - name every field, or end it with `..`") }
+            PCtor("@done:${nm}", out)
+        },
+        _ => p,
+    }
+}
+fn sp_fix_l(ps: Dyn, s: AE, ft: Dyn, err: Dyn) -> Dyn { let out = []  for p in ps { push(out, sp_fix(p, s, ft, err)) }  out }
+fn sp_bare(t: Str) -> Str { if substr(t, 0, 6) == "@done:" { substr(t, 6, len(t) - 6) } else { t } }
+fn sp_strip(p: APat) -> APat { match p { PCtor(t, subs) => PCtor(sp_bare(t), sp_strip_l(subs)), POr(ps) => POr(sp_strip_l(ps)), _ => p } }
+fn sp_strip_l(ps: Dyn) -> Dyn { let out = []  for p in ps { push(out, sp_strip(p)) }  out }
+
+// the patterns without `|` that together match what `p` matches: `P(1 | 2, y)` is `P(1, y)` and `P(2, y)`.
+fn sp_alts(p: APat) -> Dyn {
+    match p {
+        POr(ps) => { let out = []  for q in ps { for a in sp_alts(q) { push(out, a) } }  out },
+        PCtor(t, subs) => { let out = []  for r in sp_prod(subs, 0) { push(out, PCtor(t, r)) }  out },
+        _ => [p],
+    }
+}
+fn sp_prod(subs: Dyn, i: i64) -> Dyn {
+    if i >= len(subs) { return [[]] }
+    let out = []
+    let tails = sp_prod(subs, i + 1)
+    for a in sp_alts(get(subs, i)) { for t in tails { push(out, sp_cat([a], t)) } }
+    out
+}
+fn sp_cat(a: Dyn, b: Dyn) -> Dyn { let out = []  for x in a { push(out, x) }  for y in b { push(out, y) }  out }
+
+// ─── coverage ────────────────────────────────────────────────────────────────────────────────
+// The usual pattern matrix: a value that no row matches, as one text per column, or [] when the rows
+// match everything. Rows have no `|`. A missing constructor is known from the enum of the ones present.
+fn sp_kinds(t: Str, ft: Dyn) -> Dyn {
+    if substr(t, 0, 6) == "@done:" || is_tuple_tag(t) { return [t] }
+    for k in keys(ft) { if substr(k, 0, 3) == "@e:" { for v in get(ft, k) { if v == t { return get(ft, k) } } } }
+    []
+}
+fn sp_text(t0: Str, ws: Dyn, ft: Dyn) -> Str {
+    let t = sp_bare(t0)
+    if t != t0 {                                             // a struct: `P(x: 1, ..)`
+        var s := ""
+        let fields = get(ft, "@s:${t}")
+        for i in 0..len(fields) { if ws[i] != "_" { let f = get(fields, i)  s := "${s}${f[0]}: ${ws[i]}, " } }
+        return if len(fields) == 0 { t } else if has_elem(ws, "_") { "${t}(${s}..)" } else { "${t}(${substr(s, 0, len(s) - 2)})" }
+    }
+    var s := ""
+    for w in ws { s := if len(s) == 0 { w } else { "${s}, ${w}" } }
+    if is_tuple_tag(t) { "(${s})" } else if len(ws) == 0 { t } else { "${t}(${s})" }
+}
+fn sp_wilds(k: i64, p: Dyn) -> Dyn { let out = []  for i in 0..k { push(out, p) }  out }
+fn sp_tail(xs: Dyn, i: i64) -> Dyn { let out = []  for j in i..len(xs) { push(out, xs[j]) }  out }
+fn sp_gap(rows: Dyn, n: i64, ft: Dyn) -> Dyn {
+    if len(rows) == 0 { return sp_wilds(n + 1, "_") }        // one more than n texts, so never []
+    if n == 0 { return [] }
+    let heads = dict()                                       // constructor -> arity
+    var kinds := []
+    for r in rows {
+        match get(r, 0) {
+            PCtor(t, subs) => { insert(heads, t, len(subs))  kinds := sp_kinds(t, ft) },
+            PBool(b) => { insert(heads, if b == 1 { "true" } else { "false" }, 0)  kinds := ["true", "false"] },
+            _ => 0,
+        }
+    }
+    var lacks := if len(kinds) == 0 { "_" } else { "" }
+    for k in kinds { if len(lacks) == 0 && !has(heads, k) { lacks := k } }
+    if len(lacks) > 0 {
+        let rest = []
+        for r in rows { match get(r, 0) { PWild => { push(rest, sp_tail(r, 1))  0 }, PVar(x) => { push(rest, sp_tail(r, 1))  0 }, _ => 0 } }
+        let g = sp_gap(rest, n - 1, ft)
+        return if len(g) == 0 { [] } else { sp_cat([lacks], g) }
+    }
+    for k in kinds {
+        let a = get(heads, k)
+        let sub = []
+        for r in rows {
+            match get(r, 0) {
+                PCtor(t, subs) => if t == k { push(sub, sp_cat(subs, sp_tail(r, 1)))  0 } else { 0 },
+                PBool(b) => if (b == 1) == (k == "true") { push(sub, sp_tail(r, 1))  0 } else { 0 },
+                PWild => { push(sub, sp_cat(sp_wilds(a, PWild), sp_tail(r, 1)))  0 },
+                PVar(x) => { push(sub, sp_cat(sp_wilds(a, PWild), sp_tail(r, 1)))  0 },
+                _ => 0,
+            }
+        }
+        let g = sp_gap(sub, a + n - 1, ft)
+        if len(g) > 0 { return sp_cat([sp_text(k, sp_take(g, a), ft)], sp_tail(g, a)) }
+    }
+    []
+}
+fn sp_take(xs: Dyn, n: i64) -> Dyn { let out = []  for i in 0..n { push(out, xs[i]) }  out }
+
+fn sp_perr(e: AE) -> Bool { match e { ACall(f, a, sp) => substr(f, 0, 6) == "@perr:", _ => false } }
+fn sp_flat(p: APat) -> Bool { match p { PCtor(t, subs) => sp_flat_l(subs, 0), _ => true } }
+fn sp_flat_l(ps: Dyn, i: i64) -> Bool { if i < len(ps) { (match get(ps, i) { PWild => true, PVar(x) => true, _ => false }) && sp_flat_l(ps, i + 1) } else { true } }
+
+// resolve the struct patterns of one match, in place. `s` is the matched value.
+pub fn sp_arms(s: AE, arms: Dyn, ft: Dyn) -> i64 {
+    if has(ft, "@spdone") {
+        for i in 0..len(arms) { match get(arms, i) { Arm(p, g, b) => { if sp_done(p) { set(arms, i, Arm(sp_strip(p), g, b)) } } } }
+        return 0
+    }
+    var tok := 0 - 1
+    var any := false
+    for arm in arms { match arm { Arm(p, g, b) => { if !any && sp_any(p, ft) { any := true  tok := sp_tok(p, s, ft) } } } }
+    if !any { return 0 }
+    let out = []
+    let rows = []
+    var bad := false
+    var one := ""                                            // the struct all arms take, "" when there is no such
+    for arm in arms {
+        match arm { Arm(p, g, b) => {
+            let err = []
+            let q = sp_fix(p, s, ft, err)
+            if len(err) > 0 { push(out, Arm(PWild, [], err[0]))  bad := true }
+            else {
+                let alts = sp_alts(q)
+                for a in alts {
+                    let h = match a { PCtor(t, ss) => t, _ => "_" }
+                    one := if len(one) == 0 || one == h { h } else { "_" }
+                    if len(g) == 0 { push(rows, [a]) }
+                }
+                let names = dict()
+                hz_pat_names(q, names)
+                if len(alts) == 1 { push(out, Arm(alts[0], g, b)) }
+                else if len(keys(names)) == 0 { push(out, Arm(POr(alts), g, b)) }
+                else { for a in alts { push(out, Arm(a, g, b)) } }
+            }
+        } }
+    }
+    let gap = if bad { [] } else { sp_gap(rows, 1, ft) }
+    let k = len(out) - 1
+    match out[k] { Arm(p, g, b) => {
+        if len(gap) > 0 {
+            let toks = get(ft, "@sptoks")
+            let lt = tok > 0 && tok < len(toks) && get(toks, tok - 1) == "id:let" && len(arms) == 1
+            let msg = if lt { "this `let` pattern does not match every value: `${gap[0]}` is not covered - use `match` or `if let`" } else { "this match is not exhaustive - `${gap[0]}` is not covered; add an arm for it or a catch-all `_ => ..`" }
+            if !sp_perr(b) { set(out, k, Arm(p, g, ACall("@perr:${int_to_str(tok)}:${msg}", [], tok))) }
+        }
+        // A last arm runs without a test, which needs a value of the expected shape. When all arms take one
+        // struct, the matched value is checked to be that (typeck.ax ck_scrut). Where a Dyn could hide
+        // something else, a true guard makes the last arm test it, and the match stops with a message.
+        else if len(g) == 0 && !(sp_flat(p) && (substr(one, 0, 6) == "@done:" || (match p { PCtor(t, ss) => false, _ => true }))) { set(out, k, Arm(p, [ANum(1, bool_sp(tok))], b)) }
+    } }
+    for i in 0..len(out) { if i < len(arms) { set(arms, i, out[i]) } else { push(arms, out[i]) } }
+    0
+}
+fn sp_done(p: APat) -> Bool { match p { PCtor(t, subs) => substr(t, 0, 6) == "@done:" || sp_done_l(subs, 0), POr(ps) => sp_done_l(ps, 0), _ => false } }
+fn sp_done_l(ps: Dyn, i: i64) -> Bool { if i < len(ps) { sp_done(get(ps, i)) || sp_done_l(ps, i + 1) } else { false } }

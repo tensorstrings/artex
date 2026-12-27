@@ -13,10 +13,10 @@ Each row was checked with `scripts/ax check` (and run where it matters) at `e65c
 | `const N = 10` | `fn n() -> i64 { 10 }` | no constants; a zero-argument function |
 | `let x: i64 = 5` | same | typed `let` is checked |
 | `var xs: List[Str] = []` | `var xs: List[Str] := list()` | typed `var`; every later `:=` is checked |
-| `let (a, b) = pair` | same | only tuples destructure in `let` |
+| `let (a, b) = pair` | same | also `let P(x, y) = p`, by field name; not an enum |
 | `return x` | same | to leave early; the last expression is the result anyway |
 | a block ending in `let y = ..` | add the value after it | [AX0002] "a block cannot end with a `let`" |
-| `p.x = 5`, `p.x := 5` | `P(x: 5, y: p.y)` | no field assignment; no struct update `..p` |
+| `p.x = 5`, `p.x := 5` | `P(x: 5, ..p)` | no field assignment; this makes a changed copy |
 | `xs[i] = v` | `set(xs, i, v)` | in place; out of range dies named |
 
 A block `{ ... }` is an expression whose value is its last expression. Write one statement per
@@ -93,7 +93,8 @@ fn size(n: i64) -> Str {
 
 - `if` needs no parentheses (they are allowed). As a value it needs `else` [AX0000].
 - `match` arms are `pattern => expr,`. Patterns: literals (int, string, Bool), `_`, a binder,
-  `a | b`, `x if guard`, enum constructors (nested). No ranges, no struct patterns.
+  `a | b`, `x if guard`, enum constructors (nested),
+  structs `P(x: 0, y, ..)` (`y` is the field `y`, `..` ignores the rest). No ranges.
 - `if let Some(x) = opt { .. } else { .. }` matches one pattern.
 - A `match` on an enum must cover every variant [AX0005]. A `match` on an integer or string with
   no matching arm dies at run time: end it with `_ =>`.
@@ -176,7 +177,7 @@ fn main() -> i64 {
 
 ## Things that do not exist
 
-`loop`, `break value`, labelled breaks, struct update, field or index assignment,
+`loop`, `break value`, labelled breaks, field or index assignment,
 compound assignment, semicolons, character literals, exponent floats, a dict literal, `null`,
 exceptions (use effects), classes, inheritance, interfaces in the usual sense (there is a
 `structure`/`instance` mechanism used to overload `==`; avoid it unless asked), variadic

@@ -19,6 +19,7 @@ Arms accept:
 | binder with guard | `k if k < 10 =>` |
 | wildcard | `_ =>` |
 | enum constructor, with nested patterns | `Cons(Circle(r), _) =>` |
+| struct ([data](data.md)) | `Point(x: 0, y) =>`, `Point(x, ..) =>` |
 | bare nullary variant | `Red =>` |
 
 Trailing commas are allowed. Ranges (`1..=3`) are not patterns.
