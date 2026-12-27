@@ -41,7 +41,7 @@ r suite env AX_TEST_J="$J" scripts/ax-test.sh &
 r ownsuite own env AX_BACKEND=own AX_TEST_J="$J" scripts/ax-test.sh &
 ( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
-  r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4 ) &
+  r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4 ) &
 r smoke scripts/native-smoke.sh &
 r ownsmoke own env AX_BACKEND=own scripts/native-smoke.sh &
 ( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
@@ -57,7 +57,7 @@ r restricted scripts/ax-restricted-test.sh &
 r ownrestricted env -C "$C/tree" AX_BACKEND=own scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
 wait
 at "all after"
-for n in suite ownsuite loops table fuse join tier split smoke ownsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays ownarrays ownloops ownjoin restricted ownrestricted; do
+for n in suite ownsuite loops table fuse join tier split fnval smoke ownsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays ownarrays ownloops ownjoin restricted ownrestricted; do
   if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]
