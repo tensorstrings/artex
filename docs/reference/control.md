@@ -15,13 +15,17 @@ Arms accept:
 | Pattern | Example |
 |---|---|
 | integer, string or Bool literal | `0 =>`, `"a" =>`, `true =>` |
-| or-pattern | `1 \| 2 =>` |
+| or-pattern, also inside another pattern | `1 \| 2 =>`, `Some(1 \| 2) =>`, `A(x) \| B(x) =>` |
 | binder with guard | `k if k < 10 =>` |
 | wildcard | `_ =>` |
 | enum constructor, with nested patterns | `Cons(Circle(r), _) =>` |
+| struct ([data](data.md)) | `Point(x: 0, y) =>`, `Point(x, ..) =>` |
 | bare nullary variant | `Red =>` |
 
 Trailing commas are allowed. Ranges (`1..=3`) are not patterns.
+
+The alternatives of a `|` must bind the same names; the check refuses `A(x) | B(y)`. The first one
+that matches binds them. A guard is then tried once, with those values.
 
 `if let Pat(x) = value { a } else { b }` is `match` for a single pattern.
 
@@ -143,10 +147,10 @@ error: no `match` arm matched the value `5` - add a `_ =>` arm (ADR-0154 F2)
   |           ^
 ```
 
-That is the native result. On the interpreter (`axc interp-run`, and so a program `ax run`
-hands to the interpreter) a non-matching `match` that is a function's **result** answers `0`
-instead of dying; this snippet prints `two` then `0` there. A `match` bound by a `let` dies on
-both tiers. This is a known bug.
+The same holds for a payload or a tuple field that no arm covers. `ax check` accepts
+`match o { Some(3) => 1, None => 2 }`, and the program dies when `o` is `Some(5)`. So
+does a match on a `Dyn` that holds none of the variants its arms name. A match with a struct pattern
+is stricter: it must cover every value ([data](data.md)).
 
 ## Loops
 

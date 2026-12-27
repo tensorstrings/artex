@@ -52,6 +52,9 @@
 ((constructor_pattern
   (identifier) @local.definition.var)
   (#match? @local.definition.var "^[a-z]"))
+((field_pattern
+  pattern: (identifier) @local.definition.var)
+  (#match? @local.definition.var "^[a-z]"))
 ((match_arm
   pattern: (identifier) @local.definition.var)
   (#match? @local.definition.var "^[a-z]"))
