@@ -3,11 +3,14 @@
 
   scripts/ax-own-test.py                all parts, over the docs snippets, demos, benches and apps
   scripts/ax-own-test.py FILE.ax ..     only compare these programs
-  options: -j N (default 8), --part forms|refuse|divide|jit|agree|planted, --gc-only, --no-gc, -v
+  options: -j N (default 8), --part forms|refuse|divide|self|jit|agree|planted, --gc-only, --no-gc, -v
 
 forms    every instruction form the encoder writes, disassembled by objdump
 refuse   IR outside the subset is refused by name, and `ax build` does not fall back to clang
 divide   division and remainder by constants, against Python
+self     `rebuild-native.sh --own` in a copy of the tree, where every C compiler, assembler and linker is
+         a program that fails: axc makes itself, equal to the axc that clang made in what it emits, and
+         the result builds programs in every memory mode and with the interpreter in them
 jit      each program on the reference evaluator, with and without AX_JIT=own compiling every function
 agree    each program built by `ax build` with clang and with --backend=own gives the same output, error
          output and exit status, without the collector and with it under stress; and readelf accepts
@@ -27,16 +30,16 @@ SELF = "compiler/selfhost/"
 MODULES = ["x64.ax", "elf.ax", "own.ax"]
 
 
-def limits():
-    resource.setrlimit(resource.RLIMIT_AS, (2 << 30, 2 << 30))      # some probes allocate until they are stopped
+def limits(gb=2):
+    resource.setrlimit(resource.RLIMIT_AS, (gb << 30, gb << 30))      # some probes allocate until they are stopped
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
-def run(cmd, seconds=60, cwd=None, **env):
+def run(cmd, seconds=60, cwd=None, cap=2, **env):
     """(status, output, error output); status "timeout" after killing the whole group"""
     e = {k: v for k, v in os.environ.items() if not k.startswith("AX_") or k == "AX_HOST"}
     p = subprocess.Popen(cmd, cwd=cwd, env={**e, **env}, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                         stderr=subprocess.PIPE, start_new_session=True, preexec_fn=limits)
+                         stderr=subprocess.PIPE, start_new_session=True, preexec_fn=lambda: limits(cap))
     try:
         out, err = p.communicate(timeout=seconds)
         return p.returncode, out, err
@@ -76,8 +79,13 @@ def forms(d):
     return ok
 
 
+# how the collector takes the registers (llvm.ax ll_gc_linux_roots); compiled when nothing is changed before
+REGS = ('declare i64 @g(i64)\ndefine i64 @f(i64 %b) nounwind {\nCALL%q = inttoptr i64 %b to i64*\ncall void asm "movq %rbx, 0(%rdi); movq %rbp, 8(%rdi); '
+        'movq %r12, 16(%rdi); movq %r13, 24(%rdi); movq %r14, 32(%rdi); movq %r15, 40(%rdi)", "{di},~{memory},~{dirflag},~{fpsr},~{flags}"(i64* %q)\nret i64 17\n}\n')
 REFUSED = [
     ("inline assembly", 'define i64 @f() nounwind {\n%a = call i64 asm "nop", "=r"()\nret i64 %a\n}\n', "inline assembly"),
+    ("other registers saved", REGS.replace("CALL", "").replace("%rbx, 0", "%rax, 0"), "inline assembly"),
+    ("registers saved after a change", REGS.replace("CALL", "%c = call i64 @g(i64 %b)\n%d = call i64 @g(i64 %b)\n"), "already changed one"),
     ("vector type", "define i64 @f(<2 x i64> %a) nounwind {\nret i64 0\n}\n", "type is not supported"),
     ("unknown instruction", "define i64 @f(i64 %a) nounwind {\n%b = frobnicate i64 %a, 1\nret i64 %b\n}\n", "instruction is not one"),
     ("addition of bytes", "define i64 @f(i64 %a) nounwind {\n%x = trunc i64 %a to i8\n%y = add i8 %x, 1\n%r = zext i8 %y to i64\nret i64 %r\n}\n", "type is not supported here: `%y = add i8 %x, 1`"),
@@ -99,6 +107,11 @@ def refuse(d):
         good = r[0] == 1 and b"own backend: refused" in r[1] and want.encode() in r[1] and not os.path.exists(d + "/r.o")
         ok &= good
         if not good: print(f"  {name}: {r}")
+    open(d + "/r.ll", "w").write(REGS.replace("CALL", ""))
+    r = run([d + "/own_cc", d + "/r.ll", d + "/r.o"])
+    if r[0] != 0:
+        ok = False
+        print(f"  saving the registers first: {r}")
     # what the IR of no program contains, so the command line is tried with a broken setting instead
     open(d + "/p.ax", "w").write("fn main() -> i64 { print(1)  0 }\n")
     r = run([AX, "build", d + "/p.ax"], AX_BACKEND="none")
@@ -131,6 +144,53 @@ def divide(d):
     b = run([d + "/d"]) if a[0] == 0 else a
     print(f"divide: {n} results, {'all right' if b[0] == 0 else f'WRONG: {b}'}")
     return b[0] == 0
+
+
+MODES = [{}, {"AX_GC": "1"}, {"AX_MEMORY": "manual"}, {"AX_MEMORY": "manual-debug"}]
+PLAIN = 'fn main() -> i64 { let xs = [40.0, 9.0]  print(sqrt(xs[0] + xs[1]))  0 }\n'
+FALLBACK = """effect Ask { gr[2] ask() -> i64 }
+handler H for Ask { ask() => resume(1) + resume(100) }
+fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
+fn main() -> i64 { print(with H { body() })  get([1], 4) }
+"""
+
+
+def self_build(tmp):
+    """axc and programs without clang and without a linker"""
+    t, no = tempfile.mkdtemp(dir=tmp), tempfile.mkdtemp(dir=tmp)
+    names = subprocess.run(["git", "ls-files", "--", "compiler/selfhost/*.ax", "lib", "scripts"], cwd=ROOT, capture_output=True,
+                           text=True, check=True).stdout.split("\n")
+    for f in filter(None, names):
+        os.makedirs(os.path.dirname(f"{t}/{f}"), exist_ok=True)
+        shutil.copy(f"{ROOT}/{f}", f"{t}/{f}")
+    os.makedirs(t + "/compiler/target/native")
+    for f in ("axc_gen1", "ownaxc.exe"): shutil.copy(f"{NATIVE}/{f}", t + "/compiler/target/native/")
+    for n in ("clang", "gcc", "cc", "c99", "as", "ld", "ld.lld", "ld.gold", "ld.bfd", "lld", "llc", "opt"):
+        open(f"{no}/{n}", "w").write(f"#!/bin/sh\necho {n} was started >> {no}/started\nexit 99\n")
+        os.chmod(f"{no}/{n}", 0o755)
+    env, ok = {"PATH": no + ":" + os.environ["PATH"], "AX_BACKEND": "own"}, True
+
+    def expect(what, good, text=b""):
+        nonlocal ok
+        if not good: print(f"  self: {what}\n" + text.decode(errors="replace")[-1500:])
+        ok &= good
+
+    r = run([t + "/scripts/rebuild-native.sh", "--own"], 900, t, cap=16, **env)
+    expect(f"rebuild-native.sh --own: status {r[0]}", r[0] == 0, r[1] + r[2])
+    if ok:
+        same = open(NATIVE + "/gen2.ll", "rb").read() == open(t + "/compiler/target/native/gen2.ll", "rb").read()
+        expect("the compiler it emits is not the one in " + NATIVE, same)
+        for src, want, status, modes in ((PLAIN, b"7.0\n", 0, MODES), (FALLBACK, b"start\nstart\nstart\n103\n", 1, MODES[:2])):
+            for e in modes:
+                if e.get("AX_MEMORY") == "manual-debug": status = 1      # it reports the list as a leak
+                open(t + "/p.ax", "w").write(src)
+                b = run([t + "/scripts/ax", "build", "p.ax"], 60, t, **env, **e)
+                p = run([t + "/p"], 20, t, **e) if b[0] == 0 else (None, b"", b"")
+                expect(f"{e or 'plain'}: build {b[0]}, run {p[0]}, {p[1]!r}", b[0] == 0 and p[0] == status and p[1].startswith(want), b[1] + b[2] + p[2])
+                if os.path.exists(t + "/p"): os.remove(t + "/p")
+    expect("a C tool ran", not os.path.exists(no + "/started"), open(no + "/started", "rb").read() if os.path.exists(no + "/started") else b"")
+    print("self: " + ("axc made itself without clang and without a linker" if ok else "FAILED"))
+    return ok
 
 
 def compare(d, a, b, seconds, env):
@@ -282,6 +342,7 @@ def main():
             d = tools(tmp)
             for name, f in (("forms", forms), ("refuse", refuse), ("divide", divide)):
                 if part in (None, name): ok &= f(d)
+        if part in (None, "self"): ok &= self_build(tmp)
         if part in (None, "jit"):
             # this one writes into a string literal, and what it then prints depends on the heap
             ok &= jit(copy_tree(tmp), [f for f in files if f != "docs/trust/probes/h25_raw_literal_store.ax"], jobs)

@@ -447,12 +447,14 @@ AX_BACKEND=own scripts/ax test program_tests.ax
   load outside its block, can differ, as it can between two clang settings.
 - It works on x86-64 Linux only. What it cannot compile it refuses, with the line of IR, and the build
   fails; it does not fall back to clang.
-- The linker still runs, through clang, in three cases: a program that needs the interpreter,
-  `AX_MEMORY=manual` and `manual-debug`, and a runtime (`rt.ax`, `gc.ax`) newer than the built toolchain.
-- The executable has fixed addresses, contains the whole runtime (about 160 KB) and has no debug information.
+- The linker runs, through clang, only for array kernels compiled by MLIR.
+- The executable has fixed addresses, contains the whole runtime (about 110 KB; 6 MB with the interpreter) and has
+  no debug information.
 
 `scripts/rebuild-native.sh --dev` uses this backend to build `axc` itself from source in a few seconds, for work on
-the compiler. It checks nothing: run the full `scripts/rebuild-native.sh` before a commit.
+the compiler. It checks nothing: run the full `scripts/rebuild-native.sh` before a commit. `--own` in place of `--dev`
+is the full chain, with the check that the compiler reproduces itself, and also uses neither clang nor a linker.
+Both start from the compiler of an earlier full build.
 
 `scripts/ax-own-test.py` compares the two backends over the snippets, demos and benches of this repository.
 
