@@ -71,10 +71,24 @@ if [[ "$AX_HOST" == darwin-arm64 ]]; then export_dynamic=-Wl,-export_dynamic; fi
 sections=(); [[ "$AX_HOST" == darwin-arm64 ]] || sections=(-ffunction-sections)
 # compile the IR ($1) to $2, unless it is byte for byte the IR ($3) of an object we just made ($4).
 # With a fresh seed the three generations are equal and clang (28 s of CPU) runs once.
+# Across runs too (artex-j5k3): an object is kept under the SHA-256 of its IR, the flags and the version of
+# clang, so `--refresh-seed` and the run that checks the new seeds compile the same IR once. The emitters
+# always run; only clang on known bytes is saved. AX_OBJ_CACHE=0 turns it off; the newest 8 are kept.
+clang_id="$(clang --version | head -2) ${sections[*]:-}"
+objs="$out/objs"
+if [[ "${AX_OBJ_CACHE:-1}" == 0 ]] || ! command -v sha256sum >/dev/null; then objs=""; else mkdir -p "$objs"; fi
 compile() {
   if [[ -n "${3:-}" ]] && cmp -s "$1" "$3"; then cp "$4" "$2"; return; fi
-  clang -O2 ${sections[@]+"${sections[@]}"} -Wno-override-module -c "$1" -o "$2"
+  local key=""
+  if [[ -n "$objs" ]]; then
+    key="$objs/$( { printf '%s\n' "$clang_id"; cat "$1"; } | sha256sum | cut -d' ' -f1).o"
+    if [[ -s "$key" ]]; then cp "$key" "$2"; touch "$key"; return; fi
+  fi
+  clang -O2 ${sections[@]+"${sections[@]}"} -Wno-override-module -c "$1" -o "$2" || return
+  if [[ -n "$key" ]]; then cp "$2" "$key.${2##*/}" && mv "$key.${2##*/}" "$key"; fi      # no BASHPID in the bash 3.2 of macOS
 }
+# wait for each of the given jobs; one failure is a failure
+join() { local p rc=0; for p in "$@"; do wait "$p" || rc=1; done; return $rc; }
 # the compiler's own code: `optsize` makes axc 5% smaller and it is no slower. (-Os and -Oz give more code
 # than this, and -Oz is slower.) Not for the runtime, the collector or the interpreter.
 compile_self() {
@@ -126,18 +140,21 @@ fi
 echo "==> stage C2: gen1 (current codegen) re-emits rt.ll from CURRENT rt.ax"
 "$out/axc_gen1" emit-lib selfhost/rt.ax > "$rt"   # replaces the seed's; gen2/gen3/smoke link this one
 echo "==> stage C2b: gen1 emits the collector from gc.ax (ADR-0124; gc.ll needs no seed)"
-"$out/axc_gen1" emit-gc selfhost/gc.ax > "$gc"
+"$out/axc_gen1" emit-gc selfhost/gc.ax > "$gc" & jobs_c2=($!)
+# the interpreter for stage E2, beside the stages that do not need it
+"$out/axc_gen1" emit-applib "$entry" > "$out/interp.ll" & jobs_c2+=($!)
 printf '@ax_gc_default = global i64 0\n' > "$gcoff"   # axc's own link: collector present, default OFF
 
 echo "==> stage D (gen2): axc_gen1 re-emits it -> axc (current codegen; pure-IR link incl. the collector)"
 emit_self "$out/axc_gen1" > "$out/gen2.ll"
+join "${jobs_c2[@]}" || { echo "rebuild-native: FAIL — axc_gen1 could not emit the collector or the interpreter"; exit 1; }
+compile "$out/interp.ll" "$out/interp.o" & job_interp=$!
 compile_self "$out/gen2.ll" "$out/gen2.o" "$out/gen1.ll" "$out/gen1.o"
 compile "$rt" "$out/rt.o"
 compile "$gc" "$out/gc.o"
 # JIT objects (ADR-0100) call the value model and nothing else in the host: export what an application
 # module can declare and the two runtime modules define, not the compiler's own functions. The compiler
 # looks up ax_args_n itself (project.ax pj_argc).
-"$out/axc_gen1" emit-applib "$entry" > "$out/interp.ll"
 { echo '{ ax_args_n; ax_args_p; g_rg_any;'
   sed -n 's/^define .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$rt" "$gc"
   sed -n 's/^declare .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$out/interp.ll"
@@ -164,7 +181,7 @@ fi
 # tiny wrapper against it instead of re-emitting the ~95k-line interpreter per program (~8x faster build).
 # A local build artifact (like axc itself), not shipped — .o is not portable; the source is the seed.
 echo "==> stage E2: interpreter -> interp.o (effect gradient's axc build embeds it, ADR-0085)"
-compile "$out/interp.ll" "$out/interp.o"
+join "$job_interp" || { echo "rebuild-native: FAIL — clang refused interp.ll"; exit 1; }
 
 # What a build would otherwise make from rt.ax and gc.ax every time (llvm.ax rt_built). The two source
 # copies go last: axc uses the pieces only while they equal the sources.
@@ -188,6 +205,8 @@ set +e; "$tmp/p"; code=$?; set -e
 [[ "$code" == "55" ]] || { echo "rebuild-native: FAIL — fib(10) = $code, expected 55"; exit 1; }
 cmp <("$out/axc" emit "$tmp/p.ax") <(AX_RT_CACHE=/dev/null/disabled "$out/axc" emit "$tmp/p.ax") \
   || { echo "rebuild-native: FAIL — rt.inl changes the emitted IR"; exit 1; }
+
+if [[ -n "$objs" ]]; then ls -t "$objs"/*.o | tail -n +9 | xargs rm -f; fi
 
 if (( dev )); then echo "==> OK: a development axc -> $out/axc (not checked: run scripts/rebuild-native.sh before a commit)"; exit 0; fi
 

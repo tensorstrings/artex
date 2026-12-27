@@ -335,11 +335,15 @@ def one(seed):
     if seed % 3 == 0 and MODE != "join": src = early(src, seed)
     with tempfile.TemporaryDirectory() as d:
         open(d + f"/p{seed}.ax", "w").write(src)
-        res = {}
-        for tier in TIERS:
-            for v in "01":
-                cmd = AX + ["run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
-                res[tier, v] = run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std", "AX_INTERP": {"interp": "eval"}.get(tier, "prep")}, d)
+        def variant(tier, v):   # in a directory of its own: `ax run` builds beside the source
+            w = f"{d}/{tier}{v}"
+            os.mkdir(w)
+            open(w + f"/p{seed}.ax", "w").write(src)
+            cmd = AX + ["run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
+            return run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std", "AX_INTERP": {"interp": "eval"}.get(tier, "prep")}, w)
+        # side by side, three at a time: a program that runs into every time limit once held up the whole run
+        keys = [(tier, v) for tier in TIERS for v in "01"]
+        with cf.ThreadPoolExecutor(3) as ex: res = dict(zip(keys, ex.map(lambda k: variant(*k), keys)))
         n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count({"table": "`t", "fuse": "one loop, no list", "join": "nested loops with"}.get(MODE, "`f"))
         # without the pass a long loop may not end in time: then only native can say what is right.
         # A run that hit the memory limit (a stack that cannot grow is a SIGSEGV) says nothing.
@@ -360,7 +364,7 @@ MODE = sys.argv[4] if len(sys.argv) > 4 else "loops"
 
 if __name__ == "__main__":
     a = [int(x) for x in sys.argv[1:4]] + [None] * 3
-    seed, count, jobs = a[0] or 1, a[1] or 60, min(a[2] or 6, 6)
+    seed, count, jobs = a[0] or 1, a[1] or 60, min(a[2] or 6, 16)
     bad = found = deaths = 0; odd = 0
     with cf.ThreadPoolExecutor(jobs) as ex:
         for s, src, res, b, n, v, d in ex.map(one, range(seed, seed + count)):

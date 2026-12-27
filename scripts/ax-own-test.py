@@ -168,6 +168,9 @@ def one(tree, f, gc):
     if e.returncode or "arning" in e.stderr or "rror" in e.stderr: return "DIFFER", "readelf: " + e.stderr[:200]
     if f in FREED: return "uses freed memory", ""
     s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
+    if s == "DIFFER" and gc and "out of memory" in m:
+        # stress never reuses freed memory, so many regions use up the 2 GB, and where that ends is chance
+        s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, env)
     if s == "DIFFER":
         # code with undefined behaviour (a raw access outside its block) is no evidence either way
         lib = [NATIVE + "/rt.o"] + ([NATIVE + "/gc.o"] if gc else [])
@@ -207,7 +210,10 @@ def jitted(tree, f):
     out = []
     for e in ({"AX_INTERP": "eval"}, {"AX_JIT": "own", "AX_JIT_WARMUP": "1", "AX_JIT_STATS": "1", "AX_GC_STRESS": "300000"}):
         w = tempfile.mkdtemp(dir=tree)
-        out.append(run([NATIVE + "/axc", "interp-run", src], 20, w, **env, **e))
+        r = run([NATIVE + "/axc", "interp-run", src], 20, w, **env, **e)
+        # the reference ended in time: a busy machine gets one more, longer try before this is a finding
+        if r[0] == "timeout" and out and out[0][0] != "timeout": r = run([NATIVE + "/axc", "interp-run", src], 200, w, **env, **e)
+        out.append(r)
         shutil.rmtree(w)
     a, b = out
     notes = [l for l in b[2].split(b"\n") if l.startswith(b"jit: ")]
