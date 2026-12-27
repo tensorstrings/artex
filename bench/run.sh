@@ -81,7 +81,7 @@ configs=(
   "c-O2|full|ref"  "c-O0|full|ref"  "rust-O|full|ref"  "rust-debug|full|ref"
   "node|full|ref"  "bun|full|ref"  "python|slow|ref"
   "ax-typed|full|ax"  "ax-typed-gc|full|ax"  "ax-dyn|full|ax"  "ax-dyn-gc|full|ax"
-  "ax-region-gc|full|ax"
+  "ax-region-gc|full|ax"  "ax-own|full|ax"  "ax-own-gc|full|ax"
   "ax-interp|interp|ax"  "ax-interp-gc|interp|ax"  "ax-jit|interp|ax"
 )
 
@@ -166,12 +166,13 @@ build_cell() {
     bun)
       [[ -f "$src/ref/main.js" ]] || { B_STATUS="n/a"; B_NOTE="no JS reference"; return; }
       B_RUN=(bun "$src/ref/main.js") ;;
-    ax-typed|ax-typed-gc|ax-dyn|ax-dyn-gc|ax-region-gc)
-      local file="typed.ax" gc=0
+    ax-typed|ax-typed-gc|ax-dyn|ax-dyn-gc|ax-region-gc|ax-own|ax-own-gc)
+      local file="typed.ax" gc=0 be=llvm      # ax-own: the default backend, which does not optimize
+      [[ "$c" == ax-own* ]] && be=own
       case "$c" in ax-dyn*) file="dyn.ax" ;; ax-region-gc) file="region.ax" ;; esac
       [[ "$c" == *-gc ]] && gc=1
       if [[ "$w" == "ledger" ]]; then
-        [[ "$c" == ax-typed* ]] || { B_STATUS="n/a"; B_NOTE="no Dyn variant of the ledger app"; return; }
+        [[ "$c" == ax-typed* || "$c" == ax-own* ]] || { B_STATUS="n/a"; B_NOTE="no Dyn variant of the ledger app"; return; }
         cp "$root"/apps/ledger/*.ax "$root/apps/ledger/artex.pkg" "$dir/"
         [[ -f "$dir/main.ax" ]] || return
       else
@@ -179,7 +180,7 @@ build_cell() {
         cp "$src/$file" "$dir/main.ax"
       fi
       t0=$(now)
-      ( cd "$dir" && ulimit -v $cap_kb && env AX_GC=$gc timeout $build_timeout_s "$ax" build main.ax ) > "$log_f" 2>&1
+      ( cd "$dir" && ulimit -v $cap_kb && env AX_GC=$gc timeout $build_timeout_s "$ax" build --backend=$be main.ax ) > "$log_f" 2>&1
       t1=$(now)
       [[ -x "$dir/main" ]] || { B_STATUS="BUILD-FAIL"; B_NOTE="$(grep -m1 -i 'error' "$log_f" | cut -c1-160)"; return; }
       B_BUILD_S=$(elapsed "$t0" "$t1"); B_BIN="$dir/main"; B_RUN=("$dir/main")
@@ -206,7 +207,7 @@ run_once() { # $1 config, $2 out file, $3 err file, rest = argv
   [[ "$c" == node || "$c" == bun ]] && cap=$cap_js_kb
   local envs=()
   case "$c" in
-    ax-typed-gc|ax-dyn-gc|ax-region-gc) envs=(AX_GC=1) ;;
+    ax-typed-gc|ax-dyn-gc|ax-region-gc|ax-own-gc) envs=(AX_GC=1) ;;
     ax-interp) envs=("${ax_env[@]}") ;;
     ax-interp-gc) envs=("${ax_env[@]}" AX_GC=1) ;;
     ax-jit) envs=("${ax_env[@]}" AX_GC=1 AX_JIT=1 AX_JIT_DIR="$target/jitcache") ;;
