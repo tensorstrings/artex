@@ -231,10 +231,9 @@ or without a space (`g (4)` calls `g`); after any other expression it should tou
 line begins a new expression ([lexical](lexical.md)). Calling a value that is
 not a function (`let k = 3` then `k(4)`) is a check error.
 
-Two limits at the native tier: a function that performs effect operations cannot be passed
-by name as a value (`call the circuit by NAME` error), and a lambda that calls a performing
-function, passed to a row-polymorphic function under `try`, stops natively with an unrelated
-dict-key error (a known bug); see [effects](effects.md) and [pitfalls](pitfalls.md).
+A function that performs effect operations can be passed to another function, by name or as a lambda,
+and still compiles natively. One that is stored in a list or a field and called from there makes the
+program run on the interpreter tier; see [effects](effects.md) and [pitfalls](pitfalls.md).
 
 A function used as a value keeps its parameter types: wherever it ends up (a list, a `Dyn`
 value, another function's parameter), a call through it checks its typed parameters when the
