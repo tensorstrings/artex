@@ -2,6 +2,7 @@
 
 - Status: Proposed (bead artex-afz0; first step of the backend ADR-0068 names as the end of the road)
 - Date: 2026-12-26
+- Amended by: ADR-0219 (this backend is the default on x86-64 Linux, and no C compiler or linker is used there)
 - Tags: backend, x86-64, ELF, linking, ADR-0068, ADR-0116, ADR-0144, ADR-0202
 
 ## Context
@@ -211,7 +212,7 @@ At first the system's linker made the base from clang's object of the runtime. N
 - A name that no module and no library defines is an error when the base is made. Otherwise the program would only
   fail when it starts.
 
-A program goes on top of a base as before. axc is such a program: `rebuild-native.sh --own` makes it without clang
+A program goes on top of a base as before. axc is such a program: `rebuild-native.sh` makes it without clang
 and without a linker, runtime included.
 
 | axc | made by clang | made by itself |
@@ -221,17 +222,13 @@ and without a linker, runtime included.
 | it emits the compiler, with the collector | 14.5 s | 19.1 s |
 | size | 4.3 MB | 5.4 MB |
 
-`--own` starts from the compiler of the last build, not from the checked-in seed. The seed is IR text, and
-something has to compile it: on a new machine that is clang, once. A seed that is an executable would remove that,
-but nobody can read one in a review, and each platform would need its own. So the seed stays text, for now.
-`ax-own-test.py --part self` runs `--own` where every C compiler, assembler and linker is a program that fails.
+The first program of the compiler comes from the seed, which is IR text: ADR-0219.
 
 ## Next stages (beads under artex-afz0)
 
 1. Done 2026-12-27 (artex-afz0.2): the backend reads the one assembly text that saves the callee-saved registers,
    and refuses it in a function that has already changed one of them. The compiler, the runtime and the collector, all
    from this backend, emit the compiler byte for byte as clang's build does, with and without the collector. The
-   base is made without a linker. Still clang's: the default of `ax build`, the first build from the seed, the
-   restricted launcher, `AX_JIT=1`, and the last step of an MLIR kernel.
+   base is made without a linker. ADR-0219 removed the other uses of clang on Linux.
 2. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
 3. arm64 for Apple Silicon.
