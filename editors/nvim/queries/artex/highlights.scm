@@ -164,6 +164,8 @@
   name: (identifier) @variable.member)
 (named_argument
   name: (identifier) @variable.member)
+(field_pattern
+  name: (identifier) @variable.member)
 
 (use_path
   (identifier) @module)

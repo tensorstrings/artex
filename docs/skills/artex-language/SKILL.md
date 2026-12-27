@@ -22,8 +22,8 @@ Written against commit `e65c34a` (2026-12-19). Every rule here was checked by ru
    (copy it to a `let` first).
 4. **No semicolons.** One statement per line. `;` is `AX0001`.
 5. **Struct literals use parentheses and names:** `Point(x: 1, y: 2)`. `Point { x: 1 }` is a
-   parse error. There is no struct update (`P(x: 5, ..p)`) and no field assignment
-   (`p.x := 5`): build a new value.
+   parse error. A changed copy is `Point(x: 5, ..p)`. There is no field assignment
+   (`p.x := 5`).
 6. **Lambdas are `fn(x) => expr`** (or `fn(x) => { .. }`). Not `|x|`, not `x => ..`.
 7. **`Bool` is not a number.** `if 1`, `true + 1`, `n && b` are type errors. Convert with
    `n != 0` and `bool_to_int(b)`.

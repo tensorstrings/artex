@@ -18,7 +18,7 @@ agree    each program built by `ax build` with --backend=llvm and with --backend
 planted  a backend with a wrong instruction in it must be noticed by the same comparison
 
 A program is counted as one of: agree, agree (death), interpreter (it has no native form: a wrapper
-around the interpreter is compared), not a program (the build with LLVM fails too), unsteady (two runs
+around the interpreter is compared), not a program (the build with LLVM fails too), uses freed memory (built, not compared), unsteady (two runs
 of the LLVM build differ), timeout (both, after 20 s), LLVM -O0 differs from -O2 (undefined behaviour: our result differs from -O2,
 and so does that of LLVM without its optimizer), REFUSED, DIFFER. The last two are printed; DIFFER fails the gate, and so does
 REFUSED, because every program here is inside the subset."""
@@ -216,6 +216,10 @@ def compare(d, a, b, seconds, env):
     return "DIFFER", f"llvm {out[0][0]} {out[0][1][-200:]} {out[0][2][-200:]} | own {out[1][0]} {out[1][1][-200:]} {out[1][2][-200:]}"
 
 
+# these use a block after they freed it, so two runs of one executable can end differently
+FREED = ("docs/design/ownership-2026-12-19/m2.ax", "docs/trust/probes/m02_memtok.ax")
+
+
 def one(tree, f, gc):
     src, stem = f"{tree}/{f}", f"{tree}/{f}"[:-3]
     env = {"AX_GC": "1"} if gc else {}
@@ -227,6 +231,7 @@ def one(tree, f, gc):
     os.rename(stem, stem + ".own")
     e = subprocess.run(["readelf", "-aW", stem + ".own"], capture_output=True, text=True)
     if e.returncode or "arning" in e.stderr or "rror" in e.stderr: return "DIFFER", "readelf: " + e.stderr[:200]
+    if f in FREED: return "uses freed memory", ""
     s, m = compare(os.path.dirname(stem), stem + ".llvm", stem + ".own", 20, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
     if s == "DIFFER" and gc and "out of memory" in m:
         # stress never reuses freed memory, so many regions use up the 2 GB, and where that ends is chance

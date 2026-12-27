@@ -15,9 +15,10 @@ construction cannot silently swap two fields of the same type. Every field is re
 missing or unknown field is `AX0015`. Fields are read with `p.x`, on a variable or directly
 on a call result (`flip(p).x`). Printing a struct shows `Point(3, 4)`.
 
-Structs are immutable by convention: there is no field assignment and no "update" syntax
-(`P { x: 5, ..p }` is a parse error). Build a new value:
-`Point(x: 5, y: p.y)`.
+Structs are immutable by convention: there is no field assignment. `Point(x: 5, ..p)` makes a
+changed copy: `x` is 5 and the other fields come from `p`. `..p` comes last. The written values are
+evaluated first, in the order written, then `p`, once. `p` must be a `Point`; a `Dyn` is checked
+when the program runs.
 
 `==` on structs is structural: same type and equal fields.
 
@@ -57,12 +58,68 @@ Point(4, 3)
 true
 ```
 
-Structs cannot be taken apart with a pattern. `match p { P(a, b) => ... }` is rejected
-(`AX0005`, "ill-typed match"); read the fields instead.
+### Taking a struct apart
+
+A pattern names fields: `Point(x: 0, y)` matches when `x` is 0 and binds `y`. `y: h` binds the
+field to another name, and any pattern may stand after the colon. `..` ignores the fields that are
+not named; without it every field must be named. The pattern works in `match`, in `if let`, inside
+other patterns, and in a `let` when it cannot fail.
 
 ```artex
-// Expected to FAIL `ax check`: a struct has no pattern form and `P(a, b)` is
-// rejected as a match pattern; read fields with `p.x` instead.
+// Struct update and struct patterns.
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+struct Shape {
+    at: Point,
+    name: Str,
+}
+
+fn where_is(p: Point) -> Str {
+    match p {
+        Point(x: 0, y: 0) => "origin",
+        Point(x: 0, y) => "on the y axis at ${y}",
+        Point(x, ..) => "x is ${x}",
+    }
+}
+
+fn main() -> i64 {
+    let p = Point(x: 3, y: 4)
+    // a changed copy; p stays as it is
+    let q = Point(x: 0, ..p)
+    print(q)
+    print(where_is(q))
+    print(where_is(p))
+    // nested, in `if let` and in `let`
+    let s = Shape(at: p, name: "dot")
+    let moved = Shape(at: Point(y: 9, ..s.at), ..s)
+    print(moved)
+    if let Shape(name: "dot", at: Point(y, ..)) = moved { print(y) }
+    let Point(x, y: height) = p
+    print(x + height)
+    0
+}
+```
+
+*Snippet: `snippets/data_11.ax`*
+
+Output:
+
+```
+Point(0, 4)
+on the y axis at 4
+x is 3
+Shape(Point(3, 9), dot)
+9
+7
+```
+
+A name in the pattern is a field, not a position:
+
+```artex
+// Expected to FAIL `ax check`: a name in a struct pattern is a field, not a position.
 struct P {
     x: i64,
     y: i64,
@@ -83,11 +140,42 @@ fn main() -> i64 {
 `ax check` output:
 
 ```
-error[AX0005]: type error in `main`: ill-typed match — the arms' body types do not agree, or a pattern is unsound for the scrutinee
-  --> docs/reference/snippets/data_3_err.ax:10:19
+error[AX0015]: no field `a` in struct `P`, whose fields are `x`, `y` - a name in the pattern is a field; `field: a` gives it another name
+  --> docs/reference/snippets/data_3_err.ax:10:9
    |
-10 |     let r = match p {
-   |                   ^
+10 |         P(a, b) => a + b,
+   |         ^
+```
+
+The arms must cover every value:
+
+```artex
+// Expected to FAIL `ax check`: no arm matches a value whose x is not 0.
+struct P {
+    x: i64,
+    y: i64,
+}
+
+fn main() -> i64 {
+    let p = P(x: 1, y: 2)
+    let r = match p {
+        P(x: 0, y) => y,
+    }
+    print(r)
+    0
+}
+```
+
+*Snippet: `snippets/data_12_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: this match is not exhaustive - `P(..)` is not covered; add an arm for it or a catch-all `_ => ..`
+  --> docs/reference/snippets/data_12_err.ax:10:9
+   |
+10 |         P(x: 0, y) => y,
+   |         ^
 ```
 
 ## Enums
@@ -156,9 +244,9 @@ Output:
 
 | Where | Patterns allowed |
 |---|---|
-| `match` arm | literals, `_`, binders, `p1 \| p2`, `x if guard`, enum constructors (nested) |
+| `match` arm | literals, `_`, binders, `p1 \| p2`, `x if guard`, enum constructors and structs (nested) |
 | `if let P = e { } else { }` | one pattern, same forms |
-| `let (a, b) = t` | tuples only |
+| `let (a, b) = t`, `let P(x, ..) = p` | a tuple or a struct |
 
 String literals work as patterns (`match s { "a" => 1, _ => 0 }`), including inside
 constructors (`Err("divide by zero") =>`). A Bool scrutinee matches `true` and `false`.
@@ -340,7 +428,7 @@ false
 ## Field access and update
 
 `value.field` reads a struct field and `t.0` a tuple slot. There is no in-place update. For a
-changed copy write the constructor again. A dict or list is updated with `insert` or `set`,
+changed copy write `P(x: 5, ..p)`. A dict or list is updated with `insert` or `set`,
 which mutate in place ([types](types.md)).
 
 The receiver's type is whatever `ax check` knows about it, from any source: a parameter or
@@ -398,9 +486,10 @@ The standard library defines `Option[T]` (`Some(v)` or `None`) and `Result[T, E]
 
 ## Not yet available
 
-- Struct patterns, struct update syntax, enum variants with named fields.
+- Enum variants with named fields.
 - Field and index assignment.
 - Pattern ranges and string-prefix patterns.
 - Deriving ordering for compound values.
 
-*Design notes: ADR-0112 (named construction), ADR-0151 (structural equality).*
+*Design notes: ADR-0112 (named construction), ADR-0151 (structural equality), ADR-0217
+(struct update and patterns).*

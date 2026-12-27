@@ -46,8 +46,10 @@ use parse
 use ugrade
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{is_narrow, narrow_hi, narrow_lo}
-use ast::{ae_dt, hclause_op, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use ast::{is_narrow, lst_sp, str_sp, narrow_hi, narrow_lo}
+use emit::{match_is_legacy}
+use structform::{sp_covers}
+use ast::{ae_dt, hclause_op, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_base, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{elaborate_spec, ghost_view, split_csv, dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_of_ptype, nat_order, nat_set, parse, parse_defs, parse_once, parsed_types, read, skip_to_brace, skip_type, tok_name, type_name_at, type_params_at}
 use llvm::{esc}
 use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
@@ -815,7 +817,8 @@ fn resume_bad(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Bool {
 fn clause_arity_reason(k: Str, row: Dyn, ftable: Dyn) -> Str {
     let op = hclause_op(k)
     let want = if has(ftable, concat("@oa:", op)) { get(ftable, concat("@oa:", op)) } else { 0 - 1 }
-    let got = len(get(row, 0))
+    let bs = get(row, 0)
+    let got = if len(bs) > 0 && get(bs, len(bs) - 1) == "$hv" { len(bs) - 1 } else { len(bs) }
     if want < 0 || want == got || ord(op) == 36 || ord(substr(k, 3, 1)) == 36 { "" }
     else { pos_at(ae_span(get(row, 1)), "the clause takes ${int_to_str(got)} parameter(s), but effect op `${op}` declares ${int_to_str(want)}") }
 }
@@ -2593,8 +2596,8 @@ fn tc_ctor(tag: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     // resolution fault (unknown struct / dup / unknown / missing field) is ill-typed outright.
     else if nlit_is(tag) {
         match named_fix(tag, args, ftable) {
-            ACtor(t2, a2, s2) => tc_ctor(t2, a2, tenv, ftable),
-            _ => TyErr,
+            ACall(f, a, s2) => TyErr,
+            e => tc(e, tenv, ftable),
         }
     }
     else if has(ftable, concat("@t:", tag)) {
@@ -2932,7 +2935,15 @@ fn bind_pat(pat: APat, ety: Ty, tenv: Dyn, ftable: Dyn) -> Dyn {
 }
 
 fn bind_or(subs: Dyn, ety: Ty, i: i64, tenv: Dyn, ftable: Dyn) -> Dyn {
-    if i < len(subs) { bind_or(subs, ety, i + 1, bind_pat(get(subs, i), ety, tenv, ftable), ftable) } else { tenv }
+    if i >= len(subs) { return tenv }
+    // the alternatives bind the same names; one with two types is a Dyn
+    let one = bind_pat(get(subs, i), ety, dict(), ftable)
+    for x in keys(one) {
+        var t: Dyn := get(one, x)
+        for j in 0..i { let o = bind_pat(get(subs, j), ety, dict(), ftable)  if has(o, x) && ty_name(get(o, x)) != ty_name(t) { t := TyAny } }
+        insert(tenv, x, t)
+    }
+    bind_or(subs, ety, i + 1, tenv, ftable)
 }
 
 // a constructor sub-pattern binds its fields to the variant's payload types. A dynamic
@@ -3728,6 +3739,34 @@ fn arms_bool_diag(arms: Dyn, i: i64, scrut: AE, st: Ty, tenv: Dyn, ftable: Dyn) 
         }
     } else { "" }
 }
+// the struct when every arm is a pattern of that one struct (a `let P(..) = e`, an update, a match without
+// `_`), or "" (ADR-0217).
+pub fn spat_one(arms: Dyn, ftable: Dyn) -> Str {
+    let t = match get(arms, 0) { Arm(p, g, b) => match p { PCtor(t, subs) => t, POr(ps) => match get(ps, 0) { PCtor(t, subs) => t, _ => "" }, _ => "" } }
+    if len(t) > 0 && has(ftable, concat("@s:", t)) && spat_all(arms, 0, t) { t } else { "" }
+}
+fn spat_all(arms: Dyn, i: i64, t: Str) -> Bool {
+    if i < len(arms) { (match get(arms, i) { Arm(p, g, b) => match p { PCtor(u, subs) => u == t, POr(ps) => spat_alts(ps, 0, t), _ => false } }) && spat_all(arms, i + 1, t) } else { true }
+}
+fn spat_alts(ps: Dyn, i: i64, t: Str) -> Bool { if i < len(ps) { (match get(ps, i) { PCtor(u, subs) => u == t, _ => false }) && spat_alts(ps, i + 1, t) } else { true } }
+// such a match over another type, or with a fault inside an arm (for a `let`, the rest of the block).
+fn spat_diag(scrut: AE, arms: Dyn, tenv: Dyn, ftable: Dyn) -> Str {
+    let nm = spat_one(arms, ftable)
+    if len(nm) == 0 { "" }
+    else {
+        let st = tc(scrut, tenv, ftable)
+        if !ty_compat(st, TyEnum(nm)) { pos_at(ae_span(scrut), "`${nm}(..)` needs a value of type `${nm}`, but this one has type `${ty_name(st)}`") }
+        else {
+            for arm in arms {
+                match arm { Arm(pat, g, b) => {
+                    let env = bind_pat(pat, st, dict_copy(tenv), ftable)
+                    if pat_ok(pat, st, ftable) && !not_err(tc(b, env, ftable)) { return tc_diag(b, env, ftable) }
+                } }
+            }
+            ""
+        }
+    }
+}
 fn pat_has_int(pat: APat) -> Bool {
     match pat { PInt(k) => true, POr(subs) => pats_have_int(subs, 0), _ => false }
 }
@@ -4065,6 +4104,7 @@ fn tc_diag(e: AE, tenv: Dyn, ftable: Dyn) -> Str {
                     // literals, not variants, so the word `variant` is dropped — the remedy is identical.
                     else if len(bmiss) > 0 { pos_at(ae_span(scrut), "this match is not exhaustive — `${bmiss}` is unhandled; add an arm `${bmiss} => ..` or a catch-all `_ => ..`") }
                     else if len(arms_bool_diag(arms, 0, scrut, tc(scrut, tenv, ftable), tenv, ftable)) > 0 { arms_bool_diag(arms, 0, scrut, tc(scrut, tenv, ftable), tenv, ftable) }
+                    else if len(spat_diag(scrut, arms, tenv, ftable)) > 0 { spat_diag(scrut, arms, tenv, ftable) }
                     else { pos_at(ae_span(scrut), "ill-typed match — the arms' body types do not agree, or a pattern is unsound for the scrutinee") }
                 }
             },
@@ -4111,8 +4151,7 @@ fn ctor_diag(tag: Str, args: Dyn, sp: i64, tenv: Dyn, ftable: Dyn) -> Str {
     if nlit_is(tag) {
         match named_fix(tag, args, ftable) {
             ACall(f, a, s2) => concat("@pos:", substr(f, 6, len(f))),   // named_fix errors are @perr calls
-            ACtor(t2, a2, s2) => ctor_diag(t2, a2, s2, tenv, ftable),
-            _ => "ill-typed constructor",
+            e => tc_diag(e, tenv, ftable),
         }
     } else {
         // a GENERIC head's failure re-derives the a2 inference so the HARD FLIP names the
@@ -5974,7 +6013,7 @@ fn ck_elar(w: i64) -> i64 { if w == 1 || w == 3 { 2 } else { 3 } }
 fn ck_elk(w: i64, f: Str, args: Dyn, env: Dyn, cx: Dyn, ftable: Dyn) -> i64 {
     if len(args) == ck_elar(w) {
         let kc = ck_k(get(args, 0), env, cx, ftable)
-        if w <= 2 { if ck_isc(kc) { get(ck_cent(kc, cx), 1) } else { 0 } }
+        if w <= 2 { if ck_isc(kc) { get(ck_cent(kc, cx), 1) } else if kc == 5 && f == "index_at" { 5 } else { 0 } }   // a Str's element is a Str
         else if w == 4 { 0 }
         else if ck_isc(kc) { kc }
         else if w == 3 { 6 } else { 7 }
@@ -6369,6 +6408,45 @@ fn ck_arms(arms: Dyn, sk: i64, tail: Bool, want: i64, wname: Str, site: Str, env
         }
     } else { acc }
 }
+// the matched value. When every arm takes the same struct (ADR-0217) the last arm has no test, so a Dyn is
+// checked to be that struct.
+fn ck_scrut(s: AE, arms: Dyn, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
+    let nm = if len(arms) > 0 { spat_one(arms, ftable) } else { "" }
+    if len(nm) == 0 { ck_w(s, env, cx, ftable, cnt) } else { ck_site(s, ck_tyk(nm, get(env, "@tps"), ftable, cx, env), nm, 3, "`${nm}(..)`", "", 0, ae_span(s), env, cx, ftable, cnt) }
+}
+// Natively the last arm of a match runs without a test, which is right when the arms cover every value the
+// kinds allow (ADR-0217). In any other match it gets the guard `true`, so that it is tested and a value
+// that no arm takes stops the program. A `Dyn` may be anything, so only a `_` or a name covers it.
+fn ck_last(s: AE, arms: Dyn, out: Dyn, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> Dyn {
+    let n = len(arms) - 1
+    if n < 0 { return out }
+    match get(out, n) { Arm(p, g, b) => match p { PCtor(t, subs) => {
+        if match_is_legacy(arms, 0) && !ck_covers(s, arms, env, cx, ftable) {
+            set(cnt, 0, get(cnt, 0) + 1)
+            set(out, n, Arm(p, [ANum(1, bool_sp(ae_span(s)))], b))
+        }
+    }, _ => 0 } }
+    out
+}
+fn ck_covers(s: AE, arms: Dyn, env: Dyn, cx: Dyn, ftable: Dyn) -> Bool {
+    // the kinds of a tuple's elements are known only where it is built: kind 99 stands for this one
+    let top = match s { ACtor(t, args, sp) => if is_tuple_tag(t) { ck_klist(args, env, cx, ftable, 0, []) } else { [] }, _ => [] }
+    let nm = spat_one(arms, ftable)                          // ck_scrut checks a struct
+    let k = if len(top) > 0 { 99 } else if len(nm) > 0 { ck_tyk(nm, [], ftable, cx, env) } else { ck_k(s, env, cx, ftable) }
+    sp_covers(arms, k, ftable, fn(hs, q) => ck_variants(hs, q, cx, ftable), fn(t, q) => if q == 99 { top } else { ck_fields(t, q, cx) })
+}
+// every constructor a value of kind `k` can have, given those the arms name; [] when it is not known
+fn ck_variants(heads: Dyn, k: i64, cx: Dyn, ftable: Dyn) -> Dyn {
+    let t = get(keys(heads), 0)
+    if t == "true" || t == "false" { return if k == 9 || k == 1 { ["true", "false"] } else { [] } }
+    let q = if k == 1 || k == 2 { get_or(get(cx, 1), t, k) } else { k }
+    if q == 1 || q == 2 || q == 99 { keys(heads) }
+    else if q >= 1000 && q < 2000000 { let nm = get(get(cx, 7), q - 1000)  if has(ftable, "@e:${nm}") { get(ftable, "@e:${nm}") } else { [nm] } }
+    else if q >= 100 && q < 1000 && is_tuple_tag(t) && get(heads, t) == q - 100 { [t] }
+    else { [] }
+}
+// the kinds of the fields of constructor `t` in a value of kind `k`
+fn ck_fields(t: Str, k: i64, cx: Dyn) -> Dyn { if k >= 1000 && get_or(get(cx, 1), t, k) == k { ck_pkinds(t, cx) } else { [] } }
 fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
     match e {
         // the leaves first: every arm test is a variant compare, and atoms are most of the tree.
@@ -6397,6 +6475,7 @@ fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
                 if ck_real(k) && ck_needx(get(args, 0), ck_k(get(args, 0), env, cx, ftable), k) { ACall(f, push(list(), ck_mk(get(a2, 0), k, tn, "an explicit cast", ck_sp(get(args, 0), sp), cnt, cx)), sp) }
                 else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
             }
+            else if f == "len" && len(args) == 1 && has(ftable, "@spznat") && !ck_local(env, f) && !has(ftable, f) && !has(get(cx, 6), f) { ck_known(e, f, ck_fx(ck_k(get(args, 0), env, cx, ftable)), a2, sp, n0, cnt) }
             else if ck_elf(f) > 0 && !ck_local(env, f) && !has(ftable, f) && !has(get(cx, 6), f) { ck_elem(ck_elf(f), e, f, args, a2, sp, n0, env, cx, ftable, cnt) }
             else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
         },
@@ -6411,8 +6490,9 @@ fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
             if ck_n(cnt) == n0 { e } else { ALet(x, v2, b2) }
         },
         AIf(c, t, el) => { let n0 = ck_n(cnt)  let c2 = ck_cond(c, ck_ifsite(t, el), env, cx, ftable, cnt)  let t2 = ck_w(t, env, cx, ftable, cnt)  let e2 = ck_w(el, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AIf(c2, t2, e2) } },
-        ACtor(t, args, sp) => { let n0 = ck_n(cnt)  let a2 = ck_ctor_args(t, args, sp, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { ACtor(t, a2, sp) } },
-        AMatch(s, arms) => { let n0 = ck_n(cnt)  let s2 = ck_w(s, env, cx, ftable, cnt)  let r2 = ck_arms(arms, ck_k(s, env, cx, ftable), false, 0, "", "", env, cx, ftable, cnt, 0, list())  if ck_n(cnt) == n0 { e } else { AMatch(s2, r2) } },
+        // an update (ADR-0217) is checked as the match it stands for
+        ACtor(t, args, sp) => if ck_at_sign(t) && nlit_base(t) { let u = set(cnt, 0, get(cnt, 0) + 1)  ck_w(named_fix(t, args, ftable), env, cx, ftable, cnt) } else { let n0 = ck_n(cnt)  let a2 = ck_ctor_args(t, args, sp, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { ACtor(t, a2, sp) } },
+        AMatch(s, arms) => { let n0 = ck_n(cnt)  let s2 = ck_scrut(s, arms, env, cx, ftable, cnt)  let r2 = ck_arms(arms, ck_k(s, env, cx, ftable), false, 0, "", "", env, cx, ftable, cnt, 0, list())  let r3 = ck_last(s, arms, r2, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AMatch(s2, r3) } },
         AEq(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AEq(a2, b2) } },
         ALt(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { ALt(a2, b2) } },
         AAdd(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AAdd(a2, b2) } },
@@ -6498,7 +6578,7 @@ fn ck_elem(w: i64, e: AE, f: Str, args: Dyn, a2: Dyn, sp: i64, n0: i64, env: Dyn
     if ck_isc(kc) {
         let ent = ck_cent(kc, cx)
         let ek = get(ent, 1)
-        let call = if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
+        let call = if w == 1 && has(ftable, "@spznat") { ck_known(e, f, ck_fx(kc), a2, sp, n0, cnt) } else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
         if w <= 2 { ck_mk(call, ek, get(ent, 2), "an element read from `${get(ent, 3)}`", sp, cnt, cx) }
         else {
             let vi = if w == 3 { 1 } else { 2 }
@@ -6507,7 +6587,14 @@ fn ck_elem(w: i64, e: AE, f: Str, args: Dyn, a2: Dyn, sp: i64, n0: i64, env: Dyn
                 ACall(f, a2, sp)
             } else { call }
         }
-    } else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
+    } else if w == 1 && kc > 4 && has(ftable, "@spznat") { ck_known(e, f, kc, a2, sp, n0, cnt) }
+    else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
+}
+// a read whose container has kind `k`: the span tells native code what need not be tested again. It counts as a
+// change, or the enclosing expression would keep the old call.
+fn ck_known(e: AE, f: Str, k: i64, a2: Dyn, sp: i64, n0: i64, cnt: Dyn) -> AE {
+    let sp2 = if k == 6 || (f == "len" && (k == 5 || k == 7)) { lst_sp(sp) } else if k == 5 && f == "index_at" { str_sp(sp) } else { sp }
+    if sp2 != sp { set(cnt, 0, ck_n(cnt) + 1)  ACall(f, a2, sp2) } else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
 }
 // ── condition positions (ADR-0160 + ADR-0159): an `if`/`while` condition, the operand of `!` (parsed
 // as `if e { false } else { true }`), each operand of `&&`/`||`, and a match guard are BOUNDARIES INTO
@@ -6552,7 +6639,7 @@ fn ck_tail(e: AE, want: i64, wname: Str, site: Str, env: Dyn, cx: Dyn, ftable: D
             let u = insert(env, x, old)
             if ck_n(cnt) == n0 { e } else { ALet(x, v2, b2) }
         },
-        AMatch(s, arms) => { let n0 = ck_n(cnt)  let s2 = ck_w(s, env, cx, ftable, cnt)  let r2 = ck_arms(arms, ck_k(s, env, cx, ftable), true, want, wname, site, env, cx, ftable, cnt, 0, list())  if ck_n(cnt) == n0 { e } else { AMatch(s2, r2) } },
+        AMatch(s, arms) => { let n0 = ck_n(cnt)  let s2 = ck_scrut(s, arms, env, cx, ftable, cnt)  let r2 = ck_arms(arms, ck_k(s, env, cx, ftable), true, want, wname, site, env, cx, ftable, cnt, 0, list())  let r3 = ck_last(s, arms, r2, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AMatch(s2, r3) } },
         // effect scopes: the Cast rides INTO the body (and a try's handler), never around the scope —
         // the native compile-away of abort/multi-shot/try shapes needs the scope in tail position.
         // ...unless a clause of the handler can end the scope with ITS value (cx[13]: an abort or a

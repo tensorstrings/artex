@@ -602,7 +602,7 @@ done
 cat > fields.ax <<'EOF'
 struct Batch { items: List[i64], label: Str }
 fn commit(b: lin Batch) -> i64 {
-    match b { Batch(xs, name) => len(xs) + len(name) }
+    match b { Batch(items: xs, label: name) => len(xs) + len(name) }
 }
 fn test_batch() -> i64 {
     let b = Batch(label: "jan", items: [1, 2])
@@ -615,7 +615,7 @@ for mode in manual collected; do
   AX_MEMORY="$mode" "$ax" run --native-only fields.ax
 done
 "$ax" test --native-only fields.ax
-sed 's/match b { Batch(xs, name) => len(xs) + len(name) }/let name: Str = b.label let xs = b.items len(xs) + len(name)/' fields.ax >project.ax
+sed 's/match b { Batch(items: xs, label: name) => len(xs) + len(name) }/let name: Str = b.label let xs = b.items len(xs) + len(name)/' fields.ax >project.ax
 for mode in manual manual-debug collected; do
   AX_MEMORY="$mode" "$ax" run --native-only project.ax
 done
@@ -634,7 +634,7 @@ done
 
 cat > factory.ax <<'EOF'
 struct Batch { count: i64 }
-fn commit(b: lin Batch) -> i64 { match b { Batch(n) => n } }
+fn commit(b: lin Batch) -> i64 { match b { Batch(count: n) => n } }
 fn make(k: i64) -> Batch { if k > 0 { Batch(k) } else { Batch(0) } }
 fn relay(k: i64) -> Batch { let b: Batch = make(k) b }
 fn alias(b: Batch) -> Batch { b }
