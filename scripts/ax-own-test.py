@@ -1,26 +1,26 @@
 #!/usr/bin/env python3
-"""The gate of our own x86-64 backend (ADR-0212). clang and binutils are the independent judges.
+"""The gate of our own x86-64 backend (ADR-0212). LLVM (opt and llc) and binutils are the independent judges.
 
   scripts/ax-own-test.py                all parts, over the docs snippets, demos, benches and apps
   scripts/ax-own-test.py FILE.ax ..     only compare these programs
   options: -j N (default 8), --part forms|refuse|divide|self|jit|agree|planted, --gc-only, --no-gc, -v
 
 forms    every instruction form the encoder writes, disassembled by objdump
-refuse   IR outside the subset is refused by name, and `ax build` does not fall back to clang
+refuse   IR outside the subset is refused by name, and `ax build` does not fall back to another one
 divide   division and remainder by constants, against Python
-self     `rebuild-native.sh --own` in a copy of the tree, where every C compiler, assembler and linker is
-         a program that fails: axc makes itself, equal to the axc that clang made in what it emits, and
-         the result builds programs in every memory mode and with the interpreter in them
+self     the compiler as LLVM compiles it, linked by link.ax, emits the compiler that our own backend built;
+         programs build in every memory mode and with the interpreter in them, with both backends, where
+         every C compiler, assembler and linker is a program that fails
 jit      each program on the reference evaluator, with and without AX_JIT=own compiling every function
-agree    each program built by `ax build` with clang and with --backend=own gives the same output, error
+agree    each program built by `ax build` with --backend=llvm and with --backend=own gives the same output, error
          output and exit status, without the collector and with it under stress; and readelf accepts
          every executable
 planted  a backend with a wrong instruction in it must be noticed by the same comparison
 
 A program is counted as one of: agree, agree (death), interpreter (it has no native form: a wrapper
-around the interpreter is compared), not a program (the build with clang fails too), unsteady (two runs
-of the clang build differ), timeout (both, after 20 s), clang -O0 differs from -O2 (undefined behaviour: our result differs from -O2,
-and so does that of clang without its optimizer), REFUSED, DIFFER. The last two are printed; DIFFER fails the gate, and so does
+around the interpreter is compared), not a program (the build with LLVM fails too), unsteady (two runs
+of the LLVM build differ), timeout (both, after 20 s), LLVM -O0 differs from -O2 (undefined behaviour: our result differs from -O2,
+and so does that of LLVM without its optimizer), REFUSED, DIFFER. The last two are printed; DIFFER fails the gate, and so does
 REFUSED, because every program here is inside the subset."""
 import collections, concurrent.futures as cf, os, random, re, resource, shutil, signal, subprocess, sys, tempfile
 
@@ -50,7 +50,7 @@ def run(cmd, seconds=60, cwd=None, cap=2, **env):
 
 
 def tools(tmp, mutate=None):
-    """own_cc and x64_forms, built with clang from (a changed copy of) the backend's modules"""
+    """own_cc and x64_forms, built from (a changed copy of) the backend's modules"""
     d = tempfile.mkdtemp(dir=tmp)
     for m in MODULES:
         s = open(f"{ROOT}/{SELF}{m}").read()
@@ -155,41 +155,46 @@ fn main() -> i64 { print(with H { body() })  get([1], 4) }
 """
 
 
+def llvm_tool(name):
+    d = os.environ.get("AX_LLVM_BIN")
+    names = [f"{d}/{name}"] if d else [name + v for v in ("", "-22", "-21", "-20", "-19", "-18", "-17")]
+    return next((n for n in names if shutil.which(n)), None) or sys.exit(f"ax-own-test: LLVM's {name} not found")
+
+
 def self_build(tmp):
-    """axc and programs without clang and without a linker"""
+    """the compiler by LLVM, and programs without a C compiler and without a linker"""
     t, no = tempfile.mkdtemp(dir=tmp), tempfile.mkdtemp(dir=tmp)
-    names = subprocess.run(["git", "ls-files", "--", "compiler/selfhost/*.ax", "lib", "scripts"], cwd=ROOT, capture_output=True,
-                           text=True, check=True).stdout.split("\n")
-    for f in filter(None, names):
-        os.makedirs(os.path.dirname(f"{t}/{f}"), exist_ok=True)
-        shutil.copy(f"{ROOT}/{f}", f"{t}/{f}")
-    os.makedirs(t + "/compiler/target/native")
-    for f in ("axc_gen1", "ownaxc.exe"): shutil.copy(f"{NATIVE}/{f}", t + "/compiler/target/native/")
-    for n in ("clang", "gcc", "cc", "c99", "as", "ld", "ld.lld", "ld.gold", "ld.bfd", "lld", "llc", "opt"):
+    for n in ("clang", "gcc", "cc", "c99", "as", "ld", "ld.lld", "ld.gold", "ld.bfd", "lld"):
         open(f"{no}/{n}", "w").write(f"#!/bin/sh\necho {n} was started >> {no}/started\nexit 99\n")
         os.chmod(f"{no}/{n}", 0o755)
-    env, ok = {"PATH": no + ":" + os.environ["PATH"], "AX_BACKEND": "own"}, True
+    env, ok = {"PATH": no + ":" + os.environ["PATH"]}, True
 
     def expect(what, good, text=b""):
         nonlocal ok
         if not good: print(f"  self: {what}\n" + text.decode(errors="replace")[-1500:])
         ok &= good
 
-    r = run([t + "/scripts/rebuild-native.sh", "--own"], 900, t, cap=16, **env)
-    expect(f"rebuild-native.sh --own: status {r[0]}", r[0] == 0, r[1] + r[2])
+    open(t + "/gcoff.ll", "w").write("@ax_gc_default = global i64 0\n")
+    for cmd in ([NATIVE + "/axc", "llvm-base", t + "/base", t + "/gcoff.ll", NATIVE + "/gc.ll", NATIVE + "/rt.ll"],
+                [llvm_tool("opt"), "-O2", NATIVE + "/gen2.ll", "-o", t + "/gen2.bc"],
+                [llvm_tool("llc"), "-O2", "-relocation-model=static", "-filetype=obj", t + "/gen2.bc", "-o", t + "/gen2.o"],
+                [NATIVE + "/axc", "link-exe", t + "/axc", t + "/base", t + "/gen2.o"]):
+        r = run(cmd, 600, cap=16, **env)
+        expect(f"{cmd[:2]}: status {r[0]}", r[0] == 0, r[1] + r[2])
     if ok:
-        same = open(NATIVE + "/gen2.ll", "rb").read() == open(t + "/compiler/target/native/gen2.ll", "rb").read()
-        expect("the compiler it emits is not the one in " + NATIVE, same)
+        r = run(["bash", "-c", "ulimit -s unlimited; exec \"$0\" emit selfhost/artex.ax axc_main", t + "/axc"], 300, ROOT + "/compiler", cap=16, AX_RT_INLINE="0", **env)
+        expect("the compiler built by LLVM emits another compiler", r[0] == 0 and r[1] == open(NATIVE + "/gen2.ll", "rb").read(), r[2])
+    for b in ("own", "llvm"):
         for src, want, status, modes in ((PLAIN, b"7.0\n", 0, MODES), (FALLBACK, b"start\nstart\nstart\n103\n", 1, MODES[:2])):
             for e in modes:
                 if e.get("AX_MEMORY") == "manual-debug": status = 1      # it reports the list as a leak
                 open(t + "/p.ax", "w").write(src)
-                b = run([t + "/scripts/ax", "build", "p.ax"], 60, t, **env, **e)
-                p = run([t + "/p"], 20, t, **e) if b[0] == 0 else (None, b"", b"")
-                expect(f"{e or 'plain'}: build {b[0]}, run {p[0]}, {p[1]!r}", b[0] == 0 and p[0] == status and p[1].startswith(want), b[1] + b[2] + p[2])
+                m = run([AX, "build", "p.ax"], 60, t, AX_BACKEND=b, **env, **e)
+                p = run([t + "/p"], 20, t, **e) if m[0] == 0 else (None, b"", b"")
+                expect(f"{b} {e or 'plain'}: build {m[0]}, run {p[0]}, {p[1]!r}", m[0] == 0 and p[0] == status and p[1].startswith(want), m[1] + m[2] + p[2])
                 if os.path.exists(t + "/p"): os.remove(t + "/p")
     expect("a C tool ran", not os.path.exists(no + "/started"), open(no + "/started", "rb").read() if os.path.exists(no + "/started") else b"")
-    print("self: " + ("axc made itself without clang and without a linker" if ok else "FAILED"))
+    print("self: " + ("the compiler by LLVM and by itself are the same in what they emit; no C tool ran" if ok else "FAILED"))
     return ok
 
 
@@ -208,29 +213,29 @@ def compare(d, a, b, seconds, env):
         return ("timeout (both)" if out[1][0] == "timeout" else "unsteady"), ""
     if out[0] != out[2]: return ("unsteady" if out[0][0] == out[1][0] else "DIFFER"), "the exit status"
     if out[0] == out[1]: return ("agree" if out[0][0] == 0 else "agree (death)"), ""
-    return "DIFFER", f"clang {out[0][0]} {out[0][1][-200:]} {out[0][2][-200:]} | own {out[1][0]} {out[1][1][-200:]} {out[1][2][-200:]}"
+    return "DIFFER", f"llvm {out[0][0]} {out[0][1][-200:]} {out[0][2][-200:]} | own {out[1][0]} {out[1][1][-200:]} {out[1][2][-200:]}"
 
 
 def one(tree, f, gc):
     src, stem = f"{tree}/{f}", f"{tree}/{f}"[:-3]
     env = {"AX_GC": "1"} if gc else {}
-    a = run([AX, "build", "--backend=clang", src], 600, **env)
+    a = run([AX, "build", "--backend=llvm", src], 600, **env)
     if a[0] != 0: return "not a program", ""
-    os.rename(stem, stem + ".clang")
+    os.rename(stem, stem + ".llvm")
     b = run([AX, "build", "--backend=own", src], 600, **env)
     if b[0] != 0: return ("REFUSED" if b"refused" in b[1] else "DIFFER"), (b[1] + b[2]).decode("latin1")[-400:]
     os.rename(stem, stem + ".own")
     e = subprocess.run(["readelf", "-aW", stem + ".own"], capture_output=True, text=True)
     if e.returncode or "arning" in e.stderr or "rror" in e.stderr: return "DIFFER", "readelf: " + e.stderr[:200]
-    s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
+    s, m = compare(os.path.dirname(stem), stem + ".llvm", stem + ".own", 20, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
     if s == "DIFFER" and gc and "out of memory" in m:
         # stress never reuses freed memory, so many regions use up the 2 GB, and where that ends is chance
-        s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, env)
+        s, m = compare(os.path.dirname(stem), stem + ".llvm", stem + ".own", 20, env)
     if s == "DIFFER":
         # code with undefined behaviour (a raw access outside its block) is no evidence either way
-        lib = [NATIVE + "/rt.o"] + ([NATIVE + "/gc.o"] if gc else [])
-        run(["clang", "-O0", "-w", "-Wl,--export-dynamic", stem + ".ll", *lib, "-o", stem + ".O0", "-lm"], 600)
-        if os.path.exists(stem + ".O0") and compare(os.path.dirname(stem), stem + ".clang", stem + ".O0", 20, env)[0] == "DIFFER": s = "clang -O0 differs from -O2"
+        run([llvm_tool("llc"), "-O0", "-relocation-model=static", "-filetype=obj", stem + ".ll", "-o", stem + ".o0"], 600)
+        run([NATIVE + "/axc", "link-exe", stem + ".O0", NATIVE + ("/llvmgc.exe" if gc else "/llvm.exe"), stem + ".o0"], 600)
+        if os.path.exists(stem + ".O0") and compare(os.path.dirname(stem), stem + ".llvm", stem + ".O0", 20, env)[0] == "DIFFER": s = "LLVM -O0 differs from -O2"
     if s.startswith("agree") and b"note: not AOT-native" in a[1]: s = "interpreter"
     return s, m
 
@@ -252,7 +257,7 @@ def agree(tmp, files, gc, jobs, verbose):
         for f, (s, m) in zip(files, ex.map(lambda f: one(tree, f, gc), files)):
             count[s] += 1
             if s in ("REFUSED", "DIFFER"): print(f"  {s} {f}: {m}")
-            elif verbose or s.startswith("clang -O0"): print(f"  {s} {f}")
+            elif verbose or s.startswith("LLVM -O0"): print(f"  {s} {f}")
     print(f"agree ({'collector under stress' if gc else 'no collector'}): {len(files)} programs: {dict(count)}")
     return tree, not count["DIFFER"] and not count["REFUSED"] and count["agree"] > 0
 
@@ -308,7 +313,7 @@ def planted(tmp, tree, files):
             if tried == 20 or not os.path.exists(stem + ".own") or not os.path.exists(stem + ".ll"): continue
             if run([d + "/own_cc", stem + ".ll", stem + ".bad", NATIVE + "/own.exe"])[0] != 0: continue
             tried += 1
-            seen += compare(os.path.dirname(stem), stem + ".clang", stem + ".bad", 5, {})[0] == "DIFFER"
+            seen += compare(os.path.dirname(stem), stem + ".llvm", stem + ".bad", 5, {})[0] == "DIFFER"
         print(f"planted: {name}: noticed in {seen} of {tried} programs")
         ok &= seen > 0
     return ok

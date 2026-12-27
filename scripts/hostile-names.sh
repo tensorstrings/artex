@@ -186,6 +186,7 @@ EOF
 cache="$odd/ax_jit_who"
 jit() { expect 0 env -u AX_JIT_DIR AX_JIT=1 USER=who TMPDIR="$odd" "$axc" interp-run jit.ax;  has 'total:3725'; }
 jit
+if [[ "$AX_HOST" == darwin-arm64 ]]; then
 [[ -n "$(find "$cache" -prune -type d -perm 700)" ]] || fail 'the JIT cache is not a 0700 directory'
 [[ -n "$(find "$cache" -name 'ax_jit_*.so')" ]] || fail 'the JIT did not use its private cache'
 if grep -Fq 'JIT off' log; then fail 'the JIT refused its own cache'; fi
@@ -195,5 +196,9 @@ rm -rf "$cache"; mkdir -m 700 "$tmp/elsewhere"; ln -s "$tmp/elsewhere" "$cache"
 jit;  has 'JIT off'
 [[ -z "$(ls -A "$tmp/elsewhere")" ]] || fail 'the JIT followed a planted symlink'
 rm "$cache"
+else
+  # our own backend compiles in memory
+  [[ ! -e "$cache" ]] || fail 'the JIT left files'
+fi
 
 echo "hostile names: ${#names[@]} names through every command; nothing executed"

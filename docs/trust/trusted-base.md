@@ -30,7 +30,7 @@ last updated 2026-09-08; not re-measured): the gates are run by hand on the deve
 | 4 | Translations to SMT-LIB (`smt.ax`) and Lean (`certio.ax`) | 864 / 667 and 517 / 452 | each other, partly; a shared mistake passes |
 | 5 | Z3, Lean, Quint and Apalache | external | nothing inside Artex |
 | 6 | Front end: lexer, parser, resolver, type checker, grade, effect and purity checks | 17,095 / 12,268 | test units, fuzz gate for crashes |
-| 7 | Code generator and LLVM/clang | `llvm.ax` 10,313 / 7,497; clang 21.1.8 | difftier gate (evidence, not proof) |
+| 7 | Code generator, our backend and LLVM | `llvm.ax` 10,313 / 7,497; clang 21.1.8 | difftier gate (evidence, not proof) |
 | 8 | Interpreter | `eval.ax` 2,796 / 1,725 | difftier gate |
 | 9 | Runtime and collector | `rt.ax` 2,485 / 1,659; `gc.ax` 538 / 357 | test units, GC smoke |
 | 10 | Boundary casts | part of `typeck.ax`, `rt.ax`, `eval.ax` | `castbound*_tests`, `tieragree_tests` |
@@ -42,7 +42,7 @@ last updated 2026-09-08; not re-measured): the gates are run by hand on the deve
 **What it is.** `compiler/seed/axc.ll.gz` (2.83 MB gzipped; 538,750 lines, 18.6 MB of LLVM IR) and
 `compiler/seed/rt.ll.gz` (18,945 lines) are the only bootstrap anchor. There is no other compiler:
 the Rust host that first built Artex was deleted (ADR-0068/0099). `scripts/rebuild-native.sh`
-compiles the seed with clang (`axc_seed`), uses it to compile the current source (gen1), uses gen1
+runs the seed with LLVM's `lli`, which makes it compile itself (`axc_seed`; macOS: clang), uses it to compile the current source (gen1), uses gen1
 to compile the source again (gen2), and gen2 again (gen3), and requires gen2 and gen3 to be byte
 for byte equal. At `e65c34a` the checked-in seed is itself byte-identical to gen2 (measured with
 `cmp`).
@@ -205,13 +205,14 @@ with a signal; it does not check that a well-formed program is judged correctly.
 
 **Plan to shrink.** None recorded. Metatheory is listed as not started.
 
-## 7. The code generator and LLVM/clang
+## 7. The code generator, our own backend and LLVM
 
 **What it is.** `llvm.ax` (10,313 lines, 7,497 code) turns the elaborated tree into LLVM IR text;
-`clang -O2` (Ubuntu clang 21.1.8 here) compiles and links it with the runtime's IR.
+`own.ax`, `x64.ax` and `elf.ax` turn that into the program (ADR-0212). With `--backend=llvm` LLVM's `opt` and `llc` compile
+it and `link.ax` links it (ADR-0219). On macOS clang does both.
 
 **Why it is trusted.** A PROVED property is about the source as `verify.ax` models it. Nothing
-proves that the emitted code implements that semantics, or that clang preserves it. LLVM may
+proves that the emitted code implements that semantics, or that the backend preserves it. LLVM may
 exploit undefined behaviour in the IR the emitter writes (one such case was found and fixed: a
 call marked pure that can die, ADR-0152).
 
@@ -305,6 +306,6 @@ trusted and nothing checks it.
 
 - `proofck.ax` (184 lines): an older proof kernel, wired to no verdict.
 - The ε (defect) quantity: a declared integer the grade checker adds up; nothing computes it.
-- The JIT (`AX_JIT=1`): off by default. When on, it compiles with clang and loads a shared object
-  from a content-addressed path in a private per-user directory (or `$AX_JIT_DIR`), reusing an existing file; see the
+- The JIT (`AX_JIT=1`): off by default. When on, it compiles in memory with our own backend. On macOS it
+  compiles with clang and loads a shared object from a content-addressed path in a private per-user directory (or `$AX_JIT_DIR`), reusing an existing file; see the
   threat model.
