@@ -2,6 +2,7 @@
 """Fuzz of one-shot handlers (ADR-0208). Random programs whose clauses work on after `resume`, drop, abort,
 print and perform outer operations run natively and on both evaluators, and are compared with a model in
 this file that suspends the body for real (a Python generator per computation): no replay, no splitting.
+Some handlers are named (`with k = H`) and also performed on by name, past inner handlers of the same effect.
 Some of the programs assign outer variables in `with` and `try` blocks, also in loops and with `return` (ADR-0210).
 
 usage: ax-split-fuzz.py [seed] [programs] [jobs]"""
@@ -17,7 +18,7 @@ HS = {"H1": "E", "H2": "E", "H3": "E", "G1": "F", "G2": "F", "O1": "Out", "O2": 
 NAMES = ["x", "y", "z", "u"]
 
 class Gen:
-    def __init__(s, r): s.r = r
+    def __init__(s, r): s.r = r; s.caps = []; s.n = 0        # caps = [name, effect] of the named handlers around
     def atom(s, vs): return ("v", s.r.choice(vs)) if vs and s.r.random() < .7 else ("n", s.r.randint(0, 9))
     # an expression without `resume`; `ops` = operations it may perform, `fns` = helpers it may call
     def ex(s, d, vs, ops, fns=()):
@@ -31,6 +32,10 @@ class Gen:
         if k < .74: return ("match", s.ex(d-1, vs, ops, fns), r.choice(NAMES), s.ex(d-1, vs, ops, fns), s.ex(d-1, vs, ops, fns))
         if k < .78 and "fail" in ops: return ("fail", s.ex(d-1, vs, ops, fns))
         if fns and k < .83: return ("call", r.choice(fns), s.ex(d-1, vs, ops, fns))
+        if s.caps and r.random() < .5:
+            c, e = r.choice(s.caps); mine = [o for o in OPS if EFF[o] == e]; o = r.choice(mine)
+            if o != "b" and o in ops and r.random() < .3: return ("capcall", o, c, s.ex(d-1, vs, ops, fns))
+            return ("dop", c, o, [s.ex(d-1, vs, ops, fns) for _ in range(OPS[o])])
         real = [o for o in ops if o != "fail"]
         if real:
             o = r.choice(real); return ("op", o, [s.ex(d-1, vs, ops, fns) for _ in range(OPS[o])])
@@ -57,11 +62,16 @@ class Gen:
         if k < .60:
             hs = [h for h in HS if s.need(h) <= set(ops)]
             h = r.choice(hs); mine = [o for o in OPS if EFF[o] == HS[h]]
-            w = ("with", h, s.body(d-1, vs, sorted(set(ops) | set(mine)), fns), r.random() < .15)
+            c = s.cap(h); w = ("with", h, s.body(d-1, vs, sorted(set(ops) | set(mine)), fns), c); s.uncap(c)
         elif k < .75: w = ("try", s.body(d-1, vs, sorted(set(ops) | {"fail"}), fns), r.choice(NAMES), s.ex(2, vs + ["x"], ops))
         else: return ("let", (x := r.choice(NAMES)), s.body(d-1, vs, ops, fns), s.body(d-1, vs + [x], ops, fns))
         return w if w[0] != "try" else ("try", w[1], "x", w[3])
     def need(s, h): return s.needs[h]
+    def cap(s, h):
+        if s.r.random() < .65: return ""
+        c = s.new("k"); s.caps.append((c, HS[h])); return c
+    def uncap(s, c):
+        if c: s.caps.pop()
     def program(s):
         r = s.r; s.needs = {}; hs = {}
         for h, e in HS.items():
@@ -76,7 +86,7 @@ class Gen:
     # statements that assign the variables `as_`; every name is new, so nothing shadows
     def new(s, p): s.n += 1; return f"{p}{s.n}"
     def block(s, fns):
-        s.n = 0; s.cross = s.r.random() < .1; as_ = [s.new("s") for _ in range(s.r.randint(1, 3))]
+        s.cross = s.r.random() < .1; as_ = [s.new("s") for _ in range(s.r.randint(1, 3))]
         return ("block", as_, [s.r.randint(0, 9) for _ in as_], *s.stmts(3, as_, as_, [], fns, False, True), as_)
     def stmts(s, d, as_, vs, ops, fns, loop, ret):          # loop, ret: may the statements leave the loop, the function?
         r = s.r; out = []; vs = list(vs); can = [f for f in fns if set(fns[f]) <= set(ops)]
@@ -86,7 +96,7 @@ class Gen:
             elif k < .42: out.append(("ifs", s.test(1, vs, ops), s.stmts(d-1, as_, vs, ops, fns, loop, ret)[0], s.stmts(d-1, as_, vs, ops, fns, loop, ret)[0]))
             elif k < .72:
                 h = r.choice(hs); y = s.new("y"); mine = [o for o in OPS if EFF[o] == HS[h]]
-                out.append(("withs", y, h, *s.stmts(d-1, as_, vs, sorted(set(ops) | set(mine)), fns, loop and s.cross, ret and s.cross))); vs.append(y)
+                c = s.cap(h); out.append(("withs", y, h, *s.stmts(d-1, as_, vs, sorted(set(ops) | set(mine)), fns, loop and s.cross, ret and s.cross), c)); s.uncap(c); vs.append(y)
             elif k < .82:
                 y = s.new("y"); out.append(("trys", y, *s.stmts(d-1, as_, vs, sorted(set(ops) | {"fail"}), fns, loop, ret), s.ex(1, vs + ["e"], ops))); vs.append(y)
             elif k < .92: i = s.new("i"); out.append(("loop", i, r.randint(1, 4), s.stmts(d-1, as_, vs + [i], ops, fns, True, ret)[0]))
@@ -107,8 +117,10 @@ def ax(e):
     if k == "fail": return f"fail({ax(e[1])})"
     if k == "call": return f"{e[1]}({ax(e[2])})"
     if k == "op": return f"{e[1]}({', '.join(map(ax, e[2]))})"
+    if k == "dop": return f"{e[1]}.{e[2]}({', '.join(map(ax, e[3]))})"
+    if k == "capcall": return f"g{e[1]}({e[2]}, {ax(e[3])})"
     if k == "resume": return f"resume({ax(e[1])})"
-    if k == "with": return f"(with {e[1]} {{ {ax(e[2])} }})"
+    if k == "with": return f"(with {e[3] and e[3] + ' = '}{e[1]} {{ {ax(e[2])} }})"
     if k == "try": return f"(try {{ {ax(e[1])} }} handle Fail({e[2]}) => {ax(e[3])})"
 def axs(l): return "\n".join(map(ax1, l))
 def axb(l): return axs(l) + (f"\nsay({l[-1][1]})" if l[-1][0] in ("withs", "trys") else "")      # a block cannot end with a `let`
@@ -116,7 +128,7 @@ def ax1(e):
     k = e[0]
     if k == "set": return f"{e[1]} := {ax(e[2])}"
     if k == "ifs": return f"if {ax(e[1][1])} {e[1][0]} {ax(e[1][2])} {{\n{axb(e[2])}\n}} else {{\n{axb(e[3])}\n}}"
-    if k == "withs": return f"let {e[1]} = with {e[2]} {{\n{axs(e[3])}\n0 + {ax(e[4])} }}"
+    if k == "withs": return f"let {e[1]} = with {e[5] and e[5] + ' = '}{e[2]} {{\n{axs(e[3])}\n0 + {ax(e[4])} }}"
     if k == "trys": return f"let {e[1]} = try {{\n{axs(e[2])}\n0 + {ax(e[3])} }} handle Fail(e) => {ax(e[4])}"
     if k == "loop": return f"for {e[1]} in 0..{e[2]} {{\n{axb(e[3])}\n}}"
     if k == "jump": return f"if {ax(e[1][1])} {e[1][0]} {ax(e[1][2])} {{ {e[2]} }}"
@@ -128,6 +140,7 @@ def source(p):
     hs, fns, defs, mains = p
     out = ["effect E { a(x: i64) -> i64  b(x: i64, y: i64) -> i64 }", "effect F { c(x: i64) -> i64 }", "effect Out { o(x: i64) -> i64 }", "effect Fail { fail(x: i64) -> Never }",
            "enum PQ { P(i64, i64), Q }", "fn pick(n: i64) -> PQ { if n % 2 == 0 { P(n + 1, n) } else { Q } }", "fn say(n: i64) -> i64 { print(n)  n }"]
+    out += [f"fn g{o}(k: Dyn, x: i64) -> i64 performs {o} {{ (k.{o}(x) * 3 + {o}(x + 1)) % 9973 }}" for o in "aco"]
     for h, cs in hs.items():
         out.append(f"handler {h} for {HS[h]} {{ " + ", ".join(f"{o}({', '.join(ps)}) => {ax(b)}" for o, (ps, b) in cs.items()) + " }")
     for f, b in defs.items(): out.append(f"fn {f}(x: i64) -> i64 performs {', '.join(fns[f])} {{ {ax(b)} }}")
@@ -165,8 +178,14 @@ class Model:
             l = []
             for a in e[2]: l.append((yield from s.ev(a, env)))
             return (yield (e[1], l))
+        if k == "dop":
+            l = []
+            for a in e[3]: l.append((yield from s.ev(a, env)))
+            return (yield (e[2], l, env[e[1]]))
+        if k == "capcall":
+            x = yield from s.ev(e[3], env); v = yield (e[1], [x], env[e[2]]); w = yield (e[1], [x + 1]); return mod(v * 3 + w)
         if k == "resume": v = yield from s.ev(e[1], env); return (yield ("resume", v))
-        if k == "with": return (yield from s.handle(s.hs[e[1]], s.ev(e[2], env), None))
+        if k == "with": i = object(); return (yield from s.handle(s.hs[e[1]], s.ev(e[2], {**env, e[3]: i}), None, i))
         if k == "try":
             g = s.ev(e[1], env); v = None
             while True:
@@ -189,7 +208,8 @@ class Model:
                 done = []; b, f = e[3:5] if k == "withs" else e[2:4]
                 def g(env=env):
                     en = yield from s.ex(b, env); v = yield from s.ev(f, en); done.append(en); return v
-                if k == "withs": v = yield from s.handle(s.hs[e[2]], g(), None)
+                i = object()
+                if k == "withs": v = yield from s.handle(s.hs[e[2]], g({**env, e[5]: i}), None, i)
                 else:
                     c = g(); w = None
                     while True:
@@ -221,16 +241,16 @@ class Model:
         try: env = yield from s.ex(e[3], dict(zip(e[1], e[2])))
         except Jump as j: return j.args[1]
         s.out.append(" ".join(str(env[x]) for x in e[5])); return (yield from s.ev(e[4], env))
-    def handle(s, h, g, v):                             # run the suspended `g` on from value `v`, under h
+    def handle(s, h, g, v, i):                          # run the suspended `g` on from value `v`, under h; i = this instance
         while True:
             try: m = g.send(v)
             except StopIteration as d: return d.value
-            if m[0] not in h: v = yield m; continue
+            if m[0] not in h or len(m) > 2 and m[2] is not i: v = yield m; continue
             ps, b = h[m[0]]; c = s.ev(b, dict(zip(ps, m[1]))); w = None
             while True:
                 try: n = c.send(w)
                 except StopIteration as d: return d.value
-                w = (yield from s.handle(h, g, n[1])) if n[0] == "resume" else (yield n)
+                w = (yield from s.handle(h, g, n[1], i)) if n[0] == "resume" else (yield n)
     def run(s):
         for b in s.mains:
             g = s.top(b)
