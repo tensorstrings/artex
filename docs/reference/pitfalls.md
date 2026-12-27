@@ -549,8 +549,8 @@ Output:
 - There is no field assignment (`p.x := 5`). A changed copy is `P(x: 5, ..p)`, with `..p` last.
 - A name in a struct pattern is a field, not a position: `P(a, b)` is refused unless `a` and `b` are
   the fields ([data](data.md)).
-- A `Dyn` that is matched only against the variants of an enum (`A(x) => .., B(y) => ..`, no `_`) and
-  holds something else runs the last arm natively; the interpreter dies. End such a match with `_`.
+- `ax check` cannot tell what a `Dyn` holds, so a `match` on one without a `_` is accepted. A value that no
+  arm takes stops the program.
 - `ax run` and `ax build` leave `.ll` files and an executable next to your source.
 - Dicts print as `{N keys}`, not their contents; use `keys`, `get` and `std::dict::to_list`.
 - `use mod` with no selector keeps the unit in the flat dialect, where private names are

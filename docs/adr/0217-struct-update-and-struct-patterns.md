@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-27
 - Tags: syntax, structs, patterns, ADR-0112, ADR-0149, ADR-0159
-- Beads: artex-k26e, artex-xw0n
+- Beads: artex-k26e, artex-xw0n, artex-8ek8
 
 ## Context
 
@@ -41,13 +41,15 @@ struct pattern into one by position (`structform.ax`) and does the check of 5. A
 `p` with one arm that builds the new struct. Everything after that, on every tier, sees forms it had already.
 
 When all arms take the same struct, the last arm needs no test, and a `Dyn` is checked to be that struct first.
-Where a `Dyn` could hold something else further inside, the last arm is tested too, and the match stops with
-a message if nothing fits.
 
-For 7 the code generator runs the same coverage check. If the arms cover every value, the last one has no
-test, as before. If not, it is tested, and a failure block follows. (A match with a guard, or with a literal
-or a `|` as a whole pattern, always had both.) A `|` that binds names stores into slots that its alternatives
-share, so the arm is compiled once.
+For 7 the pass that inserts the Casts of ADR-0159 runs the same coverage check, with the kinds it knows
+(`ck_last` in `typeck.ax`). A declared type is known, because every value that enters it is checked: a typed
+parameter, `let`, field, payload or list element, and a function's result. A `Dyn` is not known, nor is a type
+parameter, nor the elements of a tuple type, whose Cast tests only the arity. Only `_` or a name covers an
+unknown value (artex-8ek8). If the arms cover everything, the last one has no test, as before. If not, it is
+tested, and a failure block follows. (A match with a guard, or with a literal or a `|` as a whole pattern,
+always had both.) A `|` that binds names stores into slots that its alternatives share, so the arm is compiled
+once.
 
 ## Consequences
 
@@ -57,8 +59,9 @@ share, so the arm is compiled once.
 - An update of a `lin` parameter is refused, like any other use of it as a field value. A pattern moves each
   field once, and `..` cannot drop one.
 - `ax check` does not report a payload that no arm covers in a match without a struct pattern.
-- A `Dyn` matched against all variants of an enum counts as covered. When it holds something else, native code
-  still runs the last arm; the interpreters stop. A test there would cost every such match.
+- A match on a `Dyn` without a `_` costs one more test, for the last arm only. In the compiler that is 94 of
+  873 matches, and no measurable time.
+- `ok`, `err` and `map_err` of `std::option` stop when given an `Option`. They used to run their `Err` arm.
 
 ## Alternatives
 

@@ -148,8 +148,9 @@ error: no `match` arm matched the value `5` - add a `_ =>` arm (ADR-0154 F2)
 ```
 
 The same holds for a payload or a tuple field that no arm covers. `ax check` accepts
-`match o { Some(3) => 1, None => 2 }`, and the program dies when `o` is `Some(5)`. A match with a
-struct pattern is stricter: it must cover every value ([data](data.md)).
+`match o { Some(3) => 1, None => 2 }`, and the program dies when `o` is `Some(5)`. So
+does a match on a `Dyn` that holds none of the variants its arms name. A match with a struct pattern
+is stricter: it must cover every value ([data](data.md)).
 
 ## Loops
 
