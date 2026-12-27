@@ -94,3 +94,13 @@ repeated.
 - Named functions as stages, `min`, `max` and `abs`, element divisors with a test, other consumers
   (`any`, `all`, `for`), and `flat_map`.
 - A float version: floats do not trap, so only the kinds would need a test.
+
+## Correction (2026-12-26, artex-p2eh.11)
+
+A stage bound by `let` is moved to the call that uses it. The rule was that only names and literals may be
+evaluated in between, since neither can die. But an argument of a call is also tested against its declared type
+(ADR-0159), before the next argument runs. In `let m = map(mk(), f)  g(v, fold(m, 0, h))` with a `v` of the wrong
+kind, the fused program died before `mk` ran, so its output was lost and another error could be reported. Now
+only literals, and names whose slot is declared `Dyn`, may stand before the stage in a call or a constructor, and
+the called name may not be a local value. Operators test their operands after both were evaluated, so there the
+old rule stays. Found by reading the code against its claim, not by the fuzzer.
