@@ -49,15 +49,15 @@ self-hosting demos kept as history — see `compiler/selfhost/README.md` for the
 The compiler is **reborn from a checked-in seed** every build (ADR-0068/0098):
 
 ```bash
-scripts/rebuild-native.sh     # clang + compiler/seed/axc.ll.gz → axc_seed → gen1 → gen2 == gen3
+scripts/rebuild-native.sh     # lli runs compiler/seed/axc.ll.gz → axc_seed → gen1 → gen2 == gen3
 scripts/ax <cmd> <f.ax>       # check|build|run|emit|verify|test|doc|spec|fmt|repl|lsp — all native axc
 scripts/ax-test.sh            # every .ax test unit (native tier, ADR-0097/0102) + the examples sweep
 scripts/build-demos.sh        # every demo unit builds + runs natively
 ```
 
-The seed links to `axc_seed`, which re-emits the compiler from current source (gen1); gen1
+The seed, run once by LLVM's `lli`, makes itself the program `axc_seed` (clang does that on Apple Silicon), which re-emits the compiler from current source (gen1); gen1
 re-emits it (gen2); gen2 re-emits *itself* (gen3) and must equal gen2 **byte-for-byte** — the
-self-compile fixpoint (ADR-0033), CI-gated (`.github/workflows/ci.yml`, a clang-only job).
+self-compile fixpoint (ADR-0033), CI-gated (`.github/workflows/ci.yml`).
 Run the gate after any change to `compiler/selfhost/*.ax` or codegen, and apply the
 **re-bless rule**: `scripts/rebuild-native.sh --refresh-seed`, then
 re-run `rebuild-native.sh`. `ax test` compiles each test unit and runs it natively; units
@@ -74,7 +74,7 @@ birthed the self-hosted compiler, then retired piecewise, each duty replaced bef
 - **`spec`/`doc`/loaders, the REPL, the Z3 driver** at ADR-0099 steps 1–3 (`smt.ax` runs Z3 as
   an external subprocess — the solver stays external by design, ADR-0046);
 - the **MLIR/inkwell JIT tier** at ADR-0100 (ported: the self-hosted compiler emits IR
-  in-process, shells `clang -shared`, `dlopen`s — "the compiler is the JIT");
+  in-process and compiles it in memory with our own backend, ADR-0212 — "the compiler is the JIT");
 - the **zkstark oracle cluster** (`stark.rs`/`zk.rs`/`acir.rs`/`vc.rs` and their front-end
   dependencies) at epic `artex-3p7v` slices 11a–11e: the general circuit→AIR arithmetization
   went native (`mtrace.ax`/`cstark.ax` + the `acir.ax` gadgets), the oracle ran green one last
@@ -89,7 +89,8 @@ own beads (`artex-uok`, recursion) rather than kept as unreachable Rust.
 ## 4. The honest floor — and the endgame
 
 Self-hosting never reaches *zero* native dependencies: something compiled must exist first,
-and LLVM/clang is the deliberate hook into the native world. The target substrate is
+and LLVM is the deliberate hook into the native world: its `lli` runs the seed, its `opt` and `llc` make
+optimized programs. On x86-64 Linux no C compiler and no linker is needed (ADR-0219). The target substrate is
 **full Artex over LLVM-IR/MLIR only — no Rust, no C** (ADR-0068). No Rust remains, and **no C
 remains in the toolchain** (ADR-0124, epic `artex-puxf`): every link is emitted IR — the
 program module (which carries its own entry floor), `rt.ll`, and `gc.ll` for GC links.

@@ -13,7 +13,7 @@
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use fuse::{fuse_report}
 use floop::{fe_ir, fe_is, fe_lower, fl_plan}
-use mlir::{mx_env_err, mx_files, mx_ir, mx_is, mx_lower, mx_object, mx_on, mx_tail}
+use mlir::{mx_env_err, mx_files, mx_ir, mx_is, mx_cpu, mx_kernel, mx_lower, mx_on, mx_tail}
 use algebra::{algebra_report, az_facts, az_infer, az_law_infer, az_law_loops, law_report}
 use lexer::{lex, lex_err, lex_err_toks, lex_pos}
 use ast::{ae_span, ae_span2, cast_head, cast_hint, dynfld_head, is_bool_sp, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
@@ -37,6 +37,7 @@ use fmt::{axc_fmt}
 use listops::{file_exists, fex_buf_go, has_elem, join_nl, priv_dir, priv_err, priv_rm, read_or_empty, sh_path, sh_quote}
 use lsp::{axc_lsp}
 use project::{file_opts_err, pj_argc, pj_find, pj_lines, pj_main, pj_new, pj_prog_args, pj_starts, pj_test_flag, pj_trim, pj_words}
+use link::{lk_base, lk_exe}
 use own::{ow_base, ow_exe, ow_object, ow_write}
 use restrict::{rst_before, rst_errs, rst_errs_early}
 use reach::{rch_kids}
@@ -1479,8 +1480,8 @@ fn ll_callclosure(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) ->
 // tagged-i64 value model: integer args (size/offset/byte) are tagged fixnums, untagged internally;
 // pointers are heap addresses (low bit 0, so ptr↔int is identity). Runtime-internal + unsafe by
 // construction (ADR-0050); a refinement/grade-checked safe layer is a follow-up (artex-ypp.5).
-//   mem_alloc(n)        -> malloc(untag n), as an i64 pointer
-//   mem_realloc(p, n)   -> realloc(p, untag n), as an i64 pointer (ADR-0067 Rung A; realloc(0,n)=malloc)
+//   mem_alloc(n)        -> ax_rt_malloc(untag n), as an i64 pointer: malloc, or the collector (ADR-0225)
+//   mem_realloc(p, n)   -> ax_rt_regrow(p, untag n), as an i64 pointer (ADR-0067 Rung A; realloc(0,n)=malloc)
 //   mem_free(p)         -> free(p), returns tagged 0 (ADR-0067 Rung A)
 //   load64(p, off)      -> the i64 word at byte offset `untag off` (raw — a stored tagged value)
 //   store64(p, off, v)  -> store the i64 `v` at `untag off`; returns p
@@ -1661,7 +1662,7 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     else if f == "mem_alloc" {
         let n = emit_ll(get(args, 0), buf, ctr, scope)
         let s = lltmp(ctr)   let u1 = push(buf, "${s} = ashr i64 ${n}, 1")
-        let allocfn = if md_on(ctr) { "md_alloc" } else { "malloc" }
+        let allocfn = if md_on(ctr) { "md_alloc" } else { "ax_rt_malloc" }
         let p = lltmp(ctr)   let u2 = push(buf, "${p} = call i8* @${allocfn}(i64 ${s})")
         let pi = lltmp(ctr)  let u3 = push(buf, "${pi} = ptrtoint i8* ${p} to i64")
         pi
@@ -1674,7 +1675,7 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         let n = emit_ll(get(args, 1), buf, ctr, scope)
         let s = lltmp(ctr)   let u1 = push(buf, "${s} = ashr i64 ${n}, 1")
         let pp = lltmp(ctr)  let u2 = push(buf, "${pp} = inttoptr i64 ${p} to i8*")
-        let resize = if md_on(ctr) { "md_realloc" } else if ll_chk_on(ctr) { "ax_rt_realloc" } else { "realloc" }
+        let resize = if md_on(ctr) { "md_realloc" } else if ll_chk_on(ctr) { "ax_rt_realloc" } else { "ax_rt_regrow" }
         let q = lltmp(ctr)   let u3 = push(buf, "${q} = call i8* @${resize}(i8* ${pp}, i64 ${s})")
         let qi = lltmp(ctr)  let u4 = push(buf, "${qi} = ptrtoint i8* ${q} to i64")
         qi
@@ -2059,41 +2060,30 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     }
     // sys_dlopen(cstr) -> raw shared-object handle (0 on failure). The ADR-0100 JIT floor:
     // dlopen/dlsym are extern libc symbols like open/read (linking, not source). RTLD_NOW = 2 so a
-    // bad object fails at load, not at first call. The @ax_gc_loader_enter/exit bracket is the
-    // GC loader-window suppression (artex-bxnr.11, the ADR-0067 §5c-bonus carve-out): loader-
-    // internal allocations during the crossing forward untracked so the sweep cannot free live
-    // loader state. This ONE seam covers every route — rt.ax's ax_dlopen/ax_dlsym, eval.ax's
-    // interp shims, and direct user sys_dlopen all lower through here. The bracket is emitted
-    // UNCONDITIONALLY, so GC and non-GC builds still emit byte-identical IR (§5c's fixpoint-by-
-    // construction argument intact); rt.ll's enter/exit no-op when no GC state exists.
+    // bad object fails at load, not at first call. What the
+    // loader allocates comes from libc, which the collector does not see (ADR-0225).
     else if f == "sys_dlopen" {
         let p = emit_ll(get(args, 0), buf, ctr, scope)
-        let lw = lltmp(ctr)  let u0 = push(buf, "${lw} = call i64 @ax_gc_loader_enter()")
         let pp = lltmp(ctr)  let u1 = push(buf, "${pp} = inttoptr i64 ${p} to i8*")
         // RTLD_NOW | RTLD_LOCAL; Darwin otherwise exposes each JIT bundle globally.
         let mode = if ll_darwin_arm64() { "6" } else { "2" }
         let h = lltmp(ctr)   let u2 = push(buf, "${h} = call i8* @dlopen(i8* ${pp}, i32 ${mode})")
-        let lx = lltmp(ctr)  let u3 = push(buf, "${lx} = call i64 @ax_gc_loader_exit()")
         let hi = lltmp(ctr)  let u4 = push(buf, "${hi} = ptrtoint i8* ${h} to i64")
         hi
     }
-    // sys_dlsym(handle, cstr) -> raw fn address (0 if absent); call3 invokes it. Same loader-
-    // window bracket as sys_dlopen above (dlsym walks the same loader structures and allocates
-    // through the same interposed malloc — the std_rand do_lookup_x crash site).
+    // sys_dlsym(handle, cstr) -> raw fn address (0 if absent); call3 invokes it.
     else if f == "sys_dlsym" {
         let h = emit_ll(get(args, 0), buf, ctr, scope)
         let n = emit_ll(get(args, 1), buf, ctr, scope)
-        let lw = lltmp(ctr)  let u0 = push(buf, "${lw} = call i64 @ax_gc_loader_enter()")
         let hp = lltmp(ctr)  let u1 = push(buf, "${hp} = inttoptr i64 ${h} to i8*")
         let np = lltmp(ctr)  let u2 = push(buf, "${np} = inttoptr i64 ${n} to i8*")
         let a = lltmp(ctr)   let u3 = push(buf, "${a} = call i8* @dlsym(i8* ${hp}, i8* ${np})")
-        let lx = lltmp(ctr)  let u4 = push(buf, "${lx} = call i64 @ax_gc_loader_exit()")
         let ai = lltmp(ctr)  let u5 = push(buf, "${ai} = ptrtoint i8* ${a} to i64")
         ai
     }
     // region_enter()/region_exit() (ADR-0153 jzbq.3): the scoped-arena bracket — push/pop a bump
-    // arena over the untracked path (rt.ax ax_region_enter/exit; the interposed @malloc redirects
-    // mid-region allocations to the arena). Emitted UNCONDITIONALLY like the loader-window bracket
+    // arena over the untracked path (rt.ax ax_region_enter/exit; @ax_rt_malloc redirects
+    // mid-region allocations to the arena). Emitted UNCONDITIONALLY
     // above, so GC and non-GC builds emit byte-identical IR (the §5c fixpoint argument); rt.ll's
     // fns no-op on a null state and both return tagged 0 (the interp twin answers the same 0).
     else if f == "region_enter" {
@@ -7363,11 +7353,7 @@ fn ll_declares(buf: Dyn) -> Dyn {
     push(buf, "declare void @free(i8*)")
     push(buf, "declare i64 @ax_dlopen(i64)")
     push(buf, "declare i64 @ax_dlsym(i64, i64)")
-    // the bxnr.11 loader-window bracket (rt.ll; weak-floor-free — defined in rt.ax, no-op
-    // without GC state) — the sys_dlopen/sys_dlsym lowering calls these around each crossing.
-    push(buf, "declare i64 @ax_gc_loader_enter()")
-    push(buf, "declare i64 @ax_gc_loader_exit()")
-    // the ADR-0153 jzbq.3 region bracket (rt.ll; same posture as the loader bracket — defined in
+    // the ADR-0153 jzbq.3 region bracket (rt.ll; defined in
     // rt.ax, no-op without GC state): the region_enter/region_exit intrinsics + the row-15
     // clause-allocation seam (@rgncent/@rgncext lower through ax_region_cur/ax_region_set).
     push(buf, "declare i64 @ax_region_enter()")
@@ -7398,6 +7384,7 @@ fn ll_declares(buf: Dyn) -> Dyn {
     // the systems-layer allocator (artex-ypp.3): raw malloc, used by the mem_alloc intrinsic so a
     // self-hosted runtime (rt.ax) can build heap cells. The irreducible libc floor (ADR-0050).
     push(buf, "declare i8* @malloc(i64)")
+    ll_alloc_declares(buf)
     push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
     // IEEE float ops. `fval` is rt.ax over the @ax_strtod_bits bridge (libc strtod stays the
     // ADR-0068 honest floor — an extern decl in rt.ll, linking not source; ADR-0124). The boxed
@@ -7652,7 +7639,7 @@ fn ll_win_defs(buf: Dyn) -> Dyn {
      "define void @ax_rt_free(i8* %p) nounwind {", "%i = ptrtoint i8* %p to i64", "%e = call i64 @ax_rt_in(i64 %i)", "%z = icmp eq i64 %e, 0",
      "br i1 %z, label %own, label %done", "own:", "call void @free(i8* %p)", "br label %done", "done:", "ret void", "}",
      "define i8* @ax_rt_realloc(i8* %p, i64 %n) nounwind {", "%i = ptrtoint i8* %p to i64", "%e = call i64 @ax_rt_in(i64 %i)", "%z = icmp eq i64 %e, 0",
-     "br i1 %z, label %own, label %cell", "own:", "%q = call i8* @realloc(i8* %p, i64 %n)", "ret i8* %q",
+     "br i1 %z, label %own, label %cell", "own:", "%q = call i8* @ax_rt_regrow(i8* %p, i64 %n)", "ret i8* %q",
      "cell:", "%m = call i8* @malloc(i64 %n)", "%mz = icmp eq i8* %m, null", "br i1 %mz, label %none, label %copy", "none:", "ret i8* null",
      "copy:", "%room = sub i64 %e, %i", "%s = icmp ult i64 %n, %room", "%k = select i1 %s, i64 %n, i64 %room", "%cp = call i8* @memcpy(i8* %m, i8* %p, i64 %k)",
      "ret i8* %m", "}"], 0, buf)
@@ -7903,6 +7890,24 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
 // this Artex definition. The `@ax_<primitive>` runtime declares are omitted (they would clash with a
 // same-named define, and a pure-reader port calls only inline intrinsics); cross-port calls to
 // un-ported helpers are a follow-up rung as the value model is ported wholesale.
+// Where Artex code gets its memory (ADR-0225). In rt.ll these two are weak and forward to malloc and realloc;
+// the collector and manual mode define them. malloc itself stays libc's: what a C library allocates is not
+// ours to track or to free. The attributes are the ones LLVM knows malloc by, so an unused block still goes.
+fn ll_alloc_attrs() -> Str { "nounwind willreturn allockind(\"alloc,uninitialized\") allocsize(0) memory(inaccessiblemem: readwrite) \"alloc-family\"=\"malloc\"" }
+fn ll_alloc_declares(buf: Dyn) -> Dyn {
+    push(buf, "declare noalias i8* @ax_rt_malloc(i64) ${ll_alloc_attrs()}")
+    push(buf, "declare i8* @ax_rt_regrow(i8*, i64) nounwind")
+}
+fn ll_alloc_floor_defs(buf: Dyn) -> Dyn {
+    push(buf, "define weak noalias i8* @ax_rt_malloc(i64 %n) ${ll_alloc_attrs()} {")
+    push(buf, "%p = call i8* @malloc(i64 %n)")
+    push(buf, "ret i8* %p")
+    push(buf, "}")
+    push(buf, "define weak i8* @ax_rt_regrow(i8* %p, i64 %n) nounwind {")
+    push(buf, "%q = call i8* @realloc(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q")
+    push(buf, "}")
+}
 fn ll_lib_declares(buf: Dyn) -> Dyn {
     push(buf, "declare i8* @malloc(i64)")
     push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
@@ -8096,6 +8101,7 @@ fn ll_lib_floor_defs(buf: Dyn) -> Dyn {
     push(buf, "store i64 1, i64* @g_rg_any")
     push(buf, "ret i64 1")
     push(buf, "}")
+    ll_alloc_floor_defs(buf)
     push(buf, "define weak i64 @ax_gcs() nounwind {")
     push(buf, "%v = load i64, i64* @g_gcs_floor")
     push(buf, "ret i64 %v")
@@ -8250,7 +8256,7 @@ fn compile_ll_lib(src: Str) -> Str {
 // scan loop, header validation) + the hand-IR residue Artex cannot express — the three INTERPOSED
 // allocator symbols, the module cells, register spill, `llvm.frameaddress`, and the
 // pthread stack-base call. Same-module so -O2 inlines the accessors (cross-TU never does — probed).
-// gc.ax has NO string literals (a literal would lower to @ax_str_new -> the interposed malloc —
+// gc.ax has NO string literals (a literal would lower to @ax_str_new -> @ax_rt_malloc —
 // the untracked-alloc recursion trap); an accidental one fails the clang parse loudly (no
 // @ax_str_new declare here).
 // Mach-O's two-level namespace binds the generated modules to our allocator symbols
@@ -8339,12 +8345,12 @@ fn ll_alloc_floor(buf: Dyn, raw: Str, initial: Str) -> Dyn {
     push(buf, "}")
     push(buf, "define i64 @ax_rt_bump_slow(i64 %n) nounwind {")
     push(buf, "%r = ashr i64 %n, 1")
-    push(buf, "%p = call i8* @malloc(i64 %r)")
+    push(buf, "%p = call i8* @ax_rt_malloc(i64 %r)")
     push(buf, "%v = ptrtoint i8* %p to i64")
     push(buf, "ret i64 %v")
     push(buf, "}")
     // the untracked allocator: registry/snapshot/spill storage NEVER routes
-    // through the interposed @malloc below (the puxf.1 recursion trap). Zeroed (calloc).
+    // through @ax_rt_malloc below (the puxf.1 recursion trap). Zeroed (calloc).
     push(buf, "define i64 @ax_raw_alloc(i64 %n) nounwind {")
     push(buf, "%r = ashr i64 %n, 1")
     push(buf, "%p = call i8* @${raw}calloc(i64 %r, i64 1)")
@@ -8498,14 +8504,10 @@ fn ll_manual_lib() -> Str {
     push(buf, "@arena_state = internal global [23 x i64] zeroinitializer, align 16")
     ll_alloc_floor(buf, raw, "ptrtoint ([23 x i64]* @arena_state to i64)")
     if getenv("AX_MEMORY") == "manual-debug" { let u = md_lib(buf, raw)  0 }
-    push(buf, "define i8* @malloc(i64 %n) nounwind {")
+    push(buf, "define i8* @ax_rt_malloc(i64 %n) nounwind {")
     push(buf, "%cur = load i64, i64* getelementptr ([23 x i64], [23 x i64]* @arena_state, i64 0, i64 14)")
     push(buf, "%idle = icmp eq i64 %cur, 0")
-    push(buf, "br i1 %idle, label %plain, label %window")
-    push(buf, "window:")
-    push(buf, "%loader = load i64, i64* getelementptr ([23 x i64], [23 x i64]* @arena_state, i64 0, i64 12)")
-    push(buf, "%ok = icmp eq i64 %loader, 0")
-    push(buf, "br i1 %ok, label %arena, label %plain")
+    push(buf, "br i1 %idle, label %plain, label %arena")
     push(buf, "arena:")
     push(buf, "%p = call i64 @ax_region_bump(i64 %n)")
     push(buf, "%ptr = inttoptr i64 %p to i8*")
@@ -8536,11 +8538,11 @@ fn ll_manual_lib() -> Str {
     push(buf, "ret void")
     push(buf, "}")
     // Realloc must preserve the birth arena, including while a child is active.
-    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "define i8* @ax_rt_regrow(i8* %p, i64 %n) nounwind {")
     push(buf, "%null = icmp eq i8* %p, null")
     push(buf, "br i1 %null, label %fresh, label %find")
     push(buf, "fresh:")
-    push(buf, "%new = call i8* @malloc(i64 %n)")
+    push(buf, "%new = call i8* @ax_rt_malloc(i64 %n)")
     push(buf, "ret i8* %new")
     push(buf, "find:")
     push(buf, "%depth = load i64, i64* getelementptr ([23 x i64], [23 x i64]* @arena_state, i64 0, i64 13)")
@@ -8557,6 +8559,17 @@ fn ll_manual_lib() -> Str {
     push(buf, "ret i8* %ptr")
     push(buf, "plain:")
     push(buf, "%q = call i8* @${raw}realloc(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q")
+    push(buf, "}")
+    // realloc as a C library calls it: a new block is libc's, not the arena's (ADR-0225).
+    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "%null = icmp eq i8* %p, null")
+    push(buf, "br i1 %null, label %fresh, label %old")
+    push(buf, "fresh:")
+    push(buf, "%new = call i8* @${raw}realloc(i8* null, i64 %n)")
+    push(buf, "ret i8* %new")
+    push(buf, "old:")
+    push(buf, "%q = call i8* @ax_rt_regrow(i8* %p, i64 %n)")
     push(buf, "ret i8* %q")
     push(buf, "}")
     join_nl(buf)
@@ -8712,43 +8725,27 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "%t = add i64 %m, %nv")
     push(buf, "ret i64 %t")
     push(buf, "}")
-    // ── the three INTERPOSED symbols (§5c): every allocation in the process flows through here;
-    // $AX_GC=0 degrades them to plain libc forwarding. Transcribed from gc.c exactly; the gc.ax
-    // logic (ax_gci_maybe/ax_gci_hdr_idx, same module, tagged ABI) inlines at -O2. One post-gc.c
-    // addition: the bxnr.11 loader-window consult in @malloc/@realloc (the ADR-0067 §5c-bonus
-    // carve-out — see the block comments below and rt.ax's ax_gc_loader_enter/exit). ──
-    push(buf, "define i8* @malloc(i64 %n) nounwind {")
+    // ── the collector's allocator (ADR-0067 §5c, ADR-0225): Artex code allocates through @ax_rt_malloc and
+    // @ax_rt_regrow and nothing else does; malloc stays libc's. $AX_GC=0 makes them plain libc calls. free and
+    // realloc are still ours: they may get one of our blocks, from Artex code or from a C library that was
+    // given it, and our block does not start where libc's does. The gc.ax logic (ax_gci_maybe and
+    // ax_gci_hdr_idx, same module, tagged ABI) inlines at -O2. ──
+    push(buf, "define i8* @ax_rt_malloc(i64 %n) nounwind {")
     push(buf, "%on = call i64 @ax_gc_on_i()")
     push(buf, "%off = icmp eq i64 %on, 0")
     push(buf, "br i1 %off, label %plain, label %gc")
     push(buf, "plain:")
     push(buf, "%p0 = call i8* @${raw}calloc(i64 %n, i64 1)")
     push(buf, "ret i8* %p0")
-    // the loader-window consult (artex-bxnr.11): mid-crossing (GcState.loader_in@96 != 0) the
-    // allocation forwards UNTRACKED via plain: — no header, no track, no accrual (a mid-dlopen
-    // collect is never triggered from here). Loader-internal blocks are referenced only from
-    // loader-private heap structures the conservative machine-stack scan cannot see; tracking
-    // them means the sweep frees live loader state (do_lookup_x/_dl_fini SIGSEGVs). A null
-    // state falls through to the tracked path: in a GC-on process the state is created by the
-    // first tracked allocation, which provably precedes any crossing (the crossing's cstr
-    // argument is itself heap-built), so no window can open before the state exists.
     push(buf, "gc:")
     push(buf, "%st = call i64 @ax_gcs()")
     push(buf, "%stz = icmp eq i64 %st, 0")
-    push(buf, "br i1 %stz, label %track, label %lwchk")
-    push(buf, "lwchk:")
-    push(buf, "%lwa = add i64 %st, 96")
-    push(buf, "%lwp = inttoptr i64 %lwa to i64*")
-    push(buf, "%lw = load i64, i64* %lwp")
-    push(buf, "%inw = icmp ne i64 %lw, 0")
-    push(buf, "br i1 %inw, label %plain, label %rgchk")
+    push(buf, "br i1 %stz, label %track, label %rgchk")
     // the region consult (ADR-0153 jzbq.3): mid-region (region_cur@112 != 0, and NOT mid-collect
     // — gc_in@56 guards the collector's own allocations, e.g. pthread_getattr_np's first-collect
     // malloc, which must stay tracked-born-marked, never arena-born: an arena-born pthread block
     // would be freed by libc later and trip the row-17 death) the allocation bump-allocates from
-    // the CURRENT arena — untracked, headerless, freed wholesale at region exit. The loader
-    // window WINS over the region (checked first): loader-internal blocks are individually freed
-    // by ld.so through @free, so arena-placing them would corrupt or die loud. A bump failure
+    // the CURRENT arena — untracked, headerless, freed wholesale at region exit. A bump failure
     // (OOM, or a defensive cur/len floor) falls back to the tracked path — never null, never
     // garbage.
     push(buf, "rgchk:")
@@ -8785,7 +8782,7 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "%pi = ptrtoint i8* %p to i64")
     push(buf, "%ti = call i64 @ax_gc_track(i64 %pi, i64 %nt)")
     // LAYOUT: track returns the new entry's TAGGED index; the header word p[-1] holds it RAW
-    // (ti >> 1). The interposed realloc below writes its already-raw index verbatim — both RAW
+    // (ti >> 1). @ax_rt_regrow below writes its already-raw index verbatim — both RAW
     // at rest (the malloc-shifted vs realloc-raw asymmetry, transcribed from gc.c; ADR-0124).
     push(buf, "%raw = ashr i64 %ti, 1")
     push(buf, "%hp = getelementptr i8, i8* %b, i64 8")
@@ -8847,39 +8844,21 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "done:")
     push(buf, "ret void")
     push(buf, "}")
-    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "define i8* @ax_rt_regrow(i8* %p, i64 %n) nounwind {")
     push(buf, "%on = call i64 @ax_gc_on_i()")
     push(buf, "%off = icmp eq i64 %on, 0")
     push(buf, "br i1 %off, label %plain, label %gc")
     push(buf, "plain:")
     push(buf, "%q0 = call i8* @${raw}realloc(i8* %p, i64 %n)")
     push(buf, "ret i8* %q0")
-    // the loader-window consult (artex-bxnr.11): mid-crossing, ONLY the accrual/trigger is
-    // skipped (no collect fires inside dlopen/dlsym) — NOT a wholesale jump to plain:. A
-    // TRACKED %p must stay on the headered path below regardless of the window (its libc base
-    // is p-16; forwarding it verbatim to __libc_realloc would corrupt the heap); a suppressed
-    // or foreign %p already reaches plain: through the exact header validation (ax_gci_hdr_idx);
-    // a null %p routes through @malloc, which does its own window consult and suppresses.
     push(buf, "gc:")
     push(buf, "%nt0 = shl i64 %n, 1")
     push(buf, "%nt = or i64 %nt0, 1")
-    push(buf, "%st = call i64 @ax_gcs()")
-    push(buf, "%stz = icmp eq i64 %st, 0")
-    push(buf, "br i1 %stz, label %acc, label %lwchk")
-    push(buf, "lwchk:")
-    push(buf, "%lwa = add i64 %st, 96")
-    push(buf, "%lwp = inttoptr i64 %lwa to i64*")
-    push(buf, "%lw = load i64, i64* %lwp")
-    push(buf, "%inw = icmp ne i64 %lw, 0")
-    push(buf, "br i1 %inw, label %disp, label %acc")
-    push(buf, "acc:")
     push(buf, "%m = call i64 @ax_gci_maybe(i64 %nt)")
-    push(buf, "br label %disp")
-    push(buf, "disp:")
     push(buf, "%pz = icmp eq i8* %p, null")
     push(buf, "br i1 %pz, label %asmalloc, label %find")
     push(buf, "asmalloc:")
-    push(buf, "%pm = call i8* @malloc(i64 %n)")
+    push(buf, "%pm = call i8* @ax_rt_malloc(i64 %n)")
     push(buf, "ret i8* %pm")
     push(buf, "find:")
     push(buf, "%pi = ptrtoint i8* %p to i64")
@@ -8921,6 +8900,30 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "%qpi = ptrtoint i8* %qp to i64")
     push(buf, "%r = call i64 @ax_gc_repoint(i64 %it, i64 %qpi, i64 %nt)")
     push(buf, "ret i8* %qp")
+    push(buf, "}")
+    // realloc as a C library calls it: its own block, or none, goes to libc and never starts a collection.
+    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "%pz = icmp eq i8* %p, null")
+    push(buf, "br i1 %pz, label %plain, label %chk")
+    push(buf, "chk:")
+    push(buf, "%on = call i64 @ax_gc_on_i()")
+    push(buf, "%off = icmp eq i64 %on, 0")
+    push(buf, "br i1 %off, label %plain, label %gc")
+    push(buf, "gc:")
+    push(buf, "%pi = ptrtoint i8* %p to i64")
+    push(buf, "%it = call i64 @${idx}(i64 %pi)")
+    push(buf, "%neg = icmp slt i64 %it, 0")
+    push(buf, "br i1 %neg, label %rgn, label %ours")
+    push(buf, "rgn:")
+    push(buf, "%ro = call i64 @ax_region_owner(i64 %pi)")
+    push(buf, "%roz = icmp eq i64 %ro, 0")
+    push(buf, "br i1 %roz, label %plain, label %ours")
+    push(buf, "ours:")
+    push(buf, "%q = call i8* @ax_rt_regrow(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q")
+    push(buf, "plain:")
+    push(buf, "%q0 = call i8* @${raw}realloc(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q0")
     push(buf, "}")
 }
 fn emit_ll_gclib(ftable: Dyn) -> Str {
@@ -11803,40 +11806,66 @@ fn build_ll_gc_at(stem: Str, ir: Str, gc: i64) -> i64 {
     write_file(concat(stem, ".ll"), ir)
     link_ll_at(stem, gc)
 }
-// The backend (ADR-0212): `--backend=own` or AX_BACKEND=own compiles the IR with own.ax; clang otherwise.
-fn own_on() -> Bool { !vf_has("--backend=clang") && (vf_has("--backend=own") || getenv("AX_BACKEND") == "own") }
+// The backend (ADR-0212, ADR-0219), `--backend=X` or AX_BACKEND=X: `own` (the default) compiles the IR with own.ax;
+// `llvm` with LLVM's opt and llc, for programs that have to be fast. Both are linked by us and no C compiler
+// runs. Apple Silicon has no backend of ours yet: there clang does both jobs.
+fn backend() -> Str {
+    let e = getenv("AX_BACKEND")
+    if ll_darwin_arm64() && len(e) == 0 && !vf_has("--backend=own") && !vf_has("--backend=llvm") { "clang" }
+    else if vf_has("--backend=own") { "own" } else if vf_has("--backend=llvm") { "llvm" } else if vf_has("--backend=clang") { "clang" }
+    else if len(e) > 0 { e } else { "own" }
+}
 fn backend_err() -> Str {
-    let b = getenv("AX_BACKEND")
-    if len(b) == 0 || b == "own" || b == "clang" { "" } else { "unknown AX_BACKEND=${b}; use own or clang" }
+    let b = backend()
+    if ll_darwin_arm64() { if b == "clang" { "" } else { "own backend: refused, it writes x86-64 Linux programs only" } }
+    else if b == "own" || b == "llvm" { "" }
+    else if b == "clang" { "clang is not used on x86-64 Linux any more: leave the option out, or use --backend=llvm for an optimized program (ADR-0219)" }
+    else { "unknown AX_BACKEND=${b}; use own or llvm" }
 }
-fn link_err() -> Str { if own_on() { "error: --backend=own did not build the program; without that option clang builds it" } else { "error: clang failed" } }
-// The program at <stem> from the IR at <stem>.ll, by our own backend: ow_exe puts it on top of `base`, the
-// runtime as a program (own_base), and no other program runs. Without a base (a runtime or an MLIR kernel
-// given as an object) or with a libc function the base has no jump for, an object goes to the linker,
-// with `flags` and `rest` as clang takes them.
-fn own_link(stem: Str, base: Str, flags: Str, rest: Str) -> i64 {
+fn link_err() -> Str { "error: the ${backend()} backend did not build the program" }
+fn own_texts(i: i64, acc: Str) -> Str { if len(argv(i)) > 0 { own_texts(i + 1, "${acc}; module\n${read_file(argv(i))}\n") } else { acc } }
+fn own_files(i: i64, acc: Dyn) -> Dyn { if len(argv(i)) > 0 { own_files(i + 1, push(acc, read_file(argv(i)))) } else { acc } }
+fn llvm_files(i: i64, acc: Dyn) -> Dyn { if len(argv(i)) > 0 { llvm_files(i + 1, push(acc, llvm_object(strip_ll(argv(i)), ""))) } else { acc } }
+fn strip_ll(f: Str) -> Str { substr(f, 0, len(f) - 3) }
+// write an executable; 1 and the reason when there is none
+fn own_put(out: Str, r: List[Str]) -> i64 {
+    if len(r[0]) > 0 { print(r[0])  1 }
+    else if len(r[1]) > 0 && ow_write(out, r[1], true) { 0 }
+    else { print("own backend: cannot make ${out}")  1 }
+}
+// LLVM's opt and llc: from $AX_LLVM_BIN, else from the PATH, also under the names Debian gives them. The answer is
+// the shell text that sets $o and $l.
+fn llvm_tools() -> Str {
+    let d = getenv("AX_LLVM_BIN")
+    if len(d) > 0 { "o=${sh_quote(d)}/opt; l=${sh_quote(d)}/llc; " } else {
+        "for v in '' -22 -21 -20 -19 -18 -17; do o=opt$v; l=llc$v; command -v $o >/dev/null 2>&1 && command -v $l >/dev/null 2>&1 && break; done; "
+    }
+}
+// the object of the IR at <stem>.ll, compiled by LLVM; "" and a message when that fails. Fixed addresses, as elf_exe
+// gives them out. `cpu` "" = any x86-64.
+fn llvm_object(stem: Str, cpu: Str) -> Str {
+    let t = sh_path(concat(stem, ".tmp"))
+    let m = if len(cpu) > 0 { "-mcpu=${sh_quote(cpu)}" } else { "" }
+    let rc = system("${llvm_tools()}command -v \"$o\" >/dev/null 2>&1 || { echo 'error: this build needs the opt and llc programs of LLVM 17 or newer (package llvm), on the PATH or in $AX_LLVM_BIN' >&2; exit 9; }; \"$o\" -O2 ${m} ${sh_path(concat(stem, ".ll"))} -o ${t}.bc && \"$l\" -O2 ${m} -relocation-model=static -filetype=obj ${t}.bc -o ${t}.o; r=$?; rm -f ${t}.bc; exit $r")
+    let o = if rc == 0 { read_file("${stem}.tmp.o") } else { "" }
+    system("rm -f ${t}.o")
+    o
+}
+// The program at <stem> from the IR at <stem>.ll, on top of `base`; `mx` = the object of its array kernels or "".
+fn own_link(stem: Str, base: Str, mx: Str) -> i64 {
+    if len(base) == 0 { return 1 }
     let ir = read_file(concat(stem, ".ll"))
-    let e = if len(base) > 0 { ow_exe(ir, base) } else { ["", ""] }
-    if ll_darwin_arm64() { print("own backend: refused, it writes x86-64 Linux programs only")  1 }
-    else if len(e[0]) > 0 { print(e[0])  1 }
-    else if len(e[1]) > 0 { if ow_write(stem, e[1], true) { 0 } else { print("own backend: cannot write ${stem}")  1 } }
-    else {
-        let o = concat(stem, ".own.o")
-        let r = ow_object(ir)
-        if len(r[0]) > 0 { print(r[0])  1 }
-        else if ow_write(o, r[1], false) == false { print("own backend: cannot write ${o}")  1 }
-        else { system("clang ${flags} ${sh_path(o)} ${rest} -o ${sh_path(stem)} -lm; r=$?; rm -f ${sh_path(o)}; exit $r") }
-    }
+    if backend() == "own" && len(mx) == 0 { return own_put(stem, ow_exe(ir, base)) }
+    let o = if backend() == "own" { ow_object(ir) } else { let t = llvm_object(stem, "")  if len(t) > 0 { ["", t] } else { ["LLVM did not compile the program", ""] } }
+    if len(o[0]) > 0 { print(o[0])  1 } else { own_put(stem, lk_exe(if len(mx) > 0 { [o[1], mx] } else { [o[1]] }, base)) }
 }
-fn own_texts(i: i64, acc: Str) -> Str { if i < pj_argc() { own_texts(i + 1, "${acc}; module\n${read_file(argv(i))}\n") } else { acc } }
-// The runtime as a program: the file built beside axc while its sources are the current ones, else made
-// here from their IR. "" = the runtime is an object somebody gave.
+// The runtime as a program: the file built beside axc while its sources are the current ones, else made here.
+// With --backend=llvm the runtime that LLVM compiled, when the build had LLVM.
 fn own_base(gc: i64) -> Str {
-    if len(rt_lib_path()) > 0 || (gc == 1 && len(gc_lib_path()) > 0) || ll_darwin_arm64() { "" }
-    else {
-        let built = own_built(gc, "own.exe", "owngc.exe")
-        if len(built) > 0 { read_file(built) } else { own_made("", gc) }
-    }
+    let given = len(rt_lib_path()) > 0 || (gc == 1 && len(gc_lib_path()) > 0)
+    let fast = if backend() == "llvm" && !given { own_built(gc, "llvm.exe", "llvmgc.exe") } else { "" }
+    let built = if given { "" } else if len(fast) > 0 { fast } else { own_built(gc, "own.exe", "owngc.exe") }
+    if len(built) > 0 { read_file(built) } else { own_made("", gc) }
 }
 fn own_built(gc: i64, plain: Str, collected: Str) -> Str {
     if gc == 2 { "" }
@@ -11844,23 +11873,43 @@ fn own_built(gc: i64, plain: Str, collected: Str) -> Str {
     else if len(rt_built("gc.ax", gc_src_path(), collected)) == 0 { "" }
     else { rt_built("rt.ax", rt_src_path(), collected) }
 }
-fn own_made(more: Str, gc: i64) -> Str {
-    let lib = if gc == 2 { ll_manual_lib() } else if gc == 1 { compile_ll_gclib(read_file(gc_src_path())) } else { "" }
-    let r = ow_base("; module\n${lib}\n; module\n${compile_ll_lib(read_file(rt_src_path()))}\n; module\n${more}")
-    if len(r[0]) > 0 { print(r[0])  "" } else { r[1] }
-}
-// The same with the interpreter in it: what a program that needs it goes on top of.
-fn own_interp_base(gc: i64) -> Str {
-    let built = own_built(gc, "", "owninterp.exe")
-    if len(rt_lib_path()) > 0 || (gc == 1 && len(gc_lib_path()) > 0) || ll_darwin_arm64() { "" }
-    else if len(built) > 0 && gc == 1 { read_file(built) }
-    else {
-        let ir = rt_built("rt.ax", rt_src_path(), "interp.ll")
-        if len(ir) > 0 { own_made(read_file(ir), gc) } else { "" }
+// a module of the runtime as an object: the given file (an object or IR), or our own of this IR
+fn own_part(path: Str, ir: Str) -> Str {
+    let t = if len(path) > 0 { read_file(path) } else { ir }
+    if len(t) > 3 && substr(t, 1, 3) == "ELF" { t } else {
+        let o = ow_object(t)
+        if len(o[0]) > 0 { print(o[0])  "" } else { o[1] }
     }
 }
+// the base from its modules; `more` = one more object, or ""
+fn own_made(more: Str, gc: i64) -> Str {
+    let parts = list()
+    if gc == 2 { push(parts, own_part("", ll_manual_lib())) }
+    if gc == 1 { let g = gc_lib_path()  push(parts, own_part(g, if len(g) > 0 { "" } else { compile_ll_gclib(read_file(gc_src_path())) })) }
+    let r = rt_lib_path()
+    push(parts, own_part(r, if len(r) > 0 { "" } else { compile_ll_lib(read_file(rt_src_path())) }))
+    if len(more) > 0 { push(parts, more) }
+    let b = lk_base(parts)
+    if len(b[0]) > 0 { print(b[0])  "" } else { b[1] }
+}
+// The same with the interpreter in it (the object at `interp_o`): what a program that needs it goes on top of.
+fn own_interp_base(gc: i64, interp_o: Str) -> Str {
+    let given = len(rt_lib_path()) > 0 || (gc == 1 && len(gc_lib_path()) > 0)
+    let built = if gc == 1 && !given { own_built(gc, "", "owninterp.exe") } else { "" }
+    if len(built) > 0 { read_file(built) } else { own_made(read_file(interp_o), gc) }
+}
 // link an IR file already at <stem>.ll.
-fn link_ll_at(stem: Str, gc: i64) -> i64 {
+fn link_ll_at(stem: Str, gc: i64) -> i64 { if backend() == "clang" { clang_ll_at(stem, gc) } else {
+    let k = mx_kernel(stem)                              // ADR-0213: 0 unless AX_MLIR=cpu and the program has one
+    let mx = if k == 1 { llvm_object("${stem}.mx", mx_cpu()) } else { "" }
+    if k != 0 { system("rm -f ${mx_files(stem)}") }
+    if k < 0 || (k == 1 && len(mx) == 0) { 1 } else { own_link(stem, own_base(gc), mx) }
+} }
+// Apple Silicon
+fn clang_ll_at(stem: Str, gc: i64) -> i64 {
+    let k = mx_kernel(stem)
+    let mx = "${stem}.mx.o"
+    if k < 0 || (k == 1 && system("clang -O2 -march=${sh_quote(mx_cpu())} -Wno-override-module -c ${sh_path(concat(stem, ".mx.ll"))} -o ${sh_path(mx)}") != 0) { return 1 }
     let ll = concat(stem, ".ll")
     let given = rt_lib_path()
     let prebuilt = if len(given) > 0 { given } else { rt_built("rt.ax", rt_src_path(), "rt.o") }
@@ -11874,13 +11923,9 @@ fn link_ll_at(stem: Str, gc: i64) -> i64 {
     // was eliminated and deep recursion (and every hoisted loop) leaned on `ulimit -s unlimited`.
     // -lm (ADR-0128): rt.ll's libm bridges (@ax_sqrt..@ax_hypot) reference the libm doubles;
     // glibc keeps them in libm.so, so every program link names it (--as-needed keeps it honest).
-    let mx = mx_object(stem)   // ADR-0213: "" unless AX_MLIR=cpu and the program has a kernel
-    let rest = "${sh_path(rtarg)}${mx}${gc_link_ll(stem, gc)}"
-    let rc = if mx == "!" { 1 }
-    else if own_on() { own_link(stem, if len(mx) > 0 { "" } else { own_base(gc) }, ll_exe_flags(ll), rest) }
-    else { system("clang -O2 ${ll_exe_flags(ll)} ${sh_path(ll)} ${rest} -o ${sh_path(stem)} -lm") }
-    let rmx = if len(mx) > 0 { system("rm -f ${mx_files(stem)}") } else { 0 }
-    rc
+    let kernel = if k == 1 { sh_path(mx) } else { "" }
+    let after = if k == 1 { concat("; r=$?; rm -f ", concat(concat(mx_files(stem), " "), concat(sh_path(mx), "; exit $r"))) } else { "" }
+    system("clang -O2 ${ll_exe_flags(ll)} ${sh_path(ll)} ${sh_path(rtarg)} ${kernel}${gc_link_ll(stem, gc)} -o ${sh_path(stem)} -lm${after}")
 }
 fn build_ll_at(stem: Str, ir: Str) -> i64 { build_ll_gc_at(stem, ir, gc_link_arg()) }
 // link a tiny interpreter WRAPPER against a PREBUILT interp object (ADR-0085 optimization): clang
@@ -11888,6 +11933,7 @@ fn build_ll_at(stem: Str, ir: Str) -> i64 { build_ll_gc_at(stem, ir, gc_link_arg
 fn build_interp_at(stem: Str, wir: Str, interp_o: Str) -> i64 {
     let ll = concat(stem, ".ll")
     write_file(ll, wir)
+    if backend() != "clang" { return own_link(stem, own_interp_base(gc_link_arg_dyn(), interp_o), "") }
     let given = rt_lib_path()
     let prebuilt = if len(given) > 0 { given } else { rt_built("rt.ax", rt_src_path(), "rt.o") }
     let rtarg = if len(prebuilt) == 0 {
@@ -11898,8 +11944,7 @@ fn build_interp_at(stem: Str, wir: Str, interp_o: Str) -> i64 {
     let inputs = "${sh_path(ll)} ${sh_path(interp_o)} ${sh_path(rtarg)}"    // <stem>.ll <interp.o> <rt.o|rt.ll>
     // an embedded-interpreter binary is the dynamic tier: the collector links by default (ADR-0119)
     let gco = gc_link_ll(stem, gc_link_arg_dyn())
-    if own_on() { own_link(stem, own_interp_base(gc_link_arg_dyn()), ll_interp_flags(ll), "${sh_path(interp_o)} ${sh_path(rtarg)}${gco}") }
-    else { system("clang -O2 ${ll_interp_flags(ll)} ${inputs}${gco} -o ${sh_path(stem)} -lm") }
+    system("clang -O2 ${ll_interp_flags(ll)} ${inputs}${gco} -o ${sh_path(stem)} -lm")
 }
 
 fn axc_build(file: Str) -> i64 {
@@ -12422,13 +12467,22 @@ fn axc_main() -> i64 {
     }
     // internal: `own-base out in.ll..` writes own.exe or owngc.exe from the runtime's IR, without a linker
     else if cmd == "own-base" {
-        let r = ow_base(own_texts(3, ""))
-        if len(r[0]) > 0 { print(r[0])  1 } else if ow_write(argv(2), r[1], true) { 0 } else { print("own backend: cannot write ${argv(2)}")  1 }
+        own_put(argv(2), ow_base(own_texts(3, "")))
     }
+    // internal: `own-seed out in.ll lib.ll..` is own-base and own-exe in one: the first build, where LLVM's lli runs the
+    // seed and the seed makes itself a program
+    else if cmd == "own-seed" {
+        let b = ow_base(own_texts(4, ""))
+        own_put(argv(2), if len(b[0]) > 0 { b } else { ow_exe(read_file(argv(3)), b[1]) })
+    }
+    // internal: `link-base out rt.o ..` and `link-exe out base in.o ..`: the same from objects of another tool
+    else if cmd == "link-base" { own_put(argv(2), lk_base(own_files(3, list()))) }
+    else if cmd == "link-exe" { own_put(argv(2), lk_exe(own_files(4, list()), read_file(argv(3)))) }
+    // internal: `llvm-base out in.ll ..`: own-base with the code LLVM makes
+    else if cmd == "llvm-base" { own_put(argv(2), lk_base(llvm_files(3, list()))) }
     // internal: `own-exe out base in.ll` puts a program on top of a base
     else if cmd == "own-exe" {
-        let r = ow_exe(read_file(argv(4)), read_file(argv(3)))
-        if len(r[0]) > 0 { print(r[0])  1 } else if len(r[1]) > 0 && ow_write(argv(2), r[1], true) { 0 } else { print("own backend: cannot make ${argv(2)}")  1 }
+        own_put(argv(2), ow_exe(read_file(argv(4)), read_file(argv(3))))
     }
     else if cmd == "doc" { axc_doc(argv(2)) }
     else if cmd == "spec" { axc_spec(argv(2)) }
