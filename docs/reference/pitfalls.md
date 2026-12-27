@@ -544,8 +544,8 @@ Output:
 
 ## 12. Smaller things
 
-- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` and exponent
-  floats `1.5e3` do not exist.
+- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` do not
+  exist.
 - There is no field assignment (`p.x := 5`). A changed copy is `P(x: 5, ..p)`, with `..p` last.
 - A name in a struct pattern is a field, not a position: `P(a, b)` is refused unless `a` and `b` are
   the fields ([data](data.md)).
@@ -681,6 +681,32 @@ and is not a `pure fn` over integers, a call under a `with` handler, and a branc
 match arm built from any of these: no refutation is made on a path that passes one. Read the `receipt` line
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
+
+## Changed on 2026-12-27 (every failure has a name, ADR-0220)
+
+- **A full stack ended the program with a bare `Segmentation fault`** (exit 139). It now prints
+  `error: the stack is full: the calls are nested too deeply` and exits with 1, on both tiers.
+- **`ax run` and `ax test` ran the program with an unlimited stack**, so an endless recursion took all
+  memory. The program now has the stack limit of your shell, as when you start it without `ax`. For a very
+  deep recursion raise it first: `ulimit -s unlimited`.
+- **A function and an effect operation of the same name in one file** passed the check, and every bare call
+  went to the operation. Such a call is now `AX0023`.
+- **A call through a local name that holds no function fell through on the interpreter** to a
+  function, builtin or operation of that name. Both tiers now stop with
+  `error: the called value is not a function, it is an i64`.
+- **`t.2` past the end of a `Dyn` tuple, `let (a, b) = ..` on another value, and a function value
+  called with the wrong number of arguments** now name their position natively too, in the words of
+  the interpreter. So does every error of a built program that runs on the embedded interpreter.
+- **`for x in d` on an empty `Str` or dict did nothing.** A `for` walks a list or an `f32` array;
+  anything else is a check error, or a named error when it came through `Dyn`.
+- **A native program printed the result of `main` when it was no integer**, so
+  `fn main() { print("hi") }` printed `hi` twice. The result is dropped, as on the interpreter.
+- `axc interp-run` refuses a builtin called with the wrong number of arguments, as `ax check` does.
+- **A local named `len`, `get`, `push` or like another builtin broke the code around it.** Loops, list
+  literals, `${..}` and slices call these builtins, and the call went to the local: a check error, or a
+  wrong call. Any such name is now fine for a local. Your own call `len(x)` still means the local.
+- **`let f: (i64) -> i64 = fn(a, b) => a + b` passed the check** and died at the first call. `ax check`
+  now refuses a lambda whose number of parameters is not the one in its declared type.
 
 ## Changed on 2026-12-19 (Bool has its own run-time value, ADR-0172)
 

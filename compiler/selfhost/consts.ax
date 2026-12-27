@@ -1,0 +1,303 @@
+// selfhost/consts.ax - top-level constants (ADR-0226).
+//
+// `let LIMIT = 10` at the top level names a value. It is worked out here, and its literal takes the place of
+// every use before anything is parsed: the checker, the verifier, patterns, array lengths and code generation
+// see `10`. So a constant costs nothing at run time. A token takes the place of a token, so positions stay.
+// A capitalized name can never be a local (AX0017), so there is no scope to look at.
+use ast::{AAdd, AAnd, ACall, ACtor, ADiv, AE, AEq, AGe, AGt, AIf, ALe, ALt, AMod, AMul, ANe, ANum, AOr, AStr, ASub, float_text, int_value, is_bool_sp, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, name_of, str_text}
+use lexer::{dec_plain, interp_hole_end, lex, lex_pos}
+use listops::{has_elem}
+use parse::{parse_expr, skip_use}
+
+// `let NAME =` or `let NAME: T =` with a capitalized NAME at token i.
+pub fn cn_at(toks: Dyn, i: i64, n: i64) -> Bool {
+    i + 3 < n && get(toks, i) == "id:let" && is_id_tok(get(toks, i + 1)) && is_upper(name_of(get(toks, i + 1))) && (get(toks, i + 2) == "punct:=" || get(toks, i + 2) == "punct::")
+}
+fn cn_any(toks: Dyn, i: i64, n: i64) -> Bool { if i >= n { false } else if cn_at(toks, i, n) { true } else { cn_any(toks, i + 1, n) } }
+// where the value of the constant declared at token i starts: after the `=`.
+fn cn_from(toks: Dyn, i: i64, n: i64) -> i64 { if i >= n || get(toks, i) == "punct:=" { i + 1 } else { cn_from(toks, i + 1, n) } }
+// past the declaration at token i.
+pub fn cn_end(toks: Dyn, i: i64, n: i64) -> i64 { match parse_expr(toks, cn_from(toks, i, n), n) { AR(e, j) => j } }
+
+// ─── the value of a constant, as a literal token; "!<reason>" when it has none ───────────────────
+fn cn_bad(v: Str) -> Bool { ord(v) == 33 }
+fn cn_bool(b: Bool) -> Str { if b { "id:true" } else { "id:false" } }
+fn cn_is_bool(v: Str) -> Bool { v == "id:true" || v == "id:false" }
+fn cn_kind(v: Str) -> Str { if is_int_tok(v) { "i64" } else if is_float_tok(v) { "f64" } else if is_str_tok(v) { "Str" } else { "Bool" } }
+fn cn_float(x: f64) -> Str { if x - x == 0.0 { "float:${dec_plain(fstr(x))}" } else { "!the value is not a finite number" } }
+// `est` is the result as a float: the exact one could trap here.
+fn cn_int(est: f64) -> Bool { est < 4611686018427387000.0 && est > 0.0 - 4611686018427387000.0 }
+fn cn_arith(op: Str, a: Str, b: Str) -> Str {
+    if is_int_tok(a) && is_int_tok(b) {
+        let x = int_value(a)
+        let y = int_value(b)
+        let fx = itof(x)
+        let fy = itof(y)
+        if (op == "/" || op == "%") && y == 0 { "!it divides by zero" }
+        else if op == "/" { "int:${x / y}" }
+        else if op == "%" { "int:${x % y}" }
+        else if !cn_int(if op == "+" { fx + fy } else if op == "-" { fx - fy } else { fx * fy }) { "!the value is out of the range of an integer literal" }
+        else { "int:${if op == "+" { x + y } else if op == "-" { x - y } else { x * y }}" }
+    }
+    else if is_float_tok(a) && is_float_tok(b) && op != "%" {
+        let x = fval(float_text(a))
+        let y = fval(float_text(b))
+        cn_float(if op == "+" { x + y } else if op == "-" { x - y } else if op == "*" { x * y } else { x / y })
+    }
+    // `-x` is `0 - x`
+    else if op == "-" && a == "int:0" && is_float_tok(b) { cn_float(0.0 - fval(float_text(b))) }
+    else { "!`${op}` does not take ${cn_kind(a)} and ${cn_kind(b)}" }
+}
+fn cn_cmp(op: Str, a: Str, b: Str) -> Str {
+    if cn_kind(a) != cn_kind(b) { "!`${op}` does not take ${cn_kind(a)} and ${cn_kind(b)}" }
+    else if op == "==" || op == "!=" {
+        let same = if is_float_tok(a) { fval(float_text(a)) == fval(float_text(b)) } else { a == b }
+        cn_bool(same == (op == "=="))
+    }
+    else if is_int_tok(a) {
+        let x = int_value(a)
+        let y = int_value(b)
+        cn_bool(if op == "<" { x < y } else if op == ">" { x > y } else if op == "<=" { x <= y } else { x >= y })
+    }
+    else if is_float_tok(a) {
+        let x = fval(float_text(a))
+        let y = fval(float_text(b))
+        cn_bool(if op == "<" { x < y } else if op == ">" { x > y } else if op == "<=" { x <= y } else { x >= y })
+    }
+    else { "!`${op}` does not take ${cn_kind(a)} and ${cn_kind(b)}" }
+}
+fn cn_two(op: Str, a: AE, b: AE, env: Dyn) -> Str {
+    let x = cn_ev(a, env)
+    if cn_bad(x) { return x }
+    let y = cn_ev(b, env)
+    if cn_bad(y) { y } else if has_elem(["+", "-", "*", "/", "%"], op) { cn_arith(op, x, y) } else { cn_cmp(op, x, y) }
+}
+fn cn_not() -> Str { "!it may hold literals, operators, `if` and other constants only - write a function for anything else" }
+// both sides are worked out, so an error in the second is never hidden.
+fn cn_logic(all: Bool, a: AE, b: AE, env: Dyn) -> Str {
+    let x = cn_ev(a, env)
+    if cn_bad(x) { return x }
+    let y = cn_ev(b, env)
+    if cn_bad(y) { return y }
+    if !cn_is_bool(x) || !cn_is_bool(y) { "!`${if all { "&&" } else { "||" }}` takes Bool operands" }
+    else { cn_bool(if all { x == "id:true" && y == "id:true" } else { x == "id:true" || y == "id:true" }) }
+}
+fn cn_text(v: Str) -> Str { if is_str_tok(v) { str_text(v) } else if is_int_tok(v) { substr(v, 4, len(v) - 4) } else if is_float_tok(v) { to_str(fval(float_text(v))) } else { to_str(v == "id:true") } }
+fn cn_ev(e: AE, env: Dyn) -> Str {
+    match e {
+        ANum(v, sp) => if is_bool_sp(sp) { cn_bool(v != 0) } else { "int:${v}" },
+        AStr(s, sp) => concat("str:", s),
+        AAdd(a, b) => cn_two("+", a, b, env),
+        ASub(a, b) => cn_two("-", a, b, env),
+        AMul(a, b) => cn_two("*", a, b, env),
+        ADiv(a, b) => cn_two("/", a, b, env),
+        AMod(a, b) => cn_two("%", a, b, env),
+        ALt(a, b) => cn_two("<", a, b, env),
+        AGt(a, b) => cn_two(">", a, b, env),
+        ALe(a, b) => cn_two("<=", a, b, env),
+        AGe(a, b) => cn_two(">=", a, b, env),
+        AEq(a, b) => cn_two("==", a, b, env),
+        ANe(a, b) => cn_two("!=", a, b, env),
+        AAnd(a, b) => cn_logic(true, a, b, env),
+        AOr(a, b) => cn_logic(false, a, b, env),
+        AIf(c, t, f) => {
+            let v = cn_ev(c, env)
+            if cn_bad(v) { v } else if v == "id:true" { cn_ev(t, env) } else if v == "id:false" { cn_ev(f, env) } else { "!the condition of an `if` must be a Bool" }
+        },
+        ACtor(x, args, sp) => if len(args) == 0 && has(env, x) { cn_val(x, env) } else { cn_not() },
+        ACall(f, args, sp) => {
+            if f == "fval" { match get(args, 0) { AStr(s, s2) => concat("float:", s), _ => cn_not() } }
+            else if f == "to_str" { let v = cn_ev(get(args, 0), env)  if cn_bad(v) { v } else { concat("str:", cn_text(v)) } }
+            else if f == "concat" {
+                let a = cn_ev(get(args, 0), env)
+                if cn_bad(a) { return a }
+                let b = cn_ev(get(args, 1), env)
+                if cn_bad(b) { b } else if is_str_tok(a) && is_str_tok(b) { concat(a, str_text(b)) } else { "!`concat` takes two strings" }
+            }
+            else { cn_not() }
+        },
+        _ => cn_not(),
+    }
+}
+// env: name -> its declaration [name token, tokens, value ("" not known yet, "?" being worked out)]
+fn cn_val(x: Str, env: Dyn) -> Str {
+    let d = get(env, x)
+    let v: Str = get(d, 2)
+    if v == "?" { "!it is defined by itself" }
+    else if len(v) > 0 { v }
+    else {
+        let toks = get(d, 1)
+        let i: i64 = get(d, 0)
+        set(d, 2, "?")
+        let r = match parse_expr(toks, cn_from(toks, i, len(toks)), len(toks)) { AR(e, j) => cn_ev(e, env) }
+        let ty = if get(toks, i + 1) != "punct::" { "" } else if get(toks, i + 3) != "punct:=" { "?" } else { name_of(get(toks, i + 2)) }
+        let r2 = if cn_bad(r) || len(ty) == 0 || ty == cn_kind(r) { r }
+            else if has_elem(["i64", "f64", "Str", "Bool"], ty) { "!it is declared `${ty}`, but its value has the type ${cn_kind(r)}" }
+            else { "!its type must be i64, f64, Bool or Str" }
+        set(d, 2, r2)
+        r2
+    }
+}
+
+// ─── the constants of a unit: [name -> declaration, the first error "@pos:..", ""] ───────────────
+fn cn_err_at(i: i64, x: Str, why: Str) -> Str { "@pos:${i}:the constant `${x}`: ${why}" }
+fn cn_scan(toks: Dyn) -> Dyn {
+    let n = len(toks)
+    let env = dict()
+    var err := ""
+    var d := 0
+    var i := 0
+    while i < n {
+        let t = get(toks, i)
+        if t == "punct:{" { d := d + 1 } else if t == "punct:}" { d := d - 1 }
+        if d == 0 && cn_at(toks, i, n) {
+            let x = name_of(get(toks, i + 1))
+            if has(env, x) { if err == "" { err := "@pos:${i + 1}:duplicate definition: the constant `${x}` is defined twice" } }
+            else { insert(env, x, [i + 1, toks, ""]) }
+        }
+        i := i + 1
+    }
+    for x in keys(env) {
+        let v = cn_val(x, env)
+        if cn_bad(v) && err == "" { err := cn_err_at(get(get(env, x), 0), x, substr(v, 1, len(v) - 1)) }
+    }
+    if err == "" { err := cn_clash(toks, n, env) }
+    [env, err]
+}
+// a type, variant, effect, handler or type parameter of the same name: its uses would be replaced too.
+fn cn_clash(toks: Dyn, n: i64, env: Dyn) -> Str {
+    let kws = ["id:struct", "id:enum", "id:type", "id:effect", "id:handler", "id:structure", "id:fn"]
+    var i := 0
+    while i + 2 < n {
+        if is_id_tok(get(toks, i + 1)) && has_elem(kws, get(toks, i)) && !(i > 0 && get(toks, i - 1) == "punct:.") {
+            let en = get(toks, i) == "id:enum"
+            var j := i + 1
+            // the name, its `[..]`, and the variants of an enum
+            var d := 0
+            var fin := false
+            while j < n && !fin {
+                let t = get(toks, j)
+                if is_id_tok(t) && has(env, name_of(t)) && (d < 100 || j > 0 && get(toks, j - 1) != "punct:(") { return cn_err_at(j, name_of(t), "its name is also that of a type, a variant, a handler or a type parameter") }
+                if t == "punct:[" { d := d + 1 } else if t == "punct:]" { d := d - 1 }
+                else if t == "punct:{" && en { d := d + 100 } else if t == "punct:}" { fin := true }
+                j := j + 1
+                if !fin && d == 0 && j < n && get(toks, j) != "punct:[" && !(en && get(toks, j) == "punct:{") { fin := true }
+            }
+            i := j - 1
+        }
+        i := i + 1
+    }
+    ""
+}
+// the verdict of a unit's constants ("" = fine).
+pub fn cn_err(toks: Dyn) -> Str {
+    let n = len(toks)
+    let e = if cn_any(toks, 0, n) { get(cn_scan(toks), 1) } else { "" }
+    if len(e) > 0 { e } else { cn_low(toks, 0, n, 0) }
+}
+// a top-level `let` that is not a constant.
+fn cn_low(toks: Dyn, i: i64, n: i64, d: i64) -> Str {
+    if i >= n { "" }
+    else {
+        let t = get(toks, i)
+        if t == "punct:{" { cn_low(toks, i + 1, n, d + 1) }
+        else if t == "punct:}" { cn_low(toks, i + 1, n, d - 1) }
+        else if d == 0 && t == "id:let" && i + 2 < n && is_id_tok(get(toks, i + 1)) && !is_upper(name_of(get(toks, i + 1))) && (get(toks, i + 2) == "punct:=" || get(toks, i + 2) == "punct::") {
+            "@pos:${i + 1}:the name of a constant starts with a capital letter: write `let ${cn_caps(name_of(get(toks, i + 1)), 0, "")} = ..`"
+        }
+        else { cn_low(toks, i + 1, n, d) }
+    }
+}
+fn cn_caps(s: Str, i: i64, acc: Str) -> Str { if i >= len(s) { acc } else { let o = ord(char_at(s, i))  cn_caps(s, i + 1, concat(acc, if o >= 97 && o <= 122 { chr(o - 32) } else { char_at(s, i) })) } }
+
+// ─── the uses ────────────────────────────────────────────────────────────────────────────────────
+// `toks` with every use of a constant replaced; `toks` itself when the unit declares none or has an error,
+// which cn_err reports.
+pub fn cn_pass(toks: Dyn) -> Dyn {
+    let n = len(toks)
+    if !cn_any(toks, 0, n) { return toks }
+    let sc = cn_scan(toks)
+    if len(get(sc, 1)) > 0 { return toks }
+    let env = get(sc, 0)
+    let out = list()
+    for t in toks { push(out, t) }
+    var i := 0
+    while i < n {
+        let t = get(toks, i)
+        if t == "id:use" && i + 1 < n && is_id_tok(get(toks, i + 1)) { i := skip_use(toks, i, n) }
+        else {
+            if is_istr_tok(t) { set(out, i, concat("istr:", cn_holes(substr(t, 5, len(t) - 5), env))) }
+            else if cn_use(toks, i, env) {
+                set(out, i, get(get(env, name_of(t)), 2))
+                // `m::NAME`: the literal alone stays, the rest becomes the marker that an operand skips
+                var j := i
+                while j >= 3 && get(toks, j - 1) == "punct::" && get(toks, j - 2) == "punct::" && is_id_tok(get(toks, j - 3)) {
+                    set(out, j - 1, "nl:")
+                    set(out, j - 2, "nl:")
+                    set(out, j - 3, "nl:")
+                    j := j - 3
+                }
+            }
+            i := i + 1
+        }
+    }
+    out
+}
+fn cn_use(toks: Dyn, i: i64, env: Dyn) -> Bool {
+    let t = get(toks, i)
+    if is_id_tok(t) && has(env, name_of(t)) { !(i > 0 && (get(toks, i - 1) == "id:let" || get(toks, i - 1) == "punct:.")) } else { false }
+}
+// the raw text of an interpolated literal, with the constants in its holes replaced.
+fn cn_holes(raw: Str, env: Dyn) -> Str {
+    let n = len(raw)
+    let out = list()
+    var from := 0
+    var i := 0
+    while i < n {
+        let o = ord(char_at(raw, i))
+        if o == 92 { i := i + 2 }
+        else if o == 36 && i + 1 < n && ord(char_at(raw, i + 1)) == 123 {
+            let close = interp_hole_end(raw, i + 2, n, 1)
+            push(out, substr(raw, from, i + 2 - from))
+            push(out, cn_hole(substr(raw, i + 2, close - i - 2), env))
+            from := close
+            i := close + 1
+        }
+        else { i := i + 1 }
+    }
+    if from == 0 { raw } else { push(out, substr(raw, from, n - from))  cn_cat(out, 0, len(out)) }
+}
+fn cn_hole(src: Str, env: Dyn) -> Str {
+    let toks = lex(src)
+    let ps = lex_pos(src)
+    let out = list()
+    var from := 0
+    var i := 0
+    while i < len(toks) {
+        if cn_use(toks, i, env) {
+            var j := i
+            while j >= 3 && get(toks, j - 1) == "punct::" && get(toks, j - 2) == "punct::" && is_id_tok(get(toks, j - 3)) { j := j - 3 }
+            let at: i64 = get(ps, j)
+            push(out, substr(src, from, at - from))
+            push(out, cn_src(get(get(env, name_of(get(toks, i))), 2)))
+            from := get(ps, i) + len(get(toks, i)) - 3
+        }
+        i := i + 1
+    }
+    if from == 0 { src } else { push(out, substr(src, from, len(src) - from))  cn_cat(out, 0, len(out)) }
+}
+// a literal token as source text. A negative number stands in parentheses: `x -MIN` is a subtraction.
+fn cn_src(v: Str) -> Str {
+    if is_str_tok(v) { "\"${cn_esc(str_text(v), 0, list())}\"" }
+    else if is_id_tok(v) { name_of(v) }
+    else { let s = if is_int_tok(v) { substr(v, 4, len(v) - 4) } else { float_text(v) }  if ord(s) == 45 { "(${s})" } else { s } }
+}
+fn cn_esc(s: Str, i: i64, acc: Dyn) -> Str {
+    if i >= len(s) { cn_cat(acc, 0, len(acc)) }
+    else {
+        let o = ord(char_at(s, i))
+        cn_esc(s, i + 1, push(acc, if o == 34 || o == 92 || o == 36 { concat("\\", chr(o)) } else if o < 32 { "\\x${cn_hex(o / 16)}${cn_hex(o % 16)}" } else { char_at(s, i) }))
+    }
+}
+fn cn_hex(d: i64) -> Str { chr(if d < 10 { 48 + d } else { 87 + d }) }
+fn cn_cat(xs: Dyn, lo: i64, hi: i64) -> Str { if hi - lo < 1 { "" } else if hi - lo == 1 { get(xs, lo) } else { let m = lo + (hi - lo) / 2  concat(cn_cat(xs, lo, m), cn_cat(xs, m, hi)) } }

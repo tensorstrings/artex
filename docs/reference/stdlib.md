@@ -8,38 +8,39 @@ makes them row-polymorphic (a raising callback is handled by the caller, see
 [effects](effects.md)). `ax doc lib/std/list.ax` prints each function's doc comment.
 
 Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
-`contains`, `from_list`, `to_list`). Import the one you mean by selector, or qualify it.
+`contains`, `index_of`, `from_list`, `to_list`). Import the one you mean by selector, or qualify it.
 
 **`pure fn` in the library.** Every library function that the `pure fn` check (`AX0034`,
 [verification](verification.md)) accepts is declared `pure fn`, so it may be called in a
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 247 of the 423
-functions are pure:
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 327 of the 577
+functions (private helpers included) are pure:
 
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
-| `io` | 1/7 | reading input and files is I/O |
+| `io` | 1/8 | reading input and files is I/O |
 | `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
 | `hashdict` | 15/25 | `hd_insert`, `hd_remove` and `hd_update` mutate the dict; `hd_from_list` and `hd_copy` fill a fresh one through helpers that do |
 | `hashset` | 6/13 | `hs_add` and `hs_remove` mutate the set; the functions that build one call them on a fresh set |
-| `list` | 30/30 | |
+| `list` | 45/50 | `chunk`, `windows`, `insert_at`, `remove_at` stop with a `panic` on a bad size or index; `group_by` fills its groups in place |
 | `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
 | `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
-| `net` | 2/19 | sockets, raw memory |
+| `net` | 2/21 | sockets, raw memory |
 | `option` | 10/11 | `unwrap` performs `opt_fail` |
-| `proc`, `region`, `time` | 0/7, 0/2, 0/5 | processes, region brackets, the clock |
+| `proc`, `region` | 0/7, 0/2 | processes, region brackets |
+| `time` | 14/20 | the clock and `sleep_ms`; the date functions are pure |
 | `prop` | 33/80 | a generator draws from a source that records each choice in place; the shrinker updates its state; reports print |
 | `propcert` | 4/6 | they call the JSON parser or build generators |
 | `quantum` | 15/27 | the simulator mutates its state record in place (`qs_put`, `qs_rand01`) |
 | `rand` | 1/5 | the generator state is mutated in place; `range` prints; `seeded` reads the clock |
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
-| `str` | 37/37 | |
+| `str` | 44/44 | |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -130,6 +131,27 @@ returns a list returns a **new** one (the inputs are not mutated).
 | `range_list(a, b)` | `[a, a+1, ..., b-1]` |
 | `enumerate(xs)` | list of `(index, element)` tuples |
 | `get_opt(xs, i) -> Option` | `Some(x)` or `None` for an index out of range; the total twin of `get` |
+| `first(xs)` / `last(xs) -> Option` | the end elements, `None` on the empty list |
+| `index_of(xs, x) -> i64` | index of the first element `== x`, or `-1` |
+| `sum(xs) -> i64` / `product(xs) -> i64` | of a `List[i64]`; `0` / `1` on the empty list |
+| `sum_f64(xs) -> f64` / `product_f64(xs) -> f64` | of a `List[f64]`; `0.0` / `1.0` on the empty list |
+| `min_of(xs)` / `max_of(xs) -> Option` | extreme element by `<`, the first of equals; `None` on the empty list |
+| `dedup(xs)` | each distinct element once, where it first appeared (repeats need not be neighbours) |
+| `group_by(xs, key)` | list of `(key, elements)` tuples, keys in order of first appearance |
+| `partition(xs, f)` | the tuple `(those for which f holds, the others)` |
+| `unzip(pairs)` | the tuple `(firsts, seconds)` of a list of pairs, `[x, y]` or `(x, y)` |
+| `zip_with(xs, ys, f)` | `f(x, y)` side by side, truncated to the shorter |
+| `chunk(xs, n)` | consecutive lists of `n` elements, the last one possibly shorter |
+| `windows(xs, n)` | every run of `n` neighbours; none when `n > len(xs)` |
+| `insert_at(xs, i, x)` / `remove_at(xs, i)` | a new list with `x` before index `i` (`i == len(xs)` appends) / without element `i` |
+
+- **Bad sizes and indices.** `chunk` and `windows` with `n < 1`, and `insert_at` and `remove_at` with an
+  index outside the list, stop the program with a panic that names the value.
+- **Two sums.** An empty list does not know its element type, so one `sum` for both kinds would answer
+  the integer `0` for an empty list of floats. A list of the wrong kind is a type error.
+- **Cost.** All are O(n), except that `windows` builds `n` elements per window. `dedup` and `group_by` hash the rendered
+  text of an element or key and compare with `==`, so the values that cannot be `std::hashdict` keys
+  do not work there either. `insert_at` and `remove_at` copy the list: do not build a list with them.
 
 ```artex
 // The three sorts: by `<`, by a key, by a comparator. All are stable and return a new list.
@@ -161,6 +183,52 @@ Output:
 [apple, fig, pear]
 [Emp(Bo, 29), Emp(Ann, 41), Emp(Cy, 41)]
 [Emp(Ann, 41), Emp(Cy, 41), Emp(Bo, 29)]
+```
+
+```artex
+// Totals, extremes, and cutting a list up. Every function returns a new list and leaves `xs` alone.
+use std::list::{sum, sum_f64, max_of, first, dedup, chunk, windows, group_by, partition, zip_with, insert_at}
+
+fn main() -> i64 {
+    let xs = [3, 1, 4, 1, 5]
+    print(sum(xs))
+    print(sum_f64([0.5, 0.25]))
+    print(max_of(xs))
+    print(first([]))
+    print(dedup(xs))
+    print(chunk(xs, 2))
+    print(windows(xs, 4))
+    print(insert_at(xs, 1, 9))
+    print(zip_with(xs, [10, 20], fn(x, y) => x * y))
+    let (big, small) = partition(xs, fn(x) => x > 2)
+    print(big)
+    print(small)
+    for g in group_by(["fig", "pear", "nut", "plum"], fn(w) => len(w)) {
+        let (k, words) = g
+        print("${k}: ${words}")
+    }
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_16.ax`*
+
+Output:
+
+```
+14
+0.75
+Some(5)
+None
+[3, 1, 4, 5]
+[[3, 1], [4, 1], [5]]
+[[3, 1, 4, 1], [1, 4, 1, 5]]
+[3, 9, 1, 4, 1, 5]
+[30, 20]
+[3, 4, 5]
+[1, 1]
+3: [fig, nut]
+4: [pear, plum]
 ```
 
 ## `std::dict`
@@ -203,6 +271,43 @@ and case mapping is ASCII only.
 | `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `is_upper`, `is_lower` | nonempty and every byte in the class |
 | `reverse(s)` | bytes reversed |
 | `slice(s, a, b)` | clamped slice, what `s[a:b]` means |
+| `fmt_fixed(x, digits)` | the `f64` `x` with exactly `digits` decimals |
+
+`fmt_fixed` rounds the exact value of the float once, to the nearest; an exact tie goes to the even
+digit, as in C, Python and Rust. It never writes an exponent; `digits <= 0` gives no point; `nan`,
+`inf` and `-inf` ignore `digits`; a negative number that rounds to zero keeps its sign.
+
+```artex
+// A fixed number of decimals, correctly rounded, and columns.
+use std::str::{fmt_fixed, pad_start}
+
+fn main() -> i64 {
+    print(fmt_fixed(2.0 / 3.0, 2))
+    print(fmt_fixed(1234.5, 0))      // an exact tie goes to the even digit
+    print(fmt_fixed(1.005, 2))       // the f64 written 1.005 is a little less than 1.005
+    print(fmt_fixed(-0.001, 2))
+    print(fmt_fixed(1.0 / 0.0, 2))
+    for x in [3.5, 12.25, 100.0] {
+        print(pad_start(fmt_fixed(x, 2), 8, " "))
+    }
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_18.ax`*
+
+Output:
+
+```
+0.67
+1234
+1.00
+-0.00
+inf
+    3.50
+   12.25
+  100.00
+```
 
 ## `std::option`
 
@@ -543,6 +648,11 @@ interpreter).
 | `rand::seeded()` | a generator seeded from the clocks (native only) |
 | `time::now_ns()` / `now_ms()` | wall-clock time since the Unix epoch |
 | `time::mono_ns()` / `mono_ms()` | monotonic clock for measuring elapsed time |
+| `time::sleep_ms(n)` | wait at least `n` milliseconds (`n <= 0`: not at all); returns `0` |
+| `time::utc_from_secs(secs)` / `utc_from_ns(ns)` | the `UtcTime` that long after the Unix epoch; negative is before it |
+| `time::utc_to_secs(t)` / `utc_to_ns(t)` | back to seconds (drops `nano`) / nanoseconds (years 1824 to 2115) |
+| `time::utc_iso(t) -> Str` | ISO 8601, `2026-12-27T09:05:00Z`, with 3, 6 or 9 decimals when `nano` is not 0 |
+| `time::utc_parse(s) -> Option` | the `UtcTime` of an ISO 8601 text, or `None` |
 
 ```artex
 use std::sb::{sb_new, sb_push, sb_push_i64, sb_len, sb_build}
@@ -578,6 +688,54 @@ n = 42!
 true
 true
 true
+```
+
+### Dates
+
+`UtcTime` has the fields `year month day hour minute second nano`. Dates are UTC only, in the present
+(Gregorian) calendar extended to every year: year 0 is 1 BC, and earlier years are negative. As in Unix
+time there are no leap seconds. The date functions are pure integer code, with no time zone database.
+
+- **Out-of-range fields carry** in `utc_to_secs` and `utc_to_ns` (month 13, day 40, minute -1), so
+  `utc_from_secs(utc_to_secs(t))` puts a computed date in order.
+- **`utc_parse`** reads `2026-12-27` (midnight), or a date, `T`, `09:05`, optional seconds and fraction, and
+  an offset, which is required: `Z`, `+02:00` or `+02`. The result is in UTC. A time without an
+  offset, a date that does not exist, second 60, hour 24 and spaces are `None`.
+- Years outside 0 to 9999 are written and read with a sign: `-0044-03-15`, `+12026-01-01`.
+
+```artex
+// UTC dates: from seconds to a date and back, text in and out, and date arithmetic by carrying.
+use std::time::{UtcTime, sleep_ms, utc_from_secs, utc_iso, utc_parse, utc_to_secs}
+
+fn main() -> i64 {
+    let t = utc_from_secs(1709210096)
+    print(utc_iso(t))
+    print(t.year)
+    print(utc_iso(utc_from_secs(-1)))
+    // an offset is converted to UTC; a time without one is refused
+    if let Some(u) = utc_parse("2024-03-01T01:30:00.5+02:00") { print(utc_iso(u)) } else { 0 }
+    print(utc_parse("2024-03-01T01:30:00"))
+    print(utc_parse("2023-02-29"))
+    // 30 days later: the day may run past the month, and is put in order on the way back
+    let later = UtcTime(year: t.year, month: t.month, day: t.day + 30, hour: 0, minute: 0, second: 0, nano: 0)
+    print(utc_iso(utc_from_secs(utc_to_secs(later))))
+    sleep_ms(5)
+    0
+}
+```
+
+*Snippet: `snippets/stdlib_17.ax`*
+
+Output:
+
+```
+2024-02-29T12:34:56Z
+2024
+1969-12-31T23:59:59Z
+2024-02-29T23:30:00.500Z
+None
+None
+2024-03-30T00:00:00Z
 ```
 
 ## `std::json`
@@ -1048,7 +1206,7 @@ headers.
 
 ## Not yet available
 
-- Date and time formatting; `sleep`.
+- Time zones other than UTC and fixed offsets; date formats other than ISO 8601.
 - Unicode string functions.
 - A `prelude`: everything outside the builtins needs a `use`.
 

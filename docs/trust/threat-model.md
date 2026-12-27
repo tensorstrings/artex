@@ -63,7 +63,7 @@ for the classes below; the next list is where it does not.
 | `read_file` of a missing or unreadable path | `p14` | 1 |
 | an operation with no handler | `p15` (no position on either tier) | 1 |
 | a field read on a value that has no such field | `p16` | 1 |
-| a tuple index past the arity of a `Dyn` tuple | `p18` (no position natively; the interpreter prints one) | 1 |
+| a tuple index past the arity of a `Dyn` tuple | `p18` | 1 |
 | `panic(msg)`, failed run-time `assert(c, msg)` | `p17`, `p19` | 101 |
 | out of memory (malloc fails) | `h28` (native, 300 MB cap) | 1 |
 
@@ -79,9 +79,10 @@ Each was reproduced; tracker references are in the holes table.
   `Str`, and reads come back unchecked. (Pushing a `Str` directly is a check error, probe `h06`.)
 - `char_at(s, i)` and `argv(i)` past the end answer `""` (probe `h05`). This is their documented
   total contract, unlike `s[i]`.
-- A stack overflow (deep non-tail recursion) is a bare `SIGSEGV`, exit 139, no message, on both
-  tiers (probe `h29`). `scripts/ax` raises the stack limit to unlimited, so under `ax run` the same
-  program grows memory instead of crashing.
+- A full stack (deep non-tail recursion) dies named on both tiers, but says neither the function nor
+  the place (ADR-0220). Only the main thread has this. `scripts/ax`
+  raises the stack limit to unlimited, so under `ax run` an endless recursion takes memory instead,
+  unless a hard limit is set (`ulimit -Hs 1048576`).
 - Under `AX_GC=1`, a list born in a `with Region { .. }` and stored into an outer list through a
   helper function is read back as garbage after the next region: probe `m01` prints `7` instead
   of `[11, 22, 33]`, no error. A use-after-free in code with no raw-memory call.
@@ -161,8 +162,8 @@ The ordinary commands do not. In more detail:
 - There is no concurrency beyond the eager nursery (ADR-0143); data races, deadlocks and memory
   ordering are not addressed. All measurements are single-threaded.
 - Memory: see §2. Without `AX_GC=1` a native program frees nothing. With it, the collector is
-  conservative and costs 2-3x on allocation-heavy work (bench/README.md). Out of memory dies
-  named; a stack overflow does not.
+  conservative and costs 2-3x on allocation-heavy work (bench/README.md). Out of memory and a
+  full stack die named.
 - The toolchain itself has no internal memory cap. The compiler compiling itself peaks at about
   2.3 GB; test units that import the compiler can peak near 8 GB. Always run it under a cap.
 
@@ -209,20 +210,17 @@ known" means only that; an issue marked `in_progress` in the tracker would be na
 | Region escape through a helper is a use-after-free under `AX_GC=1` | `fn stash(o, x) { push(o, x) }` called inside `with Region { let xs = [11, 22, 33] .. }`, then a second region; `get(outer, 0)` prints `7` (probe `m01`) | native with `AX_GC=1` | high | artex-x42m (P0, open); artex-msvc.52 | not known |
 | An unknown type name is accepted and checks nothing | `fn f(x: Strng) -> Strng { x + 1 }` checks; `f(1)` prints 2 (probes `e09`, `e09b`) | both | medium (a typo turns checking off silently) | none found (ownership design pass, finding 2) | not known |
 | A second definition of a function silently replaces the first | two `fn f` in one flat file: check ok, the last wins (probe `e26`); modules.md says AX0009 | both | low | none found | not known |
-| An untyped `main` returning a non-integer | `fn main() { print("hi") }` prints `hi` twice natively, once interpreted; `fn main() { "result" }` prints `result` natively only (probes `e17`, `e17b`) | both, differ | low | none found | not known |
 | Narrow integers unchecked inside tuples and generic arguments | `fn f(n: i64) -> (u8, u8) { (n, 1) }`, `f(300)` holds 300; `add8(200, 100)` now dies named (probe `h04`) | both | low | artex-o9u.3 (the declared-slot check) | not known |
 | Inferred container elements unchecked for `Dyn` values | `let xs = [1, 2]`, `let v: Dyn = "three"`, `push(xs, v)`, `get(xs, 2)` is `three` (`docs/reference/snippets/pitfalls_15.ax`; a direct `push(xs, "three")` is refused at check time, probe `h06`) | both | medium | artex-w8oo | not known |
 | A graded value returned from a function is unrestricted | `fn pass(x: lin i64) -> i64 { x }`, `let u = pass(t)`, `u + u` (probe `h02`) | both | medium | artex-ek33 | not known |
 | `var`s updated in a `break`/`continue` loop are `Dyn` after it | `flag + 1` with `flag: Bool` after a `break` loop checks and prints 2 (probe `h03`) | both | medium | artex-i40t (related) | not known |
 | A `-> Never` function that returns | `fn bug() -> Never { 5 }`, `print(bug())` prints 5 (probe `h14`); `ax verify` does not trust it (probe `v05`) | both | medium | none found | not known |
-| Stack overflow is a bare `SIGSEGV` | non-tail recursion to depth 10^7 under `ulimit -s 8192`: rc 139 (probe `h29`) | both | medium | artex-msvc.66 | not known |
 | PROVED does not mean "cannot overflow" | `fn inc(x: i64 where x >= 0) -> i64 where result > x { x + 1 }` PROVED; `inc(2^62 - 1)` dies (probe `h08`) | both | medium (by design; misread) | ADR-0154 F1 item 4, ADR-0167 | not known |
 | The memory-token report does not fail `ax verify` | `mem_free(p)` then `load64(p, 0)`: a `manual` line, headline `ok`, exit 0 (probe `m02`) | verify | medium | artex-biky | not known |
 | Non-tail resume repeats side effects (replay) | `ask() => { let r = resume(1)  r + 100 }` with `print("start")` before `ask()` prints `start` twice (probe `h07`) | both (native falls back) | medium (documented) | artex-puxf.3 (ADR-0087) | not known |
 | An operation with no handler, or a handler missing a clause, passes `ax check` | probes `p15`, `h31`: dies named at run time | both | low | artex-msvc.54 | not known |
 | An unknown handler name in `with` is ignored | `with NoSuchHandler { 1 }` prints 1 (probe `h09`) | both | low | none found | not known |
 | Casts are shallow | a `Dyn` `["a", "b"]` passes a `List[i64]` parameter; `len` works (probe `h12b`); elements die only when read from a declared container (`h12`) | both | low (documented) | ADR-0159 | not known |
-| Some native deaths have no position | `t.2` on a `Dyn` pair (probe `p18`); a wrong-arity function value (probe `h13`): the interpreter prints a position and other wording | native | low | artex-rvv3 (related) | not known |
 | `AX0022` prints an invariant without its parentheses | `2 * s == i * (i + 1)` is shown as `2 * s == i * i + 1` (probe `q02`) | check | low | none found | not known |
 | `ax verify` names the wrong construct | `get(xs, 0)` against `result > 0` reads UNDECIDED about `len(xs)`, not OUTSIDE PROFILE (probe `v07`) | verify | low | artex-b29k (related) | not known |
 | `axc interp-run` skips the type checker | `if 1 { print("x") }` fails `ax check` but runs on `interp-run` (probe `h21`) | interpreter | low | none found | not known |
