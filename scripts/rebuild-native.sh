@@ -175,17 +175,19 @@ AX_GC=1 emit_self "$out/axc" > "$out/gen3.ll" & job_gen3=$!      # compared afte
 fi
 
 # The optimized axc, beside the stages that follow: the same IR and runtime through LLVM. Kept like axc_seed under the
-# SHA-256 of what it is made of. -Os is as fast here as -O2.
+# SHA-256 of what it is made of and how. -O2 for size is as fast here as plain -O2 and smaller. (`-Os` says nearly
+# the same, but LLVM after 22 refuses it.)
+fast_opts=(-O2 -force-attribute=optsize)
 fast_axc() {
   local d="$out/fast" key="" opt="$1" llc="$2"
   rm -rf "$d"; mkdir -p "$d"
-  if [[ -n "$objs" ]]; then key="$objs/$({ cat "$out/gen2.ll" "$gcoff" "$gc" "$rt" selfhost/link.ax selfhost/elf.ax selfhost/macho.ax; "$opt" --version; "$llc" --version; } | sha).fast"; fi
+  if [[ -n "$objs" ]]; then key="$objs/$({ cat "$out/gen2.ll" "$gcoff" "$gc" "$rt" selfhost/link.ax selfhost/elf.ax selfhost/macho.ax; echo "${fast_opts[@]}"; "$opt" --version; "$llc" --version; } | sha).fast"; fi
   if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$d/axc"; touch "$key"; else
     if (( own )); then
-      "$opt" -Os "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -relocation-model=static -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+      "$opt" "${fast_opts[@]}" "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -relocation-model=static -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
         && "$boot" llvm-base "$d/base" "$gcoff" "$gc" "$rt" && "$boot" link-exe "$d/axc" "$d/base" "$d/axc.o" || return 1
     else
-      "$opt" -Os -mtriple=arm64-apple-macosx11.0.0 "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+      "$opt" "${fast_opts[@]}" -mtriple=arm64-apple-macosx11.0.0 "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
         && "$boot" mac-exe "$d/axc" "$d/axc.o" "$gcoff" "$out/rt.o" "$out/gc.o" || return 1
     fi
     if [[ -n "$key" ]]; then cp "$d/axc" "$key.new" && mv "$key.new" "$key"; fi
