@@ -544,8 +544,8 @@ Output:
 
 ## 12. Smaller things
 
-- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` and exponent
-  floats `1.5e3` do not exist.
+- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` do not
+  exist.
 - There is no field assignment (`p.x := 5`). A changed copy is `P(x: 5, ..p)`, with `..p` last.
 - A name in a struct pattern is a field, not a position: `P(a, b)` is refused unless `a` and `b` are
   the fields ([data](data.md)).
