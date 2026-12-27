@@ -442,8 +442,9 @@ AX_BACKEND=llvm scripts/ax test program_tests.ax
 
 - No C compiler and no linker runs with either. `--backend=llvm` needs `opt` and `llc`, version 17 or newer
   (the package `llvm`).
-- Our own backend builds a small program in about 10 ms. It has no optimizer: the measured programs run between as fast
-  and 2.1 times slower than optimized ones.
+- Our own backend builds a small program in about 10 ms. It has no optimizer: in the
+  [benchmarks](../../bench/results/2026-12-27-12942a4.md) its programs take 1.3 to 2.5 times as long as optimized ones, and
+  3.5 and 4.7 times in `intloop` and `enum_interp`, whose hot loops the optimizer rewrites.
 - Output, error messages and exit status are the same. A program with undefined behaviour, such as a raw
   load outside its block, can differ, as it can between two settings of one compiler.
 - What our backend cannot compile it refuses, with the line of IR, and the build fails; it does not fall back to

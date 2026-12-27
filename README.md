@@ -220,7 +220,7 @@ Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
 - **Performance:** Native code uses stack slots for control-flow updates and can read individual
   bytes without allocating strings. The [benchmark suite](bench/) compares typed and dynamic
   Artex across execution modes with C, Rust, Python and JavaScript
-  ([results of 2026-12-27](bench/results/2026-12-27-658d616.md)). See the
+  ([results of 2026-12-27](bench/results/2026-12-27-12942a4.md)). See the
   [implementation notes](docs/adr/0169-native-code-does-not-allocate-for-control-flow.md).
 - **Bootstrapping:** The build compiles the compiler with itself and compares the LLVM IR
   from two successive generations byte for byte. This checks reproducibility. See the
