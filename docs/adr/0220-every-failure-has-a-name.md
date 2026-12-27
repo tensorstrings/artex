@@ -28,8 +28,8 @@ it: clang, the own backend, `eval.ax` and `prep.ax`. Some deaths did not:
    call costs nothing. The interpreters are part of `axc`, which links the same object, so they have it too.
 2. **No function and no place in that message.** Finding them needs a table of all functions with their
    addresses. That table would grow every program and keep functions that the linker drops.
-3. **A position is one constant argument.** `ax_rt_field` and `ax_rt_callee` take the address of a constant
-   Str with the ` --> file:line:col` block. Only the death reads it. `ax_rt_callee` replaces the two calls that
+3. **A position is one constant argument.** `ax_rt_field` and `ax_rt_callee` take it (ADR-0223 says what it
+   is). Only the death reads it. `ax_rt_callee` replaces the two calls that
    a call of a function value had, so that path has one call less.
 4. **A local name wins over everything**, whatever it holds. A call through it either calls the function it
    holds or dies, after its arguments, on every tier. Loops, literals, `${..}`, slices and regions become calls
