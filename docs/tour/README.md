@@ -7,7 +7,7 @@ are how trust dies pre-1.0; this tour cannot rot silently.
 
 ## Install
 
-One prerequisite: `clang`. From the repo root:
+One prerequisite: LLVM 17 or newer (the package `llvm`; on macOS see the [quick start](../../README.md#quick-start)). From the repo root:
 
 ```bash
 scripts/rebuild-native.sh     # builds the self-hosted compiler `axc` from the checked-in seed

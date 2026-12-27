@@ -214,9 +214,9 @@ Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
   until exit by default. Choose `AX_MEMORY=collected` for collection or `AX_MEMORY=manual`
   for scoped arenas without a collector. [Moves and shared reads](docs/reference/grades.md)
   are checked for annotated parameters. Full Owned mode remains under development.
-- **Two backends:** clang with `-O2` is the default. On x86-64 Linux, `--backend=own` selects a
-  [backend written in Artex](docs/reference/tooling.md#the-two-backends) that builds a small program in about 10 ms, without clang
-  or a linker. It doesn't optimize, so use it while you edit and clang when speed counts.
+- **Two backends:** On x86-64 Linux the default is a [backend written in
+  Artex](docs/reference/tooling.md#the-two-backends). It builds a small program in about 10 ms, without a C compiler or
+  a linker. It doesn't optimize: use `--backend=llvm` when speed counts.
 - **Performance:** Native code uses stack slots for control-flow updates and can read individual
   bytes without allocating strings. The [benchmark suite](bench/) compares typed and dynamic
   Artex across execution modes with C, Rust, Python and JavaScript
