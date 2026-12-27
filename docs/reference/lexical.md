@@ -75,7 +75,7 @@ Output:
 | integer | `42`, `1_000_000`, `-3` | underscores group digits and sit between digits only |
 | hexadecimal | `0xFF`, `0x_dead_beef` | lowercase `0x` prefix |
 | binary | `0b1010` | |
-| float | `2.5`, `-0.75`, `1_000.5` | a literal with a `.` is an `f64`; there is no exponent form (`1.5e3` is a name error) |
+| float | `2.5`, `-0.75`, `1_000.5`, `1.5e3`, `1e-7` | a literal with a `.` or an exponent is an `f64` |
 | string | `"text"` | double quotes only; see escapes |
 | Bool | `true`, `false` | |
 | list | `[1, 2, 3]` | |
