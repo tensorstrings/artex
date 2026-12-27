@@ -303,12 +303,13 @@ module.exports = grammar({
       $.grade_interval,
     ),
 
-    // `handler H for E { .. }` / `handler H: E { .. }` — parse.ax skips the head
+    // `handler H for E { .. }` / `handler H(a: T) for E { .. }` (ADR-0216) / `handler H: E { .. }` — parse.ax skips the head
     // to the brace, so both spellings are surface (the `:` form is ADR-0134-era).
     handler_declaration: $ => seq(
       optional($.visibility),
       'handler',
       field('name', alias($.identifier, $.type_identifier)),
+      optional(field('parameters', $.parameters)),
       choice('for', ':'),
       field('effect', alias($.identifier, $.type_identifier)),
       '{', repeat(seq($.handler_arm, optional(','))), '}',
@@ -657,11 +658,12 @@ module.exports = grammar({
     ),
     paren_pattern: $ => seq('(', $._pattern, optional(','), ')'),
 
-    // `with H { .. }` / directed `with c = H { .. }`
+    // `with H { .. }` / `with H(v) { .. }` / directed `with c = H { .. }`
     with_expression: $ => seq(
       'with',
       optional(seq(field('binding', $.identifier), '=')),
       field('handler', alias($.identifier, $.type_identifier)),
+      optional(field('arguments', $.arguments)),
       field('body', $.block),
     ),
 
