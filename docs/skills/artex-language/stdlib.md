@@ -40,7 +40,10 @@ Import module functions by name: `use std::list::{map, filter}`; builtins need n
 O(n log n)), `sort_by(xs, cmp)` (`cmp(a, b)` negative/zero/positive), `sort_by_key(xs, key)` (all
 three return a new list and leave `xs` unchanged, measured), `max_by`, `min_by`,
 `join(xs, sep)`, `index_map(xs, f)` (`f(i, x)`), `range_list(a, b)`, `enumerate(xs)` (tuples),
-`get_opt(xs, i)`.
+`get_opt(xs, i)`, `first(xs)`, `last(xs)`, `min_of(xs)`, `max_of(xs)` (Options), `index_of(xs, x)` (or
+-1), `sum(xs)`, `product(xs)` (integers), `sum_f64(xs)`, `product_f64(xs)` (floats), `dedup(xs)`,
+`group_by(xs, key)` (`(key, elements)` tuples), `partition(xs, f)`, `unzip(pairs)` (tuples of two lists),
+`zip_with(xs, ys, f)`, `chunk(xs, n)`, `windows(xs, n)`, `insert_at(xs, i, x)`, `remove_at(xs, i)`.
 
 ## `std::str`
 
@@ -48,11 +51,11 @@ three return a new list and leave `xs` unchanged, measured), `max_by`, `min_by`,
 `index_of(s, sub)` (or -1), `find_opt`, `rfind`, `count`, `parse_int(s) -> Option` (accepts a
 leading `-`, not surrounding spaces: `trim` first), `split("a,1,2", ",")` gives 3 parts,
 `trim`, `trim_start`, `trim_end`, `to_upper`, `to_lower` (ASCII), `replace(s, from, to)`,
-`repeat(s, n)`, `pad_start(s, n, p)`, `pad_end`, `lines(s)` (keeps blank lines; a trailing
+`repeat(s, n)`, `pad_start(s, n, p)`, `pad_end`, `fmt_fixed(x, digits)` (a float with that many decimals), `lines(s)` (keeps blank lines; a trailing
 newline adds no empty element), `split_whitespace(s)`, `chars(s)`,
 `bytes(s)`, `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `reverse(s)`.
 
-`std::list` and `std::str` both have `join`, `reverse`, `contains`: import one, or qualify
+`std::list` and `std::str` both have `join`, `reverse`, `contains`, `index_of`: import one, or qualify
 (`std::str::join(..)`), or a bare name imported from both is `AX0023`.
 
 ## `std::dict`
@@ -74,7 +77,9 @@ newline adds no empty element), `split_whitespace(s)`, `chars(s)`,
   `sb_push_i64(b, n)`, `sb_build(b)`, `sb_join(xs, sep)`.
 - `std::hashdict`, `std::hashset`: dict and set with keys of any type `==` compares (`hd_new`,
   `hd_insert`, `hd_get_or`, `hs_add`, `hs_has`, ...), in insertion order.
-- `std::set` (string sets over dicts), `std::rand`, `std::time`, `std::json`.
+- `std::set` (string sets over dicts), `std::rand`, `std::json`.
+- `std::time`: `now_ms()`, `mono_ms()`, `sleep_ms(n)`; UTC dates: `utc_from_secs(n)`, `utc_to_secs(t)`,
+  `utc_iso(t)`, `utc_parse(s) -> Option`.
 - `std::region`: `region(f)`, `region_result(v)`; and the `with Region { .. }` form.
 - `std::prop`: seeded property tests with shrinking and replay tokens:
   `prop_check(name, gen, pred, seed)` inside a `test_*` function; generators `gen_int`, `gen_list`,

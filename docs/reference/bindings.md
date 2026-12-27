@@ -29,6 +29,42 @@ expression, and it only works on a name introduced with `var`.
 - You cannot assign to a field (`p.x := 5` is an error) or an index. Build a new value, or
   use `set(xs, i, v)` on a list.
 
+## Constants
+
+`let NAME = value` outside any function declares a constant. Its name starts with a capital letter.
+
+```artex
+// constants are worked out by the compiler: a use costs nothing at run time.
+let PAGE = 4096
+let POOL = PAGE * COUNT          // the order of the declarations does not matter
+pub let COUNT: i64 = 16
+let TINY = 1e-7
+let BANNER = "pool of ${COUNT} pages"
+
+fn kind(n: i64) -> Str { match n { PAGE => "page", POOL => "pool", _ => "other" } }
+fn slot(i: i64 where 0 <= i && i < COUNT) -> i64 { i * PAGE }
+
+fn main() -> i64 {
+    print("${BANNER}: ${POOL} bytes, ${kind(65536)}")
+    print(slot(3))
+    0
+}
+```
+
+*Snippet: `snippets/bindings_3.ax`*
+
+```
+pool of 16 pages: 65536 bytes, pool
+12288
+```
+
+- The value is built from literals, operators, `if`, `${..}` and other constants, and is an `i64`, `f64`, `Bool`
+  or `Str`. For a list, a dict or a call write a function: `fn primes() -> List[i64] { [2, 3, 5] }`.
+- A constant works wherever its literal does: in patterns, `where` clauses and lengths such as
+  `Vec[f32, SIZE]`.
+- `pub let` exports it: `use config::{PAGE}` or `config::PAGE` ([modules](modules.md)).
+- Any broken rule is `AX0036`.
+
 ## Blocks
 
 A block `{ ... }` is an expression: its value is its last expression. A `let` inside a
