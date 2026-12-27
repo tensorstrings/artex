@@ -36,4 +36,6 @@ A full rebuild takes 37 s instead of 29 s, as LLVM works beside the other stages
 
 - LLVM is trusted for the axc in use, as it was before ADR-0219. The check in decision 2 covers what axc does when it
   compiles itself, not every path. `ax-own-test.py` still tests the code of our own backend.
+- A build without LLVM gives the axc of our own backend. The full gate therefore runs one of its two rounds of tests with
+  each: the build keeps that axc as `axc_own`.
 - Programs are still built by our own backend unless `--backend=llvm` is given.

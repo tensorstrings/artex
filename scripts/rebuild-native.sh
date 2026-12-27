@@ -120,9 +120,9 @@ if (( own )); then
   printf '@ax_gc_default = global i64 0\n' > "$gcoff"
   if (( dev )); then
     [[ -x "$boot" ]] || { echo "rebuild-native: --dev needs one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
-    rm -f "$out/axc" "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe
+    rm -f "$out"/axc{,_own} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe
   else
-    rm -f "$out"/axc{_seed,_gen1,} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+    rm -f "$out"/axc{_seed,_gen1,_own,} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
     echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
     run_seed own-seed
     echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
@@ -132,7 +132,7 @@ if (( own )); then
     boot="$out/axc_seed" own_axc "$out/gen1.ll" "$out/axc_gen1" "$out/ownseed.exe"
   fi
 else
-rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+rm -f "$out"/axc{_seed,_gen1,_own,} "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
 echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
 # no collector here: axc_seed and axc_gen1 only emit, and rt.ll's weak floor closes its names
@@ -241,6 +241,7 @@ if (( !dev )); then
   echo "==> stage E: gen2 == gen3"
   if [[ -n "$job_fast" ]]; then
     wait "$job_fast" || { echo "rebuild-native: FAIL — LLVM did not make a working axc (AX_AXC_OPT=0 leaves this out)"; exit 1; }
+    mv -f "$out/axc" "$out/axc_own"       # the full gate tests this one too
     mv -f "$out/fast/axc" "$out/axc"; rm -rf "$out/fast"
     echo "==> stage E4: axc is the one LLVM optimized; it emits gen2 too"
   fi
