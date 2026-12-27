@@ -1,6 +1,6 @@
 # ADR-0224: Our own backend on Apple Silicon
 
-Status: accepted; not yet run on a Mac. Issue artex-afz0.5. Follows ADR-0212, ADR-0219 and ADR-0222.
+Status: accepted; runs on Apple Silicon in CI. Issue artex-afz0.5. Follows ADR-0212, ADR-0219 and ADR-0222.
 
 ## Decision
 
@@ -45,5 +45,12 @@ All on x86-64 Linux; Mac programs ran on an emulated CPU (Unicorn) with stand-in
 - The bootstrap, all of it on the emulated CPU: the seed under `lli` wrote a Mac compiler, that compiler wrote the IR the
   Linux compiler writes for a Mac, and the program made from it wrote itself again with the collector on, byte for byte.
 
-Not covered: dyld, the kernel's signature check, `lli` running the seed on a Mac, the JIT's libraries, the sandbox launcher.
-The macOS CI job is their test.
+The macOS CI job then ran all of it on a real Mac: the bootstrap with its fixpoint, the smoke tests, the packaged toolchain and
+the compiler's tests. It found four faults that emulation could not show:
+
+- `lli` has no thread-local variables on a Mac: it runs a copy of the seed with plain ones.
+- `lli` does not make loops of self-calls, and a Mac allows 64 MB of stack: `opt` makes the loops first.
+- The header of a library counted one load command too many, so it was not a valid file.
+- A library looked for one of the program's names in libSystem.
+
+`ax-own-test.py --part forms` now also has LLVM read a program and a library that we write for a Mac.
