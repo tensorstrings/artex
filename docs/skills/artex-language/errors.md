@@ -40,7 +40,8 @@ typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnos
 | `error[AX0010]: ... unhandled failure \`fail\` not in declared effect row ...` | a function performs an operation its `performs` clause omits | add it: `performs fail`; or handle it with `try { .. } handle Fail(m) => ..` (the help line says `handle fail(..)`: use the effect name) |
 | `error[AX0013]: grade error in \`twice\`: linear \`x\` used more than once` | `lin` parameter used twice | use it once, or drop `lin` |
 | `error[AX0015]: missing field \`y\` in \`P(..)\` — every field is required` | missing field | give every field |
-| `error[AX0015]: positional and named fields cannot mix in \`P(..)\`` | `P(x: 5, ..p)` (struct update) | write every field: `P(x: 5, y: p.y)` |
+| `error[AX0015]: positional and named fields cannot mix in \`P(..)\`` | `P(1, y: 2)` | name every field: `P(x: 1, y: 2)` |
+| `error[AX0015]: no field \`a\` in struct \`P\`, whose fields are ..` | `P(a, b)` as a pattern | name the fields: `P(x: a, y: b)` |
 | `error[AX0017]: cannot bind capitalized name \`Total\` ...` (no position is printed) | `let Total = ..` | lowercase binders |
 | `error[AX0021]: a lambda cannot capture the rebindable \`n\` ...` | lambda uses a `var` | `let n_now = n` before the lambda, use `n_now` |
 | `error[AX0022]: ... loop invariant not established on entry ...` | `while c where inv` false at entry or not preserved | fix the invariant (see the `artex-proofs` skill) |

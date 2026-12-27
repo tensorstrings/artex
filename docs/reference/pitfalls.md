@@ -546,8 +546,11 @@ Output:
 
 - `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` and exponent
   floats `1.5e3` do not exist.
-- There is no struct update (`P(..p, x: 3)`), no field assignment (`p.x := 5`),
-  and `match` cannot take a struct apart (see [control](control.md), [data](data.md)).
+- There is no field assignment (`p.x := 5`). A changed copy is `P(x: 5, ..p)`, with `..p` last.
+- A name in a struct pattern is a field, not a position: `P(a, b)` is refused unless `a` and `b` are
+  the fields ([data](data.md)).
+- `ax check` cannot tell what a `Dyn` holds, so a `match` on one without a `_` is accepted. A value that no
+  arm takes stops the program.
 - `ax run` and `ax build` leave `.ll` files and an executable next to your source.
 - Dicts print as `{N keys}`, not their contents; use `keys`, `get` and `std::dict::to_list`.
 - `use mod` with no selector keeps the unit in the flat dialect, where private names are
