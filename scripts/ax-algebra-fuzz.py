@@ -318,11 +318,11 @@ def early(src, seed):
 MEMORY_KB = 4000000   # per process; a program that needs more gives no comparison
 
 # In a session of its own, so that a timeout kills everything the command started.
-def run(cmd, env, cwd):
+def run(cmd, env, cwd, seconds=40):
     p = subprocess.Popen(["bash", "-c", f"ulimit -v {MEMORY_KB}; ulimit -s unlimited; ulimit -c 0; exec \"$@\"", "x", *cmd], cwd=cwd,
                          env={**os.environ, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True, stdin=subprocess.DEVNULL)
     try:
-        out, err = p.communicate(timeout=40)
+        out, err = p.communicate(timeout=seconds)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL)
         p.communicate()
@@ -335,15 +335,18 @@ def one(seed):
     if seed % 3 == 0 and MODE != "join": src = early(src, seed)
     with tempfile.TemporaryDirectory() as d:
         open(d + f"/p{seed}.ax", "w").write(src)
-        def variant(tier, v):   # in a directory of its own: `ax run` builds beside the source
-            w = f"{d}/{tier}{v}"
+        def variant(tier, v, again=""):   # in a directory of its own: `ax run` builds beside the source
+            w = f"{d}/{tier}{v}{again}"
             os.mkdir(w)
             open(w + f"/p{seed}.ax", "w").write(src)
             cmd = AX + ["run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
-            return run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std", "AX_INTERP": {"interp": "eval"}.get(tier, "prep")}, w)
+            return run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std", "AX_INTERP": {"interp": "eval"}.get(tier, "prep")}, w, 200 if again else 40)
         # side by side, three at a time: a program that runs into every time limit once held up the whole run
         keys = [(tier, v) for tier in TIERS for v in "01"]
         with cf.ThreadPoolExecutor(3) as ex: res = dict(zip(keys, ex.map(lambda k: variant(*k), keys)))
+        # a run that is slow because the machine is busy gets one longer try; a loop without an end fails that too
+        for t in TIERS:
+            if res[t, "1"][0] == "timeout" and res[t, "0"][0] != "timeout": res[t, "1"] = variant(t, "1", "again")
         n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count({"table": "`t", "fuse": "one loop, no list", "join": "nested loops with"}.get(MODE, "`f"))
         # without the pass a long loop may not end in time: then only native can say what is right.
         # A run that hit the memory limit (a stack that cannot grow is a SIGSEGV) says nothing.

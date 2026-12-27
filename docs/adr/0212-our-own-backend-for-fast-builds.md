@@ -216,11 +216,10 @@ and without a linker, runtime included.
 
 | axc | made by clang | made by itself |
 |---|---|---|
-| compile and link, from its IR | 28 s of processor time | 1.2 s |
-| emit the compiler, no collector | 5.0 s | 6.6 s |
+| compile it, from its IR | 29.6 s | 0.8 s, linking included |
+| it emits the compiler, no collector | 5.2 s | 7.5 s |
+| it emits the compiler, with the collector | 14.5 s | 19.1 s |
 | size | 4.3 MB | 5.4 MB |
-
-(The first two rows are from different runs on the same machine; the 28 s is for clang's `-O2` with nothing cached.)
 
 `--own` starts from the compiler of the last build, not from the checked-in seed. The seed is IR text, and
 something has to compile it: on a new machine that is clang, once. A seed that is an executable would remove that,
