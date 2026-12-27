@@ -686,6 +686,11 @@ names it.
 
 - **A full stack ended the program with a bare `Segmentation fault`** (exit 139). It now prints
   `error: the stack is full: the calls are nested too deeply` and exits with 1, on both tiers.
+- **`ax run` and `ax test` ran the program with an unlimited stack**, so an endless recursion took all
+  memory. The program now has the stack limit of your shell, as when you start it without `ax`. For a very
+  deep recursion raise it first: `ulimit -s unlimited`.
+- **A function and an effect operation of the same name in one file** passed the check, and every call went
+  to the operation. This is now `AX0009`.
 - **A call through a local name that holds no function fell through on the interpreter** to a
   function, builtin or operation of that name. Both tiers now stop with
   `error: the called value is not a function, it is an i64`.

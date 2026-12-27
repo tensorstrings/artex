@@ -386,6 +386,21 @@ else
 fi
 rm -rf "$rl_tmp"
 
+# `ax run` gives the program the caller's stack limit, not the unlimited one of the compiler: an endless
+# recursion ends with the message (artex-kzv3). `ax emit` names a syntax error and writes no IR.
+es_tmp="$(mktemp -d "$work/endstack.XXXXXX")" || exit 2
+printf 'fn f(n: i64) -> i64 { 1 + f(n + 1) }\nfn main() -> i64 { print(f(0))  0 }\n' > "$es_tmp/deep.ax"
+printf 'fn main() -> i64 {\n    let i = 0\n    i = 1\n    0\n}\n' > "$es_tmp/syn.ax"
+es_out=$( ulimit -Ss 8192; cap_vmem 8388608; timeout 120 "$root/scripts/ax" run "$es_tmp/deep.ax" 2>&1 ); es_rc=$?
+es_syn=$( cap_vmem 8388608; timeout 120 "$root/scripts/ax" emit "$es_tmp/syn.ax" 2>&1 ); es_src=$?
+if [[ $es_rc -eq 1 && "$es_out" == "error: the stack is full: the calls are nested too deeply" && $es_src -eq 1 && "$es_syn" == "error[AX0002]"* ]]; then
+  echo "==> artex-kzv3: ax run keeps the caller's stack limit; ax emit refuses a syntax error"
+else
+  echo "==> FAIL: ax run without a stack limit ($es_rc), or ax emit of a syntax error ($es_src)"
+  fail=1
+fi
+rm -rf "$es_tmp"
+
 # `get` on a Str and a slice of a Dict end the program, with one text, position and exit code on every
 # tier (ADR-0128, artex-p2eh.8). They used to print an error and go on with 0.
 sl_tmp="$(mktemp -d)"; sl_fail=0

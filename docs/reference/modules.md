@@ -148,7 +148,9 @@ error[AX0007]: visibility error in `modules_2_err`: `scale` is not pub in `modul
   |                          ^
 ```
 
-Two functions of the same name inside one file are a hard error (`AX0009`), in either dialect. Two modules in
+Two functions of the same name inside one file are a hard error (`AX0009`), in either dialect. So are a
+function and an effect operation of the same name. In different modules both work: each module that defines
+the function calls its own. Two modules in
 one unit must not declare a type, enum, constructor, effect or handler of the same name
 (`AX0026`).
 

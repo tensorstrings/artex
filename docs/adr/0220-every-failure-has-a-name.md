@@ -50,8 +50,10 @@ it: clang, the own backend, `eval.ax` and `prep.ax`. Some deaths did not:
 ## Consequences
 
 - A stack overflow exits with 1, not 139. A debugger still stops at the fault first.
-- `scripts/ax` runs a program with an unlimited stack where the system allows it. There an endless recursion
-  takes memory until none is left. `ulimit -Hs 1048576` before `ax run` gives it an end, and the message.
+- `scripts/ax` lifts the stack limit for the compiler. *Changed 2026-12-27 (artex-kzv3):* the program itself
+  ran with that limit too, and an endless recursion took memory until none was left. `ax run` and `ax test`
+  now start a native program with the limit of the caller, kept in `AX_STACK`, so it ends as it does without
+  `ax`. A program on the interpreter gets at least 1 GB, because each call takes more there.
 - Only the main thread has the second stack. In another thread a full stack is still a bare signal.
 - A program that passed a non-integer through `main` to have it printed must call `print`.
 - `ax_field_chk`, `ax_closure_fn` and `ax_closure_chk` are gone from the runtime.
