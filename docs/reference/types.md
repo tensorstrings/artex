@@ -321,6 +321,9 @@ below). Arithmetic and
 ordering on `Dyn` and unannotated values follow the same rules on the native and the
 interpreter tier: integers with integers, floats with floats, mixed integer and float
 promoted to float (`plus(1, 2.5)` is `3.5`). Strings order with strings (byte by byte).
+The result of `+ - * / %` on two `Dyn` values, or on a `Dyn` and an `i64`, is a `Dyn`: it is an
+integer, a float or (for two values and `+`) a string, depending on what the operands hold.
+
 Ordering a string against a number (`"a" < 1` through `Dyn` values) stops the program with
 ``error: `<`/`<=`/`>`/`>=` between a Str and a number is not defined - compare like with like (ADR-0156)``;
 with both types known it is a type error (`AX0005`).

@@ -397,17 +397,16 @@ builtin instead.
 
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
-## 9. A performing closure passed away under `try` runs on the interpreter
+## 9. A performing function kept in a list or a field runs on the interpreter
 
-A lambda that calls a performing function, passed to a row-polymorphic function inside `try`,
-runs on the interpreter tier: the closure is compiled without the abort's native plumbing.
-Until ADR-0166 this stopped with a message about a missing dictionary key (and before
-2026-12-12 with `error: clang failed`); the result is now correct, only slower:
+A lambda or a named function that performs an operation can be passed to a function: `map(xs, fn(x) =>
+safe_div(8, x))` under `try` compiles natively (ADR-0215), because the compiler makes a copy of `map` for
+that lambda. When the function is stored first and called later, the compiler cannot tell which one the
+call reaches. The result is correct, only slower:
 
 ```artex
-// A lambda that calls a performing function, passed to a row-polymorphic function, under `try`:
-// the program runs on the interpreter tier (the closure is not lowered with the abort cell).
-// Until ADR-0166 `ax run` stopped here with an unrelated-looking dict error.
+// A function that performs, kept in a list and called from there, under `try`: the compiler cannot
+// see which function the call reaches, so the program runs on the interpreter tier.
 effect Fail {
     raise(code: i64) -> Never
 }
@@ -416,12 +415,13 @@ fn safe_div(a: i64, b: i64) -> i64 performs raise {
     if b == 0 { raise(1) } else { a / b }
 }
 
-fn twice[E](f: () -> i64 performs E) -> i64 performs E {
-    f() + f()
+fn first(fs: Dyn) -> Dyn {
+    let f = get(fs, 0)
+    f()
 }
 
 fn main() -> i64 {
-    let r = try { twice(fn() => safe_div(8, 2)) } handle Fail(c) => 999
+    let r = try { first([fn() => safe_div(8, 2)]) } handle Fail(c) => 999
     print(r)
     0
 }
@@ -433,11 +433,10 @@ Output:
 
 ```
 note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): `safe_div` performs the unhandled effect op `raise` — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0. (the native code would call a fn that has no native form here)
-8
+4
 ```
 
-To stay native, call the performing function directly inside the `try` rather than through a
-closure passed to another function.
+To stay native, pass the function straight to the one that calls it.
 
 ## 10. `argv(i)` out of range answers `""`
 
