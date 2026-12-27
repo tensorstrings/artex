@@ -79,8 +79,8 @@ ax run && ax test && ax verify
 
 Choose a new directory with no spaces or shell metacharacters. The package
 includes the compiler, runtime, collector, interpreter and standard library.
-Keep the directory together when moving it. On Linux it needs no compiler and no linker;
-`--backend=llvm`, for optimized programs, needs LLVM's `opt` and `llc`. On macOS every build does.
+Keep the directory together when moving it. It needs no C compiler and no linker;
+only `--backend=llvm`, for optimized programs, needs LLVM's `opt` and `llc`.
 See [tooling](docs/reference/tooling.md) for platform and installation details.
 
 With `withdraw.ax` in the repository root:
@@ -214,7 +214,7 @@ Artex is **pre-1.0**. Syntax, diagnostics and performance can change.
   until exit by default. Choose `AX_MEMORY=collected` for collection or `AX_MEMORY=manual`
   for scoped arenas without a collector. [Moves and shared reads](docs/reference/grades.md)
   are checked for annotated parameters. Full Owned mode remains under development.
-- **Two backends:** On x86-64 Linux the default is a [backend written in
+- **Two backends:** On x86-64 Linux and Apple Silicon the default is a [backend written in
   Artex](docs/reference/tooling.md#the-two-backends). It builds a small program in about 10 ms, without a C compiler or
   a linker. It doesn't optimize: use `--backend=llvm` when speed counts.
 - **Performance:** Native code uses stack slots for control-flow updates and can read individual
