@@ -6,7 +6,7 @@ those paragraphs are out of date (AX0018 suggests `var x = ..`, which is wrong).
 
 `ax check` prints **only the first error**, and syntax errors (codes AX0000-AX0002) come before
 type errors from any function. Fix one, re-run, repeat: a program ported from another language
-typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnostics` took seven).
+typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnostics` took six).
 
 ## Compile errors, by what you probably did
 
@@ -17,13 +17,12 @@ typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnos
 | `error[AX0002]: expected expression, got '='` | `x = 2` or `x += 1` | `var x := ..` once, then `x := 2` / `x := x + 1`; change the declaration too (`let sum = 0` becomes `var sum := 0`), or the next error is `AX0018` |
 | `error[AX0018]: \`var\` declares with \`:=\` — write \`var x := ...\`` | `var x = 1` | `var x := 1` |
 | `error[AX0018]: cannot rebind \`x\`: it was bound with \`let\` ...` | `x := 2` on a `let` | declare it `var x := ..` |
-| `error[AX0018]: \`:=\` is a statement, not an expression — rebinding has no value` | `p.x := 5` | build a new struct: `P(x: 5, y: p.y)` |
-| `error[AX0002]: expected expression, got ':'` | `P { x: 1 }` or `{"a": 1}` | `P(x: 1)`; `let d = dict()` then `insert(d, "a", 1)` |
+| `error[AX0018]: \`:=\` is a statement, not an expression — rebinding has no value` | `p.x := 5` | make a changed copy: `P(x: 5, ..p)` |
+| `error[AX0002]: expected \`"key": value\` or \`}\` in a dict ...` | `P { x: 1 }`, or `{a: 1}` for a dict | `P(x: 1)`; `{"a": 1}` |
 | `error[AX0002]: expected \`,\` or \`)\` after this argument - ...` | `\|x\| x + 1` or `x => x + 1` as an argument; a missing comma | `fn(x) => x + 1` |
 | `error[AX0002]: expected expression, got '}' - a block cannot end with a \`let\` ...` | block ends with `let` | add the value after the `let`, or drop it |
 | `error[AX0000]: \`if\` used as a value needs an \`else\` branch ...` | `let v = if c { 5 }` | add `else { .. }` |
 | `error[AX0000]: comparisons do not chain ...` | `0 < a < 2` | `0 < a && a < 2` |
-| `error[AX0003]: type error in \`f\`: unbound variable \`return\`` | `return x` | make `x` the last expression; restructure with `if`/`else` |
 | `error[AX0003]: ... unbound variable \`null\`` | `null`, `nil`, `None` from another language | `Option`: `None` / `Some(v)` |
 | `error[AX0004]: unbound fn \`range\` in \`main\` ...` | `for i in range(10)` | `for i in 0..10` |
 | `error[AX0004]: unbound fn \`lenght\` ...` | a typo or a missing `use` | fix the name; add `use std::list::{name}` etc. |

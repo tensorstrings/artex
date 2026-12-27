@@ -90,10 +90,10 @@ Details and costs: [`types.md`](types.md).
 
 `if c { a } else { b }` is an expression (no parentheses needed; `else` required when used as a
 value). `match v { 0 => .., 1 | 2 => .., k if k < 10 => .., _ => .. }`; enum arms
-`Circle(r) => ..`; structs cannot be matched (read fields instead). A scalar `match` without a
+`Circle(r) => ..`; a struct pattern goes by field name: `P(x: 0, y, ..) => ..`. A scalar `match` without a
 matching arm dies at run time: end it with `_ =>`. Enum matches must be exhaustive.
-`while c { }`, `for i in 0..n { }` (half-open; `0..=n` inclusive), `for x in xs { }`, `break`,
-`continue`. Loops are statements: results leave through `var`s.
+`while c { }`, `for i in 0..n { }` (half-open; `0..=n` inclusive), `for x in xs { }`,
+`for (a, b) in pairs { }`, `[e for x in xs if c]`, `break`, `continue`, `return v`. Loops are statements: results leave through `var`s.
 
 ## Effects and errors in one paragraph
 

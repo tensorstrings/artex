@@ -21,10 +21,8 @@ apps/ledger/main gen 35000 7 > big.journal    # a generated journal (~112k posti
 apps/ledger/main model                        # the lifecycle model check
 ```
 
-`ax build` leaves `main` and `main.ll` next to the sources. A plain native build
-never frees memory: on the 112k-posting journal it peaks at about 2.5 GB. Build with
-`AX_GC=1 scripts/ax build apps/ledger/main.ax` for a collected binary (about 340 MB, and about
-five times slower).
+`ax build` leaves `main` and `main.ll` next to the sources. `balance` on the 112k-posting journal
+peaks at about 70 MB.
 
 Exit status: 0 on success, 1 for a usage or journal error or a refusal, 2 when a file cannot be
 read or written.
@@ -193,8 +191,7 @@ month, every call to `encode_date` from the parser satisfies its preconditions, 
 `ledger_total` can only answer 0. For posting: an entry is only made for a transaction whose
 computed sum is 0, whose amounts are not all 0 and which is not in the record; a reversal is only
 made of a posting that was not reversed; an amount and its opposite add up to 0; and the checksum
-stays within its bounds. One obligation stays UNDECIDED (`days_in_month` in the
-generator, explained in `gen.ax`). The solver cannot see inside lists, so "every transaction in
+stays within its bounds. The solver cannot see inside lists, so "every transaction in
 the parsed journal sums to zero" is checked at run time (by the parser, and again by
 `ledger_total`), not proved. In the same way, that `check` finds every edit and that `recover`
 always succeeds are tested, not proved.
@@ -228,29 +225,18 @@ A failing run prints a token. To run that one case again:
 AX_PROP_REPLAY='<token>' scripts/ax test apps/ledger/tests/conform_tests.ax
 ```
 
-## Workarounds in this code, and why
+## Choices that need a reason
 
-These are places where the code is not written the obvious way because of the compiler as it
-stands (December 2026). Each has a comment at the site.
-
-- No `let x: T = ..` annotations anywhere the parser's `try` reaches, and no `panic` there, and
-  no function there that pushes onto a list it was given: each of those makes the whole program
-  run on the interpreter tier instead of natively. Elements of lists are typed through small
-  accessor functions (`raw_at`) instead of annotated `let`s.
-- No `continue` in the parser's main loop, and `load_text(path)` is bound to a name before it is
-  matched: in both cases `ax check` passes and `ax build` refuses the program.
-- An element read out of a `List[Posting]` is not a `Posting` to the checker, so field access on
-  it needs `let p: Posting = ..` (outside the parser) or an accessor (inside it).
-- Proof-carrying code is written as `if / else if` chains, because a condition joined with `&&`
-  or `||` gives the verifier nothing, and as recursion rather than loops, because a loop
-  invariant can only mention variables the loop assigns and is not checked path by path.
-- `read_file_opt` of a directory answers a corrupt string (length -1) whose printing aborts the
-  process, so the file handler refuses directories first.
-- The `Capture` handler resumes in non-tail position, so the tests that use it (`app_tests`)
-  run on the interpreter tier (about 15 s instead of under a second). It also runs the program
-  again from the start for each line printed, so `files_tests` collects the output in a file. (File
-  writes made through an outer handler are no longer repeated: ADR-0193.)
+- `total_from` and `mix_from` are recursions, not loops: `decreases` proves that they end, and a loop
+  has no such clause.
+- In `gen.ax`, `days_in_month` is called before the `if` that needs it. Called inside, `ax check`
+  refuses the loop invariant (AX0022).
+- The `Capture` handler resumes in non-tail position, so the tests that use it (`app_tests`,
+  `host_tests`) run on the interpreter tier. It also runs the program again from the start for each
+  line printed, so `files_tests` collects the output in a file. (File writes made through an outer
+  handler are not repeated: ADR-0193.)
 - Files are written through the C library (`files.ax`): `write_file` empties a file before it
   writes it, and cannot append.
-- Names are chosen to differ from those in other modules: a lemma named like a function of another
-  module is taken for it there, and a helper named `checksum` breaks `std::prop`.
+
+Earlier versions had more workarounds. The programs in `repros/` show what they were for; most of them
+work now.

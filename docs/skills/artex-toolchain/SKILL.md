@@ -29,7 +29,7 @@ Written against commit `e65c34a` (2026-12-19). Commands run from the repository 
 ## Build the compiler
 
 `scripts/rebuild-native.sh` builds `compiler/target/native/axc` from the checked-in seed and the
-current source with clang alone, and must end with `fixpoint byte-for-byte`. About 4 minutes and
+current source with LLVM's tools alone, and must end with `fixpoint byte-for-byte`. About 4 minutes and
 2.3 GB on a loaded machine. Needed once per checkout, and after any change to
 `compiler/selfhost/*.ax`.
 
