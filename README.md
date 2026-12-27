@@ -55,8 +55,8 @@ obligations; use an explicit runtime check for untrusted input.
 ## Quick start
 
 On x86-64 Linux, use Bash, gzip and LLVM 17 or newer (the package `llvm`). On Apple
-Silicon macOS (experimental), use a native arm64 shell and the Xcode Command Line
-Tools. The compiler and runtime
+Silicon macOS (experimental), use a native arm64 shell and LLVM
+(`brew install llvm`). The compiler and runtime
 are written in Artex. The build starts from a [checked-in LLVM IR seed](compiler/seed/),
 so you don't need an existing Artex installation. Z3 is optional.
 
@@ -80,7 +80,7 @@ ax run && ax test && ax verify
 Choose a new directory with no spaces or shell metacharacters. The package
 includes the compiler, runtime, collector, interpreter and standard library.
 Keep the directory together when moving it. On Linux it needs no compiler and no linker;
-`--backend=llvm`, for optimized programs, needs LLVM's `opt` and `llc`. On macOS it needs clang.
+`--backend=llvm`, for optimized programs, needs LLVM's `opt` and `llc`. On macOS every build does.
 See [tooling](docs/reference/tooling.md) for platform and installation details.
 
 With `withdraw.ax` in the repository root:

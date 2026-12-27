@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""The gate of our own x86-64 backend (ADR-0212). LLVM (opt and llc) and binutils are the independent judges.
+"""The gate of our own backend (ADR-0212, ADR-0224). LLVM (opt and llc) and binutils are the independent judges.
 
   scripts/ax-own-test.py                all parts, over the docs snippets, demos, benches and apps
   scripts/ax-own-test.py FILE.ax ..     only compare these programs
   options: -j N (default 8), --part forms|refuse|divide|self|jit|agree|planted, --gc-only, --no-gc, -v
 
-forms    every instruction form the encoder writes, disassembled by objdump
+forms    every instruction form the encoders write: x86-64 disassembled by objdump, arm64 against LLVM's assembler
 refuse   IR outside the subset is refused by name, and `ax build` does not fall back to another one
 divide   division and remainder by constants, against Python
 self     the compiler as LLVM compiles it, linked by link.ax, emits the compiler that our own backend built;
@@ -27,7 +27,7 @@ import collections, concurrent.futures as cf, os, random, re, resource, shutil, 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AX, NATIVE = ROOT + "/scripts/ax", ROOT + "/compiler/target/native"
 SELF = "compiler/selfhost/"
-MODULES = ["x64.ax", "elf.ax", "own.ax"]
+MODULES = ["x64.ax", "a64.ax", "elf.ax", "own.ax"]
 
 
 def limits(gb=2):
@@ -58,7 +58,7 @@ def tools(tmp, mutate=None):
             assert s.count(mutate[1]) == 1, f"planted: {mutate[1]!r} is not once in {m}"
             s = s.replace(mutate[1], mutate[2])
         open(f"{d}/{m}", "w").write(s)
-    names = ["own_cc"] if mutate else ["own_cc", "x64_forms"]
+    names = ["own_cc"] if mutate else ["own_cc", "x64_forms", "a64_forms"]
     for n in names:
         shutil.copy(f"{ROOT}/{SELF}tests/{n}.ax", d)
         r = run([AX, "build", "--native-only", f"{d}/{n}.ax"], 300)
@@ -76,6 +76,40 @@ def forms(d):
     for w, g in bad[:10]: print(f"  wanted {w!r}, objdump says {g!r}")
     ok = not bad and len(want) == len(got) > 100000
     print(f"forms: {len(want)} instructions, {len(got)} disassembled, {len(bad)} differ")
+    return forms_arm(d) and ok
+
+
+def forms_arm(d):
+    """the instructions for Apple Silicon, against LLVM's assembler"""
+    r = run([d + "/a64_forms", d + "/a.bin"])
+    want = r[1].decode().split("\n")[:-1]
+    o = subprocess.run([llvm_tool("llvm-mc"), "-triple=arm64-apple-macosx", "-show-encoding"], input="\n".join(want), capture_output=True, text=True)
+    asm = [bytes(int(x, 16) for x in m.split(",")) for m in re.findall(r"encoding: \[(.*?)\]", o.stdout)]
+    code = open(d + "/a.bin", "rb").read()
+    ours = [code[i:i + 4] for i in range(0, len(code), 4)]
+    bad = [(w, a.hex(), b.hex()) for w, a, b in zip(want, asm, ours) if a != b]
+    for w, a, b in bad[:10]: print(f"  {w!r}: LLVM {a}, ours {b}")
+    if o.stderr: print(o.stderr[:500])
+    print(f"forms: {len(want)} arm64 instructions, {len(asm)} assembled, {len(bad)} differ")
+    return r[0] == 0 and not bad and not o.stderr and len(want) == len(asm) == len(ours) > 40000 and mac_files(d)
+
+
+def mac_files(d):
+    """LLVM reads the program and the library we write for a Mac, and each looks for our names in the right place"""
+    env, ok = {"AX_HOST": "darwin-arm64"}, True
+    open(d + "/m.ax", "w").write("fn lsum(n: i64) -> i64 { let l = [n, 2]  l[0] + l[1] }\nfn main() -> i64 { print(lsum(4))  0 }\n")
+    for out, emit, link, src in (("m.exe", "emit", "mac-exe", [ROOT + "/" + SELF + "rt.ax"]), ("m.dylib", "emit-applib", "mac-lib", [])):
+        lls = []
+        for how, f in [(emit, d + "/m.ax")] + [("emit-lib", f) for f in src]:
+            lls.append(f"{d}/{out}.{len(lls)}.ll")
+            open(lls[-1], "wb").write(run([NATIVE + "/axc", how, f], 60, **env)[1])
+        r = run([NATIVE + "/axc", link, f"{d}/{out}", *lls], 60)
+        o = subprocess.run([llvm_tool("llvm-objdump"), "--macho", "--private-headers", "--bind", "--exports-trie", f"{d}/{out}"], capture_output=True, text=True)
+        lost = [x for x in o.stdout.split("\n") if re.search(r"libSystem +_(ax|g)_", x)]
+        good = r[0] == 0 and o.returncode == 0 and not o.stderr and not lost and "LC_BUILD_VERSION" in o.stdout and "_ax_lsum" in o.stdout
+        if not good: print(f"  {out}: link {r[0]} {r[1][-200:]}, objdump {o.returncode} {o.stderr[:300]}", *lost[:5], sep="\n    ")
+        ok &= good
+    print("mac files:", "read by LLVM" if ok else "WRONG")
     return ok
 
 
@@ -211,7 +245,7 @@ def compare(d, a, b, seconds, env):
         if k == 1 and out[0][0] == "timeout": break
     if "timeout" in (out[0][0], out[-1][0]):
         return ("timeout (both)" if out[1][0] == "timeout" else "unsteady"), ""
-    if out[0] != out[2]: return ("unsteady" if out[0][0] == out[1][0] else "DIFFER"), "the exit status"
+    if out[0] != out[2]: return ("unsteady" if out[0][0] == out[1][0] else "DIFFER"), f"the exit status: llvm {out[0][0]} | own {out[1][0]}"
     if out[0] == out[1]: return ("agree" if out[0][0] == 0 else "agree (death)"), ""
     return "DIFFER", f"llvm {out[0][0]} {out[0][1][-200:]} {out[0][2][-200:]} | own {out[1][0]} {out[1][1][-200:]} {out[1][2][-200:]}"
 
@@ -308,7 +342,7 @@ def jit(tree, files, jobs):
 # errors that still give a program that links and starts
 PLANTED = [
     ("signed less-than compiled as less-or-equal", "own.ax", '"slt ") { 12 }', '"slt ") { 14 }'),
-    ("a value left in a register that calls destroy", "own.ax", "if cross && ow_saved(r) == false {", "if cross && r < 0 {"),
+    ("a value left in a register that calls destroy", "own.ax", "if cross && ow_saved(c, r) == false {", "if cross && r < 0 {"),
 ]
 
 

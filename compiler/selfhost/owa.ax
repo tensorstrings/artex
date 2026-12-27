@@ -1,0 +1,598 @@
+// selfhost/owa.ax — our own backend for Apple Silicon: the last stage of own.ax for arm64, and the Mach-O object
+// (ADR-0224, artex-afz0.5). own.ax reads the IR, lowers it and gives every value a place; here each lowered
+// instruction becomes machine code. macho.ax links the objects.
+//
+// Places: 0..31 a general register, 32 + v a floating one, 64 + slot. x0 to x13 and x19 to x28 hold values.
+// x14 to x17 are scratch: x16 and x17 for operands, x15 for a stored value, x14 only for addresses, inside one
+// access. v30 and v31 are scratch. x18 is the system's. x29 and x30 make the frame record of a function that calls.
+// THE COLLECTOR: as in own.ax, a value that lives across a call is in x19 to x28 or in a stack slot, so
+// ax_gci_spill and the stack hold every live pointer.
+use x64::{x6_g, x6_p, x6_init, x6_set, x6_need, x6_len, x6_setlen, x6_at, x6_byte, x6_push, x6_w32, x6_w64, x6_b, x6_w16, x6_cat, x6_str, x6_align, x6_to_str, x6s_rel}
+use elf::{els_src, els_ro, els_rr, els_data, els_sym, els_out, els_bss, el_sy, el_sy_set, sy_name, sy_len, sy_bind, sy_sect, sy_off, sy_ref}
+use a64::{a6_w, a6_rrr, a6_add, a6_sub, a6_adds, a6_subs, a6_and, a6_orr, a6_eor, a6_ands, a6_sdiv, a6_lsl, a6_lsr, a6_asr, a6_mul, a6_of_lsr, a6_of_asr, a6_msub, a6_smulh, a6_mov, a6_csel, a6_cset, a6_not, a6_ai, a6_run, a6_li, a6_bfm, a6_sh_i, a6_mov4, a6_movi, a6_addi, a6_size, a6_mem, a6_mem_u, a6_mem_x, a6_push, a6_pop, a6_page, a6_page_add, a6_page_mem, a6_got, a6_bl, a6_b, a6_blr, a6_br, a6_ret, a6_brk, a6_jmp, a6_jcc, a6_jz, a6_land, a6_f3, a6_fadd, a6_fsub, a6_fmul, a6_fdiv, a6_fcmp, a6_fmov, a6_fbits, a6_bitsf, a6_itof, a6_ftoi, a6_fcvt}
+use own::{ow_new, ow_compile_by, ow_why_not, w_arm, w_used, w_fuse, w_frame, w_push, w_next, w_slots, w_out, w_calls, w_npar, w_err, b_v, b_mv, b_fx, b_ord, b_k, o_mov, o_bin, o_icmp, o_test, o_sel, o_ovf, o_load, o_store, o_lea, o_call, o_br, o_cbr, o_ret, o_unr, o_conv, o_fbin, o_fcmp, o_tail, o_regs, k_add, k_or, k_and, k_sub, k_xor, k_mul, k_sdiv, c_zext, c_sext, c_tof, c_tobits, c_itof, c_ftoi, v_loc, v_uses, v_ty, v_off, k_at, k_j0, k_j1, ow_jg, ow_vg, ow_bg, ow_bp, ow_eg, ow_is_f, ow_wide, ow_pk, ow_px, ow_pi_of, ow_ps_sym, ow_ps_add, ow_fail, ow_here, ow_loc, ow_fused, ow_half_n, ow_mv_add, ow_mv_all, ow_direct, ow_place_mem, ow_order}
+
+fn oa_dbl(ty: i64) -> i64 { if ty == 5 { 1 } else { 0 } }
+// a load or store of this type, in the numbers of a6_mem
+fn oa_acc(ty: i64) -> i64 { if ty == 1 || ty == 8 { 0 } else if ty == 32 { 2 } else if ty == 4 { 6 } else if ty == 5 { 7 } else { 3 } }
+
+// ─── places and operands ─────────────────────────────────────────────────────────────────
+// the access m at [n + v]; x14 may be used, and n may be x14
+fn oa_at(c: Dyn, m: i64, r: i64, n: i64, v: i64) -> i64 {
+    let z = a6_size(m)
+    if v >= 0 && v < 4096 * z && v % z == 0 { a6_mem(c, m, r, n, v) }
+    else if v >= 0 - 256 && v < 256 { a6_mem_u(c, m, r, n, v) }
+    else if n == 14 { a6_addi(c, 14, 14, v, 17)  a6_mem(c, m, r, 14, 0) }
+    else { a6_movi(c, 14, v)  a6_mem_x(c, m, r, n, 14, 0) }
+}
+fn oa_slot(c: Dyn, l: i64) -> i64 { x6_g(c, w_out()) + 8 * (l - 64) }
+fn oa_is_reg(l: i64) -> Bool { l >= 0 && l < 32 }
+fn oa_is_v(l: i64) -> Bool { l >= 32 && l < 64 }
+// place to place, any kinds
+fn oa_copy(c: Dyn, d: i64, s: i64) -> i64 {
+    if d == s { 0 }
+    else if d < 32 { if s < 32 { a6_mov(c, 1, d, s) } else if s < 64 { a6_fbits(c, 1, d, s - 32) } else { oa_at(c, 11, d, 31, oa_slot(c, s)) } }
+    else if d < 64 { if s < 32 { a6_bitsf(c, 1, d - 32, s) } else if s < 64 { a6_fmov(c, d - 32, s - 32) } else { oa_at(c, 15, d - 32, 31, oa_slot(c, s)) } }
+    else if s < 32 { oa_at(c, 3, s, 31, oa_slot(c, d)) }
+    else if s < 64 { oa_at(c, 7, s - 32, 31, oa_slot(c, d)) }
+    else { oa_copy(c, 15, s)  oa_copy(c, d, 15) }
+}
+fn oa_h(c: Dyn, p: i64, i: i64) -> i64 { let at = ow_px(p) * 16 + 2 * i  x6_byte(c, b_k(), at) + 256 * x6_byte(c, b_k(), at + 1) }
+fn oa_near(v: i64) -> Bool { v > 0 - 0x10_0000 && v < 0x10_0000 }
+// register := operand. Leaves the flags and every other register but x14 alone
+fn oa_into(c: Dyn, r: i64, p: i64) -> i64 {
+    let k = ow_pk(p)
+    if k == 1 { oa_copy(c, r, ow_loc(c, p)) }
+    else if k == 2 { a6_movi(c, r, ow_pi_of(p)) }
+    else if k == 3 { a6_mov4(c, r, [oa_h(c, p, 0), oa_h(c, p, 1), oa_h(c, p, 2), oa_h(c, p, 3)]) }
+    else if k == 4 {
+        let s = ow_ps_sym(p)
+        let add = ow_ps_add(p)
+        if ow_here(c, s) && oa_near(add) { a6_page(c, r, s, add)  a6_page_add(c, r, s, add) }
+        else {
+            if ow_here(c, s) { a6_page(c, r, s, 0)  a6_page_add(c, r, s, 0) } else { a6_got(c, r, s) }
+            a6_addi(c, r, r, add, 14)
+        }
+    }
+    else { a6_addi(c, r, 31, ow_vg(c, ow_px(p), v_off()), 14) }
+}
+fn oa_finto(c: Dyn, x: i64, p: i64) -> i64 {
+    if ow_pk(p) == 1 { oa_copy(c, 32 + x, ow_loc(c, p)) }
+    else if ow_pk(p) == 2 && ow_pi_of(p) == 0 { a6_bitsf(c, 1, x, 31) }
+    else { oa_into(c, 14, p)  a6_bitsf(c, 1, x, 14) }
+}
+fn oa_place_of(c: Dyn, d: i64, p: i64) -> i64 { if d < 32 { oa_into(c, d, p) } else { oa_finto(c, d - 32, p) } }
+// the register that holds p, else t after loading it
+fn oa_in(c: Dyn, p: i64, t: i64) -> i64 { let l = ow_loc(c, p)  if oa_is_reg(l) { l } else { oa_into(c, t, p)  t } }
+// the same where register 31 reads as zero
+fn oa_in_z(c: Dyn, p: i64, t: i64) -> i64 { if ow_pk(p) == 2 && ow_pi_of(p) == 0 { 31 } else { oa_in(c, p, t) } }
+fn oa_in_v(c: Dyn, p: i64, t: i64) -> i64 { let l = ow_loc(c, p)  if oa_is_v(l) { l - 32 } else { oa_finto(c, t, p)  t } }
+// where a result is computed: its register, else t; `done` then moves it to its slot
+fn oa_out(c: Dyn, v: i64, t: i64) -> i64 { let l = if v < 0 { 0 - 1 } else { ow_vg(c, v, v_loc()) }  if oa_is_reg(l) { l } else { t } }
+fn oa_done(c: Dyn, v: i64, r: i64) -> i64 { if v >= 0 && ow_vg(c, v, v_loc()) >= 0 { oa_copy(c, ow_vg(c, v, v_loc()), r) } else { 0 } }
+fn oa_out_v(c: Dyn, v: i64, t: i64) -> i64 { let l = ow_vg(c, v, v_loc())  if oa_is_v(l) { l - 32 } else { t } }
+fn oa_done_v(c: Dyn, v: i64, x: i64) -> i64 { if ow_vg(c, v, v_loc()) >= 0 { oa_copy(c, ow_vg(c, v, v_loc()), 32 + x) } else { 0 } }
+
+// ─── arithmetic ──────────────────────────────────────────────────────────────────────────
+// d := n + v or n - v (sub = 2), with the flags when fl is 1; false = v is no immediate
+fn oa_add_i(c: Dyn, w: i64, sub: i64, fl: i64, d: i64, n: i64, v: i64) -> Bool {
+    let u = if v < 0 { 0 - v } else { v }
+    let op = (if v < 0 { 2 - sub } else { sub }) + fl
+    if u < 4096 { a6_ai(c, w, op, d, n, u, 0)  true }
+    else if u % 4096 == 0 && u < 0x100_0000 { a6_ai(c, w, op, d, n, u / 4096, 1)  true }
+    else { false }
+}
+fn oa_bit_op(k: i64) -> i64 { if k == k_and() { a6_and() } else if k == k_or() { a6_orr() } else { a6_eor() } }
+// dst := a (k) b for k up to k_mul; fl = 1: with the flags of add and sub
+fn oa_e_arith(c: Dyn, w: i64, k: i64, fl: i64, dst: i64, a: i64, b: i64) -> i64 {
+    let d = oa_out(c, dst, 16)
+    let n = oa_in(c, a, 16)
+    let i = ow_pk(b) == 2
+    let v = if i { ow_pi_of(b) } else { 0 }
+    if k == k_add() || k == k_sub() {
+        if i && oa_add_i(c, w, if k == k_sub() { 2 } else { 0 }, fl, d, n, v) { 0 }
+        else { a6_rrr(c, w, (if k == k_add() { a6_add() } else { a6_sub() }) + fl * 0x2000_0000, d, n, oa_in(c, b, 17), 0) }
+    }
+    else if k == k_mul() { a6_rrr(c, w, a6_mul(), d, n, oa_in(c, b, 17), 0) }
+    else {
+        let f = if i { a6_run(w, v) } else { 0 - 1 }
+        if f >= 0 { a6_li(c, w, oa_bit_op(k), d, n, f) } else { a6_rrr(c, w, oa_bit_op(k), d, n, oa_in_z(c, b, 17), 0) }
+    }
+    oa_done(c, dst, d)
+}
+fn oa_e_bin(c: Dyn, j: i64) -> i64 {
+    let w = ow_wide(ow_jg(c, j, 1))
+    let k = ow_jg(c, j, 6)
+    let dst = ow_jg(c, j, 2)
+    let a = ow_jg(c, j, 3)
+    let b = ow_jg(c, j, 4)
+    if k <= 8 { return oa_e_arith(c, w, k, 0, dst, a, b) }
+    let d = oa_out(c, dst, 16)
+    let n = oa_in(c, a, 16)
+    if k <= 11 {
+        if ow_pk(b) == 2 {
+            let by = ow_pi_of(b) % (if w == 1 { 64 } else { 32 })
+            if by > 0 { a6_sh_i(c, w, k, d, n, by) } else { oa_copy(c, d, n) }
+        } else { a6_rrr(c, w, if k == 9 { a6_lsl() } else if k == 10 { a6_lsr() } else { a6_asr() }, d, n, oa_in(c, b, 17), 0) }
+    }
+    else if w == 1 && ow_pk(b) == 2 && ow_half_n(ow_pi_of(b), 0) > 0 {
+        // by 2^h: a negative number first gets 2^h - 1, so that the shift rounds towards zero
+        let h = ow_half_n(ow_pi_of(b), 0)
+        a6_sh_i(c, 1, 11, 17, n, 63)
+        a6_rrr(c, 1, a6_add() + a6_of_lsr(), 17, n, 17, 64 - h)
+        if k == k_sdiv() { a6_sh_i(c, 1, 11, d, 17, h) }
+        else { a6_li(c, 1, a6_and(), 17, 17, a6_run(1, 0 - ow_pi_of(b)))  a6_rrr(c, 1, a6_sub(), d, n, 17, 0) }
+    }
+    else {
+        let m = oa_in(c, b, 17)
+        if k == k_sdiv() { a6_rrr(c, w, a6_sdiv(), d, n, m, 0) }
+        else { a6_rrr(c, w, a6_sdiv(), 14, n, m, 0)  a6_msub(c, w, d, 14, m, n) }
+    }
+    oa_done(c, dst, d)
+}
+
+// ─── comparisons ─────────────────────────────────────────────────────────────────────────
+// a condition in the numbers of own.ax (those of x86) as one of arm64
+fn oa_cc(x: i64) -> i64 {
+    if x == 4 { 0 } else if x == 5 { 1 } else if x == 2 { 3 } else if x == 3 { 2 } else if x == 6 { 9 } else if x == 7 { 8 }
+    else if x == 12 { 11 } else if x == 13 { 10 } else if x == 14 { 13 } else { 12 }
+}
+fn oa_flag_out(c: Dyn, j: i64, v: i64, cc: i64) -> i64 {
+    if ow_vg(c, v, v_uses()) == 0 { 0 }
+    else if ow_fused(c, j, v) { x6_p(c, w_fuse(), cc) }
+    else { let d = oa_out(c, v, 16)  a6_cset(c, cc, d)  oa_done(c, v, d) }
+}
+fn oa_e_icmp(c: Dyn, j: i64) -> i64 {
+    let w = ow_wide(ow_jg(c, j, 1))
+    let b = ow_jg(c, j, 4)
+    let n = oa_in(c, ow_jg(c, j, 3), 16)
+    if ow_pk(b) == 2 && oa_add_i(c, w, 2, 1, 31, n, ow_pi_of(b)) { 0 } else { a6_rrr(c, w, a6_subs(), 31, n, oa_in(c, b, 17), 0) }
+    oa_flag_out(c, j, ow_jg(c, j, 2), oa_cc(ow_jg(c, j, 6)))
+}
+fn oa_e_test(c: Dyn, j: i64) -> i64 {
+    let w = ow_wide(ow_jg(c, j, 1))
+    let b = ow_jg(c, j, 4)
+    let n = oa_in(c, ow_jg(c, j, 3), 16)
+    let f = if ow_pk(b) == 2 { a6_run(w, ow_pi_of(b)) } else { 0 - 1 }
+    if f >= 0 { a6_li(c, w, a6_ands(), 31, n, f) } else { a6_rrr(c, w, a6_ands(), 31, n, oa_in_z(c, b, 17), 0) }
+    oa_flag_out(c, j, ow_jg(c, j, 2), oa_cc(ow_jg(c, j, 6)))
+}
+// `fcmp` sets N for less, Z and C for equal, C for greater, C and V when a side is NaN
+fn oa_e_fcmp(c: Dyn, j: i64) -> i64 {
+    let x = ow_jg(c, j, 6)
+    let a = oa_in_v(c, ow_jg(c, j, 3), 30)
+    a6_fcmp(c, oa_dbl(ow_jg(c, j, 1)), a, oa_in_v(c, ow_jg(c, j, 4), 31))
+    oa_flag_out(c, j, ow_jg(c, j, 2), if x == 1 { 4 } else if x == 2 { 9 } else if x == 3 { 12 } else if x == 4 { 10 } else if x == 5 { 0 } else { 1 })
+}
+fn oa_e_sel(c: Dyn, j: i64) -> i64 {
+    let f = x6_g(c, w_fuse())
+    if f >= 0 { x6_p(c, w_fuse(), 0 - 1) } else { a6_ai(c, 0, 3, 31, oa_in(c, ow_jg(c, j, 3), 16), 0, 0) }
+    let cc = if f >= 0 { f } else { 1 }
+    let v = ow_jg(c, j, 2)
+    let b = ow_jg(c, j, 4)
+    let d = ow_jg(c, j, 5)
+    // nothing here changes the flags
+    if ow_is_f(ow_jg(c, j, 1)) == false && ow_pk(b) == 2 && ow_pk(d) == 2 && ow_pi_of(b) + ow_pi_of(d) == 1 && (ow_pi_of(b) == 0 || ow_pi_of(d) == 0) {
+        let r = oa_out(c, v, 16)
+        a6_cset(c, if ow_pi_of(b) == 1 { cc } else { a6_not(cc) }, r)
+        oa_done(c, v, r)
+    } else {
+        let n = oa_in_z(c, b, 16)
+        let m = oa_in_z(c, d, 17)
+        let r = oa_out(c, v, 16)
+        a6_csel(c, cc, r, n, m)
+        oa_done(c, v, r)
+    }
+}
+fn oa_e_ovf(c: Dyn, j: i64) -> i64 {
+    let k = ow_jg(c, j, 6)
+    let v = ow_jg(c, j, 2)
+    if k == k_mul() {                                 // it overflows when the upper half is not the sign of the lower
+        let n = oa_in(c, ow_jg(c, j, 3), 16)
+        let m = oa_in(c, ow_jg(c, j, 4), 17)
+        let d = oa_out(c, v, 16)
+        a6_smulh(c, 14, n, m)
+        a6_rrr(c, 1, a6_mul(), d, n, m, 0)
+        a6_rrr(c, 1, a6_subs() + a6_of_asr(), 31, 14, d, 63)
+        oa_done(c, v, d)
+        oa_flag_out(c, j, ow_jg(c, j, 9), 1)
+    } else {
+        oa_e_arith(c, 1, k, 1, v, ow_jg(c, j, 3), ow_jg(c, j, 4))
+        oa_flag_out(c, j, ow_jg(c, j, 9), 6)
+    }
+}
+
+// ─── memory ──────────────────────────────────────────────────────────────────────────────
+// the access m of register r at the address of instruction j; x14, x16 and x17 may be used
+fn oa_access(c: Dyn, j: i64, m: i64, r: i64) -> i64 {
+    let a = ow_jg(c, j, 3)
+    let b = ow_jg(c, j, 4)
+    let di = ow_jg(c, j, 7)
+    if b == 0 {
+        if ow_pk(a) == 5 { return oa_at(c, m, r, 31, ow_vg(c, ow_px(a), v_off()) + di) }
+        if ow_pk(a) == 4 && ow_here(c, ow_ps_sym(a)) {
+            // sections start at multiples of 16, so the offset tells whether the address suits the instruction
+            let s = ow_ps_sym(a)
+            let add = ow_ps_add(a) + di
+            if oa_near(add) && (el_sy(c, s, sy_off()) + add) % a6_size(m) == 0 { a6_page(c, 14, s, add)  return a6_page_mem(c, m, r, 14, s, add) }
+        }
+        return oa_at(c, m, r, oa_in(c, a, 16), di)
+    }
+    let sh = ow_jg(c, j, 6)
+    let n = oa_in(c, a, 16)
+    let i = oa_in(c, b, 17)
+    let fit = sh == 0 || sh == m % 4
+    if di == 0 && fit { a6_mem_x(c, m, r, n, i, if sh > 0 { 1 } else { 0 }) }
+    else { a6_rrr(c, 1, a6_add(), 14, n, i, sh)  oa_at(c, m, r, 14, di) }
+}
+fn oa_e_load(c: Dyn, j: i64) -> i64 {
+    let ty = ow_jg(c, j, 1)
+    let v = ow_jg(c, j, 2)
+    if ow_is_f(ty) { let x = oa_out_v(c, v, 31)  oa_access(c, j, oa_acc(ty) + 8, x)  oa_done_v(c, v, x) }
+    else { let d = oa_out(c, v, 16)  oa_access(c, j, oa_acc(ty) + 8, d)  oa_done(c, v, d) }
+}
+fn oa_e_store(c: Dyn, j: i64) -> i64 {
+    let ty = ow_jg(c, j, 1)
+    let d = ow_jg(c, j, 5)
+    oa_access(c, j, oa_acc(ty), if ow_is_f(ty) { oa_in_v(c, d, 31) } else { oa_in_z(c, d, 15) })
+}
+// what ax_gci_spill does (llvm.ax ll_gc_darwin_roots): x19 to x28 and d8 to d15 go to [a]. A function that uses
+// one of x19 to x28 has changed it, and the collector would miss the caller's value: refused, as in own.ax
+fn oa_e_regs(c: Dyn, j: i64) -> i64 {
+    let a = oa_in(c, ow_jg(c, j, 3), 16)
+    for r in 19..29 {
+        if x6_g(c, w_used() + r * 8) == 1 { ow_fail(c, 18, ow_jg(c, j, 8)) }
+        a6_mem(c, 3, r, a, 8 * (r - 19))
+    }
+    for r in 8..16 { a6_mem(c, 7, r, a, 80 + 8 * (r - 8)) }
+    0
+}
+fn oa_e_lea(c: Dyn, j: i64) -> i64 {
+    let v = ow_jg(c, j, 2)
+    let d = oa_out(c, v, 16)
+    let a = ow_jg(c, j, 3)
+    let b = ow_jg(c, j, 4)
+    let di = ow_jg(c, j, 7)
+    if b == 0 {
+        if ow_pk(a) == 5 { a6_addi(c, d, 31, ow_vg(c, ow_px(a), v_off()) + di, 14) } else { a6_addi(c, d, oa_in(c, a, 16), di, 14) }
+    } else {
+        let n = oa_in(c, a, 16)
+        a6_rrr(c, 1, a6_add(), d, n, oa_in(c, b, 17), ow_jg(c, j, 6))
+        a6_addi(c, d, d, di, 14)
+    }
+    oa_done(c, v, d)
+}
+
+// ─── conversions and floating point ──────────────────────────────────────────────────────
+fn oa_e_conv(c: Dyn, j: i64) -> i64 {
+    let k = ow_jg(c, j, 6)
+    let ty = ow_jg(c, j, 1)
+    let from = ow_jg(c, j, 7)
+    let v = ow_jg(c, j, 2)
+    let a = ow_jg(c, j, 3)
+    if k == c_zext() || k == c_sext() {
+        let d = oa_out(c, v, 16)
+        let n = oa_in(c, a, 16)
+        if k == c_zext() { if from == 8 { a6_bfm(c, 0, 0, d, n, 0, 7) } else { a6_mov(c, 0, d, n) } }
+        else { a6_bfm(c, 1, 1, d, n, 0, if from == 8 { 7 } else { 31 }) }
+        oa_done(c, v, d)
+    }
+    else if k == c_tobits() { let x = oa_in_v(c, a, 31)  let d = oa_out(c, v, 16)  a6_fbits(c, if ty == 64 { 1 } else { 0 }, d, x)  oa_done(c, v, d) }
+    else if k == c_ftoi() { let x = oa_in_v(c, a, 31)  let d = oa_out(c, v, 16)  a6_ftoi(c, oa_dbl(from), ow_wide(ty), d, x)  oa_done(c, v, d) }
+    else {
+        let x = oa_out_v(c, v, 31)
+        if k == c_tof() { a6_bitsf(c, if from == 64 { 1 } else { 0 }, x, oa_in_z(c, a, 16)) }
+        else if k == c_itof() { a6_itof(c, oa_dbl(ty), ow_wide(from), x, oa_in_z(c, a, 16)) }
+        else { a6_fcvt(c, oa_dbl(from), x, oa_in_v(c, a, 31)) }
+        oa_done_v(c, v, x)
+    }
+}
+fn oa_e_fbin(c: Dyn, j: i64) -> i64 {
+    let v = ow_jg(c, j, 2)
+    let k = ow_jg(c, j, 6)                            // the opcode of SSE
+    let a = oa_in_v(c, ow_jg(c, j, 3), 30)
+    let b = oa_in_v(c, ow_jg(c, j, 4), 31)
+    let x = oa_out_v(c, v, 31)
+    a6_f3(c, oa_dbl(ow_jg(c, j, 1)), if k == 88 { a6_fadd() } else if k == 89 { a6_fmul() } else if k == 92 { a6_fsub() } else { a6_fdiv() }, x, a, b)
+    oa_done_v(c, v, x)
+}
+fn oa_e_mov(c: Dyn, j: i64) -> i64 {
+    let v = ow_jg(c, j, 2)
+    let a = ow_jg(c, j, 3)
+    let l = ow_vg(c, v, v_loc())
+    if l < 0 { 0 }
+    else if ow_pk(a) == 1 { oa_copy(c, l, ow_loc(c, a)) }
+    else if l < 64 { oa_place_of(c, l, a) }
+    else { oa_at(c, 3, oa_in_z(c, a, 16), 31, oa_slot(c, l)) }
+}
+
+// ─── calls ───────────────────────────────────────────────────────────────────────────────
+// the arguments: those for the stack are stored at [sp + base], the others enter the move table. `fixed`: how
+// many are left before the variable ones, which Apple passes on the stack, all of them
+fn oa_e_args(c: Dyn, x: i64, n: i64, g: i64, f: i64, s: i64, base: i64, fixed: i64) -> i64 {
+    if n == 0 { 0 } else {
+        let p = ow_eg(c, x)
+        let fl = ow_is_f(ow_eg(c, x + 1))
+        if fl && f < 8 && fixed > 0 { ow_mv_add(c, 32 + f, ow_loc(c, p), p)  oa_e_args(c, x + 2, n - 1, g, f + 1, s, base, fixed - 1) }
+        else if fl == false && g < 8 && fixed > 0 { ow_mv_add(c, g, ow_loc(c, p), p)  oa_e_args(c, x + 2, n - 1, g + 1, f, s, base, fixed - 1) }
+        else {
+            if oa_is_v(ow_loc(c, p)) { oa_at(c, 7, ow_loc(c, p) - 32, 31, base + 8 * s) } else { oa_at(c, 3, oa_in_z(c, p, 16), 31, base + 8 * s) }
+            oa_e_args(c, x + 2, n - 1, g, f, s + 1, base, fixed - 1)
+        }
+    }
+}
+fn oa_e_setup(c: Dyn, j: i64, base: i64) -> i64 {
+    let f = ow_jg(c, j, 3)
+    let va = ow_jg(c, j, 9)
+    x6_setlen(c, b_mv(), 0)
+    oa_e_args(c, ow_jg(c, j, 6), ow_jg(c, j, 7), 0, 0, 0, base, if va > 0 { va - 1 } else { 1000000 })
+    if ow_direct(f) == false { ow_mv_add(c, 9, ow_loc(c, f), f) }
+    ow_mv_all(c, oa_copy, oa_place_of, 15, 63)
+}
+fn oa_e_call(c: Dyn, j: i64) -> i64 {
+    let f = ow_jg(c, j, 3)
+    let v = ow_jg(c, j, 2)
+    oa_e_setup(c, j, 0)
+    if ow_direct(f) { a6_bl(c, ow_ps_sym(f)) } else { a6_blr(c, 9) }
+    if v >= 0 && ow_vg(c, v, v_uses()) > 0 { oa_copy(c, ow_vg(c, v, v_loc()), if ow_is_f(ow_jg(c, j, 1)) { 32 } else { 0 }) } else { 0 }
+}
+fn oa_e_tail(c: Dyn, j: i64) -> i64 {
+    let f = ow_jg(c, j, 3)
+    oa_e_setup(c, j, x6_g(c, w_frame()) + x6_g(c, w_push()))
+    oa_e_leave(c)
+    if ow_direct(f) { a6_b(c, ow_ps_sym(f)) } else { a6_br(c, 9) }
+}
+
+// ─── the frame ───────────────────────────────────────────────────────────────────────────
+// from sp upwards: outgoing stack arguments, spill slots, allocas that stay in memory, the saved registers in
+// pairs, the frame record, incoming stack arguments. sp is a multiple of 16 all the time
+fn oa_next_used(c: Dyn, r: i64) -> i64 { if r > 28 { 0 - 1 } else if x6_g(c, w_used() + r * 8) == 1 { r } else { oa_next_used(c, r + 1) } }
+fn oa_e_push(c: Dyn, r0: i64) -> i64 {
+    let a = oa_next_used(c, r0)
+    if a >= 0 {
+        let b = oa_next_used(c, a + 1)
+        a6_push(c, a, b)
+        x6_p(c, w_push(), x6_g(c, w_push()) + 16)
+        if b >= 0 { oa_e_push(c, b + 1) } else { 0 }
+    } else { 0 }
+}
+fn oa_e_pop(c: Dyn, r0: i64) -> i64 {
+    let a = oa_next_used(c, r0)
+    if a >= 0 {
+        let b = oa_next_used(c, a + 1)
+        if b >= 0 { oa_e_pop(c, b + 1) }
+        a6_pop(c, a, b)
+    } else { 0 }
+}
+fn oa_e_leave(c: Dyn) -> i64 {
+    a6_addi(c, 31, 31, x6_g(c, w_frame()), 14)
+    oa_e_pop(c, 19)
+    if x6_g(c, w_calls()) == 1 { a6_pop(c, 29, 30) } else { 0 }
+}
+// where the parameters arrive
+fn oa_e_params(c: Dyn, k: i64, n: i64, g: i64, f: i64) -> i64 {
+    if k < n {
+        let l = ow_vg(c, k, v_loc())
+        if ow_is_f(ow_vg(c, k, v_ty())) { if f < 8 && l >= 0 { ow_mv_add(c, l, 32 + f, 0) }  oa_e_params(c, k + 1, n, g, f + 1) }
+        else { if g < 8 && l >= 0 { ow_mv_add(c, l, g, 0) }  oa_e_params(c, k + 1, n, g + 1, f) }
+    } else { 0 }
+}
+fn oa_e_stack_params(c: Dyn, k: i64, n: i64, g: i64, f: i64, s: i64) -> i64 {
+    if k < n {
+        let fl = ow_is_f(ow_vg(c, k, v_ty()))
+        let onstk = if fl { f >= 8 } else { g >= 8 }
+        let l = ow_vg(c, k, v_loc())
+        if onstk && l >= 0 {
+            let at = x6_g(c, w_frame()) + x6_g(c, w_push()) + 8 * s
+            if oa_is_reg(l) { oa_at(c, 11, l, 31, at) } else { oa_at(c, 11, 16, 31, at)  oa_copy(c, l, 16) }
+        }
+        oa_e_stack_params(c, k + 1, n, if fl { g } else { g + 1 }, if fl { f + 1 } else { f }, if onstk { s + 1 } else { s })
+    } else { 0 }
+}
+fn oa_e_enter(c: Dyn) -> i64 {
+    x6_p(c, w_push(), 0)
+    if x6_g(c, w_calls()) == 1 {
+        a6_push(c, 29, 30)
+        a6_ai(c, 1, 0, 29, 31, 0, 0)
+        x6_p(c, w_push(), 16)
+    }
+    oa_e_push(c, 19)
+    let top = ow_place_mem(c, 0, x6_len(c, b_v()) / 320, x6_g(c, w_out()) + 8 * x6_g(c, w_slots()))
+    x6_p(c, w_frame(), ((top + 15) / 16) * 16)
+    a6_addi(c, 31, 31, 0 - x6_g(c, w_frame()), 14)
+    x6_setlen(c, b_mv(), 0)
+    let n = x6_g(c, w_npar())
+    oa_e_params(c, 0, n, 0, 0)
+    ow_mv_all(c, oa_copy, oa_place_of, 15, 63)
+    oa_e_stack_params(c, 0, n, 0, 0, 0)
+}
+
+// ─── blocks in code order ────────────────────────────────────────────────────────────────
+fn oa_fix(c: Dyn, at: i64, b: i64) -> i64 { x6_push(c, b_fx(), at)  x6_push(c, b_fx(), b) }
+fn oa_jump(c: Dyn, b: i64) -> i64 { if b == x6_g(c, w_next()) { 0 } else { oa_fix(c, a6_jmp(c), b) } }
+fn oa_e_cbr(c: Dyn, j: i64) -> i64 {
+    let t = ow_jg(c, j, 6)
+    let e = ow_jg(c, j, 7)
+    let f = x6_g(c, w_fuse())
+    let turn = t == x6_g(c, w_next())
+    let to = if turn { e } else { t }
+    if f >= 0 { x6_p(c, w_fuse(), 0 - 1)  oa_fix(c, a6_jcc(c, if turn { a6_not(f) } else { f }), to) }
+    else { let r = oa_in(c, ow_jg(c, j, 3), 16)  oa_fix(c, a6_jz(c, 0, if turn { 0 } else { 1 }, r), to) }
+    if turn { 0 } else { oa_jump(c, e) }
+}
+fn oa_e_ret(c: Dyn, j: i64) -> i64 {
+    let ty = ow_jg(c, j, 1)
+    if ow_is_f(ty) { oa_finto(c, 0, ow_jg(c, j, 3)) } else if ty != 0 { oa_into(c, 0, ow_jg(c, j, 3)) }
+    oa_e_leave(c)
+    a6_ret(c)
+}
+fn oa_e_ins(c: Dyn, j: i64, e: i64) -> i64 {
+    if j < e {
+        let op = ow_jg(c, j, 0)
+        if op == 0 { 0 }
+        else if op == o_mov() { oa_e_mov(c, j) }
+        else if op == o_bin() { oa_e_bin(c, j) }
+        else if op == o_icmp() { oa_e_icmp(c, j) }
+        else if op == o_test() { oa_e_test(c, j) }
+        else if op == o_cbr() { oa_e_cbr(c, j) }
+        else if op == o_br() { oa_jump(c, ow_jg(c, j, 6)) }
+        else if op == o_call() { oa_e_call(c, j) }
+        else if op == o_ovf() { oa_e_ovf(c, j) }
+        else if op == o_load() { oa_e_load(c, j) }
+        else if op == o_store() { oa_e_store(c, j) }
+        else if op == o_regs() { oa_e_regs(c, j) }
+        else if op == o_lea() { oa_e_lea(c, j) }
+        else if op == o_sel() { oa_e_sel(c, j) }
+        else if op == o_ret() { oa_e_ret(c, j) }
+        else if op == o_tail() { oa_e_tail(c, j) }
+        else if op == o_unr() { a6_brk(c) }
+        else if op == o_conv() { oa_e_conv(c, j) }
+        else if op == o_fbin() { oa_e_fbin(c, j) }
+        else if op == o_fcmp() { oa_e_fcmp(c, j) }
+        else { let d = oa_out(c, ow_jg(c, j, 2), 16)  a6_ai(c, 1, 0, d, 31, 0, 0)  oa_done(c, ow_jg(c, j, 2), d) }     // o_sp
+        oa_e_ins(c, j + 1, e)
+    } else { 0 }
+}
+fn oa_e_blocks(c: Dyn, i: i64, n: i64) -> i64 {
+    if i < n {
+        let b = x6_at(c, b_ord(), i)
+        x6_p(c, w_next(), if i + 1 < n { x6_at(c, b_ord(), i + 1) } else { 0 - 1 })
+        ow_bp(c, b, k_at(), x6_len(c, 64))
+        oa_e_ins(c, ow_bg(c, b, k_j0()), ow_bg(c, b, k_j1()))
+        oa_e_blocks(c, i + 1, n)
+    } else { 0 }
+}
+fn oa_emit(c: Dyn, nb: i64) -> i64 {
+    oa_e_enter(c)
+    ow_order(c, 0, nb, 0)
+    ow_order(c, 0, nb, 1)
+    oa_e_blocks(c, 0, x6_len(c, b_ord()) / 8)
+    for i in 0..(x6_len(c, b_fx()) / 16) {
+        let to = ow_bg(c, x6_at(c, b_fx(), 2 * i + 1), k_at())
+        if to < 0 { ow_fail(c, 12, 0) } else if a6_land(c, x6_at(c, b_fx(), 2 * i), to) == false { ow_fail(c, 19, 0) } else { 0 }
+    }
+    0
+}
+
+// ─── the Mach-O object ───────────────────────────────────────────────────────────────────
+// always these five sections: 1 code, 2 constants, 3 constants with addresses, 4 data, 5 zeroes (the numbers of elf.ax)
+fn oa_buf(i: i64) -> i64 { if i == 1 { 64 } else if i == 2 { els_ro() } else if i == 3 { els_rr() } else { els_data() } }
+fn oa_name16(c: Dyn, s: Str) -> i64 { x6_str(c, els_out(), s)  for _i in 0..(16 - len(s)) { x6_b(c, els_out(), 0) }  0 }
+fn oa_n_rel(c: Dyn, sect: i64) -> i64 {
+    var n := 0
+    for i in 0..(x6_len(c, x6s_rel()) / 40) {
+        if x6_at(c, x6s_rel(), i * 5) == sect { n := n + (if sect == 1 && x6_at(c, x6s_rel(), i * 5 + 4) != 0 { 2 } else { 1 }) }
+    }
+    n
+}
+// Every use names its symbol. An offset is a relocation of its own before the one for an instruction; an
+// address in the data has it in its word.
+fn oa_rels(c: Dyn, sect: i64) -> i64 {
+    let o = els_out()
+    for i in 0..(x6_len(c, x6s_rel()) / 40) {
+        if x6_at(c, x6s_rel(), i * 5) == sect {
+            let at = x6_at(c, x6s_rel(), i * 5 + 1)
+            let ty = x6_at(c, x6s_rel(), i * 5 + 2)
+            let add = x6_at(c, x6s_rel(), i * 5 + 4)
+            let s = el_sy(c, x6_at(c, x6s_rel(), i * 5 + 3), sy_ref())
+            x6_need(c, o, 16)
+            if sect == 1 {
+                if add != 0 { x6_w32(c, o, at)  x6_w32(c, o, (add + 0x100_0000) % 0x100_0000 + 0xa400_0000) }
+                x6_w32(c, o, at)
+                x6_w32(c, o, s + (if ty % 2 == 1 || ty == 2 { 0x100_0000 } else { 0 }) + 0xc00_0000 + ty * 0x1000_0000)
+            } else { x6_w32(c, o, at)  x6_w32(c, o, s + 0xe00_0000) }
+        }
+    }
+    0
+}
+// is symbol s in the object, and before the ones other files see?
+fn oa_has(c: Dyn, s: i64) -> Bool { el_sy(c, s, sy_sect()) != 0 || el_sy(c, s, sy_ref()) != 0 }
+fn oa_local(c: Dyn, s: i64) -> Bool { el_sy(c, s, sy_sect()) != 0 && el_sy(c, s, sy_bind()) < 2 }
+// the symbol table's order: a list of our symbols, each of which learns its number
+fn oa_order(c: Dyn) -> Dyn {
+    let ns = x6_len(c, els_sym()) / 80
+    for i in 0..(x6_len(c, x6s_rel()) / 40) { el_sy_set(c, x6_at(c, x6s_rel(), i * 5 + 3), sy_ref(), 1) }
+    let out = list()
+    for s in 0..ns { if oa_has(c, s) && oa_local(c, s) { push(out, s) } }
+    for s in 0..ns { if oa_has(c, s) && oa_local(c, s) == false { push(out, s) } }
+    for i in 0..len(out) { el_sy_set(c, get(out, i), sy_ref(), i) }
+    out
+}
+fn oa_file(c: Dyn) -> i64 {
+    let o = els_out()
+    x6_init(c, o, 65536)
+    let syms = oa_order(c)
+    // an address in the data keeps its offset in its word
+    for i in 0..(x6_len(c, x6s_rel()) / 40) {
+        let sect = x6_at(c, x6s_rel(), i * 5)
+        if sect != 1 { x6_set(c, oa_buf(sect), x6_at(c, x6s_rel(), i * 5 + 1) / 8, x6_at(c, x6s_rel(), i * 5 + 4)) }
+    }
+    let size = list()
+    let addr = list()
+    var a := 0
+    for i in 0..6 {
+        let n = if i == 0 { 0 } else if i == 5 { x6_g(c, els_bss()) } else { x6_len(c, oa_buf(i)) }
+        a := ((a + 15) / 16) * 16
+        push(size, n)
+        push(addr, a)
+        a := a + n
+    }
+    let n0 = 32 + 72 + 5 * 80 + 24
+    let head = ((n0 + 15) / 16) * 16
+    let filled = get(addr, 5)
+    // the header, one segment with all sections, the symbol table
+    x6_need(c, o, head)
+    for v in [0xfeed_facf, 0x100_000c, 0, 1, 2, n0 - 32, 0, 0, 0x19, 72 + 5 * 80] { x6_w32(c, o, v) }
+    oa_name16(c, "")
+    for v in [0, a, head, filled] { x6_w64(c, o, v) }
+    for v in [7, 7, 5, 0] { x6_w32(c, o, v) }
+    var r := head + filled
+    for i in 1..6 {
+        let k = if i == 5 { 0 } else { oa_n_rel(c, i) }
+        oa_name16(c, if i == 1 { "__text" } else if i < 4 { "__const" } else if i == 4 { "__data" } else { "__bss" })
+        oa_name16(c, if i < 3 { "__TEXT" } else { "__DATA" })
+        x6_w64(c, o, get(addr, i))
+        x6_w64(c, o, get(size, i))
+        for v in [if i == 5 { 0 } else { head + get(addr, i) }, 4, if k > 0 { r } else { 0 }, k, if i == 1 { 0x8000_0400 } else if i == 5 { 1 } else { 0 }, 0, 0, 0] { x6_w32(c, o, v) }
+        r := r + 8 * k
+    }
+    // names: a zero byte, then each with the `_` that the system's names have
+    var at := 1
+    for i in 0..len(syms) { at := at + el_sy(c, get(syms, i), sy_len()) + 2 }
+    for v in [2, 24, r, len(syms), r + 16 * len(syms), at] { x6_w32(c, o, v) }
+    for i in 1..5 { x6_align(c, o, 16, 0)  x6_cat(c, o, oa_buf(i), 0, get(size, i)) }
+    x6_align(c, o, 16, 0)
+    for i in 1..5 { oa_rels(c, i) }
+    var name := 1
+    for i in 0..len(syms) {
+        let s = get(syms, i)
+        let sect = el_sy(c, s, sy_sect())
+        x6_need(c, o, 16)
+        x6_w32(c, o, name)
+        x6_b(c, o, if sect == 0 { 1 } else if oa_local(c, s) { 14 } else { 15 })
+        x6_b(c, o, sect)
+        x6_w16(c, o, if el_sy(c, s, sy_bind()) == 3 { 128 } else { 0 })
+        x6_w64(c, o, if sect == 0 { 0 } else { get(addr, sect) + el_sy(c, s, sy_off()) })
+        name := name + el_sy(c, s, sy_len()) + 2
+    }
+    x6_need(c, o, 1)
+    x6_b(c, o, 0)
+    for i in 0..len(syms) {
+        x6_need(c, o, 2)
+        x6_b(c, o, 95)
+        x6_cat(c, o, els_src(), el_sy(c, get(syms, i), sy_name()), el_sy(c, get(syms, i), sy_len()))
+        x6_need(c, o, 2)
+        x6_b(c, o, 0)
+    }
+    0
+}
+/// Compile LLVM IR text to an arm64 Mach-O object. The answer is ["", object bytes], or [why the text is refused, ""].
+pub fn oa_object(ir: Str) -> List[Str] {
+    let c = ow_new(ir)
+    x6_p(c, w_arm(), 1)
+    ow_compile_by(c, oa_emit)
+    let e = ow_why_not(c)
+    if len(e) > 0 { return [e, ""] }
+    oa_file(c)
+    ["", x6_to_str(c, els_out())]
+}
