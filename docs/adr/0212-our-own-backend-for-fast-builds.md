@@ -28,11 +28,12 @@ the same IR text, so any program is a test.
    made a shift.
 4. **`ax build --backend=own`** or `AX_BACKEND=own`, for `build`, `run` and `test`. x86-64 Linux only.
 5. **The executable is written directly, without a linker.** The runtime and libc are the same in every build.
-   `rebuild-native.sh` therefore links them once into a complete program, the *base* (`own.exe`, and
-   `owngc.exe` with the collector). A build copies the base and appends its own code and data as two more
+   `rebuild-native.sh` therefore makes a complete program of the runtime once, the *base* (`own.exe`, `owngc.exe`
+   with the collector, `owninterp.exe` with the interpreter too; see "The base"). A build copies the base and appends its own code and data as two more
    segments. All addresses are fixed, so every reference is settled while writing.
-6. **Where that does not fit, an object file goes to the linker driver:** a program that embeds the interpreter,
-   manual memory, a runtime newer than the base, or a libc function the base has no entry for.
+6. **Where that does not fit, an object file goes to the linker driver:** a runtime or an MLIR kernel given as an
+   object file, or a libc function the base has no entry for. Manual memory and a runtime newer than the base get
+   a base made on the spot, in 30 ms.
 
 The three modules are `x64.ax` (instructions), `elf.ax` (object file and executable) and `own.ax` (IR to code).
 
@@ -85,7 +86,7 @@ assumption that our emitter's IR has no undefined behaviour. Checked against out
 
 ## What is refused
 
-Inline assembly (`gc.ll` has some, so the collector itself is always clang's), vectors, `switch`, `invoke`,
+Inline assembly other than the one text that saves the registers for the collector, vectors, `switch`, `invoke`,
 atomics, unsigned division, arithmetic on i8 (it can be loaded, stored and widened), most uses of i16, wider types than
 i64 except the pair of an overflow check, intrinsics other than the three overflow checks and the frame address, a
 `getelementptr` with two variable indices, and module-level assembly. No program of ours needs these today. On a platform other than x86-64 Linux the option is refused.
@@ -158,7 +159,7 @@ ADR-0198) is faster without a JIT except for hot scalar loops.
 
 - `llvm.ax` is now the interface of two backends. A new kind of IR line has to be added to `own.ax` too;
   `scripts/ax-own-test.py` in CI shows it when it is missing.
-- An executable of this kind is about 160 KB, because it holds the whole runtime.
+- An executable of this kind is about 110 KB, because it holds the whole runtime.
 - It has no unwind tables and no debug information, as before.
 - axc grows by about 120 KB (3%).
 - The CI step (`ax-own-test.py -j 4`) takes 3.5 minutes on the machine above and at most 6.5 GB of memory. Two probes
@@ -192,16 +193,46 @@ functions; a table built from the parse the evaluator already has; and deaths as
 
 ## The compiler for the edit cycle
 
-`scripts/rebuild-native.sh --dev` builds axc from source with this backend: 6.5 s, of which clang does the linking only.
-The compiler of the last full build emits the source; the runtime and the collector are clang's and are only compiled
-again when they change. There is no fixpoint check, and such an axc never becomes a seed. The gate before a commit is
-still clang and the fixpoint. One full run of the test suite on such an axc passed.
+`scripts/rebuild-native.sh --dev` builds axc from source with this backend in 8 s; neither clang nor a linker runs.
+The compiler of the last full build emits the source. There is no fixpoint check, and such an axc never becomes a
+seed. The gate before a commit is still clang and the fixpoint. One full run of the test suite on such an axc passed.
+
+## The base (2026-12-27, artex-afz0.2)
+
+At first the system's linker made the base from clang's object of the runtime. Now `elf_base` (`elf.ax`) writes it:
+`axc own-base out.exe in.ll ..` compiles the IR of the runtime, the collector and the interpreter as one text.
+
+- It is a program with fixed addresses that asks for libc and libm by name. It has the loader's tables and nothing
+  else: a hash table, the symbols, one address word per libc function, a start routine that calls `__libc_start_main`.
+- All of the runtime's functions and variables are symbols of it, because code from the JIT looks them up by name.
+- A linker lets a strong definition win over a weak one. Here the texts come in that order, strong first, and a
+  weak definition after another one of the same name is skipped. Two strong ones are an error.
+- String constants have the same names in every module. A name that starts with a dot belongs to its module.
+- A name that no module and no library defines is an error when the base is made. Otherwise the program would only
+  fail when it starts.
+
+A program goes on top of a base as before. axc is such a program: `rebuild-native.sh --own` makes it without clang
+and without a linker, runtime included.
+
+| axc | made by clang | made by itself |
+|---|---|---|
+| compile and link, from its IR | 28 s of processor time | 1.2 s |
+| emit the compiler, no collector | 5.0 s | 6.6 s |
+| size | 4.3 MB | 5.4 MB |
+
+(The first two rows are from different runs on the same machine; the 28 s is for clang's `-O2` with nothing cached.)
+
+`--own` starts from the compiler of the last build, not from the checked-in seed. The seed is IR text, and
+something has to compile it: on a new machine that is clang, once. A seed that is an executable would remove that,
+but nobody can read one in a review, and each platform would need its own. So the seed stays text, for now.
+`ax-own-test.py --part self` runs `--own` where every C compiler, assembler and linker is a program that fails.
 
 ## Next stages (beads under artex-afz0)
 
 1. Done 2026-12-27 (artex-afz0.2): the backend reads the one assembly text that saves the callee-saved registers,
    and refuses it in a function that has already changed one of them. The compiler, the runtime and the collector, all
-   from this backend, emit the compiler byte for byte as clang's build does, with and without the collector. Still
-   clang's: the default build, the objects of `rebuild-native.sh`, and the link of a program with the collector's runtime.
+   from this backend, emit the compiler byte for byte as clang's build does, with and without the collector. The
+   base is made without a linker. Still clang's: the default of `ax build`, the first build from the seed, the
+   restricted launcher, `AX_JIT=1`, and the last step of an MLIR kernel.
 2. Code speed where it is cheap: loop variables kept in registers across calls, division by any constant.
 3. arm64 for Apple Silicon.

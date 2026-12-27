@@ -32,7 +32,7 @@ cp "$root/scripts/ax" "$pkg/bin/"
 cp "$tmp/scripts/native-host.sh" "$lib/"
 printf '%s\n' "$AX_HOST" > "$lib/host"
 cp "$out"/{axc,interp.o,ax-restricted,rt.o,gc.o,rt.inl,rt.dyn} "$lib/"
-if [[ "$AX_HOST" == linux-x86_64 ]]; then cp "$out"/own{,gc}.exe "$lib/"; fi
+if [[ "$AX_HOST" == linux-x86_64 ]]; then cp "$out"/own{,gc,interp}.exe "$lib/"; fi
 cp "$tmp/compiler/selfhost"/{rt,gc}.ax "$lib/"
 cp "$root"/lib/std/*.ax "$pkg/lib/std/"
 cp "$root"/LICENSE-{APACHE,MIT} "$pkg/"
