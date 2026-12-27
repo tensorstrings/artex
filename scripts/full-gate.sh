@@ -34,6 +34,10 @@ mkdir "$C/tree" "$C/tmp"; tar --exclude=.git --exclude='*__ntest*' -cf - . | tar
 # some checks ask git for the tracked files: the copy gets an index of its own with the same list
 git ls-files -z > "$C/list"; ( cd "$C/tree" && git init -q && git add -f --pathspec-from-file="$C/list" --pathspec-file-nul ) > "$L/copy.log" 2>&1 || { echo copy FAILED; tail -5 "$L/copy.log"; exit 1; }
 cmp "$C/list" <(git -C "$C/tree" ls-files -z) || exit 1
+# The second round uses the axc of our own backend, which is what a build without LLVM gives; the first the optimized one
+# (ADR-0232).
+n="$C/tree/compiler/target/native"
+if [[ -x "$n/axc_own" ]]; then cp "$n/axc_own" "$n/axc.new" && mv "$n/axc.new" "$n/axc" || exit 1; echo "both compilers: the copy uses axc_own"; else echo "one compiler: LLVM made none"; fi
 own() { bwrap --dev-bind / / --unshare-net --bind "$C/tmp" /tmp --chdir "$C/tree" "$@"; }
 r() { n=$1; shift; local s=$SECONDS; "$@" > "$L"/$n.log 2>&1; echo "rc $?" >> "$L"/$n.log; echo "$((SECONDS - s))" > "$L"/$n.sec; }
 export AX_RESTRICTED_TEST=0   # runs below, alone: it has time limits

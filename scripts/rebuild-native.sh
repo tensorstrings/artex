@@ -25,6 +25,9 @@
 # concatenation, no hand-maintained list. Pass --refresh-seed to update the canonical pair
 # after a successful build. A plain rebuild never edits tracked files.
 #
+# Where LLVM's opt and llc are installed, the axc that is left at the end is gen2's IR compiled by them (ADR-0232): 1.4 to
+# 1.6 times faster and a quarter smaller. It must emit gen2 too. AX_AXC_OPT=0 keeps the one our own backend made.
+#
 # --dev (x86-64 Linux): a quick axc for the edit cycle, about 8 s. The compiler of the last full build
 # (axc_gen1) emits the current source. No fixpoint, no restricted launcher: it proves nothing, and it does not
 # become a seed. Do a full rebuild before a commit, and when a source needs a compiler newer than axc_gen1.
@@ -117,9 +120,9 @@ if (( own )); then
   printf '@ax_gc_default = global i64 0\n' > "$gcoff"
   if (( dev )); then
     [[ -x "$boot" ]] || { echo "rebuild-native: --dev needs one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
-    rm -f "$out/axc" "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe
+    rm -f "$out"/axc{,_own} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe
   else
-    rm -f "$out"/axc{_seed,_gen1,} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+    rm -f "$out"/axc{_seed,_gen1,_own,} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
     echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
     run_seed own-seed
     echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
@@ -129,7 +132,7 @@ if (( own )); then
     boot="$out/axc_seed" own_axc "$out/gen1.ll" "$out/axc_gen1" "$out/ownseed.exe"
   fi
 else
-rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+rm -f "$out"/axc{_seed,_gen1,_own,} "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
 echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
 # no collector here: axc_seed and axc_gen1 only emit, and rt.ll's weak floor closes its names
@@ -169,6 +172,32 @@ fi
 if (( dev )); then echo "==> --dev: no fixpoint"; else
 echo "==> stage E (gen3): fixpoint — axc re-emits itself under the collector, must equal gen2 byte-for-byte"
 AX_GC=1 emit_self "$out/axc" > "$out/gen3.ll" & job_gen3=$!      # compared after stage F
+fi
+
+# The optimized axc, beside the stages that follow: the same IR and runtime through LLVM. Kept like axc_seed under the
+# SHA-256 of what it is made of and how. -O2 for size is as fast here as plain -O2 and smaller. (`-Os` says nearly
+# the same, but LLVM after 22 refuses it.)
+fast_opts=(-O2 -force-attribute=optsize)
+fast_axc() {
+  local d="$out/fast" key="" opt="$1" llc="$2"
+  rm -rf "$d"; mkdir -p "$d"
+  if [[ -n "$objs" ]]; then key="$objs/$({ cat "$out/gen2.ll" "$gcoff" "$gc" "$rt" selfhost/link.ax selfhost/elf.ax selfhost/macho.ax; echo "${fast_opts[@]}"; "$opt" --version; "$llc" --version; } | sha).fast"; fi
+  if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$d/axc"; touch "$key"; else
+    if (( own )); then
+      "$opt" "${fast_opts[@]}" "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -relocation-model=static -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+        && "$boot" llvm-base "$d/base" "$gcoff" "$gc" "$rt" && "$boot" link-exe "$d/axc" "$d/base" "$d/axc.o" || return 1
+    else
+      "$opt" "${fast_opts[@]}" -mtriple=arm64-apple-macosx11.0.0 "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+        && "$boot" mac-exe "$d/axc" "$d/axc.o" "$gcoff" "$out/rt.o" "$out/gc.o" || return 1
+    fi
+    if [[ -n "$key" ]]; then cp "$d/axc" "$key.new" && mv "$key.new" "$key"; fi
+  fi
+  emit_self "$d/axc" | cmp -s - "$out/gen2.ll" || { echo "the compiler LLVM made emits another compiler" >&2; return 1; }
+}
+job_fast=""
+if (( !dev )) && [[ "${AX_AXC_OPT:-1}" != 0 ]]; then
+  if opt=$(llvm opt 2>/dev/null) && llc=$(llvm llc 2>/dev/null); then fast_axc "$opt" "$llc" & job_fast=$!
+  else echo "    (no LLVM opt and llc: axc stays as our own backend made it, which is slower)"; fi
 fi
 
 # The effect gradient's `axc build` embeds the interpreter for an un-native effect shape (ADR-0085). Emit
@@ -212,6 +241,12 @@ if (( !dev )); then
     exit 1
   fi
   echo "==> stage E: gen2 == gen3"
+  if [[ -n "$job_fast" ]]; then
+    wait "$job_fast" || { echo "rebuild-native: FAIL — LLVM did not make a working axc (AX_AXC_OPT=0 leaves this out)"; exit 1; }
+    mv -f "$out/axc" "$out/axc_own"       # the full gate tests this one too
+    mv -f "$out/fast/axc" "$out/axc"; rm -rf "$out/fast"
+    echo "==> stage E4: axc is the one LLVM optimized; it emits gen2 too"
+  fi
 fi
 
 if [[ -n "$objs" ]]; then find "$objs" -type f | xargs ls -t | tail -n +9 | xargs rm -f; fi
