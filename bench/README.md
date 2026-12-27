@@ -37,10 +37,11 @@ standard library only.
 | `rust-O`, `rust-debug` | `rustc --edition 2021 -C opt-level=3` (what `cargo --release` uses) / `-C opt-level=0 -C debug-assertions=on` (cargo's debug profile: overflow checks on) |
 | `node`, `bun` | the same `main.js` (plain JavaScript; there is no `tsc` here). node gets `--max-old-space-size=4096` |
 | `python` | `python3 -I main.py` (CPython 3.14) |
-| `ax-typed` | `scripts/ax build typed.ax`: native, fully typed source, no collector (a plain native build never frees memory) |
+| `ax-typed` | `scripts/ax build --backend=llvm typed.ax`: native, optimized by LLVM, fully typed source, no collector (a plain native build never frees memory) |
 | `ax-typed-gc` | the same source built and run with `AX_GC=1` (the collector linked in) |
 | `ax-dyn`, `ax-dyn-gc` | `dyn.ax`: the same program with the annotations stripped, built both ways |
 | `ax-region-gc` | `region.ax` where a workload has one (binary_trees: short-lived trees inside `with Region`) |
+| `ax-own`, `ax-own-gc` | `typed.ax` built by the default backend, which is written in Artex and does not optimize (ADR-0212), without and with the collector. All other native Artex rows use `--backend=llvm` |
 | `ax-interp` | `axc interp-run typed.ax`, the tree-walking interpreter, without `AX_GC` (raw `interp-run` does not collect unless asked) |
 | `ax-interp-gc` | the same with `AX_GC=1` |
 | `ax-jit` | `AX_JIT=1 AX_GC=1 axc interp-run`: the interpreter's opt-in JIT. The first (untimed) run fills a fresh JIT cache and its time is reported as the build time; the timed runs use the warm cache |

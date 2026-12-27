@@ -12,6 +12,7 @@ import sys
 
 ORDER = ["c-O2", "c-O0", "rust-O", "rust-debug", "node", "bun", "python",
          "ax-typed", "ax-typed-gc", "ax-dyn", "ax-dyn-gc", "ax-region-gc",
+         "ax-own", "ax-own-gc",
          "ax-interp", "ax-interp-gc", "ax-jit"]
 
 UNIT_NAME = {
@@ -116,8 +117,8 @@ def main():
     # ---- summary ----
     print("## Summary: Artex native typed against the others (ratios of ns/unit; >1x = Artex slower)")
     print()
-    print("| workload | unit | ax-typed ns/unit | vs C -O2 | vs Rust -O | vs node | vs Python | dyn / typed | GC time cost | GC peak RSS (off → on) | interp-gc / native | interp-gc / Python |")
-    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    print("| workload | unit | ax-typed ns/unit | vs C -O2 | vs Rust -O | vs node | vs Python | own backend / typed | dyn / typed | GC time cost | GC peak RSS (off → on) | interp-gc / native | interp-gc / Python |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|---|")
     for w, cs in by_w.items():
         t = cs.get("ax-typed", {}).get("nsu")
         def n(c):
@@ -135,7 +136,7 @@ def main():
         else:
             t_for = t
         print(f"| {w} | {UNIT_NAME.get(w, '')} | {tcell} | {fx(ratio(t_for, n('c-O2')))} | {fx(ratio(t_for, n('rust-O')))} | "
-              f"{fx(ratio(t_for, n('node')))} | {fx(ratio(t_for, n('python')))} | {fx(ratio(n('ax-dyn'), t))} | "
+              f"{fx(ratio(t_for, n('node')))} | {fx(ratio(t_for, n('python')))} | {fx(ratio(n('ax-own') if t is not None else n('ax-own-gc'), t_for))} | {fx(ratio(n('ax-dyn'), t))} | "
               f"{fx(gc_t)} | {gc_m} | {fx(ratio(n('ax-interp-gc'), t_for))} | {fx(ratio(n('ax-interp-gc'), n('python')))} |")
     print()
     print("Where `ax-typed` did not finish (CAP: the 6 GB address-space cap, since a plain native")
