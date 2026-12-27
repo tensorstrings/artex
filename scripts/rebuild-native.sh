@@ -2,18 +2,18 @@
 # Rebuild `axc` with NO Rust and NO C — from the checked-in seed + the current .ax source
 # (artex-0tb.14.4; C floor retired by ADR-0124).
 #
-# This is the "no host toolchain but clang is needed to build the compiler" proof. Like rustc
-# bootstrapping from a prebuilt beta, we ship the compiler's own LLVM IR as a seed
-# (compiler/seed/axc.ll.gz + rt.ll.gz) and use ONLY clang + those seeds + the current
-# selfhost/*.ax source to rebuild axc. The re-anchored fixpoint (bootstrap-restaging.md,
-# ADR-0033/0064): the seed may be STALE — it only has to parse the current source. The chain
-# seed -> gen1 -> gen2 -> gen3 converges: gen2 and gen3 are both the current-source compiler
-# compiling itself, so they must be byte-identical.
+# We ship the compiler's own LLVM IR as a seed (compiler/seed/axc.ll.gz + rt.ll.gz), which can be read, and
+# rebuild axc from it and the current selfhost/*.ax source. The seed may be STALE - it only has to parse the
+# current source (bootstrap-restaging.md, ADR-0033/0064). The chain seed -> gen1 -> gen2 -> gen3 converges: gen2
+# and gen3 are both the current-source compiler compiling itself, so they must be byte-identical.
 #
-#   seed  (checked-in IR)   clang seed.ll + seed rt.ll       -> axc_seed   [stale ok, pure IR]
+#   seed  (checked-in IR)   LLVM's lli runs it, once per seed: it makes itself a program   -> axc_seed
 #   gen1  axc_seed emits current source                      -> axc_gen1
 #   gen2  axc_gen1 emits current source                      -> axc        [current codegen]
 #   gen3  axc emits current source (under AX_GC=1)           -> assert == gen2  (fixpoint)
+#
+# On x86-64 Linux the compiler turns its IR into programs itself (own.ax, elf.ax; ADR-0212, ADR-0219): no C
+# compiler and no linker runs. On Apple Silicon clang still does that.
 #
 # Every link is emitted IR only (ADR-0124): the program module carries its own entry floor
 # (argv state + abort stubs), rt.ll the value model + the weak non-GC floor, gc.ll the
@@ -25,22 +25,19 @@
 # concatenation, no hand-maintained list. Pass --refresh-seed to update the canonical pair
 # after a successful build. A plain rebuild never edits tracked files.
 #
-# --own (x86-64 Linux, ADR-0212): the same chain without clang and without a linker. The compiler of the last
-# build (axc_gen1) takes the place of the seed, and our own backend makes every program, the runtime under it
-# included. The fixpoint is asserted as above.
-# --dev: that without the fixpoint, a quick axc for the edit cycle. It proves nothing. Do a full rebuild
-# before a commit, and when a source needs a compiler newer than axc_gen1. Neither makes the restricted
-# launcher or a seed.
+# --dev (x86-64 Linux): a quick axc for the edit cycle, about 8 s. The compiler of the last full build
+# (axc_gen1) emits the current source. No fixpoint, no restricted launcher: it proves nothing, and it does not
+# become a seed. Do a full rebuild before a commit, and when a source needs a compiler newer than axc_gen1.
 set -euo pipefail
-if [[ $# -gt 1 || ( $# == 1 && "$1" != --refresh-seed && "$1" != --dev && "$1" != --own ) ]]; then
-  echo "usage: $0 [--refresh-seed | --own | --dev]" >&2
+if [[ $# -gt 1 || ( $# == 1 && "$1" != --refresh-seed && "$1" != --dev ) ]]; then
+  echo "usage: $0 [--refresh-seed | --dev]" >&2
   exit 2
 fi
 
-dev=0; own=0
-case "${1:-}" in --dev) dev=1; own=1 ;; --own) own=1 ;; esac
+dev=0; if [[ "${1:-}" == --dev ]]; then dev=1; fi
 cd "$(dirname "$0")/../compiler"
 source ../scripts/native-host.sh
+own=0; if [[ "$AX_HOST" == linux-x86_64 ]]; then own=1; fi
 (( own )) || command -v clang >/dev/null || { echo "rebuild-native: clang not found (the compiled foundation)"; exit 2; }
 
 # Emitting the whole compiler is deeply recursive. Lift the stack limit so axc's recursive
@@ -109,26 +106,40 @@ link() {
   printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
 }
 boot="$out/axc_gen1"
+if (( dev && !own )); then echo "rebuild-native: --dev is for x86-64 Linux"; exit 2; fi
 if (( own )); then
-  [[ "$AX_HOST" == linux-x86_64 ]] || { echo "rebuild-native: --own and --dev are for x86-64 Linux"; exit 2; }
-  [[ -x "$boot" && -x "$out/ownaxc.exe" ]] || { echo "rebuild-native: --own and --dev need one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
   export AX_BACKEND=own
   compile() { local why; why=$("$boot" own-obj "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; }; }
-  # $1 = the IR of a compiler, $2 = the program, $3 = the base to put it on
+  # $1 = the IR of a compiler, $2 = the program, $3 = the runtime to put it on
   own_axc() {
-    "$boot" own-exe "$2.new" "$3" "$1" \
-      || { echo "rebuild-native: FAIL — our own backend did not make $2"; exit 1; }
+    "$boot" own-exe "$2.new" "$3" "$1" || { echo "rebuild-native: FAIL — our own backend did not make $2"; exit 1; }
     mv -f "$2.new" "$2"
   }
-  rm -f "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe
   printf '@ax_gc_default = global i64 0\n' > "$gcoff"
-  if (( !dev )); then
-    echo "==> stage C (gen1): the last axc_gen1 emits the compiler from current source, and compiles it itself"
-    # gen1 gets the runtime of the last build, as it gets the seed's in the other chain: the current rt.ax may
-    # need a function that only the current compiler emits
-    emit_self "$boot" > "$out/gen1.ll"
-    own_axc "$out/gen1.ll" "$out/axc_own1" "$out/ownaxc.exe"
-    boot="$out/axc_own1"
+  if (( dev )); then
+    [[ -x "$boot" ]] || { echo "rebuild-native: --dev needs one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
+    rm -f "$out/axc" "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe
+  else
+    rm -f "$out"/axc{_seed,_gen1,} "$out"/{rt,gc}.ax "$out"/{own,owngc,owninterp,llvm,llvmgc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+    echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
+    gunzip -c "$seed" > "$out/seed.ll"
+    gunzip -c "$rtseed" > "$rt"
+    key=""; if [[ -n "$objs" ]]; then key="$objs/$(cat "$out/seed.ll" "$rt" | sha256sum | cut -d' ' -f1).seed"; fi
+    if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$out/axc_seed"; touch "$key"; else
+      lli=""; for v in "${AX_LLVM_BIN:+$AX_LLVM_BIN/lli}" lli lli-22 lli-21 lli-20 lli-19 lli-18 lli-17; do
+        if [[ -n "$v" ]] && command -v "$v" >/dev/null; then lli="$v"; break; fi
+      done
+      [[ -n "$lli" ]] || { echo "rebuild-native: the first build runs the seed with LLVM's lli: install the package llvm (17 or newer), or set AX_LLVM_BIN"; exit 2; }
+      echo "    $lli runs the seed; about a minute, once per seed"
+      "$lli" -O0 --extra-module="$rt" "$out/seed.ll" own-seed "$out/axc_seed" "$out/seed.ll" "$rt" \
+        || { echo "rebuild-native: FAIL — the seed did not make itself a program"; exit 1; }
+      if [[ -n "$key" ]]; then cp "$out/axc_seed" "$key.new" && mv "$key.new" "$key"; fi
+    fi
+    echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
+    # gen1 gets the SEED's runtime: the current rt.ax may need a function that only the current compiler emits
+    "$out/axc_seed" own-base "$out/ownseed.exe" "$rt" || { echo "rebuild-native: FAIL — the seed's runtime"; exit 1; }
+    emit_self "$out/axc_seed" > "$out/gen1.ll"
+    boot="$out/axc_seed" own_axc "$out/gen1.ll" "$out/axc_gen1" "$out/ownseed.exe"
   fi
 else
 rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc,interp}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
@@ -171,8 +182,8 @@ compile "$gc" "$out/gc.o"
   echo '};'; } > "$out/rt.dyn"
 if [[ "$AX_HOST" != darwin-arm64 ]]; then export_dynamic="-Wl,--gc-sections,-z,noseparate-code,-z,pack-relative-relocs,--dynamic-list=$out/rt.dyn"; fi
 if (( own )); then
-  "$boot" own-base "$out/ownaxc.new.exe" "$gcoff" "$gc" "$rt" || { echo "rebuild-native: FAIL — our own backend did not make the runtime"; exit 1; }
-  own_axc "$out/gen2.ll" "$out/axc" "$out/ownaxc.new.exe"
+  "$boot" own-base "$out/ownaxc.exe" "$gcoff" "$gc" "$rt" || { echo "rebuild-native: FAIL — our own backend did not make the runtime"; exit 1; }
+  own_axc "$out/gen2.ll" "$out/axc" "$out/ownaxc.exe"
 else link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"
 fi
 
@@ -196,13 +207,15 @@ join "$job_interp" || { echo "rebuild-native: FAIL — interp.ll was refused"; e
 echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl, rt.dyn; ADR-0144)"
 "$out/axc" emit-inl > "$out/rt.inl"
 cp selfhost/rt.ax selfhost/gc.ax "$out/"
-# What `ax build --backend=own` appends a program to (ADR-0212, elf.ax elf_base): the runtime as a program
-# with fixed addresses, alone, with the collector, and with the interpreter too. Our own backend writes them.
-if [[ "$AX_HOST" == linux-x86_64 ]]; then
+# What a build puts a program on (ADR-0212, elf.ax elf_base): the runtime as a program with fixed addresses, alone,
+# with the collector, and with the interpreter too. Where LLVM's opt and llc are installed, the first two also as
+# LLVM compiles them, for --backend=llvm.
+if (( own )); then
   "$out/axc" own-base "$out/own.exe" "$rt"
   "$out/axc" own-base "$out/owngc.exe" "$gc" "$rt"
-  "$out/axc" own-base "$out/ownaxc.new.exe" "$gcoff" "$gc" "$rt"      # what --own and --dev put a compiler on
   "$out/axc" own-base "$out/owninterp.exe" "$gc" "$rt" "$out/interp.ll"
+  "$out/axc" llvm-base "$out/llvm.exe" "$rt" 2>/dev/null && "$out/axc" llvm-base "$out/llvmgc.exe" "$gc" "$rt" \
+    || echo "    (no LLVM opt and llc: --backend=llvm will not work)"
 fi
 
 echo "==> stage F: smoke test — axc build fib(10) -> 55 (pure emitted IR, no C anywhere)"
@@ -225,20 +238,14 @@ if (( !dev )); then
   echo "==> stage E: gen2 == gen3"
 fi
 
-if (( !own )) && [[ -n "$objs" ]]; then ls -t "$objs"/*.o | tail -n +9 | xargs rm -f; fi
+if [[ -n "$objs" ]]; then find "$objs" -type f | xargs ls -t | tail -n +9 | xargs rm -f; fi
 
-if (( !dev )); then if [[ -e "$out/ownaxc.new.exe" ]]; then mv -f "$out/ownaxc.new.exe" "$out/ownaxc.exe"; fi; fi
-if (( own && !dev )); then
-  cp "$out/axc" "$boot.new"; mv -f "$boot.new" "$out/axc_gen1"; rm -f "$boot"      # the next --own starts from this one
-  echo "==> OK: axc rebuilt by itself, without clang and without a linker; fixpoint byte-for-byte -> $out/axc"
-  exit 0
-fi
 if (( dev )); then echo "==> OK: a development axc -> $out/axc (not checked: run scripts/rebuild-native.sh before a commit)"; exit 0; fi
 
 echo "==> stage G: the restricted-execution launcher (compiler/restricted, ADR-0176) -> ax-restricted"
 ../scripts/build-restricted.sh
 
-echo "==> OK: axc rebuilt from source with clang + the checked-in seeds — NO Rust, NO cargo, NO C."
+echo "==> OK: axc rebuilt from source and the checked-in seeds."
 echo "        fixpoint byte-for-byte; -> $out/axc"
 
 if [[ "${1:-}" == --refresh-seed ]]; then
