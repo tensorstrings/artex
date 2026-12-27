@@ -160,10 +160,9 @@ fn main() -> i64 {
 
 *Snippet: `snippets/effects_2.ax`*
 
-Output (the first line is printed by the compiler driver; see [tooling](tooling.md)):
+Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the perform of `raise` in `main` — no handler the native tier can resolve at compile time encloses it (a perform inside a closure called away from its handler's body, or an op whose handler is installed in a shape only the effect runtime carries) (at docs/reference/snippets/effects_2.ax:23:33)
 5
 -1
 999
@@ -370,8 +369,8 @@ Output:
 `ax run` compiles natively when it can. When one region of a program cannot be compiled
 natively, the whole program runs on the interpreter tier, typically 2 to 100 times
 slower, after a one-line `note:` that names the region, the construct that forced it, its
-position and the reason (the example above: a raising lambda passed to a row-polymorphic
-function inside a `try`). `ax check --native f.ax` lists every such construct without building,
+position and the reason (for example a raising function that is stored in a list and called
+from there, [pitfalls](pitfalls.md) 9). `ax check --native f.ax` lists every such construct without building,
 and `ax build --native-only` refuses the fallback ([tooling](tooling.md)).
 
 Which handler shapes compile natively (ADR-0166):
@@ -379,6 +378,8 @@ Which handler shapes compile natively (ADR-0166):
 - **`try ... handle`** never resumes, so its body runs exactly once. It compiles to an early
   exit whatever the called functions do: typed `let`s, pushes onto lists they were given, I/O,
   a `panic` in some branch. An abort that leaves a `with Region { .. }` closes the region.
+- **A function passed as an argument** may perform: the callee is copied for that function, so its performs
+  reach the handler directly (ADR-0215). This holds for `map`, `filter` and `fold` of `std::list` and for your own.
 - **A handler whose clauses all end in `resume(..)`** (tail position) compiles each operation
   to a direct call of the clause. A perform used as a `match` scrutinee, or inside a loop with
   `continue`, is fine.
@@ -451,7 +452,7 @@ that must remember something works on a value passed as an operation argument.
 ## Not yet available
 
 - Effect rows as named aliases (`type Row = <a, b>` does not parse).
-- Passing a function that performs operations as a bare value on the native tier.
+- Native code for a function that performs operations and is stored (in a list or a field) before the call.
 - Effect rows are not first-class values you can store or pass around.
 
 *Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block).*
