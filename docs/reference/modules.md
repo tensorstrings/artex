@@ -12,6 +12,10 @@ upward imports.
 A project may ship its own `std/` directory; it shadows the shipped standard library of the
 same name.
 
+Of the `std/` modules, a program takes only the functions it can reach by name. The size of the library therefore does not
+slow a small program down, and `ax verify` reports on the library functions in use. `ax check lib/std/str.ax` checks all of
+a module.
+
 ## The project file `artex.pkg`
 
 ```
@@ -219,4 +223,4 @@ Output: `42`.
 - Dependencies on other projects: `artex.pkg` has no way to declare them.
 - Re-exporting (`pub use` was not exercised and is not documented).
 
-*Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects).*
+*Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects), ADR-0233 (library functions in reach).*
