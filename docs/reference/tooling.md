@@ -475,7 +475,7 @@ error[AX0005]: type error in `double`: ...
 | AX0000 | uncategorised (for example an `if` used as a value without `else`) |
 | AX0001 | lexical error: a byte that begins no token |
 | AX0002 | parse error (including a malformed `where` refinement) |
-| AX0003 | unbound variable (including a name in a `where` that is not a parameter) |
+| AX0003 | unbound variable (including a name in a `where` that is not a parameter), or a capitalised name that no constant, struct or variant has |
 | AX0004 | unbound function |
 | AX0005 | type mismatch (also non-exhaustive enum `match`, no such field, `List`/`Dict`/function-type and arity mismatches, an out-of-range narrow-int literal, wrong builtin arity) |
 | AX0006 | return type mismatch (also a `-> Never` function that can return) |
