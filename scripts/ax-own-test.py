@@ -245,7 +245,7 @@ def compare(d, a, b, seconds, env):
         if k == 1 and out[0][0] == "timeout": break
     if "timeout" in (out[0][0], out[-1][0]):
         return ("timeout (both)" if out[1][0] == "timeout" else "unsteady"), ""
-    if out[0] != out[2]: return ("unsteady" if out[0][0] == out[1][0] else "DIFFER"), "the exit status"
+    if out[0] != out[2]: return ("unsteady" if out[0][0] == out[1][0] else "DIFFER"), f"the exit status: llvm {out[0][0]} | own {out[1][0]}"
     if out[0] == out[1]: return ("agree" if out[0][0] == 0 else "agree (death)"), ""
     return "DIFFER", f"llvm {out[0][0]} {out[0][1][-200:]} {out[0][2][-200:]} | own {out[1][0]} {out[1][1][-200:]} {out[1][2][-200:]}"
 

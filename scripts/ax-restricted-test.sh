@@ -216,10 +216,12 @@ test_worker_is_killed_with_a_private_input() {
 # ── disclosure ────────────────────────────────────────────────────────────────────────────────
 test_n8_n9_every_private_ending_looks_the_same() {
   probe a18_private_endings
-  local first public="" kinds="" one
+  local first public="" kinds="" one limits
   for first in a z e p s f g c w; do
     put secret.txt "$first-PRIVATE-VALUE\n"; rm -rf "$tmp/same"
-    restricted --cpu 2 --wall 8 --memory 300 --stdout-bytes 2000 --input "$tmp/secret.txt" --results "$tmp/same" "$entry"
+    # on a busy host filling the memory alone can take 2 s of processor time, and that is not the limit it is for
+    limits=(--cpu 2 --wall 8); [[ "$first" != g ]] || limits=(--cpu 30 --wall 60)
+    restricted "${limits[@]}" --memory 300 --stdout-bytes 2000 --input "$tmp/secret.txt" --results "$tmp/same" "$entry"
     res="$tmp/same"; one="$rc|$out|$err"
     [[ -z "$public" ]] && public="$one"
     same "ending $first" "$one" "$public"
