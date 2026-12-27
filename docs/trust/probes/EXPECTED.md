@@ -87,7 +87,7 @@ it changes, update the documents (ADR-0174).
 | `h31_handler_missing_clause` | handler with no clause for `two`: check ok; dies `unhandled effect op \`two\`` on both (native after a fallback note) |
 | `h32_set_oob` | `set(xs, 10, 99)` on a 3-list: dies named and positioned, exit 1, both (artex-o9u.4; it was a silent no-op) |
 | `m01_region_escape` | region-born list stored outward through a helper: native default prints `[11, 22, 33]`, interpreter `[11, 22, 33]`, native `AX_GC=1` prints `7` |
-| `m02_memtok` | use after `mem_free`: `ax verify` prints a `manual ... use of \`p\` after free` line, headline `ok`, exit 0; run prints 0 |
+| `m02_memtok` | use after `mem_free`: `ax verify` prints a `manual ... use of \`p\` after free ... REFUTED` line, headline `verify FAILED`, exit 1; run prints 0 |
 | `t01_run_args` | `scripts/ax run t01_run_args.ax A B` prints the program path and two empty lines; the built binary and `axc interp-run` print `A`, `B` |
 | (not kept) | a file named `a$(touch PWNED).ax`: fixed: `ax run` used to create `PWNED` (the name reached a shell unquoted). Now covered by `scripts/hostile-names.sh` |
 
