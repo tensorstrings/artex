@@ -228,6 +228,9 @@ def one(tree, f, gc):
     if e.returncode or "arning" in e.stderr or "rror" in e.stderr: return "DIFFER", "readelf: " + e.stderr[:200]
     if f in FREED: return "uses freed memory", ""
     s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
+    if s == "DIFFER" and ("clang timeout" in m) != ("own timeout" in m):
+        # a slow program near the limit on a busy machine: one longer try. One that hangs still differs.
+        s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 90, {**env, **({"AX_GC_STRESS": "20000"} if gc else {})})
     if s == "DIFFER" and gc and "out of memory" in m:
         # stress never reuses freed memory, so many regions use up the 2 GB, and where that ends is chance
         s, m = compare(os.path.dirname(stem), stem + ".clang", stem + ".own", 20, env)

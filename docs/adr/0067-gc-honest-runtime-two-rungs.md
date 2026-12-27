@@ -121,6 +121,9 @@ ADR-0062 (wasm shim behavior), ADR-0068 (substrate endgame — `gc.c` is a port 
 
 ---
 
+> **Superseded by ADR-0225:** the collector no longer replaces `malloc` for the whole process, so neither
+> §5c-bonus nor the window below applies any more.
+
 **Amendment (2026-09-02, artex-bxnr.11): the loader-window carve-out to §5c-bonus.**
 
 §5c-bonus commits interposition to whole-process capture ("no blind spots"). One class is now
