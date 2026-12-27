@@ -364,6 +364,27 @@ The message says "a tuple" without the arity it found. Writing the parameter unt
 get past this: `t.2` on a `Dyn` receiver is refused by `ax check` (the receiver's type is
 unknown).
 
+`{"key": value, ..}` is a dict with these entries. The keys are string literals; for any other key
+use `insert(d, key, value)`. The empty dict is `dict()`, because `{}` is an empty block.
+
+```artex
+fn main() -> i64 {
+    let port = {"http": 80, "https": 443}
+    print(port["https"])
+    print(keys(port))
+    0
+}
+```
+
+*Snippet: `snippets/data_13.ax`*
+
+Output:
+
+```
+443
+[http, https]
+```
+
 A dict key must be a `Str`; `insert`, `has` and `get` refuse any other kind (`std::hashdict`,
 [stdlib](stdlib.md), is the dict for other keys). A Bool is a fine dict value, and prints as
 `true`/`false` when read back (ADR-0172). A set (`std::set`) is a dict, so its elements are `Str` too:

@@ -164,6 +164,11 @@ stay in scope after the loop.
   binding per iteration. Nothing else can be walked: for a `Str` write `for i in 0..len(s)` and
   `s[i]`, for a dict `for k in keys(d)`. The check refuses another type, and a `Dyn` that holds
   another value ends the program with a named error.
+- `for (a, b) in pairs { ... }` and `for P(x, y) in points { ... }` take each element apart, with the
+  patterns and the rules of `let` ([bindings](bindings.md), [data](data.md)).
+- `[e for x in xs if c]` is a list built by a loop: `e` for every `x` for which `c` holds. The `if` is optional, and
+  more `for` and `if` parts may follow; each one runs inside those to its left. It costs what the
+  loop with `push` costs.
 - `break` exits the innermost loop; `continue` skips to the next iteration. Neither carries a
   value.
 
@@ -233,6 +238,34 @@ Output:
 6
 10
 9
+```
+
+```artex
+fn main() -> i64 {
+    // the element of a list of tuples, taken apart
+    var total := 0
+    for (name, price) in [("tea", 3), ("cake", 5)] {
+        print("${name}: ${price}")
+        total := total + price
+    }
+    print(total)
+    // a list built by a loop
+    print([x * x for x in 1..=6 if x % 2 == 0])
+    print(["${row}${col}" for row in ["a", "b"] for col in 1..=2])
+    0
+}
+```
+
+*Snippet: `snippets/control_7.ax`*
+
+Output:
+
+```
+tea: 3
+cake: 5
+8
+[4, 16, 36]
+[a1, a2, b1, b2]
 ```
 
 A loop body is type-checked like any other code: the variables it uses keep their types inside
