@@ -30,8 +30,7 @@ which starts the checked-in seed once.
 
 - A Mac needs LLVM for its first build only. The restricted launcher's sandbox no longer reads or runs any toolchain.
 - A Linux machine builds a Mac program without LLVM: `AX_HOST=darwin-arm64 axc build x.ax`. The signature needs SHA-256,
-  which comes from OpenSSL there. With the collector on (`AX_GC=1`) such a build can crash: the collector frees
-  memory OpenSSL uses, a fault that any program calling such a library can meet. It has an issue of its own.
+  which comes from OpenSSL there.
 
 ## Evidence
 
@@ -43,6 +42,8 @@ All on x86-64 Linux; Mac programs ran on an emulated CPU (Unicorn) with stand-in
 - 135 native programs (examples, demos, documentation snippets): 130 gave the output and exit status of the Linux build; the
   other 5 need sockets or the clock, which have no stand-in.
 - The x86-64 output of own.ax for the compiler is byte for byte what it was.
+- The bootstrap, all of it on the emulated CPU: the seed under `lli` wrote a Mac compiler, that compiler wrote the IR the
+  Linux compiler writes for a Mac, and the program made from it wrote itself again with the collector on, byte for byte.
 
 Not covered: dyld, the kernel's signature check, `lli` running the seed on a Mac, the JIT's libraries, the sandbox launcher.
 The macOS CI job is their test.

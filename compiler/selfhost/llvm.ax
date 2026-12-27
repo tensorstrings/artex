@@ -1503,8 +1503,8 @@ fn ll_callclosure(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
 // tagged-i64 value model: integer args (size/offset/byte) are tagged fixnums, untagged internally;
 // pointers are heap addresses (low bit 0, so ptr↔int is identity). Runtime-internal + unsafe by
 // construction (ADR-0050); a refinement/grade-checked safe layer is a follow-up (artex-ypp.5).
-//   mem_alloc(n)        -> malloc(untag n), as an i64 pointer
-//   mem_realloc(p, n)   -> realloc(p, untag n), as an i64 pointer (ADR-0067 Rung A; realloc(0,n)=malloc)
+//   mem_alloc(n)        -> ax_rt_malloc(untag n), as an i64 pointer: malloc, or the collector (ADR-0225)
+//   mem_realloc(p, n)   -> ax_rt_regrow(p, untag n), as an i64 pointer (ADR-0067 Rung A; realloc(0,n)=malloc)
 //   mem_free(p)         -> free(p), returns tagged 0 (ADR-0067 Rung A)
 //   load64(p, off)      -> the i64 word at byte offset `untag off` (raw — a stored tagged value)
 //   store64(p, off, v)  -> store the i64 `v` at `untag off`; returns p
@@ -1685,7 +1685,7 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     else if f == "mem_alloc" {
         let n = emit_ll(get(args, 0), buf, ctr, scope)
         let s = lltmp(ctr)   let u1 = push(buf, "${s} = ashr i64 ${n}, 1")
-        let allocfn = if md_on(ctr) { "md_alloc" } else { "malloc" }
+        let allocfn = if md_on(ctr) { "md_alloc" } else { "ax_rt_malloc" }
         let p = lltmp(ctr)   let u2 = push(buf, "${p} = call i8* @${allocfn}(i64 ${s})")
         let pi = lltmp(ctr)  let u3 = push(buf, "${pi} = ptrtoint i8* ${p} to i64")
         pi
@@ -1698,7 +1698,7 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         let n = emit_ll(get(args, 1), buf, ctr, scope)
         let s = lltmp(ctr)   let u1 = push(buf, "${s} = ashr i64 ${n}, 1")
         let pp = lltmp(ctr)  let u2 = push(buf, "${pp} = inttoptr i64 ${p} to i8*")
-        let resize = if md_on(ctr) { "md_realloc" } else if ll_chk_on(ctr) { "ax_rt_realloc" } else { "realloc" }
+        let resize = if md_on(ctr) { "md_realloc" } else if ll_chk_on(ctr) { "ax_rt_realloc" } else { "ax_rt_regrow" }
         let q = lltmp(ctr)   let u3 = push(buf, "${q} = call i8* @${resize}(i8* ${pp}, i64 ${s})")
         let qi = lltmp(ctr)  let u4 = push(buf, "${qi} = ptrtoint i8* ${q} to i64")
         qi
@@ -2083,41 +2083,30 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     }
     // sys_dlopen(cstr) -> raw shared-object handle (0 on failure). The ADR-0100 JIT floor:
     // dlopen/dlsym are extern libc symbols like open/read (linking, not source). RTLD_NOW = 2 so a
-    // bad object fails at load, not at first call. The @ax_gc_loader_enter/exit bracket is the
-    // GC loader-window suppression (artex-bxnr.11, the ADR-0067 §5c-bonus carve-out): loader-
-    // internal allocations during the crossing forward untracked so the sweep cannot free live
-    // loader state. This ONE seam covers every route — rt.ax's ax_dlopen/ax_dlsym, eval.ax's
-    // interp shims, and direct user sys_dlopen all lower through here. The bracket is emitted
-    // UNCONDITIONALLY, so GC and non-GC builds still emit byte-identical IR (§5c's fixpoint-by-
-    // construction argument intact); rt.ll's enter/exit no-op when no GC state exists.
+    // bad object fails at load, not at first call. What the
+    // loader allocates comes from libc, which the collector does not see (ADR-0225).
     else if f == "sys_dlopen" {
         let p = emit_ll(get(args, 0), buf, ctr, scope)
-        let lw = lltmp(ctr)  let u0 = push(buf, "${lw} = call i64 @ax_gc_loader_enter()")
         let pp = lltmp(ctr)  let u1 = push(buf, "${pp} = inttoptr i64 ${p} to i8*")
         // RTLD_NOW | RTLD_LOCAL; Darwin otherwise exposes each JIT bundle globally.
         let mode = if ll_darwin_arm64() { "6" } else { "2" }
         let h = lltmp(ctr)   let u2 = push(buf, "${h} = call i8* @dlopen(i8* ${pp}, i32 ${mode})")
-        let lx = lltmp(ctr)  let u3 = push(buf, "${lx} = call i64 @ax_gc_loader_exit()")
         let hi = lltmp(ctr)  let u4 = push(buf, "${hi} = ptrtoint i8* ${h} to i64")
         hi
     }
-    // sys_dlsym(handle, cstr) -> raw fn address (0 if absent); call3 invokes it. Same loader-
-    // window bracket as sys_dlopen above (dlsym walks the same loader structures and allocates
-    // through the same interposed malloc — the std_rand do_lookup_x crash site).
+    // sys_dlsym(handle, cstr) -> raw fn address (0 if absent); call3 invokes it.
     else if f == "sys_dlsym" {
         let h = emit_ll(get(args, 0), buf, ctr, scope)
         let n = emit_ll(get(args, 1), buf, ctr, scope)
-        let lw = lltmp(ctr)  let u0 = push(buf, "${lw} = call i64 @ax_gc_loader_enter()")
         let hp = lltmp(ctr)  let u1 = push(buf, "${hp} = inttoptr i64 ${h} to i8*")
         let np = lltmp(ctr)  let u2 = push(buf, "${np} = inttoptr i64 ${n} to i8*")
         let a = lltmp(ctr)   let u3 = push(buf, "${a} = call i8* @dlsym(i8* ${hp}, i8* ${np})")
-        let lx = lltmp(ctr)  let u4 = push(buf, "${lx} = call i64 @ax_gc_loader_exit()")
         let ai = lltmp(ctr)  let u5 = push(buf, "${ai} = ptrtoint i8* ${a} to i64")
         ai
     }
     // region_enter()/region_exit() (ADR-0153 jzbq.3): the scoped-arena bracket — push/pop a bump
-    // arena over the untracked path (rt.ax ax_region_enter/exit; the interposed @malloc redirects
-    // mid-region allocations to the arena). Emitted UNCONDITIONALLY like the loader-window bracket
+    // arena over the untracked path (rt.ax ax_region_enter/exit; @ax_rt_malloc redirects
+    // mid-region allocations to the arena). Emitted UNCONDITIONALLY
     // above, so GC and non-GC builds emit byte-identical IR (the §5c fixpoint argument); rt.ll's
     // fns no-op on a null state and both return tagged 0 (the interp twin answers the same 0).
     else if f == "region_enter" {
@@ -7358,11 +7347,7 @@ fn ll_declares(buf: Dyn) -> Dyn {
     push(buf, "declare void @free(i8*)")
     push(buf, "declare i64 @ax_dlopen(i64)")
     push(buf, "declare i64 @ax_dlsym(i64, i64)")
-    // the bxnr.11 loader-window bracket (rt.ll; weak-floor-free — defined in rt.ax, no-op
-    // without GC state) — the sys_dlopen/sys_dlsym lowering calls these around each crossing.
-    push(buf, "declare i64 @ax_gc_loader_enter()")
-    push(buf, "declare i64 @ax_gc_loader_exit()")
-    // the ADR-0153 jzbq.3 region bracket (rt.ll; same posture as the loader bracket — defined in
+    // the ADR-0153 jzbq.3 region bracket (rt.ll; defined in
     // rt.ax, no-op without GC state): the region_enter/region_exit intrinsics + the row-15
     // clause-allocation seam (@rgncent/@rgncext lower through ax_region_cur/ax_region_set).
     push(buf, "declare i64 @ax_region_enter()")
@@ -7393,6 +7378,7 @@ fn ll_declares(buf: Dyn) -> Dyn {
     // the systems-layer allocator (artex-ypp.3): raw malloc, used by the mem_alloc intrinsic so a
     // self-hosted runtime (rt.ax) can build heap cells. The irreducible libc floor (ADR-0050).
     push(buf, "declare i8* @malloc(i64)")
+    ll_alloc_declares(buf)
     push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
     // IEEE float ops. `fval` is rt.ax over the @ax_strtod_bits bridge (libc strtod stays the
     // ADR-0068 honest floor — an extern decl in rt.ll, linking not source; ADR-0124). The boxed
@@ -7645,7 +7631,7 @@ fn ll_win_defs(buf: Dyn) -> Dyn {
      "define void @ax_rt_free(i8* %p) nounwind {", "%i = ptrtoint i8* %p to i64", "%e = call i64 @ax_rt_in(i64 %i)", "%z = icmp eq i64 %e, 0",
      "br i1 %z, label %own, label %done", "own:", "call void @free(i8* %p)", "br label %done", "done:", "ret void", "}",
      "define i8* @ax_rt_realloc(i8* %p, i64 %n) nounwind {", "%i = ptrtoint i8* %p to i64", "%e = call i64 @ax_rt_in(i64 %i)", "%z = icmp eq i64 %e, 0",
-     "br i1 %z, label %own, label %cell", "own:", "%q = call i8* @realloc(i8* %p, i64 %n)", "ret i8* %q",
+     "br i1 %z, label %own, label %cell", "own:", "%q = call i8* @ax_rt_regrow(i8* %p, i64 %n)", "ret i8* %q",
      "cell:", "%m = call i8* @malloc(i64 %n)", "%mz = icmp eq i8* %m, null", "br i1 %mz, label %none, label %copy", "none:", "ret i8* null",
      "copy:", "%room = sub i64 %e, %i", "%s = icmp ult i64 %n, %room", "%k = select i1 %s, i64 %n, i64 %room", "%cp = call i8* @memcpy(i8* %m, i8* %p, i64 %k)",
      "ret i8* %m", "}"], 0, buf)
@@ -7901,6 +7887,24 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
 // this Artex definition. The `@ax_<primitive>` runtime declares are omitted (they would clash with a
 // same-named define, and a pure-reader port calls only inline intrinsics); cross-port calls to
 // un-ported helpers are a follow-up rung as the value model is ported wholesale.
+// Where Artex code gets its memory (ADR-0225). In rt.ll these two are weak and forward to malloc and realloc;
+// the collector and manual mode define them. malloc itself stays libc's: what a C library allocates is not
+// ours to track or to free. The attributes are the ones LLVM knows malloc by, so an unused block still goes.
+fn ll_alloc_attrs() -> Str { "nounwind willreturn allockind(\"alloc,uninitialized\") allocsize(0) memory(inaccessiblemem: readwrite) \"alloc-family\"=\"malloc\"" }
+fn ll_alloc_declares(buf: Dyn) -> Dyn {
+    push(buf, "declare noalias i8* @ax_rt_malloc(i64) ${ll_alloc_attrs()}")
+    push(buf, "declare i8* @ax_rt_regrow(i8*, i64) nounwind")
+}
+fn ll_alloc_floor_defs(buf: Dyn) -> Dyn {
+    push(buf, "define weak noalias i8* @ax_rt_malloc(i64 %n) ${ll_alloc_attrs()} {")
+    push(buf, "%p = call i8* @malloc(i64 %n)")
+    push(buf, "ret i8* %p")
+    push(buf, "}")
+    push(buf, "define weak i8* @ax_rt_regrow(i8* %p, i64 %n) nounwind {")
+    push(buf, "%q = call i8* @realloc(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q")
+    push(buf, "}")
+}
 fn ll_lib_declares(buf: Dyn) -> Dyn {
     push(buf, "declare i8* @malloc(i64)")
     push(buf, "declare void @exit(i32)")   // the sys_exit floor (ADR-0136 L3)
@@ -8058,6 +8062,7 @@ fn ll_lib_floor_defs(buf: Dyn) -> Dyn {
     push(buf, "store i64 1, i64* @g_rg_any")
     push(buf, "ret i64 1")
     push(buf, "}")
+    ll_alloc_floor_defs(buf)
     push(buf, "define weak i64 @ax_gcs() nounwind {")
     push(buf, "%v = load i64, i64* @g_gcs_floor")
     push(buf, "ret i64 %v")
@@ -8212,7 +8217,7 @@ fn compile_ll_lib(src: Str) -> Str {
 // scan loop, header validation) + the hand-IR residue Artex cannot express — the three INTERPOSED
 // allocator symbols, the module cells, register spill, `llvm.frameaddress`, and the
 // pthread stack-base call. Same-module so -O2 inlines the accessors (cross-TU never does — probed).
-// gc.ax has NO string literals (a literal would lower to @ax_str_new -> the interposed malloc —
+// gc.ax has NO string literals (a literal would lower to @ax_str_new -> @ax_rt_malloc —
 // the untracked-alloc recursion trap); an accidental one fails the clang parse loudly (no
 // @ax_str_new declare here).
 // Mach-O's two-level namespace binds the generated modules to our allocator symbols
@@ -8301,12 +8306,12 @@ fn ll_alloc_floor(buf: Dyn, raw: Str, initial: Str) -> Dyn {
     push(buf, "}")
     push(buf, "define i64 @ax_rt_bump_slow(i64 %n) nounwind {")
     push(buf, "%r = ashr i64 %n, 1")
-    push(buf, "%p = call i8* @malloc(i64 %r)")
+    push(buf, "%p = call i8* @ax_rt_malloc(i64 %r)")
     push(buf, "%v = ptrtoint i8* %p to i64")
     push(buf, "ret i64 %v")
     push(buf, "}")
     // the untracked allocator: registry/snapshot/spill storage NEVER routes
-    // through the interposed @malloc below (the puxf.1 recursion trap). Zeroed (calloc).
+    // through @ax_rt_malloc below (the puxf.1 recursion trap). Zeroed (calloc).
     push(buf, "define i64 @ax_raw_alloc(i64 %n) nounwind {")
     push(buf, "%r = ashr i64 %n, 1")
     push(buf, "%p = call i8* @${raw}calloc(i64 %r, i64 1)")
@@ -8460,14 +8465,10 @@ fn ll_manual_lib() -> Str {
     push(buf, "@arena_state = internal global [23 x i64] zeroinitializer, align 16")
     ll_alloc_floor(buf, raw, "ptrtoint ([23 x i64]* @arena_state to i64)")
     if getenv("AX_MEMORY") == "manual-debug" { let u = md_lib(buf, raw)  0 }
-    push(buf, "define i8* @malloc(i64 %n) nounwind {")
+    push(buf, "define i8* @ax_rt_malloc(i64 %n) nounwind {")
     push(buf, "%cur = load i64, i64* getelementptr ([23 x i64], [23 x i64]* @arena_state, i64 0, i64 14)")
     push(buf, "%idle = icmp eq i64 %cur, 0")
-    push(buf, "br i1 %idle, label %plain, label %window")
-    push(buf, "window:")
-    push(buf, "%loader = load i64, i64* getelementptr ([23 x i64], [23 x i64]* @arena_state, i64 0, i64 12)")
-    push(buf, "%ok = icmp eq i64 %loader, 0")
-    push(buf, "br i1 %ok, label %arena, label %plain")
+    push(buf, "br i1 %idle, label %plain, label %arena")
     push(buf, "arena:")
     push(buf, "%p = call i64 @ax_region_bump(i64 %n)")
     push(buf, "%ptr = inttoptr i64 %p to i8*")
@@ -8498,11 +8499,11 @@ fn ll_manual_lib() -> Str {
     push(buf, "ret void")
     push(buf, "}")
     // Realloc must preserve the birth arena, including while a child is active.
-    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "define i8* @ax_rt_regrow(i8* %p, i64 %n) nounwind {")
     push(buf, "%null = icmp eq i8* %p, null")
     push(buf, "br i1 %null, label %fresh, label %find")
     push(buf, "fresh:")
-    push(buf, "%new = call i8* @malloc(i64 %n)")
+    push(buf, "%new = call i8* @ax_rt_malloc(i64 %n)")
     push(buf, "ret i8* %new")
     push(buf, "find:")
     push(buf, "%depth = load i64, i64* getelementptr ([23 x i64], [23 x i64]* @arena_state, i64 0, i64 13)")
@@ -8519,6 +8520,17 @@ fn ll_manual_lib() -> Str {
     push(buf, "ret i8* %ptr")
     push(buf, "plain:")
     push(buf, "%q = call i8* @${raw}realloc(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q")
+    push(buf, "}")
+    // realloc as a C library calls it: a new block is libc's, not the arena's (ADR-0225).
+    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "%null = icmp eq i8* %p, null")
+    push(buf, "br i1 %null, label %fresh, label %old")
+    push(buf, "fresh:")
+    push(buf, "%new = call i8* @${raw}realloc(i8* null, i64 %n)")
+    push(buf, "ret i8* %new")
+    push(buf, "old:")
+    push(buf, "%q = call i8* @ax_rt_regrow(i8* %p, i64 %n)")
     push(buf, "ret i8* %q")
     push(buf, "}")
     join_nl(buf)
@@ -8674,43 +8686,27 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "%t = add i64 %m, %nv")
     push(buf, "ret i64 %t")
     push(buf, "}")
-    // ── the three INTERPOSED symbols (§5c): every allocation in the process flows through here;
-    // $AX_GC=0 degrades them to plain libc forwarding. Transcribed from gc.c exactly; the gc.ax
-    // logic (ax_gci_maybe/ax_gci_hdr_idx, same module, tagged ABI) inlines at -O2. One post-gc.c
-    // addition: the bxnr.11 loader-window consult in @malloc/@realloc (the ADR-0067 §5c-bonus
-    // carve-out — see the block comments below and rt.ax's ax_gc_loader_enter/exit). ──
-    push(buf, "define i8* @malloc(i64 %n) nounwind {")
+    // ── the collector's allocator (ADR-0067 §5c, ADR-0225): Artex code allocates through @ax_rt_malloc and
+    // @ax_rt_regrow and nothing else does; malloc stays libc's. $AX_GC=0 makes them plain libc calls. free and
+    // realloc are still ours: they may get one of our blocks, from Artex code or from a C library that was
+    // given it, and our block does not start where libc's does. The gc.ax logic (ax_gci_maybe and
+    // ax_gci_hdr_idx, same module, tagged ABI) inlines at -O2. ──
+    push(buf, "define i8* @ax_rt_malloc(i64 %n) nounwind {")
     push(buf, "%on = call i64 @ax_gc_on_i()")
     push(buf, "%off = icmp eq i64 %on, 0")
     push(buf, "br i1 %off, label %plain, label %gc")
     push(buf, "plain:")
     push(buf, "%p0 = call i8* @${raw}calloc(i64 %n, i64 1)")
     push(buf, "ret i8* %p0")
-    // the loader-window consult (artex-bxnr.11): mid-crossing (GcState.loader_in@96 != 0) the
-    // allocation forwards UNTRACKED via plain: — no header, no track, no accrual (a mid-dlopen
-    // collect is never triggered from here). Loader-internal blocks are referenced only from
-    // loader-private heap structures the conservative machine-stack scan cannot see; tracking
-    // them means the sweep frees live loader state (do_lookup_x/_dl_fini SIGSEGVs). A null
-    // state falls through to the tracked path: in a GC-on process the state is created by the
-    // first tracked allocation, which provably precedes any crossing (the crossing's cstr
-    // argument is itself heap-built), so no window can open before the state exists.
     push(buf, "gc:")
     push(buf, "%st = call i64 @ax_gcs()")
     push(buf, "%stz = icmp eq i64 %st, 0")
-    push(buf, "br i1 %stz, label %track, label %lwchk")
-    push(buf, "lwchk:")
-    push(buf, "%lwa = add i64 %st, 96")
-    push(buf, "%lwp = inttoptr i64 %lwa to i64*")
-    push(buf, "%lw = load i64, i64* %lwp")
-    push(buf, "%inw = icmp ne i64 %lw, 0")
-    push(buf, "br i1 %inw, label %plain, label %rgchk")
+    push(buf, "br i1 %stz, label %track, label %rgchk")
     // the region consult (ADR-0153 jzbq.3): mid-region (region_cur@112 != 0, and NOT mid-collect
     // — gc_in@56 guards the collector's own allocations, e.g. pthread_getattr_np's first-collect
     // malloc, which must stay tracked-born-marked, never arena-born: an arena-born pthread block
     // would be freed by libc later and trip the row-17 death) the allocation bump-allocates from
-    // the CURRENT arena — untracked, headerless, freed wholesale at region exit. The loader
-    // window WINS over the region (checked first): loader-internal blocks are individually freed
-    // by ld.so through @free, so arena-placing them would corrupt or die loud. A bump failure
+    // the CURRENT arena — untracked, headerless, freed wholesale at region exit. A bump failure
     // (OOM, or a defensive cur/len floor) falls back to the tracked path — never null, never
     // garbage.
     push(buf, "rgchk:")
@@ -8747,7 +8743,7 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "%pi = ptrtoint i8* %p to i64")
     push(buf, "%ti = call i64 @ax_gc_track(i64 %pi, i64 %nt)")
     // LAYOUT: track returns the new entry's TAGGED index; the header word p[-1] holds it RAW
-    // (ti >> 1). The interposed realloc below writes its already-raw index verbatim — both RAW
+    // (ti >> 1). @ax_rt_regrow below writes its already-raw index verbatim — both RAW
     // at rest (the malloc-shifted vs realloc-raw asymmetry, transcribed from gc.c; ADR-0124).
     push(buf, "%raw = ashr i64 %ti, 1")
     push(buf, "%hp = getelementptr i8, i8* %b, i64 8")
@@ -8809,39 +8805,21 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "done:")
     push(buf, "ret void")
     push(buf, "}")
-    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "define i8* @ax_rt_regrow(i8* %p, i64 %n) nounwind {")
     push(buf, "%on = call i64 @ax_gc_on_i()")
     push(buf, "%off = icmp eq i64 %on, 0")
     push(buf, "br i1 %off, label %plain, label %gc")
     push(buf, "plain:")
     push(buf, "%q0 = call i8* @${raw}realloc(i8* %p, i64 %n)")
     push(buf, "ret i8* %q0")
-    // the loader-window consult (artex-bxnr.11): mid-crossing, ONLY the accrual/trigger is
-    // skipped (no collect fires inside dlopen/dlsym) — NOT a wholesale jump to plain:. A
-    // TRACKED %p must stay on the headered path below regardless of the window (its libc base
-    // is p-16; forwarding it verbatim to __libc_realloc would corrupt the heap); a suppressed
-    // or foreign %p already reaches plain: through the exact header validation (ax_gci_hdr_idx);
-    // a null %p routes through @malloc, which does its own window consult and suppresses.
     push(buf, "gc:")
     push(buf, "%nt0 = shl i64 %n, 1")
     push(buf, "%nt = or i64 %nt0, 1")
-    push(buf, "%st = call i64 @ax_gcs()")
-    push(buf, "%stz = icmp eq i64 %st, 0")
-    push(buf, "br i1 %stz, label %acc, label %lwchk")
-    push(buf, "lwchk:")
-    push(buf, "%lwa = add i64 %st, 96")
-    push(buf, "%lwp = inttoptr i64 %lwa to i64*")
-    push(buf, "%lw = load i64, i64* %lwp")
-    push(buf, "%inw = icmp ne i64 %lw, 0")
-    push(buf, "br i1 %inw, label %disp, label %acc")
-    push(buf, "acc:")
     push(buf, "%m = call i64 @ax_gci_maybe(i64 %nt)")
-    push(buf, "br label %disp")
-    push(buf, "disp:")
     push(buf, "%pz = icmp eq i8* %p, null")
     push(buf, "br i1 %pz, label %asmalloc, label %find")
     push(buf, "asmalloc:")
-    push(buf, "%pm = call i8* @malloc(i64 %n)")
+    push(buf, "%pm = call i8* @ax_rt_malloc(i64 %n)")
     push(buf, "ret i8* %pm")
     push(buf, "find:")
     push(buf, "%pi = ptrtoint i8* %p to i64")
@@ -8883,6 +8861,30 @@ fn ll_gc_alloc_defs(buf: Dyn, raw: Str, idx: Str, clockid: Str) -> Dyn {
     push(buf, "%qpi = ptrtoint i8* %qp to i64")
     push(buf, "%r = call i64 @ax_gc_repoint(i64 %it, i64 %qpi, i64 %nt)")
     push(buf, "ret i8* %qp")
+    push(buf, "}")
+    // realloc as a C library calls it: its own block, or none, goes to libc and never starts a collection.
+    push(buf, "define i8* @realloc(i8* %p, i64 %n) nounwind {")
+    push(buf, "%pz = icmp eq i8* %p, null")
+    push(buf, "br i1 %pz, label %plain, label %chk")
+    push(buf, "chk:")
+    push(buf, "%on = call i64 @ax_gc_on_i()")
+    push(buf, "%off = icmp eq i64 %on, 0")
+    push(buf, "br i1 %off, label %plain, label %gc")
+    push(buf, "gc:")
+    push(buf, "%pi = ptrtoint i8* %p to i64")
+    push(buf, "%it = call i64 @${idx}(i64 %pi)")
+    push(buf, "%neg = icmp slt i64 %it, 0")
+    push(buf, "br i1 %neg, label %rgn, label %ours")
+    push(buf, "rgn:")
+    push(buf, "%ro = call i64 @ax_region_owner(i64 %pi)")
+    push(buf, "%roz = icmp eq i64 %ro, 0")
+    push(buf, "br i1 %roz, label %plain, label %ours")
+    push(buf, "ours:")
+    push(buf, "%q = call i8* @ax_rt_regrow(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q")
+    push(buf, "plain:")
+    push(buf, "%q0 = call i8* @${raw}realloc(i8* %p, i64 %n)")
+    push(buf, "ret i8* %q0")
     push(buf, "}")
 }
 fn emit_ll_gclib(ftable: Dyn) -> Str {
