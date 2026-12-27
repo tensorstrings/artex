@@ -409,6 +409,8 @@ module.exports = grammar({
         ),
         // `let (a, b) = e` - tuple destructuring (ADR-0149)
         field('pattern', choice($.tuple_pattern, $.paren_pattern)),
+        // `let P(x, ..) = e` - struct destructuring (ADR-0217)
+        field('pattern', $.constructor_pattern),
       ),
       '=',
       field('value', $._expression),
@@ -560,7 +562,9 @@ module.exports = grammar({
       field('function', $._expression),
       field('arguments', $.arguments),
     )),
-    arguments: $ => seq(continuingParen($), commaSep(choice($.named_argument, $._expression)), ')'),
+    arguments: $ => seq(continuingParen($), commaSep(choice($.named_argument, $.struct_base, $._expression)), ')'),
+    // `P(x: 5, ..p)` - the other fields come from p (ADR-0217)
+    struct_base: $ => seq('..', field('value', $._expression)),
     // `P(x: 3, y: 4)` — named struct construction (ADR-0112); `f(1, y: 2)` - a named argument (ADR-0196)
     named_argument: $ => seq(
       field('name', $._name),
@@ -650,8 +654,11 @@ module.exports = grammar({
     or_pattern: $ => prec.left(seq($._pattern, '|', $._pattern)),
     constructor_pattern: $ => seq(
       field('name', alias($.identifier, $.constructor_identifier)),
-      '(', commaSep($._pattern), ')',
+      '(', commaSep(choice($.field_pattern, $.rest_pattern, $._pattern)), ')',
     ),
+    // in a struct's pattern: `x: 0`, and `..` for the fields not named (ADR-0217)
+    field_pattern: $ => seq(field('name', $.identifier), ':', field('pattern', $._pattern)),
+    rest_pattern: $ => '..',
     // `(a, b)` is a tuple pattern; `(p)` is grouping (parse_tup_pat)
     tuple_pattern: $ => seq(
       '(', $._pattern, repeat1(seq(',', $._pattern)), optional(','), ')',
