@@ -17,12 +17,13 @@ use mlir::{mx_env_err, mx_files, mx_ir, mx_is, mx_lower, mx_object, mx_on, mx_ta
 use algebra::{algebra_report, az_facts, az_infer, az_law_infer, az_law_loops, law_report}
 use lexer::{lex, lex_err, lex_err_toks, lex_pos}
 use ast::{ae_span, ae_span2, arith_div0_msg, cast_head, cast_hint, dynfld_head, arith_nonnum_msg, arith_ovf_msg, ord_cpd_msg, ord_bool_msg, is_bool_sp, ord_mix_msg, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
-use parse::{decl_trunc_err, decl_trunc_toks, elaborate, ghost_view, im_eqn, im_subs, im_zip, macros_of, parse_defs, parse_err, parse_err_toks, parse_once, parsed_table, parsed_tail_err, read, skip_use}
+use parse::{decl_trunc_err, decl_trunc_toks, elaborate, ghost_view, hz_pat_names, im_eqn, im_subs, im_zip, macros_of, parse_defs, parse_err, parse_err_toks, parse_once, parsed_table, parsed_tail_err, read, skip_use}
 use ast::{assert_cmp, assert_ops, bool_sp, unwind_release}
 use csplit::{h_once, h_split}
 use ast::{narrow_hi, narrow_lo, range_head}
 use eval::{gather_run, group_members, group_size, is_builtin, is_index_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, tst_early_exit_msg, tst_nfail, tst_pick}
 use prep::{prep_repl, prep_run_at, prep_tests_at}
+use structform::{sp_covers, sp_index}
 use emit::{alloc, app, cat, handler_ops, match_is_legacy, member_names, ops_of_effect, pat_catchall, subs_refutable, try_params}
 use verify::{loopinv_reason, ae_show, rp_run, pf_pred, pf_term, vprof_name, vprof_render, vprof_trusted, vprof_what, assert_obls, callsite_obls, dec_obls, im_cex, im_slice, is_lemma, loopinv_reason_m, loopinv_vcs, memtok_obls, sentinel_err, op_name_err, parse_unit, parse_unit_toks, spec_render, tst_front_scan, tst_front_scan_toks, unbound_err, unbound_err_in, vc_anchors, vcgen_failures_for, vcgen_fn_vcs, vcgen_fn_vcs_k}
 use resolve::{resolve_plan_err, resolve_test_err, cx_plan, cx_plan_demangle, cx_plan_locs, cx_plan_src, cx_back, cx_demangle, cx_dm_rep, cx_locs, cx_src, cx_src_locs, res_dups}
@@ -2954,135 +2955,119 @@ fn ll_field(base: Str, idx: i64, buf: Dyn, ctr: Dyn) -> Str {
 
 // bind a matched pattern's variables against the scrutinee in alloca `saddr` (mutating scope).
 fn ll_bind(pat: APat, saddr: Str, scope: Dyn, buf: Dyn, ctr: Dyn) -> i64 {
+    if (match pat { PVar(x) => false, PCtor(t, subs) => false, POr(alts) => len(pat_names(pat)) == 0, _ => true }) { return 0 }
+    let s = lltmp(ctr)
+    push(buf, "${s} = load i64, i64* ${saddr}")
+    ll_bind_v(pat, s, scope, buf, ctr)
+}
+fn pat_names(pat: APat) -> Dyn { let ns = dict()  hz_pat_names(pat, ns)  keys(ns) }
+// bind `pat` against VALUE `v`, which it matches; nested constructors go by their payload cell (artex-tok0).
+fn ll_bind_v(pat: APat, v: Str, scope: Dyn, buf: Dyn, ctr: Dyn) -> i64 {
     match pat {
-        PWild => 0,
-        PVar(x) => {
-            let s = lltmp(ctr)
-            push(buf, "${s} = load i64, i64* ${saddr}")
-            let slot = "%${x}.m${int_to_str(alloc(ctr))}"
-            push(buf, concat(slot, " = alloca i64"))
-            push(buf, "store i64 ${s}, i64* ${slot}")
-            insert(scope, x, slot)
+        PVar(x) => { insert(scope, x, ll_mslot(x, v, buf, ctr))  0 },
+        PCtor(t, subs) => {
+            for i in 0..len(subs) {
+                match get(subs, i) {
+                    PVar(x) => ll_bind_v(subs[i], ll_mfield(v, i, buf, ctr), scope, buf, ctr),
+                    PCtor(t2, s2) => ll_bind_v(subs[i], ll_mfield(v, i, buf, ctr), scope, buf, ctr),
+                    POr(alts) => if len(pat_names(subs[i])) > 0 { ll_bind_v(subs[i], ll_mfield(v, i, buf, ctr), scope, buf, ctr) } else { 0 },
+                    _ => 0,
+                }
+            }
             0
         },
-        PCtor(t, subs) => {
-            let s = lltmp(ctr)
-            push(buf, "${s} = load i64, i64* ${saddr}")
-            ll_bind_vsubs(subs, 0, s, scope, buf, ctr)
-        },
-        PInt(k) => 0,                                       // int/or patterns are interpreter-tier — unreachable here
-        PStr(k) => 0,                                       // a string-literal pattern binds nothing (artex-jltv)
-        PFloat(k) => 0,                                     // a float-literal pattern binds nothing (refused at parse, artex-jltv)
-        PBool(k) => 0,                                      // `true`/`false` bind nothing — they compare (artex-msvc.43)
-        POr(sub) => 0
+        POr(alts) => ll_bind_or(alts, pat_names(pat), v, scope, buf, ctr),
+        _ => 0,
     }
 }
-// bind a ctor pattern's sub-patterns against VALUE `v` (the already-loaded parent cell),
-// recursing into nested ctor sub-patterns via their payload cell (artex-tok0 — the old
-// alloca-based walk silently skipped nested PCtor subs, leaving their vars unbound).
-fn ll_bind_vsubs(subs: Dyn, i: i64, v: Str, scope: Dyn, buf: Dyn, ctr: Dyn) -> i64 {
-    if i < len(subs) {
-        match get(subs, i) {
-            PVar(x) => {
-                let fld = lltmp(ctr)
-                let ops = push(push(list(), v), int_to_str(i * 2 + 1))
-                push(buf, lcall(fld, "ax_field", ops))
-                let slot = "%${x}.m${int_to_str(alloc(ctr))}"
-                let a = push(buf, concat(slot, " = alloca i64"))
-                push(buf, "store i64 ${fld}, i64* ${slot}")
-                insert(scope, x, slot)
-                ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr)
-            },
-            PWild => ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr),
-            PCtor(t2, s2) => {
-                let fld = lltmp(ctr)
-                let ops = push(push(list(), v), int_to_str(i * 2 + 1))
-                push(buf, lcall(fld, "ax_field", ops))
-                let a = ll_bind_vsubs(s2, 0, fld, scope, buf, ctr)
-                ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr)
-            },
-            PInt(k) => ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr),
-            PStr(k) => ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr),
-            PFloat(k) => ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr),
-            PBool(k) => ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr),
-            POr(sub) => ll_bind_vsubs(subs, i + 1, v, scope, buf, ctr)
-        }
-    } else { 0 }
+fn ll_mfield(v: Str, i: i64, buf: Dyn, ctr: Dyn) -> Str {
+    let fld = lltmp(ctr)
+    push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
+    fld
 }
-// test the refutable sub-patterns of an already-tag-matched ctor against VALUE `v`: a nested
-// ctor sub checks its payload cell's tag/arity (recursing into ITS subs), an int-literal sub
-// compares the tagged payload word; any mismatch branches to `failL`, a pass falls through
-// into a fresh block (artex-tok0 — these tests were silently skipped, so a nested pattern
-// bound garbage and segfaulted).
+fn ll_mslot(x: Str, v: Str, buf: Dyn, ctr: Dyn) -> Str {
+    let slot = "%${x}.m${int_to_str(alloc(ctr))}"
+    push(buf, concat(slot, " = alloca i64"))
+    push(buf, "store i64 ${v}, i64* ${slot}")
+    slot
+}
+// `A(x) | B(x)`: every alternative stores into the same slots, so the body is compiled once. The value
+// matches one of them; they are tested again in order, the last one needs no test.
+fn ll_bind_or(alts: Dyn, xs: Dyn, v: Str, scope: Dyn, buf: Dyn, ctr: Dyn) -> i64 {
+    if len(xs) == 0 { return 0 }
+    for x in xs { insert(scope, x, ll_mslot(x, "1", buf, ctr)) }
+    let endL = concat("mbind", int_to_str(alloc(ctr)))
+    for i in 0..len(alts) {
+        let last = i + 1 >= len(alts)
+        let nextL = if last { endL } else { concat("mor", int_to_str(alloc(ctr))) }
+        if !last { ll_test_v(alts[i], v, nextL, buf, ctr) }
+        let sc = dict()
+        ll_bind_v(alts[i], v, sc, buf, ctr)
+        for x in xs {
+            let t = lltmp(ctr)
+            push(buf, "${t} = load i64, i64* ${get(sc, x)}")
+            push(buf, "store i64 ${t}, i64* ${get(scope, x)}")
+        }
+        push(buf, concat("br label %", endL))
+        push(buf, concat(nextL, ":"))
+    }
+    0
+}
+// test the refutable sub-patterns of an already-tag-matched ctor against VALUE `v`: any mismatch branches
+// to `failL`, a pass falls through into a fresh block (artex-tok0).
 fn ll_test_vsubs(subs: Dyn, i: i64, v: Str, failL: Str, buf: Dyn, ctr: Dyn) -> i64 {
     if i < len(subs) {
-        match get(subs, i) {
-            PCtor(t2, s2) => {
-                let fld = lltmp(ctr)
-                push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
-                let iv = lltmp(ctr)
-                push(buf, lcall(iv, "ax_is_variant_r", push(ll_vname(t2, push(list(), fld), buf, ctr), int_to_str(len(s2) * 2 + 1))))
-                let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp ne i64 ${iv}, 1")
-                let okL = concat("msub", int_to_str(alloc(ctr)))
-                push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
-                push(buf, concat(okL, ":"))
-                let a = ll_test_vsubs(s2, 0, fld, failL, buf, ctr)
-                ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
-            },
-            PInt(k) => {
-                let fld = lltmp(ctr)
-                push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
-                let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp eq i64 ${fld}, ${lltag(k)}")
-                let okL = concat("msub", int_to_str(alloc(ctr)))
-                push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
-                push(buf, concat(okL, ":"))
-                ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
-            },
-            // a bool-literal sub (`Some(true)`, artex-msvc.43): the payload word is a Bool word (ADR-0172) —
-            // the exact PInt compare above.
-            PBool(k) => {
-                let fld = lltmp(ctr)
-                push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
-                let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp eq i64 ${fld}, ${ll_blit(k, ctr)}")
-                let okL = concat("msub", int_to_str(alloc(ctr)))
-                push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
-                push(buf, concat(okL, ":"))
-                ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
-            },
-            PStr(k) => {                                        // a string-literal sub: contents-compare via ax_eq (artex-jltv)
-                let fld = lltmp(ctr)
-                push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
-                let lit = ll_str(k, buf, ctr)
-                let eqr = lltmp(ctr)
-                push(buf, "${eqr} = call i64 @ax_eq(i64 ${fld}, i64 ${lit})")
-                let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp ne i64 ${eqr}, 1")   // matched iff eq != false (T(0)=1)
-                let okL = concat("msub", int_to_str(alloc(ctr)))
-                push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
-                push(buf, concat(okL, ":"))
-                ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
-            },
-            PFloat(k) => {                                     // refused at parse; a contents-compare vs a boxed F64 never matches (artex-jltv)
-                let fld = lltmp(ctr)
-                push(buf, lcall(fld, "ax_field", push(push(list(), v), int_to_str(i * 2 + 1))))
-                let lit = ll_str(k, buf, ctr)
-                let eqr = lltmp(ctr)
-                push(buf, "${eqr} = call i64 @ax_eq(i64 ${fld}, i64 ${lit})")
-                let ci = lltmp(ctr)
-                push(buf, "${ci} = icmp ne i64 ${eqr}, 1")
-                let okL = concat("msub", int_to_str(alloc(ctr)))
-                push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
-                push(buf, concat(okL, ":"))
-                ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
-            },
-            PVar(x) => ll_test_vsubs(subs, i + 1, v, failL, buf, ctr),
-            PWild => ll_test_vsubs(subs, i + 1, v, failL, buf, ctr),
-            POr(s2) => ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
-        }
+        if !pat_catchall(get(subs, i)) { ll_test_v(get(subs, i), ll_mfield(v, i, buf, ctr), failL, buf, ctr) }
+        ll_test_vsubs(subs, i + 1, v, failL, buf, ctr)
     } else { 0 }
+}
+fn ll_test_v(pat: APat, v: Str, failL: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    match pat {
+        PVar(x) => 0,
+        PWild => 0,
+        PCtor(t, subs) => {
+            let iv = lltmp(ctr)
+            push(buf, lcall(iv, "ax_is_variant_r", push(ll_vname(t, push(list(), v), buf, ctr), int_to_str(len(subs) * 2 + 1))))
+            ll_test_br("ne i64 ${iv}, 1", failL, buf, ctr)
+            ll_test_vsubs(subs, 0, v, failL, buf, ctr)
+        },
+        PInt(k) => ll_test_br("eq i64 ${v}, ${lltag(k)}", failL, buf, ctr),
+        PBool(k) => { let ci = lltmp(ctr)  ll_test_br1(ci, "eq i64 ${v}, ${ll_blit(k, ctr)}", failL, buf, ctr) },   // a Bool word (ADR-0172)
+        PStr(k) => ll_test_str(k, v, failL, buf, ctr),      // contents-compare via ax_eq (artex-jltv)
+        PFloat(k) => ll_test_str(k, v, failL, buf, ctr),    // refused at parse; never matches a boxed F64
+        POr(alts) => {
+            let okL = concat("msub", int_to_str(alloc(ctr)))
+            for i in 0..len(alts) {
+                let last = i + 1 >= len(alts)
+                let nextL = if last { failL } else { concat("mor", int_to_str(alloc(ctr))) }
+                ll_test_v(alts[i], v, nextL, buf, ctr)
+                push(buf, concat("br label %", okL))
+                if !last { push(buf, concat(nextL, ":")) }
+            }
+            push(buf, concat(okL, ":"))
+            0
+        },
+    }
+}
+fn ll_test_str(k: Str, v: Str, failL: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    let lit = ll_str(k, buf, ctr)
+    let eqr = lltmp(ctr)
+    push(buf, "${eqr} = call i64 @ax_eq(i64 ${v}, i64 ${lit})")
+    ll_test_br("ne i64 ${eqr}, 1", failL, buf, ctr)
+}
+fn ll_test_br(cond: Str, failL: Str, buf: Dyn, ctr: Dyn) -> i64 { ll_test_br1(lltmp(ctr), cond, failL, buf, ctr) }
+fn ll_test_br1(ci: Str, cond: Str, failL: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    push(buf, "${ci} = icmp ${cond}")
+    let okL = concat("msub", int_to_str(alloc(ctr)))
+    push(buf, "br i1 ${ci}, label %${okL}, label %${failL}")
+    push(buf, concat(okL, ":"))
+    0
+}
+// the variants of each constructor's enum, for sp_covers: made once, kept in the function table.
+fn ll_kinds(ctr: Dyn) -> Dyn {
+    let ft = get(ctr, "$ft")
+    if !has(ft, "@vk") { insert(ft, "@vk", sp_index(ft)) }
+    get(ft, "@vk")
 }
 
 // match: store the scrutinee, dispatch the arms, load the result. Each arm stores into a
@@ -3158,7 +3143,7 @@ fn ll_or_alts(alts: Dyn, i: i64, saddr: Str, bodyL: Str, nextL: Str, buf: Dyn, c
             },
             PWild => push(buf, concat("br label %", bodyL)),
             PVar(x) => push(buf, concat("br label %", bodyL)),
-            POr(sub) => push(buf, concat("br label %", contL))
+            POr(sub) => { ll_test_v(alts[i], s, contL, buf, ctr)  push(buf, concat("br label %", bodyL)) }
         }
         let lbl = if last { buf } else { push(buf, concat(contL, ":")) }
         ll_or_alts(alts, i + 1, saddr, bodyL, nextL, buf, ctr)
@@ -3184,10 +3169,8 @@ fn ll_arm_body(pat: APat, guards: Dyn, body: AE, saddr: Str, mres: Str, endL: St
 }
 
 fn ll_arms(arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: Dyn, scope: Dyn, msp: i64) -> Dyn {
-    // a general-match dispatch (guard/int/or) whose last arm is refutable/guarded falls here when
-    // it fails: store T(0)=1 (the interpreter's no-match AVInt(0), tagged) and branch to the end
-    // block, terminating the trailing mnext block. Legacy matches force their last arm
-    // unconditional below, so they never reach this base case (artex-6uj).
+    // The last arm of a match whose arms cover every value runs without a test. Any other match tests
+    // it and stops here when it fails (artex-xw0n).
     if i >= len(arms) {
         // ADR-0154 F2 (artex-msvc.40): no arm matched — DIE NAMED (rt.ax ax_match_die renders the
         // scrutinee), positioned at the scrutinee in a USER unit; never the old silent T(0).
@@ -3198,7 +3181,7 @@ fn ll_arms(arms: Dyn, i: i64, saddr: Str, mres: Str, endL: Str, buf: Dyn, ctr: D
         push(buf, "unreachable")
     }
     else { match get(arms, i) { Arm(pat, guards, body) =>
-        if (pat_catchall(pat) && len(guards) == 0) || (match_is_legacy(arms, 0) && i + 1 >= len(arms)) {
+        if (pat_catchall(pat) && len(guards) == 0) || (i + 1 >= len(arms) && match_is_legacy(arms, 0) && sp_covers(arms, ll_kinds(ctr))) {
             let sc = dict_copy(scope)
             ll_bind(pat, saddr, sc, buf, ctr)
             let bv = emit_ll(body, buf, ctr, sc)
@@ -9475,7 +9458,7 @@ fn dg_code(e: Str) -> Str {
     else if dg_has(e, "in struct `", 0) { "AX0015" }
     else if dg_has(e, "fields cannot mix", 0) || dg_has(e, "`..` must be the last entry", 0) { "AX0015" }
     else if dg_has(e, "expected `field`, `field: pattern`", 0) { "AX0015" }
-    else if dg_has(e, "this match is not exhaustive", 0) || dg_has(e, "this `let` pattern does not match", 0) { "AX0005" }   // ADR-0217
+    else if dg_has(e, "this match is not exhaustive", 0) || dg_has(e, "this `let` pattern does not match", 0) || dg_has(e, "every alternative of a `|`", 0) { "AX0005" }   // ADR-0217
     else if dg_has(e, "returns ", 0) { "AX0006" }                              // return mismatch
     else if dg_has(e, "unclosed delimiter", 0) { "AX0002" }                    // parse
     else if dg_has(e, "unexpected token", 0) { "AX0002" }

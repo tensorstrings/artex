@@ -3,7 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-27
 - Tags: syntax, structs, patterns, ADR-0112, ADR-0149, ADR-0159
-- Beads: artex-k26e
+- Beads: artex-k26e, artex-xw0n
 
 ## Context
 
@@ -24,7 +24,12 @@ only arm for every `p`.
 4. `let P(x, y) = p` takes a struct apart. A pattern that could fail is refused there.
 5. A match with a struct pattern must cover every value, also inside fields. The message names a value that
    no arm covers. A guarded arm does not count.
-6. A `|` in such a match may stand inside a struct or a constructor and may bind names.
+6. A `|` may stand inside any pattern and may bind names, in every match. The alternatives must bind the same
+   names. The first one that matches binds them, and a guard is tried once, with those values. A name with
+   two types is a `Dyn`.
+7. A match without a struct pattern need not cover its payloads or tuple fields. When no arm matches, the
+   program stops with the error of a scalar match (ADR-0154), at the position of the matched value, on every
+   tier (artex-xw0n). Before, native code ran the last arm and the interpreters gave 0.
 
 The spelling is that of construction (ADR-0112), so a condition needs no special rule: `if p == P(x: 1, ..p) {`.
 
@@ -39,13 +44,21 @@ When all arms take the same struct, the last arm needs no test, and a `Dyn` is c
 Where a `Dyn` could hold something else further inside, the last arm is tested too, and the match stops with
 a message if nothing fits.
 
+For 7 the code generator runs the same coverage check. If the arms cover every value, the last one has no
+test, as before. If not, it is tested, and a failure block follows. (A match with a guard, or with a literal
+or a `|` as a whole pattern, always had both.) A `|` that binds names stores into slots that its alternatives
+share, so the arm is compiled once.
+
 ## Consequences
 
-- A program that uses neither form compiles to the same code as before.
-- An arm whose `|` binds names, or has names beside it, is compiled once for each alternative.
+- A program that uses neither form, and whose matches cover every value, compiles to the same code as before.
+- `is_ok(None)` and the other `std::option` predicates relied on the last arm. They now end with `_`, so a
+  predicate of the other enum is false (`is_none(Ok(1))` was true natively).
 - An update of a `lin` parameter is refused, like any other use of it as a field value. A pattern moves each
   field once, and `..` cannot drop one.
-- Matches without a struct pattern keep their old rules: a payload that no arm covers is not reported.
+- `ax check` does not report a payload that no arm covers in a match without a struct pattern.
+- A `Dyn` matched against all variants of an enum counts as covered. When it holds something else, native code
+  still runs the last arm; the interpreters stop. A test there would cost every such match.
 
 ## Alternatives
 
