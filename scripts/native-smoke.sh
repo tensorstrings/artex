@@ -120,6 +120,37 @@ EOF
 AX_GC=1 "$ax" build --native-only leave.ax
 ( [[ "$(uname)" == Darwin ]] || ulimit -v 1000000; ./leave )
 
+# A C library keeps what it allocated (ADR-0225): setenv copies the text and the table of variables, and
+# only libc points to them. No collection and no region may free them. Also blocks that change hands.
+cat > clib.ax <<'EOF'
+fn c(name: Str) -> i64 { dlsym(sys_dlopen(untag(0)), name) }
+fn cs(s: Str) -> i64 {
+    let n = len(s)
+    let p = mem_alloc(n + 1)
+    for i in 0..n { store8(p, i, ord(char_at(s, i))) }
+    store8(p, n, 0)
+    p
+}
+fn put(k: Str, v: Str) -> i64 { call3(c("setenv"), cs(k), cs(v), untag(1))  0 }
+fn churn(n: i64) -> i64 { let l = list()  for i in 0..n { push(l, "${i}") }  len(l) }
+fn main() -> i64 {
+    put("AX_KEPT", "by libc")
+    with Region { put("AX_KEPT2", "in a region")  0 }
+    let theirs = call3(c("strdup"), cs("theirs"), untag(0), untag(0))
+    let ours = call3(c("realloc"), cs("ours"), untag(4000), untag(0))
+    churn(3000)
+    print("${getenv("AX_KEPT")}, ${getenv("AX_KEPT2")}, ${load8(theirs, 5)} ${load8(ours, 3)}")
+    mem_free(mem_realloc(theirs, 5000))
+    call3(c("free"), ours, untag(0), untag(0))
+    churn(3000) - 3000
+}
+EOF
+want="by libc, in a region, 115 115"
+"$ax" build --native-only clib.ax
+[[ "$(./clib)" == "$want" ]]
+AX_GC=1 "$ax" build --native-only clib.ax
+for n in 0 100 1000; do [[ "$(AX_GC_STRESS=$n ./clib)" == "$want" ]]; done
+
 # Outer variables assigned in a region (ADR-0211): the same output with and without the collector, and
 # under stress, where a value left in the arena reads as poison. Then a loop that must not grow.
 grep -v '^//' "$root/compiler/selfhost/tests/prep/ok_region_vars.ax" > rvars.ax
