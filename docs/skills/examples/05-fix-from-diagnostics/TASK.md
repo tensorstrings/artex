@@ -12,13 +12,12 @@ diagnostic, then the fix applied.
 | 1 | `error[AX0001]: unexpected character ';'` (line 28) | delete the `;` |
 | 2 | `error[AX0002]: expected expression, got '='` at `sum += value(it)` | `var sum := 0` and `sum := sum + value(it)` |
 | 3 | `error[AX0002]: expected \`,\` or \`)\` after this argument ...` at `\|it\| it.qty < 5` | `fn(it) => it.qty < 5` (and the same for `map`) |
-| 4 | `error[AX0002]: expected expression, got ':'` at `Item { name: "bolt", ... }` | `Item(name: "bolt", qty: 120, price: 2)` |
+| 4 | `error[AX0002]: expected \`"key": value\` or \`}\` in a dict ...` at `Item { name: "bolt", ... }` | `Item(name: "bolt", qty: 120, price: 2)` |
 | 5 | `error[AX0000]: \`if\` used as a value needs an \`else\` branch ...` | add `else { "low" }` |
 | 6 | `error[AX0005]: type error in \`main\`: Str + Int` | `"total value: ${total(items)}"` |
-| 7 | `error[AX0003]: type error in \`value\`: unbound variable \`return\`` | drop `return`: the last expression is the result |
 
-The `return` on line 11 was reported last although it comes first in the file: syntax errors
-(AX0000-AX0002) are reported before type errors.
+The type error came last although it is not the last mistake in the file: syntax errors
+(AX0000-AX0002) are reported before type errors. The `return` on line 11 is fine as it is.
 
 **Result** (`fixed.ax`, on a copy outside the repository):
 
