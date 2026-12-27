@@ -23,8 +23,8 @@ it: clang, the own backend, `eval.ax` and `prep.ax`. Some deaths did not:
 1. **A full stack.** `main` calls `ax_rt_stk_on` of the runtime once. It puts a handler for the memory fault
    signal on a stack of its own (64 KB, static). A fault whose address lies between 64 KB below and 1 MB above the stack pointer
    is the stack running into its end: the handler prints `error: the stack is full: the calls are nested too
-   deeply` and exits with 1. For every other fault it returns with the handler already off, so the instruction
-   faults again and the program ends as it did before. A signal sent by another process is raised again. A
+   deeply` and exits with 1. For everything else, a signal sent by another
+   process included, it raises the signal again with the handler already off, so the program ends as it did before. A
    call costs nothing. The interpreters are part of `axc`, which links the same object, so they have it too.
 2. **No function and no place in that message.** Finding them needs a table of all functions with their
    addresses. That table would grow every program and keep functions that the linker drops.
