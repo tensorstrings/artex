@@ -45,6 +45,7 @@ class-prefix catch-alls (`"grade error "`, `"type error "`). The registry:
 | AX0001 | lex error                               | `unexpected character`          | `lexer.ax` |
 | AX0002 | parse error                             | `expected `/`unclosed delimiter`/`unexpected token` | `parse.ax`, sentinel gates, `@perr:` |
 | AX0003 | unbound variable                        | `unbound variable`              | `typeck.ax`, `verify.ax::ub_vars` |
+| AX0003 | unknown capitalised name (ADR-0229)     | ``unknown name ` ``             | `verify.ax::ub_ctors` |
 | AX0004 | unbound / unknown function              | `unbound fn`/`unknown function` | `verify.ax::unbound_err`, `typeck.ax` |
 | AX0005 | type mismatch (class catch-all)         | `type error ` prefix            | `typeck.ax` |
 | AX0006 | return-type mismatch                    | `returns `                      | `typeck.ax::def_reason`, `reach.ax::never_reason` |
