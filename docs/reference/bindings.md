@@ -133,7 +133,6 @@ A tuple destructures in a `let`: `let (a, b) = pair`. So does a struct, by field
 
 - Destructuring `let` for enums.
 - Assignment to fields and indices with `:=`.
-- A constant keyword: a named constant is a function with no parameters
-  (`fn limit() -> i64 { 100 }`).
+- Constant lists and dicts: write a function with no parameters.
 
 *Design notes: ADR-0116 (rebindable locals and loops), ADR-0210 (assignment in a `with` block).*
