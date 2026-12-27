@@ -1,0 +1,536 @@
+// selfhost/macho.ax — our own linker for Apple Silicon (ADR-0221, artex-afz0.5). It reads the arm64 Mach-O
+// objects that LLVM's llc writes into the buffers and tables of link.ax, and writes a signed program or a
+// library that dlopen takes. Formats: <mach-o/loader.h>, <mach-o/nlist.h>, <mach-o/arm64/reloc.h>,
+// <kern/cs_blobs.h>; instructions: Arm ARM, C6.2.
+//
+// The file: __TEXT (header, code, stubs, constants), __DATA (all data with addresses, the words that hold
+// imported addresses, zeroes), __LINKEDIT (what dyld does at the start, the names we export, the signature).
+// Every name that no object defines comes from libSystem; in a library a name `ax_..` comes from the program
+// that loads it. Refused by name: thread-local data, constructors, common and absolute symbols, differences.
+use x64::{x6_g, x6_p, x6_len, x6_at, x6_set, x6_byte, x6_push, x6_words, x6_need, x6_b, x6_w32, x6_w64, x6_put32, x6_cat, x6_align, x6_to_str, x6_sub, x6_init, x6_str, x6s_rel}
+use elf::{els_src, els_ro, els_data, els_sym, els_out, els_bss, el_text, el_ro, el_data, el_bss, el_w, el_sy, el_sy_set, sy_name, sy_len, sy_kind, sy_bind, sy_sect, sy_off, sy_tls, sy_ref, sy_sec}
+use own::{ow_new, b_glo}
+use link::{lk_16, lk_32, lk_64, lk_name, lk_strlen, lk_hash, lk_new, lk_global, lk_rel}
+
+// a second context `t`: imported addresses [offset in the data, symbol], and the tree of exported names
+fn mt_bind() -> i64 { 0 }
+fn mt_tree() -> i64 { 24 }
+
+fn mo_up(n: i64, a: i64) -> i64 { ((n + a - 1) / a) * a }
+fn mo_buf(sect: i64) -> i64 { if sect == el_text() { 64 } else if sect == el_ro() { els_ro() } else { els_data() } }
+fn mo_r32(c: Dyn, d: i64, p: i64) -> i64 { x6_byte(c, d, p) + 256 * x6_byte(c, d, p + 1) + 65536 * x6_byte(c, d, p + 2) + 16777216 * x6_byte(c, d, p + 3) }
+fn mo_cstr(c: Dyn, p: i64, most: i64) -> Str {      // a name of at most 16 bytes, not always with a zero after it
+    var n := 0
+    for i in 0..most { if n == i && x6_byte(c, els_src(), p + i) != 0 { n := i + 1 } }
+    lk_name(c, p, n)
+}
+fn mo_sym_name(c: Dyn, s: i64) -> Str { lk_name(c, el_sy(c, s, sy_name()), el_sy(c, s, sy_len())) }
+fn mo_ours(c: Dyn, s: i64) -> Bool { let n = mo_sym_name(c, s)  len(n) > 4 && substr(n, 0, 4) == "_ax_" }
+
+// ─── reading ─────────────────────────────────────────────────────────────────────────────
+// put the section with header `h` into a buffer: [our section, where it starts, its address in the object];
+// section 0 = left out (tables for unwinding and debugging), -1 = refused
+fn mo_section(c: Dyn, at: i64, h: i64) -> List[i64] {
+    let seg = mo_cstr(c, h + 16, 16)
+    let addr = lk_64(c, h + 32)
+    let size = lk_64(c, h + 40)
+    let al = lk_32(c, h + 52)
+    let fl = lk_32(c, h + 64)
+    let ty = fl % 256
+    if seg == "__LD" || seg == "__DWARF" || mo_cstr(c, h, 16) == "__eh_frame" { return [0, 0, addr] }
+    if al > 6 || (ty > 4 && ty != 14) { return [0 - 1, 0, 0] }
+    var a := 1
+    for _i in 0..al { a := a * 2 }
+    if ty == 1 {
+        let b = mo_up(x6_g(c, els_bss()), a)
+        x6_p(c, els_bss(), b + size)
+        return [el_bss(), b, addr]
+    }
+    let sect = if seg == "__DATA" { el_data() } else if (fl / 1024) % 2 == 1 || fl / 0x8000_0000 == 1 { el_text() } else { el_ro() }
+    x6_align(c, mo_buf(sect), a, 0)
+    let b = x6_len(c, mo_buf(sect))
+    x6_cat(c, mo_buf(sect), els_src(), at + lk_32(c, h + 48), size)
+    [sect, b, addr]
+}
+// the symbol for entry `e` of the symbol table; -1 = a kind we do not take, -2 = defined twice
+fn mo_symbol(c: Dyn, e: i64, str: i64, secs: Dyn, m: i64) -> i64 {
+    let name = str + lk_32(c, e)
+    let n = lk_strlen(c, name, 0)
+    let ty = x6_byte(c, els_src(), e + 4)
+    let desc = lk_16(c, e + 6)
+    if ty >= 32 { return lk_new(c, name, 0, 0) }                  // for a debugger
+    let ext = ty % 2 == 1
+    let what = (ty / 2) % 8                                       // 0 undefined, 1 absolute, 7 in a section
+    let s = if ext { lk_global(c, lk_hash(c, name, name + n, 5381) % m, m, name, n) } else { lk_new(c, name, n, 1) }
+    if what == 0 { return if lk_64(c, e + 8) == 0 && (desc / 64) % 2 == 0 { s } else { 0 - 1 } }
+    if what != 7 { return 0 - 1 }
+    let place = get(secs, x6_byte(c, els_src(), e + 5) - 1)
+    let weak = (desc / 128) % 2 == 1
+    if place[0] == 0 { return s }
+    if el_sy(c, s, sy_sect()) != 0 {
+        if weak { return s }
+        if el_sy(c, s, sy_bind()) != 3 { return 0 - 2 }
+    }
+    el_sy_set(c, s, sy_bind(), if ext == false { 1 } else if weak { 3 } else { 2 })
+    el_sy_set(c, s, sy_kind(), if place[0] == el_text() { 1 } else { 2 })
+    el_sy_set(c, s, sy_sect(), place[0])
+    el_sy_set(c, s, sy_off(), place[1] + lk_64(c, e + 8) - place[2])
+    el_sy_set(c, s, sy_tls(), if (ty / 16) % 2 == 1 { 1 } else { 0 })      // not for other files
+    s
+}
+// the relocations of one section; "" or why not. Types: 0 an address, 2 a branch, 3 and 4 the page and the
+// rest of an address, 5 and 6 the same for the word that holds it, 10 a number to add to the next one
+fn mo_relocs(c: Dyn, r: i64, n: i64, place: List[i64], secs: Dyn, syms: Dyn) -> Str {
+    var plus := 0
+    for i in 0..n {
+        let at = place[1] + lk_32(c, r + i * 8)
+        let w = lk_32(c, r + i * 8 + 4)
+        let num = w % 0x100_0000
+        let size = (w / 0x200_0000) % 4
+        let ext = (w / 0x800_0000) % 2 == 1
+        let ty = w / 0x1000_0000
+        if ty == 10 { plus := if num >= 0x80_0000 { num - 0x100_0000 } else { num } } else {
+            if ty > 6 || ty == 1 || (ty == 0 && (size != 3 || place[0] != el_data() || at % 8 != 0)) || (ty > 0 && ext == false) { return "a relocation of type ${ty}" }
+            if ext { lk_rel(c, place[0], at, ty, get(syms, num), plus) } else {
+                let to = get(secs, num - 1)
+                let s = lk_new(c, 0, 0, 0)
+                el_sy_set(c, s, sy_kind(), 2)
+                el_sy_set(c, s, sy_sect(), to[0])
+                el_sy_set(c, s, sy_off(), to[1])
+                lk_rel(c, place[0], at, ty, s, 0 - to[2])
+            }
+            plus := 0
+        }
+    }
+    ""
+}
+fn mo_object(c: Dyn, at: i64, size: i64, m: i64) -> Str {
+    if size < 32 || lk_32(c, at) != 0xfeed_facf || lk_32(c, at + 4) != 0x100_000c || lk_32(c, at + 12) != 1 { return "this is not an arm64 Mach-O object file" }
+    let secs = list()
+    let heads = list()
+    let syms = list()
+    var p := at + 32
+    var tab := 0
+    for _i in 0..lk_32(c, at + 16) {
+        let cmd = lk_32(c, p)
+        if cmd == 0x19 {
+            for j in 0..lk_32(c, p + 64) {
+                let h = p + 72 + j * 80
+                let q = mo_section(c, at, h)
+                if q[0] < 0 { return "the section `${mo_cstr(c, h, 16)}`" }
+                push(secs, q)
+                push(heads, h)
+            }
+        }
+        if cmd == 2 { tab := p }
+        p := p + lk_32(c, p + 4)
+    }
+    if tab == 0 { return "" }
+    let str = at + lk_32(c, tab + 16)
+    for j in 0..lk_32(c, tab + 12) {
+        let e = at + lk_32(c, tab + 8) + j * 16
+        let s = mo_symbol(c, e, str, secs, m)
+        let q = str + lk_32(c, e)
+        if s == 0 - 1 { return "the symbol `${lk_name(c, q, lk_strlen(c, q, 0))}`, common, absolute or optional" }
+        if s < 0 { return "two definitions of `${lk_name(c, q, lk_strlen(c, q, 0))}`" }
+        push(syms, s)
+    }
+    for i in 0..len(secs) {
+        let h = get(heads, i)
+        let q = get(secs, i)
+        if q[0] > 0 {
+            let why = mo_relocs(c, at + lk_32(c, h + 56), lk_32(c, h + 60), q, secs, syms)
+            if len(why) > 0 { return why }
+        }
+    }
+    ""
+}
+
+// ─── addresses from elsewhere ────────────────────────────────────────────────────────────
+fn mo_place(c: Dyn, sect: i64, off: i64) -> i64 {
+    let s = lk_new(c, 0, 0, 0)
+    el_sy_set(c, s, sy_kind(), 2)
+    el_sy_set(c, s, sy_sect(), sect)
+    el_sy_set(c, s, sy_off(), off)
+    s
+}
+// the word that holds the address of s
+fn mo_word(c: Dyn, t: Dyn, s: i64) -> i64 {
+    if el_sy(c, s, sy_sec()) == 0 {
+        x6_align(c, els_data(), 8, 0)
+        let at = x6_push(c, els_data(), 0) * 8
+        lk_rel(c, el_data(), at, 0, s, 0)
+        let w = mo_place(c, el_data(), at)
+        el_sy_set(c, s, sy_sec(), w + 1)
+    }
+    el_sy(c, s, sy_sec()) - 1
+}
+// adrp x16, word; ldr x16, [x16, word]; br x16
+fn mo_stub(c: Dyn, t: Dyn, s: i64) -> i64 {
+    if el_sy(c, s, sy_ref()) == 0 {
+        let w = mo_word(c, t, s)
+        x6_align(c, 64, 4, 0)
+        x6_need(c, 64, 16)
+        let at = x6_len(c, 64)
+        x6_w32(c, 64, 0x9000_0010)
+        x6_w32(c, 64, 0xf940_0210)
+        x6_w32(c, 64, 0xd61f_0200)
+        lk_rel(c, el_text(), at, 3, w, 0)
+        lk_rel(c, el_text(), at + 4, 4, w, 0)
+        let q = mo_place(c, el_text(), at)
+        el_sy_set(c, s, sy_ref(), q + 1)
+    }
+    el_sy(c, s, sy_ref()) - 1
+}
+// give every use of an address from elsewhere a word (and a branch to one a stub). The list of relocations
+// grows while it is walked. "" or why not
+fn mo_imports(c: Dyn, t: Dyn, lib: Bool) -> Str {
+    var i := 0
+    while i < x6_len(c, x6s_rel()) / 40 {
+        let ty = x6_at(c, x6s_rel(), i * 5 + 2)
+        let s = x6_at(c, x6s_rel(), i * 5 + 3)
+        let known = el_sy(c, s, sy_sect()) != 0
+        if known == false {
+            if el_sy(c, s, sy_len()) == 0 { return "an address in a part that is left out" }
+            if lib == false && mo_ours(c, s) { return "nothing defines `${mo_sym_name(c, s)}`" }
+        }
+        if ty == 5 || ty == 6 {
+            let w = mo_word(c, t, s)
+            x6_set(c, x6s_rel(), i * 5 + 2, ty - 2)
+            x6_set(c, x6s_rel(), i * 5 + 3, w)
+        } else if known == false {
+            if ty == 2 { let q = mo_stub(c, t, s)  x6_set(c, x6s_rel(), i * 5 + 3, q) }
+            else if ty == 0 {
+                if x6_at(c, x6s_rel(), i * 5 + 4) != 0 { return "an address inside `${mo_sym_name(c, s)}`" }
+                x6_push(t, mt_bind(), x6_at(c, x6s_rel(), i * 5 + 1))
+                x6_push(t, mt_bind(), s)
+            } else { return "the address of `${mo_sym_name(c, s)}` without a word that holds it" }
+        }
+        i := i + 1
+    }
+    ""
+}
+// how many bits the offset in this instruction leaves out: its size for a load or a store, 0 for `add`
+fn mo_scale(w: i64) -> i64 {
+    if (w / 0x800_0000) % 8 != 7 { 1 }
+    else if w / 0x4000_0000 == 0 && (w / 0x400_0000) % 2 == 1 && (w / 0x80_0000) % 2 == 1 { 16 }
+    else { let k = w / 0x4000_0000  if k == 0 { 1 } else if k == 1 { 2 } else if k == 2 { 4 } else { 8 } }
+}
+// `va` = the addresses of our sections. "" or why not
+fn mo_apply(c: Dyn, va: List[i64]) -> Str {
+    for i in 0..(x6_len(c, x6s_rel()) / 40) {
+        let sect = x6_at(c, x6s_rel(), i * 5)
+        let at = x6_at(c, x6s_rel(), i * 5 + 1)
+        let ty = x6_at(c, x6s_rel(), i * 5 + 2)
+        let s = x6_at(c, x6s_rel(), i * 5 + 3)
+        let d = mo_buf(sect)
+        if el_sy(c, s, sy_sect()) != 0 {
+            let to = va[el_sy(c, s, sy_sect())] + el_sy(c, s, sy_off()) + x6_at(c, x6s_rel(), i * 5 + 4)
+            let from = va[sect] + at
+            if ty == 0 { x6_set(c, d, at / 8, x6_at(c, d, at / 8) + to) }
+            else {
+                let w = mo_r32(c, d, at)
+                if ty == 2 {
+                    let k = (to - from) / 4
+                    if k >= 0x200_0000 || k < 0 - 0x200_0000 { return "a branch over more than 128 MB" }
+                    x6_put32(c, d, at, w + if k < 0 { k + 0x400_0000 } else { k })
+                } else if ty == 3 {
+                    let k = to / 4096 - from / 4096
+                    if k >= 0x10_0000 || k < 0 - 0x10_0000 { return "an address more than 4 GB away" }
+                    let p = if k < 0 { k + 0x20_0000 } else { k }
+                    x6_put32(c, d, at, w + (p % 4) * 0x2000_0000 + (p / 4) * 32)
+                } else {
+                    let k = to % 4096
+                    let z = mo_scale(w)
+                    if k % z != 0 { return "an address that is not a multiple of ${z}" }
+                    x6_put32(c, d, at, w + (k / z) * 1024)
+                }
+            }
+        }
+    }
+    ""
+}
+
+// ─── what dyld reads ─────────────────────────────────────────────────────────────────────
+fn mo_o(c: Dyn, v: i64) -> i64 { x6_need(c, els_out(), 1)  x6_b(c, els_out(), v) }
+fn mo_o32(c: Dyn, v: i64) -> i64 { x6_need(c, els_out(), 4)  x6_w32(c, els_out(), v) }
+fn mo_o64(c: Dyn, v: i64) -> i64 { x6_need(c, els_out(), 8)  x6_w64(c, els_out(), v) }
+fn mo_oz(c: Dyn, s: Str, n: i64) -> i64 {           // a name in n bytes
+    x6_str(c, els_out(), s)
+    for _i in len(s)..n { mo_o(c, 0) }
+    0
+}
+fn mo_be(c: Dyn, v: i64) -> i64 { mo_o(c, v / 16777216)  mo_o(c, (v / 65536) % 256)  mo_o(c, (v / 256) % 256)  mo_o(c, v % 256) }
+fn mo_uleb(c: Dyn, v: i64) -> i64 { if v < 128 { mo_o(c, v) } else { mo_o(c, v % 128 + 128)  mo_uleb(c, v / 128) } }
+fn mo_uleb_n(v: i64) -> i64 { if v < 128 { 1 } else { 1 + mo_uleb_n(v / 128) } }
+
+// the words of the data that move with the program: opcodes, each run of neighbours once
+fn mo_rebase(c: Dyn, seg: i64) -> i64 {
+    let n = x6_len(c, els_data()) / 8
+    let marks = mem_alloc(n + 1)
+    for i in 0..n { store8(marks, i, 0) }
+    for i in 0..(x6_len(c, x6s_rel()) / 40) {
+        if x6_at(c, x6s_rel(), i * 5 + 2) == 0 && el_sy(c, x6_at(c, x6s_rel(), i * 5 + 3), sy_sect()) != 0 { store8(marks, x6_at(c, x6s_rel(), i * 5 + 1) / 8, 1) }
+    }
+    mo_o(c, 0x11)                                                 // the type: a pointer
+    var i := 0
+    while i < n {
+        if load8(marks, i) == 1 {
+            var k := i
+            while k < n && load8(marks, k) == 1 { k := k + 1 }
+            mo_o(c, 0x20 + seg)
+            mo_uleb(c, i * 8)
+            if k - i < 16 { mo_o(c, 0x50 + k - i) } else { mo_o(c, 0x60)  mo_uleb(c, k - i) }
+            i := k
+        }
+        i := i + 1
+    }
+    mo_o(c, 0)
+}
+fn mo_binds(c: Dyn, t: Dyn, seg: i64) -> i64 {
+    mo_o(c, 0x51)
+    for i in 0..(x6_len(t, mt_bind()) / 16) {
+        let s = x6_at(t, mt_bind(), i * 2 + 1)
+        mo_o(c, if mo_ours(c, s) { 0x3e } else { 0x11 })          // from any file in the process; from libSystem
+        mo_o(c, 0x40)
+        x6_cat(c, els_out(), els_src(), el_sy(c, s, sy_name()), el_sy(c, s, sy_len()))
+        mo_o(c, 0)
+        mo_o(c, 0x70 + seg)
+        mo_uleb(c, x6_at(t, mt_bind(), i * 2))
+        mo_o(c, 0x90)
+    }
+    mo_o(c, 0)
+}
+
+// The exported names are a tree whose edges are parts of names. A node is 8 words: where its edge starts in
+// the source, its length, first child, next sibling, symbol + 1, offset in the file, number of children.
+fn mn(t: Dyn, n: i64, f: i64) -> i64 { x6_at(t, mt_tree(), n * 8 + f) }
+fn mn_set(t: Dyn, n: i64, f: i64, v: i64) -> i64 { x6_set(t, mt_tree(), n * 8 + f, v) }
+fn mn_new(t: Dyn, p: i64, n: i64, s: i64) -> i64 {
+    let k = x6_len(t, mt_tree()) / 64
+    x6_words(t, mt_tree(), (k + 1) * 8)
+    mn_set(t, k, 0, p)
+    mn_set(t, k, 1, n)
+    mn_set(t, k, 4, s)
+    k
+}
+fn mn_common(c: Dyn, a: i64, b: i64, n: i64, k: i64) -> i64 { if k < n && x6_byte(c, els_src(), a + k) == x6_byte(c, els_src(), b + k) { mn_common(c, a, b, n, k + 1) } else { k } }
+fn mn_find(c: Dyn, t: Dyn, k: i64, b: i64) -> i64 { if k == 0 { 0 } else if x6_byte(c, els_src(), mn(t, k, 0)) == b { k } else { mn_find(c, t, mn(t, k, 3), b) } }
+fn mn_add(c: Dyn, t: Dyn, at: i64, p: i64, n: i64, s: i64) -> i64 {
+    if n == 0 { return mn_set(t, at, 4, s) }
+    let k = mn_find(c, t, mn(t, at, 2), x6_byte(c, els_src(), p))
+    if k == 0 {
+        let q = mn_new(t, p, n, s)
+        mn_set(t, q, 3, mn(t, at, 2))
+        mn_set(t, at, 2, q)
+        return mn_set(t, at, 6, mn(t, at, 6) + 1)
+    }
+    let e = mn(t, k, 1)
+    let m = mn_common(c, mn(t, k, 0), p, if e < n { e } else { n }, 0)
+    if m < e {                                                    // k keeps the first part, a new node gets the rest
+        let q = mn_new(t, mn(t, k, 0) + m, e - m, mn(t, k, 4))
+        mn_set(t, q, 2, mn(t, k, 2))
+        mn_set(t, q, 6, mn(t, k, 6))
+        mn_set(t, k, 1, m)
+        mn_set(t, k, 2, q)
+        mn_set(t, k, 4, 0)
+        mn_set(t, k, 6, 1)
+    }
+    mn_add(c, t, k, p + m, n - m, s)
+}
+fn mn_addr(c: Dyn, s: i64, va: List[i64]) -> i64 { va[el_sy(c, s, sy_sect())] + el_sy(c, s, sy_off()) - va[0] }
+// give each node its place, parents first; the answer is the end
+fn mn_lay(c: Dyn, t: Dyn, k: i64, at: i64, va: List[i64]) -> i64 {
+    mn_set(t, k, 5, at)
+    let s = mn(t, k, 4)
+    var end := at + 2 + if s == 0 { 0 } else { 1 + mo_uleb_n(mn_addr(c, s - 1, va)) }
+    var q := mn(t, k, 2)
+    while q != 0 { end := end + mn(t, q, 1) + 1 + mo_uleb_n(mn(t, q, 5))  q := mn(t, q, 3) }
+    q := mn(t, k, 2)
+    while q != 0 { end := mn_lay(c, t, q, end, va)  q := mn(t, q, 3) }
+    end
+}
+fn mn_fix(c: Dyn, t: Dyn, last: i64, va: List[i64]) -> i64 { let e = mn_lay(c, t, 0, 0, va)  if e == last { e } else { mn_fix(c, t, e, va) } }
+fn mn_put(c: Dyn, t: Dyn, k: i64, va: List[i64]) -> i64 {
+    let s = mn(t, k, 4)
+    if s == 0 { mo_o(c, 0) } else {
+        mo_o(c, 1 + mo_uleb_n(mn_addr(c, s - 1, va)))
+        mo_o(c, 0)
+        mo_uleb(c, mn_addr(c, s - 1, va))
+    }
+    mo_o(c, mn(t, k, 6))
+    var q := mn(t, k, 2)
+    while q != 0 {
+        x6_cat(c, els_out(), els_src(), mn(t, q, 0), mn(t, q, 1))
+        mo_o(c, 0)
+        mo_uleb(c, mn(t, q, 5))
+        q := mn(t, q, 3)
+    }
+    q := mn(t, k, 2)
+    while q != 0 { mn_put(c, t, q, va)  q := mn(t, q, 3) }
+    0
+}
+fn mo_exports(c: Dyn, t: Dyn, va: List[i64]) -> i64 {
+    mn_new(t, 0, 0, 0)
+    for s in 0..(x6_len(c, els_sym()) / 80) {
+        if el_sy(c, s, sy_bind()) >= 2 && el_sy(c, s, sy_sect()) != 0 && el_sy(c, s, sy_tls()) == 0 { mn_add(c, t, 0, el_sy(c, s, sy_name()), el_sy(c, s, sy_len()), s + 1) }
+    }
+    if mn(t, 0, 2) == 0 { 0 } else { mn_fix(c, t, 0 - 1, va)  mn_put(c, t, 0, va) }
+}
+
+// ─── the file ────────────────────────────────────────────────────────────────────────────
+fn mo_seg(c: Dyn, name: Str, va: i64, size: i64, off: i64, fsize: i64, prot: i64, nsect: i64) -> i64 {
+    mo_o32(c, 0x19)  mo_o32(c, 72 + nsect * 80)
+    mo_oz(c, name, 16)
+    for v in [va, size, off, fsize] { mo_o64(c, v) }
+    for v in [prot, prot, nsect, 0] { mo_o32(c, v) }
+    0
+}
+fn mo_sec(c: Dyn, name: Str, seg: Str, va: i64, size: i64, off: i64, fl: i64) -> i64 {
+    mo_oz(c, name, 16)  mo_oz(c, seg, 16)
+    mo_o64(c, va)  mo_o64(c, size)
+    for v in [off, 6, 0, 0, fl, 0, 0, 0] { mo_o32(c, v) }
+    0
+}
+fn mo_out_to(c: Dyn, n: i64) -> i64 { x6_need(c, els_out(), n - x6_len(c, els_out()))  while x6_len(c, els_out()) < n { x6_b(c, els_out(), 0) }  0 }
+// SHA-256 of `n` bytes of the file, from the system's library. A build on Linux (the tests) has it from OpenSSL.
+fn mo_sha() -> Dyn {
+    let f = dlsym(sys_dlopen(untag(0)), "CC_SHA256")
+    if tag(f) != 0 { f } else { dlsym(dlopen("libcrypto.so.3"), "SHA256") }
+}
+fn mo_hash(c: Dyn, f: Dyn, from: i64, n: i64, out: Dyn) -> i64 {
+    let page = mem_alloc(n + 1)
+    memcopy(page, 0, load64(c, els_out()), from, n)
+    call3(f, page, untag(n), out)
+    mem_free(page)
+    0
+}
+// the signature of a file nobody vouches for ("ad hoc", as Apple's linker writes it): a hash of each 4096 bytes
+fn mo_sign(c: Dyn, f: Dyn, id: Str, text: i64, main: i64) -> i64 {
+    let end = x6_len(c, els_out())
+    let n = mo_up(end, 4096) / 4096
+    let head = 88 + len(id) + 1
+    mo_be(c, 0xfade_0cc0)  mo_be(c, 20 + head + n * 32)  mo_be(c, 1)  mo_be(c, 0)  mo_be(c, 20)
+    // the code directory, version 2.4: flags ad hoc and written by a linker
+    for v in [0xfade_0c02, head + n * 32, 0x2_0400, 0x2_0002, head, 88, 0, n, end] { mo_be(c, v) }
+    mo_o(c, 32)  mo_o(c, 2)  mo_o(c, 0)  mo_o(c, 12)              // 32 bytes each, SHA-256, pages of 2^12
+    for v in [0, 0, 0, 0, 0, 0, 0, 0, 0, text, 0, main] { mo_be(c, v) }
+    mo_oz(c, id, len(id) + 1)
+    let h = mem_alloc(32)
+    for i in 0..n {
+        mo_hash(c, f, i * 4096, if i + 1 == n { end - i * 4096 } else { 4096 }, h)
+        x6_need(c, els_out(), 32)
+        memcopy(load64(c, els_out()), x6_len(c, els_out()), h, 0, 32)
+        x6_p(c, els_out() + 8, x6_len(c, els_out()) + 32)
+    }
+    0
+}
+fn mo_main(c: Dyn) -> i64 {
+    var m := 0 - 1
+    for s in 0..(x6_len(c, els_sym()) / 80) { if el_sy(c, s, sy_len()) == 5 && el_sy(c, s, sy_sect()) == el_text() && mo_sym_name(c, s) == "_main" { m := s } }
+    m
+}
+fn mo_file(c: Dyn, t: Dyn, id: Str, lib: Bool) -> Str {
+    let why = mo_imports(c, t, lib)
+    if len(why) > 0 { return why }
+    let main = if lib { 0 } else { mo_main(c) }
+    if main < 0 { return "there is no `main`" }
+    let sha = mo_sha()
+    if tag(sha) == 0 { return "no library here has SHA-256" }
+    let base = if lib { 0 } else { 0x1_0000_0000 }
+    x6_align(c, els_data(), 64, 0)
+    if x6_len(c, els_data()) == 0 { x6_words(c, els_data(), 8) }
+    let ntext = x6_len(c, 64)
+    let nro = x6_len(c, els_ro())
+    let ndata = x6_len(c, els_data())
+    let nbss = x6_g(c, els_bss())
+    let otext = 2048
+    let oro = mo_up(otext + ntext, 64)
+    let odata = mo_up(oro + nro, 16384)
+    let olink = odata + mo_up(ndata, 16384)
+    let vlink = base + odata + mo_up(ndata + nbss, 16384)
+    // [the base, code, constants, -, data, zeroes]: the index is our section number
+    let va = [base, base + otext, base + oro, 0, base + odata, base + odata + ndata]
+    let bad = mo_apply(c, va)
+    if len(bad) > 0 { return bad }
+    let seg = if lib { 1 } else { 2 }
+    x6_init(c, els_out(), olink + 65536)
+    mo_out_to(c, otext)
+    x6_cat(c, els_out(), 64, 0, ntext)
+    mo_out_to(c, oro)
+    x6_cat(c, els_out(), els_ro(), 0, nro)
+    mo_out_to(c, odata)
+    x6_cat(c, els_out(), els_data(), 0, ndata)
+    mo_out_to(c, olink)
+    mo_rebase(c, seg)
+    x6_align(c, els_out(), 8, 0)
+    let obind = x6_len(c, els_out())
+    mo_binds(c, t, seg)
+    x6_align(c, els_out(), 8, 0)
+    let oexp = x6_len(c, els_out())
+    mo_exports(c, t, va)
+    x6_align(c, els_out(), 8, 0)
+    let ostr = x6_len(c, els_out())
+    mo_o64(c, 32)                                                 // the table of names of an empty symbol table
+    mo_o64(c, 0)
+    x6_align(c, els_out(), 16, 0)                                 // where a signature may start
+    let osig = x6_len(c, els_out())
+    let nsig = mo_up(20 + 88 + len(id) + 1 + (mo_up(osig, 4096) / 4096) * 32, 16)
+    // the header goes in last, over the zeroes
+    x6_p(c, els_out() + 8, 0)
+    for v in [0xfeed_facf, 0x100_000c, 0, if lib { 6 } else { 2 }, if lib { 12 } else { 13 }, 0, if lib { 0x10_0085 } else { 0x20_0085 }, 0] { mo_o32(c, v) }
+    if lib == false { mo_seg(c, "__PAGEZERO", 0, base, 0, 0, 0, 0) }
+    mo_seg(c, "__TEXT", base, odata, 0, odata, 5, 2)
+    mo_sec(c, "__text", "__TEXT", va[1], ntext, otext, 0x8000_0400)
+    mo_sec(c, "__const", "__TEXT", va[2], nro, oro, 0)
+    mo_seg(c, "__DATA", va[4], vlink - va[4], odata, olink - odata, 3, 2)
+    mo_sec(c, "__data", "__DATA", va[4], ndata, odata, 0)
+    mo_sec(c, "__bss", "__DATA", va[5], nbss, 0, 1)
+    mo_seg(c, "__LINKEDIT", vlink, mo_up(osig + nsig - olink, 16384), olink, osig + nsig - olink, 1, 0)
+    if lib {
+        for v in [0xd, 24 + mo_up(len(id) + 1, 8), 24, 1, 0, 0] { mo_o32(c, v) }
+        mo_oz(c, id, mo_up(len(id) + 1, 8))
+    }
+    for v in [0x8000_0022, 48, olink, obind - olink, obind, oexp - obind, 0, 0, 0, 0, oexp, ostr - oexp] { mo_o32(c, v) }
+    for v in [2, 24, ostr, 0, ostr, 16] { mo_o32(c, v) }
+    mo_o32(c, 0xb)  mo_o32(c, 80)
+    mo_oz(c, "", 72)
+    if lib == false { mo_o32(c, 0xe)  mo_o32(c, 32)  mo_o32(c, 12)  mo_oz(c, "/usr/lib/dyld", 20) }
+    for v in [0x32, 24, 1, 0xb_0000, 0xb_0000, 0] { mo_o32(c, v) }         // macOS 11, the first on these machines
+    if lib == false { mo_o32(c, 0x8000_0028)  mo_o32(c, 24)  mo_o64(c, mn_addr(c, main, va))  mo_o64(c, 0x400_0000) }
+    for v in [0xc, 56, 24, 2, 0x54c_0000, 0x1_0000] { mo_o32(c, v) }
+    mo_oz(c, "/usr/lib/libSystem.B.dylib", 32)
+    for v in [0x1d, 16, osig, nsig] { mo_o32(c, v) }
+    mo_o32(c, 0x1b)  mo_o32(c, 24)
+    let uuid = x6_len(c, els_out())
+    mo_oz(c, "", 16)
+    let ncmd = x6_len(c, els_out()) - 32
+    x6_put32(c, els_out(), 20, ncmd)
+    if ncmd + 32 > otext { return "the name of the file is too long" }
+    x6_p(c, els_out() + 8, osig)
+    let h = mem_alloc(32)
+    mo_hash(c, sha, 0, osig, h)
+    memcopy(load64(c, els_out()), uuid, h, 0, 16)
+    mo_sign(c, sha, id, odata, if lib { 0 } else { 1 })
+    mo_out_to(c, osig + nsig)
+    ""
+}
+/// The program made of these objects, or with `lib` a library for dlopen; `id` is its name in the signature.
+/// ["", bytes] or [why not, ""].
+pub fn mo_link(objs: List[Str], id: Str, lib: Bool) -> List[Str] {
+    let c = ow_new("")
+    let t = mem_alloc(48)
+    x6_init(t, mt_bind(), 4096)
+    x6_init(t, mt_tree(), 65536)
+    var total := 64
+    for o in objs { total := total + len(o) + 8 }
+    x6_init(c, els_src(), total)
+    let ats = list()
+    for o in objs { x6_align(c, els_src(), 8, 0)  push(ats, x6_len(c, els_src()))  x6_str(c, els_src(), o) }
+    x6_b(c, els_src(), 0)
+    x6_words(c, b_glo(), total / 16 + 64)                         // more than there are symbols: 16 bytes each
+    var why := ""
+    for i in 0..len(objs) { if len(why) == 0 { why := mo_object(c, get(ats, i), len(objs[i]), x6_len(c, b_glo()) / 8) } }
+    if len(why) == 0 { why := mo_file(c, t, id, lib) }
+    if len(why) == 0 { ["", x6_to_str(c, els_out())] } else { ["own linker: refused, ${why}", ""] }
+}
