@@ -454,7 +454,8 @@ AX_BACKEND=llvm scripts/ax test program_tests.ax
 - On Apple Silicon our backend writes arm64 code and our own linker writes the signed file (ADR-0222, ADR-0224). No
   Xcode tools are used.
 
-`scripts/rebuild-native.sh` builds `axc` itself the same way. The very first build runs the checked-in seed with LLVM's
+`scripts/rebuild-native.sh` builds `axc` itself with our own backend, and then once more with `opt` and `llc` where they are
+installed: that one is about 1.5 times faster and is the `axc` you use (`AX_AXC_OPT=0` leaves this out). The very first build runs the checked-in seed with LLVM's
 `lli`. `--dev` builds `axc` from source in a few seconds, for work on the compiler. It checks nothing: run
 the full `scripts/rebuild-native.sh` before a commit.
 

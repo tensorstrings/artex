@@ -25,6 +25,9 @@
 # concatenation, no hand-maintained list. Pass --refresh-seed to update the canonical pair
 # after a successful build. A plain rebuild never edits tracked files.
 #
+# Where LLVM's opt and llc are installed, the axc that is left at the end is gen2's IR compiled by them (ADR-0232): 1.4 to
+# 1.6 times faster and a quarter smaller. It must emit gen2 too. AX_AXC_OPT=0 keeps the one our own backend made.
+#
 # --dev (x86-64 Linux): a quick axc for the edit cycle, about 8 s. The compiler of the last full build
 # (axc_gen1) emits the current source. No fixpoint, no restricted launcher: it proves nothing, and it does not
 # become a seed. Do a full rebuild before a commit, and when a source needs a compiler newer than axc_gen1.
@@ -171,6 +174,30 @@ echo "==> stage E (gen3): fixpoint — axc re-emits itself under the collector, 
 AX_GC=1 emit_self "$out/axc" > "$out/gen3.ll" & job_gen3=$!      # compared after stage F
 fi
 
+# The optimized axc, beside the stages that follow: the same IR and runtime through LLVM. Kept like axc_seed under the
+# SHA-256 of what it is made of. -Os is as fast here as -O2.
+fast_axc() {
+  local d="$out/fast" key="" opt="$1" llc="$2"
+  rm -rf "$d"; mkdir -p "$d"
+  if [[ -n "$objs" ]]; then key="$objs/$({ cat "$out/gen2.ll" "$gcoff" "$gc" "$rt" selfhost/link.ax selfhost/elf.ax selfhost/macho.ax; "$opt" --version; "$llc" --version; } | sha).fast"; fi
+  if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$d/axc"; touch "$key"; else
+    if (( own )); then
+      "$opt" -Os "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -relocation-model=static -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+        && "$boot" llvm-base "$d/base" "$gcoff" "$gc" "$rt" && "$boot" link-exe "$d/axc" "$d/base" "$d/axc.o" || return 1
+    else
+      "$opt" -Os -mtriple=arm64-apple-macosx11.0.0 "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+        && "$boot" mac-exe "$d/axc" "$d/axc.o" "$gcoff" "$out/rt.o" "$out/gc.o" || return 1
+    fi
+    if [[ -n "$key" ]]; then cp "$d/axc" "$key.new" && mv "$key.new" "$key"; fi
+  fi
+  emit_self "$d/axc" | cmp -s - "$out/gen2.ll" || { echo "the compiler LLVM made emits another compiler" >&2; return 1; }
+}
+job_fast=""
+if (( !dev )) && [[ "${AX_AXC_OPT:-1}" != 0 ]]; then
+  if opt=$(llvm opt 2>/dev/null) && llc=$(llvm llc 2>/dev/null); then fast_axc "$opt" "$llc" & job_fast=$!
+  else echo "    (no LLVM opt and llc: axc stays as our own backend made it, which is slower)"; fi
+fi
+
 # The effect gradient's `axc build` embeds the interpreter for an un-native effect shape (ADR-0085). Emit
 # the interpreter unit as an APPLICATION library once and compile it to interp.o, so `axc build` links a
 # tiny wrapper against it instead of re-emitting the ~95k-line interpreter per program (~8x faster build).
@@ -212,6 +239,11 @@ if (( !dev )); then
     exit 1
   fi
   echo "==> stage E: gen2 == gen3"
+  if [[ -n "$job_fast" ]]; then
+    wait "$job_fast" || { echo "rebuild-native: FAIL — LLVM did not make a working axc (AX_AXC_OPT=0 leaves this out)"; exit 1; }
+    mv -f "$out/fast/axc" "$out/axc"; rm -rf "$out/fast"
+    echo "==> stage E4: axc is the one LLVM optimized; it emits gen2 too"
+  fi
 fi
 
 if [[ -n "$objs" ]]; then find "$objs" -type f | xargs ls -t | tail -n +9 | xargs rm -f; fi
