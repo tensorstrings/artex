@@ -110,5 +110,5 @@ consumer — native build, eval fallback, VM, JIT, `ax test`, the GC interp chil
 - **An effect operation keeps its name (2026-12-27, artex-5kn).** A function that another module names like an
   operation is a loser too, whatever the order of the modules: it is renamed with the references of its own
   module and of its importers. Before, the check refused such a unit with a wrong "not imported", and without
-  the check the function's own module called the operation. In one module the two names clash (AX0009), and so
-  do an own operation and an imported function (AX0023).
+  the check the function's own module called the operation. In one module a bare call of
+  a name that is both is ambiguous (AX0023), and so is one of an own operation and an imported function.
