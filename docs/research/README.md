@@ -11,6 +11,8 @@ stack, the cost-quantale V). Each note ends with a recommendation and proposed f
 | [yiu-3](yiu-3-zk-and-privacy.md) | ZK / privacy primitives | "ZK proofs are proofs" holds *only across a modality seam*: SMT VCs are **universal**, ZK proofs **existential** — so ZK doesn't replace SMT; it's a **Cast discharged by a verifier** (proof-carrying code). Backend: ACX-IR → Plonky3. Sequence: bridge → privacy-lib → DSL |
 | [yiu-4](yiu-4-gpu-metered-compute.md) | decentralized GPU / metered compute | GPU rung = `linalg` → MLIR `gpu` → **SPIR-V first**. Novel: a kernel's **cost-grade (V) is the native metering unit** for distributed compute; offload is an effect+capability; the **Defect bound is the accuracy SLA** |
 
+Later notes include [MLIR for arrays](mlir-arrays.md) (artex-q54): measurements on CPU and GPU.
+
 ## The cross-cutting convergence: a prover-agnostic VC
 
 The single most important finding spans **three** spikes. yiu-1 (verification) argues Promotion
@@ -38,3 +40,9 @@ SMT-stability infrastructure (caching/fuel/hints). Domain entry points, in rough
 fit-to-existing-strength: **Move contracts** (reuses a deployed verifier) and the **SPIR-V GPU
 rung** (a backend swap on the typed-region pipeline) are the most tractable; the **ZK bridge** is
 the deepest idea; **privacy-lib** and **metered-compute** are the boldest bets.
+
+## Later surveys
+
+- [whole-system-compiler](whole-system-compiler.md): calculated compilers, Hydro, query planning, data
+  structure synthesis and incremental computation, with ranked proposals. The first one is built as a
+  prototype (ADR-0209).

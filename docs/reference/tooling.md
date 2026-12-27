@@ -68,6 +68,7 @@ runs in the directory you called it from.
 | `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
 | `ax run [--native-only] f.ax [args]` | check, compile to a native executable next to the source, run it with the arguments. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
 | `ax build [--native-only] f.ax` | same compile, no run. Leaves `f` and `f.ll` beside the source. Checkout builds also emit `f.rt.ll`; installed builds link the packaged runtime object. |
+| `ax build --backend=own f.ax` | build with our own backend instead of clang, on x86-64 Linux: a small program builds in about 10 ms. Also for `run` and `test`. See [the two backends](#the-two-backends). |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
@@ -194,9 +195,13 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_GC_STATS=1` | print one line per collection to standard error. |
 | `AX_INTERP=eval` | on the interpreter tier, use the reference tree-walking evaluator instead of the prepared one (ADR-0198). Results are the same; it is 20 to 200 times slower. `AX_INTERP=prep` does the opposite: a program the prepared evaluator does not cover is an error (exit status 3) with the place and the reason, instead of running on the reference. |
 | `AX_JIT=1` | on the interpreter tier, profile hot functions and compile them to native code in the process; the result is cached. The JIT belongs to the reference evaluator, so this also selects that one. |
+| `AX_JIT=own` | the same with [our own backend](#the-two-backends), on x86-64 Linux: a hot function is compiled in about a millisecond, in memory, without clang and without a cache. What the backend refuses stays interpreted. |
+| `AX_JIT_WARMUP=<calls>` | how often a function is called before the JIT compiles it. Default: 8 for `AX_JIT=1`, 32 for `AX_JIT=own`; `1` compiles everything it can. |
+| `AX_JIT_STATS=1` | with `AX_JIT=own`: one line on standard error for each compiled region, or the reason why it was not compiled. |
 | `AX_JIT_DIR=<dir>` | where the JIT cache lives; use a directory only you can write. Default: `ax_jit_$USER` under `$TMPDIR` or `/tmp`, refused unless you own it with mode 0700. |
 | `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
 | `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter (the same as `--native-only`). |
+| `AX_BACKEND=own` | `ax build`, `ax run` and `ax test` use our own backend (the same as `--backend=own`; `--backend=clang` overrides it). `clang` is the default; any other value is an error. |
 | `AX_STD_DIR=<dir>` | where `use std::...` looks for the shipped library (set by `scripts/ax`). |
 | `AX_PHASE_MEM=1`, `AX_DFE_STATS=1` | compiler diagnostics: per-phase peak memory, dead-function elimination counts. |
 | `AX_RT_SRC`, `AX_GC_SRC`, `AX_INTERP_SRC`, `AX_INTERP_LIB`, `AX_RT_CACHE`, `AX_RT_LIB`, `AX_GC_LIB` | locations of the runtime sources and cached objects; set by `scripts/ax` and not meant to be set by hand. |
@@ -421,6 +426,35 @@ not native: docs/reference/snippets/tooling_3.ax would run on the dynamic tier (
 `scripts/ax build --native-only docs/reference/snippets/tooling_3.ax` (or `AX_NATIVE_ONLY=1`)
 prints the same cause as `error: this program is not AOT-native and --native-only forbids the
 interpreter fallback: ...` and exits with status 1.
+
+## The two backends
+
+The compiler turns a program into LLVM IR, and a *backend* turns that into machine code. The default is
+clang with `-O2`. `--backend=own` (or `AX_BACKEND=own`) selects a backend written in Artex
+([ADR-0212](../adr/0212-our-own-backend-for-fast-builds.md)):
+
+```bash
+scripts/ax build --backend=own program.ax
+scripts/ax run program.ax --backend=own
+AX_BACKEND=own scripts/ax test program_tests.ax
+```
+
+- It is for the edit and run cycle. A small program builds in about 10 ms instead of 60 to 75 ms, and
+  neither clang nor a linker runs.
+- It has no optimizer. The measured programs run between as fast and 2.1 times slower than with clang;
+  use the default for a program that has to be fast.
+- Output, error messages and exit status are the same. A program with undefined behaviour, such as a raw
+  load outside its block, can differ, as it can between two clang settings.
+- It works on x86-64 Linux only. What it cannot compile it refuses, with the line of IR, and the build
+  fails; it does not fall back to clang.
+- The linker still runs, through clang, in three cases: a program that needs the interpreter,
+  `AX_MEMORY=manual` and `manual-debug`, and a runtime (`rt.ax`, `gc.ax`) newer than the built toolchain.
+- The executable has fixed addresses, contains the whole runtime (about 160 KB) and has no debug information.
+
+`scripts/rebuild-native.sh --dev` uses this backend to build `axc` itself from source in a few seconds, for work on
+the compiler. It checks nothing: run the full `scripts/rebuild-native.sh` before a commit.
+
+`scripts/ax-own-test.py` compares the two backends over the snippets, demos and benches of this repository.
 
 ## Diagnostics
 

@@ -115,3 +115,15 @@ slice; suite + corpus-check green throughout.
   its own decision.
 - **D (methods)** remains deferred to its own ADR (per the header note); the full
   tour/examples teaching pass runs as bead artex-2y9e against the landed language.
+
+## Correction (2026-12-26, artex-p2eh.8)
+
+`get` on a Str was loud but did not die: both tiers printed the error, answered 0 and went on, and the program
+could end with exit code 0. A slice of a Dict did the same. Both now end the program with exit code 1.
+
+- `get` on a Str dies with the position of the call, through the same path as every other bad `get`
+  (ADR-0154). The native and the interpreted text are now the same (artex-bxnr.4).
+- A slice takes a Str or a List (or an f32 array). The operand check of ADR-0159 let a Dict through, because
+  slices shared the operand kind of `len`. They now have their own kind (`@cast:q`), so the check refuses the
+  Dict with a position. `len` still takes a Dict.
+- A program that relied on the 0 now stops. `get_or(c, k, default)` is the form that does not die.

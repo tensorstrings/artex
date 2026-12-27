@@ -111,3 +111,8 @@ object other than itself, or looks up a name that is not a literal or contains `
 ll_call_exports, a `; ax:exports` line in the IR). Everything else is linked with `--gc-sections`. axc and
 embedded-interpreter programs export the value model by name (`rt.dyn`), not the interpreter's own
 functions. Darwin still exports everything.
+
+## A second backend for the JIT (2026-12-26)
+
+`AX_JIT=own` compiles a hot region with our own backend instead of `clang -shared`: in memory, in about a
+millisecond, without the cache. `AX_JIT=1` is unchanged. Design and numbers: ADR-0212.

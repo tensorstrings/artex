@@ -1,0 +1,294 @@
+// selfhost/mlir.ax — std's matmul through MLIR, opt-in (ADR-0213, proposed).
+//
+// AX_MLIR=cpu on `ax build`, `ax run` or `ax test`: std's `matmul` is written as MLIR text (the linalg
+// dialect), lowered by the external programs mlir-opt and mlir-translate, compiled by clang into one more
+// object and linked: the exact f64 sums, cut into 12 x 16 blocks with a packed copy of the right matrix.
+// Unset, nothing here runs. MLIR stays a tool beside clang (ADR-0068). Elementwise code needs no MLIR:
+// floop.ax gives clang loops that it vectorizes.
+//
+// SAME ANSWER. The kernel runs only when both matrices are raw f32 buffers. For anything else (a `$buf`
+// handle, a List, a wrong word) the ORIGINAL body runs, so bounds checks and deaths stay where they were.
+// The sums keep their order; the products are exact in f64, so fusing product and sum changes nothing.
+// Only the bits inside a NaN are not promised.
+//
+// The kernel travels inside the program's LLVM IR as comment lines (`; mx:..`), so the link step needs
+// nothing but the file.
+use floop::{fe_alloc, fe_call, fe_raw, fe_with_body}
+use listops::{join_nl, sh_path, sh_quote}
+
+pub fn mx_on() -> Bool { getenv("AX_MLIR") == "cpu" }
+
+// ─── the tools ────────────────────────────────────────────────────────────────────────────────────
+// $AX_MLIR_BIN, or /usr/lib/llvm-21/bin (where Ubuntu puts them). Pass names change between releases,
+// so another version is refused, not tried.
+fn mx_bin() -> Str { let d = getenv("AX_MLIR_BIN")  if len(d) > 0 { d } else { "/usr/lib/llvm-21/bin" } }
+fn mx_tool(t: Str) -> Str { sh_quote("${mx_bin()}/${t}") }
+fn mx_tool_ok(t: Str) -> Bool { system("${mx_tool(t)} --version 2>/dev/null | grep -q 'LLVM version 21\\.'") == 0 }
+// why a build with this environment cannot start, or "".
+pub fn mx_env_err() -> Str {
+    let m = getenv("AX_MLIR")
+    if len(m) == 0 { "" }
+    else if m == "gpu" { "AX_MLIR=gpu is not implemented (ADR-0213); use AX_MLIR=cpu or unset it" }
+    else if m != "cpu" { "unknown AX_MLIR=${m}; use cpu or unset it" }
+    else if getenv("AX_MEMORY") == "manual-debug" { "AX_MLIR=cpu conflicts with AX_MEMORY=manual-debug: a kernel would skip its buffer checks" }
+    else if !mx_tool_ok("mlir-opt") { "AX_MLIR=cpu needs mlir-opt of LLVM 21, and ${mx_bin()}/mlir-opt does not run or is another version; set AX_MLIR_BIN to the directory with the MLIR tools, or unset AX_MLIR" }
+    else if !mx_tool_ok("mlir-translate") { "AX_MLIR=cpu needs mlir-translate of LLVM 21, and ${mx_bin()}/mlir-translate does not run or is another version; set AX_MLIR_BIN to the directory with the MLIR tools, or unset AX_MLIR" }
+    else { "" }
+}
+
+// ─── std's matmul, recognized by its definition (as fuse.ax does) ─────────────────────────────────
+// a definition as text: bound names by position, called functions of the unit by order of first use.
+// A node outside this small set spoils the text ("?").
+fn mx_n(n: i64) -> AE { ANum(n, 0 - 1) }
+fn mx_v(x: Str) -> AE { AVar(x, 0 - 1) }
+fn mx_env(ps: Dyn) -> Dyn { var e := dict()  for i in 0..len(ps) { e := insert(e, get(ps, i), "v${int_to_str(i)}") }  e }
+fn mx_fn(f: Str, seen: Dyn) -> Str {
+    for i in 0..len(seen) { if get(seen, i) == f { return "F${int_to_str(i)}" } }
+    push(seen, f)
+    "F${int_to_str(len(seen) - 1)}"
+}
+fn mx_tx2(o: Str, a: AE, b: AE, env: Dyn, ft: Dyn, seen: Dyn) -> Str {
+    let l = mx_tx(a, env, ft, seen)
+    let r = mx_tx(b, env, ft, seen)
+    "(${o} ${l} ${r})"
+}
+fn mx_tx(e: AE, env: Dyn, ft: Dyn, seen: Dyn) -> Str {
+    match e {
+        ANum(n, sp) => int_to_str(n),
+        AStr(t, sp) => "'${t}'",
+        AVar(x, sp) => if has(env, x) { get(env, x) } else { "?" },
+        AAdd(a, b) => mx_tx2("+", a, b, env, ft, seen),
+        AMul(a, b) => mx_tx2("*", a, b, env, ft, seen),
+        ALt(a, b) => mx_tx2("<", a, b, env, ft, seen),
+        ALet(x, v, b) => {
+            let t = mx_tx(v, env, ft, seen)
+            let n = "l${int_to_str(len(keys(env)))}"
+            let r = mx_tx(b, insert(dict_copy(env), x, n), ft, seen)
+            "(let ${n} ${t} ${r})"
+        },
+        AIf(c, t, el) => {
+            let s = mx_tx(c, env, ft, seen)
+            let r = mx_tx2("", t, el, env, ft, seen)
+            "(if ${s} ${r})"
+        },
+        ACall(f, args, sp) => {
+            var s := if has(env, f) { "?" } else if has(ft, f) { mx_fn(f, seen) } else { f }
+            // a Cast's other arguments are the words of its death, which a kernel never reaches
+            let n = if substr(f, 0, 6) == "@cast:" { 1 } else { len(args) }
+            for i in 0..n { s := "${s} ${mx_tx(get(args, i), env, ft, seen)}" }
+            "(${s})"
+        },
+        _ => "?",
+    }
+}
+// the text of `f` and of every function of the unit it reaches.
+fn mx_def(ft: Dyn, f: Str) -> Str {
+    let seen = push(list(), f)
+    var i := 0
+    var s := ""
+    while i < len(seen) && i < 8 {
+        let rec = get(ft, get(seen, i))
+        s := "${s}F${int_to_str(i)}/${int_to_str(len(get(rec, 0)))} ${mx_tx(get(rec, 1), mx_env(get(rec, 0)), ft, seen)}; "
+        i := i + 1
+    }
+    s
+}
+// AX_MLIR_SHOW=1 prints this text for the program's `matmul`: when std's changes, compare and copy it here
+// (scripts/ax-array-fuzz.py fails while the kernel goes unused).
+fn mx_matmul_text() -> Str {
+    let f0 = "F0/5 (let l5 (F1 v2 v4) (let l6 (F2 v0 v1 l5 0 0 v2 v3 v4) l5)); F1/2 (F3 (* v0 v1)); "
+    let f2 = "F2/8 (if (< v3 v5) ( (if (< v4 v7) ( (let l8 (store_f32 (@cast:a v2) (* (+ (* v3 v7) v4) 4) (F4 v0 v1 v3 v4 0 (fval '0.0') v5 v6 v7)) (F2 v0 v1 v2 v3 (+ v4 1) v5 v6 v7)) (F2 v0 v1 v2 (+ v3 1) 0 v5 v6 v7))) 0)); "
+    let f3 = "F3/1 (let l1 (mem_alloc (if (< v0 1) ( 4 (* v0 4)))) (let l2 (F5 0 v0 v0 l1) l1)); "
+    let f4 = "F4/9 (if (< v4 v7) ( (F4 v0 v1 v2 v3 (+ v4 1) (fadd v5 (fmul (@cast:f (arrf_at v0 (+ (* v2 v7) v4) (* v6 v7))) (@cast:f (arrf_at v1 (+ (* v4 v8) v3) (* v7 v8))))) v6 v7 v8) v5)); "
+    let f5 = "F5/4 (if (< v0 v1) ( (let l4 v0 (let l5 (store_f32 v3 (* l4 4) (fval '0.0')) (F5 (+ v0 1) v1 v2 v3))) 0)); "
+    "${f0}${f2}${f3}${f4}${f5}"
+}
+
+// ─── the pass over the elaborated table (called once, before anything is emitted) ─────────────────
+fn mx_free(x: Str, rest: AE) -> AE { ALet("$mf", fe_call("mem_free", push(list(), mx_v(x))), rest) }
+// matmul(a, b, M, K, N): two scratch buffers (a packed panel of 16 columns, a panel of f64 sums).
+fn mx_mm_body(rec: Dyn) -> AE {
+    let ps = get(rec, 0)
+    let a = mx_v(get(ps, 0))
+    let b = mx_v(get(ps, 1))
+    let m = mx_v(get(ps, 2))
+    let k = mx_v(get(ps, 3))
+    let n = mx_v(get(ps, 4))
+    let ks = push(push(push(push(push(push(push(push(list(), a), b), mx_v("$mc")), mx_v("$mp")), mx_v("$ms")), m), k), n)
+    let run = ALet("$mr", fe_call("$mx:matmul", ks), mx_free("$mp", mx_free("$ms", mx_v("$mc"))))
+    let scratch = ALet("$mp", fe_alloc(AMul(k, mx_n(16))), ALet("$ms", fe_alloc(AMul(m, mx_n(32))), run))
+    AIf(fe_raw(push(push(list(), a), b)), ALet("$mc", fe_alloc(AMul(m, n)), scratch), get(rec, 1))
+}
+pub fn mx_lower(ft: Dyn) -> i64 {
+    if !has(ft, "matmul") { return 0 }
+    let rec = get(ft, "matmul")
+    if getenv("AX_MLIR_SHOW") == "1" { print(mx_def(ft, "matmul"))  0 } else { 0 }
+    if len(get(rec, 0)) == 5 && mx_def(ft, "matmul") == mx_matmul_text() { insert(ft, "matmul", fe_with_body(rec, mx_mm_body(rec)))  0 } else { 0 }
+}
+
+// ─── LLVM IR at the call (the intrinsic `$mx:matmul`) ────────────────────────
+pub fn mx_is(f: Str) -> Bool { substr(f, 0, 4) == "$mx:" }
+// a memref argument is (pointer, pointer, offset, sizes, strides)
+fn mx_ref(p: Str, sizes: Dyn, strides: Dyn) -> Str {
+    var s := "i8* ${p}, i8* ${p}, i64 0"
+    for x in sizes { s := "${s}, i64 ${x}" }
+    for x in strides { s := "${s}, i64 ${x}" }
+    s
+}
+// `xs`: the argument words (five addresses, then the tagged M, K, N); `k`: a number no other call has.
+pub fn mx_ir(xs: Dyn, k: Str, buf: Dyn, ft: Dyn) -> Str {
+    let r = list()
+    for i in 0..len(xs) {
+        let t = "%mxp${k}.${int_to_str(i)}"
+        push(r, t)
+        push(buf, if i < 5 { "${t} = inttoptr i64 ${get(xs, i)} to i8*" } else { "${t} = ashr i64 ${get(xs, i)}, 1" })
+    }
+    let m = get(r, 5)
+    let kk = get(r, 6)
+    let n = get(r, 7)
+    let s = "${mx_ref(get(r, 0), [m, kk], [kk, "1"])}, ${mx_ref(get(r, 1), [kk, n], [n, "1"])}, ${mx_ref(get(r, 2), [m, n], [n, "1"])}, ${mx_ref(get(r, 3), [kk, "16"], ["16", "1"])}, ${mx_ref(get(r, 4), [m, "16"], ["16", "1"])}"
+    // the declaration's types are the call's, without the names
+    insert(ft, "@mx:used", s)
+    push(buf, "call void @mx_matmul(${s})")
+    "1"
+}
+
+// ─── the MLIR text ────────────────────────────────────────────────────────────────────────────────
+// bench/mlir/matmul.mlir is this kernel with comments.
+fn mx_mm_text() -> Str {
+    let out = list()
+    push(out, "func.func @mx_matmul(%a: memref<?x?xf32>, %b: memref<?x?xf32>, %c: memref<?x?xf32>, %buf: memref<?x16xf32>, %sum: memref<?x16xf64>) {")
+    push(out, "  %c0 = arith.constant 0 : index")
+    push(out, "  %c1 = arith.constant 1 : index")
+    push(out, "  %c16 = arith.constant 16 : index")
+    push(out, "  %z = arith.constant 0.0 : f64")
+    push(out, "  %zf = arith.constant 0.0 : f32")
+    push(out, "  %m = memref.dim %a, %c0 : memref<?x?xf32>")
+    push(out, "  %K = memref.dim %b, %c0 : memref<?x?xf32>")
+    push(out, "  %n = memref.dim %b, %c1 : memref<?x?xf32>")
+    push(out, "  %ta = bufferization.to_tensor %a restrict : memref<?x?xf32> to tensor<?x?xf32>")
+    push(out, "  scf.for %j = %c0 to %n step %c16 {")
+    push(out, "    %w = affine.min affine_map<(j)[n] -> (n - j, 16)>(%j)[%n]")
+    push(out, "    linalg.fill ins(%zf : f32) outs(%buf : memref<?x16xf32>)")
+    push(out, "    %bs = memref.subview %b[0, %j] [%K, %w] [1, 1] : memref<?x?xf32> to memref<?x?xf32, strided<[?, 1], offset: ?>>")
+    push(out, "    %ps = memref.subview %buf[0, 0] [%K, %w] [1, 1] : memref<?x16xf32> to memref<?x?xf32, strided<[16, 1]>>")
+    push(out, "    linalg.copy ins(%bs : memref<?x?xf32, strided<[?, 1], offset: ?>>) outs(%ps : memref<?x?xf32, strided<[16, 1]>>)")
+    push(out, "    %tp = bufferization.to_tensor %buf restrict : memref<?x16xf32> to tensor<?x16xf32>")
+    push(out, "    %ts = bufferization.to_tensor %sum restrict writable : memref<?x16xf64> to tensor<?x16xf64>")
+    push(out, "    %f = linalg.fill ins(%z : f64) outs(%ts : tensor<?x16xf64>) -> tensor<?x16xf64>")
+    push(out, "    %s = linalg.generic {indexing_maps = [#A, #B, #C], iterator_types = [\"reduction\", \"parallel\", \"parallel\"]}")
+    push(out, "      ins(%ta, %tp : tensor<?x?xf32>, tensor<?x16xf32>) outs(%f : tensor<?x16xf64>) attrs = {product} {")
+    push(out, "    ^bb0(%x: f32, %y: f32, %acc: f64):")
+    push(out, "      %xd = arith.extf %x : f32 to f64")
+    push(out, "      %yd = arith.extf %y : f32 to f64")
+    push(out, "      %p = arith.mulf %xd, %yd fastmath<contract> : f64")
+    push(out, "      %r = arith.addf %acc, %p fastmath<contract> : f64")
+    push(out, "      linalg.yield %r : f64")
+    push(out, "    } -> tensor<?x16xf64>")
+    push(out, "    bufferization.materialize_in_destination %s in restrict writable %sum : (tensor<?x16xf64>, memref<?x16xf64>) -> ()")
+    push(out, "    %ss = memref.subview %sum[0, 0] [%m, %w] [1, 1] : memref<?x16xf64> to memref<?x?xf64, strided<[16, 1]>>")
+    push(out, "    %cs = memref.subview %c[0, %j] [%m, %w] [1, 1] : memref<?x?xf32> to memref<?x?xf32, strided<[?, 1], offset: ?>>")
+    push(out, "    linalg.generic {indexing_maps = [#d, #d], iterator_types = [\"parallel\", \"parallel\"]}")
+    push(out, "      ins(%ss : memref<?x?xf64, strided<[16, 1]>>) outs(%cs : memref<?x?xf32, strided<[?, 1], offset: ?>>) {")
+    push(out, "    ^bb0(%x: f64, %u: f32):")
+    push(out, "      %r = arith.truncf %x : f64 to f32")
+    push(out, "      linalg.yield %r : f32")
+    push(out, "    }")
+    push(out, "  }")
+    push(out, "  return")
+    push(out, "}")
+    join_nl(out)
+}
+// the schedule: 12 rows at a time (what is left over one at a time), one k at a time, sums in registers.
+fn mx_mm_schedule() -> Str {
+    let out = list()
+    push(out, "transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {")
+    push(out, "  %p = transform.structured.match attributes{product} in %root : (!transform.any_op) -> !transform.any_op")
+    push(out, "  %t, %li = transform.structured.tile_using_for %p tile_sizes [0, 12, 0] : (!transform.any_op) -> (!transform.any_op, !transform.op<\"scf.for\">)")
+    push(out, "  %main, %rest = transform.loop.peel %li : (!transform.op<\"scf.for\">) -> (!transform.op<\"scf.for\">, !transform.op<\"scf.for\">)")
+    push(out, "  %p1 = transform.structured.match attributes{product} in %rest : (!transform.op<\"scf.for\">) -> !transform.any_op")
+    push(out, "  %t1, %l1 = transform.structured.tile_using_for %p1 tile_sizes [0, 1, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)")
+    push(out, "  %fn = transform.structured.match ops{[\"func.func\"]} attributes{sym_name = \"mx_matmul\"} in %root : (!transform.any_op) -> !transform.any_op")
+    push(out, "  transform.apply_patterns to %fn { transform.apply_patterns.canonicalization } : !transform.any_op")
+    push(out, "  %all = transform.structured.match attributes{product} in %root : (!transform.any_op) -> !transform.any_op")
+    push(out, "  %t2, %lk = transform.structured.tile_using_for %all tile_sizes [1, 0, 0] : (!transform.any_op) -> (!transform.any_op, !transform.any_op)")
+    push(out, "  transform.structured.vectorize %t2 : !transform.any_op")
+    push(out, "  transform.apply_patterns to %fn {")
+    push(out, "    transform.apply_patterns.canonicalization")
+    push(out, "    transform.apply_patterns.vector.cast_away_vector_leading_one_dim")
+    push(out, "    transform.apply_patterns.tensor.merge_consecutive_insert_extract_slice")
+    push(out, "  } : !transform.any_op")
+    push(out, "  %loops = transform.structured.match ops{[\"scf.for\"]} in %fn : (!transform.any_op) -> !transform.any_op")
+    push(out, "  transform.loop.hoist_loop_invariant_subsets %loops : !transform.any_op")
+    push(out, "  transform.yield")
+    push(out, "}")
+    join_nl(out)
+}
+fn mx_maps() -> Str {
+    let out = list()
+    push(out, "#A = affine_map<(k, i, j) -> (i, k)>")
+    push(out, "#B = affine_map<(k, i, j) -> (k, j)>")
+    push(out, "#C = affine_map<(k, i, j) -> (i, j)>")
+    push(out, "#d = affine_map<(i, j) -> (i, j)>")
+    join_nl(out)
+}
+fn mx_comment(s: Str) -> Str {
+    let out = list()
+    for l in mx_lines(s) { push(out, "; mx:${l}") }
+    join_nl(out)
+}
+fn mx_lines(s: Str) -> Dyn {
+    let out = list()
+    var from := 0
+    for i in 0..len(s) { if char_at(s, i) == "\n" { push(out, substr(s, from, i - from))  from := i + 1 } }
+    if from < len(s) { push(out, substr(s, from, len(s) - from)) }
+    out
+}
+// a call's arguments without the names: the declaration's types.
+fn mx_types(s: Str) -> Str {
+    var t := ""
+    var skip := false
+    for i in 0..len(s) {
+        let c = char_at(s, i)
+        if c == " " && !skip && i > 0 && char_at(s, i - 1) != "," { skip := true }
+        if c == "," { skip := false }
+        if !skip { t := concat(t, c) }
+    }
+    t
+}
+// what the program's IR gets besides the call: the declaration, and the kernel as comments.
+pub fn mx_tail(ft: Dyn) -> Str {
+    if !has(ft, "@mx:used") { "" } else {
+        let body = "${mx_maps()}module attributes {transform.with_named_sequence} {\n${mx_mm_text()}${mx_mm_schedule()}}\n"
+        "declare void @mx_matmul(${mx_types(get(ft, "@mx:used"))})\n${mx_comment(body)}"
+    }
+}
+
+// ─── the external programs ────────────────────────────────────────────────────────────────────────
+fn mx_passes() -> Str {
+    "builtin.module(transform-interpreter,canonicalize,cse,eliminate-empty-tensors,empty-tensor-to-alloc-tensor,one-shot-bufferize,canonicalize,cse,func.func(convert-linalg-to-loops,convert-vector-to-scf{full-unroll=true}),canonicalize,cse,lower-affine,convert-scf-to-cf,expand-strided-metadata,lower-affine,convert-vector-to-llvm,convert-arith-to-llvm,convert-ub-to-llvm,finalize-memref-to-llvm,convert-func-to-llvm,convert-cf-to-llvm,reconcile-unrealized-casts)"
+}
+// the machine the kernels are compiled for; the rest of the program keeps clang's default.
+fn mx_cpu() -> Str { let c = getenv("AX_MLIR_CPU")  if len(c) > 0 { c } else { "native" } }
+pub fn mx_files(stem: Str) -> Str {
+    var s := ""
+    for x in [".mx.mlir", ".mx.opt", ".mx.ll", ".mx.o"] { s := "${s} ${sh_path(concat(stem, x))}" }
+    s
+}
+// the kernel of <stem>.ll as an object: " <path>" for the link line, "" when there is none, "!" on failure.
+// (The vectorizer drops the `contract` flag of a sum's addition; the sed puts it back.)
+pub fn mx_object(stem: Str) -> Str {
+    let ll = sh_path(concat(stem, ".ll"))
+    let src = sh_path(concat(stem, ".mx.mlir"))
+    let opt = sh_path(concat(stem, ".mx.opt"))
+    let kll = sh_path(concat(stem, ".mx.ll"))
+    let obj = "${stem}.mx.o"
+    if !mx_on() || system("grep -q '^; mx:' ${ll}") != 0 { "" }
+    else {
+        let c1 = "sed -n 's/^; mx://p' ${ll} > ${src} && ${mx_tool("mlir-opt")} ${src} --pass-pipeline='${mx_passes()}' -o ${opt}"
+        let c2 = "sed -i '/transform.named_sequence/,/^  }/d' ${opt} && ${mx_tool("mlir-translate")} --mlir-to-llvmir ${opt} -o ${kll}"
+        let c3 = "sed -i 's/ fadd </ fadd contract </' ${kll} && clang -O2 -march=${sh_quote(mx_cpu())} -Wno-override-module -ffunction-sections -c ${kll} -o ${sh_path(obj)}"
+        if system("${c1} && ${c2} && ${c3}") == 0 { " ${sh_path(obj)}" }
+        else { let e = print("error: AX_MLIR=cpu: the MLIR tools failed on this program's matmul (see above); unset AX_MLIR to build without it")  "!" }
+    }
+}

@@ -24,12 +24,18 @@
 # axc resolves its own `use` graph from the entry file (ADR-0064 b2) — no external module
 # concatenation, no hand-maintained list. Pass --refresh-seed to update the canonical pair
 # after a successful build. A plain rebuild never edits tracked files.
+#
+# --dev (x86-64 Linux, ADR-0212): a quick axc for the edit cycle, about 5 s. The compiler of the last full
+# build (axc_gen1) emits the current source, and our own backend compiles it. No fixpoint, no restricted
+# launcher: it proves nothing, and it does not become a seed. Do a full rebuild before a commit, and when a
+# source needs a compiler newer than that one.
 set -euo pipefail
-if [[ $# -gt 1 || ( $# == 1 && "$1" != --refresh-seed ) ]]; then
-  echo "usage: $0 [--refresh-seed]" >&2
+if [[ $# -gt 1 || ( $# == 1 && "$1" != --refresh-seed && "$1" != --dev ) ]]; then
+  echo "usage: $0 [--refresh-seed | --dev]" >&2
   exit 2
 fi
 
+dev=0; if [[ "${1:-}" == --dev ]]; then dev=1; fi
 cd "$(dirname "$0")/../compiler"
 source ../scripts/native-host.sh
 command -v clang >/dev/null || { echo "rebuild-native: clang not found (the compiled foundation)"; exit 2; }
@@ -85,7 +91,23 @@ link() {
   fi
   printf '%s\n' "$log" | grep -v 'overriding the module target triple\|warning generated' || true
 }
-rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
+if (( dev )); then
+  [[ "$AX_HOST" == linux-x86_64 ]] || { echo "rebuild-native: --dev is for x86-64 Linux"; exit 2; }
+  "$out/axc_gen1" own-obj --stub "$out/own.o" >/dev/null 2>&1 \
+    || { echo "rebuild-native: --dev needs one full rebuild first (scripts/rebuild-native.sh)"; exit 2; }
+  # the runtime and the collector stay clang's, and are compiled again only when their IR changes
+  compile() {
+    case "$2" in
+      */rt.o|*/gc.o) if cmp -s "$1" "$2.dev.ll"; then return; fi
+                     clang -O2 "${sections[@]}" -Wno-override-module -c "$1" -o "$2"; cp "$1" "$2.dev.ll" ;;
+      *) local why; why=$("$out/axc_gen1" own-obj "$1" "$2") || { echo "rebuild-native: FAIL — $why" >&2; exit 1; } ;;
+    esac
+  }
+  compile_self() { compile "$1" "$2"; }
+  rm -f "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc}.exe
+else
+rm -f "$out"/{rt,gc}.o.dev.ll
+rm -f "$out/axc_seed" "$out/axc_gen1" "$out/axc" "$out"/{rt,gc}.ax "$out"/own{,gc}.exe "$out/rt.cache.ll"   # never let stale binaries mask a failed stage
 
 echo "==> stage A: clang the checked-in seeds (axc IR + rt value model) -> axc_seed (pure IR)"
 gunzip -c "$seed" > "$out/seed.ll"
@@ -99,6 +121,7 @@ echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (re
 emit_self "$out/axc_seed" > "$out/gen1.ll"
 compile_self "$out/gen1.ll" "$out/gen1.o" "$out/seed.ll" "$out/seed.o"
 link "$out/gen1.o" "$rt" -o "$out/axc_gen1"      # gen1 links the SEED rt (old value model, still correct)
+fi
 
 echo "==> stage C2: gen1 (current codegen) re-emits rt.ll from CURRENT rt.ax"
 "$out/axc_gen1" emit-lib selfhost/rt.ax > "$rt"   # replaces the seed's; gen2/gen3/smoke link this one
@@ -115,7 +138,7 @@ compile "$gc" "$out/gc.o"
 # module can declare and the two runtime modules define, not the compiler's own functions. The compiler
 # looks up ax_args_n itself (project.ax pj_argc).
 "$out/axc_gen1" emit-applib "$entry" > "$out/interp.ll"
-{ echo '{ ax_args_n; ax_args_p;'
+{ echo '{ ax_args_n; ax_args_p; g_rg_any;'
   sed -n 's/^define .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$rt" "$gc"
   sed -n 's/^declare .*@\(ax_[A-Za-z0-9_]*\)(.*/\1;/p' "$out/interp.ll"
   echo '};'; } > "$out/rt.dyn"
@@ -125,6 +148,7 @@ link "$out/gen2.o" "$out/rt.o" "$out/gc.o" "$gcoff" -o "$out/axc"
 # gen3 runs UNDER THE COLLECTOR (AX_GC=1, the heaviest compile in the repo): gen2 (untracked
 # emit) == gen3 (collected emit) byte-for-byte then continuously proves the collector never
 # perturbs compilation — the ADR-0067 §5c crux asserted by the gate on every run (ADR-0119).
+if (( dev )); then echo "==> --dev: no fixpoint"; else
 echo "==> stage E (gen3): fixpoint — axc re-emits itself under the collector, must equal gen2 byte-for-byte"
 AX_GC=1 emit_self "$out/axc" > "$out/gen3.ll"
 if ! cmp -s "$out/gen2.ll" "$out/gen3.ll"; then
@@ -132,6 +156,7 @@ if ! cmp -s "$out/gen2.ll" "$out/gen3.ll"; then
   echo "                (gen3 ran under AX_GC=1 — if an untracked re-emit matches gen2, suspect"
   echo "                 the ADR-0067 collector, not codegen; see ADR-0119)"
   exit 1
+fi
 fi
 
 # The effect gradient's `axc build` embeds the interpreter for an un-native effect shape (ADR-0085). Emit
@@ -146,6 +171,14 @@ compile "$out/interp.ll" "$out/interp.o"
 echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl, rt.dyn; ADR-0144)"
 "$out/axc" emit-inl > "$out/rt.inl"
 cp selfhost/rt.ax selfhost/gc.ax "$out/"
+# What `ax build --backend=own` appends a program to (ADR-0212, elf.ax elf_exe): the runtime and libc,
+# without and with the collector, linked once into a program with fixed addresses.
+if [[ "$AX_HOST" == linux-x86_64 ]]; then
+  "$out/axc" own-obj --stub "$out/own.o" >/dev/null
+  export_dynamic="-Wl,-z,noseparate-code,--dynamic-list=$out/rt.dyn"
+  link -no-pie "$out/own.o" "$out/rt.o" -o "$out/own.exe"
+  link -no-pie "$out/own.o" "$out/rt.o" "$out/gc.o" -o "$out/owngc.exe"
+fi
 
 echo "==> stage F: smoke test — axc build fib(10) -> 55 (pure emitted IR, no C anywhere)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
@@ -155,6 +188,8 @@ set +e; "$tmp/p"; code=$?; set -e
 [[ "$code" == "55" ]] || { echo "rebuild-native: FAIL — fib(10) = $code, expected 55"; exit 1; }
 cmp <("$out/axc" emit "$tmp/p.ax") <(AX_RT_CACHE=/dev/null/disabled "$out/axc" emit "$tmp/p.ax") \
   || { echo "rebuild-native: FAIL — rt.inl changes the emitted IR"; exit 1; }
+
+if (( dev )); then echo "==> OK: a development axc -> $out/axc (not checked: run scripts/rebuild-native.sh before a commit)"; exit 0; fi
 
 echo "==> stage G: the restricted-execution launcher (compiler/restricted, ADR-0176) -> ax-restricted"
 ../scripts/build-restricted.sh

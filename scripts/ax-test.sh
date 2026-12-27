@@ -295,6 +295,16 @@ else
   fail=1
 fi
 
+# The JIT inside an interpreted compiler: compiled code answers with an address there, which must not be
+# taken for a value.
+if AX_INTERP=eval AX_GC=1 AX_STD_DIR="$root/lib/std" AX_RT_CACHE="$root/compiler/target/native" \
+    "$axcbin" interp-test "$root/compiler/selfhost/tests/jit_tier_tests.ax" >/dev/null 2>&1; then
+  echo "==> jit_tier_tests on the reference evaluator OK"
+else
+  echo "==> FAIL: jit_tier_tests on the reference evaluator (AX_INTERP=eval axc interp-test)"
+  fail=1
+fi
+
 # Examples sweep (ADR-0099 step 4): every shipped example must pass the NATIVE front end
 # (`ax check` — parse + typecheck + grade-check). This replaces the retired Rust-host oracle
 # harness (tests/ax_examples.rs); host-dialect files live in examples/history/, not here.
@@ -376,21 +386,24 @@ else
 fi
 rm -rf "$rl_tmp"
 
-# The silent-0 get-on-Str death is LOUD on BOTH runtime tiers (ADR-0128 campaign B): re-run
-# the slicing units capturing output and pin the message. slicing_tests runs NATIVE (selector
-# imports); slicingdyn_tests interprets wholesale (its un-native try shape), so the same grep
-# pins eval.ax's do_get arm. Both runs must also stay green (tier parity).
-sl_native=$( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 8388608; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicing_tests.ax" 2>&1 )
-if [[ $? -ne 0 ]] || ! grep -q 'no index semantics' <<<"$sl_native"; then
-  echo "==> FAIL: the native-tier get-on-Str death is not loud (ADR-0128 regression)"
-  fail=1
-fi
-sl_dyn=$( ulimit -Ss "$(ulimit -Hs)" 2>/dev/null; cap_vmem 8388608; timeout 300 env AX_GC=0 "$root/scripts/ax" test "$root/compiler/selfhost/tests/slicingdyn_tests.ax" 2>&1 )
-if [[ $? -ne 0 ]] || ! grep -q 'error: interpreter: get on Str: no index semantics' <<<"$sl_dyn"; then
-  echo "==> FAIL: the interpreter-tier get-on-Str death is not loud (ADR-0128 regression)"
-  fail=1
-fi
-echo "==> ADR-0128: the get-on-Str death pinned LOUD on both tiers"
+# `get` on a Str and a slice of a Dict end the program, with one text, position and exit code on every
+# tier (ADR-0128, artex-p2eh.8). They used to print an error and go on with 0.
+sl_tmp="$(mktemp -d)"; sl_fail=0
+printf '%s\n' 'fn g(c: Dyn) -> Dyn { get(c, 0) }' 'fn main() -> i64 { print(g("abc"))  print("went on")  0 }' > "$sl_tmp/str.ax"
+printf '%s\n' 'fn g(c: Dyn) -> Dyn { c[0:1] }' 'fn main() -> i64 { print(g(dict()))  print("went on")  0 }' > "$sl_tmp/dict.ax"
+for sl in "str:get on Str: no index semantics" 'dict:expects `Str or List`, but the Dyn value is a Dict'; do
+  for sl_t in native eval prep; do
+    case $sl_t in
+      native) sl_out=$( cd "$sl_tmp" && cap_vmem 8388608 && timeout 120 "$root/scripts/ax" run "${sl%%:*}.ax" 2>&1 ); sl_rc=$? ;;
+      *) sl_out=$( cd "$sl_tmp" && cap_vmem 8388608 && AX_INTERP=$sl_t timeout 120 "$axcbin" interp-run "${sl%%:*}.ax" 2>&1 ); sl_rc=$? ;;
+    esac
+    if [[ $sl_rc != 1 || "$sl_out" != *"${sl#*:}"* || "$sl_out" != *".ax:1:23"* || "$sl_out" == *"went on"* ]]; then
+      echo "==> FAIL: ${sl%%:*} on $sl_t must die named and positioned (ADR-0128; rc=$sl_rc): $sl_out"; fail=1; sl_fail=1
+    fi
+  done
+done
+rm -rf "$sl_tmp"
+if [[ $sl_fail == 0 ]]; then echo "==> ADR-0128: get on a Str and a slice of a Dict die named on every tier"; fi
 
 # The interpreter-tier runtime perform-death EXITS NONZERO (ADR-0134 M1, artex-1x3e): a
 # directed perform on a Dyn-parameter receiver is check-lenient (the pinned gradual residue,
@@ -550,6 +563,20 @@ if "$root/scripts/ax-lean-oracle.sh"; then :; else
   echo "==> FAIL: the Lean oracle gate (scripts/ax-lean-oracle.sh) — a disagreement, a rejected certificate, or a failed run"
   fail=1
 fi
+
+# ADR-0213: AX_MLIR=cpu is refused by name without its tools or for an unknown value. The fast f32 loops
+# agree with both interpreters and with the old native path; with the tools (MLIR 21, AX_MLIR_BIN) the MLIR
+# matmul does too. An error planted in the loops must be noticed.
+mx_src="$work/mlir_refusal.ax"; printf 'fn main() -> i64 { 0 }\n' > "$mx_src" || exit 2
+mx_try() { AX_MLIR="$1" AX_MLIR_BIN=/nonexistent "$root/scripts/ax" "$2" "$mx_src" 2>&1; echo "rc=$?"; }
+if [[ "$(mx_try cpu run)" == *"needs mlir-opt of LLVM 21"*rc=1 && "$(mx_try gpu build)" == *"AX_MLIR=gpu is not implemented"*rc=1 \
+   && "$(mx_try tpu test)" == *"unknown AX_MLIR=tpu"*rc=1 && "$(mx_try "" run)" == rc=0 ]]; then
+  echo "==> ADR-0213: AX_MLIR without its tools is refused by name"
+else echo "==> FAIL: ADR-0213 — AX_MLIR without its tools was not refused by name"; fail=1; fi
+python3 "$root/scripts/ax-array-fuzz.py" 1 24 "$J" || { echo "==> FAIL: ADR-0213 — compiled f32 array code disagrees with another tier"; fail=1; }
+if AX_MLIR_BIN=/nonexistent python3 "$root/scripts/ax-array-fuzz.py" 1 6 "$J" --plant swap > "$work/plant.txt"; then
+  echo "==> FAIL: ADR-0213 — a planted error in the f32 loops was not noticed"; fail=1
+else echo "==> ADR-0213: a planted error in the f32 loops is noticed ($(tail -1 "$work/plant.txt"))"; fi
 
 # ADR-0164: the verify-walk fuzz gate (ground truth by running; a wrong verdict is red)
 # The VERIFY-WALK FUZZ GATE: generated integer programs (nested if/match, `&&`/`||`/`!`, early

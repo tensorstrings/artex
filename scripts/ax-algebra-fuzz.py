@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Differential fuzz of the algebra pass (ADR-0194) of memo tables (ADR-0205) and of list fusion (ADR-0199):
-random loops, recursions and list pipelines, run with the pass on and off, natively, on eval.ax (interp) and on prep.ax (prep, where a refused program is an error). Output, deaths (message and
+"""Differential fuzz of the algebra pass (ADR-0194) of memo tables (ADR-0205), of list fusion (ADR-0199) and of index joins (ADR-0209):
+random loops, recursions, list pipelines and nested loops, run with the pass on and off, natively, on eval.ax (interp) and on prep.ax (prep, where a refused program is an error). Output, deaths (message and
 position) and exit codes must match.
 
-usage: ax-algebra-fuzz.py [seed] [programs] [jobs] [loops|table|fuse]"""
+usage: ax-algebra-fuzz.py [seed] [programs] [jobs] [loops|table|fuse|join]"""
 import concurrent.futures as cf, os, random, re, signal, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -150,11 +150,25 @@ def table_program(seed):
     mk = "fn mk(n: i64) -> List[i64] { let o: List[i64] = list()  for q in 0..n { push(o, (q * 7 + 3) % 5 + 1) }  o }"
     return "\n".join(fns + [mk]) + f"\nfn main() -> i64 {{ {ps}  0 }}\n"
 
+def shade(r, l):
+    # a `let` in the loop body that shadows an outer name
+    m = re.search(r"((?:for i in|while) [^{]*\{ )([^{}]*)(\})", l)
+    if not m: return l
+    st = [x for x in m[2].strip().split("  ") if x]
+    names = ["a", "a", "n"] + (["m", "m"] if "let m =" in l else [])
+    for _ in range(r.choice([1, 1, 2])):
+        x = r.choice(names)
+        st.insert(r.randint(0, len(st)), f"let {x} = {r.choice(['s', 'i + 2', x + ' + 1', '7', x + ' * 2', x])}")
+    if st[-1].startswith("let"): st.append("0")
+    return l[:m.start()] + m[1] + "  ".join(st) + " " + m[3] + l[m.end():]
+
 def program(seed):
     r = random.Random(seed)
     fns, calls = [], []
     for i in range(6):
-        s = neg(gen_fn(r, i)); fns.append(s)
+        s = neg(gen_fn(r, i))
+        if r.random() < .3: s = shade(r, s)
+        fns.append(s)
         tree = s.count(f"f{i}(") > 2
         for _ in range(4):
             n = r.choice([0, 1, 2, 3, 7, 12, 19, 26] if tree else [0, 1, 2, 5, 9, 40, 333, 2000, 6000])
@@ -233,6 +247,57 @@ def pipe_program(seed):
     ps = "\n".join(f"    print({neg(c)})" for c in calls)
     return "use std::list::{map, filter, fold, range_list}\n" + "\n".join(fns) + f"\nfn main() -> i64 {{\n{ps}\n    0\n}}\n"
 
+# ── nested loops with an equality test (ADR-0209) ──
+KEYS = {"int": lambda r: str(r.randint(-3, 9)), "str": lambda r: '"%s"' % r.choice(["", "a", "b", "cc", "a ", "\u00e9", "7"]),
+        "odd": lambda r: r.choice(["1.5", "2.0", "true", "false", "[1]", "[1, 2]", "nil()", str(BIG[0]), "%d" % -BIG[1], '"7"', "7", "R", "G(1)"])}
+def gen_join(r, i):
+    xk = r.choice(["get(x, 0)", "get(x, 0)", "x.k", "get(x, 1)", "get(x, 2)", "k"])
+    yk = r.choice(["get(y, 0)", "get(y, 0)", "y.k", "get(y, 1)", "get(y, 2)"])
+    typed = ".k" in xk or ".k" in yk
+    if typed: xk, yk = r.choice(["x.k", "x.k", "k"]), r.choice(["y.k", "y.k", "y.v"])
+    f0, f1 = ("x.v", "y.v") if typed else ("get(x, 1)", "get(y, 1)")
+    byidx = r.random() < .3
+    if byidx: xk, yk = [re.sub(r"\b([xy])\b", r"get(\1s, \1i)", k) if not typed else re.sub(r"\b([xy])\b", r"\1s[\1i]", k) for k in (xk, yk)]
+    g = f"{xk} == {yk}" if r.random() < .5 else f"{yk} == {xk}"
+    g += r.choice(["", "", f" && {f1} > 2", f" && {f0} != {f1}", f" && 12 / {f1} > 1"]) if not byidx else ""
+    if byidx: f0, f1 = "xi", "yi"
+    m = [r.choice([f"n := n + {f1}", f"n := n * 3 + {f0}", f"out := push(out, [{f0}, {f1}])", f"out := push(out, {f1})", f"print({f1})", f"n := n + 60 / {f1}",
+                   "n := n + 1", "n := n + len(out)", f"n := note(n, {f1})", "push(log, n)", f"if {f1} > 4 {{ n := n + 100 }}", f"n := n + get([5, 6, 7, 8], {f1})"]) for _ in range(r.randint(1, 3))]
+    if r.random() < .25: m.append(r.choice(["insert(d, int_to_str(n % 5), n)", "push(ys, [3, 1, 2])" if not typed else "print(n)", "set(log, 0, n)", "set(ys, 0, get(ys, 1))", "push(xs, get(xs, 0))", "h(n)", "n := h(n)", "k := n % 7"]))
+    els = r.choice(["", "", "", "", " else { 0 }", " else { n := n + 1 }", " else { print(0) }"])
+    pre = r.choice(["", "", "", f"let w = {f1}  ", f"let w = {f0}  ", "let w = n + 1  "])
+    a = r.choice(["", "", "print(n)  ", "var c := 0  ", f"if n % 3 == 1 {{ n := n + 1 }}  "])
+    z = r.choice(["", "", "  print(n)", "  if n > 1000 { n := n % 97 }", "  out := push(out, n)", "  if n > 40 { break }", "  push(log, 1)"])
+    ox, oy = ("for xi in 0..len(xs)", "for yi in 0..len(ys)") if byidx else ("for x in xs", "for y in ys")
+    ty = ": List[P]" if typed else ""
+    return f"fn f{i}(xs{ty}, ys{ty}, k0, d, log, h) {{\n    var n := 0\n    var k := k0\n    var out := list()\n    {ox} {{\n        {a}{oy} {{\n            {pre}if {g} {{\n                " + "\n                ".join(m) + f"\n            }}{els}\n        }}{z}\n    }}\n    [n, out, len(log)]\n}}", typed
+
+def join_program(seed):
+    r = random.Random(seed)
+    fns, calls = [], []
+    tame = seed % 2 == 0
+    for i in range(4):
+        s, typed = gen_join(r, i)
+        fns.append(s)
+        for _ in range(3):
+            kind = r.choice(["int", "int", "int", "str", "str", "mix"])
+            def key(odd):
+                if r.random() < odd: return KEYS["odd"](r)
+                return KEYS[r.choice(["int", "str"]) if kind == "mix" else kind](r)
+            def lst(n, odd):
+                def val(): return str(r.randint(1, 6) if tame or r.random() < .97 else r.choice([0, -1, 9]))
+                rows = [(f"P({key(odd)}, {val()})" if typed else f"[{key(odd)}, {val()}, {r.randint(0, 5)}]") for _ in range(n)]
+                if not tame and rows and r.random() < .15: rows[r.randrange(len(rows))] = r.choice(["7", "[]", '"s"'] if not typed else ["P(1, 2)"])
+                return "[" + ", ".join(rows) + "]"
+            sizes = [0, 1, 7, 8, 9, 20, 30, 35, 40]
+            ox, oy = r.choice([0, 0, .1]), r.choice([0, 0, 0, .04])
+            same = "" if r.random() < .9 else "same"
+            a, b = lst(r.choice(sizes), ox), lst(r.choice(sizes), oy)
+            calls.append(f"{{ let a{': List[P]' if typed else ''} = {a}  let b{': List[P]' if typed else ''} = {'a' if same else b}  show(f{i}(a, b, {key(0)}, dict(), [0], fn(q) => q + 1)) }}")
+    if not tame: calls = r.sample(calls, 3)
+    return ("struct P { k: Dyn, v: i64 }\nenum E { R, G(i64) }\nfn nil() { dict() }\nfn note(n, v) { print(v)  n + v }\nfn show(v) { print(v)  0 }\n" + "\n".join(neg(f) if False else f for f in fns)
+            + "\nfn main() -> i64 {\n" + "\n".join("    " + re.sub(r"(?<=[\[(, ])-(\d+)", r"(0 - \1)", c) for c in calls) + "\n    0\n}\n")
+
 # ── early `return` (ADR-0200) put into every third program: guards, jumps out of operands, exits from loops ──
 def early(src, seed):
     r, out = random.Random(~seed), []
@@ -266,8 +331,8 @@ def run(cmd, env, cwd):
     return p.returncode, out, "\n".join(l for l in err.splitlines() if "warning" not in l and l.strip())
 
 def one(seed):
-    src = {"table": table_program, "fuse": pipe_program}.get(MODE, program)(seed)
-    if seed % 3 == 0: src = early(src, seed)
+    src = {"table": table_program, "fuse": pipe_program, "join": join_program}.get(MODE, program)(seed)
+    if seed % 3 == 0 and MODE != "join": src = early(src, seed)
     with tempfile.TemporaryDirectory() as d:
         open(d + f"/p{seed}.ax", "w").write(src)
         res = {}
@@ -275,7 +340,7 @@ def one(seed):
             for v in "01":
                 cmd = AX + ["run", f"p{seed}.ax"] if tier == "native" else [AXC, "interp-run", f"p{seed}.ax"]
                 res[tier, v] = run(cmd, {"AX_ALGEBRA": v, "AX_STD_DIR": ROOT + "/lib/std", "AX_INTERP": {"interp": "eval"}.get(tier, "prep")}, d)
-        n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count({"table": "`t", "fuse": "one loop, no list"}.get(MODE, "`f"))
+        n = run(AX + ["algebra", f"p{seed}.ax"], {}, d)[1].count({"table": "`t", "fuse": "one loop, no list", "join": "nested loops with"}.get(MODE, "`f"))
         # without the pass a long loop may not end in time: then only native can say what is right.
         # A run that hit the memory limit (a stack that cannot grow is a SIGSEGV) says nothing.
         void = lambda x: x[0] in ("timeout", "memory", -11, 139)
