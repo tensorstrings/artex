@@ -61,7 +61,7 @@ Call `compiler/target/native/axc` directly, with `AX_STD_DIR=lib/std` so `use st
 | a named run-time death | 1 |
 | `panic`, failed `assert(c, msg)` | 101 |
 | `exit(n)` | n |
-| stack overflow | 139 (SIGSEGV, no message) |
+| a full stack (calls nested too deeply) | 1 |
 | `ax verify`: REFUTED, UNPARSED, INTERNAL ERROR | 1 |
 | `ax verify`: UNDECIDED or OUTSIDE PROFILE only | 0 (1 with `--strict`) |
 | `ax test`: any failure, a file the checker rejects, or no test selected | 1 |

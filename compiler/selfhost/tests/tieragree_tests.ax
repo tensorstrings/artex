@@ -13,6 +13,8 @@
 //   6. `axc interp-run` ran a user `fn pow` that check refuses (AX0031); a dict-key death was
 //      unpositioned natively; the unhandled-op wording differed per tier;
 //   7. a direct `axc interp-run` never collected (a 300k-iteration loop peaked at 3.3 GB).
+//   8. (artex-o9u.4) orderings with a compound operand, `set` past the end, print's argument count;
+//   9. (ADR-0220) deaths that had no name, no place, or other words on one of the four ways to run.
 // Each pin is a whole program run as a CHILD on BOTH tiers (`axc interp-run` and `axc build` + the
 // binary), captures compared byte for byte — the castbound2_tests child pattern.
 //   scripts/ax test compiler/selfhost/tests/tieragree_tests.ax
@@ -251,6 +253,186 @@ fn test_print_arity_is_checked() -> i64 {
     + chk_has("eprint with two", tr_check("epr2", "fn main() -> i64 {\n    eprint(\"a\", 1)\n    0\n}\n"), "the builtin `eprint` takes 1 argument(s), got 2")
 }
 
+// ─── 9. one death, four ways to run: clang, the own backend, eval.ax, prep.ax (ADR-0220) ──────────
+fn tr4_run(cmd: Str, out: Str) -> Str {
+    let rc = system("ulimit -s 8192; ulimit -v 16000000 2>/dev/null; ${cmd} > ${out} 2>/dev/null")
+    "${rc}|${read_file(out)}"
+}
+fn tr4(name: Str, src: Str, want: Str) -> i64 {
+    let f = tr_file(name, src)
+    let e = tr4_run("AX_INTERP=eval ${tr_axc()} interp-run ${f}", "${f}.ev")
+    let p = tr4_run("AX_INTERP=prep ${tr_axc()} interp-run ${f}", "${f}.pr")
+    let own = if getenv("AX_HOST") == "darwin-arm64" { 0 } else {
+        let b = system("${tr_env()} ${tr_axc()} build --backend=own ${f} > ${f}.bld 2>&1")
+        chk_i("${name}: the own backend takes it", b, 0)
+        + chk("${name}: ...and does not hand it to clang", !str_has(read_file("${f}.bld"), "clang"))
+        + chk_s("${name}: own backend", tr4_run("${tr_tmp()}/ax_tr_${name}", "${f}.own"), want)
+    }
+    let b = system("${tr_env()} ${tr_axc()} build ${f} > ${f}.bld 2>&1")
+    own + chk_i("${name}: clang builds it", b, 0)
+    + chk_s("${name}: clang", tr4_run("${tr_tmp()}/ax_tr_${name}", "${f}.nat"), want)
+    + chk_s("${name}: eval", e, want)
+    + chk_s("${name}: prep", p, want)
+}
+// the whole output of a program whose line `line` dies with `msg` at column `col`, after printing `out`.
+fn tr4_dies(name: Str, src: Str, out: Str, msg: Str, line: i64, col: i64) -> i64 {
+    var at := 0
+    for i in 1..line { at := tr4_next(src, at) }
+    let text = substr(src, at, tr4_next(src, at) - at)
+    var pad := ""
+    for i in 1..col { pad := pad + " " }
+    tr4(name, src, "1|${out}error: ${msg}\n --> ${tr_tmp()}/ax_tr_${name}.ax:${line}:${col}\n  |\n${line} | ${text}  | ${pad}^\n")
+}
+fn tr4_next(s: Str, i: i64) -> i64 { if i >= len(s) { i } else if char_at(s, i) == "\n" { i + 1 } else { tr4_next(s, i + 1) } }
+
+// a recursion with no end: no place, the frames that would say it are gone
+fn test_full_stack_dies_named() -> i64 {
+    let msg = "error: the stack is full: the calls are nested too deeply\n"
+    tr4("stk", "fn d(n: i64) -> i64 { if n == 0 { 0 } else { 1 + d(n - 1) * (n % 3 + 1) % 1000 } }\nfn main() -> i64 {\n    print(\"start\")\n    print(d(100000000))\n    0\n}\n", "1|start\n${msg}")
+    + tr4("stklst", "fn d(n: i64, xs: Dyn) -> Dyn { if n == 0 { xs } else { push(d(n - 1, [n, \"x\"]), n) } }\nfn main() -> i64 {\n    print(len(d(100000000, [])))\n    0\n}\n", "1|${msg}")
+}
+// the own backend compiles the runtime too, its fault handler included
+fn test_own_backend_compiles_the_runtime() -> i64 {
+    if getenv("AX_HOST") == "darwin-arm64" { return 0 }
+    let d = "${tr_tmp()}/ax_tr_rt"
+    let r = system("${tr_axc()} emit-lib ${tr_root()}compiler/selfhost/rt.ax > ${d}.ll && ${tr_axc()} own-obj ${d}.ll ${d}.o > ${d}.out 2>&1")
+    chk_s("own-obj of rt.ax says nothing", read_file("${d}.out"), "") + chk_i("...and makes an object", r, 0)
+}
+fn test_full_stack_under_the_collector() -> i64 {
+    let f = tr_file("stkgc", "fn d(n: i64, xs: Dyn) -> Dyn { if n == 0 { xs } else { push(d(n - 1, [n, n + 1]), n) } }\nfn main() -> i64 {\n    print(len(d(100000000, [])))\n    0\n}\n")
+    let b = system("AX_GC=1 ${substr(tr_env(), 8, len(tr_env()) - 8)} ${tr_axc()} build ${f} > ${f}.bld 2>&1")
+    chk_i("built with the collector", b, 0)
+    + chk_s("...the same death", tr4_run("${tr_tmp()}/ax_tr_stkgc", "${f}.nat"), "1|error: the stack is full: the calls are nested too deeply\n")
+}
+// a bad address that is not the stack's, and a signal from outside, end the program as before
+fn test_other_faults_keep_their_signal() -> i64 {
+    let bad = tr_file("segv", "fn main() -> i64 {\n    print(\"a\")\n    load64(untag(123456), 0)\n}\n")
+    let sent = tr_file("segvk", "fn main() -> i64 {\n    system(\"kill -SEGV $PPID; sleep 1\")\n    print(\"alive\")\n    0\n}\n")
+    let b = system("${tr_env()} ${tr_axc()} build ${bad} > /dev/null 2>&1 && ${tr_env()} ${tr_axc()} build ${sent} > /dev/null 2>&1")
+    let r1 = system("(ulimit -c 0; ${tr_tmp()}/ax_tr_segv > ${bad}.nat; echo $? >> ${bad}.nat) 2>/dev/null")
+    let r2 = system("(ulimit -c 0; ${tr_tmp()}/ax_tr_segvk > ${sent}.nat; echo $? >> ${sent}.nat) 2>/dev/null")
+    chk_i("both build", b, 0)
+    + chk("a bad address: killed by the signal, with no word about the stack", !str_has(read_file("${bad}.nat"), "stack") && !str_has(read_file("${bad}.nat"), "\n1\n"))
+    + chk("a signal from outside ends the program", !str_has(read_file("${sent}.nat"), "stack") && !str_has(read_file("${sent}.nat"), "alive") && !str_has(read_file("${sent}.nat"), "0\n"))
+}
+// the place is put together when the program dies (ADR-0223): tabs before the column, a line number of
+// more than one digit, two places on one line.
+fn test_places_on_one_line() -> i64 {
+    let ovf = "integer overflow in `*` - the result leaves the i64 fixnum range [-2^62, 2^62-1]; wrapping_add/wrapping_sub/wrapping_mul wrap on purpose (ADR-0154)"
+    var pad := ""
+    for i in 0..97 { pad := "${pad}// \n" }
+    let src = "${pad}fn f(a: i64, b: i64) -> i64 {\n\t \tb / a + a * b * b\n}\nfn main() -> i64 {\n    print(f(1, 4))\n    print(f(K))\n    0\n}\n"
+    let at = "${tr_tmp()}/ax_tr_pl"
+    let show = "\t \tb / a + a * b * b\n   | \t \t"
+    tr4("pla", tr_swap(src, "K", "0, 4"), "1|20\nerror: integer division by zero in `/` (ADR-0154)\n  --> ${at}a.ax:99:4\n   |\n99 | ${show}^\n")
+    + tr4("plb", tr_swap(src, "K", "4611686018427387903, 2"), "1|20\nerror: ${ovf}\n  --> ${at}b.ax:99:12\n   |\n99 | ${show}        ^\n")
+}
+fn test_dyn_field_and_destructuring() -> i64 {
+    let oob = "field/tuple index out of range - positional access past the value's arity refuses named (ADR-0152)"
+    tr4_dies("fldoob", "fn third(t) { t.2 }\nfn main() -> i64 {\n    print(third((1, 2, 3)))\n    print(third((1, 2)))\n    0\n}\n", "3\n", oob, 1, 15)
+    + tr4_dies("fldint", "fn third(t) { t.2 }\nfn main() -> i64 {\n    print(third(7))\n    0\n}\n", "", "dynamic field read `.2` failed: the receiver has no field `2` — the value is an i64 (ADR-0159)", 1, 15)
+    + tr4_dies("tupfail", "fn mk() -> Dyn { (1, 2, 3) }\nfn main() -> i64 {\n    let (a, b) = mk()\n    a + b\n}\n", "",
+        "destructuring `let (..) = e` failed — the right-hand side is not a tuple of the expected arity (a non-tuple or wrong-arity value; ADR-0149 W1b)", 3, 5)
+}
+// a call through a local name: what the name holds decides, on every tier (artex-dqon)
+fn test_call_through_a_local() -> i64 {
+    let int = "the called value is not a function, it is an i64 (artex-dqon)"
+    tr4_dies("fnarity", "fn main() -> i64 {\n    let f: Dyn = fn(a, b) => a + b\n    print(f(1))\n    0\n}\n", "", "a fn value called with the wrong arity - expected 2 argument(s), got 1 (artex-j8g4)", 3, 11)
+    + tr4_dies("callint", "fn b(x: i64) -> i64 { x * 2 + 1 }\nfn go(b: Dyn) { b(3) }\nfn main() -> i64 {\n    print(go(5))\n    0\n}\n", "", int, 2, 17)
+    + tr4_dies("callbi", "fn go(ord: Dyn) { ord(\"a\") }\nfn main() -> i64 {\n    print(go(5))\n    0\n}\n", "", int, 1, 19)
+    + tr4_dies("callop", "effect Ask { ask(x: i64) -> i64 }\nhandler H for Ask { ask(x) => resume(x + 1) }\nfn go(ask: Dyn) { with H { ask(3) } }\nfn main() -> i64 {\n    print(go(5))\n    0\n}\n", "", int, 3, 28)
+    + tr4_dies("callself", "fn go(go: Dyn, n: i64) { if n == 0 { 0 } else { go(go, n - 1) } }\nfn main() -> i64 {\n    print(go([1], 2))\n    0\n}\n", "", "the called value is not a function, it is a List (artex-dqon)", 1, 49)
+    // the arguments come first, as for every call
+    + tr4_dies("callord", "fn say(x: i64) -> i64 {\n    print(x)\n    x\n}\nfn go(f: Dyn) { f(say(3)) }\nfn main() -> i64 {\n    print(go(\"s\"))\n    0\n}\n", "3\n", "the called value is not a function, it is a Str (artex-dqon)", 5, 17)
+}
+// a result of `main` that is no integer is no status, and nothing prints it
+fn test_main_result_is_not_printed() -> i64 {
+    tr4("mainnone", "fn main() { print(\"hi\") }\n", "0|hi\n")
+    + tr4("mainstr", "fn main() { \"result\" }\n", "0|")
+    + tr4("mainflt", "fn main() { 2.5 }\n", "0|")
+    + tr4("mainint", "fn main() { 7 }\n", "7|")
+}
+fn test_builtin_argument_count_on_the_interpreter() -> i64 {
+    let src = "fn main() -> i64 {\n    print(\"a\", 1)\n    0\n}\n"
+    let f = tr_file("biar", src)
+    let want = tr_check("biar", src)
+    chk_has("the check refuses it", want, "the builtin `print` takes 1 argument(s), got 2")
+    + chk_s("interp-run says the same: eval", tr4_run("AX_INTERP=eval ${tr_axc()} interp-run ${f}", "${f}.ev"), want)
+    + chk_s("interp-run says the same: prep", tr4_run("AX_INTERP=prep ${tr_axc()} interp-run ${f}", "${f}.pr"), want)
+    + tr4("biown", "fn main() -> i64 {\n    let len: Dyn = fn(a, b) => a * b\n    print(len(2, 5))\n    0\n}\n", "0|10\n")
+}
+// `for x in v` walks a List (or an f32 array): anything else is refused by its type, or dies (artex-msvc.44)
+fn tr_for(name: Str, v: Str, kind: Str) -> i64 {
+    tr4_dies(name, "struct P { x: i64 }\nenum E { None2, Two(i64, i64) }\nfn go(v: Dyn) -> i64 {\n    for c in v { print(c) }\n    print(\"ran on\")\n    0\n}\nfn main() -> i64 {\n    go(${v})\n}\n", "",
+        "type mismatch at the dynamic-to-typed boundary: a `for` loop expects `List`, but the Dyn value is ${kind} (ADR-0159)", 4, 5)
+}
+fn test_for_over_a_dyn() -> i64 {
+    tr_for("forstr", "\"abc\"", "a Str") + tr_for("forstr0", "\"\"", "a Str")
+    + tr_for("fordict", "insert(dict(), \"a\", 1)", "a Dict") + tr_for("fordict0", "dict()", "a Dict")
+    + tr_for("forstruct", "P(x: 1)", "a `P` value") + tr_for("forenum", "None2", "a `None2` value")
+    + tr_for("fortup", "(1, 2)", "a tuple") + tr_for("forint", "5", "an i64")
+    + tr_for("forbool", "true", "a Bool") + tr_for("forflt", "2.5", "an f64") + tr_for("forfn", "fn(x) => x", "a closure")
+    + tr4("forok", "fn go(v: Dyn) -> i64 {\n    for c in v { print(c) }\n    0\n}\nfn main() -> i64 {\n    go([1, 2])\n    go([0.5, 2.5])\n    go([])\n}\n", "0|1\n2\n0.5\n2.5\n")
+}
+fn tr_forty(v: Str, ty: Str) -> i64 {
+    chk_has("for over ${v}", tr_check("forty", "struct P { x: i64 }\nenum E { None2, Two(i64, i64) }\nfn main() -> i64 {\n    let v = ${v}\n    for c in v { print(c) }\n    0\n}\n"),
+        "`for x in xs` walks a List, but this value has type `${ty}`")
+}
+fn test_for_over_a_typed_value() -> i64 {
+    tr_forty("\"abc\"", "Str") + tr_forty("dict()", "Dict") + tr_forty("P(x: 1)", "P") + tr_forty("Two(1, 2)", "E")
+    + tr_forty("(1, 2)", "(Int, Int)") + tr_forty("5", "Int") + tr_forty("true", "Bool") + tr_forty("2.5", "f64") + tr_forty("fn(x: i64) => x", "(Int) -> Int")
+    + chk_has("...with the way to write it", tr_check("forty", "fn main() -> i64 {\n    for c in \"abc\" { print(c) }\n    0\n}\n"), "help: walk its positions: `for i in 0..len(s) { .. s[i] .. }`")
+}
+
+// a local may have the name of a builtin that loops, literals, `${..}`, slices or regions call
+fn tr_swap(s: Str, from: Str, to: Str) -> Str {
+    var out := ""
+    var at := 0
+    var i := 0
+    while i + len(from) <= len(s) {
+        if substr(s, i, len(from)) == from {
+            out := "${out}${substr(s, at, i - at)}${to}"
+            i := i + len(from)
+            at := i
+        } else { i := i + 1 }
+    }
+    "${out}${substr(s, at, len(s) - at)}"
+}
+fn test_local_named_like_a_builtin() -> i64 {
+    let src = read_file("${tr_root()}compiler/selfhost/tests/local_names.ax")
+    let want = "0|30\n51\n[6, d, 4] d 5 [d, 7]\n407\n<4>04<5>05<6>06|1|2|3\na21 zz4z5z6\n[[4, 4, 4], 6]\n,8,10,12 20\n18013\n320\n20\nhe/llo/e\n25 31\n21\n2 3 [0, 4]\n6\n6\n[[[[4], 20], 24], 20, 0]\n"
+    var bad := tr4("lnzz", src, want)
+    for x in ["len", "get", "push", "list", "concat", "to_str", "index_at", "slice_of", "print", "region_exit", "bool_to_int"] {
+        let as_x = tr_swap(src, "zz", x)
+        bad := bad + chk_has("a local `${x}`: check", tr_check("ln${x}", as_x), "0|ok") + tr4("ln${x}", as_x, want)
+    }
+    bad
+}
+// the parser keeps names between two bytes 1 at the start of a literal: such a byte in the source is text
+fn test_literal_that_starts_with_byte_1() -> i64 {
+    let m = chr(1)
+    tr4("lnbyte", "fn main() -> i64 {\n    let x = 5\n    print(\"${m}abc${m}v=\${x}\")\n    let y = { let len = 4  \"${m}get${m}\${len}\" }\n    print(y)\n    0\n}\n", "0|${m}abc${m}v=5\n${m}get${m}4\n")
+}
+fn test_call_of_a_local_named_like_a_builtin() -> i64 {
+    let int = "the called value is not a function, it is an i64 (artex-dqon)"
+    tr4_dies("lncall", "fn go(len: Dyn, xs: Dyn) {\n    for x in xs { print(x) }\n    len(xs)\n}\nfn main() -> i64 {\n    print(go(5, [1, 2]))\n    0\n}\n", "1\n2\n", int, 3, 5)
+    + tr4_dies("lnhole", "fn go(push: Dyn) {\n    let a = [1, \"\${[2, push]}\"]\n    print(a)\n    \"\${push(a, 1)}\"\n}\nfn main() -> i64 {\n    print(go(5))\n    0\n}\n", "[1, [2, 5]]\n", int, 4, 5)
+    // before its `let`, and after its block, the name is the builtin
+    + tr4("lnscope", "fn main() -> i64 {\n    let n = len(\"abc\")\n    let a = { let len = n + 1  for i in 0..len { print(i) }  len }\n    let bool_to_int = bool_to_int(a > n)\n    print(\"\${len(\"ab\")} \${bool_to_int}\")\n    0\n}\n", "0|0\n1\n2\n3\n2 1\n")
+}
+fn test_messages_show_the_name_as_written() -> i64 {
+    tr4_dies("lncast", "fn main() -> i64 {\n    let d: Dyn = \"s\"\n    let f: Dyn = fn(len: i64) => len\n    for x in [1] { print(f(d)) }\n    0\n}\n", "", "type mismatch at the dynamic-to-typed boundary: parameter `len` of a lambda expects `i64`, but the Dyn value is a Str (ADR-0159)", 3, 34)
+    + chk_has("a rebound `let`", tr_check("lnlet", "fn main() -> i64 {\n    let get = 3\n    get := 4\n    get\n}\n"), "cannot rebind `get`: it was bound with `let`")
+    + chk_has("a call", tr_check("lnty", "fn main() -> i64 {\n    let len = 3\n    len(\"a\")\n}\n"), "`len` has type `Int`, not a function")
+    + chk_has("named arguments", tr_check("lnarg", "fn f(len: i64, b: i64) -> i64 { len + b }\nfn main() -> i64 { f(b: 2) }\n"), "missing argument `len` in the call to `f`")
+}
+fn test_lambda_with_another_argument_count_than_its_type() -> i64 {
+    let one = tr_check("lcnt", "fn main() -> i64 {\n    let f: (i64) -> i64 = fn(a, b) => a + b\n    print(f(1))\n    0\n}\n")
+    chk_has("refused", one, "this function takes 2 argument(s), but its declared type `(..) -> ..` has 1")
+    + chk_has("...at the function", one, "ax_tr_lcnt.ax:2:27")
+    + chk_has("a `var` too", tr_check("lcnv", "fn main() -> i64 {\n    var f: (i64, (i64, Str) -> i64) -> i64 := fn(a) => 1\n    0\n}\n"), "takes 1 argument(s), but its declared type `(..) -> ..` has 2")
+    + chk_has("the right counts", tr_check("lcok", "fn main() -> i64 {\n    let f: (i64, (i64, Str) -> i64) -> i64 = fn(a, b) => 1\n    let g: () -> i64 = fn() => 1\n    let h: (Dict[Str, i64]) -> (i64) -> i64 = fn(a) => fn(b) => b\n    0\n}\n"), "0|ok")
+}
 // what is known about a container is not tested again (ADR-0221): a wrong index still dies the same way,
 // and a loop that leaves early may carry values that are not integers.
 fn kn_head() -> Str { "fn id(x: Dyn) -> Dyn { x }\nfn at(xs: List[i64], i: i64) -> i64 { xs[i] }\nfn by(s: Str, i: i64) -> i64 { ord(s[i]) }\n" }

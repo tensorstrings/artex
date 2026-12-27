@@ -10,7 +10,7 @@ Each row was checked with `scripts/ax check` (and run where it matters) at `e65c
 | `let x = 1;` | `let x = 1` | `;` is a lex error [AX0001]. One statement per line. |
 | `let mut x = 1` / `x = 2` | `var x := 1` then `x := 2` | `x = 2` is a parse error [AX0002]; `var x = 1` is [AX0018]. |
 | `x += 1` | `x := x + 1` | no compound assignment [AX0002] |
-| `const N = 10` | `fn n() -> i64 { 10 }` | no constants; a zero-argument function |
+| `const N = 10` | `let LIMIT = 10` at the top level | a capital first letter; a number, `Bool` or `Str` |
 | `let x: i64 = 5` | same | typed `let` is checked |
 | `var xs: List[Str] = []` | `var xs: List[Str] := list()` | typed `var`; every later `:=` is checked |
 | `let (a, b) = pair` | same | also `let P(x, y) = p`, by field name; not an enum |
@@ -35,7 +35,7 @@ result of `f(x)`; `f(x) (y)` with a space is two expressions.
 | Form | Example | Notes |
 |---|---|---|
 | integers | `42`, `1_000_000`, `0xFF`, `0b1010` | 63-bit: max `4611686018427387903` [AX0030 beyond] |
-| floats | `2.5`, `-0.75` | no exponent form (`1.5e3` is an error) |
+| floats | `2.5`, `-0.75`, `1e-7` | a literal with a `.` or an exponent |
 | strings | `"text"`, `"a\tb\n"`, `"\x41"` | double quotes only; `'x'` is [AX0001] |
 | interpolation | `"n=${n + 1} xs=${xs}"` | `{n}` without `$` is literal text |
 | Bool | `true`, `false` | prints `true`/`false` |
@@ -178,7 +178,7 @@ fn main() -> i64 {
 ## Things that do not exist
 
 `loop`, `break value`, labelled breaks, field or index assignment,
-compound assignment, semicolons, character literals, exponent floats, a dict literal, `null`,
+compound assignment, semicolons, character literals, a dict literal, `null`,
 exceptions (use effects), classes, inheritance, interfaces in the usual sense (there is a
 `structure`/`instance` mechanism used to overload `==`; avoid it unless asked), variadic
 arguments, string formatting functions (use `${}`), threads.

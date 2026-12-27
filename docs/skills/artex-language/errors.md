@@ -79,4 +79,7 @@ and exits 1 (`panic` and failed `assert(c, msg)`: 101). Both tiers print the sam
 | `error: read_file: cannot open \`...\` ...` | `std::io::read_file_opt(path)` returns an `Option` |
 | `error: out of memory - a runtime allocation failed ...` | build with `AX_GC=1`, or allocate less |
 | `error: panic: boom` (exit 101) | your `panic` |
-| `Segmentation fault`, exit 139, no message | usually a stack overflow from deep non-tail recursion: make it tail-recursive or a loop |
+| `error: the stack is full: the calls are nested too deeply` | a recursion without an end, or a deep one that is no tail call: make it tail-recursive or a loop |
+| `error: the called value is not a function, it is an i64 ...` | a local name hides the function, builtin or operation you meant: rename the local |
+| `error: a fn value called with the wrong arity - expected 2 argument(s), got 1 ...` | pass that many arguments |
+| `error: type mismatch ...: a \`for\` loop expects \`List\`, but the Dyn value is a Str` | `for i in 0..len(s) { s[i] }` for a Str, `for k in keys(d)` for a dict |

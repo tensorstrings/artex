@@ -52,6 +52,10 @@ undischarged for that reason.
   (`ok, with N UNDECIDED obligation(s) — not proved`). A bare `ok` means everything stated
   was proved.
 - `ax verify --strict`: UNDECIDED also exits 1.
+- Manual memory (added 2026-12-27, artex-biky): a second free, or a read or write, of a block that every path
+  to that point has freed is REFUTED. When only some paths freed it, or when the freed address is only named and
+  not read or written, it is UNDECIDED. A free of a block that the function did not allocate itself has no
+  verdict: it is reported, and nothing was claimed about it.
 
 This keeps the gradual doctrine where it belongs. Not having proved something yet is not
 an error — you have not paid for that guarantee, and the report names the unpaid part.
