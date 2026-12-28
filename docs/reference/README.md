@@ -68,7 +68,5 @@ Nothing is left as an unwritten stub. Known gaps in coverage:
   `net`, `wire`, `proc`) are listed by function name in [stdlib.md](stdlib.md) but were not
   exercised with snippets.
 - The `ax lsp` server and `ax repl` were not documented beyond one line each.
-- Generic functions with structure/instance overloading of `==` (`structure`/`instance`) are
-  described in the style guide but not covered here.
 - Schema casts (`x as T via s`), `Schema`, and capability-sealing modes are language ideas that are largely
   unimplemented; see "Not yet available" on each page.

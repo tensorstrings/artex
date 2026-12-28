@@ -1,0 +1,273 @@
+// selfhost/ifparse.ax - reads `structure` and `instance` (ADR-0245).
+//
+// What it records:
+//   "@ifc"            the unit has a structure or an instance; without it no interface pass runs
+//   "@structure:S"    S is declared                "@slaws:S"  its laws [[name, equation]]
+//   "@sops:S"         the signatures that state a type, [[op, parameter types, result]]
+//   "@sopn:S"         every operation, [[op, number of parameters, token]]
+//   "@sdef:S"         the defaults, [[op, parameters, body, token]]
+//   "@sup:S"          the structures S requires, [[name, token]]
+//   "@eqover"         the structs and enums whose `==` is an instance
+//   "@instance:S:C"   [S, C, token]                "@iops:S:C" its operations [[op, parameters, body, token]]
+//   "@ginst:S:C"      for `instance[A: B] S[C[A]]`: [parameter names, [[parameter, bound]], the type's text]
+//   "$im$S$C$op"      the operation as a function, made at the end of the parse
+//   "@ifcerr"         the first malformed declaration, "@pos:<token>:<message>"
+// The parse goes on after an error; the check (iface.ax) reads "@ifcerr" first.
+
+use ast
+use ast::{is_doc_tok, is_id_tok, is_upper, name_of, streq}
+use lexer
+use listops::{has_elem}
+use parse
+use parse::{collect_bounds, finish_def, hz_any, ldc_at, let_ty_end, parse_expr, scan_sig, skip_to_brace, tok_lexeme, tok_name, type_name_at, type_params_at}
+use ast::{float_text}
+
+pub fn ip_bad(ft: Dyn, at: i64, msg: Str) -> i64 {
+    if !has(ft, "@ifcerr") { insert(ft, "@ifcerr", "@pos:${at}:${msg}") }
+    0
+}
+fn ip_tok(toks: Dyn, i: i64, n: i64) -> Str { if i < n { "'${tok_lexeme(get(toks, i))}'" } else { "the end of the file" } }
+// the names after a `:`, joined by `+`: [name, token] each. A comma would end a type parameter, so it is refused by name.
+fn ip_names(toks: Dyn, i: i64, n: i64, ft: Dyn, acc: Dyn) -> i64 {
+    if i >= n || !is_id_tok(get(toks, i)) { ip_bad(ft, if i < n { i } else { n - 1 }, "expected the name of a structure, got ${ip_tok(toks, i, n)}")  i }
+    else {
+        push(acc, [name_of(get(toks, i)), i])
+        if i + 1 < n && (get(toks, i + 1) == "punct:+" || get(toks, i + 1) == "punct:,") { ip_names(toks, i + 2, n, ft, acc) } else { i + 1 }
+    }
+}
+// skip to the token after the `}` that ends the body, for a head that is wrong.
+fn ip_past(toks: Dyn, i: i64, n: i64, d: i64) -> i64 {
+    if i >= n { n }
+    else if get(toks, i) == "punct:{" { ip_past(toks, i + 1, n, d + 1) }
+    else if get(toks, i) == "punct:}" { if d <= 1 { i + 1 } else { ip_past(toks, i + 1, n, d - 1) } }
+    else { ip_past(toks, i + 1, n, d) }
+}
+
+// ── structure S [: A + B] { .. } ──
+pub fn ip_structure(toks: Dyn, i: i64, n: i64, ft: Dyn) -> i64 {
+    insert(ft, "@ifc", 1)
+    if i + 1 >= n || !is_id_tok(get(toks, i + 1)) { ip_bad(ft, i, "expected a name after `structure`")  return i + 1 }
+    let s = name_of(get(toks, i + 1))
+    if has(ft, "@structure:${s}") { ip_bad(ft, i + 1, "structure `${s}` is declared twice") }
+    insert(ft, "@structure:${s}", 1)
+    var j := i + 2
+    if j < n && get(toks, j) == "punct::" { let sup = []  j := ip_names(toks, j + 1, n, ft, sup)  insert(ft, "@sup:${s}", sup) }
+    if j >= n || get(toks, j) != "punct:{" {
+        ip_bad(ft, if j < n { j } else { n - 1 }, if j < n && get(toks, j) == "punct:[" { "a structure has no type parameters: inside it, `T` is the type of the instance" } else { "expected `{` or `: Other` after `structure ${s}`, got ${ip_tok(toks, j, n)}" })
+        return ip_past(toks, skip_to_brace(toks, i + 2, n), n, 0)
+    }
+    let laws = []
+    let sops = []
+    let sopn = []
+    let defs = []
+    j := j + 1
+    while j < n && get(toks, j) != "punct:}" {
+        let t = get(toks, j)
+        if is_doc_tok(t) || t == "punct:;" { j := j + 1 }
+        else if t == "id:law" {
+            if j + 2 >= n || !is_id_tok(get(toks, j + 1)) || get(toks, j + 2) != "punct::" { ip_bad(ft, j, "a law is `law NAME: LEFT == RIGHT`")  j := j + 1 }
+            else { match parse_expr(toks, j + 3, n) { AR(eq, k) => { push(laws, [name_of(get(toks, j + 1)), eq])  j := k } } }
+        }
+        else if is_id_tok(t) && j + 1 < n && get(toks, j + 1) == "punct:(" { j := ip_sig(toks, j, n, s, ft, sops, sopn, defs) }
+        else { ip_bad(ft, j, "expected an operation `name(a: T) -> R` or a `law` in structure `${s}`, got ${ip_tok(toks, j, n)}")  j := j + 1 }
+    }
+    insert(ft, "@slaws:${s}", laws)
+    if len(sops) > 0 { insert(ft, "@sops:${s}", sops) }
+    if len(sopn) > 0 { insert(ft, "@sopn:${s}", sopn) }
+    if len(defs) > 0 { insert(ft, "@sdef:${s}", defs) }
+    j + 1
+}
+pub fn ip_find(xs: Dyn, op: Str) -> Dyn {
+    for x in xs { if x[0] == op { return x } }
+    []
+}
+fn ip_sig(toks: Dyn, i: i64, n: i64, s: Str, ft: Dyn, sops: Dyn, sopn: Dyn, defs: Dyn) -> i64 {
+    let op = name_of(get(toks, i))
+    let names = []
+    let stop = ip_params(toks, i + 2, n, names, ft, true)
+    if stop < 0 { return ip_next(toks, i + 2, n) }
+    if len(ip_find(sopn, op)) > 0 { ip_bad(ft, i, "structure `${s}` declares the operation `${op}` twice") }
+    push(sopn, [op, len(names), i])
+    match scan_sig(toks, i + 2, n, list(), 0) {
+        ET(sig, j0) => {
+            if len(sig) > 0 { push(sops, [op, sig[0], sig[1]]) }
+            // scan_sig stops after a result written as a name; a tuple or a function type is longer.
+            let j = if stop + 3 < n && get(toks, stop + 1) == "punct:-" && get(toks, stop + 2) == "punct:>" { let_ty_end(toks, stop + 3, n) } else { stop + 1 }
+            if j < n && get(toks, j) == "punct:=" {
+                match parse_expr(toks, j + 1, n) { AR(b, k) => { push(defs, [op, names, b, i])  return k } }
+            }
+            if j < n && get(toks, j) == "id:performs" { ip_bad(ft, j, "an operation of a structure has no `performs`: an instance may perform any effect, and each function that calls it is checked for them")  return j + 2 }
+            return j
+        }
+    }
+}
+// the token after the next `)`, for a malformed list.
+fn ip_next(toks: Dyn, i: i64, n: i64) -> i64 { if i >= n { n } else if get(toks, i) == "punct:)" { i + 1 } else { ip_next(toks, i + 1, n) } }
+// the parameter names from just past the `(`; the index of the `)`, or -1 when the list is malformed. With `typed` a name may have a type.
+fn ip_params(toks: Dyn, i0: i64, n: i64, names: Dyn, ft: Dyn, typed: Bool) -> i64 {
+    var i := i0
+    while i < n && get(toks, i) != "punct:)" {
+        if !is_id_tok(get(toks, i)) { ip_bad(ft, i, "expected a parameter name, got ${ip_tok(toks, i, n)}")  return 0 - 1 }
+        if has_elem(names, name_of(get(toks, i))) { ip_bad(ft, i, "the parameter `${name_of(get(toks, i))}` is named twice\nhelp: write names, with types where they matter: `lt(a: T, b: T) -> Bool`") }
+        push(names, name_of(get(toks, i)))
+        i := i + 1
+        if i < n && get(toks, i) == "punct::" {
+            if !typed { ip_bad(ft, i, "the operations of an instance take their types from the structure: write the names only")  return 0 - 1 }
+            i := let_ty_end(toks, i + 1, n)
+        }
+        if i < n && get(toks, i) == "punct:," { i := i + 1 }
+        else if i < n && get(toks, i) != "punct:)" { ip_bad(ft, i, "expected `,` or `)`, got ${ip_tok(toks, i, n)}")  return 0 - 1 }
+    }
+    if i < n { i } else { ip_bad(ft, n - 1, "expected `)`")  0 - 1 }
+}
+
+// ── instance S[C] { .. } and instance[A: B] S[C[A]] { .. } ──
+pub fn ip_instance(toks: Dyn, i: i64, n: i64, ft: Dyn) -> i64 {
+    insert(ft, "@ifc", 1)
+    let tps = if i + 1 < n && get(toks, i + 1) == "punct:[" { type_params_at(toks, i + 1, n) } else { [] }
+    let h = if i + 1 < n && get(toks, i + 1) == "punct:[" { ip_brk(toks, i + 2, n) } else { i + 1 }
+    if h + 3 >= n || !is_id_tok(get(toks, h)) || get(toks, h + 1) != "punct:[" || !is_id_tok(get(toks, h + 2)) {
+        ip_bad(ft, i, "an instance is `instance STRUCTURE[TYPE] { op(a, b) = expression }`")
+        return ip_past(toks, skip_to_brace(toks, i + 1, n), n, 0)
+    }
+    let s = name_of(get(toks, h))
+    let c = name_of(get(toks, h + 2))
+    let e = ip_brk(toks, h + 2, n)
+    if e >= n || get(toks, e) != "punct:{" { ip_bad(ft, if e < n { e } else { n - 1 }, "expected `{` after `instance ${s}[..]`, got ${ip_tok(toks, e, n)}") }
+    let key = "${s}:${c}"
+    if has(ft, "@instance:${key}") {
+        ip_bad(ft, h, "a second instance of `${s}` for `${c}`: a type has one instance of a structure in a program")
+    }
+    insert(ft, "@instance:${key}", [s, c, h])
+    if len(tps) > 0 || get(toks, i + 1) == "punct:[" { ip_generic(toks, i, n, h, s, c, tps, ft) }
+    let ops = []
+    let ld = []
+    var j := skip_to_brace(toks, h, n) + 1
+    while j < n && get(toks, j) != "punct:}" {
+        let t = get(toks, j)
+        if is_doc_tok(t) || t == "punct:;" { j := j + 1 }
+        else if ldc_at(toks, j, n) { push(ld, [name_of(get(toks, j + 1)), float_text(get(toks, j + 5)), float_text(get(toks, j + 7))])  j := j + 8 }
+        else if t == "id:law" { j := j + 1  while j < n && !is_id_tok(get(toks, j)) { j := j + 1 }  j := j + 1 }     // malformed: ldefect_gate says why
+        else if is_id_tok(t) && j + 1 < n && get(toks, j + 1) == "punct:(" {
+            let op = name_of(t)
+            let ps = []
+            let r = ip_params(toks, j + 2, n, ps, ft, false)
+            if len(ip_find(ops, op)) > 0 { ip_bad(ft, j, "instance `${s}[${c}]` defines the operation `${op}` twice") }
+            if r < 0 { j := ip_next(toks, j + 2, n) }
+            else if r + 1 >= n || get(toks, r + 1) != "punct:=" {
+                ip_bad(ft, if r + 1 < n { r + 1 } else { r }, "expected `= expression` after `${op}(..)` in instance `${s}[${c}]`, got ${ip_tok(toks, r + 1, n)}\nhelp: a body with statements is `${op}(..) = { .. }`")
+                j := r + 1
+            }
+            else { match parse_expr(toks, r + 2, n) { AR(body, k) => { push(ops, [op, ps, body, j])  j := k } } }
+        }
+        else { ip_bad(ft, j, "expected an operation `name(a, b) = expression` in instance `${s}[${c}]`, got ${ip_tok(toks, j, n)}")  j := j + 1 }
+    }
+    insert(ft, "@iops:${key}", ops)
+    if len(ld) > 0 { insert(ft, "@ldefect:${key}", ld) }
+    j + 1
+}
+// past the `]` of the bracket whose inside starts at i.
+fn ip_brk(toks: Dyn, i0: i64, n: i64) -> i64 {
+    var i := i0
+    var d := 1
+    while i < n && d > 0 {
+        if get(toks, i) == "punct:[" { d := d + 1 } else if get(toks, i) == "punct:]" { d := d - 1 }
+        i := i + 1
+    }
+    i
+}
+// the type of a generic instance: a name with its parameters, each once.
+fn ip_generic(toks: Dyn, i: i64, n: i64, h: i64, s: Str, c: Str, tps: Dyn, ft: Dyn) -> i64 {
+    let txt = type_name_at(toks, h + 2, n)
+    let want = "${c}[${ip_comma(tps)}]"
+    if len(tps) == 0 { ip_bad(ft, i + 1, "expected type parameters: `instance[A: ${s}] ${s}[List[A]]`") }
+    else if get(toks, h + 3) != "punct:[" || !ip_same(tps, ip_args(toks, h + 4, n, [])) {
+        ip_bad(ft, h + 2, "the type of an instance with parameters is a name applied to those parameters, here `${want}`\nhelp: one instance serves all types with the name `${c}`")
+    }
+    insert(ft, "@ginst:${s}:${c}", [tps, collect_bounds(toks, i + 2, n, list()), txt])
+    0
+}
+fn ip_comma(xs: Dyn) -> Str {
+    var s := ""
+    for x in xs { s := if len(s) == 0 { x } else { "${s}, ${x}" } }
+    s
+}
+fn ip_args(toks: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
+    if i >= n || get(toks, i) == "punct:]" { acc }
+    else { ip_args(toks, i + 1, n, if get(toks, i) == "punct:," { acc } else if is_id_tok(get(toks, i)) { push(acc, name_of(get(toks, i))) } else { push(acc, "?") }) }
+}
+// the same names, in any order, none twice.
+fn ip_same(a: Dyn, b: Dyn) -> Bool {
+    if len(a) != len(b) { return false }
+    let seen = dict()
+    for x in b { if has(seen, x) || !has_elem(a, x) { return false }  insert(seen, x, 1) }
+    true
+}
+
+// ── the end of the parse: the defaults go into the instances, and each operation becomes a function ──
+pub fn ip_finish(ft: Dyn) -> i64 {
+    for k in keys(ft) {
+        if substr(k, 0, 10) == "@instance:" {
+            let iv = get(ft, k)
+            let s: Str = iv[0]
+            let c: Str = iv[1]
+            let ops = get(ft, "@iops:${s}:${c}")
+            if has(ft, "@sdef:${s}") { for d in get(ft, "@sdef:${s}") { if len(ip_find(ops, d[0])) == 0 { push(ops, [d[0], d[1], d[2], d[3]]) } } }
+            for o in ops {
+                ip_fn(ft, s, c, o, iv[2])
+                if o[0] == "eq" && !has_elem(["i64", "f64", "f32", "Bool", "Str", "List", "Dict"], c) { if has(ft, "@eqover") { insert(get(ft, "@eqover"), c, 1) } else { insert(ft, "@eqover", insert(dict(), c, 1)) } }
+            }
+        }
+    }
+    0
+}
+pub fn ip_name(s: Str, c: Str, op: Str) -> Str { "$im$${s}$${c}$${op}" }
+// the structure's `T` in a type's text, written out. "" is a parameter without a type: the type of the instance.
+pub fn ip_ty(t: Str, ct: Str) -> Str { if len(t) == 0 { ct } else { ip_sub(t, insert(dict(), "T", ct)) } }
+// a type's text with some of its names replaced. chr(2) is part of a name (iface.ax).
+pub fn ip_sub(t: Str, m: Dyn) -> Str {
+    var out := ""
+    var i := 0
+    let n = len(t)
+    while i < n {
+        var j := i
+        while j < n && ip_word(ord(char_at(t, j))) { j := j + 1 }
+        if j == i { out := concat(out, char_at(t, i))  i := i + 1 }
+        else { let w = substr(t, i, j - i)  out := concat(out, if has(m, w) { get(m, w) } else { w })  i := j }
+    }
+    out
+}
+// the names in a type's text; what is inside a function type counts too.
+pub fn ip_words(t: Str) -> Dyn {
+    let out = []
+    var i := 0
+    let n = len(t)
+    while i < n {
+        var j := i
+        while j < n && ip_word(ord(char_at(t, j))) { j := j + 1 }
+        if j > i { push(out, substr(t, i, j - i)) }
+        i := if j > i { j } else { i + 1 }
+    }
+    out
+}
+fn ip_word(o: i64) -> Bool { (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o == 95 || o == 36 || o == 2 }
+fn ip_fn(ft: Dyn, s: Str, c: Str, o: Dyn, at: i64) -> i64 {
+    let name = ip_name(s, c, o[0])
+    if has(ft, name) { return 0 }
+    // an array is passed as it is, without a box (ADR-0147): typeck.ax mth_ensure makes that function after the pass for boxes.
+    if c == "Array" {
+        if hz_any(o[2]) { ip_bad(ft, o[3], "an operation of an instance for `Array` is one expression, without `var`, loops or `return`\nhelp: put the body into a function and call it here") }
+        return 0
+    }
+    let g = if has(ft, "@ginst:${s}:${c}") { get(ft, "@ginst:${s}:${c}") } else { [[], [], c] }
+    // the parameters of the instance could be named `T` as well: the structure's `T` is replaced first.
+    let ct: Str = g[2]
+    let sig = if has(ft, "@sops:${s}") { ip_find(get(ft, "@sops:${s}"), o[0]) } else { [] }
+    let pts = []
+    let gr = []
+    for p in 0..len(o[1]) { push(pts, if len(sig) > 0 && p < len(sig[1]) { ip_ty(sig[1][p], ct) } else { ct })  push(gr, list()) }
+    let ret = if len(sig) > 0 && len(sig[2]) > 0 { ip_ty(sig[2], ct) } else { "Dyn" }
+    if len(g[1]) > 0 { insert(ft, "@bounds:${name}", g[1]) }
+    finish_def(ft, name, o[1], o[2], list(), list(), [pts, ret, gr], [g[0], o[3]], 0)
+    0
+}

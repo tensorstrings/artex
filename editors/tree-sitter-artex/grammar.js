@@ -195,8 +195,10 @@ module.exports = grammar({
     type_parameters: $ => seq('[', commaSep($.type_parameter), ']'),
     type_parameter: $ => seq(
       field('name', $.identifier),
-      optional(seq(':', field('bound', $.identifier))),
+      optional(seq(':', $._bounds)),
     ),
+    // `T: Ord + Show` (ADR-0245)
+    _bounds: $ => seq(field('bound', $.identifier), repeat(seq('+', field('bound', $.identifier)))),
 
     parameters: $ => seq('(', commaSep($.parameter), ')'),
     parameter: $ => seq(
@@ -356,8 +358,11 @@ module.exports = grammar({
       optional($.visibility),
       'structure',
       field('name', alias($.identifier, $.type_identifier)),
-      '{', repeat(choice($.law_declaration, seq($.operation_signature, optional(',')))), '}',
+      optional(seq(':', $._bounds)),     // the structures it requires (ADR-0245)
+      '{', repeat(choice($.law_declaration, $.operation_default, seq($.operation_signature, optional(',')))), '}',
     ),
+    // `le(a: T, b: T) -> Bool = !b.lt(a)`
+    operation_default: $ => prec(1, seq($.operation_signature, '=', field('body', $._expression))),
     law_declaration: $ => seq(
       'law',
       field('name', $.identifier),
@@ -369,6 +374,7 @@ module.exports = grammar({
     instance_declaration: $ => seq(
       optional($.visibility),
       'instance',
+      optional($.type_parameters),       // `instance[T: Ord] Ord[List[T]]`
       field('name', alias($.identifier, $.type_identifier)),
       '[', field('carrier', $._type), ']',
       '{',
