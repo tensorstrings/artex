@@ -1,0 +1,322 @@
+// selfhost/lineedit.ax - reading a line, or several, at a terminal (ADR-0248): cursor keys, history, Tab, paste, and Enter
+// that goes on when the text is not finished. It knows nothing about Artex: le_read is given what decides that.
+//
+// The terminal is in raw mode only while a text is edited, so a program that runs in between finds it as it was. Every
+// key draws the whole text again, from the row it began on.
+
+// ─── the system ──────────────────────────────────────────────────────────────────────────────
+fn le_libc(name: Str, a: Dyn, b: Dyn, c: Dyn) -> i64 { tag(call3(dlsym(sys_dlopen(untag(0)), name), a, b, c)) }
+/// text to the terminal as it is, without a newline
+pub fn le_put(s: Str) -> i64 { if len(s) > 0 { le_libc("write", untag(1), load64(s, 16), untag(len(s))) } else { 0 } }
+/// is standard input a terminal that understands cursor movement
+pub fn le_tty() -> Bool { le_libc("isatty", untag(0), untag(0), untag(0)) == 1 && le_libc("isatty", untag(1), untag(0), untag(0)) == 1 && getenv("TERM") != "dumb" && len(getenv("TERM")) > 0 }
+fn le_byte() -> i64 { let c = read_n(untag(0), 1)  if len(c) == 0 { 0 - 1 } else { ord(c) } }
+// does a byte arrive within `ms`: select on descriptor 0 (the poll of macOS does not take terminals). `t` holds seconds
+// and microseconds, `p` the set of descriptors.
+fn le_ready(ms: i64) -> Bool {
+    let t = mem_alloc(16)
+    store64(t, 0, untag(0))
+    store64(t, 8, untag(ms * 1000))
+    let p = mem_alloc(128)
+    for i in 0..16 { store64(p, i * 8, untag(0)) }
+    store8(p, 0, 1)
+    let r = tag(call6(dlsym(sys_dlopen(untag(0)), "select"), untag(1), p, untag(0), untag(0), t, untag(0)))
+    mem_free(p)
+    mem_free(t)
+    r == 1
+}
+/// what a command prints first, at most `n` bytes
+pub fn le_popen(cmd: Str, n: i64) -> Str {
+    let c = concat(cmd, "\0")
+    let m = "r\0"
+    let f = call3(dlsym(sys_dlopen(untag(0)), "popen"), load64(c, 16), load64(m, 16), untag(0))
+    if is_null(f) { return "" }
+    let b = mem_alloc(n + 1)
+    let got = le_libc6("fread", b, 1, n, f)
+    le_libc("pclose", f, untag(0), untag(0))
+    var s := ""
+    for i in 0..got { s := concat(s, chr(load8(b, i))) }
+    mem_free(b)
+    s
+}
+fn le_libc6(name: Str, a: Dyn, b: i64, c: i64, d: Dyn) -> i64 { tag(call6(dlsym(sys_dlopen(untag(0)), name), a, untag(b), untag(c), d, untag(0), untag(0))) }
+// columns of the terminal: `stty size` prints rows and columns
+fn le_width() -> i64 {
+    let s = le_popen("stty size 2>/dev/null", 32)
+    var i := 0
+    while i < len(s) && char_at(s, i) != " " { i := i + 1 }
+    let n = le_num(s, i + 1)
+    if n > 9 { n } else { 80 }
+}
+fn le_num(s: Str, i: i64) -> i64 {
+    var k := i
+    var n := 0
+    while k < len(s) && n < 1000000000 && 48 <= ord(char_at(s, k)) && ord(char_at(s, k)) <= 57 { n := n * 10 + ord(char_at(s, k)) - 48  k := k + 1 }
+    n
+}
+
+// ─── text ────────────────────────────────────────────────────────────────────────────────────
+fn le_at(s: Str, i: i64) -> i64 { if 0 <= i && i < len(s) { ord(char_at(s, i)) } else { 0 - 1 } }
+fn le_mid(o: i64) -> Bool { 128 <= o && o < 192 }                      // inside a UTF-8 character
+fn le_prev(s: Str, p: i64) -> i64 { if p <= 0 { 0 } else if le_mid(le_at(s, p - 1)) { le_prev(s, p - 1) } else { p - 1 } }
+fn le_next(s: Str, p: i64) -> i64 { if p >= len(s) { len(s) } else if le_mid(le_at(s, p + 1)) { le_next(s, p + 1) } else { p + 1 } }
+fn le_word(o: i64) -> Bool { (97 <= o && o <= 122) || (65 <= o && o <= 90) || (48 <= o && o <= 57) || o == 95 || o >= 128 }
+fn le_wleft(s: Str, p0: i64) -> i64 {
+    var p := p0
+    while p > 0 && !le_word(le_at(s, p - 1)) { p := p - 1 }
+    while p > 0 && le_word(le_at(s, p - 1)) { p := p - 1 }
+    p
+}
+fn le_wright(s: Str, p0: i64) -> i64 {
+    var p := p0
+    while p < len(s) && !le_word(le_at(s, p)) { p := p + 1 }
+    while p < len(s) && le_word(le_at(s, p)) { p := p + 1 }
+    p
+}
+fn le_bol(s: Str, p: i64) -> i64 { if p > 0 && le_at(s, p - 1) != 10 { le_bol(s, p - 1) } else { p } }
+fn le_eol(s: Str, p: i64) -> i64 { if p < len(s) && le_at(s, p) != 10 { le_eol(s, p + 1) } else { p } }
+fn le_blank(s: Str) -> Bool { for i in 0..len(s) { if le_at(s, i) != 32 { return false } }  true }
+fn le_pad(n: i64) -> Str { if n <= 0 { "" } else { concat(" ", le_pad(n - 1)) } }
+// the columns a text takes: a wide character two, a combining mark none
+fn le_cols(s: Str) -> i64 {
+    var n := 0
+    var i := 0
+    while i < len(s) {
+        let j = le_next(s, i)
+        n := n + le_cw(s, i, j - i)
+        i := j
+    }
+    n
+}
+fn le_cw(s: Str, i: i64, k: i64) -> i64 {
+    let c = if k == 1 { le_at(s, i) } else if k == 2 { le_at(s, i) % 32 * 64 + le_at(s, i + 1) % 64 }
+    else if k == 3 { (le_at(s, i) % 16 * 64 + le_at(s, i + 1) % 64) * 64 + le_at(s, i + 2) % 64 }
+    else { 65536 * (le_at(s, i) % 8 * 4 + le_at(s, i + 1) % 64 / 16) + le_at(s, i + 1) % 16 * 4096 + le_at(s, i + 2) % 64 * 64 }
+    if 768 <= c && c < 880 { 0 }
+    else if (4352 <= c && c < 4448) || (11904 <= c && c < 42192) || (44032 <= c && c < 55204) || (63744 <= c && c < 64256) || (65280 <= c && c < 65377) || (127744 <= c && c < 129792) || c >= 131072 { 2 }
+    else { 1 }
+}
+
+// ─── keys ────────────────────────────────────────────────────────────────────────────────────
+// a key is its text after `=`, or a name
+fn le_key() -> Str {
+    let b = le_byte()
+    if b < 0 { "eof" } else if b == 27 { le_esc() } else if b < 32 || b == 127 { le_ctl(b) }
+    else {
+        var s := chr(b)
+        for k in 0..(if b >= 240 { 3 } else if b >= 224 { 2 } else if b >= 192 { 1 } else { 0 }) { let c = le_byte()  if c >= 0 { s := concat(s, chr(c)) } }
+        "=${s}"
+    }
+}
+fn le_ctl(b: i64) -> Str {
+    if b == 13 { "enter" } else if b == 10 { "newline" } else if b == 9 { "tab" } else if b == 127 || b == 8 { "back" }
+    else if b == 1 { "home" } else if b == 5 { "end" } else if b == 2 { "left" } else if b == 6 { "right" } else if b == 16 { "up" } else if b == 14 { "down" }
+    else if b == 4 { "ctrl-d" } else if b == 3 { "ctrl-c" } else if b == 11 { "cut-end" } else if b == 21 { "cut-start" } else if b == 23 { "cut-word" }
+    else if b == 25 { "paste" } else if b == 12 { "clear" } else { "" }
+}
+fn le_esc() -> Str {
+    if !le_ready(50) { return "" }
+    let b = le_byte()
+    if b == 91 { le_csi() }
+    else if b == 79 { le_final(le_byte(), 1) }
+    else { le_alt(b) }
+}
+fn le_alt(b: i64) -> Str {
+    if b == 13 || b == 10 { "newline" } else if b == 98 { "word-left" } else if b == 102 { "word-right" } else if b == 100 { "del-word" }
+    else if b == 127 || b == 8 { "cut-word" } else { "" }
+}
+fn le_final(c: i64, mod: i64) -> Str {
+    if c == 65 { "up" } else if c == 66 { "down" } else if c == 72 { "home" } else if c == 70 { "end" }
+    else if c == 67 { if mod > 2 { "word-right" } else { "right" } } else if c == 68 { if mod > 2 { "word-left" } else { "left" } }
+    else if c == 90 { "untab" } else { "" }
+}
+// `ESC [ numbers final`. Terminals that can tell Shift+Enter from Enter send `13;2u` or `27;2;13~`.
+fn le_csi() -> Str {
+    var ps := ""
+    var c := le_byte()
+    while 32 <= c && c < 64 { ps := concat(ps, chr(c))  c := le_byte() }
+    let a = le_num(ps, 0)
+    let b = le_param(ps, 1)
+    if c == 126 {
+        if a == 1 || a == 7 { "home" } else if a == 4 || a == 8 { "end" } else if a == 3 { "del" } else if a == 200 { "pasted" }
+        else if a == 27 { le_code(le_param(ps, 2), b) } else { "" }
+    }
+    else if c == 117 { le_code(a, b) }
+    else { le_final(c, b) }
+}
+fn le_param(s: Str, k: i64) -> i64 {
+    var i := 0
+    var left := k
+    while i < len(s) && left > 0 { if char_at(s, i) == ";" { left := left - 1 }  i := i + 1 }
+    if left > 0 { 1 } else { le_num(s, i) }
+}
+// a key by its character and 1 + (1 Shift, 2 Alt, 4 Ctrl)
+fn le_code(c: i64, mod: i64) -> Str {
+    let m = if mod > 0 { (mod - 1) % 8 } else { 0 }
+    if c == 13 { if m > 0 { "newline" } else { "enter" } }
+    else if c == 9 { if m % 2 == 1 { "untab" } else { "tab" } }
+    else if c == 127 { if m >= 2 { "cut-word" } else { "back" } }
+    else if m >= 4 { if 97 <= c && c <= 122 { le_ctl(c - 96) } else { "" } }
+    else if m >= 2 { le_alt(c) }
+    else if 32 <= c && c < 127 { "=${chr(c)}" }
+    else { "" }
+}
+// the text of a paste, up to its end mark; a tab becomes four spaces
+fn le_pasted() -> Str {
+    var s := ""
+    var c := le_byte()
+    while c >= 0 {
+        s := concat(s, if c == 13 { "\n" } else if c == 9 { "    " } else { chr(c) })
+        if c == 126 && len(s) >= 6 && substr(s, len(s) - 6, 6) == "\x1b[201~" { return substr(s, 0, len(s) - 6) }
+        c := le_byte()
+    }
+    s
+}
+
+// ─── drawing ─────────────────────────────────────────────────────────────────────────────────
+// draw `s` with the cursor at `p`, coming from `row` rows below the first; answers the cursor's new row
+fn le_draw(p1: Str, p2: Str, s: Str, p: i64, row: i64, w: i64) -> i64 {
+    var out := "\x1b[?25l${le_up(row)}\r\x1b[J"
+    var i := 0
+    var rows := 0
+    var cr := 0
+    var cc := 0
+    while i <= len(s) {
+        let e = le_eol(s, i)
+        let pr = if i == 0 { p1 } else { p2 }
+        let n = len(pr) + le_cols(substr(s, i, e - i))
+        out := "${out}${if i == 0 { "" } else { "\r\n" }}${pr}${substr(s, i, e - i)}${if n % w == 0 { " \r" } else { "" }}"
+        if i <= p && p <= e { let k = len(pr) + le_cols(substr(s, i, p - i))  cr := rows + k / w  cc := k % w }
+        rows := rows + n / w + 1
+        i := e + 1
+    }
+    let right = if cc > 0 { "\x1b[${cc}C" } else { "" }
+    le_put("${out}${le_up(rows - 1 - cr)}\r${right}\x1b[?25h")
+    cr
+}
+fn le_up(n: i64) -> Str { if n > 0 { "\x1b[${n}A" } else { "" } }
+
+// ─── the editor ──────────────────────────────────────────────────────────────────────────────
+/// Read one text. `depth(s)` says how many brackets `s` leaves open, below 0 when it is complete; `names(s)` the words that
+/// can stand at its end. `hist` holds the earlier texts. A text of one byte 0 is the end of input.
+pub fn le_read(p1: Str, p2: Str, hist: Dyn, depth: (Str) -> i64, names: (Str) -> Dyn) -> Str {
+    let old = mem_alloc(256)
+    let raw = mem_alloc(256)
+    le_libc("tcgetattr", untag(0), old, untag(0))
+    le_libc("tcgetattr", untag(0), raw, untag(0))
+    le_libc("cfmakeraw", raw, untag(0), untag(0))
+    let w = le_width()
+    let ahead = le_ready(0)               // keys from before the raw mode: the terminal has made Enter a 10 there
+    le_libc("tcsetattr", untag(0), untag(1), raw)
+    le_put("\x1b[?2004h\x1b[>1u\x1b[>4;1m")                       // mark pastes; tell Shift+Enter from Enter
+    let s = le_loop(p1, p2, hist, depth, names, w, ahead || le_ready(0))
+    le_put("\x1b[>4;0m\x1b[<u\x1b[?2004l")
+    le_libc("tcsetattr", untag(0), untag(1), old)
+    mem_free(old)
+    mem_free(raw)
+    s
+}
+fn le_loop(p1: Str, p2: Str, hist: Dyn, depth: (Str) -> i64, names: (Str) -> Dyn, w: i64, ahead0: Bool) -> Str {
+    var ahead := ahead0
+    var s := ""
+    var p := 0
+    var row := 0
+    var h := len(hist)
+    var draft := ""
+    var cut := ""
+    while true {
+        if !le_ready(0) { ahead := false  row := le_draw(p1, p2, s, p, row, w) }
+        let k0 = le_key()
+        let k = if ahead && k0 == "newline" { "enter" } else { k0 }
+        let from = p
+        let bol = le_bol(s, p)
+        let eol = le_eol(s, p)
+        if len(k) > 1 && char_at(k, 0) == "=" {
+            let t = substr(k, 1, len(k) - 1)
+            // a bracket that closes on a line of its own goes back one step
+            if (t == "}" || t == ")" || t == "]") && p - bol >= 4 && le_blank(substr(s, bol, p - bol)) { s := le_cut(s, p - 4, p)  p := p - 4 }
+            s := le_ins(s, p, t)
+            p := p + len(t)
+        }
+        else if k == "pasted" { let t = le_pasted()  s := le_ins(s, p, t)  p := p + len(t) }
+        else if k == "eof" { return "\0" }
+        else if k == "ctrl-d" { if len(s) == 0 { le_put("\r\n")  return "\0" }  s := le_cut(s, p, le_next(s, p)) }
+        else if k == "ctrl-c" { row := le_draw(p1, p2, s, len(s), row, w)  le_put("^C\r\n")  return "" }
+        else if k == "enter" && (depth(s) < 0 || (bol > 0 && eol == len(s) && le_blank(substr(s, bol, eol - bol)))) {
+            row := le_draw(p1, p2, s, len(s), row, w)
+            le_put("\r\n")
+            return s
+        }
+        else if k == "enter" || k == "newline" {
+            let d = depth(substr(s, 0, p))
+            let t = "\n${le_pad(4 * d)}"
+            s := le_ins(s, p, t)
+            p := p + len(t)
+        }
+        else if k == "left" { p := le_prev(s, p) }
+        else if k == "right" { p := le_next(s, p) }
+        else if k == "word-left" { p := le_wleft(s, p) }
+        else if k == "word-right" { p := le_wright(s, p) }
+        else if k == "home" { p := bol }
+        else if k == "end" { p := eol }
+        else if k == "back" {
+            let q = if p - bol >= 4 && (p - bol) % 4 == 0 && le_blank(substr(s, bol, p - bol)) { p - 4 } else { le_prev(s, p) }
+            s := le_cut(s, q, p)
+            p := q
+        }
+        else if k == "del" { s := le_cut(s, p, le_next(s, p)) }
+        else if k == "cut-end" { let e = if eol == p { le_next(s, p) } else { eol }  cut := substr(s, p, e - p)  s := le_cut(s, p, e) }
+        else if k == "cut-start" { cut := substr(s, bol, p - bol)  s := le_cut(s, bol, p)  p := bol }
+        else if k == "cut-word" { let q = le_wleft(s, p)  cut := substr(s, q, p - q)  s := le_cut(s, q, p)  p := q }
+        else if k == "del-word" { let q = le_wright(s, p)  cut := substr(s, p, q - p)  s := le_cut(s, p, q) }
+        else if k == "paste" { s := le_ins(s, p, cut)  p := p + len(cut) }
+        else if k == "clear" { le_put("\x1b[H\x1b[2J")  row := 0 }
+        else if k == "up" && bol > 0 { p := le_same(s, le_bol(s, bol - 1), p - bol) }
+        else if k == "down" && eol < len(s) { p := le_same(s, eol + 1, p - bol) }
+        else if k == "up" && h > 0 { if h == len(hist) { draft := s }  h := h - 1  s := get(hist, h)  p := len(s) }
+        else if k == "down" && h < len(hist) { h := h + 1  s := if h == len(hist) { draft } else { get(hist, h) }  p := len(s) }
+        else if k == "untab" { let n = min(4, le_indent(s, bol))  s := le_cut(s, bol, bol + n)  p := max(bol, p - n) }
+        else if k == "tab" {
+            if le_blank(substr(s, bol, p - bol)) { let t = le_pad(4 - (p - bol) % 4)  s := le_ins(s, p, t)  p := p + len(t) }
+            else {
+                let q = le_stem(s, p)
+                let ws = names(substr(s, 0, p))
+                let c = le_common(ws)
+                if len(c) > p - q { s := concat(concat(substr(s, 0, q), c), substr(s, p, len(s) - p))  p := q + len(c) }
+                else if len(ws) > 1 {
+                    row := le_draw(p1, p2, s, len(s), row, w)
+                    le_put("\r\n${le_columns(ws, w)}\r\n")
+                    row := 0
+                }
+            }
+        }
+        else { 0 }
+    }
+    ""
+}
+fn le_ins(s: Str, p: i64, t: Str) -> Str { "${substr(s, 0, p)}${t}${substr(s, p, len(s) - p)}" }
+fn le_cut(s: Str, a: i64, b: i64) -> Str { concat(substr(s, 0, a), substr(s, b, len(s) - b)) }
+// column `c` of the line that begins at `b`, or that line's end
+fn le_same(s: Str, b: i64, c: i64) -> i64 { let p = min(b + c, le_eol(s, b))  if le_mid(le_at(s, p)) { le_prev(s, p) } else { p } }
+fn le_indent(s: Str, b: i64) -> i64 { if le_at(s, b) == 32 { 1 + le_indent(s, b + 1) } else { 0 } }
+/// where the word that ends at `p` begins; `::` belongs to a word
+pub fn le_stem(s: Str, p: i64) -> i64 { if p > 0 && (le_word(le_at(s, p - 1)) || le_at(s, p - 1) == 58) { le_stem(s, p - 1) } else { p } }
+fn le_common(ws: Dyn) -> Str {
+    if len(ws) == 0 { return "" }
+    var c := to_str(get(ws, 0))
+    for x in ws { while !(len(x) >= len(c) && substr(x, 0, len(c)) == c) { c := substr(c, 0, len(c) - 1) } }
+    c
+}
+fn le_columns(ws: Dyn, w: i64) -> Str {
+    var out := ""
+    var at := 0
+    for x in ws {
+        let n = len(x) + 2
+        if at > 0 && at + n > w { out := concat(out, "\r\n")  at := 0 }
+        out := "${out}${x}  "
+        at := at + n
+    }
+    out
+}
+
+fn main() -> i64 { len(le_read("> ", ". ", list(), fn(s) => 0 - 1, fn(s) => list())) }
