@@ -276,7 +276,8 @@ def one(tree, f, gc):
     if s == "DIFFER":
         # code with undefined behaviour (a raw access outside its block) is no evidence either way
         run([llvm_tool("llc"), "-O0", "-relocation-model=static", "-filetype=obj", stem + ".ll", "-o", stem + ".o0"], 600)
-        run([NATIVE + "/axc", "link-exe", stem + ".O0", NATIVE + ("/llvmgc.exe" if gc else "/llvm.exe"), stem + ".o0"], 600)
+        base = [NATIVE + "/" + n + ("gc.exe" if gc else ".exe") for n in ("llvm", "own")]     # the full gate takes LLVM's away
+        run([NATIVE + "/axc", "link-exe", stem + ".O0", next(x for x in base if os.path.exists(x)), stem + ".o0"], 600)
         if os.path.exists(stem + ".O0") and compare(os.path.dirname(stem), stem + ".llvm", stem + ".O0", 20, env)[0] == "DIFFER": s = "LLVM -O0 differs from -O2"
     if s.startswith("agree") and b"note: not AOT-native" in a[1]: s = "interpreter"
     return s, m
