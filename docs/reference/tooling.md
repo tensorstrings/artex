@@ -128,7 +128,7 @@ runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<
 | Verb | What it does |
 |---|---|
 | `ax new <name>` | create a project (see [starting a project](#starting-a-project)). |
-| `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
+| `ax check [--json] [--native-only] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. A call whose instance only the values can choose ([interfaces](types.md)) gives a `warning` before the `ok`; `--native-only` makes it an error. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1; a warning does not change it. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
 | `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
 | `ax run [-o PATH] [--release] [--native-only] f.ax [args]` | check, compile to a native executable next to the source (or at `PATH`), run it with the arguments. Options stand before the file. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
@@ -267,7 +267,7 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_JIT_STATS=1` | with `AX_JIT=1`: one line on standard error for each compiled region, or the reason why it was not compiled. |
 | `AX_JIT_DIR=<dir>` | macOS: where the JIT cache lives; use a directory only you can write. Default: `ax_jit_$USER` under `$TMPDIR` or `/tmp`, refused unless you own it with mode 0700. |
 | `AX_DEATH_JSON=1` | interpreter-tier run-time deaths are printed as one JSON object instead of the human form. |
-| `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter (the same as `--native-only`). |
+| `AX_NATIVE_ONLY=1` | `ax build`, `ax run` and `ax test` refuse to fall back to the interpreter, and these and `ax check` refuse a call whose instance only the values can choose (the same as `--native-only`). |
 | `AX_BACKEND=llvm` | the same as `--backend=llvm` for `ax build`, `ax run` and `ax test`. `own` is the default on x86-64 Linux; any other value is an error. |
 | `AX_LLVM_BIN=<dir>` | where `opt`, `llc` and `lli` are. Default: the PATH, also under names such as `opt-21`. |
 | `AX_STD_DIR=<dir>` | where `use std::...` looks for the shipped library (set by `scripts/ax`). |

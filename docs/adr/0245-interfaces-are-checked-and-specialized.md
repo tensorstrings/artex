@@ -154,6 +154,7 @@ need to know the type.
 
 1. **Instances anywhere.** An instance far from both the structure and the type is allowed. Refusing it would make a program
    independent of what its modules import, but then no library can join two others.
-2. **`Dyn` at a bound is refused.** Programs that relied on the old silence must annotate.
+2. **`Dyn` at a bound is refused.** Programs that relied on the old silence must annotate. (Amended by ADR-0251: it is a warning now, and
+   the value chooses the instance when the program runs. `--native-only` keeps the error.)
 3. **No plain `op(x, y)`.** `x.op(y)` is the only form, and the error for the plain one says so.
 4. **The name `std::generic`**, and whether `std::list` should one day be these functions.
