@@ -1,0 +1,890 @@
+// selfhost/macro.ax - macros (ADR-0244).
+//
+// `macro NAME(params) = EXPR` names a piece of code with holes. This pass runs on the modules of a unit
+// after imports are resolved and before anything is checked: each call of a macro is replaced in the text of
+// its module, and the declarations are taken out. Everything later sees an ordinary program. A map from the
+// new text to the old one keeps every message at the place the user wrote. A unit without macros is only
+// scanned for the word.
+//
+// HYGIENE. A declaration is analysed once (`mc_walk`): which token binds a name, which use belongs to which
+// binder, which names are free. The scopes come from the parser's own tree: every name goes in with the number
+// of its token behind a byte that no source has, so a name in the tree says which token it is. An argument
+// is written out in the scope it came from (`Mc`), never looked up again in the scope it lands in. The names a
+// body binds are new in every expansion. A local of the caller that would hide a name the body needs from its
+// own module is renamed.
+use lexer::{interp_hole_end, istr_close, lex, lex_pos}
+use ast::{ACall, ACtor, AE, ALam, ALet, AMatch, APat, AR, ATry, AVar, AWithCap, Arm, PCtor, POr, PVar, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, name_of}
+use parse::{hz_pat_names, macro_params, parse_err_toks, parse_expr}
+use consts::{cn_src}
+use reach::{rch_kids}
+use listops::{has_elem, join_sep}
+use eval::{is_builtin}
+use verify::{ub_biset}
+
+// One declaration as tokens: its text, its place in the module, the text before it, and what the analysis
+// says. `kind`: 0 no name in scope terms, 1 called, 2 read, 3 assigned, 4 bound. `ref`: the token that binds
+// it, mc_par() + i for parameter i of a macro, -1 for a free name.
+struct Ms { md: i64, toks: Dyn, txts: Dyn, orgs: Dyn, leads: Dyn, lits: Dyn, refs: Dyn, kinds: Dyn, scopes: Dyn, sites: Dyn, perr: Dyn }
+// a macro: its declaration, where its body stands, the offset of its name, the free names of its body and
+// of every macro that it reaches.
+struct Mm { name: Str, ms: Ms, ps: Dyn, lo: i64, hi: i64, org: i64, free: Dyn }
+// an argument with the scope it was written in: the arguments and the renames of its own surroundings.
+struct Mc { ms: Ms, lo: i64, hi: i64, env: Dyn, ren: Dyn, fr: i64 }
+// the text written so far, in pieces: module, offset in it, frame, and the frame an argument was put into.
+// `st`: how long it is, the last token and the one before, and where the last piece would go on.
+struct Mo { txts: Dyn, starts: Dyn, mds: Dyn, orgs: Dyn, frs: Dyn, vias: Dyn, st: Dyn }
+// The pieces join while they follow each other in the source.
+// the whole pass. `frames`: [macro, module and offset of the call, the frame of the call]; `err`: the first
+// error as [module, offset, message]; `ids`: every name in the unit, and the last number given to each.
+struct Mx { srcs: Dyn, macs: Dyn, frames: Dyn, err: Dyn, ids: Dyn }
+
+fn mc_par() -> i64 { 1000000000 }
+fn mc_max() -> i64 { 2000000 }
+fn mc_err(x: Mx, md: i64, org: i64, msg: Str) -> i64 { if len(x.err) == 0 { push(x.err, md)  push(x.err, org)  push(x.err, msg)  0 } else { 0 } }
+
+// ─── the trigger ─────────────────────────────────────────────────────────────────────────────────
+// a macro is declared at token i.
+pub fn mc_at(toks: Dyn, i: i64, n: i64) -> Bool { i + 2 < n && get(toks, i) == "id:macro" && get(toks, i + 2) == "punct:(" && is_id_tok(get(toks, i + 1)) && (i == 0 || mc_starts(get(toks, i - 1))) }
+// what can stand before a declaration: never an operator, a `(`, a `,` or a word such as `if`.
+fn mc_starts(t: Str) -> Bool { is_id_tok(t) && !(mc_word(name_of(t)) && t != "id:true" && t != "id:false" && t != "id:f64" && t != "id:i64") || !is_id_tok(t) && substr(t, 0, 6) != "punct:" || t == "punct:)" || t == "punct:}" || t == "punct:]" }
+pub fn mc_any(toks: Dyn) -> Bool {
+    let n = len(toks)
+    var i := 0
+    while i < n { if get(toks, i) == "id:macro" { if mc_at(toks, i, n) { return true } }  i := i + 1 }
+    false
+}
+
+// ─── a declaration as a stream of tokens ─────────────────────────────────────────────────────────
+// the end of token k at offset p, whose successor starts at q.
+pub fn mc_tok_end(src: Str, t: Str, p: i64, q: i64) -> i64 {
+    if t == "nl:" { p }
+    else if is_id_tok(t) { p + len(t) - 3 }
+    else if is_str_tok(t) || is_istr_tok(t) || substr(t, 0, 7) == "escerr:" { istr_close(src, p + 1, len(src)) + 1 }
+    else if is_int_tok(t) || is_float_tok(t) || is_doc_tok(t) {
+        let line = is_doc_tok(t)
+        var e := p
+        while e < q && !mc_stop(ord(char_at(src, e)), line) { e := e + 1 }
+        e
+    }
+    else { p + 1 }
+}
+fn mc_stop(o: i64, line: Bool) -> Bool { o == 10 || (!line && (o == 32 || o == 9 || o == 13 || o == 47)) }
+fn mc_new(md: i64) -> Ms { Ms(md, [], [], [], [], [], [], [], [], [], []) }
+fn mc_add(s: Ms, tok: Str, txt: Str, org: i64, lead: Str) -> i64 {
+    push(s.toks, tok)
+    push(s.txts, txt)
+    push(s.orgs, org)
+    push(s.leads, lead)
+    push(s.lits, 0)
+    push(s.refs, 0 - 1)
+    push(s.kinds, 0)
+    push(s.scopes, 0)
+    push(s.sites, 0)
+    0
+}
+// tokens [lo, hi) of a module (toks, ps: its tokens and where they start).
+fn mc_stream(md: i64, src: Str, toks: Dyn, ps: Dyn, lo: i64, hi: i64) -> Ms {
+    let s = mc_new(md)
+    var from: i64 := get(ps, lo)
+    mc_fill(s, src, toks, ps, lo, hi, 0, from, true)
+    s
+}
+fn mc_fill(s: Ms, src: Str, toks: Dyn, ps: Dyn, lo: i64, hi: i64, base: i64, from0: i64, top: Bool) -> i64 {
+    var from := from0
+    for k in lo..hi {
+        let t: Str = get(toks, k)
+        let p: i64 = get(ps, k)
+        let e = mc_tok_end(src, t, p, if k + 1 < len(ps) { get(ps, k + 1) } else { len(src) })
+        let lead = substr(src, from, p - from)
+        if is_istr_tok(t) && top { mc_lit(s, src, p, e, lead) } else { mc_add(s, t, substr(src, p, e - p), base + p, lead) }
+        from := e
+    }
+    0
+}
+// an interpolated literal becomes the calls it stands for, so that the names in its holes are names like all
+// others. `lits` remembers the literal: where nothing in it changes, it is written as it was.
+fn mc_lit(s: Ms, src: Str, p: i64, e: i64, lead: Str) -> i64 {
+    let k0 = len(s.toks)
+    let raw = substr(src, p + 1, e - p - 2)
+    let n = len(raw)
+    let segs = []           // [start, end, is a hole]
+    var from := 0
+    var i := 0
+    while i < n {
+        let o = ord(char_at(raw, i))
+        if o == 92 { i := i + 2 }
+        else if o == 36 && i + 1 < n && ord(char_at(raw, i + 1)) == 123 {
+            let c = interp_hole_end(raw, i + 2, n, 1)
+            if i > from || len(segs) == 0 { push(segs, [from, i, 0]) }
+            push(segs, [i + 2, c, 1])
+            from := c + 1
+            i := c + 1
+        }
+        else { i := i + 1 }
+    }
+    if from < n { push(segs, [from, n, 0]) }
+    let holes = []
+    let m = len(segs)
+    for j in 0..m {
+        let g = get(segs, j)
+        let at: i64 = p + 1 + get(g, 0)
+        let txt = substr(raw, get(g, 0), get(g, 1) - get(g, 0))
+        if j + 1 < m { mc_add(s, "id:concat", "concat", p, if j == 0 { lead } else { "" })  mc_add(s, "punct:(", "(", p, "") }
+        if get(g, 2) == 1 {
+            mc_add(s, "id:to_str", "to_str", at, "")
+            mc_add(s, "punct:(", "(", at, "")
+            let ht = lex(txt)
+            let a = len(s.toks)
+            mc_fill(s, txt, ht, lex_pos(txt), 0, len(ht), at, 0, false)
+            push(holes, [get(g, 0), get(g, 1), a, len(s.toks)])
+            mc_add(s, "punct:)", ")", at, "")
+        }
+        else { mc_add(s, "str:", "\"${txt}\"", at, "") }
+        if j + 1 < m { mc_add(s, "punct:,", ",", p, "") }
+    }
+    for j in 1..m { mc_add(s, "punct:)", ")", p, "") }
+    set(s.lits, k0, [len(s.toks), raw, holes])
+    0
+}
+
+// ─── the scopes ──────────────────────────────────────────────────────────────────────────────────
+// words the parser looks for inside an expression. A name spelled like one keeps its token.
+fn mc_word(x: Str) -> Bool {
+    has_elem(["_", "let", "var", "fn", "if", "else", "match", "for", "in", "while", "where", "with", "try", "handle", "return", "break", "continue",
+              "true", "false", "as", "aff", "lin", "ghost", "mut", "ref", "gr", "assert", "unfold", "defer", "bool_to_int", "performs", "defect",
+              "f32", "f64", "i64", "i32", "u8", "mem_free", "decreases"], x)
+}
+fn mc_is(s: Ms, k: i64, t: Str) -> Bool { k >= 0 && k < len(s.toks) && get(s.toks, k) == t }
+// a token the analysis can name: no field, no type or constructor, no word, no module of a path.
+fn mc_name_at(s: Ms, k: i64) -> Bool {
+    let t: Str = get(s.toks, k)
+    is_id_tok(t) && !is_upper(name_of(t)) && !mc_word(name_of(t))
+        && !(mc_is(s, k - 1, "punct:.") && !mc_is(s, k - 2, "punct:."))
+        && !(mc_is(s, k + 1, "punct::") && mc_is(s, k + 2, "punct::"))
+}
+fn mc_marked(s: Ms) -> Dyn {
+    let out = []
+    for k in 0..len(s.toks) { push(out, if mc_name_at(s, k) { "${get(s.toks, k)}\x02${k}" } else { get(s.toks, k) }) }
+    out
+}
+fn mc_cut(x: Str) -> i64 { var i := len(x) - 1  while i >= 0 && ord(char_at(x, i)) != 2 { i := i - 1 }  i }
+pub fn mc_base(x: Str) -> Str { let c = mc_cut(x)  if c < 0 { x } else { substr(x, 0, c) } }
+fn mc_ix(x: Str) -> i64 {
+    let c = mc_cut(x)
+    if c < 0 { return 0 - 1 }
+    var j := c + 1
+    var v := 0
+    while j < len(x) && ord(char_at(x, j)) >= 48 && ord(char_at(x, j)) <= 57 { v := v * 10 + ord(char_at(x, j)) - 48  j := j + 1 }
+    v
+}
+// a name that keeps its token cannot be given another one: the value of such a binder in a scope.
+fn mc_fixed() -> i64 { 0 - 5 }
+fn mc_bind(s: Ms, sc: Dyn, x: Str) -> Dyn {
+    let o = ord(x)
+    if len(x) == 0 || o == 36 || o == 64 || x == "_" { return sc }
+    let k = mc_ix(x)
+    if k >= 0 { set(s.refs, k, k)  set(s.kinds, k, 4) }
+    insert(dict_copy(sc), mc_base(x), if k >= 0 { k } else { mc_fixed() })
+}
+fn mc_use(s: Ms, sc: Dyn, x: Str, kind: i64) -> i64 {
+    let k = mc_ix(x)
+    if k < 0 { return 0 }
+    set(s.refs, k, get_or(sc, mc_base(x), 0 - 1))
+    set(s.kinds, k, kind)
+    set(s.scopes, k, sc)
+    0
+}
+fn mc_kids(s: Ms, sc: Dyn, es: Dyn) -> i64 { for e in es { mc_walk(s, sc, e) }  0 }
+// the names of a pattern. The alternatives of a `|` bind the same names: the first one counts.
+fn mc_pat(s: Ms, sc: Dyn, p: APat) -> Dyn {
+    match p {
+        PVar(x) => mc_bind(s, sc, x),
+        PCtor(t, subs) => mc_pats(s, sc, subs),
+        POr(ps) => {
+            let out = mc_pat(s, sc, get(ps, 0))
+            for q in ps {
+                let ns = dict()
+                hz_pat_names(q, ns)
+                for x in keys(ns) { let k = mc_ix(x)  if k >= 0 { set(s.refs, k, get(out, mc_base(x)))  set(s.kinds, k, 4) } }
+            }
+            out
+        },
+        _ => sc,
+    }
+}
+fn mc_pats(s: Ms, sc: Dyn, ps: Dyn) -> Dyn { var out := sc  for p in ps { out := mc_pat(s, out, p) }  out }
+fn mc_colon(t: Str, i: i64) -> i64 { if i < len(t) && ord(char_at(t, i)) != 58 { mc_colon(t, i + 1) } else { i } }
+fn mc_walk(s: Ms, sc: Dyn, e: AE) -> i64 {
+    match e {
+        AVar(x, sp) => mc_use(s, sc, x, 2),
+        ACall(f, args, sp) => {
+            if substr(f, 0, 6) == "@perr:" && len(s.perr) == 0 { push(s.perr, f)  0 }
+            if substr(f, 0, 4) == "@as:" { mc_use(s, sc, substr(f, 4, len(f) - 4), 3) } else if ord(f) != 64 { mc_use(s, sc, f, 1) }
+            mc_kids(s, sc, args)
+        },
+        ACtor(t, args, sp) => {
+            let x = if substr(t, 0, 5) == "@for:" { substr(t, 5, mc_colon(t, 5) - 5) } else if substr(t, 0, 6) == "@forl:" { substr(t, 6, len(t) - 6) } else { "" }
+            let n = len(args)
+            if len(x) == 0 { mc_kids(s, sc, args) }
+            else {
+                for i in 0..n - 1 { mc_walk(s, sc, get(args, i)) }
+                mc_walk(s, mc_bind(s, sc, x), get(args, n - 1))
+            }
+        },
+        ALet(x, v, b) => {
+            mc_walk(s, sc, v)
+            if mc_counted(x) { mc_loop(s, sc, mc_bind(s, sc, x), b) } else { mc_walk(s, mc_bind(s, sc, x), b) }
+        },
+        AMatch(v, arms) => {
+            mc_walk(s, sc, v)
+            for a in arms { match a { Arm(p, g, b) => { let sc2 = mc_pat(s, sc, p)  mc_kids(s, sc2, g)  mc_walk(s, sc2, b) } } }
+            0
+        },
+        ALam(ps, tys, b) => { var sc2 := sc  for p in ps { sc2 := mc_bind(s, sc2, p) }  mc_walk(s, sc2, b) },
+        ATry(b, m, h) => { mc_walk(s, sc, b)  mc_walk(s, mc_bind(s, sc, get(m, 1)), h) },
+        AWithCap(c, h, b) => mc_walk(s, mc_bind(s, sc, c), b),
+        _ => mc_kids(s, sc, rch_kids(e)),
+    }
+}
+// `for i in a..b where INV { .. }` is parsed as `let i$c$N = a  let $fe$N = b  let $lw$N = <while loop>  rest`,
+// and INV names `i` outside its `let`. The loop sees `i`, the rest does not.
+fn mc_counted(x: Str) -> Bool { let c = mc_cut(x)  if c < 0 { false } else { var i := c  while i < len(x) && ord(char_at(x, i)) != 36 { i := i + 1 }  i < len(x) } }
+fn mc_loop(s: Ms, sc: Dyn, in: Dyn, b: AE) -> i64 {
+    match b {
+        ALet(x, v, r) => if substr(x, 0, 4) == "$lw$" { mc_walk(s, in, v)  mc_walk(s, sc, r) } else { mc_walk(s, sc, v)  mc_loop(s, sc, in, r) },
+        _ => mc_walk(s, in, b),
+    }
+}
+
+// past the bracket that closes the one at k.
+fn mc_close(toks: Dyn, k: i64) -> i64 {
+    let n = len(toks)
+    var j := k
+    var d := 0
+    while j < n {
+        let t = get(toks, j)
+        if t == "punct:(" || t == "punct:[" || t == "punct:{" { d := d + 1 }
+        else if t == "punct:)" || t == "punct:]" || t == "punct:}" { d := d - 1  if d == 0 { return j + 1 } }
+        j := j + 1
+    }
+    n
+}
+// the first token t from k on that stands outside brackets, or n.
+fn mc_find(toks: Dyn, k: i64, t: Str) -> i64 {
+    let n = len(toks)
+    var j := k
+    while j < n && get(toks, j) != t {
+        let o = get(toks, j)
+        j := if o == "punct:(" || o == "punct:[" || o == "punct:{" { mc_close(toks, j) } else { j + 1 }
+    }
+    j
+}
+fn mc_expr(s: Ms, mt: Dyn, sc: Dyn, k: i64) -> i64 { match parse_expr(mt, k, len(mt)) { AR(e, j) => { mc_walk(s, sc, e)  j } } }
+// the scopes of a whole declaration that is no macro. A kind without expressions has no scopes.
+fn mc_decl(s: Ms) -> i64 {
+    let mt = mc_marked(s)
+    let ts = s.toks
+    let n = len(mt)
+    var i := 0
+    while i < n && (is_doc_tok(get(ts, i)) || get(ts, i) == "id:pub" || get(ts, i) == "id:pure" || get(ts, i) == "id:spec") { i := i + 1 }
+    if i + 2 >= n { return 0 }
+    let t = get(ts, i)
+    if t == "id:fn" || t == "id:lemma" {
+        let p = mc_find(mt, i, "punct:(")
+        var sc := dict()
+        for x in macro_params(mt, p + 1, n) { sc := mc_bind(s, sc, x) }
+        var j := mc_close(mt, p)
+        while j < n && get(mt, j) != "punct:{" {
+            j := if get(mt, j) == "id:where" || get(mt, j) == "id:decreases" { mc_expr(s, mt, sc, j + 1) } else { j + 1 }
+        }
+        if j < n { mc_expr(s, mt, sc, j) } else { 0 }
+    }
+    else if t == "id:let" { mc_expr(s, mt, dict(), mc_find(mt, i, "punct:=") + 1) }
+    else if t == "id:handler" || t == "id:instance" {
+        let b = mc_find(mt, i, "punct:{")
+        var top := dict()
+        if t == "id:handler" && get(mt, i + 2) == "punct:(" { for x in macro_params(mt, i + 3, n) { top := mc_bind(s, top, x) } }
+        var j := b + 1
+        while j < n && get(mt, j) != "punct:}" {
+            if get(mt, j) == "punct:(" && is_id_tok(get(mt, j - 1)) {
+                var sc := top
+                let e = mc_close(mt, j)
+                for k in j + 1..e { if is_id_tok(get(mt, k)) && (get(mt, k - 1) == "punct:(" || get(mt, k - 1) == "punct:,") { sc := mc_bind(s, sc, name_of(get(mt, k))) } }
+                let q = mc_find(mt, e, "punct:=")
+                j := mc_expr(s, mt, sc, if mc_is(s, q + 1, "punct:>") { q + 2 } else { q + 1 })
+            } else { j := j + 1 }
+        }
+        0
+    }
+    else { 0 }
+}
+
+// ─── the calls ───────────────────────────────────────────────────────────────────────────────────
+// a call of a macro in a declaration: [macro, first token, past the last, the arguments as [lo, hi]].
+fn mc_sites(x: Mx, s: Ms) -> i64 {
+    for k in 0..len(s.toks) {
+        let kind: i64 = get(s.kinds, k)
+        if (kind == 1 || kind == 2) && get(s.refs, k) == 0 - 1 && has(x.macs, name_of(get(s.toks, k))) {
+            let m: Mm = get(x.macs, name_of(get(s.toks, k)))
+            if kind == 2 && !mc_piped(s, k) { mc_err(x, s.md, get(s.orgs, k), "the macro `${m.name}` is not a value\nhelp: a macro only exists while the program is compiled - pass a function that uses it: `fn(..) => ${m.name}(..)`") }
+            else if mc_piped(s, k) { mc_err(x, s.md, get(s.orgs, k), "a value cannot be piped into the macro `${m.name}`\nhelp: write the call: `${m.name}(..)`") }
+            else { mc_site(x, s, k, m) }
+        }
+    }
+    0
+}
+fn mc_start(s: Ms, k: i64) -> i64 { var i := k  while i >= 3 && mc_is(s, i - 1, "punct::") && mc_is(s, i - 2, "punct::") && is_id_tok(get(s.toks, i - 3)) { i := i - 3 }  i }
+fn mc_piped(s: Ms, k: i64) -> Bool { let b = mc_start(s, k)  mc_is(s, b - 1, "punct:>") && mc_is(s, b - 2, "punct:-") }
+fn mc_site(x: Mx, s: Ms, k: i64, m: Mm) -> i64 {
+    let e = mc_close(s.toks, k + 1)
+    let n = len(m.ps)
+    let args = []
+    for p in m.ps { push(args, 0) }
+    var i := k + 2
+    var c := 0
+    var bad := ""
+    while i < e - 1 {
+        let j0 = mc_find(s.toks, i, "punct:,")
+        let j = if j0 < e - 1 { j0 } else { e - 1 }
+        let named = is_id_tok(get(s.toks, i)) && mc_is(s, i + 1, "punct::") && !mc_is(s, i + 2, "punct::") && !mc_is(s, i + 2, "punct:=")
+        let at = if named { mc_par_ix(m.ps, name_of(get(s.toks, i))) } else { c }
+        if at < 0 { bad := "the macro `${m.name}` has no parameter `${name_of(get(s.toks, i))}`" }
+        else if at < n {
+            if get(args, at) != 0 { bad := "the parameter `${get(m.ps, at)}` of the macro `${m.name}` is given twice" }
+            set(args, at, [if named { i + 2 } else { i }, j])
+        }
+        c := c + 1
+        i := j + 1
+    }
+    if len(bad) == 0 && c != n { bad := "the macro `${m.name}` takes ${n} ${if n == 1 { "argument" } else { "arguments" }}, not ${c}" }
+    if len(bad) > 0 { mc_err(x, s.md, get(s.orgs, k), "${bad}\nnote: it is declared as `${mc_head(m)}`") }
+    else { set(s.sites, mc_start(s, k), [m, mc_start(s, k), e, args, k])  0 }
+}
+fn mc_head(m: Mm) -> Str { "macro ${m.name}(${join_sep(m.ps, ", ")})" }
+fn mc_par_ix(ps: Dyn, p: Str) -> i64 { var i := 0  while i < len(ps) { if get(ps, i) == p { return i }  i := i + 1 }  0 - 1 }
+
+// ─── the macros ──────────────────────────────────────────────────────────────────────────────────
+// the macro declared by the tokens of s, with `macro` at token i.
+fn mc_macro(x: Mx, s: Ms, i: i64) -> i64 {
+    let name = name_of(get(s.toks, i + 1))
+    let e = mc_close(s.toks, i + 2)
+    let ps = []
+    for k in i + 3..e - 1 {
+        let t = get(s.toks, k)
+        if is_id_tok(t) && (mc_is(s, k - 1, "punct:(") || mc_is(s, k - 1, "punct:,")) && (mc_is(s, k + 1, "punct:)") || mc_is(s, k + 1, "punct:,")) {
+            let p = name_of(t)
+            if is_upper(p) || mc_word(p) { mc_err(x, s.md, get(s.orgs, k), "`${p}` cannot be a parameter of a macro\nhelp: a parameter stands for an expression, and its name starts with a small letter") }
+            else if mc_par_ix(ps, p) >= 0 { mc_err(x, s.md, get(s.orgs, k), "duplicate parameter `${p}` in the macro `${name}`") }
+            push(ps, p)
+        }
+        else if t != "punct:," { mc_err(x, s.md, get(s.orgs, k), "expected a parameter name\nhelp: a macro is declared as `macro ${name}(a, b) = <expression>`; its parameters have no types") }
+    }
+    if !mc_is(s, e, "punct:=") || e + 1 >= len(s.toks) { return mc_err(x, s.md, get(s.orgs, i + 1), "expected `= <expression>` after the parameters of the macro `${name}`") }
+    var sc := dict()
+    for j in 0..len(ps) { insert(sc, get(ps, j), mc_par() + j) }
+    let mt = mc_marked(s)
+    let hi = mc_expr(s, mt, sc, e + 1)
+    if len(s.perr) > 0 {
+        let p: Str = get(s.perr, 0)
+        let c = mc_colon(p, 6)
+        let at = str_to_int(substr(p, 6, c - 6))
+        return mc_err(x, s.md, get(s.orgs, if at < len(s.orgs) { at } else { len(s.orgs) - 1 }), "${mc_plain(substr(p, c + 1, len(p) - c - 1))} (in the macro `${name}`)")
+    }
+    if hi < len(s.toks) { return mc_err(x, s.md, get(s.orgs, hi), "unexpected '${get(s.txts, hi)}' after the body of the macro `${name}`\nhelp: a body is one expression - put several statements in a block: `{ .. }`") }
+    insert(x.macs, name, Mm(name, s, ps, e + 1, hi, get(s.orgs, i + 1), dict()))
+    0
+}
+// a message without the marks of `mc_marked`.
+fn mc_plain(s: Str) -> Str {
+    let out = []
+    var i := 0
+    while i < len(s) {
+        if ord(char_at(s, i)) == 2 { i := i + 1  while i < len(s) && ord(char_at(s, i)) >= 48 && ord(char_at(s, i)) <= 57 { i := i + 1 } }
+        else { push(out, char_at(s, i))  i := i + 1 }
+    }
+    join_sep(out, "")
+}
+// the calls and the free names of every macro, and no macro that reaches itself.
+fn mc_macros(x: Mx) -> i64 {
+    for n in keys(x.macs) { let m: Mm = get(x.macs, n)  mc_sites(x, m.ms) }
+    let done = dict()
+    for n in keys(x.macs) { mc_reach(x, n, [], done) }
+    let bis = ub_biset()
+    for n in keys(x.macs) {
+        let m: Mm = get(x.macs, n)
+        let s = m.ms
+        for k in m.lo..m.hi {
+            let t: Str = get(s.toks, k)
+            let kind: i64 = get(s.kinds, k)
+            if kind > 0 && kind < 4 && get(s.refs, k) == 0 - 1 && !has(x.ids, concat("f:", name_of(t))) && !has(bis, name_of(t)) && !is_builtin(name_of(t)) {
+                mc_err(x, s.md, get(s.orgs, k), "unknown name `${name_of(t)}` in the macro `${m.name}`\nhelp: a macro sees its parameters, the names it binds itself, and what its own module can use - not the locals of its caller")
+            }
+            else if kind == 0 && mc_name_at(s, k) && !mc_is(s, k + 1, "punct::") && mc_par_ix(m.ps, name_of(t)) >= 0 && !mc_is(s, k + 1, "punct:(") {
+                mc_err(x, s.md, get(s.orgs, k), "the parameter `${name_of(t)}` of the macro `${m.name}` cannot stand here\nhelp: a parameter stands for an expression, not for a type or a field")
+            }
+        }
+    }
+    0
+}
+fn mc_reach(x: Mx, n: Str, path: Dyn, done: Dyn) -> Dyn {
+    let m: Mm = get(x.macs, n)
+    if has_elem(path, n) {
+        // `path` has the last one first
+        var way := "`${n}`"
+        var i := 0
+        while get(path, i) != n { way := "`${get(path, i)}` -> ${way}"  i := i + 1 }
+        mc_err(x, m.ms.md, m.org, "the macro `${n}` never stops expanding: `${n}` -> ${way}\nhelp: a macro cannot decide anything while the program is compiled, so it cannot stop its own recursion - use a function")
+        return m.free
+    }
+    if has(done, n) { return m.free }
+    insert(done, n, 1)
+    let here = [n]
+    for p in path { push(here, p) }
+    let s = m.ms
+    for k in m.lo..m.hi {
+        let kind: i64 = get(s.kinds, k)
+        if kind > 0 && kind < 4 && get(s.refs, k) == 0 - 1 && !has(x.macs, name_of(get(s.toks, k))) { insert(m.free, name_of(get(s.toks, k)), 1) }
+        let c = get(s.sites, k)
+        if c != 0 { let q: Mm = get(c, 0)  for g in keys(mc_reach(x, q.name, here, done)) { insert(m.free, g, 1) } }
+    }
+    m.free
+}
+
+// ─── the caller's locals that hide a name a macro needs ──────────────────────────────────────────
+fn mc_fresh(x: Mx, base: Str) -> Str {
+    var k: i64 := get_or(x.ids, concat("n:", base), 0) + 1
+    while has(x.ids, "${base}_${k}") { k := k + 1 }
+    insert(x.ids, concat("n:", base), k)
+    let r = "${base}_${k}"
+    insert(x.ids, r, 1)
+    r
+}
+fn mc_hidden(x: Mx, s: Ms, ren: Dyn) -> i64 {
+    for k in 0..len(s.sites) {
+        let c = get(s.sites, k)
+        if c != 0 {
+            let m: Mm = get(c, 0)
+            let sc = get(s.scopes, get(c, 4))
+            for g in keys(m.free) {
+                if has(sc, g) {
+                    let b: i64 = get(sc, g)
+                    let why = "`${g}` is a local here, and the macro `${m.name}` needs the `${g}` of its own module"
+                    if b < 0 { mc_err(x, s.md, get(s.orgs, k), "${why}\nhelp: give the local another name") }
+                    else if !has(ren, "${b}") {
+                        insert(ren, "${b}", mc_fresh(x, g))
+                        if mc_labelled(x, s, b, g) { mc_err(x, s.md, get(s.orgs, b), "${why}\nhelp: give the parameter another name - it is also used as `${g}: ..` in a call, so the compiler cannot do it") }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+// is b a parameter of the function in s, and does a call somewhere name it?
+fn mc_labelled(x: Mx, s: Ms, b: i64, g: Str) -> Bool {
+    let f = mc_find(s.toks, 0, "id:fn")
+    if f + 1 >= len(s.toks) { return false }
+    let p = mc_find(s.toks, f, "punct:(")
+    if b < p || b >= mc_close(s.toks, p) { return false }
+    let head = get(s.toks, f + 1)
+    for md in 0..len(x.srcs) {
+        let ts = lex(get(x.srcs, md))
+        for k in 0..len(ts) - 1 {
+            if get(ts, k) == head && get(ts, k + 1) == "punct:(" && k > 0 && get(ts, k - 1) != "id:fn" {
+                let e = mc_close(ts, k + 1)
+                for j in k + 2..e - 1 { if get(ts, j) == "id:${g}" && get(ts, j + 1) == "punct::" && get(ts, j + 2) != "punct::" { return true } }
+            }
+        }
+    }
+    false
+}
+
+// ─── the output ──────────────────────────────────────────────────────────────────────────────────
+fn mc_out() -> Mo { Mo([], [], [], [], [], [], [0, "", "", 0 - 1]) }
+fn mc_put(o: Mo, txt: Str, md: i64, org: i64, fr: i64, via: i64) -> i64 {
+    if len(txt) == 0 { return 0 }
+    push(o.txts, txt)
+    let n = len(o.mds)
+    if n == 0 || org != get(o.st, 3) || get(o.mds, n - 1) != md || get(o.frs, n - 1) != fr || get(o.vias, n - 1) != via {
+        push(o.starts, get(o.st, 0))
+        push(o.mds, md)
+        push(o.orgs, org)
+        push(o.frs, fr)
+        push(o.vias, via)
+    }
+    set(o.st, 0, get(o.st, 0) + len(txt))
+    set(o.st, 3, org + len(txt))
+    0
+}
+fn mc_last(o: Mo, t: Str) -> i64 { if t != "nl:" { set(o.st, 2, get(o.st, 1))  set(o.st, 1, t) }  0 }
+fn mc_ends(t: Str) -> Bool { len(t) > 0 && (is_id_tok(t) && !mc_word(name_of(t)) || !is_id_tok(t) && substr(t, 0, 6) != "punct:" || t == "punct:)" || t == "punct:]" || t == "punct:}") }
+// the space before a token of an expansion: comments go, a line break stays.
+fn mc_space(l: Str) -> Str { if !mc_noted(l) { l } else if mc_nl(l) { "\n" } else { " " } }
+fn mc_nl(l: Str) -> Bool { for i in 0..len(l) { if ord(char_at(l, i)) == 10 { return true } }  false }
+fn mc_noted(l: Str) -> Bool { for i in 0..len(l) { if ord(char_at(l, i)) == 47 { return true } }  false }
+// a fragment that starts here: a `(` must not call what stands before it, and two names must not grow together.
+fn mc_join(o: Mo, first: Str, md: i64, org: i64, fr: i64) -> i64 {
+    let l: Str = get(o.st, 1)
+    if (first == "punct:(" || first == "punct:[") && mc_ends(l) { mc_put(o, "\n", md, org, fr, 0) } else { 0 }
+}
+
+// must the tokens [lo, hi) stand in parentheses between `prev2 prev` and `next`?
+fn mc_wrap(s: Ms, lo: i64, hi: i64, o: Mo, next: Str) -> Bool {
+    if hi - lo <= 1 { return false }
+    let t: Str = get(s.toks, lo)
+    if t == "punct:{" && mc_close(s.toks, lo) >= hi { return next == "punct:{" || next == "punct:." || next == "punct:(" || next == "punct:[" }
+    if (is_id_tok(t) && !mc_word(name_of(t)) && t != "id:match") || t == "punct:(" || t == "punct:[" || is_str_tok(t) { if mc_chain(s, lo, hi) { return false } }
+    let p: Str = get(o.st, 1)
+    let p2: Str = get(o.st, 2)
+    let ends = next == "punct:)" || next == "punct:," || next == "punct:]" || next == "punct:}"
+    let stops = next == "punct:}" || (is_id_tok(next) && next != "id:as")
+    if (p == "punct:(" || p == "punct:," || p == "punct:[") && ends { return false }
+    if p == "punct:=" && (mc_ends(p2) || p2 == "punct::") && stops { return false }
+    if p == "punct:>" && p2 == "punct:=" && (next == "punct:," || next == "punct:}") { return false }
+    if (p == "punct:{" || mc_ends(p)) && stops && is_id_tok(t) && !(is_id_tok(p) && mc_word(name_of(p))) { return false }
+    true
+}
+// a name, a bracket or a literal with calls, indexes and fields after it: it binds tighter than any operator.
+fn mc_chain(s: Ms, lo: i64, hi: i64) -> Bool {
+    var j := if is_id_tok(get(s.toks, lo)) || is_str_tok(get(s.toks, lo)) { lo + 1 } else { mc_close(s.toks, lo) }
+    while j < hi {
+        let t = get(s.toks, j)
+        if t == "punct:(" || t == "punct:[" { j := mc_close(s.toks, j) }
+        else if (t == "punct:." || t == "punct::") && j + 1 < hi { j := j + 1  if is_id_tok(get(s.toks, j)) { j := j + 1 } }
+        else { return false }
+    }
+    true
+}
+
+// write the tokens [lo, hi) of c in its own scope. `via`: the frame they are put into; `next`: the token after.
+fn mc_big(x: Mx, md: i64, org: i64, fr: i64) -> i64 {
+    var at := [md, org]
+    var f := fr
+    while f > 0 { let c = get(x.frames, f)  at := [get(c, 1), get(c, 2)]  f := get(c, 3) }
+    mc_err(x, get(at, 0), get(at, 1), "the macros of this unit expand to more than ${mc_max()} bytes\nhelp: a macro that uses its argument twice doubles it with every level - bind it once with `let` or use a function")
+}
+fn mc_emit(x: Mx, o: Mo, c: Mc, via: i64, next: Str) -> i64 {
+    let s = c.ms
+    let quiet = c.fr > 0 || via > 0
+    var k := c.lo
+    while k < c.hi {
+        let t: Str = get(s.toks, k)
+        let org: i64 = get(s.orgs, k)
+        let first = k == c.lo
+        let lead: Str = if first && quiet { "" } else if quiet { mc_space(get(s.leads, k)) } else { get(s.leads, k) }
+        let lit = get(s.lits, k)
+        let site = get(s.sites, k)
+        let r: i64 = get(s.refs, k)
+        if get(o.st, 0) > mc_max() { return mc_big(x, s.md, org, c.fr) }
+        if first && quiet { mc_join(o, t, s.md, org, c.fr) }
+        else if t == "punct:(" && k > 0 && get(s.toks, k - 1) == "nl:" && !mc_nl(lead) && get(o.st, 1) != "punct:)" { mc_put(o, "\n", s.md, org, c.fr, via) }
+        else { mc_put(o, lead, s.md, org - len(lead), c.fr, via) }
+        if lit != 0 {
+            let whole = mc_whole(x, c, lit, via)
+            if len(whole) > 0 {
+                mc_put(o, "\"${whole}\"", s.md, org, c.fr, via)
+                mc_last(o, "str:")
+                k := get(lit, 0)
+            }
+            else { mc_put(o, get(s.txts, k), s.md, org, c.fr, via)  mc_last(o, t)  k := k + 1 }
+        }
+        else if site != 0 {
+            let m: Mm = get(site, 0)
+            let args = []
+            for a in get(site, 3) { push(args, Mc(s, get(a, 0), get(a, 1), c.env, c.ren, c.fr)) }
+            push(x.frames, [m, s.md, get(s.orgs, get(site, 4)), c.fr])
+            let fr = len(x.frames) - 1
+            let ren = dict()
+            for q in m.lo..m.hi { if get(m.ms.kinds, q) == 4 && get(m.ms.refs, q) == q { insert(ren, "${q}", mc_fresh(x, name_of(get(m.ms.toks, q)))) } }
+            let e: i64 = get(site, 2)
+            mc_part(x, o, Mc(m.ms, m.lo, m.hi, args, ren, fr), 0, if e < c.hi { get(s.toks, e) } else { next })
+            k := e
+        }
+        else if r >= mc_par() {
+            let a: Mc = get(c.env, r - mc_par())
+            if get(s.kinds, k) == 3 && !mc_place(a) { mc_err(x, a.ms.md, get(a.ms.orgs, a.lo), "the macro assigns to its parameter `${name_of(t)}`, so this argument must be the name of a `var`") }
+            mc_part(x, o, a, if via > 0 { via } else { c.fr }, if k + 1 < c.hi { get(s.toks, k + 1) } else { next })
+            k := k + 1
+        }
+        else {
+            let new: Str = if r >= 0 { get_or(c.ren, "${r}", "") } else { "" }
+            mc_put(o, if len(new) == 0 { get(s.txts, k) } else if get(s.kinds, k) == 4 && mc_short(x, s, k) { "${name_of(t)}: ${new}" } else { new }, s.md, org, c.fr, via)
+            mc_last(o, t)
+            k := k + 1
+        }
+    }
+    0
+}
+// a fragment, in parentheses where it needs them.
+fn mc_part(x: Mx, o: Mo, c: Mc, via: i64, next: Str) -> i64 {
+    if mc_wrap(c.ms, c.lo, c.hi, o, next) {
+        let org: i64 = get(c.ms.orgs, c.lo)
+        mc_join(o, "punct:(", c.ms.md, org, c.fr)
+        mc_put(o, "(", c.ms.md, org, c.fr, via)
+        mc_last(o, "punct:(")
+        mc_emit(x, o, c, via, "punct:)")
+        mc_put(o, ")", c.ms.md, org, c.fr, via)
+        mc_last(o, "punct:)")
+    } else { mc_emit(x, o, c, via, next) }
+}
+// can the argument be assigned to: a local, or a parameter that stands for one?
+fn mc_place(a: Mc) -> Bool {
+    if a.hi - a.lo != 1 { return false }
+    let r: i64 = get(a.ms.refs, a.lo)
+    if r >= mc_par() { mc_place(get(a.env, r - mc_par())) } else { r >= 0 }
+}
+// `P(x, ..)`: the name of a field that is also the name it binds.
+fn mc_short(x: Mx, s: Ms, k: i64) -> Bool {
+    if !(mc_is(s, k - 1, "punct:(") || mc_is(s, k - 1, "punct:,")) { return false }
+    var j := k - 1
+    var d := 0
+    while j > 0 {
+        let t = get(s.toks, j)
+        if t == "punct:)" || t == "punct:]" || t == "punct:}" { d := d + 1 }
+        else if t == "punct:(" || t == "punct:[" || t == "punct:{" { if d == 0 { return is_id_tok(get(s.toks, j - 1)) && has(x.ids, concat("s:", name_of(get(s.toks, j - 1)))) }  d := d - 1 }
+        j := j - 1
+    }
+    false
+}
+// the raw text of an interpolated literal with the changes in its holes, or "" where a hole gets a literal that
+// is interpolated itself, which the language does not allow.
+fn mc_whole(x: Mx, c: Mc, lit: Dyn, via: i64) -> Str {
+    let raw: Str = get(lit, 1)
+    let s = c.ms
+    let out = []
+    var from := 0
+    for h in get(lit, 2) {
+        let sub = mc_out()
+        for k in get(h, 2)..get(h, 3) { if mc_nests(c, k) { return "" } }
+        mc_emit(x, sub, Mc(s, get(h, 2), get(h, 3), c.env, c.ren, c.fr), via, "punct:)")
+        push(out, substr(raw, from, get(h, 0) - from))
+        push(out, join_sep(sub.txts, ""))
+        from := get(h, 1)
+    }
+    push(out, substr(raw, from, len(raw) - from))
+    join_sep(out, "")
+}
+fn mc_nests(c: Mc, k: i64) -> Bool {
+    let r: i64 = get(c.ms.refs, k)
+    if get(c.ms.sites, k) != 0 { return true }
+    if r < mc_par() { return get(c.ms.lits, k) != 0 }
+    let a: Mc = get(c.env, r - mc_par())
+    if a.hi - a.lo > 1 { true } else { mc_nests(a, a.lo) }
+}
+
+// ─── the unit ────────────────────────────────────────────────────────────────────────────────────
+// where the declarations of a module start, comments and `pub` included.
+fn mc_starts_of(toks: Dyn) -> Dyn {
+    let n = len(toks)
+    let out = []
+    var i := 0
+    var lead := false       // the last token was a comment or a word before a declaration
+    while i < n {
+        let t = get(toks, i)
+        let pre = is_doc_tok(t) || ((t == "id:pub" || t == "id:pure" || t == "id:spec" || t == "id:strict" || t == "id:extern") && i + 1 < n && is_id_tok(get(toks, i + 1)))
+        let is = pre || (i + 1 < n && is_id_tok(get(toks, i + 1)) && (i == 0 || mc_starts(get(toks, i - 1))) && has_elem(["id:fn", "id:let", "id:macro", "id:use", "id:struct", "id:enum", "id:type", "id:lemma", "id:effect",
+            "id:handler", "id:instance", "id:structure", "id:implement", "id:carry", "id:notation"], t))
+        if is && !lead { push(out, i) }
+        lead := pre
+        i := if t == "punct:(" || t == "punct:[" || t == "punct:{" { mc_close(toks, i) } else { i + 1 }
+    }
+    out
+}
+fn mc_macro_in(toks: Dyn, lo: i64, hi: i64) -> i64 {
+    var i := lo
+    while i < hi && (is_doc_tok(get(toks, i)) || get(toks, i) == "id:pub") { i := i + 1 }
+    if mc_at(toks, i, len(toks)) { i } else { 0 - 1 }
+}
+// do the tokens [lo, hi) name a macro?
+fn mc_names(x: Mx, toks: Dyn, lo: i64, hi: i64) -> Bool {
+    for k in lo..hi {
+        let t: Str = get(toks, k)
+        if is_id_tok(t) { if has(x.macs, name_of(t)) { return true } }
+        else if is_istr_tok(t) { for m in keys(x.macs) { if mc_has(t, m) { return true } } }
+    }
+    false
+}
+fn mc_has(s: Str, w: Str) -> Bool { for i in 0..len(s) - len(w) + 1 { if substr(s, i, len(w)) == w { return true } }  false }
+
+// the modules of a unit, `srcs`, after imports are resolved:
+// [the first error as [module, offset, message] or [], per module its new text and its map ([] when it did not change)].
+pub fn mc_plan(srcs: Dyn) -> Dyn {
+    let x = Mx(srcs, dict(), [0], [], dict())
+    let tss = []
+    let owner = dict()
+    for md in 0..len(srcs) {
+        let ts = lex(get(srcs, md))
+        push(tss, ts)
+        if len(parse_err_toks(ts)) > 0 { return [[], mc_same(srcs)] }     // brackets that do not match: the parser's error
+        for k in 0..len(ts) {
+            let t: Str = get(ts, k)
+            if is_id_tok(t) {
+                insert(x.ids, name_of(t), 1)
+                if t == "id:effect" && k + 2 < len(ts) { mc_ops(x, ts, mc_find(ts, k, "punct:{")) }
+                if k + 1 < len(ts) && (t == "id:fn" || t == "id:lemma" || t == "id:struct" || t == "id:macro") && is_id_tok(get(ts, k + 1)) {
+                    let nm = name_of(get(ts, k + 1))
+                    insert(x.ids, if t == "id:struct" { concat("s:", nm) } else { concat("f:", nm) }, 1)
+                    if t == "id:fn" || mc_at(ts, k, len(ts)) { insert(owner, nm, md) }
+                }
+            }
+        }
+    }
+    let pss = []
+    let sss = []
+    for md in 0..len(srcs) {
+        let ts = get(tss, md)
+        let ps = lex_pos(get(srcs, md))
+        let ss = mc_starts_of(ts)
+        push(pss, ps)
+        push(sss, ss)
+        for j in 0..len(ss) {
+            let hi = if j + 1 < len(ss) { get(ss, j + 1) } else { len(ts) }
+            let i = mc_macro_in(ts, get(ss, j), hi)
+            if i >= 0 && get(owner, name_of(get(ts, i + 1))) == md {
+                mc_macro(x, mc_stream(md, get(srcs, md), ts, ps, i, hi), 0)
+            }
+        }
+    }
+    if len(x.err) == 0 { mc_macros(x) }
+    if len(x.err) > 0 { return [x.err, mc_same(srcs)] }
+    let outs = []
+    for md in 0..len(srcs) { push(outs, mc_module(x, md, get(tss, md), get(pss, md), get(sss, md))) }
+    if len(x.err) > 0 { return [x.err, mc_same(srcs)] }
+    let frames = []
+    for f in x.frames { push(frames, if f == 0 { 0 } else { mc_frame(f) }) }
+    let res = []
+    for o in outs { push(res, if len(o) == 1 { [get(o, 0), []] } else { [get(o, 0), push(get(o, 1), frames)] }) }
+    [[], res]
+}
+fn mc_frame(f: Dyn) -> Dyn {
+    let m: Mm = get(f, 0)
+    let org = m.org
+    return [m.name, get(f, 1), get(f, 2), get(f, 3), m.ms.md, org]
+}
+fn mc_same(srcs: Dyn) -> Dyn { let out = []  for s in srcs { push(out, [s, []]) }  out }
+// the operations of an effect whose body starts at b.
+fn mc_ops(x: Mx, ts: Dyn, b: i64) -> i64 {
+    for k in b + 1..mc_close(ts, b) { if get(ts, k) == "punct:(" && is_id_tok(get(ts, k - 1)) { insert(x.ids, concat("f:", name_of(get(ts, k - 1))), 1) } }
+    0
+}
+// one module written out: [text] when it names no macro, else [text, map].
+fn mc_module(x: Mx, md: i64, ts: Dyn, ps: Dyn, ss: Dyn) -> Dyn {
+    let src: Str = get(x.srcs, md)
+    if !mc_names(x, ts, 0, len(ts)) { return [src] }
+    let o = mc_out()
+    var from := 0
+    for j in 0..len(ss) {
+        let lo: i64 = get(ss, j)
+        let hi = if j + 1 < len(ss) { get(ss, j + 1) } else { len(ts) }
+        let a: i64 = get(ps, lo)
+        let e = mc_tok_end(src, get(ts, hi - 1), get(ps, hi - 1), if hi < len(ts) { get(ps, hi) } else { len(src) })
+        if mc_macro_in(ts, lo, hi) >= 0 {
+            mc_put(o, substr(src, from, a - from), md, from, 0, 0)
+            from := e
+        }
+        else if get(ts, lo) != "id:use" && mc_names(x, ts, lo, hi) {
+            let s = mc_stream(md, src, ts, ps, lo, hi)
+            mc_decl(s)
+            if len(s.perr) == 0 {
+                mc_sites(x, s)
+                mc_loose(x, s)
+                let ren = dict()
+                mc_hidden(x, s, ren)
+                mc_put(o, substr(src, from, a - from), md, from, 0, 0)
+                mc_emit(x, o, Mc(s, 0, len(s.toks), [], ren, 0), 0, "")
+                from := e
+            }
+        }
+        if len(x.err) > 0 { return [src] }
+    }
+    mc_put(o, substr(src, from, len(src) - from), md, from, 0, 0)
+    [join_sep(o.txts, ""), ["@macro", o.starts, o.mds, o.orgs, o.frs, o.vias]]
+}
+// a call of a macro at a place that has no expression.
+fn mc_loose(x: Mx, s: Ms) -> i64 {
+    for k in 0..len(s.toks) - 1 {
+        let t: Str = get(s.toks, k)
+        if get(s.kinds, k) == 0 && is_id_tok(t) && has(x.macs, name_of(t)) && get(s.toks, k + 1) == "punct:(" && mc_name_at(s, k) && !mc_is(s, k - 1, "id:fn") {
+            mc_err(x, s.md, get(s.orgs, k), "the macro `${name_of(t)}` cannot be used here\nhelp: a macro is called where an expression stands")
+        }
+    }
+    0
+}
+
+// ─── back to the source ──────────────────────────────────────────────────────────────────────────
+pub fn mc_mapped(m: Dyn) -> Bool { if len(m) > 0 { len(get(m, 0)) == 6 && get(m, 0) == "@macro" } else { false } }
+fn mc_piece(m: Dyn, off: i64) -> i64 {
+    let ss = get(m, 1)
+    var lo := 0
+    var hi := len(ss)
+    while hi - lo > 1 { let mid = lo + (hi - lo) / 2  if get(ss, mid) <= off { lo := mid } else { hi := mid } }
+    lo
+}
+// the same map after the new text from lo to hi became n bytes.
+pub fn mc_change(m: Dyn, lo: i64, hi: i64, n: i64) -> Dyn {
+    let ss = get(m, 1)
+    let out = [[], [], [], [], []]
+    for k in 0..len(ss) {
+        let s: i64 = get(ss, k)
+        let e = if k + 1 < len(ss) { get(ss, k + 1) } else { hi + 1 }
+        if s < lo { mc_copy(out, m, k, s, 0) }
+        if s <= lo && lo < e { mc_copy(out, m, k, lo, lo - s) }
+        if s <= hi && hi < e { mc_copy(out, m, k, lo + n, hi - s) }
+        if s > hi { mc_copy(out, m, k, s + lo + n - hi, 0) }
+    }
+    [get(m, 0), get(out, 0), get(out, 1), get(out, 2), get(out, 3), get(out, 4), get(m, 6), get(m, 7)]
+}
+fn mc_copy(out: Dyn, m: Dyn, k: i64, at: i64, more: i64) -> i64 {
+    push(get(out, 0), at)
+    push(get(out, 1), get(get(m, 2), k))
+    push(get(out, 2), get(get(m, 3), k) + more)
+    push(get(out, 3), get(get(m, 4), k))
+    push(get(out, 4), get(get(m, 5), k))
+    0
+}
+// the place of an offset in the new text: [module, offset] in the text before, where the user wrote it.
+pub fn mc_from(m: Dyn, off: i64) -> Dyn {
+    let k = mc_piece(m, off)
+    let fr: i64 = get(get(m, 4), k)
+    if fr > 0 { let f = mc_outer(get(m, 6), fr)  return [get(f, 1), get(f, 2)] }
+    else { [get(get(m, 2), k), get(get(m, 3), k) + mc_in(m, k, off)] }
+}
+fn mc_in(m: Dyn, k: i64, off: i64) -> i64 {
+    let ss = get(m, 1)
+    let d: i64 = off - get(ss, k)
+    if k + 1 < len(ss) && d >= get(ss, k + 1) - get(ss, k) { 0 } else { d }
+}
+fn mc_outer(fs: Dyn, i: i64) -> Dyn { let f = get(fs, i)  if get(f, 3) > 0 { mc_outer(fs, get(f, 3)) } else { f } }
+// the way from that place to the text of the macros, the innermost first: [what it is, module, offset].
+pub fn mc_way(m: Dyn, off: i64) -> Dyn {
+    let k = mc_piece(m, off)
+    let fs = get(m, 6)
+    var fr: i64 := get(get(m, 4), k)
+    let via: i64 = get(get(m, 5), k)
+    let out = []
+    if fr > 0 { push(out, ["in the macro `${get(get(fs, fr), 0)}`", get(get(m, 2), k), get(get(m, 3), k) + mc_in(m, k, off)])  0 }
+    else if via > 0 { let f = get(fs, via)  push(out, ["this is an argument of the macro `${get(f, 0)}`", get(f, 4), get(f, 5)])  fr := via  0 }
+    while fr > 0 {
+        let f = get(fs, fr)
+        fr := get(f, 3)
+        if fr > 0 { push(out, ["which the macro `${get(get(fs, fr), 0)}` uses", get(f, 1), get(f, 2)])  0 }
+    }
+    out
+}
+
+// ─── source that is only tokens ──────────────────────────────────────────────────────────────────
+// Every file goes through `mc_plan`. A caller that parses a text of its own comes here, with one module and no
+// way back to its places. An error leaves the calls as they are, and the checker does not know them.
+pub fn mc_read(toks: Dyn) -> Dyn {
+    if !mc_any(toks) { return toks }
+    let out = []
+    for i in 0..len(toks) {
+        let t: Str = get(toks, i)
+        push(out, if t == "nl:" { "\n" } else if is_doc_tok(t) { "" } else if is_istr_tok(t) { "\"${substr(t, 5, len(t) - 5)}\"" } else if substr(t, 0, 6) == "punct:" { substr(t, 6, 1) } else { cn_src(t) })
+        if i + 1 < len(toks) && get(toks, i + 1) != "punct:(" && get(toks, i + 1) != "punct:[" { push(out, " ") }
+    }
+    let src = join_sep(out, "")
+    lex(get(get(get(mc_plan([src]), 1), 0), 0))
+}
+// what stops the macros of a text of its own, without a place; "" when nothing does.
+pub fn mc_text_err(src: Str) -> Str { let e = get(mc_plan([src]), 0)  if len(e) == 0 { "" } else { get(e, 2) } }

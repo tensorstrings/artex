@@ -176,6 +176,18 @@ fn main() -> i64 {
   `handle fail(..)`: that is wrong; use the effect name.)
 - More in [`effects.md`](effects.md).
 
+## Macros
+
+`macro unless(c, body) = if !c { body } else { 0 }`, called as `unless(done, step())`. An argument is a whole
+expression and runs where its parameter stands: never, once or many times. Names of the macro and of the caller
+never mix. Use a function unless an argument must not run, must run repeatedly or is a `var` to assign to.
+`ax expand f.ax` prints the result.
+
+## Constants
+
+`let LIMIT = 10` at the top level. A constant may call a `pure fn`: `let SEED = hash("a")` runs while the program is
+compiled (at most 2000000 steps) and must give an `i64`, `f64`, `Bool` or `Str`.
+
 ## Things that do not exist
 
 `loop`, `break value`, labelled breaks, field or index assignment,

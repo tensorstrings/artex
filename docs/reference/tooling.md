@@ -73,7 +73,8 @@ runs in the directory you called it from.
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
 | `ax test [--native-only] [--list] [--only=NAME] [--failed] f.ax` | check the file, then run every `fn test_NAME() -> i64` in it; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. See [testing](#testing). |
-| `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas with their `///` doc comments. Parameter types are not shown. |
+| `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas and macros with their `///` doc comments. Parameter types are not shown. |
+| `ax expand [--all] f.ax` | print the file with its [macros](macros.md) replaced by their code and with the values of constants that call a function, formatted. `--all` prints the whole program, all modules in one text. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
 | `ax restricted run [options] f.ax` | build and run an untrusted program in a host sandbox with nothing granted and hard limits, or refuse. See [below](#running-untrusted-programs). |
 | `ax restricted test [options] f.ax` | the same for the file's `test_*` functions, native only. Exit status 0 only if every test ran and passed. |
@@ -539,6 +540,9 @@ error[AX0005]: type error in `double`: ...
 | AX0032 | a value born in a `region` escapes it |
 | AX0033 | the allocation-row rule (`performs !Alloc`) |
 | AX0034 | a proof-authoring rule: a `pure fn` that is not pure, an impure call in a predicate or `assert`, a lemma used as a value, a recursive lemma without `decreases`, a `spec fn` called from run-time code, an `unfold` the rules refuse ([verification](verification.md)) |
+| AX0035 | a restricted program can reach a builtin it may not use (`ax check --restricted`) |
+| AX0036 | a constant that breaks a rule ([bindings](bindings.md#constants)) |
+| AX0037 | a macro that breaks a rule ([macros](macros.md)) |
 
 `ax explain AXnnnn` gives the longer text. Run-time deaths are not coded; they print
 `error: ...` and, where the position is known, the source line with a caret. Examples:

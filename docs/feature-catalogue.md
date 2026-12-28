@@ -1,29 +1,29 @@
 # Language feature catalogue
 
-748 features in 24 families, compared with Artex as it was on 2026-12-27 (main at b14008e). It lists features that Artex should refuse as well as those it has or wants.
+748 features in 24 families, compared with Artex as it was on 2026-12-27 (main at b14008e; rows for macros, constants and raw memory updated since). It lists features that Artex should refuse as well as those it has or wants.
 
 ## Counts
 
 | Status | Features |
 |---|---|
-| complete | 184 |
+| complete | 188 |
 | partial | 106 |
-| broken | 30 |
-| planned | 63 |
+| broken | 28 |
+| planned | 61 |
 | absent | 338 |
 | refused | 17 |
 | unknown | 10 |
 
 | Verdict | Features |
 |---|---|
-| have | 207 |
-| want | 185 |
+| have | 211 |
+| want | 181 |
 | maybe | 167 |
 | no | 189 |
 
 | Family | Features | complete | partial | broken | want |
 |---|---|---|---|---|---|
-| Data and types | 67 | 21 | 6 | 5 | 15 |
+| Data and types | 67 | 22 | 6 | 5 | 14 |
 | Generics and abstraction | 43 | 5 | 3 | 8 | 10 |
 | Functions | 38 | 12 | 5 | 1 | 5 |
 | Control flow | 45 | 15 | 2 | 0 | 7 |
@@ -33,7 +33,7 @@
 | Concurrency and parallelism | 30 | 0 | 6 | 0 | 10 |
 | Memory | 27 | 6 | 6 | 0 | 8 |
 | Modules, packages, visibility | 29 | 5 | 3 | 3 | 11 |
-| Metaprogramming and reflection | 29 | 0 | 4 | 2 | 8 |
+| Metaprogramming and reflection | 29 | 3 | 4 | 0 | 5 |
 | Numbers | 36 | 11 | 5 | 0 | 10 |
 | Text | 22 | 5 | 1 | 0 | 7 |
 | Collections | 36 | 11 | 4 | 1 | 9 |
@@ -126,7 +126,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Dependent function types | Lean, Agda | partial | d: ADR-0075, dimensions only | no: beyond dimensions |
 | Dependent pairs | Lean, Agda | absent | d: types.md | no |
 | Function types | all functional | complete | r | have |
-| Pointer types | C, Zig, Rust | planned | d: ADR-0241 (not on main), artex-e6fb | want: in manual mode only |
+| Pointer types | C, Zig, Rust | complete | r: `Ptr[T]`, ADR-0241 | have |
 | Reference types in the type system | C++, Rust | partial | d: `ref`/`mut` parameter modes, grades.md | have: as parameter modes |
 | Smart pointers | C++, Rust | absent | d: stdlib.md | no |
 | Variance annotations | Scala, C#, Kotlin | absent | d: types.md | no |
@@ -437,8 +437,8 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Lifetime annotations | Rust | absent | d | no: keep borrows local |
 | Regions / arenas | Cyclone, Zig, MLKit | partial | r; no effect on memory in the default build, artex-x42m | have |
 | Manual free | C, Zig | partial | d: raw memory; values planned, artex-e6fb.1 | want |
-| Allocators as values | Zig, Odin, C++ pmr | planned | d: ADR-0241 (not on main), artex-e6fb.2 | want |
-| Early release with a collector on | C# Dispose, Python `del` | planned | d: ADR-0241 (not on main) | want |
+| Allocators as values | Zig, Odin, C++ pmr | planned | d: ADR-0241, artex-e6fb.2 | want |
+| Early release with a collector on | C# Dispose, Python `del` | planned | d: ADR-0241 | want |
 | Never free (batch) | some compilers | complete | r: the default | have |
 | Checking allocator | Zig, Valgrind | complete | d: `manual-debug` | have |
 | Stress mode for the collector | OCaml, SBCL | complete | d: ADR-0192 | have |
@@ -497,13 +497,13 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Feature | Known from | Artex | Evidence | Verdict |
 |---|---|---|---|---|
 | Textual preprocessor | C | absent | r | no |
-| Template macros | Rust, Racket | broken | r: artex-1ko1 | want: in progress elsewhere |
-| Hygiene | Racket, Rust partly | broken | d: ADR-0043, artex-1ko1 | want |
+| Template macros | Rust, Racket | complete | r: ADR-0244, `docs/reference/macros.md` | have |
+| Hygiene | Racket, Rust partly | complete | r: both ways, ADR-0244 | have |
 | Macros written as functions on syntax | Racket, Elixir, Rust | planned | d: ADR-0042, artex-xdzf | want |
 | Quotation with holes | Lisp, Scala 3 | planned | d: artex-xdzf | want |
 | Reader macros / new syntax | Racket, Common Lisp | absent | d | no: artex-xdzf says why |
 | String-based literals with a tag (`sql"..."`) | Scala, JavaScript, Elixir | planned | d: artex-xdzf item 6 | maybe |
-| Constant evaluation | C++, Rust, Zig | partial | r: operators and `if`; no calls | want: artex-xdzf item 2 |
+| Constant evaluation | C++, Rust, Zig | partial | r: `pure fn` calls with a scalar or text result, ADR-0244; no lists or structs | want: lists need one that cannot change |
 | Compile-time parameters | Zig, Mojo | partial | r: dimensions | maybe |
 | Compile-time error raised by user code | Zig, C++, Scala | absent | d | maybe: with constant evaluation |
 | Static assertion | C++, Zig | absent | r | want: small with constant evaluation; `ax verify` covers part |
@@ -522,7 +522,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | User rewrite rules | GHC, egg | planned | d: artex-xdzf item 4 | maybe: only proved |
 | User lints | Clippy, ESLint | planned | d: artex-0tb.9, artex-xdzf item 5 | maybe |
 | Syntax tree as a library | Python, C# Roslyn, Lean | partial | d: compiler modules are Artex, no stable interface | maybe |
-| Show macro expansion | Rust, Racket, Lisp | planned | d: artex-1ko1 | want |
+| Show macro expansion | Rust, Racket, Lisp | complete | r: `ax expand` | have |
 | Homoiconic syntax | Lisp, Julia partly | absent | d | no |
 | Type providers | F# | absent | d | no: input and output during a check |
 

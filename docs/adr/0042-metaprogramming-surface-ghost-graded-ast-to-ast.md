@@ -4,6 +4,10 @@ status: accepted
 
 # Metaprogramming surface: macros as ghost-graded Ast→Ast, quasiquotation, string-literal macros
 
+> **Changed by ADR-0244 (2026-12-27).** A template macro is a named expression with holes, called as
+> `name(..)` and replaced in the source before every check. The function from code to code stays the plan for
+> macros that compute, over a public description instead of the compiler's own tree.
+
 A macro is a **compile-time function `Ast → Ast`** whose effect is **`ghost`-graded** — it runs
 during compilation and is **erased** from the runtime (artex-bxz). Macros are written in Artex over
 the *same AST the self-hosted compiler already manipulates* (`ast.ax`'s `AE`/`APat`/`AArm`), with

@@ -1,0 +1,134 @@
+// selfhost/comptime.ax - constants whose value a `pure fn` works out (ADR-0244).
+//
+// `let TABLE = checksum("ab")` needs a program to run. The interpreter runs it here, on the resolved program
+// without macros, and the value takes the place of the expression in the source. Everything after this sees
+// `let TABLE = 195`: consts.ax and the rest of the compiler need no other rule.
+//  * What may run is what `pure fn` allows (verify.ax): no input, no effects, a closed list of builtins.
+//  * The steps are counted and not timed, so a program always builds or never does.
+//  * A call that dies does not end the compiler. Its message becomes the error of the constant.
+use ast::{is_id_tok, name_of}
+use consts::{cn_at, cn_bad, cn_calls, cn_end, cn_err_at, cn_from, cn_known, cn_lit, cn_src}
+use lexer::{lex, lex_err_toks, lex_pos}
+use listops::{join_nl}
+use macro::{mc_change, mc_mapped, mc_tok_end}
+use parse::{decl_trunc_toks, parse_defs, parse_err_toks, parse_expr, read_module}
+use prep::{pm_new, prep_cx, prep_elab, prep_value, pw_kind}
+use resolve::{cx_back, cx_dm_rep}
+use verify::{unbound_err_in}
+
+// is there a constant that calls, at the top level of these tokens?
+pub fn ct_any(toks: Dyn) -> Bool { len(ct_decls(toks, true)) > 0 }
+// where they are declared; `first` stops at the first.
+fn ct_decls(toks: Dyn, first: Bool) -> Dyn {
+    let n = len(toks)
+    let out = []
+    var d := 0
+    for i in 0..n {
+        let t = get(toks, i)
+        if t == "punct:{" { d := d + 1 } else if t == "punct:}" { d := d - 1 }
+        else if d == 0 && t == "id:let" { if cn_at(toks, i, n) && cn_calls(toks, i, n) { push(out, i)  if first { return out } } }
+    }
+    out
+}
+// `srcs`: per module [text, map to the user's text]. [srcs with the values in place, the first error at a
+// token of all texts together, the token where a call died or -1].
+pub fn ct_run(srcs: Dyn) -> Dyn {
+    let texts = []
+    for q in srcs { push(texts, get(q, 0)) }
+    let src = join_nl(texts)
+    let toks = lex(src)
+    if len(lex_err_toks(toks)) + len(parse_err_toks(toks)) + len(decl_trunc_toks(toks)) > 0 { return [srcs, "", 0 - 1] }
+    let at = dict()
+    let vals = dict()
+    var left := []
+    for i in ct_decls(toks, false) {
+        let x = name_of(get(toks, i + 1))
+        if has(at, x) { return [srcs, "@pos:${i + 1}:duplicate definition: the constant `${x}` is defined twice", 0 - 1] }
+        insert(at, x, i)
+        insert(vals, x, "!wait")
+        push(left, x)
+    }
+    while len(left) > 0 {
+        let r = ct_round(src, toks, at, vals, left)
+        if len(get(r, 1)) > 0 { return [srcs, get(r, 1), get(r, 2)] }
+        left := get(r, 0)
+    }
+    [ct_put(srcs, src, toks, vals), "", 0 - 1]
+}
+// Work out all that need no constant which is still open: [the names that are left, error, place of death].
+fn ct_round(src: Str, toks: Dyn, at: Dyn, vals: Dyn, left: Dyn) -> Dyn {
+    let kn = cn_known(toks, vals)
+    let ts = read_module(get(kn, 0))
+    let ft = dict()
+    parse_defs(ts, 0, len(ts), ft)
+    for x in left {
+        let e = match parse_expr(ts, cn_from(ts, get(at, x), len(ts)), len(ts)) { AR(e, j) => e }
+        insert(ft, x, [[], e, [], [], [], "", [], [], []])
+        insert(ft, concat("@pure:", x), 1)
+    }
+    let ue = unbound_err_in(ts, ft)
+    if len(ue) > 0 { return [left, ct_named(ue, left), 0 - 1] }
+    prep_elab(ft, src, "")
+    let next = []
+    var need := ""
+    for x in left {
+        let cx = insert(prep_cx(ft), "meter", pm_new())
+        let r = prep_value(cx, x)
+        let i: i64 = get(at, x)
+        if get(r, 0) == 2 { push(next, x)  need := get(r, 1) }
+        else {
+            let v = if get(r, 0) == 0 { cn_lit(get(r, 1), pw_kind(get(r, 1))) } else { concat("!", get(r, 1)) }
+            if cn_bad(v) { return [left, cn_err_at(i + 1, x, substr(v, 1, len(v) - 1)), if get(r, 0) == 1 { get(r, 2) } else { 0 - 1 }] }
+            insert(vals, x, v)
+        }
+    }
+    if len(next) == len(left) {
+        // nothing moved: a circle, or a constant that is wrong by itself
+        let d = get(get(kn, 1), need)
+        let why: Str = get(d, 2)
+        let x = if why == "!wait" { get(left, 0) } else { need }
+        return [left, cn_err_at(if why == "!wait" { get(at, x) + 1 } else { get(d, 0) }, x, if why == "!wait" { "it is defined by itself" } else { substr(why, 1, len(why) - 1) }), 0 - 1]
+    }
+    [next, "", 0 - 1]
+}
+fn ct_named(e: Str, names: Dyn) -> Str {
+    var out := e
+    for x in names { out := cx_dm_rep(out, "`pure fn ${x}`", "the constant `${x}`", 0, "") }
+    out
+}
+// the texts with every value in place, and the maps that fit them.
+fn ct_put(srcs: Dyn, src: Str, toks: Dyn, vals: Dyn) -> Dyn {
+    let ps = lex_pos(src)
+    let out = []
+    for q in srcs { push(out, q) }
+    // from the last to the first, so that the places before stay as they are
+    let is = ct_decls(toks, false)
+    for j in 0..len(is) {
+        let i: i64 = get(is, len(is) - 1 - j)
+        let x = name_of(get(toks, i + 1))
+        let a = cn_from(toks, i, len(toks))
+        let b = cn_end(toks, i, len(toks)) - 1
+        let lo: i64 = get(ps, a)
+        let hi = mc_tok_end(src, get(toks, b), get(ps, b), if b + 1 < len(ps) { get(ps, b + 1) } else { len(src) })
+        // the module, and the same place in its text
+        var m := 0
+        var base := 0
+        while m + 1 < len(srcs) && lo > base + len(get(get(srcs, m), 0)) { base := base + len(get(get(srcs, m), 0)) + 1  m := m + 1 }
+        set(out, m, ct_cut(get(out, m), lo - base, hi - base, cn_src(get(vals, x))))
+    }
+    out
+}
+fn ct_cut(q: Dyn, lo: i64, hi: i64, lit: Str) -> Dyn {
+    let t: Str = get(q, 0)
+    let m = get(q, 1)
+    let text = "${substr(t, 0, lo)}${lit}${substr(t, hi, len(t) - hi)}"
+    if mc_mapped(m) { return [text, mc_change(m, lo, hi, len(lit))] }
+    // the changes of the resolver, as [place, length before, length after] in the user's text
+    let a = cx_back(m, 0, lo, 0)
+    let b = cx_back(m, 0, hi, 0)
+    let out = []
+    for s in m { if get(s, 0) < a { push(out, s) } }
+    push(out, [a, b - a, len(lit)])
+    for s in m { if get(s, 0) >= b { push(out, s) } }
+    [text, out]
+}

@@ -4,6 +4,7 @@
 - Date: 2026-12-27
 - Tags: syntax, modules, ADR-0064, ADR-0122, ADR-0108
 - Beads: artex-msvc.60, artex-msvc.63, artex-hag
+- Changed by ADR-0244 (2026-12-27): a constant may call a `pure fn`. Point 4 still holds for lists and dicts.
 
 ## Context
 

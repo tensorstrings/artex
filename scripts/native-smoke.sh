@@ -803,4 +803,5 @@ for tier in native interp; do
 done
 "$root/scripts/project-smoke.sh" "$ax"
 "$root/scripts/hostile-names.sh" "$ax"
+"$root/scripts/macro-smoke.sh" "$ax"
 echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC, ledger tests, projects and hostile names passed"
