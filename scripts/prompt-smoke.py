@@ -77,6 +77,7 @@ class Term:
         while select.select([self.fd], [], [], quiet)[0]:
             try: b = os.read(self.fd, 65536)
             except OSError: return False
+            if not b: return False      # the end on macOS; Linux gives an error
             while True:
                 try: t = b.decode(); break
                 except UnicodeDecodeError: b += os.read(self.fd, 1)
@@ -307,11 +308,16 @@ def test_session():
     assert out == "" and r.returncode == 0, (out, r)
 
 
+def late(*_): raise AssertionError("not finished after 180 seconds")
+
+
 pids = {}
 for name, f in list(globals().items()):
     if name.startswith("test_"):
         pid = os.fork()
         if pid == 0:
+            signal.signal(signal.SIGALRM, late)
+            signal.alarm(180)
             os.environ["TMPDIR"] = tempfile.tempdir = d = tempfile.mkdtemp()
             rc = 0
             try: f()
