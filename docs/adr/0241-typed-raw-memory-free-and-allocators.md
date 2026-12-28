@@ -1,6 +1,6 @@
 # ADR-0241: Typed raw memory, freeing one value, and allocators as values
 
-- Status: Proposed. Section 1 is built (`compiler/selfhost/rawmem.ax`); sections 2 and 3 are not.
+- Status: Accepted; section 1 (typed raw memory) is built, sections 2 and 3 are designed
 - Date: 2026-12-27
 - Tags: memory, types, runtime, C interop, ADR-0153, ADR-0168, ADR-0201, ADR-0218, ADR-0225, ADR-0235, ADR-0240
 - Beads: artex-e6fb
