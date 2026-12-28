@@ -117,7 +117,7 @@ ax> {"name": "Ada", "tags": [true, 2.5]}
 | Tab | complete a name, a module after `use`, or a name inside its braces; at the start of a line, indent. Shift+Tab goes back |
 | Ctrl+W, Ctrl+U, Ctrl+K, Ctrl+Y | cut a word, to the start, to the end; put it back |
 | Ctrl+C | drop the text. While a program runs, stop it: definitions stay, variables are lost |
-| Ctrl+D, `:quit` | end |
+| Ctrl+D, `exit`, `quit()`, `:quit` | end |
 
 `:help` shows the keys, `:names` what is defined, `:clear` forgets it all. A pasted text is taken as it is and
 runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<file>` moves it and

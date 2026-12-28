@@ -4,7 +4,7 @@
 usage: scripts/prompt-smoke.py [path of ax]
 A small terminal below understands what the prompt draws. Anything else on its input is an error.
 """
-import fcntl, os, pty, re, select, shutil, struct, subprocess, sys, tempfile, termios, time
+import fcntl, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, termios, time
 
 AX = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(__file__), "ax"))
 UP, DOWN, RIGHT, LEFT = ("\x1b[" + c for c in "ABCD")
@@ -66,6 +66,7 @@ class Term:
         self.pid, self.fd = pty.fork()
         if self.pid == 0:
             os.chdir(self.home)
+            signal.signal(signal.SIGINT, signal.SIG_DFL)     # a shell's background job ignores it, a terminal's does not
             time.sleep(0.05)
             os.execve(AX, [AX], e)
         fcntl.ioctl(self.fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, cols, 0, 0))
@@ -167,8 +168,8 @@ def test_names():
     t.keys("let counter = 41\r", "coun\t + 1\r").shows("ax> counter + 1", "42", "ax>")
     t.keys("use std::li\t").shows("ax> use std::list").keys("::{rev\t}\r", "rev\t([1, 2])\r").shows("ax> reverse([1, 2])", "[2, 1]", "ax>")
     t.keys("str\t").shows("str_to_int  struct", "ax> str").keys("\x03")
-    t.keys("\x04")
-    t.ends()
+    t.keys("quit()\r")
+    assert t.ends() == 0
 
 
 def test_history():
@@ -190,7 +191,7 @@ def test_stop():
     t.keys("two()\r").shows("ax> two()", "2", "ax>")
     # a program reads the terminal as usual
     t.keys("let l = read_line()\r").keys("typed\r").keys("l\r").shows("ax> l", '"typed"', "ax>")
-    t.keys("exit\r")
+    t.keys("exit()\r")
     assert t.ends() == 0
     # a closed terminal leaves nothing behind
     t = Term()
@@ -277,6 +278,8 @@ let q = 1 +* 2
 ! line 1:12
 f(1))
 ! this `)` closes nothing
+frob(1)
+! error: unknown function `frob`
 return 5
 ! outside a function
 fn bad(n: i64) -> i64 { n + }
