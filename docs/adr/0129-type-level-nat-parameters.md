@@ -151,3 +151,10 @@ runs); dim-generic bodies index and iterate correctly (584h's both faces pinned)
 p7/p9/p10-class probes graduate as pins; the freeze: every existing literal-dim
 behavior byte-identical; fixpoint per slice; suite + corpus-check + the new exemplar
 green throughout.
+
+## Note, 2026-12-28
+
+N1 accepted any two sizes when one of them had a name, so `-> Array[f32, N]` took an array of size `M` and `len` of
+the result was wrong. The declared result and an annotated `let` are now compared like the arguments of a call: the
+sizes must be equal for every caller, given the `where`s of the parameters. A list, a `Dyn` value and `e as T` are measured at run
+time, as before.

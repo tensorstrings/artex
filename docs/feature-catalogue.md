@@ -255,7 +255,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Endless loop with a value | Rust `loop` | absent | r | no: `while true` and `return` |
 | `for` over ranges | all | complete | r | have |
 | `for` over lists | all | complete | r | have |
-| `for` over dicts, text, sets | Python, Go | absent | r: accepted for a dict, then dies, artex-qxiv | want: artex-ma74.9 |
+| `for` over dicts, text, sets | Python, Go | absent | r: refused | want: artex-ma74.9 |
 | User-defined iteration | Python, Rust, Swift | absent | d: control.md | want: artex-ma74.9 |
 | Step in a range | Python, Kotlin | absent | r | maybe |
 | Ranges as values | Rust, Python, Ruby | refused | r: AX0020 | maybe: with iterators |
@@ -467,9 +467,9 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Selective import | Python, Haskell, Rust | complete | r | have |
 | Import with alias | Python, Haskell | complete | r | have |
 | Renaming one imported name | Rust, Python, Scala | absent | d: modules.md | want: small |
-| Import of everything (`*`) | Python, Java, Rust | broken | r: accepted, imports nothing, artex-qxiv | no: refuse |
-| Re-export | Rust, Haskell, Scala | broken | r: `pub use` accepted, exports nothing, artex-qxiv | want |
-| Missing module refused | all | broken | r: artex-qxiv | want |
+| Import of everything (`*`) | Python, Java, Rust | refused | r | no |
+| Re-export | Rust, Haskell, Scala | refused | r: `pub use` is refused | want |
+| Missing module refused | all | complete | r | have |
 | Circular imports | Python, Java | complete | r: accepted and run on the interpreter | maybe |
 | Imports inside a function | Python, Zig, Scala | absent | d | no |
 | Conditional imports | Python, C | absent | d | no |
@@ -603,7 +603,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Dict literal | Python, Swift | complete | r | have |
 | Computed keys in a literal | JavaScript, Python | absent | r | maybe |
 | Dict with any key | Python, Rust | complete | r: `std::hashdict`; no literal, no `d[k]` | want: one dict type |
-| `Dict[K, V]` with other keys refused | Rust | broken | r: accepted, every insert dies, artex-qxiv | want |
+| `Dict[K, V]` with other keys refused | Rust | complete | r | have |
 | Insertion order kept | Python, JavaScript | absent | d: keys are sorted | maybe |
 | Sorted map | C++, Rust, Java | absent | d | maybe: library |
 | Set | Python, Rust | partial | d: text only, or `std::hashset` | want: with one dict type |
@@ -904,10 +904,10 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Script without `main` | Python, C# 9, Kotlin script | absent | r | maybe: good for first use |
 | Shebang line | Rust, Python | absent | r: `#` is a lex error | maybe |
 | Print with several values | Python, JavaScript | absent | r: one argument | no: interpolation |
-| Early check of stray text | all | broken | r: `let x = 1 @ 2` keeps 1, artex-qxiv | want |
+| Early check of stray text | all | complete | r | have |
 | Wildcard import of enum variants | Rust, Java | complete | r: variants are bare | maybe: clashes, artex-bvt6 |
 | Qualified variant (`E::X`) | Rust, Scala | partial | r: works on the interpreter, though data.md says variants are only used bare; native not checked | want: solves the clash |
-| Duplicate definitions refused | all | partial | r: functions yes, types and variants no, artex-bvt6 | want |
+| Duplicate definitions refused | all | complete | r: functions, types, variants, fields, effects, handlers | have |
 
 ## Runtime and deployment
 
