@@ -111,7 +111,9 @@ use. To free a whole graph, build it in an arena.
   `free(t)` such an `s` is freed as well. The rule for the user: a function that may return its argument gives no new value
   to free. The reference has to list them, and `copy(v)` gives a value that is certainly new.
 - **Default build.** Cells come from a window (ADR-0218) and are not given back one at a time. `free` gives back the
-  blocks of long lists, dictionaries and texts, and does nothing to the rest.
+  blocks of long lists and dictionaries, and does nothing to the rest. It never gives back a text there: a cut of a text is a
+  view into its bytes in this build (ADR-0242). In Manual and Collected a cut is a copy, and has to stay one while `free`
+  has no way to see the views.
 - **Region.** Nothing happens; the region frees the block.
 - **Collected.** The block is given back early. This is as dangerous as in Manual.
 - **Manual** gives everything back. **manual-debug** marks the block, and reports a second free or a later use.
