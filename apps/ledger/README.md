@@ -231,10 +231,6 @@ AX_PROP_REPLAY='<token>' scripts/ax test apps/ledger/tests/conform_tests.ax
   has no such clause.
 - In `gen.ax`, `days_in_month` is called before the `if` that needs it. Called inside, `ax check`
   refuses the loop invariant (AX0022).
-- The `Capture` handler resumes in non-tail position, so the tests that use it (`app_tests`,
-  `host_tests`) run on the interpreter tier. It also runs the program again from the start for each
-  line printed, so `files_tests` collects the output in a file. (File writes made through an outer
-  handler are not repeated: ADR-0193.)
 - Files are written through the C library (`files.ax`): `write_file` empties a file before it
   writes it, and cannot append.
 

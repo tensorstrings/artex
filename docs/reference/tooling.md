@@ -470,34 +470,31 @@ interpreter, typically 100 to 2,000 times slower, and the driver prints one line
 region, the construct that forced it with its position, and the reason:
 
 ```artex
-// A program the native tier hands to the interpreter: `Both` resumes twice, so its body is
-// replayed on every resume, and `note` pushes onto a list made before the handler.
-effect Console {
-    gr[2] out(s: Str) -> i64
+// A program the native tier hands to the interpreter: `Both` resumes twice, so its body runs again for every resume, and `put`
+// stores through a parameter: native code cannot see that the buffer is one of this run.
+effect Choose {
+    gr[2] choose() -> i64
 }
 
-handler Both for Console {
-    out(s) => {
-        let a = resume(0)
-        let b = resume(1)
-        s + a + b
+handler Both for Choose {
+    choose() => {
+        let a = resume(1)
+        let b = resume(2)
+        a * 10 + b
     }
 }
 
-fn note(log: List[Str], s: Str) -> i64 performs out {
-    push(log, s)
-    out(s)
+fn put(p: i64, v: i64) -> i64 {
+    store64(p, 0, v)
+    load64(p, 0)
 }
 
 fn main() -> i64 {
-    let log = list()
     let t = with Both {
-        note(log, "a")
-        note(log, "b")
-        "!"
+        let p = mem_alloc(8)
+        put(p, choose())
     }
     print(t)
-    print(len(log))
     0
 }
 ```
@@ -507,9 +504,8 @@ fn main() -> i64 {
 `scripts/ax run docs/reference/snippets/tooling_3.ax` prints:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Both` block in `main` — handler `Both` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:16:5)
-ab!!b!!
-13
+note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Both` block in `main` — handler `Both` resumes in non-tail position or more than once, so its body runs again for every resume, and native code must see that no run stores to raw memory from before it; the call to `store64` (reached through `put`): `store64` can touch raw memory that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:16:5)
+12
 ```
 
 `scripts/ax check --native docs/reference/snippets/tooling_3.ax` lists every cause without
@@ -517,7 +513,7 @@ building (exit status 1; 0 and `ok: ... compiles natively` for a native program)
 
 ```
 not native: docs/reference/snippets/tooling_3.ax would run on the dynamic tier (interpreter); 1 construct(s) prevent native compilation:
-  - the `with Both` block in `main` — handler `Both` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `push` (reached through `note`): `push` mutates a value that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:16:5)
+  - the `with Both` block in `main` — handler `Both` resumes in non-tail position or more than once, so its body runs again for every resume, and native code must see that no run stores to raw memory from before it; the call to `store64` (reached through `put`): `store64` can touch raw memory that existed before the handler was installed (at docs/reference/snippets/tooling_3.ax:16:5)
 ```
 
 `scripts/ax build --native-only docs/reference/snippets/tooling_3.ax` (or `AX_NATIVE_ONLY=1`)
