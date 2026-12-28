@@ -214,7 +214,7 @@ echo "==> stage E3: the runtime pieces beside axc (rt.o, gc.o, rt.inl; ADR-0144)
 cp selfhost/rt.ax selfhost/gc.ax "$out/"
 # What a build puts a program on (ADR-0212, elf.ax elf_base): the runtime as a program with fixed addresses, alone,
 # with the collector, and with the interpreter too. Where LLVM's opt and llc are installed, the first two also as
-# LLVM compiles them, for --backend=llvm.
+# LLVM compiles them, and then programs of both backends are put on those (ADR-0238).
 if (( own )); then
   "$out/axc" own-base "$out/own.exe" "$rt"
   "$out/axc" own-base "$out/owngc.exe" "$gc" "$rt"
