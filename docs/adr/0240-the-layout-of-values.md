@@ -1,6 +1,6 @@
 # ADR-0240: The layout of values
 
-- Status: Proposed
+- Status: Proposed; step 1 is done
 - Date: 2026-12-27
 - Tags: performance, memory, runtime, ADR-0035, ADR-0067, ADR-0169, ADR-0218
 - Beads: artex-quas, artex-qv0s
@@ -26,7 +26,7 @@ Today's cells, in words of 8 bytes:
 | List | tag, length, room, address of the items; the items in a second block, first for four | 32 + 32 |
 
 The empty lists are no matter of layout. A `return` inside a loop is a variable that holds `[]` until the function returns
-(ADR-0200), and that `[]` is a new cell at every call.
+(ADR-0200), and that `[]` was a new cell at every call.
 
 ### What a layout can give
 
@@ -53,7 +53,7 @@ Texts in one block take away about 339,000 of some 1.5 million blocks. That gain
 
 ### 1. A `return` in a loop allocates nothing
 
-`$ev$k` starts as one constant empty list. The code only asks for its length and replaces it, and never pushes to it.
+`$ev$k` starts as one constant empty list. The code only asks for its length and replaces it, and never pushes to it. Done: 139,966 lists and 4 MB less in the ledger, about 2% less time.
 
 ### 2. A block says what it is
 
@@ -89,6 +89,20 @@ only step that needs more memory than the one before it, so it is kept only when
 Each step is its own pull request with the full gate, and is dropped when it does not pay. Before steps 3 and 4, a
 change without effect puts the offsets behind named functions (`str_bytes`, `struct_field`, ..). About 610 places
 name an offset today, 450 of them in `rt.ax`, 92 in `prep.ax` and 38 in `gc.ax`; the IR must stay the same, byte for byte.
+
+### The three memory modes (ADR-0168)
+
+Steps 1 to 4 are for all of them: Collected, Owned and Manual builds use the same cells. A Str in one block is also one
+thing to free and not two.
+
+- **Step 5 waits for Owned mode.** With one owner and no alias, a typed List can hold its structs side by side, as in C. For such
+  lists that is probably better than the first few addresses in the cell. Not measured.
+- **`substr` can return its argument (ADR-0235).** Before anything frees single values, that result has to count as a borrow or
+  a move, or a Str is freed twice.
+- **Cells from the moving pointer cannot be freed one by one** (ADR-0218). Freeing a value needs its size, which the
+  compiler often knows and the cell always tells.
+- A struct whose layout the program controls (field order, widths, no header) is another kind of type and not a change to
+  these cells. It belongs to Manual mode (artex-e6fb).
 
 ## Consequences
 
