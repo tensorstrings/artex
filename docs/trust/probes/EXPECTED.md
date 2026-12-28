@@ -72,7 +72,7 @@ it changes, update the documents (ADR-0174).
 | `h14_never_returns` | `fn bug() -> Never { 5 }`: check ok, prints 5, both |
 | `h15_bool_render` | Bool through `Dyn` prints `1`; `[true]` prints `[1]`, both |
 | `h16_struct_update` | `P(x: 5, ..p)`: prints `P(5, 2)`, both (ADR-0217; before: refused, `AX0015`) |
-| `h17_field_assign` | `p.x := 5`: `AX0018 \`:=\` is a statement, not an expression` |
+| `h17_field_assign` | `p.x := 5`: `AX0018 only a \`var\` and a place behind a \`Ptr\` can be written with \`:=\`` |
 | `h18_method` | `p.double()` with no `double` fn: `AX0005 no method \`double\` on \`P\`` (`axc interp-run` prints an interpreter error and `0`, exit 1) |
 | `h19_return` | `return a`: `AX0003 unbound variable \`return\`` |
 | `h20_let_tail` | block ending in `let`: `AX0002 ... a block cannot end with a \`let\`` |

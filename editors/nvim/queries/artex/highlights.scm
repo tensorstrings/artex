@@ -93,6 +93,7 @@
 [
   "defect"
   "strict"
+  "extern"
   "release"
   (visibility)
   (grade)
