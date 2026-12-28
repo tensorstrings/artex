@@ -90,6 +90,22 @@ AX
 "$ax" expand one.ax >plain/one.ax
 "$ax" fmt --check plain/one.ax
 [[ "$("$ax" run plain/one.ax)" == 9 ]]
+# with typed raw memory (ADR-0241): `extern` starts a declaration too, and a macro may write through a pointer
+cat >raw.ax <<'AX'
+macro bump(p, i) = { let k = i  p[k] := p[k] + 1 }
+extern struct Pt { x: i64, y: i64 }
+fn main() -> i64 {
+    let p = alloc[i64](2)
+    p[0] := 0
+    p[1] := 4
+    let k = 1
+    bump(p, k)
+    print([p[0], p[k], sizeof[Pt]])
+    free(p)
+    0
+}
+AX
+[[ "$("$ax" run raw.ax)" == "[0, 5, 16]" ]]
 cat >bad.ax <<'AX'
 use lib
 use lib::{wrong}

@@ -247,6 +247,35 @@ These checks cover executed paths in single-threaded code. They do not
 inspect accesses inside foreign functions or system calls, detect uninitialized
 reads, or run a leak check on abrupt termination.
 
+### Typed raw memory
+
+An `extern struct` has the layout of a C struct. It is a place in memory, reached through a `Ptr`, and not a value.
+
+```ax
+extern struct Vertex { x: f32, y: f32, id: u32, on: Bool }
+
+fn main() -> i64 {
+    let v = alloc[Vertex](1000)          // zeroed
+    for i in 0..1000 { v[i].id := i  v[i].x := 0.5 }
+    v[3] := Vertex(x: 1.0, y: 2.0, id: 7, on: true)
+    v[4] := v[3]                         // copies the bytes
+    let p = v[4]                         // the address of element 4
+    p.y := p.x + 1.0
+    let n = p.id
+    free(v)
+    n
+}
+```
+
+* A field is `u8 i8 u16 i16 u32 i32 u64 i64 f32 f64`, `Bool`, `Ptr[T]`, another extern struct, or
+  `Array[T, N]` of these. `sizeof[T]` and `alignof[T]` are constants.
+* Integers are read as `i64` and floats as `f64`. A number that does not fit stops the program, in both directions.
+* `0 as Ptr[T]` is null. `p as i64` is the address, and `untag(p as i64)` is what `call3` takes. A pointer
+  that was a `Dyn` needs `as Ptr[T]`.
+* `free` is yours to call in every memory mode; the collector and regions leave typed memory alone.
+* A normal build has no bounds or null check. `AX_MEMORY=manual-debug` finds use after free, double free, leaks,
+  null, and accesses outside the block, also through a pointer into its middle. The interpreter does not check.
+
 ### Automatic scratch buffer cleanup
 
 Start a named function with one or more `let aff` allocations. The compiler

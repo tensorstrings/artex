@@ -1,0 +1,312 @@
+// selfhost/rawmem.ax - typed raw memory (ADR-0241): `extern struct` layouts and access through `Ptr[T]`.
+//
+// The parser stores a declaration as "@x:V" = [[field, type text, token], ..] and marks a unit that names any of this
+// with "@raw". The checker types `p.f`, `p[i]`, the write `@put(place, v)`, `@alloc:T`, `@sizeof:T`, `@alignof:T` and
+// `free`. After the check, raw_rw turns them into the accesses below, on both tiers. A PLACE is (p, i, size, c): the
+// address p + i * size + c, where p is an ordinary integer.
+//   @raw_int(PLACE, k)      the integer of kind k there          @raw_flt(PLACE, k)      the float
+//   @raw_set(PLACE, k, v)   write one                            @raw_at(PLACE, T)       the address, a T
+//   @raw_copy(PLACE, n, q)  copy n bytes from q                  @raw_new(n, size, T)    zeroed memory
+//   @raw_drop(p)            give it back
+use ast::{ae_span, dt_is_lit, name_of, nlit_fields_raw, nlit_is, nlit_tag}
+
+/// Is `f` one of the accesses?
+pub fn raw_is(f: Str) -> Bool {
+    ord(f) == 64 && (f == "@raw_int" || f == "@raw_flt" || f == "@raw_set" || f == "@raw_at" || f == "@raw_copy" || f == "@raw_new" || f == "@raw_drop")
+}
+/// The surface markers and `free`, which are resolved before any tier runs them.
+pub fn raw_mark(f: Str) -> Bool { f == "@put" || f == "free" || substr(f, 0, 7) == "@alloc:" || substr(f, 0, 8) == "@sizeof:" || substr(f, 0, 9) == "@alignof:" }
+/// Does a unit name any of this?
+pub fn raw_trigger(toks: Dyn, n: i64) -> Bool {
+    for i in 0..n { let t = get(toks, i)  if t == "id:Ptr" || t == "id:extern" || t == "id:alloc" || t == "id:sizeof" || t == "id:alignof" { return true } }
+    false
+}
+/// Can the token begin the `T` of `alloc[T]`? (`alloc[i]` may be a list of the program's own.)
+pub fn raw_tytok(t: Str) -> Bool {
+    let x = name_of(t)
+    substr(t, 0, 3) == "id:" && (raw_kind(x) >= 0 || (ord(x) >= 65 && ord(x) <= 90))
+}
+
+// ─── types and layout ────────────────────────────────────────────────────────────────────────────
+/// 0 u8, 1 i8, 2 u16, 3 i16, 4 u32, 5 i32, 6 u64, 7 i64, 8 f32, 9 f64, 10 Bool, 11 a pointer, -1 anything else.
+pub fn raw_kind(t: Str) -> i64 {
+    if t == "u8" { 0 } else if t == "i8" { 1 } else if t == "u16" { 2 } else if t == "i16" { 3 } else if t == "u32" { 4 } else if t == "i32" { 5 }
+    else if t == "u64" { 6 } else if t == "i64" { 7 } else if t == "f32" { 8 } else if t == "f64" { 9 } else if t == "Bool" { 10 }
+    else if t == "Ptr" || substr(t, 0, 4) == "Ptr[" { 11 } else { 0 - 1 }
+}
+pub fn raw_width(k: i64) -> i64 { get([1, 1, 2, 2, 4, 4, 8, 8, 4, 8, 1, 8], k) }
+/// A type text with its alias followed.
+pub fn raw_ty(t: Str, ft: Dyn) -> Str {
+    var s := t
+    var n := 0
+    while n < 64 && has(ft, "@alias:${s}") { s := get(ft, "@alias:${s}")  n := n + 1 }
+    s
+}
+// "Array:<elem>:<n>": the last colon, since the element may be an array itself.
+fn raw_colon(t: Str) -> i64 { var i := len(t) - 1  while i > 0 && ord(t[i]) != 58 { i := i - 1 }  i }
+fn raw_arr(t: Str) -> Bool { substr(t, 0, 6) == "Array:" }
+fn raw_elem(t: Str) -> Str { substr(t, 6, raw_colon(t) - 6) }
+fn raw_count(t: Str) -> i64 { let c = raw_colon(t)  let n = substr(t, c + 1, len(t) - c - 1)  if dt_is_lit(n) { str_to_int(n) } else { 0 } }
+/// The `T` of the text `Ptr[T]`, "" of a bare `Ptr`.
+pub fn raw_target(t: Str) -> Str { if len(t) > 5 { substr(t, 4, len(t) - 5) } else { "" } }
+/// The type of the address of a struct or an array: `Ptr[V]`, `Ptr[elem]`.
+pub fn raw_addr_ty(t: Str) -> Str { if raw_arr(t) { "Ptr[${raw_elem(t)}]" } else { "Ptr[${t}]" } }
+/// "" if raw memory can hold a `t`, else the part of it that it cannot.
+pub fn raw_bad(t0: Str, ft: Dyn) -> Str {
+    let t = raw_ty(t0, ft)
+    let k = raw_kind(t)
+    if k == 11 { if t == "Ptr" { "" } else { raw_bad(raw_target(t), ft) } }
+    else if k >= 0 || has(ft, "@x:${t}") { "" }
+    else if raw_arr(t) { if raw_count(t) > 0 { raw_bad(raw_elem(t), ft) } else { t } }
+    else { t }
+}
+/// [size, alignment, [offset of each field]] of a type raw_bad accepts, once raw_layouts has run.
+pub fn raw_layout(t0: Str, ft: Dyn) -> Dyn {
+    let t = raw_ty(t0, ft)
+    let k = raw_kind(t)
+    if k >= 0 { return [raw_width(k), raw_width(k), []] }
+    if raw_arr(t) { let e = raw_layout(raw_elem(t), ft)  return [get(e, 0) * raw_count(t), get(e, 1), []] }
+    get_or(ft, "@xl:${t}", [0, 1, []])
+}
+/// Lay out every extern struct ("@xl:V"), before the rewrite, which only reads them.
+pub fn raw_layouts(ft: Dyn) -> i64 { for k in keys(ft) { if substr(k, 0, 3) == "@x:" { raw_lay(substr(k, 3, len(k) - 3), ft) } }  0 }
+fn raw_lay(t: Str, ft: Dyn) -> i64 {
+    let key = "@xl:${t}"
+    if has(ft, key) { return 0 }
+    insert(ft, key, [0, 1, []])          // a struct inside itself is refused (raw_err); here it only has to end
+    var at := 0
+    var al := 1
+    let offs = []
+    for f in get_or(ft, "@x:${t}", []) {
+        var e := raw_ty(get(f, 1), ft)
+        while raw_arr(e) { e := raw_ty(raw_elem(e), ft) }
+        if has(ft, "@x:${e}") { raw_lay(e, ft) }
+        let l = raw_layout(get(f, 1), ft)
+        let a = get(l, 1)
+        at := (at + a - 1) / a * a
+        push(offs, at)
+        at := at + get(l, 0)
+        if a > al { al := a }
+    }
+    insert(ft, key, [(at + al - 1) / al * al, al, offs])
+    0
+}
+pub fn raw_size(t: Str, ft: Dyn) -> i64 { get(raw_layout(t, ft), 0) }
+/// [type, index] of field `f` of extern struct `t`, or [].
+pub fn raw_field(t0: Str, f: Str, ft: Dyn) -> Dyn {
+    let t = raw_ty(t0, ft)
+    let fs = get_or(ft, "@x:${t}", [])
+    for i in 0..len(fs) { if get(get(fs, i), 0) == f { return [raw_ty(get(get(fs, i), 1), ft), i] } }
+    []
+}
+fn raw_off(t: Str, fd: Dyn, ft: Dyn) -> i64 { get(get(raw_layout(t, ft), 2), get(fd, 1)) }
+/// The first wrong `extern struct`, or "".
+pub fn raw_err(ft: Dyn) -> Str {
+    if !has(ft, "@raw") { return "" }
+    if has(ft, "@xerr:") { return get(ft, "@xerr:") }
+    for k in keys(ft) {
+        if substr(k, 0, 3) == "@x:" { let e = raw_decl_err(substr(k, 3, len(k) - 3), get(ft, k), ft)  if len(e) > 0 { return e } }
+    }
+    ""
+}
+fn raw_decl_err(s: Str, fs: Dyn, ft: Dyn) -> Str {
+    let at = "@pos:${get(ft, concat("@xp:", s))}:"
+    if has(ft, "@s:${s}") || has(ft, "@e:${s}") { return "${at}`${s}` is declared twice, once as an `extern struct`" }
+    if len(fs) == 0 { return "${at}`extern struct ${s}` has no fields; C has no such type" }
+    let seen = dict()
+    for f in fs {
+        let p = "@pos:${get(f, 2)}:"
+        let nm = get(f, 0)
+        if has(seen, nm) { return "${p}`extern struct ${s}` has two fields `${nm}`" }
+        insert(seen, nm, 1)
+        let b = raw_bad(get(f, 1), ft)
+        if len(b) > 0 { return "${p}field `${nm}` of `extern struct ${s}`: ${raw_bad_msg(b, ft)}" }
+        if raw_inside(get(f, 1), s, ft, dict()) { return "${p}field `${nm}` puts `${s}` inside itself; use a `Ptr[${s}]`" }
+    }
+    ""
+}
+/// Why `b` (raw_bad's answer) is refused.
+pub fn raw_bad_msg(b: Str, ft: Dyn) -> Str {
+    if has(ft, "@s:${b}") { "`${b}` is an ordinary struct, which raw memory cannot hold\nhelp: declare it `extern struct ${b}`" }
+    else { "raw memory cannot hold a `${if raw_arr(b) { "Array" } else { b }}`\nhelp: it holds u8 i8 u16 i16 u32 i32 u64 i64 f32 f64 Bool, `Ptr[T]`, an `extern struct`, and in a struct `Array[T, n]` with a literal n" }
+}
+fn raw_inside(t0: Str, s: Str, ft: Dyn, seen: Dyn) -> Bool {
+    let t = raw_ty(t0, ft)
+    if raw_arr(t) { return raw_inside(raw_elem(t), s, ft, seen) }
+    if t == s { return true }
+    if has(seen, t) || !has(ft, "@x:${t}") { return false }
+    insert(seen, t, 1)
+    for f in get(ft, "@x:${t}") { if raw_inside(get(f, 1), s, ft, seen) { return true } }
+    false
+}
+/// The values of `V(x: a, y: b)` or `V(a, b)`: [[field, value], ..] as written; [] when it does not fit the struct.
+pub fn raw_fields(t: Str, tag: Str, args: Dyn, ft: Dyn) -> Dyn {
+    let fs = get_or(ft, "@x:${t}", [])
+    let out = []
+    if (if nlit_is(tag) { nlit_tag(tag) } else { tag }) != t || len(args) != len(fs) { return out }
+    if nlit_is(tag) {
+        let raw = nlit_fields_raw(tag)
+        let seen = dict()
+        var i := 0
+        for a in args {
+            var j := i
+            while j < len(raw) && ord(raw[j]) != 64 { j := j + 1 }
+            let f = substr(raw, i, j - i)
+            if len(raw_field(t, f, ft)) == 0 || has(seen, f) { return [] }
+            insert(seen, f, 1)
+            push(out, [f, a])
+            while j < len(raw) && ord(raw[j]) != 44 { j := j + 1 }
+            i := j + 1
+        }
+    } else { for i in 0..len(args) { push(out, [get(get(fs, i), 0), get(args, i)]) } }
+    out
+}
+
+// ─── the rewrite ─────────────────────────────────────────────────────────────────────────────────
+/// [e with its access written out], or [] when `e` is none. `go` rewrites a part; `ty` answers T for a value
+/// the checker types `Ptr[T]`, else "".
+pub fn raw_rw(e: AE, ft: Dyn, go: Dyn, ty: Dyn) -> Dyn {
+    if raw_isplace(e, ty) { return [raw_load(raw_place(e, ft, go, ty), ae_span(e))] }
+    match e {
+        ACall(f, args, sp) =>
+        if f == "@put" { [raw_put(get(args, 0), get(args, 1), sp, ft, go, ty)] }
+        else if substr(f, 0, 7) == "@alloc:" {
+            let t = raw_ty(substr(f, 7, len(f) - 7), ft)
+            [ACall("@raw_new", [go(get(args, 0)), ANum(raw_size(t, ft), 0 - 1), AStr("Ptr[${t}]", 0 - 1)], sp)]
+        }
+        else if substr(f, 0, 8) == "@sizeof:" { [ANum(raw_size(substr(f, 8, len(f) - 8), ft), 0 - 1)] }
+        else if substr(f, 0, 9) == "@alignof:" { [ANum(get(raw_layout(substr(f, 9, len(f) - 9), ft), 1), 0 - 1)] }
+        else if f == "free" && len(args) == 1 && !has(ft, "free") { [ACall("@raw_drop", [go(get(args, 0))], sp)] }
+        else { [] },
+        _ => [],
+    }
+}
+fn raw_isplace(e: AE, ty: Dyn) -> Bool {
+    match e {
+        AField(b, f) => len(ty(b)) > 0,
+        ACall(f, args, sp) => f == "index_at" && len(args) == 2 && len(ty(get(args, 0))) > 0,
+        _ => false,
+    }
+}
+// [p, i, size, c, the type there]; size 0: no index yet
+fn raw_place(e: AE, ft: Dyn, go: Dyn, ty: Dyn) -> Dyn {
+    match e {
+        AField(b, f) => {
+            let o = raw_base(b, ft, go, ty)
+            let fd = raw_field(ty(b), f, ft)
+            [get(o, 0), get(o, 1), get(o, 2), get(o, 3) + raw_off(ty(b), fd, ft), get(fd, 0)]
+        },
+        ACall(f, args, sp) => {
+            let o = raw_base(get(args, 0), ft, go, ty)
+            let t = raw_ty(ty(get(args, 0)), ft)
+            let s = raw_size(t, ft)
+            match get(args, 1) {
+                ANum(n, s2) => [get(o, 0), get(o, 1), get(o, 2), get(o, 3) + n * s, t],
+                i => if get(o, 2) == 0 { [get(o, 0), go(i), s, get(o, 3), t] } else { [raw_at(o, sp), go(i), s, 0, t] },
+            }
+        },
+        _ => [e, ANum(0, 0 - 1), 0, 0, ""],
+    }
+}
+// a pointer as the start of a place: a struct or array inside another needs no address of its own
+fn raw_base(b: AE, ft: Dyn, go: Dyn, ty: Dyn) -> Dyn {
+    if raw_isplace(b, ty) {
+        let p = raw_place(b, ft, go, ty)
+        if raw_kind(get(p, 4)) < 0 { p } else { [raw_load(p, ae_span(b)), ANum(0, 0 - 1), 0, 0, ""] }
+    } else { [go(b), ANum(0, 0 - 1), 0, 0, ""] }
+}
+fn raw_ps(p: Dyn, more: Dyn) -> Dyn {
+    let l = [get(p, 0), get(p, 1), ANum(get(p, 2), 0 - 1), ANum(get(p, 3), 0 - 1)]
+    for x in more { push(l, x) }
+    l
+}
+fn raw_at(p: Dyn, sp: i64) -> AE { ACall("@raw_at", raw_ps(p, [AStr(raw_addr_ty(get(p, 4)), 0 - 1)]), sp) }
+fn raw_load(p: Dyn, sp: i64) -> AE {
+    let k = raw_kind(get(p, 4))
+    if k < 0 { raw_at(p, sp) }
+    else if k == 8 || k == 9 { ACall("@raw_flt", raw_ps(p, [ANum(k, 0 - 1)]), sp) }
+    else if k == 10 { ANe(ACall("@raw_int", raw_ps(p, [ANum(0, 0 - 1)]), sp), ANum(0, 0 - 1)) }
+    else if k == 11 { ACall("@raw_int", raw_ps(p, [ANum(7, 0 - 1), AStr(get(p, 4), 0 - 1)]), sp) }
+    else { ACall("@raw_int", raw_ps(p, [ANum(k, 0 - 1)]), sp) }
+}
+// one write to a place of type `t`, of a value already rewritten
+fn raw_set1(p: Dyn, t: Str, v: AE, ft: Dyn, sp: i64) -> AE {
+    let k = raw_kind(t)
+    if k < 0 { ACall("@raw_copy", raw_ps(p, [ANum(raw_size(t, ft), 0 - 1), v]), sp) }
+    else {
+        let q = if k == 10 { 0 } else if k == 11 { 7 } else { k }
+        ACall("@raw_set", raw_ps(p, [ANum(q, 0 - 1), v]), sp)
+    }
+}
+// the value as the type of the place: a Dyn is checked, a narrow integer has to fit
+fn raw_conv(t: Str, v: AE, sp: i64) -> AE {
+    let k = raw_kind(t)
+    if k < 0 { v }
+    else if k == 10 { AIf(ACall("@ty:Bool", [v], sp), ANum(1, 0 - 1), ANum(0, 0 - 1)) }
+    else { ACall("@ty:${if k == 6 { "i64" } else if k == 8 { "f64" } else { t }}", [v], sp) }
+}
+// `place := v`. All values of `V(..)` are computed before the first is written.
+fn raw_put(target: AE, v: AE, sp: i64, ft: Dyn, go: Dyn, ty: Dyn) -> AE {
+    let p = raw_place(target, ft, go, ty)
+    let t = get(p, 4)
+    let zero = ANum(0, 0 - 1)
+    match v {
+        ACtor(tag, args, s2) => {
+            let ls = []
+            raw_leaves(t, 0, v, ft, go, sp, ls)
+            let q = "$rp$${sp}"
+            let rv = "$rv$${sp}$"
+            var e := zero
+            var j := len(ls) - 1
+            while j >= 0 {
+                let l = get(ls, j)
+                e := ALet("$rw$${j}", raw_set1([AVar(q, sp), zero, 0, get(l, 1), ""], get(l, 0), AVar(concat(rv, to_str(j)), sp), ft, sp), e)
+                j := j - 1
+            }
+            j := len(ls) - 1
+            while j >= 0 { e := ALet("${rv}${j}", get(get(ls, j), 2), e)  j := j - 1 }
+            ALet(q, raw_at(p, sp), e)
+        },
+        _ => raw_set1(p, t, raw_conv(t, go(v), sp), ft, sp),
+    }
+}
+fn raw_leaves(t: Str, c: i64, v: AE, ft: Dyn, go: Dyn, sp: i64, out: Dyn) -> i64 {
+    match v {
+        ACtor(tag, args, s2) => {
+            for x in raw_fields(t, tag, args, ft) { let fd = raw_field(t, get(x, 0), ft)  raw_leaves(get(fd, 0), c + raw_off(t, fd, ft), get(x, 1), ft, go, sp, out) }
+            0
+        },
+        _ => { push(out, [t, c, raw_conv(t, go(v), sp)])  0 },
+    }
+}
+
+// ─── the accesses, for the interpreters ──────────────────────────────────────────────────────────
+pub fn raw_wide_msg(k: i64) -> Str { if k == 6 { "this u64 does not fit an i64 of 63 bits" } else { "this i64 does not fit in 63 bits" } }
+pub fn raw_neg_msg() -> Str { "a negative number does not fit a u64" }
+pub fn raw_new_msg() -> Str { "alloc: no memory for this many elements" }
+/// Does the 8-byte integer at `a` fit?
+pub fn raw_fits(k: i64, a: i64) -> Bool { let h = load8(untag(a), 7)  if k == 6 { h < 64 } else if k == 7 { h < 64 || h >= 192 } else { true } }
+pub fn raw_rd(k: i64, a: i64) -> i64 {
+    let w = raw_width(k)
+    let h = load8(untag(a), w - 1)
+    var v := if k % 2 == 1 && h >= 128 { h - 256 } else { h }
+    var i := w - 2
+    while i >= 0 { v := v * 256 + load8(untag(a), i)  i := i - 1 }
+    v
+}
+pub fn raw_wr(k: i64, a: i64, v0: i64) -> i64 {
+    var v := v0
+    for i in 0..raw_width(k) { let b = ((v % 256) + 256) % 256  store8(untag(a), i, b)  v := (v - b) / 256 }
+    0
+}
+/// The boxed float at `a`. It goes through a buffer whose first word is 0: load_f32 looks at the first word of a block.
+pub fn raw_rdf(k: i64, a: i64) -> Dyn {
+    let b = mem_alloc(16)
+    store64(b, 0, untag(0))
+    if k == 8 { memcopy(b, 8, untag(a), 0, 4)  load_f32(b, 8) } else { memcopy(b, 8, untag(a), 0, 8)  store64(b, 0, untag(6))  cell_val(b) }
+}
+pub fn raw_wrf(k: i64, a: i64, h: Dyn) -> i64 { if k == 8 { store_f32(untag(a), 0, h) } else { memcopy(untag(a), 0, h, 8, 8) }  0 }
+fn raw_libc(name: Str, a: i64, b: i64, c: i64) -> i64 { tag(call3(dlsym(sys_dlopen(untag(0)), name), untag(a), untag(b), untag(c))) }
+pub fn raw_new(n: i64, size: i64) -> i64 { if n < 0 { 0 } else { raw_libc("calloc", n, size, 0) } }
+pub fn raw_drop(p: i64) -> i64 { raw_libc("free", p, 0, 0)  0 }
+pub fn raw_copy(d: i64, s: i64, n: i64) -> i64 { raw_libc("memmove", d, s, n)  0 }
