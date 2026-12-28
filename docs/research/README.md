@@ -46,3 +46,6 @@ the deepest idea; **privacy-lib** and **metered-compute** are the boldest bets.
 - [whole-system-compiler](whole-system-compiler.md): calculated compilers, Hydro, query planning, data
   structure synthesis and incremental computation, with ranked proposals. The first one is built as a
   prototype (ADR-0209).
+- [compilers-2026-12-28](compilers-2026-12-28.md): about 200 compilers and what each one does.
+  [Its analysis](compilers-2026-12-28-analysis.md) compares them with Artex and ranks what is worth taking
+  (artex-0n8i).
