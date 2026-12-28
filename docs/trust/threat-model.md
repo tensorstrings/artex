@@ -90,7 +90,7 @@ Each was reproduced; tracker references are in the holes table.
   input runs out of memory (it then dies named, as above).
 - A function declared `-> Never` whose body returns a value passes `ax check` and returns it
   (probe `h14`).
-- A handler that resumes in non-tail position re-runs the body from its start for each resume,
+- A handler of an operation that may be resumed more than once re-runs the body from its start for each resume,
   so side effects before the operation happen again (probe `h07`). This is the defined semantics
   of the replay lowering on both tiers, not a crash, but it surprises.
 

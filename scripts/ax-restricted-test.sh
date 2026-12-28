@@ -127,11 +127,13 @@ test_n1_empty_row() {
 }
 test_n3_io_handler() { probe a03_io_handler_ignored; restricted "$entry"; same status "$rc" 3; holds message "$err" "error[AX0025]"; holds message "$err" "no program code ran"; }
 test_n4_n6_interpreter_is_refused() {
-  local name
-  for name in a04_mock_lost_on_fallback a06_replayed_action; do
-    probe "$name"; restricted "$entry"
-    same "$name status" "$rc" 3; holds "$name" "$err" "forbids the interpreter fallback"; holds "$name" "$err" "no program code ran"
-  done
+  probe a21_needs_interpreter; restricted "$entry"
+  same status "$rc" 3; holds message "$err" "forbids the interpreter fallback"; holds message "$err" "no program code ran"
+}
+# native since ADR-0252: the mocked write stays a mock, and the repeated action reaches nothing
+test_n4_n6_native_is_contained() {
+  probe a04_mock_lost_on_fallback; restricted "$entry"; same "a04 status" "$rc" 0; holds stdout "$out" "write_file answered -1"
+  probe a06_replayed_action; restricted "$entry"; lacks stdout "$out" "actions performed: 3"
 }
 test_n5_rejected_file() {
   probe a05_rejected_test_runs; restricted "$entry"
@@ -455,7 +457,7 @@ test_n5_rejected_tests_do_not_run() {
   probe a05_rejected_test_runs; tested "$entry"
   refused "these tests cannot run"; holds message "$err" AX0010
   put src/none.ax 'fn main() -> i64 { 0 }\n'; tested "$tmp/src/none.ax"; refused "these tests cannot run"; holds message "$err" 'no `test_*` function'
-  put src/shape.ax "$(sed 's/\\/\\\\/g; s/fn main()/fn test_m()/' "$probes/a06_replayed_action.ax")"
+  put src/shape.ax "$(sed 's/\\/\\\\/g; s/fn main()/fn test_m()/' "$probes/a21_needs_interpreter.ax")"
   tested "$tmp/src/shape.ax"; refused "these tests cannot run"; holds message "$err" "forbids the interpreter fallback"
   put in.txt 'x\n'; put src/ok.ax 'fn test_a() -> i64 { 0 }\n'; tested --input "$tmp/in.txt" "$tmp/src/ok.ax"; refused "takes no --input"
 }

@@ -88,11 +88,11 @@ naming the cause. `scripts/ax check --native f.ax` lists every cause without bui
 
 - `try ... handle`: always native, whatever the body calls.
 - A handler whose clauses all end with `resume(..)` in tail position: native.
-- A clause that does work after `resume` (`let r = resume(1)  r + 100`) or resumes twice:
+- A clause that does work after `resume` (`let r = resume(1)  r + 100`): native, and the body runs once.
+- A handler of an operation that may be resumed more than once (`gr[2]`, `gr[*]`):
   the body is **replayed** from its start for each resume, on both tiers, so side effects before
-  the operation happen again (`print("start")` prints twice). It is native only if the body has
-  no I/O and mutates no list that existed before the handler; otherwise it runs on the
-  interpreter.
+  the operation happen again. This is native too. Only a body that could store to raw memory from
+  before the handler runs on the interpreter.
 - A lambda that performs an operation, passed to another function inside a `try`, sends the
   program to the interpreter. Call the performing function directly inside the `try` instead.
 

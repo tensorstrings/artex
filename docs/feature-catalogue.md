@@ -279,7 +279,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Pull generators (`yield`) | Python, C#, Kotlin | planned | d: artex-ma74.5 | want |
 | Push generators | Ruby blocks, Koka | complete | r: a `yield`-like operation and a handler | have |
 | Full continuations | Scheme | absent | d: ADR-0087 | no |
-| Delimited continuations | Racket, Koka, OCaml 5 | partial | d: by replay; ADR-0087 | want: stored ones |
+| Delimited continuations | Racket, Koka, OCaml 5 | partial | r: by replay, native (ADR-0252); a continuation cannot be stored, ADR-0087 | want: stored ones |
 | Exceptions as control flow | Python, OCaml | complete | r: Failure operations | have |
 | Guard statement (`guard let .. else`) | Swift, Rust `let else` | absent | d: bindings.md | want: small, flat code for people and agents |
 | Chained conditions with `let` | Rust, Swift | absent | r: the bound name is unknown after `&&` | maybe |

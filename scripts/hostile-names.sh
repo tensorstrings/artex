@@ -41,11 +41,12 @@ lsp() {
     printf 'Content-Length: %d\r\n\r\n%s' "${#body}" "$body"
   done | "$ax" lsp
 }
-# A handler that resumes twice around I/O needs the interpreter: the embedded build and the interpreter child.
+# A handler that resumes twice around a store through a parameter needs the interpreter (ADR-0252): the embedded build and the interpreter child.
 cat > dynamic.src <<'EOF'
 effect Ask { gr[2] ask() -> i64 }
 handler H for Ask { ask() => resume(1) + resume(99) }
-fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
+fn put(p: i64, v: i64) -> i64 { store64(p, 0, v)  v }
+fn body() -> i64 performs ask { print("start")  let p = mem_alloc(8)  let a = put(p, ask())  a + 1 }
 fn test_body() -> i64 { with H { body() } - 102 }
 fn main() -> i64 { print("ran:dynamic")  with H { body() } - 95 }
 EOF
