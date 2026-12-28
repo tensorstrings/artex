@@ -58,12 +58,75 @@ pool of 16 pages: 65536 bytes, pool
 12288
 ```
 
-- The value is built from literals, operators, `if`, `${..}` and other constants, and is an `i64`, `f64`, `Bool`
-  or `Str`. For a list, a dict or a call write a function: `fn primes() -> List[i64] { [2, 3, 5] }`.
+- The value is built from literals, operators, `if`, `${..}`, other constants and
+  [calls](#constants-that-call-a-function), and is an `i64`, `f64`, `Bool` or `Str`. For a list or a dict write a
+  function: `fn primes() -> List[i64] { [2, 3, 5] }`.
 - A constant works wherever its literal does: in patterns, `where` clauses and lengths such as
   `Vec[f32, SIZE]`.
 - `pub let` exports it: `use config::{PAGE}` or `config::PAGE` ([modules](modules.md)).
 - Any broken rule is `AX0036`.
+
+### Constants that call a function
+
+A constant may call a function that is declared `pure`. The call runs while the program is compiled, and the
+constant is its result.
+
+```artex
+// a constant may call a `pure fn`: it runs while the program is compiled.
+pure fn hash(s: Str, i: i64, h: i64) -> i64 {
+    if i >= len(s) { h } else { hash(s, i + 1, (h * 31 + ord(char_at(s, i))) % 1000003) }
+}
+let STOP = hash("stop", 0, 7)
+let SEED = STOP % 100 + 1
+let RATIO = sqrt(5.0) / 2.0 + 0.5
+
+fn main() -> i64 {
+    print("${STOP} ${SEED} ${RATIO}")
+    print(match hash("stop", 0, 7) { STOP => "stop", _ => "other" })
+    0
+}
+```
+
+*Snippet: `snippets/bindings_4.ax`*
+
+```
+5611 12 1.618033988749895
+stop
+```
+
+- The function must be a `pure fn` ([verification](verification.md)): no input, no output, no effects. It may
+  use lists, dicts, structs, loops and strings on the way. Only the result must be a number, a `Bool` or a `Str`.
+- The value is the one the program would have computed. `ax expand f.ax` shows it.
+- Where the program would have died, compiling fails with the same message:
+
+```artex
+pure fn weekday(n: i64) -> Str {
+    let names = ["mon", "tue", "wed"]
+    names[n]
+}
+let FIRST = weekday(3)
+
+fn main() -> i64 {
+    print(FIRST)
+    0
+}
+```
+
+*Snippet: `snippets/bindings_5_err.ax`*
+
+```
+error[AX0036]: the constant `FIRST`: index 3 out of bounds for a list of length 3 - get_or(xs, i, default) is the total form (ADR-0154 F2)
+ --> docs/reference/snippets/bindings_5_err.ax:5:5
+  |
+5 | let FIRST = weekday(3)
+  |     ^
+note: it happens here, docs/reference/snippets/bindings_5_err.ax:3:10: names[n]
+```
+
+- One constant may take 2000000 steps, and its calls may nest 10000 deep. A step is a call, a turn of a loop, an
+  element of a list or 16 bytes of text that an operation makes or compares. Steps are counted, so the same
+  program always compiles or never does. The most a constant can cost is about a quarter of a second.
+- A result that no literal can write is an error: infinity, NaN, and -4611686018427387904.
 
 ## Blocks
 
@@ -135,4 +198,4 @@ A tuple destructures in a `let`: `let (a, b) = pair`. So does a struct, by field
 - Assignment to fields and indices with `:=`.
 - Constant lists and dicts: write a function with no parameters.
 
-*Design notes: ADR-0116 (rebindable locals and loops), ADR-0210 (assignment in a `with` block).*
+*Design notes: ADR-0226 and ADR-0244 (constants), ADR-0116 (rebindable locals and loops), ADR-0210 (assignment in a `with` block).*

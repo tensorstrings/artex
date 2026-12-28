@@ -37,6 +37,7 @@ The pages reflect behaviour as of **2026-12-13** (`490c59b`).
 | [types.md](types.md) | `i64` (63-bit, overflow and division by zero die), `f64`/`f32`, `Bool`, `Str` as bytes, `Dyn`, lists, dicts, tuples, generics, what annotations enforce |
 | [bindings.md](bindings.md) | `let`, `var`, `:=`, shadowing, blocks |
 | [functions.md](functions.md) | `fn`, no `return`, tail recursion, function references vs closures, the `->` pipe |
+| [macros.md](macros.md) | `macro`: code with holes, names that never mix, `ax expand` |
 | [control.md](control.md) | `if`, `match` and exhaustiveness, `while`, `for`, `break`, `continue`, ending the program |
 | [data.md](data.md) | structs, enums, patterns, field access, what cannot be updated |
 | [effects.md](effects.md) | `effect`, `handler`, `with`, `resume`, `performs`, row polymorphism, `try ... handle`, multiplicity, `strict`, capabilities |

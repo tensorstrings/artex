@@ -682,6 +682,22 @@ match arm built from any of these: no refutation is made on a path that passes o
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
 
+## Changed on 2026-12-28 (accepted before, refused now)
+
+The check passed these programs, and then the later of two declarations won, a clause never ran, or the program
+always died:
+
+- a type, variant, field, effect, operation, handler or handler clause declared twice; one name for a struct and
+  a variant (`struct Circle` and `enum Shape { Circle(..) }`);
+- `enum E { A = 3 }`, `x: i64 where x > 0` as a field, `fn f((a, b): ..)`, and `return(x) => ..` in a handler:
+  the language has none of them, and each message says what to write;
+- an effect or operation that nothing declares, in `performs`, `handle` and `handler H for`. `performs` lists
+  operations: `performs ask`, not `performs Ask`;
+- a name bound twice in one pattern: `Q(a, a)`;
+- `use` of a module that is not there, `use m::*` and `pub use`; a plain number for C in `call3`; `Dict[i64, ..]`, since a key is a `Str`; `1 @ 2`; `for` over a dict literal;
+- an array whose size is not the declared one: `fn g[M, N](a: Array[f32, M], b: Array[f32, N]) -> Array[f32, N] { a }`.
+  A `where M == N` on a parameter makes them equal, and `a as Array[f32, N]` measures the array at run time.
+
 ## Changed on 2026-12-27 (every failure has a name, ADR-0220)
 
 - **A full stack ended the program with a bare `Segmentation fault`** (exit 139). It now prints
