@@ -694,7 +694,7 @@ always died:
 - an effect or operation that nothing declares, in `performs`, `handle` and `handler H for`. `performs` lists
   operations: `performs ask`, not `performs Ask`;
 - a name bound twice in one pattern: `Q(a, a)`;
-- `use` of a module that is not there, `use m::*` and `pub use`; a plain number for C in `call3`; `Dict[i64, ..]`, since a key is a `Str`; `1 @ 2`; `for` over a dict literal;
+- `use` of a module that is not there, `use m::*` and `pub use`; a plain number for a C function (an address from `dlsym`) in `call3`; `Dict[i64, ..]`, since a key is a `Str`; `1 @ 2`; `for` over a dict literal;
 - an array whose size is not the declared one: `fn g[M, N](a: Array[f32, M], b: Array[f32, N]) -> Array[f32, N] { a }`.
   A `where M == N` on a parameter makes them equal, and `a as Array[f32, N]` measures the array at run time.
 

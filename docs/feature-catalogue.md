@@ -6,18 +6,18 @@
 
 | Status | Features |
 |---|---|
-| complete | 188 |
-| partial | 106 |
-| broken | 28 |
+| complete | 192 |
+| partial | 105 |
+| broken | 23 |
 | planned | 61 |
 | absent | 338 |
-| refused | 17 |
+| refused | 19 |
 | unknown | 10 |
 
 | Verdict | Features |
 |---|---|
-| have | 211 |
-| want | 181 |
+| have | 215 |
+| want | 177 |
 | maybe | 167 |
 | no | 189 |
 
@@ -32,11 +32,11 @@
 | Effects | 35 | 14 | 6 | 5 | 8 |
 | Concurrency and parallelism | 30 | 0 | 6 | 0 | 10 |
 | Memory | 27 | 6 | 6 | 0 | 8 |
-| Modules, packages, visibility | 29 | 5 | 3 | 3 | 11 |
+| Modules, packages, visibility | 29 | 6 | 3 | 0 | 10 |
 | Metaprogramming and reflection | 29 | 3 | 4 | 0 | 5 |
 | Numbers | 36 | 11 | 5 | 0 | 10 |
 | Text | 22 | 5 | 1 | 0 | 7 |
-| Collections | 36 | 11 | 4 | 1 | 9 |
+| Collections | 36 | 12 | 4 | 0 | 8 |
 | Arrays, tensors, autodiff, GPU | 39 | 5 | 11 | 0 | 13 |
 | Logic and data query | 18 | 0 | 4 | 0 | 0 |
 | Contracts, refinements, proofs | 39 | 13 | 8 | 1 | 9 |
@@ -45,7 +45,7 @@
 | Testing | 22 | 9 | 1 | 0 | 8 |
 | Tooling | 25 | 2 | 7 | 0 | 11 |
 | Build and targets | 23 | 5 | 6 | 1 | 5 |
-| Syntax conveniences | 28 | 7 | 5 | 1 | 6 |
+| Syntax conveniences | 28 | 9 | 4 | 0 | 4 |
 | Runtime and deployment | 30 | 8 | 3 | 0 | 6 |
 
 ## Legend

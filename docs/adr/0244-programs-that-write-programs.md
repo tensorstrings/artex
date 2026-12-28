@@ -158,5 +158,5 @@ interpreted, so the tests of this part run natively only.
 ## Rulings
 
 1. A call of a macro has no mark (user, 2026-12-27).
-2. Open: the limit of 2000000 steps for one constant stands for now. It is looked at again with a survey of what other
-   compilers do.
+2. The fixed limit of 2000000 steps for one constant stays (user, 2026-12-28). Rust has the same number and Clang about half;
+   both let a program raise it. That can be added when a program needs it.
