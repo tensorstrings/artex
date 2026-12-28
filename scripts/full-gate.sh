@@ -38,6 +38,8 @@ cmp "$C/list" <(git -C "$C/tree" ls-files -z) || exit 1
 # (ADR-0232).
 n="$C/tree/compiler/target/native"
 if [[ -x "$n/axc_own" ]]; then cp "$n/axc_own" "$n/axc.new" && mv "$n/axc.new" "$n/axc" || exit 1; echo "both compilers: the copy uses axc_own"; else echo "one compiler: LLVM made none"; fi
+# ... and the runtime of our own backend, which is under every program where LLVM is not installed (ADR-0238)
+rm -f "$n/llvm.exe" "$n/llvmgc.exe"
 own() { bwrap --dev-bind / / --unshare-net --bind "$C/tmp" /tmp --chdir "$C/tree" "$@"; }
 r() { n=$1; shift; local s=$SECONDS; "$@" > "$L"/$n.log 2>&1; echo "rc $?" >> "$L"/$n.log; echo "$((SECONDS - s))" > "$L"/$n.sec; }
 export AX_RESTRICTED_TEST=0   # runs below, alone: it has time limits
