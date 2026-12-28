@@ -31,6 +31,7 @@ mkdir -p "$pkg/bin" "$lib" "$pkg/lib/std"
 cp "$root/scripts/ax" "$pkg/bin/"
 cp "$tmp/scripts/native-host.sh" "$lib/"
 printf '%s\n' "$AX_HOST" > "$lib/host"
+"$root/scripts/ax" --version | sed 's/^ax //' > "$lib/version"
 cp "$out"/{axc,interp.o,ax-restricted,rt.o,gc.o,rt.inl} "$lib/"
 if [[ "$AX_HOST" == linux-x86_64 ]]; then cp "$out"/own{,gc,interp}.exe "$lib/"; fi
 cp "$tmp/compiler/selfhost"/{rt,gc}.ax "$lib/"
