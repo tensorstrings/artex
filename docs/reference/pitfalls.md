@@ -805,6 +805,15 @@ notice. Fixed ([verification](verification.md), "What a path knows"):
   postcondition over `i64` parameters is replayed by running the function on the counterexample;
   one that does not replay is an `INTERNAL ERROR`, never a REFUTED.
 
+## Changed on 2026-12-28 (where errors are printed)
+
+- **A program that dies prints its error on standard error**, compiled or interpreted: an index out
+  of bounds, a division by zero, an unhandled effect, a full stack, out of memory. It went to
+  standard output, into the middle of the program's own output; only `panic` and `assert` used
+  standard error. The exit status is as before. A script that searched the output for the error
+  needs `2>&1`.
+- The compiler's own errors, warnings and notes go to standard error too ([tooling](tooling.md)).
+
 ## Changed on 2026-12-24 (element writes, ADR-0167)
 
 - **`push`, `set` and `insert` check the value against a known element type.** `push(ys, 3)`
@@ -845,8 +854,6 @@ notice. Fixed ([verification](verification.md), "What a path knows"):
 - **`axc interp-run f.ax a b`**: `argv(1)` is `a` and `argv(0)` the source path, as for a native
   build (it read the interpreter's own command line: `argv(1)` was `interp-run`), and the
   arguments now reach the program (they were dropped).
-- Named run-time deaths are still printed on standard output (on both tiers), not standard
-  error; out-of-memory included.
 
 ## Changed on 2026-12-13 (receipt, profile, purity)
 

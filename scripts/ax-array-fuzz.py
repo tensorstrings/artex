@@ -126,7 +126,9 @@ FIXED = {
 def run(cmd, env, cwd):
     lim = "ulimit -v 8000000; ulimit -s unlimited 2>/dev/null || ulimit -s 1000000; ulimit -c 0; exec \"$@\""
     p = subprocess.run(["bash", "-c", lim, "x", *cmd], cwd=cwd, env={**os.environ, **env}, capture_output=True, timeout=120)
-    return p.returncode, p.stdout.decode(errors="replace").replace("-nan", "nan"), p.stderr.decode(errors="replace")[-400:]
+    err = p.stderr.decode(errors="replace")
+    died = err[err.find("error"):] if "error" in err else ""   # what stopped the program is compared too
+    return p.returncode, p.stdout.decode(errors="replace").replace("-nan", "nan") + died, err[-400:]
 
 def check(name, src, plant, wrap, need):
     with tempfile.TemporaryDirectory(prefix="axarr") as d:

@@ -137,7 +137,15 @@ done
 if got="$("$ax" check --json bad.ax 2>note)"; then die '--json accepted bad.ax'; fi
 [[ "$got" == '{"code":'* && ! -s note ]] || die "the errors of --json: $got"
 [[ "$("$ax" check args.ax 2>/dev/null)" == ok ]] || die 'ok is not on standard output'
-rm late.ax out bad.ax note
+# a program that dies: its output on standard output, the error on standard error, compiled and interpreted
+printf 'fn main() -> i64 {\n    print("one")\n    get([1], 5)\n}\n' >dies.ax
+{ sed -n 1,3p late.ax; printf 'fn main() -> i64 {\n    let cb = Cb(fn(x) => x + ask())\n    with H(5) { (cb.f)(1) }\n    print("one")\n    get([1], 5)\n}\n'; } >late2.ax
+for f in dies late2; do
+  got="$("$ax" run $f.ax 2>note)" && die "$f.ax did not die"
+  [[ "$got" == one ]] && grep -q '^error: index 5 out of bounds' note || die "$f.ax: output: $got; errors: $(cat note)"
+done
+grep -q '^note: not AOT-native' note || die 'late2.ax compiles natively'
+rm late.ax out bad.ax note dies.ax late2.ax dies dies.ll
 left 'args.ax helper.ax'
 
 # help and version
