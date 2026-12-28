@@ -277,8 +277,10 @@ module.exports = grammar({
 
     // `struct Pair[T] { a: T, b: T }` — generic params ride the same
     // type_parameters as fn (ADR-0130 era polymorphic data).
+    // `extern struct V { x: f32 }` - a layout of raw memory (ADR-0241)
     struct_declaration: $ => seq(
       optional($.visibility),
+      optional('extern'),
       'struct',
       field('name', alias($.identifier, $.type_identifier)),
       optional(field('type_parameters', $.type_parameters)),
@@ -401,6 +403,7 @@ module.exports = grammar({
       $.let_statement,
       $.var_statement,
       $.rebind_statement,
+      $.write_statement,
       $.while_statement,
       $.for_statement,
       $.assert_statement,
@@ -439,6 +442,13 @@ module.exports = grammar({
     // `x := e` — rebind an in-scope `var`
     rebind_statement: $ => seq(
       field('name', $._name),
+      ':=',
+      field('value', $._expression),
+    ),
+
+    // `p.x := e`, `p[i] := e` - a write to typed raw memory (ADR-0241)
+    write_statement: $ => seq(
+      field('place', choice($.index_expression, $.field_expression)),
       ':=',
       field('value', $._expression),
     ),
@@ -616,7 +626,7 @@ module.exports = grammar({
       field('receiver', $._expression),
       continuingBracket($),
       choice(
-        field('index', $._expression),
+        field('index', commaSep1($._expression)),            // with a comma only in `sizeof[Array[T, 3]]` (ADR-0241)
         seq(
           optional(field('start', $._expression)),
           ':',
