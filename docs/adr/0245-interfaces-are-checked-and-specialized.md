@@ -103,6 +103,40 @@ The body of an instance may perform effects, and states no row. The check takes 
 caller with `performs`, and `main`, are checked for them. The copy of a generic function is an ordinary function: a `performs` row
 on the generic function holds for each copy.
 
+### Types that flow through a call
+
+A typed library needs more than bounds: in `map(xs, fn(x) => x.show())` the type of `x` comes from `xs`, and the element type of the
+result from the lambda.
+
+- The parameters and the result of a function argument bind the type parameters in `(A) -> B`. So
+  `let xs: List[i64] = map([1, 2, 3], fn(x) => "s")` is an error.
+- A lambda parameter without a type takes the one the call gives it.
+- A variable changed in a loop or in the branches of an `if` keeps its type, also when several change at once.
+
+The last two, and an error for two different types for one parameter found in a function argument, apply only in a program that has a
+`structure` or an `instance` (its own or of a library it uses). A program without them compiles to the same text as before.
+
+### The library
+
+`std/generic` has `Eq`, `Ord`, `Show`, `Hash` with instances for the built-in types and lists, and `map`, `filter`, `fold`, `sort`,
+`is_sorted`, `contains`, `index_of`, `dedup`, `min_of`, `max_of`, `join_show`. `std/list` stays as it is, over `Dyn`: its functions
+take lists of mixed values, and much code uses them.
+
+| best of 5 | `std::list::sort` | `std::generic::sort` |
+|---|---|---|
+| 1,000,000 integers, own backend / LLVM | 175 / 126 ms | 116 / 94 ms |
+| 300,000 texts | 278 / 250 ms | 238 / 250 ms |
+| 1,000,000 integers in order | 76 / 47 ms | 43 / 32 ms |
+
+### What is not covered
+
+- `==` inside a generic function *without* a bound still ends the program when the type has its own `eq` (ADR-0151): the function
+  does not know its type. With any bound, or `[T: Eq]`, it uses the instance.
+- An instance for `Array` keeps the older way (ADR-0147): an array is passed as it is, without a box, so it has no copies.
+  Each operation is one expression. These are refused, with the way out in the message: an array for a type parameter with
+  a bound, and in an operation a method call, a call of a function with a bound, or arithmetic on the array itself.
+- There are no interface values (a list of different types with one interface).
+
 ### What changes in ADR-0134
 
 - "The bound is a licence, and a value of type `Dyn` meets it" no longer holds. `T` is a type, and `Dyn` does not meet a bound.
@@ -121,4 +155,5 @@ need to know the type.
 1. **Instances anywhere.** An instance far from both the structure and the type is allowed. Refusing it would make a program
    independent of what its modules import, but then no library can join two others.
 2. **`Dyn` at a bound is refused.** Programs that relied on the old silence must annotate.
-3. **No plain `op(x, y)`.**
+3. **No plain `op(x, y)`.** `x.op(y)` is the only form, and the error for the plain one says so.
+4. **The name `std::generic`**, and whether `std::list` should one day be these functions.

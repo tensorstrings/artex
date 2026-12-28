@@ -55,6 +55,10 @@ leading `-`, not surrounding spaces: `trim` first), `split("a,1,2", ",")` gives 
 newline adds no empty element), `split_whitespace(s)`, `chars(s)`,
 `bytes(s)`, `is_digit`, `is_alpha`, `is_alnum`, `is_space`, `reverse(s)`.
 
+`std::generic` has `map`, `filter`, `fold`, `sort`, `contains`, `index_of`, `dedup`, `min_of`, `max_of`
+and `join_show` with real element types: use them when the element type is known, for the check then
+finds a wrong element. Own types need an `instance Ord[..]`, `Eq[..]` and so on.
+
 `std::list` and `std::str` both have `join`, `reverse`, `contains`, `index_of`: import one, or qualify
 (`std::str::join(..)`), or a bare name imported from both is `AX0023`.
 
