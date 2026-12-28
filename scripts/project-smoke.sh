@@ -9,6 +9,7 @@ ax="${1:-$root/scripts/ax}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/it's here"
+kind=debug; [[ "${AX_BACKEND:-own}" != llvm ]] || kind=release
 cd "$tmp/it's here"
 
 die() { echo "project smoke: $*" >&2; [[ ! -f "$tmp/log" ]] || cat "$tmp/log" >&2; exit 1; }
@@ -61,8 +62,8 @@ for dir in hello hello/deep/er hello/tests; do
     grep -Fq 'PROVED [native, checked]' "$tmp/log" || die "nothing proved in $dir"
     "$ax" build
   )
-  hello/target/debug/hello Bo | grep -Fx 'hello, Bo' >/dev/null || die "built program from $dir"
-  [[ "$(cd hello && ls -A . target/debug)" == *$'target/debug:\nhello' && ! -e hello/main && "$(cat hello/target/.gitignore)" == '*' ]] ||
+  hello/target/$kind/hello Bo | grep -Fx 'hello, Bo' >/dev/null || die "built program from $dir"
+  [[ "$(cd hello && ls -A . target target/$kind)" == *$'target:\n.gitignore\n'"$kind"$'\n\ntarget/'"$kind"$':\nhello' && ! -e hello/main && "$(cat hello/target/.gitignore)" == '*' ]] ||
     die "the build left other files: $(ls -AR hello)"
   rm -r hello/target
 done
