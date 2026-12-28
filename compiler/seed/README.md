@@ -1,44 +1,34 @@
-# Bootstrap seeds — `axc.ll.gz` + `rt.ll.gz`
+# Bootstrap seeds: `axc.ll.gz` and `rt.ll.gz`
 
-Two gzipped **LLVM IR** seeds let `axc` be built with **clang alone** — the role `rustc`'s
-prebuilt beta compiler plays. (There is no Rust host anymore — it was deleted once the
-self-hosted chain closed, ADR-0068/0099; these seeds are the only bootstrap anchor.)
+The compiler is written in Artex, so the first build needs a compiler that already runs. These two files are that compiler,
+as LLVM IR. They play the part of rustc's prebuilt beta.
 
-- **`axc.ll.gz`** — the Artex compiler's own IR (from `axc emit` over `selfhost/*.ax`).
-- **`rt.ll.gz`** — the Artex **runtime** as a C-ABI library (from `axc emit-lib selfhost/rt.ax`,
-  artex-9j2.5): the value model + the weak non-GC floor (ADR-0124). The whole runtime lives in
-  Artex now — a built binary links only emitted IR (`rt.ll`, plus `gc.ll` from `selfhost/gc.ax`
-  for a GC link; the collector needs no seed — the chain re-emits it at stage C2b).
+- **`axc.ll.gz`**: the compiler (what `axc emit` prints for `selfhost/artex.ax`)
+- **`rt.ll.gz`**: the runtime (what `axc emit-lib selfhost/rt.ax` prints)
 
-`scripts/rebuild-native.sh` uses only **clang + these seeds + the current `selfhost/*.ax` source**
-to rebuild `axc`:
+`scripts/rebuild-native.sh` runs the seed once with LLVM's `lli`. No Rust, no C compiler and no linker takes part.
 
 ```
-clang seed.ll + rt.ll -> axc_seed
-  ->(emit compiler + re-emit rt.ax + gc.ax)->  gen1 -> gen2 -> axc     [no Rust, no cargo, no C]
+seed -> axc_seed -> gen1 -> gen2 -> gen3      gen2 and gen3 must be the same, byte for byte
 ```
 
-The seeds may be **stale** — they only have to *run* `axc_seed`, which then re-emits both the
-compiler and `rt.ll` from the current source. The chain re-anchors on a byte-for-byte fixpoint
-(`gen2 == gen3`, ADR-0033 / `docs/bootstrap-restaging.md`), so the current source's codegen — not
-the seed's — defines the final `axc`.
+`gen1` is the current source compiled by the seed. `gen2` is the current source compiled by `gen1`, so nothing of the seed
+is left in it: any seed that can compile the source gives the same `gen2`.
 
-## Refreshing the seeds — Rust-free (ADR-0064 b2)
+## Leave them alone
 
-Refresh after any change to `selfhost/*.ax` or codegen (the re-bless rule in CLAUDE.md).
-The blessed procedure uses **the chain itself** — gen2 is the current-source compiler's own
-IR (it was verified byte-identical to the old Rust host's `emit-self` when the flag-day
-landed; the host has since been deleted):
+An old seed is not a problem. Do not refresh it with every change: each copy adds 5 MB to the history for good, and two
+branches that both change it conflict (ADR-0250).
 
-```sh
-scripts/rebuild-native.sh --refresh-seed
-scripts/rebuild-native.sh
-```
+Refresh it when the compiler's own source is about to use something that the seed cannot compile, for example new syntax or a
+new builtin. Then:
 
-The refresh writes the Linux x86-64 variant on both hosts. The seed only reads
-sources and writes IR to standard output. Darwin builds re-emit the runtime and
-collector with the native ABI before linking the final compiler. The second build
-checks that the refreshed pair converges again (`gen2 == gen3`, byte-for-byte).
-Linux CI also compares both decompressed seeds with the newly emitted
-`gen2.ll` and `rt.ll`. This catches stale seeds and accidental Darwin ABI
-changes even when the compiler still converges.
+1. Add the new thing to the compiler without using it there. `scripts/rebuild-native.sh` still works.
+2. Run `scripts/rebuild-native.sh --refresh-seed`, then `scripts/rebuild-native.sh`. The new seed knows the new thing.
+3. Now use it. If that is in the same pull request, repeat step 2 at the end.
+
+`scripts/seed-check.sh`, in CI and in the full gate, accepts a changed seed only if it is exactly what the source of that
+commit compiles itself to. Both files are always the Linux x86-64 variant, on both hosts: the seed only reads sources and
+writes to standard output.
+
+"axc_seed could not compile the source" means that the source has an error or that step 1 was left out.
