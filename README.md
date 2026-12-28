@@ -16,7 +16,7 @@ dynamic values, give it a precise interface, then ask the verifier to check a co
 The body stays the same. You choose how far to go, function by function.
 
 [Quick start](#quick-start) · [Everyday code](#everyday-code) · [Language tour](docs/tour/) · [Reference](docs/reference/) ·
-[Trust model](docs/trust/) · [Benchmarks](bench/)
+[Trust model](docs/trust/) · [Feature catalogue](docs/feature-catalogue.md) · [Benchmarks](bench/)
 
 ## One function, three levels of precision
 
