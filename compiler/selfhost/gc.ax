@@ -12,7 +12,7 @@
 //   - NO list()/dict()/mem_alloc — every allocation here is ax_raw_* (gc.ll hand-IR);
 //   - loops are TAIL recursion (clang -O2 TCO — gc.ll always links into -O2 products).
 //
-// STATE (rt.ax owns the layout — GcState @ ax_gcs(), 184 bytes, all slots RAW at rest):
+// STATE (rt.ax owns the layout — GcState @ ax_gcs(), 192 bytes, all slots RAW at rest):
 //   reg@0  reg_len@8  reg_cap@16  snap@24  snap_cap@32  snap_len@40  freed@48  gc_in@56
 //   since@64  stack_top@72  thr_base@80 (base+1; 0 = uninitialized)  threshold@88
 //   free@96 (was the loader window; ADR-0225)
@@ -26,6 +26,7 @@
 //   rx_tmp@160  rx_cap@168 (entries) (artex-jzbq.11.4: the radix sort's persistent scatter
 //   scratch — ax_gc_snapb below owns both; grown alongside snap, never freed)
 //   stress@176 (1 = AX_GC_STRESS armed; written once by ax_gci_thr, read per collect)
+//   pages@184 (ADR-0243: ax_gpg below)
 //   entry i @ reg + i*24: p@0  n@8 (bytes)  mark@16
 // The registry LOGIC (track/untrack/repoint/mark/sweep + the tag-directed walk) stays in rt.ax
 // (rt.ll), called through the cross-module declares; this module owns interposition support
@@ -316,6 +317,10 @@ fn ax_gci_lookup(snap: i64, slen: i64, reg: i64, rlen: i64, v: i64) -> i64 {
     ax_gci_hit(snap, pos, reg, rlen, v)
 }
 fn ax_gc_snapfind(v: i64) -> i64 {
+    let i = ax_gpg_find(v)
+    if i < 0 { ax_gci_regfind(v) } else { i }
+}
+fn ax_gci_regfind(v: i64) -> i64 {
     let st = ax_gcs()
     if ax_gci_nn(st) {
         if ax_gci_nn(load64(st, 24)) {
@@ -323,6 +328,228 @@ fn ax_gc_snapfind(v: i64) -> i64 {
                 tag(load64(st, 8)), v)
         } else { 0 - 1 }
     } else { 0 - 1 }
+}
+
+// ─── cells in pages (ADR-0243) ───────────────────────────────────────────────────────────────────
+// What ax_rt_new asks for, up to 512 bytes, lives in pages of 64 KB with blocks of one size. 16 pages are a chunk,
+// aligned to its 1 MB. Page 0 of a chunk is its tables: a header of 64 bytes for page k at k * 64, and one byte of flags
+// for each block of page k at 1024 + (k - 1) * 4096. Flags: 0 free, 8 in use, + 1, 2, 4 the marks of a collection
+// (rt.ax ax_gc_marked), 16 never to be used again (AX_GC_STRESS).
+//   header: size@0 (bytes; 0 = no page)  next@8 (a header)  cursor@16  blocks@24  page@32  flags@40  dirty@48
+//   state (GcState@184): lo@0 hi@8 (all chunks lie between)  map@16 cap@24 count@32 (a hash table of chunks)
+//     chunk@40 k@48 (the next page nobody had)  pool@56 (headers of pages given back)  live@64 bytes@72
+//     ahead@80 left@88 (chunks not cut yet)  128 + size: the header of the page that gives blocks of this size
+// To the mark walk such a block is a number of 2^50 + its address (rt.ax ax_h_*), above every registry index.
+fn ax_gpg() -> i64 {
+    let st = ax_gc_state()
+    let pg = load64(st, 184)
+    if ax_gci_nn(pg) { pg } else {
+        let q = ax_raw_alloc(648)
+        store64(q, 16, ax_raw_alloc(64 * 8))
+        store64(q, 24, untag(64))
+        store64(q, 48, untag(16))
+        store64(st, 184, q)
+        q
+    }
+}
+fn ax_gpg_put(map: i64, cap: i64, i: i64, c: i64) -> i64 {
+    if ax_gci_nn(load64(map, i * 8)) { ax_gpg_put(map, cap, (i + 1) % cap, c) } else { store64(map, i * 8, c) }
+}
+fn ax_gpg_rehash(old: i64, i: i64, n: i64, map: i64, cap: i64) -> i64 {
+    if i < n {
+        let c = load64(old, i * 8)
+        if ax_gci_nn(c) { ax_gpg_put(map, cap, (tag(c) / 1048576) % cap, c) } else { 0 }
+        ax_gpg_rehash(old, i + 1, n, map, cap)
+    } else { 0 }
+}
+// chunk `c` (raw) becomes the one that pages are cut from.
+fn ax_gpg_open(pg: i64, c: i64) -> i64 {
+    let n = tag(load64(pg, 32)) + 1
+    let cap = tag(load64(pg, 24))
+    if cap < n * 2 {
+        let old = load64(pg, 16)
+        let map = ax_raw_alloc(cap * 16)
+        ax_gpg_rehash(old, 0, cap, map, cap * 2)
+        store64(pg, 16, map)
+        store64(pg, 24, untag(cap * 2))
+        ax_raw_free(old)
+    } else { 0 }
+    let cap2 = tag(load64(pg, 24))
+    ax_gpg_put(load64(pg, 16), cap2, (tag(c) / 1048576) % cap2, c)
+    store64(pg, 32, untag(n))
+    let end = untag(tag(c) + 1048576)
+    if n < 2 { store64(pg, 0, c) } else if c < load64(pg, 0) { store64(pg, 0, c) } else { 0 }
+    if load64(pg, 8) < end { store64(pg, 8, end) } else { 0 }
+    store64(pg, 40, c)
+    store64(pg, 48, untag(1))
+    1
+}
+// 1, or 0 without memory. The first chunk comes alone, later ones by eight.
+fn ax_gpg_chunk(pg: i64) -> i64 {
+    let left = tag(load64(pg, 88))
+    if 0 < left {
+        let c = load64(pg, 80)
+        store64(pg, 80, untag(tag(c) + 1048576))
+        store64(pg, 88, untag(left - 1))
+        ax_gpg_open(pg, c)
+    } else {
+        let want = if tag(load64(pg, 32)) < 1 { 1 } else { 8 }
+        let m = ax_raw_alloc((want + 1) * 1048576)
+        if ax_gci_nn(m) {
+            store64(pg, 80, untag(((tag(m) + 1048575) / 1048576) * 1048576))
+            store64(pg, 88, untag(want))
+            ax_gpg_chunk(pg)
+        } else { 0 }
+    }
+}
+// a page for blocks of `size` bytes: its header, or a raw 0.
+fn ax_gpg_page(pg: i64, size: i64) -> i64 {
+    let h = load64(pg, 56)
+    if ax_gci_nn(h) {
+        store64(pg, 56, load64(h, 8))
+        store64(h, 48, untag(1))
+        ax_gpg_start(pg, h, size)
+    } else {
+        let k = tag(load64(pg, 48))
+        if k < 16 {
+            let c = tag(load64(pg, 40))
+            let f = untag(c + k * 64)
+            store64(pg, 48, untag(k + 1))
+            store64(f, 32, untag(c + k * 65536))
+            store64(f, 40, untag(c + 1024 + (k - 1) * 4096))
+            ax_gpg_start(pg, f, size)
+        } else if ax_gpg_chunk(pg) { ax_gpg_page(pg, size) } else { untag(0) }
+    }
+}
+fn ax_gpg_start(pg: i64, h: i64, size: i64) -> i64 {
+    store64(h, 0, untag(size))
+    store64(h, 8, untag(0))
+    store64(h, 16, untag(0))
+    store64(h, 24, untag(65536 / size))
+    store64(pg, 128 + size, h)
+    h
+}
+fn ax_gpg_scan(f: i64, i: i64, n: i64) -> i64 {
+    if i < n { if load8(f, i) { ax_gpg_scan(f, i + 1, n) } else { i } } else { n }
+}
+fn ax_gpg_zero(p: i64, i: i64, n: i64) -> i64 {
+    if i < n { store64(p, i, untag(0))  ax_gpg_zero(p, i + 8, n) } else { 0 }
+}
+fn ax_gpg_take(pg: i64, size: i64, h: i64, born: i64) -> i64 {
+    if ax_gci_nn(h) {
+        let n = tag(load64(h, 24))
+        let f = load64(h, 40)
+        let i = ax_gpg_scan(f, tag(load64(h, 16)), n)
+        if i < n {
+            store8(f, i, born)
+            store64(h, 16, untag(i + 1))
+            store64(pg, 64, untag(tag(load64(pg, 64)) + 1))
+            let p = untag(tag(load64(h, 32)) + i * size)
+            if tag(load64(h, 48)) { ax_gpg_zero(p, 0, size) } else { 0 }
+            p
+        } else {
+            let next = load64(h, 8)
+            store64(pg, 128 + size, next)
+            ax_gpg_take(pg, size, next, born)
+        }
+    } else {
+        let g = ax_gpg_page(pg, size)
+        if ax_gci_nn(g) { ax_gpg_take(pg, size, g, born) } else { untag(0) }
+    }
+}
+// @ax_rt_bump_slow's block of n <= 512 bytes (tagged) outside of regions: raw, or 0 without memory.
+fn ax_gc_new(n: i64) -> i64 {
+    ax_gci_maybe(n)
+    let pg = ax_gpg()
+    let size = if n < 17 { 16 } else { ((n + 7) / 8) * 8 }
+    ax_gpg_take(pg, size, load64(pg, 128 + size), 8 + tag(load64(ax_gcs(), 56)))
+}
+fn ax_gpg_probe(map: i64, cap: i64, i: i64, c: i64) -> i64 {
+    let e = load64(map, i * 8)
+    if ax_gci_ptreq(e, c) { 1 } else if ax_gci_nn(e) { ax_gpg_probe(map, cap, (i + 1) % cap, c) } else { 0 }
+}
+// the block that the address `v` (raw) lies in, as 2^50 + its address, or -1.
+fn ax_gpg_find(v: i64) -> i64 {
+    let st = ax_gcs()
+    let pg = if ax_gci_nn(st) { load64(st, 184) } else { untag(0) }
+    if ax_gci_nn(pg) {
+        if v < load64(pg, 0) { 0 - 1 } else if v < load64(pg, 8) {
+            let t = tag(v)
+            let o = t % 1048576
+            let c = untag(t - o)
+            let cap = tag(load64(pg, 24))
+            if ax_gpg_probe(load64(pg, 16), cap, (t / 1048576) % cap, c) {
+                let k = o / 65536
+                let size = tag(load64(c, k * 64))
+                if size < 1 { 0 - 1 } else {
+                    let i = (o % 65536) / size
+                    let f = if i < 65536 / size { load8(c, 1024 + (k - 1) * 4096 + i) } else { 0 }
+                    if f < 1 { 0 - 1 } else if 15 < f { 0 - 1 } else { 1125899906842624 + t - o + k * 65536 + i * size }
+                }
+            } else { 0 - 1 }
+        } else { 0 - 1 }
+    } else { 0 - 1 }
+}
+// is `p` (raw) in a page? A free of it does nothing, and a resize copies it out. Raw 0 or 1.
+fn ax_gc_paged(p: i64) -> i64 { if ax_gpg_find(p) < 0 { untag(0) } else { untag(1) } }
+fn ax_gc_paged_size(p: i64) -> i64 { untag(ax_h_n(ax_gpg_find(p))) }
+
+// the flags i.. of one page after the marking; the number of blocks that live. `h` is its header.
+fn ax_gpg_sweep_page(h: i64, f: i64, i: i64, n: i64, size: i64, stress: i64, live: i64) -> i64 {
+    if i < n {
+        let v = load8(f, i)
+        if v % 8 { store8(f, i, 8)  ax_gpg_sweep_page(h, f, i + 1, n, size, stress, live + 1) } else {
+            if v % 16 {
+                if stress { ax_gc_poison(untag(tag(load64(h, 32)) + i * size), 0, size / 8)  store8(f, i, 16) }
+                else { store8(f, i, 0) }
+            } else { 0 }
+            ax_gpg_sweep_page(h, f, i + 1, n, size, stress, live)
+        }
+    } else { live }
+}
+fn ax_gpg_sweep_pages(st: i64, pg: i64, c: i64, k: i64) -> i64 {
+    if k < 16 {
+        let h = untag(tag(c) + k * 64)
+        let size = tag(load64(h, 0))
+        if 0 < size {
+            let n = tag(load64(h, 24))
+            let stress = tag(load64(st, 176))
+            let live = ax_gpg_sweep_page(h, load64(h, 40), 0, n, size, stress, 0)
+            store64(pg, 64, untag(tag(load64(pg, 64)) + live))
+            store64(pg, 72, untag(tag(load64(pg, 72)) + live * size))
+            if stress {                                // poisoned blocks stay; a page full of them is not looked at again
+                if live < 1 { if tag(load64(h, 16)) < n { 0 } else { store64(h, 0, untag(0))  0 } } else { 0 }
+            } else if live < 1 {
+                store64(h, 0, untag(0))
+                store64(h, 8, load64(pg, 56))
+                store64(pg, 56, h)
+            } else if live < n {
+                store64(h, 16, untag(0))
+                store64(h, 48, untag(1))
+                store64(h, 8, load64(pg, 128 + size))
+                store64(pg, 128 + size, h)
+            } else { 0 }
+        } else { 0 }
+        ax_gpg_sweep_pages(st, pg, c, k + 1)
+    } else { 0 }
+}
+fn ax_gpg_sweep_map(st: i64, pg: i64, i: i64, cap: i64) -> i64 {
+    if i < cap {
+        let c = load64(load64(pg, 16), i * 8)
+        if ax_gci_nn(c) { ax_gpg_sweep_pages(st, pg, c, 1) } else { 0 }
+        ax_gpg_sweep_map(st, pg, i + 1, cap)
+    } else { 0 }
+}
+// after the marking (rt.ax ax_gc_sweep): free what has no mark, and list the pages with room.
+fn ax_gpg_sweep() -> i64 {
+    let st = ax_gcs()
+    let pg = load64(st, 184)
+    if ax_gci_nn(pg) {
+        store64(pg, 64, untag(0))
+        store64(pg, 72, untag(0))
+        if tag(load64(st, 176)) { 0 } else { ax_gpg_zero(pg, 128, 648) }
+        ax_gpg_sweep_map(st, pg, 0, tag(load64(pg, 24)))
+    } else { 0 }
 }
 
 // ─── the conservative scan: pin every registry entry a root word points into ─────────────────────
@@ -338,21 +565,16 @@ fn ax_gci_pin_vals(w: i64, k: i64, n: i64) -> i64 {
 // test is a guess (a values buffer whose first element is the integer 0, 1 or 2 passes it), and
 // a buffer held only by a root - an items pointer in a register inside a native loop - would have
 // its elements left unmarked. Walking every word as a value is safe for a real cell too.
-fn ax_gci_pin_buf(reg: i64, i: i64, w: i64, n: i64) -> i64 {
-    let m = tag(load64(reg, i * 24 + 16))
-    if (m / 4) % 2 { 0 } else {
-        store64(reg, i * 24 + 16, untag(m + 4 + (if m % 2 { 0 } else { 1 })))
-        ax_gci_pin_vals(w, 0, n / 8)
-    }
-}
 fn ax_gci_pin(i: i64) -> i64 {
-    let st = ax_gcs()
-    let reg = load64(st, 0)
-    let w = load64(reg, i * 24)
-    let n = tag(load64(reg, i * 24 + 8))
+    let w = ax_h_p(i)
+    let n = ax_h_n(i)
     let t = if n < 8 { 0 } else { tag(load64(w, 0)) }
     let c = if t < 1 { 0 } else if t < 6 { ax_gc_mark_cell(i) } else { 0 }
-    ax_gci_pin_buf(load64(st, 0), i, w, n)
+    if ax_gc_flag(i, 4) { 0 } else {
+        ax_gc_setflag(i, 4)
+        ax_gc_setflag(i, 1)
+        ax_gci_pin_vals(w, 0, n / 8)
+    }
 }
 // one conservative root word: skip null/negative (no heap address is <= 0 — gc.c skipped only
 // null; a negative word can't match an entry either way) and odd (fixnum-tagged) words. The
@@ -361,7 +583,8 @@ fn ax_gci_pin(i: i64) -> i64 {
 fn ax_gci_root(snap: i64, slen: i64, reg: i64, rlen: i64, v: i64) -> i64 {
     if ax_gci_nn(v) {
         if isfix(v) { 0 } else {
-            let idx = ax_gci_lookup(snap, slen, reg, rlen, v)
+            let b = ax_gpg_find(v)
+            let idx = if b < 0 { ax_gci_lookup(snap, slen, reg, rlen, v) } else { b }
             if idx < 0 { 0 } else { ax_gci_pin(idx) }
         }
     } else { 0 }
@@ -502,7 +725,8 @@ fn ax_gci_adapt(st: i64) -> i64 {
     let th = tag(load64(st, 88))
     if tag(load64(st, 176)) { 0 }          // stress: a fixed period
     else if 0 < th {
-        let live = ax_gci_live(load64(st, 0), 0, tag(load64(st, 8)), 0)
+        let pg = load64(st, 184)
+        let live = ax_gci_live(load64(st, 0), 0, tag(load64(st, 8)), if ax_gci_nn(pg) { tag(load64(pg, 72)) } else { 0 })
         let base = tag(load64(st, 80)) - 1
         store64(st, 88, untag(if base < 2 * live { 2 * live } else { base }))
         0
@@ -517,7 +741,7 @@ fn ax_gc_collect_auto() -> i64 {
         // lands BEFORE the snapshot builds, so the registry never moves under the walk.)
         let so = ax_gci_stats_on(st)       // jzbq.11.1: cached slot; getenv once at first collect
         let t0 = if so { tag(ax_gci_now_ns()) } else { 0 }
-        let pre = tag(load64(st, 8))
+        let pre = tag(ax_gc_registry_count())
         let top = ax_gci_top(st)
         if ax_gci_nn(top) {
             ax_gc_reset_all()
@@ -549,7 +773,7 @@ fn ax_gc_collect_auto() -> i64 {
                 let c = tag(load64(st, 152)) + 1
                 store64(st, 152, untag(c))
                 let t4 = tag(ax_gci_now_ns())
-                ax_gci_stats_line(c, pre, tag(load64(st, 8)), t4 - t0,
+                ax_gci_stats_line(c, pre, tag(ax_gc_registry_count()), t4 - t0,
                     t1 - t0, t2 - t1, t2b - t2, t3 - t2b, t4 - t3)
             } else { 0 }
             store64(st, 56, untag(0))
@@ -563,7 +787,13 @@ fn ax_gc_collect_auto() -> i64 {
 }
 
 // ─── deterministic introspection + test control (gc.c parity; RAW longs at the C ABI) ────────────
-fn ax_gc_registry_count() -> i64 { let st = ax_gcs()  if ax_gci_nn(st) { load64(st, 8) } else { untag(0) } }
+fn ax_gc_registry_count() -> i64 {                    // all blocks: the registry's, and those in pages
+    let st = ax_gcs()
+    if ax_gci_nn(st) {
+        let pg = load64(st, 184)
+        untag(tag(load64(st, 8)) + (if ax_gci_nn(pg) { tag(load64(pg, 64)) } else { 0 }))
+    } else { untag(0) }
+}
 fn ax_gc_bytes_freed() -> i64 { let st = ax_gcs()  if ax_gci_nn(st) { load64(st, 48) } else { untag(0) } }
 // set base + threshold to raw `n` and reset the accrual. Creates the state if absent (rt.ll's
 // ax_gc_state) — gc.c stored to statics pre-state; the early creation is inert.

@@ -180,6 +180,8 @@ the cell* (`lin` licenses in-place without a copy), the effect row records *that
 mutates* (a `Mut` label a handler can observe, mock or forbid). Not designed here; brief
 §4c holds the sketch.
 
+Correction (2026-12-27): `p.x := v` did not ship. A struct cannot change after it is made; ADR-0240 relies on that.
+
 ### F5 — the shipped-binary memory default (signed (a) → (c) → (d))
 
 `ax build` links the collector by default: the ambient handler *is* the default per
