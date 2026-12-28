@@ -18,6 +18,7 @@ One unit split into modules (`artex-9iz.2`), wired by `use`, sharing one flat na
 | `shadow.ax` | scope for the checker: gives a local that shares a top-level fn's name a name of its own, so the type, effect and grade walks never confuse them |
 | `parse.ax` | recursive-descent parser for real Artex block syntax (ADR-0026) |
 | `macro.ax` | macros: replaces their calls in the resolved source, before every check, with a map back to the user's text (ADR-0244) |
+| `comptime.ax` | constants that call a `pure fn`: runs them with `prep.ax` under a step limit and puts the literal in the source (ADR-0244) |
 | `prep.ax` | the interpreter: prepares a program into native closures over native values, and refuses what it does not cover (ADR-0198) |
 | `eval.ax` | tree-walk evaluator + builtins: the reference, and the fallback for what `prep.ax` refuses (only programs that do not check) |
 | `emit.ax` | the bytecode emitter (ADR-0031) |

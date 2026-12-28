@@ -74,7 +74,7 @@ runs in the directory you called it from.
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
 | `ax test [--native-only] [--list] [--only=NAME] [--failed] f.ax` | check the file, then run every `fn test_NAME() -> i64` in it; `0` means pass, anything else is the number of failed checks. Prints `PASS`/`FAIL` per test and a count; exit status 1 on any failure. See [testing](#testing). |
 | `ax doc f.ax` | list the file's functions, `spec fn`s and lemmas and macros with their `///` doc comments. Parameter types are not shown. |
-| `ax expand [--all] f.ax` | print the file with its [macros](macros.md) replaced by their code, formatted. `--all` prints the whole program, all modules in one text. |
+| `ax expand [--all] f.ax` | print the file with its [macros](macros.md) replaced by their code and with the values of constants that call a function, formatted. `--all` prints the whole program, all modules in one text. |
 | `ax spec f.ax` | print refinements as `requires`/`ensures` blocks. |
 | `ax restricted run [options] f.ax` | build and run an untrusted program in a host sandbox with nothing granted and hard limits, or refuse. See [below](#running-untrusted-programs). |
 | `ax restricted test [options] f.ax` | the same for the file's `test_*` functions, native only. Exit status 0 only if every test ran and passed. |

@@ -1,10 +1,10 @@
 # ADR-0244: Programs that write programs
 
-- Status: Proposed
+- Status: Accepted (macros, constants), Proposed (computing macros and generators)
 - Date: 2026-12-27
 - Tags: macros, hygiene, compile time, constants, ADR-0042, ADR-0043, ADR-0063, ADR-0122, ADR-0226
 - Beads: artex-1ko1, artex-xdzf
-- Changes: ADR-0042 (points 1 to 3), replaces the algorithm of ADR-0043, will amend ADR-0226 (point 4)
+- Changes: ADR-0042 (points 1 to 3), replaces the algorithm of ADR-0043, amends ADR-0226 (point 4: calls)
 
 ## Context
 
@@ -20,7 +20,8 @@ a message, and a parameter was not replaced inside `match`, lambdas and handlers
 
 ## State
 
-Built: macros (all nine points) and `ax expand`. The two decisions after them say what is built of each.
+Built: macros (all nine points), `ax expand`, and constants that call a `pure fn` with a scalar or text result.
+Not built: lists and structs as constants, computing macros, generators.
 
 ## The system in one table
 
@@ -94,17 +95,31 @@ never sees that text.
 
 ## Decision: values at compile time
 
-(Built after the macros. See "State".)
-
-1. A constant may call a function that is declared `pure`, with constant arguments. The value stands in the
-   program as a literal, as in ADR-0226, and may be used where only a literal can.
-2. The interpreter runs the call. The answer is the one the program would have computed, and a program that would
-   have died is an error at compile time, with the same message.
+1. A constant may call a function that is declared `pure`. The value stands in the program as a literal, as in
+   ADR-0226, and may be used where only a literal can: in patterns, in `where` clauses, as a length.
+2. The interpreter runs the call. The answer is the one the program would have computed. Where the program would
+   have died, compiling fails with the same message, at the constant, with a note at the place of the death.
 3. **What such code may do is decided by a list of what is allowed**, not by effect rows: a row does not show that a
    function reads a file (ADR-0176, F1). `pure` already means a closed set of builtins, calls of `pure`
-   functions only, and no effects.
-4. A step limit bounds the work. It counts calls and not time, so the same program always builds or always fails.
+   functions only, and no effects that leave the function. The same check runs before anything else does.
+4. A constant may take 2000000 steps, with calls nested at most 10000 deep. A step is a call, a turn of a loop, a
+   list element or 16 bytes of text that an operation makes or compares. This bounds time and memory, and it
+   counts instead of measuring, so the same program always builds or never does.
 5. Input from files comes later, and only as a declared operation whose answers are recorded with the build.
+6. The result is an `i64`, `f64`, `Bool` or `Str`. Lists and structs are left out. A list can change (`push`), so a
+   constant list would be shared and open to change, or made anew at each use. Neither is what `let` promises,
+   and ADR-0226 refused both. It needs a list that cannot change, which the language does not have.
+
+**Measured first.** The interpreter makes about 25 million calls a second, so the limit is reached after 0.2 to
+0.4 seconds and 20 MB. That is little enough to run for `ax check` and in an editor. There are 559 functions
+without parameters that give a scalar or a text in the library, the applications and the compiler. 450 of them call nothing,
+and most of the other 109 are demos or read the clock and the environment. So this repository itself needs the feature
+little; the gain is for hashes, masks and derived sizes in programs.
+
+**How it is built.** It runs on the resolved text without macros, and writes the literal in place of the
+expression. The rest of the compiler still knows only ADR-0226. The limit is part of the prepared program and
+exists only there, so a program that is interpreted pays nothing for it. `prep.ax` does not run when the compiler itself is
+interpreted, so the tests of this part run natively only.
 
 ## Decision: computing macros and generators (not built)
 
@@ -114,7 +129,12 @@ never sees that text.
 2. It cannot ask for the type of other code. That question has no fixed answer while macros still run.
 3. A generator reads one declaration and only adds declarations. It cannot change or remove one. The names it adds
    follow from the call alone, so that names can be resolved, and an editor can work, without running it.
-4. Not wanted: macros over tokens, new syntax per file, compile-time access to files, network or clock.
+4. Tried by hand first: JSON for a struct of two fields and a recursive enum. The language can say all of it
+   (`shape_json(v: Shape) -> Json`, `point_of_json(j: Json) -> Option[Point]`), at about four lines for a struct
+   and one for each variant in one direction, and nested `if let`s in the other. The type of a field picks the function to call. So a
+   generator needs a fixed rule from a type to a name (`Point` to `point_json`), also for `List[T]` and for
+   types of other modules. That rule has to be settled before `quote(..)` is.
+5. Not wanted: macros over tokens, new syntax per file, compile-time access to files, network or clock.
 
 ## What changes in earlier decisions
 
@@ -122,6 +142,7 @@ never sees that text.
   Its points on computing macros stay the plan, with a public `Code` in place of the compiler's own tree.
 - **ADR-0043.** The promise stays: hygiene both ways, by default. Scope sets are not needed for it. The marked
   escape is dropped.
+- **ADR-0226.** Point 4 no longer refuses calls of `pure fn`s. It still refuses lists and dicts.
 - **ADR-0063.** Rung 2 is real for templates. The check that follows an expansion is the whole front end.
 
 ## Alternatives
@@ -137,3 +158,4 @@ never sees that text.
 ## Rulings needed
 
 1. Should a call of a macro be marked? Default: no mark.
+2. Are 2000000 steps for one constant the right limit? Default: yes, without a switch to raise it.

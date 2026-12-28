@@ -32,6 +32,10 @@ macro show(x) = "<${x}|${ten(len(x))}>"
 macro odd(xs) = [x for x in xs if x % 2 == 1]
 fn f(helper: i64) -> i64 { ten(helper) + helper + lib::ten(2) }
 fn helper(z: i64) -> i64 { z }
+pure fn upto(n: i64) -> i64 { var s := 0  for i in 0..n + 1 { s := s + i }  s }
+macro half(x) = x / 2
+let TOTAL = half(upto(8))
+let LABEL = "t${upto(3)}"
 fn small(n: i64) -> i64 { need(n > 3, n)  100 }
 fn main() -> i64 {
     let x = 7
@@ -47,6 +51,7 @@ fn main() -> i64 {
     print([small(1), small(5)])
     print(show("q${x}"))
     print(odd([1, 2, 3]))
+    print(match 18 { TOTAL => LABEL, _ => "no" })
     0
 }
 AX
@@ -60,6 +65,7 @@ ok 7
 [1, 100]
 <q7|20>
 [1, 3]
+t6
 TXT
 "$ax" check main.ax
 "$ax" run main.ax >native.txt
@@ -72,6 +78,7 @@ for tier in prep eval; do
 done
 mkdir plain
 "$ax" expand main.ax >plain/main.ax
+grep -Fq 'let TOTAL = 18' plain/main.ax
 if grep -Eq 'macro|(swap|unless|ten)\(' plain/main.ax; then echo "macro-smoke: a macro is left in the expanded text" >&2; exit 1; fi
 cat >one.ax <<'AX'
 macro inc(x) = x + 1
