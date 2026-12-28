@@ -887,6 +887,47 @@ fn ll_cat_fused(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     ll_cat_join(vs, 1, get(vs, 0), buf, ctr)
 }
 
+// ─── insert(d, k, get_or(d, k, z) + 1) looks `k` up once (ADR-0236) ─────────────────────────────
+// `d` is a local and `k` a local, a field of one, or a literal. The `get_or` must be the first thing the new
+// value evaluates, so nothing can assign `d` or `k` between the insert's reading of them and its own.
+fn ll_once(args: Dyn, ctr: Dyn, scope: Dyn) -> Bool {
+    ll_bi_call(ACall("insert", args, 0 - 1), "insert", 3, ctr, scope) && ll_once_var(get(args, 0), scope) && ll_once_key(get(args, 1), scope) && ll_once_first(get(args, 2), args, ctr, scope)
+}
+fn ll_once_var(e: AE, scope: Dyn) -> Bool { match e { AVar(x, sp) => has(scope, x), _ => false } }
+fn ll_once_key(e: AE, scope: Dyn) -> Bool { match e { AStr(s, sp) => true, AField(b, f) => ll_once_key(b, scope), _ => ll_once_var(e, scope) } }
+fn ll_once_same(a: AE, b: AE) -> Bool {
+    match a {
+        AVar(x, sp) => match b { AVar(y, sq) => x == y, _ => false },
+        AStr(x, sp) => match b { AStr(y, sq) => x == y, _ => false },
+        AField(x, f) => match b { AField(y, g) => f == g && ll_once_same(x, y), _ => false },
+        _ => false,
+    }
+}
+fn ll_once_first(e: AE, ins: Dyn, ctr: Dyn, scope: Dyn) -> Bool {
+    match e {
+        AAdd(a, b) => ll_once_first(a, ins, ctr, scope),
+        ASub(a, b) => ll_once_first(a, ins, ctr, scope),
+        AMul(a, b) => ll_once_first(a, ins, ctr, scope),
+        ACall(f, args, sp) =>
+            if ll_bi_call(e, "get_or", 3, ctr, scope) { ll_once_same(get(args, 0), get(ins, 0)) && ll_once_same(get(args, 1), get(ins, 1)) }
+            else if substr(f, 0, 6) == "@cast:" || ll_bi_call(e, "push", 2, ctr, scope) || ll_bi_call(e, "concat", 2, ctr, scope) { ll_once_first(get(args, 0), ins, ctr, scope) }
+            else { false },
+        _ => false,
+    }
+}
+// `$once` = [the two evaluated operands, the name the place gets] until the get_or takes it.
+fn ll_insert_once(args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let m = emit_ll(get(args, 0), buf, ctr, scope)
+    let k = emit_ll(get(args, 1), buf, ctr, scope)
+    let at = lltmp(ctr)
+    insert(ctr, "$once", ["i64 ${m}, i64 ${k}", at])
+    let v = emit_ll(get(args, 2), buf, ctr, scope)
+    let t = lltmp(ctr)
+    let pl = if ll_pf_on(sp, ctr) { ll_pf_pos(sp, ctr) } else { "i64 0" }
+    push(buf, "${t} = call i64 @ax_rt_insert_at(i64 ${m}, i64 ${k}, i64 ${v}, i64 ${at}, ${pl})")
+    t
+}
+
 // if: branch on `cond != 0`, each arm stores its value into a result alloca, then load.
 // ─── the bounded-increment elision (ADR-0154 F1, the no-solver rung) ─────────────────────────────
 // Inside the THEN arm of `if x < b` — x a plain local, both operands proven int, so the compare
@@ -2386,6 +2427,8 @@ fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // the args (artex-eqc5, found under nondet.ax's `list(a + b)`). Emit @ax_list + one
         // @ax_push per argument — the same shape the `[e0, e1, ..]` literal desugars to at parse.
         // Nullary `list()` keeps the plain-call path below.
+    } else if f == "insert" && len(args) == 3 && ll_once(args, ctr, scope) {
+        ll_insert_once(args, sp, buf, ctr, scope)
     // ADR-0154 F2 (artex-msvc.40): in a USER unit (the ADR-0148 @smsrc gate) with a real span, the
     // partial builtins call their positioned rt entries so a miss dies with `--> file:line:col` —
     // byte-identical to the interp's rt_die_msg render. Every other module keeps the plain call
@@ -2398,9 +2441,17 @@ fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // `get_or(c, k, d)` — the total twin — lowers to rt.ax ax_getor (not the generic `@ax_get_or`:
     // that symbol is what std::dict's own `get_or` compiles to, the AX0031 runtime-export collision).
     } else if f == "get_or" && len(args) == 3 && (!has(ctr, "$ft") || !has(get(ctr, "$ft"), f)) {
-        let argstr = ll_args(args, 0, buf, ctr, scope, "")
+        let once = get_or(ctr, "$once", list())
         let t = lltmp(ctr)
-        push(buf, "${t} = call i64 @ax_getor(${argstr})")
+        if len(once) > 0 {
+            insert(ctr, "$once", list())
+            let d = emit_ll(get(args, 2), buf, ctr, scope)
+            push(buf, "${get(once, 1)} = call i64 @ax_rt_find(${get(once, 0)})")
+            push(buf, "${t} = call i64 @ax_rt_getor_at(${get(once, 0)}, i64 ${d}, i64 ${get(once, 1)})")
+        } else {
+            let argstr = ll_args(args, 0, buf, ctr, scope, "")
+            push(buf, "${t} = call i64 @ax_getor(${argstr})")
+        }
         t
     } else if f == "list" && len(args) > 0 && (!has(ctr, "$ft") || !has(get(ctr, "$ft"), "list")) {
         let t0 = lltmp(ctr)
@@ -7265,6 +7316,9 @@ fn ll_declares(buf: Dyn) -> Dyn {
     push(buf, "declare i64 @ax_to_str(i64)")
     push(buf, "declare i64 @ax_dict()")
     push(buf, "declare i64 @ax_insert(i64, i64, i64)")
+    push(buf, "declare i64 @ax_rt_find(i64, i64)")                                    // ADR-0236: one lookup for get_or and insert
+    push(buf, "declare i64 @ax_rt_getor_at(i64, i64, i64, i64)")
+    push(buf, "declare i64 @ax_rt_insert_at(i64, i64, i64, i64, i64)")
     // ADR-0152 (artex-msvc.31) the dict key law: ax_has now DIES NAMED on a non-Str key
     // (ax_map_find's ax_dkey_die), so the old memory(read)/nounwind/willreturn attrs became a
     // lie — a pure-attributed call that can print+exit is UB, and LLVM could elide the refusal.
