@@ -38,6 +38,10 @@ The compiler compiling itself (`axc emit`), x86-64 Linux:
 | time | 5.46 s | 3.11 s |
 | memory | 2.16 GB | 1.55 GB |
 | size of `axc` | 3,658,752 | 3,559,104 |
+| `axc check` on the compiler | 3.48 s | 2.03 s |
+| building a one-line program | 15.0 ms | 13.7 ms |
+| an evaluator that matches over 9 constructors: own backend | 67 ms | 34 ms |
+| the same, LLVM | 33 ms | 25 ms |
 
 A value made by other means than a constructor expression has no numbers. There is none today. An f32 array is such a cell with no name,
 and it answers 0.
