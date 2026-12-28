@@ -186,7 +186,7 @@ The compilation unit: an entry file plus the transitive closure of its `use` gra
 _Avoid_: crate/package (the registry notion is ADR-0061, not this), project
 
 **Seed** / **Fixpoint**:
-The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the role rustc's prebuilt beta plays: LLVM's `lli` + seed + current source rebuilds `axc` with no Rust (ADR-0036). The chain re-anchors on a byte-for-byte **fixpoint** — the compiler re-emits its own source and must reproduce itself exactly (gen2 == gen3). A change to the compiler's *own output* (codegen, or even its stdout formatting) stabilizes one generation later: verify gen3 == gen4 and bless that generation as the new seed. The native-seed-chain is the *only* migration vehicle for self-hosting changes (ADR-0064).
+The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the role rustc's prebuilt beta plays: LLVM's `lli` + seed + current source rebuilds `axc` with no Rust (ADR-0036). The chain re-anchors on a byte-for-byte **fixpoint** — the compiler re-emits its own source and must reproduce itself exactly (gen2 == gen3). A change to the compiler's *own output* (codegen, or even its stdout formatting) stabilizes one generation later, which the chain has; the seed is refreshed only when it cannot build the source any more (ADR-0250). The native-seed-chain is the *only* migration vehicle for self-hosting changes (ADR-0064).
 _Avoid_: bootstrap binary (it is IR, not a binary), snapshot
 
 **Kernel checker**:

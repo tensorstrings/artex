@@ -60,9 +60,8 @@ scripts/build-demos.sh        # every demo unit builds + runs natively
 The seed, run once by LLVM's `lli`, makes itself the program `axc_seed`, which re-emits the compiler from current source (gen1); gen1
 re-emits it (gen2); gen2 re-emits *itself* (gen3) and must equal gen2 **byte-for-byte** — the
 self-compile fixpoint (ADR-0033), CI-gated (`.github/workflows/ci.yml`).
-Run the gate after any change to `compiler/selfhost/*.ax` or codegen, and apply the
-**re-bless rule**: `scripts/rebuild-native.sh --refresh-seed`, then
-re-run `rebuild-native.sh`. `ax test` compiles each test unit and runs it natively; units
+Run the gate after any change to `compiler/selfhost/*.ax` or codegen. The seed
+stays as it is until it cannot build the source any more (ADR-0250). `ax test` compiles each test unit and runs it natively; units
 whose effect shape the native tier can't lower fall back to the interpreter (ADR-0102), and a
 unit the checker rejects does not run (ADR-0187).
 
@@ -72,7 +71,7 @@ The stage-0 host (lexer/parser/typeck/grade/JIT/bytecode-VM/prover driver in `co
 birthed the self-hosted compiler, then retired piecewise, each duty replaced before deletion:
 
 - the **front end + CLI** at the ilt3 dialect flip (ADR-0098) — native `axc` took the whole
-  compile path, seed refresh became the no-Rust re-bless;
+  compile path, and refreshes its own seed;
 - **`spec`/`doc`/loaders, the REPL, the Z3 driver** at ADR-0099 steps 1–3 (`smt.ax` runs Z3 as
   an external subprocess — the solver stays external by design, ADR-0046);
 - the **MLIR/inkwell JIT tier** at ADR-0100 (ported: the self-hosted compiler emits IR

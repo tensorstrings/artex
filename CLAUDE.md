@@ -74,12 +74,13 @@ seed and our own backend for the rest (no C compiler, no linker), and verifies t
 self-hosted compiler re-emits itself and must reproduce `gen2.ll` byte-for-byte (`gen2 == gen3`). It
 exits nonzero on divergence and runs in CI (`.github/workflows/ci.yml`). Run it — plus
 `scripts/ax-test.sh` (the `.ax` test suite, ADR-0097) — after any change to `compiler/selfhost/*.ax`
-or codegen. **Re-bless rule:** after a selfhost edit, run `scripts/rebuild-native.sh --refresh-seed`
-then re-run `scripts/rebuild-native.sh` from the canonical seeds.
+or codegen. **Seed rule (ADR-0250):** leave `compiler/seed` alone. An old seed builds
+the same compiler, byte for byte. Refresh it only when the source is about to use something the
+seed cannot compile: `compiler/seed/README.md`.
 
-**Full gate before a push.** `scripts/full-gate.sh` does the re-bless, both suite rounds (our own
+**Full gate before a push.** `scripts/full-gate.sh` does the rebuild, both suite rounds (our own
 backend and LLVM), every fuzzer, smoke, demos and the Lean proofs, side by side under a memory limit
-(about 7 minutes on 32 cores). It rewrites `compiler/seed`; do not edit the tree while it runs.
+(about 7 minutes on 32 cores). Do not edit the tree while it runs.
 
 **The native self-hosted toolchain (`artex-0tb.14`).** The compile path runs the self-hosted
 compiler as a standalone native binary — Artex → LLVM IR → our own backend, **no Rust, no C
@@ -87,7 +88,6 @@ compiler** (ADR-0212/0219; `--backend=llvm` = LLVM's `opt` + `llc`).
 
 ```bash
 scripts/rebuild-native.sh            # build `axc` from the checked-in seed + source
-                                     # seed refresh IS this + the re-bless rule above — no Rust (ADR-0068)
 
 scripts/ax check <f.ax>              # typecheck + grade-check — the Artex front end (names the error)
 scripts/ax build <f.ax>              # compile to a native exe (--backend=llvm: optimized)
@@ -115,7 +115,7 @@ that birthed it is deleted (its history: ADR-0068/0098/0099, `git log -- compile
 - Issue tracking via `bd` (see the Beads section above); ADRs in `docs/adr/`.
 - After touching `compiler/selfhost/*.ax` or codegen, run the self-host gate
   (`scripts/rebuild-native.sh` + `scripts/ax-test.sh`) — the canary for self-compilation
-  regressions — and apply the re-bless rule above.
+  regressions.
 - **A resolved design becomes an ADR in the same session it is resolved.** Handoffs
   (`docs/handoffs/`, local working notes — untracked, not published) summarize state and
   *point at* ADRs/beads — they must not be the only

@@ -5,7 +5,8 @@
 # We ship the compiler's own LLVM IR as a seed (compiler/seed/axc.ll.gz + rt.ll.gz), which can be read, and
 # rebuild axc from it and the current selfhost/*.ax source. The seed may be STALE - it only has to parse the
 # current source (bootstrap-restaging.md, ADR-0033/0064). The chain seed -> gen1 -> gen2 -> gen3 converges: gen2
-# and gen3 are both the current-source compiler compiling itself, so they must be byte-identical.
+# and gen3 are both the current-source compiler compiling itself, so they must be byte-identical. Which seed began
+# makes no difference to them. Refresh it only when it cannot build the source any more (ADR-0250).
 #
 #   seed  (checked-in IR)   LLVM's lli runs it, once per seed: it makes itself a program   -> axc_seed
 #   gen1  axc_seed emits current source                      -> axc_gen1
@@ -22,8 +23,8 @@
 # -DAX_GC_DEFAULT_OFF replacement; per-allocation tracking is ~1.6x on whole-compiler emits).
 #
 # axc resolves its own `use` graph from the entry file (ADR-0064 b2) — no external module
-# concatenation, no hand-maintained list. Pass --refresh-seed to update the canonical pair
-# after a successful build. A plain rebuild never edits tracked files.
+# concatenation, no hand-maintained list. --refresh-seed replaces the canonical pair after a
+# successful build. A plain rebuild never edits tracked files.
 #
 # Where LLVM's opt and llc are installed, the axc that is left at the end is gen2's IR compiled by them (ADR-0232): 1.4 to
 # 1.6 times faster and a quarter smaller. It must emit gen2 too. AX_AXC_OPT=0 keeps the one our own backend made.
@@ -62,6 +63,16 @@ entry="selfhost/artex.ax"
 # The compiler's own IR leaves out the inlinable runtime copies (ADR-0169 fix 4): they made axc a third
 # larger and doubled the CPU time LLVM needs, and axc is no faster with them.
 emit_self() { AX_RT_INLINE=0 "$1" emit "$entry" axc_main; }
+# the compiler $1 refused the source; what it said is in the file $2
+refused() {
+  echo "rebuild-native: FAIL — $1 could not compile the source:" >&2
+  head -c 2000 "$2" | head -n 12 >&2
+  if [[ "$1" == axc_seed ]]; then
+    echo "If the source is right, the seed is older than something the source uses. Refresh it at the last commit it can build" >&2
+    echo "(scripts/rebuild-native.sh --refresh-seed there; compiler/seed/README.md)." >&2
+  fi
+  exit 1
+}
 
 # link emitted IR against the Artex value-model library (+ optionally the collector). `$rt`
 # starts as the checked-in seed's value model (stale ok — it only has to run axc_seed and link
@@ -128,7 +139,7 @@ if (( own )); then
     echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
     # gen1 gets the SEED's runtime: the current rt.ax may need a function that only the current compiler emits
     "$out/axc_seed" own-base "$out/ownseed.exe" "$rt" || { echo "rebuild-native: FAIL — the seed's runtime"; exit 1; }
-    emit_self "$out/axc_seed" > "$out/gen1.ll"
+    emit_self "$out/axc_seed" > "$out/gen1.ll" || refused axc_seed "$out/gen1.ll"
     boot="$out/axc_seed" own_axc "$out/gen1.ll" "$out/axc_gen1" "$out/ownseed.exe"
   fi
 else
@@ -141,7 +152,7 @@ echo "==> stage A: the checked-in seeds (axc IR + rt value model) -> axc_seed"
 run_seed mac-exe
 echo "==> stage C (gen1): axc_seed re-emits the compiler from current source (resolving its own use graph)"
 cp "$rt" "$out/seedrt.ll"                       # gen1 gets the SEED's runtime (old value model, still correct)
-emit_self "$out/axc_seed" > "$out/gen1.ll"
+emit_self "$out/axc_seed" > "$out/gen1.ll" || refused axc_seed "$out/gen1.ll"
 boot="$out/axc_seed" link "$out/axc_gen1" "$out/gen1.ll" "$out/seedrt.ll"
 fi
 
@@ -154,7 +165,7 @@ echo "==> stage C2b: gen1 emits the collector from gc.ax (ADR-0124; gc.ll needs 
 printf '@ax_gc_default = global i64 0\n' > "$gcoff"   # axc's own link: collector present, default OFF
 
 echo "==> stage D (gen2): axc_gen1 re-emits it -> axc (current codegen; pure-IR link incl. the collector)"
-emit_self "$boot" > "$out/gen2.ll"
+emit_self "$boot" > "$out/gen2.ll" || refused axc_gen1 "$out/gen2.ll"
 join "${jobs_c2[@]}" || { echo "rebuild-native: FAIL — axc_gen1 could not emit the collector or the interpreter"; exit 1; }
 compile "$out/interp.ll" "$out/interp.o" & job_interp=$!
 compile "$rt" "$out/rt.o"

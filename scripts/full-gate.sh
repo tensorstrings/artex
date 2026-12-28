@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# The full gate before a push (Linux): reseed, rebuild with the fixpoint, the test suite with our own backend and with LLVM as
+# The full gate before a push (Linux): rebuild with the fixpoint, the test suite with our own backend and with LLVM as
 # the backend, every fuzzer, smoke, demos, grammar corpus, Lean proofs, containment tests (artex-j5k3).
 #
 #   scripts/full-gate.sh [log directory]      default: ~/.cache/artex-gate/logs
 #
-# It rewrites compiler/seed from the current source. Both suite rounds run at once: each test unit writes
+# Both suite rounds run at once: each test unit writes
 # scratch files beside its source, some use fixed names in /tmp and one a fixed port, so the second round has a copy of the
 # tree, a private /tmp and a network of its own. The containment tests have time limits and run at the end, with nothing else beside the two rounds of them.
 # AX_GATE_J: jobs of each suite (default: a third of the cores, at most 12). AX_GATE_MEM: memory limit of the
@@ -25,9 +25,8 @@ F=$(( J * 2 / 3 > 0 ? J * 2 / 3 : 1 ))   # jobs of the three longest fuzz runs
 if [[ -z "${AX_MLIR_BIN:-}" && -d "$HOME/.cache/artex-mlir/bin" ]]; then export AX_MLIR_BIN="$HOME/.cache/artex-mlir/bin"; fi
 ulimit -s unlimited 2>/dev/null; t0=$SECONDS; bad=""
 at() { echo "$1: $((SECONDS - t0)) s"; }
-scripts/rebuild-native.sh --refresh-seed > "$L"/refresh.log 2>&1 || { echo refresh FAILED; tail -20 "$L"/refresh.log; exit 1; }
 scripts/rebuild-native.sh > "$L"/rebuild.log 2>&1 || { echo rebuild FAILED; tail -20 "$L"/rebuild.log; exit 1; }
-gzip -dc compiler/seed/axc.ll.gz | cmp - compiler/target/native/gen2.ll && echo seeds ok
+scripts/seed-check.sh "$(git merge-base HEAD origin/main 2>/dev/null)" || exit 1
 at "built after"
 C=$(mktemp -d "$cache/copy.XXXXXX"); trap 'rm -rf "$C"' EXIT
 mkdir "$C/tree" "$C/tmp"; tar --exclude=.git --exclude='*__ntest*' -cf - . | tar -C "$C/tree" -xf - || exit 1
