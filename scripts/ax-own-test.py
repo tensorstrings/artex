@@ -150,7 +150,7 @@ def refuse(d):
     open(d + "/p.ax", "w").write("fn main() -> i64 { print(1)  0 }\n")
     r = run([AX, "build", d + "/p.ax"], AX_BACKEND="none")
     s = run([AX, "build", "--backend=none", d + "/p.ax"])
-    if r[0] != 1 or b"unknown AX_BACKEND=none" not in r[1] or s[0] != 1 or os.path.exists(d + "/p"):
+    if r[0] != 1 or b"unknown AX_BACKEND=none" not in r[2] or s[0] != 1 or os.path.exists(d + "/p"):
         ok = False
         print(f"  an unknown backend: {r} {s}")
     print(f"refuse: {len(REFUSED)} texts and an unknown backend, {'all by name' if ok else 'NOT all as expected'}")
@@ -261,7 +261,7 @@ def one(tree, f, gc):
     if a[0] != 0: return "not a program", ""
     os.rename(stem, stem + ".llvm")
     b = run([AX, "build", "--backend=own", src], 600, **env)
-    if b[0] != 0: return ("REFUSED" if b"refused" in b[1] else "DIFFER"), (b[1] + b[2]).decode("latin1")[-400:]
+    if b[0] != 0: return ("REFUSED" if b"refused" in b[1] + b[2] else "DIFFER"), (b[1] + b[2]).decode("latin1")[-400:]
     os.rename(stem, stem + ".own")
     e = subprocess.run(["readelf", "-aW", stem + ".own"], capture_output=True, text=True)
     if e.returncode or "arning" in e.stderr or "rror" in e.stderr: return "DIFFER", "readelf: " + e.stderr[:200]

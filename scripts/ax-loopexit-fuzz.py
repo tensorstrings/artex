@@ -49,7 +49,7 @@ def mk(seed):
     return fs
 def prog(fs): return 'fn g(x: i64 where 0 <= x) -> i64 { x }\n'+''.join('fn f%d(n: i64) -> i64 { var s := %d  var i := %d  while %s where %s {%s}  g(%s) }\n'%(j,f[0],f[1],f[2],f[3],txt(f[4]),f[5]) for j,f in enumerate(fs))+'fn main() -> i64 { 0 }\n'
 lim=lambda: resource.setrlimit(resource.RLIMIT_AS,(2<<30,2<<30))
-def ax(c,f): return subprocess.run([N,c,f],capture_output=True,text=True,timeout=60,preexec_fn=lim,env=dict(os.environ,AX_STD_DIR=R+'/lib/std')).stdout
+def ax(c,f): return subprocess.run([N,c,f],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=60,preexec_fn=lim,env=dict(os.environ,AX_STD_DIR=R+'/lib/std')).stdout
 def one(seed):
     fs=mk(seed); p='%s/p%d.ax'%(D,seed); bad=[]; acc=[]
     # drop the functions whose invariant is refused: the first error names one line at a time, so test each alone
