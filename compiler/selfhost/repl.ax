@@ -1,0 +1,427 @@
+// selfhost/repl.ax - the prompt (ADR-0248): what a text typed there means, what stays from one to the next, and what is shown.
+//
+// A session is a program that grows. Its definitions and `use` items are source text, joined in front of every entry; its
+// variables are values, handed to the entry as arguments. An entry becomes
+//
+//     <definitions>
+//     fn __repl(__v0, __v1) { let x = __v0 var y := __v1
+//     <statements> let __r = {<last expression>}
+//     [x, y, <new names>, __r] }
+//
+// and runs on the interpreter. The list it returns holds the variables for the next one. So nothing runs twice, and a
+// value keeps its identity. The caller (llvm.ax::axc_repl) resolves and parses the text, because imports are its matter.
+
+use lexer::{lex, lex_err_toks, lex_pos}
+use ast::{AR}
+use lineedit::{le_popen, le_read, le_stem, le_tty, le_put}
+use listops::{join_nl, read_or_empty, sh_quote}
+use parse::{bif_bare, parse_expr}
+use prep::{prep_entry, prep_show, pw_kind}
+
+// ─── the shape of a text ─────────────────────────────────────────────────────────────────────
+// The brackets a text leaves open, by scanning its characters, because it may end inside a string or a comment. `st` is the
+// stack of what is open: a bracket, `"`, or `$` for the hole of a string; `!` and a bracket when that one closes nothing.
+fn rp_scan(s: Str) -> Str {
+    var st := ""
+    var i := 0
+    while i < len(s) {
+        let c = char_at(s, i)
+        let d = if i + 1 < len(s) { char_at(s, i + 1) } else { "" }
+        let top = if len(st) > 0 { char_at(st, len(st) - 1) } else { "" }
+        if top == "\"" {
+            if c == "\\" { i := i + 1 }
+            else if c == "\"" { st := substr(st, 0, len(st) - 1) }
+            else if c == "$" && d == "{" { st := concat(st, "$")  i := i + 1 }
+        }
+        else if c == "/" && d == "/" { while i + 1 < len(s) && char_at(s, i + 1) != "\n" { i := i + 1 } }
+        else if c == "\"" || c == "(" || c == "[" || c == "{" { st := concat(st, c) }
+        else if c == ")" || c == "]" || c == "}" {
+            if top != (if c == ")" { "(" } else if c == "]" { "[" } else if top == "$" { "$" } else { "{" }) { return "!${c}" }
+            st := substr(st, 0, len(st) - 1)
+        }
+        i := i + 1
+    }
+    st
+}
+/// the number of brackets `s` leaves open, or -1 when it can be run: nothing is open and nothing must follow
+pub fn rp_depth(s: Str) -> i64 {
+    let st = rp_scan(s)
+    if len(st) > 0 && char_at(st, 0) == "!" { return 0 - 1 }
+    if len(st) > 0 { return if char_at(st, len(st) - 1) == "\"" { 0 } else { len(st) } }
+    if substr(rp_trim(s), 0, min(1, len(rp_trim(s)))) == ":" { return 0 - 1 }
+    let toks = lex(s)
+    let n = len(toks)
+    if n == 0 { return 0 - 1 }
+    let t = to_str(get(toks, n - 1))
+    // a definition without its body, an operator without its right side
+    let head = rp_is_def(toks, 0, n) && !rp_line_def(to_str(get(toks, 0))) && !has_tok(toks, "punct:{", 0)
+    let more = t == "punct:=" || t == "punct:+" || t == "punct:-" || t == "punct:*" || t == "punct:/" || t == "punct:%" || t == "punct:&" || t == "punct:|"
+    || t == "punct:<" || t == "punct:," || t == "punct:." || t == "id:else" || (t == "punct:>" && n > 1 && (get(toks, n - 2) == "punct:-" || get(toks, n - 2) == "punct:="))
+    if head || more { 0 } else { 0 - 1 }
+}
+fn has_tok(ts: Dyn, t: Str, i: i64) -> Bool { i < len(ts) && (get(ts, i) == t || has_tok(ts, t, i + 1)) }
+fn rp_trim(s: Str) -> Str {
+    if len(s) == 0 { s } else {
+        let a = ord(char_at(s, 0))
+        let z = ord(char_at(s, len(s) - 1))
+        if a <= 32 { rp_trim(substr(s, 1, len(s) - 1)) } else if z <= 32 { rp_trim(substr(s, 0, len(s) - 1)) } else { s }
+    }
+}
+fn rp_id(t: Str) -> Bool { len(t) > 3 && substr(t, 0, 3) == "id:" }
+fn rp_name(t: Str) -> Str { substr(t, 3, len(t) - 3) }
+// a definition that ends with its line
+fn rp_line_def(t: Str) -> Bool { t == "id:use" || t == "id:type" }
+fn rp_is_def(ts: Dyn, i: i64, n: i64) -> Bool {
+    let t = to_str(get(ts, i))
+    if len(t) > 4 && substr(t, 0, 4) == "doc:" { i + 1 < n && rp_is_def(ts, i + 1, n) }
+    else { i + 1 < n && rp_id(to_str(get(ts, i + 1)))
+        && (t == "id:fn" || t == "id:pub" || t == "id:enum" || t == "id:struct" || t == "id:effect" || t == "id:handler" || t == "id:macro" || t == "id:use" || t == "id:type"
+            || t == "id:structure" || t == "id:instance" || t == "id:lemma" || t == "id:spec" || t == "id:extern" || t == "id:implement") }
+}
+// the token after the bracket that closes the one at `i`
+fn rp_close(ts: Dyn, i: i64, n: i64) -> i64 {
+    var d := 0
+    var k := i
+    while k < n {
+        let t = get(ts, k)
+        if t == "punct:{" || t == "punct:(" || t == "punct:[" { d := d + 1 }
+        else if t == "punct:}" || t == "punct:)" || t == "punct:]" { d := d - 1  if d == 0 { return k + 1 } }
+        k := k + 1
+    }
+    n
+}
+// the first token of kind `t` at or after `i` that stands in no bracket; `n` for none
+fn rp_seek(ts: Dyn, t: Str, i: i64, n: i64) -> i64 {
+    if i >= n || get(ts, i) == t { i }
+    else if get(ts, i) == "punct:(" || get(ts, i) == "punct:[" || get(ts, i) == "punct:{" { rp_seek(ts, t, rp_close(ts, i, n), n) }
+    else { rp_seek(ts, t, i + 1, n) }
+}
+fn rp_newline(s: Str, a: i64, b: i64) -> Bool { a < b && (char_at(s, a) == "\n" || rp_newline(s, a + 1, b)) }
+fn rp_def_end(s: Str, ts: Dyn, ps: Dyn, i: i64, n: i64) -> i64 {
+    let t = to_str(get(ts, i))
+    var k := i + 1
+    if rp_line_def(t) {
+        while k < n && !rp_newline(s, get(ps, k - 1), get(ps, k)) { k := if get(ts, k) == "punct:{" { return rp_close(ts, k, n) } else { k + 1 } }
+        k
+    } else { rp_close(ts, rp_seek(ts, "punct:{", i, n), n) }
+}
+// where the statement at `i` ends, and what it is: 0 one without a value, 1 an expression. `x := e` and the loops are the
+// forms that begin like an expression.
+fn rp_stmt(ts: Dyn, i: i64, n: i64) -> Dyn {
+    let t = to_str(get(ts, i))
+    if (t == "id:let" || t == "id:var") && i + 1 < n { [rp_expr_end(ts, rp_seek(ts, "punct:=", i + 1, n) + 1, n), 0] }
+    else if t == "id:for" || t == "id:while" { [rp_close(ts, rp_seek(ts, "punct:{", i, n), n), 0] }
+    else if rp_id(t) && i + 2 < n && get(ts, i + 1) == "punct::" && get(ts, i + 2) == "punct:=" { [rp_expr_end(ts, i + 3, n), 0] }
+    else {
+        match parse_expr(ts, i, n) {
+            AR(e, j) => if j + 1 < n && get(ts, j) == "punct::" && get(ts, j + 1) == "punct:=" { [rp_expr_end(ts, j + 2, n), 0] }
+            else { [max(j, i + 1), if bif_bare(e) { 0 } else { 1 }] }
+        }
+    }
+}
+fn rp_expr_end(ts: Dyn, i: i64, n: i64) -> i64 { if i >= n { n } else { match parse_expr(ts, i, n) { AR(e, j) => max(j, i + 1) } } }
+
+// the names a `let` or `var` binds: its one name, or the lower-case ones of a pattern
+fn rp_binds(ts: Dyn, i: i64, n: i64, out: Dyn) -> Dyn {
+    if i + 2 < n && rp_id(to_str(get(ts, i + 1))) && get(ts, i + 2) != "punct:(" { push(out, rp_name(get(ts, i + 1))) }
+    else {
+        for k in (i + 1)..rp_seek(ts, "punct:=", i + 1, n) {
+            let t = to_str(get(ts, k))
+            if rp_id(t) && t != "id:_" && 97 <= ord(char_at(t, 3)) && !(k + 1 < n && get(ts, k + 1) == "punct::") { push(out, rp_name(t)) }
+        }
+        out
+    }
+}
+
+// ─── the session ─────────────────────────────────────────────────────────────────────────────
+// "defs" [[key, text]..], "names" [name..], "vars" {name: 1 for `var`}, "vals" [value..]
+fn rp_reset(st: Dyn) -> Dyn { insert(insert(insert(insert(st, "defs", list()), "names", list()), "vars", dict()), "vals", list()) }
+// what a definition replaces when it is given again: a function its namesake, a type its. An import or instance adds.
+fn rp_key(ts: Dyn, i: i64, e: i64, text: Str) -> Str {
+    var k := i
+    while k < e && (get(ts, k) == "id:pub" || get(ts, k) == "id:pure" || get(ts, k) == "id:spec" || get(ts, k) == "id:extern" || substr(to_str(get(ts, k)), 0, 3) != "id:") { k := k + 1 }
+    let t = if k < e { to_str(get(ts, k)) } else { "" }
+    if k + 1 >= e || t == "id:use" || t == "id:instance" || t == "id:implement" { text }
+    else { "${if t == "id:fn" || t == "id:lemma" { "fn" } else if t == "id:macro" { "macro" } else { "type" }} ${rp_name(get(ts, k + 1))}" }
+}
+fn rp_defs(st: Dyn) -> Str { var s := ""  for d in get(st, "defs") { s := "${s}${get(d, 1)}\n" }  s }
+fn rp_with(defs: Dyn, key: Str, text: Str) -> Dyn {
+    let out = list()
+    for d in defs { if get(d, 0) != key { push(out, d) } }
+    push(out, [key, text])
+}
+fn rp_lines(s: Str) -> i64 { var n := 0  for i in 0..len(s) { if char_at(s, i) == "\n" { n := n + 1 } }  n }
+
+// `<prompt>.ax:12:3` in a message counts from the definitions; the user sees the line of the entry
+fn rp_place(e: Str, base: i64) -> Str {
+    for own in [" in `__repl`", " in `<prompt>`", "let __r = {"] {
+        for i in 0..(len(e) - len(own)) { if substr(e, i, len(own)) == own { return rp_place("${substr(e, 0, i)}${substr(e, i + len(own), len(e) - i - len(own))}", base) } }
+    }
+    let mark = "<prompt>.ax:"
+    var i := 0
+    while i + len(mark) <= len(e) && substr(e, i, len(mark)) != mark { i := i + 1 }
+    if i + len(mark) > len(e) { return e }
+    var k := i + len(mark)
+    var n := 0
+    while k < len(e) && 48 <= ord(char_at(e, k)) && ord(char_at(e, k)) <= 57 { n := n * 10 + ord(char_at(e, k)) - 48  k := k + 1 }
+    let m = if n > base { n - base } else { n }
+    let rest = substr(e, k, len(e) - k)
+    "${substr(e, 0, i)}line ${m}${rp_gutter(rest, n, m)}"
+}
+// the line number again, in front of the quoted line
+fn rp_gutter(s: Str, n: i64, m: i64) -> Str {
+    let from = "\n${n} | "
+    var i := 0
+    while i + len(from) <= len(s) && substr(s, i, len(from)) != from { i := i + 1 }
+    if i + len(from) > len(s) { s } else {
+        let pad = len(int_to_str(n)) - len(int_to_str(m))
+        "${substr(s, 0, i)}\n${rp_sp(pad)}${m} | ${substr(s, i + len(from), len(s) - i - len(from))}"
+    }
+}
+fn rp_sp(n: i64) -> Str { if n <= 0 { "" } else { concat(" ", rp_sp(n - 1)) } }
+
+// add a definition when the program with it is accepted
+fn rp_define(st: Dyn, key: Str, text: Str, load: (Str) -> Dyn) -> Bool {
+    let defs = rp_with(get(st, "defs"), key, text)
+    var before := ""
+    for d in defs { if get(d, 0) != key { before := "${before}${get(d, 1)}\n" } }
+    let e = to_str(get(load("${before}${text}\nfn __repl() { 0 }\n"), 0))
+    if len(e) > 0 { print(rp_place(e, rp_lines(before)))  false } else { insert(st, "defs", defs)  true }
+}
+// run statements; false = an error was shown
+fn rp_run(st: Dyn, s: Str, load: (Str) -> Dyn) -> Bool {
+    let ts = lex(s)
+    let ps = lex_pos(s)
+    let n = len(ts)
+    let names = list()
+    let vars = dict()
+    for x in get(st, "names") { push(names, x)  insert(vars, x, get(get(st, "vars"), x)) }
+    let had = len(names)
+    var i := 0
+    var last := n                          // the token where the last expression begins
+    var show := false
+    while i < n {
+        let r = rp_stmt(ts, i, n)
+        let t = to_str(get(ts, i))
+        if t == "id:return" { print("error: `return` outside a function")  return false }
+        if t == "id:let" || t == "id:var" {
+            for x in rp_binds(ts, i, n, list()) {
+                if !has(vars, x) { push(names, x) }
+                insert(vars, x, if t == "id:var" { 1 } else { 0 })
+            }
+        }
+        if get(r, 0) >= n && get(r, 1) == 1 { last := i  show := !(t == "id:print" || t == "id:eprint") }
+        i := get(r, 0)
+    }
+    var pre := ""
+    var ps0 := ""
+    for k in 0..had {
+        let x = get(names, k)
+        ps0 := "${ps0}${if k > 0 { ", " } else { "" }}__v${k}"
+        // a `var` that this entry does not assign is a `let` in it, so that a lambda may capture it
+        pre := "${pre}${rp_decl(if rp_assigns(ts, x, 0) { st } else { 0 }, x)} __v${k} "
+    }
+    let at = if last < n { get(ps, last) } else { len(s) }
+    let head = "${rp_defs(st)}fn __repl(${ps0}) { ${pre}"
+    let body = if last == 0 { " let __r = {\n${s}" } else if last < n { "\n${substr(s, 0, at)}let __r = {${substr(s, at, len(s) - at)}" } else { "\n${s}" }
+    let u = load("${head}${body}\n${if last < n { "}" } else { "let __r = 0" }}\n[${rp_join(names)}__r]\n}\n")
+    if len(to_str(get(u, 0))) > 0 { print(rp_place(get(u, 0), rp_lines(head) + 1))  return false }
+    let r = prep_entry(get(u, 1), "__repl", get(st, "vals"))
+    if len(to_str(get(r, 0))) > 0 { if get(r, 0) != "dead" { print(get(r, 0)) }  return false }
+    let v = get(r, 1)
+    if pw_kind(v) != 2 || len(v) != len(names) + 1 { print("error: `return` outside a function")  return false }
+    if last < n && show { print(prep_show(get(v, len(names)))) }
+    let vals = list()
+    for k in 0..len(names) { push(vals, get(v, k)) }
+    insert(insert(insert(st, "names", names), "vars", vars), "vals", vals)
+    true
+}
+fn rp_assigns(ts: Dyn, x: Str, i: i64) -> Bool { i + 2 < len(ts) && ((get(ts, i) == concat("id:", x) && get(ts, i + 1) == "punct::" && get(ts, i + 2) == "punct:=") || rp_assigns(ts, x, i + 1)) }
+fn rp_decl(st: Dyn, x: Str) -> Str { if !isfix(st) && get(get(st, "vars"), x) == 1 { "var ${x} :=" } else { "let ${x} =" } }
+fn rp_join(ns: Dyn) -> Str { var s := ""  for x in ns { s := "${s}${x}, " }  s }
+
+/// one text: definitions, statements, or both in any order
+pub fn rp_entry(st: Dyn, s: Str, load: (Str) -> Dyn) -> Bool {
+    let open = rp_scan(s)
+    if len(open) > 0 {
+        let c = char_at(open, len(open) - 1)
+        print(if char_at(open, 0) == "!" { "error: this `${c}` closes nothing" } else if c == "\"" { "error: a text without its closing `\"`" } else { "error: a `${if c == "$" { "{" } else { c }}` that is not closed" })
+        return false
+    }
+    let ts = lex(s)
+    let e = lex_err_toks(ts)
+    if len(e) > 0 { print("error: ${rp_msg(e)}")  return false }
+    let ps = lex_pos(s)
+    let n = len(ts)
+    var i := 0
+    var from := 0                         // the statements that wait
+    while i < n {
+        if rp_is_def(ts, i, n) && (i == 0 || from == i || rp_newline(s, get(ps, i - 1), get(ps, i))) {
+            if from < i && !rp_run(st, rp_part(s, ps, from, i), load) { return false }
+            let j = rp_def_end(s, ts, ps, i, n)
+            let text = rp_trim(rp_part(s, ps, i, j))
+            if !rp_define(st, rp_key(ts, i, j, text), text, load) { return false }
+            i := j
+            from := j
+        }
+        else if get(ts, i) == "punct:{" || get(ts, i) == "punct:(" || get(ts, i) == "punct:[" { i := rp_close(ts, i, n) }
+        else { i := i + 1 }
+    }
+    if from < n { rp_run(st, rp_part(s, ps, from, n), load) } else { true }
+}
+fn rp_part(s: Str, ps: Dyn, i: i64, j: i64) -> Str { let a = get(ps, i)  let b = if j < len(ps) { get(ps, j) } else { len(s) }  substr(s, a, b - a) }
+// the lexer's message without the token number in front
+fn rp_msg(e: Str) -> Str { let k = rp_colon(e, 0)  if k < len(e) && str_to_int(substr(e, 0, k)) > 0 { substr(e, k + 1, len(e) - k - 1) } else { e } }
+
+// ─── Tab ─────────────────────────────────────────────────────────────────────────────────────
+fn rp_words() -> Str {
+    "abs assert break char_at chr clamp concat continue dict effect else enum eprint exp extern false fmod fn for get get_or getenv handler has if in insert int_to_str keys len let list ln match max min ord performs pop pow print pub push read_file read_line resume return set sin cos sqrt str_to_int struct substr to_str true try type use var while with write_file"
+}
+fn rp_split(s: Str, sep: Str) -> Dyn {
+    let out = list()
+    var a := 0
+    for i in 0..(len(s) + 1) { if i == len(s) || char_at(s, i) == sep { if i > a { push(out, substr(s, a, i - a)) }  a := i + 1 } }
+    out
+}
+fn rp_files(dir: Str, pre: Str) -> Dyn {
+    let out = list()
+    for f in rp_split(le_popen("cd ${sh_quote(dir)} 2>/dev/null && ls", 65536), "\n") { if len(f) > 3 && substr(f, len(f) - 3, 3) == ".ax" { push(out, concat(pre, substr(f, 0, len(f) - 3))) } }
+    out
+}
+// the words that can stand at the end of `s`: modules after `use`, their public names inside its braces, else what is known
+fn rp_names(st: Dyn, s: Str) -> Dyn {
+    let k = le_stem(s, len(s))
+    let w = substr(s, k, len(s) - k)
+    var b := k
+    while b > 0 && char_at(s, b - 1) != "\n" { b := b - 1 }
+    let line = rp_trim(substr(s, b, k - b))
+    let all = if line == "use" { let l = rp_files(getenv("AX_STD_DIR"), "std::")  for x in rp_files(".", "") { push(l, x) }  l }
+    else if len(line) > 4 && substr(line, 0, 4) == "use " { rp_public(line) }
+    else {
+        let l = rp_split(rp_words(), " ")
+        for x in get(st, "names") { push(l, x) }
+        for t in lex(rp_defs(st)) { if rp_id(to_str(t)) { push(l, rp_name(t)) } }
+        l
+    }
+    let seen = dict()
+    for x in all { if len(x) >= len(w) && substr(x, 0, len(w)) == w { insert(seen, x, 1) } }
+    sort(keys(seen))
+}
+fn sort(xs: Dyn) -> Dyn {
+    let out = list()
+    for x in xs {
+        push(out, x)
+        var i := len(out) - 1
+        while i > 0 && rp_less(x, get(out, i - 1), 0) { set(out, i, get(out, i - 1))  i := i - 1 }
+        set(out, i, x)
+    }
+    out
+}
+fn rp_less(a: Str, b: Str, i: i64) -> Bool {
+    if i >= len(a) { i < len(b) } else if i >= len(b) { false }
+    else { let x = ord(char_at(a, i))  let y = ord(char_at(b, i))  x < y || (x == y && rp_less(a, b, i + 1)) }
+}
+fn rp_public(line: Str) -> Dyn {
+    let m = get(rp_split(line, " "), 1)
+    let path = if len(m) > 5 && substr(m, 0, 5) == "std::" { concat(getenv("AX_STD_DIR"), "/${substr(m, 5, rp_colon(m, 5) - 5)}.ax") } else { concat(substr(m, 0, rp_colon(m, 0)), ".ax") }
+    let ts = lex(read_or_empty(path))
+    let out = list()
+    for i in 0..(len(ts) - 3) {
+        let k = if get(ts, i + 1) == "id:pure" || get(ts, i + 1) == "id:spec" { i + 3 } else { i + 2 }      // `pub pure fn f`
+        if get(ts, i) == "id:pub" && rp_id(to_str(get(ts, k))) { push(out, rp_name(get(ts, k))) }
+    }
+    out
+}
+fn rp_colon(s: Str, i: i64) -> i64 { if i < len(s) && char_at(s, i) != ":" { rp_colon(s, i + 1) } else { i } }
+
+// ─── history ─────────────────────────────────────────────────────────────────────────────────
+// a file with one text in a line, a line end in it as `\n` and a backslash as `\\`
+fn rp_hist_file() -> Str {
+    let h = getenv("AX_HISTORY")
+    let x = getenv("XDG_STATE_HOME")
+    let d = if len(x) > 0 { x } else { "${getenv("HOME")}/.local/state" }
+    if h == "0" { "" } else if len(h) > 0 { h } else if len(x) + len(getenv("HOME")) == 0 { "" } else { "${d}/artex/history" }
+}
+fn rp_code(s: Str) -> Str { var o := ""  for i in 0..len(s) { let c = char_at(s, i)  o := concat(o, if c == "\n" { "\\n" } else if c == "\\" { "\\\\" } else { c }) }  o }
+fn rp_decode(s: Str) -> Str {
+    var o := ""
+    var i := 0
+    while i < len(s) {
+        if char_at(s, i) == "\\" && i + 1 < len(s) { i := i + 1  o := concat(o, if char_at(s, i) == "n" { "\n" } else { char_at(s, i) }) }
+        else { o := concat(o, char_at(s, i)) }
+        i := i + 1
+    }
+    o
+}
+fn rp_hist_load(f: Str) -> Dyn {
+    let ls = rp_split(read_or_empty(f), "\n")
+    let out = list()
+    for i in max(0, len(ls) - 1000)..len(ls) { push(out, rp_decode(get(ls, i))) }
+    out
+}
+fn rp_hist_save(f: Str, h: Dyn) -> i64 {
+    if len(f) == 0 { return 0 }
+    let out = list()
+    for i in max(0, len(h) - 1000)..len(h) { push(out, rp_code(get(h, i))) }
+    write_file(f, join_nl(out))
+}
+
+// ─── the loop ────────────────────────────────────────────────────────────────────────────────
+fn rp_help() -> Str {
+    "Type an expression, a statement or a definition; its value is shown, and names stay.
+  :help      this text        :names   what is defined
+  :clear     forget it all    exit     or quit, :quit, Ctrl-D
+
+  Enter runs the text when it is complete, and goes on in a new line when a bracket is open.
+  Alt+Enter    a new line in any case (also Ctrl+J, and Shift+Enter where the terminal tells it from Enter)
+  Up, Down     earlier texts, or the lines of this one
+  Tab          completes a name, a module after `use`, or the names of a module inside its braces
+  Ctrl-C       drops the text; while a program runs it stops that: definitions stay, variables are lost
+  Ctrl-A, -E   start and end of the line       Ctrl-W, -U, -K, -Y   cut a word, to the start, to the end; paste"
+}
+fn rp_show_names(st: Dyn) -> i64 {
+    for d in get(st, "defs") { let l = rp_split(get(d, 1), "\n")  print(concat(get(l, 0), if len(l) > 1 { " .." } else { "" })) }
+    for k in 0..len(get(st, "names")) { let x = get(get(st, "names"), k)  print("${rp_decl(st, x)} ${prep_show(get(get(st, "vals"), k))}") }
+    0
+}
+// a text without an editor: lines from a pipe, until it is complete
+fn rp_plain(ask: Bool) -> Str {
+    var s := ""
+    var first := true
+    while true {
+        if ask { le_put(if first { "ax> " } else { "... " }) }
+        let l = read_line()
+        if l == "\0" { return if first { l } else { s } }
+        s := if first { l } else { "${s}\n${l}" }
+        if rp_depth(s) < 0 { return s }
+        first := false
+    }
+    s
+}
+/// The prompt. `load(text)` answers [error, parsed program]; the definitions are kept in the file `keep`, from which a new
+/// process takes them after a crash.
+pub fn rp_main(keep: Str, load: (Str) -> Dyn) -> i64 {
+    let tty = le_tty()
+    let ask = tty || getenv("AX_PROMPT") == "1"
+    let hf = if tty { rp_hist_file() } else { "" }
+    let hist = if len(hf) > 0 { system("mkdir -p \"$(dirname ${sh_quote(hf)})\" 2>/dev/null")  rp_hist_load(hf) } else { list() }
+    let st = rp_reset(dict())
+    let kept = if len(keep) > 0 { read_or_empty(keep) } else { "" }
+    if len(kept) > 0 { rp_entry(st, kept, load) }
+    else if tty { print("Artex. :help explains the keys; exit or Ctrl-D ends.") }
+    while true {
+        let s0 = if tty { le_read("ax> ", "... ", hist, rp_depth, fn(s) => rp_names(st, s)) } else { rp_plain(ask) }
+        if s0 == "\0" { return 0 }
+        let s = rp_trim(s0)
+        if tty && len(s) > 0 && !(len(hist) > 0 && get(hist, len(hist) - 1) == s) { push(hist, s)  rp_hist_save(hf, hist) }
+        if s == ":quit" || s == ":q" || s == "exit" || s == "quit" || s == "exit()" || s == "quit()" { return 0 }
+        else if s == ":help" || s == ":h" || s == "help" { print(rp_help()) }
+        else if s == ":names" { rp_show_names(st) }
+        else if s == ":clear" { rp_reset(st)  if len(keep) > 0 { write_file(keep, "") } }
+        else if len(s) > 0 && char_at(s, 0) == ":" { print("error: no such command; :help lists them") }
+        else if len(s) > 0 { rp_entry(st, s, load)  if len(keep) > 0 { write_file(keep, rp_defs(st)) } }
+    }
+    0
+}
+
+fn main() -> i64 { rp_depth("f(1") }

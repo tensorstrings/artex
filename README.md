@@ -66,6 +66,7 @@ cd artex
 scripts/rebuild-native.sh
 scripts/ax docs/tour/01_hello.ax
 scripts/ax -c 'print("${2 * 21}")'
+scripts/ax                                         # the prompt
 ```
 
 To use `ax` outside the checkout, build a self-contained directory and add its

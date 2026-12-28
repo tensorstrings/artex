@@ -50,7 +50,7 @@ current source with LLVM's tools alone, and must end with `fixpoint byte-for-byt
 | `scripts/ax spec f.ax` | refinements as `requires`/`ensures` |
 | `scripts/ax explain AX0005` | a paragraph on an error code |
 | `scripts/ax emit f.ax` | the LLVM IR |
-| `scripts/ax repl` | interactive expressions |
+| `scripts/ax repl` | the prompt; from a pipe it runs a session and prints values and errors |
 | `scripts/ax lsp` | the language server (diagnostics only) |
 
 `scripts/ax help` prints a summary; it omits `test`, `verify --receipt` and `verify --profile`,

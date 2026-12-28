@@ -542,17 +542,23 @@ done
 rm -rf "$sl_tmp"
 if [[ $sl_fail == 0 ]]; then echo "==> ADR-0128: get on a Str and a slice of a Dict die named on every tier"; fi
 
-# The interpreter-tier runtime perform-death EXITS NONZERO (ADR-0134 M1, artex-1x3e): a
-# directed perform on a Dyn-parameter receiver is check-lenient (the pinned gradual residue,
-# decision 1), runs on the dynamic tier, prints the loud death — and the PROCESS must fail.
-# Pre-M1 it printed `error:` and exited 0 (CI/shell-invisible failure).
+# The interpreter-tier runtime perform-death EXITS NONZERO (ADR-0134 M1, artex-1x3e): `x.norm(1)` on a Dyn that is no
+# capability of an effect with `norm` is not visible to the check. It prints the loud death, and the PROCESS must fail.
+# Without such an effect the call cannot work, and the check refuses it (ADR-0245).
 px_tmp="$(mktemp -d "$work/perform.XXXXXX")" || exit 2
-printf 'fn use_it(x: Dyn) -> i64 { x.norm(1) }\nfn main() -> i64 { use_it(7) }\n' > "$px_tmp/pdeath.ax"
-px_out=$( cap_vmem 8388608; timeout 300 "$root/scripts/ax" run "$px_tmp/pdeath.ax" 2>&1 )
+printf 'effect E { norm(k: i64) -> i64 }\nfn use_it(x: Dyn) -> i64 { x.norm(1) }\nfn main() -> i64 { use_it(7) }\n' > "$px_tmp/pdeath.ax"
+printf 'fn use_it(x: Dyn) -> i64 { x.norm(1) }\nfn main() -> i64 { use_it(7) }\n' > "$px_tmp/pcheck.ax"
+px_out=$( cap_vmem 8388608; timeout 300 "$axcbin" interp-run "$px_tmp/pdeath.ax" 2>&1 )
 px_rc=$?
+pc_out=$( cap_vmem 8388608; timeout 300 "$root/scripts/ax" check "$px_tmp/pcheck.ax" 2>&1 )
+pc_rc=$?
 rm -rf "$px_tmp"
 if [[ $px_rc -eq 0 ]] || ! grep -q 'error: interpreter: directed perform' <<<"$px_out"; then
   echo "==> FAIL: the interp perform-death must print the loud error AND exit nonzero (artex-1x3e; got rc=$px_rc)"
+  fail=1
+fi
+if [[ $pc_rc -eq 0 ]] || ! grep -q 'no method `norm` on a value of unknown type' <<<"$pc_out"; then
+  echo "==> FAIL: a method that no type and no effect has must be refused (ADR-0245; got rc=$pc_rc)"
   fail=1
 fi
 echo "==> ADR-0134 M1: the interp perform-death exits nonzero (artex-1x3e)"

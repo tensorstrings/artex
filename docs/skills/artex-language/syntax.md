@@ -176,6 +176,19 @@ fn main() -> i64 {
   `handle fail(..)`: that is wrong; use the effect name.)
 - More in [`effects.md`](effects.md).
 
+## Interfaces
+
+```artex
+structure Show2 { text(a: T) -> Str }
+instance Show2[i64] { text(a) = "${a}" }
+instance[T: Show2] Show2[List[T]] { text(xs) = "${len(xs)} items" }
+fn describe[T: Show2](x: T) -> Str { "<${x.text()}>" }
+```
+
+An operation is called as a method, `x.text()`, never as `text(x)`; the type of `x` must be known (a
+`Dyn` meets no bound). `[T: A + B]`, `structure B: A { .. }`, defaults `op(a: T) -> R = expr`, and
+`T.op()` exist. Ready-made ones (`Eq`, `Ord`, `Show`, `Hash`, `sort`, `max_of`) are in `std::generic`.
+
 ## Macros
 
 `macro unless(c, body) = if !c { body } else { 0 }`, called as `unless(done, step())`. An argument is a whole
@@ -192,6 +205,4 @@ compiled (at most 2000000 steps) and must give an `i64`, `f64`, `Bool` or `Str`.
 
 `loop`, `break value`, labelled breaks, field or index assignment,
 compound assignment, semicolons, character literals, `null`,
-exceptions (use effects), classes, inheritance, interfaces in the usual sense (there is a
-`structure`/`instance` mechanism used to overload `==`; avoid it unless asked), variadic
-arguments, string formatting functions (use `${}`), threads.
+exceptions (use effects), classes, inheritance, variadic arguments, string formatting functions (use `${}`), threads.

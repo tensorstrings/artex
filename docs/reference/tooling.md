@@ -81,6 +81,48 @@ ax                                         # the prompt
 - A file may begin with `#!/usr/bin/env ax` and then be started by its own name.
 - The program is compiled, as with `ax run`, so there is no slower "script mode".
 
+## The prompt
+
+`ax` at a terminal reads an expression, a statement or a definition, runs it and shows its value.
+
+```
+ax> let x = 5
+ax> x * x
+25
+ax> fn sq(n: i64) -> i64 {
+...     n * n
+... }
+ax> use std::list::{map}
+ax> map([1, 2, 3], sq)
+[1, 4, 9]
+ax> {"name": "Ada", "tags": [true, 2.5]}
+{"name": "Ada", "tags": [true, 2.5]}
+```
+
+- Names stay: variables with their values, functions, types and imports. Giving a function, a type or a
+  variable again replaces it. `var` makes a variable that `:=` can change. A lambda takes the values the
+  variables have at that moment.
+- Values are shown as you would write them, so a text has quotes. `print` shows it without. Loops and
+  assignments show nothing.
+- Imports work as in a file of the current directory: `use std::...` and your own modules.
+- The text runs on the interpreter. Of the checks that `ax check` makes, only names that nothing defines stop
+  it; a value of the wrong type is an error when it is used.
+
+| Key | |
+|---|---|
+| Enter | run the text; or go on in a new line when a bracket is open. On an empty line it always ends the text |
+| Alt+Enter, Ctrl+J, Shift+Enter | a new line in any case. Not every terminal tells Shift+Enter from Enter |
+| Up, Down | the lines of this text, then earlier texts |
+| Left, Right, Home, End, Ctrl+Left, Ctrl+Right | move |
+| Tab | complete a name, a module after `use`, or a name inside its braces; at the start of a line, indent. Shift+Tab goes back |
+| Ctrl+W, Ctrl+U, Ctrl+K, Ctrl+Y | cut a word, to the start, to the end; put it back |
+| Ctrl+C | drop the text. While a program runs, stop it: definitions stay, variables are lost |
+| Ctrl+D, `exit`, `quit()`, `:quit` | end |
+
+`:help` shows the keys, `:names` what is defined, `:clear` forgets it all. A pasted text is taken as it is and
+runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<file>` moves it and
+`AX_HISTORY=0` turns it off. From a pipe, `ax repl` reads the same texts and prints only values and errors.
+
 ## Verbs
 
 | Verb | What it does |
@@ -103,7 +145,7 @@ ax                                         # the prompt
 | `ax restricted test [options] f.ax` | the same for the file's `test_*` functions, native only. Exit status 0 only if every test ran and passed. |
 | `ax fmt [--check\|--verify] path...` | zero-configuration formatter, in place. `--check` exits 1 if any file would change; a directory argument walks its `.ax` files. |
 | `ax explain AXnnnn` | a paragraph on an error code; with no argument, list the codes. A bare number such as `10` means `AX0010`. |
-| `ax repl` | an interactive session reading expressions from standard input (`:quit` or Ctrl-D exits). |
+| `ax repl` | [the prompt](#the-prompt); the same as `ax` alone at a terminal. |
 | `ax lsp` | the language server on stdin/stdout, giving diagnostics as you edit (see `docs/editors/neovim.md`). |
 
 `ax help` prints the summary, `ax help build` or `ax build --help` the part about one command, and
