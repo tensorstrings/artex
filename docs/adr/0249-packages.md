@@ -1,0 +1,274 @@
+# ADR-0249: Packages
+
+- Status: Proposed
+- Date: 2026-12-28
+- Tags: packages, projects, modules, tooling, ADR-0064, ADR-0122, ADR-0176, ADR-0181, ADR-0245, ADR-0246, ADR-0247
+- Beads: artex-1mai, artex-ma74.8
+- Replaces: ADR-0061 (proposed, never built)
+- Research: [package managers](../research/package-managers-2026-12-28.md)
+
+## Context
+
+A program can use its own files and `std`. It cannot use code from another project. The wish is the ease of bun, cargo and uv.
+
+ADR-0061 planned this in July, for a compiler that no longer exists. Kept from it: minimal version selection, a lock file with content
+hashes, one store per machine. Dropped: `artex.toml`, a registry as the first step, sources from git as an exception.
+
+Four facts about Artex decide much of the design. All were checked by running `ax`.
+
+1. **Two modules cannot both declare a type of the same name, not even a private one** (AX0026). Effects, operations, handlers and enum variants
+   have the same rule. Two packages that each have a `Config` could not be used together.
+2. **An effect row does not say that a function reads files or uses the network** (ADR-0176, F1). `ax check` says `ok` to a function
+   without `performs` that runs a shell command. A row cannot be shown as a list of permissions.
+3. **`ax check --restricted` already finds what a program can reach**, with the path to it. It needs a `main`, and it reports
+   `std::net` as raw memory and foreign calls.
+4. **Nothing of a package runs at build time.** There are no build scripts. Constants call only `pure` functions, with a step limit
+   (ADR-0244), and one that reads a file is refused.
+
+## Decision
+
+### 1. `artex.pkg`
+
+```
+name = shop
+version = 0.3.0
+entry = main.ax
+
+dep money = ../money
+dep json = https://example.com/json 1.4.0
+dep http = https://example.com/http 9d2f0c1e5b7a4f3d8c6b1a0e9f8d7c6b5a4f3e2d
+```
+
+- `dep NAME = SOURCE`. The form of the source tells its kind: `./` or `../` is a directory, a URL is a git repository with a version
+  or a full commit, and a bare version (`dep json = 1.4.0`) is kept for a registry.
+- `NAME` is what `use` says. It is chosen here, so two packages called `json` can both be used. It is a letter, then letters, digits and `_`.
+- The file stays lines of `key = value`, split at the first `=`. An old toolchain stops at `dep json` as an unknown key, as ADR-0181 intended.
+- More keys: `version`, `lib`, `public` (point 2), `min` (point 3), `local` (point 7), and `test-dep` for packages that only `*_tests.ax` files use.
+- Import resolution must now read this file. Until today it asked only whether the file is there. An error in it then also stops
+  `ax check main.ax`.
+
+*Rejected:* TOML (a second format and a larger parser for one list); a `deps` section (the file has no sections); URLs in `use` as
+Deno began (the version is then in many files).
+
+### 2. Names in code
+
+```
+use json::{decode, encode}        // the package's main module
+use json::stream::{reader}        // another public module
+```
+
+- The first word of a path means, in this order of checking: `std`, a `dep` of this package, a module of this package.
+- **Nothing shadows.** A `dep` with the name of a file or directory at the package's root is an error. So is `dep std`.
+- Each package sees its own files, `std`, and its own `dep`s. It cannot name what a dependency depends on.
+- `use json` reads the file given by `lib` (default `lib.ax`). **Only that module is public.** `public = stream, pointer` adds others. The
+  rest cannot be named from outside. A list is needed because Artex has no re-exports.
+- `pub` is always enforced in a package. A flat file (ADR-0064) can pass alone and fail when imported, so a package is checked by the module rules.
+- A package with a `std/` directory is refused as a dependency. A project's own `std/` still replaces the library for the whole
+  program, with a note.
+- Inside the compiler a module is known by its package and its path, not by the word in `use`.
+
+*Rejected:* all modules public (every file becomes a promise to users); a prefix such as `pkg::json` (longer, and the ban on shadowing
+already makes it clear).
+
+**Two packages may use the same type name.** The rewrite of ADR-0122 must cover types, variants, effects, operations and handlers. A
+name in one module stays as it is; the others are renamed inside the compiler. `json::Config` becomes a legal type name. Values
+still print their own short name.
+
+ADR-0246 makes a constructor's number from its name. It must use the renamed name. When two numbers clash the compiler now stops
+and asks for a rename, which nobody can do in a dependency. By that ADR's figure (1 in 4,000 for 1,000 names) the chance is about 1 in 40 for
+10,000 names. The compiler should choose another number instead, by a fixed rule.
+
+### 3. Versions
+
+- Versions are `MAJOR.MINOR.PATCH`. For git, the tag `v1.4.0` is the version, and `version` in the package's file must agree.
+- **`1.4.0` means "at least 1.4.0, same major".** The version used is the highest of the minimums that the packages ask for. A new release
+  changes nothing until someone asks. No solver is needed.
+- `ax add` writes the newest version. `ax update` raises the minimums. For a package that only a dependency uses, it writes
+  `min https://.. = 1.4.2`, so that a fix below the first level does not have to wait.
+- **One version per major** in one program. For `0.x` the minor number counts as the major one, as in cargo.
+- Two majors of a package may stand side by side once types can share names. Their types are different types, and the error says so. Until then
+  the second major is refused, with the two packages that ask for it.
+- A commit instead of a version is taken as it is. If two packages want different commits, that is an error.
+
+*Rejected:* the newest compatible version plus a lock file, as cargo, bun and uv do. It gives fixes sooner and also bad releases sooner,
+needs a solver, and makes the lock file a source of truth. *Rejected:* one version per package, as Elm does. One slow package
+then holds back all others.
+
+### 4. Lock file, hashes, cache
+
+`artex.lock` is text, one sorted line per package, written by `ax` and committed:
+
+```
+lock = 1
+json 1.4.0 https://example.com/json 6f1c0b.. sha256:9a41.. may=-
+http 2.1.0 https://example.com/http 9d2f0c.. sha256:77be.. may=network
+```
+
+- Versions follow from the `artex.pkg` files alone. The lock file adds what they cannot say: the commit, the hash of the content, and what the code
+  may do (point 6). A merge conflict is solved by running `ax install`.
+- **The hash is taken over the files, not over an archive:** SHA-256 of the sorted list of each file's SHA-256 and path. Archives of the same files
+  can differ. The commit id is SHA-1 and only says where to look.
+- A package consists of its `.ax` files, `artex.pkg`, `README*` and `LICENSE*`. Nothing else is taken. Symbolic links, unsafe names and
+  names that differ only in case are refused.
+- The cache is `$XDG_CACHE_HOME/artex` (default `~/.cache/artex`), by hash, read-only. A package is written to a temporary directory, checked, and
+  then renamed into place. **The compiler reads it there.** Nothing is copied or linked into the project.
+- The cache also remembers the first hash seen for each URL and version. A tag that moves is an error, also in a new project.
+- `ax run`, `build`, `check`, `test` and `verify` fetch what the lock file names and the cache lacks. With a full cache they never use the network.
+  `--offline` forbids it. `--locked`, for CI, also forbids changing the lock file.
+- **`ax lsp` never fetches.** Opening a stranger's project in an editor must not contact a server that it chose.
+- `ax restricted` does not fetch either. It copies packages from the cache, and refuses if one is missing.
+
+The same lock file gives the same source text. With the same `ax`, the output is then the same.
+
+*Rejected:* a directory in the project such as `node_modules` (slow, and the source of undeclared imports); a binary lock file (bun
+gave it up); no lock file, as Go's design argued (Go still needs `go.sum`).
+
+### 5. Instances
+
+An instance may stand in any package (settled in ADR-0245). A program has one instance per structure and type, so two packages can clash.
+
+- The clash is an error that names both packages, both places, and who asked for each package.
+- `ax check` in a package, and `ax publish`, warn about an instance when neither the structure nor the type is the package's own. The
+  advice is to put it into a small package of its own, which others can share.
+- Adding such an instance can break a user, so the version check (point 7) counts it as a new major.
+- Two majors of one package clash if both have an instance for a type that is not theirs, such as `i64`. They then cannot be used together.
+- If clashes turn out to be common: one line in the *program's* `artex.pkg` that picks one of the two for everyone. Not built first.
+
+*Rejected:* each package uses its own instance. A set filled with one `Hash` and read with another loses values. *Rejected:* accept two
+instances with the same text. A later edit in one of them would break the program.
+
+### 6. What Artex can do better
+
+**Show what a package may do.** `ax add` prints it, the lock file keeps it, `ax tree` shows it.
+
+| Word | The code can |
+|---|---|
+| `-` | only compute, print and read standard input |
+| `files`, `env`, `network`, `commands` | use these. Program arguments count as `env` |
+| `native` | call foreign functions or use raw memory. **It can then do anything** |
+
+- It is found by the walk of `ax check --restricted`, over *all* code of the package: private functions, instances, handlers and the
+  bodies of macros. So it is the same for every user of the package.
+- Functions of `std` get a word by hand. `std::net` is `network`, and `std::sb`, which uses raw memory inside, is `-`. That is safe because a package cannot
+  replace `std`.
+- A function passed in by the caller counts for the caller.
+- **An update that adds a word is refused**, and nothing is changed. `ax update json --allow network` accepts it. It works the same without a terminal.
+- The words show in the diff of `artex.lock`, where a reviewer sees them.
+
+This is a report, not a wall. It shows a logger that starts to use the network. It does not show an HTTP client that sends your data
+elsewhere, or wrong results. The wall is `ax restricted`. The documentation must say so.
+
+Effect rows are shown too, as part of the API. They are not called permissions.
+
+**No code runs when a package is fetched or built.** There will be no build scripts and no install hooks. Compile-time code stays `pure` and
+limited. Input from files at compile time (ADR-0244, point 5) is not given to dependencies.
+
+**Proofs are redone, not believed.** Every build has the source, so `ax verify` can check a dependency's contracts here. A receipt from the
+author is never taken as proof. Today a false contract in an imported module fails the whole run. For packages, each gets one summary
+line, and a refuted contract inside it is a warning, but the claim is then not used for proofs about your code. What *your* calls must satisfy still fails the run.
+
+**The version number is checked.** `ax publish` compares public names, types, rows, `where` clauses and instances with the last version, and
+names the smallest version allowed. A stricter `where` on a parameter, or a wider row, is a new major. It cannot see changed behaviour.
+
+### 7. Commands
+
+| Command | Does |
+|---|---|
+| `ax add SOURCE [--as NAME]` | adds a package, writes both files, prints what it may do |
+| `ax remove NAME` | removes it |
+| `ax update [NAME]` | raises versions, prints old, new and new words |
+| `ax tree` | who needs what, with versions and words |
+| `ax install` | fetches all that the lock file names. For CI and before a flight; other commands do it by themselves |
+| `ax x SOURCE [args]` | runs a program from a package without adding it, as `uvx` and `bunx` |
+| `ax publish` | checks, tests, compares the API. For git it makes the tag and prints the command to push it |
+
+- **One file with dependencies.** Lines at the top, in the words of `artex.pkg`:
+
+  ```
+  #!/usr/bin/env ax
+  // dep json = https://example.com/json 1.4.0 sha256:9a41..
+  use json::{decode}
+  ```
+
+  `ax add SOURCE --script f.ax` writes the line with its hash. The project around the file is then ignored, as with uv. The hash covers that package
+  and not the ones below it; those are held by the cache's memory of first hashes. A lock file beside the script can come later.
+- **Working on two packages at once.** `local json = ../json` uses that directory instead. Only the program's own file counts, so it can stay when
+  the package is published.
+- **Workspaces** wait. `dep` with a path gives several packages in one repository today, with one lock file for the program.
+- `ax test --package json` runs a dependency's own tests, which are part of the package. There is no `ax bench`, so none for packages.
+- No features or optional dependencies. An unused package costs a download and nothing in the program.
+
+### 8. Where packages come from
+
+**Git first.** Anyone can publish today, private code works with the access people have, and there is nothing to run. The weak points are known:
+no short names, no search, an author can delete a repository, and dates can be forged.
+
+**A registry later, in two steps.** First only an index: static files that map a name to a git URL, versions and hashes, in a log that is only added
+to. Then copies of the files, so that nothing disappears. It needs names with an owner (`owner/json`), accounts through an existing
+sign-in, short-lived publishing tokens, a rule for disputes, and someone who answers reports of abuse. With true dates, `ax update` can skip versions younger than a day.
+
+Storage is cheap at first: Cloudflare R2 gives 10 GB and 10 million reads a month free, then takes $0.36 per million reads. The work is people.
+Large registries live on donations. Sources are in the research file.
+
+### 9. How fetching works
+
+**Transitional: the installed `git`,** started through a shell as other tools are. Port path: `git` is replaced by Artex code in this order.
+
+1. SHA-256 in Artex, at once. `ax verify --receipt` starts `sha256sum` today and can use it too.
+2. A registry's static files, first with the installed `curl`.
+3. In Artex: name lookup and connections beyond the local machine (`std::net` has only the local one), HTTP, gzip, then TLS 1.3 with
+   certificates.
+4. Git's own protocol over that HTTPS.
+
+TLS is the large part, and mistakes in it are silent. The hash in the lock file limits the harm: a false server can only matter when a package is
+added for the first time. So TLS comes last, and nothing waits for it.
+
+Rules for calling git, since URLs come from strangers' files:
+
+- only `https://` and `ssh://`; `file://` only in the program's own file (the tests use it); the URL is quoted and stands after `--`;
+- `GIT_ALLOW_PROTOCOL` set, `GIT_TERMINAL_PROMPT=0`, no hooks, no submodules, no LFS;
+- one version is fetched, not the history. Files are read as git objects, not checked out, so that no filter or line-ending setting changes them;
+- what comes back is data until its hash is checked and its names are safe.
+
+*Rejected:* `libcurl` or a TLS library through foreign calls. It is C inside our process, and hard to remove later.
+
+## Stages
+
+Each is useful alone. The self-host gate and the test suite run for each.
+
+| # | Gives | Touches | Tests |
+|---|---|---|---|
+| 1 | `dep` with a path, `lib`, `public`, no shadowing | `project.ax` (the file's keys), `llvm.ax` (`module_src`, `dep_modules`, `dg_mod_path`), `resolve.ax` (a package's `use`; `use http` beside `use http::client`, which fails today) | two small packages, one with a dependency of its own; one error test per rule; a program without packages compiles to the same bytes |
+| 2 | types, effects and handlers of the same name in different modules | `resolve.ax` (the rewrite of ADR-0122), printing, constructor numbers | two modules with `Config`, `log`, `Some`; both backends and the interpreter; the messages show the user's names |
+| 3 | git, `artex.lock`, the cache, `add`, `remove`, `update`, `tree`, `install` | a new module `pkg.ax`; SHA-256 in `std` | local git repositories; a moved tag, a changed file, no network, two runs at once, a kill in the middle, hostile URLs and file names; SHA-256 against its published examples |
+| 4 | what a package may do, and refused updates | `restrict.ax` (all code as the start, a word for each `std` function) | one package per word; a macro that hides a call; an update that adds `network`; every `std` function has a word |
+| 5 | scripts with `// dep`, `ax x` | `project.ax` | as `cli-smoke.sh` |
+| 6 | `ax publish` with the version check, `ax verify` summaries for packages | `pkg.ax`, the receipt | pairs of versions with the expected answer |
+| 7 | a registry index | `pkg.ax`; a separate service | static files served locally |
+| 8 | fetching without git and curl | `std::net`, new `std` modules | published test vectors, then real servers |
+
+Stage 2 is the largest change to the compiler. It helps programs without packages as well. Stage 1 can be used before it, with AX0026
+for equal names. Stage 4 should be there before packages are announced. If ADR-0245 is not merged by stage 1, two instances still replace each other
+in silence, so it should come first.
+
+Later, when builds get slow: take only the reachable functions of a package, as for `std` (ADR-0233), and check a package once per hash
+and compiler.
+
+## Questions for the user
+
+1. **Versions: the highest stated minimum, or the newest that fits?** Recommended: the minimum. Nothing changes until `ax update`, and a bad release does
+   not arrive by itself. The price: fixes do not either, and it differs from bun, cargo and uv.
+2. **An update that may do more: refuse, or warn?** Recommended: refuse until `--allow`. The price is one more step for honest updates.
+3. **Modules of a package: hidden unless listed, or all visible?** Recommended: hidden. The price is one more line in `artex.pkg`.
+4. **`ax publish` with too small a version: refuse, or warn?** Recommended: refuse, with an override. The price is more major versions.
+5. **A registry: when, and who answers for it?** Recommended: not before people share packages through git. The price is long URLs until then.
+
+Not asked now: whether files and network should become effects in the row, as ADR-0011 once meant. It would make every signature say it, and
+change nearly every program. The report above does not need it.
+
+## Consequences
+
+- An empty cache and no network means no build. The error names the package and `ax install`.
+- A deleted repository breaks new machines until there is a registry. Those with a cache go on.
+- `git` becomes necessary for packages from git, not for `ax` itself.
+- There are no numbered releases of `ax`, so a package cannot say which one it needs. New syntax will show as a syntax error in a package.
