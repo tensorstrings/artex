@@ -1,6 +1,6 @@
 # ADR-0243: The collector keeps cells in pages
 
-- Status: Proposed
+- Status: Accepted
 - Date: 2026-12-27
 - Tags: performance, memory, collector, ADR-0067, ADR-0124, ADR-0153, ADR-0192, ADR-0218, ADR-0240, ADR-0242
 - Beads: artex-gd7b, artex-qv0s, artex-ynwy
@@ -20,14 +20,15 @@ collections. `malloc` and the entries are the likely cause; that was not measure
 
 Only blocks from `ax_rt_new`: cells, the bytes of a Str, the captures of a closure. Nothing resizes them, and the runtime
 never frees them one by one. Blocks that can grow or be freed (`ax_mem`, `mem_alloc`) keep the registry, and so does
-everything above the largest size of a page. A `mem_free` of an address in a page does nothing, as with the windows of ADR-0218.
+everything above 512 bytes. A `mem_free` of an address in a page does nothing, as with the windows of ADR-0218; `mem_realloc` copies
+the block out.
 
 ### Pages
 
 - Memory comes in chunks of 1 MB, aligned to 1 MB, each cut into pages of 64 KB. The first page holds the chunk's tables.
-- A page has blocks of one size (steps of 8 bytes at first, then wider) and one kind: cell, bytes, or values.
+- A page has blocks of one size, from 16 to 512 bytes in steps of 8.
 - Each block has one byte of flags in the chunk's tables, not beside the block. They are today's three: live, walked as a
-  cell, walked conservatively.
+  cell, walked conservatively; and one for a block in use.
 - No address space is reserved ahead, because programs run under `ulimit -v`.
 
 ### Address to block
@@ -37,25 +38,34 @@ these blocks. The registry's snapshot stays for the rest, which is far smaller.
 
 ### Allocation and sweep
 
-Each size and kind has a current page and a list of free blocks. A sweep goes over the flags, not the blocks, and gives a page
-without live blocks back to the chunk, for any size. Collections start by the same rule as today.
+Each size has a current page; the next free block is the next flag that is 0. A sweep goes over the flags, not the blocks. It
+lists the pages with room for their size, and a page without live blocks can be used for any size again. Collections start by the same rule as today.
 
 ### What must stay true
 
 - Roots are found conservatively, and a block reached from one is walked conservatively too, also one that is half built.
 - A block made during a collection survives it.
+- A block that is used again is filled with zeros first.
 - `AX_GC_STRESS` fills freed blocks and never uses them again. `AX_GC_STATS` counts both sorts of blocks.
 - Regions and the explicit-roots entry behave as now.
 
-### Afterwards
+### Not done yet
 
-The kind of a page ends the guess from a block's first word for these blocks (artex-qv0s). Views under the collector
-(artex-ynwy) then need the root scans to look at odd words, and a rule for a small piece that keeps a large text alive.
+The walk still guesses from a block's first word whether it is a cell. A page for each kind (cells, bytes, values) ends that for
+these blocks (artex-qv0s). Views under the collector (artex-ynwy) need the root scans to look at odd words, and a rule for a small
+piece that keeps a large text alive.
 
-## How it is judged
+## Result
 
-The ledger and `binary_trees` with `AX_GC=1`, time and memory; the default build must not change. It is dropped if the ledger
-does not get clearly faster. The fuzzers run it under `AX_GC_STRESS`.
+With `AX_GC=1`, our backend, minimum of the runs, the same output:
+
+| | processor time | memory |
+|---|---|---|
+| ledger, 35,000 transactions | 0.196 -> 0.115 s | 116 -> 56 MB |
+| `binary_trees`, depth 16 | 1.99 -> 0.63 s | 91 -> 40 MB |
+
+The third collection of the ledger, with 535,000 blocks, takes 11 ms and took 44 ms. A build with the collector gets 2 KB larger. The
+default build is as fast as before.
 
 ## Alternatives
 

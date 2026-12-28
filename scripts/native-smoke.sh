@@ -151,6 +151,11 @@ want="by libc, in a region, 115 115"
 AX_GC=1 "$ax" build --native-only clib.ax
 for n in 0 100 1000; do [[ "$(AX_GC_STRESS=$n ./clib)" == "$want" ]]; done
 
+# Cells in pages (ADR-0243): thousands of collections while blocks of every size are freed and used again.
+AX_GC=1 AX_GC_STRESS=5000 AX_GC_STATS=1 "$ax" test "$root/compiler/selfhost/tests/pages_tests.ax" > pages.log 2>&1
+grep -q " 0 failed" pages.log
+(( $(grep -c GCSTATS pages.log) > 1000 ))
+
 # Outer variables assigned in a region (ADR-0211): the same output with and without the collector, and
 # under stress, where a value left in the arena reads as poison. Then a loop that must not grow.
 grep -v '^//' "$root/compiler/selfhost/tests/prep/ok_region_vars.ax" > rvars.ax
