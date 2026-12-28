@@ -148,6 +148,9 @@ runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<
 | `ax repl` | [the prompt](#the-prompt); the same as `ax` alone at a terminal. |
 | `ax lsp` | the language server on stdin/stdout, giving diagnostics as you edit (see `docs/editors/neovim.md`). |
 
+The compiler's errors, warnings and notes go to standard error. Standard output holds what the command was
+asked for: the program's own output, `ok`, the emitted text, the test and verify reports, and all of `--json`.
+
 `ax help` prints the summary, `ax help build` or `ax build --help` the part about one command, and
 `ax --version` the commit the toolchain was built from.
 
