@@ -1,0 +1,687 @@
+// selfhost/iface.ax - structures, instances and bounds (ADR-0245). ifparse.ax reads the declarations.
+//
+//   ifc_err    is each declaration right? Run by the check before it types a body.
+//   ifc_pass   finds the instance for each operation and writes a call of its function. A function with bounds gets a
+//              copy for each combination of types it is called with. Run by the check, by the grades and before code is made.
+//
+// A type parameter with a bound is a type of its own in the function that has it: `T` of `f` is written `T<2>f<2>`,
+// where <2> is chr(2). "@rv:<that name>" holds its bounds. Messages show `T` (shadow.ax). A parameter without a bound stays
+// dynamic. So the generic function is typed once with nothing known of `T` but its bounds, and each copy is typed again.
+//
+// A site that has no instance is left as it is. The type check refuses it, by the same functions (mres, ifc_lacks).
+
+use ast
+use ast::{ae_span, bool_sp, dym_best, is_narrow, is_upper, pos_at, rs_walk, streq, surface_fn}
+use ifparse
+use ifparse::{ip_name, ip_sub, ip_words}
+use listops::{has_elem, join_sep}
+use parse
+use parse::{nat_set, set_body}
+use typeck
+use eval::{is_builtin}
+use ugrade::{body_row_deep}
+use typeck::{carrier_key, infer_args, mres, not_err, op_iname, op_inst_res, op_nominal, raw_pt, tc, tl_tab, ty_name, ty_of_name, ty_render, type_loops}
+use typeck::{fe_arm, fe_cap, fe_clause_env, fe_def_env, fe_lam, fe_let, fe_scrut, fe_try}
+
+fn ic_mark() -> Str { chr(2) }
+pub fn ic_open(t: Str) -> Bool { for i in 0..len(t) { if ord(char_at(t, i)) == 2 { return true } }  false }
+// `T` for the marked name.
+pub fn ic_bare(t: Str) -> Str { for i in 0..len(t) { if ord(char_at(t, i)) == 2 { return substr(t, 0, i) } }  t }
+pub fn ic_rigid(s: Str, ft: Dyn) -> Bool { has(ft, "@ifc") && has(ft, "@rv:${s}") }
+
+// ── types as text ──
+// The text ty_of_name reads back. Inside brackets a function type is Dyn, as everywhere (parse.ax type_name_at).
+pub fn ifc_txt(t: Ty) -> Str { ic_txt(t, false) }
+fn ic_txt(t: Ty, inner: Bool) -> Str {
+    match t {
+        TyCon(h, a) =>
+        if h == "Ptr" { if len(a) == 1 { "Ptr[${raw_pt(t)}]" } else { "Ptr" } }
+        else if h == "Fn" { if inner || len(a) == 0 { "Dyn" } else { "fn(${ic_txts(a, 1)})->${ic_txt(get(a, 0), true)}" } }
+        else if len(a) == 0 { h } else { "${h}[${ic_txts(a, 0)}]" },
+        TyApp(h, a) => "${h}[${ic_txts(a, 0)}]",
+        TyTuple(a) => "(${ic_txts(a, 0)})",
+        TyErr => "Dyn",
+        _ => ty_render(t),
+    }
+}
+fn ic_txts(a: Dyn, from: i64) -> Str {
+    let out = []
+    for i in from..len(a) { push(out, ic_txt(get(a, i), true)) }
+    join_sep(out, ",")
+}
+fn ic_ty_sub(t: Ty, m: Dyn, ft: Dyn) -> Ty { let s = ifc_txt(t)  if ic_open(s) { ty_of_name(ip_sub(s, m), ft) } else { t } }
+
+// ── which structures a type has ──
+// a structure and all it requires, each once.
+pub fn ifc_sups(s: Str, ft: Dyn) -> Dyn { ic_sups(s, ft, []) }
+fn ic_sups(s: Str, ft: Dyn, acc: Dyn) -> Dyn {
+    if has_elem(acc, s) { return acc }
+    push(acc, s)
+    if has(ft, "@sup:${s}") { for p in get(ft, "@sup:${s}") { ic_sups(p[0], ft, acc) } }
+    acc
+}
+fn ic_rv_all(r: Str, ft: Dyn) -> Dyn {
+    let acc = []
+    for s in get(ft, "@rv:${r}") { ic_sups(s, ft, acc) }
+    acc
+}
+// "" when `t` has an instance of `s`, else why not.
+pub fn ifc_lacks(s: Str, t: Ty, ft: Dyn) -> Str {
+    let nm = match t { TyEnum(e) => e, _ => "" }
+    if len(nm) > 0 && ic_rigid(nm, ft) {
+        if has_elem(ic_rv_all(nm, ft), s) { return "" }
+        let bs = join_sep(get(ft, "@rv:${nm}"), " + ")
+        return "the type parameter `${ic_bare(nm)}` has no bound `${s}`\nhelp: declare it as `${ic_bare(nm)}: ${bs} + ${s}`"
+    }
+    let ck = carrier_key(t)
+    if len(ck) == 0 { return if ic_dyn(t) { ic_unknown(s) } else { "no instance of `${s}` for `${ty_name(t)}`" } }
+    if !has(ft, "@instance:${s}:${ck}") { return "no instance of `${s}` for `${ck}`" }
+    if !has(ft, "@ginst:${s}:${ck}") { return "" }
+    let g = get(ft, "@ginst:${s}:${ck}")
+    let as = ic_args(t, g)
+    for b in g[1] {
+        if !has(as, b[0]) { return ic_unknown(s) }
+        let r = ifc_lacks(b[1], get(as, b[0]), ft)
+        if len(r) > 0 { return "`${ty_name(t)}` has `${s}` only if its `${ic_bare(b[0])}` has `${b[1]}`: ${r}" }
+    }
+    ""
+}
+fn ic_unknown(s: Str) -> Str { "the type is not known here, so no instance of `${s}` can be chosen\nhelp: state the type, as in `let x: i64 = ..` or `let xs: List[i64] = ..`" }
+fn ic_dyn(t: Ty) -> Bool { match t { TyAny => true, TyErr => true, _ => false } }
+// the parameters of a generic instance, by name, for the type `t`: `instance[A: S] S[List[A]]` at List[i64] gives A = i64.
+fn ic_args(t: Ty, g: Dyn) -> Dyn {
+    let out = dict()
+    let ar = match t { TyApp(h, a) => a, TyCon(h, a) => a, _ => [] }
+    let txt: Str = g[2]
+    var i := 0
+    while i < len(txt) && char_at(txt, i) != "[" { i := i + 1 }
+    let ns = ic_split(txt, i + 1)
+    for j in 0..len(ns) { if j < len(ar) { insert(out, ns[j], get(ar, j)) } }
+    out
+}
+fn ic_split(s: Str, from: i64) -> Dyn {
+    let out = []
+    var a := from
+    for i in from..len(s) { let c = char_at(s, i)  if c == "," || c == "]" { push(out, substr(s, a, i - a))  a := i + 1 } }
+    out
+}
+// the structure among the bounds of the parameter `r` that has the operation, in the words of typeck.ax mres.
+pub fn ifc_bound_op(r: Str, op: Str, argc: i64, ft: Dyn) -> Str {
+    var found := ""
+    for s in ic_rv_all(r, ft) {
+        if ic_arity(s, op, ft) == argc + 1 { if len(found) > 0 { return "amb:${found}:${s}" }  found := s }
+    }
+    if len(found) > 0 { "i:${found}" } else { "" }
+}
+fn ic_arity(s: Str, op: Str, ft: Dyn) -> i64 {
+    for o in ifc_ops(s, ft) { if o[0] == op { return o[1] } }
+    0 - 1
+}
+// the operations of a structure, [[op, number of parameters, token]]. One that only a law names is one too.
+pub fn ifc_ops(s: Str, ft: Dyn) -> Dyn {
+    let out = []
+    let seen = dict()
+    if has(ft, "@sopn:${s}") { for o in get(ft, "@sopn:${s}") { push(out, o)  insert(seen, o[0], 1) } }
+    if has(ft, "@slaws:${s}") {
+        for l in get(ft, "@slaws:${s}") { ic_law_ops(l[1], out, seen, ft) }
+    }
+    out
+}
+fn ic_law_ops(e: AE, out: Dyn, seen: Dyn, ft: Dyn) -> i64 {
+    match e {
+        ACall(f, a, sp) => {
+            if !has(seen, f) && !has(ft, f) && !has(ft, "@op:${f}") && ord(f) != 64 && !is_builtin(f) { push(out, [f, len(a), sp])  insert(seen, f, 1) }
+            for x in a { ic_law_ops(x, out, seen, ft) }
+        },
+        _ => { for x in ic_kids(e) { ic_law_ops(x, out, seen, ft) } },
+    }
+    0
+}
+fn ic_kids(e: AE) -> Dyn {
+    match e {
+        AAdd(a, b) => [a, b], ASub(a, b) => [a, b], AMul(a, b) => [a, b], ADiv(a, b) => [a, b], AMod(a, b) => [a, b],
+        ALt(a, b) => [a, b], AGt(a, b) => [a, b], ALe(a, b) => [a, b], AGe(a, b) => [a, b], AEq(a, b) => [a, b], ANe(a, b) => [a, b],
+        AAnd(a, b) => [a, b], AOr(a, b) => [a, b], AIf(c, t, el) => [c, t, el], ACtor(t, a, sp) => a, AField(b, f) => [b],
+        _ => [],
+    }
+}
+
+// ── the check of the declarations ──
+pub fn ifc_err(ft: Dyn) -> Str {
+    if has(ft, "@ifcerr") { return get(ft, "@ifcerr") }
+    let ks = keys(ft)
+    for k in ks {
+        if substr(k, 0, 9) == "@dbounds:" {
+            for b in get(ft, k) { if !has(ft, "@structure:${b[1]}") { return "unknown structure bound `${b[1]}` on type parameter `${b[0]}` of `${substr(k, 9, len(k) - 9)}`" } }
+        }
+    }
+    if !has(ft, "@ifc") { return "" }
+    ic_prep(ft)
+    for k in ks {
+        if substr(k, 0, 11) == "@structure:" { let e = ic_sup_err(substr(k, 11, len(k) - 11), ft)  if len(e) > 0 { return e } }
+    }
+    for k in ks {
+        if substr(k, 0, 10) == "@instance:" { let iv = get(ft, k)  let e = ic_inst_err(iv[0], iv[1], iv[2], ft)  if len(e) > 0 { return e } }
+    }
+    ""
+}
+fn ic_decls(pre: Str, ft: Dyn) -> Dyn { let out = []  for k in keys(ft) { if substr(k, 0, len(pre)) == pre { push(out, substr(k, len(pre), len(k) - len(pre))) } }  out }
+fn ic_dym(s: Str, xs: Dyn) -> Str { let c = dym_best(s, xs)  if len(c) > 0 { "\nhelp: did you mean `${c}`?" } else { "" } }
+fn ic_sup_err(s: Str, ft: Dyn) -> Str {
+    if !has(ft, "@sup:${s}") { return "" }
+    for p in get(ft, "@sup:${s}") {
+        if !has(ft, "@structure:${p[0]}") { return pos_at(p[1], "structure `${s}` requires `${p[0]}`, but no structure is called that${ic_dym(p[0], ic_decls("@structure:", ft))}") }
+        if has_elem(ifc_sups(p[0], ft), s) { return pos_at(p[1], "structure `${s}` requires itself, through `${p[0]}`") }
+    }
+    ""
+}
+fn ic_inst_err(s: Str, c: Str, at: i64, ft: Dyn) -> Str {
+    if !has(ft, "@structure:${s}") { return pos_at(at, "instance of `${s}`, but no structure is called that${ic_dym(s, ic_decls("@structure:", ft))}") }
+    let ce = ic_type_err(s, c, ft)
+    if len(ce) > 0 { return pos_at(at, "in instance `${s}[${c}]`: ${ce}") }
+    let g = if has(ft, "@ginst:${s}:${c}") { get(ft, "@ginst:${s}:${c}") } else { [[], [], c] }
+    for b in g[1] { if !has(ft, "@structure:${b[1]}") { return pos_at(at, "in instance `${s}[${c}]`: unknown structure bound `${b[1]}` on type parameter `${ic_bare(b[0])}`${ic_dym(b[1], ic_decls("@structure:", ft))}") } }
+    let known = ifc_ops(s, ft)
+    let names = []
+    for o in known { push(names, o[0]) }
+    let ops = get(ft, "@iops:${s}:${c}")
+    for o in ops {
+        let n = ic_arity(s, o[0], ft)
+        if n < 0 { return pos_at(o[3], "in instance `${s}[${c}]`: structure `${s}` has no operation `${o[0]}`${ic_dym(o[0], names)}") }
+        if n != len(o[1]) { return pos_at(o[3], "in instance `${s}[${c}]` op `${o[0]}`: takes ${len(o[1])} parameter(s), but structure `${s}` declares ${n}") }
+    }
+    let miss = []
+    for n in names { var hit := false  for o in ops { if o[0] == n { hit := true } }  if !hit { push(miss, "`${n}`") } }
+    if len(miss) > 0 { return pos_at(at, "instance `${s}[${c}]` does not define ${join_sep(miss, ", ")}\nhelp: define every operation of the structure, or give it a default there: `op(..) -> R = expression`") }
+    if has(ft, "@sup:${s}") {
+        let t = ty_of_name(g[2], ft)
+        for p in get(ft, "@sup:${s}") {
+            let r = ifc_lacks(p[0], t, ft)
+            if len(r) > 0 { return pos_at(at, "instance `${s}[${c}]`: structure `${s}` requires `${p[0]}`, and ${r}") }
+        }
+    }
+    ""
+}
+fn ic_type_err(s: Str, c: Str, ft: Dyn) -> Str {
+    if has(ft, "@s:${c}") || has(ft, "@e:${c}") {
+        if has(ft, "@ginst:${s}:${c}") { return ic_params_err(c, if has(ft, "@tp:${c}") { len(get(ft, "@tp:${c}")) } else { 0 }, ft, s) }
+        return ""
+    }
+    if has(ft, "@alias:${c}") { let a = get(ft, "@alias:${c}")  return "`${c}` is another name of `${a}`\nhelp: declare the instance for `${a}`" }
+    if has(ft, "@ginst:${s}:${c}") && (c == "List" || c == "Dict") { return ic_params_err(c, if c == "List" { 1 } else { 2 }, ft, s) }
+    if c == "i64" || c == "f64" || c == "f32" || c == "Str" || c == "Bool" || c == "List" || c == "Dict" || c == "Array" { return "" }
+    if c == "float" { return "`float` is another name of `f64`\nhelp: declare the instance for `f64`" }
+    if is_narrow(c) { return "a `${c}` is an `i64` when the program runs, so it has no instance of its own\nhelp: declare the instance for `i64`" }
+    if c == "Dyn" { return "`Dyn` is no type of its own: an instance is chosen by the type that is known when the program is compiled" }
+    if has(ft, "@x:${c}") || c == "Ptr" || c == "Field" { return "`${c}` cannot have an instance" }
+    "unknown type `${c}`${ic_dym(c, concat_l(ic_decls("@s:", ft), ic_decls("@e:", ft)))}"
+}
+fn concat_l(a: Dyn, b: Dyn) -> Dyn { for x in b { push(a, x) }  a }
+fn ic_params_err(c: Str, want: i64, ft: Dyn, s: Str) -> Str {
+    let n = len(get(ft, "@ginst:${s}:${c}")[0])
+    if n == want { "" } else { "`${c}` has ${want} type parameter(s), not ${n}" }
+}
+
+// ── the parameters with bounds as types ──
+// Gives each its marked name, in the header, the body and the loops of the body. Once for a table.
+fn ic_prep(ft: Dyn) -> i64 {
+    if has(ft, "@ifcprep") { return 0 }
+    insert(ft, "@ifcprep", 1)
+    let ks = keys(ft)
+    let loops = ic_loops(ks)
+    for k in ks {
+        if substr(k, 0, 8) == "@bounds:" {
+            let f = substr(k, 8, len(k) - 8)
+            if has(ft, f) {
+                let m = ic_marks(get(ft, k), f, ft)
+                insert(ft, k, ic_bsub(get(ft, k), m))
+                insert(ft, f, ic_rec_sub(get(ft, f), m, dict(), ft))
+                if has(loops, f) { for h in get(loops, f) { insert(ft, h, ic_rec_sub(get(ft, h), m, dict(), ft)) } }
+            }
+        }
+        else if substr(k, 0, 7) == "@ginst:" {
+            let g = get(ft, k)
+            let m = ic_marks(g[1], "ginst$${ip_word_txt(substr(k, 7, len(k) - 7))}", ft)
+            insert(ft, k, [ic_names(g[0], m), ic_bsub(g[1], m), ip_sub(g[2], m)])
+        }
+    }
+    0
+}
+fn ip_word_txt(k: Str) -> Str { var s := ""  for i in 0..len(k) { s := concat(s, if char_at(k, i) == ":" { "$" } else { char_at(k, i) }) }  s }
+fn ic_marks(bs: Dyn, owner: Str, ft: Dyn) -> Dyn {
+    let m = dict()
+    for b in bs {
+        let r = "${b[0]}${ic_mark()}${owner}${ic_mark()}"
+        if !has(m, b[0]) { insert(m, b[0], r)  insert(ft, "@rv:${r}", []) }
+        push(get(ft, "@rv:${r}"), b[1])
+    }
+    m
+}
+fn ic_bsub(bs: Dyn, m: Dyn) -> Dyn { let out = []  for b in bs { push(out, [get(m, b[0]), b[1]]) }  out }
+fn ic_names(xs: Dyn, m: Dyn) -> Dyn { let out = []  for x in xs { push(out, ip_sub(x, m)) }  out }
+// the loop helpers of each function, by its name.
+fn ic_loops(ks: Dyn) -> Dyn {
+    let out = dict()
+    for k in ks {
+        if substr(k, 0, 6) == "$loop$" {
+            let f = surface_fn(k)
+            if !has(out, f) { insert(out, f, []) }
+            push(get(out, f), k)
+        }
+        else if substr(k, 0, 8) == "@op:$lx$" {
+            // the way out of a loop, or of the function, is an operation of its own effect
+            let lp = concat("$loop$", substr(k, 8, len(k) - 8))
+            let f = concat("@op:", surface_fn(lp))
+            if !has(out, f) { insert(out, f, []) }
+            push(get(out, f), substr(k, 4, len(k) - 4))
+        }
+    }
+    out
+}
+
+// ── a record or a body with some type names replaced, and with loops of another function name (`rn`: [from, to]) ──
+fn ic_rec_sub(rec: Dyn, m: Dyn, rn: Dyn, ft: Dyn) -> Dyn {
+    let out = []
+    for i in 0..len(rec) {
+        if i == 1 { push(out, ic_sub(get(rec, 1), m, rn, ft)) }
+        else if i == 4 || i == 7 { push(out, ic_names(get(rec, i), m)) }
+        else if i == 5 { push(out, ip_sub(get(rec, 5), m)) }
+        else { push(out, get(rec, i)) }
+    }
+    out
+}
+fn ic_ty_call(f: Str) -> Bool { ord(f) == 64 && (substr(f, 0, 4) == "@ty:" || substr(f, 0, 7) == "@alloc:" || substr(f, 0, 8) == "@sizeof:" || substr(f, 0, 5) == "@bop:" || substr(f, 0, 6) == "@cast:") }
+fn ic_call_nm(f: Str, m: Dyn, rn: Dyn) -> Str {
+    if ic_ty_call(f) { ip_sub(f, m) }
+    else if len(rn) > 0 && ord(f) == 36 {
+        let a: Str = rn[0]
+        let n = 5 + len(a)
+        if substr(f, 0, 7 + len(a)) == "$loop$${a}$" { "$loop$${rn[1]}${substr(f, n + 1, len(f) - n - 1)}" }
+        else if substr(f, 0, n) == "$lx$${a}$" || substr(f, 0, n) == "$le$${a}$" { "${substr(f, 0, 4)}${rn[1]}${substr(f, n - 1, len(f) - n + 1)}" }
+        else { f }
+    }
+    else { f }
+}
+fn ic_sub_l(xs: Dyn, m: Dyn, rn: Dyn, ft: Dyn) -> Dyn { let out = []  for x in xs { push(out, ic_sub(x, m, rn, ft)) }  out }
+fn ic_sub(e: AE, m: Dyn, rn: Dyn, ft: Dyn) -> AE {
+    match e {
+        ANum(n, sp) => e, AStr(s, sp) => e, AVar(x, sp) => e,
+        AAdd(a, b) => AAdd(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)), ASub(a, b) => ASub(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        AMul(a, b) => AMul(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)), ADiv(a, b) => ADiv(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        AMod(a, b) => AMod(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)), ALt(a, b) => ALt(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        AGt(a, b) => AGt(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)), ALe(a, b) => ALe(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        AGe(a, b) => AGe(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)), AEq(a, b) => AEq(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        ANe(a, b) => ANe(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)), AAnd(a, b) => AAnd(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        AOr(a, b) => AOr(ic_sub(a, m, rn, ft), ic_sub(b, m, rn, ft)),
+        ALet(x, v, b) => ALet(x, if len(rn) > 0 && substr(x, 0, 4) == "$lc$" { ic_lc(x, v, m, ft) } else { ic_sub(v, m, rn, ft) }, ic_sub(b, m, rn, ft)),
+        AIf(c, t, el) => AIf(ic_sub(c, m, rn, ft), ic_sub(t, m, rn, ft), ic_sub(el, m, rn, ft)),
+        ACall(f, a, sp) => {
+            let a2 = ic_sub_l(a, m, rn, ft)
+            if f == "as_data" && len(a) == 2 { match get(a, 1) { AStr(t, s2) => { set(a2, 1, AStr(ip_sub(t, m), s2)) }, _ => { 0 } } }
+            ACall(ic_call_nm(f, m, rn), a2, sp)
+        },
+        ACtor(t, a, sp) => ACtor(if len(a) == 0 && has(m, t) { get(m, t) } else { t }, ic_sub_l(a, m, rn, ft), sp),
+        AMatch(s, arms) => {
+            let out = []
+            for a in arms { push(out, match a { Arm(p, g, b) => Arm(p, ic_sub_l(g, m, rn, ft), ic_sub(b, m, rn, ft)) }) }
+            AMatch(ic_sub(s, m, rn, ft), out)
+        },
+        AField(b, f) => AField(ic_sub(b, m, rn, ft), f),
+        AWith(h, b) => AWith(h, ic_sub(b, m, rn, ft)),
+        ALam(p, pty, b) => ALam(p, ic_names(pty, m), ic_sub(b, m, rn, ft)),
+        ATry(b, mt, h) => ATry(ic_sub(b, m, rn, ft), [ic_call_nm(get(mt, 0), m, rn), get(mt, 1)], ic_sub(h, m, rn, ft)),
+        AWithCap(c, h, b) => AWithCap(c, h, ic_sub(b, m, rn, ft)),
+        APerform(cx, o, a) => APerform(ic_sub(cx, m, rn, ft), o, ic_sub_l(a, m, rn, ft)),
+    }
+}
+// The list of `[e for x in xs]` is typed by its place in the source ("@lct", typeck.ax lc_birth), which all copies of a
+// function share. So a copy states the type at the list.
+fn ic_lc(x: Str, v: AE, m: Dyn, ft: Dyn) -> AE {
+    match v {
+        ACall(f, a, sp) => {
+            if f != "list" || len(a) > 0 { return v }
+            let t = if has(ft, "@lct") && has(get(ft, "@lct"), x) { ip_sub(ifc_txt(get(get(ft, "@lct"), x)), m) } else { "List" }
+            ACall("@ty:${t}", [ACall("list", list(), 0 - 1)], sp)
+        },
+        _ => v,
+    }
+}
+
+// ── the pass ──
+// `keep`: the table of a check keeps the generic functions, to type them. The others get an empty body, which nothing calls.
+pub fn ifc_pass(ft: Dyn, keep: Bool) -> i64 {
+    if !has(ft, "@ifc") || has(ft, "@ifcdone") || has(ft, "@ifcerr") { return 0 }
+    ic_prep(ft)
+    // tc reads the variants of an enum under "@t:", which only the table of the type check has.
+    let w = dict()
+    for k in keys(ft) { insert(w, k, get(ft, k))  if substr(k, 0, 4) == "@vt:" && !has(ft, "@t:${substr(k, 4, len(k) - 4)}") { insert(w, "@t:${substr(k, 4, len(k) - 4)}", get(ft, k)) } }
+    let ks = keys(w)
+    let loops = ic_loops(ks)
+    let cx = insert(insert(insert(dict(), "ft", w), "todo", []), "loops", loops)
+    type_loops(w)
+    for k in ks { if substr(k, 0, 4) == "$im$" { ic_ret(k, w) } }
+    // the generic ones first: a copy is made from the body with the operations of `T` written out.
+    let gen = dict()
+    for k in ks { if substr(k, 0, 8) == "@bounds:" { let f = substr(k, 8, len(k) - 8)  if has(w, f) { insert(gen, f, 1) } } }
+    let src = dict()
+    insert(cx, "src", src)
+    for k in ks { if ord(k) != 64 && has(gen, surface_fn(k)) { insert(src, k, ic_body(k, w, cx)) } }
+    for k in ks {
+        if ord(k) != 64 { if !has(src, k) { insert(w, k, ic_body(k, w, cx)) } }
+        else if substr(k, 0, 3) == "@h:" { let row = get(w, k)  insert(w, k, [get(row, 0), iw(get(row, 1), fe_clause_env(k, get(row, 0), w), cx)]) }
+    }
+    let todo = get(cx, "todo")
+    var i := 0
+    while i < len(todo) { let t = get(todo, i)  insert(w, t, ic_body(t, w, cx))  i := i + 1 }
+    for k in keys(w) { if substr(k, 0, 3) != "@t:" && k != "@lptab" && k != "@lct" { insert(ft, k, get(w, k)) } }
+    // an instance states no effects, so the check takes those its body has: a caller with a `performs` row must name them.
+    if keep { for k in keys(ft) { if substr(k, 0, 4) == "$im$" { let row = body_row_deep(get(get(ft, k), 1), dict(), ft)  if len(row) > 0 { insert(ft, concat("@row:", k), row) } } } }
+    if !keep { for k in keys(src) { insert(ft, k, ic_stub(get(ft, k))) } }
+    insert(ft, "@ifcdone", 1)
+    0
+}
+// every method in the bodies of `ft` that means a function: [function, token]. For methvis.ax.
+pub fn ifc_sites(ft: Dyn) -> Dyn {
+    let sites = []
+    let ks = keys(ft)
+    let cx = insert(insert(insert(insert(insert(dict(), "ft", ft), "src", ft), "todo", []), "loops", ic_loops(ks)), "sites", sites)
+    let out = []
+    for k in ks {
+        let n = len(sites)
+        if ord(k) != 64 { ic_body(k, ft, cx) }
+        else if substr(k, 0, 3) == "@h:" { let row = get(ft, k)  iw(get(row, 1), fe_clause_env(k, get(row, 0), ft), cx) }
+        for i in n..len(sites) {
+            let s = get(sites, i)
+            let own = if ord(k) == 64 { 0 } else { let f = surface_fn(k)  if has(ft, f) { get(get(ft, f), 8) } else { 0 } }
+            push(out, [s[0], if s[1] >= 0 { s[1] } else { own }])
+        }
+    }
+    out
+}
+fn ic_body(k: Str, w: Dyn, cx: Dyn) -> Dyn { let rec = get(w, k)  set_body(rec, iw(get(rec, 1), fe_def_env(k, rec, w), cx)) }
+fn ic_stub(rec: Dyn) -> Dyn {
+    let dy = []
+    for p in get(rec, 0) { push(dy, "Dyn") }
+    [get(rec, 0), ANum(0, 0 - 1), list(), list(), dy, "Dyn", get(rec, 6), list(), get(rec, 8)]
+}
+// an operation whose structure states no result has the type of its body.
+fn ic_ret(k: Str, w: Dyn) -> i64 {
+    let rec = get(w, k)
+    if get(rec, 5) != "Dyn" { return 0 }
+    let t = tc(get(rec, 1), insert(fe_def_env(k, rec, w), "@mret", 1), w)
+    let s = ifc_txt(t)
+    if s != "Dyn" && not_err(t) {
+        let out = []
+        for i in 0..len(rec) { push(out, if i == 5 { s } else { get(rec, i) }) }
+        insert(w, k, out)
+    }
+    0
+}
+
+// the walk: `e` with each operation as a call. The types come from the checker, so a site means here what it means there.
+fn iw_l(xs: Dyn, te: Dyn, cx: Dyn) -> Dyn { let out = []  for x in xs { push(out, iw(x, te, cx)) }  out }
+fn iw(e: AE, te: Dyn, cx: Dyn) -> AE {
+    let ft = get(cx, "ft")
+    match e {
+        ANum(n, sp) => e, AStr(s, sp) => e, AVar(x, sp) => e,
+        AAdd(a, b) => iw_op(a, b, 0, te, cx), ASub(a, b) => iw_op(a, b, 2, te, cx), AMul(a, b) => iw_op(a, b, 1, te, cx), ADiv(a, b) => iw_op(a, b, 3, te, cx),
+        AEq(a, b) => iw_op(a, b, 4, te, cx), ANe(a, b) => iw_op(a, b, 5, te, cx),
+        AMod(a, b) => AMod(iw(a, te, cx), iw(b, te, cx)), ALt(a, b) => ALt(iw(a, te, cx), iw(b, te, cx)), AGt(a, b) => AGt(iw(a, te, cx), iw(b, te, cx)),
+        ALe(a, b) => ALe(iw(a, te, cx), iw(b, te, cx)), AGe(a, b) => AGe(iw(a, te, cx), iw(b, te, cx)),
+        AAnd(a, b) => AAnd(iw(a, te, cx), iw(b, te, cx)), AOr(a, b) => AOr(iw(a, te, cx), iw(b, te, cx)),
+        ALet(x, v, b) => { let v2 = iw(v, te, cx)  ALet(x, v2, iw(b, fe_let(x, v2, te, ft), cx)) },
+        AIf(c, t, el) => AIf(iw(c, te, cx), iw(t, te, cx), iw(el, te, cx)),
+        ACall(f, a, sp) => iw_call(f, iw_l(a, te, cx), sp, te, cx),
+        ACtor(t, a, sp) => ACtor(t, iw_l(a, te, cx), sp),
+        AMatch(s, arms) => {
+            let s2 = iw(s, te, cx)
+            let st = fe_scrut(s2, te, ft)
+            let out = []
+            for a in arms { push(out, match a { Arm(p, g, b) => { let ae = fe_arm(p, st, te, ft)  Arm(p, iw_l(g, ae, cx), iw(b, ae, cx)) } }) }
+            AMatch(s2, out)
+        },
+        AField(b, f) => AField(iw(b, te, cx), f),
+        AWith(h, b) => AWith(h, iw(b, te, cx)),
+        ALam(p, pty, b) => ALam(p, pty, iw(b, fe_lam(p, pty, te, ft), cx)),
+        ATry(b, m, h) => ATry(iw(b, te, cx), m, iw(h, fe_try(m, te, ft), cx)),
+        AWithCap(c, h, b) => AWithCap(c, h, iw(b, fe_cap(c, te), cx)),
+        APerform(r, o, a) => iw_method(r, o, iw_l(a, te, cx), te, cx),
+    }
+}
+// `+ - * /`, `==` and `!=` on a type that has them by an instance.
+fn iw_op(a: AE, b: AE, kind: i64, te: Dyn, cx: Dyn) -> AE {
+    let ft = get(cx, "ft")
+    let a2 = iw(a, te, cx)
+    let b2 = iw(b, te, cx)
+    let ta = tc(a2, te, ft)
+    // a site that is wrong stays as it is: the check has the message for it
+    let plain = if kind == 0 { AAdd(a2, b2) } else if kind == 1 { AMul(a2, b2) } else if kind == 2 { ASub(a2, b2) } else if kind == 3 { ADiv(a2, b2) } else if kind == 4 { AEq(a2, b2) } else { ANe(a2, b2) }
+    if op_nominal(ta) && has(ft, "@ifc") && not_err(tc(plain, te, ft)) {
+        let op = if kind >= 4 { "eq" } else { op_iname(kind) }
+        let r = op_inst_res(ta, tc(b2, te, ft), op, ft)
+        if substr(r, 0, 2) == "i:" {
+            let c = iw_opcall(substr(r, 2, len(r) - 2), ta, op, [a2, b2], ae_span(a), cx)
+            return if kind == 5 { AIf(c, ANum(0, bool_sp(0 - 1)), ANum(1, bool_sp(0 - 1))) } else { c }
+        }
+    }
+    plain
+}
+// the operation `op` of `s` for the type `t`. While `t` is open the name says all of it, and the copy finds the function.
+fn iw_opcall(s: Str, t: Ty, op: Str, args: Dyn, sp: i64, cx: Dyn) -> AE {
+    let ft = get(cx, "ft")
+    let txt = ifc_txt(t)
+    if ic_open(txt) { return ACall("@bop:${s}|${txt}|${op}", args, sp) }
+    let ck = carrier_key(t)
+    let f = ip_name(s, ck, op)
+    if has(ft, "@bounds:${f}") {
+        let m = dict()
+        let as = ic_args(t, get(ft, "@ginst:${s}:${ck}"))
+        // the function has the names of its own header, the instance those of its own: the same names but for the mark.
+        for b in get(ft, "@bounds:${f}") { for k in keys(as) { if ic_bare(k) == ic_bare(b[0]) { insert(m, b[0], ifc_txt(get(as, k))) } } }
+        return ACall(iw_copy(f, m, sp, cx), args, sp)
+    }
+    ACall(f, args, sp)
+}
+fn iw_call(f: Str, args: Dyn, sp: i64, te: Dyn, cx: Dyn) -> AE {
+    let ft = get(cx, "ft")
+    if ord(f) == 64 && substr(f, 0, 5) == "@bop:" {
+        let p = ic_bars(f, 5)
+        return iw_opcall(p[0], ty_of_name(p[1], ft), p[2], args, sp, cx)
+    }
+    if !has(ft, "@bounds:${f}") || !has(ft, f) || has(te, f) { return ACall(f, args, sp) }
+    let rec = get(ft, f)
+    if len(args) != len(get(rec, 0)) { return ACall(f, args, sp) }
+    let su = infer_args(args, get(rec, 4), get(rec, 7), nat_set(get(rec, 4), get(rec, 5), get(rec, 7), ft), 0, te, ft, dict())
+    if has(su, "@bad") { return ACall(f, args, sp) }
+    let m = dict()
+    for b in get(ft, "@bounds:${f}") {
+        if !has(su, b[0]) || len(ifc_lacks(b[1], get(su, b[0]), ft)) > 0 { return ACall(f, args, sp) }
+        let t = ifc_txt(get(su, b[0]))
+        if ic_open(t) { return ACall(f, args, sp) }
+        insert(m, b[0], t)
+    }
+    ACall(iw_copy(f, m, sp, cx), args, sp)
+}
+pub fn ic_bars(f: Str, from: i64) -> Dyn {
+    let out = []
+    var a := from
+    for i in from..len(f) { if char_at(f, i) == "|" { push(out, substr(f, a, i - a))  a := i + 1 } }
+    push(out, substr(f, a, len(f) - a))
+}
+fn iw_method(r0: AE, op: Str, args: Dyn, te: Dyn, cx: Dyn) -> AE {
+    let ft = get(cx, "ft")
+    let st = ifc_static(r0, te, ft)
+    if len(st) > 0 {
+        let t = ty_of_name(st, ft)
+        let r = mres(t, op, len(args) - 1, ft)
+        return if substr(r, 0, 2) == "i:" && len(ifc_lacks(substr(r, 2, len(r) - 2), t, ft)) == 0 && not_err(tc(APerform(r0, op, args), te, ft)) { iw_opcall(substr(r, 2, len(r) - 2), t, op, args, ae_span(r0), cx) } else { APerform(r0, op, args) }
+    }
+    let rc = iw(r0, te, cx)
+    let ct = tc(rc, te, ft)
+    if !not_err(ct) || ic_dyn(ct) { return APerform(rc, op, args) }
+    let r = mres(ct, op, len(args), ft)
+    let all = [rc]
+    for a in args { push(all, a) }
+    if r == "f" && has(cx, "sites") { push(get(cx, "sites"), [op, ic_first_sp(all)]) }
+    if substr(r, 0, 2) == "i:" {
+        let s = substr(r, 2, len(r) - 2)
+        if carrier_key(ct) != "Array" && len(ifc_lacks(s, ct, ft)) == 0 && not_err(tc(APerform(rc, op, args), te, ft)) { return iw_opcall(s, ct, op, all, ae_span(rc), cx) }
+    }
+    else if r == "f" && has(ft, "@bounds:${op}") {
+        // a call that stays open is written as a method again, so the copy looks at it anew.
+        match iw_call(op, all, ae_span(rc), te, cx) { ACall(g, a, sp) => { if g != op { return ACall(g, a, sp) } }, _ => { 0 } }
+    }
+    APerform(rc, op, args)
+}
+fn ic_first_sp(xs: Dyn) -> i64 { for x in xs { if ae_span(x) >= 0 { return ae_span(x) } }  0 - 1 }
+// the type a receiver names, `T.zero()` or `i64.zero()`; "" when the receiver is a value.
+pub fn ifc_static(e: AE, te: Dyn, ft: Dyn) -> Str {
+    match e {
+        AVar(x, sp) => if (x == "i64" || x == "f64" || x == "f32") && !has(te, x) && !has(ft, x) { x } else { "" },
+        ACtor(t, a, sp) =>
+        if len(a) > 0 || ord(t) == 64 { "" }
+        else if t == "Str" || t == "Bool" || ic_rigid(t, ft) { t }
+        else if has(ft, "@s:${t}") { if len(get(ft, "@s:${t}")) > 0 { t } else { "" } }
+        else if has(ft, "@e:${t}") && !has(ft, "@t:${t}") && !has(ft, "@vt:${t}") { t } else { "" },
+        _ => "",
+    }
+}
+
+// The type inside `t` whose `==` is an instance, or "". The derived `==` of the outer type compares its parts by their
+// fields and cannot call it (ADR-0151), so the check refuses the comparison.
+pub fn ifc_eq_inner(t: Ty, ft: Dyn) -> Str {
+    if !has(ft, "@eqover") { return "" }
+    match t { TyApp(h, a) => { 0 }, TyCon(h, a) => { 0 }, TyEnum(e) => { 0 }, TyTuple(a) => { 0 }, _ => { return "" } }
+    ic_eq_in(ifc_txt(t), get(ft, "@eqover"), dict(), ft)
+}
+fn ic_eq_in(t: Str, ov: Dyn, seen: Dyn, ft: Dyn) -> Str {
+    for w in ip_words(t) {
+        if has(ov, w) || (ic_rigid(w, ft) && len(ifc_bound_op(w, "eq", 1, ft)) > 0) { return w }
+        if !has(seen, w) {
+            insert(seen, w, 1)
+            if has(ft, concat("@s:", w)) { for f in get(ft, concat("@s:", w)) { let r = ic_eq_in(f[1], ov, seen, ft)  if len(r) > 0 { return r } } }
+            else if has(ft, concat("@e:", w)) {
+                for v in get(ft, concat("@e:", w)) { if has(ft, concat("@t:", v)) { for p in get(get(ft, concat("@t:", v)), 1) { let r = ic_eq_in(p, ov, seen, ft)  if len(r) > 0 { return r } } } }
+            }
+        }
+    }
+    ""
+}
+// may `x` in `k` be such a type? For the check of names, which runs before the types; the type check refuses it as a value.
+pub fn ifc_names_type(x: Str, k: Str, ft: Dyn) -> Bool {
+    if !has(ft, "@ifc") { return false }
+    if x == "Str" || x == "Bool" || x == "i64" || x == "f64" || x == "f32" || has(ft, concat("@e:", x)) || ic_rigid(x, ft) { return true }
+    let f = surface_fn(k)
+    has(ft, f) && ord(f) != 64 && has_elem(get(get(ft, f), 7), x)
+}
+// the help for a call `op(..)` of an operation, which is a method; "" when no structure has it.
+pub fn ifc_op_help(op: Str, ft: Dyn) -> Str {
+    if !has(ft, "@ifc") { return "" }
+    for k in keys(ft) {
+        if substr(k, 0, 6) == "@sopn:" {
+            for o in get(ft, k) { if o[0] == op { let s = substr(k, 6, len(k) - 6)  return if o[1] == 0 { "\nhelp: it is an operation of `${s}`: write `T.${op}()` with the type for `T`" } else { "\nhelp: it is an operation of `${s}`: write `x.${op}(..)` with its first argument for `x`" } } }
+        }
+    }
+    ""
+}
+
+// ── copies ──
+fn ic_key(t: Str) -> Str {
+    var out := ""
+    for i in 0..len(t) {
+        let c = char_at(t, i)
+        let o = ord(c)
+        out := concat(out, if (o >= 48 && o <= 57) || (o >= 65 && o <= 90) || (o >= 97 && o <= 122) || o == 95 { c } else if c == "[" { "." } else if c == "]" { "-" } else if c == "," { ".." } else { ".${o}." })
+    }
+    out
+}
+// the copy of `f` for the types in `m`. Its header is there at once; its body waits in "todo".
+fn iw_copy(f: Str, m: Dyn, sp: i64, cx: Dyn) -> Str {
+    let ft = get(cx, "ft")
+    var name := "$sp$${f}"
+    let done = dict()
+    var big := 0
+    for b in get(ft, "@bounds:${f}") {
+        if !has(done, b[0]) { insert(done, b[0], 1)  let t: Str = get(m, b[0])  if len(t) > big { big := len(t) }  name := "${name}$${ic_key(t)}" }
+    }
+    if has(ft, name) { return name }
+    if big > 200 {
+        if !has(ft, "@ifcdeep") { insert(ft, "@ifcdeep", pos_at(sp, "`${ic_shown(f)}` calls itself with an ever larger type, so it would need endlessly many copies (one for each type)\nhelp: call it with the same types, or do the inner work in a function without bounds")) }
+        return f
+    }
+    let src = get(cx, "src")
+    let rn = [f, name]
+    let todo = get(cx, "todo")
+    insert(ft, name, ic_unbound(ic_rec_sub(get(src, f), m, rn, ft), get(ft, f), m))
+    ic_carry(f, name, ft)
+    push(todo, name)
+    let loops = get(cx, "loops")
+    let fo = concat("@op:", f)
+    if has(loops, fo) {
+        for o in get(loops, fo) {
+            let o2 = ic_call_nm(o, m, rn)
+            insert(ft, concat("@op:", o2), ic_call_nm(get(ft, concat("@op:", o)), m, rn))
+            for q in ["@oa:", "@mz:", "@mc:", "@opt:"] { if has(ft, concat(q, o)) { insert(ft, concat(q, o2), get(ft, concat(q, o))) } }
+        }
+    }
+    if has(loops, f) {
+        for h in get(loops, f) {
+            let h2 = ic_call_nm(h, m, rn)
+            insert(ft, h2, ic_rec_sub(get(src, h), m, rn, ft))
+            ic_carry(h, h2, ft)
+            if has(tl_tab(ft), h) {
+                let e = get(tl_tab(ft), h)
+                let ts = []
+                for t in get(e, 0) { push(ts, ic_ty_sub(t, m, ft)) }
+                insert(tl_tab(ft), h2, [ts, ic_ty_sub(get(e, 1), m, ft), get(e, 2)])
+            }
+            push(todo, h2)
+        }
+    }
+    name
+}
+// the header of a copy keeps the parameters without a bound.
+fn ic_unbound(rec: Dyn, old: Dyn, m: Dyn) -> Dyn {
+    let tps = []
+    for t in get(old, 7) { if !has(m, t) { push(tps, t) } }
+    let out = []
+    for i in 0..len(rec) { push(out, if i == 7 { tps } else { get(rec, i) }) }
+    out
+}
+// what else the table knows of a function by its name.
+fn ic_carry(f: Str, g: Str, ft: Dyn) -> i64 {
+    for k in ["@row:", "@nalloc:", "@fpre:", "@defect:", "@dbound:", "@prow:", "@pstrict:", "@dec:", "@pure:", "@loopst:", "@loopinv:", "@loopbc:", "@loopsc:", "@loopfree:"] {
+        if has(ft, "${k}${f}") { insert(ft, "${k}${g}", get(ft, "${k}${f}")) }
+    }
+    for k in ["@single:", "@mut:", "@late", "@defer:"] { if has(ft, k) && k != "@late" && has(get(ft, k), f) { insert(get(ft, k), g, get(get(ft, k), f)) } }
+    0
+}
+// a function's name for a message: an operation of an instance is `S[C].op`, a copy is its function.
+pub fn ic_shown(f: Str) -> Str { surface_fn(f) }
+
+// ── what the type check asks ──
+// "" when a call of `f` with the inferred types has every instance it needs.
+pub fn ifc_call_err(f: Str, su: Dyn, ft: Dyn) -> Str {
+    if !has(ft, "@bounds:${f}") { return "" }
+    for b in get(ft, "@bounds:${f}") {
+        if !has(ft, "@structure:${b[1]}") { return "" }     // the header is refused by itself
+        if !has(su, b[0]) { return "cannot tell the type of `${ic_bare(b[0])}` in this call of `${ic_shown(f)}`, and the bound `${ic_bare(b[0])}: ${b[1]}` needs it\nhelp: state the type where the argument comes from: `let xs: List[i64] = ..`, or `fn(x: i64) => ..` for the parameter of a lambda" }
+        let r = ifc_lacks(b[1], get(su, b[0]), ft)
+        if len(r) > 0 { return r }
+    }
+    ""
+}
+// the same for a value of a type with bounds. A part that is not known is no error: no operation is found through it.
+pub fn ifc_data_err(h: Str, args: Dyn, ft: Dyn) -> Str {
+    if !has(ft, "@dbounds:${h}") || !has(ft, "@tp:${h}") { return "" }
+    let tps = get(ft, "@tp:${h}")
+    for b in get(ft, "@dbounds:${h}") {
+        for i in 0..len(tps) {
+            if tps[i] == b[0] && i < len(args) && !ic_dyn(get(args, i)) {
+                let r = ifc_lacks(b[1], get(args, i), ft)
+                if len(r) > 0 { return "`${h}` needs `${b[0]}: ${b[1]}`, and ${r}" }
+            }
+        }
+    }
+    ""
+}
