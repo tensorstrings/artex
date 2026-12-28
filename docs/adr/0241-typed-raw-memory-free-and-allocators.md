@@ -1,6 +1,6 @@
 # ADR-0241: Typed raw memory, freeing one value, and allocators as values
 
-- Status: Proposed
+- Status: Proposed. Section 1 is built (`compiler/selfhost/rawmem.ax`); sections 2 and 3 are not.
 - Date: 2026-12-27
 - Tags: memory, types, runtime, C interop, ADR-0153, ADR-0168, ADR-0201, ADR-0218, ADR-0225, ADR-0235, ADR-0240
 - Beads: artex-e6fb
@@ -57,6 +57,9 @@ is seen by neither.
 **Pointers.** `Ptr[T]` is the type of an address. `T` is a scalar, an extern struct or a `Ptr`. At run time a pointer is
 an ordinary integer. So it may be kept in a `List`, passed as `Dyn`, compared and printed, and no part of the runtime can
 take it for a cell. `0 as Ptr[T]` is the null pointer. A plain integer is not accepted for a pointer without `as`.
+The size of `T` is known only to the checker, so a pointer that went through a `Dyn` (also the payload of a `Some`) needs
+`as Ptr[T]` before it is used, and that test sees an integer, not the right `T`. `Ptr[T]` of a type parameter is refused; a
+generic function may pass a pointer on as its `T`.
 
 **Reading and writing.** `p.f` reads a field and `p.f := v` writes it, in place. `p[i]` and `p[i] := v` do so for element
 `i`. When the field or element is itself an extern struct or an array, `p.f` and `p[i]` are its address. `p[i] := q` with a
@@ -80,7 +83,14 @@ a pointer of a word that C returned.
 access is checked against its block: freed, out of bounds, null. An address the debug allocator did not make (C's own
 memory) is let through.
 
-**The interpreters** run the same program with the same results. They read and write the same memory.
+**The interpreter** runs the same program with the same results. It reads and writes the same memory, and it has no checks: a
+wrong program does there what it does in a normal native build.
+
+**Restricted** programs may not use any of this, as with `load64`.
+
+**What it costs.** Nothing in a program that does not name `Ptr`, `extern`, `alloc`, `sizeof` or `alignof`. An access is the
+load or store of C and a test that the number fits. One cost is left: a loop variable that sums `f64` fields is boxed, because
+the parser decides that before the types are known.
 
 ### 2. Freeing one value
 
