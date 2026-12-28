@@ -10,9 +10,10 @@ sources, the rt.o cache, `ulimit -s unlimited`) and runs `compiler/target/native
 |---|---|
 | `check [--json] f.ax` | `ok` or the first error, exit 0/1. `--json`: one object per diagnostic, nothing for a clean file |
 | `check --native f.ax` | `ok: f.ax compiles natively` (exit 0), or `not native: ...` with every cause (exit 1). For programs with `main` |
-| `build [--native-only] f.ax` | native executable `f` plus `f.ll`, `f.rt.ll` beside the source. Falls back to embedding the interpreter (with a `note:`) unless `--native-only` |
+| `build [-o PATH] [--release] [--native-only] f.ax` | native executable at `PATH`, or `f` plus `f.ll` beside the source. In a project without a file: `target/debug/<name>`, with `--release` `target/release/<name>`. Falls back to embedding the interpreter (with a `note:`) unless `--native-only` |
 | `new <name>` | create a project: `artex.pkg`, `main.ax`, a module with a proved contract, a test |
-| `run [--native-only] f.ax [args]` | build then run with the arguments; the exit status is `main`'s result |
+| `run [-o PATH] [--release] [--native-only] f.ax [args]` | build then run with the arguments; options stand before the file; the exit status is `main`'s result |
+| `f.ax [args]`, `-c 'code' [args]`, `- [args]` | run at once and leave no files. Code is a whole program, or statements after any `use` items |
 | `test [--native-only] f.ax` | every `fn test_NAME() -> i64`: 0 = pass, else the number of failed checks. Prints `PASS`/`FAIL` lines and a count, exit 1 on any failure. A test whose body dies is a failure |
 | `verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | see the `artex-proofs` skill. `--strict`: UNDECIDED and OUTSIDE PROFILE also exit 1 |
 | `verify --profile` | prints the verification profile `artex-verify-1` |

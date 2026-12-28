@@ -64,7 +64,8 @@ so you don't need an existing Artex installation. Z3 is optional.
 git clone https://github.com/tensorstrings/artex
 cd artex
 scripts/rebuild-native.sh
-scripts/ax run docs/tour/01_hello.ax
+scripts/ax docs/tour/01_hello.ax
+scripts/ax -c 'print("${2 * 21}")'
 ```
 
 To use `ax` outside the checkout, build a self-contained directory and add its
@@ -75,12 +76,13 @@ scripts/package-native.sh "$HOME/artex-tools"
 export PATH="$HOME/artex-tools/bin:$PATH"
 ax new hello && cd hello
 ax run && ax test && ax verify
+ax build --release                                 # target/release/hello
 ```
 
 Choose a new directory with no spaces or shell metacharacters. The package
 includes the compiler, runtime, collector, interpreter and standard library.
 Keep the directory together when moving it. It needs no C compiler and no linker;
-only `--backend=llvm`, for optimized programs, needs LLVM's `opt` and `llc`.
+only `--release`, for optimized programs, needs LLVM's `opt` and `llc`.
 See [tooling](docs/reference/tooling.md) for platform and installation details.
 
 With `withdraw.ax` in the repository root:
@@ -99,8 +101,8 @@ For a larger example, [the double-entry ledger](apps/ledger/) parses a journal, 
 each transaction balances, and model-checks the lifecycle of a transaction.
 
 ```bash
-scripts/ax build apps/ledger/main.ax
-apps/ledger/main balance apps/ledger/examples/sample.journal
+scripts/ax build -o /tmp/ledger apps/ledger/main.ax
+/tmp/ledger balance apps/ledger/examples/sample.journal
 ```
 
 ## Everyday code
