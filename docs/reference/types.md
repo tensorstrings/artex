@@ -529,11 +529,15 @@ round, 12.0
   `Dyn`, the other name of a type, or one kind of list only (`Area[List[i64]]`).
 - **A structure can require others**: `structure Ord: Eq { .. }` needs an `Eq` instance for each type
   with `Ord`, and `[T: Ord]` then has the operations of both. `[T: Ord + Show]` requires two.
-- **The type must be known at the call.** A `Dyn` value does not meet a bound; give it a type first
-  (`let xs: List[i64] = ..`). A lambda's parameter takes its type from the call:
-  `map(squares, fn(s) => s.area())`.
+- **State the type at the call.** With `let xs: List[i64] = ..` the check knows which instance is
+  meant. A lambda's parameter takes its type from the call: `map(squares, fn(s) => s.area())`.
+- **When the type is not known** (`xs: Dyn`), `ax check` prints a warning and each operation chooses
+  its instance by the value it gets, when the program runs. A value that has no instance ends the
+  program there. An empty list needs none. If two values of an operation differ in type, the first
+  one chooses and the other is an error. `T.zero()` has no value to choose by, so such a call is
+  refused. `--native-only` or `AX_NATIVE_ONLY=1` turns the warning into an error.
 - **Inside the function** `T` is a type of its own. Only the operations of its bounds are there.
-- **No cost at run time.** The compiler makes one copy of the function for each combination of types
+- **No cost at run time** when the type is known. The compiler makes one copy of the function for each combination of types
   with a bound. A function that calls itself with an ever larger type (`f(x)` calling `f([x])`) is
   refused, and so is a function with bounds used as a value: write `fn(x: i64) => f(x)`.
 - **Bounds on a `struct` or `enum`** (`struct Heap[T: Ord] { .. }`) are checked where a value is
