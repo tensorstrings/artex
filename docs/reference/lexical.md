@@ -192,7 +192,8 @@ still the run-time builtin; `assert x > 0` and `assert (a + b) / 2 <= b` are sta
 steps); and `unfold` at the start of a statement followed by a name and `(` (`unfold f(x)`,
 a proof step; `unfold(x)` is an ordinary call and `let unfold = ..` an ordinary binding).
 `implement` and `carry` are keywords at the start of a declaration before a name, and `by`, `when`,
-`to`, `using` and `as` only inside those two declarations. `pub` may precede `pure fn` and `spec fn`.
+`to`, `using` and `as` only inside those two declarations. `macro` is a keyword at the start of a
+declaration before a name and `(` ([macros](macros.md)). `pub` may precede `pure fn` and `spec fn`.
 
 Builtin function names (`len`, `get`, `push`, `print`, `log`, `sqrt`, `min`, `max`, ...)
 are reserved in practice: a user function or effect operation with the same name is

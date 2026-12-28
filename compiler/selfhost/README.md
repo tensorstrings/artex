@@ -28,6 +28,7 @@ Rooted at `artex.ax`'s `use` list (axc resolves the graph itself):
 | `verify.ax` | VC generation in Artex (ADR-0039) |
 | `visibility.ax` | `pub`/visibility lint |
 | `restrict.ax` | `ax check --restricted`: the builtin allowlist and the call paths to refused builtins (ADR-0176) |
+| `macro.ax` | macros: expansion of the resolved source, hygiene, positions (ADR-0244) |
 | `resolve.ax` | module-unit resolution with diagnostics (ADR-0064 slice b) |
 | `acir.ax`   | refinement → ACX-IR circuit lowering |
 | `typeck.ax` | the typechecker (`tc_ok`/`tc_err`) |

@@ -4,6 +4,9 @@ status: accepted
 
 # Macro hygiene: scope-sets over the regular AST
 
+> **Replaced by ADR-0244 (2026-12-27).** The promise stays, hygiene both ways and by default. It is kept with
+> closures over the parser's scopes, not with scope sets, and there is no marked escape.
+
 Macro expansion (ADR-0042) is made **hygienic** by the **scope-set** model (Flatt, *Binding as Sets
 of Scopes*, POPL 2016): every identifier carries a set of **scopes**, binding resolves by
 most-specific scope-set match, and each macro expansion stamps a **fresh scope** on the syntax it

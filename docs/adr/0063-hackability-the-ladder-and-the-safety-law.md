@@ -6,6 +6,9 @@ status: proposed
 
 **Status: Proposed**
 
+> **Rung 2 is built by ADR-0244 (2026-12-27)** for macros that are templates: the check after an expansion is the
+> whole front end.
+
 ## Context
 
 Artex's identity is the **Gradient**: one mechanism sliding between opposed **Pole**s
