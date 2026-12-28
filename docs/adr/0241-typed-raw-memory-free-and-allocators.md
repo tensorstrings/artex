@@ -115,13 +115,25 @@ use. To free a whole graph, build it in an arena.
   view into its bytes in this build (ADR-0242). In Manual and Collected a cut is a copy, and has to stay one while `free`
   has no way to see the views.
 - **Region.** Nothing happens; the region frees the block.
-- **Collected.** The block is given back early. This is as dangerous as in Manual.
+- **Collected.** `free(v)` is safe: it hands `v` to the collector (owner's ruling, 2026-12-27). See below.
 - **Manual** gives everything back. **manual-debug** marks the block, and reports a second free or a later use.
 - **Interpreter.** Nothing happens. It holds the value as long as anything refers to it.
 - An integer, `Bool` or float in a `Dyn` stops the program with a message. A `Ptr` is an integer at run time, so its static
   type must be known where it is freed.
 
 `free` is one runtime function, and Owned mode calls the same one.
+
+**Under the collector** `free(v)` says "I am done with this". It never frees a value that something still refers to.
+
+- The value goes into a queue, and its size counts towards the start of the next collection, which so comes earlier when much was
+  given up. That collection frees it if nothing else holds it, like any other garbage.
+- The name ends, as with `del` in Python: using a local variable after `free(v)` is an error of the check.
+- With a debug switch, a collection reports each queued value that is still held. So a program can be tested for the
+  places where Manual or Owned mode would go wrong, without going wrong.
+- It is the same word in all modes: at once in Manual, by the collector in Collected.
+
+What it can gain is open: early frees that a compiler inserts gave Go programs about 2% of time. Large values are where it should
+help. It is measured before the queue is kept; the check of the name and the report are useful without it.
 
 ### 3. Allocators as values
 
@@ -152,18 +164,15 @@ So a program that names no allocator pays nothing, and one that does pays only a
   runtime finds the owner of a block by its address, as it does for regions, and only when the program made an allocator.
 - **Leaving.** What leaves a region is checked today (AX0032). `with Using(a)` gives no such check: the value stays alive
   until `a.free_all()`. That is the point of Manual, and `manual-debug` has to report a use after it.
-- **Your own allocator** (`Allocator { alloc: fn .., free: fn .. }`, as in Zig) is a later step. The runtime would call Artex
-  code from inside an allocation.
+- **Your own allocator** (`Allocator { alloc: fn .., free: fn .. }`, as in Zig) is wanted (owner's ruling, 2026-12-27) and
+  follows the four above. The runtime then calls Artex code when a window is full, not for each cell. While that code runs, the
+  allocator from before is in force, or it would call itself.
 - **Interpreter.** Sizes are counted for `fixed`, everything else does nothing.
 
-## Decisions for the owner
+## Rulings of the owner (2026-12-27)
 
-1. ADR-0153 row 1 closes the family of allocators to `Region`. Section 3 opens it to four. That ruling has to be changed by the
-   owner before section 3 is built.
-2. Whether user-written allocators are wanted at all.
-3. Whether `free` of an ordinary value is allowed in Collected, or refused there.
-
-Sections 1 and 2 need no ruling to be built. Section 3 must wait.
+1. Programs may write their own allocators. This replaces the closed family of ADR-0153, row 1, for section 3; `Region` keeps its rules.
+2. `free` of an ordinary value is allowed in Collected, as a safe hand-over to the collector (section 2).
 
 ## Consequences
 

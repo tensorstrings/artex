@@ -7,6 +7,8 @@
 - Beads: artex-jzbq (the epic, front B), jzbq.1 (this decision), jzbq.2 (the spike, closed),
   jzbq.3-.6 (the rungs)
 
+> Changed by ADR-0241 (2026-12-27): programs may also use and write other allocators. The rules for `Region` stay.
+
 ## Decision (the table compressed; the brief's §7 is the line-by-line law)
 
 **The thesis.** Memory is ONE capability row (`Alloc`) with THREE handler families — the GC'd
