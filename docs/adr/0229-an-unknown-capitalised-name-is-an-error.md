@@ -17,11 +17,14 @@ one would change what a program does, or what a `where` clause says, without a w
 2. `Some`, `None`, `Ok` and `Err` are always known. Programs use them without an import, and so does `std::list`.
 3. If the name was bound with `let`, the capital letter there is the error (`AX0017`).
 
+4. The same holds in a pattern: `match`, `if let`, and inside another pattern. Such an arm never matched, so a mistyped
+   variant sent its value to the `_` arm. A pattern keeps no place of its names, but an undeclared name has no other use,
+   so the message points at the place nearest to the match.
+
 ## Consequences
 
 - A program that used an undeclared variant as a bare tag no longer passes. Declare an `enum` for it. No
   program in this repository did so on purpose.
-- A pattern with an undeclared variant is not covered: patterns do not carry the place of their names.
 
 ## Alternatives
 
