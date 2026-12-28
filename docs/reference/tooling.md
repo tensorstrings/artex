@@ -45,6 +45,11 @@ verifies, `tests/greet_tests.ax`, and a `.gitignore` for build products. A name 
 letter and uses only letters, digits, `_` and `-` (at most 64). The command refuses a directory
 that has anything in it.
 
+`ax build` puts the program in `target/debug/<name>`, where the name is the one in `artex.pkg`, or the
+entry file's without `.ax`. `ax build --release` lets [LLVM optimize it](#the-two-backends) and puts it in
+`target/release/<name>`. `ax run` and `ax run --release` do the same and start it. `target` holds only
+programs; delete it whenever you like.
+
 `check`, `run`, `build`, `test` and `verify` act on the enclosing project when you give no file.
 They use the nearest `artex.pkg` in the current directory or above it ([the
 manifest](modules.md#the-project-file-artexpkg)), so they work from any subdirectory. The program
@@ -58,6 +63,24 @@ runs in the directory you called it from.
 - With no `artex.pkg` above, a missing file is a usage error. So is an empty argument
   (`ax check "$unset"`).
 
+## Running a program at once
+
+```bash
+ax hello.ax Ada                            # build, run with the arguments, remove what was built
+ax -c 'print("${2 * 21}")'                 # a piece of code
+ax -c 'use std::list::{reverse}  print(reverse([1, 2, 3]))'
+echo 'print("hi")' | ax -                  # from standard input
+ax                                         # the prompt
+```
+
+- `ax f.ax args` leaves nothing beside the source. Everything after the file goes to the program, and the
+  exit status is `main`'s result. A first word that ends in `.ax` or has a `/` in it names a program.
+- Code for `-c` and `-` is a whole program, or statements that may follow `use` items. It can import the
+  modules of the current directory. Errors name it `<command>.ax` or `<stdin>.ax`.
+- `ax` alone is the prompt at a terminal. With a pipe or a file as its input it is `ax -`.
+- A file may begin with `#!/usr/bin/env ax` and then be started by its own name.
+- The program is compiled, as with `ax run`, so there is no slower "script mode".
+
 ## Verbs
 
 | Verb | What it does |
@@ -66,9 +89,9 @@ runs in the directory you called it from.
 | `ax check [--json] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
 | `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
-| `ax run [--native-only] f.ax [args]` | check, compile to a native executable next to the source, run it with the arguments. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
-| `ax build [--native-only] f.ax` | same compile, no run. Leaves `f` and `f.ll` beside the source. Checkout builds also emit `f.rt.ll`; installed builds link the packaged runtime object. |
-| `ax build --backend=llvm f.ax` | build an optimized program with LLVM's `opt` and `llc`, on x86-64 Linux. Also for `run` and `test`. See [the two backends](#the-two-backends). |
+| `ax run [-o PATH] [--release] [--native-only] f.ax [args]` | check, compile to a native executable next to the source (or at `PATH`), run it with the arguments. Options stand before the file. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
+| `ax build [-o PATH] [--native-only] f.ax` | same compile, no run. Without `-o` it leaves `f` and `f.ll` beside the source. With `-o PATH` it writes the program there and nothing else. |
+| `ax build --release f.ax` | (also `-O`, `-O2` and `--backend=llvm`) build an optimized program with LLVM's `opt` and `llc`, on x86-64 Linux. Also for `run` and `test`. See [the two backends](#the-two-backends). |
 | `ax emit f.ax` | print the LLVM IR on standard output. |
 | `ax verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | `check`, plus the failure-surface report, one PROVED / REFUTED / UNDECIDED / OUTSIDE PROFILE line per call-site and result refinement, `assert` step, lemma and `decreases` measure (each naming its engine: `[native, checked]` or `by z3 only`), and loop invariants ([verification](verification.md)). The last line, `receipt`, counts what was proved with a checked certificate, what those proofs rest on without this run proving it (named), and what was not proved. Every built-in verdict's certificate is re-checked by `cert.ax`; a rejected one fails the run (`INTERNAL ERROR`). Exit status 1 when any obligation is REFUTED; `--strict` also exits 1 on UNDECIDED and OUTSIDE PROFILE. `--receipt out.json` writes the run's receipt as JSON (`artex-receipt-1`: tool, flags, input hashes, oracles, profile, one record per obligation, the proved / assumed / not-proved groups). `--no-z3` (or `AX_NO_Z3=1`) uses the built-in solver alone; `--oracle` prints the per-condition native-vs-Z3 table `scripts/ax-oracle.sh` reads (with a column saying whether each built-in verdict's certificate checked); `--cert out.json` writes the checked certificates; `--lean dir` writes the conditions and certificate replays as Lean 4 (`scripts/ax-lean-oracle.sh`). |
 | `ax verify --profile` | print the verification profile `artex-verify-1`: what `ax verify` models, and what reads OUTSIDE PROFILE ([verification](verification.md#the-verification-profile-artex-verify-1)). |
@@ -83,10 +106,11 @@ runs in the directory you called it from.
 | `ax repl` | an interactive session reading expressions from standard input (`:quit` or Ctrl-D exits). |
 | `ax lsp` | the language server on stdin/stdout, giving diagnostics as you edit (see `docs/editors/neovim.md`). |
 
-`ax help` prints the summary.
+`ax help` prints the summary, `ax help build` or `ax build --help` the part about one command, and
+`ax --version` the commit the toolchain was built from.
 
-Because `run` and `build` write build products beside the source, run them on a copy or add
-`*.ll` and the executable to your ignore file.
+`ax run f.ax` and `ax build f.ax` with a file and no `-o` write build products beside the source. Use
+`ax f.ax` or `-o`, or add `*.ll` and the executable to your ignore file.
 
 ## Testing
 
@@ -207,7 +231,7 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_STD_DIR=<dir>` | where `use std::...` looks for the shipped library (set by `scripts/ax`). |
 | `AX_PHASE_MEM=1`, `AX_DFE_STATS=1` | compiler diagnostics: per-phase peak memory, dead-function elimination counts. |
 | `AX_RT_SRC`, `AX_GC_SRC`, `AX_INTERP_SRC`, `AX_INTERP_LIB`, `AX_RT_CACHE`, `AX_RT_LIB`, `AX_GC_LIB` | locations of the runtime sources and cached objects; set by `scripts/ax` and not meant to be set by hand. |
-| `AX_LSP_OVERLAY_FILE`, `AX_LSP_OVERLAY_PATH` | used by the language server for unsaved buffers. |
+| `AX_LSP_OVERLAY_FILE`, `AX_LSP_OVERLAY_PATH` | used by the language server for unsaved buffers, and by `ax -c` and `ax -`. |
 
 The interpreter tier (what `ax repl`, a `note:`-flagged `ax run`, and some tests use) collects
 garbage by default; a natively compiled program collects with `AX_MEMORY=collected`
@@ -462,11 +486,11 @@ interpreter fallback: ...` and exits with status 1.
 
 The compiler turns a program into LLVM IR, and a *backend* turns that into machine code. On x86-64 Linux the
 default is our own, written in Artex ([ADR-0212](../adr/0212-our-own-backend-for-fast-builds.md)). For a program that has to
-be fast, `--backend=llvm` uses LLVM's optimizer ([ADR-0219](../adr/0219-no-c-compiler-on-linux.md)):
+be fast, `--release` (the same as `--backend=llvm`) uses LLVM's optimizer ([ADR-0219](../adr/0219-no-c-compiler-on-linux.md)):
 
 ```bash
 scripts/ax build program.ax
-scripts/ax build --backend=llvm program.ax
+scripts/ax build --release program.ax
 AX_BACKEND=llvm scripts/ax test program_tests.ax
 ```
 

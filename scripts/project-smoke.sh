@@ -9,6 +9,7 @@ ax="${1:-$root/scripts/ax}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir "$tmp/it's here"
+kind=debug; [[ "${AX_BACKEND:-own}" != llvm ]] || kind=release
 cd "$tmp/it's here"
 
 die() { echo "project smoke: $*" >&2; [[ ! -f "$tmp/log" ]] || cat "$tmp/log" >&2; exit 1; }
@@ -25,7 +26,7 @@ refused() {
 for cmd in check run build test verify; do refused 1 "usage: axc $cmd" "$cmd"; done
 
 # Unsafe names create nothing.
-for name in '' . .. ../up /abs a/b -x --help .hidden 'a b' 'a;b' '$(touch pwned)' "a'b" 9lives; do
+for name in '' . .. ../up /abs a/b -x --halp .hidden 'a b' 'a;b' '$(touch pwned)' "a'b" 9lives; do
   refused 1 'not a usable project name' new "$name"
 done
 refused 1 'usage: axc new' new
@@ -61,9 +62,16 @@ for dir in hello hello/deep/er hello/tests; do
     grep -Fq 'PROVED [native, checked]' "$tmp/log" || die "nothing proved in $dir"
     "$ax" build
   )
-  hello/main Bo | grep -Fx 'hello, Bo' >/dev/null || die "built program from $dir"
-  rm hello/main
+  hello/target/$kind/hello Bo | grep -Fx 'hello, Bo' >/dev/null || die "built program from $dir"
+  [[ "$(cd hello && ls -A . target target/$kind)" == *$'target:\n.gitignore\n'"$kind"$'\n\ntarget/'"$kind"$':\nhello' && ! -e hello/main && "$(cat hello/target/.gitignore)" == '*' ]] ||
+    die "the build left other files: $(ls -AR hello)"
+  rm -r hello/target
 done
+(cd hello/deep && "$ax" build -o here && ./here | grep -Fx 'hello, world' >/dev/null && rm here && [[ ! -e ../target ]]) || die 'build -o in a project'
+if command -v opt llc >/dev/null; then
+  (cd hello/deep && [[ "$("$ax" run --release -- Cy)" == $'hello, Cy\n4' && -x ../target/release/hello && ! -e ../target/debug ]]) || die 'run --release'
+fi
+rm -rf hello/target
 
 cd hello
 printf 'use greet::{greeting}\n%s\n' 'fn main() -> i64 {
