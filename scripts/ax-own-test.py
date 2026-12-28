@@ -314,12 +314,12 @@ def jitted(tree, f):
     for e in ({"AX_INTERP": "eval"}, {"AX_JIT": "own", "AX_JIT_WARMUP": "1", "AX_JIT_STATS": "1", "AX_GC_STRESS": "300000"}):
         w = tempfile.mkdtemp(dir=tree)
         r = run([NATIVE + "/axc", "interp-run", src], 20, w, **env, **e)
-        # it ran out of memory on purpose: with a collection every 300000 bytes the other run may never get that far
-        if out and b"error: out of memory" in out[0][2]: return "out of memory", "", 0
         # the reference ended in time: a busy machine gets one more, longer try before this is a finding
         if r[0] == "timeout" and out and out[0][0] != "timeout": r = run([NATIVE + "/axc", "interp-run", src], 200, w, **env, **e)
         out.append(r)
         shutil.rmtree(w)
+        # it fills memory on purpose: with a collection every 300000 bytes the other run may never get that far
+        if b"error: out of memory" in out[0][2]: return "out of memory", "", 0
     a, b = out
     notes = [l for l in b[2].split(b"\n") if l.startswith(b"jit: ")]
     n = sum(int(m[1]) for l in notes if (m := re.match(rb"jit: (\d+) of (\d+) functions", l)))
