@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # `ax lint` over our own source (ADR-0253). What each directory's `lint.baseline` stores does not count, so that only new findings fail.
-#   scripts/lint-own.sh            the compiler, the standard library, apps/ledger
+#   scripts/lint-own.sh            the compiler, the standard library, apps/ledger, lib/sqlite, apps/sqlite
 #   scripts/lint-own.sh --tests    the compiler's test files too: a check of the whole unit for each, about five minutes
 #   scripts/lint-own.sh --update   store what there is now, for the files looked at
 #   scripts/lint-own.sh --budget   nothing but the time and memory of `ax lint` against `ax check` on the compiler: at most 25 % more
@@ -73,5 +73,7 @@ if (( tests )); then own+=(compiler/selfhost/tests/*_tests.ax); fi
 lint compiler/selfhost "${own[@]}"
 lint lib/std lib/std/*.ax
 lint apps/ledger apps/ledger/main.ax apps/ledger/tests/*_tests.ax
+lint lib/sqlite lib/sqlite/lib.ax lib/sqlite/tests/*_tests.ax
+lint apps/sqlite apps/sqlite/main.ax apps/sqlite/tests/*_tests.ax
 if (( rc == 0 && ! update )); then echo "lint-own: no new findings"; fi
 exit "$rc"
