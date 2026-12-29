@@ -32,7 +32,7 @@ functions (private helpers included) are pure:
 | `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
 | `hashdict` | 15/25 | `hd_insert`, `hd_remove` and `hd_update` mutate the dict; `hd_from_list` and `hd_copy` fill a fresh one through helpers that do |
 | `hashset` | 6/13 | `hs_add` and `hs_remove` mutate the set; the functions that build one call them on a fresh set |
-| `list` | 45/50 | `chunk`, `windows`, `insert_at`, `remove_at` stop with a `panic` on a bad size or index; `group_by` fills its groups in place |
+| `list` | 45/53 | `chunk`, `windows`, `insert_at`, `remove_at` stop with a `panic` on a bad size or index; `group_by` fills its groups in place; `truncate`, `clear`, `pop` change their list |
 | `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
 | `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
 | `net` | 2/21 | sockets, raw memory |
@@ -87,6 +87,7 @@ Output: `[6, 4, 2]`.
 | `get_or(x, i, default)` | the total form of `get`: the element or value, or `default` when absent |
 | `push(xs, v)` | append in place, return the same list |
 | `set(xs, i, v)` | replace an element in place; an index out of range (including `len(xs)`) **dies** with a named error |
+| `list_cut(xs, n)` | keep the first `n` elements, in place, and return the list; use `truncate`, `clear` and `pop` of `std::list` |
 | `list()` / `dict()` | empty list / empty dict |
 | `insert(d, k, v)` | set a key in place (key must be a `Str`), returns `d` |
 | `has(d, k)` / `keys(d)` / `dict_copy(d)` | membership (a `Bool`) / sorted key list / shallow copy |
@@ -108,7 +109,8 @@ Output: `[6, 4, 2]`.
 ## `std::list`
 
 Lists are array-backed; `get` is O(1) and `push` is amortised O(1). Every function that
-returns a list returns a **new** one (the inputs are not mutated).
+returns a list returns a **new** one (the inputs are not mutated), except the three that make a list
+shorter: `truncate`, `clear` and `pop`.
 
 | Function | Meaning |
 |---|---|
@@ -149,6 +151,8 @@ returns a list returns a **new** one (the inputs are not mutated).
 | `chunk(xs, n)` | consecutive lists of `n` elements, the last one possibly shorter |
 | `windows(xs, n)` | every run of `n` neighbours; none when `n > len(xs)` |
 | `insert_at(xs, i, x)` / `remove_at(xs, i)` | a new list with `x` before index `i` (`i == len(xs)` appends) / without element `i` |
+| `truncate(xs, n)` / `clear(xs)` | forget the elements from index `n` on / all of them, in place; the room stays, so filling the list again needs no memory |
+| `pop(xs) -> Option` | take the last element off, in place: `Some(x)`, or `None` when the list is empty |
 
 - **Bad sizes and indices.** `chunk` and `windows` with `n < 1`, and `insert_at` and `remove_at` with an
   index outside the list, stop the program with a panic that names the value.

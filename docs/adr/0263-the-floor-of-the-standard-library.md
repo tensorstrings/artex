@@ -22,6 +22,12 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
 3. **A place outside stops the program**, as `s[i]` does. A decoder asks `fits` first.
 4. **Eight bytes answer an `Option`**, because an `i64` has 63 bits.
 
+### Shorter lists: one builtin
+
+5. `list_cut(xs, n)` keeps the first `n` elements, in place. `truncate`, `clear` and `pop` in `std::list` are written with it, so the compiler, its three
+   evaluators and both back ends learn one operation and not three. A place behind the end changes nothing, as in a slice.
+6. **The prover assumed that lists only grow.** In a program with `list_cut` it uses no facts about lengths, and answers UNDECIDED where it needs one.
+
 ## Alternatives
 
 | Way | Why not |

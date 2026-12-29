@@ -1438,6 +1438,10 @@ and discarded writes. An unknown call could mutate a shared list through
 another parameter. For such calls, branches and other unsupported bodies,
 the verifier falls back to its ordinary mutable-length rules.
 
+A program that makes a list shorter (`list_cut`, or `truncate`, `clear` and `pop` of `std::list`) loses
+the assumption that lists only grow: facts about lengths are then not used, and an obligation that needs
+one is UNDECIDED.
+
 The verifier can also track independent fresh lists through consecutive direct
 calls. It checks each precondition using the length **before** the call
 and instantiates the result refinement using the length **after** it.
