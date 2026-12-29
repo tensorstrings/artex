@@ -105,6 +105,12 @@ def by_rowid(path, q):
     return w
 
 
+def agree(g, w, fixed):
+    """The same rows, and in the same order when the query fixes it."""
+    if isinstance(w, str): return False
+    return bits(g) == bits(w) if fixed else sorted(bits(g)) == sorted(bits(w))
+
+
 def with_exact(path, q):
     """What the library says when each real in the query comes to it as a number: from a text it sometimes takes the neighbour."""
     vals, con = [], connect(path)
@@ -446,18 +452,22 @@ def main():
                 elif isinstance(g, str) and 'overflow' in g and ' LIMIT ' in q: count['ours refuses for a row that LIMIT leaves out'] += 1
                 # the way to the rows decides in which order a sum adds, and only some orders stay within 64 bits
                 elif isinstance(g, str) and 'overflow in sum' in g and 'overflow' in str(by_rowid(path, q)): count['ours refuses a sum that leaves 64 bits in the order of the rowids'] += 1
+                elif isinstance(w, str) and 'integer overflow' in w and agree(g, by_rowid(path, q), fixed): count['sqlite refuses a sum that leaves 64 bits in the order of its index'] += 1
                 # `c IN () AND x` is 0 before it is looked at as a place in the result
                 elif isinstance(w, str) and 'term out of range' in w: count['sqlite refuses a condition that it folds to a number in GROUP or ORDER BY'] += 1
                 else: bad('ONE REFUSES', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(w)[:300], str(g)[:300]))
                 continue
             count['rows'] += len(w)
+            answer = g
             w, g = bits(w), bits(g)
             if not fixed: w, g = sorted(w), sorted(g)
             if w == g: count['equal'] += 1
             elif 'DISTINCT' in q and same_groups(w, g): count['equal but for which of equal values stands for all'] += 1
             elif near(w, g): count['equal but for the last bits of a real'] += 1
-            elif g == (bits if fixed else lambda x: sorted(bits(x)))(with_exact(path, q)): count['equal but for a real that sqlite reads as its neighbour'] += 1
-            elif g == (bits if fixed else lambda x: sorted(bits(x)))(by_rowid(path, q)): count['equal when sqlite goes through the table and not an index'] += 1
+            elif agree(answer, with_exact(path, q), fixed): count['equal but for a real that sqlite reads as its neighbour'] += 1
+            elif agree(answer, by_rowid(path, q), fixed): count['equal when sqlite goes through the table and not an index'] += 1
+            # as a place to go to, it takes this real for no rowid
+            elif '-9.223372036854776e+18' in q and agree(answer, by_rowid(path, re.sub(r'\b(rowid|id)\b', r'+\1', q)), fixed): count['equal but for the row -2^63, which sqlite does not find by a real'] += 1
             else:
                 d = next((x for x in zip(w, g) if x[0] != x[1]), (len(w), len(g)))
                 bad('DIFFERENT', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(d[0])[:300], str(d[1])[:300]))
