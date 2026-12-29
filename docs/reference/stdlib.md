@@ -24,6 +24,7 @@ functions (private helpers included) are pure:
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `args` | 0/35 | they fill lists and dicts |
 | `bytes` | 24/68 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
@@ -48,7 +49,7 @@ functions (private helpers included) are pure:
 | `str` | 44/44 | |
 | `fs`, `fake`, `process`, `stream` | 0/39, 0/38, 0/19, 0/27 | they read, write, or change a buffer |
 | `path` | 12/12 | |
-| `sys` | 6/64 | system calls |
+| `sys` | 6/67 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -1439,6 +1440,68 @@ run sleep: timed out
 - With `timeout` a program runs in a process group of its own, so Ctrl-C at the terminal does not reach it.
 - Whoever feeds a child through one pipe and reads it through another can wait for ever when both are full. `run` does both at once.
 
+## `std::args`: options and arguments of a program
+
+A table says what the program takes. Reading, defaults, mistakes and the help all come from it.
+
+```artex
+use std::args::{all, argument, command, flag, help, number, on, option, parse, rest, value, whole}
+use std::option::{Err, Ok}
+
+fn main() -> i64 {
+    let pack = command("pack", "Put files into an archive.", [
+        flag("verbose", "v", "say what is done"),
+        option("output", "o", "FILE", "where to write", "out.zip"),
+        number("level", "l", "N", "how hard to press", 6),
+        rest("FILES", "what to put in")])
+    // a program writes `let a = parse_or_exit(pack)`; `parse` takes any list
+    match parse(pack, ["-vo", "x.zip", "a.txt", "--level=9", "b.txt"]) {
+        Ok(a) => print("${value(a, "output")} ${whole(a, "level")} ${on(a, "verbose")} ${all(a, "FILES")}")
+        Err(s) => print(s.text)
+    }
+    match parse(pack, ["--ouput", "x"]) { Ok(_) => 0, Err(s) => print(s.text) }
+    print(help(pack, []))
+    0
+}
+```
+
+```text
+x.zip 9 true [a.txt, b.txt]
+pack: there is no option `--ouput`. Did you mean `--output`?
+See `pack --help`.
+
+usage: pack [options] [FILES...]
+
+Put files into an archive.
+
+arguments:
+  FILES  what to put in
+
+options:
+  -v, --verbose      say what is done
+  -o, --output FILE  where to write (out.zip)
+  -l, --level N      how hard to press (6)
+  -h, --help         show this help
+
+```
+
+| Table | Meaning |
+|---|---|
+| `command(name, about, items)` / `versioned(c, "1.2")` | a command / the same with `--version` |
+| `group(name, about, items, commands)` | one with subcommands. Its options may stand before the subcommand or after it |
+| `flag(long, short, help)`, `option(long, short, word, help, default)`, `number(..)`, `many(long, short, word, help)` | options without a value, with one, with a whole number, and one that can be repeated |
+| `argument(word, help)`, `maybe(word, help, default)`, `rest(word, help)` | what is no option: needed, not needed, and all that is left |
+
+| Answer | Meaning |
+|---|---|
+| `parse(c, list) -> Result[Args, Stop]` | reads a list. `Stop` has a `text` to show and a `code`: 0 after `--help`, 2 for a mistake |
+| `parse_or_exit(c) -> Args` | reads the arguments of the program; a `Stop` is shown and ends it |
+| `value(a, name)`, `whole(a, name)`, `all(a, name)`, `on(a, name)` | the last value or the default / as a number / all of them / was it given |
+| `called(a)` | the subcommand, such as `remote add` |
+
+`--name x`, `--name=x`, `-n x`, `-nx` and `-vn x` are understood, and behind `--` nothing is an option. A name that is not in the table stops the program, since that is a mistake
+in the program itself.
+
 ## `std::fake`: files, streams and programs for tests
 
 | Function | Meaning |
@@ -1533,7 +1596,7 @@ true
 | `stat(path, follow)`, `stat_fd(fd)` | a `Stat`: kind, rights, size, time of change, links, and what tells two files apart |
 | `mkdir rmdir unlink rename link symlink chmod readlink real_path cwd chdir list_dir` | names and directories |
 | `pipe()`, `poll(fds, want, ms)`, `no_sigpipe()`, `is_tty(fd)` | pipes, and waiting for many descriptors |
-| `spawn(args, env, dir, fds, group)`, `wait(pid, block)`, `kill(pid, signal)`, `pid()`, `environ()` | other programs |
+| `spawn(args, env, dir, fds, group)`, `wait(pid, block)`, `kill(pid, signal)`, `pid()`, `environ()`, `args()` | other programs; the environment and arguments of this one |
 | `random(n) -> Bytes` | bytes nobody can guess, for keys and tokens |
 
 - A signal that interrupts a call is no error: the call is made again. `poll` alone answers `-EINTR`.

@@ -64,6 +64,11 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
 23. **A time limit ends the whole process group.** Ending the first program alone leaves its children, and they hold the pipe open.
 24. **SIGPIPE is off only while `run` works**, and set again afterwards.
 
+### Arguments: `std::args`
+
+25. **A table of values**, not a struct with annotations: the language has no generators yet. Names in the table are text, so a wrong name is found when the program runs.
+26. **`parse` prints nothing and ends nothing.** Only `parse_or_exit` does, and its name says so.
+
 ## Alternatives
 
 | Way | Why not |
