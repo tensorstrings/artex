@@ -57,6 +57,13 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
 19. **`remove_all` refuses** the root and names that end in `.` or `..`. The tests ask this only of the disk in memory.
 20. **Paths are text** and no type of their own. `inside(root, name)` is the function for names from outside.
 
+### Programs: `std::process`
+
+21. **Arguments are a list**; there is no function that takes a line for a shell.
+22. **`run` feeds and hears at the same time**, with `poll`, so full pipes cannot stop both sides. Output has a limit.
+23. **A time limit ends the whole process group.** Ending the first program alone leaves its children, and they hold the pipe open.
+24. **SIGPIPE is off only while `run` works**, and set again afterwards.
+
 ## Alternatives
 
 | Way | Why not |

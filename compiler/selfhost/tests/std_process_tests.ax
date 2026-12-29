@@ -1,0 +1,132 @@
+// selfhost/tests/std_process_tests.ax - std::process (artex-30d9, ADR-0263): arguments arrive as they are, large input and output at once,
+// time limits that reach grandchildren, and neither a descriptor nor a child left behind.
+
+use tests::prelude::{chk, chk_i, chk_s}
+use std::fake::{MemoryPrograms, MemoryStreams, answer, content, shelf, started}
+use std::option::{Err, None, Ok, Option, Result, Some, is_err}
+use std::process::{Child, Exec, Fd, Nowhere, Output, Piped, Programs, run, signal, spawn, stop, wait}
+use std::stream::{Stream, Streams, close, end, line, put, reader, writer}
+use std::sys::{ECHILD, ENOENT, ETIMEDOUT, Error}
+use std::time::{mono_ns}
+
+fn show(r: Result[Output, Error]) -> Str { match r { Ok(o) => "${o.code}|${o.out}|${o.err}", Err(e) => std::sys::name(e.code) } }
+fn code(r: Result[i64, Error]) -> i64 { match r { Ok(n) => n, Err(e) => e.code } }
+
+fn test_arguments_are_not_read_by_a_shell() -> i64 {
+    let hard = ["a b", "$(echo no)", "'", "\"", "*", "\\", ";ls", "", "-n", "\n"]
+    with Programs {
+        var bad := 0
+        for a in hard { bad := bad + chk_s("argument", show(run(["printf", "%s.", a])), "0|${a}.|") }
+        bad + chk_s("a name with a blank", show(run(["no such"])), "ENOENT") + chk_s("nothing", show(run([])), "EINVAL") + chk_s("a zero byte", show(run(["echo", "a\0b"])), "EINVAL")
+    }
+}
+
+fn test_directory_environment_input() -> i64 {
+    with Programs {
+        chk_s("directory", show(run(["pwd"], dir: "/")), "0|/\n|") + chk_s("no such directory", show(run(["pwd"], dir: "/no/such")), "ENOENT")
+        + chk_s("a variable", show(run(["sh", "-c", "echo \"$AX_A\""], env: [("AX_A", "x  y")])), "0|x  y\n|")
+        + chk_s("changed, once", show(run(["sh", "-c", "env | grep -c ^AX_B="], env: [("AX_B", "2")])), "0|1\n|")
+        + chk_s("no others", show(run(["/usr/bin/env"], env: [("ONE", "1")], only: true)), "0|ONE=1\n|") + chk_s("a bad name", show(run(["pwd"], env: [("A=B", "1")])), "EINVAL")
+        + chk_s("input", show(run(["cat"], input: "one\0two\n")), "0|one\0two\n|") + chk_s("no input is an end", show(run(["cat"])), "0||")
+        + chk_s("both outputs and a code", show(run(["sh", "-c", "echo a; echo b >&2; exit 5"])), "5|a\n|b\n") + chk_s("a signal", show(run(["sh", "-c", "kill -15 $$"])), "${256 + 15}||")
+    }
+}
+
+// more than a pipe holds, in both directions at the same time; and a program that does not read its input
+fn test_large_input_and_output() -> i64 {
+    let big = std::str::repeat("0123456789abcdef", 40000)
+    with Programs {
+        let o = match run(["cat"], input: big) { Ok(o) => o.out == big, Err(_) => false }
+        let deaf = show(run(["sh", "-c", "exit 4"], input: big))
+        let all = match run(["sh", "-c", "head -c 300000 /dev/zero >&2; head -c 300000 /dev/zero"]) { Ok(o) => len(o.out) + len(o.err), Err(e) => e.code }
+        chk("there and back", o) + chk_s("a program that does not read", deaf, "4||") + chk_i("two outputs", all, 600000)
+        + chk_s("too much", show(run(["sh", "-c", "while :; do echo xxxxxxxxxxxxxxxx; done"], most: 1000)), "EFBIG")
+    }
+}
+
+fn test_time_limits() -> i64 {
+    with Programs {
+        let t = mono_ns()
+        // the sleep is a grandchild that holds the pipe: ending the shell alone would leave us waiting for it
+        let slow = show(run(["sh", "-c", "sleep 20; echo late"], timeout: 100))
+        let quiet = show(run(["sh", "-c", "exec >&- 2>&-; sleep 20"], timeout: 100))
+        let took = (mono_ns() - t) / 1_000_000
+        chk_s("slow", slow, "ETIMEDOUT") + chk_s("one that closed its outputs", quiet, "ETIMEDOUT") + chk("soon", took < 10000) + chk_s("in time", show(run(["echo", "x"], timeout: 20000)), "0|x\n|")
+    }
+}
+
+fn talk_to_sort() -> Str performs exec_spawn, exec_wait, stream_read, stream_write, stream_close {
+    match spawn(["sort"], stdin: Piped, stdout: Piped) {
+        Err(e) => std::sys::text(e)
+        Ok(c) => {
+            let w = writer(c.stdin)
+            put(w, "b\na\n")
+            let e = close(w)
+            let r = reader(c.stdout)
+            var got := ""
+            while true { match line(r) { Some(s) => { got := got + s }, None => break } }
+            "${got} ${e} ${end(r)} ${code(wait(c))} ${code(wait(c))}"
+        }
+    }
+}
+
+fn test_a_child_with_pipes() -> i64 {
+    let a = with Programs { with Streams { talk_to_sort() } }
+    let p = answer(shelf(), ["sort"], Output(0, "a\nb\n", ""))
+    let b = with MemoryPrograms(p) { with MemoryStreams(p.streams) { talk_to_sort() } }
+    chk_s("the system", a, "ab 0 0 0 0") + chk_s("in memory", b, a) + chk_s("what it was given", content(p.streams, 3), "b\na\n") + chk_i("all closed", std::fake::left_open(p.streams), 0)
+}
+
+fn test_waiting_and_stopping() -> i64 {
+    with Programs {
+        let polite = match spawn(["sleep", "20"]) { Err(e) => e.code, Ok(c) => { let w = code(wait(c, timeout: 20))  let s = code(stop(c))  signal(c, 9) + chk_i("not yet", w, 0 - ETIMEDOUT) + chk_i("SIGTERM", s, 256 + 15) + chk_i("the same again", code(stop(c)), s) } }
+        let deaf = match spawn(["sh", "-c", "trap '' TERM; echo ready; while :; do sleep 0.01; done"], stdout: Piped) {
+            Err(e) => e.code
+            Ok(c) => { let r = reader(c.stdout)  with Streams { line(r)  let s = code(stop(c, grace: 50))  end(r)  chk_i("SIGKILL", s, 256 + 9) } }
+        }
+        let quiet = match spawn(["sh", "-c", "cat; echo x; echo y >&2"], stdin: Nowhere, stdout: Nowhere, stderr: Nowhere) { Err(e) => e.code, Ok(c) => chk_i("nowhere", code(wait(c)), 0) }
+        polite + deaf + quiet
+    }
+}
+
+fn commit(message: Str) -> Str performs exec_run { match run(["git", "commit", "-m", message]) { Ok(o) => if o.code == 0 { "done" } else { o.err }, Err(e) => std::sys::text(e) } }
+
+fn test_programs_in_memory() -> i64 {
+    let p = answer(answer(shelf(), ["git"], Output(1, "", "nothing to commit")), ["git", "commit", "-m", "good"], Output(0, "", ""))
+    with MemoryPrograms(p) {
+        chk_s("these arguments", commit("good"), "done") + chk_s("any others", commit("bad"), "nothing to commit") + chk_s("unknown", show(run(["ls"])), "ENOENT")
+        + chk_s("what was started", std::str::join(started(p), ", "), "git commit -m good, git commit -m bad, ls")
+    }
+}
+
+fn open_now() -> i64 { match std::sys::list_dir("/dev/fd") { Ok(xs) => len(xs), Err(e) => e } }
+
+fn test_nothing_is_left_behind() -> i64 {
+    let before = open_now()
+    let old = std::sys::sigpipe(0)
+    with Programs {
+        for i in 0..25 {
+            is_err(run(["echo", "x"], input: "y"))
+            is_err(run(["no-such-program-here"]))
+            is_err(run(["sleep", "20"], timeout: 2))
+            is_err(run(["yes"], most: 10))
+            is_err(run(["pwd"], dir: "/no/such"))
+            match spawn(["true"], stdin: Piped, stdout: Piped, stderr: Piped) { Err(e) => e.code, Ok(c) => { for fd in [c.stdin, c.stdout, c.stderr] { std::sys::close(fd) }  code(wait(c)) } }
+        }
+    }
+    chk_i("descriptors", open_now(), before) + chk_i("SIGPIPE is as before", std::sys::sigpipe(old), 0) + chk_i("no child", match std::sys::wait(-1, false) { Ok(n) => n, Err(e) => e }, 0 - ECHILD)
+}
+
+// both outputs into one pipe of our own, in the order they were written
+fn test_a_descriptor_of_ours() -> i64 {
+    match std::sys::pipe() {
+        Err(e) => chk_i("pipe", e, 0)
+        Ok(p) => with Programs { with Streams {
+            let n = match spawn(["sh", "-c", "echo a; echo b >&2; echo c"], stdout: Fd(p.to), stderr: Fd(p.to)) { Err(e) => e.code, Ok(c) => code(wait(c)) }
+            std::sys::close(p.to)
+            let r = reader(p.from)
+            let s = std::stream::rest(r, 100)
+            chk_i("code", n, 0) + chk("in order", match s { Some(b) => std::bytes::to_str(b) == "a\nb\nc\n", None => false }) + chk_i("end", end(r), 0)
+        } }
+    }
+}

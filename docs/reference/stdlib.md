@@ -46,9 +46,9 @@ functions (private helpers included) are pure:
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
-| `fs`, `fake`, `stream` | 0/39, 0/32, 0/27 | they read, write, or change a buffer |
+| `fs`, `fake`, `process`, `stream` | 0/39, 0/38, 0/19, 0/27 | they read, write, or change a buffer |
 | `path` | 12/12 | |
-| `sys` | 6/62 | system calls |
+| `sys` | 6/64 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -1313,7 +1313,7 @@ Limits:
 
 ## `std::fs`: files and directories
 
-All of it performs the effect `Fs`. `with Files { .. }` lets the system do it; `with MemoryFiles(d) { .. }` from [`std::fake`](#stdfake-files-and-streams-for-tests)
+All of it performs the effect `Fs`. `with Files { .. }` lets the system do it; `with MemoryFiles(d) { .. }` from [`std::fake`](#stdfake-files-streams-and-programs-for-tests)
 uses a disk in memory. An error is a value with the path in it.
 
 ```artex
@@ -1390,7 +1390,56 @@ None
 | `inside(root, p) -> Option[Str]` | `p` below `root`; `None` for one that leads out. For names from outside |
 | `relative(from, to) -> Option[Str]` | the way from one directory to a path |
 
-## `std::fake`: files and streams for tests
+## `std::process`: other programs
+
+Programs are started by the effect `Exec`. `with Programs { .. }` lets the system do it; `with MemoryPrograms(p) { .. }` from
+[`std::fake`](#stdfake-files-streams-and-programs-for-tests) gives answers that a test has put there. The arguments are a list, and no shell reads them.
+
+```artex
+use std::option::{Err, Ok}
+use std::process::{Programs, run}
+use std::sys::{text}
+
+fn main() -> i64 {
+    with Programs {
+        match run(["sort", "-r"], input: "a\nb\n") { Ok(o) => print("${o.code}: ${o.out}"), Err(e) => print(text(e)) }
+        match run(["echo", "$(rm x)", "a  b"]) { Ok(o) => print(o.out), Err(e) => print(text(e)) }
+        match run(["sleep", "10"], timeout: 50) { Ok(o) => print(o.code), Err(e) => print(text(e)) }
+    }
+    0
+}
+```
+
+```text
+0: b
+a
+
+$(rm x) a  b
+
+run sleep: timed out
+```
+
+| Function | Meaning |
+|---|---|
+| `run(args) -> Result[Output, Error]` | run it to its end; `Output` has `code`, `out` and `err` |
+| `spawn(args) -> Result[Child, Error]` | start it and go on; it reads and writes where this program does |
+| `wait(c, timeout: ms) -> Result[i64, Error]` | how it ended; without `timeout` however long it takes |
+| `stop(c, grace: ms)`, `signal(c, n)` | ask it to end, and end it when it does not / send a signal |
+
+| Named argument | For | Meaning |
+|---|---|---|
+| `dir: Str` | both | where it starts |
+| `env: List[(Str, Str)]`, `only: Bool` | both | variables to add or change / no others |
+| `input: Str` | `run` | what it reads; without it an empty input |
+| `timeout: i64` | `run` | after so many milliseconds it and all it started are ended, and the answer is the error `ETIMEDOUT` |
+| `most: i64` | `run` | more output than this, 64 MB at first, is the error `EFBIG` |
+| `stdin`, `stdout`, `stderr` | `spawn` | `Same`, `Nowhere`, `Piped` or `Fd(n)`. The pipes are `c.stdin`, `c.stdout`, `c.stderr`, for `std::stream` |
+
+- An exit code other than 0 is not an `Err`: many programs mean something by it. A program ended by a signal has the code 256 + its number.
+- With `timeout` a program runs in a process group of its own, so Ctrl-C at the terminal does not reach it.
+- Whoever feeds a child through one pipe and reads it through another can wait for ever when both are full. `run` does both at once.
+
+## `std::fake`: files, streams and programs for tests
 
 | Function | Meaning |
 |---|---|
@@ -1401,6 +1450,8 @@ None
 | `content(m, fd)` | what is in it, read or written |
 | `slowly(m, fd, n)`, `failing(m, fd, at, e)` | `n` bytes with each call / the error `e` from byte `at` on |
 | `left_open(m)` | how many were not closed |
+| `shelf()`, `answer(p, args, Output(code, out, err))`, `started(p)` | programs with their answers ready / what was started. `answer(p, ["git"], ..)` holds for `git` with any arguments that have no answer of their own |
+| `MemoryPrograms(p)` | the handler for `Exec`; pipes are in `p.streams` |
 
 The disk knows files, directories and symbolic links, and gives the errors the system gives; a test runs the same random operations on both. It keeps rights and
 does not enforce them, and has no hard links.
@@ -1408,7 +1459,7 @@ does not enforce them, and has no hard links.
 ## `std::stream`: reading and writing with a buffer
 
 A `Reader` and a `Writer` over anything with a descriptor: files, pipes, sockets, the terminal. They read and write through the effect `Stream`.
-`with Streams { .. }` lets the system do it. `with MemoryStreams(m) { .. }` from [`std::fake`](#stdfake-files-and-streams-for-tests) needs no file, and can be slow or fail as a test wants.
+`with Streams { .. }` lets the system do it. `with MemoryStreams(m) { .. }` from [`std::fake`](#stdfake-files-streams-and-programs-for-tests) needs no file, and can be slow or fail as a test wants.
 
 ```artex
 use std::bytes::{from_str}
