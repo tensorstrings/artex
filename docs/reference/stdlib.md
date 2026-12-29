@@ -46,6 +46,7 @@ functions (private helpers included) are pure:
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
+| `sys` | 5/61 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -1307,6 +1308,43 @@ Limits:
 - An effect of your own whose operations do not take a `Host` cannot be forwarded to these handlers
   from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
   work outside.
+
+## `std::sys`: system calls
+
+The calls under `std::fs` and `std::process`, on Linux and on a Mac, for what those two do not have. A call that answers a number answers
+the error number with a minus when it fails; any other call answers a `Result` with that number. The numbers are those of Linux on both systems.
+
+```artex
+use std::sys::{ENOENT, O_READ, why}
+
+fn main() -> i64 {
+    let fd = std::sys::open("/no/such/file", O_READ, 0)
+    print("${fd}: ${std::sys::name(fd)}, ${why(fd)}")
+    print(fd == -ENOENT)
+    0
+}
+```
+
+```text
+-2: ENOENT, no such file or directory
+true
+```
+
+| Function | Meaning |
+|---|---|
+| `name(e)` / `why(e)` | an error number, with or without the minus, as `"ENOENT"` / in words |
+| `open(path, flags, mode)`, `close(fd)` | `O_READ O_WRITE O_RDWR`, with `O_CREATE O_EXCL O_TRUNC O_APPEND` |
+| `read(fd, buf, n)`, `write(fd, bytes, from)`, `write_all(fd, bytes)` | `read` adds to a `Buf` and answers how many bytes; 0 is the end |
+| `read_at(fd, buf, n, at)`, `write_at(fd, bytes, at)`, `seek`, `set_size`, `sync`, `lock` | at a place of the file; `sync` waits for the disk, on a Mac too |
+| `stat(path, follow)`, `stat_fd(fd)` | a `Stat`: kind, rights, size, time of change, links, and what tells two files apart |
+| `mkdir rmdir unlink rename link symlink chmod readlink real_path cwd chdir list_dir` | names and directories |
+| `pipe()`, `poll(fds, want, ms)`, `no_sigpipe()`, `is_tty(fd)` | pipes, and waiting for many descriptors |
+| `spawn(args, env, dir, fds, group)`, `wait(pid, block)`, `kill(pid, signal)`, `pid()`, `environ()` | other programs |
+| `random(n) -> Bytes` | bytes nobody can guess, for keys and tokens |
+
+- A signal that interrupts a call is no error: the call is made again. `poll` alone answers `-EINTR`.
+- Descriptors made here are closed in the programs that this one starts, except those given in `fds`.
+- A path with a zero byte inside answers `-EINVAL`. C would cut it there and take another file.
 
 ## Numeric and systems modules
 

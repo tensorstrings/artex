@@ -28,6 +28,16 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
    evaluators and both back ends learn one operation and not three. A place behind the end changes nothing, as in a slice.
 6. **The prover assumed that lists only grow.** In a program with `list_cut` it uses no facts about lengths, and answers UNDECIDED where it needs one.
 
+### System calls: `std::sys`
+
+7. **An error is a number with a minus**, as in the kernel, and the numbers are those of Linux on both systems. A call with another result answers a
+   `Result[T, i64]`. So a caller compares numbers and never asks what `errno` is by now. `why(e)` gives the words.
+8. **No variadic C function is called.** On a Mac with an arm64 processor `open` and `fcntl` take the last argument from the stack, and `call3` puts it into a
+   register. `__open` and `__fcntl` of the same library take registers.
+9. **`statx`, not `stat`, on Linux**: its layout is the same on every processor.
+10. **Programs start through `posix_spawnp`**, never through `fork` in library code: `fork` copies the page tables of a large process, and only few functions are
+    allowed between it and `exec`. Descriptors are closed in the child, except those the caller lists.
+
 ## Alternatives
 
 | Way | Why not |
