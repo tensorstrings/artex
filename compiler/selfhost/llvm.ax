@@ -3247,12 +3247,14 @@ fn ll_seq_let(x: Str, v: AE, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // double), boxing only at the i64 edges (artex-mk35). Everywhere else: the i64 value model.
     let isd = has(ctr, "$dbl") && fs_dfloat(v, ctr)
     let vv = if isd { emit_ll_d(v, buf, ctr, scope) }
-        else if has(scope, "$ab") && substr(x, 0, 8) == "$unwind$" {
-            // The abort cell is threaded across calls. Only this frame
-            // owns this release; callee variants have independent ctrs.
-            let install = insert(ctr, "@unwind", push(list(), unwind_release(body)))
+        else if substr(x, 0, 8) == "$unwind$" {
+            // Whatever leaves `v` before its end runs the cleanup first (ll_release). Only this function
+            // owns it; the variants it calls have their own ctr.
+            let rd = if prog_uses_regions(ctr) { let t = lltmp(ctr)  push(buf, "${t} = call i64 @ax_region_cur()")  t } else { "" }
+            let old = uw_all(ctr)
+            insert(ctr, "@unwind", push(uw_cut(old, len(old)), [unwind_release(body), scope, rd]))
             let value = emit_ll(v, buf, ctr, scope)
-            let clear = insert(ctr, "@unwind", list())
+            insert(ctr, "@unwind", old)
             value
         } else if substr(x, 0, 4) == "$ev$" && ll_empty_list(v) { ll_no_return(ctr) }
         else { emit_ll(v, buf, ctr, scope) }
@@ -4377,6 +4379,11 @@ fn ll_perform_abort(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let info = get(ctr, concat("@tryab:", op))          // [binder, hbody, rslot, exit, rd, scope]
     let binder = get(info, 0)
     let ev0 = if 0 < len(args) { emit_ll(get(args, 0), buf, ctr, scope) } else { "1" }
+    // the blocks left on the way run their `defer`s; a jump the parser wrote has done that itself
+    let us = uw_all(ctr)
+    let uh = get(ctr, "@uwh:${get(info, 3)}")
+    if substr(op, 0, 1) != "$" { ll_release(uh, buf, ctr) }
+    insert(ctr, "@unwind", uw_cut(us, uh))
     let ev = if len(info) > 4 { ll_try_unwind(ev0, get(info, 4), buf, ctr) } else { ev0 }   // ADR-0166: close regions opened since the try
     let slot = "%${sh_bare(binder)}${int_to_str(alloc(ctr))}"
     push(buf, concat(slot, " = alloca i64"))
@@ -4392,6 +4399,7 @@ fn ll_perform_abort(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     ll_tryab_restore(out, 0, ctr)
     let hv = emit_ll(get(info, 1), buf, ctr, insert(dict_copy(get(info, 5)), binder, slot))
     ll_tryab_restore(here, 0, ctr)
+    insert(ctr, "@unwind", us)
     push(buf, "store i64 ${hv}, i64* ${get(info, 2)}")
     push(buf, concat("br label %", get(info, 3)))
     push(buf, "abdead${int_to_str(alloc(ctr))}:")
@@ -5170,7 +5178,7 @@ fn ll_perform_abort_thread(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -
     // flag @ byte 0 (tagged offset T(0)=1) = the effect's id, so the right `try` takes it
     ll_ab_store(ab, "1", ab_eff_id(get(get(ctr, "$ft"), concat("@op:", op)), ctr), buf, ctr)
     let x = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }
-    if streq(x, "") == 0 { push(buf, concat("br label %", x)) } else { push(buf, "ret i64 1") }
+    if streq(x, "") == 0 { ll_release(get(ctr, "@uwx"), buf, ctr)  push(buf, concat("br label %", x)) } else { ll_ab_ret(buf, ctr, scope) }
     push(buf, "abtdead${int_to_str(alloc(ctr))}:")
     "1"
 }
@@ -5189,11 +5197,32 @@ fn ab_eff_id(effect: Str, ctr: Dyn) -> Str {
 // leave this fn with the abort still in the cell: release its `defer` (`$unwind$`), return the
 // placeholder; the caller's poll goes on from there.
 fn ll_ab_ret(buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
-    if has(ctr, "@unwind") && len(get(ctr, "@unwind")) > 0 {
-        let release = emit_ll(get(get(ctr, "@unwind"), 0), buf, ctr, scope)
-        0
-    }
+    ll_release(0, buf, ctr)
     push(buf, "ret i64 1")
+    0
+}
+// The cleanups (`defer`) that wait in this function at this point, the newest last: [expression, scope, region depth].
+fn uw_all(ctr: Dyn) -> Dyn { if has(ctr, "@unwind") { get(ctr, "@unwind") } else { list() } }
+fn uw_cut(xs: Dyn, n: i64) -> Dyn { let out = list()  for i in 0..n { push(out, get(xs, i)) }  out }
+// run those above the first `keep`, the newest first, each in the region its `defer` stands in
+fn ll_release(keep: i64, buf: Dyn, ctr: Dyn) -> i64 {
+    let us = uw_all(ctr)
+    var i := len(us)
+    while i > keep {
+        i := i - 1
+        let u = get(us, i)
+        insert(ctr, "@unwind", uw_cut(us, i))
+        // an abort or a frontier is under way: the cleanup must not look for one
+        let sc = dict()
+        let old = get(u, 1)
+        for k in keys(old) { if k != "$ab" && k != "$ms" && substr(k, 0, 5) != "$msf$" { insert(sc, k, get(old, k)) } }
+        let rd: Str = get(u, 2)
+        let t = lltmp(ctr)
+        if rd != "" { push(buf, "${t} = call i64 @ax_rgn_swap(i64 ${rd})") }
+        emit_ll(get(u, 0), buf, ctr, sc)
+        if rd != "" { push(buf, "${lltmp(ctr)} = call i64 @ax_rgn_swap(i64 ${t})") }
+    }
+    insert(ctr, "@unwind", us)
     0
 }
 // emit (once, cached @abv:<f>) a variant @ax_<f>$ab$K(params.., $ab) taking the abort cell as an extra
@@ -5240,7 +5269,13 @@ fn ll_ab_poll(ab: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
     let kk = int_to_str(alloc(ctr))
     let cont = concat("abcont", kk)
     let x = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }
-    if streq(x, "") == 0 { push(buf, "br i1 ${isab}, label %${x}, label %${cont}") }
+    if streq(x, "") == 0 && len(uw_all(ctr)) == get(ctr, "@uwx") { push(buf, "br i1 ${isab}, label %${x}, label %${cont}") }
+    else if streq(x, "") == 0 {
+        push(buf, "br i1 ${isab}, label %abrel${kk}, label %${cont}")
+        push(buf, "abrel${kk}:")
+        ll_release(get(ctr, "@uwx"), buf, ctr)
+        push(buf, "br label %${x}")
+    }
     else {
         let abr = concat("abret", kk)
         push(buf, "br i1 ${isab}, label %${abr}, label %${cont}")
@@ -6943,6 +6978,7 @@ fn ll_try_oneshot(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn
     insert(ctr, "@rgs:${rd}", hds)
     let saves = ll_tryab_install(ops, 0, get(meta, 1), hbody, rslot, exit, rd, dict_copy(scope), ctr)
     insert(ctr, "@tryout:${exit}", saves)
+    insert(ctr, "@uwh:${exit}", len(uw_all(ctr)))
     let bv = emit_ll(body, buf, ctr, try_scope(scope, ops))
     push(buf, "store i64 ${bv}, i64* ${rslot}")
     push(buf, concat("br label %", exit))
@@ -6994,8 +7030,11 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
     insert(get(ctr, "$ft"), "@ab_on", "1")                    // cheap ll_call gate (shared $ft)
     let hadx = if has(ctr, "@abx") { get(ctr, "@abx") } else { "" }    // save the enclosing region's kill target
     insert(ctr, "@abx", hit)                                           // the kill target for THIS body's extent
+    let hadh = if has(ctr, "@uwx") { get(ctr, "@uwx") } else { 0 }     // and the cleanups that wait outside it
+    insert(ctr, "@uwx", len(uw_all(ctr)))
     let bv = emit_ll(body, buf, ctr, scope2)
     insert(ctr, "@abx", hadx)
+    insert(ctr, "@uwx", hadh)
     insert(get(ctr, "$ft"), "@ab_on", hadon)
     ll_abop_restore(saves, 0, ctr)
     ll_abop_restore(outer, 0, ctr)
@@ -7010,10 +7049,12 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
         let fl = ll_ab_word(cp, "1", buf, ctr)
         let mine = lltmp(ctr)
         let own = streq(hadx, "") > 0
-        let pass = if own { concat("abpass", k) } else { hadx }
+        let pass = if own || len(uw_all(ctr)) > hadh { concat("abpass", k) } else { hadx }
         push(buf, "${mine} = icmp eq i64 ${fl}, ${ab_eff_id(effect, ctr)}")
         push(buf, "br i1 ${mine}, label %abmine${k}, label %${pass}")
-        if own { push(buf, "abpass${k}:")  ll_ab_ret(buf, ctr, scope) } else { 0 }
+        if own { push(buf, "abpass${k}:")  ll_ab_ret(buf, ctr, scope) }
+        else if pass != hadx { push(buf, "abpass${k}:")  ll_release(hadh, buf, ctr)  push(buf, "br label %${hadx}") }
+        else { 0 }
         push(buf, "abmine${k}:")
         ll_ab_store(cp, "1", "0", buf, ctr)                            // taken: the outer try sees no abort
         0

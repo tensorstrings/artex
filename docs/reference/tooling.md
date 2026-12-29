@@ -466,7 +466,12 @@ fn checked(n: i64) -> i64 performs fail {
 }
 ```
 
-Passing or returning the pointer, freeing it again, loops, nested
+This is the checked form. For a size known at run time, a loop, or a pointer that is passed on, write the cleanup in braces:
+`defer { mem_free(p) }`. It runs on every exit ([control](control.md#defer)), but nothing checks the uses of `p`, and `ax verify` lists the
+free as not proved.
+
+In the checked form,
+passing or returning the pointer, freeing it again, loops, nested
 handlers, replay and arbitrary helper calls in the scope are rejected.
 This form provides no general stack unwinding on traps or process
 termination. Raw allocation still requires enough available memory.

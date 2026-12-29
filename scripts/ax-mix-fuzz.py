@@ -563,7 +563,7 @@ class Gen:
     def vars_(g, c): return [l for i, l in c.last().values() if l.var and not l.locked and i >= c.lam and i >= c.asg]
     def stmt(g, c, d):
         k = g.pickw([('let', 6), ('var', 3), ('asg', 6 if g.vars_(c) else 0), ('for', 2.2), ('while', 1.6), ('if', 2), ('exit', 2.5 if c.loop else 0),
-                     ('ret', 1 if c.ret else 0), ('print', .8 if c.free("print") else 0), ('push', 1.2), ('destr', 1), ('match', .7), ('withs', .9), ('fnlet', 2.2)])
+                     ('ret', 1 if c.ret else 0), ('print', .8 if c.free("print") else 0), ('push', 1.2), ('destr', 1), ('match', .7), ('withs', .9), ('fnlet', 2.2), ('defer', .9 if c.free("print") else 0)])
         return getattr(g, 's_' + k)(c, d)
     def s_let(g, c, d, t=None):
         t = t or g.rty(); e = g.expr(t, c, d); l = g.bind(c, t, fresh=(e[0] == '['))
@@ -625,6 +625,15 @@ class Gen:
         if c.mult > 20: return None
         if c.hole: return f"print({g.expr(g.printable(), c, d)})"
         return f'print("{g.ch("pqr")} ${{{g.expr(g.printable(), c.sub(hole=True), d)}}}")'
+    def s_defer(g, c, d):
+        """prints when the block is left, whichever way (ADR-0267); a lambda's rules hold inside"""
+        if c.mult > 20: return None
+        g.hit("defer", *(["defer in a loop"] if c.loop else [])); k = c.lambda_(mult=c.mult); block = g.p(.4)
+        out = g.stmts(k, d - 1, 2) if block else []
+        if not k.free("print"): return None
+        e = g.expr(g.printable(), k.sub(hole=True), d - 1)
+        out.append(f"print({e})" if c.hole else f'print("{g.ch("def")} ${{{e}}}")')
+        return "defer {\n" + "\n".join(out) + "\n}" if block else f"defer {out[0]}"
     def s_push(g, c, d):
         ls = [l for l in c.usable() if l.t[0] == 'L' and l.fresh and c.grow]
         if not ls or not g.bi(c, "push"): return None

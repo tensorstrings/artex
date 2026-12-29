@@ -510,6 +510,8 @@ start
 92837
 ```
 
+A `defer` in such a body runs once for each run, at its end.
+
 The same repetition applies to changes: under such a handler, a `push` onto a list that existed before the handler happens again
 for every resume. A `try`, and a handler of ordinary operations, run the body once, also when the clause works on after `resume`
 (ADR-0208; before that they replayed it).
@@ -689,6 +691,10 @@ names it.
 - **A name in a row that is no operation, effect or parameter in brackets is refused.** It was accepted and meant nothing.
 - **A passed function reaches the innermost handler on both tiers.** With `fn attempt(f) { try { f() } handle Bad(n) => -1 }` called inside
   another `try` for `Bad`, native code caught the Failure in `attempt` and the interpreter in the outer `try` when `attempt` had a row.
+- **`defer S` works for every statement in every block** ([control](control.md#defer)). `defer` at another place than the start of a function was
+  refused.
+- **The clause of a handler with no `resume` at all runs before the cleanup of the block it ends**, as it did when another clause of the
+  handler resumed.
 - **A slice of an f32 array is a list.** `v[1:3]` passed the check and died at run time. A matrix cannot be sliced, and the check says so.
 
 ## Changed on 2026-12-29 (names, mixed programs)

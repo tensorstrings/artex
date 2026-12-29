@@ -203,12 +203,18 @@ fn eval_let(x: Str, v: AE, body: AE, env: Dyn, ftable: Dyn) -> AV {
 }
 // an ordinary sequential let: evaluate the RHS, bind, continue (the pre-letrec behavior).
 fn eval_seq_let(x: Str, v: AE, body: AE, env: Dyn, ftable: Dyn) -> AV {
+    let d = if ord(x) == 36 { rgn_depth(ftable) } else { 0 }
     let vt = eval(v, env, ftable)
-    if is_signal(vt) { ev_unwind(x, body, env, ftable, vt) } else { eval(body, insert(dict_copy(env), x, vt), ftable) }
+    if is_signal(vt) { ev_unwind(x, body, env, ftable, vt, d) } else { eval(body, insert(dict_copy(env), x, vt), ftable) }
 }
-fn ev_unwind(x: Str, body: AE, env: Dyn, ft: Dyn, signal: AV) -> AV {
-    // a dead program releases nothing, as natively (the process is gone)
-    if substr(x, 0, 8) == "$unwind$" && !is_dead(ft) { let released = eval(unwind_release(body), env, ft)  0 }
+fn ev_unwind(x: Str, body: AE, env: Dyn, ft: Dyn, signal: AV, d: i64) -> AV {
+    // A dead program releases nothing, as natively (the process is gone). `return`, `break` and `continue` have done it themselves.
+    // The cleanup runs in the region it was written in.
+    if substr(x, 0, 8) == "$unwind$" && !is_dead(ft) && !is_jump(signal) {
+        rgn_restore(ft, d)
+        let released = eval(unwind_release(body), env, ft)
+        if is_dead(ft) { return released }          // the cleanup died: that ends the program, not the signal
+    }
     signal
 }
 fn eval_ctor(tag: Str, args: Dyn, env: Dyn, ftable: Dyn) -> AV {
@@ -2124,10 +2130,11 @@ fn eval_user(f: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
 fn eval_tce(f: Str, params: Dyn, body0: AE, e: AE, env: Dyn, ftable: Dyn) -> AV {
     match e {
         ALet(x, v, body) =>
-        if is_lam(v) { eval(e, env, ftable) }   // a lambda-let may open a letrec group — eval owns that
+        if is_lam(v) && substr(x, 0, 5) != "$dfc$" { eval(e, env, ftable) }   // a lambda-let may open a letrec group — eval owns that
         else {
+            let d = if ord(x) == 36 { rgn_depth(ftable) } else { 0 }
             let vt = eval(v, env, ftable)
-            if is_signal(vt) { ev_unwind(x, body, env, ftable, vt) } else { eval_tce(f, params, body0, body, insert(dict_copy(env), x, vt), ftable) }
+            if is_signal(vt) { ev_unwind(x, body, env, ftable, vt, d) } else { eval_tce(f, params, body0, body, insert(dict_copy(env), x, vt), ftable) }
         },
         AIf(c, t, el) => {
             let vc = eval(c, env, ftable)
@@ -2650,7 +2657,10 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
         let at = if al { try_id(e0) } else { i }
         if is_try_entry(entry) {
             // a `try` for op's effect aborts to it; otherwise keep walking outward.
-            if try_effect(entry) == op_effect(op, ftable) { AVData("$abort", push(push(list(), AVInt(try_id(entry))), arg0(argv))) }
+            if try_effect(entry) == op_effect(op, ftable) {
+                let sg = push(push(list(), AVInt(try_id(entry))), arg0(argv))
+                AVData("$abort", if substr(op, 0, 1) == "$" { push(sg, AVInt(1)) } else { sg })
+            }
             else { perform_walk(op, argv, stack, i - 1, env, ftable) }
         } else if has(ftable, clausekey(entry, op)) {
             let sc = h_split(entry, ftable)
@@ -2747,15 +2757,11 @@ fn perform_capture(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: D
         let frame = get(env, framekey(id))                                  // [body, snapshot]
         let ts = get(env, tskey(id))
         let slot = ts_cur(ts)
-        // row 15's depth twin: the clause runs in its INSTALL scope — restore the frame's
-        // install-time region depth (the frontier's body pass never ran its region_exit).
-        let rd = rgn_restore(ftable, get(frame, 4))
         let below = take_n(get_h(env), id, 0, list())                       // outer handler stack (clause's own performs)
         let base = ctx_put(bind_params(get(clause, 0), argv, 0, seed_clause(env, below)), framekey(id), frame)
         let cenv = insert(ctx_put(base, tskey(id), ts), "$kont", push(push(list(), AVInt(id)), AVInt(slot)))
-        let value = eval(get(clause, 1), cenv, ftable)
-        ts_truncate(ts, slot)
-        AVData("$mcap", push(push(list(), AVInt(id)), value))
+        // the clause runs when the body is left (mcap_val): a `defer` in the body comes before it, as natively
+        AVData("$mcap", push(push(push(list(), AVInt(id)), AVInt(0)), fn() => { let value = eval(get(clause, 1), cenv, ftable)  ts_truncate(ts, slot)  value }))
     }
 }
 
@@ -2811,8 +2817,9 @@ fn eval_withcap(c: Str, h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let rd = rgn_restore(ftable, d0)                    // the drive is over: undo any frontier-skipped exits
     // the region CLOSES here (ADR-0139 V3): the capability's lifetime IS this extent —
     // mark the shared frame, so a captured cap's post-extent perform dies named.
-    let cl = set(frame, 3, 1)
+    // A clause that still has to run (mcap_val) is inside it.
     let v = if is_mcap(r) && mcap_id(r) == id { mcap_val(r) } else { r }
+    let cl = set(frame, 3, 1)
     ev_posts(get(frame, 5), len(get(frame, 5)) - 1, v, env, ftable)
 }
 // the frame id carried by a Capability value $cap(H, id); -1 for a non-capability.
@@ -2900,11 +2907,13 @@ fn is_mcap(v: AV) -> Bool {
     match v { AVData(t, fs) => if ord(t) == 36 { t == "$mcap" } else { false }, AVInt(n) => false, AVBool(b) => false, AVStr(s) => false, AVList(l) => false, AVMap(m) => false, AVClosure(p, b, e) => false }
 }
 fn mcap_id(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), AVInt(n) => 0, AVBool(b) => 0, AVStr(s) => 0, AVList(l) => 0, AVMap(m) => 0, AVClosure(p, b, e) => 0 } }
-fn mcap_val(v: AV) -> AV { match v { AVData(t, fs) => get(fs, 1), AVInt(n) => AVInt(0), AVBool(b) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) } }
+fn mcap_val(v: AV) -> AV { match v { AVData(t, fs) => if len(fs) == 3 { get(fs, 2)() } else { get(fs, 1) }, AVInt(n) => AVInt(0), AVBool(b) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) } }
 
 // an unwinding control signal — a mult-0 $abort OR a multi-shot $mcap — propagates through
 // sub-positions (let value, call/ctor arg, match scrutinee, field base) until its frame.
 pub fn is_signal(v: AV) -> Bool { is_abort(v) || is_mcap(v) }
+// the signal of a jump that the parser wrote (`return`, `break`, `continue`): a third part
+fn is_jump(v: AV) -> Bool { match v { AVData(t, fs) => t == "$abort" && len(fs) == 3, _ => false } }
 fn abort_id(v: AV) -> i64 { match v { AVData(t, fs) => as_i(get(fs, 0)), AVInt(n) => 0, AVBool(b) => 0, AVStr(s) => 0, AVList(l) => 0, AVMap(m) => 0, AVClosure(p, b, e) => 0 } }
 fn abort_val(v: AV) -> AV { match v { AVData(t, fs) => get(fs, 1), AVInt(n) => AVInt(0), AVBool(b) => AVInt(0), AVStr(s) => AVInt(0), AVList(l) => AVInt(0), AVMap(m) => AVInt(0), AVClosure(p, b, e) => AVInt(0) } }
 

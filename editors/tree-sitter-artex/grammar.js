@@ -514,7 +514,7 @@ module.exports = grammar({
     // `unfold f(args)` - unfold a spec function's definition here (ADR-0161)
     unfold_statement: $ => prec(1, seq('unfold', field('call', $._expression))),
 
-    // `defer mem_free(p)` - release at the end of the scope
+    // `defer close(f)`, `defer { .. }` - runs when the block is left (ADR-0267)
     defer_statement: $ => prec(1, seq('defer', field('call', $._expression))),
 
     // ─── expressions ───────────────────────────────────────────────────────

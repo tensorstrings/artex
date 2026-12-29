@@ -2,6 +2,7 @@
 """Fuzz of one-shot handlers (ADR-0208). Random programs whose clauses work on after `resume`, drop, abort,
 print and perform outer operations run natively and on both evaluators, and are compared with a model in
 this file that suspends the body for real (a Python generator per computation): no replay, no splitting.
+Blocks have a `defer` (ADR-0267), which also runs when an abort or a clause that does not resume leaves them.
 Some handlers are named (`with k = H`) and also performed on by name, past inner handlers of the same effect.
 Some of the programs assign outer variables in `with` and `try` blocks, also in loops and with `return` (ADR-0210).
 
@@ -18,12 +19,15 @@ HS = {"H1": "E", "H2": "E", "H3": "E", "G1": "F", "G2": "F", "O1": "Out", "O2": 
 NAMES = ["x", "y", "z", "u"]
 
 class Gen:
+    defers = True
     def __init__(s, r): s.r = r; s.caps = []; s.n = 0        # caps = [name, effect] of the named handlers around
     def atom(s, vs): return ("v", s.r.choice(vs)) if vs and s.r.random() < .7 else ("n", s.r.randint(0, 9))
+    def fixed(s, vs): return s.atom([v for v in vs if v[0] != "s"])      # no variable that can be assigned
     # an expression without `resume`; `ops` = operations it may perform, `fns` = helpers it may call
     def ex(s, d, vs, ops, fns=()):
         r = s.r; k = r.random()
         if d <= 0 or k < .15: return s.atom(vs)
+        if s.defers and r.random() < .1: return ("defer", s.fixed(vs), s.ex(d-1, vs, ops, fns))
         if k < .35: return ("bin", r.choice("+-*"), s.ex(d-1, vs, ops, fns), s.ex(d-1, vs, ops, fns))
         if k < .50:
             x = r.choice(NAMES); return ("let", x, s.ex(d-1, vs, ops, fns), s.ex(d-1, vs + [x], ops, fns))
@@ -58,6 +62,7 @@ class Gen:
     # a body: installs handlers and trys around expressions; `ops` = what is handled here
     def body(s, d, vs, ops, fns):
         r = s.r; k = r.random()
+        if d > 0 and s.defers and r.random() < .15: return ("defer", s.fixed(vs), s.body(d-1, vs, ops, fns))
         if d <= 0: return s.ex(3, vs, ops, [f for f in fns if set(fns[f]) <= set(ops)])
         if k < .60:
             hs = [h for h in HS if s.need(h) <= set(ops)]
@@ -92,7 +97,8 @@ class Gen:
         r = s.r; out = []; vs = list(vs); can = [f for f in fns if set(fns[f]) <= set(ops)]
         for _ in range(r.randint(1, 3)):
             k = r.random(); hs = [h for h in HS if s.needs[h] <= set(ops)]
-            if d <= 0 or k < .3: out.append(("set", r.choice(as_), s.ex(2, vs, ops, can)))
+            if d > 0 and r.random() < .12: out.append(("defers", s.fixed(vs), s.stmts(d-1, as_, vs, ops, fns, loop, ret)[0]))
+            elif d <= 0 or k < .3: out.append(("set", r.choice(as_), s.ex(2, vs, ops, can)))
             elif k < .42: out.append(("ifs", s.test(1, vs, ops), s.stmts(d-1, as_, vs, ops, fns, loop, ret)[0], s.stmts(d-1, as_, vs, ops, fns, loop, ret)[0]))
             elif k < .72:
                 h = r.choice(hs); y = s.new("y"); mine = [o for o in OPS if EFF[o] == HS[h]]
@@ -113,6 +119,7 @@ def ax(e):
     if k == "let": b = ax(e[3]); return f"{{ let {e[1]} = {ax(e[2])}  {'0 + ' * (b[0] == '(')}{b} }}"      # `v  (..)` would be a call
     if k == "if": return f"(if {ax(e[1][1])} {e[1][0]} {ax(e[1][2])} {{ {ax(e[2])} }} else {{ {ax(e[3])} }})"
     if k == "print": return f"say({ax(e[1])})"
+    if k == "defer": return f"{{ defer print({ax(e[1])})  0 + {ax(e[2])} }}"
     if k == "match": return f"(match pick({ax(e[1])}) {{ P({e[2]}, _) => {ax(e[3])}, Q => {ax(e[4])} }})"
     if k == "fail": return f"fail({ax(e[1])})"
     if k == "call": return f"{e[1]}({ax(e[2])})"
@@ -131,6 +138,7 @@ def ax1(e):
     if k == "withs": return f"let {e[1]} = with {e[5] and e[5] + ' = '}{e[2]} {{\n{axs(e[3])}\n0 + {ax(e[4])} }}"
     if k == "trys": return f"let {e[1]} = try {{\n{axs(e[2])}\n0 + {ax(e[3])} }} handle Fail(e) => {ax(e[4])}"
     if k == "loop": return f"for {e[1]} in 0..{e[2]} {{\n{axb(e[3])}\n}}"
+    if k == "defers": return f"{{\ndefer print({ax(e[1])})\n{axb(e[2])}\n}}"
     if k == "jump": return f"if {ax(e[1][1])} {e[1][0]} {ax(e[1][2])} {{ {e[2]} }}"
     if k == "ret": return f"if {ax(e[1][1])} {e[1][0]} {ax(e[1][2])} {{ return {ax(e[2])} }}"
 def main_(e):
@@ -163,6 +171,9 @@ class Model:
         if k == "bin":
             a = yield from s.ev(e[2], env); b = yield from s.ev(e[3], env)
             return mod(a + b if e[1] == "+" else a - b if e[1] == "-" else a * b)
+        if k == "defer":                                    # also when the generator is closed: the block is left for good
+            try: return (yield from s.ev(e[2], env))
+            finally: s.out.append(str(env[e[1][1]] if e[1][0] == "v" else e[1][1]))
         if k == "let": v = yield from s.ev(e[2], env); return (yield from s.ev(e[3], {**env, e[1]: v}))
         if k == "if":
             a = yield from s.ev(e[1][1], env); b = yield from s.ev(e[1][2], env)
@@ -191,8 +202,9 @@ class Model:
             while True:
                 try: m = g.send(v)
                 except StopIteration as d: return d.value
-                if m[0] == "fail": return (yield from s.ev(e[3], {**env, e[2]: m[1][0]}))
-                v = yield m
+                if m[0] == "fail": g.close(); return (yield from s.ev(e[3], {**env, e[2]: m[1][0]}))
+                try: v = yield m
+                except GeneratorExit: g.close(); raise
     # statements: functional environments, so a block that is left early leaves no assignment behind
     def test(s, t, env):
         a = yield from s.ev(t[1], env); b = yield from s.ev(t[2], env)
@@ -215,8 +227,9 @@ class Model:
                     while True:
                         try: m = c.send(w)
                         except StopIteration as d: v = d.value; break
-                        if m[0] == "fail": v = yield from s.ev(e[4], {**env, "e": m[1][0]}); break
-                        w = yield m
+                        if m[0] == "fail": c.close(); v = yield from s.ev(e[4], {**env, "e": m[1][0]}); break
+                        try: w = yield m
+                        except GeneratorExit: c.close(); raise
                 if done: env = s.keep(env, done[0])
                 env = {**env, e[1]: v}
             elif k == "loop":
@@ -226,6 +239,9 @@ class Model:
                         if j.args[0] == "ret": raise
                         env = s.keep(env, j.args[1])
                         if j.args[0] == "break": break
+            elif k == "defers":
+                try: env = s.keep(env, (yield from s.blk(e[2], env)))
+                finally: s.out.append(str(env[e[1][1]] if e[1][0] == "v" else e[1][1]))
             elif k == "jump":
                 if (yield from s.test(e[1], env)): raise Jump(e[2], env)
             elif k == "ret":
@@ -245,12 +261,16 @@ class Model:
         while True:
             try: m = g.send(v)
             except StopIteration as d: return d.value
-            if m[0] not in h or len(m) > 2 and m[2] is not i: v = yield m; continue
+            if m[0] not in h or len(m) > 2 and m[2] is not i:
+                try: v = yield m
+                except GeneratorExit: g.close(); raise
+                continue
             ps, b = h[m[0]]; c = s.ev(b, dict(zip(ps, m[1]))); w = None
             while True:
                 try: n = c.send(w)
-                except StopIteration as d: return d.value
-                w = (yield from s.handle(h, g, n[1], i)) if n[0] == "resume" else (yield n)
+                except StopIteration as d: g.close(); return d.value        # a clause that did not resume: the block is left after it
+                try: w = (yield from s.handle(h, g, n[1], i)) if n[0] == "resume" else (yield n)
+                except GeneratorExit: c.close(); g.close(); raise
     def run(s):
         for b in s.mains:
             g = s.top(b)
