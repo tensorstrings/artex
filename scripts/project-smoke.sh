@@ -281,7 +281,7 @@ pkgs b/lib.ax $'pub struct BT { v: i64 }\npub fn bf(x: i64) -> i64 { get([1], x)
 (cd app && refused 1 '--> ../b/lib.ax:2:28' run) || exit 1
 # a file given by name also needs a sound artex.pkg
 pkgs app/artex.pkg 'dep a = https://example.com/a 1.4.0' app/x_tests.ax 'fn test_x() -> i64 { 0 }'
-(cd app && refused 1 'a package from a URL does not work yet' check main.ax && refused 1 'from a URL' run && refused 1 'from a URL' test x_tests.ax) || exit 1
+(cd app && export AX_OFFLINE=1 && refused 1 'is not on this machine' check main.ax && refused 1 'the network may not be used' run && refused 1 'the network may not be used' test x_tests.ax) || exit 1
 
 # a test may use the private names of its own package only; its dependencies are left alone by `test` and `fmt`
 pkgs app/own.ax 'fn mine() -> i64 { 0 }' app/x_tests.ax $'use own\nuse a::{af}\nfn test_x() -> i64 { mine() + af(0) - 1000 }' \
