@@ -69,6 +69,13 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
 25. **A table of values**, not a struct with annotations: the language has no generators yet. Names in the table are text, so a wrong name is found when the program runs.
 26. **`parse` prints nothing and ends nothing.** Only `parse_or_exit` does, and its name says so.
 
+### Log and encodings: `std::log`, `std::encoding`
+
+27. **`Log` has one operation**, which takes the whole record. Levels and fields are data, so a handler of one clause can count, drop or forward.
+    `LogFields` performs the operation again with more fields, and the log around it gets it: no logger is passed from function to function.
+28. **Lines cannot be forged**: control characters in messages and values are escaped.
+29. **Decoders are strict.** Base64 has one spelling for each value, so a token cannot be changed and still be accepted. CSV refuses stray quotes and names the line.
+
 ## Alternatives
 
 | Way | Why not |

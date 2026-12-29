@@ -18,7 +18,7 @@ Several modules define the same name (`map`, `sort`, `fold`, `join`, `find`, `re
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 331 of the 590
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 393 of the 952
 functions (private helpers included) are pure:
 
 | Module | pure / all | Why the others are not |
@@ -47,9 +47,10 @@ functions (private helpers included) are pure:
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
-| `fs`, `fake`, `process`, `stream` | 0/39, 0/38, 0/19, 0/27 | they read, write, or change a buffer |
+| `encoding`, `log` | 2/20, 3/15 | a `Buf` is raw memory; a log is written |
+| `fs`, `fake`, `process`, `stream` | 0/39, 0/39, 0/19, 0/27 | they read, write, or change a buffer |
 | `path` | 12/12 | |
-| `sys` | 6/67 | system calls |
+| `sys` | 6/68 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -1502,6 +1503,86 @@ options:
 `--name x`, `--name=x`, `-n x`, `-nx` and `-vn x` are understood, and behind `--` nothing is an option. A name that is not in the table stops the program, since that is a mistake
 in the program itself.
 
+## `std::log`: what a program says about its work
+
+A function that logs performs `log_write`, the one operation of the effect `Log`. `main` decides where the lines go, and a test reads them.
+
+```artex
+use std::fake::{MemoryLog, logged}
+use std::log::{Info, Log, LogFields, LogTo, info, text_log, warn}
+
+fn serve(id: Str) -> i64 performs log_write {
+    with LogFields([("request", id)]) {
+        info("started")
+        warn("disk nearly full", [("free", "3 MB")])
+    }
+}
+
+fn main() -> i64 {
+    with LogTo(text_log(2, Info)) { serve("7") }       // 2 is the standard error
+    let seen = []
+    with MemoryLog(seen) { serve("8") }
+    for s in logged(seen) { print(s) }
+    0
+}
+```
+
+```text
+INFO started request=8
+WARN disk nearly full request=8 free="3 MB"
+```
+
+| Name | Meaning |
+|---|---|
+| `debug`, `info`, `warn`, `problem` `(message, fields)` | the four levels; `fields` is a list of pairs of texts and may be left out |
+| `LogTo(text_log(fd, least))` | lines such as `2026-12-29T09:30:00.125Z WARN disk nearly full free="3 MB"`, from the level `least` on: `Debug`, `Info`, `Warn` or `Problem` |
+| `LogTo(json_log(fd, least))` | one JSON object on each line, with `time`, `level`, `message` and the fields |
+| `LogFields(fields)` | adds fields to all that is logged in its block |
+| `level_of(name) -> Option[Level]` | for an option or a variable: `debug`, `info`, `warn`, `error` |
+
+- Each record is one `write`. Line ends and control characters are escaped, so data from outside cannot forge a line.
+- A dropped record still costs making its message. A log that cannot be written is no error.
+- Do not take the names of fields from outside: a second `level` in a JSON object confuses its reader.
+
+## `std::encoding`: base64, hex, URLs, CSV
+
+```artex
+use std::bytes::{from_str}
+use std::encoding::{from_csv, from_hex, from_query, to_base64, to_csv, to_hex, to_query}
+
+fn main() -> i64 {
+    print("${to_base64(from_str("hi!"))} ${to_hex(from_str("hi!"))} ${from_hex("xyz")}")
+    print(to_query([("q", "a b"), ("n", "1&2")]))
+    print(from_query("q=a+b&n=1%262"))
+    print(to_csv([["name", "note"], ["Ann", "a, \"b\""]]))
+    print(from_csv("a;\"b;c\"\n", sep: ";"))
+    print(from_csv("a,\"b\n"))
+    0
+}
+```
+
+```text
+aGkh 686921 None
+q=a%20b&n=1%262
+Some([(q, a b), (n, 1&2)])
+name,note
+Ann,"a, ""b"""
+
+Ok([[a, b;c]])
+Err(line 1: a quote is not closed)
+```
+
+| Function | Meaning |
+|---|---|
+| `to_base64(bytes)` / `from_base64(s) -> Option[Bytes]` | with `+ / =`, on one line. Only the exact spelling is read: no blanks, no missing `=` |
+| `to_base64url(bytes)` / `from_base64url(s)` | with `- _` and without `=` |
+| `to_hex(bytes)` / `from_hex(s) -> Option[Bytes]` | small letters; both are read |
+| `to_percent(s)` / `from_percent(s) -> Option[Str]` | one part of a URL; `/` is escaped too |
+| `to_query(pairs)` / `from_query(s) -> Option[List[(Str, Str)]]` | what stands behind the `?`, and the body of a form. `+` is read as a blank |
+| `to_csv(rows)`, `csv_row(row)` / `from_csv(s) -> Result[List[List[Str]], Str]` | `sep: ";"` for another separator. A mistake has its line. `most: n` limits the number of fields, 10 million at first |
+
+Three MB at once with our own backend: base64 151 MB/s and back 90, hex 76 and back 68, CSV 64.
+
 ## `std::fake`: files, streams and programs for tests
 
 | Function | Meaning |
@@ -1515,6 +1596,7 @@ in the program itself.
 | `left_open(m)` | how many were not closed |
 | `shelf()`, `answer(p, args, Output(code, out, err))`, `started(p)` | programs with their answers ready / what was started. `answer(p, ["git"], ..)` holds for `git` with any arguments that have no answer of their own |
 | `MemoryPrograms(p)` | the handler for `Exec`; pipes are in `p.streams` |
+| `MemoryLog(list)`, `logged(list)` | the handler for `Log`, which adds each record to the list / the records as lines without the time |
 
 The disk knows files, directories and symbolic links, and gives the errors the system gives; a test runs the same random operations on both. It keeps rights and
 does not enforce them, and has no hard links.
