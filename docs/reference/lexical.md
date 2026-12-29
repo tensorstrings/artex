@@ -66,7 +66,7 @@ Output:
 |---|---|
 | `// text` | line comment, to the end of the line |
 | `/* text */` | block comment; block comments nest |
-| `/// text` | doc comment; a run of `///` lines attaches to the next `fn` and is shown by `ax doc` |
+| `/// text` | doc comment; a run of `///` lines attaches to the next `fn`, lemma or macro and is shown by `ax doc`; anywhere else it is a comment like `//` |
 
 ## Literals
 
@@ -82,7 +82,8 @@ Output:
 | tuple | `(1, "a", 2.5)` | read with `.0`, `.1` or destructure with `let (a, b, c) = t` |
 
 An integer literal larger than 4611686018427387903 (2^62 - 1) is rejected with `AX0030`,
-because integers are 63-bit; see [types](types.md).
+because integers are 63-bit; see [types](types.md). Behind a unary minus, 4611686018427387904 is the
+lowest integer: `-4611686018427387904`.
 
 There are no character literals (`'x'` is a lex error): a character is a one-character
 `Str`, obtained by `"x"` or `s[i]`.
@@ -90,8 +91,8 @@ There are no character literals (`'x'` is a lex error): a character is a one-cha
 ### String escapes and interpolation
 
 Recognised escapes: `\n`, `\t`, `\r` (carriage return), `\0` (the zero byte), `\xNN` (one
-byte, two hex digits), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
-line joins the next line. Any other escape (including `\u{..}`) is an error naming it, at the
+byte, two hex digits), `\u{..}` (a character of Unicode by its number, 1 to 6 hex digits, as UTF-8), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
+line joins the next line. Any other escape is an error naming it, at the
 backslash; write `\\` for a literal backslash. (Before 2026-12-13 unknown escapes, `\r`
 among them, were kept as written, silently.)
 

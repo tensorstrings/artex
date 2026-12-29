@@ -95,7 +95,7 @@ compound passes `ax check` and dies named when run (ordering is a future `Ord` s
 
 A type **overloads** equality by declaring an `eq` instance — `structure Eqm { eq(a, b) }` then
 `instance Eqm[V] { eq(a, b) = ... }` (spell the op `eq` *inside* the instance; a bare top-level
-`fn eq` collides with the runtime export, AX0031). The op must return a `Bool` — a
+`fn eq` is an ordinary function that `==` does not call). The op must return a `Bool` — a
 non-Bool body is refused at check (ADR-0160). A typed `V(1) == V(2)` then dispatches to the instance;
 `!=` is its negation. A type with *no* instance keeps the derived compare.
 

@@ -91,7 +91,6 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
   One that reads a file through `std::fs` is about 68 KB larger than one that prints a line.
 - **What a handler answers lives where the handler was installed** (ADR-0153, row 15). With `AX_MEMORY=manual`, a loop that opens a region for each round and reads a file in it
   keeps each content until the end, because `with Files` stands outside the loop. With the collector memory stays flat.
-- `with Files { with Streams { with Programs { .. } } }` in `main` is long. A function `run(f)` that installs all three works only when `f` performs nothing else; anything more
-  sends the program to the interpreter, so there is none yet.
+- `main` installs all three with `std::app::run(f)`. It came later the same day: a function that handles effects for the function it is given needed ADR-0265.
 - `accept` and `poll` in `std::net` no longer end a server.
-- Nothing here was run on a Mac by its author; the paths for it are written from the headers of the system.
+- The Mac runs all tests of the library in CI since #59.
