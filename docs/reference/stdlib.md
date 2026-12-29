@@ -1262,8 +1262,8 @@ These modules are specialised and are only listed; read the header comment of ea
 | `std::ad` | `dnew dvar dadd dmul`, `dfnew ...`, tape and tensor carriers | forward and reverse mode automatic differentiation algebra |
 | `std::quantum` | `cnew cadd cmul qsim_new qsim_h qsim_cnot qsim_measure` | a statevector simulator |
 | `std::trace` | `trace_cell trace_leaf replay` | capturing a computation graph with a handler |
-| `std::net` | `net_listen net_accept net_connect net_read net_write poll_ready` | TCP sockets over `dlsym` (native only) |
-| `std::wire` | `wire_frame wire_unframe wire_write wire_read` | length-prefixed binary serialisation of values |
+| `std::net` | `net_listen net_accept net_connect net_read net_write poll_ready` | TCP sockets over `dlsym` (native only). `net_listen` is for programs on this machine; `net_listen_all` opens the port to the network |
+| `std::wire` | `wire_frame wire_whole wire_unframe wire_write wire_read` | length-prefixed binary serialisation of values; `wire_whole` tells whether bytes from outside are a complete message |
 | `std::proc` | `proc_fork proc_kill proc_wait proc_wait_timeout` | supervised child processes |
 
 I did not exercise these modules for this reference; their behaviour is as described in their
