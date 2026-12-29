@@ -689,6 +689,8 @@ names it.
 - **`for k in 0..SEEN` with a constant** was "not imported" from its own module in a package.
 - **`Result[(i64, i64), i64]`** and any other type with a tuple among its arguments was read as one with more arguments, which was a
   type error at an early `return Err(r)`.
+- **`ax test` ran a file with a wrong constant, a type declared twice or a wrong macro.** It refuses what `ax check` refuses, in the
+  same words.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
