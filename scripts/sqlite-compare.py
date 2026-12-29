@@ -7,10 +7,11 @@
 The library makes files with random tables: all page sizes and encodings, deep trees, large blobs, deleted
 rows, vacuumed files, a WAL file left behind. Both answer the same random queries, and the answers must be
 the same, with their types and every bit of a real. Then files are damaged: whatever is in them, the shell
-must answer or name a fault, in time. The same seed gives the same files and queries. Exit status 1 when
-anything differs. The files stay in a new directory under $TMPDIR; its name is printed.
+must answer or name a fault, in time. Last, the library writes while the shell reads. The same seed gives
+the same queries, and the same files but for the rowids that the library picks at random. Exit status 1
+when anything differs. The files stay in a new directory under $TMPDIR; its name is printed.
 """
-import argparse, collections, math, os, random, shutil, sqlite3, struct, subprocess, sys, tempfile
+import argparse, collections, math, os, random, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time
 
 KINDS = 'open format corrupt journal changed syntax name refused value closed'.split()
 PAGES = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
@@ -87,8 +88,8 @@ class Text(bytes):
 def truth(con, q):
     try:
         return [[typed(v) for v in r] for r in con.execute(q)]
-    # a message with a damaged name in it is no text for Python
-    except (sqlite3.Error, UnicodeDecodeError) as e:
+    # a message with a damaged name in it is no text for Python, and a damaged length can ask for all memory
+    except (sqlite3.Error, UnicodeDecodeError, MemoryError) as e:
         return 'error: ' + str(e)
 
 
@@ -333,6 +334,44 @@ def connect(path):
     return con
 
 
+def while_written(shell, home, mode, seconds):
+    """Ask for a sum that every transaction leaves at 0, while the library writes. How the answers were."""
+    path, r, stop, done = os.path.join(home, 'written-' + mode), random.Random(3), threading.Event(), collections.Counter()
+    con = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    con.execute('PRAGMA journal_mode=' + mode)
+    con.execute('PRAGMA synchronous=OFF')
+    con.execute('CREATE TABLE t (id INTEGER PRIMARY KEY, v INT, pad TEXT)')
+    con.execute('BEGIN')
+    con.executemany('INSERT INTO t VALUES (?, 0, ?)', ((i, 'x' * 200) for i in range(4000)))
+    con.execute('COMMIT')
+
+    def write():
+        while not stop.is_set():
+            con.execute('BEGIN')
+            for _ in range(r.randint(1, 30)):
+                k = r.randint(1, 99)
+                for n in (k, -k): con.execute('UPDATE t SET v = v + ? WHERE id = ?', (n, r.randrange(4000)))
+            con.execute('COMMIT')
+            done['transactions'] += 1
+            if done['transactions'] % 50 == 0 and mode == 'WAL': con.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+            time.sleep(r.random() * .004)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        p = subprocess.run([shell, '--quote', path], input=b'SELECT sum(v), count(*) FROM t;\n' * 500, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = p.stdout.decode().splitlines() + ['']
+        for a, b in zip(out, out[1:]):
+            # a row that a fault follows is taken back by it
+            if a.startswith('error: '): done[' '.join(a.split()[:2])] += 1
+            elif not b.startswith('error: changed'): done['right' if a == '0|4000' else 'wrong'] += 1
+    stop.set()
+    writer.join()
+    con.close()
+    return done
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('shell')
@@ -340,6 +379,7 @@ def main():
     ap.add_argument('--dbs', type=int, default=60)
     ap.add_argument('--queries', type=int, default=60)
     ap.add_argument('--damaged', type=int, default=300)
+    ap.add_argument('--writer', type=float, default=5, help='seconds for each journal mode with a program that writes')
     ap.add_argument('--show', type=int, default=10)
     a = ap.parse_args()
     a.shell = os.path.abspath(a.shell)
@@ -438,6 +478,10 @@ def main():
                 count['damaged queries, ' + ('same answer' if same else 'other answer')] += 1
                 if not same and shown < a.show: print('OTHER: %s (%s, %s) %s: %d and %d rows' % (path, form, way, q, len(w), len(g)))
         con.close()
+    for mode in ['DELETE', 'PERSIST', 'TRUNCATE', 'WAL'] if a.writer > 0 else []:
+        done = while_written(a.shell, home, mode, a.writer)
+        if done['wrong']: bad('WRONG', '%d answers while another program wrote' % done['wrong'])
+        for k in done: count['while written, %s: %s' % (mode, k)] += done[k]
     for k in sorted(count): print('%8d  %s' % (count[k], k))
     return 1 if shown else 0
 

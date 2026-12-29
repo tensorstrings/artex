@@ -3,8 +3,9 @@
 // The one thing the rest of the package asks for is `page_read`: a copy of a page in a buffer of the caller.
 // A copy costs a few dozen nanoseconds, and no caller can hold on to a page that the cache has given up.
 
-use bytes::{be16, be32, buf, buf_copy, buf_free, file_close, file_open, file_read, file_reader, file_size, same_text, wal_sum}
+use bytes::{be16, be32, buf, buf_at, buf_copy, buf_free, c_path, file_close, file_open, file_open_at, file_read, file_reader, file_size, same_text, wal_sum}
 use fault::{Fault, corrupt, fail, sq_fail}
+use std::time::{sleep_ms}
 
 /// The state of an open file. It is memory of its own, because it changes in place: `pager_close` gives it back.
 pub extern struct Pager {
@@ -30,8 +31,18 @@ pub extern struct Pager {
     map: Ptr[u32],
     mapsize: i64,
     frames: i64,
+    // frames that fit, also those of a transaction that has not ended, and whether the next one begins as if it
+    // did: it may be half written
+    fit: i64,
+    half: Bool,
     // what the file looked like when it was opened
     seen: Ptr[u8],
+    // the header of the WAL and of the first frame that does not fit, as they were when the WAL was read
+    start: Ptr[u8],
+    // room for the same marks later, and the names of the two files beside this one
+    now: Ptr[u8],
+    wal_path: Ptr[u8],
+    journal_path: Ptr[u8],
     // counters, for tests and for `.stats`
     reads: i64,
     hits: i64,
@@ -39,13 +50,33 @@ pub extern struct Pager {
 
 let WAYS = 4
 
-let SEEN = 72
+// the marks that `look` collects
+let SEEN = 96
+
+// how often a file that is being written to is looked at again, with a millisecond between
+let TRIES = 50
 
 /// How many bytes of pages the cache holds unless told otherwise.
 pub fn default_cache() -> i64 { 2 << 20 }
 
 /// Open the database file at `path` with a cache of about `limit` bytes.
 pub fn pager_open(path: Str, limit: i64) -> Ptr[Pager] performs sq_fail {
+    var k := 1
+    var pg := 0 as Ptr[Pager]
+    while (pg as i64) == 0 {
+        let last = k == TRIES
+        pg := try { open_once(path, limit, last) } handle SqFail(f) => {
+            if last || f.kind != "changed" && f.kind != "journal" { sq_fail(f) }
+            sleep_ms(1)
+            0 as Ptr[Pager]
+        }
+        k := k + 1
+    }
+    pg
+}
+
+// `last`: a WAL file that ends in a frame that does not fit is taken as it is
+fn open_once(path: Str, limit: i64, last: Bool) -> Ptr[Pager] performs sq_fail {
     let reader = file_reader()
     if reader == 0 { fail("open", "the system has no `pread`") }
     let fd = file_open(path)
@@ -55,9 +86,13 @@ pub fn pager_open(path: Str, limit: i64) -> Ptr[Pager] performs sq_fail {
     pg.fd := fd
     pg.wal := -1
     pg.seen := buf(SEEN)
+    pg.start := buf(56)
+    pg.now := buf(SEEN)
+    pg.wal_path := c_path("${path}-wal")
+    pg.journal_path := c_path("${path}-journal")
     // a fault while opening gives everything back before it goes on
     let bad = try {
-        load_state(pg, path, limit)
+        load_state(pg, path, limit, last)
         Fault(kind: "", msg: "", at: 0)
     } handle SqFail(f) => f
     if len(bad.kind) > 0 {
@@ -76,11 +111,15 @@ pub fn pager_close(pg: Ptr[Pager]) -> i64 {
     free(pg.data)
     free(pg.map)
     free(pg.seen)
+    free(pg.start)
+    free(pg.now)
+    free(pg.wal_path)
+    free(pg.journal_path)
     free(pg)
     0
 }
 
-fn load_state(pg: Ptr[Pager], path: Str, limit: i64) -> i64 performs sq_fail {
+fn load_state(pg: Ptr[Pager], path: Str, limit: i64, last: Bool) -> i64 performs sq_fail {
     let size = file_size(pg.fd)
     if size == 0 {
         // a file of no bytes is an empty database
@@ -88,7 +127,7 @@ fn load_state(pg: Ptr[Pager], path: Str, limit: i64) -> i64 performs sq_fail {
         pg.usable := 4096
         pg.enc := 1
         pg.format := 4
-        look(pg, pg.seen)
+        look(pg, pg.wal, pg.seen)
         return 0
     }
     refuse_journal(pg, path)
@@ -96,8 +135,11 @@ fn load_state(pg: Ptr[Pager], path: Str, limit: i64) -> i64 performs sq_fail {
     let fault = try {
         read_header(pg, h, size)
         open_wal(pg, "${path}-wal")
-        look(pg, pg.seen)
-        if be32(h, 24) != be32(pg.seen, 8) { fail("changed", "another program is writing to the file") }
+        look(pg, pg.wal, pg.seen)
+        let moved = pg.frames == 0 && (be32(h, 24) != be32(pg.seen, 8) || size != (pg.seen as Ptr[i64])[0])
+        if moved || pg.half && !last || !wal_same(pg) { fail("changed", "another program is writing to the file") }
+        // only now: a write that ended before this moved the marks before they were read
+        if pg.frames == 0 { refuse_journal(pg, path) }
         Fault(kind: "", msg: "", at: 0)
     } handle SqFail(f) => f
     buf_free(h)
@@ -167,15 +209,16 @@ fn header_of_page_1(pg: Ptr[Pager]) -> i64 performs sq_fail {
 }
 
 // a rollback journal with a header that counts means that a write was cut off, or is going on now
-fn refuse_journal(pg: Ptr[Pager], path: Str) -> i64 performs sq_fail {
-    let fd = file_open("${path}-journal")
-    if fd < 0 { return 0 }
-    let h = buf(8)
-    let got = file_read(pg.reader, fd, h, 0, 8)
-    let hot = got == 8 && h[0] != 0
-    buf_free(h)
+fn hot_journal(pg: Ptr[Pager]) -> Bool {
+    let fd = file_open_at(pg.journal_path)
+    if fd < 0 { return false }
+    let hot = file_read(pg.reader, fd, pg.now, 0, 8) == 8 && pg.now[0] != 0
     file_close(fd)
-    if hot { fail("journal", "a write to this file was cut off or is going on (${path}-journal); let SQLite open it once") }
+    hot
+}
+
+fn refuse_journal(pg: Ptr[Pager], path: Str) -> i64 performs sq_fail {
+    if hot_journal(pg) { fail("journal", "a write to this file was cut off or is going on (${path}-journal); let SQLite open it once") }
     0
 }
 
@@ -200,7 +243,9 @@ fn open_wal(pg: Ptr[Pager], path: Str) -> i64 performs sq_fail {
     wal_sum(h, 0, 24, big, s)
     // a header that does not fit means that the file holds nothing, as after a checkpoint
     let good = (big || magic == 0x377F_0682) && be32(h, 4) == 3007000 && be32(h, 8) == pg.psize && s[0] == be32(h, 24) && s[1] == be32(h, 28)
-    if good { read_frames(pg, h, f, s, big, (size - 32) / (24 + pg.psize)) }
+    buf_copy(pg.start, 0, h, 0, 32)
+    mark(pg, fd, 32, 24, pg.start, 32)
+    if good { read_frames(pg, h, f, s, big, (size - 32) / (24 + pg.psize) + 1) }
     buf_free(h)
     buf_free(f)
     free(s)
@@ -219,7 +264,8 @@ fn read_frames(pg: Ptr[Pager], h: Ptr[u8], f: Ptr[u8], s: Ptr[u32], big: Bool, m
     let len = 24 + pg.psize
     while i < most {
         let got = file_read(pg.reader, pg.wal, f, 32 + i * len, len)
-        var fits := got == len && be32(f, 8) == be32(h, 16) && be32(f, 12) == be32(h, 20) && be32(f, 0) > 0
+        let ours = got >= 24 && be32(f, 8) == be32(h, 16) && be32(f, 12) == be32(h, 20) && be32(f, 0) > 0
+        var fits := got == len && ours
         if fits {
             wal_sum(f, 0, 8, big, s)
             wal_sum(f, 24, pg.psize, big, s)
@@ -229,6 +275,7 @@ fn read_frames(pg: Ptr[Pager], h: Ptr[u8], f: Ptr[u8], s: Ptr[u32], big: Bool, m
             open[waiting] := be32(f, 0)
             waiting := waiting + 1
             i := i + 1
+            pg.fit := i
             let after = be32(f, 4)
             if after > 0 {
                 // the end of a transaction: its pages count from here on
@@ -237,7 +284,12 @@ fn read_frames(pg: Ptr[Pager], h: Ptr[u8], f: Ptr[u8], s: Ptr[u32], big: Bool, m
                 pg.frames := i
                 pg.npages := after
             }
-        } else { i := most }
+        } else {
+            i := most
+            pg.half := ours
+            for k in 32..56 { pg.start[k] := 0 }
+            if got >= 24 { buf_copy(pg.start, 32, f, 0, 24) }
+        }
     }
     free(open)
     0
@@ -260,52 +312,75 @@ fn map_place(pg: Ptr[Pager], no: i64) -> i64 {
 
 // ── has another program written? ───────────────────────────────────────────────────────────────────────
 //
-// No locks are taken. Instead the marks that every writer moves are compared before and after a query: the
-// size and the change counter of the file, the header of the WAL, and the frame behind the last one that
-// counts.
+// No locks are taken. Instead the marks that every writer moves are compared before and after a query.
+//
+// With a rollback journal: a writer makes the journal, writes pages, among them page 1 with a new change
+// counter, and removes the journal. Before a query the counter is the old one and then there is no journal: no
+// write is half done. After it there is no journal and then the counter is still the old one: none has begun.
+//
+// With a WAL: pages go to the end of the WAL, and from there to the database file later. What a query reads
+// from the database file can only be too new when a transaction was added to the WAL after it was read. That
+// shows in its header or in the frames behind the last one that counts and behind the last one that fits.
 
-fn look(pg: Ptr[Pager], to: Ptr[u8]) -> i64 {
-    let w = to as Ptr[i64]
-    w[0] := file_size(pg.fd)
-    let h = buf(40)
-    file_read(pg.reader, pg.fd, h, 0, 40)
-    buf_copy(to, 8, h, 24, 8)
-    if pg.wal >= 0 {
-        file_read(pg.reader, pg.wal, h, 0, 32)
-        buf_copy(to, 16, h, 0, 32)
-        // the frame that would come next: nothing at the end of the file, and that reads as zeros
-        for k in 0..24 { h[k] := 0 }
-        file_read(pg.reader, pg.wal, h, 32 + pg.frames * (24 + pg.psize), 24)
-        buf_copy(to, 48, h, 0, 24)
+// `wal` is a descriptor of the WAL file, or negative
+fn look(pg: Ptr[Pager], wal: i64, to: Ptr[u8]) -> i64 {
+    let n = SEEN
+    for k in 0..n { to[k] := 0 }
+    if pg.frames == 0 {
+        let w = to as Ptr[i64]
+        w[0] := file_size(pg.fd)
+        mark(pg, pg.fd, 24, 8, to, 8)
     }
-    buf_free(h)
+    if wal >= 0 {
+        let len = 24 + pg.psize
+        mark(pg, wal, 0, 32, to, 16)
+        mark(pg, wal, 32 + pg.frames * len, 24, to, 48)
+        mark(pg, wal, 32 + pg.fit * len, 24, to, 72)
+    }
     0
 }
 
-/// Is the file at `path` as it was when it was opened?
-pub fn pager_same(pg: Ptr[Pager], path: Str) -> Bool {
-    // a WAL file that was not there before
-    if pg.wal < 0 {
-        let fd = file_open("${path}-wal")
-        if fd >= 0 {
-            let size = file_size(fd)
-            file_close(fd)
-            if size > 0 { return false }
-        }
-    }
-    let now = buf(SEEN)
-    look(pg, now)
-    var same := true
-    let n = SEEN
-    for k in 0..n { if now[k] != pg.seen[k] { same := false } }
-    buf_free(now)
-    same
+// up to `n` bytes at `off` of the file to byte `at` of the marks; what is behind the end stays zero
+fn mark(pg: Ptr[Pager], fd: i64, off: i64, n: i64, to: Ptr[u8], at: i64) -> i64 {
+    let got = file_read(pg.reader, fd, buf_at(to, at), off, n)
+    if got < n { for k in at..at + n { to[k] := 0 } }
+    0
+}
+
+// has nothing been added to the WAL between the reading of its frames and the marks?
+fn wal_same(pg: Ptr[Pager]) -> Bool { pg.wal < 0 || same_bytes(pg.start, 0, pg.seen, 16, 32) && same_bytes(pg.start, 32, pg.seen, 72, 24) }
+
+fn same_bytes(a: Ptr[u8], i: i64, b: Ptr[u8], j: i64, n: i64) -> Bool {
+    var k := 0
+    while k < n && a[i + k] == b[j + k] { k := k + 1 }
+    k == n
+}
+
+/// Before a query: is the file as it was when it was opened, and no write going on?
+pub fn pager_ready(pg: Ptr[Pager]) -> Bool { marks_same(pg) && !(pg.frames == 0 && hot_journal(pg)) }
+
+/// After a query: was nothing written since `pager_ready`? The order of the two tests matters, see above.
+pub fn pager_same(pg: Ptr[Pager]) -> Bool { !(pg.frames == 0 && hot_journal(pg)) && marks_same(pg) }
+
+fn marks_same(pg: Ptr[Pager]) -> Bool {
+    // by its name and not by `pg.wal`: the file may have been deleted and made anew
+    let wal = file_open_at(pg.wal_path)
+    look(pg, wal, pg.now)
+    if wal >= 0 { file_close(wal) }
+    same_bytes(pg.now, 0, pg.seen, 0, SEEN)
 }
 
 // ── pages ──────────────────────────────────────────────────────────────────────────────────────────────
 
+// a number from a damaged file can be anything, also negative
+fn exists(pg: Ptr[Pager], no: i64) -> i64 performs sq_fail {
+    if no < 1 || no > pg.npages { corrupt("page ${no} is outside of the file, which has ${pg.npages}") }
+    0
+}
+
 /// Copy page `no` to `dst`, a buffer of a page.
 pub fn page_read(pg: Ptr[Pager], no: i64, dst: Ptr[u8]) -> i64 performs sq_fail {
+    exists(pg, no)
     let base = no % pg.sets * WAYS
     let at = place_of(pg, base, no)
     if at >= 0 {
@@ -323,6 +398,7 @@ pub fn page_read(pg: Ptr[Pager], no: i64, dst: Ptr[u8]) -> i64 performs sq_fail 
 /// The same for a page that is read once, such as the leaves of a table that is read as a whole: it does
 /// not push others out of the cache.
 pub fn page_read_once(pg: Ptr[Pager], no: i64, dst: Ptr[u8]) -> i64 performs sq_fail {
+    exists(pg, no)
     let at = place_of(pg, no % pg.sets * WAYS, no)
     if at < 0 { return page_fetch(pg, no, dst) }
     pg.hits := pg.hits + 1
@@ -352,7 +428,6 @@ fn oldest(pg: Ptr[Pager], base: i64) -> i64 {
 }
 
 fn page_fetch(pg: Ptr[Pager], no: i64, dst: Ptr[u8]) -> i64 performs sq_fail {
-    if no < 1 || no > pg.npages { corrupt("page ${no} is outside of the file, which has ${pg.npages}") }
     pg.reads := pg.reads + 1
     let frame = if pg.frames > 0 { frame_of(pg, no) } else { 0 }
     let got = if frame > 0 { file_read(pg.reader, pg.wal, dst, 32 + (frame - 1) * (24 + pg.psize) + 24, pg.psize) } else { file_read(pg.reader, pg.fd, dst, (no - 1) * pg.psize, pg.psize) }
