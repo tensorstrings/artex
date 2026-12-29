@@ -679,6 +679,10 @@ match arm built from any of these: no refutation is made on a path that passes o
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
 
+## Changed on 2026-12-29 (small things in the way)
+
+- **`-x` of the float `0.0` was `0.0`.** It is `-0.0` now, as in IEEE 754, on every tier and in a constant.
+
 ## Changed on 2026-12-29 (names, mixed programs)
 
 - **A parameter name twice in one list** (`fn(k, k)`, `fn f(a, a)`, `ask(k, k)`) was accepted, and LLVM refused to build it. It is
