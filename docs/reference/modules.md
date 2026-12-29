@@ -106,6 +106,21 @@ lacks; after that they need no network.
 - The `git` command does the fetching, with its own settings for passwords and keys. `https://` and `ssh://` work.
 - After a merge conflict in `artex.lock` take either side and run `ax install`.
 
+**What a package can do** is shown by `ax add`, `ax update` and `ax tree`, and kept in `artex.lock` (`may=files,network`):
+
+| Word | Its code can |
+|---|---|
+| nothing, `may=-` | compute, print and read standard input |
+| `files`, `env`, `network`, `commands` | use files; environment variables and program arguments; the network; other programs |
+| `native` | use raw memory or call foreign functions. It can then do anything |
+
+- **An update that can do more is refused**, and nothing is changed: `log 1.1.0 can use commands, and the version you have cannot`. When that is right,
+  `ax update log --allow commands` accepts it. The same holds for a package that an update brings along.
+- All code of the package counts, also what your program does not call. A name of the package's own can make it say too much, not too little.
+- This is a report, not a wall. It shows a logger that starts to use the network. It does not show an HTTP package that sends your data somewhere else,
+  or wrong results. The wall is [`ax restricted`](tooling.md#running-untrusted-programs).
+- Nothing of a package runs when it is fetched or built. There are no install scripts.
+
 `ax restricted` copies one source tree into its sandbox, so a dependency outside that tree is not found there.
 
 ## `use`
@@ -299,7 +314,7 @@ Output: `42`.
 
 - Directory-nested namespace declarations (only the file path mapping exists).
 - Glob imports (`use foo::*` was not exercised).
-- What a package may do (files, network, ..), scripts with packages, and `ax publish` (ADR-0249, later stages).
+- Scripts with packages, and `ax publish` (ADR-0249, later stages).
 - Re-exporting (`pub use` was not exercised and is not documented).
 
 *Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects), ADR-0233 (library functions in reach), ADR-0249 (packages).*
