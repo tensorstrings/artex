@@ -126,7 +126,7 @@ note: it happens here, docs/reference/snippets/bindings_5_err.ax:3:10: names[n]
 - One constant may take 2000000 steps, and its calls may nest 10000 deep. A step is a call, a turn of a loop, an
   element of a list or 16 bytes of text that an operation makes or compares. Steps are counted, so the same
   program always compiles or never does. The most a constant can cost is about a quarter of a second.
-- A result that no literal can write is an error: infinity, NaN, and -4611686018427387904.
+- A result that no literal can write is an error: infinity and NaN.
 
 ## Blocks
 

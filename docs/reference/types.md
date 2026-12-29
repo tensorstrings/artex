@@ -172,7 +172,8 @@ on floats. `itof(n)` converts an integer to a float; `ftoi(x)` truncates toward 
 arithmetic is on `f64`.
 
 Mixing is lenient in arithmetic and ordering (`1 + 2.0` is `3.0`, `1 < 2.5` is true) but an
-integer never `==` a float: `2 == 2.0` is false. An annotation `let f: f64 = 1` is rejected.
+integer never `==` a float: `2 == 2.0` is false. `-x` of a float turns its sign, so `-x` of `0.0` is `-0.0`, while `0 - x` is
+`0.0`. An annotation `let f: f64 = 1` is rejected.
 Float division by zero follows IEEE (`1.0 / 0.0` prints `inf`).
 
 ```artex

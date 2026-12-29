@@ -233,6 +233,8 @@ good 6 b/artex.pkg $'lib = src/top.ax\npublic = src::two' b/src/two.ax $'use src
 
 # what a package does not let out
 place=main.ax
+# a constant after the `..` of a range is no field (artex-9197)
+good 6 app/main.ax $'let TOP = 4\nfn main() -> i64 { var n := 0  for k in 0..TOP { n := n + k }  print(n)  0 }'
 use() { bad "$1" app/main.ax "$2"; }
 use '`a::util` is not a public module of the package `a`' $'use a::util::{help}\nfn main() -> i64 { help() }'
 use '`hid` is not pub in `a`' $'use a::{hid}\nfn main() -> i64 { hid(1) }'
