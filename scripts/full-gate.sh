@@ -65,7 +65,7 @@ r restricted scripts/ax-restricted-test.sh &
 r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
 wait
 at "all after"
-for n in lint suite llvmsuite loops table fuse join tier split fnval loopexit smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
+for n in lint suite llvmsuite loops table fuse join tier split replay fnval loopexit smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
   if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]
