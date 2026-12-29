@@ -703,6 +703,8 @@ names it.
   negative integer (`-1 =>`), which was a syntax error. At the start of a line, `-1 =>` is the next arm; `- 1` without the `=>` still
   goes on with the line before.
 - **`"\u{1F600}"`** was an unknown escape. It is the character with that number.
+- **The clauses of a handler that is never installed** stayed in the program, with all they call. They are left out now: `use std::fake`
+  costs a program nothing until it installs one of its handlers.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
