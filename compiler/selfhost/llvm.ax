@@ -12,6 +12,8 @@
 // fixed-arity string concatenation helpers (Artex `concat` is binary).
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use drops::{dr_mode, dr_text}
+use evret::{ev_any, ev_helps, ev_lower, ev_names}
+use fdbl::{db_on, db_plain, db_plan, db_ret, db_tail, db_uses}
 use fuse::{fuse_report}
 use floop::{fe_ir, fe_is, fe_lower, fl_plan}
 use mlir::{mx_env_err, mx_files, mx_ir, mx_is, mx_cpu, mx_kernel, mx_lower, mx_on, mx_tail}
@@ -472,6 +474,8 @@ fn ll_guard(a: AE, b: AE, op: Str, rt: Str, kind: i64, buf: Dyn, ctr: Dyn, scope
 // negative rule verbatim (evidence -> dispatcher, else the raw tagged op).
 fn ll_arith(a: AE, b: AE, op: Str, rt: Str, kind: i64, nonint: Bool, dynev: Bool, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     if ll_chk_on(ctr) {
+        // surely a float: computed as a double, and one box for the result. (`%` keeps the dispatcher's fmod.)
+        if nonint && op != "srem" && (fs_dfloat(a, ctr) || fs_dfloat(b, ctr)) { return ll_box(emit_ll_d2(if op == "sdiv" { "fdiv" } else { concat("f", op) }, a, b, buf, ctr, scope), buf, ctr) }
         if nonint {
             // `abs`/`min`/`max`/`clamp` and `xs[i]` count as float/Str evidence, yet they answer an int
             // for ints. The guarded form then takes the inline op, whose overflow or zero-divisor death
@@ -493,7 +497,8 @@ fn ll_arith(a: AE, b: AE, op: Str, rt: Str, kind: i64, nonint: Bool, dynev: Bool
 // the four ordering arms, same shape (kind 2: the compound-ordering death).
 fn ll_order(a: AE, b: AE, pred: Str, rt: Str, nonint: Bool, dynev: Bool, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     if ll_chk_on(ctr) {
-        if nonint { ll_b_rt(ll_disp(a, b, rt, 2, buf, ctr, scope), buf, ctr) }
+        if nonint && ll_dcmp_ok(a, b, ctr) { ll_dcmp(a, b, concat("o", substr(pred, 1, 2)), buf, ctr, scope) }
+        else if nonint { ll_b_rt(ll_disp(a, b, rt, 2, buf, ctr, scope), buf, ctr) }
         else if fs_int2(a, b, ctr) { ll_cmp(a, b, pred, buf, ctr, scope) }
         else { ll_guard(a, b, pred, rt, 2, buf, ctr, scope) }
     } else if nonint || dynev { ll_eq(a, b, rt, buf, ctr, scope) }
@@ -622,7 +627,7 @@ fn fs_list(e: AE, ctr: Dyn) -> Bool {
 // the sound fast-path rule above ll_guard: no positive int evidence -> guarded. Arithmetic/ordering
 // read this evidence only in LIB units now, which keep the old negative rule.)
 fn ds_builtin(f: Str) -> Bool {
-    f == "get" || f == "index_at" || f == "resume"
+    f == "get" || f == "index_at" || f == "resume" || f == "@evg"
 }
 fn fs_dyn(e: AE, ctr: Dyn) -> Bool {
     match e {
@@ -716,7 +721,7 @@ fn fs_never_int(e: AE, ctr: Dyn) -> Bool {
 fn fs_dfloat(e: AE, ctr: Dyn) -> Bool {
     match e {
         AVar(x, sp) => ds_slot(x, ctr),
-        ACall(f, args, sp) => (fs_dbuiltin(f) && !ll_is_op(f, ctr)) || fs_ret_f32(f, ctr),
+        ACall(f, args, sp) => (fs_dbuiltin(f) && !ll_is_op(f, ctr)) || fs_ret_f32(f, ctr) || (ll_chk_on(ctr) && (f == "@cast:f" || (substr(f, 0, 4) == "@ty:" && fs_dfloat(get(args, 0), ctr)))),   // a passed Cast to f64 IS float proof
         ALet(x, v, b) => fs_dfloat(b, ctr),
         AIf(c, t, el) => fs_dfloat(t, ctr) && fs_dfloat(el, ctr),
         AAdd(a, b) => fs_dfloat(a, ctr) || fs_dfloat(b, ctr),
@@ -793,6 +798,27 @@ fn ll_fval_cached(lit: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     push(buf, "${r} = phi double [ ${d}, %fve${k} ], [ ${d2}, %fvh${k} ]")
     r
 }
+// a double as the 64 bits of a word and back (fdbl.ax: how a result declared f64 travels)
+fn ll_of_bits(v: Str, buf: Dyn, ctr: Dyn) -> Str { let d = lltmp(ctr)  push(buf, "${d} = bitcast i64 ${v} to double")  d }
+fn ll_to_bits(d: Str, buf: Dyn, ctr: Dyn) -> Str { let v = lltmp(ctr)  push(buf, "${v} = bitcast double ${d} to i64")  v }
+fn ll_box(d: Str, buf: Dyn, ctr: Dyn) -> Str { let v = lltmp(ctr)  push(buf, "${v} = call i64 @ax_boxf(double ${d})")  v }
+fn ll_dabi_on(f: Str, ctr: Dyn, scope: Dyn) -> Bool { ll_chk_on(ctr) && !has(scope, f) && db_on(f, get(ctr, "$ft")) }
+fn ll_dabi_ret(f: Str, ctr: Dyn, scope: Dyn) -> Bool { ll_dabi_on(f, ctr, scope) && db_ret(f, get(ctr, "$ft")) }
+// the call of `@axd_f`; its result is a value, or the bits of a double when db_ret says so
+fn ll_call_dabi(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let a = ll_dargs(args, get(get(get(ctr, "$ft"), "@dabi:${f}"), 0), 0, buf, ctr, scope, "")
+    let t = lltmp(ctr)
+    push(buf, "${t} = call i64 @axd_${f}(${a})")
+    t
+}
+// both operands of a comparison as doubles?
+fn ll_dcmp_ok(a: AE, b: AE, ctr: Dyn) -> Bool {
+    ll_chk_on(ctr) && ((fs_dfloat(a, ctr) && (fs_dfloat(b, ctr) || fs_int(b, ctr))) || (fs_dfloat(b, ctr) && fs_int(a, ctr)))
+}
+fn ll_dcmp(a: AE, b: AE, pred: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let d = emit_ll_d2("fcmp ${pred}", a, b, buf, ctr, scope)
+    ll_b_i1(d, buf, ctr)
+}
 fn emit_ll_d(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // not surely a float: `d / 2` of ints must divide as ints, whatever the result is added to
     if !fs_dfloat(e, ctr) { return ll_d_num(e, emit_ll(e, buf, ctr, scope), ae_span(e), buf, ctr) }
@@ -802,6 +828,8 @@ fn emit_ll_d(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         else { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },
         ACall(f, args, sp) =>
         if substr(f, 0, 4) == "@ty:" && len(args) == 1 { emit_ll_d(get(args, 0), buf, ctr, scope) }
+        else if f == "@cast:f" && fs_dfloat(get(args, 0), ctr) { emit_ll_d(get(args, 0), buf, ctr, scope) }
+        else if ll_dabi_ret(f, ctr, scope) { ll_of_bits(ll_call_dabi(f, args, buf, ctr, scope), buf, ctr) }
         else if f == "itof" && len(args) == 1 {
             let iv = emit_ll(get(args, 0), buf, ctr, scope)
             let u = lltmp(ctr)  let a = push(buf, "${u} = ashr i64 ${iv}, 1")
@@ -816,8 +844,10 @@ fn emit_ll_d(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         ASub(a, b) => emit_ll_d2("fsub", a, b, buf, ctr, scope),
         AMul(a, b) => emit_ll_d2("fmul", a, b, buf, ctr, scope),
         ADiv(a, b) => emit_ll_d2("fdiv", a, b, buf, ctr, scope),
-        AMod(a, b) => emit_ll_d2("frem", a, b, buf, ctr, scope),
+        AMod(a, b) => { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },   // rt.ax ax_fmod: our own backend has no `frem`
         ANum(n, sp) => { let d = lltmp(ctr)  let s = push(buf, "${d} = sitofp i64 ${int_to_str(n)} to double")  d },
+        AIf(c, t, el) => if ll_chk_on(ctr) { ll_of_bits(emit_ll(db_tail(e), buf, ctr, scope), buf, ctr) } else { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },
+        ALet(x, v, b) => if ll_chk_on(ctr) { ll_of_bits(emit_ll(db_tail(e), buf, ctr, scope), buf, ctr) } else { let w = emit_ll(e, buf, ctr, scope)  ll_unboxf(w, buf, ctr) },
         _ => { let v = emit_ll(e, buf, ctr, scope)  ll_unboxf(v, buf, ctr) },
     }
 }
@@ -2623,6 +2653,21 @@ fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         t1
     }
     else if substr(f, 0, 6) == "@vcst:" { ll_vc_store(f, args, buf, ctr, scope) }   // ADR-0169 φ slots
+    else if f == "@ev0" { ll_no_return(ctr) }                                       // evret.ax
+    else if f == "@dbits" {                                                         // fdbl.ax: the value as the bits of a double
+        let v = get(args, 0)
+        match v {
+            ACall(g, ga, gsp) => if ll_dabi_ret(g, ctr, scope) { ll_call_dabi(g, ga, buf, ctr, scope) } else { ll_to_bits(emit_ll_d(v, buf, ctr, scope), buf, ctr) },
+            _ => ll_to_bits(emit_ll_d(v, buf, ctr, scope), buf, ctr),
+        }
+    }
+    else if f == "@evg" { emit_ll(get(args, 0), buf, ctr, scope) }
+    else if f == "@evq" {
+        let v = emit_ll(get(args, 0), buf, ctr, scope)
+        let c = lltmp(ctr)
+        push(buf, "${c} = icmp ne i64 ${v}, ${ll_no_return(ctr)}")
+        ll_b_i1(c, buf, ctr)
+    }
     else if substr(f, 0, 7) == "@lpscl:" { ll_lpsc_mat(f, buf, ctr) }               // ADR-0169 loop exit
     else if substr(f, 0, 7) == "@lvrst:" || substr(f, 0, 7) == "@lvrlr:" || substr(f, 0, 6) == "@lvrv:" { lvr_store(f, args, buf, ctr, scope) }
     // in a program, a local name wins over every builtin (artex-dqon); the arms below test names only.
@@ -2802,6 +2847,10 @@ fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
                 let p5 = push(buf, "; artex-5ccu: ${mtext}")
                 0
             } else { 0 }
+            if ll_dabi_on(f, ctr, scope) {
+                let v = ll_call_dabi(f, args, buf, ctr, scope)
+                return if db_ret(f, get(ctr, "$ft")) { ll_box(ll_of_bits(v, buf, ctr), buf, ctr) } else { v }
+            }
             let argstr = ll_args(args, 0, buf, ctr, scope, "")
             let t = lltmp(ctr)
             push(buf, "${t} = call i64 @${ll_sym(f, cabi_of(ctr))}(${argstr})")
@@ -3241,11 +3290,37 @@ fn ll_empty_list(v: AE) -> Bool { match v { ACall(f, a, sp) => (f == "list" && l
 fn ll_no_return(ctr: Dyn) -> Str {
     "ptrtoint ([4 x i64]* ${ll_lit("noret", "private constant [4 x i64] [i64 2, i64 0, i64 0, i64 0], align 16", ctr)} to i64)"
 }
+// does the local `x` get a double slot? Always in a loop's helper for what it computes; elsewhere, and for a value read from a list
+// or a struct, only when that makes no more boxes than one slot with a cell would (fdbl.ax).
+fn ll_dlet(x: Str, v: AE, body: AE, ctr: Dyn) -> Bool {
+    if !fs_dfloat(v, ctr) { return false }
+    if !ll_chk_on(ctr) { return has(ctr, "$dbl") }
+    let read = ll_cell_read(v, ctr)
+    if has(ctr, "$dbl") && !read && ll_no_cast(v) { return true }
+    if !has(ctr, "$dbl") {
+        if !has(ctr, "$body") { return false }
+        if !has(ctr, "$plain") { insert(ctr, "$plain", db_plain(get(ctr, "$body"))) }
+        if !(get(ctr, "$plain") as Bool) { return false }
+    }
+    db_uses(body, x, false, get(ctr, "$ft")) <= (if read { 0 } else { 1 })
+}
+// is `v` a float that has a cell already?
+fn ll_cell_read(v: AE, ctr: Dyn) -> Bool {
+    match v {
+        ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" { ll_cell_read(get(a, 0), ctr) } else { f == "@cast:f" && !fs_dfloat(get(a, 0), ctr) },
+        _ => false,
+    }
+}
+fn ll_no_cast(v: AE) -> Bool {
+    if match v { ACall(f, a, sp) => f == "@cast:f", _ => false } { return false }
+    for k in rch_kids(v) { if !ll_no_cast(k) { return false } }
+    true
+}
 fn ll_seq_let(x: Str, v: AE, body: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // inside a $loop$ helper (ctr["$dbl"]), a definitely-float init lives in an UNBOXED double
     // alloca — the loop-carried accumulator stays in a register across iterations (mem2reg on a
     // double), boxing only at the i64 edges (artex-mk35). Everywhere else: the i64 value model.
-    let isd = has(ctr, "$dbl") && fs_dfloat(v, ctr)
+    let isd = ll_dlet(x, v, body, ctr)
     let vv = if isd { emit_ll_d(v, buf, ctr, scope) }
         else if has(scope, "$ab") && substr(x, 0, 8) == "$unwind$" {
             // The abort cell is threaded across calls. Only this frame
@@ -7256,8 +7331,8 @@ fn emit_ll(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // `==`/`!=` over two PROVEN-int operands (the sound fast-path rule's evidence): fixnum
         // encodings are unique, so tagged-word equality IS value equality — an inline icmp, not the
         // structural @ax_eq/@ax_ne call. Program modules only (lib units keep the call verbatim).
-        AEq(a, b) => if ll_chk_on(ctr) && (fs_int2(a, b, ctr) || (fs_bool(a, ctr) && fs_bool(b, ctr))) { ll_cmp(a, b, "eq", buf, ctr, scope) } else { ll_eq(a, b, "ax_eq", buf, ctr, scope) },
-        ANe(a, b) => if ll_chk_on(ctr) && (fs_int2(a, b, ctr) || (fs_bool(a, ctr) && fs_bool(b, ctr))) { ll_cmp(a, b, "ne", buf, ctr, scope) } else { ll_eq(a, b, "ax_ne", buf, ctr, scope) },
+        AEq(a, b) => if ll_chk_on(ctr) && (fs_int2(a, b, ctr) || (fs_bool(a, ctr) && fs_bool(b, ctr))) { ll_cmp(a, b, "eq", buf, ctr, scope) } else if fs_dfloat(a, ctr) && ll_dcmp_ok(a, b, ctr) && fs_dfloat(b, ctr) { ll_dcmp(a, b, "oeq", buf, ctr, scope) } else { ll_eq(a, b, "ax_eq", buf, ctr, scope) },
+        ANe(a, b) => if ll_chk_on(ctr) && (fs_int2(a, b, ctr) || (fs_bool(a, ctr) && fs_bool(b, ctr))) { ll_cmp(a, b, "ne", buf, ctr, scope) } else if fs_dfloat(a, ctr) && ll_dcmp_ok(a, b, ctr) && fs_dfloat(b, ctr) { ll_dcmp(a, b, "une", buf, ctr, scope) } else { ll_eq(a, b, "ax_ne", buf, ctr, scope) },
         AIf(c, t, el) => ll_if(c, t, el, buf, ctr, scope),
         ACall(f, args, sp) => ll_call(f, args, sp, buf, ctr, scope),
         ALet(x, v, b) => ll_let(x, v, b, buf, ctr, scope),
@@ -7298,12 +7373,12 @@ fn ll_sig(params: Dyn, ptypes: Dyn, i: i64, dbl: i64, acc: Str) -> Str {
 }
 // entry: alloca + store each param, binding its name to %<name>.a in `scope`. A $loop$ "f64"
 // param gets a `double` alloca and joins the double-slot set (artex-mk35).
-fn ll_param_allocas(params: Dyn, ptypes: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
+fn ll_param_allocas(params: Dyn, ptypes: Dyn, i: i64, two: Bool, buf: Dyn, ctr: Dyn, scope: Dyn) -> i64 {
     if i < len(params) {
         let nm = get(params, i)
         let addr = "%${sh_bare(nm)}.a"
         insert(scope, nm, addr)
-        if has(ctr, "$dbl") && i < len(ptypes) && get(ptypes, i) == "f64" {
+        if (two || has(ctr, "$dbl")) && i < len(ptypes) && get(ptypes, i) == "f64" {
             push(buf, concat(addr, " = alloca double"))
             push(buf, "store double %p${int_to_str(i)}, double* ${addr}")
             insert(ds_env(ctr), nm, 1)
@@ -7311,8 +7386,23 @@ fn ll_param_allocas(params: Dyn, ptypes: Dyn, i: i64, buf: Dyn, ctr: Dyn, scope:
             push(buf, concat(addr, " = alloca i64"))
             push(buf, "store i64 %p${int_to_str(i)}, i64* ${addr}")
         }
-        ll_param_allocas(params, ptypes, i + 1, buf, ctr, scope)
+        ll_param_allocas(params, ptypes, i + 1, two, buf, ctr, scope)
     } else { 0 }
+}
+// `@ax_f` of a function that is called through `@axd_f` (fdbl.ax): for closures and other modules, all arguments and the result cells
+fn ll_dabi_door(name: Str, params: Dyn, ts: Dyn, ret: Bool, buf: Dyn) -> i64 {
+    push(buf, "define i64 @ax_${name}(${ll_sig(params, ts, 0, 0, "")}) nounwind {")
+    push(buf, "entry:")
+    var a := ""
+    for i in 0..len(params) {
+        let d = get(ts, i) == "f64"
+        if d { push(buf, "%d${i} = call double @ax_numf(i64 %p${i}, i64 0)") }
+        a := "${a}${if i == 0 { "" } else { ", " }}${if d { "double %d" } else { "i64 %p" }}${i}"
+    }
+    push(buf, "%r = call i64 @axd_${name}(${a})")
+    if ret { push(buf, "%b = bitcast i64 %r to double")  push(buf, "%x = call i64 @ax_boxf(double %b)")  push(buf, "ret i64 %x") } else { push(buf, "ret i64 %r") }
+    push(buf, "}")
+    0
 }
 // Every function is `nounwind`: nothing unwinds an Artex frame, so clang writes no unwind tables.
 // emit one function: `define i64 @ax_NAME(sig) { entry: ... ret i64 BODY }`. `gbuf` collects
@@ -7394,14 +7484,18 @@ fn ll_func(name: Str, fdef: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn, ft: Dyn, cabi: 
     // first, so fs_hlp_marks (which never clobbers a mark) leaves them on the inline checked path.
     if dbl > 0 { lpi_marks(lpi_base(name), params, ctr) } else { 0 }
     if dbl > 0 || len(fdef) <= 4 { fs_hlp_marks(params, 0, fs_env(ctr)) } else { 0 }
-    push(buf, "define i64 @${ll_sym(name, cabi)}(${ll_sig(params, ptypes, 0, dbl, "")}) nounwind {")
+    let two = cabi == 0 && db_on(name, ft)
+    if two { ll_dabi_door(name, params, get(get(ft, "@dabi:${name}"), 0), db_ret(name, ft), buf) }
+    if dbl == 0 && cabi == 0 { insert(ctr, "$body", body) }
+    let pdbl = if two { get(get(ft, "@dabi:${name}"), 0) } else { ptypes }
+    push(buf, "define i64 @${if two { concat("axd_", name) } else { ll_sym(name, cabi) }}(${ll_sig(params, pdbl, 0, if two { 1 } else { dbl }, "")}) nounwind {")
     push(buf, "entry:")
-    ll_param_allocas(params, ptypes, 0, buf, ctr, scope)
+    ll_param_allocas(params, pdbl, 0, two, buf, ctr, scope)
     let lvm = if dbl > 0 { lvr_m(lvr_base(name), ctr) } else { 0 }
     let bb = list()
-    let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else { body }, bb, ctr, scope)
+    let bv = emit_ll(if lvm > 0 { lvr_rw(body, lvr_base(name), lvm) } else if two && db_ret(name, ft) { db_tail(body) } else { body }, bb, ctr, scope)
     ll_body_slots(bb, 0, buf)
-    if lvm == 0 && ll_chk_on(ctr) { ll_fast_loop(name, params, ptypes, body, dbl > 0, buf, ctr, scope) } else { 0 }
+    if lvm == 0 && ll_chk_on(ctr) && !two { ll_fast_loop(name, params, ptypes, body, dbl > 0, buf, ctr, scope) } else { 0 }
     ll_body_copy(bb, 0, buf)
     push(buf, concat("ret i64 ", bv))
     push(buf, "}")
@@ -7439,29 +7533,30 @@ fn dfe_mark(live: Dyn, wl: Dyn, n: Str) -> i64 {
 fn dfe_mark_keys(ks: Dyn, i: i64, live: Dyn, wl: Dyn) -> i64 {
     if i < len(ks) { let m = dfe_mark(live, wl, get(ks, i))  dfe_mark_keys(ks, i + 1, live, wl) } else { 0 }
 }
-// enqueue every name `body` references (ACall callees + AVar fn-values), via fv_collect's set.
-fn dfe_seed_refs(body: AE, live: Dyn, wl: Dyn) -> i64 {
-    let acc = dict()
-    fv_collect(body, acc)
-    dfe_mark_keys(keys(acc), 0, live, wl)
+// enqueue every name `body` references (ACall callees + AVar fn-values), via fv_collect's set. `n`, whose body it is, goes into `evs`
+// when evret.ax has something to do there.
+fn dfe_seed_refs(n: Str, body: AE, live: Dyn, wl: Dyn, help: Dyn, evs: Dyn) -> i64 {
+    let ks = ev_names(body)
+    if len(help) > 0 && ev_any(ks, help) { push(evs, n) }
+    dfe_mark_keys(ks, 0, live, wl)
 }
 // root every handler clause body ("@h:<h>:<op>" = [binders, body-AE]).
-fn dfe_roots_h(ft: Dyn, ks: Dyn, i: i64, live: Dyn, wl: Dyn) -> i64 {
+fn dfe_roots_h(ft: Dyn, ks: Dyn, i: i64, live: Dyn, wl: Dyn, help: Dyn, evs: Dyn) -> i64 {
     if i < len(ks) {
         let k = get(ks, i)
-        let g = if len(k) > 3 { if substr(k, 0, 3) == "@h:" { let row = get(ft, k)  if len(row) > 1 { dfe_seed_refs(get(row, 1), live, wl) } else { 0 } } else { 0 } } else { 0 }
-        dfe_roots_h(ft, ks, i + 1, live, wl)
+        let g = if len(k) > 3 { if substr(k, 0, 3) == "@h:" { let row = get(ft, k)  if len(row) > 1 { dfe_seed_refs(k, get(row, 1), live, wl, help, evs) } else { 0 } } else { 0 } } else { 0 }
+        dfe_roots_h(ft, ks, i + 1, live, wl, help, evs)
     } else { 0 }
 }
 // the worklist to fixpoint: pop `wl[i]`; if it names a real fn (in ft, non-"@"), walk its body.
-fn dfe_walk(ft: Dyn, live: Dyn, wl: Dyn, i: i64) -> i64 {
+fn dfe_walk(ft: Dyn, live: Dyn, wl: Dyn, i: i64, help: Dyn, evs: Dyn) -> i64 {
     if i < len(wl) {
         let n = get(wl, i)
-        let g = if has(ft, n) { if substr(n, 0, 1) != "@" { let rec = get(ft, n)  if len(rec) > 1 { dfe_seed_refs(get(rec, 1), live, wl) } else { 0 } } else { 0 } } else { 0 }
-        dfe_walk(ft, live, wl, i + 1)
+        let g = if has(ft, n) { if substr(n, 0, 1) != "@" { let rec = get(ft, n)  if len(rec) > 1 { dfe_seed_refs(n, get(rec, 1), live, wl, help, evs) } else { 0 } } else { 0 } } else { 0 }
+        dfe_walk(ft, live, wl, i + 1, help, evs)
     } else { 0 }
 }
-fn dfe_live(ft: Dyn, entry: Str) -> Dyn {
+fn dfe_live(ft: Dyn, entry: Str, help: Dyn, evs: Dyn) -> Dyn {
     let live = dict()
     let wl = list()
     dfe_mark(live, wl, entry)
@@ -7472,8 +7567,8 @@ fn dfe_live(ft: Dyn, entry: Str) -> Dyn {
     // prelude member (arrf_add/vcast_*/vec_*/mat_*/rat_*/arr_*) reaches via a rewritten ACall.
     // `cap_dead` needs no root — it is an rt.ll runtime symbol (@ax_cap_dead), not an ft fn.
     dfe_mark(live, wl, "arrf_oob")
-    dfe_roots_h(ft, keys(ft), 0, live, wl)
-    dfe_walk(ft, live, wl, 0)
+    dfe_roots_h(ft, keys(ft), 0, live, wl, help, evs)
+    dfe_walk(ft, live, wl, 0, help, evs)
     live
 }
 // count non-"@" ftable keys (the fns ll_funcs would iterate), for the AX_DFE_STATS report.
@@ -8490,9 +8585,16 @@ fn emit_ll_program(ftable: Dyn, entry: Str, diet: Bool) -> Str {
     // the emit-phase memory diet (artex-1fn5): compute the fns reachable from `entry` and pass
     // them to ll_funcs, which skips the unreachable rest. `diet` is false for the embedded-interp
     // build (compile_interp_exe) and the reserved-symbol floor scan — an empty live set = no diet.
-    let live = if diet { dfe_live(ftable, entry) } else { dict() }
+    let help = ev_helps(ftable)
+    let evs = list()
+    let live = if diet { dfe_live(ftable, entry, help, evs) } else { dict() }
+    if !diet && len(help) > 0 { for f in keys(ftable) { if (substr(f, 0, 1) != "@" || substr(f, 0, 3) == "@h:") && ev_any(ev_names(get(get(ftable, f), 1)), help) { push(evs, f) } } }
+    ev_lower(ftable, evs, help)                      // a `return` out of a loop: one word instead of a list
     let mpb = phase_mem("emit:dfe_live(entry=${entry})")
     let stat = if diet { if len(getenv("AX_DFE_STATS")) > 0 { let s = print("DFE ${entry}: fns=${int_to_str(dfe_count_fns(keys(ftable), 0, 0))} emitted=${int_to_str(dfe_count_emit(keys(ftable), 0, live, 0))} dropped=${int_to_str(dfe_count_fns(keys(ftable), 0, 0) - dfe_count_emit(keys(ftable), 0, live, 0))} keys=${int_to_str(len(keys(ftable)))}")  0 } else { 0 } } else { 0 }
+    let own = list()
+    for f in keys(ftable) { if substr(f, 0, 1) != "@" && substr(f, 0, 1) != "$" && f != entry && (len(live) == 0 || has(live, f)) && !(effp && (has(ftable, "@sup5:${f}") || has(rs_set(ftable), f))) { push(own, f) } }
+    if diet { db_plan(own, ftable) }
     ll_funcs(keys(ftable), ftable, 0, buf, gbuf, sbuf, 0, list(), effp, live)
     let mpc = phase_mem("emit:ll_funcs(entry=${entry})")
     // artex-msvc.15: when the ENTRY itself is @sup5-suppressed (its body reaches an effect op with

@@ -1,0 +1,145 @@
+// selfhost/fdbl.ax - f64 parameters, results and locals of ordinary functions without a box (native programs).
+//
+// A float in the value model is a cell on the heap. This module only decides; llvm.ax writes the code.
+//   * A PARAMETER declared f64 arrives as a `double` when nothing in the function needs it as a value of the model (a list
+//     element, a field, an argument of a function that wants a cell). Then no call makes a box for it, and none is made inside.
+//   * A RESULT declared f64 comes back as the 64 bits of the double in the integer register. So `ret i64` stays `ret i64`, and a
+//     call in tail position stays one: a function that calls itself runs in constant stack.
+//   * A LOCAL whose value is surely a float gets a `double` slot when at most one use needs a cell.
+// `@ax_f` stays what it was for closures and other modules: it opens its arguments, calls `@axd_f` and makes the box.
+//
+// WHY THE CHOICE IS SAFE. It is one of cost only. Each use of a double slot makes a cell where one is needed (llvm.ax ll_word), and
+// each argument that is not surely a float goes through @ax_numf, which reads the tag. A cell of a float is never changed and has no
+// identity a program can see, so a second cell with the same number is the same value.
+// The result keeps its box when a tail call would stop being one: the callee must give back bits as well.
+
+use ast::{AAdd, ACall, ADiv, AE, AEq, AGe, AGt, AIf, ALe, ALet, ALt, AMatch, AMod, AMul, ANe, ASub, AVar, Arm}
+use reach::{rch_kids}
+use table::{tb_with}
+
+// ─── uses ────────────────────────────────────────────────────────────────────────────────────────
+// how many uses of `x` in `e` need a cell. `want`: `e` itself is wanted as a double.
+pub fn db_uses(e: AE, x: Str, want: Bool, ft: Dyn) -> i64 {
+    match e {
+        AVar(y, sp) => if y == x && !want { 1 } else { 0 },
+        AAdd(a, b) => db_two(a, b, x, ft), ASub(a, b) => db_two(a, b, x, ft), AMul(a, b) => db_two(a, b, x, ft), ADiv(a, b) => db_two(a, b, x, ft),
+        ALt(a, b) => db_two(a, b, x, ft), AGt(a, b) => db_two(a, b, x, ft), ALe(a, b) => db_two(a, b, x, ft), AGe(a, b) => db_two(a, b, x, ft),
+        AEq(a, b) => db_two(a, b, x, ft), ANe(a, b) => db_two(a, b, x, ft),
+        ALet(y, v, b) => db_uses(v, x, true, ft) + (if y == x { 0 } else { db_uses(b, x, want, ft) }),
+        AIf(c, t, el) => db_uses(c, x, false, ft) + max(db_uses(t, x, want, ft), db_uses(el, x, want, ft)),
+        ACall(f, a, sp) =>
+        if (substr(f, 0, 4) == "@ty:" || f == "@cast:f") && len(a) > 0 { db_uses(get(a, 0), x, want, ft) }
+        else {
+            var n := 0
+            for i in 0..len(a) { n := n + db_uses(get(a, i), x, db_arg(f, i, ft), ft) }
+            n
+        },
+        AMatch(s, arms) => {
+            var n := 0
+            for a in arms { match a { Arm(p, g, b) => {
+                for y in g { n := n + db_uses(y, x, false, ft) }
+                n := n + db_uses(b, x, want, ft)
+                0
+            } } }
+            n + db_uses(s, x, false, ft)
+        },
+        _ => { var n := 0  for k in rch_kids(e) { n := n + db_uses(k, x, false, ft) }  n },
+    }
+}
+fn db_two(a: AE, b: AE, x: Str, ft: Dyn) -> i64 { db_uses(a, x, true, ft) + db_uses(b, x, true, ft) }
+// is argument `i` of `f` read as a double?
+fn db_arg(f: Str, i: i64, ft: Dyn) -> Bool {
+    if f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" { true }
+    else if f == "@raw_set" { i == 5 }
+    else if has(ft, "@dabi:${f}") { get(get(get(ft, "@dabi:${f}"), 0), i) == "f64" }
+    else if substr(f, 0, 6) == "$loop$" && has(ft, f) { let r = get(ft, f)  len(r) > 4 && i < len(get(r, 4)) && get(get(r, 4), i) == "f64" }
+    else { false }
+}
+
+// ─── results ─────────────────────────────────────────────────────────────────────────────────────
+// `e` in tail position with `@dbits` around each value that is not a branch
+pub fn db_tail(e: AE) -> AE {
+    match e {
+        ALet(x, v, b) => ALet(x, v, db_tail(b)),
+        AIf(c, t, el) => AIf(c, db_tail(t), db_tail(el)),
+        AMatch(s, arms) => {
+            let k = push(list(), s)
+            for a in arms { match a { Arm(p, g, b) => { for y in g { push(k, y) }  push(k, db_tail(b))  0 } } }
+            tb_with(e, k)
+        },
+        ACall(f, a, sp) => if substr(f, 0, 4) == "@ty:" && len(a) == 1 { db_tail(get(a, 0)) } else { ACall("@dbits", push(list(), e), sp) },
+        _ => ACall("@dbits", push(list(), e), 0 - 1),
+    }
+}
+// 0: a value that is a cell already; 1: a number that is computed; 2: a call that must give back bits, and does not
+fn db_leaf(e: AE, loc: Dyn, ft: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => db_leaf(b, insert(loc, x, if db_new(v, loc, ft) { 1 } else { 0 }), ft),
+        AIf(c, t, el) => db_worst(db_leaf(t, loc, ft), db_leaf(el, loc, ft)),
+        AMatch(s, arms) => { var n := 0  for a in arms { match a { Arm(p, g, b) => { n := db_worst(n, db_leaf(b, loc, ft))  0 } } }  n },
+        AVar(x, sp) => get_or(loc, x, 0),
+        ACall(f, a, sp) =>
+        if substr(f, 0, 4) == "@ty:" && len(a) == 1 { db_leaf(get(a, 0), loc, ft) }
+        else if substr(f, 0, 1) == "@" && f != "@raw_flt" { 0 }
+        else if has(ft, "@dabi:${f}") { if get(get(ft, "@dabi:${f}"), 1) == 1 { 1 } else { 2 } }
+        else if has(ft, f) || has(loc, f) { 2 }
+        else if db_new(e, loc, ft) { 1 } else { 0 },
+        _ => if db_new(e, loc, ft) { 1 } else { 0 },
+    }
+}
+fn db_worst(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+// does `e` make a new float?
+fn db_new(e: AE, loc: Dyn, ft: Dyn) -> Bool {
+    match e {
+        AAdd(a, b) => true, ASub(a, b) => true, AMul(a, b) => true, ADiv(a, b) => true, AMod(a, b) => true,
+        ACall(f, a, sp) => f == "fval" || f == "itof" || f == "@raw_flt" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" || (substr(f, 0, 4) == "@ty:" && len(a) == 1 && db_new(get(a, 0), loc, ft))
+            || (has(ft, "@dabi:${f}") && get(get(ft, "@dabi:${f}"), 1) == 1),
+        _ => false,
+    }
+}
+
+// ─── which functions ─────────────────────────────────────────────────────────────────────────────
+// no closure, handler or effect in the body: those take the locals they need as cells
+pub fn db_plain(e: AE) -> Bool {
+    let ok = match e { ALam(p, t, b) => false, AWith(h, b) => false, AWithCap(c, h, b) => false, ATry(b, m, h) => false, APerform(c, o, a) => false, ACall(f, a, sp) => f != "resume" && f != "load_f32" && f != "store_f32", _ => true }
+    if !ok { return false }
+    for k in rch_kids(e) { if !db_plain(k) { return false } }
+    true
+}
+fn db_has(ts: Dyn) -> Bool { for t in ts { if t == "f64" { return true } }  false }
+/// Choose. "@dabi:<fn>" becomes [the types of its parameters with "f64" only where a double arrives, 1 when the result is bits].
+/// `fs`: the functions that get a definition of their own.
+pub fn db_plan(fs: Dyn, ft: Dyn) -> i64 {
+    let cs: Dyn = list()
+    for f in fs {
+        let r = get(ft, f)
+        if len(r) > 7 && len(get(r, 7)) == 0 && (get(r, 5) == "f64" || db_has(get(r, 4))) && len(get(r, 4)) == len(get(r, 0)) && db_plain(get(r, 1)) {
+            push(cs, f)
+            let ts = list()
+            for t in get(r, 4) { push(ts, if t == "f64" { "f64" } else { "" }) }
+            insert(ft, "@dabi:${f}", push(push(list(), ts), if get(r, 5) == "f64" { 1 } else { 0 }))
+        }
+    }
+    // from everything down to what holds
+    var more := len(cs) > 0
+    if more { insert(ft, "@dabi", 1) }                 // most programs have none: one look then
+    while more {
+        more := false
+        for f in cs {
+            let r = get(ft, f)
+            let d = get(ft, "@dabi:${f}")
+            let ts = get(d, 0)
+            let loc = dict()
+            for i in 0..len(ts) {
+                if get(ts, i) == "f64" && db_uses(get(r, 1), get(get(r, 0), i), get(d, 1) == 1, ft) > 0 { set(ts, i, "")  more := true }
+                insert(loc, get(get(r, 0), i), if get(ts, i) == "f64" { 1 } else { 0 })
+            }
+            if get(d, 1) == 1 && db_leaf(get(r, 1), loc, ft) != 1 { set(d, 1, 0)  more := true }
+        }
+    }
+    for f in cs { let d = get(ft, "@dabi:${f}")  if get(d, 1) == 0 && !db_has(get(d, 0)) { insert(ft, "@dabi:${f}", push(push(list(), get(d, 0)), 0 - 1)) } }
+    0
+}
+/// is `f` called through `@axd_f`?
+pub fn db_on(f: Str, ft: Dyn) -> Bool { has(ft, "@dabi") && has(ft, "@dabi:${f}") && get(get(ft, "@dabi:${f}"), 1) >= 0 }
+pub fn db_ret(f: Str, ft: Dyn) -> Bool { has(ft, "@dabi") && has(ft, "@dabi:${f}") && get(get(ft, "@dabi:${f}"), 1) == 1 }
