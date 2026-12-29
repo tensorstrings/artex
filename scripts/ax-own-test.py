@@ -27,7 +27,7 @@ import collections, concurrent.futures as cf, os, random, re, resource, shutil, 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AX, NATIVE = ROOT + "/scripts/ax", ROOT + "/compiler/target/native"
 SELF = "compiler/selfhost/"
-MODULES = ["x64.ax", "a64.ax", "elf.ax", "own.ax"]
+MODULES = ["x64.ax", "a64.ax", "elf.ax", "own.ax", "cpusha.ax"]
 
 
 def limits(gb=2):
@@ -83,7 +83,7 @@ def forms_arm(d):
     """the instructions for Apple Silicon, against LLVM's assembler"""
     r = run([d + "/a64_forms", d + "/a.bin"])
     want = r[1].decode().split("\n")[:-1]
-    o = subprocess.run([llvm_tool("llvm-mc"), "-triple=arm64-apple-macosx", "-show-encoding"], input="\n".join(want), capture_output=True, text=True)
+    o = subprocess.run([llvm_tool("llvm-mc"), "-triple=arm64-apple-macosx", "-mattr=+sha2", "-show-encoding"], input="\n".join(want), capture_output=True, text=True)
     asm = [bytes(int(x, 16) for x in m.split(",")) for m in re.findall(r"encoding: \[(.*?)\]", o.stdout)]
     code = open(d + "/a.bin", "rb").read()
     ours = [code[i:i + 4] for i in range(0, len(code), 4)]
