@@ -121,6 +121,26 @@ lacks; after that they need no network.
   or wrong results. The wall is [`ax restricted`](tooling.md#running-untrusted-programs).
 - Nothing of a package runs when it is fetched or built. There are no install scripts.
 
+### One program with packages
+
+```
+#!/usr/bin/env ax
+// dep json = https://example.com/ada/json 1.4.0 sha256:9a41..
+use json::{decode}
+```
+
+`ax add https://example.com/ada/json --script tool.ax` writes that line. Then `ax tool.ax` works on any machine, without an `artex.pkg` or `artex.lock`.
+
+- `// dep` lines count from the first line on, up to the first line that is neither a comment nor empty.
+- **The project around the file does not count**, when there is one. Modules beside the file can be used as always.
+- The hash holds exactly that version of that package. When another package needs a newer one, it is an error. A line without a hash works too: the
+  newest release of the same major is taken once and then kept on this machine.
+- What those packages need themselves is not in the file. It is chosen once on each machine and kept in the cache.
+- For another version, take the line out and add it again.
+
+`ax x https://example.com/ada/tool@1.2.0 args..` runs the program of a package (its `entry`, or `main.ax`) and adds it to nothing. Without a version it asks
+for the newest one each time. The first time, it says what the code can do. It runs with all your rights.
+
 `ax restricted` copies one source tree into its sandbox, so a dependency outside that tree is not found there.
 
 ## `use`

@@ -336,3 +336,17 @@ directory behind a `dep` line). Tests: `deps_tests.ax`, and `scripts/packages-sm
   `artex.pkg`, a new package is only printed, since its user has just asked for it.
 - The words are found again when a package is fetched. A line of `artex.lock` that says less than the code can do is then refused. A package that is
   in the cache already is not looked at again.
+
+## Stage 5 as built (2026-12-29)
+
+`project.ax` `pj_head` turns the `// dep` lines of a program into the text of an `artex.pkg` with every line at its old place, so errors point into the program.
+From there on nothing is special but the place of the lock file (`lockfile.ax` `lk_home`). Tests: `deps_tests.ax` and `packages-smoke.sh`.
+
+- **There is a lock file, in the cache**, named after the hash of the lines. So the packages below the named ones stay the same on one machine, and nothing is written beside
+  the program. Another machine may choose newer ones. `ax add --script` could write them out too, if that turns out to matter.
+- A line with a hash means exactly that version. When another package needs more, it is an error, and the hash is never dropped in silence.
+- `ax add --script` keeps the file's mode, so a program stays executable.
+- `ax x SOURCE@VERSION` runs the package's `entry` from the cache. The packages it needs are locked in the cache as well, since a package's own
+  `artex.lock` is not fetched. Without a version it asks the repository each time.
+- `AX_LOCKED` has no meaning for either: there is no `artex.lock` of the user's to protect. `AX_OFFLINE` holds.
+- `ax lsp` does not fetch; the program has to be checked or run once.
