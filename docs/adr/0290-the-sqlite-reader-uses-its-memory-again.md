@@ -28,7 +28,8 @@ took 200 to 900 MB, and sorting them more than 1 GB. The collector kept that sma
 
 ## Consequences
 
-- Memory no longer depends on the build. `scripts/sqlite-bench.py --build --c` shows time and memory beside the C library in each mode.
+- Memory no longer grows with the table in a default build, but for sums of reals until ADR-0270 is in the compiler. A statement leaves about 8 KB
+  for its text and its plan. `scripts/sqlite-bench.py --build --c` shows time and memory beside the C library in each mode.
 - A mistake in a pool is a wrong answer and not a fault: a cell may point to bytes that were given up. The rules are in the heads of `cell.ax` and `tree.ax`, the
   cursor keeps a copy of its page, and `sqlite-compare.py` runs with a cache of 1 KB and a sort limit of 1 KB for a part of its files.
 - `bytes.ax` stays. `std::sys::read_at` takes twice the time for a page that the system has in memory and leaves 77 bytes for each call, and

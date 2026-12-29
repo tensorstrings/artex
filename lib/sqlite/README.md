@@ -114,6 +114,8 @@ Date functions, `printf` and `random` are not there either.
 
 - Text with very many digits becomes the nearest `f64`. SQLite is sometimes one unit in the last place off.
 - Without `ORDER BY` the order of rows can differ. So can which one of several equal values `DISTINCT` shows (`1` or `1.0`).
+- A sum of integers that leaves 64 bits on its way is refused. SQLite may add in the order of an index, so it can refuse other sums.
+- `rowid = -9223372036854775808.0` finds that row. SQLite does not find it by a real.
 - In UTF-16 files SQLite reads a number at the start of a text such as `'1.5é'` as 1. Here it is 1.5.
 - A damaged file can give a fault here and rows there, or the other way round. SQLite sometimes answers from an index alone where
   this package reads the table.
