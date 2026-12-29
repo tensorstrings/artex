@@ -27,7 +27,10 @@
 // destructures with `match` / `if let Ok(fd) = ..` instead of reading `d["ok"]`. The dict form STAYS
 // (net_tests + the echo_server example pin it); the Result form is added alongside as the primary.
 
+use std::bytes
 use std::option::{Result, Ok, Err}
+use std::sys
+use std::time::{mono_ms, sleep_ms}
 
 // call3 reads a whole register, but C int results define only the low 32 bits.
 // In particular, -1 can arrive as 4294967295. read/write return full-width ssize_t.
@@ -95,11 +98,8 @@ fn net_listen_on(libc: i64, port: i64, backlog: i64, a: i64, d: i64) -> i64 {
 }
 
 /// Accept one pending connection on listener `lfd` (blocks unless a prior poll_ready reported it).
-/// Returns the TAGGED client fd. Dies named on accept failure.
-pub fn net_accept(libc: i64, lfd: i64) -> i64 {
-    let cfd = net_int(call3(dlsym(libc, "accept"), untag(lfd), untag(0), untag(0)))
-    if cfd < 0 { print("std/net: REFUSE — accept() failed") sys_exit(77) 0 } else { cfd }
-}
+/// Returns the TAGGED client fd, or an error of `std::sys` below 0: a client that gave up, or too many open files, must not end a server.
+pub fn net_accept(libc: i64, lfd: i64) -> i64 { std::sys::accept(lfd) }
 
 /// Connect a fresh socket to 127.0.0.1:`port`. This is the ONE call expected to fail in normal
 /// operation, so it returns a NAMED error dict rather than dying:
@@ -154,46 +154,27 @@ pub fn net_close(libc: i64, fd: i64) -> i64 {
     net_int(call3(dlsym(libc, "close"), untag(fd), untag(0), untag(0)))
 }
 
-// ── the N-fd readiness poll (a REAL pollfd array, NOT the packed-i64 single-fd trick) ──────────
-// struct pollfd { int fd; short events; short revents; } = 8 bytes. An N-fd poll is an N*8-byte
-// array; entry i lives at offset i*8: fd @ i*8 (4 bytes), events @ i*8+4 (2 bytes), revents @
-// i*8+6 (2 bytes). We request POLLIN (1) per entry — "readable": data waiting on a client, or a
-// pending connection on a listener (a ready listener means accept() will not block). The kernel
-// also reports POLLERR (8) / POLLHUP (16) / POLLNVAL (32) unconditionally in revents; all of those
-// fit in the revents LOW byte, so we read one byte and treat ANY nonzero revents as "ready" — a
-// hung-up peer is ready so its EOF read (0 bytes) is seen and the fd retired, never spun on.
-fn net_poll_fill(pa: i64, fds: Dyn, i: i64, n: i64) -> i64 {
-    if i < n {
-        let off = i * 8
-        let sf = store64(pa, off, untag(get(fds, i)))   // fd (raw) into the low 4 bytes (high bytes 0 for a small fd)
-        let e0 = store8(pa, off + 4, 1)                 // events = POLLIN
-        let e1 = store8(pa, off + 5, 0)
-        let r0 = store8(pa, off + 6, 0)                 // clear revents
-        let r1 = store8(pa, off + 7, 0)
-        net_poll_fill(pa, fds, i + 1, n)
-    } else { 0 }
-}
-fn net_poll_collect(pa: i64, fds: Dyn, i: i64, n: i64, acc: Dyn) -> Dyn {
-    if i < n {
-        let rev = load8(pa, i * 8 + 6)                  // revents low byte (POLLIN|POLLERR|POLLHUP|POLLNVAL all fit)
-        let acc2 = if rev > 0 { push(acc, get(fds, i)) } else { acc }
-        net_poll_collect(pa, fds, i + 1, n, acc2)
-    } else { acc }
-}
+// ── the N-fd readiness poll ────────────────────────────────────────────────────────────────────
 /// Poll every fd in the list `fds` (tagged fds) for readiness in ONE poll(2) call. `timeout_ms` is
 /// a tagged millisecond timeout: -1 blocks forever, 0 returns immediately. Returns the list of the
-/// tagged fds that are READY (revents nonzero: POLLIN, or a HUP/ERR that a following read will
-/// surface as EOF). An EMPTY list means the timeout elapsed with nothing ready. Dies named on a
-/// poll(2) error. Events subset supported: POLLIN (requested); POLLERR/POLLHUP/POLLNVAL (reported).
+/// tagged fds that are READY (data waiting, a pending connection, or a HUP/ERR that a following read will
+/// surface as EOF). An EMPTY list means the timeout elapsed with nothing ready. A signal does not end the wait. Dies named on any other
+/// poll(2) error.
 pub fn poll_ready(libc: i64, fds: Dyn, timeout_ms: i64) -> Dyn {
     let n = len(fds)
-    if n < 1 { list() } else {
-        let pa = mem_alloc(n * 8)
-        let fl = net_poll_fill(pa, fds, 0, n)
-        let pr = net_int(call3(dlsym(libc, "poll"), pa, untag(n), untag(timeout_ms)))
-        if pr < 0 { print("std/net: REFUSE — poll() failed") sys_exit(78) list() }
-        else { net_poll_collect(pa, fds, 0, n, list()) }
+    if n < 1 { return list() }
+    let end = mono_ms() + timeout_ms
+    var left := timeout_ms
+    while true {
+        match std::sys::poll(fds, [std::sys::POLL_IN for i in 0..n], left) {
+            Ok(got) => { return [get(fds, i) for i in 0..n if got[i] != 0] }
+            Err(e) => {
+                if e != 0 - std::sys::EINTR { print("std/net: REFUSE — poll() failed") sys_exit(78) }
+                if timeout_ms >= 0 { left := max(0, end - mono_ms()) }
+            }
+        }
     }
+    list()
 }
 
 // ── the accept/dispatch event-loop pattern (run-to-completion per dispatch, NO parking) ─────────
@@ -215,9 +196,9 @@ fn net_concat(a: Dyn, b: Dyn, i: i64, n: i64) -> Dyn {
 /// count echoed (> 0), or 0 on EOF/hangup (the caller retires the fd). A byte echo is framing-blind
 /// — a wire.ax frame is echoed verbatim, so end-to-end framing survives without the server parsing.
 pub fn net_echo_one(libc: i64, cfd: i64) -> i64 {
-    let buf = mem_alloc(512)
-    let n = net_read(libc, cfd, buf, 512)
-    if n > 0 { let w = net_write(libc, cfd, buf, n) n } else { 0 }
+    let b = std::bytes::buf(512)
+    let n = std::sys::read(cfd, b, 512)
+    if n > 0 && std::sys::write_all(cfd, std::bytes::done(b)) == 0 { n } else { std::bytes::release(b)  0 }
 }
 // process every client that fired this round: echo a ready one (drop it on EOF, close its fd);
 // carry the not-ready ones forward untouched. Returns [survivors, served'].
@@ -241,7 +222,12 @@ fn net_serve_go(libc: i64, lfd: i64, clients: Dyn, served: i64, target: i64, ms:
         if len(ready) < 1 { served } else {
             let clients1 = if net_has(ready, lfd, 0, len(ready)) {
                 let nfd = net_accept(libc, lfd)
-                push(clients, nfd)
+                if nfd >= 0 { push(clients, nfd) }
+                else {
+                    // too many open files: the listener stays ready, so without a pause this would spin
+                    if len(ready) == 1 { sleep_ms(10) }
+                    clients
+                }
             } else { clients }
             let r = net_serve_step(libc, ready, clients1, 0, len(clients1), list(), served)
             net_serve_go(libc, lfd, get(r, 0), get(r, 1), target, ms)
