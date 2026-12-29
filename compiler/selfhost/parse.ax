@@ -29,7 +29,7 @@ use consts::{cn_at, cn_end, cn_pass}
 use macro::{mc_at, mc_base, mc_read}
 use namedargs::{dflt_closed, kw_name, na_pass, na_trigger}
 use ret::{has_ret, rt_body, rt_clause}
-use shadow::{hole_marks, istr_marks, istr_raw, local_body, local_marks, local_preds, sh_bare}
+use shadow::{hole_marks, istr_marks, istr_raw, local_body, local_marks, local_preds, sh_again, sh_bare}
 use csplit::{cs_free, cs_has, cs_helper}
 use reach::{rch_kids}
 use listops::{has_elem}
@@ -6269,16 +6269,14 @@ fn spz_arg_ok_arms(arms: Dyn, i: i64, p: Str, bnd: Dyn, ftable: Dyn, seen: Dyn) 
         match get(arms, i) { Arm(pt, g, b) => spz_arg_ok(b, p, bnd, ftable, seen) && spz_arg_ok_list(g, 0, p, bnd, ftable, seen) && spz_arg_ok_arms(arms, i + 1, p, bnd, ftable, seen) }
     } else { true }
 }
-// every name bound inside a body (artex-hhyk). A callee that binds its fn param again, or that has a local
-// named like the function passed in, is not specialized: the clone's calls would reach the wrong one.
+// every name bound inside a body (artex-hhyk)
 fn spz_binds(b: AE) -> Dyn { let bs = dict()  let u = rs_walk(b, bs, dict(), dict())  bs }
 fn spz_param_ok(f: Str, i: i64, ftable: Dyn, seen: Dyn) -> Bool {
     let key = "${f}#${int_to_str(i)}"
     if has(seen, key) { true }
     else {
-        let rec = get(ftable, f)
+        let rec = spz_callee(get(ftable, f), i)
         if i >= len(get(rec, 0)) { false }
-        else if has(spz_binds(get(rec, 1)), get(get(rec, 0), i)) { false }
         else { spz_arg_ok(get(rec, 1), get(get(rec, 0), i), spz_bound(get(rec, 0), 0, dict()), ftable, insert(dict_copy(seen), key, 1)) }
     }
 }
@@ -6388,9 +6386,10 @@ fn spz_lam_ok(ps: Dyn, b: AE, bound: Dyn) -> Bool {
     let lb = dict()
     let u1 = rs_names(ps, 0, lb)
     let u2 = rs_walk(b, lb, calls, vars)
-    // a name the lambda reads from outside and also binds itself: the capture would be missed (artex-hhyk)
+    // a name the lambda reads from outside and also binds itself: the capture would be missed (artex-hhyk). spz_fresh
+    // gave the inner one another name, but for a lambda that the one before it names.
     let ins = spz_binds(b)
-    spz_no_perform(b) && spz_no_local_call(keys(calls), 0, lb, bound) && spz_apart(keys(ins), 0, bound, b)
+    spz_no_perform(b) && spz_no_local_call(keys(calls), 0, lb, bound) && spz_apart(keys(ins), 0, bound, ALam(ps, list(), b))
 }
 // the ordered (keys() is sorted → deterministic) capture names: free VALUE refs of the lambda
 // that resolve to a call-site local.
@@ -6492,15 +6491,23 @@ fn spz_siteargs(specs: Dyn, i: i64, sp: i64, acc: Dyn) -> Dyn {
         spz_siteargs(specs, i + 1, sp, if len(s) == 2 { acc } else { spz_siteargs_one(get(s, 2), 0, sp, acc) })
     } else { acc }
 }
-// rename calls of param `p` to direct calls of `g` throughout the clone body.
+// rename the free uses of `p`, calls and values, to `g`: an inner binding of the same name keeps its own.
 fn spz_ren_list(xs: Dyn, i: i64, p: Str, g: Str, acc: Dyn) -> Dyn {
     if i < len(xs) { spz_ren_list(xs, i + 1, p, g, push(acc, spz_ren(get(xs, i), p, g))) } else { acc }
 }
 fn spz_ren_arms(arms: Dyn, i: i64, p: Str, g: Str, acc: Dyn) -> Dyn {
     if i < len(arms) {
-        match get(arms, i) { Arm(pt, gd, b) => spz_ren_arms(arms, i + 1, p, g, push(acc, Arm(pt, spz_ren_list(gd, 0, p, g, list()), spz_ren(b, p, g)))) }
+        match get(arms, i) {
+            Arm(pt, gd, b) => {
+                let ns = dict()
+                hz_pat_names(pt, ns)
+                spz_ren_arms(arms, i + 1, p, g, push(acc, if has(ns, p) { get(arms, i) } else { Arm(pt, spz_ren_list(gd, 0, p, g, list()), spz_ren(b, p, g)) }))
+            }
+        }
     } else { acc }
 }
+// is `p` one of the lambdas bound in a row from `b` on? A lambda right before them can name it (ADR-0049).
+fn spz_in_run(b: AE, p: Str) -> Bool { match b { ALet(x, v, r) => is_lam(v) && (x == p || spz_in_run(r, p)), _ => false } }
 fn spz_ren(e: AE, p: Str, g: Str) -> AE {
     match e {
         // V5 transitive: a pass-on read of the fn param becomes a bare reference to the
@@ -6509,8 +6516,11 @@ fn spz_ren(e: AE, p: Str, g: Str) -> AE {
         // never occurs as an AVar, so this arm is inert — the fixpoint is byte-preserved.
         AVar(x, sp) => if streq(x, p) > 0 { AVar(g, sp) } else { e },
         ACall(f, a, sp) => ACall(if streq(f, p) > 0 { g } else { f }, spz_ren_list(a, 0, p, g, list()), sp),
-        ALet(x, v, b) => ALet(x, spz_ren(v, p, g), spz_ren(b, p, g)),
-        ALam(ps, pty, b) => ALam(ps, pty, spz_ren(b, p, g)),
+        ALet(x, v, b) => {
+            let own = is_lam(v) && (x == p || spz_in_run(b, p))
+            ALet(x, if own { v } else { spz_ren(v, p, g) }, if x == p { b } else { spz_ren(b, p, g) })
+        },
+        ALam(ps, pty, b) => if spz_has_name(ps, p, 0) { e } else { ALam(ps, pty, spz_ren(b, p, g)) },
         AAdd(a, b) => AAdd(spz_ren(a, p, g), spz_ren(b, p, g)),
         ASub(a, b) => ASub(spz_ren(a, p, g), spz_ren(b, p, g)),
         AMul(a, b) => AMul(spz_ren(a, p, g), spz_ren(b, p, g)),
@@ -6529,11 +6539,97 @@ fn spz_ren(e: AE, p: Str, g: Str) -> AE {
         AField(b, f) => AField(spz_ren(b, p, g), f),
         AMatch(sc, arms) => AMatch(spz_ren(sc, p, g), spz_ren_arms(arms, 0, p, g, list())),
         AWith(h, b) => AWith(h, spz_ren(b, p, g)),
-        AWithCap(c, h, b) => AWithCap(c, h, spz_ren(b, p, g)),
-        ATry(b, m, hb) => ATry(spz_ren(b, p, g), m, spz_ren(hb, p, g)),
+        AWithCap(c, h, b) => if c == p { e } else { AWithCap(c, h, spz_ren(b, p, g)) },
+        ATry(b, m, hb) => ATry(spz_ren(b, p, g), m, if get(m, 1) == p { hb } else { spz_ren(hb, p, g) }),
         APerform(cx, o, ar) => APerform(spz_ren(cx, p, g), o, spz_ren_list(ar, 0, p, g, list())),
         _ => e,
     }
+}
+// ─── a lambda's own names against the names it reads (artex-h4br) ───────────────────────────
+// `fn() => { let i = i + 1  .. }` reads the `i` around it and binds another one. The lifted function takes the
+// outer one as a parameter, by name, so the inner one gets a new name first. The same goes for a binding between
+// `let g = fn() => i` and `run(g)`. In both cases an alias "$lam$.." holds the names that must stay visible.
+fn spz_guard(ps: Dyn, b: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Dyn {
+    let ns = dict()
+    for x in keys(spz_binds(b)) { if has(bound, x) && !spz_has_name(ps, x, 0) && cs_free(b, x) { insert(ns, x, 1) } }
+    if len(keys(ns)) == 0 { aliases } else { insert(dict_copy(aliases), "$lam$$in${int_to_str(spz_next(ftable))}", [ANum(0, 0), ns]) }
+}
+// the new name for a binding of `x`, or `x` itself. A lambda that the one before it names keeps its name.
+fn spz_new(x: Str, aliases: Dyn, ftable: Dyn) -> Str {
+    if has(aliases, "$fwd$${x}") { return x }
+    for k in keys(aliases) { if substr(k, 0, 5) == "$lam$" && has(get(get(aliases, k), 1), x) { return sh_again(x, spz_next(ftable)) } }
+    x
+}
+fn spz_pat_ren(p: APat, x: Str, z: Str) -> APat {
+    match p {
+        PVar(y) => if y == x { PVar(z) } else { p },
+        PCtor(t, ps) => PCtor(t, spz_pats_ren(ps, x, z)),
+        POr(ps) => POr(spz_pats_ren(ps, x, z)),
+        _ => p,
+    }
+}
+fn spz_pats_ren(ps: Dyn, x: Str, z: Str) -> Dyn {
+    let out = list()
+    for p in ps { push(out, spz_pat_ren(p, x, z)) }
+    out
+}
+fn spz_swap(xs: Dyn, x: Str, z: Str) -> Dyn {
+    let out = list()
+    for y in xs { push(out, if y == x { z } else { y }) }
+    out
+}
+fn spz_new_arm(a: AArm, aliases: Dyn, ftable: Dyn) -> AArm {
+    match a {
+        Arm(pt, gd, b) => {
+            let ns = dict()
+            hz_pat_names(pt, ns)
+            for x in keys(ns) {
+                let z = spz_new(x, aliases, ftable)
+                if z != x { return spz_new_arm(Arm(spz_pat_ren(pt, x, z), spz_ren_list(gd, 0, x, z, list()), spz_ren(b, x, z)), aliases, ftable) }
+            }
+            a
+        }
+    }
+}
+// `e` with new names for what it binds itself, where an alias needs the old ones
+fn spz_fresh(e: AE, aliases: Dyn, ftable: Dyn) -> AE {
+    match e {
+        ALet(x, v, b) => {
+            let z = spz_new(x, aliases, ftable)
+            if z == x { e } else { ALet(z, if is_lam(v) { spz_ren(v, x, z) } else { v }, spz_ren(b, x, z)) }
+        },
+        ALam(ps, pty, b) => {
+            for x in ps {
+                let z = spz_new(x, aliases, ftable)
+                if z != x { return spz_fresh(ALam(spz_swap(ps, x, z), pty, spz_ren(b, x, z)), aliases, ftable) }
+            }
+            e
+        },
+        AMatch(sc, arms) => {
+            let out = list()
+            for a in arms { push(out, spz_new_arm(a, aliases, ftable)) }
+            AMatch(sc, out)
+        },
+        AWithCap(c, h, b) => { let z = spz_new(c, aliases, ftable)  if z == c { e } else { AWithCap(z, h, spz_ren(b, c, z)) } },
+        ATry(b, m, hb) => {
+            let x = get(m, 1)
+            let z = spz_new(x, aliases, ftable)
+            if z == x { e } else { ATry(b, spz_put(m, 1, z), spz_ren(hb, x, z)) }
+        },
+        _ => e,
+    }
+}
+fn spz_put(xs: Dyn, at: i64, v: Dyn) -> Dyn {
+    let out = list()
+    for i in 0..len(xs) { push(out, if i == at { v } else { get(xs, i) }) }
+    out
+}
+// `f` for a function given as argument `i`: where the body binds that parameter's name again, the parameter gets another
+fn spz_callee(rec: Dyn, i: i64) -> Dyn {
+    if i >= len(get(rec, 0)) { return rec }
+    let p = get(get(rec, 0), i)
+    if !has(spz_binds(get(rec, 1)), p) { return rec }
+    spz_put(spz_put(rec, 0, spz_swap(get(rec, 0), p, "$p$${p}")), 1, spz_ren(get(rec, 1), p, "$p$${p}"))
 }
 // which args of a call to `f` are specializable. Each spec is either a NAME spec `[idx, g]`
 // (V4 — transitively, via spz_arg_ok) or a LAMBDA spec `[idx, Lname, caps, tag, arity, site]` (V5
@@ -6564,14 +6660,18 @@ fn spz_capnote(ftable: Dyn, f: Str, at: i64) -> i64 {
 }
 fn spz_spec1(f: Str, arg0: AE, i: i64, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Dyn {
     let ll = spz_let_lam(arg0, aliases)
-    let arg = if len(ll) > 0 { get(ll, 0) } else { arg0 }
-    let rec = get(ftable, f)
+    let arg1 = if len(ll) > 0 { get(ll, 0) } else { arg0 }
+    let rec = spz_callee(get(ftable, f), i)
     if i >= len(get(rec, 0)) { list() }
     else {
         let param = get(get(rec, 0), i)
-        let g = spz_target(arg, bound, aliases, ftable)
-        let bs = if is_lam(arg) || len(g) > 0 { spz_binds(get(rec, 1)) } else { dict() }
-        if has(bs, param) || has(bs, g) || spz_has_name(get(rec, 0), g, 0) { return list() }
+        let g = spz_target(arg1, bound, aliases, ftable)
+        // the callee has a parameter or a local named like the function passed in: that one goes in inside a lambda
+        let arg = if len(g) > 0 && (spz_has_name(get(rec, 0), g, 0) || has(spz_binds(get(rec, 1)), g)) {
+            let ps = list()
+            for j in 0..len(get(get(ftable, g), 0)) { push(ps, "$a$${int_to_str(j)}") }
+            ALam(ps, list(), ACall(g, spz_vars(ps, 0, ae_span(arg1), list()), ae_span(arg1)))
+        } else { arg1 }
         match arg {
             ALam(ps, pty, b) => {
                 // lifting: the receiving param must be strictly CALLED-only (spz_lift_ren only
@@ -6638,7 +6738,8 @@ fn spz_clone(f: Str, specs: Dyn, ftable: Dyn) -> Str {
     let full = concat(f, concat("$spz", spz_name("", specs, 0, "")))
     if has(ftable, full) { full }
     else {
-        let rec = get(ftable, f)
+        var rec := get(ftable, f)
+        for s in specs { rec := spz_callee(rec, get(s, 0)) }
         // V5: dropped fn-value params are removed (spz_keep); a lifted lambda's captures are
         // APPENDED as fresh Dyn params (threaded from the site) — one clone per (callee, specs).
         let params2 = hz_cat(spz_keep(get(rec, 0), specs, 0, list()), spz_capnames(specs, 0, list()), 0)
@@ -6770,7 +6871,8 @@ fn spz_handles_in(e: AE, hold: Dyn, ftable: Dyn, seen: Dyn, out: Dyn) -> i64 {
     for k in rch_kids(e) { spz_handles_in(k, hold, ftable, seen, out) }
     0
 }
-fn spz_rw(e: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> AE {
+fn spz_rw(e0: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> AE {
+    let e = if len(aliases) > 0 { spz_fresh(e0, aliases, ftable) } else { e0 }
     match e {
         ACall(f, a, sp) => {
             let a2 = spz_rw_list(a, 0, bound, aliases, ftable, list())
@@ -6801,7 +6903,7 @@ fn spz_rw(e: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> AE {
                 if has(calls, x) || has(vars, x) { ALet(x, v2, b2) } else { b2 }
             } else { ALet(x, v2, b2) }
         },
-        ALam(ps, pty, b) => ALam(ps, pty, spz_rw(b, spz_bound(ps, 0, dict_copy(bound)), spz_al_dels(aliases, ps, 0), ftable)),
+        ALam(ps, pty, b) => ALam(ps, pty, spz_rw(b, spz_bound(ps, 0, dict_copy(bound)), spz_guard(ps, b, bound, spz_al_dels(aliases, ps, 0), ftable), ftable)),
         AAdd(a, b) => AAdd(spz_rw(a, bound, aliases, ftable), spz_rw(b, bound, aliases, ftable)),
         ASub(a, b) => ASub(spz_rw(a, bound, aliases, ftable), spz_rw(b, bound, aliases, ftable)),
         AMul(a, b) => AMul(spz_rw(a, bound, aliases, ftable), spz_rw(b, bound, aliases, ftable)),

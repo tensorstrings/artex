@@ -33,4 +33,6 @@ made a copy of the callee for the lambda, and there the *innermost* won. So `att
 
 - A function that stores a passed lambda and calls it later under another handler may see a difference between the two rules. The mark covers
   handlers in the callee and in what it calls, not a handler in a function that finds the lambda in a list later.
+- Names do not decide whether a copy is made (artex-h4br). A lambda that reads a name from outside and binds it again (`fn() => { let i = i + 1 .. }`),
+  a binding between a named lambda and the call that gets it, and a callee that binds its parameter's name again: the inner name is renamed first.
 - A captured lambda whose `with` has already ended, called inside other handlers, still sees only its own.

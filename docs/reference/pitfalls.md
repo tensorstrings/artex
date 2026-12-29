@@ -436,8 +436,7 @@ note: not AOT-native — this program runs on the dynamic tier (the embedded int
 4
 ```
 
-To stay native, pass the function straight to the one that calls it. A lambda that reads a name from outside *and* binds the same
-name itself (`fn() => { let y = go  let go = 10  .. }`) cannot be copied either: give the inner one another name.
+To stay native, pass the function straight to the one that calls it.
 
 ## 10. `argv(i)` out of range answers `""`
 
