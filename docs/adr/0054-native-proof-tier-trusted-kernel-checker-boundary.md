@@ -4,6 +4,8 @@ status: proposed
 
 # The native proof tier: the trusted-kernel / checker boundary
 
+> **Changed by [ADR-0257](0257-the-kernel-reaches-leans-strength.md) (2026-12-29):** the kernel is to reach the strength of Lean's logic. `proofck.ax` is far less than this record says.
+
 > **Partially supersedes [ADR-0001](0001-decidable-core-with-external-lean-proof-tier.md) and
 > [ADR-0046](0046-the-honest-floor-the-search-stays-native-the-check-can-be-artex.md).** ADR-0001
 > exiled every deep obligation to an *external* Lean **Proof tier** reached by **Promotion**;

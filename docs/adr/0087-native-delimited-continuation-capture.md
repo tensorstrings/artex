@@ -4,6 +4,8 @@ status: proposed
 
 # Native delimited-continuation capture: the replay model's ceiling
 
+> **Changed by [ADR-0255](0255-waiting-is-an-effect.md) (2026-12-29):** the machine stack is switched for code that waits.
+
 **Status: Proposed** — a design pass (like ADR-0077), not a build. It fixes the *direction* for the
 one effect obligation the substrate endgame left open, and names the first buildable, engine-independent
 step. Filed as `artex-puxf.3`.
