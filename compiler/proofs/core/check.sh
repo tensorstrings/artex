@@ -6,7 +6,7 @@
 # 1. Lean checks both files. Only the standard axioms (propext, Classical.choice, Quot.sound) may be used.
 # 2. The instruction sequences of Fixnum.lean are compared with the text `ax emit` writes.
 # 3. Random checked programs: the output `eval` predicts, against eval.ax, prep.ax and native code.
-#    Known red: `check.sh 400 4` finds artex-j9ry, a wrong value from our own backend (own.ax).
+#    `check.sh 400 4` found artex-j9ry, a wrong value from our own backend (fixed: ow_arrives in own.ax).
 # Needs `lean` (made with 4.37.1; no Mathlib) and a built compiler (scripts/rebuild-native.sh).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd -P)"; root="$(cd "$here/../../.." && pwd -P)"; ax="$root/scripts/ax"
