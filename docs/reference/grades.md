@@ -548,6 +548,18 @@ error[AX0014]: grade error in `too_much`: defect bound exceeded: body accumulate
   |    ^
 ```
 
+How the count is made:
+
+- One thing after another adds. Of `if` and `match` the largest branch counts.
+- A call counts what the function's own `defect` clause says. Without a clause its body is counted.
+- A function given as a value counts where it is called: `twice(step, x)` is 2 when `twice` calls its argument twice.
+- `for i in 0..10` with two written numbers counts one turn ten times. Any other loop, and any recursion, must add up to 0.
+- An operation counts the largest of its handlers.
+- **What cannot be counted is refused**, never taken for 0: a loop whose number of turns is not written there, a call of a parameter or of a value
+  out of a list, an operation whose handler may resume more than once. The message says which it was.
+- `defect k` is checked like `defect <= k`: the body may not add up to more than `k`. In a function that calls nothing with a defect,
+  `k` is what you state about it, and nothing checks the number.
+
 `defect` is a quantity of the grade system, unrelated to a runtime failure; do not confuse it
 with a Failure or a Panic ([effects](effects.md)).
 

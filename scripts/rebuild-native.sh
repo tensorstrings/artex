@@ -60,6 +60,7 @@ rtseed="seed/rt.ll.gz"
 
 # the unit ENTRY — axc resolves the use graph itself (ADR-0064 b2; the mods= lockstep is dead).
 entry="selfhost/artex.ax"
+export AX_STD_DIR="$(cd ../lib/std && pwd -P)"   # the compiler uses std::sha
 # The compiler's own IR leaves out the inlinable runtime copies (ADR-0169 fix 4): they made axc a third
 # larger and doubled the CPU time LLVM needs, and axc is no faster with them.
 emit_self() { AX_RT_INLINE=0 "$1" emit "$entry" axc_main; }
