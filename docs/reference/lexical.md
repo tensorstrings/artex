@@ -91,8 +91,8 @@ There are no character literals (`'x'` is a lex error): a character is a one-cha
 ### String escapes and interpolation
 
 Recognised escapes: `\n`, `\t`, `\r` (carriage return), `\0` (the zero byte), `\xNN` (one
-byte, two hex digits), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
-line joins the next line. Any other escape (including `\u{..}`) is an error naming it, at the
+byte, two hex digits), `\u{..}` (a character of Unicode by its number, 1 to 6 hex digits, as UTF-8), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
+line joins the next line. Any other escape is an error naming it, at the
 backslash; write `\\` for a literal backslash. (Before 2026-12-13 unknown escapes, `\r`
 among them, were kept as written, silently.)
 

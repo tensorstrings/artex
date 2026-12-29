@@ -788,7 +788,7 @@ module.exports = grammar({
     // a `.` needs a digit on both sides to make a float (artex-qqb.1); so does an exponent: `1e-7`
     float: $ => token(/[0-9](_?[0-9])*(\.[0-9](_?[0-9])*([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)/),
 
-    // Cooked escapes are \" \\ \n \t \$ (lexer.ax); any other backslash pair
+    // Cooked escapes are \" \\ \n \t \r \0 \xNN \u{..} \$ (lexer.ax); any other backslash pair
     // stays verbatim but still tokenizes as an escape node for coloring.
     // `${expr}` is live interpolation — full expressions, nested braces.
     string: $ => seq(
@@ -808,7 +808,7 @@ module.exports = grammar({
       token.immediate(prec(3, /[^"\\$]+/)),
       token.immediate('$'),
     ),
-    escape_sequence: $ => token.immediate(/\\(.|\r?\n)/),
+    escape_sequence: $ => token.immediate(/\\(u\{[0-9a-fA-F]*\}|.|\r?\n)/),
     interpolation: $ => seq(
       token.immediate('${'),
       $._expression,

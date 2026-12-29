@@ -540,7 +540,7 @@ Output:
 
 ## 12. Smaller things
 
-- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` do not
+- `"\u{e9}"` is `é`, and its `len` is 2: a `Str` is bytes, and the character is written as UTF-8. Character literals `'x'` do not
   exist.
 - There is no field assignment (`p.x := 5`). A changed copy is `P(x: 5, ..p)`, with `..p` last.
 - A name in a struct pattern is a field, not a position: `P(a, b)` is refused unless `a` and `b` are
@@ -702,6 +702,7 @@ names it.
 - **The lowest integer had no literal.** `-4611686018427387904` is one now, in patterns and contracts as well. A pattern may be any
   negative integer (`-1 =>`), which was a syntax error. At the start of a line, `-1 =>` is the next arm; `- 1` without the `=>` still
   goes on with the line before.
+- **`"\u{1F600}"`** was an unknown escape. It is the character with that number.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
