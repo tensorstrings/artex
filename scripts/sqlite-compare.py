@@ -94,10 +94,30 @@ def truth(con, q):
 
 
 def by_rowid(path, q):
-    con = connect(path)
-    w = truth(con, re.sub(r'( FROM t\d+)', r'\1 NOT INDEXED', q))
+    """What the library says when it has no index to go through, so that it visits the rows as they are in the table."""
+    con, copy = connect(path), sqlite3.connect(':memory:')
+    con.backup(copy)
     con.close()
+    for (n,) in copy.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").fetchall(): copy.execute('DROP INDEX "%s"' % n)
+    copy.text_factory = Text
+    w = truth(copy, q)
+    copy.close()
     return w
+
+
+def with_exact(path, q):
+    """What the library says when each real in the query comes to it as a number: from a text it sometimes takes the neighbour."""
+    vals, con = [], connect(path)
+
+    def number(m):
+        if m[0][0] == "'": return m[0]
+        vals.append(float(m[0]))
+        return '?'
+
+    q = re.sub(r"'(?:[^']|'')*'|(?<![\w.])\d+(?:\.\d+(?:e[+-]?\d+)?|e[+-]?\d+)", number, q)
+    try: return [[typed(v) for v in r] for r in con.execute(q, vals)]
+    except sqlite3.Error: return []
+    finally: con.close()
 
 
 def bits(rows):
@@ -268,7 +288,8 @@ class Gen:
     def expr(self, d=0):
         r = self.r
         k = r.random()
-        if d > 2 or k < .4: return self.col()
+        # a COLLATE deep inside may count for the whole
+        if d > 2 or k < .4: return self.col() + r.choice([''] * 12 + [' COLLATE NOCASE', ' COLLATE RTRIM', ' COLLATE BINARY'])
         if k < .55: return self.const()
         if k < .7:
             a, op, b = self.expr(d + 1), r.choice(['+', '-', '*', '/', '%', '||', '&', '|', '<<', '>>']), self.expr(d + 1)
@@ -278,7 +299,7 @@ class Gen:
         if k < .78: return 'CAST(%s AS %s)' % (self.expr(d + 1), r.choice(['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB']))
         if k < .82: return '(%s)' % self.cond(d + 1)
         if k < .86: return 'CASE WHEN %s THEN %s ELSE %s END' % (self.cond(d + 1), self.expr(d + 1), self.expr(d + 1))
-        if k < .88: return 'CASE %s WHEN %s THEN %s END' % (self.col(), self.const(), self.expr(d + 1))
+        if k < .88: return 'CASE (%s) WHEN %s THEN %s END' % (self.expr(d + 1), self.const(), self.expr(d + 1))
         a, b, c = self.expr(d + 1), self.expr(d + 1), self.expr(d + 1)
         i, j = r.randint(-5, 5), r.randint(-3, 6)
         return r.choice(['length(%s)' % a, 'upper(%s)' % a, 'lower(%s)' % a, 'typeof(%s)' % a, 'coalesce(%s, %s, %s)' % (a, b, c), 'ifnull(%s, %s)' % (a, b), 'nullif(%s, %s)' % (a, b), 'substr(%s, %d)' % (a, i),
@@ -435,6 +456,8 @@ def main():
             if w == g: count['equal'] += 1
             elif 'DISTINCT' in q and same_groups(w, g): count['equal but for which of equal values stands for all'] += 1
             elif near(w, g): count['equal but for the last bits of a real'] += 1
+            elif g == (bits if fixed else lambda x: sorted(bits(x)))(with_exact(path, q)): count['equal but for a real that sqlite reads as its neighbour'] += 1
+            elif g == (bits if fixed else lambda x: sorted(bits(x)))(by_rowid(path, q)): count['equal when sqlite goes through the table and not an index'] += 1
             else:
                 d = next((x for x in zip(w, g) if x[0] != x[1]), (len(w), len(g)))
                 bad('DIFFERENT', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(d[0])[:300], str(d[1])[:300]))
