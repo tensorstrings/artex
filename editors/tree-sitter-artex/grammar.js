@@ -177,7 +177,7 @@ module.exports = grammar({
       'performs',
       optional('<='),
       optional(commaSep1(choice(
-        prec.right(seq($.identifier, optional($.where_clause))),
+        prec.right(seq(optional($._qualifier), $.identifier, optional($.where_clause))),
         $.alloc_free_assertion,
       ))),
     )),
@@ -232,9 +232,12 @@ module.exports = grammar({
       $.function_type,
       $.tuple_type,
       $.generic_type,
-      alias($.identifier, $.type_identifier),
+      seq(optional($._qualifier), alias($.identifier, $.type_identifier)),
     ),
+    // `a::b::` before a name of another module (ADR-0249)
+    _qualifier: $ => repeat1(seq(alias($.identifier, $.module_identifier), '::')),
     generic_type: $ => prec(1, seq(
+      optional($._qualifier),
       field('name', alias($.identifier, $.type_identifier)),
       continuingBracket($),
       commaSep1($.generic_argument),
@@ -326,7 +329,7 @@ module.exports = grammar({
       field('name', alias($.identifier, $.type_identifier)),
       optional(field('parameters', $.parameters)),
       choice('for', ':'),
-      field('effect', alias($.identifier, $.type_identifier)),
+      optional($._qualifier), field('effect', alias($.identifier, $.type_identifier)),
       '{', repeat(seq($.handler_arm, optional(','))), '}',
     ),
     handler_arm: $ => seq(
@@ -682,7 +685,7 @@ module.exports = grammar({
       $.constructor_pattern,
       $.tuple_pattern,
       $.paren_pattern,
-      $.identifier,
+      seq(optional($._qualifier), $.identifier),
       $.integer,
       $.float,
       $.string,
@@ -690,6 +693,7 @@ module.exports = grammar({
     ),
     or_pattern: $ => prec.left(seq($._pattern, '|', $._pattern)),
     constructor_pattern: $ => seq(
+      optional($._qualifier),
       field('name', alias($.identifier, $.constructor_identifier)),
       '(', commaSep(choice($.field_pattern, $.rest_pattern, $._pattern)), ')',
     ),
@@ -706,7 +710,7 @@ module.exports = grammar({
     with_expression: $ => seq(
       'with',
       optional(seq(field('binding', $.identifier), '=')),
-      field('handler', alias($.identifier, $.type_identifier)),
+      optional($._qualifier), field('handler', alias($.identifier, $.type_identifier)),
       optional(field('arguments', $.arguments)),
       field('body', $.block),
     ),
