@@ -29,7 +29,8 @@ about bits: a byte is in 0..255, a mask makes a number smaller, two fields do no
 7. **Numbers of a run have 63 bits; numbers of ghost code have any size.** A lemma never runs, so `lemma(x * x * x)` can be about a number that no
    run has. A lemma "every n is at most 2^62 - 1", proved from the width, would show that x is small, which is false. So
    the third slot of an obligation says which it is: `"universal"` for running code, `"exact"` for lemmas, their asserts and termination measures. In an
-   exact obligation a name is 63 known bits and a rest that is not known: `x & 255` and `(x ^ y) ^ y == x` hold, `x & y <= x` needs a
+   exact obligation a name is 63 known bits, a sign, and a rest that is not known (one bit fewer had no pattern for 2^63, whose known
+   bits are all 0, and proved a false lemma): `x & 255` and `(x ^ y) ^ y == x` hold, `x & y <= x` needs a
    bound on x. A function application is always treated so. The contract of a `pure fn` that holds for 63 bits only counts for running
    code; ghost code that uses it is proved "modulo" it.
 

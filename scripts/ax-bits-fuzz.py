@@ -117,6 +117,11 @@ class Gen:
     def lemma(s):
         vs = ["x", "y"][:s.r.randint(1, 2)]; e = s.ex(s.r.randint(1, 2), vs)
         pre = [("&&", ("<=", ("n", s.r.choice([0, -5, LO])), ("v", v)), ("<=", ("v", v), ("n", s.r.choice([9, 255, HI])))) if s.r.random() < .25 else None for v in vs]
+        if s.r.random() < .3:                              # a name past the edge of 63 bits, and what its low bits say then
+            pre = [(s.r.choice(["<", "<=", ">", ">="]), ("v", v), ("n", s.r.choice([HI, HI, LO, LO, 0, HI - 1, LO + 1]))) for v in vs]
+            low = ("<<", s.r.choice([("v", "x"), ("v", "x"), s.ex(1, vs)]), ("n", s.r.choice([0, 0, 0, 1, 2, 61, 62])))
+            low = s.r.choice([low, low, (s.r.choice("&|^"), low, s.ex(1, vs)), (">>", low, ("n", s.r.choice([1, 61, 62])))])
+            return vs, pre, None, (s.r.choice(["<", "<=", ">", ">=", "!=", "=="]), low, s.r.choice([("n", 0), ("n", 0), ("n", -1), s.num(), s.ex(1, vs)]))
         if s.r.random() < .3: return vs, pre, None, s.r.choice([("<=", e, ("n", HI)), (">=", e, ("n", LO))])   # true of 63 bits only
         return vs, pre, None, (s.r.choice(["==", "==", "==", "<=", ">="]), e, s.same(e))
     def inputs(s, vs, k, wide=False):
