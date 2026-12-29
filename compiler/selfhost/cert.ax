@@ -16,6 +16,7 @@
 //   defs   fresh names for non-linear terms, each a FUNCTION of earlier names:
 //            ["div", q, L, k]    q = L tdiv k   (k in 1..2^31, L a linear form)
 //            ["mul", m, A, B]    m = A * B      (A, B linear forms)
+//            ["shr", q, L, k]    q = L / k rounded DOWN (ADR-0260: `x >> c`, `x & (2^c - 1)`)
 //          A linear form is [[[var, coeff], ..], konst]. A def may carry a 5th element (the source
 //          term, for display and the Lean export) which the checker ignores.
 //   items  facts, each with its justification; item j may only cite items < j:
@@ -24,6 +25,7 @@
 //                               a length can grow after the hypothesis was taken (lia.ax len_up).
 //            ["ngoal"]          the negated goal, lowered through defs.
 //            ["div", d]         the truncating-division side condition of def d.
+//            ["shr", d]         0 <= L - k*q <= k-1 for def d.
 //            ["len", v]         v >= 0 for a "$len$" name (a length is never negative).
 //            ["sq0", d]         m >= 0 for a square def m = A * A.
 //            ["sq", d, c]       (A - c)(A - c - 1) >= 0, true of every integer A.
@@ -43,6 +45,7 @@
 //                               `atom` (a linear form L meaning L <= 0) holds: `proof` refutes the
 //                               selected items together with NOT atom (-L + 1 <= 0).
 //   main   a proof refuting the selected items (the negated goal is one of them).
+// An obligation with bit operators may have a proof of another form,  ["bits", learned] (see BITS).
 // A proof  ["cases", sel, leaves]: the conjunction of the selected items, put in disjunctive
 // normal form, is a list of CASES (each a list of atoms L <= 0); every case must contain the
 // premises of some leaf. A leaf  ["leaf", premises, steps]  is a cutting-plane derivation:
@@ -62,13 +65,15 @@
 // TRUST: the VC itself (verify.ax's VC generation), that "$len$" names denote lengths, and the
 // Artex runtime's own integer operations used here.
 
-use ast::{streq}
+use ast::{is_bit_builtin, streq, vt_bin}
+use eval::{add_ovf, bit_bad, bit_do, mul_ovf, sub_ovf}
 
 // ─── checked integers: |n| <= 2^60, so a sum of two stays inside the i64 fixnum range (+-2^62) ─────────────────────────
 fn bad(st: Dyn, why: Str) -> i64 { let u = if has(st, "bad") { st } else { insert(st, "bad", why) }  0 }
 fn rng(st: Dyn, n: i64) -> i64 { if n > 1152921504606846976 || n < 0 - 1152921504606846976 { bad(st, "an integer is out of range (|n| > 2^60)") } else { n } }
 fn iabs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
 fn cadd(st: Dyn, a: i64, b: i64) -> i64 { rng(st, a + b) }
+fn over(st: Dyn, r: i64, o: Bool) -> i64 { if o { bad(st, "the counterexample leaves the 63 bits of an integer") } else { r } }
 fn cmul(st: Dyn, a: i64, b: i64) -> i64 {
     if a == 0 || b == 0 { 0 } else if iabs(a) > 1152921504606846976 / iabs(b) { bad(st, "a product overflows") } else { a * b }
 }
@@ -123,10 +128,10 @@ fn rd_go(st: Dyn, ps: Dyn, i: i64, m: Dyn) -> Dyn {
 fn rd_lf(st: Dyn, r: Dyn) -> Dyn { if len(r) != 2 { let u = bad(st, "a malformed linear form")  lf(dict(), 0) } else { lf(rd_go(st, get(r, 0), 0, dict()), rng(st, get(r, 1))) } }
 
 // ─── lowering the VC through the defs ───────────────────────────────────────────────────────────
-fn find_div(defs: Dyn, a: Dyn, k: i64, i: i64) -> Str {
+fn find_div(defs: Dyn, tag: Str, a: Dyn, k: i64, i: i64) -> Str {
     if i < len(defs) {
         let d = get(defs, i)
-        if get(d, 0) == "div" && get(d, 3) == k && streq(lf_key(get(d, 2)), lf_key(a)) > 0 { get(d, 1) } else { find_div(defs, a, k, i + 1) }
+        if get(d, 0) == tag && get(d, 3) == k && streq(lf_key(get(d, 2)), lf_key(a)) > 0 { get(d, 1) } else { find_div(defs, tag, a, k, i + 1) }
     } else { "" }
 }
 fn find_mul(defs: Dyn, a: Dyn, b: Dyn, i: i64) -> Str {
@@ -143,14 +148,15 @@ fn lo_term(st: Dyn, defs: Dyn, t: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "int" { ok1(lf(dict(), rng(st, get(t, 1)))) }
     else if g == "var" { ok1(lf_var(get(t, 1))) }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+    else if vt_bin(g) {
         let ra = lo_term(st, defs, get(t, 1))
         let rb = lo_term(st, defs, get(t, 2))
         if !isok(ra) || !isok(rb) { no() }
         else {
             let a = get(ra, 1)
             let b = get(rb, 1)
-            if g == "add" { ok1(lf_axpy(st, a, b, 1)) }
+            if is_bit_builtin(g) { lo_bit(st, defs, g, a, b) }
+            else if g == "add" { ok1(lf_axpy(st, a, b, 1)) }
             else if g == "sub" { ok1(lf_axpy(st, a, b, 0 - 1)) }
             else if g == "mul" {
                 if lf_const(a) { ok1(lf_scale(st, b, lf_k(a))) }
@@ -161,7 +167,7 @@ fn lo_term(st: Dyn, defs: Dyn, t: Dyn) -> Dyn {
             else if lf_const(a) { ok1(lf(dict(), if g == "div" { lf_k(a) / lf_k(b) } else { lf_k(a) % lf_k(b) })) }
             else {
                 let k = iabs(lf_k(b))
-                let q = find_div(defs, a, k, 0)
+                let q = find_div(defs, "div", a, k, 0)
                 if len(q) == 0 { no() }
                 else if g == "div" { ok1(if lf_k(b) > 0 { lf_var(q) } else { lf_scale(st, lf_var(q), 0 - 1) }) }
                 else { ok1(lf_axpy(st, a, lf_var(q), 0 - k)) }
@@ -169,6 +175,21 @@ fn lo_term(st: Dyn, defs: Dyn, t: Dyn) -> Dyn {
         }
     }
     else { no() }
+}
+// The bit operators that are linear over the integers (ADR-0260): `x ^ -1` is -x - 1; with q = x / 2^c
+// rounded down, `x >> c` is q and `x & (2^c - 1)` is x - 2^c*q. The others are for the bit certificate.
+/// the k a mask k - 1 or a shift by log2 k stands for, 0 = neither
+pub fn lo_pow(g: Str, c: i64) -> i64 {
+    if g == "bit_shr" { if c >= 0 && c <= 31 { 1 << c } else { 0 } }
+    else if g == "bit_and" && c >= 0 && c < 2147483648 && c & (c + 1) == 0 { c + 1 } else { 0 }
+}
+fn lo_bit(st: Dyn, defs: Dyn, g: Str, a: Dyn, b: Dyn) -> Dyn {
+    if g != "bit_shr" && lf_const(a) && !lf_const(b) { return lo_bit(st, defs, g, b, a) }
+    if !lf_const(b) { return no() }
+    if g == "bit_xor" && lf_k(b) == 0 - 1 { return ok1(lf_addk(st, lf_scale(st, a, 0 - 1), 0 - 1)) }
+    let k = lo_pow(g, lf_k(b))
+    let q = if k > 0 { find_div(defs, "shr", a, k, 0) } else { "" }
+    if len(q) == 0 { no() } else if g == "bit_shr" { ok1(lf_var(q)) } else { ok1(lf_axpy(st, a, lf_var(q), 0 - k)) }
 }
 // a product with no def of its own, DISTRIBUTED (ADR-0161 round 2): (Σ cᵢxᵢ + ka)(Σ dⱼyⱼ + kb) =
 // ka·B + kb·A − ka·kb + Σ cᵢdⱼ·mᵢⱼ, where every mᵢⱼ is a def of xᵢ·yⱼ (either order), or of the same
@@ -278,7 +299,7 @@ fn lo_pred(st: Dyn, defs: Dyn, p: Dyn, pol: i64) -> Dyn {
 fn vt_vars(t: Dyn, acc: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "var" { insert(acc, get(t, 1), 1) }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { vt_vars(get(t, 2), vt_vars(get(t, 1), acc)) }
+    else if vt_bin(g) { vt_vars(get(t, 2), vt_vars(get(t, 1), acc)) }
     else { acc }
 }
 fn vp_vars(p: Dyn, acc: Dyn) -> Dyn {
@@ -303,16 +324,16 @@ fn rd_defs(st: Dyn, raw: Dyn, i: i64, known: Dyn, acc: Dyn) -> Dyn {
     if i < len(raw) {
         let d = get(raw, i)
         let tag = get(d, 0)
-        if (len(d) != 4 && len(d) != 5) || (tag != "div" && tag != "mul") { let u = bad(st, "a malformed def")  acc }
+        if (len(d) != 4 && len(d) != 5) || (tag != "div" && tag != "shr" && tag != "mul") { let u = bad(st, "a malformed def")  acc }
         else {
             let nm = get(d, 1)
             if len(nm) == 0 || has(known, nm) || is_len(nm) { let u = bad(st, "a def name is not fresh")  acc }
-            else if tag == "div" {
+            else if tag != "mul" {
                 let a = rd_lf(st, get(d, 2))
                 let k = rng(st, get(d, 3))
                 let dep = lf_scope(st, a, known, keys(lf_m(a)), 0, 0)
                 let u = if k < 1 || k > 2147483648 { bad(st, "a divisor out of range") } else { 0 }
-                rd_defs(st, raw, i + 1, insert(known, nm, 1 + dep), push(acc, push(push(push(push(list(), "div"), nm), a), k)))
+                rd_defs(st, raw, i + 1, insert(known, nm, 1 + dep), push(acc, push(push(push(push(list(), tag), nm), a), k)))
             } else {
                 let a = rd_lf(st, get(d, 2))
                 let b = rd_lf(st, get(d, 3))
@@ -390,6 +411,12 @@ fn item_go(st: Dyn, ctx: Dyn, it: Dyn, here: i64) -> Dyn {
         let pos = push(push(push(list(), at_le(st, z, a, 0)), at_le(st, z, r, 0)), at_le(st, r, km, 0))
         let neg = push(push(push(list(), at_le(st, a, z, 1)), at_le(st, r, z, 0)), at_le(st, lf_scale(st, km, 0 - 1), r, 0))
         ik(push(push(list(), pos), neg), list())
+    }
+    else if tag == "shr" && len(it) == 2 {
+        let d = def_at(st, defs, get(it, 1), "shr")
+        if has(st, "bad") { return ik(list(), list()) }
+        let m = lf_axpy(st, get(d, 2), lf_var(get(d, 1)), 0 - get(d, 3))
+        ik(push(list(), [at_le(st, lf(dict(), 0), m, 0), at_le(st, m, lf(dict(), get(d, 3) - 1), 0)]), list())
     }
     else if tag == "len" && len(it) == 2 {
         let v = get(it, 1)
@@ -537,16 +564,26 @@ fn proof_ok(st: Dyn, ctx: Dyn, pf: Dyn, lim: i64, extra: Dyn) -> Bool {
 // ─── counterexamples: evaluate with Artex's arithmetic ──────────────────────────────────────────
 fn ev(st: Dyn, t: Dyn, w: Dyn) -> i64 {
     let g = get(t, 0)
-    if g == "int" { rng(st, get(t, 1)) }
+    if g == "int" { if has(st, "w63") { get(t, 1) } else { rng(st, get(t, 1)) } }
     else if g == "var" { if has(w, get(t, 1)) { get(w, get(t, 1)) } else { bad(st, "the counterexample leaves a name unassigned") } }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+    else if vt_bin(g) {
         let a = ev(st, get(t, 1), w)
         let b = ev(st, get(t, 2), w)
-        if g == "add" { cadd(st, a, b) } else if g == "sub" { cadd(st, a, 0 - b) } else if g == "mul" { cmul(st, a, b) }
+        if has(st, "w63") { ev63(st, g, a, b) }
+        else if g == "add" { cadd(st, a, b) } else if g == "sub" { cadd(st, a, 0 - b) } else if g == "mul" { cmul(st, a, b) }
         else if b == 0 { bad(st, "the counterexample divides by zero") }
         else if g == "div" { a / b } else { a % b }
     }
     else { bad(st, "the counterexample meets a term outside the fragment") }
+}
+// ... over all 63 bits, for an obligation with bit operators; what ends the program is no counterexample.
+fn ev63(st: Dyn, g: Str, a: i64, b: i64) -> i64 {
+    if is_bit_builtin(g) { return if bit_bad(g, b) { bad(st, "the counterexample shifts by a number that is not in 0..62") } else { bit_do(g, a, b) } }
+    let r = if g == "add" { wrapping_add(a, b) } else if g == "sub" || g == "div" || g == "mod" { wrapping_sub(a, b) } else { wrapping_mul(a, b) }
+    if g == "add" { over(st, r, add_ovf(a, b, r)) } else if g == "sub" { over(st, r, sub_ovf(a, b, r)) } else if g == "mul" { over(st, r, mul_ovf(a, b, r)) }
+    else if b == 0 { bad(st, "the counterexample divides by zero") }
+    else if b == 0 - 1 { if g == "mod" { 0 } else { let m = wrapping_sub(0, a)  over(st, m, a < 0 && m == a) } }
+    else if g == "div" { a / b } else { a % b }
 }
 fn evp(st: Dyn, p: Dyn, w: Dyn) -> Bool {
     let g = get(p, 0)
@@ -564,7 +601,7 @@ fn evp(st: Dyn, p: Dyn, w: Dyn) -> Bool {
 fn hyps_true(st: Dyn, hs: Dyn, i: i64, w: Dyn) -> Bool { if i < len(hs) { if evp(st, get(hs, i), w) { hyps_true(st, hs, i + 1, w) } else { false } } else { true } }
 fn any_len(ks: Dyn, i: i64) -> Bool { if i < len(ks) { if is_len(get(ks, i)) { true } else { any_len(ks, i + 1) } } else { false } }
 fn rd_asg(st: Dyn, ps: Dyn, i: i64, w: Dyn) -> Dyn {
-    if i < len(ps) { let p = get(ps, i)  if len(p) != 2 { let u = bad(st, "a malformed assignment")  w } else { rd_asg(st, ps, i + 1, insert(w, get(p, 0), rng(st, get(p, 1)))) } } else { w }
+    if i < len(ps) { let p = get(ps, i)  if len(p) != 2 { let u = bad(st, "a malformed assignment")  w } else { rd_asg(st, ps, i + 1, insert(w, get(p, 0), if has(st, "w63") { get(p, 1) } else { rng(st, get(p, 1)) })) } } else { w }
 }
 
 // ─── the entry ──────────────────────────────────────────────────────────────────────────────────
@@ -574,7 +611,9 @@ pub fn cert_check(vc: Dyn, cert: Dyn) -> Str {
     if len(vc) < 4 { "not an obligation" }
     // a VC that applies functions (slot 4, ADR-0161 round 2) is proved only through its atoms.
     else if len(vc) >= 5 { if len(cert) == 4 && get(cert, 0) == "fx" { fx_check(vc, cert) } else { "an obligation over function applications needs a function-term certificate" } }
+    else if len(cert) == 2 && get(cert, 0) == "bits" { bits_check(vc, get(cert, 1)) }
     else if len(cert) == 2 && get(cert, 0) == "refuted" {
+        if vc_bits(vc) { insert(st, "w63", 1) }
         let w = rd_asg(st, get(cert, 1), 0, dict())
         if any_len(keys(vc_vars(vc)), 0) { "a counterexample over a length is not accepted (lengths are mutable)" }
         else {
@@ -623,7 +662,7 @@ fn xk(t: Dyn) -> Str {
     if g == "int" { "#${int_to_str(get(t, 1))}" }
     else if g == "var" { "v:${get(t, 1)}" }
     else if g == "app" { "${get(t, 1)}(${xks(get(t, 2), 0, "")})" }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { "(${g} ${xk(get(t, 1))} ${xk(get(t, 2))})" }
+    else if vt_bin(g) { "(${g} ${xk(get(t, 1))} ${xk(get(t, 2))})" }
     else { "?" }
 }
 fn xks(xs: Dyn, i: i64, acc: Str) -> Str { if i < len(xs) { xks(xs, i + 1, if i == 0 { xak(get(xs, i)) } else { "${acc},${xak(get(xs, i))}" }) } else { acc } }
@@ -643,7 +682,7 @@ fn xat(st: Dyn, km: Dyn, t: Dyn) -> Dyn {
         let key = "${get(t, 1)}(${xks(xats(st, km, get(t, 2), 0, list()), 0, "")})"
         if has(km, key) { xv(get(km, key)) } else { let u = bad(st, "an application has no atom")  xi(0) }
     }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { x2(g, xat(st, km, get(t, 1)), xat(st, km, get(t, 2))) }
+    else if vt_bin(g) { x2(g, xat(st, km, get(t, 1)), xat(st, km, get(t, 2))) }
     else { t }
 }
 fn xats(st: Dyn, km: Dyn, xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { xats(st, km, xs, i + 1, push(acc, xat(st, km, get(xs, i)))) } else { acc } }
@@ -658,7 +697,7 @@ fn xst(t: Dyn, sb: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "var" { if has(sb, get(t, 1)) { get(sb, get(t, 1)) } else { t } }
     else if g == "app" { x2("app", get(t, 1), xsts(get(t, 2), 0, sb, list())) }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { x2(g, xst(get(t, 1), sb), xst(get(t, 2), sb)) }
+    else if vt_bin(g) { x2(g, xst(get(t, 1), sb), xst(get(t, 2), sb)) }
     else { t }
 }
 fn xsts(xs: Dyn, i: i64, sb: Dyn, acc: Dyn) -> Dyn { if i < len(xs) { xsts(xs, i + 1, sb, push(acc, xst(get(xs, i), sb))) } else { acc } }
@@ -684,7 +723,7 @@ fn xgb(n: i64) -> Bool { n > 1099511627776 || n < 0 - 1099511627776 }
 fn xev(t: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "int" { if xgb(get(t, 1)) { no() } else { ok1(get(t, 1)) } }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" {
+    else if vt_bin(g) {
         let a = xev(get(t, 1))
         let b = xev(get(t, 2))
         if !isok(a) || !isok(b) { no() }
@@ -692,6 +731,7 @@ fn xev(t: Dyn) -> Dyn {
             let x = get(a, 1)
             let y = get(b, 1)
             if g == "mul" && (iabs(x) > 1073741824 || iabs(y) > 1073741824) { no() }
+            else if is_bit_builtin(g) { if bit_bad(g, y) { no() } else { let v = bit_do(g, x, y)  if xgb(v) { no() } else { ok1(v) } } }
             else if (g == "div" || g == "mod") && y == 0 { no() }
             else {
                 let v = if g == "add" { x + y } else if g == "sub" { x - y } else if g == "mul" { x * y } else if g == "div" { x / y } else { x % y }
@@ -744,7 +784,7 @@ fn xvt(t: Dyn, acc: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "var" { insert(acc, get(t, 1), 1) }
     else if g == "app" { xvts(get(t, 2), 0, acc) }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { xvt(get(t, 2), xvt(get(t, 1), acc)) }
+    else if vt_bin(g) { xvt(get(t, 2), xvt(get(t, 1), acc)) }
     else { acc }
 }
 fn xvts(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { xvts(xs, i + 1, xvt(get(xs, i), acc)) } else { acc } }
@@ -762,7 +802,7 @@ fn xvb(b: Dyn, acc: Dyn) -> Dyn {
 }
 fn xapp_in(t: Dyn) -> Bool {
     let g = get(t, 0)
-    if g == "app" { true } else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { xapp_in(get(t, 1)) || xapp_in(get(t, 2)) } else { false }
+    if g == "app" { true } else if vt_bin(g) { xapp_in(get(t, 1)) || xapp_in(get(t, 2)) } else { false }
 }
 fn xsub(ks: Dyn, i: i64, ok: Dyn) -> Bool { if i < len(ks) { if has(ok, get(ks, i)) { xsub(ks, i + 1, ok) } else { false } } else { true } }
 // the records: every one speaks over its own params (and "result" in the post) only.
@@ -785,7 +825,7 @@ fn xatoms(st: Dyn, fns: Dyn, ats: Dyn, i: i64, known: Dyn, km: Dyn) -> i64 {
     if i < len(ats) && !has(st, "bad") {
         let a = get(ats, i)
         let nm = if len(a) == 3 { get(a, 0) } else { "" }
-        if len(nm) == 0 || has(known, nm) || is_len(nm) || i >= 64 { bad(st, "an atom name is not fresh") }
+        if substr(nm, 0, 4) != "$ap$" || has(known, nm) || i >= 64 { bad(st, "an atom name is not fresh") }
         else if !has(fns, get(a, 1)) || len(get(get(fns, get(a, 1)), 1)) != len(get(a, 2)) { bad(st, "an atom applies a function without a matching definition record") }
         else if !xsub(keys(xvts(get(a, 2), 0, dict())), 0, known) || xapps(get(a, 2), 0) { bad(st, "an atom's arguments use a name defined later or nowhere") }
         else {
@@ -846,13 +886,368 @@ pub fn fx_plain(vc: Dyn, cert: Dyn) -> Dyn {
     let w = if has(st, "bad") { 0 } else { xrqs(st, km, get(vc, 0), 0, rq, rest) }
     let g = if has(st, "bad") { get(vc, 1) } else { xatp(st, km, get(vc, 1)) }
     let facts = if has(st, "bad") { list() } else { xfacts(st, fns, get(cert, 1), km, rq, get(cert, 2), 0, list()) }
-    push(push(list(), verdict(st)), push(push(push(push(list(), xcat(facts, rest, 0)), g), "universal"), "L1"))
+    push(push(list(), verdict(st)), push(push(push(push(list(), xcat(facts, rest, 0)), g), get(vc, 2)), "L1"))
 }
 fn fx_check(vc: Dyn, cert: Dyn) -> Str {
     let r = fx_plain(vc, cert)
     if len(get(r, 0)) > 0 { get(r, 0) }
-    else if len(get(cert, 3)) != 4 || get(get(cert, 3), 0) != "proved" { "a function-term certificate must carry a proof" }
+    else if (len(get(cert, 3)) != 4 || get(get(cert, 3), 0) != "proved") && (len(get(cert, 3)) != 2 || get(get(cert, 3), 0) != "bits") { "a function-term certificate must carry a proof" }
     else { cert_check(get(r, 1), get(cert, 3)) }
+}
+
+// ─── BITS (ADR-0260) ────────────────────────────────────────────────────────────────────────────
+// An obligation with `& | ^ << >>` as yes/no questions. A LITERAL is a name 1, 2, .. or its negative (not
+// that name); 1 is true. A NUMBER is a list of literals, the lowest bit first, the last one its sign, as wide
+// as it needs: a name has 63 bits, and `+ - *` grow, so they are exact. bb_vc writes down the clauses
+// that hold when every hypothesis is true and the goal false. Each new literal is either free or
+// defined by its clauses from earlier ones, so a model of the obligation gives a model of the clauses, and
+// if the clauses have none the obligation holds.
+//   In "universal" each name is an integer of the running program, so it has 63 bits. The names of an "exact"
+// obligation, one of ghost code, can be any integer, and so can an application (`$ap$..`): see WIDE below.
+//   `<<` keeps the low 63 bits. A shift by a count outside 0..62 gives 63 free bits (the same ones for the
+//   same number and count), so nothing is proved from it or about it.
+//   `/` and `%` by a constant k: free q and r with a == k*q + r, |r| < |k|, r zero or of the sign of a.
+// ["bits", learned]: learned is a list of [clause, hints]. A clause holds because its negation, with
+// the clauses that the hints name in turn, each of them down to one open literal, ends in a clause with none.
+// The last one is the empty clause. The checker writes the first clauses down itself.
+//
+// The state: "n" names in use, "cl" the literals of all clauses, "cs" where each clause starts and the end,
+// "memo" the gates there are, "vars" a name's number, "side" what holds when no value leaves 63 bits and every
+// count is in range, "cnt" the counts not known to be in range.
+pub fn vt_bits(t: Dyn) -> Bool {
+    let g = get(t, 0)
+    if is_bit_builtin(g) { true } else if vt_bin(g) { vt_bits(get(t, 1)) || vt_bits(get(t, 2)) } else if g == "app" { vts_bits(get(t, 2)) } else { false }
+}
+fn vts_bits(xs: Dyn) -> Bool { for x in xs { if vt_bits(x) { return true } }  false }
+fn vp_bits(p: Dyn) -> Bool {
+    let g = get(p, 0)
+    if g == "cmp" { vt_bits(get(p, 2)) || vt_bits(get(p, 3)) } else if g == "and" || g == "or" { vp_bits(get(p, 1)) || vp_bits(get(p, 2)) }
+    else if g == "unf" || g == "inst" { vt_bits(get(p, 1)) } else { false }
+}
+fn vps_bits(ps: Dyn) -> Bool { for p in ps { if vp_bits(p) { return true } }  false }
+fn vb_bits(b: Dyn) -> Bool {
+    let g = get(b, 0)
+    if g == "val" { vt_bits(get(b, 1)) } else if g == "bool" { vp_bits(get(b, 1)) } else { vp_bits(get(b, 1)) || vb_bits(get(b, 2)) || vb_bits(get(b, 3)) }
+}
+/// does the obligation, or a definition beside it, use a bit operator
+pub fn vc_bits(vc: Dyn) -> Bool {
+    if len(vc) < 4 { return false }
+    if vp_bits(get(vc, 1)) || vps_bits(get(vc, 0)) { return true }
+    if len(vc) >= 5 { for r in get(vc, 4) { if vps_bits(get(r, 2)) || vps_bits(get(r, 4)) || (len(get(r, 5)) > 0 && vb_bits(get(get(r, 5), 0))) { return true } } }
+    false
+}
+pub fn bb_cl(b: Dyn, c: Dyn) -> i64 {
+    for l in c { push(get(b, "cl"), l) }
+    push(get(b, "cs"), len(get(b, "cl")))
+    0
+}
+fn bb_new() -> Dyn {
+    let b = dict()
+    insert(insert(insert(insert(b, "n", 1), "cl", list()), "cs", push(list(), 0)), "memo", dict())
+    insert(insert(insert(b, "vars", dict()), "side", list()), "cnt", list())
+    bb_cl(b, [1])
+    b
+}
+fn bb_max() -> i64 { 60000 }
+fn bb_var(b: Dyn) -> i64 {
+    let n = get(b, "n") + 1
+    if n > bb_max() { bad(b, "too many bits")  1 } else { insert(b, "n", n)  n }
+}
+fn bb_free(b: Dyn, w: i64) -> Dyn { let v = list()  for i in 0..w { push(v, bb_var(b)) }  v }
+fn bb_and(b: Dyn, x: i64, y: i64) -> i64 {
+    if x == 0 - 1 || y == 0 - 1 || x == 0 - y || has(b, "bad") { return 0 - 1 }
+    if x == 1 || x == y { return y }
+    if y == 1 { return x }
+    let k = if x < y { "${x}&${y}" } else { "${y}&${x}" }
+    if has(get(b, "memo"), k) { return get(get(b, "memo"), k) }
+    let v = bb_var(b)
+    insert(get(b, "memo"), k, v)
+    bb_cl(b, [0 - v, x])
+    bb_cl(b, [0 - v, y])
+    bb_cl(b, [v, 0 - x, 0 - y])
+    v
+}
+fn bb_or(b: Dyn, x: i64, y: i64) -> i64 { 0 - bb_and(b, 0 - x, 0 - y) }
+fn bb_xor(b: Dyn, x0: i64, y0: i64) -> i64 {
+    let x = iabs(x0)
+    let y = iabs(y0)
+    let s = if (x0 < 0) == (y0 < 0) { 1 } else { 0 - 1 }
+    if x == y || has(b, "bad") { return 0 - s }
+    if x == 1 { return 0 - s * y }
+    if y == 1 { return 0 - s * x }
+    let k = if x < y { "${x}^${y}" } else { "${y}^${x}" }
+    if has(get(b, "memo"), k) { return s * get(get(b, "memo"), k) }
+    let v = bb_var(b)
+    insert(get(b, "memo"), k, v)
+    bb_cl(b, [0 - v, x, y])
+    bb_cl(b, [0 - v, 0 - x, 0 - y])
+    bb_cl(b, [v, 0 - x, y])
+    bb_cl(b, [v, x, 0 - y])
+    s * v
+}
+fn bb_mux(b: Dyn, c: i64, x: i64, y: i64) -> i64 { if x == y { x } else { bb_or(b, bb_and(b, c, x), bb_and(b, 0 - c, y)) } }
+// ── numbers ──
+fn bb_at(v: Dyn, i: i64) -> i64 { if i < len(v) { get(v, i) } else { get(v, len(v) - 1) } }
+fn bb_wide(x: Dyn, y: Dyn) -> i64 { if len(x) > len(y) { len(x) } else { len(y) } }
+// without the copies of the sign on top
+fn bb_trim(v: Dyn) -> Dyn {
+    var n := len(v)
+    while n > 1 && get(v, n - 1) == get(v, n - 2) { n := n - 1 }
+    if n == len(v) { v } else { let r = list()  for i in 0..n { push(r, get(v, i)) }  r }
+}
+fn bb_int(n: i64) -> Dyn { let v = list()  for i in 0..63 { push(v, if (n >> i) & 1 == 1 { 1 } else { 0 - 1 }) }  bb_trim(v) }
+fn bb_neg(v: Dyn) -> Dyn { let r = list()  for l in v { push(r, 0 - l) }  r }
+// x + y + c, exact
+fn bb_add(b: Dyn, x: Dyn, y: Dyn, c0: i64) -> Dyn {
+    let r = list()
+    var c := c0
+    for i in 0..bb_wide(x, y) + 1 {
+        let p = bb_at(x, i)
+        let q = bb_at(y, i)
+        let h = bb_xor(b, p, q)
+        push(r, bb_xor(b, h, c))
+        c := bb_or(b, bb_and(b, p, q), bb_and(b, h, c))
+    }
+    bb_trim(r)
+}
+fn bb_sub(b: Dyn, x: Dyn, y: Dyn) -> Dyn { bb_add(b, x, bb_neg(y), 1) }
+// x * y, exact: x shifted by i for each bit i of y, and minus that for its sign
+fn bb_mul(b: Dyn, x: Dyn, y: Dyn) -> Dyn {
+    var r := bb_int(0)
+    for i in 0..len(y) {
+        let row = list()
+        for j in 0..i { push(row, 0 - 1) }
+        for l in x { push(row, bb_and(b, l, get(y, i))) }
+        r := if i == len(y) - 1 { bb_sub(b, r, bb_trim(row)) } else { bb_add(b, r, bb_trim(row), 0 - 1) }
+    }
+    r
+}
+fn bb_eq(b: Dyn, x: Dyn, y: Dyn) -> i64 { var r := 1  for i in 0..bb_wide(x, y) { r := bb_and(b, r, 0 - bb_xor(b, bb_at(x, i), bb_at(y, i))) }  r }
+// x < y: the highest bit where they differ says it, the sign bit the other way round
+fn bb_lt(b: Dyn, x: Dyn, y: Dyn) -> i64 {
+    let w = bb_wide(x, y)
+    var r := 0 - 1
+    for i in 0..w { let p = bb_at(x, i)  let q = bb_at(y, i)  r := bb_mux(b, bb_xor(b, p, q), if i == w - 1 { p } else { q }, r) }
+    r
+}
+fn bb_key(b: Dyn, op: Str, x: Dyn, y: Dyn) -> Str {
+    var s := op
+    for l in x { s := "${s} ${l}" }
+    s := "${s} ,"
+    for l in y { s := "${s} ${l}" }
+    s
+}
+// free bits that belong to these two numbers: the same ones each time
+fn bb_own(b: Dyn, key: Str, w: i64) -> Dyn { if !has(get(b, "memo"), key) { insert(get(b, "memo"), key, bb_free(b, w)) }  get(get(b, "memo"), key) }
+// [q, r] for a / k and a % k, k not 0
+fn bb_div(b: Dyn, x: Dyn, k: i64) -> Dyn {
+    let kv = bb_int(k)
+    let key = bb_key(b, "/", x, kv)
+    let old = has(get(b, "memo"), key)
+    let w = len(x) + 1
+    let f = bb_own(b, key, w + len(kv) + 1)
+    let q = list()
+    let m = list()
+    for i in 0..len(f) { push(if i < w { q } else { m }, get(f, i)) }
+    if !old {
+        let neg = bb_at(x, w)
+        let am = if k < 0 { bb_sub(b, bb_int(0), kv) } else { kv }
+        bb_cl(b, [bb_eq(b, x, bb_add(b, bb_mul(b, q, kv), m, 0 - 1))])
+        bb_cl(b, [bb_lt(b, m, am)])
+        bb_cl(b, [bb_lt(b, bb_sub(b, bb_int(0), am), m)])
+        bb_cl(b, [bb_mux(b, neg, bb_lt(b, m, bb_int(1)), bb_lt(b, bb_int(0 - 1), m))])
+    }
+    [bb_trim(q), bb_trim(m)]
+}
+// x shifted by the constant n in 0..62
+fn bb_shift(op: Str, x: Dyn, n: i64) -> Dyn {
+    let r = list()
+    if op == "bit_shr" { for i in 0..bb_max() { if i + n < len(x) || i == 0 { push(r, bb_at(x, i + n)) } else { return r } } }
+    for i in 0..63 { push(r, if i < n { 0 - 1 } else { bb_at(x, i - n) }) }
+    r
+}
+// `yok`: where y is the count itself; `own`: more text for the key of the free bits
+fn bb_sh(b: Dyn, op: Str, x: Dyn, y: Dyn, yok: i64, own: Str) -> Dyn {
+    let con = yok == 1 && bb_isk(y)
+    if con && bb_num(y) >= 0 && bb_num(y) <= 62 { return bb_shift(op, x, bb_num(y)) }
+    let u = bb_own(b, "${bb_key(b, op, x, y)}${own}", 63)
+    if con { push(get(b, "side"), 0 - 1)  return u }
+    // in range: not negative, no bit above the sixth, and not 63
+    var hi := 0 - 1
+    var all := 1
+    for i in 6..len(y) + 7 { hi := bb_or(b, hi, bb_at(y, i)) }
+    for i in 0..6 { all := bb_and(b, all, bb_at(y, i)) }
+    let ok = bb_and(b, yok, bb_and(b, 0 - hi, 0 - all))
+    push(get(b, "side"), ok)
+    let w = if len(x) > 63 { len(x) } else { 63 }
+    var r := list()
+    for i in 0..w { push(r, bb_at(x, i)) }
+    for j in 0..6 {
+        let s = list()
+        let d = 1 << j
+        for i in 0..w { push(s, bb_mux(b, bb_at(y, j), if op == "bit_shr" { bb_at(r, i + d) } else if i < d { 0 - 1 } else { get(r, i - d) }, get(r, i))) }
+        r := s
+    }
+    let out = list()
+    for i in 0..(if op == "bit_shl" { 63 } else { w }) { push(out, bb_mux(b, ok, get(r, i), bb_at(u, i))) }
+    out
+}
+// ── WIDE: the value of a term is [bits, ok, far, order] ──
+// `ok` true: `bits` is the number. In any case its low 63 bits are right. ok is the literal 1 where the names are
+// integers of the program. The bits of a number go on forever; `far` is the one at a place past the 63rd, the same
+// place for all numbers. It is the place where the two sides of the first `==` differ, if they differ there (bb_same).
+// `order`: 1 for a name, whose 64 bits are out of range with the right sign when it is, so they compare right.
+fn bb_val(b: Dyn, v: Dyn, ok: i64) -> Dyn { [v, ok, if ok == 1 { 1 } else { bb_var(b) }, ok] }
+fn bb_far(b: Dyn, x: Dyn) -> i64 { let v = get(x, 0)  if get(x, 1) != 1 { get(x, 2) } else if len(v) <= 63 { get(v, len(v) - 1) } else { bb_var(b) } }
+fn bb_name(b: Dyn, v: Str) -> Dyn {
+    if !has(get(b, "vars"), v) {
+        let wide = (has(b, "exact") || substr(v, 0, 4) == "$ap$") && !is_len(v)
+        let n = bb_free(b, if wide { 64 } else { 63 })
+        let x = bb_val(b, n, if wide { 0 - bb_xor(b, get(n, 63), get(n, 62)) } else { 1 })
+        if is_len(v) { bb_cl(b, [0 - get(n, 62)]) }
+        if wide { bb_cl(b, [0 - get(x, 1), 0 - bb_xor(b, get(x, 2), get(n, 62))])  push(get(b, "side"), get(x, 1)) }
+        insert(get(b, "vars"), v, n)
+        insert(get(b, "memo"), "name ${v}", [n, get(x, 1), get(x, 2), 1])
+    }
+    get(get(b, "memo"), "name ${v}")
+}
+// `v` where ok, free bits elsewhere
+fn bb_loose(b: Dyn, v: Dyn, ok: i64) -> Dyn { if ok == 1 { v } else { let r = list()  for i in 0..bb_wide(v, bb_free(b, 63)) { push(r, bb_mux(b, ok, bb_at(v, i), bb_var(b))) }  r } }
+// is x a number of 63 bits with the sign that settles `&` (not negative) or `|` (negative) past them
+fn bb_mask(g: Str, b: Dyn, x: Dyn) -> i64 { let v = get(x, 0)  if len(v) > 63 { 0 - 1 } else { bb_and(b, get(x, 1), if g == "bit_or" { get(v, len(v) - 1) } else { 0 - get(v, len(v) - 1) }) } }
+fn bb_gate(b: Dyn, g: Str, p: i64, q: i64) -> i64 { if g == "bit_and" { bb_and(b, p, q) } else if g == "bit_or" { bb_or(b, p, q) } else { bb_xor(b, p, q) } }
+// the value of a term, [] when it is not one of ours; the same term is the same number
+fn bb_term(b: Dyn, t: Dyn) -> Dyn {
+    let k = "= ${xk(t)}"
+    if has(get(b, "memo"), k) { return get(get(b, "memo"), k) }
+    let v = bb_new_term(b, t)
+    if len(v) > 0 { insert(get(b, "memo"), k, v) }
+    v
+}
+fn bb_new_term(b: Dyn, t: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "int" { return bb_val(b, bb_int(get(t, 1)), 1) }
+    if g == "var" { return bb_name(b, get(t, 1)) }
+    if !vt_bin(g) { return list() }
+    let xv = bb_term(b, get(t, 1))
+    let yv = if len(xv) == 0 { list() } else { bb_term(b, get(t, 2)) }
+    if len(yv) == 0 { return list() }
+    let x = get(xv, 0)
+    let y = get(yv, 0)
+    let xok = get(xv, 1)
+    let both = bb_and(b, xok, get(yv, 1))
+    if g == "bit_and" || g == "bit_or" || g == "bit_xor" {
+        let z = list()
+        for i in 0..bb_wide(x, y) { push(z, bb_gate(b, g, bb_at(x, i), bb_at(y, i))) }
+        if both == 1 { return bb_val(b, bb_trim(z), 1) }
+        let ok = if g == "bit_xor" { both } else { bb_or(b, both, bb_or(b, bb_mask(g, b, xv), bb_mask(g, b, yv))) }
+        return [z, ok, bb_gate(b, g, bb_far(b, xv), bb_far(b, yv)), ok]
+    }
+    if g == "bit_shl" || g == "bit_shr" {
+        let n = len(get(b, "side"))
+        let r = bb_sh(b, g, x, y, get(yv, 1), if both == 1 { "" } else { " ${bb_var(b)}" })
+        if len(get(b, "side")) > n { push(get(b, "cnt"), get(t, 2)) }
+        return if g == "bit_shl" { bb_val(b, bb_trim(r), 1) } else { bb_val(b, bb_trim(bb_loose(b, r, xok)), xok) }
+    }
+    if g == "div" || g == "mod" {
+        if get(yv, 1) != 1 || !bb_isk(y) || bb_num(y) == 0 { return list() }
+        let r = get(bb_div(b, x, bb_num(y)), if g == "div" { 0 } else { 1 })
+        return bb_side(b, bb_val(b, bb_loose(b, r, xok), xok))
+    }
+    bb_side(b, bb_val(b, if g == "add" { bb_add(b, x, y, 0 - 1) } else if g == "sub" { bb_sub(b, x, y) } else if len(x) < len(y) || bb_isk(x) { bb_mul(b, y, x) } else { bb_mul(b, x, y) }, both))
+}
+fn bb_side(b: Dyn, x: Dyn) -> Dyn { let v = get(x, 0)  for i in 63..len(v) { push(get(b, "side"), 0 - bb_xor(b, get(v, i), get(v, 62))) }  x }
+// a constant of at most 63 bits, and its value
+fn bb_isk(v: Dyn) -> Bool { for l in v { if iabs(l) != 1 { return false } }  len(v) <= 63 }
+fn bb_num(v: Dyn) -> i64 { var n := 0  for i in 0..63 { n := n | ((if bb_at(v, i) == 1 { 1 } else { 0 }) << i) }  n }
+// when do the bits of x and y compare as the numbers do
+fn bb_both(b: Dyn, x: Dyn, y: Dyn) -> i64 {
+    if (get(x, 3) == 1 && get(y, 1) == 1 && len(get(y, 0)) <= 63) || (get(y, 3) == 1 && get(x, 1) == 1 && len(get(x, 0)) <= 63) { 1 } else { bb_and(b, get(x, 1), get(y, 1)) }
+}
+fn bb_less(b: Dyn, x: Dyn, y: Dyn) -> i64 { let ok = bb_both(b, x, y)  let r = bb_lt(b, get(x, 0), get(y, 0))  if ok == 1 { r } else { bb_mux(b, ok, r, bb_var(b)) } }
+// Equal numbers are equal at every place. For the first `==` the place of `far` is one where the sides differ if there is
+// one past the 63rd, so equal bits there and below also mean equal numbers.
+fn bb_same(b: Dyn, x: Dyn, y: Dyn) -> i64 {
+    let ok = bb_both(b, x, y)
+    let r = bb_eq(b, get(x, 0), get(y, 0))
+    if ok == 1 { return r }
+    var e := 0 - bb_xor(b, bb_far(b, x), bb_far(b, y))
+    for i in 0..63 { e := bb_and(b, e, 0 - bb_xor(b, bb_at(get(x, 0), i), bb_at(get(y, 0), i))) }
+    let more = if has(b, "far") { bb_var(b) } else { 1 }
+    insert(b, "far", 1)
+    bb_mux(b, ok, r, bb_and(b, e, more))
+}
+// the literal of a predicate, 0 when it is not one of ours
+fn bb_pred(b: Dyn, p: Dyn) -> i64 {
+    let g = get(p, 0)
+    if g == "and" || g == "or" {
+        let x = bb_pred(b, get(p, 1))
+        let y = if x == 0 { 0 } else { bb_pred(b, get(p, 2)) }
+        return if y == 0 { 0 } else if g == "and" { bb_and(b, x, y) } else { bb_or(b, x, y) }
+    }
+    if g != "cmp" { return 0 }
+    let x = bb_term(b, get(p, 2))
+    let y = if len(x) == 0 { x } else { bb_term(b, get(p, 3)) }
+    if len(y) == 0 { return 0 }
+    let o = get(p, 1)
+    if o == "==" { bb_same(b, x, y) } else if o == "!=" { 0 - bb_same(b, x, y) } else if o == "<" { bb_less(b, x, y) } else if o == ">=" { 0 - bb_less(b, x, y) }
+    else if o == ">" { bb_less(b, y, x) } else if o == "<=" { 0 - bb_less(b, y, x) } else { 0 }
+}
+// may the hypothesis be used where the obligation stands? One that bounds a length from above may not (stale_go).
+fn bb_fresh(h: Dyn) -> Bool {
+    if !any_len(keys(vp_vars(h, dict())), 0) { return true }
+    let st = dict()
+    let r = lo_pred(st, list(), h, 1)
+    if !isok(r) || has(st, "bad") { return false }
+    for c in get(r, 1) { for a in c { if stale_go(a, dict(), keys(lf_m(a)), 0) { return false } } }
+    true
+}
+/// the clauses of the hypotheses and the negated goal; "bad" when the goal cannot be said or it is too much
+pub fn bb_vc(vc: Dyn) -> Dyn {
+    let b = bb_new()
+    if get(vc, 2) != "universal" { insert(b, "exact", 1) }
+    let g = bb_pred(b, get(vc, 1))
+    if g == 0 { bad(b, "the goal is not a statement about bits")  return b }
+    bb_cl(b, [0 - g])
+    for h in get(vc, 0) { if bb_fresh(h) { let l = bb_pred(b, h)  if l != 0 { bb_cl(b, [l]) } } }
+    b
+}
+// is `c` a clause that the hints prove? `val` is 0 for each name, and again afterwards.
+fn rup(b: Dyn, val: Dyn, c: Dyn, hints: Dyn) -> Str {
+    let cl = get(b, "cl")
+    let cs = get(b, "cs")
+    let set1 = list()
+    var why := "a learned clause does not follow from its hints"
+    for l in c { if l == 0 || iabs(l) >= len(val) { return "a learned clause has a literal that does not exist" } }
+    for l in c { set(val, iabs(l), if l > 0 { 0 - 1 } else { 1 })  push(set1, iabs(l)) }
+    for h in hints {
+        if h < 0 || h >= len(cs) - 1 { why := "a hint names a clause that does not exist"  break }
+        var open := 0
+        var n := 0
+        for i in get(cs, h)..get(cs, h + 1) {
+            let l = get(cl, i)
+            if get(val, iabs(l)) * l >= 0 { open := l  n := n + (if get(val, iabs(l)) == 0 { 1 } else { 2 }) }
+        }
+        if n == 0 { why := ""  break }
+        if n > 1 { break }
+        set(val, iabs(open), if open > 0 { 1 } else { 0 - 1 })
+        push(set1, iabs(open))
+    }
+    for v in set1 { set(val, v, 0) }
+    why
+}
+fn bits_check(vc: Dyn, learned: Dyn) -> Str {
+    let b = bb_vc(vc)
+    if has(b, "bad") { return get(b, "bad") }
+    let val = list()
+    for i in 0..get(b, "n") + 1 { push(val, 0) }
+    for x in learned {
+        if len(x) != 2 { return "a malformed learned clause" }
+        let why = rup(b, val, get(x, 0), get(x, 1))
+        if len(why) > 0 { return why }
+        bb_cl(b, get(x, 0))
+    }
+    if len(learned) == 0 || len(get(get(learned, len(learned) - 1), 0)) > 0 { "the learned clauses do not end in the empty clause" } else { "" }
 }
 
 // ─── for the Lean export (certio.ax), not part of the check: the item formulas as the checker
