@@ -539,7 +539,7 @@ class Gen:
         return getattr(g, 's_' + k)(c, d)
     def s_let(g, c, d, t=None):
         t = t or g.rty(); e = g.expr(t, c, d); l = g.bind(c, t, fresh=(e[0] == '['))
-        if "fn(" in e and re.search(rf":{l.name}\x02|\b{l.name}\(", e): l.name = f"u{l.id}"       # `let f = fn(..) => .. f ..` is a recursive function
+        if "fn(" in e and re.search(rf":{l.name}\x02|\b{l.name}\(", re.sub("\x05[cb]", " ", e)): l.name = f"u{l.id}"       # `let f = fn(..) => .. f ..` is a recursive function
         a = f": {ty(t)}" if g.p(.4) else ""
         return f"let {l}{a} = {e}"
     def s_fnlet(g, c, d):
@@ -558,6 +558,7 @@ class Gen:
         if g.p(.12): t = 'g'; g.hit("f32 variable")
         g.hit("var " + (t if t in BASE else {'Y': 'Dyn', 'F': 'closure', 'L': 'List', 'D': 'Dict', 'S': 'struct', 'E': 'enum'}.get(t[0], 'other')))
         e = g.expr(t if t != 'g' else 'f', c, d); l = g.bind(c, t, var=True)
+        if "fn(" in e and re.search(rf":{l.name}\x02|\b{l.name}\(", re.sub("\x05[cb]", " ", e)): l.name = f"u{l.id}"
         a = f": {ty(t)}" if t == 'g' or g.p(.35) else ""
         return f"var {l}{a} := {e}"
     def s_asg(g, c, d):
