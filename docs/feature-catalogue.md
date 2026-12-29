@@ -535,8 +535,8 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Saturating operations | Zig, Rust | absent | d | maybe: function |
 | Checked operations giving an Option | Rust, Zig | absent | d | want: small in std |
 | Overflow proved absent | SPARK, Rust Kani | partial | d: `ax verify` uses unbounded integers | want: artex-no1t |
-| Bit operations | all | absent | r: artex-ma74.3 | want |
-| Counting bits, rotate, byte swap | Rust, Zig, C++20 | absent | d | want: artex-ma74.3 |
+| Bit operations | all | complete | ADR-0254 | have |
+| Counting bits, rotate, byte swap | Rust, Zig, C++20 | partial | `std::bits`; no byte swap | want: small in std |
 | Unsigned integers | C, Rust | partial | r: checked ranges up to 32 bits | want: 64-bit word |
 | Arbitrary width integers (`u7`) | Zig, LLVM | absent | d | no |
 | Big integers | Python, Haskell, Racket | planned | d: artex-v4dh.1 | maybe: library in Artex |
@@ -926,7 +926,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | UDP, TLS, HTTP | Go, Python | absent | d | maybe: HTTP client is what agents ask for |
 | Dates and time | all | complete | d: UTC | have |
 | Time zones | Java, Python | absent | d: stdlib.md | maybe |
-| Hashes and encodings (SHA, base64) | Go, Python | absent | d | want: after bit operations |
+| Hashes and encodings (SHA, base64) | Go, Python | partial | `std::sha` has SHA-256 | want |
 | Compression | Go, Python | absent | d | no: library |
 | Logging | Go, Rust | absent | d | maybe: an effect with handlers |
 | Tracing of a run | OCaml, Go | absent | d | maybe: handlers |

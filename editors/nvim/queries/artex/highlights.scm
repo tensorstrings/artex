@@ -202,6 +202,11 @@
   ">"
   "<="
   ">="
+  "&"
+  "^"
+  "~"
+  "<<"
+  ">>"
   "&&"
   "||"
   "!"
@@ -229,3 +234,5 @@
   "::"
   "."
 ] @punctuation.delimiter
+
+(module_identifier) @module

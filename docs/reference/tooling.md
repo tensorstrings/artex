@@ -654,7 +654,7 @@ error[AX0005]: type error in `double`: ...
 | AX0023 | ambiguous bare name imported from two modules |
 | AX0024 | pipe misuse |
 | AX0025 | directed-perform receiver is not a capability, `with` names an undeclared handler, or a handler is for the builtin `IO` |
-| AX0026 | the same type name declared in two modules |
+| AX0026 | a type name that two modules declare, and nothing says which is meant |
 | AX0027 | handler clause resumes more or fewer times than the operation allows |
 | AX0028 | operation multiplicity and result type disagree |
 | AX0029 | multi-shot operation with more than three arguments |

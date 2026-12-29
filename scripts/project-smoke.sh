@@ -215,6 +215,10 @@ good() { local want="$1"; shift; pkgs "$@"; [[ "$(cd app && "$ax" run 2>&1)" == 
 
 # two `util.ax`, three `help`; a dependency with its own dependency; one package reached in three ways
 good 1003
+# two packages and the program have types of the same names (stage 2)
+good $'5 u\n[P(1), P(u), P(9)]' b/lib.ax $'pub struct P { s: Str }\npub fn bf(x: i64) -> P { P("u") }' \
+  a/lib.ax $'use bee::{bf}\npub struct P { x: i64 }\npub fn af(p: P) -> Str { "${p.x + 4} ${bf(1).s}" }\npub fn other() -> Dyn { bf(1) }' \
+  app/main.ax $'use a\nstruct P { z: i64 }\nfn main() -> i64 { print(a::af(a::P(1)))  print([a::P(1), a::other(), P(9)])  0 }'
 good $'8\n2' app/artex.pkg $'dep a = ../a\ndep bb = ../b\ndep b2 = ../app/../b/' \
   app/main.ax $'use a::{abt}\nuse bb::{bval, BT}\nuse b2\nfn k(b: BT) -> i64 { b.v }\nfn main() -> i64 { print(k(abt()) + bval(abt())) print("${b2::bf(1)}") 0 }'
 pkgs; ln -s ../b app/link
@@ -251,7 +255,6 @@ use 'cannot find the module `bee`' $'use bee::{bf}\nfn main() -> i64 { bf(1) }'
 use '`BT` belongs to the package `b`, which this package does not name' $'use a::{abt}\nfn k(b: BT) -> i64 { b.v }\nfn main() -> i64 { k(abt()) }'
 use '`bval` belongs to the package `b`' $'use a::{abt}\nfn main() -> i64 { abt().bval() }'
 use '`bf` belongs to the package `b`' $'use a\nfn main() -> i64 { bf(1) }'
-use 'struct `Priv` is defined in both `a` (package `a`) and `main`' $'use a\nstruct Priv { z: i64 }\nfn main() -> i64 { 0 }'
 bad '`vendor/n` is a package of its own' app/vendor/n/artex.pkg unit app/vendor/n/lib.ax 'pub fn z() -> i64 { 5 }' \
   app/main.ax $'use vendor::n::lib::{z}\nfn main() -> i64 { z() }'
 
