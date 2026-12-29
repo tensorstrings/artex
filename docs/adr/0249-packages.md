@@ -320,5 +320,19 @@ directory behind a `dep` line). Tests: `deps_tests.ax`, and `scripts/packages-sm
   `artex.pkg` works.
 - When `version` in the package's `artex.pkg` is there, it must be that of the tag.
 - For commands other than those of this stage, the switches are the variables `AX_OFFLINE=1` and `AX_LOCKED=1`. `ax restricted` sets the first.
-- The column `may=` waits for stage 4. Extra columns are ignored, so an older `ax` reads a newer line.
+- Columns that an `ax` does not know are ignored, so an older one reads a newer line.
 - The compiler uses `std` for the first time (`std::sha`), so its build sets `AX_STD_DIR`. It grew by 74 KB, 1.9 %.
+
+## Stage 4 as built (2026-12-29)
+
+`powers.ax` finds the words, `deps.ax` keeps and compares them. Tests: `powers_tests.ax` and `packages-smoke.sh`.
+
+- **It reads the tokens, not the walk of `ax check --restricted`** as planned above. The walk starts at what a program calls, needs a unit that compiles, and sees
+  macros only where they are used. The tokens hold private functions, macro bodies, handlers and the code in the holes of strings alike, and a package gets its
+  words before anything of it is compiled. The price: a function value named like a builtin can add a word that is not deserved.
+- The builtins and their kinds come from `restrict.ax`'s list. A module of `std` that has no word in `powers.ax` counts as `native`, and a test fails.
+- A package's own words are kept, not those of what it needs. Each package in `artex.lock` has its line.
+- Refused: a changed package with a new word, whatever the command; and with `ax update` also a new package that has any. With `ax add`, and after an edit of
+  `artex.pkg`, a new package is only printed, since its user has just asked for it.
+- The words are found again when a package is fetched. A line of `artex.lock` that says less than the code can do is then refused. A package that is
+  in the cache already is not looked at again.

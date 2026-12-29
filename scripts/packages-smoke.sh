@@ -39,7 +39,7 @@ ok "run" "$ax" run; [ "$out" = 100 ] || no "run says $out"
 ok "update" "$ax" update; has "update" "$out" "json 1.0.0 -> 1.2.0"
 ok "run after update" "$ax" run; [ "$out" = 120 ] || no "run after update says $out"
 ok "nothing newer" "$ax" update json; has "nothing newer" "$out" "nothing newer"
-hash="$(sed -n 's/.*sha256://p' artex.lock)"; p="$XDG_CACHE_HOME/artex/pkg/$hash"
+hash="$(sed -n 's/.*sha256:\([0-9a-f]*\) .*/\1/p' artex.lock)"; p="$XDG_CACHE_HOME/artex/pkg/$hash"
 [ "$(cd "$p" && find . -type f | LC_ALL=C sort | tr '\n' ' ')" = "./README.md ./artex.pkg ./num.ax " ] || no "files in the package" "$(find "$p")"
 [ "$(cd "$p" && LC_ALL=C sha256sum README.md artex.pkg num.ax | sha256sum | cut -c1-64)" = "$hash" ] || no "the hash is not what sha256sum says"
 [ -z "$(find "$p" -type f -perm /222)" ] || no "a package file can be written"
@@ -110,6 +110,27 @@ for j in $(jobs -p); do wait "$j" || no "at once" "$(cat "$d"/par*)"; done
 [ -z "$(find "$XDG_CACHE_HOME" . -name '*tmp*')" ] || no "something temporary is left" "$(find "$XDG_CACHE_HOME" . -name '*tmp*')"
 for t in 0.01 0.02 0.03 0.05 0.08; do rm -rf "$XDG_CACHE_HOME"; timeout -s KILL $t "$ax" check main.ax > /dev/null 2>&1; done
 ok "after a kill" "$ax" run; [ "$out" = "$(printf 120)" ] || has "after a kill" "$out" 120
+
+# ── what a package can do: shown, kept in the lock file, and an update that adds something is refused
+repo log
+log() { printf 'name = log\n%s' "$2" > "$d/log/artex.pkg"; printf 'pub fn note(s: Str) -> i64 { %s }\n' "$3" > "$d/log/lib.ax"; release log "$1"; }
+log 1.0.0 '' 'print(s)  0'; app p; printf 'fn main() -> i64 { 0 }\n' > main.ax; ok "add a harmless one" "$ax" add "file://$d/log"; has "harmless" "$(cat artex.lock)" " may=-"
+log 1.1.0 '' 'let c = system("true")  print(s)  0'; cp artex.lock lock0
+refused "an update that can run commands" "log 1.1.0 can use commands, and the version you have cannot; nothing was changed" "$ax" update
+has "help" "$out" "ax update --allow commands"; cmp -s artex.lock lock0 || no "a refused update changed artex.lock"
+refused "another word does not help" "can use commands" "$ax" update --allow files; refused "no such word" "is none of" "$ax" update --allow all
+ok "allowed" "$ax" update --allow commands; has "allowed" "$(cat artex.lock)" "log 1.1.0"; has "in the lock" "$(cat artex.lock)" " may=commands"
+ok "tree with words" "$ax" tree; has "tree with words" "$out" ", can use commands"
+sed -i.b 's/may=commands/may=-/' artex.lock; mv "$XDG_CACHE_HOME" "$d/cache1"
+refused "a lock file that hides a word" "can use commands" "$ax" check main.ax; mv "$XDG_CACHE_HOME" "$d/cache2"; mv "$d/cache1" "$XDG_CACHE_HOME"
+sed -i.b 's/may=-/may=commands/' artex.lock
+repo base; printf 'name = base\n' > "$d/base/artex.pkg"; printf 'pub fn b() -> Str { getenv("HOME") }\n' > "$d/base/lib.ax"; release base 1.0.0
+PATH="$d/bin:$PATH"; export GIT_CONFIG_KEY_0="url.file://$d/base.insteadOf" GIT_CONFIG_VALUE_0="https://example.invalid/base"
+log 1.2.0 "dep base = https://example.invalid/base 1.0.0
+" 'print(s)  0'
+refused "an update that brings a package that can read the environment" "base 1.0.0 can use env, and it is new here" "$ax" update log
+ok "allowed too" "$ax" update log --allow env; has "allowed too" "$(cat artex.lock)" " may=env"
+PATH="$old"
 
 # ── what a repository must not do
 repo evil; printf 'name = evil\n' > "$d/evil/artex.pkg"; printf 'pub fn f() -> i64 { 1 }\n' > "$d/evil/f.ax"; release evil 1.0.0
