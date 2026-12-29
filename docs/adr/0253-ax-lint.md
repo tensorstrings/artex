@@ -85,6 +85,19 @@ At most 25 % more time and memory than `ax check`, and 100 KB in the compiler; a
 4. Rules that need types, and the deeper analyses.
 5. Patterns by projects.
 
+## Stage 1 as built (2026-12-29)
+
+- `dropped-check` also reports a check bound to `_` or to a name that nothing reads: the count is lost all the same.
+- `ignored-outcome` knows a `Result` by the declared result type of the function that is called. In test files it reports only a `Result`; a clean-up
+  (`rm`, `rmdir`, `kill`) and a file that is read back afterwards count as looked at.
+- `silent-parse` reports text from outside (`argv`, `getenv`, input) and parameters that are text, unless the function tests the text. For text the
+  program made itself it was mostly wrong.
+- `raw-memory` gives one finding for each function. The modules are listed by `raw-memory = a.ax, b.ax` in `artex.pkg`.
+- The stored counts are `lint.baseline` beside `artex.pkg`: `<count> <rule> <file>`, and `off <rule>`. Every project can have one. `scripts/lint-own.sh`
+  lints our own source and, with `--update`, writes the counts.
+- A unit with a notation has other token positions in its tree, so only the rules on tokens and comments run there. Code a macro made, methods of
+  instances, and names bound by a pattern or a lambda are not judged by `unread`.
+
 ## Settled by the user (2026-12-29)
 
 1. Only errors fail by hand; the gate and CI deny warnings too.

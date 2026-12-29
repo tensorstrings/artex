@@ -50,7 +50,7 @@ entry file's without `.ax`. `ax build --release` lets [LLVM optimize it](#the-tw
 `target/release/<name>`. `ax run` and `ax run --release` do the same and start it. `target` holds only
 programs; delete it whenever you like.
 
-`check`, `run`, `build`, `test` and `verify` act on the enclosing project when you give no file.
+`check`, `lint`, `run`, `build`, `test` and `verify` act on the enclosing project when you give no file.
 They use the nearest `artex.pkg` in the current directory or above it ([the
 manifest](modules.md#the-project-file-artexpkg)), so they work from any subdirectory. The program
 runs in the directory you called it from.
@@ -59,6 +59,7 @@ runs in the directory you called it from.
   module that only a test imports is not included; name that file to check or verify it.
 - `test` runs every `*_tests.ax` file under the project root, skipping hidden directories and
   nested projects. It runs them all even when one fails. Exit status 1 if any fails or none exist.
+- `lint` takes the entry, what it imports, and every test file.
 - Options such as `--strict` or `--native-only` go before `--`. An unknown option is an error.
 - With no `artex.pkg` above, a missing file is a usage error. So is an empty argument
   (`ax check "$unset"`).
@@ -131,6 +132,7 @@ runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<
 | `ax check [--json] [--native-only] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. A call whose instance only the values can choose ([interfaces](types.md)) gives a `warning` before the `ok`; `--native-only` makes it an error. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1; a warning does not change it. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
 | `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
+| `ax lint [--json] [--deny-warnings] [--no-baseline] [f.ax]` | check, then report code that is legal and probably wrong or careless. See [the linter](#the-linter). |
 | `ax run [-o PATH] [--release] [--native-only] f.ax [args]` | check, compile to a native executable next to the source (or at `PATH`), run it with the arguments. Options stand before the file. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
 | `ax build [-o PATH] [--native-only] f.ax` | same compile, no run. Without `-o` it leaves `f` and `f.ll` beside the source. With `-o PATH` it writes the program there and nothing else. |
 | `ax build --release f.ax` | (also `-O`, `-O2` and `--backend=llvm`) build an optimized program with LLVM's `opt` and `llc`, on x86-64 Linux. Also for `run` and `test`. See [the two backends](#the-two-backends). |
@@ -149,7 +151,7 @@ runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<
 | `ax lsp` | the language server on stdin/stdout, giving diagnostics as you edit (see `docs/editors/neovim.md`). |
 
 The compiler's errors, warnings and notes go to standard error. Standard output holds what the command was
-asked for: the program's own output, `ok`, the emitted text, the test and verify reports, and all of `--json`.
+asked for: the program's own output, `ok`, the emitted text, the test, lint and verify reports, and all of `--json`.
 
 `ax help` prints the summary, `ax help build` or `ax build --help` the part about one command, and
 `ax --version` the commit the toolchain was built from.
@@ -199,6 +201,60 @@ is an error in a file that passes the checker.
 ```
 // ax:test-unchecked: pins the interpreter's message for an unbound name
 ```
+
+## The linter
+
+`ax lint f.ax` reads the file and the modules of its project that it uses, never the standard library. Without a file it does the
+project: the entry and every test file. A program that `ax check` refuses is not linted. Macro-made code is not reported, and a unit
+that defines a notation gets only `leading-minus`, `unused-import`, `bad-suppression` and the part of `stub` about comments.
+
+```
+warning[unread]: nothing reads `total`
+ --> main.ax:7:9
+  |
+7 |     let total = sum(xs)
+  |         ^
+help: if only what the call does counts, write the call alone, without `let total =`; else use the value
+```
+
+| Rule | Level | What it reports |
+|---|---|---|
+| `dropped-check` | error | in a test file, the result of a check is thrown away, so the test passes when the check fails. Put `+` between the checks. |
+| `test-asserts-nothing` | error | a `test_*` function that always gives 0 and cannot fail |
+| `stub` | error | `panic("not implemented")`, a comment that stands for code (`// ... existing code ...`), or a function that only gives a fixed value beside a `TODO` |
+| `leading-minus` | error | a line that begins with `-` after a call that is a statement of its own, as `-1` after `print(n)`: the two are one subtraction |
+| `bad-suppression` | error | a suppression without a rule or a reason, or with nothing to suppress |
+| `ignored-outcome` | error for a `Result`, else warning | nothing looks at a `Result`, or at the status of `write_file` or `system`. A clean-up (`rm`, `rmdir`, `kill`) may be ignored. `let _ =` discards a plain value, but none of these. |
+| `silent-parse` | warning | `str_to_int` on an argument, an environment variable, input or a text parameter that nothing tested: `junk` gives 0 and `12abc` gives 12. `std::str` has `parse_int`. |
+| `unread` | warning | a name, a parameter or a stored value that nothing reads. A name that begins with `_` is unread on purpose. |
+| `unused-import` | warning | a name in a `use` that the module does not use |
+| `unreachable` | warning | code after `return`, `panic` or an `if` that leaves on both ways |
+| `repeated-condition` | warning | a condition asked twice in one `if` chain or one `&&` or `\|\|`, or an `if` with two equal branches |
+| `raw-memory` | warning | a function that uses `mem_alloc`, `load64` and the like, once for each function. `raw-memory = a.ax, b.ax` in `artex.pkg` lists the modules whose work it is. |
+
+The report goes to standard output, errors first: at most 20 findings and 3 of a rule in one file, then the count. `--json` prints
+all, one object for each, with the keys of `ax check --json` and `rule`. An error makes the exit status 1; a warning does so only
+with `--deny-warnings`. The [language server](#verbs) shows the findings as well.
+
+When a finding is wrong or the code is right as it stands, say why on the line above:
+
+```
+// ax:allow silent-parse: the caller has matched the digits
+let n = str_to_int(s)
+```
+
+It speaks for the next line and one rule; several in a row speak for the line after them. There is none for a whole file.
+
+A project that has findings already can store them in `lint.baseline` beside `artex.pkg`. Then only new ones are reported:
+
+```
+# <count> <rule> <file>, or `off <rule>`
+2 unread main.ax
+off raw-memory
+```
+
+While a file has no more findings of the rule than its count, they are left out; with one more, all of them are shown. `--no-baseline`
+ignores the counts. A count that is too high gives a note.
 
 ## Running untrusted programs
 
@@ -634,4 +690,4 @@ describe):
 - Per-function fallback: when one region needs the interpreter, the whole program runs there
   (ADR-0166 records why).
 
-*Design notes: ADR-0098, ADR-0099 (the native toolchain), ADR-0114 (formatter), ADR-0119 (collector tiers), ADR-0123 (language server), ADR-0181 (projects).*
+*Design notes: ADR-0098, ADR-0099 (the native toolchain), ADR-0114 (formatter), ADR-0119 (collector tiers), ADR-0123 (language server), ADR-0181 (projects), ADR-0253 (linter).*

@@ -28,6 +28,7 @@ entry = main.ax
 |---|---|
 | `name = ...` | the project's name, used in messages. Optional. |
 | `entry = ...` | the main file, relative to this one. Default `main.ax`. |
+| `raw-memory = a.ax, b.ax` | the modules whose work is raw memory; `ax lint` does not report it there ([the linter](tooling.md#the-linter)). Optional. |
 | `unit` | accepted and ignored; a file holding just this word is a complete project file |
 | blank, or starting with `#` | ignored |
 
