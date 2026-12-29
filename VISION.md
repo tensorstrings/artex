@@ -119,7 +119,7 @@ demo exists. Holes the probes found are named on their line.
   narrow ints are range-checked on literals only (`u8` 200 + 100 is 300).
 - *The effect system.* Rows, inference and polymorphism, multiplicity ceilings, nested
   handlers and multi-shot check and run on both tiers (ADR-0089/0090/0093). Hole: a handler
-  that resumes in non-tail position runs by replay, so side effects before the operation
+  that may resume more than once runs by replay, so side effects before the operation
   happen twice (ADR-0157; the fix is native capture, ADR-0087).
 - *A verifier that can say no (ADR-0155/0158/0164).* A false postcondition, lemma or `assert`
   and a non-decreasing measure are REFUTED and exit 1, with and without Z3; contracts compose;

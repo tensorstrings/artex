@@ -448,10 +448,13 @@ Which handler shapes compile natively (ADR-0166):
 - **A handler of a multi-shot operation** (declared `gr[2]`, `gr[*]`) replays:
   for every resume the body runs again from its start, re-using the values already decided
   (on both tiers). An operation the body performs on a handler *outside* this one happens once:
-  its result is recorded and read back. It compiles natively only when re-running the body is unobservable: no I/O,
-  and no `push`/`insert`/`set` on a value that existed before the handler was installed.
-  Otherwise it runs on the interpreter, where the repetition is visible (item 11 of
-  [pitfalls](pitfalls.md)). Typed `let`s, boundary casts and `panic` are allowed.
+  its result is recorded and read back. What the body prints or changes happens again in each run (item 11 of
+  [pitfalls](pitfalls.md)). A clause that only resumes, in tail position, answers again in each run. `resume` may stand in a
+  loop of the clause or in a function it calls. All this compiles natively
+  ([ADR-0252](../adr/0252-a-body-that-runs-again-runs-natively.md)), except where a run could store to raw memory
+  (`store64`, `mem_realloc`, ..) from before it: such a store is an error, which only the interpreter can see.
+- **A `with` may handle an operation of result `Never`**, alone or among others. Its clause gives the value of the block. The
+  innermost `with` or `try` around the operation takes it. In the handler of a `try` the operation goes further out.
 
 ```artex
 // A `try` never replays its body, so whatever the callees do (typed lets, pushes onto a list

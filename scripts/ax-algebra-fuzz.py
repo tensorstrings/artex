@@ -357,7 +357,7 @@ def one(seed):
         mute = lambda t: res[t, "1"][0] == "memory" or res[t, "0"][0] == res[t, "1"][0] == "timeout"
         bad = [t for t in ref if not void(ref[t]) and not mute(t) and ref[t] != res[t, "1"]]
         # the two evaluators must agree with each other too, and prep.ax may not refuse the program
-        if any("prep: not covered" in res["prep", v][1] or not void(res["interp", v]) and res["prep", v][0] != "memory" and res["interp", v] != res["prep", v] for v in "01"):
+        if any("prep: not covered" in res["prep", v][2] or not void(res["interp", v]) and res["prep", v][0] != "memory" and res["interp", v] != res["prep", v] for v in "01"):
             bad = sorted({*bad, "prep"})
         none = any(void(ref[t]) or mute(t) for t in ref)
         return seed, src, res, bad, n, none, "error: " in res["native", "0"][1] + res["native", "0"][2]

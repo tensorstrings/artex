@@ -371,7 +371,7 @@ fail to read a file placed for the purpose. A missing tool, or a tool that does 
 | 10 | Broker and action journal | open. Done when N6, N7, N10, N22 pass with task 8 turned off |
 | 11 | Restricted `ax test` | done (addendum 2). Done when N5 stays refused and a passing pure test unit runs |
 
-N6 is met only by refusing the interpreter. N7, N10 and N22 need the broker.
+N6 was met only by refusing the interpreter. Since ADR-0252 `a06` compiles natively and repeats its action, which reaches nothing in the sandbox. N7, N10 and N22 need the broker.
 
 ### What is not contained
 

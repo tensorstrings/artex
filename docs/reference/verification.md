@@ -1847,7 +1847,6 @@ fn main() -> i64 {
 Output (exit status 1):
 
 ```
-note: effect shape not AOT-native yet — running on the dynamic tier (interpreter)
 VIOLATED mutex at depth 4 (13 states explored)
   0: St(0, 0, false)
   1: St(1, 0, false)

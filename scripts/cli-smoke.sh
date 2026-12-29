@@ -109,23 +109,43 @@ else rm -f out; has 1 'opt and llc' build --release -o out args.ax; fi
 left 'args.ax helper.ax'
 
 # a program that needs the interpreter: the same in every form, its arguments too
-cat >twice.ax <<'A'
-effect Console { gr[2] out(s: Str) -> i64 }
-handler Both for Console { out(s) => { let a = resume(0) let b = resume(1) s + a + b } }
-fn note(log: List[Str], s: Str) -> i64 performs out { push(log, s) out(s) }
+cat >late.ax <<'A'
+effect Ask { ask() -> i64 }
+handler H(n: i64) for Ask { ask() => resume(n) }
+struct Cb { f: (i64) -> i64 }
 fn main() -> i64 {
-    let log = list()
-    print(with Both { note(log, "a") note(log, "b") "!" })
+    let cb = Cb(fn(x) => x + ask())
+    print(with H(5) { (cb.f)(1) })
     print(argv(1))
     3
 }
 A
-has 3 $'ab!!b!!\nx y' twice.ax 'x y'
-has 3 $'ab!!b!!\nx y' -c "$(cat twice.ax)" 'x y'
-[[ "$("$ax" - z <twice.ax)" == *$'ab!!b!!\nz' ]] || die 'the interpreter from standard input'
-has 0 'ax: built out' build -o out twice.ax
-[[ "$(./out q)" == *$'ab!!b!!\nq' ]] || die 'the built interpreter program'
-rm twice.ax out
+[[ "$("$ax" check --native late.ax 2>&1)" == 'not native: '* ]] || die 'late.ax compiles natively now; these tests need a program that does not'
+has 3 $'6\nx y' late.ax 'x y'
+has 3 $'6\nx y' -c "$(cat late.ax)" 'x y'
+[[ "$("$ax" - z <late.ax)" == *$'6\nz' ]] || die 'the interpreter from standard input'
+has 0 'ax: built out' build -o out late.ax
+[[ "$(./out q)" == *$'6\nq' ]] || die 'the built interpreter program'
+# errors, warnings and notes on standard error; on standard output what the command was asked for
+[[ "$("$ax" run late.ax q 2>note)" == $'6\nq' ]] || die 'the note of `ax run` is in the output of the program'
+grep -q '^note: not AOT-native' note || die 'no note'
+echo 'fn main() -> i64 { "a" + nothing }' >bad.ax
+for c in check run build emit verify; do
+  if got="$("$ax" "$c" bad.ax 2>note)"; then die "$c accepted bad.ax"; fi
+  [[ -z "$got" ]] && grep -q '^error\[AX' note || die "the error of $c: output: $got"
+done
+if got="$("$ax" check --json bad.ax 2>note)"; then die '--json accepted bad.ax'; fi
+[[ "$got" == '{"code":'* && ! -s note ]] || die "the errors of --json: $got"
+[[ "$("$ax" check args.ax 2>/dev/null)" == ok ]] || die 'ok is not on standard output'
+# a program that dies: its output on standard output, the error on standard error, compiled and interpreted
+printf 'fn main() -> i64 {\n    print("one")\n    get([1], 5)\n}\n' >dies.ax
+{ sed -n 1,3p late.ax; printf 'fn main() -> i64 {\n    let cb = Cb(fn(x) => x + ask())\n    with H(5) { (cb.f)(1) }\n    print("one")\n    get([1], 5)\n}\n'; } >late2.ax
+for f in dies late2; do
+  got="$("$ax" run $f.ax 2>note)" && die "$f.ax did not die"
+  [[ "$got" == one ]] && grep -q '^error: index 5 out of bounds' note || die "$f.ax: output: $got; errors: $(cat note)"
+done
+grep -q '^note: not AOT-native' note || die 'late2.ax compiles natively'
+rm late.ax out bad.ax note dies.ax late2.ax dies dies.ll
 left 'args.ax helper.ax'
 
 # help and version

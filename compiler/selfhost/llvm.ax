@@ -19,7 +19,7 @@ use lexer::{lex, lex_err, lex_err_toks, lex_pos}
 use ast::{ae_span, ae_span2, cast_head, cast_hint, dynfld_head, is_bool_sp, cap_evpassed, cap_names_add, fv_collect, is_id_tok, is_tail_resume, is_test_name, is_wrapping_builtin, name_of, op_direct_eligible, pos_wrap, rs_names, rs_walk, streq, surface_fn}
 use parse::{decl_trunc_err, decl_trunc_toks, elaborate, ghost_view, hz_pat_names, im_eqn, im_subs, im_zip, parse_defs, parse_err, parse_err_toks, parse_once, parsed_table, parsed_tail_err, read, skip_use}
 use ast::{assert_cmp, assert_ops, bool_sp, tupfail_msg, unwind_release}
-use csplit::{h_once, h_split}
+use csplit::{cs_inplace, h_once, h_split}
 use ast::{hv_takes, hv_var, is_lst_sp, is_str_sp, plain_sp, narrow_hi, narrow_lo, range_head}
 use eval::{gather_run, group_members, group_size, is_builtin, is_index_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, tst_early_exit_msg, tst_nfail, tst_pick}
 use prep::{locs_pack, prep_run_at, prep_tests_at}
@@ -39,7 +39,7 @@ use certio::{cert_json, js_str, lean_file}
 use smt::{certify, ck_box, ck_new, ct_verdict, ctab_anch, ctab_ao, ctab_build, ctab_disp, ctab_dl, ctab_good, ctab_has, ctab_r, ctab_vcs, ctab_why, dep_disp, fail_vcs_verdict_zc, obs_verdict, oracle_pair, vc_var_disp, vc_var_note, vcs_deps, vd_engine, z3_missed, z3_off, z3_present}
 use eps::{eps_laws_lines}
 use fmt::{axc_fmt, fmt_src}
-use listops::{file_exists, fex_buf_go, has_elem, join_nl, priv_dir, priv_err, priv_rm, read_or_empty, sh_path, sh_quote}
+use listops::{file_exists, fex_buf_go, has_elem, join_nl, join_sep, priv_dir, priv_err, priv_rm, read_or_empty, sh_path, sh_quote}
 use lsp::{axc_lsp}
 use repl::{rp_main}
 use project::{file_opts_err, pj_argc, pj_find, pj_is_script, pj_lines, pj_main, pj_new, pj_out, pj_pid, pj_prog_args, pj_release, pj_prompt, pj_script, pj_starts, pj_test_flag, pj_trim, pj_width, pj_words}
@@ -2711,6 +2711,7 @@ fn ll_call0(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         // cross-fn perform evidence-passing (puxf.5.4c): inside a driver body, a helper that performs a
         // multi-shot op threads the FRAME; inside a one-shot `with`, a helper that performs an active
         // one-shot op is specialized to a CLAUSE-resolved variant. Every other call is a plain call.
+        if has(get(ctr, "$ft"), f) && substr(f, 0, 1) != "@" && has(rs_set(get(ctr, "$ft")), f) { return ll_call_resuming(f, args, buf, ctr, scope) }
         let fks = if has(scope, "$ms") && has(get(ctr, "$ft"), f) && substr(f, 0, 1) != "@" { ms_frame_keys(ACall(f, list(), 0 - 1), scope, ctr) } else { list() }
         if len(fks) > 0 {
             ll_call_threaded(f, fks, args, buf, ctr, scope)
@@ -4328,7 +4329,13 @@ fn ll_perform_abort(op: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // the enclosing fn's scope map for everything emitted after the perform — ll_try_abort_xfn's
     // dict_copy idiom scopes it to the handler emission and needs no restore. The rest of that scope is
     // the one of the `try`: a name the body binds or assigns again must not reach the handler (ADR-0210).
+    // An operation of the handler body goes further out, not to this `try` again: the routes from before the `try` hold here.
+    let out = get(ctr, "@tryout:${get(info, 3)}")
+    let here = []
+    for sv in out { push(here, [get(sv, 0), get(ctr, get(sv, 0))]) }
+    ll_tryab_restore(out, 0, ctr)
     let hv = emit_ll(get(info, 1), buf, ctr, insert(dict_copy(get(info, 5)), binder, slot))
+    ll_tryab_restore(here, 0, ctr)
     push(buf, "store i64 ${hv}, i64* ${get(info, 2)}")
     push(buf, concat("br label %", get(info, 3)))
     push(buf, "abdead${int_to_str(alloc(ctr))}:")
@@ -4399,7 +4406,7 @@ fn ll_perform_directed_runtime(cx: AE, op: Str, args: Dyn, buf: Dyn, ctr: Dyn, s
 // Only in the clause fn itself: a lambda or helper can hold the frame too (for an op it performs), but
 // it could not make the clause stop when the resumed body leaves (ll_resume_poll).
 fn ll_resume(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
-    if has(scope, "$ms") && has(ctr, "$fn") && substr(get(ctr, "$fn"), 0, 9) == "msclause$" {
+    if rs_clause(ctr, scope) {
         let fr = ll_ms_frame_load(buf, ctr, scope)
         let v = emit_ll(e, buf, ctr, scope)
         let t = lltmp(ctr)
@@ -4419,6 +4426,67 @@ fn ll_resume(e: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
         t
     }
 }
+// ── a function that resumes for a clause (ADR-0252): the helper of a loop in the clause, or one the clause calls ──
+// It has no form of its own. A clause calls a variant that gets the clause's frame, its abort cell, the frames and the handler values
+// of the operations further out, and it asks after the call what it asks after a `resume`.
+fn rs_clause(ctr: Dyn, scope: Dyn) -> Bool {
+    has(scope, "$ms") && has(ctr, "$fn") && (substr(get(ctr, "$fn"), 0, 9) == "msclause$" || (has(get(ctr, "$ft"), "@rsfn") && get(get(ctr, "$ft"), "@rsfn")[0] == get(ctr, "$fn")))
+}
+// the functions of the unit that reach a `resume`
+fn rs_set(ft: Dyn) -> Dyn {
+    if has(ft, "@rsset") { return get(ft, "@rsset") }
+    let out = dict()
+    insert(ft, "@rsset", out)
+    if !ms_unit_replays(ft) { return out }
+    let calls = dict()
+    for k in keys(ft) { if ord(k) != 64 { let ns = dict()  fv_collect(get(get(ft, k), 1), ns)  if has(ns, "resume") { insert(out, k, 1) }  insert(calls, k, keys(ns)) } }
+    var more := len(out) > 0
+    while more {
+        more := false
+        for k in keys(calls) { if !has(out, k) && rs_any(get(calls, k), out) { insert(out, k, 1)  more := true } }
+    }
+    out
+}
+fn rs_any(ns: Dyn, out: Dyn) -> Bool { for n in ns { if has(out, n) { return true } }  false }
+fn rs_keys(scope: Dyn) -> Dyn {
+    let out = []
+    for k in keys(scope) { if k == "$ab" || substr(k, 0, 5) == "$msf$" || substr(k, 0, 4) == "$ev$" { push(out, k) } }
+    out
+}
+fn ll_call_resuming(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    let ft = get(ctr, "$ft")
+    // not in a `try` of the clause itself: the helper would have to tell its aborts from those of the resumed body
+    if !rs_clause(ctr, scope) || has(ctr, "@abx") || rs_try(ctr) {
+        push(buf, "; ax-dyn: -1|the call of ${rs_show(f)}, which resumes for a handler clause, in `${dyn_fn_name(ctr)}` — only the clause itself, outside a `try`, `with` or lambda of its own, can call it natively")
+        let t = lltmp(ctr)
+        push(buf, "${t} = call i64 @ax_eff_resume(i64 1)")
+        return t
+    }
+    let ps = get(get(ft, f), 0)
+    let ks = hv_minus(rs_keys(scope), ps, 0, list())
+    let key = "@rsv:${f}|${join_sep(ks, ",")}|${ab_ctx_sig(keys(ft), ft, 0, "")}|${osh_ctx_sig(keys(ft), ft, 0, "")}"
+    let own = has(ft, "@rsfn") && get(ft, "@rsfn")[0] == get(ctr, "$fn") && get(ft, "@rsfn")[1] == f
+    if !has(ft, key) {
+        let vname = "${f}$ms$${ll_uid(ctr)}"
+        insert(ft, key, ll_sym(vname, cabi_of(ctr)))
+        let vbuf = list()
+        let old = if has(ft, "@rsfn") { get(ft, "@rsfn") } else { ["", ""] }
+        insert(ft, "@rsfn", [vname, f])
+        ll_func(vname, [cat(push(ms_pcopy(ps, 0, list()), "$ms"), ms_pcopy(ks, 0, list())), get(get(ft, f), 1)], vbuf, get(ctr, "g"), get(ctr, "$fns"), ft, cabi_of(ctr), get(ctr, "$syn"))
+        insert(ft, "@rsfn", old)
+        cat(get(ctr, "$fns"), vbuf)
+    }
+    let base = ll_args(args, 0, buf, ctr, scope, "")
+    let ev = ms_frame_args(ks, 0, "i64 ${ll_ms_frame_load(buf, ctr, scope)}", buf, ctr, scope)
+    let t = lltmp(ctr)
+    let all = if len(args) == 0 { ev } else { "${base}, ${ev}" }
+    push(buf, "${t} = call i64 @${get(ft, key)}(${all})")
+    // a loop's call of itself is in tail position (ll_ab_tailself): nothing follows it here
+    if own && substr(f, 0, 6) == "$loop$" { 0 } else { ll_resume_poll(buf, ctr, scope) }
+    t
+}
+fn rs_try(ctr: Dyn) -> Bool { for k in keys(ctr) { if substr(k, 0, 7) == "@tryab:" && len(get(ctr, k)) > 0 { return true } }  false }
+fn rs_show(f: Str) -> Str { if substr(f, 0, 6) == "$loop$" { "a loop" } else { "`${surface_fn(f)}`" } }
 
 // ADR-0185: the resumed body can leave through this clause, by aborting to a `try` outside the `with`
 // or by raising the frontier of an outer driver frame. Then nothing after the `resume` may run.
@@ -4872,12 +4940,12 @@ fn ae_collect(e: AE, ft: Dyn, params: Dyn, cset: Dyn) -> Bool {
         AMatch(s, arms) => ae_collect(s, ft, params, cset) || ae_collect_arms(arms, ft, params, cset, 0),
         // ADR-0166: a synthesized LOOP try (`$`-prefixed effect: break/continue) handles only its own
         // unspellable op, so every other perform/call in it reaches the enclosing context — walk it.
-        // A user `try` keeps the conservative pre-0166 reading (not walked): its body's performs of
-        // the handled effect must not suppress the fn, and this walk carries no handled-op set.
+        // The body of a user `try` is not walked: its performs of the handled effect must not suppress the fn, and
+        // this walk carries no handled-op set. Its handler body is outside the `try`: what that performs goes further out.
         // a `with` handles its block's plain performs, not those on a capability parameter.
         AWith(h, b) => ms_recv_any(e, params, 0, ft),
         AWithCap(c, h, b) => ms_recv_any(e, params, 0, ft),
-        ATry(tb, meta, hb) => if substr(get(meta, 0), 0, 1) == "$" { ae_collect(tb, ft, params, cset) || ae_collect(hb, ft, params, cset) } else { false },
+        ATry(tb, meta, hb) => if substr(get(meta, 0), 0, 1) == "$" { ae_collect(tb, ft, params, cset) || ae_collect(hb, ft, params, cset) } else { ae_collect(hb, ft, params, cset) },
         _ => false
     }
 }
@@ -5320,8 +5388,8 @@ fn msw_noperf(e: AE, ctr: Dyn, bound: Dyn) -> Bool {
 //                 SUBJECT (arg 0) is transitively fresh: a born local, a birth call, a mutator
 //                 chain over one, or a call to a FRESH-RETURNING fn (coinductive result-position
 //                 walk — std/vec's vnewbuf/vmk are the ADR's aligning fact).
-//   STAY REJECTED (the drawn v1 line): mem_realloc, mem_free, memcopy, hashslot, call3/call6,
-//                 and every sys_* (IO under replay = repeated IO). The grade-carried escape
+//                 (ADR-0252: push/insert are admitted on any subject. The interpreters repeat them too.)
+//   STAY REJECTED (the drawn v1 line): mem_realloc, mem_free, memcopy, hashslot, call3/call6, and every sys_*. The grade-carried escape
 //                 annotation upgrades this under-approximation later (the capability-object rung).
 // The born set threads the walk like `bound` (same copy discipline); a hoisted `$loop$` helper is
 // the SAME source body (ONE call site + the tail self-call, ADR-0116), so born-ness propagates
@@ -5387,21 +5455,107 @@ fn fr_born_args(params: Dyn, args: Dyn, i: i64, born: Dyn, ctr: Dyn, acc: Dyn) -
 // worker cluster:
 //   wide = 0 (ms_drivable): the ms DRIVER's gate — ll_ms_ok / ms_nested_ok / a driver body's own
 //     walk. A driven body REPLAYS, so mutation is admitted only under the V5 birth-locality rules
-//     above (fresh targets); every other mutant/IO shape stays rejected.
+//     above (fresh targets). I/O and changes to lists and dicts are admitted: they repeat on every tier (ADR-0252).
 //   wide = 1 (ab_drivable): ll_try's cross-fn ABORT gate ONLY — one-shot, no replay, and the V3
 //     remainder-kill guarantees nothing past an abort executes, so the FULL mem-intrinsic family
-//     is admitted (a strict superset of the driver gate). push/insert on a non-fresh subject stay
-//     rejected in BOTH modes.
+//     is admitted (a strict superset of the driver gate).
 // A nested `with` (ms_nested_ok) ALWAYS re-enters strict AND born-empty — its body is
 // driver-lowered and replayed in its own extent, whatever gate the walk started from.
 fn msw_drivable_args(args: Dyn, i: i64, ctr: Dyn, seen: Dyn, bound: Dyn, born: Dyn, wide: i64) -> Bool {
     if i < len(args) { if msw_drivable(get(args, i), ctr, seen, bound, born, wide) { msw_drivable_args(args, i + 1, ctr, seen, bound, born, wide) } else { false } } else { true }
 }
+// ── a store that the walk cannot see (ADR-0252) ─────────────────────────────────────────────────
+// The interpreters refuse a store that a re-run makes to a raw buffer from before that run (ADR-0135). The walk finds the stores of
+// the body and of the functions it calls, but not those behind a function value or in a clause. So a unit in which such a store can
+// hide has its closure calls, and the operations with such a clause, refused in a body that runs again.
+// "@hidst": "$fn" = a lambda, or a function used as a value, reaches a raw store; an operation = a clause for it does.
+fn hs_store(f: Str) -> Bool { f == "@raw_set" || f == "@raw_copy" || f == "store_f32" || f == "store64" || f == "store8" || f == "mem_realloc" || f == "mem_free" || f == "memcopy" || f == "call_sgemm" }
+fn hs_set(ft: Dyn) -> Dyn {
+    if has(ft, "@hidst") { return get(ft, "@hidst") }
+    let out = dict()
+    insert(ft, "@hidst", out)
+    let calls = dict()
+    let raw = dict()
+    let lams = dict()
+    for k in keys(ft) {
+        if ord(k) != 64 {
+            let cs = dict()
+            let vs = dict()
+            rs_walk(get(get(ft, k), 1), dict(), cs, vs)
+            hs_lams(get(get(ft, k), 1), lams)
+            for v in keys(vs) { if has(ft, v) { insert(lams, v, 1) }  insert(cs, v, 1) }
+            insert(calls, k, keys(cs))
+            if hs_any(keys(cs), raw) { insert(raw, k, 1) }
+        }
+    }
+    var more := true
+    while more {
+        more := false
+        for k in keys(calls) { if !has(raw, k) && hs_any(get(calls, k), raw) { insert(raw, k, 1)  more := true } }
+    }
+    if len(raw) == 0 { return out }
+    for k in keys(ft) {
+        if substr(k, 0, 3) == "@h:" {
+            let ns = dict()
+            fv_collect(get(get(ft, k), 1), ns)
+            hs_lams(get(get(ft, k), 1), lams)
+            if hs_any(keys(ns), raw) { insert(out, ms_after_colon(k, len(k) - 1), 1) }
+        }
+    }
+    if hs_any(keys(lams), raw) { insert(out, "$fn", 1) }
+    out
+}
+fn hs_any(ns: Dyn, raw: Dyn) -> Bool { for n in ns { if hs_store(n) || has(raw, n) { return true } }  false }
+// can the call of `f` reach one: a clause of the operation `f`, or a function value (a local name the walk has not seen as a lambda)
+fn hs_hides(f: Str, known: Bool, bound: Dyn, ft: Dyn) -> Bool {
+    if known { !hs_own(bound, len(bound) - 1, f) && has(hs_set(ft), "$fn") }
+    else if has(ft, "@op:${f}") { hs_op(f, ft) }
+    else { !has(ft, f) && !has(ft, "@dok:${f}") && !is_builtin(f) && !is_mem_intrinsic(f) && !ms_builtin_pure(f) && has(hs_set(ft), "$fn") }
+}
+fn hs_op(op: Str, ft: Dyn) -> Bool { has(ft, "@op:${op}") && has(hs_set(ft), op) }
+// is the newest binding of `f` a lambda of this body, which the walk has read? (its mark is "\\f")
+fn hs_own(bound: Dyn, i: i64, f: Str) -> Bool { if i < 0 { false } else if get(bound, i) == "\\${f}" { true } else if get(bound, i) == f { false } else { hs_own(bound, i - 1, f) } }
+fn hs_is_lam(e: AE) -> Bool { match e { ALam(p, pty, b) => true, _ => false } }
+fn hs_why(ctr: Dyn, seen: Dyn, f: Str, sp: i64) -> Bool { msw_why_rec(ctr, seen, "call to `${f}`", "`${f}` can store to raw memory that existed before the handler was installed", sp) }
+// the names in the lambdas of `e`
+fn hs_lams_all(xs: Dyn, acc: Dyn) -> i64 { for x in xs { hs_lams(x, acc) }  0 }
+fn hs_lams2(a: AE, b: AE, acc: Dyn) -> i64 { hs_lams(a, acc)  hs_lams(b, acc) }
+fn hs_lams(e: AE, acc: Dyn) -> i64 {
+    match e {
+        ALam(p, pty, b) => fv_collect(b, acc),
+        AAdd(a, b) => hs_lams2(a, b, acc),
+        ASub(a, b) => hs_lams2(a, b, acc),
+        AMul(a, b) => hs_lams2(a, b, acc),
+        ADiv(a, b) => hs_lams2(a, b, acc),
+        AMod(a, b) => hs_lams2(a, b, acc),
+        ALt(a, b) => hs_lams2(a, b, acc),
+        AGt(a, b) => hs_lams2(a, b, acc),
+        ALe(a, b) => hs_lams2(a, b, acc),
+        AGe(a, b) => hs_lams2(a, b, acc),
+        AEq(a, b) => hs_lams2(a, b, acc),
+        ANe(a, b) => hs_lams2(a, b, acc),
+        AAnd(a, b) => hs_lams2(a, b, acc),
+        AOr(a, b) => hs_lams2(a, b, acc),
+        ALet(x, v, b) => hs_lams2(v, b, acc),
+        AIf(c, t, el) => { hs_lams(c, acc)  hs_lams2(t, el, acc) },
+        ACall(f, a, sp) => hs_lams_all(a, acc),
+        ACtor(t, a, sp) => hs_lams_all(a, acc),
+        AField(b, f) => hs_lams(b, acc),
+        AMatch(sc, arms) => { hs_lams(sc, acc)  for a in arms { match a { Arm(p, g, b) => { hs_lams_all(g, acc)  hs_lams(b, acc) } } }  0 },
+        AWith(h, b) => hs_lams(b, acc),
+        AWithCap(c, h, b) => hs_lams(b, acc),
+        ATry(b, m, h) => hs_lams2(b, h, acc),
+        APerform(cx, o, ar) => { hs_lams(cx, acc)  hs_lams_all(ar, acc) },
+        _ => 0,
+    }
+}
 // a call is drivable if `f` is a bound local/param (a CLOSURE value — its performs ride its own captured
 // frame, ll_callclosure), an effect op, or a user fn whose own body is drivable (seeded with its params
 // as `bound` so THAT body's closure/param calls resolve).
 fn msw_drivable_call(f: Str, args: Dyn, sp: i64, ctr: Dyn, seen: Dyn, bound: Dyn, born: Dyn, wide: i64) -> Bool {
-    if has_elem(bound, f) { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
+    let known = has_elem(bound, f)
+    if wide == 0 && hs_hides(f, known, bound, get(ctr, "$ft")) { hs_why(ctr, seen, f, sp) }
+    else if known { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     else if has(get(ctr, "$ft"), concat("@op:", f)) { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     else if has(get(ctr, "$ft"), f) && substr(f, 0, 1) != "@" {
         // COINDUCTIVE: a recursive re-encounter of `f` (already in `seen`) is drivable — `ms_variant`
@@ -5446,8 +5600,9 @@ fn msw_drivable_call(f: Str, args: Dyn, sp: i64, ctr: Dyn, seen: Dyn, bound: Dyn
     // replayed, and the V3 remainder-kill guarantees no instruction past the first abort executes —
     // so a side effect in the body is observed exactly once, as on the interpreter. Only USER fns
     // need walking (they may perform the abort op and must thread the cell); a builtin never
-    // performs. The DRIVER gate (wide = 0) keeps refusing these: there the body is replayed.
-    else if wide == 1 && (substr(f, 0, 1) == "@" || has(get(ctr, "$ft"), f) == false) { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
+    // performs. The DRIVER gate (wide = 0) admits them too, except raw memory (ADR-0252): the body runs again on every tier, its side
+    // effects with it, so running it again natively is the meaning, not an error.
+    else if (wide == 1 || !is_mem_intrinsic(f)) && (substr(f, 0, 1) == "@" || has(get(ctr, "$ft"), f) == false) { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     else { msw_why(ctr, seen, f, sp) }
 }
 // ─── ADR-0166: the fallback EXPLANATION (why a region left the native tier) ────────────────────
@@ -5472,9 +5627,7 @@ fn msw_why_via(ctr: Dyn, f: Str) -> Bool {
     false
 }
 fn msw_why(ctr: Dyn, seen: Dyn, f: Str, sp: i64) -> Bool {
-    let what = if fr_mut(f) || f == "set" { "`${f}` mutates a value that existed before the handler was installed" }
-        else if is_mem_intrinsic(f) { "`${f}` touches raw memory that existed before the handler was installed" }
-        else { "`${f}` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably)" }
+    let what = "`${f}` can touch raw memory that existed before the handler was installed"
     msw_why_rec(ctr, seen, "call to `${f}`", what, sp)
 }
 fn msw_why_rec(ctr: Dyn, seen: Dyn, construct: Str, what: Str, sp: i64) -> Bool {
@@ -5582,7 +5735,7 @@ fn msw_drivable(e: AE, ctr: Dyn, seen: Dyn, bound: Dyn, born: Dyn, wide: i64) ->
         // ADR-0166: a block that DIES before it can perform (`print("refuse: ..")  sys_exit(81)`, the
         // stdlib's named-refusal idiom) is replay-safe whatever I/O it does: a replay re-runs only a
         // prefix that an earlier run already executed without dying, so the block never re-runs.
-        ALet(x, v, b) => msw_dies_now(e, ctr, bound) || (msw_drivable(v, ctr, seen, bound, born, wide) && msw_drivable(b, ctr, seen, push(ms_pcopy(bound, 0, list()), x), if fr_fresh(v, born, ctr, list()) { push(ms_pcopy(born, 0, list()), x) } else { born }, wide)),
+        ALet(x, v, b) => msw_dies_now(e, ctr, bound) || (msw_drivable(v, ctr, seen, bound, born, wide) && msw_drivable(b, ctr, seen, if hs_is_lam(v) { push(push(ms_pcopy(bound, 0, list()), x), "\\${x}") } else { push(ms_pcopy(bound, 0, list()), x) }, if fr_fresh(v, born, ctr, list()) { push(ms_pcopy(born, 0, list()), x) } else { born }, wide)),
         AIf(c, t, el) => msw_drivable(c, ctr, seen, bound, born, wide) && msw_drivable(t, ctr, seen, bound, born, wide) && msw_drivable(el, ctr, seen, bound, born, wide),
         // a lambda is drivable if its body is: it becomes a closure that CAPTURES the frame ($ms) when it
         // performs a driven op (ll_lam), so its performs consult the same trail (puxf.5.4c lambda bodies).
@@ -5591,7 +5744,7 @@ fn msw_drivable(e: AE, ctr: Dyn, seen: Dyn, bound: Dyn, born: Dyn, wide: i64) ->
         // escaped closure is not replayed — its stores are ordinary).
         ALam(p, pty, b) => msw_drivable(b, ctr, seen, cat(ms_pcopy(bound, 0, list()), p), born, wide),
         ACall(f, args, sp) => msw_drivable_call(f, args, sp, ctr, seen, bound, born, wide),
-        APerform(cx, o, ar) => has(get(ctr, "$ft"), concat("@op:", o)) && msw_drivable(cx, ctr, seen, bound, born, wide) && msw_drivable_args(ar, 0, ctr, seen, bound, born, wide),
+        APerform(cx, o, ar) => if wide == 0 && hs_op(o, get(ctr, "$ft")) { hs_why(ctr, seen, o, ae_span(e)) } else { has(get(ctr, "$ft"), concat("@op:", o)) && msw_drivable(cx, ctr, seen, bound, born, wide) && msw_drivable_args(ar, 0, ctr, seen, bound, born, wide) },
         // data shapes (puxf.5.4c widening): a constructor, field access, or match in an effect body —
         // performs inside them route via `$ms` in scope exactly as anywhere else. A match arm binds its
         // pattern's vars.
@@ -5633,11 +5786,11 @@ fn ab_drivable(body: AE, ctr: Dyn) -> Bool { msw_drivable(body, ctr, list(), lis
 fn ms_nested_ok(ih: Str, ib: AE, ctr: Dyn, seen: Dyn, bound: Dyn, wide: i64) -> Bool {
     let iops = handler_ops(ih, keys(get(ctr, "$ft")), 0, list())
     let split = len(h_once(ih, get(ctr, "$ft"))) > 0
-    if 0 < len(iops) && (split || ll_all_resumptive(iops, 0, ctr)) {
+    if 0 < len(iops) {
         if wide == 1 && (split || ll_never_resumes(ih, iops, 0, ctr)) { msw_drivable(ib, ctr, seen, bound, list(), 1) }
         else { ms_drivable(ib, ctr, seen, bound) }
     }
-    else { msw_why_rec(ctr, seen, "nested `with ${ih}`", "the nested handler `${ih}` handles an abort op next to resumptive ones, which the replay driver cannot nest", 0 - 1) }
+    else { msw_why_rec(ctr, seen, "nested `with ${ih}`", "the nested handler `${ih}` has no operation", 0 - 1) }
 }
 // emit (once, cached in $ft under @msv:<f>) a frame-threaded variant @ax_<f>$ms$K(params.., $ms) of user
 // fn `f`: the same body, but the extra `$ms` param puts the frame in scope so its performs route to
@@ -5740,6 +5893,9 @@ fn ll_call_threaded(f: Str, fks: Dyn, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn)
     // the helper may have raised one of those frontiers (its own guard early-returned it) — propagate
     // the bail-out through the caller too (artex-sd0l). Not `$ms` itself: in a clause that is the
     // clause's own frame, whose flag is raised for as long as the clause runs.
+    // Not after a loop's call of itself: it is in tail position, what it returns is returned, and the call of the loop from outside asks.
+    // With a question here a long loop would fill the stack (ll_ab_tailself has the same rule for `try`).
+    if substr(f, 0, 6) == "$loop$" && has(ctr, "$fn") && ll_sym(get(ctr, "$fn"), cabi_of(ctr)) == vname { return t }
     ms_guard_parent_keys(fks, 0, buf, ctr, scope)
     ms_guard_caps(f, args, 0, buf, ctr, scope)
     t
@@ -5795,18 +5951,14 @@ fn ms_frame_args(fks: Dyn, i: i64, acc: Str, buf: Dyn, ctr: Dyn, scope: Dyn) -> 
 // can `with H` lower to the Artex multi-shot DRIVER (puxf.5.3b)? Every op multi-shot, captured enclosing
 // locals ≤ 3 (they ride the frame), and a DRIVABLE body: only op calls / helper calls whose own bodies
 // are drivable — a cross-fn perform threads the frame (5.4c). Otherwise the ax_eff replay runtime.
-// every op RESUMPTIVE (not an abort op) — the driver replays + resumes, so it covers any `with H` op
-// (one-shot or multi-shot); abort ops (`try`) never resume and are excluded. The tail-resume one-shot
-// fast path is skimmed by ll_ops_oneshot before this gate, so a one-shot reaching here is non-tail.
-fn ll_all_resumptive(ops: Dyn, i: i64, ctr: Dyn) -> Bool {
-    if i < len(ops) { if ll_op_abort(get(ops, i), ctr) { false } else { ll_all_resumptive(ops, i + 1, ctr) } } else { true }
-}
+// An operation of result `Never` may be among the operations: its clause does not resume, and what it gives is the value of the block
+// (ADR-0252). The tail-resume one-shot fast path is skimmed by ll_ops_oneshot before this gate.
 fn ll_ms_ok(h: Str, ops: Dyn, body: AE, ctr: Dyn, scope: Dyn) -> Bool {
     // a handler that never resumes gives the driver nothing to replay: the body runs once and stops
     // at its first perform (the frontier early-return after every perform, threaded call and nested
     // region), as under `try`. So it gets `try`'s wide gate (artex-j16).
     let split = len(h_once(h, get(ctr, "$ft"))) > 0       // its body runs once too (ADR-0208)
-    0 < len(ops) && (split || ll_all_resumptive(ops, 0, ctr))
+    0 < len(ops)
     && (if split || ll_never_resumes(h, ops, 0, ctr) { ab_drivable(body, ctr) } else { ms_drivable(body, ctr, list(), list()) })   // captures unbounded (caps array)
 }
 // does no clause of `h` resume? The clause bodies and every unit fn they can reach (a helper of a
@@ -5833,9 +5985,8 @@ fn fns_reach_resume(ks: Dyn, i: i64, ft: Dyn, seen: Dyn) -> Bool {
 }
 // why `with H` could not stay native, in the words of the shape H really has (artex-j16).
 fn ms_shape_txt(h: Str, ops: Dyn, ctr: Dyn) -> Str {
-    if !ll_all_resumptive(ops, 0, ctr) { "handler `${h}` mixes abort (`Never`) ops with resumptive ones, which the native replay driver cannot carry" }
-    else if ll_never_resumes(h, ops, 0, ctr) { "handler `${h}` never resumes, so the body runs once, but the native tier cannot stop this body at its first perform" }
-    else { "${ms_replay_txt(h, ops, ctr)}, so the native tier replays the body on every resume and the body must be replay-safe" }
+    if ll_never_resumes(h, ops, 0, ctr) { "handler `${h}` never resumes, so the body runs once, but the native tier cannot stop this body at its first perform" }
+    else { "${ms_replay_txt(h, ops, ctr)}, so its body runs again for every resume, and native code must see that no run stores to raw memory from before it" }
 }
 fn ms_replay_txt(h: Str, ops: Dyn, ctr: Dyn) -> Str {
     if ms_nontail(h, ops, 0, ctr) { "handler `${h}` resumes in non-tail position or more than once" }
@@ -5937,7 +6088,7 @@ fn ms_wrap_outer(caps: Dyn, i: i64, inner: AE) -> AE {
 // `hv` = the captured variable that holds the handler's values, or "".
 fn ms_emit_clause(h: Str, op: Str, caps: Dyn, hv: Str, ctr: Dyn) -> Str {
     let sc = h_once(h, get(ctr, "$ft"))
-    let cdef = if len(sc) > 0 { get(sc, op) } else { get(get(ctr, "$ft"), "@h:${h}:${op}") }
+    let cdef = if len(sc) > 0 { get(sc, op) } else { let c = get(get(ctr, "$ft"), "@h:${h}:${op}")  if op_direct_eligible(h, op, get(ctr, "$ft")) { cs_inplace(c) } else { c } }
     let ck = ll_uid(ctr)
     let cname = "msclause$${h}$${op}$${ck}"
     let bs = get(cdef, 0)
@@ -5980,6 +6131,9 @@ fn ms_osh_hide(ops: Dyn, i: i64, ft: Dyn, acc: Dyn) -> Dyn {
     if i < len(ops) {
         let k = concat("@osh:", get(ops, i))
         if osh_active(get(ops, i), ft) { push(acc, [k, get(ft, k)])  insert(ft, k, "") }
+        // nor those of a `try` further out: a `with` can handle a `Never` operation too (ADR-0252)
+        let ka = concat("@abop:", get(ops, i))
+        if perf_key_on(ft, ka) { push(acc, [ka, get(ft, ka)])  insert(ft, ka, "") }
         ms_osh_hide(ops, i + 1, ft, acc)
     } else { acc }
 }
@@ -6004,6 +6158,7 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, hv: Str, buf: Dyn, ctr: Dyn, scope
     let split = len(h_once(h, get(ctr, "$ft"))) > 0          // its body runs once (ADR-0208)
     push(buf, "${fr} = call i64 @ax_ms_${if split { "split" } else { "frame" }}(${fargs})")
     ll_ms_caps_store(caps, fr, scope, buf, ctr)
+    if split { 0 } else { ll_ms_tails(h, ops, fr, buf, ctr) }
     let r = lltmp(ctr)
     push(buf, "${r} = call i64 @ax_ms_${if split { "once" } else { "start" }}(i64 ${fr})")
     // frontier guard site (e) (artex-jgnj): a NESTED drive may have raised an ENCLOSING
@@ -6016,6 +6171,23 @@ fn ll_ms_build(h: Str, ops: Dyn, effbody: AE, hv: Str, buf: Dyn, ctr: Dyn, scope
     // the rest of this fn must not run either, exactly as after a threaded call (ll_call_ab).
     let ga = if has(scope, "$ab") { ll_ab_poll(ll_ab_load(buf, ctr, scope), buf, ctr, scope) } else { 0 }
     if split { ll_ms_posts(h, fr, r, caps, buf, ctr, scope) } else { r }
+}
+// the operations whose clause only resumes in tail position answer in place, on every run of the body, as on the interpreter
+// (ADR-0252). The frame holds their numbers: [how many, number..], or 0.
+fn ll_ms_tails(h: Str, ops: Dyn, fr: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    let ft = get(ctr, "$ft")
+    var ws := ""
+    var n := 0
+    for o in ops { if op_direct_eligible(h, o, ft) { ws := "${ws}, i64 ${ms_op_no(o, ctr)}"  n := n + 1 } }
+    if n > 0 {
+        let a = lltmp(ctr)
+        push(buf, "${a} = add i64 ${fr}, 48")
+        let p = lltmp(ctr)
+        push(buf, "${p} = inttoptr i64 ${a} to i64*")
+        let l = ll_lit("mstail${ws}", "private constant [${n + 1} x i64] [i64 ${n}${ws}], align 16", ctr)
+        push(buf, "store i64 ptrtoint ([${n + 1} x i64]* ${l} to i64), i64* ${p}")
+    }
+    0
 }
 // the rest of each clause that resumed (ADR-0208): `msposts$..($ms, $v)` calls the waiting closures, the
 // newest first, on the block's value. A closure can abort or perform an outer operation, so the same
@@ -6643,7 +6815,10 @@ fn ll_with_cap_arm(cname: Str, h: Str, ops: Dyn, body: AE, buf: Dyn, ctr: Dyn, s
         // interpreter's per-op fast path mirrored, counts converging. The binder keeps its
         // runtime value for everything the rewrite leaves behind.
         insert(ctr, "$hvv", hv_var(body))          // the name stays the capability here, so the calls read the values themselves
-        let rb = dc_rw(body, cap_names_add(list(), cname), h, ctr, 0)
+        let rb0 = dc_rw(body, cap_names_add(list(), cname), h, ctr, 0)
+        // A body that runs again performs every operation through the frame: a direct clause would record its answer there as an
+        // operation from further out, and the answer must be made again on each run (ADR-0252).
+        let rb = if ll_ops_oneshot(h, ops, 0, ctr) || len(h_split(h, get(ctr, "$ft"))) > 0 { rb0 } else { body }
         // the NESTING-mode skim (artex-jgnj): an all-tail directed handler whose CLAUSES
         // perform against other instances (T3's higher-order class) must not take the
         // replay driver — clause-side parent-trail consumption breaks the single-baseline
@@ -6756,6 +6931,12 @@ fn ll_tryab_restore(saves: Dyn, i: i64, ctr: Dyn) -> i64 {
 // `try { body } handle E(e) => hbody` compiled AWAY (puxf.5.2): a result slot + an exit label; a
 // lexical abort perform stores the handler value and `br`s to exit (ll_perform_abort); normal body
 // completion stores the body value and falls to exit. The region value is whichever reached exit.
+// the scope of a `try` body: its operations are not those of a `with` further out, which can handle a `Never` operation too (ADR-0252)
+fn try_scope(scope: Dyn, ops: Dyn) -> Dyn {
+    let out = dict()
+    for k in keys(scope) { if substr(k, 0, 5) == "$msf$" && has_elem(ops, substr(k, 5, len(k) - 5)) { 0 } else { insert(out, k, get(scope, k))  0 } }
+    out
+}
 fn ll_try_oneshot(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     let effect = get(meta, 0)
     let ops = ops_of(get(ctr, "$ft"), effect)
@@ -6765,7 +6946,8 @@ fn ll_try_oneshot(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: Dyn
     push(buf, concat(rslot, " = alloca i64"))
     let rd = ll_try_rd(meta, buf, ctr)                  // ADR-0166: the entry region depth, for the abort's unwind
     let saves = ll_tryab_install(ops, 0, get(meta, 1), hbody, rslot, exit, rd, dict_copy(scope), ctr)
-    let bv = emit_ll(body, buf, ctr, scope)
+    insert(ctr, "@tryout:${exit}", saves)
+    let bv = emit_ll(body, buf, ctr, try_scope(scope, ops))
     push(buf, "store i64 ${bv}, i64* ${rslot}")
     push(buf, concat("br label %", exit))
     push(buf, concat(exit, ":"))
@@ -6807,7 +6989,7 @@ fn ll_try_abort_xfn(body: AE, meta: Dyn, hbody: AE, buf: Dyn, ctr: Dyn, scope: D
     push(buf, concat(rslot, " = alloca i64"))
     let rd = ll_try_rd(meta, buf, ctr)                  // ADR-0166: the entry region depth (before the body)
     let miss = concat("abmiss", k)  let hit = concat("abhit", k)  let end = concat("abend", k)
-    let scope2 = insert(dict_copy(scope), "$ab", abslot)
+    let scope2 = insert(try_scope(scope, ops), "$ab", abslot)
     let outer = if nested { list() } else { ll_abop_clear(keys(get(ctr, "$ft")), 0, ctr, list()) }
     let saves = ll_abop_install(ops, 0, ctr)                           // routing signal for the abort ops
     let hadon = if has(get(ctr, "$ft"), "@ab_on") { get(get(ctr, "$ft"), "@ab_on") } else { "" }
@@ -7257,7 +7439,7 @@ fn ll_funcs_go(names: Dyn, ftable: Dyn, i: i64, buf: Dyn, gbuf: Dyn, sbuf: Dyn, 
         // as a handler-specialized variant (frame-threaded for multi-shot, clause-resolved for one-shot),
         // emitted on demand at its `with` call site; skip its normal emission (which would reach the
         // retired ax_eff runtime). Guarded by effp: effect-free input never scans, so the fixpoint holds.
-        else if effp && has(ftable, concat("@sup5:", get(names, i))) { ll_funcs_go(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp, live) }
+        else if effp && (has(ftable, concat("@sup5:", get(names, i))) || has(rs_set(ftable), get(names, i))) { ll_funcs_go(names, ftable, i + 1, buf, gbuf, sbuf, cabi, syn, effp, live) }
         else {
             let sf = if effp { insert(ftable, "@srcfn", get(names, i)) } else { ftable }   // ADR-0166 (effect units only)
             ll_func(get(names, i), get(ftable, get(names, i)), buf, gbuf, sbuf, ftable, cabi, syn)
@@ -8381,7 +8563,7 @@ fn ll_stk_defs(buf: Dyn) -> i64 {
     ll_inl_copy(sp, 0, buf)
     ll_inl_copy(["%sp = bitcast i8* %ss to i64*", "%s = load i64, i64* %sp", "%lo = add i64 %s, -65536", "%d = sub i64 %addr, %lo",
      "%near = icmp ult i64 %d, 1114112", "br i1 %near, label %full, label %again",
-     "full:", "%w = call i64 @write(i32 1, i8* getelementptr ([${n} x i8], [${n} x i8]* @ax_rt_stk_msg, i64 0, i64 0), i64 ${n})", "call void @_exit(i32 1)", "unreachable", "}",
+     "full:", "%w = call i64 @write(i32 2, i8* getelementptr ([${n} x i8], [${n} x i8]* @ax_rt_stk_msg, i64 0, i64 0), i64 ${n})", "call void @_exit(i32 1)", "unreachable", "}",
      "define void @ax_rt_stk_on() nounwind {",
      "%a = getelementptr [20 x i64], [20 x i64]* @ax_rt_stk_act, i64 0, i64 0", "%b = bitcast i64* %a to i8*",
      // stack_t: the address, then size and flags (0)
@@ -9511,7 +9693,7 @@ fn emit_self(src: Str) -> Str { compile_ll_entry(src, "axc_main") }
 pub fn run_native(src: Str) -> i64 { run_ir(compile_ll(src)) }
 fn run_ir(ir: Str) -> i64 {
     let d = priv_dir()
-    if len(d) == 0 { let e = print(priv_err())  255 }
+    if len(d) == 0 { let e = eprint(priv_err())  255 }
     else {
         let stem = concat(d, "/run")
         let b = build_ll_at(stem, ir)
@@ -9738,18 +9920,18 @@ fn axc_check_native(file: Str) -> i64 {
         let src = unit_of_file(file)
         let ir = compile_ll_pos(src, file)
         if !dg_has(ir, "define i64 @ax_main", 0) && !has_fn_main(src) {
-            print("error: ${file} has no `main` — `ax check --native` checks a program; for a test unit, `ax test` prints the tier note (and `ax test --native-only` refuses the fallback)")
+            eprint("error: ${file} has no `main` — `ax check --native` checks a program; for a test unit, `ax test` prints the tier note (and `ax test --native-only` refuses the fallback)")
             1
         } else if no_native_main(ir, src) || ir_uses_runtime_effects(ir) || len(marker_err(ir)) > 0 {
             let rs = dyn_reasons(file, file, src, ir, true)
-            let h = print("not native: ${file} would run on the dynamic tier (interpreter); ${int_to_str(len(rs))} construct(s) prevent native compilation:")
+            let h = eprint("not native: ${file} would run on the dynamic tier (interpreter); ${int_to_str(len(rs))} construct(s) prevent native compilation:")
             let l = dyn_print_list(rs, 0)
             1
         } else { let ok = print("ok: ${file} compiles natively")  0 }
     }
 }
 fn has_fn_main(src: Str) -> Bool { dg_has(src, "fn main(", 0) }
-fn dyn_print_list(rs: Dyn, i: i64) -> i64 { if i < len(rs) { let p = print("  - ${get(rs, i)}")  dyn_print_list(rs, i + 1) } else { 0 } }
+fn dyn_print_list(rs: Dyn, i: i64) -> i64 { if i < len(rs) { let p = eprint("  - ${get(rs, i)}")  dyn_print_list(rs, i + 1) } else { 0 } }
 // the source-file argument of build/run/test/check: the first argv slot from 2 that is not a flag.
 fn nf_file() -> Str { nf_file_go(2) }
 fn nf_file_go(i: i64) -> Str { if i > 9 || (argv(i) == "--" && argv(1) == "run") { "" } else if pj_width(i) > 0 { nf_file_go(i + pj_width(i)) } else { argv(i) } }
@@ -9770,7 +9952,7 @@ fn axc_emit(file: Str, entry: Str) -> i64 {
     let ir = if len(e) > 0 { "" } else { compile_ll_entry_checked(u, if len(entry) == 0 { "main" } else { entry }) }
     if len(ir) == 0 {
         let e2 = if len(e) > 0 { dg_format_u(u, e) } else { unit_err(u_open(file)) }   // read again: the passes above changed the parsed unit
-        print(if len(e2) > 0 { e2 } else { "error: front-end check failed" })
+        eprint(if len(e2) > 0 { e2 } else { "error: front-end check failed" })
         1
     } else {
         print(ir)
@@ -10284,6 +10466,7 @@ fn dg_code(e: Str) -> Str {
     else if dg_has(e, "expected `field`, `field: pattern`", 0) { "AX0015" }
     else if dg_has(e, "this match is not exhaustive", 0) || dg_has(e, "this `let` pattern does not match", 0) || dg_has(e, "this loop's pattern does not match", 0) || dg_has(e, "every alternative of a `|`", 0) { "AX0005" }   // ADR-0217
     else if dg_has(e, "returns ", 0) { "AX0006" }                              // return mismatch
+    else if dg_has(e, "`handle` needs an effect", 0) || dg_has(e, "is written `handle` here", 0) || dg_has(e, "`try` needs a", 0) { "AX0002" }
     else if dg_has(e, "unclosed delimiter", 0) { "AX0002" }                    // parse
     else if dg_has(e, "unexpected token", 0) { "AX0002" }
     else if dg_has(e, "expected ", 0) { "AX0002" }
@@ -10515,7 +10698,7 @@ fn unit_warns(u: Dyn) -> Dyn {
     }
     out
 }
-fn unit_warn(u: Dyn) -> i64 { for w in unit_warns(u) { print(dg_warning(dg_format_u(u, w))) }  0 }
+fn unit_warn(u: Dyn) -> i64 { for w in unit_warns(u) { eprint(dg_warning(dg_format_u(u, w))) }  0 }
 fn dg_warning(s: Str) -> Str { "warning${substr(s, 5, len(s) - 5)}" }
 // the verdict as a JSON diagnostic line ("" = clean) — `axc check --json` (rung 3).
 pub fn unit_check_json(file: Str, src: Str) -> Str {
@@ -10530,7 +10713,7 @@ pub fn unit_check_json(file: Str, src: Str) -> Str {
 fn axc_check(file: Str) -> i64 {
     let u = u_open(file)
     let e = unit_err(u)
-    if len(e) == 0 { unit_warn(u)  print("ok")  0 } else { let p = print(e)  1 }
+    if len(e) == 0 { unit_warn(u)  print("ok")  0 } else { let p = eprint(e)  1 }
 }
 // `axc check --json <file.ax>` — the same verdict, one JSON object per diagnostic on stdout
 // (newline-delimited; today's front end reports the FIRST error, so at most one line). The
@@ -10562,7 +10745,7 @@ fn axc_check_restricted(file: Str, json: Bool) -> i64 {
     }
 }
 fn rst_print(u: Dyn, e: Str, json: Bool) -> i64 {
-    print(if json { dg_json_u(u, e) } else { dg_format_u(u, e) })
+    if json { print(dg_json_u(u, e)) } else { eprint(dg_format_u(u, e)) }
     0
 }
 // the same table compile_ll_entry builds. A rejected unit is not elaborated.
@@ -11515,7 +11698,7 @@ fn axc_verify(file: Str, strict: Bool, noz3: Bool, certf: Str, rcf: Str) -> i64 
     let e0 = unit_check_raw_im(u, false)       // an unproved `implement` is a line of the report
     let src = u_src(u)
     let e = if len(e0) == 0 { "" } else { dg_format_u(u, e0) }
-    if len(e) > 0 { let p = print(e)  1 }
+    if len(e) > 0 { let p = eprint(e)  1 }
     else {
         let zc0 = if noz3 { insert(dict(), "off", 1) } else { dict() }
         let zc = insert(zc0, "vloc", vl_make(u))
@@ -11588,18 +11771,18 @@ fn tst_drive(pre: Str, post: Str, mk: Str, st: Str) -> Dyn {
     let x = system("rm -f ${sh_path(mk)}; trap 'exit 130' INT; { ${pre} ${sh_quote(st)}${post} 2>&3 3>&-; } 3>&2 2>/dev/null; exit $?")
     let s = read_or_empty(mk)
     let n = len(s)
-    if x == 130 { let e = print("error: the test run was interrupted")  tst_res(130, "") }
+    if x == 130 { let e = eprint("error: the test run was interrupted")  tst_res(130, "") }
     else if n > 0 && char_at(s, n - 1) == "." {
         let r = substr(s, 0, n - 1)
         let bad = tst_nfail(r, 0) > 0
-        let e = if x != 0 && !bad { print("error: every test passed, but the test program then ended with status ${int_to_str(x)}") } else { "" }
+        let e = if x != 0 && !bad { eprint("error: every test passed, but the test program then ended with status ${int_to_str(x)}") } else { "" }
         tst_res(if x == 0 && !bad { 0 } else { 1 }, r)
     }
     // before the first test. The interpreter's own refusals exit 1 and have said why.
-    else if n == 0 { let e = if x == 1 { "" } else { print("error: the test program ended before its first test (status ${int_to_str(x)})") }  tst_res(1, "") }
+    else if n == 0 { let e = if x == 1 { "" } else { eprint("error: the test program ended before its first test (status ${int_to_str(x)})") }  tst_res(1, "") }
     else {
         let k = tst_sp(s, 0)
-        let e = if x == 0 { print(tst_early_exit_msg()) } else { "" }
+        let e = if x == 0 { eprint(tst_early_exit_msg()) } else { "" }
         let p = print("  FAIL ${substr(s, k + 1, n - k - 1)}${tst_why(x)}")
         tst_drive(pre, post, mk, concat(substr(s, 0, k), "1"))
     }
@@ -11634,7 +11817,7 @@ fn tst_check_once(u: Dyn) -> Str {
 }
 fn tst_verdict(un: Dyn, file: Str, e: Str) -> i64 {
     let name = fn(s: Str) => cx_dm_rep(s, entry_stem(get(un, "file")), entry_stem(file), 0, "")
-    if len(e) == 0 { for w in unit_warns(un) { print(name(dg_warning(tst_diag(un, file, w)))) }  0 } else { print(name(tst_diag(un, file, e)))  1 }
+    if len(e) == 0 { for w in unit_warns(un) { eprint(name(dg_warning(tst_diag(un, file, w)))) }  0 } else { eprint(name(tst_diag(un, file, e)))  1 }
 }
 // an error in the runner's own text is a test the runner cannot call: no position, but the rule
 fn tst_diag(un: Dyn, file: Str, e: Str) -> Str {
@@ -11704,7 +11887,7 @@ fn tst_record(rf: Str, rec: Dyn, sel: Dyn, names: Dyn, res: Dyn) -> i64 {
 }
 fn tst_print_all(xs: Dyn, i: i64) -> i64 { if i < len(xs) { let p = print(get(xs, i))  tst_print_all(xs, i + 1) } else { 0 } }
 fn tst_none(msg: Str) -> i64 {
-    if vf_has("--in-project") { let p = print("  (no test selected)")  4 } else { let p = print(msg)  1 }
+    if vf_has("--in-project") { let p = print("  (no test selected)")  4 } else { let p = eprint(msg)  1 }
 }
 
 // The driver holds no source, tree or IR (ADR-0188): `test-scan`, `test-check` and `test-emit`
@@ -11713,7 +11896,7 @@ fn axc_test(file: Str) -> i64 {
     let ae = tst_args_err(2, pj_argc(), 0, 0)
     let rf = concat(strip_ax(file), "__ntest.failed")
     let rec = pj_lines(read_or_empty(rf), 0, list())
-    if len(ae) > 0 { let p = print(ae)  1 }
+    if len(ae) > 0 { let p = eprint(ae)  1 }
     else if vf_has("--failed") && len(rec) == 0 { tst_none("error: no failed test is recorded for ${file}; run `ax test ${file}` first") }
     else {
         let sf = concat(strip_ax(file), "__ntest.scan")
@@ -11726,7 +11909,7 @@ fn axc_test(file: Str) -> i64 {
         let sel = tst_choose(names, 0, only, vf_has("--failed"), rec, list())
         if st == 1 { 1 }                                   // the child printed the diagnostic
         else if len(scan) == 0 { tst_phase_died("test-scan", st) }
-        else if len(names) == 0 && len(only) == 0 { let p = print("error: ${file} has no `test_*` function")  1 }
+        else if len(names) == 0 && len(only) == 0 { let p = eprint("error: ${file} has no `test_*` function")  1 }
         else if len(sel) == 0 { tst_none(if len(only) > 0 { "error: no selected test in ${file} matches `${only}`; `ax test --list ${file}` lists them" } else { "error: the failed tests recorded for ${file} are gone; run `ax test ${file}`" }) }
         else if vf_has("--list") { tst_print_all(sel, 0) }
         else {
@@ -11738,7 +11921,7 @@ fn axc_test(file: Str) -> i64 {
 }
 fn tst_tail(xs: Dyn, i: i64, out: Dyn) -> Dyn { if i < len(xs) { tst_tail(xs, i + 1, push(out, get(xs, i))) } else { out } }
 fn tst_phase_died(phase: Str, code: i64) -> i64 {
-    print("error: the compiler's `${phase}` phase ended abnormally (status ${int_to_str(code)}); no test ran")
+    eprint("error: the compiler's `${phase}` phase ended abnormally (status ${int_to_str(code)}); no test ran")
     1
 }
 // `axc test-scan <file>` (internal): the parse gates and the test names, for axc_test. 1 = a printed error,
@@ -11760,7 +11943,7 @@ fn axc_test_scan(file: Str) -> i64 {
     let be = if len(get(sc, 0)) > 0 { get(sc, 0) } else { res_dups([[entry_stem(file), read_file(file)]], 0) }
     let mt1 = phase_mem("axc_test:error_scans(lex/parse/sentinel/tail/bind)")
     let ft = get(sc, 1)
-    if len(be) > 0 { let p = print(dg_format(file, src, be))  1 }
+    if len(be) > 0 { let p = eprint(dg_format(file, src, be))  1 }
     else {
         let kind = if has(ft, "@borrow:") || has(ft, "@single:") || has(ft, "@defer:") { "resources" } else { "plain" }
         write_file(concat(strip_ax(file), "__ntest.scan"), "${kind}\n${join_nl(tst_pick(keys(ft), 0, list(), list()))}")
@@ -11780,7 +11963,7 @@ fn axc_test_emit(tfile: Str, file: Str) -> i64 {
     let mt4 = phase_mem("axc_test:after_compile_ll")
     if ir_uses_runtime_effects(ir) || len(marker_err(ir)) > 0 {
         // LOUD tier note (artex-avyu): a unit on the interpreter says so, with the cause (ADR-0166).
-        print(dyn_line(tfile, file, src2, ir, "this test unit"))
+        eprint(dyn_line(tfile, file, src2, ir, "this test unit"))
         if native_only() { 0 } else { rg8_note(ir) }
         4
     } else {
@@ -11808,13 +11991,13 @@ fn tst_run(file: Str, mem: Bool, names: Dyn, sel: Dyn) -> Dyn {
     let part = if len(sel) == len(names) { list() } else { sel }
     let rm = "rm -f ${sh_path(tfile)} ${sh_path(mk)}"
     if fe != 0 && (!open || mem) {
-        let e = if fe == 1 { "" } else { print("error: the checker did not finish on ${file} (status ${int_to_str(fe)}); no test ran") }
+        let e = if fe == 1 { "" } else { eprint("error: the checker did not finish on ${file} (status ${int_to_str(fe)}); no test ran") }
         let r = system(rm)
         tst_res(1, "")
     } else if open && (fe == 0 || len(get(un, 1)) == 0 || native_only()) {
-        let e = if fe == 0 { print("error: ${file} passes the checker, so its `ax:test-unchecked` line is not needed; remove it") }
-            else if len(get(un, 1)) == 0 { print("error: the `ax:test-unchecked` line in ${file} gives no reason") }
-            else { print("error: the checker rejects ${file} (its `ax:test-unchecked` line allows that), so it has no native form, and --native-only forbids the interpreter") }
+        let e = if fe == 0 { eprint("error: ${file} passes the checker, so its `ax:test-unchecked` line is not needed; remove it") }
+            else if len(get(un, 1)) == 0 { eprint("error: the `ax:test-unchecked` line in ${file} gives no reason") }
+            else { eprint("error: the checker rejects ${file} (its `ax:test-unchecked` line allows that), so it has no native form, and --native-only forbids the interpreter") }
         let r = system(rm)
         tst_res(1, "")
     } else if em != 0 && !tdyn {
@@ -11825,7 +12008,7 @@ fn tst_run(file: Str, mem: Bool, names: Dyn, sel: Dyn) -> Dyn {
         let r = system(rm)
         tst_res(1, "")
     } else if open || tdyn {
-        let e = if open { print("note: `ax check` rejects this test unit, and it runs on the dynamic tier (interpreter) anyway: ax:test-unchecked: ${get(un, 1)}") }
+        let e = if open { eprint("note: `ax check` rejects this test unit, and it runs on the dynamic tier (interpreter) anyway: ax:test-unchecked: ${get(un, 1)}") }
             else { "" }
         let r0 = system(rm)
         let res = tst_interp(file, mk, part)
@@ -11834,7 +12017,7 @@ fn tst_run(file: Str, mem: Bool, names: Dyn, sel: Dyn) -> Dyn {
     } else {
         let stem = strip_ax(tfile)
         let rc = link_ll_at(stem, gc_link_arg())
-        let res = if rc == 0 { tst_drive("${stack_of(false)}${sh_quote(run_path(stem))}", "", mk, "") } else { let e = print(link_err())  tst_res(1, "") }
+        let res = if rc == 0 { tst_drive("${stack_of(false)}${sh_quote(run_path(stem))}", "", mk, "") } else { let e = eprint(link_err())  tst_res(1, "") }
         let r = system("${rm} ${sh_path(stem)} ${sh_path(concat(stem, ".ll"))} ${sh_path(concat(stem, ".rt.ll"))} ${sh_path(concat(stem, ".manual.ll"))}")
         res
     }
@@ -11849,21 +12032,21 @@ fn axc_test_build(file: Str, mark: Str) -> i64 {
     let e = unit_err(u)
     let src = u_src(u)
     let names = if len(e) > 0 { list() } else { tst_pick(keys(get(tst_front_scan(src), 1)), 0, list(), list()) }
-    if len(e) > 0 { print(e)  3 }
-    else if len(names) == 0 { print("error: ${file} has no `test_*` function")  3 }
+    if len(e) > 0 { eprint(e)  3 }
+    else if len(names) == 0 { eprint("error: ${file} has no `test_*` function")  3 }
     else {
         let tfile = concat(strip_ax(file), "__ntest.ax")
         write_file(tfile, concat(read_file(file), tst_runner(names, concat("stdout:", mark))))
         let src2 = unit_of_file(tfile)
         let fe = front_err(src2)
         let ir = if len(fe) > 0 { "" } else { compile_ll_test(src2, unit_locs(src2, tfile), file) }
-        if len(fe) > 0 { print(tst_diag(u_of(tfile, src2), file, fe))  3 }
+        if len(fe) > 0 { eprint(tst_diag(u_of(tfile, src2), file, fe))  3 }
         else if dg_has(ir, "define i64 @ax___ax_main", 0) == false || ir_uses_runtime_effects(ir) || len(marker_err(ir)) > 0 {
-            print(dyn_line(tfile, file, src2, ir, "this test unit"))
+            eprint(dyn_line(tfile, file, src2, ir, "this test unit"))
             3
         }
         else if build_ll_at(strip_ax(tfile), ir) == 0 { 0 }
-        else { print(link_err())  1 }
+        else { eprint(link_err())  1 }
     }
 }
 
@@ -12140,13 +12323,13 @@ fn axc_interp_run1(file: Str) -> i64 {
     let u = u_open_run(file)
     let src = u_src(u)
     let pe = interp_parse_gate(u)
-    if len(pe) > 0 { let p = print(dg_format_u(u, pe))  1 }
+    if len(pe) > 0 { let p = eprint(dg_format_u(u, pe))  1 }
     else {
         let ue = interp_unresolved_use_err(file, "interp-run")
-        if len(ue) > 0 { let p = print(ue)  1 }
+        if len(ue) > 0 { let p = eprint(ue)  1 }
         else {
             let re = reserved_collision_in(u_ghost(u))
-            if len(re) > 0 { let p = print(dg_format_u(u, re))  1 }
+            if len(re) > 0 { let p = eprint(dg_format_u(u, re))  1 }
             else { prep_run_at(src, file, u_run_table(u)) }
         }
     }
@@ -12156,7 +12339,7 @@ fn axc_interp_run1(file: Str) -> i64 {
 // counted and the rest still run (tst_drive).
 fn axc_interp_test(file: Str) -> i64 {
     let d = priv_dir()
-    if len(d) == 0 { let e = print(priv_err())  1 }
+    if len(d) == 0 { let e = eprint(priv_err())  1 }
     else {
         let r = tst_interp(file, "${d}/state", pj_words(3))
         let rm = system(priv_rm(d))
@@ -12172,7 +12355,7 @@ fn axc_interp_test_run(file: Str, mk: Str, st: Str) -> i64 {
     let u = u_open_run(file)
     let pe = if len(st) == 0 { interp_parse_gate(u) } else { "" }
     let e = if len(pe) > 0 { dg_format_u(u, pe) } else if len(st) == 0 { interp_unresolved_use_err(file, "interp-test") } else { "" }
-    if len(e) > 0 { let p = print(e)  1 } else { prep_tests_at(u_src(u), file, u_run_table(u), mk, st, pj_words(5)) }
+    if len(e) > 0 { let p = eprint(e)  1 } else { prep_tests_at(u_src(u), file, u_run_table(u), mk, st, pj_words(5)) }
 }
 // ── runtime-export name collisions (artex-aw1k) ───────────────────────────────────────────────────
 // ll_sym prefixes EVERY user fn `foo` with `ax_` (NORMAL mode, cabi 0) — the compiled symbol is
@@ -12387,7 +12570,7 @@ fn mac_files(i: i64, acc: Dyn) -> Dyn {
     if len(f) == 0 { acc } else {
         let t = read_file(f)
         let o = if len(f) > 3 && substr(f, len(f) - 3, 3) == ".ll" { oa_object(t) } else { ["", t] }
-        if len(o[0]) > 0 { print(o[0])  list() } else { mac_files(i + 1, push(acc, o[1])) }
+        if len(o[0]) > 0 { eprint(o[0])  list() } else { mac_files(i + 1, push(acc, o[1])) }
     }
 }
 fn mac_linked(files: List[Str], id: Str, lib: Bool) -> List[Str] { if len(files) == 0 { ["own backend: nothing to link", ""] } else { mo_link(files, id, lib) } }
@@ -12395,9 +12578,9 @@ fn llvm_files(i: i64, acc: Dyn) -> Dyn { if len(argv(i)) > 0 { llvm_files(i + 1,
 fn strip_ll(f: Str) -> Str { substr(f, 0, len(f) - 3) }
 // write an executable; 1 and the reason when there is none
 fn own_put(out: Str, r: List[Str]) -> i64 {
-    if len(r[0]) > 0 { print(r[0])  1 }
+    if len(r[0]) > 0 { eprint(r[0])  1 }
     else if len(r[1]) > 0 && ow_write(out, r[1], true) { 0 }
-    else { print("own backend: cannot make ${out}")  1 }
+    else { eprint("own backend: cannot make ${out}")  1 }
 }
 // LLVM's opt and llc: from $AX_LLVM_BIN, else from the PATH, also under the names Debian gives them. The answer is
 // the shell text that sets $o and $l.
@@ -12427,7 +12610,7 @@ fn own_link(stem: Str, base: Str, mx: Str) -> i64 {
     let ir = read_file(concat(stem, ".ll"))
     if backend() == "own" && len(mx) == 0 { return own_put(stem, ow_exe(ir, base)) }
     let o = if backend() == "own" { ow_object(ir) } else { let t = llvm_object(stem, "", false)  if len(t) > 0 { ["", t] } else { ["LLVM did not compile the program", ""] } }
-    if len(o[0]) > 0 { print(o[0])  1 } else { own_put(stem, lk_exe(if len(mx) > 0 { [o[1], mx] } else { [o[1]] }, base)) }
+    if len(o[0]) > 0 { eprint(o[0])  1 } else { own_put(stem, lk_exe(if len(mx) > 0 { [o[1], mx] } else { [o[1]] }, base)) }
 }
 // The runtime as a program: the file built beside axc while its sources are the current ones, else made here.
 // The one LLVM compiled when the build had LLVM, for both backends (ADR-0238).
@@ -12448,7 +12631,7 @@ fn own_part(path: Str, ir: Str) -> Str {
     let t = if len(path) > 0 { read_file(path) } else { ir }
     if len(t) > 3 && substr(t, 1, 3) == "ELF" { t } else {
         let o = ow_object(t)
-        if len(o[0]) > 0 { print(o[0])  "" } else { o[1] }
+        if len(o[0]) > 0 { eprint(o[0])  "" } else { o[1] }
     }
 }
 // the base from its modules; `more` = one more object, or ""
@@ -12460,7 +12643,7 @@ fn own_made(more: Str, gc: i64) -> Str {
     push(parts, own_part(r, if len(r) > 0 { "" } else { compile_ll_lib(read_file(rt_src_path())) }))
     if len(more) > 0 { push(parts, more) }
     let b = lk_base(parts)
-    if len(b[0]) > 0 { print(b[0])  "" } else { b[1] }
+    if len(b[0]) > 0 { eprint(b[0])  "" } else { b[1] }
 }
 // The same with the interpreter in it (the object at `interp_o`): what a program that needs it goes on top of.
 fn own_interp_base(gc: i64, interp_o: Str) -> Str {
@@ -12472,7 +12655,7 @@ fn own_interp_base(gc: i64, interp_o: Str) -> Str {
 fn mac_object(stem: Str) -> Str {
     if backend() == "llvm" { return llvm_object(stem, "", false) }
     let o = oa_object(read_file(concat(stem, ".ll")))
-    if len(o[0]) > 0 { print(o[0]) }
+    if len(o[0]) > 0 { eprint(o[0]) }
     o[1]
 }
 // Apple Silicon: a module of the runtime as an object, from a file (an object or IR) or from this IR
@@ -12554,7 +12737,7 @@ fn axc_build(file: Str) -> i64 {
         let ir = compile_ll_pos(src, file)   // front end already passed above; emit directly (ADR-0148 L1: positioned deaths, user unit)
         let stem = out_stem(file)
         if !dg_has(ir, "define i64 @ax_main", 0) && !has_fn_main(src) {
-            print("error: ${file} has no `main`")
+            eprint("error: ${file} has no `main`")
             1
         } else {
         // effect gradient (ADR-0085): if the program has an un-native effect shape (an ax_eff call
@@ -12567,10 +12750,10 @@ fn axc_build(file: Str) -> i64 {
         // failure or garbage; --native-only / AX_NATIVE_ONLY=1 turns any fallback into an error.
         let cerr = marker_err(ir)
         let isdyn = ue || len(cerr) > 0 || no_native_main(ir, src)
-        if isdyn && native_only() { let e3 = print(dyn_line(file, file, src, ir, "this program"))  1 }
+        if isdyn && native_only() { let e3 = eprint(dyn_line(file, file, src, ir, "this program"))  1 }
         else {
         let rc = if isdyn {
-            print(dyn_line(file, file, src, ir, "this program"))
+            eprint(dyn_line(file, file, src, ir, "this program"))
             let n8b = rg8_note(ir)
             let ilib = interp_lib_path()
             let place = locs_pack(file, unit_locs(src, file))
@@ -12578,7 +12761,7 @@ fn axc_build(file: Str) -> i64 {
             else { build_ll_gc_at(stem, compile_interp_exe(unit_of_file(interp_src_path()), src, place), gc_link_arg_dyn()) }
         } else { build_ll_at(stem, ir) }
         if out_done(stem, rc) == 0 { print("ax: built ${if len(pj_out()) > 0 { pj_out() } else { stem }}")  0 }
-        else { let e = print(link_err())  1 }
+        else { let e = eprint(link_err())  1 }
         }
         }
     }
@@ -12597,7 +12780,7 @@ fn axc_build(file: Str) -> i64 {
 // a semantic GC no-op — lifetimes are unobservable absent manual free).
 fn rg8_note(ir: Str) -> i64 {
     if dg_has(ir, "call i64 @ax_region_enter", 0) {
-        let p = print("note: this unit carries region brackets, and on the dynamic tier a region is a GC no-op — the collector owns reclamation, allocations take the tracked heap, and the bracket buys no arena (values are identical; the no-churn guarantee is native-tier only — ADR-0153 row 8)")
+        let p = eprint("note: this unit carries region brackets, and on the dynamic tier a region is a GC no-op — the collector owns reclamation, allocations take the tracked heap, and the bracket buys no arena (values are identical; the no-churn guarantee is native-tier only — ADR-0153 row 8)")
         0
     } else { 0 }
 }
@@ -12610,14 +12793,14 @@ fn axc_run(file: Str) -> i64 {
     else {
         let ir = compile_ll_pos(src, file)   // ADR-0148 L1: positioned injected deaths, user unit
         if !dg_has(ir, "define i64 @ax_main", 0) && !has_fn_main(src) {
-            print("error: ${file} has no `main`")
+            eprint("error: ${file} has no `main`")
             1
         } else if no_native_main(ir, src) || ir_uses_runtime_effects(ir) || len(marker_err(ir)) > 0 {
             // ADR-0166: the specific one-line note (cause + file:line:col); a marked shape falls back
             // too (it passed the front end; the interpreter runs it). --native-only refuses instead.
-            if native_only() { let e3 = print(dyn_line(file, file, src, ir, "this program"))  1 }
+            if native_only() { let e3 = eprint(dyn_line(file, file, src, ir, "this program"))  1 }
             else {
-                print(dyn_line(file, file, src, ir, "this program"))
+                eprint(dyn_line(file, file, src, ir, "this program"))
                 let n8c = rg8_note(ir)
                 interp_child("interp-run", file)     // GC-armed child (ADR-0119)
             }
@@ -12627,7 +12810,7 @@ fn axc_run(file: Str) -> i64 {
             let exe = if len(pj_out()) > 0 { pj_out() } else { stem }
             // `; exit $?` keeps the shell alive as the parent: a program killed by a signal then reports
             // 128+n, where an exec'd one reached system() as a raw signal status and read as 0 (artex-o9u.8)
-            if rc == 0 { system("${stack_of(false)}${sh_quote(run_path(exe))}${pj_prog_args()}; exit $?") } else { let e = print(link_err())  255 }
+            if rc == 0 { system("${stack_of(false)}${sh_quote(run_path(exe))}${pj_prog_args()}; exit $?") } else { let e = eprint(link_err())  255 }
         }
     }
 }
@@ -12729,7 +12912,7 @@ fn axc_doc(file: Str) -> i64 {
 fn axc_expand(file: Str, all: Bool) -> i64 {
     let u = u_open(file)
     let e = unit_syntax_raw(u)
-    if len(e) > 0 { print(dg_format_u(u, e))  1 }
+    if len(e) > 0 { eprint(dg_format_u(u, e))  1 }
     else {
         let srcs = get(u_plan(u), 1)
         let s = fmt_src(if all { u_src(u) } else { get(get(srcs, len(srcs) - 1), 0) })
@@ -12837,15 +13020,15 @@ fn ex_list_go(i: i64, acc: Str) -> Str {
 fn ex_codes() -> Str { ex_list_go(0, "") }
 fn axc_explain(arg: Str) -> i64 {
     if len(arg) == 0 {
-        let u = print("usage: axc explain <AXnnnn>")
-        let l = print(concat("known codes: ", ex_codes()))
+        let u = eprint("usage: axc explain <AXnnnn>")
+        let l = eprint(concat("known codes: ", ex_codes()))
         1
     } else {
         let code = ex_norm(arg)
         let t = explain_text(code)
         if len(t) > 0 { let p = print(concat(concat(code, ": "), t))  0 }
         else {
-            let e = print(concat(concat("error: unknown error code `", arg), concat("` — valid codes are AX0000..AX", ex_pad4(int_to_str(ex_code_max())))))
+            let e = eprint(concat(concat("error: unknown error code `", arg), concat("` — valid codes are AX0000..AX", ex_pad4(int_to_str(ex_code_max())))))
             1
         }
     }
@@ -12946,7 +13129,7 @@ fn axc_verify_oracle(file: Str, oracle: Bool, leandir: Str) -> i64 {
     let u = u_open(file)
     let e = unit_err(u)
     let src = u_src(u)
-    if len(e) > 0 { let p = print(e)  1 }
+    if len(e) > 0 { let p = eprint(e)  1 }
     else {
         let ft = parse_unit(src)
         let zc1 = if oracle { dict() } else { insert(dict(), "off", 1) }
@@ -12964,7 +13147,7 @@ fn axc_verify_oracle(file: Str, oracle: Bool, leandir: Str) -> i64 {
         if bad > 0 { 1 } else { 0 }
     }
 }
-fn ck_errs(ws: Dyn, i: i64) -> i64 { if i < len(ws) { let p = print("INTERNAL ERROR  ${get(ws, i)}")  ck_errs(ws, i + 1) } else { 0 } }
+fn ck_errs(ws: Dyn, i: i64) -> i64 { if i < len(ws) { let p = eprint("INTERNAL ERROR  ${get(ws, i)}")  ck_errs(ws, i + 1) } else { 0 } }
 // the verify flags (any order, before or after the file): --strict, --no-z3, --oracle, and the
 // valued --cert <file> / --lean <dir> (ADR-0164). A `--` ends them: what follows is the program's.
 fn vf_flag(a: Str) -> Bool { a == "--strict" || a == "--no-z3" || a == "--oracle" || a == "--profile" }
@@ -13018,15 +13201,15 @@ fn axc_main() -> i64 {
     let mm = if cmd == "build" || cmd == "run" || cmd == "test" { let me = memory_mode_err(getenv("AX_MEMORY"), getenv("AX_GC"))  if len(me) > 0 { me } else { let be = backend_err()  if len(be) > 0 { be } else { mx_env_err() } } } else { "" }
     // `test` reads its own (tst_args_err)
     let oe = if len(src) > 0 && (cmd == "check" || cmd == "verify" || cmd == "build" || cmd == "run") { let e = file_opts_err(cmd)  if len(e) > 0 { e } else { out_err() } } else { "" }
-    if len(mm) > 0 { let e = print("error: ${mm}")  1 }
-    else if len(oe) > 0 { let e = print(oe)  1 }
+    if len(mm) > 0 { let e = eprint("error: ${mm}")  1 }
+    else if len(oe) > 0 { let e = eprint(oe)  1 }
     else if cmd == "verify" && vf_has("--profile") && len(src) == 0 { let e = print(vprof_render())  0 }
     else if cmd == "new" { pj_new() }
     else if pj_is_script(cmd) { pj_script() }
     else if len(src) == 0 && (cmd == "check" || cmd == "verify" || cmd == "test" || cmd == "build" || cmd == "run") { pj_main(cmd, backend()) }   // no file: the enclosing project (ADR-0181)
-    else if tf && len(src) == 0 { let e = print("usage: axc ${cmd} <file.ax>")  1 }
-    else if probe == 0 - 1 { let e = print("error: no such file: ${src}")  1 }
-    else if probe == 0 { let e = print("error: not a readable file (a directory?): ${src}")  1 }
+    else if tf && len(src) == 0 { let e = eprint("usage: axc ${cmd} <file.ax>")  1 }
+    else if probe == 0 - 1 { let e = eprint("error: no such file: ${src}")  1 }
+    else if probe == 0 { let e = eprint("error: not a readable file (a directory?): ${src}")  1 }
     else if cmd == "check" { if vf_has("--restricted") { axc_check_restricted(nf_file(), vf_has("--json")) } else if vf_has("--json") { axc_check_json(nf_file()) } else if vf_has("--native") { axc_check_native(nf_file()) } else { axc_check(nf_file()) } }
     else if cmd == "verify" {
         // `--lean`/`--oracle` together with `--cert`/`--receipt`: both run (the export first, then
@@ -13051,7 +13234,7 @@ fn axc_main() -> i64 {
     // internal (ADR-0212): `own-obj in.ll out.o`
     else if cmd == "own-obj" {
         let r = ow_object(read_file(argv(2)))
-        if len(r[0]) > 0 { print(r[0])  1 } else if ow_write(argv(3), r[1], false) { 0 } else { print("own backend: cannot write ${argv(3)}")  1 }
+        if len(r[0]) > 0 { eprint(r[0])  1 } else if ow_write(argv(3), r[1], false) { 0 } else { eprint("own backend: cannot write ${argv(3)}")  1 }
     }
     // internal: `own-base out in.ll..` writes own.exe or owngc.exe from the runtime's IR, without a linker
     else if cmd == "own-base" {
@@ -13096,7 +13279,7 @@ fn axc_main() -> i64 {
     // fallbacks of `run` and `test` — same resolve + entry the in-process paths used.
     // exit-honest (ADR-0134 M1, artex-1x3e): a runtime perform-death mid-program makes the
     // process exit 1 even when main() answers 0 — CI/shell-visible failure, not silent success.
-    else if cmd == "test-build" { if file_probe(argv(2)) == 1 { axc_test_build(argv(2), argv(3)) } else { print("error: no such file: ${argv(2)}")  1 } }
+    else if cmd == "test-build" { if file_probe(argv(2)) == 1 { axc_test_build(argv(2), argv(3)) } else { eprint("error: no such file: ${argv(2)}")  1 } }
     else if cmd == "interp-run" { axc_interp_run(argv(2)) }
     else if cmd == "interp-test" { axc_interp_test(argv(2)) }
     // internal (ADR-0187): one process of an interpreted test run, and `ax test`'s checker verdict
@@ -13114,9 +13297,9 @@ fn axc_main() -> i64 {
     // F6 companion). Distinct from `front-check` (tc+gd-only, verdict-silent): this runs the FULL
     // unit_check_err (resolution+visibility+typecheck+grade) they used in-process and PRINTS its
     // diagnostic (byte-identical to the former in-process print), exit 1; a clean unit exits 0 silent.
-    else if cmd == "unit-check" { let u = u_open(argv(2))  let e = unit_err(u)  if len(e) == 0 { unit_warn(u) } else { let p = print(e)  1 } }
+    else if cmd == "unit-check" { let u = u_open(argv(2))  let e = unit_err(u)  if len(e) == 0 { unit_warn(u) } else { let p = eprint(e)  1 } }
     else {
-        print("usage: axc <check|verify|test|build|run|emit|emit-lib|emit-gc|emit-applib|doc|spec|expand|explain|fmt|repl|lsp> <file.ax>, or axc new <name>")
+        eprint("usage: axc <check|verify|test|build|run|emit|emit-lib|emit-gc|emit-applib|doc|spec|expand|explain|fmt|repl|lsp> <file.ax>, or axc new <name>")
         2
     }
 }

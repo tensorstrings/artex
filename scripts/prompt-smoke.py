@@ -297,7 +297,7 @@ def test_session():
     """from a pipe: `>` a value, `=` a line the program prints, `!` part of an error"""
     ls = SESSION.strip("\n").split("\n")
     text = "\n".join(l for l in ls if l[:2] not in ("> ", "= ", "! "))
-    r = subprocess.run([AX, "repl"], input=text, capture_output=True, text=True, timeout=60)
+    r = subprocess.run([AX, "repl"], input=text, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=60)
     out = r.stdout
     for l in ls:
         if l[:2] in ("> ", "= "): assert out.startswith(l[2:] + "\n"), f"want {l}\ngot {out[:400]}"; out = out[len(l) - 1:]
@@ -306,6 +306,11 @@ def test_session():
             assert head.startswith("error") and l[2:] in head and "__" not in head, f"want {l}\ngot {out[:400]}"
             out = rest
     assert out == "" and r.returncode == 0, (out, r)
+    # the errors are on standard error, everything else on standard output
+    r = subprocess.run([AX, "repl"], input=text, capture_output=True, text=True, timeout=60)
+    errs = [l[2:] for l in ls if l[:2] == "! "]
+    assert r.stdout == "".join(l[2:] + "\n" for l in ls if l[:2] in ("> ", "= ")), r.stdout
+    assert all(e in r.stderr for e in errs) and r.stderr.count("\nerror") + 1 == len(errs), r.stderr
 
 
 def late(*_): raise AssertionError("not finished after 180 seconds")
