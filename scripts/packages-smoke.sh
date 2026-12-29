@@ -132,6 +132,57 @@ refused "an update that brings a package that can read the environment" "base 1.
 ok "allowed too" "$ax" update log --allow env; has "allowed too" "$(cat artex.lock)" " may=env"
 PATH="$old"
 
+# ── one program that names its packages itself; the project around it does not count
+mkdir -p "$d/s/sub"; cd "$d/s"; printf 'name = around\nentry = main.ax\n' > artex.pkg; printf 'pub fn beside() -> i64 { 3 }\n' > sub/helper.ax
+printf '#!%s/scripts/ax\n// what it does\nuse json::num::{number}\nuse helper::{beside}\nfn main() -> i64 { print("${number() + beside()} ${argv(1)}")  0 }\n' "$root" > sub/s.ax; chmod +x sub/s.ax
+ok "add to a program" "$ax" add "$json" 1.2.0 --script sub/s.ax
+[ "$(sed -n 2p sub/s.ax)" = "// dep json = $json 1.2.0 sha256:$hash" ] || no "the line" "$(cat sub/s.ax)"
+ok "run it" sub/s.ax hi; has "run it" "$out" "123 hi"; [ ! -e artex.lock ] && [ ! -e sub/artex.lock ] || no "a lock file beside a program"
+ok "check it" "$ax" check sub/s.ax; ok "from its directory, offline" env -C sub AX_OFFLINE=1 AX_LOCKED=1 "$ax" s.ax; has "offline" "$out" "123"
+refused "twice" "line 2 has this package already" "$ax" add "$json" --script sub/s.ax
+mv "$XDG_CACHE_HOME" "$d/cache3"; refused "offline, nothing here" "may not be used" env AX_OFFLINE=1 "$ax" sub/s.ax; ok "on a new machine" "$ax" sub/s.ax x; has "on a new machine" "$out" "123 x"
+sed 's/sha256:..../sha256:0000/' sub/s.ax > sub/w.ax; refused "a wrong hash" "is not what line 2 of sub/w.ax names" "$ax" sub/w.ax
+sed 's/ sha256:.*//' sub/s.ax > sub/n.ax; ok "without a hash" "$ax" sub/n.ax y; has "without a hash" "$out" "123 y"
+sed 's/ 1\.2\.0 .*/ 9/' sub/s.ax > sub/v.ax; refused "a wrong line" "sub/v.ax:2:" "$ax" check sub/v.ax
+ok "from standard input" env -C sub "$ax" - z < sub/n.ax; has "from standard input" "$out" "123 z"
+printf 'fn test_n() -> i64 { if number() == 120 { 0 } else { 1 } }\n' | cat sub/n.ax - > sub/t.ax; ok "test it" "$ax" test sub/t.ax; has "test it" "$out" "1 passed"
+printf 'dep json = %s 1.2.0 sha256:%s\n' "$json" "$hash" >> artex.pkg; printf 'fn main() -> i64 { 0 }\n' > main.ax; refused "a hash in artex.pkg" "is in \`artex.lock\`" "$ax" check main.ax
+export PATH="$d/bin:$PATH" GIT_CONFIG_KEY_0="url.$json.insteadOf" GIT_CONFIG_VALUE_0="https://example.invalid/json"
+calc 0.3.2 1.2.0; j=https://example.invalid/json; h100="$(cd "$d/json" && git show v1.0.0:artex.pkg > "$d/p1" && git show v1.0.0:num.ax > "$d/p2" && printf '%s  artex.pkg\n%s  num.ax\n' "$(sha256sum < "$d/p1" | cut -c1-64)" "$(sha256sum < "$d/p2" | cut -c1-64)" | sha256sum | cut -c1-64)"
+printf '// dep json = %s 1.0.0 sha256:%s\n// dep calc = %s 0.3.2\nuse json::num::{number}\nfn main() -> i64 { number() }\n' "$j" "$h100" "$calcu" > two.ax
+refused "a hash that another package outgrows" "holds $j at 1.0.0, and another package needs 1.2.0" "$ax" check two.ax
+
+# ── ax x: the program of a package, with a package below it
+mkdir "$d/empty"; cd "$d/empty"
+printf 'use calc::{twice}\nfn main() -> i64 { print("twice ${twice()} ${argv(1)} ${argv(2)}")  5 }\n' > "$d/calc/main.ax"; calc 0.4.0 1.2.0
+o="$("$ax" x "$calcu" a 'b c' 2> "$d/err")"; [ $? = 5 ] || no "x: the exit status"; has "x" "$o" "twice 240 a b c"; has "x says what it fetched" "$(cat "$d/err")" "calc 0.4.0"
+ok "x, a version, offline" sh -c 'AX_OFFLINE=1 "$1" x "$2@0.4.0" q || [ $? = 5 ]' - "$ax" "$calcu"; has "x again" "$out" "twice 240 q"
+refused "x, the newest, offline" "name a version" env AX_OFFLINE=1 "$ax" x "$calcu"
+refused "x, a library" "is a library: it has no program \`main.ax\`" "$ax" x "$json"
+[ -z "$(ls -A)" ] || no "x left something" "$(ls -A)"
+[ -z "$(find "$XDG_CACHE_HOME/artex/pkg" -name artex.lock -o -name target)" ] || no "x wrote into a package"
+export PATH="$old"
+
+# ── ax publish: what is new decides the version
+mkdir "$d/pub"; cd "$d/pub"; pv() { sed -i.b "s/^version.*/version = $1/" artex.pkg; rm -f artex.pkg.b; }; ci() { git add -A && git commit -qm c; }
+printf 'name = pub\nversion = 1.0.0\npublic = shape\n' > artex.pkg; printf 'use std::generic::{Show}\npub struct P { x: i64 }\ninstance Show[P] { show(a) = "p" }\npub fn area(w: i64, h: i64) -> i64 { w * h }\n' > shape.ax
+printf 'use shape::{area}\nfn test_area() -> i64 { if area(2, 3) == 6 { 0 } else { 1 } }\n' > shape_tests.ax
+refused "publish, no repository" "no git repository" "$ax" publish
+git init -q -b main .; ci; echo x > notes.txt; ok "publish the first" "$ax" publish; has "publish the first" "$out" "git push origin HEAD v1.0.0"; [ "$(git tag)" = v1.0.0 ] || no "no tag"
+refused "publish twice" "is there already" "$ax" publish
+printf 'pub fn corner() -> i64 { 1 }\n' >> shape.ax; pv 1.0.1; refused "not committed" "is not committed" "$ax" publish
+ci; refused "too small for an addition" "1.1.0 is the smallest" "$ax" publish; has "too small" "$out" "adds          new \`shape::corner\`"
+pv 1.1.0; ci; ok "publish, a dry run" "$ax" publish --dry-run; [ "$(git tag)" = v1.0.0 ] || no "a dry run tagged"; ok "publish an addition" "$ax" publish
+sed -i.b 's/h: i64)/h: i64 where 0 <= h)/; s/{ w \* h }/{ let c = getenv("X")  w * h }/' shape.ax; rm shape.ax.b; pv 1.2.0; ci
+refused "a parameter that asks for more" "2.0.0 is the smallest" "$ax" publish; has "why" "$out" "\`h\` must now meet \`where 0 <= h\`"; has "words" "$out" "can now use env"
+ok "publish all the same" "$ax" publish --any-version; has "all the same" "$out" "because of --any-version"
+sed -i.b 's/== 6/== 7/' shape_tests.ax; rm shape_tests.ax.b; pv 1.2.1; ci; refused "a test fails" "a test fails; nothing was tagged" "$ax" publish
+sed -i.b 's/== 7/== 6/' shape_tests.ax; rm shape_tests.ax.b; printf 'dep j = ../json\n' >> artex.pkg; ci; refused "a directory" "nobody else has \`../json\`" "$ax" publish
+sed -i.b '/^dep/d' artex.pkg; rm artex.pkg.b; echo 'data/' > .gitignore; mkdir data; printf 'pub fn k() -> i64 { 1 }\n' > data/k.ax; printf 'use data::k::{k}\npub fn kk() -> i64 { k() }\n' >> shape.ax; pv 1.3.0; ci
+refused "a file that others do not get" "does not stand by itself" "$ax" publish; [ "$(git tag | wc -l)" -eq 3 ] || no "a refused publish tagged" "$(git tag)"
+[ -z "$(find "$XDG_CACHE_HOME" -name 'tmp.*')" ] || no "publish left a temporary directory"
+app user; printf 'use pub::shape::{area}\nfn main() -> i64 { print(area(2, 5))  0 }\n' > main.ax; ok "add what was published" "$ax" add "file://$d/pub" 1.1.0 --as pub_; sed -i.b 's/pub::/pub_::/' main.ax; ok "use what was published" "$ax" run; has "use what was published" "$out" 10
+
 # ── what a repository must not do
 repo evil; printf 'name = evil\n' > "$d/evil/artex.pkg"; printf 'pub fn f() -> i64 { 1 }\n' > "$d/evil/f.ax"; release evil 1.0.0
 evil="file://$d/evil"; app f
