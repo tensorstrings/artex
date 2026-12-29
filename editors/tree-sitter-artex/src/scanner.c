@@ -5,7 +5,8 @@
 //   * a `(` or `[` with only whitespace between it and the start of its line opens a new expression;
 //   * so does a `(` directly after a space or tab, when the last token was a `)`;
 //   * so does one behind `return`: it opens the value;
-//   * any other `(` or `[` continues what it follows.
+//   * any other `(` or `[` continues what it follows;
+//   * a line that starts with `-1 =>`, `-1 | 2 =>` or `-1 if c =>` is the next arm of a `match` (lx_neg_arm).
 //
 // The first case needs no memory: the parser calls the scanner again after each comment, and the
 // lexer too looks back only as far as the last comment. The second does, because a scanner cannot
@@ -24,6 +25,7 @@ enum TokenType {
   CLOSE_PAREN,
   OPEN_BRACKET,
   RETURN,
+  ARM_MINUS,
 };
 
 typedef struct {
@@ -101,6 +103,41 @@ static bool is_word(int32_t c) {
   return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
+static void skip_gap(TSLexer *lexer) {
+  while (lexer->lookahead == ' ' || lexer->lookahead == '\t') lexer->advance(lexer, false);
+}
+
+// Behind the `-` that starts a line: integers with `|` between them, then `=>` or a guard with one.
+static bool negative_arm_follows(TSLexer *lexer) {
+  for (;;) {
+    skip_gap(lexer);
+    if (lexer->lookahead == '-') {
+      lexer->advance(lexer, false);
+      skip_gap(lexer);
+    }
+    if (lexer->lookahead < '0' || lexer->lookahead > '9') return false;
+    while (is_word(lexer->lookahead)) lexer->advance(lexer, false);
+    skip_gap(lexer);
+    if (lexer->lookahead != '|') break;
+    lexer->advance(lexer, false);
+  }
+  if (lexer->lookahead == 'i') {
+    lexer->advance(lexer, false);
+    if (lexer->lookahead != 'f') return false;
+    lexer->advance(lexer, false);
+    if (is_word(lexer->lookahead)) return false;
+    while (lexer->lookahead != '\n' && lexer->lookahead != '{' && !lexer->eof(lexer)) {
+      bool equals = lexer->lookahead == '=';
+      lexer->advance(lexer, false);
+      if (equals && lexer->lookahead == '>') return true;
+    }
+    return false;
+  }
+  if (lexer->lookahead != '=') return false;
+  lexer->advance(lexer, false);
+  return lexer->lookahead == '>';
+}
+
 // Returning false leaves the character to the generated lexer, which also knows the plain `(`, `)`
 // and `[`.
 bool tree_sitter_artex_external_scanner_scan(void *payload, TSLexer *lexer, const bool *valid_symbols) {
@@ -130,6 +167,12 @@ bool tree_sitter_artex_external_scanner_scan(void *payload, TSLexer *lexer, cons
     scanner->value_bracket = lexer->lookahead == '(' || lexer->lookahead == '[';
     lexer->result_symbol = RETURN;
     return true;
+  }
+  if (lexer->lookahead == '-' && line_start && valid_symbols[ARM_MINUS]) {
+    lexer->advance(lexer, false);
+    lexer->mark_end(lexer);
+    lexer->result_symbol = ARM_MINUS;
+    return negative_arm_follows(lexer);
   }
   if (lexer->lookahead == '(' && scanner->value_bracket && valid_symbols[OPEN_PAREN]) {
     scanner->value_bracket = false;
