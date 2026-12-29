@@ -1,0 +1,469 @@
+// sqlite/schema - the tables and indexes of a file, from the table `sqlite_schema` on page 1.
+//
+// The file keeps the text of each CREATE statement and nothing else, so columns, keys and collations are
+// read out of that text.
+
+use fault::{Fault, fail, sq_fail}
+use lex::{TEnd, TName, TString, TWord}
+use pager::{Pager}
+use parse::{Expr, EConst, Parser, expr, is_sign, is_word, name, need_sign, need_word, parser, peek, peek_at, sign, take, type_words, word}
+use std::str::{contains, rfind, starts_with, to_lower}
+use tree::{col_value, cur_first, cur_free, cur_new, cur_next}
+use value::{Aff, AffBlob, AffInteger, AffNumeric, AffReal, AffText, Coll, CollBinary, CollNocase, CollRtrim, CollUtf16be, CollUtf16le, VInt, VText, Value, to_text}
+
+/// One row of `sqlite_schema`.
+pub struct Item {
+    kind: Str,
+    name: Str,
+    table: Str,
+    // 0 for what has no pages, such as a view
+    root: i64,
+    // "" for an index that a constraint made
+    sql: Str,
+}
+
+pub struct Column {
+    name: Str,
+    aff: Aff,
+    // the name of the collation, in small letters
+    coll: Str,
+    // its place in the rows of the table; -1 for another name of the rowid
+    pos: i64,
+    // the value of rows that are older than the column (none or one)
+    initial: List[Expr],
+    // is it computed from others
+    made: Bool,
+}
+
+pub struct KeyCol {
+    // the number of the column; -1 the rowid, -2 an expression
+    col: i64,
+    coll: Str,
+    desc: Bool,
+}
+
+pub struct Index {
+    name: Str,
+    root: i64,
+    cols: List[KeyCol],
+    unique: Bool,
+    // only for some rows
+    partial: Bool,
+    // where the columns of the primary key are in its entries, for a table without rowid
+    key_at: List[i64],
+}
+
+pub struct Table {
+    name: Str,
+    root: i64,
+    cols: List[Column],
+    // no rowid: the table is itself an index with the primary key in front
+    plain: Bool,
+    key: List[KeyCol],
+    indexes: List[Index],
+}
+
+/// All rows of `sqlite_schema`, in their order in the file.
+pub fn read_items(pg: Ptr[Pager]) -> List[Item] performs sq_fail {
+    let out: List[Item] = list()
+    if pg.npages == 0 { return out }
+    let c = cur_new(pg, 1, false, 5)
+    let bad = try {
+        cur_first(c)
+        while cur_next(c) {
+            let root = match col_value(c, 3) {
+                VInt(n) => n,
+                _ => 0,
+            }
+            push(out, Item(kind: to_text(col_value(c, 0)), name: to_text(col_value(c, 1)), table: to_text(col_value(c, 2)), root: root, sql: to_text(col_value(c, 4))))
+        }
+        Fault(kind: "", msg: "", at: 0)
+    } handle SqFail(f) => f
+    cur_free(c)
+    if len(bad.kind) > 0 { sq_fail(bad) }
+    out
+}
+
+/// Are two names of SQL the same?
+pub fn same_name(a: Str, b: Str) -> Bool { to_lower(a) == to_lower(b) }
+
+/// The affinity of a type by its name, in small letters.
+pub fn aff_of(ty: Str) -> Aff {
+    if contains(ty, "int") { AffInteger } else if contains(ty, "char") || contains(ty, "clob") || contains(ty, "text") { AffText } else if ty == "" || contains(ty, "blob") { AffBlob } else if contains(ty, "real") || contains(ty, "floa") || contains(ty, "doub") { AffReal } else { AffNumeric }
+}
+
+/// The collation of a name in small letters, for a file of text encoding `enc`; an empty list when it is not one of SQLite's own.
+pub fn coll_of(n: Str, enc: i64) -> List[Coll] {
+    if n == "binary" { return [if enc == 2 { CollUtf16le } else if enc == 3 { CollUtf16be } else { CollBinary }] }
+    if n == "nocase" { [CollNocase] } else if n == "rtrim" { [CollRtrim] } else { [] }
+}
+
+/// The number of a column of `t`, or -1.
+pub fn col_index(t: Table, n: Str) -> i64 {
+    let want = to_lower(n)
+    for i in 0..len(t.cols) { if to_lower(t.cols[i].name) == want { return i } }
+    -1
+}
+
+// ── the table of the schema itself ─────────────────────────────────────────────────────────────────────
+
+fn schema_table() -> Table {
+    let cols = [Column(name: n, aff: if n == "rootpage" { AffInteger } else { AffText }, coll: "binary", pos: 0, initial: [], made: false) for n in ["type", "name", "tbl_name", "rootpage", "sql"]]
+    Table(name: "sqlite_schema", root: 1, cols: [Column(pos: i, ..cols[i]) for i in 0..len(cols)], plain: false, key: [], indexes: [])
+}
+
+/// The table named `n`; `at` is where the query names it.
+pub fn find_table(items: List[Item], n: Str, at: i64) -> Table performs sq_fail {
+    if same_name(n, "sqlite_schema") || same_name(n, "sqlite_master") { return schema_table() }
+    for it in items {
+        if same_name(it.name, n) {
+            if it.kind == "table" { return table_of(items, it, at) }
+            if it.kind == "view" { sq_fail(Fault(kind: "refused", msg: "`${n}` is a view, and views are not supported", at: at)) }
+        }
+    }
+    sq_fail(Fault(kind: "name", msg: "there is no table `${n}`", at: at))
+}
+
+fn table_of(items: List[Item], it: Item, at: i64) -> Table performs sq_fail {
+    if it.root == 0 { sq_fail(Fault(kind: "refused", msg: "`${it.name}` is a virtual table, and those are not supported", at: at)) }
+    // a fault in this text has no place in the query
+    let t = try { read_table(it) } handle SqFail(f) => sq_fail(Fault(kind: "corrupt", msg: "the definition of `${it.name}` cannot be read: ${f.msg}", at: -1))
+    let made: List[Index] = list()
+    for x in items { if x.kind == "index" && x.root > 0 && same_name(x.table, it.name) { add_index(t, x, made) } }
+    Table(indexes: made, ..t.table)
+}
+
+// ── CREATE TABLE ───────────────────────────────────────────────────────────────────────────────────────
+
+struct Made {
+    table: Table,
+    // the keys that constraints ask for, in their order: the n-th has the index `sqlite_autoindex_.._n`
+    keys: List[List[KeyCol]],
+}
+
+// what the parts of the statement add up to
+struct Parts {
+    cols: List[Column],
+    types: List[Str],
+    keys: List[List[KeyCol]],
+    // the primary key as columns (none or one), and whether it was `x INTEGER PRIMARY KEY DESC`
+    primary: List[List[KeyCol]],
+    down: List[Bool],
+}
+
+fn read_table(it: Item) -> Made performs sq_fail {
+    let p = parser(it.sql)
+    need_word(p, "create")
+    word(p, "temp")
+    need_word(p, "table")
+    if word(p, "if") {
+        need_word(p, "not")
+        take(p)
+    }
+    name(p, "a name")
+    if sign(p, ".") { name(p, "a name") }
+    need_sign(p, "(")
+    let q = Parts(cols: [], types: [], keys: [], primary: [], down: [])
+    var more := true
+    while more {
+        if !table_constraint(p, q) { column(p, q) }
+        more := sign(p, ",")
+    }
+    need_sign(p, ")")
+    var plain := false
+    var strict := false
+    while peek(p).kind != TEnd {
+        if word(p, "without") {
+            need_word(p, "rowid")
+            plain := true
+        } else if word(p, "strict") { strict := true } else if !sign(p, ",") { take(p) }
+    }
+    finish(it, q, plain, strict)
+}
+
+// the names of the columns are known now: give each its place in a row
+fn finish(it: Item, q: Parts, plain: Bool, strict: Bool) -> Made performs sq_fail {
+    let key = if len(q.primary) > 0 { q.primary[0] } else { [] }
+    // `x INTEGER PRIMARY KEY` is the rowid itself
+    let own = if !plain && len(key) == 1 && key[0].col >= 0 && q.types[key[0].col] == "integer" && !q.down[0] { key[0].col } else { -1 }
+    let place: List[i64] = [-1 for c in q.cols]
+    var next := 0
+    if plain {
+        if len(key) == 0 { fail("corrupt", "a table without rowid needs a primary key") }
+        for k in key {
+            if k.col < 0 || place[k.col] >= 0 { fail("refused", "a primary key that names a column twice is not supported") }
+            set(place, k.col, next)
+            next := next + 1
+        }
+    }
+    for i in 0..len(q.cols) {
+        if place[i] < 0 && !(q.cols[i].made && !contains(q.types[i], "$stored")) {
+            set(place, i, next)
+            next := next + 1
+        }
+    }
+    let cols = [Column(pos: if i == own { -1 } else { place[i] }, aff: if strict && q.types[i] == "any" { AffBlob } else { q.cols[i].aff }, ..q.cols[i]) for i in 0..len(q.cols)]
+    // the rowid needs no index
+    let keys = [k for k in q.keys if own < 0 || len(k) != 1 || k[0].col != own || !same_key(k, key)]
+    Made(table: Table(name: it.name, root: it.root, cols: cols, plain: plain, key: key, indexes: []), keys: keys)
+}
+
+fn same_key(a: List[KeyCol], b: List[KeyCol]) -> Bool {
+    if len(a) != len(b) { return false }
+    for i in 0..len(a) { if a[i].col != b[i].col || a[i].coll != b[i].coll { return false } }
+    true
+}
+
+fn add_key(q: Parts, k: List[KeyCol]) -> i64 {
+    for old in q.keys { if same_key(old, k) { return 0 } }
+    push(q.keys, k)
+    0
+}
+
+fn conflict(p: Parser) -> i64 {
+    if word(p, "on") {
+        take(p)
+        take(p)
+    }
+    0
+}
+
+// go over a pair of brackets and what is between
+fn skip_brackets(p: Parser) -> i64 performs sq_fail {
+    need_sign(p, "(")
+    var deep := 1
+    while deep > 0 {
+        let t = take(p)
+        if t.kind == TEnd { fail("corrupt", "a bracket has no end") }
+        if is_sign(t, "(") { deep := deep + 1 }
+        if is_sign(t, ")") { deep := deep - 1 }
+    }
+    0
+}
+
+fn references(p: Parser) -> i64 performs sq_fail {
+    name(p, "a table")
+    if is_sign(peek(p), "(") { skip_brackets(p) }
+    var more := true
+    while more {
+        if word(p, "on") {
+            take(p)
+            // SET NULL, SET DEFAULT and NO ACTION have two words
+            if is_word(peek(p), "set") || is_word(peek(p), "no") { take(p) }
+            take(p)
+        } else if word(p, "match") { take(p) } else if is_word(peek(p), "not") && is_word(peek_at(p, 1), "deferrable") {
+            take(p)
+        } else if word(p, "deferrable") || word(p, "initially") { if is_word(peek(p), "deferred") || is_word(peek(p), "immediate") { take(p) } } else { more := false }
+    }
+    0
+}
+
+fn table_constraint(p: Parser, q: Parts) -> Bool performs sq_fail {
+    let t = peek(p)
+    if t.kind != TWord { return false }
+    if t.text == "constraint" {
+        take(p)
+        name(p, "a name")
+        return table_constraint(p, q)
+    }
+    if t.text == "primary" {
+        take(p)
+        need_word(p, "key")
+        let k = key_cols(p, q.cols)
+        push(q.primary, k)
+        push(q.down, false)
+        add_key(q, k)
+        conflict(p)
+        return true
+    }
+    if t.text == "unique" {
+        take(p)
+        add_key(q, key_cols(p, q.cols))
+        conflict(p)
+        return true
+    }
+    if t.text == "check" {
+        take(p)
+        skip_brackets(p)
+        conflict(p)
+        return true
+    }
+    if t.text == "foreign" && is_word(peek_at(p, 1), "key") {
+        take(p)
+        take(p)
+        skip_brackets(p)
+        need_word(p, "references")
+        references(p)
+        return true
+    }
+    false
+}
+
+// (a, b COLLATE nocase DESC, ..)
+fn key_cols(p: Parser, cols: List[Column]) -> List[KeyCol] performs sq_fail {
+    need_sign(p, "(")
+    let out: List[KeyCol] = list()
+    var more := true
+    while more {
+        push(out, key_col(p, cols))
+        more := sign(p, ",")
+    }
+    need_sign(p, ")")
+    out
+}
+
+fn key_col(p: Parser, cols: List[Column]) -> KeyCol performs sq_fail {
+    let t = peek(p)
+    let n = peek_at(p, 1)
+    let ends = is_sign(n, ",") || is_sign(n, ")") || is_word(n, "collate") || is_word(n, "asc") || is_word(n, "desc")
+    var col := -2
+    if ends && (t.kind == TWord || t.kind == TName || t.kind == TString) {
+        take(p)
+        for i in 0..len(cols) { if same_name(cols[i].name, t.text) { col := i } }
+    } else {
+        // an expression: to its end
+        var deep := 0
+        while deep > 0 || !is_sign(peek(p), ",") && !is_sign(peek(p), ")") && !is_word(peek(p), "asc") && !is_word(peek(p), "desc") {
+            let u = take(p)
+            if u.kind == TEnd { fail("corrupt", "a bracket has no end") }
+            if is_sign(u, "(") { deep := deep + 1 }
+            if is_sign(u, ")") { deep := deep - 1 }
+        }
+    }
+    var coll := if col >= 0 { cols[col].coll } else { "binary" }
+    if word(p, "collate") { coll := to_lower(name(p, "a collation")) }
+    let desc = word(p, "desc")
+    if !desc { word(p, "asc") }
+    KeyCol(col: col, coll: coll, desc: desc)
+}
+
+fn column(p: Parser, q: Parts) -> i64 performs sq_fail {
+    let n = name(p, "the name of a column")
+    let ty = type_words(p)
+    let i = len(q.cols)
+    var coll := "binary"
+    var made := false
+    var stored := false
+    var primary := false
+    var unique := false
+    var down := false
+    let initial: List[Expr] = list()
+    while !is_sign(peek(p), ",") && !is_sign(peek(p), ")") {
+        if word(p, "constraint") { name(p, "a name") } else if word(p, "primary") {
+            need_word(p, "key")
+            primary := true
+            down := word(p, "desc")
+            if !down { word(p, "asc") }
+            conflict(p)
+            word(p, "autoincrement")
+        } else if word(p, "not") {
+            need_word(p, "null")
+            conflict(p)
+        } else if word(p, "null") { conflict(p) } else if word(p, "unique") {
+            unique := true
+            conflict(p)
+        } else if word(p, "check") { skip_brackets(p) } else if word(p, "default") { default_value(p, initial) } else if word(p, "collate") { coll := to_lower(name(p, "a collation")) } else if word(p, "references") { references(p) } else if is_word(peek(p), "generated") || is_word(peek(p), "as") {
+            if word(p, "generated") { need_word(p, "always") }
+            need_word(p, "as")
+            skip_brackets(p)
+            made := true
+            stored := word(p, "stored")
+            if !stored { word(p, "virtual") }
+        } else { fail("corrupt", "`${take(p).text}` does not belong in a column") }
+    }
+    push(q.cols, Column(name: n, aff: aff_of(ty), coll: coll, pos: 0, initial: initial, made: made))
+    push(q.types, if stored { concat(ty, "$stored") } else { ty })
+    // the collation may stand behind PRIMARY KEY, so the keys come last
+    let k = [KeyCol(col: i, coll: coll, desc: down)]
+    if primary {
+        push(q.primary, k)
+        push(q.down, down)
+        add_key(q, k)
+    }
+    if unique { add_key(q, k) }
+    0
+}
+
+fn default_value(p: Parser, to: List[Expr]) -> i64 performs sq_fail {
+    let t = peek(p)
+    if is_sign(t, "(") {
+        take(p)
+        // what this reader cannot compute has no value: only a row older than the column would need it
+        let from = p.state[0]
+        let e = try { [expr(p)] } handle SqFail(f) => []
+        if len(e) == 1 && sign(p, ")") {
+            push(to, e[0])
+            return 0
+        }
+        set(p.state, 0, from - 1)
+        set(p.state, 1, 0)
+        return skip_brackets(p)
+    }
+    if is_sign(t, "-") || is_sign(t, "+") {
+        take(p)
+        let n = take(p)
+        push(to, EConst(if is_sign(t, "-") { value::negate(n.num) } else { n.num }, 0))
+        return 0
+    }
+    take(p)
+    if t.kind == TWord {
+        if t.text == "null" || contains(t.text, "current_") { return 0 }
+        if t.text == "true" || t.text == "false" {
+            push(to, EConst(VInt(bool_to_int(t.text == "true")), 0))
+            return 0
+        }
+        push(to, EConst(VText(substr(p.src, t.at, t.to - t.at)), 0))
+        return 0
+    }
+    if t.kind == TString || t.kind == TName { push(to, EConst(VText(t.text), 0)) } else if t.kind == lex::TBlob { push(to, EConst(value::VBlob(t.text), 0)) } else { push(to, EConst(t.num, 0)) }
+    0
+}
+
+// ── CREATE INDEX ───────────────────────────────────────────────────────────────────────────────────────
+
+// an index that cannot be understood is left out: the table answers without it
+fn add_index(t: Made, it: Item, to: List[Index]) -> i64 {
+    let made = try { read_index(t, it) } handle SqFail(f) => []
+    if len(made) == 1 { push(to, made[0]) }
+    0
+}
+
+fn read_index(t: Made, it: Item) -> List[Index] performs sq_fail {
+    if len(it.sql) == 0 {
+        let n = str_to_int(substr(it.name, rfind(it.name, "_") + 1, 9))
+        if !starts_with(it.name, "sqlite_autoindex_") || n < 1 || n > len(t.keys) { return [] }
+        return [index_of(t, it, t.keys[n - 1], true, false)]
+    }
+    let p = parser(it.sql)
+    need_word(p, "create")
+    let unique = word(p, "unique")
+    need_word(p, "index")
+    if word(p, "if") {
+        need_word(p, "not")
+        take(p)
+    }
+    name(p, "a name")
+    if sign(p, ".") { name(p, "a name") }
+    need_word(p, "on")
+    name(p, "a table")
+    let cols = key_cols(p, t.table.cols)
+    [index_of(t, it, cols, unique, is_word(peek(p), "where"))]
+}
+
+fn index_of(t: Made, it: Item, cols: List[KeyCol], unique: Bool, partial: Bool) -> Index {
+    let key_at: List[i64] = list()
+    if t.table.plain {
+        // the primary key follows, without what the index has already
+        var next := len(cols)
+        for k in t.table.key {
+            var at := -1
+            for i in 0..len(cols) { if cols[i].col == k.col && cols[i].coll == k.coll && at < 0 { at := i } }
+            if at < 0 {
+                at := next
+                next := next + 1
+            }
+            push(key_at, at)
+        }
+    }
+    Index(name: it.name, root: it.root, cols: cols, unique: unique, partial: partial, key_at: key_at)
+}

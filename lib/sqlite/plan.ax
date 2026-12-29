@@ -1,0 +1,631 @@
+// sqlite/plan - a query with its names resolved, and the way to its rows.
+
+use eval::{Env, Ex, XAgg, XAnd, XArith, XBits, XCall, XCase, XCast, XCmp, XCol, XColCmp, XColNew, XColReal, XConst, XIn, XLike, XNeg, XNot, XOr, XRowid, XSlot, XTruth, ev}
+use fault::{fail_at, sq_fail}
+use funs::{Fn, find_fn}
+use parse::{CEq, CGe, CGt, CIs, CIsNot, CLe, CLt, CNe, CmpOp, EAnd, EArith, EBetween, ECall, ECase, ECast, ECmp, ECollate, EConst, EIn, ELike, EName, EOr, EUn, Expr, Order, Out, Select, UBits, UNeg, UNot, UPlus, place}
+use schema::{Column, Index, KeyCol, Table, coll_of, col_index, same_name}
+use std::list::{append, sort_by, take}
+use tree::{Cur}
+use value::{cmp_values, Aff, AffBlob, AffInteger, AffNone, AffReal, AffText, Coll, VInt, VNull, VReal, VText, VWide, Value, aff_is_num, apply_aff, cmp_aff, int_f64, int_of_f64, is_int, whole_num}
+
+/// An aggregate function of a query.
+pub enum AggFn {
+    ACount,
+    ASum,
+    ATotal,
+    AAvg,
+    AMin,
+    AMax,
+    AConcat,
+}
+
+pub struct Agg {
+    f: AggFn,
+    // the argument (none for `count(*)`), and the separator of group_concat (none or one)
+    arg: List[Ex],
+    sep: List[Ex],
+    distinct: Bool,
+    coll: Coll,
+}
+
+pub struct Sort {
+    e: Ex,
+    desc: Bool,
+    nulls_last: Bool,
+    coll: Coll,
+}
+
+/// The way to the rows. Each gives all the rows that the filter can accept, and perhaps more: the filter is
+/// tested on every row.
+pub enum Path {
+    // no table: one row
+    POne,
+    PScan,
+    // the rows with these rowids, in rising order without repeats
+    PRowids(List[Value]),
+    // rowids from the first to the second value; none for an open end
+    PRange(List[Value], List[Value]),
+    // an index, and the keys that begin the entries looked for
+    PIndex(Index, List[List[Value]], Bound, Bound),
+}
+
+/// An end of a range of the column behind the key: a value (none or one), and is it part of the range.
+pub struct Bound {
+    v: List[Value],
+    incl: Bool,
+}
+
+pub struct Query {
+    table: Table,
+    path: Path,
+    // how many columns of a row are looked at
+    want: i64,
+    filter: List[Ex],
+    names: List[Str],
+    outs: List[Ex],
+    out_colls: List[Coll],
+    distinct: Bool,
+    // does the query make groups, by what, and what it takes from a row of each
+    grouped: Bool,
+    group: List[Ex],
+    group_colls: List[Coll],
+    aggs: List[Agg],
+    slots: List[Ex],
+    having: List[Ex],
+    order: List[Sort],
+    // -1 for no limit
+    limit: i64,
+    offset: i64,
+}
+
+// what the names of an expression can mean
+struct Scope {
+    table: Table,
+    alias: Str,
+    enc: i64,
+    outs: List[Out],
+    // may names stand for results, may there be aggregates, and are we inside one
+    names: Bool,
+    aggs_ok: Bool,
+    inside: Bool,
+    // shared by all expressions of the query
+    grouped: Bool,
+    aggs: List[Agg],
+    slots: List[Ex],
+    // the most columns looked at so far
+    want: List[i64],
+}
+
+// what an expression is like: its affinity, and the name of its collation, "" for none
+struct Kind {
+    aff: Aff,
+    coll: Str,
+    // written with COLLATE
+    given: Bool,
+}
+
+// ── affinity and collation ─────────────────────────────────────────────────────────────────────────────
+
+fn plain_kind() -> Kind { Kind(aff: AffNone, coll: "", given: false) }
+
+fn kind_of(e: Expr, s: Scope) -> Kind {
+    match e {
+        EName(t, n, at) => {
+            let i = col_index(s.table, n)
+            if i >= 0 { return Kind(aff: s.table.cols[i].aff, coll: s.table.cols[i].coll, given: false) }
+            let o = find_out(s, t, n)
+            if len(o) > 0 { return kind_of(o[0], Scope(names: false, ..s)) }
+            if is_rowid(s, n) { Kind(aff: AffInteger, coll: "binary", given: false) } else { plain_kind() }
+        },
+        ECollate(a, c, at) => Kind(coll: c, given: true, ..kind_of(a, s)),
+        ECast(a, ty, at) => Kind(aff: schema::aff_of(if len(ty) == 0 { "num" } else { ty }), ..kind_of(a, s)),
+        EUn(UPlus, a, at) => Kind(aff: AffNone, ..kind_of(a, s)),
+        EUn(o, a, at) => given_in([a], s),
+        EArith(o, a, b, at) => given_in([a, b], s),
+        ECmp(o, a, b, at) => given_in([a, b], s),
+        EAnd(a, b, at) => given_in([a, b], s),
+        EOr(a, b, at) => given_in([a, b], s),
+        ECall(f, xs, star, d, at) => given_in(xs, s),
+        _ => plain_kind(),
+    }
+}
+
+// a COLLATE somewhere inside counts for the whole
+fn given_in(xs: List[Expr], s: Scope) -> Kind {
+    for x in xs {
+        let k = kind_of(x, s)
+        if k.given { return Kind(aff: AffNone, ..k) }
+    }
+    plain_kind()
+}
+
+fn need_coll(n: Str, s: Scope, at: i64) -> Coll performs sq_fail {
+    let c = coll_of(if len(n) == 0 { "binary" } else { n }, s.enc)
+    if len(c) == 0 { fail_at("name", "there is no collation `${n}`", at) }
+    c[0]
+}
+
+// the collation of a comparison of `a` with `b`
+fn pair_coll(a: Kind, b: Kind, s: Scope, at: i64) -> Coll performs sq_fail {
+    let n = if a.given { a.coll } else if b.given { b.coll } else if len(a.coll) > 0 { a.coll } else { b.coll }
+    need_coll(n, s, at)
+}
+
+// ── names ──────────────────────────────────────────────────────────────────────────────────────────────
+
+fn is_rowid(s: Scope, n: Str) -> Bool {
+    len(s.table.cols) > 0 && !s.table.plain && (same_name(n, "rowid") || same_name(n, "_rowid_") || same_name(n, "oid"))
+}
+
+// the result that the name `n` stands for, where that is allowed
+fn find_out(s: Scope, t: Str, n: Str) -> List[Expr] {
+    if s.names && len(t) == 0 { for o in s.outs { if o.named && same_name(o.name, n) { return o.expr } } }
+    []
+}
+
+fn column(s: Scope, i: i64, at: i64) -> Ex performs sq_fail {
+    let c = s.table.cols[i]
+    if c.made { fail_at("refused", "`${c.name}` is computed from other columns, which is not supported", at) }
+    if c.pos < 0 { return XRowid }
+    if c.pos >= s.want[0] { set(s.want, 0, c.pos + 1) }
+    if len(c.initial) > 0 {
+        // the row may be older than the column
+        let none: List[Ex] = []
+        let v = ev(resolve(c.initial[0], Scope(table: no_table(), slots: none, ..s)), no_env())
+        return XColNew(c.pos, i, apply_aff(v, c.aff))
+    }
+    if c.aff == AffReal { XColReal(c.pos, i) } else { XCol(c.pos, i) }
+}
+
+fn name_of(s: Scope, t: Str, n: Str, at: i64) -> Ex performs sq_fail {
+    if len(t) > 0 && !same_name(t, s.alias) { fail_at("name", "there is no table `${t}` in this query", at) }
+    let i = col_index(s.table, n)
+    if i >= 0 { return row_value(s, column(s, i, at)) }
+    let o = find_out(s, t, n)
+    if len(o) > 0 { return resolve(o[0], Scope(names: false, ..s)) }
+    if is_rowid(s, n) { return row_value(s, XRowid) }
+    if len(t) == 0 && (n == "true" || n == "false") { return XConst(VInt(bool_to_int(n == "true"))) }
+    fail_at("name", "there is no column `${n}`; a text is written '${n}'", at)
+}
+
+// Outside of the aggregates a query with groups sees one row of each group, so what it needs of that row is
+// kept in a slot
+fn row_value(s: Scope, e: Ex) -> Ex {
+    if !s.grouped || s.inside { return e }
+    for i in 0..len(s.slots) { if s.slots[i] == e { return XSlot(i) } }
+    push(s.slots, e)
+    XSlot(len(s.slots) - 1)
+}
+
+fn no_table() -> Table { Table(name: "", root: 0, cols: [], plain: false, key: [], indexes: []) }
+
+fn no_env() -> Env { Env(row: 0 as Ptr[Cur], slots: [], aggs: []) }
+
+// ── expressions ────────────────────────────────────────────────────────────────────────────────────────
+
+fn constant(e: Ex) -> Bool {
+    match e {
+        XConst(v) => true,
+        _ => false,
+    }
+}
+
+// work out what holds only constants
+fn fold(e: Ex, parts: List[Ex]) -> Ex performs sq_fail {
+    for p in parts { if !constant(p) { return e } }
+    XConst(ev(e, no_env()))
+}
+
+fn resolve_all(xs: List[Expr], s: Scope) -> List[Ex] performs sq_fail {
+    let out: List[Ex] = list()
+    for x in xs { push(out, resolve(x, s)) }
+    out
+}
+
+fn bool_name(e: Expr, s: Scope) -> i64 {
+    match e {
+        EName("", n, at) if (n == "true" || n == "false") && col_index(s.table, n) < 0 => bool_to_int(n == "true"),
+        _ => -1,
+    }
+}
+
+fn resolve(e: Expr, s: Scope) -> Ex performs sq_fail {
+    match e {
+        EConst(v, at) => XConst(v),
+        EName(t, n, at) => name_of(s, t, n, at),
+        EUn(op, a, at) => {
+            let x = resolve(a, s)
+            match op {
+                UPlus => x,
+                UNeg => fold(XNeg(x), [x]),
+                UBits => fold(XBits(x), [x]),
+                UNot => fold(XNot(x), [x]),
+            }
+        },
+        EArith(op, a, b, at) => {
+            let x = resolve(a, s)
+            let y = resolve(b, s)
+            fold(XArith(op, x, y), [x, y])
+        },
+        ECmp(op, a, b, at) => {
+            let want = bool_name(b, s)
+            if want >= 0 && (op == CIs || op == CIsNot) { return XTruth(resolve(a, s), want, op == CIsNot) }
+            comparison(op, a, b, s, at)
+        },
+        EAnd(a, b, at) => XAnd(resolve(a, s), resolve(b, s)),
+        EOr(a, b, at) => XOr(resolve(a, s), resolve(b, s)),
+        EBetween(a, lo, hi, at) => XAnd(comparison(CGe, a, lo, s, at), comparison(CLe, a, hi, s, at)),
+        EIn(a, xs, at) => {
+            let k = kind_of(a, s)
+            XIn(resolve(a, s), resolve_all(xs, s), cmp_aff(k.aff, AffNone), need_coll(k.coll, s, at))
+        },
+        ELike(glob, a, b, esc, at) => XLike(glob, resolve(a, s), resolve(b, s), resolve_all(esc, s)),
+        ECase(base, ws, other, at) => {
+            let out: List[Ex] = list()
+            for i in 0..len(ws) {
+                push(out, if i % 2 == 0 && len(base) > 0 { comparison(CEq, base[0], ws[i], s, at) } else { resolve(ws[i], s) })
+            }
+            XCase(out, if len(other) > 0 { resolve(other[0], s) } else { XConst(VNull) })
+        },
+        ECast(a, ty, at) => {
+            let x = resolve(a, s)
+            fold(XCast(x, schema::aff_of(if len(ty) == 0 { "num" } else { ty })), [x])
+        },
+        ECollate(a, c, at) => {
+            need_coll(c, s, at)
+            resolve(a, s)
+        },
+        ECall(f, xs, star, distinct, at) => call(f, xs, star, distinct, s, at),
+    }
+}
+
+// may the values of a column of affinity `col` be compared under `aff` without converting them?
+fn fits(col: Aff, aff: Aff) -> Bool {
+    if aff == AffText { return col == AffText }
+    if aff_is_num(aff) { aff_is_num(col) } else { true }
+}
+
+fn turned(op: CmpOp) -> CmpOp {
+    match op {
+        CLt => CGt,
+        CLe => CGe,
+        CGt => CLt,
+        CGe => CLe,
+        _ => op,
+    }
+}
+
+fn comparison(op: CmpOp, a: Expr, b: Expr, s: Scope, at: i64) -> Ex performs sq_fail {
+    let ka = kind_of(a, s)
+    let kb = kind_of(b, s)
+    let aff = cmp_aff(ka.aff, kb.aff)
+    let coll = pair_coll(ka, kb, s, at)
+    let x = resolve(a, s)
+    let y = resolve(b, s)
+    match (x, y) {
+        (XCol(k, i), XConst(v)) if op != CIs && op != CIsNot && fits(s.table.cols[i].aff, aff) => col_cmp(op, k, i, apply_aff(v, aff), coll),
+        (XConst(v), XCol(k, i)) if op != CIs && op != CIsNot && fits(s.table.cols[i].aff, aff) => col_cmp(turned(op), k, i, apply_aff(v, aff), coll),
+        _ => fold(XCmp(op, x, y, aff, coll), [x, y]),
+    }
+}
+
+fn col_cmp(op: CmpOp, k: i64, i: i64, v: Value, coll: Coll) -> Ex {
+    if v == VNull { XConst(VNull) } else { XColCmp(op, k, i, v, coll) }
+}
+
+// ── functions ──────────────────────────────────────────────────────────────────────────────────────────
+
+fn agg_fn(f: Str, n: i64, star: Bool) -> List[AggFn] {
+    match f {
+        "count" if star || n == 1 => [ACount],
+        "sum" if n == 1 => [ASum],
+        "total" if n == 1 => [ATotal],
+        "avg" if n == 1 => [AAvg],
+        "min" if n == 1 => [AMin],
+        "max" if n == 1 => [AMax],
+        "group_concat" if n == 1 || n == 2 => [AConcat],
+        "string_agg" if n == 2 => [AConcat],
+        _ => [],
+    }
+}
+
+fn is_agg_name(f: Str) -> Bool { std::str::contains(" count sum total avg group_concat string_agg ", " ${f} ") }
+
+fn call(f: Str, xs: List[Expr], star: Bool, distinct: Bool, s: Scope, at: i64) -> Ex performs sq_fail {
+    let n = len(xs)
+    let a = agg_fn(f, n, star)
+    if len(a) == 0 {
+        if star { fail_at("syntax", "`${f}(*)` has no meaning", at) }
+        let found = find_fn(f)
+        if len(found) == 0 {
+            if is_agg_name(f) { fail_at("syntax", "wrong number of arguments for ${f}()", at) }
+            fail_at("name", "there is no function ${f}(), or it is not supported", at)
+        }
+        let (id, least, most) = found[0]
+        if n < least || n > most { fail_at("syntax", "wrong number of arguments for ${f}()", at) }
+        if distinct { fail_at("syntax", "DISTINCT belongs to aggregate functions only", at) }
+        var coll := ""
+        for x in xs { if len(coll) == 0 { coll := kind_of(x, s).coll } }
+        return XCall(id, resolve_all(xs, s), need_coll(coll, s, at))
+    }
+    if !s.aggs_ok || s.inside { fail_at("syntax", "the aggregate function ${f}() cannot stand here", at) }
+    if star && f != "count" { fail_at("syntax", "`${f}(*)` has no meaning", at) }
+    if distinct && n > 1 { fail_at("syntax", "DISTINCT aggregates take one argument", at) }
+    let inner = Scope(inside: true, ..s)
+    let arg = if n > 0 { [resolve(xs[0], inner)] } else { [] }
+    let sep = if n > 1 { [resolve(xs[1], inner)] } else { [] }
+    let coll = need_coll(if n > 0 { kind_of(xs[0], s).coll } else { "" }, s, at)
+    let made = Agg(f: a[0], arg: arg, sep: sep, distinct: distinct, coll: coll)
+    for i in 0..len(s.aggs) { if s.aggs[i] == made { return XAgg(i) } }
+    push(s.aggs, made)
+    XAgg(len(s.aggs) - 1)
+}
+
+// is there an aggregate function in `e`?
+fn has_agg(e: Expr) -> Bool {
+    match e {
+        EConst(v, at) => false,
+        EName(t, n, at) => false,
+        EUn(o, a, at) => has_agg(a),
+        EArith(o, a, b, at) => has_agg(a) || has_agg(b),
+        ECmp(o, a, b, at) => has_agg(a) || has_agg(b),
+        EAnd(a, b, at) => has_agg(a) || has_agg(b),
+        EOr(a, b, at) => has_agg(a) || has_agg(b),
+        EIn(a, xs, at) => has_agg(a) || any_agg(xs),
+        EBetween(a, b, c, at) => has_agg(a) || has_agg(b) || has_agg(c),
+        ELike(g, a, b, c, at) => has_agg(a) || has_agg(b) || any_agg(c),
+        ECase(a, b, c, at) => any_agg(a) || any_agg(b) || any_agg(c),
+        ECast(a, t, at) => has_agg(a),
+        ECall(f, xs, star, d, at) => len(agg_fn(f, len(xs), star)) > 0 || any_agg(xs),
+        ECollate(a, c, at) => has_agg(a),
+    }
+}
+
+fn any_agg(xs: List[Expr]) -> Bool {
+    for x in xs { if has_agg(x) { return true } }
+    false
+}
+
+// ── the query ──────────────────────────────────────────────────────────────────────────────────────────
+
+/// Resolve `q` over `table`. `enc` is the text encoding of the file.
+pub fn plan(q: Select, table: Table, enc: i64) -> Query performs sq_fail {
+    let outs = expand(q, table)
+    var grouped := len(q.group) > 0
+    for o in outs { if any_agg(o.expr) { grouped := true } }
+    for o in q.order { if has_agg(o.expr) { grouped := true } }
+    if any_agg(q.having) { grouped := true }
+    if len(q.having) > 0 && !grouped { fail_at("refused", "HAVING needs GROUP BY or an aggregate function", place(q.having[0])) }
+    let aggs: List[Agg] = list()
+    let slots: List[Ex] = list()
+    let s = Scope(table: table, alias: q.alias, enc: enc, outs: outs, names: true, aggs_ok: false, inside: true, grouped: grouped, aggs: aggs, slots: slots, want: [0])
+    // rows are filtered and grouped before there are aggregates
+    let filter = resolve_all(q.filter, s)
+    let group: List[Ex] = list()
+    let group_colls: List[Coll] = list()
+    for g in q.group {
+        let e = ordinal(g, outs, "GROUP BY")
+        push(group, resolve(e, s))
+        push(group_colls, need_coll(kind_of(e, s).coll, s, place(g)))
+    }
+    let t = Scope(names: false, aggs_ok: true, inside: false, ..s)
+    let xs = [resolve(o.expr[0], t) for o in outs]
+    let colls = [need_coll(kind_of(o.expr[0], t).coll, t, o.at) for o in outs]
+    let u = Scope(names: true, ..t)
+    let having = resolve_all(q.having, u)
+    let order: List[Sort] = list()
+    for o in q.order {
+        let e = order_expr(o.expr, outs)
+        push(order, Sort(e: resolve(e, u), desc: o.desc, nulls_last: o.nulls_last, coll: need_coll(kind_of(e, u).coll, u, place(o.expr))))
+    }
+    let limit = if len(q.limit) > 0 { limit_of(q.limit[0], s) } else { -1 }
+    let offset = if len(q.offset) > 0 { max(limit_of(q.offset[0], s), 0) } else { 0 }
+    let path = if len(q.table) == 0 { POne } else { choose(table, filter, enc) }
+    Query(
+        table: table, path: path, want: s.want[0], filter: filter, names: [out_name(o, table) for o in outs], outs: xs, out_colls: colls,
+        distinct: q.distinct, grouped: grouped, group: group, group_colls: group_colls, aggs: aggs, slots: slots, having: having,
+        order: order, limit: limit, offset: offset,
+    )
+}
+
+// `*` as the columns it stands for
+fn expand(q: Select, t: Table) -> List[Out] performs sq_fail {
+    let outs: List[Out] = list()
+    for o in q.outs {
+        if len(o.expr) > 0 { push(outs, o) } else {
+            if len(q.table) == 0 { fail_at("syntax", "`*` needs a table", o.at) }
+            if len(o.table) > 0 && !same_name(o.table, q.alias) { fail_at("name", "there is no table `${o.table}` in this query", o.at) }
+            for c in t.cols { push(outs, Out(expr: [EName("", c.name, o.at)], name: c.name, named: false, table: "", at: o.at)) }
+        }
+    }
+    outs
+}
+
+// what SQLite calls the column of the result
+fn out_name(o: Out, t: Table) -> Str {
+    if o.named { return o.name }
+    match o.expr[0] {
+        EName(x, n, at) => {
+            let i = col_index(t, n)
+            if i >= 0 { return t.cols[i].name }
+            for c in t.cols { if c.pos < 0 { return c.name } }
+            o.name
+        },
+        _ => o.name,
+    }
+}
+
+// a number in ORDER BY or GROUP BY means a column of the result
+fn ordinal(e: Expr, outs: List[Out], what: Str) -> Expr performs sq_fail {
+    match e {
+        EConst(VInt(n), at) => {
+            if n < 1 || n > len(outs) { fail_at("name", "${what} ${n}: the result has ${len(outs)} columns", at) }
+            outs[n - 1].expr[0]
+        },
+        ECollate(a, c, at) => ECollate(ordinal(a, outs, what), c, at),
+        _ => e,
+    }
+}
+
+fn order_expr(e: Expr, outs: List[Out]) -> Expr performs sq_fail {
+    match e {
+        // here the name of a result comes before the name of a column
+        EName("", n, at) => {
+            for o in outs { if o.named && same_name(o.name, n) { return o.expr[0] } }
+            e
+        },
+        ECollate(a, c, at) => ECollate(order_expr(a, outs), c, at),
+        _ => ordinal(e, outs, "ORDER BY"),
+    }
+}
+
+fn limit_of(e: Expr, s: Scope) -> i64 performs sq_fail {
+    let bare: List[Out] = []
+    let x = resolve(e, Scope(table: no_table(), outs: bare, ..s))
+    let v = apply_aff(ev(x, no_env()), value::AffNumeric)
+    let n = match v {
+        VReal(f) if int_f64(int_of_f64(f)) == f => int_of_f64(f),
+        _ => v,
+    }
+    match n {
+        VInt(k) => k,
+        VWide(h, l) => if h < 0 { -1 } else { 0x3FFF_FFFF_FFFF_FFFF },
+        _ => fail_at("value", "LIMIT and OFFSET need an integer", place(e)),
+    }
+}
+
+// ── the way to the rows ────────────────────────────────────────────────────────────────────────────────
+
+// one condition of the filter that an index can use
+struct Test {
+    // the number of the column, -1 for the rowid
+    col: i64,
+    op: CmpOp,
+    // one value, or those of IN
+    vals: List[Value],
+    coll: Coll,
+}
+
+fn tests_of(e: Ex, t: Table, enc: i64, to: List[Test]) -> i64 {
+    let bin = coll_of("binary", enc)[0]
+    match e {
+        XAnd(a, b) => {
+            tests_of(a, t, enc, to)
+            tests_of(b, t, enc, to)
+        },
+        XColCmp(op, k, i, v, coll) if op != CNe => {
+            push(to, Test(col: i, op: op, vals: [v], coll: coll))
+            0
+        },
+        XCmp(op, XColReal(k, i), XConst(v), aff, coll) if op != CNe && op != CIsNot && v != VNull && fits(AffReal, aff) => {
+            push(to, Test(col: i, op: op, vals: [apply_aff(v, aff)], coll: coll))
+            0
+        },
+        XCmp(CIs, XCol(k, i), XConst(VNull), aff, coll) => {
+            push(to, Test(col: i, op: CEq, vals: [VNull], coll: coll))
+            0
+        },
+        XCmp(op, XRowid, XConst(v), aff, coll) if op != CNe && op != CIsNot => {
+            push(to, Test(col: -1, op: op, vals: [whole_num(apply_aff(v, aff))], coll: bin))
+            0
+        },
+        XCmp(op, XConst(v), XRowid, aff, coll) if op != CNe && op != CIsNot => {
+            push(to, Test(col: -1, op: turned(op), vals: [whole_num(apply_aff(v, aff))], coll: bin))
+            0
+        },
+        XIn(XRowid, xs, aff, coll) => in_test(-1, AffInteger, xs, aff, bin, to),
+        XIn(XCol(k, i), xs, aff, coll) => in_test(i, t.cols[i].aff, xs, aff, coll, to),
+        _ => 0,
+    }
+}
+
+fn in_test(col: i64, own: Aff, xs: List[Ex], aff: Aff, coll: Coll, to: List[Test]) -> i64 {
+    if !fits(own, aff) { return 0 }
+    let vs: List[Value] = list()
+    for x in xs {
+        match x {
+            XConst(v) => {
+                if v != VNull { push(vs, whole_num(apply_aff(v, aff))) }
+                0
+            },
+            _ => return 0,
+        }
+    }
+    push(to, Test(col: col, op: CEq, vals: sorted_once(vs, coll), coll: coll))
+    0
+}
+
+fn sorted_once(vs: List[Value], coll: Coll) -> List[Value] {
+    let out: List[Value] = list()
+    let sorted: List[Value] = sort_by(vs, fn(a, b) => cmp_values(a, b, coll))
+    for v in sorted { if len(out) == 0 || cmp_values(out[len(out) - 1], v, coll) != 0 { push(out, v) } }
+    out
+}
+
+fn choose(t: Table, filter: List[Ex], enc: i64) -> Path {
+    if len(filter) == 0 { return PScan }
+    let ts: List[Test] = list()
+    tests_of(filter[0], t, enc, ts)
+    if !t.plain {
+        for x in ts { if x.col < 0 && x.op == CEq || x.col < 0 && x.op == CIs { return PRowids([v for v in x.vals if is_int(v)]) } }
+    }
+    // the index that fixes the most columns; a unique one that fixes all of them wins
+    var best := PScan
+    var score := 0
+    for x in candidates(t) {
+        let (p, n) = index_path(t, x, ts, enc)
+        if n > score {
+            best := p
+            score := n
+        }
+    }
+    if score >= 10 || t.plain { return best }
+    let lo = [x.vals[0] for x in ts if x.col < 0 && (x.op == CGt || x.op == CGe) && is_int(x.vals[0])]
+    let hi = [x.vals[0] for x in ts if x.col < 0 && (x.op == CLt || x.op == CLe) && is_int(x.vals[0])]
+    if len(lo) + len(hi) > 0 { PRange(take(lo, 1), take(hi, 1)) } else { best }
+}
+
+fn candidates(t: Table) -> List[Index] {
+    let own = if t.plain { [Index(name: "", root: t.root, cols: t.key, unique: true, partial: false, key_at: [])] } else { [] }
+    for x in t.indexes { if !x.partial { push(own, x) } }
+    own
+}
+
+fn no_bound() -> Bound { Bound(v: [], incl: false) }
+
+// how `x` finds rows for these tests, and how good that is: 10 for each column fixed, 5 for a range
+fn index_path(t: Table, x: Index, ts: List[Test], enc: i64) -> (Path, i64) {
+    var keys: List[List[Value]] := [[]]
+    var k := 0
+    var going := true
+    while going && k < len(x.cols) {
+        let c = x.cols[k]
+        let found = [u for u in ts if u.col == c.col && c.col >= 0 && u.op == CEq && same_coll(u.coll, c.coll, enc)]
+        // a list of values multiplies the keys: only for the first column
+        let one = [u for u in found if len(u.vals) == 1 || k == 0]
+        if len(one) == 0 { going := false } else {
+            keys := [append(key, [v]) for v in one[0].vals for key in keys]
+            k := k + 1
+        }
+    }
+    var lo := no_bound()
+    var hi := no_bound()
+    if k < len(x.cols) && x.cols[k].col >= 0 {
+        let c = x.cols[k]
+        for u in ts {
+            if u.col == c.col && same_coll(u.coll, c.coll, enc) {
+                if u.op == CGt || u.op == CGe { lo := Bound(v: u.vals, incl: u.op == CGe) }
+                if u.op == CLt || u.op == CLe { hi := Bound(v: u.vals, incl: u.op == CLe) }
+            }
+        }
+    }
+    let range = len(lo.v) + len(hi.v) > 0
+    let full = x.unique && k == len(x.cols)
+    (PIndex(x, keys, lo, hi), k * 10 + (if range { 5 } else { 0 }) + (if full { 1000 } else { 0 }))
+}
+
+fn same_coll(a: Coll, name: Str, enc: i64) -> Bool {
+    let c = coll_of(name, enc)
+    len(c) == 1 && c[0] == a
+}

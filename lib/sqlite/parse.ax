@@ -1,0 +1,618 @@
+// sqlite/parse - tokens as a query.
+
+use fault::{fail_at, sq_fail}
+use lex::{Kind, TBlob, TEnd, TName, TNumber, TSign, TString, TWord, Token, lex}
+use value::{Add, BitAnd, BitOr, Concat, Div, Mul, Op, Rem, Shl, Shr, Sub, VBlob, VInt, VNull, VReal, VText, VWide, Value, negate}
+
+pub enum CmpOp {
+    CEq,
+    CNe,
+    CLt,
+    CLe,
+    CGt,
+    CGe,
+    // `IS` and `IS NOT`: NULL is a value like others
+    CIs,
+    CIsNot,
+}
+
+pub enum UnOp {
+    UNeg,
+    UPlus,
+    UBits,
+    UNot,
+}
+
+// Every form ends with its first byte in the query, for messages.
+pub enum Expr {
+    EConst(Value, i64),
+    // table or "", column
+    EName(Str, Str, i64),
+    EUn(UnOp, Expr, i64),
+    EArith(Op, Expr, Expr, i64),
+    ECmp(CmpOp, Expr, Expr, i64),
+    EAnd(Expr, Expr, i64),
+    EOr(Expr, Expr, i64),
+    EIn(Expr, List[Expr], i64),
+    EBetween(Expr, Expr, Expr, i64),
+    // `x LIKE pattern` or, with true, `x GLOB pattern`; the third is ESCAPE, a list of none or one
+    ELike(Bool, Expr, Expr, List[Expr], i64),
+    // the value compared (none or one), pairs of WHEN and THEN in a row, ELSE (none or one)
+    ECase(List[Expr], List[Expr], List[Expr], i64),
+    // the name of the type
+    ECast(Expr, Str, i64),
+    // name, arguments, was it `f(*)`, was it `f(DISTINCT ..)`
+    ECall(Str, List[Expr], Bool, Bool, i64),
+    ECollate(Expr, Str, i64),
+}
+
+/// The first byte of an expression.
+pub fn place(e: Expr) -> i64 {
+    match e {
+        EConst(v, at) => at,
+        EName(t, n, at) => at,
+        EUn(o, a, at) => at,
+        EArith(o, a, b, at) => at,
+        ECmp(o, a, b, at) => at,
+        EAnd(a, b, at) => at,
+        EOr(a, b, at) => at,
+        EIn(a, xs, at) => at,
+        EBetween(a, b, c, at) => at,
+        ELike(g, a, b, c, at) => at,
+        ECase(a, b, c, at) => at,
+        ECast(a, t, at) => at,
+        ECall(n, xs, s, d, at) => at,
+        ECollate(a, n, at) => at,
+    }
+}
+
+/// One column of the result: an expression, or all columns.
+pub struct Out {
+    // none for `*`
+    expr: List[Expr],
+    // the name after AS, or the text of the expression
+    name: Str,
+    named: Bool,
+    // the table in `t.*`
+    table: Str,
+    at: i64,
+}
+
+pub struct Order {
+    expr: Expr,
+    desc: Bool,
+    nulls_last: Bool,
+}
+
+/// A query. A list stands for a part that may be missing.
+pub struct Select {
+    distinct: Bool,
+    outs: List[Out],
+    // "" without FROM
+    table: Str,
+    alias: Str,
+    table_at: i64,
+    filter: List[Expr],
+    group: List[Expr],
+    having: List[Expr],
+    order: List[Order],
+    limit: List[Expr],
+    offset: List[Expr],
+}
+
+/// The tokens and a place in them. `state` holds the place, how deep the brackets are, and how many
+/// operators the expression has so far.
+pub struct Parser {
+    src: Str,
+    toks: List[Token],
+    state: List[i64],
+}
+
+pub fn parser(src: Str) -> Parser performs sq_fail { Parser(src: src, toks: lex(src), state: [0, 0, 0]) }
+
+pub fn peek(p: Parser) -> Token { p.toks[p.state[0]] }
+
+/// The token `n` places further on; the end stays the end.
+pub fn peek_at(p: Parser, n: i64) -> Token { p.toks[min(p.state[0] + n, len(p.toks) - 1)] }
+
+pub fn take(p: Parser) -> Token {
+    let t = peek(p)
+    if p.state[0] < len(p.toks) - 1 { set(p.state, 0, p.state[0] + 1) }
+    t
+}
+
+pub fn is_word(t: Token, w: Str) -> Bool { t.kind == TWord && t.text == w }
+
+pub fn is_sign(t: Token, s: Str) -> Bool { t.kind == TSign && t.text == s }
+
+/// Take the word `w` when it comes next.
+pub fn word(p: Parser, w: Str) -> Bool {
+    if is_word(peek(p), w) {
+        take(p)
+        true
+    } else { false }
+}
+
+pub fn sign(p: Parser, s: Str) -> Bool {
+    if is_sign(peek(p), s) {
+        take(p)
+        true
+    } else { false }
+}
+
+fn shown(t: Token) -> Str { if t.kind == TEnd { "the end" } else { "`${t.text}`" } }
+
+pub fn need_sign(p: Parser, s: Str) -> i64 performs sq_fail {
+    let t = peek(p)
+    if !sign(p, s) { fail_at("syntax", "expected `${s}`, found ${shown(t)}", t.at) }
+    0
+}
+
+pub fn need_word(p: Parser, w: Str) -> i64 performs sq_fail {
+    let t = peek(p)
+    if !word(p, w) { fail_at("syntax", "expected ${std::str::to_upper(w)}, found ${shown(t)}", t.at) }
+    0
+}
+
+// words that cannot be a name without quotes
+fn reserved(w: Str) -> Bool {
+    std::str::contains(" all and as between case cast check collate constraint create default distinct drop else escape except exists from group having in index insert intersect into is isnull join limit not notnull null on or order primary references select set table then to union unique update using values when where ", " ${w} ")
+}
+
+/// A name, as it was written.
+pub fn name(p: Parser, what: Str) -> Str performs sq_fail {
+    let t = take(p)
+    if t.kind == TName || t.kind == TString { return t.text }
+    if t.kind != TWord || reserved(t.text) { fail_at("syntax", "expected ${what}, found ${shown(t)}", t.at) }
+    substr(p.src, t.at, t.to - t.at)
+}
+
+// ── expressions ────────────────────────────────────────────────────────────────────────────────────────
+
+/// A whole expression.
+pub fn expr(p: Parser) -> Expr performs sq_fail {
+    if p.state[1] == 0 { set(p.state, 2, 0) }
+    deeper(p)
+    let e = or_level(p)
+    set(p.state, 1, p.state[1] - 1)
+    e
+}
+
+// brackets and prefixes nest at most this deep, so that no text can fill the stack
+fn deeper(p: Parser) -> i64 performs sq_fail {
+    set(p.state, 1, p.state[1] + 1)
+    if p.state[1] > 200 { fail_at("refused", "the expression is nested more than 200 deep", peek(p).at) }
+    0
+}
+
+// and a chain of operators is at most 1000 long, as in SQLite
+fn operator(p: Parser) -> Token performs sq_fail {
+    set(p.state, 2, p.state[2] + 1)
+    if p.state[2] > 1000 { fail_at("refused", "the expression has more than 1000 operators", peek(p).at) }
+    take(p)
+}
+
+fn or_level(p: Parser) -> Expr performs sq_fail {
+    var e := and_level(p)
+    while is_word(peek(p), "or") {
+        let t = operator(p)
+        e := EOr(e, and_level(p), t.at)
+    }
+    e
+}
+
+fn and_level(p: Parser) -> Expr performs sq_fail {
+    var e := equal_level(p)
+    while is_word(peek(p), "and") {
+        let t = operator(p)
+        e := EAnd(e, equal_level(p), t.at)
+    }
+    e
+}
+
+fn negated(neg: Bool, e: Expr, at: i64) -> Expr { if neg { EUn(UNot, e, at) } else { e } }
+
+fn equal_level(p: Parser) -> Expr performs sq_fail {
+    var e := order_level(p)
+    var more := true
+    while more {
+        let t = peek(p)
+        let next = equal_op(p, e, t)
+        if len(next) == 0 { more := false } else { e := next[0] }
+    }
+    e
+}
+
+// one operator of this level behind `e`, or nothing
+fn equal_op(p: Parser, e: Expr, t: Token) -> List[Expr] performs sq_fail {
+    if t.kind == TSign {
+        let op = if t.text == "=" || t.text == "==" { CEq } else if t.text == "<>" || t.text == "!=" { CNe } else { return [] }
+        operator(p)
+        return [ECmp(op, e, order_level(p), t.at)]
+    }
+    if t.kind != TWord { return [] }
+    if t.text == "isnull" || t.text == "notnull" {
+        operator(p)
+        return [ECmp(if t.text == "isnull" { CIs } else { CIsNot }, e, EConst(VNull, t.at), t.at)]
+    }
+    if t.text == "is" {
+        operator(p)
+        var neg := word(p, "not")
+        if is_word(peek(p), "distinct") && is_word(peek_at(p, 1), "from") {
+            take(p)
+            take(p)
+            neg := !neg
+        }
+        return [ECmp(if neg { CIsNot } else { CIs }, e, order_level(p), t.at)]
+    }
+    let neg = t.text == "not"
+    let u = if neg { peek_at(p, 1) } else { t }
+    if u.kind != TWord { return [] }
+    if neg && u.text == "null" {
+        operator(p)
+        take(p)
+        return [ECmp(CIsNot, e, EConst(VNull, t.at), t.at)]
+    }
+    if u.text != "in" && u.text != "between" && u.text != "like" && u.text != "glob" && u.text != "match" && u.text != "regexp" { return [] }
+    operator(p)
+    if neg { take(p) }
+    if u.text == "in" { return [negated(neg, EIn(e, in_list(p), t.at), t.at)] }
+    if u.text == "between" {
+        let lo = order_level(p)
+        need_word(p, "and")
+        return [negated(neg, EBetween(e, lo, order_level(p), t.at), t.at)]
+    }
+    if u.text != "like" && u.text != "glob" { fail_at("refused", "the operator ${std::str::to_upper(u.text)} is not supported", u.at) }
+    let pattern = order_level(p)
+    let esc: List[Expr] = list()
+    if word(p, "escape") { push(esc, order_level(p)) }
+    [negated(neg, ELike(u.text == "glob", e, pattern, esc, t.at), t.at)]
+}
+
+fn in_list(p: Parser) -> List[Expr] performs sq_fail {
+    let t = peek(p)
+    if !sign(p, "(") { fail_at("refused", "IN needs a list of values in brackets here", t.at) }
+    refuse_select(p)
+    let xs: List[Expr] = list()
+    if sign(p, ")") { return xs }
+    args(p, xs)
+}
+
+// expressions up to the closing bracket
+fn args(p: Parser, xs: List[Expr]) -> List[Expr] performs sq_fail {
+    push(xs, expr(p))
+    while sign(p, ",") { push(xs, expr(p)) }
+    need_sign(p, ")")
+    xs
+}
+
+fn refuse_select(p: Parser) -> i64 performs sq_fail {
+    let t = peek(p)
+    if is_word(t, "select") || is_word(t, "with") || is_word(t, "values") { fail_at("refused", "a query inside a query is not supported", t.at) }
+    0
+}
+
+fn order_level(p: Parser) -> Expr performs sq_fail {
+    var e := bit_level(p)
+    while order_op(peek(p)) {
+        let t = operator(p)
+        let op = if t.text == "<" { CLt } else if t.text == "<=" { CLe } else if t.text == ">" { CGt } else { CGe }
+        e := ECmp(op, e, bit_level(p), t.at)
+    }
+    e
+}
+
+fn order_op(t: Token) -> Bool { t.kind == TSign && (t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=") }
+
+fn bit_op(t: Token) -> Bool { t.kind == TSign && (t.text == "&" || t.text == "|" || t.text == "<<" || t.text == ">>") }
+
+fn bit_level(p: Parser) -> Expr performs sq_fail {
+    var e := sum_level(p)
+    while bit_op(peek(p)) {
+        let t = operator(p)
+        let op = if t.text == "&" { BitAnd } else if t.text == "|" { BitOr } else if t.text == "<<" { Shl } else { Shr }
+        e := EArith(op, e, sum_level(p), t.at)
+    }
+    e
+}
+
+fn sum_level(p: Parser) -> Expr performs sq_fail {
+    var e := product_level(p)
+    while is_sign(peek(p), "+") || is_sign(peek(p), "-") {
+        let t = operator(p)
+        e := EArith(if t.text == "+" { Add } else { Sub }, e, product_level(p), t.at)
+    }
+    e
+}
+
+fn product_op(t: Token) -> Bool { t.kind == TSign && (t.text == "*" || t.text == "/" || t.text == "%") }
+
+fn product_level(p: Parser) -> Expr performs sq_fail {
+    var e := join_level(p)
+    while product_op(peek(p)) {
+        let t = operator(p)
+        e := EArith(if t.text == "*" { Mul } else if t.text == "/" { Div } else { Rem }, e, join_level(p), t.at)
+    }
+    e
+}
+
+fn join_level(p: Parser) -> Expr performs sq_fail {
+    var e := collate_level(p)
+    while is_sign(peek(p), "||") {
+        let t = operator(p)
+        e := EArith(Concat, e, collate_level(p), t.at)
+    }
+    e
+}
+
+fn collate_level(p: Parser) -> Expr performs sq_fail {
+    var e := prefix_level(p)
+    while is_word(peek(p), "collate") {
+        let t = operator(p)
+        e := ECollate(e, std::str::to_lower(name(p, "the name of a collation")), t.at)
+    }
+    e
+}
+
+fn prefix_level(p: Parser) -> Expr performs sq_fail {
+    let t = peek(p)
+    let op = if is_sign(t, "-") { UNeg } else if is_sign(t, "+") { UPlus } else if is_sign(t, "~") { UBits } else if is_word(t, "not") { UNot } else { return atom(p) }
+    deeper(p)
+    take(p)
+    // NOT reaches over comparisons, the others over nothing
+    let e = if op == UNot { equal_level(p) } else { prefix_level(p) }
+    set(p.state, 1, p.state[1] - 1)
+    if op != UNeg { return EUn(op, e, t.at) }
+    let n = peek_back(p)
+    // the lowest integer: its digits alone are one too many for 64 bits
+    if n.kind == TNumber && n.text == "9223372036854775808" && is_const(e) { return EConst(VWide(-0x8000_0000, 0), t.at) }
+    match e {
+        EConst(v, at) => EConst(negate(v), t.at),
+        _ => EUn(UNeg, e, t.at),
+    }
+}
+
+fn peek_back(p: Parser) -> Token { p.toks[p.state[0] - 1] }
+
+fn is_const(e: Expr) -> Bool {
+    match e {
+        EConst(v, at) => true,
+        _ => false,
+    }
+}
+
+fn atom(p: Parser) -> Expr performs sq_fail {
+    let t = peek(p)
+    if t.kind == TNumber {
+        take(p)
+        return EConst(t.num, t.at)
+    }
+    if t.kind == TString {
+        take(p)
+        return EConst(VText(t.text), t.at)
+    }
+    if t.kind == TBlob {
+        take(p)
+        return EConst(VBlob(t.text), t.at)
+    }
+    if is_sign(t, "(") {
+        take(p)
+        refuse_select(p)
+        let e = expr(p)
+        if is_sign(peek(p), ",") { fail_at("refused", "a row of several values is not supported", t.at) }
+        need_sign(p, ")")
+        // the brackets keep `(a)` apart from `a`: SQLite takes no affinity away, so neither does this
+        return e
+    }
+    if t.kind == TWord && !is_sign(peek_at(p, 1), "(") && !is_sign(peek_at(p, 1), ".") {
+        if t.text == "null" || t.text == "true" || t.text == "false" {
+            take(p)
+            // TRUE and FALSE are names first; plan.ax looks for a column of that name
+            return if t.text == "null" { EConst(VNull, t.at) } else { EName("", t.text, t.at) }
+        }
+        if t.text == "case" { return case_expr(p) }
+        if t.text == "current_time" || t.text == "current_date" || t.text == "current_timestamp" {
+            fail_at("refused", "${std::str::to_upper(t.text)} is not supported", t.at)
+        }
+    }
+    if is_word(t, "cast") && is_sign(peek_at(p, 1), "(") { return cast_expr(p) }
+    if is_word(t, "exists") { fail_at("refused", "a query inside a query is not supported", t.at) }
+    if (t.kind == TWord || t.kind == TName) && is_sign(peek_at(p, 1), "(") && !(t.kind == TWord && reserved(t.text)) { return call(p) }
+    let first = name(p, "a value")
+    if !sign(p, ".") { return EName("", first, t.at) }
+    let second = name(p, "a column")
+    if sign(p, ".") { fail_at("refused", "a column with the name of a database is not supported", t.at) }
+    EName(first, second, t.at)
+}
+
+fn call(p: Parser) -> Expr performs sq_fail {
+    let t = take(p)
+    let f = std::str::to_lower(t.text)
+    take(p)
+    let xs: List[Expr] = list()
+    var star := false
+    var distinct := false
+    if is_sign(peek(p), "*") && is_sign(peek_at(p, 1), ")") {
+        take(p)
+        take(p)
+        star := true
+    } else if !sign(p, ")") {
+        distinct := word(p, "distinct")
+        if !distinct { word(p, "all") }
+        push(xs, expr(p))
+        while sign(p, ",") { push(xs, expr(p)) }
+        if is_word(peek(p), "order") { fail_at("refused", "ORDER BY inside a function is not supported", peek(p).at) }
+        need_sign(p, ")")
+    }
+    let n = peek(p)
+    if is_word(n, "filter") && is_sign(peek_at(p, 1), "(") { fail_at("refused", "FILTER is not supported", n.at) }
+    if is_word(n, "over") { fail_at("refused", "window functions are not supported", n.at) }
+    ECall(f, xs, star, distinct, t.at)
+}
+
+fn case_expr(p: Parser) -> Expr performs sq_fail {
+    let t = take(p)
+    let base: List[Expr] = list()
+    if !is_word(peek(p), "when") { push(base, expr(p)) }
+    let whens: List[Expr] = list()
+    while word(p, "when") {
+        push(whens, expr(p))
+        need_word(p, "then")
+        push(whens, expr(p))
+    }
+    if len(whens) == 0 { fail_at("syntax", "CASE needs a WHEN", peek(p).at) }
+    let other: List[Expr] = list()
+    if word(p, "else") { push(other, expr(p)) }
+    need_word(p, "end")
+    ECase(base, whens, other, t.at)
+}
+
+fn cast_expr(p: Parser) -> Expr performs sq_fail {
+    let t = take(p)
+    take(p)
+    let e = expr(p)
+    need_word(p, "as")
+    let ty = type_words(p)
+    need_sign(p, ")")
+    ECast(e, ty, t.at)
+}
+
+/// The name of a type in small letters, with `()` behind it when numbers in brackets follow. "" when there is none.
+pub fn type_words(p: Parser) -> Str performs sq_fail {
+    var out := ""
+    while type_word(peek(p)) {
+        let t = take(p)
+        let w = std::str::to_lower(t.text)
+        out := if len(out) == 0 { w } else { "${out} ${w}" }
+    }
+    if len(out) > 0 && sign(p, "(") {
+        while !is_sign(peek(p), ")") && peek(p).kind != TEnd { take(p) }
+        need_sign(p, ")")
+        return "${out}()"
+    }
+    out
+}
+
+fn type_word(t: Token) -> Bool {
+    if t.kind == TName || t.kind == TString { return true }
+    t.kind == TWord && !reserved(t.text) && t.text != "generated"
+}
+
+// ── the query ──────────────────────────────────────────────────────────────────────────────────────────
+
+/// The one SELECT that `src` holds.
+pub fn parse_select(src: Str) -> Select performs sq_fail {
+    let p = parser(src)
+    let t = peek(p)
+    if t.kind == TEnd { fail_at("syntax", "the query is empty", t.at) }
+    if !word(p, "select") {
+        let known = t.kind == TWord && std::str::contains(" with values insert update delete create drop alter pragma begin commit rollback vacuum explain attach detach analyze reindex replace savepoint release end ", " ${t.text} ")
+        if known { fail_at("refused", "${std::str::to_upper(t.text)} is not supported: this reader answers SELECT over one table", t.at) }
+        fail_at("syntax", "a query begins with SELECT, not with ${shown(t)}", t.at)
+    }
+    let distinct = word(p, "distinct")
+    if !distinct { word(p, "all") }
+    let outs = [out(p)]
+    while sign(p, ",") { push(outs, out(p)) }
+    let from = from_part(p)
+    let filter = if word(p, "where") { [expr(p)] } else { [] }
+    let group: List[Expr] = list()
+    if word(p, "group") {
+        need_word(p, "by")
+        push(group, expr(p))
+        while sign(p, ",") { push(group, expr(p)) }
+    }
+    let having = if word(p, "having") { [expr(p)] } else { [] }
+    refuse_more(p)
+    let order: List[Order] = list()
+    if word(p, "order") {
+        need_word(p, "by")
+        push(order, order_term(p))
+        while sign(p, ",") { push(order, order_term(p)) }
+    }
+    let limit: List[Expr] = list()
+    let offset: List[Expr] = list()
+    if word(p, "limit") {
+        push(limit, expr(p))
+        if word(p, "offset") { push(offset, expr(p)) } else if sign(p, ",") {
+            // LIMIT offset, count
+            push(offset, limit[0])
+            set(limit, 0, expr(p))
+        }
+    }
+    refuse_more(p)
+    sign(p, ";")
+    let e = peek(p)
+    if e.kind != TEnd { fail_at("syntax", "${shown(e)} does not belong here", e.at) }
+    Select(
+        distinct: distinct, outs: outs, table: from.name, alias: from.alias, table_at: from.at, filter: filter, group: group, having: having,
+        order: order, limit: limit, offset: offset,
+    )
+}
+
+fn refuse_more(p: Parser) -> i64 performs sq_fail {
+    let t = peek(p)
+    if is_word(t, "union") || is_word(t, "intersect") || is_word(t, "except") { fail_at("refused", "${std::str::to_upper(t.text)} is not supported", t.at) }
+    if is_word(t, "window") { fail_at("refused", "window functions are not supported", t.at) }
+    0
+}
+
+fn out(p: Parser) -> Out performs sq_fail {
+    let t = peek(p)
+    if sign(p, "*") { return Out(expr: [], name: "", named: false, table: "", at: t.at) }
+    if (t.kind == TWord || t.kind == TName) && is_sign(peek_at(p, 1), ".") && is_sign(peek_at(p, 2), "*") {
+        let n = name(p, "a table")
+        take(p)
+        take(p)
+        return Out(expr: [], name: "", named: false, table: n, at: t.at)
+    }
+    let e = expr(p)
+    let to = peek_back(p).to
+    if word(p, "as") { return Out(expr: [e], name: name(p, "a name"), named: true, table: "", at: t.at) }
+    let n = peek(p)
+    if n.kind == TName || n.kind == TString || n.kind == TWord && !reserved(n.text) { return Out(expr: [e], name: name(p, "a name"), named: true, table: "", at: t.at) }
+    Out(expr: [e], name: substr(p.src, t.at, to - t.at), named: false, table: "", at: t.at)
+}
+
+struct From {
+    name: Str,
+    alias: Str,
+    at: i64,
+}
+
+fn from_part(p: Parser) -> From performs sq_fail {
+    if !word(p, "from") { return From(name: "", alias: "", at: -1) }
+    let t = peek(p)
+    if is_sign(t, "(") { fail_at("refused", "a query inside a query is not supported", t.at) }
+    var table := name(p, "the name of a table")
+    if sign(p, ".") {
+        if std::str::to_lower(table) != "main" { fail_at("refused", "there is one database, `main`", t.at) }
+        table := name(p, "the name of a table")
+    }
+    if is_sign(peek(p), "(") { fail_at("refused", "a table made by a function is not supported", t.at) }
+    let n = peek(p)
+    let join = n.kind == TWord && std::str::contains(" join left right full inner outer cross natural ", " ${n.text} ")
+    if join || is_sign(n, ",") { fail_at("refused", "more than one table in a query is not supported", n.at) }
+    if is_word(n, "indexed") || is_word(n, "not") { fail_at("refused", "INDEXED is not supported", n.at) }
+    let has = word(p, "as") || n.kind == TName || n.kind == TString || n.kind == TWord && !reserved(n.text) && n.text != "window"
+    let alias = if has { name(p, "a name") } else { table }
+    let m = peek(p)
+    let more = m.kind == TWord && std::str::contains(" join left right full inner outer cross natural ", " ${m.text} ")
+    if more || is_sign(m, ",") { fail_at("refused", "more than one table in a query is not supported", m.at) }
+    From(name: table, alias: alias, at: t.at)
+}
+
+fn order_term(p: Parser) -> Order performs sq_fail {
+    let e = expr(p)
+    let desc = word(p, "desc")
+    if !desc { word(p, "asc") }
+    // NULL is less than all other values, so it comes last when the order is turned round
+    var last := desc
+    if word(p, "nulls") {
+        if word(p, "first") { last := false } else {
+            need_word(p, "last")
+            last := true
+        }
+    }
+    Order(expr: e, desc: desc, nulls_last: last)
+}

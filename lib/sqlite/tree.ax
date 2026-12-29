@@ -1,0 +1,500 @@
+// sqlite/tree - walking the B-trees of the file, and taking rows apart.
+//
+// A `Cur` stands on one entry of a tree. It keeps a copy of the page that the entry is on, and the way down
+// to it as page numbers. Nothing in it points into the cache.
+//
+// What a damaged file can do to a walk is limited by three numbers: a way down has at most DEEP pages, a
+// walk visits at most as many pages as the file has, and so do the overflow pages that it follows.
+
+use bytes::{be16, be32, be_f64, be_int, buf, buf_at, buf_copy, buf_free, cmp_text, text_at, varint, varint_hi, varint_lo}
+use fault::{corrupt, fail, sq_fail}
+use pager::{Pager, page_read, page_read_once}
+use value::{Coll, CollBinary, Value, VBlob, VInt, VNull, VReal, VText, cmp_values, int_cmp, int_f64, is_int, of_bits, utf8_of}
+
+pub extern struct Cur {
+    pg: Ptr[Pager],
+    // the tree: its root page, and whether it is an index (whose inner pages hold entries too)
+    root: i64,
+    index: Bool,
+    // the page the cursor is on: a copy, its number, where its header is, its entries, is it a leaf
+    page: Ptr[u8],
+    no: i64,
+    top: i64,
+    leaf: Bool,
+    n: i64,
+    // the entry, and the pages above with the child taken there
+    i: i64,
+    depth: i64,
+    ups: Ptr[i64],
+    upi: Ptr[i64],
+    // how many pages the walk may still visit, and how many overflow pages
+    left: i64,
+    leftover: i64,
+    // do leaves go past the cache
+    once: Bool,
+    // the entry: its bytes begin at `body`, `size` in all, and `have` of them are there
+    body: Ptr[u8],
+    size: i64,
+    have: i64,
+    // the next overflow page
+    next: i64,
+    // room for an entry that is not on one page
+    spill: Ptr[u8],
+    room: i64,
+    // the rowid as two halves of 32 bits, the high one signed
+    rhi: i64,
+    rlo: i64,
+    // the columns of the entry: how many are known, their types and where they begin
+    want: i64,
+    cols: i64,
+    types: Ptr[i64],
+    offs: Ptr[i64],
+    tmp: Ptr[u8],
+}
+
+let DEEP = 40
+
+/// A cursor over the tree at page `root`, of whose rows the first `want` columns can be read.
+pub fn cur_new(pg: Ptr[Pager], root: i64, index: Bool, want: i64) -> Ptr[Cur] {
+    let c = alloc[Cur](1)
+    c.pg := pg
+    c.root := root
+    c.index := index
+    c.page := buf(pg.psize)
+    c.ups := alloc[i64](DEEP + 1)
+    c.upi := alloc[i64](DEEP + 1)
+    c.want := want
+    c.types := alloc[i64](want + 1)
+    c.offs := alloc[i64](want + 1)
+    c.tmp := buf(8)
+    c.left := pg.npages
+    c.leftover := pg.npages
+    c
+}
+
+pub fn cur_free(c: Ptr[Cur]) -> i64 {
+    buf_free(c.page)
+    free(c.ups)
+    free(c.upi)
+    free(c.types)
+    free(c.offs)
+    buf_free(c.tmp)
+    free(c.spill)
+    free(c)
+    0
+}
+
+// ── pages ──────────────────────────────────────────────────────────────────────────────────────────────
+
+// make page `no` the one the cursor is on
+fn load(c: Ptr[Cur], no: i64) -> i64 performs sq_fail {
+    if c.no == no { return 0 }
+    let pg = c.pg
+    let p = c.page
+    // a fault between here and the end leaves a cursor that knows no page
+    c.no := 0
+    if c.once && c.depth > 0 { page_read_once(pg, no, p) } else { page_read(pg, no, p) }
+    let top = if no == 1 { 100 } else { 0 }
+    let kind = p[top]
+    let leaf = kind == 13 || kind == 10
+    if kind != (if c.index { 2 } else { 5 }) + (if leaf { 8 } else { 0 }) {
+        corrupt("page ${no} is not a page of ${if c.index { "an index" } else { "a table" }} (its kind is ${kind})")
+    }
+    let n = be16(p, top + 3)
+    let first = top + (if leaf { 8 } else { 12 })
+    if first + 2 * n > pg.usable { corrupt("page ${no} says it has ${n} entries, which is more than fit") }
+    c.top := first
+    c.leaf := leaf
+    c.n := n
+    c.no := no
+    0
+}
+
+// a new page of a walk: there cannot be more of them than the file has
+fn visit(c: Ptr[Cur], no: i64) -> i64 performs sq_fail {
+    c.left := c.left - 1
+    if c.left < 0 { corrupt("the tree at page ${c.root} runs in a circle") }
+    load(c, no)
+}
+
+// where entry `i` of the page begins
+fn cell_at(c: Ptr[Cur], i: i64) -> i64 performs sq_fail {
+    let at = be16(c.page, c.top + 2 * i)
+    if at < c.top + 2 * c.n || at > c.pg.usable - 4 { corrupt("entry ${i} of page ${c.no} begins at byte ${at}") }
+    at
+}
+
+// the page below entry `i` of an inner page; the last one is below no entry
+fn child(c: Ptr[Cur], i: i64) -> i64 performs sq_fail {
+    if i >= c.n { return be32(c.page, c.top - 4) }
+    be32(c.page, cell_at(c, i))
+}
+
+fn down(c: Ptr[Cur], i: i64) -> i64 performs sq_fail {
+    if c.depth >= DEEP { corrupt("the tree at page ${c.root} is deeper than ${DEEP} pages") }
+    let to = child(c, i)
+    c.ups[c.depth] := c.no
+    c.upi[c.depth] := i
+    c.depth := c.depth + 1
+    visit(c, to)
+}
+
+fn up(c: Ptr[Cur]) -> i64 performs sq_fail {
+    c.depth := c.depth - 1
+    load(c, c.ups[c.depth])
+    c.i := c.upi[c.depth]
+    0
+}
+
+// ── the walk ───────────────────────────────────────────────────────────────────────────────────────────
+
+/// Stand before the first entry.
+pub fn cur_first(c: Ptr[Cur]) -> i64 performs sq_fail {
+    c.left := c.pg.npages
+    c.leftover := c.pg.npages
+    c.depth := 0
+    visit(c, c.root)
+    leftmost(c)
+}
+
+// go down on the left side and stand before the first entry of the leaf
+fn leftmost(c: Ptr[Cur]) -> i64 performs sq_fail {
+    while !c.leaf { down(c, 0) }
+    c.i := -1
+    0
+}
+
+/// Go to the next entry; false when there is none.
+pub fn cur_next(c: Ptr[Cur]) -> Bool performs sq_fail {
+    if c.leaf {
+        c.i := c.i + 1
+        if c.i < c.n { return entry(c) }
+        return climb(c)
+    }
+    // on an entry of an inner page: what follows is the first one of the child behind it
+    down(c, c.i + 1)
+    leftmost(c)
+    cur_next(c)
+}
+
+// the page is used up
+fn climb(c: Ptr[Cur]) -> Bool performs sq_fail {
+    if c.depth == 0 { return false }
+    up(c)
+    if c.i >= c.n { return climb(c) }
+    if c.index { return entry(c) }
+    down(c, c.i + 1)
+    leftmost(c)
+    cur_next(c)
+}
+
+/// How many entries the whole tree has, from the headers of its pages alone.
+pub fn cur_count(c: Ptr[Cur]) -> i64 performs sq_fail {
+    var total := 0
+    cur_first(c)
+    var more := true
+    while more {
+        total := total + c.n
+        // from a leaf to the next leaf
+        var going := true
+        while going {
+            if c.depth == 0 {
+                going := false
+                more := false
+            } else {
+                up(c)
+                if c.i < c.n {
+                    if c.index { total := total + 1 }
+                    down(c, c.i + 1)
+                    leftmost(c)
+                    going := false
+                }
+            }
+        }
+    }
+    total
+}
+
+// ── one entry ──────────────────────────────────────────────────────────────────────────────────────────
+
+// read the start of entry `c.i`: its size and rowid, and where its bytes are
+fn entry(c: Ptr[Cur]) -> Bool performs sq_fail {
+    let p = c.page
+    let pg = c.pg
+    var at := cell_at(c, c.i)
+    if !c.leaf { at := at + 4 }
+    let v = varint(p, at)
+    if v < 0 { corrupt("an entry of page ${c.no} has an impossible size") }
+    let size = v >> 4
+    at := at + (v & 15)
+    if !c.index {
+        let r = varint(p, at)
+        if r >= 0 {
+            let id = r >> 4
+            c.rhi := id >> 32
+            c.rlo := id & 0xFFFF_FFFF
+            at := at + (r & 15)
+        } else {
+            c.rhi := varint_hi(p, at)
+            c.rlo := varint_lo(p, at)
+            at := at + 9
+        }
+    }
+    // how much of the entry is on this page
+    let u = pg.usable
+    let most = if c.index { (u - 12) * 64 / 255 - 23 } else { u - 35 }
+    var here := size
+    if size > most {
+        let least = (u - 12) * 32 / 255 - 23
+        let k = least + (size - least) % (u - 4)
+        here := if k <= most { k } else { least }
+        if at + here + 4 > u { corrupt("an entry of page ${c.no} runs over its end") }
+        if size > pg.npages * u { corrupt("an entry of page ${c.no} is larger than the file") }
+        c.next := be32(p, at + here)
+    } else if at + size > u { corrupt("an entry of page ${c.no} runs over its end") }
+    c.body := buf_at(p, at)
+    c.size := size
+    c.have := here
+    c.cols := -1
+    true
+}
+
+// have at least the first `n` bytes of the entry in one piece
+fn fetch(c: Ptr[Cur], n: i64) -> i64 performs sq_fail {
+    if n <= c.have { return 0 }
+    if n > c.size { corrupt("a row of page ${c.no} is cut off") }
+    let u = c.pg.usable
+    // whole pages, so that the next call goes on where this one ended
+    let need = n + u
+    if c.room < need {
+        let b = buf(need)
+        buf_copy(b, 0, c.body, 0, c.have)
+        free(c.spill)
+        c.spill := b
+        c.room := need
+        c.body := b
+    } else if (c.body as i64) != (c.spill as i64) {
+        buf_copy(c.spill, 0, c.body, 0, c.have)
+        c.body := c.spill
+    }
+    let p = buf(c.pg.psize)
+    let bad = try {
+        while c.have < n { overflow(c, p, u - 4) }
+        ""
+    } handle SqFail(f) => f.msg
+    buf_free(p)
+    if len(bad) > 0 { corrupt(bad) }
+    0
+}
+
+fn overflow(c: Ptr[Cur], p: Ptr[u8], most: i64) -> i64 performs sq_fail {
+    c.leftover := c.leftover - 1
+    if c.leftover < 0 { corrupt("the overflow pages of page ${c.no} run in a circle") }
+    page_read(c.pg, c.next, p)
+    let rest = c.size - c.have
+    let k = if rest < most { rest } else { most }
+    buf_copy(c.spill, c.have, p, 4, k)
+    c.next := be32(p, 0)
+    c.have := c.have + k
+    0
+}
+
+// ── columns ────────────────────────────────────────────────────────────────────────────────────────────
+
+// how many bytes a value of serial type `t` takes
+fn type_size(t: i64) -> i64 {
+    if t >= 12 { return (t - 12) / 2 }
+    if t <= 4 { return t }
+    if t == 5 { 6 } else if t <= 7 { 8 } else { 0 }
+}
+
+/// Read where the first `want` columns of the entry are. It is done by the functions below when needed.
+fn open_row(c: Ptr[Cur]) -> i64 performs sq_fail {
+    let v = varint(c.body, 0)
+    let head = v >> 4
+    if v < 0 || head > c.size || head > 65536 * 2 { corrupt("a row of page ${c.no} has an impossible header") }
+    fetch(c, head)
+    let p = c.body
+    var at := v & 15
+    var off := head
+    var k := 0
+    let want = c.want
+    let types = c.types
+    let offs = c.offs
+    while at < head && k < want {
+        let b = p[at]
+        var t := b
+        if b < 128 { at := at + 1 } else {
+            let w = varint(p, at)
+            if w < 0 { corrupt("a row of page ${c.no} has a column of an impossible type") }
+            t := w >> 4
+            at := at + (w & 15)
+        }
+        if t == 10 || t == 11 { corrupt("a row of page ${c.no} has a column of type ${t}") }
+        types[k] := t
+        offs[k] := off
+        off := off + type_size(t)
+        // tested at each step: the sum of damaged sizes could leave the range of an integer
+        if off > c.size { corrupt("a row of page ${c.no} has columns beyond its end") }
+        k := k + 1
+    }
+    if at > head { corrupt("a row of page ${c.no} has columns beyond its end") }
+    c.cols := k
+    k
+}
+
+/// The serial type of column `k`, or -1 when the row has fewer columns.
+pub fn col_type(c: Ptr[Cur], k: i64) -> i64 performs sq_fail {
+    if c.cols < 0 { open_row(c) }
+    if k >= c.cols { -1 } else { c.types[k] }
+}
+
+/// Column `k` as an integer, when its type is one of 1 to 5, 8 and 9.
+pub fn col_small(c: Ptr[Cur], k: i64, t: i64) -> i64 performs sq_fail {
+    if t >= 8 { return t - 8 }
+    let off = c.offs[k]
+    let n = if t == 5 { 6 } else { t }
+    if off + n > c.have { fetch(c, off + n) }
+    be_int(c.body, off, n)
+}
+
+/// Column `k` of type 7 as it is.
+pub fn col_f64(c: Ptr[Cur], k: i64) -> f64 performs sq_fail {
+    let off = c.offs[k]
+    if off + 8 > c.have { fetch(c, off + 8) }
+    be_f64(c.body, off, c.tmp)
+}
+
+/// Column `k`; `VNull` when the row has fewer columns.
+pub fn col_value(c: Ptr[Cur], k: i64) -> Value performs sq_fail {
+    let t = col_type(c, k)
+    if t <= 0 { return VNull }
+    if t <= 5 || t == 8 || t == 9 { return VInt(col_small(c, k, t)) }
+    let off = c.offs[k]
+    if t == 7 {
+        let x = col_f64(c, k)
+        // the format has no reals that are not numbers
+        return if x != x { VNull } else { VReal(x) }
+    }
+    let n = type_size(t)
+    fetch(c, off + n)
+    if t == 6 { return of_bits(be32(c.body, off), be32(c.body, off + 4)) }
+    let s = text_at(c.body, off, n)
+    if t & 1 == 0 { VBlob(s) } else if c.pg.enc == 1 { VText(s) } else { VText(utf8_of(s, c.pg.enc == 3)) }
+}
+
+/// Compare column `k`, which is a text in UTF-8, with `s`, byte by byte.
+pub fn col_cmp_text(c: Ptr[Cur], k: i64, t: i64, s: Str) -> i64 performs sq_fail {
+    let off = c.offs[k]
+    let n = type_size(t)
+    fetch(c, off + n)
+    cmp_text(c.body, off, n, s)
+}
+
+/// The rowid of the entry, in a table.
+pub fn cur_rowid(c: Ptr[Cur]) -> Value { of_bits(c.rhi, c.rlo) }
+
+// ── finding ────────────────────────────────────────────────────────────────────────────────────────────
+
+// the rowid of entry `i` of the page, compared with (hi, lo)
+fn cmp_rowid(c: Ptr[Cur], i: i64, hi: i64, lo: i64) -> i64 performs sq_fail {
+    let p = c.page
+    var at := cell_at(c, i)
+    if c.leaf {
+        let v = varint(p, at)
+        at := at + (if v < 0 { 9 } else { v & 15 })
+    } else { at := at + 4 }
+    let r = varint(p, at)
+    let h = if r < 0 { varint_hi(p, at) } else { r >> 36 }
+    if h != hi { return if h < hi { -1 } else { 1 } }
+    let l = if r < 0 { varint_lo(p, at) } else { r >> 4 & 0xFFFF_FFFF }
+    l - lo
+}
+
+// the first entry of the page whose rowid is (hi, lo) or more
+fn find_rowid(c: Ptr[Cur], hi: i64, lo: i64) -> i64 performs sq_fail {
+    var a := 0
+    var b := c.n
+    while a < b {
+        let m = (a + b) / 2
+        if cmp_rowid(c, m, hi, lo) < 0 { a := m + 1 } else { b := m }
+    }
+    a
+}
+
+/// Stand before the first row of a table whose rowid is `hi * 2^32 + lo` or more.
+pub fn cur_seek_rowid(c: Ptr[Cur], hi: i64, lo: i64) -> i64 performs sq_fail {
+    c.left := c.pg.npages
+    // rows that are asked for in order are often on the page of the last one
+    let near = c.no > 0 && c.leaf && c.n > 0 && cmp_rowid(c, 0, hi, lo) <= 0 && cmp_rowid(c, c.n - 1, hi, lo) >= 0
+    if !near {
+        c.depth := 0
+        visit(c, c.root)
+        while !c.leaf { down(c, find_rowid(c, hi, lo)) }
+    }
+    c.i := find_rowid(c, hi, lo) - 1
+    0
+}
+
+/// Stand on the row with this rowid; false when there is none.
+pub fn cur_find_rowid(c: Ptr[Cur], hi: i64, lo: i64) -> Bool performs sq_fail {
+    c.leftover := c.pg.npages
+    cur_seek_rowid(c, hi, lo)
+    cur_next(c) && c.rhi == hi && c.rlo == lo
+}
+
+/// One column of a key: the value it is compared with, and how.
+pub struct KeyPart {
+    v: Value,
+    coll: Coll,
+    // is the index sorted downwards here
+    desc: Bool,
+}
+
+/// The entry the cursor is on compared with a key of its first columns: negative when it comes before.
+pub fn cmp_key(c: Ptr[Cur], key: List[KeyPart]) -> i64 performs sq_fail {
+    for k in 0..len(key) {
+        let part = key[k]
+        let d = cmp_col(c, k, part.v, part.coll)
+        if d != 0 { return if part.desc { -d } else { d } }
+    }
+    0
+}
+
+/// Column `k` compared with a value, in the order of all values.
+pub fn cmp_col(c: Ptr[Cur], k: i64, v: Value, coll: Coll) -> i64 performs sq_fail {
+    let t = col_type(c, k)
+    match v {
+        VInt(n) if t > 0 && t <= 5 || t == 8 || t == 9 => {
+            let x = col_small(c, k, t)
+            if x < n { -1 } else if x == n { 0 } else { 1 }
+        },
+        VText(s) if t > 12 && t & 1 == 1 && coll == CollBinary && c.pg.enc == 1 => col_cmp_text(c, k, t, s),
+        _ => cmp_values(col_value(c, k), v, coll),
+    }
+}
+
+/// Stand before the first entry of an index that comes at `key` or later; with `after`, behind all the
+/// entries that begin with `key`.
+pub fn cur_seek_key(c: Ptr[Cur], key: List[KeyPart], after: Bool) -> i64 performs sq_fail {
+    c.left := c.pg.npages
+    c.leftover := c.pg.npages
+    c.depth := 0
+    visit(c, c.root)
+    while !c.leaf { down(c, find_key(c, key, after)) }
+    c.i := find_key(c, key, after) - 1
+    0
+}
+
+fn find_key(c: Ptr[Cur], key: List[KeyPart], after: Bool) -> i64 performs sq_fail {
+    var a := 0
+    var b := c.n
+    while a < b {
+        let m = (a + b) / 2
+        c.i := m
+        entry(c)
+        let d = cmp_key(c, key)
+        if d < 0 || after && d == 0 { a := m + 1 } else { b := m }
+    }
+    a
+}

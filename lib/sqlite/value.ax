@@ -1,0 +1,985 @@
+// sqlite/value - the values of SQL: how they compare, convert and print.
+//
+// An integer of SQL has 64 bits and an `i64` of this language 63. So there are two forms: `VInt` for what
+// fits, which is nearly everything, and `VWide` for the rest. An integer always has the first form when it
+// can, so two equal integers look the same.
+
+use bytes::{f64_words}
+use fault::{Fault, fail, sq_fail}
+use std::sb::{sb_new, sb_push, sb_push_char, sb_build}
+use std::str::{fmt_fixed}
+
+pub enum Value {
+    VNull,
+    // an integer of up to 63 bits
+    VInt(i64),
+    // an integer beyond that, as `high * 2^32 + low`; the high part is signed, the low one is not
+    VWide(i64, i64),
+    VReal(f64),
+    // UTF-8, whatever the file holds. Text that was not valid there is not valid here
+    VText(Str),
+    VBlob(Str),
+}
+
+// ── integers of 64 bits ────────────────────────────────────────────────────────────────────────────────
+
+let M32 = 0xFFFF_FFFF
+
+let TWO31 = 0x8000_0000
+
+let TWO32 = 0x1_0000_0000
+
+/// The integer `hi * 2^32 + lo`, with `hi` signed 32 bits and `lo` 0..2^32-1.
+pub fn wide(hi: i64, lo: i64) -> Value {
+    if hi >= -0x4000_0000 && hi < 0x4000_0000 { VInt(hi << 32 | lo) } else { VWide(hi, lo) }
+}
+
+/// The two halves of an integer; 0 for another value.
+pub fn hi_of(v: Value) -> i64 {
+    match v {
+        VInt(n) => n >> 32,
+        VWide(h, l) => h,
+        _ => 0,
+    }
+}
+
+pub fn lo_of(v: Value) -> i64 {
+    match v {
+        VInt(n) => n & M32,
+        VWide(h, l) => l,
+        _ => 0,
+    }
+}
+
+pub fn is_int(v: Value) -> Bool {
+    match v {
+        VInt(n) => true,
+        VWide(h, l) => true,
+        _ => false,
+    }
+}
+
+fn is_num(v: Value) -> Bool {
+    match v {
+        VReal(x) => true,
+        _ => is_int(v),
+    }
+}
+
+/// An integer as the nearest f64.
+pub fn int_f64(v: Value) -> f64 {
+    match v {
+        VInt(n) => itof(n),
+        VWide(h, l) => itof(h) * 4294967296.0 + itof(l),
+        _ => 0.0,
+    }
+}
+
+// a result of 64 bits, or the null value when it needs more
+fn wide_or_null(hi: i64, lo: i64) -> Value { if hi >= -TWO31 && hi < TWO31 { wide(hi, lo) } else { VNull } }
+
+/// `a + b` of two integers; VNull when the result needs more than 64 bits.
+pub fn int_add(a: Value, b: Value) -> Value {
+    let lo = lo_of(a) + lo_of(b)
+    wide_or_null(hi_of(a) + hi_of(b) + (lo >> 32), lo & M32)
+}
+
+pub fn int_neg(a: Value) -> Value {
+    let lo = -lo_of(a)
+    wide_or_null(-hi_of(a) + (lo >> 32), lo & M32)
+}
+
+pub fn int_sub(a: Value, b: Value) -> Value {
+    let lo = lo_of(a) - lo_of(b)
+    wide_or_null(hi_of(a) - hi_of(b) + (lo >> 32), lo & M32)
+}
+
+// the magnitude, as (high, low) without sign: up to 2^63
+fn mag(a: Value) -> (i64, i64) {
+    let h = hi_of(a)
+    let l = lo_of(a)
+    if h >= 0 { (h, l) } else {
+        let lo = -l
+        (-h + (lo >> 32), lo & M32)
+    }
+}
+
+// the number with this magnitude and sign, VNull when it does not fit
+fn of_mag(neg: Bool, h: i64, l: i64) -> Value {
+    if !neg { return if h < TWO31 { wide(h, l) } else { VNull } }
+    let lo = -l
+    wide_or_null(-h + (lo >> 32), lo & M32)
+}
+
+/// `a * b` of two integers; VNull when the result needs more than 64 bits.
+pub fn int_mul(a: Value, b: Value) -> Value {
+    let (ah, al) = mag(a)
+    let (bh, bl) = mag(b)
+    // ah and bh cannot both count: 2^32 * 2^32 is beyond 64 bits
+    if ah > 0 && bh > 0 { return VNull }
+    let (h, l, m) = if ah > 0 { (ah, al, bl) } else { (bh, bl, al) }
+    // (h, l) * m with m below 2^32, in halves of m so that every product stays below 2^50
+    let m1 = m >> 16
+    let m0 = m & 0xFFFF
+    let l1 = l * m1
+    let low = l * m0 + ((l1 & 0xFFFF) << 16)
+    let mid = (l1 >> 16) + (low >> 32)
+    // h * m may be up to 2^63: more than fits here, and more than fits the result
+    if h > 0 && m > 0 && h > 0x1_0000_0000 / m + 1 { return VNull }
+    let top = h * m + mid
+    if top > TWO31 { return VNull }
+    of_mag((hi_of(a) < 0) != (hi_of(b) < 0), top, low & M32)
+}
+
+// is (ah, al) >= (bh, bl), without signs
+fn mag_ge(ah: i64, al: i64, bh: i64, bl: i64) -> Bool { ah > bh || ah == bh && al >= bl }
+
+// quotient and remainder of two magnitudes, bit by bit; b is not 0
+fn mag_div(a: (i64, i64), b: (i64, i64)) -> (i64, i64, i64, i64) {
+    let (ah, al) = a
+    let (bh, bl) = b
+    var qh := 0
+    var ql := 0
+    var rh := 0
+    var rl := 0
+    for k in 0..64 {
+        let bit = if k < 32 { ah >> (31 - k) & 1 } else { al >> (63 - k) & 1 }
+        rh := rh << 1 | rl >> 31
+        rl := (rl << 1 | bit) & M32
+        qh := (qh << 1 | ql >> 31) & M32
+        ql := ql << 1 & M32
+        if mag_ge(rh, rl, bh, bl) {
+            let lo = rl - bl
+            rh := rh - bh + (lo >> 32)
+            rl := lo & M32
+            ql := ql | 1
+        }
+    }
+    (qh, ql, rh, rl)
+}
+
+/// `a / b`, cut towards zero, and `a % b`, for `b` not 0. The quotient is VNull when it needs more than 64 bits.
+pub fn int_div(a: Value, b: Value) -> Value {
+    let (qh, ql, rh, rl) = mag_div(mag(a), mag(b))
+    of_mag((hi_of(a) < 0) != (hi_of(b) < 0), qh, ql)
+}
+
+pub fn int_rem(a: Value, b: Value) -> Value {
+    let (qh, ql, rh, rl) = mag_div(mag(a), mag(b))
+    of_mag(hi_of(a) < 0, rh, rl)
+}
+
+/// Compare two integers: negative, zero or positive.
+pub fn int_cmp(a: Value, b: Value) -> i64 {
+    let d = hi_of(a) - hi_of(b)
+    if d != 0 { d } else { lo_of(a) - lo_of(b) }
+}
+
+/// Shift left by `n`, or right when `n` is negative.
+pub fn int_shift(a: Value, n: i64) -> Value {
+    let h = hi_of(a)
+    let l = lo_of(a)
+    if n >= 64 { return VInt(0) }
+    if n <= -64 { return if h < 0 { VInt(-1) } else { VInt(0) } }
+    if n == 0 { return a }
+    if n < 0 {
+        let k = -n
+        if k >= 32 { return wide(if h < 0 { -1 } else { 0 }, h >> (k - 32) & M32) }
+        return wide(h >> k, (h << (32 - k) | l >> k) & M32)
+    }
+    if n >= 32 { return wide(signed32(l << (n - 32) & M32), 0) }
+    wide(signed32((h << n | l >> (32 - n)) & M32), l << n & M32)
+}
+
+fn signed32(x: i64) -> i64 { if x >= TWO31 { x - TWO32 } else { x } }
+
+/// The integer whose 64 bits are the unsigned halves `hi` and `lo`.
+pub fn of_bits(hi: i64, lo: i64) -> Value { wide(signed32(hi & M32), lo) }
+
+/// `x` without its fraction as an integer; beyond 64 bits the nearest end. Not a number gives 0.
+pub fn int_of_f64(x: f64) -> Value {
+    if x != x { return VInt(0) }
+    if x > -4611686018427387904.0 && x < 4611686018427387904.0 { return VInt(ftoi(x)) }
+    if x >= 9223372036854775808.0 { return VWide(TWO31 - 1, M32) }
+    if x <= -9223372036854775808.0 { return VWide(-TWO31, 0) }
+    // x is a whole number here, and so is each step
+    let h = ftoi(floor(x / 4294967296.0))
+    wide(h, ftoi(x - itof(h) * 4294967296.0))
+}
+
+/// Compare the integer `a` with `x` by their exact values. Not a number is less than every integer.
+pub fn int_f64_cmp(a: Value, x: f64) -> i64 {
+    match a {
+        VInt(n) if n < 9007199254740992 && n > -9007199254740992 => {
+            let y = itof(n)
+            if y < x { -1 } else if y == x { 0 } else { 1 }
+        },
+        _ => {
+            if x != x { return 1 }
+            if x >= 9223372036854775808.0 { return -1 }
+            if x < -9223372036854775808.0 { return 1 }
+            let t = int_of_f64(x)
+            let c = int_cmp(a, t)
+            if c != 0 { return c }
+            let y = int_f64(t)
+            if y < x { -1 } else if y == x { 0 } else { 1 }
+        },
+    }
+}
+
+/// An integer in decimal.
+pub fn int_text(v: Value) -> Str {
+    match v {
+        VInt(n) => int_to_str(n),
+        _ => {
+            let (h, l) = mag(v)
+            // two steps of long division by 10^9, in base 2^32
+            let r1 = h % 1_000_000_000
+            let q1 = h / 1_000_000_000
+            let t = r1 << 32 | l
+            // the quotient is q1 * 2^32 + t / 10^9, at most 9223372036
+            let q = (q1 << 32) + t / 1_000_000_000
+            let low = int_to_str(t % 1_000_000_000)
+            let s = concat(int_to_str(q), concat(substr("000000000", 0, 9 - len(low)), low))
+            if hi_of(v) < 0 { concat("-", s) } else { s }
+        },
+    }
+}
+
+// ── numbers in texts ───────────────────────────────────────────────────────────────────────────────────
+
+fn is_space(c: i64) -> Bool { c == 32 || c >= 9 && c <= 13 }
+
+fn is_digit(c: i64) -> Bool { c >= 48 && c <= 57 }
+
+fn skip_digits(s: Str, i: i64) -> i64 {
+    var k := i
+    while k < len(s) && is_digit(ord(s[k])) { k := k + 1 }
+    k
+}
+
+/// What a number at the start of a text looks like, after white space.
+pub struct NumText {
+    // where the number begins and ends; the same place when there is none
+    from: i64,
+    to: i64,
+    // does it have a point or an exponent
+    real: Bool,
+    // is there nothing but white space behind it
+    whole: Bool,
+}
+
+pub fn scan_num(s: Str) -> NumText {
+    let n = len(s)
+    var i := 0
+    while i < n && is_space(ord(s[i])) { i := i + 1 }
+    let from = i
+    if i < n && (s[i] == "-" || s[i] == "+") { i := i + 1 }
+    let d0 = i
+    i := skip_digits(s, i)
+    var digits := i - d0
+    var real := false
+    if i < n && s[i] == "." {
+        let k = skip_digits(s, i + 1)
+        if digits + k - i - 1 > 0 {
+            real := true
+            digits := digits + k - i - 1
+            i := k
+        }
+    }
+    if digits == 0 { return NumText(from: from, to: from, real: false, whole: false) }
+    if i < n && (s[i] == "e" || s[i] == "E") {
+        let j = if i + 1 < n && (s[i + 1] == "-" || s[i + 1] == "+") { i + 2 } else { i + 1 }
+        let k = skip_digits(s, j)
+        if k > j {
+            real := true
+            i := k
+        }
+    }
+    let to = i
+    while i < n && is_space(ord(s[i])) { i := i + 1 }
+    NumText(from: from, to: to, real: real, whole: i == n)
+}
+
+/// The integer written in decimal at `s[from..to]`, with an optional sign. VNull beyond 64 bits.
+pub fn int_of_text(s: Str, from: i64, to: i64) -> Value {
+    let neg = from < to && s[from] == "-"
+    var i := if neg || from < to && s[from] == "+" { from + 1 } else { from }
+    while i < to && s[i] == "0" { i := i + 1 }
+    if to - i > 19 { return VNull }
+    if to - i <= 18 {
+        var n := 0
+        while i < to {
+            n := n * 10 + ord(s[i]) - 48
+            i := i + 1
+        }
+        return VInt(if neg { -n } else { n })
+    }
+    // 19 digits: the first ten and the last nine
+    var a := 0
+    var b := 0
+    for k in 0..10 { a := a * 10 + ord(s[i + k]) - 48 }
+    for k in 10..19 { b := b * 10 + ord(s[i + k]) - 48 }
+    // a < 10^10 and 10^9 < 2^30: the product passes 2^62, so it is made in halves
+    let p = (a & 0xFFFF) * 1_000_000_000 + b
+    let q = (a >> 16) * 1_000_000_000 + (p >> 16)
+    of_mag(neg, q >> 16, (q & 0xFFFF) << 16 | p & 0xFFFF)
+}
+
+// the number at the start of `s`, as SQLite reads it for arithmetic; 0 when there is none
+fn num_prefix(s: Str, t: NumText) -> Value {
+    if t.from == t.to { return VInt(0) }
+    if !t.real {
+        match int_of_text(s, t.from, t.to) {
+            VNull => VReal(fval(substr(s, t.from, t.to - t.from))),
+            n => n,
+        }
+    } else { VReal(fval(substr(s, t.from, t.to - t.from))) }
+}
+
+/// The value as a number: a text or a blob gives the number it starts with, or 0.
+pub fn to_num(v: Value) -> Value {
+    match v {
+        VText(s) => num_prefix(s, scan_num(s)),
+        VBlob(s) => num_prefix(s, scan_num(s)),
+        _ => v,
+    }
+}
+
+/// The value as an f64; NULL is 0.
+pub fn to_f64(v: Value) -> f64 {
+    match to_num(v) {
+        VReal(x) => x,
+        VNull => 0.0,
+        n => int_f64(n),
+    }
+}
+
+/// The value as an integer, as `CAST(v AS INTEGER)` makes it; NULL stays.
+pub fn to_int(v: Value) -> Value {
+    match v {
+        VReal(x) => int_of_f64(x),
+        VText(s) => text_int(s),
+        VBlob(s) => text_int(s),
+        _ => v,
+    }
+}
+
+// only the digits at the start count: '1e3' is 1. Beyond 64 bits the nearest end
+fn text_int(s: Str) -> Value {
+    let t = scan_num(s)
+    var e := t.from
+    if e < t.to && (s[e] == "-" || s[e] == "+") { e := e + 1 }
+    let d = e
+    e := skip_digits(s, e)
+    if e == d { return VInt(0) }
+    match int_of_text(s, t.from, e) {
+        VNull => if s[t.from] == "-" { VWide(-TWO31, 0) } else { VWide(TWO31 - 1, M32) },
+        n => n,
+    }
+}
+
+// a real that is a whole number of up to 64 bits becomes that integer
+fn real_to_int(x: f64) -> Value {
+    // SQLite asks that the integer be strictly between the ends
+    if x > -9223372036854775808.0 && x < 9223372036854775808.0 && floor(x) == x { int_of_f64(x) } else { VReal(x) }
+}
+
+// ── affinity ───────────────────────────────────────────────────────────────────────────────────────────
+
+/// What a column likes to hold. `AffNone` is an expression without such a wish.
+pub enum Aff {
+    AffNone,
+    AffBlob,
+    AffText,
+    AffNumeric,
+    AffInteger,
+    AffReal,
+}
+
+pub fn aff_is_num(a: Aff) -> Bool {
+    match a {
+        AffNumeric => true,
+        AffInteger => true,
+        AffReal => true,
+        _ => false,
+    }
+}
+
+/// The affinity that both sides of a comparison get, from the affinities of the two sides.
+pub fn cmp_aff(a: Aff, b: Aff) -> Aff {
+    if a != AffNone && b != AffNone { return if aff_is_num(a) || aff_is_num(b) { AffNumeric } else { AffBlob } }
+    let c = if a == AffNone { b } else { a }
+    if aff_is_num(c) { AffNumeric } else if c == AffText { AffText } else { AffBlob }
+}
+
+/// Convert `v` as a column or a comparison of this affinity does. What cannot be converted stays.
+pub fn apply_aff(v: Value, a: Aff) -> Value {
+    match a {
+        AffText => {
+            match v {
+                VText(s) => v,
+                VBlob(s) => v,
+                VNull => v,
+                _ => VText(to_text(v)),
+            }
+        },
+        AffNone => v,
+        AffBlob => v,
+        _ => {
+            let w = match v {
+                VText(s) => text_num(v, s),
+                _ => v,
+            }
+            match w {
+                VReal(x) if a != AffReal && is_text(v) => real_to_int(x),
+                VInt(n) if a == AffReal => VReal(itof(n)),
+                VWide(h, l) if a == AffReal => VReal(int_f64(w)),
+                _ => w,
+            }
+        },
+    }
+}
+
+fn is_text(v: Value) -> Bool {
+    match v {
+        VText(s) => true,
+        _ => false,
+    }
+}
+
+// a text that is a number as a whole, white space around it apart, becomes that number
+fn text_num(v: Value, s: Str) -> Value {
+    let t = scan_num(s)
+    if t.whole { num_prefix(s, t) } else { v }
+}
+
+/// `CAST(v AS ..)` for the affinity of the named type.
+pub fn cast(v: Value, a: Aff) -> Value {
+    match v {
+        VNull => v,
+        _ => {
+            match a {
+                AffText => VText(to_text(v)),
+                AffBlob => {
+                    match v {
+                        VBlob(s) => v,
+                        _ => VBlob(to_text(v)),
+                    }
+                },
+                AffNone => v,
+                AffInteger => to_int(v),
+                AffReal => VReal(to_f64(v)),
+                AffNumeric => {
+                    match v {
+                        VText(s) => whole_num(to_num(v)),
+                        VBlob(s) => whole_num(to_num(v)),
+                        _ => v,
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// A real that is a whole number of up to 64 bits as that integer; everything else stays.
+pub fn whole_num(v: Value) -> Value {
+    match v {
+        VReal(x) => real_to_int(x),
+        _ => v,
+    }
+}
+
+// ── texts ──────────────────────────────────────────────────────────────────────────────────────────────
+
+/// The value as a text, as SQL converts it; NULL gives "".
+pub fn to_text(v: Value) -> Str {
+    match v {
+        VNull => "",
+        VInt(n) => int_to_str(n),
+        VWide(h, l) => int_text(v),
+        VReal(x) => real_text(x),
+        VText(s) => s,
+        VBlob(s) => s,
+    }
+}
+
+// the digits of a positive finite number as (digits without zeros at either end, exponent of the first one)
+fn short_digits(x: f64) -> (Str, i64) {
+    let s = to_str(x)
+    var i := 0
+    let ds = sb_new(24)
+    var point := -1
+    var exp := 0
+    var n := 0
+    while i < len(s) {
+        let c = ord(s[i])
+        if is_digit(c) {
+            sb_push_char(ds, c)
+            n := n + 1
+        } else if c == 46 { point := n } else {
+            exp := str_to_int(substr(s, i + (if s[i + 1] == "+" { 2 } else { 1 }), len(s)))
+            i := len(s)
+        }
+        i := i + 1
+    }
+    let all: Str = sb_build(ds)
+    if point < 0 { point := n }
+    var a := 0
+    while a < n && all[a] == "0" { a := a + 1 }
+    (cut_zeros(substr(all, a, n - a)), point + exp - a - 1)
+}
+
+fn cut_zeros(s: Str) -> Str {
+    var n := len(s)
+    while n > 0 && s[n - 1] == "0" { n := n - 1 }
+    substr(s, 0, n)
+}
+
+// the decimal digits `d` plus one in the last place; one digit longer after 99..9
+fn digits_up(d: Str) -> Str {
+    var i := len(d) - 1
+    while i >= 0 && d[i] == "9" { i := i - 1 }
+    if i < 0 { concat("1", substr("0000000000000000000000000000", 0, len(d))) } else {
+        concat(concat(substr(d, 0, i), chr(ord(d[i]) + 1)), substr("0000000000000000000000000000", 0, len(d) - i - 1))
+    }
+}
+
+// x > 0 to `n` significant digits (15 or more), half away from zero: (digits without zeros at the end, exponent)
+fn round_digits(x: f64, n: i64) -> (Str, i64) {
+    let (d, e) = short_digits(x)
+    if len(d) <= n { return (d, e) }
+    // `d` is the shortest text of x and so on the same side of every shorter middle as x itself, unless it
+    // is that middle. Then the exact digits decide
+    let next = d[n]
+    let up = if len(d) == n + 1 && next == "5" { above_middle(x, d, e) } else { ord(next) >= 53 }
+    let head = substr(d, 0, n)
+    if !up { return (cut_zeros(head), e) }
+    let r = digits_up(head)
+    (cut_zeros(r), if len(r) > n { e + 1 } else { e })
+}
+
+// is x at or above the decimal number with the digits `d` and the exponent `e`?
+fn above_middle(x: f64, d: Str, e: i64) -> Bool {
+    let places = len(d) - 1 - e
+    if places <= 0 { return true }
+    let s = fmt_fixed(x, places + 30)
+    // the digits of s from the first that is not 0
+    let ds = sb_new(64)
+    for i in 0..len(s) { if s[i] != "." && (len(ds) > 0 || s[i] != "0") { sb_push(ds, s[i]) } }
+    let t: Str = sb_build(ds)
+    !(t < d)
+}
+
+/// A real as SQL writes it: 15 digits at most, and always a point.
+pub fn real_text(x: f64) -> Str {
+    if x != x { return "NaN" }
+    if x == 0.0 { return "0.0" }
+    let sign = if x < 0.0 { "-" } else { "" }
+    let a = if x < 0.0 { -x } else { x }
+    if a == a + a { return concat(sign, "Inf") }
+    let (d, e) = round_digits(a, 15)
+    concat(sign, digits_text(d, e, 14))
+}
+
+/// A real with as many digits as it takes to read the same number back.
+pub fn real_exact(x: f64) -> Str {
+    if x != x || x == 0.0 || x == x + x { return real_text(x) }
+    let (d, e) = short_digits(if x < 0.0 { -x } else { x })
+    concat(if x < 0.0 { "-" } else { "" }, digits_text(d, e, 16))
+}
+
+fn digits_text(d: Str, e: i64, most: i64) -> Str {
+    let n = len(d)
+    if e < -4 || e > most {
+        let m = concat(concat(d[0], "."), if n > 1 { substr(d, 1, n - 1) } else { "0" })
+        let k = abs(e)
+        return concat(concat(m, if e < 0 { "e-" } else { "e+" }), if k < 10 { concat("0", int_to_str(k)) } else { int_to_str(k) })
+    }
+    if e < 0 { return concat(concat("0.", substr("0000", 0, -e - 1)), d) }
+    if n <= e + 1 { return concat(concat(d, substr("00000000000000000000", 0, e + 1 - n)), ".0") }
+    concat(concat(substr(d, 0, e + 1), "."), substr(d, e + 1, n - e - 1))
+}
+
+/// The name that `typeof` gives.
+pub fn type_name(v: Value) -> Str {
+    match v {
+        VNull => "null",
+        VInt(n) => "integer",
+        VWide(h, l) => "integer",
+        VReal(x) => "real",
+        VText(s) => "text",
+        VBlob(s) => "blob",
+    }
+}
+
+/// The bytes of `s` as hexadecimal digits, in capitals.
+pub fn hex_text(s: Str) -> Str {
+    let digits = "0123456789ABCDEF"
+    let b = sb_new(2 * len(s))
+    for i in 0..len(s) {
+        let c = ord(s[i])
+        sb_push(b, digits[c >> 4])
+        sb_push(b, digits[c & 15])
+    }
+    sb_build(b)
+}
+
+/// The value as an SQL literal: `quote(v)`.
+pub fn quoted(v: Value) -> Str {
+    match v {
+        VNull => "NULL",
+        VText(s) => {
+            let b = sb_new(len(s) + 2)
+            sb_push(b, "'")
+            for i in 0..len(s) { sb_push(b, if s[i] == "'" { "''" } else { s[i] }) }
+            sb_push(b, "'")
+            sb_build(b)
+        },
+        VBlob(s) => "X'${hex_text(s)}'",
+        VReal(x) if x != x || x == x + x && x != 0.0 => if x < 0.0 { "-9.0e+999" } else { "9.0e+999" },
+        VReal(x) => {
+            // 15 digits when they are enough, and all of them otherwise
+            let s = real_text(x)
+            if fval(s) == x { s } else { exp_text(x) }
+        },
+        _ => to_text(v),
+    }
+}
+
+// `%!.20e`: SQLite writes a real that 15 digits cannot hold this way. Here the shortest text that holds it
+fn exp_text(x: f64) -> Str { real_exact(x) }
+
+// ── the order of values ────────────────────────────────────────────────────────────────────────────────
+
+/// How two texts compare.
+pub enum Coll {
+    // byte by byte
+    CollBinary,
+    // the letters A to Z equal a to z
+    CollNocase,
+    // without the spaces at the end
+    CollRtrim,
+    // byte by byte in UTF-16: what BINARY means in a file of that encoding
+    CollUtf16le,
+    CollUtf16be,
+}
+
+fn fold_case(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+
+fn cmp_nocase(a: Str, b: Str) -> i64 {
+    let n = min(len(a), len(b))
+    for i in 0..n {
+        let d = fold_case(ord(a[i])) - fold_case(ord(b[i]))
+        if d != 0 { return d }
+    }
+    len(a) - len(b)
+}
+
+/// `s` without the spaces at its end.
+pub fn rtrimmed(s: Str) -> Str {
+    var n := len(s)
+    while n > 0 && s[n - 1] == " " { n := n - 1 }
+    substr(s, 0, n)
+}
+
+fn cmp_binary(a: Str, b: Str) -> i64 { if a < b { -1 } else if a == b { 0 } else { 1 } }
+
+/// Compare two texts: negative, zero or positive.
+pub fn cmp_str(a: Str, b: Str, c: Coll) -> i64 {
+    match c {
+        CollBinary => cmp_binary(a, b),
+        CollNocase => cmp_nocase(a, b),
+        CollRtrim => cmp_binary(rtrimmed(a), rtrimmed(b)),
+        CollUtf16le => cmp_binary(utf16_of(a, false), utf16_of(b, false)),
+        CollUtf16be => cmp_binary(utf16_of(a, true), utf16_of(b, true)),
+    }
+}
+
+fn rank(v: Value) -> i64 {
+    match v {
+        VNull => 0,
+        VText(s) => 2,
+        VBlob(s) => 3,
+        _ => 1,
+    }
+}
+
+/// The order of all values: NULL, then numbers, texts, blobs. Negative, zero or positive.
+pub fn cmp_values(a: Value, b: Value, c: Coll) -> i64 {
+    match a {
+        VInt(x) => {
+            match b {
+                VInt(y) => if x < y { -1 } else if x == y { 0 } else { 1 },
+                VWide(h, l) => int_cmp(a, b),
+                VReal(y) => int_f64_cmp(a, y),
+                _ => 1 - rank(b),
+            }
+        },
+        VText(x) => {
+            match b {
+                VText(y) => cmp_str(x, y, c),
+                _ => 2 - rank(b),
+            }
+        },
+        VReal(x) => {
+            match b {
+                VReal(y) => if x < y { -1 } else if x == y { 0 } else { 1 },
+                _ => if is_int(b) { -int_f64_cmp(b, x) } else { 1 - rank(b) },
+            }
+        },
+        VWide(h, l) => {
+            match b {
+                VReal(y) => int_f64_cmp(a, y),
+                _ => if is_int(b) { int_cmp(a, b) } else { 1 - rank(b) },
+            }
+        },
+        VNull => 0 - rank(b),
+        VBlob(x) => {
+            match b {
+                VBlob(y) => cmp_binary(x, y),
+                _ => 3 - rank(b),
+            }
+        },
+    }
+}
+
+/// A text that two values share exactly when `cmp_values` finds them equal: a key for grouping.
+pub fn value_key(v: Value, c: Coll) -> Str {
+    match v {
+        VNull => "n",
+        VInt(n) => concat("i", int_to_str(n)),
+        VWide(h, l) => concat("i", int_text(v)),
+        VReal(x) => {
+            match real_to_int(x) {
+                VReal(y) => concat("r", to_str(y)),
+                n => concat("i", int_text(n)),
+            }
+        },
+        VText(s) => {
+            let t = match c {
+                CollNocase => std::str::to_lower(s),
+                CollRtrim => rtrimmed(s),
+                _ => s,
+            }
+            "t${len(t)}:${t}"
+        },
+        VBlob(s) => "b${len(s)}:${s}",
+    }
+}
+
+// ── UTF-8 and UTF-16 ───────────────────────────────────────────────────────────────────────────────────
+
+/// The code point that starts at byte `i` of `s`, and how many bytes it takes, as `point << 3 | bytes`.
+/// Bytes that are no UTF-8 count one by one as U+FFFD.
+pub fn code_at(s: Str, i: i64) -> i64 {
+    let c = ord(s[i])
+    if c < 128 { return c << 3 | 1 }
+    let n = if c >= 0xF0 && c < 0xF8 { 4 } else if c >= 0xE0 && c < 0xF0 { 3 } else if c >= 0xC2 && c < 0xE0 { 2 } else { 0 }
+    if n == 0 || i + n > len(s) { return 0xFFFD << 3 | 1 }
+    var v := c & (0xFF >> (n + 1))
+    for k in 1..n {
+        let d = ord(s[i + k])
+        if d & 0xC0 != 0x80 { return 0xFFFD << 3 | 1 }
+        v := v << 6 | d & 63
+    }
+    v << 3 | n
+}
+
+/// Append the code point `c` to a string builder as UTF-8.
+pub fn push_code(b: Dyn, c: i64) -> i64 {
+    if c < 0x80 { sb_push_char(b, c) } else if c < 0x800 {
+        sb_push_char(b, 0xC0 | c >> 6)
+        sb_push_char(b, 0x80 | c & 63)
+    } else if c < 0x10000 {
+        sb_push_char(b, 0xE0 | c >> 12)
+        sb_push_char(b, 0x80 | c >> 6 & 63)
+        sb_push_char(b, 0x80 | c & 63)
+    } else {
+        sb_push_char(b, 0xF0 | c >> 18)
+        sb_push_char(b, 0x80 | c >> 12 & 63)
+        sb_push_char(b, 0x80 | c >> 6 & 63)
+        sb_push_char(b, 0x80 | c & 63)
+    }
+    0
+}
+
+fn unit16(s: Str, i: i64, big: Bool) -> i64 {
+    if big { ord(s[i]) << 8 | ord(s[i + 1]) } else { ord(s[i]) | ord(s[i + 1]) << 8 }
+}
+
+/// UTF-16 bytes as UTF-8. Half a pair becomes U+FFFD; an odd byte at the end is dropped.
+pub fn utf8_of(s: Str, big: Bool) -> Str {
+    let n = len(s) / 2 * 2
+    let b = sb_new(n)
+    var i := 0
+    while i < n {
+        let u = unit16(s, i, big)
+        i := i + 2
+        if u < 0xD800 || u > 0xDFFF { push_code(b, u) } else {
+            let v = if u < 0xDC00 && i < n { unit16(s, i, big) } else { 0 }
+            if v >= 0xDC00 && v <= 0xDFFF {
+                push_code(b, 0x10000 + ((u - 0xD800) << 10) + v - 0xDC00)
+                i := i + 2
+            } else { push_code(b, 0xFFFD) }
+        }
+    }
+    sb_build(b)
+}
+
+/// UTF-8 as UTF-16 bytes.
+pub fn utf16_of(s: Str, big: Bool) -> Str {
+    let b = sb_new(2 * len(s))
+    var i := 0
+    while i < len(s) {
+        let r = code_at(s, i)
+        i := i + (r & 7)
+        let c = r >> 3
+        if c < 0x10000 { push_unit(b, c, big) } else {
+            push_unit(b, 0xD800 + ((c - 0x10000) >> 10), big)
+            push_unit(b, 0xDC00 + (c - 0x10000 & 0x3FF), big)
+        }
+    }
+    sb_build(b)
+}
+
+fn push_unit(b: Dyn, u: i64, big: Bool) -> i64 {
+    sb_push_char(b, if big { u >> 8 } else { u & 255 })
+    sb_push_char(b, if big { u & 255 } else { u >> 8 })
+    0
+}
+
+// ── arithmetic ─────────────────────────────────────────────────────────────────────────────────────────
+
+pub enum Op {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Concat,
+    BitAnd,
+    BitOr,
+    Shl,
+    Shr,
+}
+
+// a real result; what is not a number is NULL
+fn real(x: f64) -> Value { if x != x { VNull } else { VReal(x) } }
+
+fn is_null_value(v: Value) -> Bool {
+    match v {
+        VNull => true,
+        _ => false,
+    }
+}
+
+/// `a op b` as SQL computes it: NULL with NULL, texts as the numbers they start with, and reals where the
+/// integers run out of 64 bits.
+pub fn arith(op: Op, a: Value, b: Value) -> Value {
+    if is_null_value(a) || is_null_value(b) { return VNull }
+    match op {
+        Concat => return VText(concat(to_text(a), to_text(b))),
+        BitAnd => {
+            let x = to_int(a)
+            let y = to_int(b)
+            return of_bits(hi_of(x) & hi_of(y), lo_of(x) & lo_of(y))
+        },
+        BitOr => {
+            let x = to_int(a)
+            let y = to_int(b)
+            return of_bits(hi_of(x) | hi_of(y), lo_of(x) | lo_of(y))
+        },
+        Shl => return int_shift(to_int(a), shift_count(b)),
+        Shr => return int_shift(to_int(a), -shift_count(b)),
+        _ => 0,
+    }
+    let x = to_num(a)
+    let y = to_num(b)
+    match x {
+        VInt(m) => {
+            match y {
+                VInt(n) if m < 0x4000_0000 && m > -0x4000_0000 && n < 0x4000_0000 && n > -0x4000_0000 => return small_arith(op, m, n),
+                _ => 0,
+            }
+        },
+        _ => 0,
+    }
+    if is_int(x) && is_int(y) {
+        let zero = y == VInt(0)
+        let r = match op {
+            Add => int_add(x, y),
+            Sub => int_sub(x, y),
+            Mul => int_mul(x, y),
+            Div => if zero { return VNull } else { int_div(x, y) },
+            _ => if zero { return VNull } else { int_rem(x, y) },
+        }
+        // VNull: more than 64 bits, so the reals take over
+        if !is_null_value(r) { return r }
+    }
+    let p = to_f64(x)
+    let q = to_f64(y)
+    match op {
+        Add => real(p + q),
+        Sub => real(p - q),
+        Mul => real(p * q),
+        Div => if q == 0.0 { VNull } else { real(p / q) },
+        _ => {
+            // `%` of reals works on their whole parts, and the result is a real
+            let m = to_int(x)
+            let n = to_int(y)
+            if n == VInt(0) { VNull } else { VReal(int_f64(int_rem(m, n))) }
+        },
+    }
+}
+
+// both below 2^30, so nothing can leave the range
+fn small_arith(op: Op, m: i64, n: i64) -> Value {
+    match op {
+        Add => VInt(m + n),
+        Sub => VInt(m - n),
+        Mul => VInt(m * n),
+        Div => if n == 0 { VNull } else { VInt(m / n) },
+        _ => if n == 0 { VNull } else { VInt(m % n) },
+    }
+}
+
+fn shift_count(v: Value) -> i64 {
+    match to_int(v) {
+        VInt(n) => if n > 64 { 64 } else if n < -64 { -64 } else { n },
+        VWide(h, l) => if h < 0 { -64 } else { 64 },
+        _ => 0,
+    }
+}
+
+/// `-v`
+pub fn negate(v: Value) -> Value {
+    match to_num(v) {
+        VNull => VNull,
+        VReal(x) => VReal(-x),
+        n => {
+            match int_neg(n) {
+                VNull => VReal(-int_f64(n)),
+                r => r,
+            }
+        },
+    }
+}
+
+/// `~v`
+pub fn bit_not(v: Value) -> Value {
+    match to_int(v) {
+        VNull => VNull,
+        n => of_bits(~hi_of(n), ~lo_of(n) & M32),
+    }
+}
+
+/// The truth of a value: 1 true, 0 false, 2 unknown (NULL).
+pub fn truth(v: Value) -> i64 {
+    match v {
+        VNull => 2,
+        VInt(n) => if n == 0 { 0 } else { 1 },
+        VWide(h, l) => 1,
+        _ => if to_f64(v) == 0.0 { 0 } else { 1 },
+    }
+}
