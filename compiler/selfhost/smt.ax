@@ -11,10 +11,11 @@
 // discharge_lia unchanged; nothing here runs during compilation.
 
 use lia::{discharge_lia, discharge_lia_k, discharge_native, fx_z3_hyps, len_upclosed, lia_cert, lia_witness, vt_const, vc_big}
-use cert::{cert_check}
+use bitsat::{bits_cert}
+use cert::{cert_check, vc_bits}
 use listops::{priv_dir, priv_rm, read_or_empty, sh_path}
-use ast::{rs_walk, streq}
-use verify::{assert_obls, dec_obls, is_lemma, parse_unit, vc_anchors, vcgen_failures_for, vcgen_fn_vcs, vcgen_fn_vcs_k}
+use ast::{is_bit_builtin, rs_walk, streq, vt_bin}
+use verify::{assert_obls, dec_obls, is_lemma, parse_unit, vc_anchors, vcgen_failures_for, vcgen_fn_vcs, vcgen_fn_vcs_k, vcs_exact}
 use shadow::{shadow_txt}
 
 // ─── SMT-LIB v2 serialization of the VC IR ────────────────────────────────────────────────────────
@@ -29,6 +30,8 @@ fn smt_term(t: Dyn) -> Str {
     else if g == "mul" { concat("(* ", concat(smt_term(get(t, 1)), concat(" ", concat(smt_term(get(t, 2)), ")")))) }
     else if g == "div" { smt_tdiv(smt_term(get(t, 1)), smt_term(get(t, 2))) }
     else if g == "mod" { let a = smt_term(get(t, 1))  let b = smt_term(get(t, 2))  "(- ${a} (* ${b} ${smt_tdiv(a, b)}))" }
+    // for a reader only: an obligation with these goes to z3 as bit vectors (bv_vc)
+    else if is_bit_builtin(g) { "(${g} ${smt_term(get(t, 1))} ${smt_term(get(t, 2))})" }
     // a function application (ADR-0161 round 2): an uninterpreted function `|@f|` over Int.
     else if g == "app" { if len(get(t, 2)) == 0 { smt_fn(get(t, 1)) } else { "(${smt_fn(get(t, 1))}${smt_args(get(t, 2), 0, "")})" } }
     else { "0" }
@@ -68,9 +71,7 @@ fn smt_pred(p: Dyn) -> Str {
 fn smt_vars_term(t: Dyn, acc: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "var" { insert(acc, get(t, 1), 1) }
-    else if g == "add" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
-    else if g == "sub" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
-    else if g == "mul" || g == "div" || g == "mod" { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
+    else if vt_bin(g) { smt_vars_term(get(t, 2), smt_vars_term(get(t, 1), acc)) }
     else if g == "app" { smt_vars_args(get(t, 2), 0, acc) }
     else { acc }
 }
@@ -117,6 +118,66 @@ pub fn vc_to_smt(vc: Dyn) -> Str {
 }
 
 // ─── the subprocess discharge ─────────────────────────────────────────────────────────────────────
+// ... and of an obligation with bit operators, as bit vectors (ADR-0260), with the meaning cert.ax gives them
+// (BITS): a name has 63 bits and `+ - *` grow, so they are exact; a shift by a count outside 0..62 is a value
+// of its own. Two questions: is there a counterexample, and is there one in which no value leaves 63 bits and
+// every count is in range. `st`: "decl" and "side", the text of the unknown values and of the second question.
+fn bv_ext(x: Dyn, w: i64) -> Str {
+    let n = get(x, 1)
+    if n == w { get(x, 0) } else if n < w { "((_ sign_extend ${w - n}) ${get(x, 0)})" } else { "((_ extract ${w - 1} 0) ${get(x, 0)})" }
+}
+fn bv_int(n: i64) -> Dyn { var s := ""  for i in 0..63 { s := "${if (n >> i) & 1 == 1 { "1" } else { "0" }}${s}" }  ["#b${s}", 63] }
+fn bv_most(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn bv_side(st: Dyn, p: Str) { insert(st, "side", "${get(st, "side")}(assert ${p})\n") }
+fn bv_term(t: Dyn, st: Dyn) -> Dyn {
+    let g = get(t, 0)
+    if g == "int" { return bv_int(get(t, 1)) }
+    if g == "var" { return [smt_sym(get(t, 1)), 63] }
+    let x = bv_term(get(t, 1), st)
+    let y = bv_term(get(t, 2), st)
+    let m = bv_most(get(x, 1), get(y, 1))
+    if g == "bit_and" || g == "bit_or" || g == "bit_xor" { return ["(${if g == "bit_and" { "bvand" } else if g == "bit_or" { "bvor" } else { "bvxor" }} ${bv_ext(x, m)} ${bv_ext(y, m)})", m] }
+    if g == "bit_shl" || g == "bit_shr" {
+        let w = if g == "bit_shl" { 63 } else { bv_most(63, get(x, 1)) }
+        let ok = "(and (bvsle ${bv_ext(bv_int(0), get(y, 1))} ${get(y, 0)}) (bvsle ${get(y, 0)} ${bv_ext(bv_int(62), get(y, 1))}))"
+        let key = "${g} ${get(x, 0)} ${get(y, 0)}"
+        if !has(st, key) {
+            insert(st, key, "$u${len(keys(st))}")
+            insert(st, "decl", "${get(st, "decl")}(declare-const ${get(st, key)} (_ BitVec 63))\n")
+        }
+        bv_side(st, ok)
+        return ["(ite ${ok} (${if g == "bit_shl" { "bvshl" } else { "bvashr" }} ${bv_ext(x, w)} ${bv_ext(y, w)}) ${bv_ext([get(st, key), 63], w)})", w]
+    }
+    let w = if g == "mul" { get(x, 1) + get(y, 1) } else { m + 1 }
+    let op = if g == "add" { "bvadd" } else if g == "sub" { "bvsub" } else if g == "mul" { "bvmul" } else if g == "div" { "bvsdiv" } else { "bvsrem" }
+    let r = ["(${op} ${bv_ext(x, w)} ${bv_ext(y, w)})", w]
+    bv_side(st, "(= ${bv_ext([bv_ext(r, 63), 63], w)} ${get(r, 0)})")
+    r
+}
+fn bv_pred(p: Dyn, st: Dyn) -> Str {
+    let g = get(p, 0)
+    if g != "cmp" { let a = bv_pred(get(p, 1), st)  return "(${g} ${a} ${bv_pred(get(p, 2), st)})" }
+    let x = bv_term(get(p, 2), st)
+    let y = bv_term(get(p, 3), st)
+    let w = bv_most(get(x, 1), get(y, 1))
+    let o = get(p, 1)
+    let op = if o == "==" || o == "!=" { "=" } else if o == "<" { "bvslt" } else if o == "<=" { "bvsle" } else if o == ">" { "bvsgt" } else { "bvsge" }
+    let r = "(${op} ${bv_ext(x, w)} ${bv_ext(y, w)})"
+    if o == "!=" { "(not ${r})" } else { r }
+}
+pub fn bv_vc(vc: Dyn) -> Str {
+    let vs = keys(smt_vars_pred(get(vc, 1), smt_vars_hyps(get(vc, 0), 0, dict())))
+    let st = insert(insert(dict(), "decl", ""), "side", "")
+    var d := ""
+    for v in vs {
+        d := "${d}(declare-const ${smt_sym(v)} (_ BitVec 63))\n"
+        if substr(v, 0, 5) == "$len$" { d := "${d}(assert (bvsge ${smt_sym(v)} ${get(bv_int(0), 0)}))\n" }
+    }
+    var a := ""
+    for h in get(vc, 0) { a := "${a}(assert ${bv_pred(h, st)})\n" }
+    a := "${a}(assert (not ${bv_pred(get(vc, 1), st)}))\n(check-sat)\n"
+    "(set-logic QF_BV)\n${d}${get(st, "decl")}${a}${get(st, "side")}(check-sat)\n"
+}
 fn smt_starts(s: Str, p: Str) -> Bool { if len(s) < len(p) { false } else { substr(s, 0, len(p)) == p } }
 // z3's first token: "unsat" -> 2 VALID, "sat" -> 0 INVALID, anything else ("unknown", an error, or an
 // empty file when z3 is absent) -> 1 UNKNOWN.
@@ -126,7 +187,7 @@ pub fn smt_verdict(res: Str) -> i64 {
 // an "unsupported" node anywhere in a VTerm / VPred (verify.ax lowers non-fragment shapes so).
 fn vt_unsup(t: Dyn) -> Bool {
     let g = get(t, 0)
-    if g == "add" || g == "sub" || g == "mul" { if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) } }
+    if g == "add" || g == "sub" || g == "mul" || is_bit_builtin(g) { if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) } }
     else if g == "div" || g == "mod" {
         let k = vt_const(get(t, 2))
         if get(k, 0) == 0 || get(k, 1) == 0 { true } else if vt_unsup(get(t, 1)) { true } else { vt_unsup(get(t, 2)) }
@@ -165,6 +226,10 @@ fn hyps_sup(hyps: Dyn, i: i64, acc: Dyn) -> Dyn {
 // the answer live in a fresh private directory (listops.ax priv_dir, artex-69p), removed after use;
 // no directory reads UNKNOWN. z3 runs under a 5 s timeout (`-T:5`; a timeout reads UNKNOWN).
 pub fn discharge_z3(vc: Dyn, zc: Dyn) -> i64 {
+    // with bit operators an application is replaced by a name first, as the native side does
+    // z3 is asked about numbers of 63 bits: not about ghost code or a function application
+    let bv = vc_bits(vc)
+    if bv && (len(vc) >= 5 || get(vc, 2) != "universal") { return 1 }
     if len(vc) < 4 { 1 } else if vp_unsup(get(vc, 1)) { 1 } else {
         // function applications (ADR-0161 round 2): the hypotheses are the requests' facts (the
         // native side's, instantiated) plus the rest; the definitions travel as the fn table.
@@ -174,9 +239,10 @@ pub fn discharge_z3(vc: Dyn, zc: Dyn) -> i64 {
         let d = priv_dir()
         let v = if len(d) == 0 { smt_verdict("") }
         else {
-            write_file("${d}/q.smt2", vc_to_smt(vc2))
+            write_file("${d}/q.smt2", if bv { bv_vc(vc2) } else { vc_to_smt(vc2) })
             system("z3 -T:5 -smt2 ${sh_path(concat(d, "/q.smt2"))} > ${sh_path(concat(d, "/out"))} 2>&1")
-            smt_verdict(read_or_empty("${d}/out"))
+            let out = read_or_empty("${d}/out")
+            if bv && smt_starts(out, "sat") && !smt_starts(out, "sat\nsat") { 1 } else { smt_verdict(out) }
         }
         let u = system(priv_rm(d))
         // a model of uninterpreted functions is no counterexample (the real f is one function).
@@ -196,16 +262,16 @@ pub fn ck_box(zc: Dyn) -> Dyn { if has(zc, "cert") { get(zc, "cert") } else { le
 pub fn ck_bad(zc: Dyn) -> i64 { get(ck_box(zc), "bad") }
 pub fn ck_why(zc: Dyn) -> Dyn { get(ck_box(zc), "why") }
 // certify the native verdict v (2 PROVED / 0 REFUTED) of `vc`; true iff the checker accepts.
-pub fn certify(vc: Dyn, v: i64, zc: Dyn) -> Bool {
+pub fn certify(vc: Dyn, v: i64, zc: Dyn) -> Bool { certify_by(vc, v, if v == 2 { lia_cert(vc) } else { lia_witness(vc) }, zc) }
+fn certify_by(vc: Dyn, v: i64, c: Dyn, zc: Dyn) -> Bool {
     let b = ck_box(zc)
-    let c = if v == 2 { lia_cert(vc) } else { lia_witness(vc) }
     let why = if len(c) == 0 { "the solver could not build its certificate" }
         else if get(c, 0) == "none" { "the solver gave no certificate for its own verdict" }
         else { cert_check(vc, c) }
     let kind = if v == 2 { "PROVED" } else { "REFUTED" }
     if len(why) == 0 {
         let u = insert(insert(b, "ok", get(b, "ok") + 1), "last", c)
-        let key = "${int_to_str(v)}:${vc_to_smt(vc)}"
+        let key = "${int_to_str(v)}:${get(vc, 2)}:${vc_to_smt(vc)}"
         let w = if get(b, "save") == 1 && !has(get(b, "seen"), key) { let x = insert(get(b, "seen"), key, 1)  push(get(b, "out"), push(push(push(list(), kind), vc), c)) } else { b }
         true
     } else {
@@ -233,6 +299,8 @@ fn vl_go(hs: Dyn, i: i64, acc: Str) -> Str { if i < len(hs) { vl_go(hs, i + 1, "
 //                                         the walk could not state (verify.ax sw_lossy)
 //   [1, "big"]                            UNDECIDED — a constant/coefficient out of the native
 //                                         solver's range (lia.ax vc_big); never computed
+//   [1, "range", counts]                  UNDECIDED — every counterexample has a value past 63 bits or a shift
+//                                         count outside 0..62, where the program ends (ADR-0260)
 //   [1, "certbad"]                        INTERNAL ERROR — the native verdict's certificate was
 //                                         missing or rejected (ADR-0164); the report fails
 // `zc` is the per-report memo: "p" = z3 present (probed once), "miss" = obligations left
@@ -367,7 +435,7 @@ fn ob_invalid(vc: Dyn, anch: Dyn, eng: Str, zc: Dyn) -> Dyn {
 }
 // the same VC with goal g (slot 4, the fn table, kept).
 fn vc_with_goal(vc: Dyn, g: Dyn) -> Dyn {
-    let b = push(push(push(push(list(), get(vc, 0)), g), "universal"), "L1")
+    let b = push(push(push(push(list(), get(vc, 0)), g), get(vc, 2)), "L1")
     if len(vc) >= 5 { push(b, get(vc, 4)) } else { b }
 }
 // the native solver first (lia + lowering + the evaluated counterexample search, ADR-0162);
@@ -376,10 +444,23 @@ pub fn ob_verdict(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
     let v = ob_verdict0(vc, anch, zc)
     if get(v, 0) == 1 && (get(v, 1) == "z3off" || get(v, 1) == "noz3" || get(v, 1) == "z3gaveup") && len(vc_lossy(get(vc, 0), 0)) > 0 { vd3(1, "lossy", vc_lossy(get(vc, 0), 0)) } else { v }
 }
+// [verdict 2 / 0 / 1, what bits_cert says] of an obligation with bit operators (ADR-0260): the linear solver, then the bits.
+fn bits_verdict(vc: Dyn) -> Dyn {
+    if discharge_lia(vc) == 2 { return [2, lia_cert(vc)] }
+    let c = bits_cert(vc)
+    [if get(c, 0) == "bits" || get(c, 0) == "fx" { 2 } else if get(c, 0) == "refuted" { 0 } else { 1 }, c]
+}
 fn ob_verdict0(vc: Dyn, anch: Dyn, zc: Dyn) -> Dyn {
-    let l = discharge_native(vc)
+    let bv = if vc_bits(vc) { bits_verdict(vc) } else { list() }
+    if len(bv) > 0 {
+        let c = get(bv, 1)
+        if get(bv, 0) != 1 { return if !certify_by(vc, get(bv, 0), c, zc) { vd2(1, "certbad") } else if get(bv, 0) == 2 { vd2(2, "lia") } else { ob_invalid(vc, anch, "lia", zc) } }
+        if get(c, 1) == "len" { return vd3(1, "unc", first_lenv(vc_vars(vc), 0)) }
+        if get(c, 1) == "range" { return push(vd2(1, "range"), get(c, 2)) }
+    }
+    let l = if len(bv) > 0 { 1 } else { discharge_native(vc) }
     // a constant or coefficient past the solver's fixnum range (lia.ax vc_big): declined.
-    if l == 1 && vc_big(vc) { vd2(1, "big") }
+    if l == 1 && len(bv) == 0 && vc_big(vc) { vd2(1, "big") }
     else if l == 2 { if certify(vc, 2, zc) { vd2(2, "lia") } else { vd2(1, "certbad") } }
     else if l == 0 { if certify(vc, 0, zc) { ob_invalid(vc, anch, "lia", zc) } else { vd2(1, "certbad") } }
     // a counterexample exists but leans on a len value (refused as a refutation — length is
@@ -421,8 +502,9 @@ fn or_letter(c: i64) -> Str { if c == 2 { "P" } else if c == 0 { "R" } else { "U
 // A fifth column says whether the native P/R's certificate was checked ("checked" / "REJECTED";
 // "-" for U) — the oracle script counts a rejection as red.
 pub fn oracle_pair(vc: Dyn, zc: Dyn) -> Str {
-    let n = discharge_native(vc)
-    let ck = if n == 1 { "-" } else if certify(vc, n, zc) { "checked" } else { "REJECTED" }
+    let bv = if vc_bits(vc) { bits_verdict(vc) } else { list() }
+    let n = if len(bv) > 0 { get(bv, 0) } else { discharge_native(vc) }
+    let ck = if n == 1 { "-" } else if (if len(bv) > 0 { certify_by(vc, n, get(bv, 1), zc) } else { certify(vc, n, zc) }) { "checked" } else { "REJECTED" }
     let z = if !z3_present(zc) || len(vc) < 4 { "-" }
         else if vp_unsup(get(vc, 1)) { "-" }
         else {
@@ -501,7 +583,7 @@ fn strip_hyps(hs: Dyn, i: i64, acc: Dyn) -> Dyn {
 fn vcs_strip(vcs: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i < len(vcs) {
         let vc = get(vcs, i)
-        let b = push(push(push(push(list(), strip_hyps(get(vc, 0), 0, list())), get(vc, 1)), "universal"), "L1")
+        let b = push(push(push(push(list(), strip_hyps(get(vc, 0), 0, list())), get(vc, 1)), get(vc, 2)), "L1")
         vcs_strip(vcs, i + 1, push(acc, if len(vc) >= 5 { push(b, get(vc, 4)) } else { b }))
     } else { acc }
 }
@@ -633,7 +715,20 @@ fn tt_calls(ft: Dyn, f: Str, cs: Dyn, i: i64, deps: Dyn, st: Dyn) -> i64 {
         tt_calls(ft, f, cs, i + 1, deps, st)
     } else { 0 }
 }
-fn tt_make(ft: Dyn, ns: Dyn, i: i64, ents: Dyn) -> i64 {
+// Does what is proved of `f` hold for every integer (ADR-0260)? The proof by bits took the names of f as numbers of 63 bits,
+// but ghost code does not run, and there f can get any number. The postcondition and the asserts of f, again.
+fn tt_exact(f: Str, ents: Dyn, own: Dyn, zc: Dyn) -> Bool {
+    for k in push(keys(st_pset(own, keys(own), 0, f, dict())), f) {
+        if has(ents, k) {
+            for vc in get(get(ents, k), 0) {
+                if vc_bits(vc) && get(vc, 2) != "exact" && get(ob_verdict0(get(vcs_exact([vpath_c(vc)]), 0), dict(), zc), 0) != 2 { return false }
+            }
+        }
+    }
+    true
+}
+fn vpath_c(vc: Dyn) -> Dyn { let r = list()  for x in vc { push(r, x) }  r }
+fn tt_make(ft: Dyn, ns: Dyn, i: i64, ents: Dyn, own: Dyn, zc: Dyn) -> i64 {
     if i < len(ns) {
         let t = get(ns, i)
         let f = substr(t, 3, len(t) - 3)
@@ -645,15 +740,15 @@ fn tt_make(ft: Dyn, ns: Dyn, i: i64, ents: Dyn) -> i64 {
             let x = if has(ents, f) { insert(deps, f, 1) } else { deps }
             tt_calls(ft, f, keys(calls), 0, deps, st)
         } else { let z = insert(st, "loop", 1)  0 }
-        let r = if get(st, "loop") == 1 { push(push(list(), 1), "frag") } else { push(push(list(), 2), "lia") }
+        let r = if get(st, "loop") == 1 { push(push(list(), 1), "frag") } else if !tt_exact(f, ents, own, zc) { [1, "exact"] } else { push(push(list(), 2), "lia") }
         let e = push(push(push(push(push(list(), list()), r), deps), list()), dict())
         let v = insert(ents, t, e)
-        tt_make(ft, ns, i + 1, ents)
+        tt_make(ft, ns, i + 1, ents, own, zc)
     } else { 0 }
 }
-fn tt_all(ft: Dyn, ents: Dyn, n: i64) -> i64 {
+fn tt_all(ft: Dyn, ents: Dyn, n: i64, own: Dyn, zc: Dyn) -> i64 {
     let need = keys(tt_need(ents, keys(ents), 0, dict()))
-    if len(need) == 0 || n > 64 { 0 } else { let u = tt_make(ft, need, 0, ents)  tt_all(ft, ents, n + 1) }
+    if len(need) == 0 || n > 64 { 0 } else { let u = tt_make(ft, need, 0, ents, own, zc)  tt_all(ft, ents, n + 1, own, zc) }
 }
 fn gh_kind(ft: Dyn, k: Str) -> Bool { substr(k, 0, 3) == "@t:" || (substr(k, 0, 1) != "@" && is_lemma(ft, k)) }
 fn st_reset(ft: Dyn, ks: Dyn, i: i64, ents: Dyn, good: Dyn, adm: Dyn) -> i64 {
@@ -735,8 +830,8 @@ pub fn ctab_build(ft: Dyn, zc: Dyn) -> Dyn {
     let u4 = ct_lemdeps(ft, keys(ents), 0, ents)
     // call-site preconditions mention spec fns too (verify.ax cs_site_vcs: ghost requests "@t:f"),
     // and their VCs are no table entry: make the termination entry of every fn a `where` names.
-    let u45 = tt_make(ft, pre_ghosts(ft, keys(ft), 0, ents, dict()), 0, ents)
-    let u5 = tt_all(ft, ents, 0)
+    let u45 = tt_make(ft, pre_ghosts(ft, keys(ft), 0, ents, dict()), 0, ents, own, zc)
+    let u5 = tt_all(ft, ents, 0, own, zc)
     let u6 = ctab_strat(ft, ents, good, own, dict(), zc, 0)
     push(push(push(push(push(push(list(), ents), good), own), dict()), ao), dl)
 }
@@ -752,7 +847,7 @@ pub fn ctab_anch(ct: Dyn, f: Str) -> Dyn { get(get(get(ct, 0), f), 4) }
 // a tainting contract's own state, for the reason text.
 pub fn ctab_why(ct: Dyn, f: Str) -> Str {
     if !ctab_has(ct, f) { if substr(f, 0, 5) == "@dec:" { "absent" } else { "not proved" } }
-    else if substr(f, 0, 3) == "@t:" { if get(ctab_r(ct, f), 0) == 2 { "its postcondition or its termination is not established" } else { "it contains a loop, so its termination is not established" } }
+    else if substr(f, 0, 3) == "@t:" { if get(ctab_r(ct, f), 0) == 2 { "its postcondition or its termination is not established" } else if get(ctab_r(ct, f), 1) == "exact" { "it is proved for numbers of 63 bits, and ghost code can pass any number" } else { "it contains a loop, so its termination is not established" } }
     else {
         let r = ctab_r(ct, f)
         if len(r) == 0 { "UNPARSED" } else if get(r, 0) == 0 { "REFUTED" } else if get(r, 0) == 1 { "UNDECIDED" }
