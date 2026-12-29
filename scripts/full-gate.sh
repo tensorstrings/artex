@@ -26,7 +26,7 @@ if [[ -z "${AX_MLIR_BIN:-}" && -d "$HOME/.cache/artex-mlir/bin" ]]; then export 
 ulimit -s unlimited 2>/dev/null; t0=$SECONDS; bad=""
 at() { echo "$1: $((SECONDS - t0)) s"; }
 scripts/rebuild-native.sh > "$L"/rebuild.log 2>&1 || { echo rebuild FAILED; tail -20 "$L"/rebuild.log; exit 1; }
-scripts/seed-check.sh "$(git merge-base HEAD origin/main 2>/dev/null)" || exit 1
+scripts/seed-check.sh "$(git merge-base HEAD "${AX_GATE_BASE:-origin/main}" 2>/dev/null)" || exit 1    # AX_GATE_BASE: the branch this one stands on
 at "built after"
 C=$(mktemp -d "$cache/copy.XXXXXX"); trap 'rm -rf "$C"' EXIT
 mkdir "$C/tree" "$C/tmp"; tar --exclude=.git --exclude='*__ntest*' -cf - . | tar -C "$C/tree" -xf - || exit 1
