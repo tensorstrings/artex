@@ -391,9 +391,8 @@ r=5
 (Until ADR-0208 this program ran on the interpreter, because `Printer` does not resume in tail
 position; a handler of ordinary operations now runs its body once, natively.)
 
-A user **function** named like a runtime export (`fn pow(b: i64, e: i64)`) is refused by `ax check`,
-`ax run` and `axc interp-run` alike (`AX0031`); before 2026-12-13 `axc interp-run` called the float
-builtin instead.
+A **function** may have any name, also that of a builtin or of something in the runtime (`fn pow`, `fn field`). In the module
+that defines or imports it, the name is the function (ADR-0280).
 
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
@@ -696,6 +695,8 @@ names it.
   and is still read byte by byte, in linear time; `std::stream` reads one in pieces.
 - **An `if` or a `match` whose value nobody uses** needed branches of one type, so `{ add_str(b, s)  0 } else { 0 }`. The `0` is not
   needed now.
+- **A function named like something in the runtime** (`field`, `copy`, `digits`, `round`) was refused with `AX0031`. Any name works
+  now, and that of a builtin (`len`) as well (ADR-0280).
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
