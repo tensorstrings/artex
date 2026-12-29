@@ -257,6 +257,17 @@ Stage 2 is the largest change to the compiler. It helps programs without package
 for equal names. Stage 4 should be there before packages are announced. If ADR-0245 is not merged by stage 1, two instances still replace each other
 in silence, so it should come first.
 
+**Stage 2 as built (2026-12-29).** The rewrite of ADR-0122 covers capitalized names by their tokens and operations by the syntax tree.
+
+- The renamed one is `Node__in__a` inside the compiler. `ast.ax::cx_shown` gives `Node` back where a value is printed, and a message says `a::Node`.
+- A module of `std` keeps its name, since the compiler knows some of its types by name. Otherwise the last module does, as for functions.
+- `a::Node` is a legal type, also in rows (`performs a::ask`) and after `for` in a handler. The path is taken off before anything is parsed.
+- A bare name that two modules declare: the module's own, then the one it imports by name (a constructor counts as imported with its enum), then
+  the only public one among the modules it uses, then the only public one at all. Otherwise AX0026.
+- `c.ask()`: the nearest `with c = H` or `c: E` before it says which effect. The resolver has no types, so for any other receiver the rule for bare names holds.
+- Two constructors are equal when their numbers are, no longer when their names are. When two numbers clash, the second name takes the next free one.
+- A lower-case type name that two modules declare is still refused. In the flat dialect two types of one name are still an error.
+
 Later, when builds get slow: take only the reachable functions of a package, as for `std` (ADR-0233), and check a package once per hash
 and compiler.
 

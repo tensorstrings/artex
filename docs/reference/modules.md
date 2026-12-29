@@ -67,8 +67,7 @@ The complete example is `compiler/examples/packages`: `shop` uses `money`, and `
   type it cannot name. If `shop` needs `text` itself, it adds a `dep` line; both then share the one package.
 - A package that is reached in two ways, also through a symbolic link, is there once. Two packages may both have a
   `util.ax`, and both may have a function `f`.
-- **Two packages cannot both declare a type, constructor, effect or handler of the same name**, not even a private one
-  (`AX0026`), as with two modules.
+- Two packages may both declare a type, constructor, effect, operation or handler of the same name, as two modules may (below).
 - Packages may not need each other in a circle. A dependency may not have a directory `std`. The `std` of the program itself
   replaces the library for its dependencies too, with a warning.
 - A file with `dep`, `lib`, `public` or `version` is a package, and its programs are always in the module dialect (below).
@@ -193,9 +192,20 @@ error[AX0007]: visibility error in `modules_2_err`: `scale` is not pub in `modul
 
 Two functions of the same name inside one file are a hard error (`AX0009`), in either dialect. If one file
 has a function and an effect operation of the same name, a bare call of it is an error (`AX0023`). In different
-modules both work: each module that defines the function calls its own. Two modules in
-one unit must not declare a type, enum, constructor, effect or handler of the same name
-(`AX0026`).
+modules both work: each module that defines the function calls its own.
+
+Two modules may also declare a type, constructor, effect, operation, handler or structure of the same name. They are different
+types: `a::Node` does not fit where `b::Node` is wanted, and two values of them are never equal. Both print as `Node`. A path works
+wherever a type or an effect is named:
+
+```
+fn f(x: a::Node, y: List[b::Node]) -> i64 performs a::ask { .. }
+handler H for b::Ask { ask() => resume(1) }
+```
+
+A bare `Node` means the module's own, else the one it imports by name (a constructor counts as imported when its enum is), else the only
+public one among the modules it uses. If that leaves two, it is an error (`AX0026`). `c.ask()` on a named handler means the operation of the
+effect that handler is for. In the flat dialect two types of one name are an error, as before.
 
 ## The two dialects: flat and module
 
