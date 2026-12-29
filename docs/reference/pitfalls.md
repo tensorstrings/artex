@@ -686,6 +686,7 @@ names it.
   comment like `//`.
 - **`c::Red => ..` in a pattern, and `type A = m::T`, hid the declarations after them**: another module read "`second` is not pub in `q`".
   A path to a function in a pattern (`m::helper => ..`) took every value; it is an error.
+- **`for k in 0..SEEN` with a constant** was "not imported" from its own module in a package.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
