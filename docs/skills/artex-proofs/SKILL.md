@@ -7,7 +7,7 @@ description: Write specifications and machine-checked proofs for Artex code — 
 
 `scripts/ax verify f.ax` proves integer properties written in the source. It is automatic: you
 never write proof terms, only statements and hints (lemma calls, `assert` steps, `unfold`). It is
-also narrow: integers and Bools only (the profile `artex-verify-1`). Written against commit
+also narrow: integers and Bools only (the profile `artex-verify-2`). Written against commit
 `e65c34a` (2026-12-19); every example in this skill was re-run there.
 
 Read the `artex-language` skill first for the syntax.
@@ -48,7 +48,7 @@ fn bound(x: i64, lo: i64, hi: i64 where lo <= hi) -> i64 where lo <= result && r
 | `unfold f(args)` | a statement | unfold the definition of a pure/spec fn once more at this point |
 | `l(args)` on its own line | a lemma call | checks `l`'s preconditions here, then adds its postcondition as a fact |
 
-Predicates use `+ - *`, `/` and `%` by a nonzero constant, comparisons, `&&`, `||`, `!`,
+Predicates use `+ - *`, `/` and `%` by a nonzero constant, `& | ^ << >> ~`, comparisons, `&&`, `||`, `!`,
 `len(x)` of a variable, and calls to `pure fn`/`spec fn` whose parameters and result are `i64` or
 `Bool`. Comparisons do not chain: `0 <= i && i < n`.
 
