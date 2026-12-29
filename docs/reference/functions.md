@@ -322,6 +322,13 @@ Output:
 
 ## Generic functions
 
+A **method call** `x.f(y)` finds, by the type of `x`, an operation of an interface
+([types](types.md#interfaces)), a function `f` whose first parameter has that type, or a builtin.
+The type of `x` must be known, and a parameter `Dyn` does not count: `std::list::map` takes `Dyn`,
+so it needs the pipe, and `std::generic::map` can be called as `xs.map(f)`. A function of another
+module must be `pub`; it need not be imported. If the module has or imports another function with
+the name, the call is refused.
+
 Type parameters go in brackets after the name: `fn first[T](xs: List[T]) -> T`. A bracket
 parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 
@@ -336,7 +343,6 @@ parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 
 ## Not yet available
 
-- Methods and dot-call syntax (`xs.map(f)`); use the pipe.
 - Passing a performing function by name as a value on the native tier.
 
 *Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe), ADR-0200 (`return`), ADR-0159 (checks on function values and lambda parameters).*

@@ -7,7 +7,10 @@ typed `Dyn` accept any list, dict or value; the `[E]` parameter on higher-order 
 makes them row-polymorphic (a raising callback is handled by the caller, see
 [effects](effects.md)). `ax doc lib/std/list.ax` prints each function's doc comment.
 
-Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
+`std::list` works on lists of any values. [`std::generic`](#stdgeneric) has the most used of
+its functions with real types, for lists whose element type is known.
+
+Several modules define the same name (`map`, `sort`, `fold`, `join`, `find`, `reverse`,
 `contains`, `index_of`, `from_list`, `to_list`). Import the one you mean by selector, or qualify it.
 
 **`pure fn` in the library.** Every library function that the `pure fn` check (`AX0034`,
@@ -15,13 +18,14 @@ Several modules define the same name (`map`, `fold`, `join`, `find`, `reverse`,
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 327 of the 577
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 331 of the 590
 functions (private helpers included) are pure:
 
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
 | `dict` | 7/8 | `update` mutates the dict it is given |
+| `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
 | `io` | 1/8 | reading input and files is I/O |
 | `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
@@ -460,6 +464,32 @@ Err(odd)
 half is 3
 -99
 ```
+
+## `std::generic`
+
+The interfaces `Eq`, `Ord`, `Show` and `Hash` ([types](types.md#interfaces)), with instances for
+`i64`, `f64`, `f32`, `Bool`, `Str` and lists (`Hash`: `i64`, `Bool`, `Str` and lists). Give your own
+type an instance and the functions take it.
+
+| Interface | Operations |
+|---|---|
+| `Eq` | `a.eq(b)` |
+| `Ord` | `a.lt(b)`; by default from it `gt`, `le`, `ge` |
+| `Show` | `a.show()`, a text |
+| `Hash` | `a.hash()`, not negative; requires `Eq` |
+
+| Function | Meaning |
+|---|---|
+| `map(xs, f)`, `filter(xs, f)`, `fold(xs, init, f)` | as in `std::list`; the result has the type `f` gives |
+| `contains(xs, x)`, `index_of(xs, x)` | search by `eq`; `index_of` gives an `Option[i64]` |
+| `dedup(xs)` | each element once, by `hash` and `eq` |
+| `sort(xs)`, `is_sorted(xs)` | by `lt`; stable |
+| `min_of(xs)`, `max_of(xs)` | an `Option`, `None` for an empty list |
+| `join_show(xs, sep)` | the texts of the elements with `sep` between them |
+
+`let xs: List[i64] = map([1, 2, 3], fn(x) => "s")` is a type error here; with `std::list::map` it is
+found when an element is read. `sort` is compiled for the element type and takes less time than
+`std::list::sort`: 116 ms and 175 ms for a million integers (one machine, our own backend).
 
 ## `std::set`
 

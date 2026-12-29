@@ -466,19 +466,13 @@ Test `len(argv(i)) > 0` before using the result.
 
 ## 11. Under a handler that resumes more than once, code before an operation runs again
 
-A program whose effect shape the native compiler cannot handle runs on the interpreter after a
-one-line `note: not AOT-native — ...` that names the construct responsible (`ax check --native`
-lists all of them; `ax build --native-only` refuses instead, [tooling](tooling.md)). A common one is a
-handler of a multi-shot operation around a body with side effects. Two things
-follow. Each `resume` runs the body from its start again to rebuild the continuation, so side effects
-before the operation repeat: `start` prints three times below. And the same source is slower than native code: about 8
-times for the `fib` below, and more where native code can keep a loop in registers. A program that
-uses raw memory or a foreign call falls back further, to the reference evaluator, which is 20 to
-200 times slower again ([tooling](tooling.md), `AX_INTERP`).
+Each `resume` of an operation declared `gr[2]` or `gr[*]` runs the body of the `with` block from its start again, so side
+effects before the operation repeat: `start` prints three times below. This is the same natively
+and on the interpreter.
 
 ```artex
 // `Twice` resumes more than once, so the code before the operation runs again: "start" prints
-// three times. The same program is also slower than native code.
+// three times.
 effect Ask {
     gr[2] ask() -> i64
 }
@@ -509,19 +503,22 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): the `with Twice` block in `main` — handler `Twice` resumes in non-tail position or more than once, so the native tier replays the body on every resume and the body must be replay-safe; the call to `print` (reached through `body`): `print` is not replay-safe (I/O, or a runtime call the native replay driver cannot re-run unobservably) (at docs/reference/snippets/pitfalls_11.ax:12:5)
 start
 start
 start
 92837
 ```
 
-The same repetition applies to mutations: under such a handler, a `push` onto a list that
-existed before the handler happens again on every resume. That is why the native compiler refuses those
-bodies rather than replaying them itself ([effects](effects.md)). A `try`, and a handler of ordinary
-operations, run the body once, also when the clause works on after `resume` (ADR-0208; before that they replayed it).
+The same repetition applies to changes: under such a handler, a `push` onto a list that existed before the handler happens again
+for every resume. A `try`, and a handler of ordinary operations, run the body once, also when the clause works on after `resume`
+(ADR-0208; before that they replayed it).
 
-The plain native program below has no handler to replay. If a program feels slow, look for the note line.
+One thing is refused: a second run may not store to raw memory (`store64`, `mem_realloc`, ..) from before that run. Native code
+cannot check this, so a program in which it could happen runs on the interpreter, after a one-line `note: not AOT-native — ...`
+that names the cause (`ax check --native` lists all of them; `ax build --native-only` refuses instead, [tooling](tooling.md)).
+The interpreter is slower: about 8 times for the `fib` below, and more where native code can keep a loop in registers. A
+program that uses raw memory or a foreign call runs there on the reference evaluator, which is 20 to 200 times slower again
+([tooling](tooling.md), `AX_INTERP`). If a program feels slow, look for the note line.
 
 ```artex
 // The same fib(24), compiled natively with no effect handler involved.
@@ -682,6 +679,14 @@ match arm built from any of these: no refutation is made on a path that passes o
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
 
+## Changed on 2026-12-28 (a body that runs again is native, ADR-0252)
+
+- A body under a handler that resumes more than once may print and change lists, and still compiles natively. It answers as before.
+- `resume` in a loop of a clause, or in a function the clause calls, is native, and so is a `with` for an operation of result `Never`.
+- A second run that stores to raw memory from before it, through a closure or in a clause, stops the program. Some of these gave an
+  answer natively.
+- An operation performed in the handler of its own `try` goes further out. The compiler used to run out of memory on it.
+
 ## Changed on 2026-12-28 (accepted before, refused now)
 
 The check passed these programs, and then the later of two declarations won, a clause never ran, or the program
@@ -800,6 +805,15 @@ notice. Fixed ([verification](verification.md), "What a path knows"):
   postcondition over `i64` parameters is replayed by running the function on the counterexample;
   one that does not replay is an `INTERNAL ERROR`, never a REFUTED.
 
+## Changed on 2026-12-28 (where errors are printed)
+
+- **A program that dies prints its error on standard error**, compiled or interpreted: an index out
+  of bounds, a division by zero, an unhandled effect, a full stack, out of memory. It went to
+  standard output, into the middle of the program's own output; only `panic` and `assert` used
+  standard error. The exit status is as before. A script that searched the output for the error
+  needs `2>&1`.
+- The compiler's own errors, warnings and notes go to standard error too ([tooling](tooling.md)).
+
 ## Changed on 2026-12-24 (element writes, ADR-0167)
 
 - **`push`, `set` and `insert` check the value against a known element type.** `push(ys, 3)`
@@ -840,8 +854,6 @@ notice. Fixed ([verification](verification.md), "What a path knows"):
 - **`axc interp-run f.ax a b`**: `argv(1)` is `a` and `argv(0)` the source path, as for a native
   build (it read the interpreter's own command line: `argv(1)` was `interp-run`), and the
   arguments now reach the program (they were dropped).
-- Named run-time deaths are still printed on standard output (on both tiers), not standard
-  error; out-of-memory included.
 
 ## Changed on 2026-12-13 (receipt, profile, purity)
 

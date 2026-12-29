@@ -1,30 +1,30 @@
 # Language feature catalogue
 
-748 features in 24 families, compared with Artex as it was on 2026-12-27 (main at b14008e; rows for macros, constants and raw memory updated since). It lists features that Artex should refuse as well as those it has or wants.
+748 features in 24 families, compared with Artex as it was on 2026-12-27 (main at b14008e; rows for macros, constants, raw memory and interfaces updated since). It lists features that Artex should refuse as well as those it has or wants.
 
 ## Counts
 
 | Status | Features |
 |---|---|
-| complete | 192 |
-| partial | 105 |
-| broken | 23 |
-| planned | 61 |
-| absent | 338 |
-| refused | 19 |
-| unknown | 10 |
+| complete | 203 |
+| partial | 107 |
+| broken | 17 |
+| planned | 60 |
+| absent | 334 |
+| refused | 18 |
+| unknown | 9 |
 
 | Verdict | Features |
 |---|---|
-| have | 215 |
-| want | 177 |
+| have | 228 |
+| want | 164 |
 | maybe | 167 |
 | no | 189 |
 
 | Family | Features | complete | partial | broken | want |
 |---|---|---|---|---|---|
-| Data and types | 67 | 22 | 6 | 5 | 14 |
-| Generics and abstraction | 43 | 5 | 3 | 8 | 10 |
+| Data and types | 67 | 22 | 7 | 5 | 13 |
+| Generics and abstraction | 43 | 12 | 5 | 2 | 2 |
 | Functions | 38 | 12 | 5 | 1 | 5 |
 | Control flow | 45 | 15 | 2 | 0 | 7 |
 | Patterns | 31 | 14 | 0 | 1 | 7 |
@@ -32,11 +32,11 @@
 | Effects | 35 | 14 | 6 | 5 | 8 |
 | Concurrency and parallelism | 30 | 0 | 6 | 0 | 10 |
 | Memory | 27 | 6 | 6 | 0 | 8 |
-| Modules, packages, visibility | 29 | 6 | 3 | 0 | 10 |
+| Modules, packages, visibility | 29 | 7 | 3 | 0 | 9 |
 | Metaprogramming and reflection | 29 | 3 | 4 | 0 | 5 |
 | Numbers | 36 | 11 | 5 | 0 | 10 |
-| Text | 22 | 5 | 1 | 0 | 7 |
-| Collections | 36 | 12 | 4 | 0 | 8 |
+| Text | 22 | 6 | 1 | 0 | 6 |
+| Collections | 36 | 14 | 3 | 0 | 6 |
 | Arrays, tensors, autodiff, GPU | 39 | 5 | 11 | 0 | 13 |
 | Logic and data query | 18 | 0 | 4 | 0 | 0 |
 | Contracts, refinements, proofs | 39 | 13 | 8 | 1 | 9 |
@@ -138,8 +138,8 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Phantom type parameters | Haskell, Rust | complete | r | have |
 | Structural equality | OCaml, Haskell derive | complete | r; ADR-0151 | have |
 | Reference identity test | Python, Java | unknown | u | maybe |
-| Structural ordering | OCaml, Haskell derive, Rust | planned | r: tuples refused, list elements die; ADR-0151 | want: with artex-ma74.1 |
-| Hash of any value | Python, Rust derive | partial | r: hashdict accepts a struct key | want: as interface, artex-ma74.1 |
+| Structural ordering | OCaml, Haskell derive, Rust | partial | r: lists by `Ord` in `std::generic`; a struct needs its own instance, tuples are refused | want: derived, artex-xdzf |
+| Hash of any value | Python, Rust derive | partial | r: `Hash` in `std::generic` is an interface; hashdict accepts a struct key | have |
 | Symbols / atoms | Lisp, Erlang, Ruby | absent | d: lexical.md | no: enums cover it |
 | Units of measure | F#, Julia packages | absent | d: types.md | maybe: as a library of newtypes or grades |
 | Opaque / existential result type | Rust, Swift | absent | d: types.md | maybe: after interfaces |
@@ -154,25 +154,25 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 |---|---|---|---|---|
 | Generic functions | Rust, Haskell, Java | complete | r | have |
 | Generic structs and enums | Rust, Haskell | complete | r | have |
-| Generics specialised per type | Rust, C++, Zig | partial | d: ADR-0134 specialises bounded functions | want: speed of containers |
+| Generics specialised per type | Rust, C++, Zig | partial | r: functions with bounds, ADR-0245; the others share one body | want: speed of containers |
 | Generics with one shared body | Java, OCaml | complete | d: ADR-0130 | have: small binaries |
 | Explicit type arguments at a call | Rust, C++ | absent | r: `id[i64](3)` is "unbound variable" | maybe: artex-9nk0 for dimensions |
 | Default type parameters | C++, Rust | absent | d: types.md | no |
 | Variadic generics | C++, Swift | absent | d: types.md | no |
 | Value parameters in types | C++, Rust, Mojo | partial | r: dimensions | have |
-| Interfaces / traits / type classes | Haskell, Rust, Go | broken | r: artex-ip4y | want: first gap |
-| Bounds on type parameters | Rust, Swift | broken | r: only a bare `T` works, artex-ip4y | want |
-| Several bounds on one parameter | Rust, Haskell | broken | r: `T: A + B` works, but a type without an instance of `B` is accepted | want |
-| Instance for an applied type (`S[List[i64]]`) | Haskell, Rust | refused | r: AX0005, named limit in ADR-0134 | want: needed for Show of a list |
-| Conditional instance (`Show[List[T]]` if `Show[T]`) | Haskell, Rust | absent | d: ADR-0134 | want: needed for artex-ma74.1 |
-| One instance per type | Haskell, Rust | broken | r: a second instance is accepted, the last wins | want: refuse |
-| Interface that requires another | Haskell, Rust | broken | r: `structure Q: S` is accepted and `S` is not required | want: small |
-| Default method bodies | Haskell, Rust, C# | broken | r: `f(a: T) -> i64 = 3` is accepted; no use is documented | want: small |
+| Interfaces / traits / type classes | Haskell, Rust, Go | complete | r; ADR-0245, `std::generic` | have |
+| Bounds on type parameters | Rust, Swift | complete | r; ADR-0245 | have |
+| Several bounds on one parameter | Rust, Haskell | complete | r; ADR-0245 | have |
+| Instance for an applied type (`S[List[i64]]`) | Haskell, Rust | partial | r: `instance[T: S] S[List[T]]` for all lists; one kind of list only is refused (ADR-0245) | have |
+| Conditional instance (`Show[List[T]]` if `Show[T]`) | Haskell, Rust | complete | r; ADR-0245 | have |
+| One instance per type | Haskell, Rust | complete | r: a second one is refused; ADR-0245 | have |
+| Interface that requires another | Haskell, Rust | complete | r; ADR-0245 | have |
+| Default method bodies | Haskell, Rust, C# | complete | r; ADR-0245 | have |
 | Associated types | Rust, Swift, Haskell | absent | d: ADR-0134 | maybe: for iterators |
 | Associated constants | Rust, Swift | absent | d: ADR-0134 | maybe |
 | Interfaces with several type parameters | Haskell, Rust | absent | d: ADR-0134 | maybe |
 | Functional dependencies | Haskell | absent | d: ADR-0134 | no |
-| Dynamic dispatch through an interface value | Rust `dyn`, Go, Java | absent | r: a structure is not a type; mixed lists die, artex-ip4y | maybe: closures in a struct cover it |
+| Dynamic dispatch through an interface value | Rust `dyn`, Go, Java | partial | r: a function with a bound takes a `Dyn`, and the value chooses the instance, with a warning (ADR-0251); a structure is not a type | maybe: interface values |
 | Structural interfaces (no declaration) | Go, TypeScript | absent | d: instances are declared | no |
 | Laws attached to interfaces | Lean, comments in Haskell | partial | d: ADR-0072, 0131 | have: unusual; finish interfaces first |
 | Deriving instances | Haskell, Rust, Scala | planned | d: artex-xdzf | want: with macros |
@@ -279,7 +279,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Pull generators (`yield`) | Python, C#, Kotlin | planned | d: artex-ma74.5 | want |
 | Push generators | Ruby blocks, Koka | complete | r: a `yield`-like operation and a handler | have |
 | Full continuations | Scheme | absent | d: ADR-0087 | no |
-| Delimited continuations | Racket, Koka, OCaml 5 | partial | d: by replay; ADR-0087 | want: stored ones |
+| Delimited continuations | Racket, Koka, OCaml 5 | partial | r: by replay, native (ADR-0252); a continuation cannot be stored, ADR-0087 | want: stored ones |
 | Exceptions as control flow | Python, OCaml | complete | r: Failure operations | have |
 | Guard statement (`guard let .. else`) | Swift, Rust `let else` | absent | d: bindings.md | want: small, flat code for people and agents |
 | Chained conditions with `let` | Rust, Swift | absent | r: the bound name is unknown after `&&` | maybe |
@@ -479,7 +479,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Interface files | OCaml, C++, Ada | absent | d | no: `ax doc` can print one |
 | Prelude | Haskell, Rust | partial | d: builtins only | maybe |
 | Mixed unit without rules (flat dialect) | C | complete | r | maybe: remove when tests are moved, artex-ilt3 |
-| Coherent instances across modules | Rust, Haskell | unknown | u | want: decide before packages |
+| Coherent instances across modules | Rust, Haskell | complete | r: one instance per program, declared in any module; ADR-0245 | have |
 | Local-path dependencies | Cargo, Go | planned | d: artex-ma74.8 | want |
 | Versioned dependencies | Cargo, Go, npm | planned | d: ADR-0061 | want: minimal selection |
 | Lock file | Cargo, npm | planned | d: ADR-0061 | want: hashes; with minimal selection it is mainly a checksum |
@@ -582,7 +582,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Text over several lines | Python, Java, C# | partial | r: a plain literal may contain newlines | maybe: indentation rule |
 | Interpolation | Kotlin, Swift, C# | complete | r | have |
 | Format codes in interpolation | Python, C#, Rust | absent | r | want: small, or functions |
-| Custom rendering of a type | Rust `Display`, Python | absent | d | want: `Show`, artex-ma74.1 |
+| Custom rendering of a type | Rust `Display`, Python | complete | r: `Show` in `std::generic`; `print` and `${..}` do not use it | have |
 | Byte buffer type separate from text | Python, Rust, Erlang | absent | d: `std::sb` only | want: needed for binary data |
 | Text builder | Java, C# | complete | d: `std::sb` | have |
 | Regular expressions | Perl, Python | planned | d: artex-msvc.34 | want: library, linear time |
@@ -620,9 +620,9 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Assignment to a field | all imperative | absent | r | maybe: artex-msvc.74 |
 | Joining lists with `+` | Python, Haskell `++` | complete | r: works, I found no documentation | have: document it |
 | Spread in a list literal | JavaScript, C# | absent | r | maybe |
-| Map, filter, fold | all functional | partial | r: untyped, `Dyn` | want: typed, artex-ma74.1 |
+| Map, filter, fold | all functional | complete | r: typed in `std::generic`, over `Dyn` in `std::list` | have |
 | Sort by comparison or key | all | complete | r | have |
-| Generic sort of any type | Haskell, Rust | absent | r: compound values die | want: artex-ma74.1 |
+| Generic sort of any type | Haskell, Rust | complete | r: `sort` in `std::generic`, for any type with `Ord` | have |
 | Lazy sequences | Haskell, Clojure, C# LINQ | absent | d | maybe: iterators |
 | Fusion of list pipelines | Haskell, Rust iterators | complete | d: ADR-0199 | have |
 | Transducers | Clojure | absent | d | no: fusion covers it |

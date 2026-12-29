@@ -460,8 +460,119 @@ a
 ```
 
 The `[E]` in `fn twice[E](f: () -> i64 performs E)` is a *row* parameter; see
-[effects](effects.md). There are no trait or interface bounds on type parameters in the
-surface language today.
+[effects](effects.md). What a type parameter can do is said
+by a bound, `[T: Ord]`; see the next section.
+
+## Interfaces
+
+A `structure` names the operations a type must have. An `instance` gives them for one type. A
+bound `[T: S]` lets a generic function use them.
+
+```artex
+// what a type must be able to do, and types that can
+structure Area {
+    area(a: T) -> f64
+    label(a: T) -> Str = "area ${a.area()}"       // a default
+}
+struct Square { side: f64 }
+struct Circle { r: f64 }
+instance Area[Square] { area(s) = s.side * s.side }
+instance Area[Circle] {
+    area(c) = 3.0 * c.r * c.r
+    label(c) = "round, ${c.area()}"
+}
+instance[T: Area] Area[List[T]] {                // an instance for every list of such things
+    area(xs) = {
+        var sum := 0.0
+        for x in xs { sum := sum + x.area() }
+        sum
+    }
+}
+
+fn largest[T: Area](xs: List[T]) -> T {
+    var best := xs[0]
+    for x in xs {
+        if best.area() < x.area() { best := x }
+    }
+    best
+}
+
+fn main() -> i64 {
+    let squares = [Square(1.0), Square(3.0), Square(2.0)]
+    print(largest(squares))
+    print(largest(squares).label())
+    print(Circle(2.0).label())
+    print(squares.area())
+    0
+}
+```
+
+*Snippet: `snippets/types_24.ax`*
+
+Output:
+
+```
+Square(3.0)
+area 9.0
+round, 12.0
+14.0
+```
+
+- **An operation is a method**: `x.area()`, on any expression whose type is known. An operation
+  without a value of the type, `zero() -> T`, is called on the type: `T.zero()`, `i64.zero()`.
+  `area(x)` does not find it.
+- **An instance** is for a struct, an enum, `i64`, `f64`, `f32`, `Bool`, `Str`, or all lists or dicts
+  (`instance[T: Area] Area[List[T]]`), and for generic types of your own in the same way. It has all
+  operations that have no default, and no others. A structure has one instance for a type in a
+  program; it may be declared in any module. The operations take their types from the structure.
+  Not possible: a narrow integer (`u8` is an `i64` when the program runs), a tuple, a function type,
+  `Dyn`, the other name of a type, or one kind of list only (`Area[List[i64]]`).
+- **A structure can require others**: `structure Ord: Eq { .. }` needs an `Eq` instance for each type
+  with `Ord`, and `[T: Ord]` then has the operations of both. `[T: Ord + Show]` requires two.
+- **State the type at the call.** With `let xs: List[i64] = ..` the check knows which instance is
+  meant. A lambda's parameter takes its type from the call: `map(squares, fn(s) => s.area())`.
+- **When the type is not known** (`xs: Dyn`), `ax check` prints a warning and each operation chooses
+  its instance by the value it gets, when the program runs. A value that has no instance ends the
+  program there. An empty list needs none. If two values of an operation differ in type, the first
+  one chooses and the other is an error. `T.zero()` has no value to choose by, so such a call is
+  refused. `--native-only` or `AX_NATIVE_ONLY=1` turns the warning into an error.
+- **Inside the function** `T` is a type of its own. Only the operations of its bounds are there.
+- **No cost at run time** when the type is known. The compiler makes one copy of the function for each combination of types
+  with a bound. A function that calls itself with an ever larger type (`f(x)` calling `f([x])`) is
+  refused, and so is a function with bounds used as a value: write `fn(x: i64) => f(x)`.
+- **Bounds on a `struct` or `enum`** (`struct Heap[T: Ord] { .. }`) are checked where a value is
+  made. A function that uses the operations states the bound in its own header.
+- **Operators**: `+ - * /` and `==` on a struct or enum use the operations `add`, `sub`, `mul`, `div`
+  and `eq` of an instance. A list of a type with its own `eq` needs an instance for lists too
+  (`std::generic` has one), or `==` on it is refused.
+- **Effects**: an instance may perform effects. Its callers are checked for them.
+
+The library module [`std::generic`](stdlib.md#stdgeneric) has `Eq`, `Ord`, `Show` and `Hash` with
+instances for the built-in types, and `sort`, `max_of`, `dedup`, `map` and others on them.
+
+```artex
+use std::generic::{sort, map}
+
+struct Card { rank: i64 }
+
+fn main() -> i64 {
+    let names: List[Str] = map([Card(2), Card(1)], fn(c) => "card ${c.rank}")
+    print(names)
+    print(sort([Card(2), Card(1)]))      // Card has no Ord
+    0
+}
+```
+
+*Snippet: `snippets/types_25_err.ax`*
+
+```
+error[AX0016]: type error in `main`: no instance of `Ord` for `Card`
+ --> docs/reference/snippets/types_25_err.ax:8:11
+  |
+8 |     print(sort([Card(2), Card(1)]))      // Card has no Ord
+  |           ^
+help: write one, `instance Ord[Card] { .. }`
+```
 
 ## What annotations are, and are not, enforced
 
@@ -852,7 +963,7 @@ error[AX0005]: type error in `main`: cannot cast `Int` to `f64`: the value's sta
 
 - Casts with a conversion or a validating schema (`x as T via s`); `x as T` only checks.
   `as (i64, Str)` and other non-named targets are refused.
-- Trait or typeclass bounds on generics.
+- Interfaces as values: a list whose elements have different types with one interface.
 - An ordering for compound values: `[1] < [2]` and `[1] < 5` pass `ax check` and die when run
   ([pitfalls](pitfalls.md)).
 - Checking the elements of a container whose type is inferred rather than declared, an
@@ -861,4 +972,4 @@ error[AX0005]: type error in `main`: cannot cast `Int` to `f64`: the value's sta
 - Unicode-aware strings (code points, graphemes, case mapping).
 - A full 64-bit integer.
 
-*Design notes: ADR-0128 (numeric floor), ADR-0149 (annotation enforcement), ADR-0151 (equality), ADR-0159 (the Dyn-to-typed boundary cast).*
+*Design notes: ADR-0245 (interfaces), ADR-0128 (numeric floor), ADR-0149 (annotation enforcement), ADR-0151 (equality), ADR-0159 (the Dyn-to-typed boundary cast).*

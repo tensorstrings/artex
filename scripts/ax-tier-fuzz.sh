@@ -100,7 +100,8 @@ timed() {   # <seconds> <out> <err> <cmd..>
 planted() {   # <tier> <source> <dest>
   if [[ "${TD_PLANT:-}" == "$1:"* ]]; then sed "${TD_PLANT#*:}" "$2" > "$3"; else cp "$2" "$3"; fi
 }
-record() {   # <tier> <rc>: the program ran; its output is <dir>/<tier>.out
+record() {   # <tier> <rc>: the program ran; its output is <dir>/<tier>.out, with what stopped it at the end
+  grep -av '^GCSTATS' "$d/$1.err" | sed -n '/^error: /,$p' >> "$d/$1.out"
   echo "ran" > "$d/$1.st"
   echo "$2" > "$d/$1.rc"
   death_of "$d/$1.out" "$2" > "$d/$1.death"
@@ -126,7 +127,7 @@ run_interp() {   # <tier> <evaluator>
   mkdir -p "$d/$t"
   planted "$t" "$d/p.ax" "$d/$t/p.ax"
   { ( cd "$d/$t" && limits && export AX_INTERP="$2" AX_GC=1 AX_STD_DIR="$root/lib/std" && { [[ -z "${TD_STRESS_INTERP:-}" ]] || export AX_GC_STRESS="$TD_STRESS_INTERP"; } && timed 10 "$d/$t.out" "$d/$t.err" "$axc" interp-run p.ax ); rc=$?; } 2>/dev/null
-  if [[ "$rc" -eq 3 ]] && grep -aq '^error: prep: not covered' "$d/$t.out"; then norun "$t" "$(grep -a -m1 '^error' "$d/$t.out" | cut -c1-160)"; return; fi
+  if [[ "$rc" -eq 3 ]] && grep -aq '^error: prep: not covered' "$d/$t.err"; then norun "$t" "$(grep -a -m1 '^error' "$d/$t.err" | cut -c1-160)"; return; fi
   record "$t" "$rc"
 }
 run_vm() {

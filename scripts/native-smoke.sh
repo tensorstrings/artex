@@ -733,7 +733,8 @@ done
 cat > fallback.ax <<'EOF'
 effect Ask { gr[2] ask() -> i64 }
 handler H for Ask { ask() => resume(1) + resume(100) }
-fn body() -> i64 performs ask { print("start")  let a = ask()  a + 1 }
+fn put(p: i64, v: i64) -> i64 { store64(p, 0, v)  v }
+fn body() -> i64 performs ask { print("start")  let p = mem_alloc(8)  let a = put(p, ask())  a + 1 }
 fn main() -> i64 { print(with H { body() })  get([1], 4) }
 EOF
 if AX_GC=0 AX_MEMORY=manual "$ax" build fallback.ax >mode.log 2>&1; then exit 1; fi
@@ -803,6 +804,7 @@ for tier in native interp; do
 done
 "$root/scripts/project-smoke.sh" "$ax"
 "$root/scripts/cli-smoke.sh" "$ax"
+python3 "$root/scripts/prompt-smoke.py" "$ax"
 "$root/scripts/hostile-names.sh" "$ax"
 "$root/scripts/macro-smoke.sh" "$ax"
 echo "native smoke: proof, native run, file I/O, manual arenas, grades, GC, ledger tests, projects and hostile names passed"
