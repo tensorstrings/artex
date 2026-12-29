@@ -436,7 +436,8 @@ note: not AOT-native — this program runs on the dynamic tier (the embedded int
 4
 ```
 
-To stay native, pass the function straight to the one that calls it.
+To stay native, pass the function straight to the one that calls it. A lambda that reads a name from outside *and* binds the same
+name itself (`fn() => { let y = go  let go = 10  .. }`) cannot be copied either: give the inner one another name.
 
 ## 10. `argv(i)` out of range answers `""`
 
@@ -678,6 +679,17 @@ and is not a `pure fn` over integers, a call under a `with` handler, and a branc
 match arm built from any of these: no refutation is made on a path that passes one. Read the `receipt` line
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
+
+## Changed on 2026-12-29 (functions that perform, given to functions)
+
+- **A comma ends the row of a parameter.** In `fn run(f: () -> i64 performs recv, send)` the word `send` is a second parameter. The
+  check says so where `send` is an operation. Write `performs (recv, send)`.
+- **Calling a parameter that has a row counts for the row of its function.** `fn a(f: () -> i64 performs Net) -> i64 performs { f() }`
+  was accepted and let `Net` escape. Handle it or declare it.
+- **A name in a row that is no operation, effect or parameter in brackets is refused.** It was accepted and meant nothing.
+- **A passed function reaches the innermost handler on both tiers.** With `fn attempt(f) { try { f() } handle Bad(n) => -1 }` called inside
+  another `try` for `Bad`, native code caught the Failure in `attempt` and the interpreter in the outer `try` when `attempt` had a row.
+- **A slice of an f32 array is a list.** `v[1:3]` passed the check and died at run time. A matrix cannot be sliced, and the check says so.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
