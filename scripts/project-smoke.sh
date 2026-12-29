@@ -155,4 +155,149 @@ refused 1 'no test files' test
 # A contract the code does not meet fails the project's verification.
 sed 's/if a > b { a }/if a < b { a }/' greet.ax >greet.new && mv greet.new greet.ax
 refused 1 'REFUTED' verify --no-z3
-echo "project smoke: new, check, run, build, test, verify and manifests passed"
+
+# ── packages (ADR-0249) ──
+cd "$tmp/it's here"
+cp -r "$root/compiler/examples/packages" ex
+rm -rf ex/*/target
+(
+  cd ex/shop
+  [[ "$("$ax" run)" == $'total 18.05\ntwice 36.10' ]] || die 'the example of packages'
+  "$ax" check | grep -Fx ok >/dev/null || die 'check with a dependency'
+  "$ax" build && target/$kind/shop | grep -Fx 'total 18.05' >/dev/null || die 'build with a dependency'
+  "$ax" verify --strict --no-z3 | grep -F 'to_cents: `result == euros * 100 + cents` — PROVED' >/dev/null || die "a dependency's contract"
+  "$ax" test >"$tmp/log" || die 'test with a dependency'
+  if grep -Fq money_tests "$tmp/log"; then die "a dependency's tests ran"; fi
+  "$ax" doc main.ax | grep -F 'fn to_cents(euros, cents)' >/dev/null || die 'doc with a dependency'
+  "$ax" expand --all main.ax | grep -F 'pub fn pad_left' >/dev/null || die 'expand with a dependency'
+)
+(cd ex/money && "$ax" test | grep -F 'project money: 1 test file(s) passed' >/dev/null) || die 'the tests of a dependency, run there'
+
+# pkgs PATH TEXT...: a program `app` that needs `a`, which needs `b`; each PATH is a file that gets TEXT.
+pkgs() {
+  rm -rf app a b
+  mkdir -p app a b
+  printf 'name = app\ndep a = ../a\n' >app/artex.pkg
+  printf 'use a::{af}\nuse util::{help}\nfn main() -> i64 { print(af(1) + help()) 0 }\n' >app/main.ax
+  printf 'pub fn help() -> i64 { 1 }\npub fn bval(x: i64) -> i64 { x }\n' >app/util.ax
+  printf 'name = a\npublic = more\ndep bee = ../b\n' >a/artex.pkg
+  cat >a/lib.ax <<'AX'
+use bee::{bf, bt, BT}
+use util::{help}
+pub fn af(x: i64) -> i64 { bf(x) + help() }
+pub fn abt() -> BT { bt() }
+fn hid(x: i64) -> i64 { x }
+pub struct Pub { x: i64 }
+struct Priv { y: i64 }
+pub fn mk() -> Priv { Priv(y: 5) }
+fn trip(p: Pub) -> i64 { p.x * 3 }
+enum Hush { Quiet, Loud }
+effect Whisper { whisper(i64) -> i64 }
+pub effect Say { say(i64) -> i64 }
+handler Hum for Say { say(x) => resume(x) }
+let SECRET = 7
+macro sec(x) = x + 1
+AX
+  echo 'pub fn help() -> i64 { 1000 }' >a/util.ax
+  echo 'pub fn q() -> i64 { 7 }' >a/more.ax
+  echo 'name = b' >b/artex.pkg
+  printf 'pub struct BT { v: i64 }\npub fn bf(x: i64) -> i64 { x * 2 }\npub fn bt() -> BT { BT(v: 4) }\npub fn bval(b: BT) -> i64 { b.v }\nfn help() -> i64 { 5 }\n' >b/lib.ax
+  while (( $# )); do mkdir -p "$(dirname "$1")"; printf '%s\n' "$2" >"$1"; shift 2; done
+}
+# bad TEXT PATH TEXT...: the program is refused with TEXT; the place is in PLACE.
+bad() {
+  local want="$1"; shift
+  pkgs "$@"
+  (cd app && refused 1 "$want" check) || exit 1
+  grep -Fq -- "--> $place" "$tmp/log" || die "wrong place, expected $place"
+}
+good() { local want="$1"; shift; pkgs "$@"; [[ "$(cd app && "$ax" run 2>&1)" == "$want" ]] || die "expected $want: $(cd app && "$ax" run 2>&1)"; }
+
+# two `util.ax`, three `help`; a dependency with its own dependency; one package reached in three ways
+good 1003
+good $'8\n2' app/artex.pkg $'dep a = ../a\ndep bb = ../b\ndep b2 = ../app/../b/' \
+  app/main.ax $'use a::{abt}\nuse bb::{bval, BT}\nuse b2\nfn k(b: BT) -> i64 { b.v }\nfn main() -> i64 { print(k(abt()) + bval(abt())) print("${b2::bf(1)}") 0 }'
+pkgs; ln -s ../b app/link
+printf 'dep a = ../a\ndep c = ./link\n' >app/artex.pkg
+printf 'use a::{abt}\nuse c::{BT}\nfn k(b: BT) -> i64 { b.v }\nfn main() -> i64 { print(k(abt())) 0 }\n' >app/main.ax
+[[ "$(cd app && "$ax" run)" == 4 ]] || die 'a package through a symbolic link'
+good $'7\n7' app/main.ax $'use a::more\nfn main() -> i64 { print(more::q()) print(a::more::q()) 0 }'
+good 5 app/artex.pkg 'dep n = ./vendor/n' app/vendor/n/artex.pkg unit app/vendor/n/lib.ax 'pub fn z() -> i64 { 5 }' \
+  app/main.ax $'use n::{z}\nfn main() -> i64 { print(z()) 0 }'
+good 6 b/artex.pkg $'lib = src/top.ax\npublic = src::two' b/src/two.ax $'use src::top::{bf}\npub fn u() -> i64 { bf(3) }' \
+  b/src/top.ax 'pub fn bf(x: i64) -> i64 { x * 2 }' app/artex.pkg 'dep b = ../b' app/main.ax $'use b\nuse b::src::two::{u}\nfn main() -> i64 { print(u()) 0 }'
+
+# what a package does not let out
+place=main.ax
+use() { bad "$1" app/main.ax "$2"; }
+use '`a::util` is not a public module of the package `a`' $'use a::util::{help}\nfn main() -> i64 { help() }'
+use '`hid` is not pub in `a`' $'use a::{hid}\nfn main() -> i64 { hid(1) }'
+use '`hid` is not pub in `a`' $'use a\nfn main() -> i64 { a::hid(1) }'
+use '`hid` is not pub in `a`' $'use a\nfn main() -> i64 { print("${a::hid(1)}") 0 }'
+use '`hid` is not pub in `a`' $'use a\nfn main() -> i64 { Other::hid(1) }'
+use '`af` is not imported from `a`' $'use a\nfn main() -> i64 { af(1) }'
+use '`af` is not imported from `a`' $'use a\nfn main() -> i64 { a::af(1) + af(1) }'
+use '`af` is not imported from `a`' $'use a\nfn main() -> i64 { print("${a::af(1)} ${af(1)}") 0 }'
+use '`bval` is not imported from `util`' $'use a::{abt}\nuse util\nfn main() -> i64 { util::bval(1) + bval(abt()) }'
+use '`Priv` is not pub in `a`' $'use a::{mk}\nfn k(p: Priv) -> i64 { p.y }\nfn main() -> i64 { k(mk()) }'
+use '`trip` is not pub in `a`' $'use a::{Pub}\nfn main() -> i64 { Pub(x: 1).trip() }'
+use '`Quiet` is not pub in `a`' $'use a\nfn main() -> i64 { let x = Quiet  0 }'
+use '`whisper` is not pub in `a`' $'use a\nfn main() -> i64 { whisper(1) }'
+use '`Hum` is not pub in `a`' $'use a\nfn main() -> i64 { with Hum { 1 } }'
+use '`SECRET` is not pub in `a`' $'use a\nfn main() -> i64 { SECRET }'
+use '`sec` is not pub in `a`' $'use a\nfn main() -> i64 { sec(1) }'
+# ... nor what a dependency depends on
+use 'cannot find the module `bee`' $'use bee::{bf}\nfn main() -> i64 { bf(1) }'
+use '`BT` belongs to the package `b`, which this package does not name' $'use a::{abt}\nfn k(b: BT) -> i64 { b.v }\nfn main() -> i64 { k(abt()) }'
+use '`bval` belongs to the package `b`' $'use a::{abt}\nfn main() -> i64 { abt().bval() }'
+use '`bf` belongs to the package `b`' $'use a\nfn main() -> i64 { bf(1) }'
+use 'struct `Priv` is defined in both `a` (package `a`) and `main`' $'use a\nstruct Priv { z: i64 }\nfn main() -> i64 { 0 }'
+bad '`vendor/n` is a package of its own' app/vendor/n/artex.pkg unit app/vendor/n/lib.ax 'pub fn z() -> i64 { 5 }' \
+  app/main.ax $'use vendor::n::lib::{z}\nfn main() -> i64 { z() }'
+
+# artex.pkg: a name that shadows, a source that is no package, a circle, missing files
+place=artex.pkg:2
+bad 'has the name of a module here, `util.ax`' app/artex.pkg $'dep a = ../a\ndep util = ../b'
+bad 'has the name of a directory here' app/artex.pkg $'dep a = ../a\ndep sub = ../b' app/sub/x.ax 'fn x() -> i64 { 0 }'
+bad 'no directory `../nope`' app/artex.pkg $'dep a = ../a\ndep c = ../nope'
+bad 'it has no `artex.pkg`' app/artex.pkg $'dep a = ../a\ndep c = ./sub' app/sub/x.ax 'fn x() -> i64 { 0 }'
+bad 'may not replace the standard library' a/std/str.ax 'pub fn trim(s: Str) -> Str { s }'
+bad '`public` names `gone`' app/artex.pkg $'dep a = ../a\npublic = gone'
+bad '`lib` names `gone.ax`' app/artex.pkg $'dep a = ../a\nlib = gone.ax'
+bad '`app` needs `app`' app/artex.pkg $'name = app\ndep me = ./'
+place=../b/artex.pkg:2
+bad '`a` needs `b`, `b` needs `a`' b/artex.pkg $'name = b\ndep a = ../a'
+bad '`app` needs `a`, `a` needs `b`, `b` needs `app`' b/artex.pkg $'name = b\ndep app = ../app'
+# errors in a dependency have its files and lines, on every command and for the editor
+bad 'error[AX0038]: unknown key `frob`' b/artex.pkg $'name = b\n  frob = 1'
+place=../b/lib.ax:2:28
+bad 'Int * Str' b/lib.ax $'pub struct BT { v: i64 }\npub fn bf(x: i64) -> i64 { x * "a" }\npub fn bt() -> BT { BT(v: 4) }'
+(cd app && refused 1 '"file":"../b/lib.ax","line":2,"col":28' check --json main.ax) || exit 1
+refused 1 "it's here/b/lib.ax\",\"line\":2,\"col\":28" check --json "$PWD/app/main.ax"
+pkgs b/lib.ax $'pub struct BT { v: i64 }\npub fn bf(x: i64) -> i64 { get([1], x) }\npub fn bt() -> BT { BT(v: 4) }'
+(cd app && refused 1 '--> ../b/lib.ax:2:28' run) || exit 1
+# a file given by name also needs a sound artex.pkg
+pkgs app/artex.pkg 'dep a = https://example.com/a 1.4.0' app/x_tests.ax 'fn test_x() -> i64 { 0 }'
+(cd app && refused 1 'a package from a URL does not work yet' check main.ax && refused 1 'from a URL' run && refused 1 'from a URL' test x_tests.ax) || exit 1
+
+# a test may use the private names of its own package only; its dependencies are left alone by `test` and `fmt`
+pkgs app/own.ax 'fn mine() -> i64 { 0 }' app/x_tests.ax $'use own\nuse a::{af}\nfn test_x() -> i64 { mine() + af(0) - 1000 }' \
+  app/dep/in/artex.pkg unit app/dep/in/lib.ax 'pub fn z()->i64 { 5 }' app/dep/in/bad_tests.ax 'fn test_bad() -> i64 { 1 }'
+(cd app && "$ax" test >"$tmp/log" 2>&1) || die 'a test with a dependency'
+grep -Fq '1 test file(s) passed' "$tmp/log" || die "a dependency's test ran"
+"$ax" fmt app && grep -Fxq 'pub fn z()->i64 { 5 }' app/dep/in/lib.ax || die 'fmt changed a dependency'
+"$ax" fmt app/dep/in && grep -Fxq 'pub fn z() -> i64 { 5 }' app/dep/in/lib.ax || die 'fmt of the package itself'
+printf 'use a\nfn test_x() -> i64 { a::hid(0) }\n' >app/x_tests.ax
+(cd app && refused 1 '`hid` is not pub in `a`' test) || exit 1
+printf 'use own\nuse a\nfn test_x() -> i64 { hid(0) }\n' >app/x_tests.ax
+echo 'fn hid(x: i64) -> i64 { x }' >app/own.ax
+(cd app && refused 1 '`hid` is not imported from `own`' test) || exit 1
+printf 'use own::{hid}\nuse a\nfn test_x() -> i64 { hid(0) }\n' >app/x_tests.ax
+(cd app && "$ax" test >/dev/null) || die 'a private name of the own package, imported'
+
+# the program's own `std` serves its dependencies, with a warning
+pkgs app/std/str.ax 'pub fn trim(s: Str) -> Str { "mine" }' a/more.ax $'use std::str::{trim}\npub fn q() -> Str { trim(" x ") }' \
+  app/main.ax $'use a::more::{q}\nfn main() -> i64 { print(q()) 0 }'
+(cd app && "$ax" run >"$tmp/log" 2>&1) || die "the program's own std"
+grep -Fxq mine "$tmp/log" && grep -Fq 'warning[AX0038]' "$tmp/log" || die "the program's own std"
+echo "project smoke: new, check, run, build, test, verify, manifests and packages passed"

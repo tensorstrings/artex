@@ -74,3 +74,6 @@ A directory containing a file named `artex.pkg` is a unit root; `use a::b` reads
 Without one, the entry file's directory is the root. In this repository the marker files contain
 the word `unit`; it can also hold `name = ...` and `entry = ...`. With no file, `check`, `run`,
 `build`, `test` and `verify` act on the enclosing project (`run -- args` passes arguments). A project may provide its own `std/` to shadow the shipped library.
+
+`dep NAME = ../dir` in `artex.pkg` makes the package in that directory usable: `use NAME::{f}` takes from its `lib.ax`,
+`use NAME::mod::{f}` from a module its `artex.pkg` lists in `public = mod`. Only directories work so far, no URLs or versions.

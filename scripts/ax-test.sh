@@ -687,7 +687,7 @@ fmt_one() {
 fmt_files=()
 for f in "$root"/compiler/selfhost/*.ax "$root"/compiler/selfhost/tests/*.ax \
          "$root"/compiler/selfhost/demos/*.ax "$root"/compiler/examples/*.ax \
-         "$root"/compiler/examples/modules/*.ax "$root"/lib/std/*.ax \
+         "$root"/compiler/examples/modules/*.ax "$root"/compiler/examples/packages/*/*.ax "$root"/lib/std/*.ax \
          "$root"/docs/tour/*.ax "$root"/docs/tour/08_modules/*.ax; do
   if [[ "$f" != *__ntest.ax ]]; then fmt_files+=("$f"); fi
 done

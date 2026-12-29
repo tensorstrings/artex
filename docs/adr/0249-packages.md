@@ -277,3 +277,17 @@ change nearly every program. The report above does not need it.
 - A deleted repository breaks new machines until there is a registry. Those with a cache go on.
 - `git` becomes necessary for packages from git, not for `ax` itself.
 - There are no numbered releases of `ax`, so a package cannot say which one it needs. New syntax will show as a syntax error in a package.
+
+## Stage 1 as built (2026-12-29)
+
+Where the text above was silent, the smallest rule was chosen:
+
+- A dependency must have an `artex.pkg` that is not empty.
+- The rules of packages hold in a program whose `artex.pkg` has `dep`, `lib`, `public` or `version`. Other programs compile as before, byte for byte.
+- An error in an `artex.pkg` has the code AX0038. It also stops a command that names a file.
+- A dependency may not have the name of an own `NAME.ax` or of any own directory. A program's own `std` directory also serves its dependencies, with a warning.
+- Types, variants and effects of a public module need no `use`, as before, but must be `pub`.
+- A package inside another one is not part of the outer one. `ax fmt DIR` and `ax test` leave it alone.
+- Tests may use private functions of their own package only (ADR-0187).
+
+Open: a private operation of another package that is called as a method on a public type is not refused.
