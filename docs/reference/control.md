@@ -3,7 +3,9 @@
 ## `if`
 
 `if cond { a } else { b }` is an expression. When used as a value both branches are
-required; an `if` with no `else` is allowed only as a statement (its value is discarded).
+required, and they have one type; an `if` with no `else` is allowed only as a statement (its value is discarded).
+The branches of an `if` or a `match` that is not the last thing in its block, or that ends the body of a loop, may have
+any types: `if full { flush(w) } else { "wait" }`.
 After `else`, another `if` continues the chain without nesting braces. The condition must be
 a Bool and needs no parentheses.
 
