@@ -1,0 +1,35 @@
+# ADR-0263: The floor of the standard library
+
+- Status: Accepted (2026-12-29)
+- Date: 2026-12-29
+- Tags: standard library, effects, binary data, files, processes, ADR-0191, ADR-0216, ADR-0242, ADR-0254, ADR-0255
+- Beads: artex-30d9
+- Design: `docs/design/std-for-real-programs-2026-12-29.md`, stages S0 to S2
+
+## Context
+
+Programs that read binary files, start other programs or talk to the system had to use `mem_alloc`, `store64` and `call3` themselves, and an error
+lost its reason. Databases, HTTP and tools need a common base, and must agree on its types.
+
+## Decision
+
+### Binary data: `std::bytes`
+
+1. **Two types.** `Bytes` never changes. `Buf` grows and can be changed in place. `done` moves the content of a `Buf` into a `Bytes` without a copy, and the
+   `Buf` is empty afterwards, so nobody can change a `Bytes` through an old name.
+2. **`Bytes` is a `Str` in a struct.** A `Str` may hold any bytes, never changes, and a cut of it is a view (ADR-0242). So reading and cutting need no raw
+   memory and are `pure`, and text and data turn into each other for nothing. The struct keeps the two apart in types.
+3. **A place outside stops the program**, as `s[i]` does. A decoder asks `fits` first.
+4. **Eight bytes answer an `Option`**, because an `i64` has 63 bits.
+
+## Alternatives
+
+| Way | Why not |
+|---|---|
+| one type that can be changed, with cuts that share it, as in Go | a write through one name changes the other; a cut is a view in one build and a copy in another (ADR-0242), so the build would decide what a program prints |
+| a list of numbers | 8 bytes for each byte, and a loop for each copy |
+| reads that answer an `Option` each | a cell for each number read, and code that nobody can read |
+
+## Consequences
+
+- Reading four bytes takes about 5 ns and cutting 17 ns.

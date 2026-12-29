@@ -24,6 +24,7 @@ functions (private helpers included) are pure:
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `bytes` | 24/66 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
@@ -666,6 +667,60 @@ interpreter).
 | `sb_len(b)` | bytes so far |
 | `sb_build(b)` | the finished `Str` (no copy) |
 | `sb_join(xs, sep)` / `str_repeat(s, n)` | `join` of strings / `repeat` through a builder: one copy of each byte |
+
+## `std::bytes`: binary data
+
+`Bytes` never changes, as `Str` never does: reading a number from it and cutting a piece out of it copy nothing. `Buf` grows and can be
+written to at any place. `be` in a name means the high byte first (networks, SQLite), `le` the low byte first (ZIP, WAV, x86).
+
+```artex
+use std::bytes::{add_str, add_u32be, add_zeros, buf, byte, cut, done, fits, set_be, to_str, u32be}
+
+fn main() -> i64 {
+    let b = buf(16)
+    add_u32be(b, 0xCAFE)
+    add_str(b, "hi")
+    add_zeros(b, 2)
+    set_be(b, 6, 513, 2)          // two bytes at place 6
+    let m = done(b)               // the data moves out, `b` is empty again
+    print(u32be(m, 0))
+    print(to_str(cut(m, 4, 6)))
+    print(byte(m, 7))
+    print(fits(m, 6, 4))          // ask before a read whose place comes from the data
+    0
+}
+```
+
+```text
+51966
+hi
+1
+false
+```
+
+| `Bytes` | Meaning |
+|---|---|
+| `from_str(s)` / `to_str(b)` | the bytes of a text / the bytes as a text; no copy, no check |
+| `size(b)`, `byte(b, at)`, `find_byte(b, x, from)` | length / one byte / place of the first `x`, or -1 |
+| `cut(b, from, to)` | a piece, without a copy; both ends are moved inside, as in `s[a:b]` |
+| `fits(b, at, n)` | are there `n` bytes from `at` on |
+| `u16be u16le u32be u32le`, `i16be i16le i32be i32le` `(b, at)` | 2 or 4 bytes as a number, without and with a sign |
+| `ube(b, at, n)` / `ule(b, at, n)` / `signed(x, bits)` | `n` bytes (0 to 7) / the low bits of `x` as a signed number |
+| `i64be i64le u64be u64le` `(b, at) -> Option[i64]` | 8 bytes; `None` when the number needs more than the 63 bits of an `i64` |
+| `f64be` / `f64le` `(b, at)` | 8 bytes as a float |
+
+| `Buf` | Meaning |
+|---|---|
+| `buf(room)` / `buf_of(bytes)` | empty, with room to start with / with a copy |
+| `done(b) -> Bytes` | the content; no copy, and `b` is empty and can be used again |
+| `add(b, bytes)`, `add_str`, `add_byte`, `add_zeros(b, n)` | add at the end; all return `b` |
+| `add_u16be add_u16le add_u32be add_u32le add_i64be add_i64le add_f64be add_f64le` `(b, x)`, `add_be(b, x, n)`, `add_le(b, x, n)` | add a number |
+| `set_byte(b, at, x)`, `set_be(b, at, x, n)`, `set_le`, `set_bytes(b, at, bytes)`, `move(b, from, to, n)` | write over what is there |
+| `buf_size(b)`, `buf_byte(b, at)`, `buf_be(b, at, n)`, `buf_le`, `buf_cut(b, from, to)` | read; `buf_cut` copies |
+| `keep(b, n)` / `clear(b)` / `release(b)` | drop all after the first `n` bytes / all, and keep the room / all, and give the memory back |
+
+A place outside of the data and a number that does not fit its bytes are mistakes of the program and stop it. Reading four bytes takes about 5 ns,
+adding a byte 4 to 7 ns.
 
 ## `std::bits`, `std::sha`
 
