@@ -1,6 +1,6 @@
 # ADR-0253: `ax lint`
 
-- Status: Proposed
+- Status: Accepted (2026-12-29)
 - Date: 2026-12-28
 - Tags: tooling, diagnostics, agents, static analysis, ADR-0111, ADR-0123, ADR-0206, ADR-0244
 - Beads: artex-dzto
@@ -49,7 +49,8 @@ Not linted: layout (`ax fmt`), what `ax check` refuses, and comments, where most
 
 ### Output
 
-- Errors make the exit status 1. Warnings do not, except with `--deny-warnings`, which the gate and CI use.
+- Errors make the exit status 1. Warnings do not, except with `--deny-warnings`, which the gate and CI use. `weakened` never does, not even then:
+  it cannot know whether a test was removed for a good reason, so it only asks a person to look.
 - At most 20 findings, 3 for each rule and file, then a count. `--json` gives all.
 - Each finding has its place, the rule, what is wrong, and the ways out. "Suppress it" is never offered as one.
 - `--since REV` reports only on functions that changed.
@@ -84,10 +85,9 @@ At most 25 % more time and memory than `ax check`, and 100 KB in the compiler; a
 4. Rules that need types, and the deeper analyses.
 5. Patterns by projects.
 
-## Questions for the user
+## Settled by the user (2026-12-29)
 
-1. **Warnings and the exit status.** Recommended: only errors fail, and CI denies warnings too. The other way, every finding fails, is stricter with agents and more
-   irritating by hand.
-2. **A reason for every suppression, and an error for an unused one.** Recommended: yes.
-3. **Our own compiler: only new findings fail.** Recommended: yes, no large clean-up first.
-4. **`weakened` as a warning that a person has to look at.** Recommended: yes. It cannot know whether a test was removed for a good reason.
+1. Only errors fail by hand; the gate and CI deny warnings too.
+2. Every suppression needs a reason, and one that suppresses nothing is an error.
+3. In the compiler's own source only new findings fail.
+4. `weakened` is a warning for a person, and does not fail CI either.
