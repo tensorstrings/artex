@@ -95,7 +95,7 @@ VISION invariant 1 (no cliffs).
    `argv(i + 2)` (so `argv(0)` is the source path and `argv(1)` the first argument, as natively),
    and the GC-armed child receives the arguments (they were dropped). String escapes `\r`, `\0`,
    `\xNN` are recognised and any other escape is a positioned error (`escerr:` token from the
-   lexer). Named deaths stay on stdout: every runtime death on both tiers prints there, tests
+   lexer). (`\u{..}`, a character by its number as UTF-8, joined them on 2026-12-29.) Named deaths stay on stdout: every runtime death on both tiers prints there, tests
    compare it, and moving one class (out-of-memory) alone would split the convention — recorded
    as follow-up, not changed.
 

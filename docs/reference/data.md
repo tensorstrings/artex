@@ -140,11 +140,12 @@ fn main() -> i64 {
 `ax check` output:
 
 ```
-error[AX0015]: no field `a` in struct `P`, whose fields are `x`, `y` - a name in the pattern is a field; `field: a` gives it another name
+error[AX0015]: no field `a` in struct `P`, whose fields are `x`, `y`
   --> docs/reference/snippets/data_3_err.ax:10:9
    |
 10 |         P(a, b) => a + b,
    |         ^
+help: a name in the pattern is a field; `field: a` gives it another name
 ```
 
 The arms must cover every value:
@@ -181,7 +182,7 @@ error[AX0005]: this match is not exhaustive - `P(..)` is not covered; add an arm
 ## Enums
 
 An enum is a sum type. Variants are `UpperCamel`, either nullary (`Dot`) or carrying
-positional payloads (`Circle(i64)`, `Rect(i64, i64)`). An enum may refer to itself
+values (`Circle(i64)`, `Rect(i64, i64)`), which can have [names](#named-fields-of-a-variant). An enum may refer to itself
 (`Cons(Shape, Shapes)`) and may take type parameters (`enum Maybe[T] { Nothing, Just(T) }`).
 Variants are used bare (`Circle(2)`, not `Shape::Circle(2)`), so two enums in one program
 must not reuse a variant name.
@@ -240,13 +241,97 @@ Output:
 5
 ```
 
+### Named fields of a variant
+
+The fields of a variant can have names: `Box(w: i64, h: i64)`. All have one or none has. Such a
+variant is built and matched like a struct:
+
+- **Built** by name in any order, `Box(h: 3, w: 2)`, or by position, `Box(2, 3)`, but not mixed. A
+  missing, unknown or repeated name is `AX0015`. The values are worked out in declared order.
+- **Matched** by name where the pattern has a `field:` or ends with `..`: `Box(h: x, ..)`. In such a
+  pattern a name alone is a field, so `Box(w, ..)` binds the field `w`. Without `..` every field must
+  be there. `Box(..)` says only which variant it is, and also works where the fields have no names.
+- A pattern with **neither** goes by position, as for a variant without names: `Box(a, b)` binds `a`
+  to `w`. So `Box(h, w)` binds `h` to the field `w`; [`ax lint`](tooling.md) warns about that
+  (`swapped-fields`), in a pattern and when a value is built.
+- `let Box(w, h) = e` and `for Box(w, h) in xs` work if the enum has this one variant only.
+
+There is no `s.w` on a value of an enum, because it may be another variant, and no `Box(w: 1, ..s)`.
+`print` shows the values without the names, as for a struct.
+
+```artex
+enum Shape {
+    Dot,
+    Circle(r: f64),
+    Box(w: i64, h: i64, label: Str),
+}
+
+fn show(s: Shape) -> Str {
+    match s {
+        Box(w: 1, h: 1, ..) => "a unit box",
+        Box(label: l, ..) if len(l) > 0 => "the box ${l}",
+        Box(w, h, _) => "a box of ${w * h}",      // by position
+        Circle(r) => "a circle of ${r}",
+        Dot => "a dot",
+    }
+}
+
+fn main() -> i64 {
+    let b = Box(label: "", h: 3, w: 2)
+    print(b)
+    print(b == Box(2, 3, ""))
+    for s in [b, Box(w: 1, h: 1, label: "x"), Box(w: 5, h: 1, label: "lid"), Circle(r: 0.5), Dot] {
+        print(show(s))
+    }
+    if let Box(w, ..) = b { print(w) } else { print(-1) }
+    0
+}
+```
+
+*Snippet: `snippets/data_14.ax`*
+
+Output:
+
+```
+Box(2, 3, )
+true
+a box of 6
+a unit box
+the box lid
+a circle of 0.5
+a dot
+2
+```
+
+```artex
+enum Shape { Dot, Box(width: i64, height: i64) }
+
+fn main() -> i64 {
+    print(Box(width: 2, heigth: 3))
+    0
+}
+```
+
+*Snippet: `snippets/data_15_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0015]: no field `heigth` in variant `Box`, whose fields are `width`, `height`
+ --> docs/reference/snippets/data_15_err.ax:4:25
+  |
+4 |     print(Box(width: 2, heigth: 3))
+  |                         ^
+help: did you mean `height`?
+```
+
 ## Patterns in one place
 
 | Where | Patterns allowed |
 |---|---|
 | `match` arm | literals, `_`, binders, `p1 \| p2`, `x if guard`, enum constructors and structs (nested) |
 | `if let P = e { } else { }` | one pattern, same forms |
-| `let (a, b) = t`, `let P(x, ..) = p` | a tuple or a struct |
+| `let (a, b) = t`, `let P(x, ..) = p` | a tuple, a struct, or an enum with one variant |
 
 String literals work as patterns (`match s { "a" => 1, _ => 0 }`), including inside
 constructors (`Err("divide by zero") =>`). A Bool scrutinee matches `true` and `false`.
@@ -306,7 +391,8 @@ error: key "b" is not in the dict - has(d, k) / get_or(d, k, default) are the to
 ```
 
 A string index past the end dies too, while a **slice** clamps to the string (`"abc"[1:10]`
-is `"bc"`). `get` does not read a string (use `s[i]`), and a slice takes only a string or a list: a
+is `"bc"`). `get` does not read a string (use `s[i]`), and a slice takes only a string, a list or an f32 array
+(of which it makes a `List`; a matrix cannot be sliced): a
 `Dyn` value of the wrong kind ends the program at that place.
 
 ```artex
@@ -507,10 +593,9 @@ The standard library defines `Option[T]` (`Some(v)` or `None`) and `Result[T, E]
 
 ## Not yet available
 
-- Enum variants with named fields.
 - Field and index assignment.
 - Pattern ranges and string-prefix patterns.
 - Deriving ordering for compound values.
 
 *Design notes: ADR-0112 (named construction), ADR-0151 (structural equality), ADR-0217
-(struct update and patterns).*
+(struct update and patterns), ADR-0281 (named fields of variants).*

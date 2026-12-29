@@ -343,6 +343,7 @@ parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 
 ## Not yet available
 
-- Passing a performing function by name as a value on the native tier.
+- Native code for a performing function that is stored in a list or a field and called from there
+  ([pitfalls](pitfalls.md) 9). Passing one to a function is native.
 
 *Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe), ADR-0200 (`return`), ADR-0159 (checks on function values and lambda parameters).*

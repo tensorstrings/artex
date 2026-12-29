@@ -234,6 +234,7 @@ help: if only what the call does counts, write the call alone, without `let tota
 | `unreachable` | warning | code after `return`, `panic` or an `if` that leaves on both ways |
 | `repeated-condition` | warning | a condition asked twice in one `if` chain or one `&&` or `\|\|`, or an `if` with two equal branches |
 | `raw-memory` | warning | a function that uses `mem_alloc`, `load64` and the like, once for each function. `raw-memory = a.ax, b.ax` in `artex.pkg` lists the modules whose work it is. |
+| `swapped-fields` | warning | `Box(h, w)` by position, as a pattern or a value, for a variant declared `Box(w: .., h: ..)`: the names say another order than the declaration. Write `Box(h: h, w: w)`, or other names. |
 
 The report goes to standard output, errors first: at most 20 findings and 3 of a rule in one file, then the count. `--json` prints
 all, one object for each, with the keys of `ax check --json` and `rule`. An error makes the exit status 1; a warning does so only
@@ -466,7 +467,12 @@ fn checked(n: i64) -> i64 performs fail {
 }
 ```
 
-Passing or returning the pointer, freeing it again, loops, nested
+This is the checked form. For a size known at run time, a loop, or a pointer that is passed on, write the cleanup in braces:
+`defer { mem_free(p) }`. It runs on every exit ([control](control.md#defer)), but nothing checks the uses of `p`, and `ax verify` lists the
+free as not proved.
+
+In the checked form,
+passing or returning the pointer, freeing it again, loops, nested
 handlers, replay and arbitrary helper calls in the scope are rejected.
 This form provides no general stack unwinding on traps or process
 termination. Raw allocation still requires enough available memory.
@@ -646,7 +652,7 @@ error[AX0005]: type error in `double`: ...
 | AX0012 | failure-precondition violation |
 | AX0013 | usage-grade violation (`lin`, `aff`, `ghost`, `gr[n]`): used the wrong number of times, or passed, stored or rebound where its uses cannot be counted |
 | AX0014 | defect bound exceeded |
-| AX0015 | struct construction fault (missing, unknown or duplicate field) |
+| AX0015 | fault in the fields of a struct or a variant (missing, unknown or duplicate name, or names and positions mixed) |
 | AX0016 | structure/instance fault |
 | AX0017 | capitalised binder |
 | AX0018 | `var`/`:=`/`let` rebinding rule broken |
@@ -662,7 +668,7 @@ error[AX0005]: type error in `double`: ...
 | AX0028 | operation multiplicity and result type disagree |
 | AX0029 | multi-shot operation with more than three arguments |
 | AX0030 | integer literal beyond the 63-bit range |
-| AX0031 | function name collides with a runtime symbol (for example `render`), or an effect operation has the name of a builtin that no handler can stand in for (for example `push`, `sys_exit`) |
+| AX0031 | an effect operation has the name of a builtin that no handler can stand in for (for example `push`, `sys_exit`), or a macro makes a function named like a symbol of the runtime |
 | AX0032 | a value born in a `region` escapes it |
 | AX0033 | the allocation-row rule (`performs !Alloc`) |
 | AX0034 | a proof-authoring rule: a `pure fn` that is not pure, an impure call in a predicate or `assert`, a lemma used as a value, a recursive lemma without `decreases`, a `spec fn` called from run-time code, an `unfold` the rules refuse ([verification](verification.md)) |

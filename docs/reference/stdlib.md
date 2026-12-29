@@ -24,6 +24,7 @@ functions (private helpers included) are pure:
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `app` | 0/1 | it installs handlers for the system |
 | `args` | 0/35 | they fill lists and dicts |
 | `bytes` | 24/68 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
@@ -107,7 +108,7 @@ Output: `[6, 4, 2]`.
 | `wrapping_add(a, b)`, `wrapping_sub(a, b)`, `wrapping_mul(a, b)` | integer arithmetic that wraps over the 63-bit range on purpose; plain `+ - *` die on overflow ([types](types.md)) |
 | `sqrt cbrt exp log log2 log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh floor ceil round trunc hypot` | math, returning floats |
 | `read_file(path)` / `write_file(path, text)` | whole-file I/O; `read_file` of a missing or unreadable path **dies** named (the total forms `read_file_opt` and `path_exists` are in `std::io`) |
-| `read_line()` | a line of standard input; `""` for both end of input and a blank line (use `std::io`) |
+| `read_line()` | a line of standard input; `""` for both end of input and a blank line (use `std::io`). It takes nothing past the line: a file is read in pieces, a pipe byte by byte |
 | `getenv(name)` / `argv(i)` / `system(cmd)` | environment, arguments (`argv(0)` is the program; an `i` past the last argument answers `""`), shell command (returns its status) |
 | `panic(msg)` / `assert(cond)` / `exit(n)` | stop with exit code 101 / 101 / `n`; a failed `assert` on a comparison prints both sides |
 
@@ -742,6 +743,11 @@ The operators `& | ^ << >> ~` are part of the language ([lexical](lexical.md#ope
 | `bits::bit_length(x)` | how many bits it takes to write `x`; 63 for a negative number |
 | `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32; the contract says 0 to 4294967295 |
 | `sha::sha256(s) -> Str` | the SHA-256 of the bytes of `s` as 64 hexadecimal digits, as `sha256sum` prints it |
+| `sha::sha256_raw(s) -> Str` | the same as 32 bytes |
+| `sha::sha_new()` / `sha_add(h, s)` / `sha_hex(h)` / `sha_raw(h)` | a hash in pieces, for what does not fit in memory. `h` is a value: `sha_add` answers a new one, and the old one stays as it was |
+| `sha::hmac_sha256(key, s) -> Str` | HMAC (RFC 2104): 32 bytes that only someone with the `key` can make |
+
+For a `Bytes`, write `sha256(to_str(b))`; that copies nothing. SHA-256 uses the instructions of the CPU where it has them (ADR-0286), and is then as fast as OpenSSL for long texts.
 
 ```artex
 use std::bits::{count_ones, rotl32}
@@ -1312,6 +1318,27 @@ Limits:
 - An effect of your own whose operations do not take a `Host` cannot be forwarded to these handlers
   from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
   work outside.
+
+## `std::app`: the start of a program
+
+```artex
+// The one call in `main` that a program with files, streams and other programs needs.
+use std::app
+use std::fs::{Fs, exists}
+use std::option::{Err, Ok}
+use std::process::{Exec}
+
+fn work() -> i64 performs Fs, Exec {
+    print(exists("/"))
+    match std::process::run(["echo", "from echo"]) { Ok(o) => print("${o.code} ${o.out}"), Err(e) => print(std::sys::text(e)) }
+    0
+}
+
+fn main() -> i64 { std::app::run(fn() => work()) }
+```
+
+`std::app::run(f)` is `with Files { with Streams { with Programs { f() } } }`, and answers what `f` answers. Other effects of `f` go to the handlers around the
+call. A test calls `work()` with the handlers of `std::fake` instead. A program that needs only files writes `with Files { .. }` and is smaller.
 
 ## `std::fs`: files and directories
 

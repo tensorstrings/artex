@@ -16,7 +16,7 @@
 use ast
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use ast::{ae_span, pos_at, streq}
-use listops::{has_elem}
+use listops::{has_elem, join_sep}
 
 // a unified body-grade value: [ R : map<op→1>, ε : i64, V : [site, ..] ] (ADR-0125). A V site is
 // [op, path, handled, sp] — a conditioned `@mz:`-op leaf (call or perform): `path` the AE guard
@@ -73,6 +73,69 @@ fn ug_hscan(ks: Dyn, pre: Str, i: i64, out: Dyn) -> Dyn {
     if i < len(ks) { let k = get(ks, i)  if substr(k, 0, len(pre)) == pre { ug_hscan(ks, pre, i + 1, insert(out, substr(k, len(pre), len(k) - len(pre)), 1)) } else { ug_hscan(ks, pre, i + 1, out) } } else { out }
 }
 pub fn ug_h_handler(hname: Str, ftable: Dyn, hset: Dyn) -> Dyn { ug_hscan(keys(ftable), concat("@h:", concat(hname, ":")), 0, dict_copy(hset)) }
+// ─── a parameter with a row (ADR-0266) ──────────────────────────────────────────────────────────
+// `f: () -> T performs Net` says what `f(..)` performs. While the body of its function is walked the handled set carries the
+// row under "$row:f": a call of `f` performs it, like a call of a function that declares it. It does not reach other functions.
+fn ug_prows(f: Str, hset: Dyn, ft: Dyn, strict: Bool) -> Dyn {
+    var out := hset
+    for m in ["@prow:", "@pstrict:"] {
+        if (m == "@prow:" || strict) && has(ft, concat(m, f)) {
+            if len(keys(out)) == len(keys(hset)) { out := dict_copy(hset) }
+            let ps = get(get(ft, f), 0)
+            for p in get(ft, concat(m, f)) {
+                let k = concat("$row:", get(ps, get(p, 0)))
+                let xs = if has(out, k) { get(out, k) } else { list() }
+                insert(out, k, if m == "@prow:" { push(xs, get(p, 1)) } else { get(p, 1) })
+            }
+        }
+    }
+    out
+}
+/// the handled set at the start of the body of `f`
+pub fn ug_start(f: Str, ft: Dyn) -> Dyn { ug_prows(f, dict(), ft, false) }
+/// the same with the strict rows, for the check of strict rows
+pub fn ug_start_all(f: Str, ft: Dyn) -> Dyn { ug_prows(f, dict(), ft, true) }
+fn ug_plain(hset: Dyn) -> Dyn {
+    var rows := false
+    for k in keys(hset) { rows := rows || substr(k, 0, 5) == "$row:" }
+    if !rows { return hset }
+    let out = dict()
+    for k in keys(hset) { if substr(k, 0, 5) != "$row:" { insert(out, k, 1) } }
+    out
+}
+// The operations that the row of parameter `i` of `f` names and that `f` answers for: it handles them, or declares them itself.
+// The function passed in performs them inside `f`, so the caller does not have them. What `f` lets out undeclared stays the
+// caller's (a function without a row, and a strict row, which its own function may leave undeclared: ADR-0093).
+fn ug_param_own(f: Str, i: i64, ft: Dyn) -> Dyn {
+    let key = "@pown:${f}:${i}"
+    if has(ft, key) { return get(ft, key) }
+    let out = dict()
+    insert(ft, key, out)
+    let decl = if has(ft, concat("@row:", f)) { get(ft, concat("@row:", f)) } else { list() }
+    let leaves = irow_walk(get(get(ft, f), 1), ug_prows(f, dict(), ft, true), ft, dict())
+    for m in ["@prow:", "@pstrict:"] {
+        if has(ft, concat(m, f)) {
+            for p in get(ft, concat(m, f)) {
+                if get(p, 0) == i {
+                    for o in if m == "@prow:" { [get(p, 1)] } else { get(p, 1) } {
+                        if has(ft, concat("@op:", o)) && (has_elem(decl, o) || !has(leaves, o)) { insert(out, o, 1) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+fn ug_has_prow(f: Str, ft: Dyn) -> Bool { has(ft, f) && (has(ft, concat("@prow:", f)) || has(ft, concat("@pstrict:", f))) }
+// the handled set for argument `i` of a call of `f`
+fn ug_arg_h(f: Str, i: i64, hset: Dyn, ft: Dyn) -> Dyn {
+    if !ug_has_prow(f, ft) { return hset }
+    let own = ug_param_own(f, i, ft)
+    if len(keys(own)) == 0 { return hset }
+    let out = dict_copy(hset)
+    for o in keys(own) { insert(out, o, 1) }
+    out
+}
 // "@op:<op>" -> its effect. The names are kept in a list too, so that a question about one effect does not sort the
 // keys of the whole table.
 pub fn op_add(ft: Dyn, op: Str, eff: Str) -> i64 {
@@ -178,42 +241,39 @@ fn ug_crow_sites(crow: Dyn, i: i64, path: Dyn, hset: Dyn, ftable: Dyn, sp: i64, 
         ug_crow_sites(crow, i + 1, path, hset, ftable, sp, acc2)
     } else { acc }
 }
-// ─── the V facet's @prow instantiation for BY-NAME arguments (the artex-d4hs fix) ────────────────
-// When a row-polymorphic callee's declared row contains a row VARIABLE, R instantiates it with the
-// matching arguments' rows (ug_var_rows → ug_arg_row) — so `raise` escapes through `twice(risky)`;
-// V must see the SAME Failure ops or a raising fn passed by name is invisible to the obligation
-// (the probe-proven false accept: `twice(risky)` checked ok and "verified" fail-free while the
-// lambda spelling was rejected). Only a bare fn-name (AVar) argument contributes sites here: a
-// lambda or expression argument is already walked directly by ug_args (V as-if-executed), so
-// instantiating it too would double-count its sites. The op set is EXACTLY
-// keys(ug_arg_row(arg, hset)) — the same instantiation (and the same depth limits) the R half
-// uses, so V sees neither more nor less than fn_escaping puts in the row; in particular the
-// caller's hset already filters, so a with/try around the call discharges (no site emitted).
-// Site shape is the callee-row convention: path = the CALLER-side path at the call (the argument
-// fn's own internal guards are NOT visible — the same coarseness as declared-callee-row sites),
-// handled = the caller's hset at the call, sp = the ACall token.
-fn ug_pvar_arg(arg: AE, path: Dyn, hset: Dyn, ftable: Dyn, sp: i64, acc: Dyn) -> Dyn {
-    match arg {
-        AVar(nm, asp) => ug_crow_sites(keys(ug_arg_row(arg, hset, ftable)), 0, path, hset, ftable, sp, acc),
-        _ => acc
+// ─── what a call of `f` gets from its arguments (ADR-0090, ADR-0266) ────────────────────────────
+// Argument `i` counts when the row of its parameter names an operation, or a row variable that the row of `f` has too (a variable
+// that `f` never declares gives nothing). It performs its own operations, without those `f` answers for (ug_param_own).
+fn ug_row_at(f: Str, i: i64, ft: Dyn) -> Bool {
+    let decl = if has(ft, concat("@row:", f)) { get(ft, concat("@row:", f)) } else { list() }
+    if has(ft, concat("@prow:", f)) { for p in get(ft, concat("@prow:", f)) { if get(p, 0) == i && (has(ft, concat("@op:", get(p, 1))) || has_elem(decl, get(p, 1))) { return true } } }
+    if has(ft, concat("@pstrict:", f)) { for p in get(ft, concat("@pstrict:", f)) { if get(p, 0) == i { return true } } }
+    false
+}
+// The V sites are of arguments given by name only: a lambda or another expression is walked where it stands, and its sites would
+// count twice. Path and position are those of the call (artex-d4hs).
+fn ug_args_give(f: Str, args: Dyn, path: Dyn, hset: Dyn, ft: Dyn, sp: i64, vs: Dyn, seen: Dyn) -> Dyn {
+    var row := dict()
+    if ug_has_prow(f, ft) {
+        for i in 0..len(args) {
+            if ug_row_at(f, i, ft) {
+                let r = ug_arg_row(get(args, i), ug_arg_h(f, i, hset, ft), ft, seen)
+                row := ug_rows(row, r)
+                match get(args, i) { AVar(nm, asp) => { ug_crow_sites(keys(r), 0, path, hset, ft, sp, vs)  0 }, _ => 0 }
+            }
+        }
     }
+    row
 }
-// fold the @prow entries bound to row variable `op`, adding each matching argument's sites.
-fn ug_pvar_args(prow: Dyn, op: Str, args: Dyn, path: Dyn, hset: Dyn, ftable: Dyn, sp: i64, i: i64, acc: Dyn) -> Dyn {
-    if i < len(prow) {
-        let pr = get(prow, i)
-        let acc2 = if streq(get(pr, 1), op) > 0 { let idx = get(pr, 0)  if idx < len(args) { ug_pvar_arg(get(args, idx), path, hset, ftable, sp, acc) } else { acc } } else { acc }
-        ug_pvar_args(prow, op, args, path, hset, ftable, sp, i + 1, acc2)
-    } else { acc }
-}
-// fold the declared row's VARIABLE entries (mirroring ug_row_inst's iteration exactly — a @prow
-// binding whose variable never appears in the declared row instantiates nothing, for V as for R).
-fn ug_pvar_sites(declrow: Dyn, i: i64, prow: Dyn, args: Dyn, path: Dyn, hset: Dyn, ftable: Dyn, sp: i64, acc: Dyn) -> Dyn {
-    if i < len(declrow) {
-        let op = get(declrow, i)
-        let acc2 = if ug_is_var(prow, op, 0) { ug_pvar_args(prow, op, args, path, hset, ftable, sp, 0, acc) } else { acc }
-        ug_pvar_sites(declrow, i + 1, prow, args, path, hset, ftable, sp, acc2)
-    } else { acc }
+// the operations a declared row names, without its row variables
+fn ug_row_named(f: Str, ft: Dyn) -> Dyn {
+    let decl = get(ft, concat("@row:", f))
+    if !has(ft, concat("@prow:", f)) { return decl }
+    let vars = dict()
+    for p in get(ft, concat("@prow:", f)) { if !has(ft, concat("@op:", get(p, 1))) { insert(vars, get(p, 1), 1) } }
+    let out = list()
+    for o in decl { if !has(vars, o) { push(out, o) } }
+    out
 }
 // a CALL leaf: an effect op adds itself (unless handled) — and, when it is a Failure (@mz:), its
 // conditioned V site; a fn with a declared row adds it (minus handled) plus the row's Failure V
@@ -241,61 +301,35 @@ fn ug_call_leaf(f: Str, args: Dyn, path: Dyn, hset: Dyn, ftable: Dyn, sp: i64) -
             g
         }
     }
-    else if has(ftable, concat("@row:", f)) {
-        // ROW POLYMORPHISM (rh1a slice b): if `f` has row-variable params (@prow:f), INSTANTIATE its
-        // declared row — each row variable is replaced by the effect row of the matching ARGUMENT — so
-        // e.g. `twice(fn() => ask())` contributes {ask}, not the fake op {E}. A monomorphic callee (no
-        // @prow) keeps the plain declared row (minus handled). Selfhost has no @prow, so fixpoint-neutral.
-        // V instantiates too (the artex-d4hs fix): concrete row ops via ug_crow_sites, row VARIABLES
-        // via ug_pvar_sites (by-name arguments' `@mz:` ops, anchored at this call).
-        let declrow = get(ftable, concat("@row:", f))
-        let vs0 = ug_crow_sites(declrow, 0, path, hset, ftable, sp, list())
-        if has(ftable, concat("@prow:", f)) {
-            let prow = get(ftable, concat("@prow:", f))
-            ug_mk(ug_row_inst(declrow, 0, prow, args, hset, ftable, dict()), d, ug_pvar_sites(declrow, 0, prow, args, path, hset, ftable, sp, vs0))
-        } else { ug_mk(ug_decl_row(declrow, hset, 0, dict()), d, vs0) }
+    else if has(hset, concat("$row:", f)) {     // a parameter with a row
+        let row = get(hset, concat("$row:", f))
+        ug_mk(ug_decl_row(row, hset, 0, dict()), d, ug_crow_sites(row, 0, path, hset, ftable, sp, list()))
     }
-    else { ug_mk(dict(), d, list()) }
-}
-// INSTANTIATE a row-polymorphic callee's declared row: fold over its ops, replacing each row VARIABLE
-// (a name bound in @prow to a param index) with that argument's effect row, keeping concrete ops
-// (minus the handled set). `prow` = [[param_index, row_var], ..].
-fn ug_row_inst(declrow: Dyn, i: i64, prow: Dyn, args: Dyn, hset: Dyn, ftable: Dyn, acc: Dyn) -> Dyn {
-    if i < len(declrow) {
-        let op = get(declrow, i)
-        // a row VARIABLE binds EVERY param it labels (e.g. `compose[E](f: ..E, g: ..E)` shares one E),
-        // so union the rows of ALL matching args — not just the first. A concrete op is kept (minus hset).
-        let acc2 = if ug_is_var(prow, op, 0) { ug_var_rows(prow, op, args, hset, ftable, 0, acc) }
-        else if has(hset, op) { acc } else { insert(acc, op, 1) }
-        ug_row_inst(declrow, i + 1, prow, args, hset, ftable, acc2)
-    } else { acc }
-}
-// is `op` a row VARIABLE (bound by some @prow entry) rather than a concrete op?
-fn ug_is_var(prow: Dyn, op: Str, i: i64) -> Bool {
-    if i < len(prow) { if streq(get(get(prow, i), 1), op) > 0 { true } else { ug_is_var(prow, op, i + 1) } } else { false }
-}
-// union the argument rows of every param bound to row variable `op`.
-fn ug_var_rows(prow: Dyn, op: Str, args: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(prow) {
-        let pr = get(prow, i)
-        let acc2 = if streq(get(pr, 1), op) > 0 { let idx = get(pr, 0)  if idx < len(args) { ug_rows(acc, ug_arg_row(get(args, idx), hset, ftable)) } else { acc } } else { acc }
-        ug_var_rows(prow, op, args, hset, ftable, i + 1, acc2)
-    } else { acc }
+    // a declared row counts as it stands (minus handled); the rows of the arguments replace its row variables, so
+    // `twice(fn() => ask())` gives {ask} and not {E}
+    else {
+        let named = if has(ftable, concat("@row:", f)) { ug_row_named(f, ftable) } else { list() }
+        let vs = ug_crow_sites(named, 0, path, hset, ftable, sp, list())
+        let row = ug_decl_row(named, hset, 0, dict())
+        ug_mk(ug_rows(row, ug_args_give(f, args, path, hset, ftable, sp, vs, dict())), d, vs)
+    }
 }
 // the effect row (a map) an ARGUMENT contributes when it instantiates a row variable: a lambda's body
 // row; a bare fn-name's declared-or-inferred row; else the expression's own deep row. Reuses the
 // slice-(a) advisory walk (irow_walk) — the substrate the plan named for call-site row lookup.
-fn ug_arg_row(arg: AE, hset: Dyn, ftable: Dyn) -> Dyn {
+fn ug_arg_row(arg: AE, hset: Dyn, ftable: Dyn, seen: Dyn) -> Dyn {
     match arg {
-        ALam(params, pty, body) => irow_walk(body, hset, ftable, list()),
-        AVar(nm, sp) => if has(ftable, concat("@row:", nm)) { ug_decl_row(get(ftable, concat("@row:", nm)), hset, 0, dict()) }
-        else if has(ftable, nm) && substr(nm, 0, 1) != "@" { irow_walk(get(get(ftable, nm), 1), hset, ftable, list()) } else { dict() },
-        _ => irow_walk(arg, hset, ftable, list())
+        ALam(params, pty, body) => irow_walk(body, hset, ftable, seen),
+        AVar(nm, sp) => if has(hset, concat("$row:", nm)) { ug_decl_row(get(hset, concat("$row:", nm)), hset, 0, dict()) }
+        else if has(ftable, concat("@row:", nm)) { ug_decl_row(get(ftable, concat("@row:", nm)), hset, 0, dict()) }
+        else { irow_fn(nm, hset, ftable, seen) },
+        _ => irow_walk(arg, hset, ftable, seen)
     }
 }
 
-fn ug_args(args: Dyn, path: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(args) { ug_args(args, path, hset, ftable, i + 1, ug_seq(acc, ug_walk(get(args, i), path, hset, ftable))) } else { acc }
+// `f`: the function they are given to, or ""
+fn ug_args(f: Str, args: Dyn, path: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
+    if i < len(args) { ug_args(f, args, path, hset, ftable, i + 1, ug_seq(acc, ug_walk(get(args, i), path, ug_arg_h(f, i, hset, ftable), ftable))) } else { acc }
 }
 // each arm body walks under its OWN reachability path (arm_path: pattern ∧ guard) — V's path
 // conditioning as reader state; R/ε ignore it (⊕ over the arms, as before).
@@ -340,8 +374,8 @@ fn ug_walk(e: AE, path: Dyn, hset: Dyn, ftable: Dyn) -> Dyn {
             let pe = if vcmp_is(c) { vpath_add(path, vcmp_neg(c)) } else { path }
             ug_seq(ug_walk(c, path, hset, ftable), ug_alt(ug_walk(t, pt, hset, ftable), ug_walk(el, pe, hset, ftable)))
         },
-        ACall(f, args, sp) => ug_seq(ug_args(args, path, hset, ftable, 0, ug_leaf(0)), ug_call_leaf(f, args, path, hset, ftable, sp)),
-        ACtor(tag, args, sp) => ug_args(args, path, hset, ftable, 0, ug_leaf(0)),
+        ACall(f, args, sp) => ug_seq(ug_args(f, args, path, hset, ftable, 0, ug_leaf(0)), ug_call_leaf(f, args, path, hset, ftable, sp)),
+        ACtor(tag, args, sp) => ug_args("", args, path, hset, ftable, 0, ug_leaf(0)),
         AMatch(scrut, arms) => ug_seq(ug_walk(scrut, path, hset, ftable), ug_arms(arms, scrut, path, hset, ftable, 0, ug_leaf(0), false)),
         AField(base, fld) => ug_walk(base, path, hset, ftable),
         AWith(h, body) => ug_walk(body, path, ug_h_handler(h, ftable, hset), ftable),
@@ -350,7 +384,7 @@ fn ug_walk(e: AE, path: Dyn, hset: Dyn, ftable: Dyn) -> Dyn {
         AWithCap(c, h, body) => ug_walk(body, path, ug_h_handler(h, ftable, hset), ftable),
         APerform(capx, op, args) => {
             let vs = if has(ftable, concat("@mz:", op)) { push(list(), ug_vsite(op, path, hset, ae_span(capx))) } else { list() }
-            ug_seq(ug_seq(ug_walk(capx, path, hset, ftable), ug_args(args, path, hset, ftable, 0, ug_leaf(0))), ug_mk(ug_perform_row(op, hset, ftable), 0, vs))
+            ug_seq(ug_seq(ug_walk(capx, path, hset, ftable), ug_args("", args, path, hset, ftable, 0, ug_leaf(0))), ug_mk(ug_perform_row(op, hset, ftable), 0, vs))
         },
     }
 }
@@ -373,25 +407,26 @@ fn irow_in(xs: Dyn, f: Str, i: i64) -> Bool {
 // (minus handled); an UNDECLARED user fn RECURSES (coinductive on `seen`); a builtin/unknown adds none.
 fn irow_call(f: Str, args: Dyn, hset: Dyn, ftable: Dyn, seen: Dyn) -> Dyn {
     if has(ftable, concat("@op:", f)) { ug_op_row(f, hset) }
-    else if has(ftable, concat("@row:", f)) {
-        // rh1a slice (b) FOLLOW-UP: the advisory walk now INSTANTIATES a row-polymorphic callee too
-        // (mirrors ug_call_leaf), so a surfaced deep row through `twice`/`compose` shows the argument's
-        // real ops -- recursively, since ug_arg_row -> irow_walk -> irow_call instantiates deeper
-        // polymorphic calls (the nested case) -- not the bare row variable. A @prow-free callee keeps
-        // the plain declared row. Selfhost has no @prow, so this stays fixpoint-neutral.
-        let declrow = get(ftable, concat("@row:", f))
-        if has(ftable, concat("@prow:", f)) { ug_row_inst(declrow, 0, get(ftable, concat("@prow:", f)), args, hset, ftable, dict()) } else { ug_decl_row(declrow, hset, 0, dict()) }
+    else if has(hset, concat("$row:", f)) { ug_decl_row(get(hset, concat("$row:", f)), hset, 0, dict()) }
+    else {
+        // the rows of the arguments, also of deeper calls, in place of the row variables
+        ug_rows(if has(ftable, concat("@row:", f)) { ug_decl_row(ug_row_named(f, ftable), hset, 0, dict()) } else { irow_fn(f, hset, ftable, seen) },
+            ug_args_give(f, args, list(), hset, ftable, 0, list(), seen))
     }
-    else if has(ftable, f) && substr(f, 0, 1) != "@" {
-        // coinductive: a recursive re-encounter of `f` (already being surfaced) adds nothing;
-        // otherwise recurse into its body to surface its inferred row. (Branch on the bool
-        // directly; `== false` is retired corpus-wide in favor of prefix `!`, ADR-0106.)
-        if irow_in(seen, f, 0) { dict() }
-        else { irow_walk(get(get(ftable, f), 1), hset, ftable, push(seen, f)) }
-    } else { dict() }
 }
-fn irow_args(args: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn, seen: Dyn) -> Dyn {
-    if i < len(args) { irow_args(args, hset, ftable, i + 1, ug_rows(acc, irow_walk(get(args, i), hset, ftable, seen)), seen) } else { acc }
+// the inferred row of an undeclared fn. All results of one walk are united, so a fn that this walk has met with the
+// same handled operations adds nothing more: `seen` holds the fn with those, and every part of the walk shares it, the
+// arguments that stand for a row variable too. A fn that calls itself in a lambda would never end otherwise.
+fn irow_fn(f: Str, hset: Dyn, ftable: Dyn, seen: Dyn) -> Dyn {
+    if !has(ftable, f) || substr(f, 0, 1) == "@" { return dict() }
+    let hs = if substr(f, 0, 6) == "$loop$" { hset } else { ug_plain(hset) }     // a loop keeps the parameters of its function
+    let k = "${f}|${join_sep(keys(hs), ",")}"
+    if has(seen, k) { return dict() }
+    insert(seen, k, 1)
+    irow_walk(get(get(ftable, f), 1), hs, ftable, seen)
+}
+fn irow_args(f: Str, args: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn, seen: Dyn) -> Dyn {
+    if i < len(args) { irow_args(f, args, hset, ftable, i + 1, ug_rows(acc, irow_walk(get(args, i), ug_arg_h(f, i, hset, ftable), ftable, seen)), seen) } else { acc }
 }
 fn irow_arms(arms: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn, seen: Dyn) -> Dyn {
     if i < len(arms) {
@@ -400,6 +435,10 @@ fn irow_arms(arms: Dyn, hset: Dyn, ftable: Dyn, i: i64, acc: Dyn, seen: Dyn) -> 
         }
     } else { acc }
 }
+/// the operations that `e` performs and does not handle, as the keys of a dict
+pub fn ug_performs(e: AE, ftable: Dyn) -> Dyn { irow_walk(e, dict(), ftable, dict()) }
+/// the same inside the function `f`, whose parameters can have rows
+pub fn ug_performs_in(f: Str, e: AE, ftable: Dyn) -> Dyn { irow_walk(e, ug_start_all(f, ftable), ftable, dict()) }
 fn irow_walk(e: AE, hset: Dyn, ftable: Dyn, seen: Dyn) -> Dyn {
     match e {
         ANum(n, sp) => dict(),
@@ -420,19 +459,19 @@ fn irow_walk(e: AE, hset: Dyn, ftable: Dyn, seen: Dyn) -> Dyn {
         AOr(a, b) => ug_rows(irow_walk(a, hset, ftable, seen), irow_walk(b, hset, ftable, seen)),
         ALet(x, v, body) => ug_rows(irow_walk(v, hset, ftable, seen), irow_walk(body, hset, ftable, seen)),
         AIf(c, t, el) => ug_rows(irow_walk(c, hset, ftable, seen), ug_rows(irow_walk(t, hset, ftable, seen), irow_walk(el, hset, ftable, seen))),
-        ACall(f, args, sp) => ug_rows(irow_call(f, args, hset, ftable, seen), irow_args(args, hset, ftable, 0, dict(), seen)),
-        ACtor(tag, args, sp) => irow_args(args, hset, ftable, 0, dict(), seen),
+        ACall(f, args, sp) => ug_rows(irow_call(f, args, hset, ftable, seen), irow_args(f, args, hset, ftable, 0, dict(), seen)),
+        ACtor(tag, args, sp) => irow_args("", args, hset, ftable, 0, dict(), seen),
         AMatch(scrut, arms) => ug_rows(irow_walk(scrut, hset, ftable, seen), irow_arms(arms, hset, ftable, 0, dict(), seen)),
         AField(base, fld) => irow_walk(base, hset, ftable, seen),
         AWith(h, body) => irow_walk(body, ug_h_handler(h, ftable, hset), ftable, seen),
         ALam(params, pty, body) => irow_walk(body, hset, ftable, seen),
         ATry(body, meta, hbody) => ug_rows(irow_walk(body, ug_h_effect(get(meta, 0), ftable, hset), ftable, seen), irow_walk(hbody, hset, ftable, seen)),
         AWithCap(c, h, body) => irow_walk(body, ug_h_handler(h, ftable, hset), ftable, seen),
-        APerform(capx, op, args) => ug_rows(ug_perform_row(op, hset, ftable), ug_rows(irow_walk(capx, hset, ftable, seen), irow_args(args, hset, ftable, 0, dict(), seen))),
+        APerform(capx, op, args) => ug_rows(ug_perform_row(op, hset, ftable), ug_rows(irow_walk(capx, hset, ftable, seen), irow_args("", args, hset, ftable, 0, dict(), seen))),
     }
 }
 // the COMPLETE inferred row (sorted op keys) of a body: the advisory deep walk's projection.
-pub fn body_row_deep(e: AE, hset: Dyn, ftable: Dyn) -> Dyn { keys(irow_walk(e, hset, ftable, list())) }
+pub fn body_row_deep(e: AE, hset: Dyn, ftable: Dyn) -> Dyn { keys(irow_walk(e, hset, ftable, dict())) }
 
 // ─── opt-in STRICT param rows (ADR-0093): `performs <= {..}` fn-params are HARD CONTRACTS ─────────
 // Deliberately NON-gradual — a cliff, opt-in via `performs <=` (ADR-0089's gradual rows never reject an
@@ -454,7 +493,7 @@ fn sc_call(f: Str, args: Dyn, hset: Dyn, ftable: Dyn, prow: Dyn, i: i64) -> Str 
         let pr = get(prow, i)
         let idx = get(pr, 0)
         if idx < len(args) {
-            let leak = sc_leak(keys(ug_arg_row(get(args, idx), hset, ftable)), get(pr, 1), 0)
+            let leak = sc_leak(keys(ug_arg_row(get(args, idx), hset, ftable, dict())), get(pr, 1), 0)
             if len(leak) > 0 { concat("argument to `", concat(f, concat("` may perform `", concat(leak, "`, outside its strict param row (performs <=)")))) }
             else { sc_call(f, args, hset, ftable, prow, i + 1) }
         } else { sc_call(f, args, hset, ftable, prow, i + 1) }
@@ -587,6 +626,17 @@ fn gsg_aws(hns: Dyn, ftable: Dyn, i: i64) -> i64 {
 }
 pub fn gd_seed_guards(ftable: Dyn) -> i64 {
     let hs = dict()
-    let u = gsg_keys(keys(ftable), ftable, 0, hs)
-    gsg_aws(keys(hs), ftable, 0)
+    let ks = keys(ftable)
+    let u = gsg_keys(ks, ftable, 0, hs)
+    let w = gsg_aws(keys(hs), ftable, 0)
+    // `@pown:` too: born in the region of one definition it would dangle for the next one
+    for k in ks {
+        for m in ["@prow:", "@pstrict:"] {
+            if substr(k, 0, len(m)) == m {
+                let f = substr(k, len(m), len(k) - len(m))
+                if has(ftable, f) { for i in 0..len(get(get(ftable, f), 0)) { ug_param_own(f, i, ftable) } }
+            }
+        }
+    }
+    0
 }

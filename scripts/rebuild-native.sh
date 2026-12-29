@@ -188,8 +188,8 @@ fi
 
 # The optimized axc, beside the stages that follow: the same IR and runtime through LLVM. Kept like axc_seed under the
 # SHA-256 of what it is made of and how. -O2 for size is as fast here as plain -O2 and smaller. (`-Os` says nearly
-# the same, but LLVM after 22 refuses it.)
-fast_opts=(-O2 -force-attribute=optsize)
+# the same, but LLVM after 22 refuses it.) Without -vectorize-slp=false LLVM 22 makes 21 KB of vector code of SHA-256, which is slower.
+fast_opts=(-O2 -force-attribute=optsize -vectorize-slp=false)
 fast_axc() {
   local d="$out/fast" key="" opt="$1" llc="$2"
   rm -rf "$d"; mkdir -p "$d"

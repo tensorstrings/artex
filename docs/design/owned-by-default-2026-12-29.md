@@ -169,6 +169,8 @@ Least processor time of 15 runs that took turns without and with drops, peak mem
 with drops from 187 to 306. In a quiet run with huge pages drops cost it 7 %; without them they save up to 65 %. `register` was 4 to 8 % slower in all runs of the own backend,
 over the 3 % that stage 2 asked for, and has 36 % less memory where 40 % was the goal. The compiler's time went both ways in different runs (at stage 2 it was faster with drops).
 
+These numbers are from before the merge with the 32-bit words of `main`. After it: `register` 67.9 and 41.7 MB (-39 %), the compiler 2,191 and 937 MB, `binary_trees` 687 and 14 MB.
+
 The SQLite shell, 1 million rows (94 MB), own backend. LLVM's memory is the same.
 
 | Query | Time off | on | Memory off | on |
@@ -193,7 +195,7 @@ read once for all its values. With drops off nothing changes: `axc` is as fast a
 | What | Result |
 |---|---|
 | All test files, both backends | all pass but two, which build programs with the collector; `AX_DROPS` refuses those. With drops off all pass on both |
-| Programs written for this (`scripts/ax-own-fuzz.py`): values shared, stored, caught, returned early, carried, passed through handlers and resumed | 5,900 programs after the last fix, no difference; 200 of them on LLVM too |
+| Programs written for this (`scripts/ax-own-fuzz.py`): values shared, stored, caught, returned early, carried, passed through handlers and resumed | 7,100 programs after the last fix, no difference; 400 of them on LLVM too |
 | The other fuzzers (`mix`, `split`, `replay`, `fnval`, `loopexit`, `array`, `algebra`) with `check` | no difference |
 | The compiler built *with* drops, plain and `check` | writes the same IR for itself and for the ledger, byte for byte, as the compiler without |
 | The SQLite shell, 13 queries over 1 million rows | same output with and without |
@@ -201,7 +203,7 @@ read once for all its values. With drops off nothing changes: `axc` is as fast a
 
 **Two wrong frees were found late**, by about 1 random program in 300, after the unit tests, the suite and the compiler itself had passed: two results of a loop that were one text (both
 freed), and a text that a handler's body read from its frame in memory and put into a struct (freed with the struct). Both are fixed and have a test. They show what to expect of the next
-stage: **the suite does not find such mistakes, only volume does.** After the fixes 5,900 programs ran without a difference.
+stage: **the suite does not find such mistakes, only volume does.** After the fixes 7,100 programs ran without a difference.
 
 What these checks cannot see: a shape of program that the generator never writes; a wrong free in code that a test does not run; a value that is *not* freed (the unit tests count
 the drops, and the tables above show the memory). Programs that use raw memory are covered by the SQLite and library tests only.

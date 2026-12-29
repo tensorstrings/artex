@@ -391,9 +391,8 @@ r=5
 (Until ADR-0208 this program ran on the interpreter, because `Printer` does not resume in tail
 position; a handler of ordinary operations now runs its body once, natively.)
 
-A user **function** named like a runtime export (`fn pow(b: i64, e: i64)`) is refused by `ax check`,
-`ax run` and `axc interp-run` alike (`AX0031`); before 2026-12-13 `axc interp-run` called the float
-builtin instead.
+A **function** may have any name, also that of a builtin or of something in the runtime (`fn pow`, `fn field`). In the module
+that defines or imports it, the name is the function (ADR-0280).
 
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
@@ -509,6 +508,8 @@ start
 92837
 ```
 
+A `defer` in such a body runs once for each run, at its end.
+
 The same repetition applies to changes: under such a handler, a `push` onto a list that existed before the handler happens again
 for every resume. A `try`, and a handler of ordinary operations, run the body once, also when the clause works on after `resume`
 (ADR-0208; before that they replayed it).
@@ -541,7 +542,7 @@ Output:
 
 ## 12. Smaller things
 
-- `\u{41}` is not an escape (the text stays `\u{41}`); character literals `'x'` do not
+- `"\u{e9}"` is `é`, and its `len` is 2: a `Str` is bytes, and the character is written as UTF-8. Character literals `'x'` do not
   exist.
 - There is no field assignment (`p.x := 5`). A changed copy is `P(x: 5, ..p)`, with `..p` last.
 - A name in a struct pattern is a field, not a position: `P(a, b)` is refused unless `a` and `b` are
@@ -678,6 +679,49 @@ and is not a `pure fn` over integers, a call under a `with` handler, and a branc
 match arm built from any of these: no refutation is made on a path that passes one. Read the `receipt` line
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
+
+## Changed on 2026-12-29 (functions that perform, given to functions)
+
+- **A comma ends the row of a parameter.** In `fn run(f: () -> i64 performs recv, send)` the word `send` is a second parameter. The
+  check says so where `send` is an operation. Write `performs (recv, send)`.
+- **Calling a parameter that has a row counts for the row of its function.** `fn a(f: () -> i64 performs Net) -> i64 performs { f() }`
+  was accepted and let `Net` escape. Handle it or declare it.
+- **A name in a row that is no operation, effect or parameter in brackets is refused.** It was accepted and meant nothing.
+- **A passed function reaches the innermost handler on both tiers.** With `fn attempt(f) { try { f() } handle Bad(n) => -1 }` called inside
+  another `try` for `Bad`, native code caught the Failure in `attempt` and the interpreter in the outer `try` when `attempt` had a row.
+- **`defer S` works for every statement in every block** ([control](control.md#defer)). `defer` at another place than the start of a function was
+  refused.
+- **The clause of a handler with no `resume` at all runs before the cleanup of the block it ends**, as it did when another clause of the
+  handler resumed.
+- **A slice of an f32 array is a list.** `v[1:3]` passed the check and died at run time. A matrix cannot be sliced, and the check says so.
+
+## Changed on 2026-12-29 (small things in the way)
+
+- **`-x` of the float `0.0` was `0.0`.** It is `-0.0` now, as in IEEE 754, on every tier and in a constant.
+- **A `///` between two variants was a variant**, and inside an expression an error. Where no `fn`, lemma or macro follows, `///` is a
+  comment like `//`.
+- **`c::Red => ..` in a pattern, and `type A = m::T`, hid the declarations after them**: another module read "`second` is not pub in `q`".
+  A path to a function in a pattern (`m::helper => ..`) took every value; it is an error.
+- **`for k in 0..SEEN` with a constant** was "not imported" from its own module in a package.
+- **`Result[(i64, i64), i64]`** and any other type with a tuple among its arguments was read as one with more arguments, which was a
+  type error at an early `return Err(r)`.
+- **`ax test` ran a file with a wrong constant, a type declared twice or a wrong macro.** It refuses what `ax check` refuses, in the
+  same words.
+- **`read_line()` made a system call for each byte of a file**, and its time grew with the square of the length of a line. A file is
+  read in pieces now, and set back to the end of the line, so that `read_n` and a child process find the rest. A pipe has no way back
+  and is still read byte by byte, in linear time; `std::stream` reads one in pieces.
+- **An `if` or a `match` whose value nobody uses** needed branches of one type, so `{ add_str(b, s)  0 } else { 0 }`. The `0` is not
+  needed now.
+- **A function named like something in the runtime** (`field`, `copy`, `digits`, `round`) was refused with `AX0031`. Any name works
+  now, and that of a builtin (`len`) as well (ADR-0280).
+- **`std::str::to_upper("a")` without `use std::str`** said that no module defines `to_upper`. It says which `use` is missing. With a
+  path to no module at all, `junk::helper(1)` called any `helper` of the program; it is an error too.
+- **The lowest integer had no literal.** `-4611686018427387904` is one now, in patterns and contracts as well. A pattern may be any
+  negative integer (`-1 =>`), which was a syntax error. At the start of a line, `-1 =>` is the next arm; `- 1` without the `=>` still
+  goes on with the line before.
+- **`"\u{1F600}"`** was an unknown escape. It is the character with that number.
+- **The clauses of a handler that is never installed** stayed in the program, with all they call. They are left out now: `use std::fake`
+  costs a program nothing until it installs one of its handlers.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 

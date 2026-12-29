@@ -6,24 +6,24 @@
 
 | Status | Features |
 |---|---|
-| complete | 203 |
+| complete | 204 |
 | partial | 107 |
 | broken | 17 |
 | planned | 60 |
-| absent | 334 |
+| absent | 333 |
 | refused | 18 |
 | unknown | 9 |
 
 | Verdict | Features |
 |---|---|
-| have | 228 |
-| want | 164 |
+| have | 229 |
+| want | 163 |
 | maybe | 167 |
 | no | 189 |
 
 | Family | Features | complete | partial | broken | want |
 |---|---|---|---|---|---|
-| Data and types | 67 | 22 | 7 | 5 | 13 |
+| Data and types | 67 | 23 | 7 | 5 | 12 |
 | Generics and abstraction | 43 | 12 | 5 | 2 | 2 |
 | Functions | 38 | 12 | 5 | 1 | 5 |
 | Control flow | 45 | 15 | 2 | 0 | 7 |
@@ -97,7 +97,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Row-polymorphic records | PureScript, OCaml objects | absent | d: data.md | no: effect rows carry the useful half |
 | Functional update of a record | OCaml, Haskell, Rust | complete | r; ADR-0217 | have |
 | Enums with payload (sum types) | Haskell, Rust, Swift | complete | r | have |
-| Named fields in enum variants | Rust, Haskell | absent | r: `Move { x: i64 }` does not parse; data.md | want: small |
+| Named fields in enum variants | Rust, Haskell | complete | r: `Move(x: i64)`, ADR-0281 | have |
 | Numeric values for enum variants | C, Rust, Zig | broken | r: `A = 3` is accepted and the value is dropped without a message | want: refuse now, support with FFI |
 | Generalized algebraic types (GADTs) | Haskell, OCaml | broken | r: `I(i64) -> E[i64]` is accepted, but no meaning is documented | no: refuse the syntax |
 | Open / extensible variants | OCaml, Koka | absent | d: data.md | no |
@@ -926,7 +926,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | UDP, TLS, HTTP | Go, Python | absent | d | maybe: HTTP client is what agents ask for |
 | Dates and time | all | complete | d: UTC | have |
 | Time zones | Java, Python | absent | d: stdlib.md | maybe |
-| Hashes and encodings (SHA, base64) | Go, Python | partial | `std::sha` has SHA-256 | want |
+| Hashes and encodings (SHA, base64) | Go, Python | partial | `std::sha`: SHA-256, also in pieces, and HMAC, for long texts as fast as OpenSSL (ADR-0286); `std::encoding`: base64, hex | want: SHA-512 |
 | Compression | Go, Python | absent | d | no: library |
 | Logging | Go, Rust | absent | d | maybe: an effect with handlers |
 | Tracing of a run | OCaml, Go | absent | d | maybe: handlers |

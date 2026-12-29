@@ -66,7 +66,7 @@ Output:
 |---|---|
 | `// text` | line comment, to the end of the line |
 | `/* text */` | block comment; block comments nest |
-| `/// text` | doc comment; a run of `///` lines attaches to the next `fn` and is shown by `ax doc` |
+| `/// text` | doc comment; a run of `///` lines attaches to the next `fn`, lemma or macro and is shown by `ax doc`; anywhere else it is a comment like `//` |
 
 ## Literals
 
@@ -82,7 +82,8 @@ Output:
 | tuple | `(1, "a", 2.5)` | read with `.0`, `.1` or destructure with `let (a, b, c) = t` |
 
 An integer literal larger than 4611686018427387903 (2^62 - 1) is rejected with `AX0030`,
-because integers are 63-bit; see [types](types.md).
+because integers are 63-bit; see [types](types.md). Behind a unary minus, 4611686018427387904 is the
+lowest integer: `-4611686018427387904`.
 
 There are no character literals (`'x'` is a lex error): a character is a one-character
 `Str`, obtained by `"x"` or `s[i]`.
@@ -90,13 +91,18 @@ There are no character literals (`'x'` is a lex error): a character is a one-cha
 ### String escapes and interpolation
 
 Recognised escapes: `\n`, `\t`, `\r` (carriage return), `\0` (the zero byte), `\xNN` (one
-byte, two hex digits), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
-line joins the next line. Any other escape (including `\u{..}`) is an error naming it, at the
+byte, two hex digits), `\u{..}` (a character of Unicode by its number, 1 to 6 hex digits, as UTF-8), `\"`, `\\`, and `\${` for a literal `${`. A backslash at the end of a
+line joins the next line. Any other escape is an error naming it, at the
 backslash; write `\\` for a literal backslash. (Before 2026-12-13 unknown escapes, `\r`
 among them, were kept as written, silently.)
 
 `${expr}` inside a string evaluates the expression and renders its value with the same
-renderer `print` uses, so numbers, lists and enums can be interpolated directly.
+renderer `print` uses, so numbers, lists and enums can be interpolated directly. The
+expression may be any, over several lines too, with braces, comments and strings in it, and
+those strings may have `${..}` again, to any depth. A `//` comment in it goes on to the end of
+its line, over a `}` and a `"` too: use `/* .. */`, or put the rest on the next line. A pattern
+can't have a `${..}`: write a guard (`s if s == "a${x}" => ..`). An error in the expression is
+reported at its place, and a `${` without its `}` at the `${`.
 
 ```artex
 // A line comment runs to the end of the line.
@@ -141,6 +147,8 @@ fn main() -> i64 {
     let n = 3
     // ${...} interpolates any expression and renders it
     print("name=${name} n+1=${n + 1} list=${[1, 2]}")
+    // strings in it may have ${..} again
+    print("hello ${if n > 1 { "${n} friends" } else { "friend" }}")
     // escapes: \n \t \" \\ and \${ for a literal ${
     print("a\tb \"quoted\" back\\slash \${not a hole}")
     print("two\nlines")
@@ -157,6 +165,7 @@ Output:
 
 ```
 name=artex n+1=4 list=[1, 2]
+hello 3 friends
 a	b "quoted" back\slash ${not a hole}
 two
 lines

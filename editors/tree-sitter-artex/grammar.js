@@ -57,6 +57,7 @@ module.exports = grammar({
     ')',
     '[',
     'return',
+    $._arm_minus,
   ],
 
   conflicts: $ => [
@@ -177,13 +178,17 @@ module.exports = grammar({
 
     // `performs op (where P), op` — an empty list declares a pure fn;
     // `performs <= op, ..` is a fn-typed param's strict row (ADR-0093).
+    // `performs (Net, E)` in a parameter's type, where a comma would end the parameter (ADR-0266).
     performs_clause: $ => prec.right(seq(
       'performs',
       optional('<='),
-      optional(commaSep1(choice(
-        prec.right(seq(optional($._qualifier), $.identifier, optional($.where_clause))),
-        $.alloc_free_assertion,
-      ))),
+      optional(choice(
+        commaSep1(choice(
+          prec.right(seq(optional($._qualifier), $.identifier, optional($.where_clause))),
+          $.alloc_free_assertion,
+        )),
+        seq('(', commaSep1(seq(optional($._qualifier), $.identifier)), ')'),
+      )),
     )),
     // `performs !Alloc` - the body allocates nothing (collect_row, ADR-0153)
     alloc_free_assertion: $ => seq('!', 'Alloc'),
@@ -514,7 +519,7 @@ module.exports = grammar({
     // `unfold f(args)` - unfold a spec function's definition here (ADR-0161)
     unfold_statement: $ => prec(1, seq('unfold', field('call', $._expression))),
 
-    // `defer mem_free(p)` - release at the end of the scope
+    // `defer close(f)`, `defer { .. }` - runs when the block is left (ADR-0267)
     defer_statement: $ => prec(1, seq('defer', field('call', $._expression))),
 
     // ─── expressions ───────────────────────────────────────────────────────
@@ -695,10 +700,13 @@ module.exports = grammar({
       $.paren_pattern,
       seq(optional($._qualifier), $.identifier),
       $.integer,
+      $.negative_pattern,
       $.float,
       $.string,
       $.boolean,
     ),
+    // at the start of a line, `-1 =>` is the next arm and no subtraction (src/scanner.c)
+    negative_pattern: $ => seq(choice('-', $._arm_minus), $.integer),
     or_pattern: $ => prec.left(seq($._pattern, '|', $._pattern)),
     constructor_pattern: $ => seq(
       optional($._qualifier),
@@ -784,7 +792,7 @@ module.exports = grammar({
     // a `.` needs a digit on both sides to make a float (artex-qqb.1); so does an exponent: `1e-7`
     float: $ => token(/[0-9](_?[0-9])*(\.[0-9](_?[0-9])*([eE][+-]?[0-9]+)?|[eE][+-]?[0-9]+)/),
 
-    // Cooked escapes are \" \\ \n \t \$ (lexer.ax); any other backslash pair
+    // Cooked escapes are \" \\ \n \t \r \0 \xNN \u{..} \$ (lexer.ax); any other backslash pair
     // stays verbatim but still tokenizes as an escape node for coloring.
     // `${expr}` is live interpolation — full expressions, nested braces.
     string: $ => seq(
@@ -804,7 +812,7 @@ module.exports = grammar({
       token.immediate(prec(3, /[^"\\$]+/)),
       token.immediate('$'),
     ),
-    escape_sequence: $ => token.immediate(/\\(.|\r?\n)/),
+    escape_sequence: $ => token.immediate(/\\(u\{[0-9a-fA-F]*\}|.|\r?\n)/),
     interpolation: $ => seq(
       token.immediate('${'),
       $._expression,

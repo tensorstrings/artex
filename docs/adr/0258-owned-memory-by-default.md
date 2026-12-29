@@ -20,8 +20,8 @@ Collected, Owned and Manual. It did not say which one a program gets that says n
 
 ## Open
 
-**What happens to a value the compiler cannot prove safe to free?** Recommended: a warning that names the value and what would settle it, and the collector for that value; a
-strict setting refuses, as Rust does. The other way is to refuse always. The owner has not ruled yet.
+**What happens to a value the compiler cannot prove safe to free?** Decided by the owner on 2026-12-29: a warning that names the value and what would settle it, and the
+collector for that value. A strict setting refuses, as Rust does. `let b = a` on a list keeps its meaning, both see a change, and such a value counts as not proved.
 
 ## Alternatives
 
