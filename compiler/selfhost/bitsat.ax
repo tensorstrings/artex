@@ -1,0 +1,295 @@
+// selfhost/bitsat.ax — obligations with bit operators (ADR-0260): a small SAT solver.
+//
+// cert.ax turns such an obligation into clauses over yes/no names (bb_vc). They have a model when some
+// values of the names of the obligation make its hypotheses true and its goal false. This file looks for the
+// model, or for a list of learned clauses that ends in the empty one. Nothing here is trusted: cert.ax
+// follows each learned clause by its hints and evaluates the obligation on the values.
+//
+// The search is conflict-driven clause learning: two watched literals for each clause, the first
+// unique implication point, the names of the last conflicts decided first, restarts. It counts its steps
+// and gives up after a fixed number, so its answer depends on the obligation alone.
+
+use cert::{bb_cl, bb_vc, cert_check, vc_bits}
+use lia::{discharge_lia, fx_reduce}
+
+fn bs_abs(l: i64) -> i64 { if l < 0 { 0 - l } else { l } }
+fn bs_ix(l: i64) -> i64 { if l < 0 { 1 - 2 * l } else { 2 * l } }
+fn bs_fill(n: i64, x: i64) -> List[i64] { let r: List[i64] = list()  for i in 0..n { push(r, x) }  r }
+/// how many clauses a search may look at
+fn bs_steps() -> i64 { 10000000 }
+
+// "sat": the state. For each name: val 1 true, -1 false, 0 open; lev, why (the clause that gave it, -1 = decided), unit (the
+// clause that says it at level 0), old (its last value), and the list of names by last conflict: up, down, at.
+struct Sat {
+    cl: Dyn, cs: Dyn,
+    val: List[i64], lev: List[i64], why: List[i64], unit: List[i64], old: List[i64], mark: List[i64],
+    up: List[i64], down: List[i64], at: List[i64],
+    trail: List[i64], marks: List[i64],
+    seen: Dyn, nseen: List[i64],
+    log: Dyn, r: Dyn
+}
+// r: "head" of the trail's unread part, "top" of trail, "lvl", "first" name by last conflict, "next" open one from here, "clock", "steps"
+fn bs_new(b: Dyn) -> Sat {
+    let n = get(b, "n") + 1
+    let w = list()
+    for i in 0..2 * n { push(w, list()) }
+    let r = dict()
+    insert(insert(insert(insert(insert(insert(insert(r, "head", 0), "top", 0), "lvl", 0), "first", n - 1), "next", n - 1), "clock", n), "steps", 0)
+    let s = Sat(
+        cl: get(b, "cl"), cs: get(b, "cs"),
+        val: bs_fill(n, 0), lev: bs_fill(n, 0), why: bs_fill(n, 0 - 1), unit: bs_fill(n, 0 - 1), old: bs_fill(n, 0 - 1), mark: bs_fill(n, 0),
+        up: bs_fill(n, 0), down: bs_fill(n, 0), at: bs_fill(n, 0),
+        trail: bs_fill(n, 0), marks: list(),
+        seen: w, nseen: bs_fill(2 * n, 0),
+        log: list(), r: r
+    )
+    for v in 1..n { set(s.up, v, if v == n - 1 { 0 } else { v + 1 })  set(s.down, v, v - 1)  set(s.at, v, v) }
+    s
+}
+fn bs_is(s: Sat, l: i64) -> i64 { if l < 0 { 0 - s.val[0 - l] } else { s.val[l] } }
+fn bs_watch(s: Sat, l: i64, c: i64) {
+    let i = bs_ix(l)
+    let w = get(s.seen, i)
+    let n = s.nseen[i]
+    if n < len(w) { set(w, n, c) } else { push(w, c) }
+    set(s.nseen, i, n + 1)
+}
+// a new clause: its number
+fn bs_learn(s: Sat, c: Dyn, hints: Dyn) -> i64 {
+    let id = len(s.cs) - 1
+    for l in c { push(s.cl, l) }
+    push(s.cs, len(s.cl))
+    push(s.log, [c, hints])
+    id
+}
+// `l` is true by clause c. At level 0 it becomes a clause of its own, so that later hints name one clause.
+fn bs_put(s: Sat, l: i64, c: i64) {
+    let v = bs_abs(l)
+    set(s.val, v, if l > 0 { 1 } else { 0 - 1 })
+    set(s.lev, v, get(s.r, "lvl"))
+    set(s.why, v, c)
+    if get(s.r, "lvl") == 0 {
+        let from = get(s.cs, c)
+        let to = get(s.cs, c + 1)
+        if to - from == 1 { set(s.unit, v, c) } else {
+            let hs = list()
+            for i in from..to { let q = get(s.cl, i)  if q != l { push(hs, s.unit[bs_abs(q)]) } }
+            push(hs, c)
+            set(s.unit, v, bs_learn(s, [l], hs))
+        }
+    }
+    let t = get(s.r, "top")
+    set(s.trail, t, l)
+    insert(s.r, "top", t + 1)
+}
+// follow every clause that is down to one literal; the clause that has none left, or -1
+fn bs_follow(s: Sat) -> i64 {
+    let cl = s.cl
+    let cs = s.cs
+    var steps := 0
+    var bad := 0 - 1
+    while bad < 0 && get(s.r, "head") < get(s.r, "top") {
+        let h = get(s.r, "head")
+        let f = 0 - s.trail[h]
+        insert(s.r, "head", h + 1)
+        let w = get(s.seen, bs_ix(f))
+        let n = s.nseen[bs_ix(f)]
+        var j := 0
+        for i in 0..n {
+            let c: i64 = get(w, i)
+            if bad >= 0 { set(w, j, c)  j := j + 1  continue }
+            steps := steps + 1
+            let a: i64 = get(cs, c)
+            if get(cl, a) == f { set(cl, a, get(cl, a + 1))  set(cl, a + 1, f) }
+            let o: i64 = get(cl, a)
+            let ov = bs_is(s, o)
+            var moved := false
+            if ov <= 0 {
+                let e: i64 = get(cs, c + 1)
+                var k := a + 2
+                while k < e && !moved {
+                    let q: i64 = get(cl, k)
+                    if bs_is(s, q) >= 0 { set(cl, a + 1, q)  set(cl, k, f)  bs_watch(s, q, c)  moved := true }
+                    k := k + 1
+                }
+            }
+            if !moved {
+                set(w, j, c)
+                j := j + 1
+                if ov < 0 { bad := c } else if ov == 0 { bs_put(s, o, c) }
+            }
+        }
+        set(s.nseen, bs_ix(f), j)
+    }
+    insert(s.r, "steps", get(s.r, "steps") + steps)
+    bad
+}
+fn bs_back(s: Sat, lvl: i64) {
+    if get(s.r, "lvl") > lvl {
+        let to = s.marks[lvl]
+        for i in to..get(s.r, "top") {
+            let v = bs_abs(s.trail[i])
+            set(s.old, v, s.val[v])
+            set(s.val, v, 0)
+            if s.at[v] > s.at[get(s.r, "next")] { insert(s.r, "next", v) }
+        }
+        insert(insert(insert(s.r, "top", to), "head", to), "lvl", lvl)
+    }
+}
+// name v goes to the front of the list
+fn bs_front(s: Sat, v: i64) {
+    let f = get(s.r, "first")
+    if v != f {
+        let u = s.up[v]
+        let d = s.down[v]
+        set(s.down, u, d)
+        if d > 0 { set(s.up, d, u) }
+        set(s.up, f, v)
+        set(s.down, v, f)
+        set(s.up, v, 0)
+        insert(s.r, "first", v)
+    }
+    let t = get(s.r, "clock")
+    set(s.at, v, t)
+    insert(s.r, "clock", t + 1)
+    if s.val[v] == 0 { insert(s.r, "next", v) }
+}
+// the clause that the conflict in clause c0 teaches; it is added and its first literal set
+fn bs_conflict(s: Sat, c0: i64) {
+    let lvl = get(s.r, "lvl")
+    let lits = [0]
+    let units = list()
+    let chain = list()
+    let marked = list()
+    var c := c0
+    var p := 0
+    var open := 0
+    var i := get(s.r, "top")
+    while true {
+        push(chain, c)
+        for k in get(s.cs, c)..get(s.cs, c + 1) {
+            let q: i64 = get(s.cl, k)
+            let v = bs_abs(q)
+            if q != p && s.mark[v] == 0 {
+                set(s.mark, v, 1)
+                push(marked, v)
+                if s.lev[v] == 0 { push(units, s.unit[v]) } else if s.lev[v] == lvl { open := open + 1 } else { push(lits, q) }
+            }
+        }
+        i := i - 1
+        while s.mark[bs_abs(s.trail[i])] == 0 { i := i - 1 }
+        p := s.trail[i]
+        open := open - 1
+        if open == 0 { break }
+        c := s.why[bs_abs(p)]
+    }
+    set(lits, 0, 0 - p)
+    // second: the literal of the highest level below this one
+    var back := 0
+    for k in 1..len(lits) {
+        let q = get(lits, k)
+        if s.lev[bs_abs(q)] > back { back := s.lev[bs_abs(q)]  set(lits, k, get(lits, 1))  set(lits, 1, q) }
+    }
+    for k in 0..len(chain) { push(units, get(chain, len(chain) - 1 - k)) }
+    bs_back(s, back)
+    for v in marked { set(s.mark, v, 0)  if s.lev[v] > 0 { bs_front(s, v) } }
+    let id = bs_learn(s, lits, units)
+    if len(lits) > 1 { bs_watch(s, 0 - p, id)  bs_watch(s, get(lits, 1), id) }
+    bs_put(s, 0 - p, id)
+}
+// 1 = a model is in val, 0 = there is none and the log says why, -1 = gave up
+fn bs_run(s: Sat) -> i64 {
+    var bad := 0 - 1
+    for c in 0..len(s.cs) - 1 {
+        let a = get(s.cs, c)
+        let n = get(s.cs, c + 1) - a
+        if n > 1 { bs_watch(s, get(s.cl, a), c)  bs_watch(s, get(s.cl, a + 1), c) }
+        else if bad < 0 { let v = bs_is(s, get(s.cl, a))  if v < 0 { bad := c } else if v == 0 { bs_put(s, get(s.cl, a), c) } }
+    }
+    var quiet := 0
+    var most := 100
+    while true {
+        if bad < 0 { bad := bs_follow(s) }
+        if bad >= 0 {
+            if get(s.r, "lvl") == 0 {
+                let hs = list()
+                for i in get(s.cs, bad)..get(s.cs, bad + 1) { push(hs, s.unit[bs_abs(get(s.cl, i))]) }
+                push(hs, bad)
+                bs_learn(s, list(), hs)
+                return 0
+            }
+            if get(s.r, "steps") > bs_steps() { return 0 - 1 }
+            bs_conflict(s, bad)
+            bad := 0 - 1
+            quiet := quiet + 1
+        }
+        else if quiet >= most { bs_back(s, 0)  quiet := 0  most := most + most / 10 }
+        else {
+            var v := get(s.r, "next")
+            while v > 0 && s.val[v] != 0 { v := s.down[v] }
+            if v == 0 { return 1 }
+            insert(s.r, "next", v)
+            let lvl = get(s.r, "lvl")
+            if lvl < len(s.marks) { set(s.marks, lvl, get(s.r, "top")) } else { push(s.marks, get(s.r, "top")) }
+            insert(s.r, "lvl", lvl + 1)
+            bs_put(s, if s.old[v] > 0 { v } else { 0 - v }, 0 - 1)
+        }
+    }
+    0 - 1
+}
+// the learned clauses that the last one rests on, renumbered; n0 = how many clauses the obligation has
+fn bs_trim(log: Dyn, n0: i64) -> Dyn {
+    let need = bs_fill(len(log), 0)
+    set(need, len(log) - 1, 1)
+    for k in 0..len(log) {
+        let i = len(log) - 1 - k
+        if need[i] == 1 { for h in get(get(log, i), 1) { if h >= n0 { set(need, h - n0, 1) } } }
+    }
+    let out = list()
+    for i in 0..len(log) {
+        if need[i] == 1 {
+            let hs = list()
+            for h in get(get(log, i), 1) { push(hs, if h >= n0 { need[h - n0] } else { h }) }
+            set(need, i, n0 + len(out))
+            push(out, [get(get(log, i), 0), hs])
+        }
+    }
+    out
+}
+fn bs_value(s: Sat, v: Dyn) -> i64 { var x := 0  for k in 0..63 { x := (x << 1) | (if bs_is(s, get(v, 62 - k)) > 0 { 1 } else { 0 }) }  x }
+fn bs_values(b: Dyn, s: Sat) -> Dyn { let w = list()  for x in keys(get(b, "vars")) { push(w, [x, bs_value(s, get(get(b, "vars"), x))]) }  w }
+/// Decide an obligation with bit operators and without function applications. The answer is a certificate for
+/// cert_check, ["bits", ..] or ["refuted", ..]; or ["open", "steps"], ["open", "frag"], ["open", "len"] (a length is no input), or ["open", "range", counts]: every
+/// counterexample there is has a value of more than 63 bits or shifts by a count outside 0..62, which ends the program.
+pub fn bits_decide(vc: Dyn) -> Dyn {
+    let b = bb_vc(vc)
+    if has(b, "bad") { return ["open", "frag"] }
+    let n0 = len(get(b, "cs")) - 1
+    let s = bs_new(b)
+    let r = bs_run(s)
+    if r == 0 { return ["bits", bs_trim(s.log, n0)] }
+    if r < 0 { return ["open", "steps"] }
+    for x in keys(get(b, "vars")) { if substr(x, 0, 5) == "$len$" { return ["open", "len"] } }
+    let w = ["refuted", bs_values(b, s)]
+    if len(cert_check(vc, w)) == 0 { return w }
+    let b2 = bb_vc(vc)
+    for l in get(b2, "side") { bb_cl(b2, [l]) }
+    let s2 = bs_new(b2)
+    let r2 = bs_run(s2)
+    if r2 > 0 { let w2 = ["refuted", bs_values(b2, s2)]  if len(cert_check(vc, w2)) == 0 { w2 } else { ["open", "steps"] } }
+    else if r2 < 0 { ["open", "steps"] } else { ["open", "range", get(b, "cnt")] }
+}
+/// ... and one with function applications, which is only proved: the requested facts and equal results for equal arguments
+pub fn bits_cert(vc: Dyn) -> Dyn {
+    if len(vc) < 5 { return bits_decide(vc) }
+    let r = fx_reduce(vc, 1)
+    let c = if get(r, 0) == 0 { ["open", "frag"] } else { bits_decide(get(r, 1)) }
+    if get(c, 0) == "bits" { ["fx", get(r, 2), get(r, 3), c] } else if get(c, 0) == "refuted" { ["open", "frag"] } else { c }
+}
+/// Is the obligation proved, by the linear solver or by its bits? For the walk itself: a precondition at a call, a loop's invariant.
+pub fn discharge_bits(vc: Dyn) -> Bool {
+    if discharge_lia(vc) == 2 { return true }
+    if !vc_bits(vc) { return false }
+    let c = bits_cert(vc)
+    (get(c, 0) == "bits" || get(c, 0) == "fx") && len(cert_check(vc, c)) == 0
+}

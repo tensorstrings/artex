@@ -58,7 +58,7 @@ functions (private helpers included) are pure:
 What a newly pure list or string function buys: it may be called in a `where`, an `assert` or
 a lemma statement, and from other pure code (`map(xs, f)` from a `pure fn` needs `f` to be a
 pure function value). It does not make the solver see lists: the result of such a call is
-outside the verification profile ([verification](verification.md#the-verification-profile-artex-verify-1)),
+outside the verification profile ([verification](verification.md#the-verification-profile-artex-verify-2)),
 and none of the 65 newly pure functions has only `i64` / `Bool` parameters and result, so no new
 function became a solver term.
 
@@ -740,7 +740,7 @@ The operators `& | ^ << >> ~` are part of the language ([lexical](lexical.md#ope
 | `bits::shr_zero(x, n)` | shift right with zeros from the left |
 | `bits::count_ones(x)` / `trailing_zeros(x)` | how many bits are 1 / how many are 0 below the lowest 1 (63 for 0) |
 | `bits::bit_length(x)` | how many bits it takes to write `x`; 63 for a negative number |
-| `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32 |
+| `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32; the contract says 0 to 4294967295 |
 | `sha::sha256(s) -> Str` | the SHA-256 of the bytes of `s` as 64 hexadecimal digits, as `sha256sum` prints it |
 
 ```artex

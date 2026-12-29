@@ -17,14 +17,15 @@
 // lower an arithmetic term (AE) to a VTerm. Non-fragment terms mark themselves "unsupported".
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex}
-use ast::{hv_shown, fv_collect, ae_span, dym_best, is_bool_sp, is_tuple_tag, is_upper, pos_at, rs_names, rs_walk, streq, surface_fn, is_bit_builtin}
+use ast::{hv_shown, fv_collect, ae_span, dym_best, is_bool_sp, is_tuple_tag, is_upper, pos_at, rs_names, rs_walk, streq, vt_bin, surface_fn, is_bit_builtin}
 use ugrade::{ae_pred_ok, body_grade, ug_vpre, ug_vundis, vcmp_is, vcmp_neg, vpath_add, vpath_copy}
 use macro::{mc_read}
 use parse::{ghost_view, gp_strip, im_eqn, nat_set, nlit_err, parse_defs, parse_expr, read, read_module, tok_lexeme}
-use eval::{bi_class, is_builtin}
+use eval::{add_ovf, bi_class, bit_bad, bit_do, is_builtin, mul_ovf, sub_ovf}
 use emit::{bc1, bc2}
 use visibility::{vis_setall}
 use lia::{discharge_lia, discharge_native, lia_witness}
+use bitsat::{discharge_bits}
 use listops::{has_elem}
 use rawmem::{raw_mark}
 use iface::{ifc_names_type, ifc_op_help}
@@ -44,7 +45,8 @@ fn vterm(e: AE) -> Dyn {
         ADiv(a, b) => bc2("div", vterm(a), vterm(b)),
         AMod(a, b) => bc2("mod", vterm(a), vterm(b)),
         // a call to a spec-eligible pure fn, marked by ap_mark (ADR-0161 round 2): ["app", f, args].
-        ACall(f, args, sp) => if substr(f, 0, 5) == "@app:" { bc2("app", substr(f, 5, len(f) - 5), vterms(args, 0, list())) } else { bc1("unsupported", "term") },
+        // A bit operator (ADR-0260), marked the same way, is a term of two terms: ["bit_and", a, b].
+        ACall(f, args, sp) => if sp_isbit(f) { bc2(substr(f, 5, len(f) - 5), vterm(get(args, 0)), vterm(get(args, 1))) } else if substr(f, 0, 5) == "@app:" { bc2("app", substr(f, 5, len(f) - 5), vterms(args, 0, list())) } else { bc1("unsupported", "term") },
         _ => bc1("unsupported", "term"),
     }
 }
@@ -234,11 +236,11 @@ fn ae_show_args(xs: Dyn, i: i64, acc: Str) -> Str {
 pub fn ae_show(p: AE) -> Str {
     match p { ANum(n, sp) => if is_bool_sp(sp) { if n == 1 { "true" } else { "false" } } else { int_to_str(n) }, AVar(x, sp) => x,
         AIf(c, t, el) => match t { ANum(n, sp) => if is_bool_sp(sp) && n == 0 { "!(${ae_show(c)})" } else { "…" }, _ => "…" },
-        AAdd(a, b) => ae_bin(a, "+", b, 4),
-        ASub(a, b) => ae_bin(a, "-", b, 4),
-        AMul(a, b) => ae_bin(a, "*", b, 5),
-        ADiv(a, b) => ae_bin(a, "/", b, 5),
-        AMod(a, b) => ae_bin(a, "%", b, 5),
+        AAdd(a, b) => ae_bin(a, "+", b, 8),
+        ASub(a, b) => ae_bin(a, "-", b, 8),
+        AMul(a, b) => ae_bin(a, "*", b, 9),
+        ADiv(a, b) => ae_bin(a, "/", b, 9),
+        AMod(a, b) => ae_bin(a, "%", b, 9),
         ALt(a, b) => ae_bin(a, "<", b, 3),
         ALe(a, b) => ae_bin(a, "<=", b, 3),
         AGt(a, b) => ae_bin(a, ">", b, 3),
@@ -247,9 +249,18 @@ pub fn ae_show(p: AE) -> Str {
         ANe(a, b) => ae_bin(a, "!=", b, 3),
         AAnd(a, b) => ae_bin(a, "&&", b, 2),
         AOr(a, b) => ae_bin(a, "||", b, 1),
-        ACall(f, args, sp) => if is_bit_builtin(f) && len(args) == 2 { ae_bin(get(args, 0), if f == "bit_or" { "|" } else if f == "bit_xor" { "^" } else if f == "bit_and" { "&" } else if f == "bit_shl" { "<<" } else { ">>" }, get(args, 1), 4) } else { "${f}(${ae_show_args(args, 0, "")})" },
+        ACall(f, args, sp) => if len(ae_bit(f, args)) > 0 { ae_show_bit(f, get(args, 0), get(args, 1)) } else { "${f}(${ae_show_args(args, 0, "")})" },
         _ => "…" }
 }
+fn ae_bit(f: Str, args: Dyn) -> Str { if (is_bit_builtin(f) || sp_isbit(f)) && len(args) == 2 { bit_sign(f) } else { "" } }
+// `x ^ -1`, which is what `~x` is
+fn ae_not(f: Str, b: AE) -> Bool { match b { ANum(n, sp) => n == 0 - 1 && bit_sign(f) == "^", _ => false } }
+fn ae_show_bit(f: Str, a: AE, b: AE) -> Str {
+    if !ae_not(f, b) { ae_bin(a, bit_sign(f), b, bit_prec(bit_sign(f))) } else if ae_prec(a) < 10 { "~(${ae_show(a)})" } else { "~${ae_show(a)}" }
+}
+fn bit_prec(o: Str) -> i64 { match o { "|" => 4, "^" => 5, "&" => 6, _ => 7 } }
+/// how the bit operator `f` is written, with or without the mark of a term
+pub fn bit_sign(f: Str) -> Str { match substr(f, len(f) - 2, 2) { "nd" => "&", "or" => if substr(f, len(f) - 3, 1) == "x" { "^" } else { "|" }, "hl" => "<<", _ => ">>" } }
 // precedence-faithful infix (ADR-0161: `assert (x - y) * (x - y) >= 0` must not read as
 // `x - y * x - y`): a child binding looser than its parent is parenthesized, as is a right child
 // of equal precedence (left-associative `-`, `/`, `%`). Shapes that never needed parentheses —
@@ -258,9 +269,10 @@ fn ae_prec(e: AE) -> i64 {
     match e {
         AOr(a, b) => 1, AAnd(a, b) => 2,
         ALt(a, b) => 3, ALe(a, b) => 3, AGt(a, b) => 3, AGe(a, b) => 3, AEq(a, b) => 3, ANe(a, b) => 3,
-        AAdd(a, b) => 4, ASub(a, b) => 4,
-        AMul(a, b) => 5, ADiv(a, b) => 5, AMod(a, b) => 5,
-        _ => 9,
+        AAdd(a, b) => 8, ASub(a, b) => 8,
+        AMul(a, b) => 9, ADiv(a, b) => 9, AMod(a, b) => 9,
+        ACall(f, args, sp) => if len(ae_bit(f, args)) > 0 { if ae_not(f, get(args, 1)) { 10 } else { bit_prec(bit_sign(f)) } } else { 10 },
+        _ => 10,
     }
 }
 fn ae_bin(a: AE, op: Str, b: AE, pr: i64) -> Str {
@@ -596,7 +608,7 @@ fn ct_is(f: Str, args: Dyn, env: Dyn, ft: Dyn) -> Bool {
 // numbering, same hypotheses).
 fn ct_worth(e: AE, env: Dyn, ft: Dyn) -> Bool {
     match e {
-        ACall(f, args, sp) => if streq(f, "len") > 0 && len(args) == 1 && !has(env, "len") && !has(ft, "len") { true } else { ct_is(f, args, env, ft) || (!has(env, f) && sp_elig(ft, f)) || ct_worth_list(args, 0, env, ft) },
+        ACall(f, args, sp) => if streq(f, "len") > 0 && len(args) == 1 && !has(env, "len") && !has(ft, "len") { true } else { ct_is(f, args, env, ft) || (!has(env, f) && (is_bit_builtin(f) || sp_elig(ft, f))) || ct_worth_list(args, 0, env, ft) },
         AAdd(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
         ASub(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
         AMul(a, b) => ct_worth(a, env, ft) || ct_worth(b, env, ft),
@@ -615,22 +627,23 @@ fn ct_worth_list(xs: Dyn, i: i64, env: Dyn, ft: Dyn) -> Bool {
     if i < len(xs) { if ct_worth(get(xs, i), env, ft) { true } else { ct_worth_list(xs, i + 1, env, ft) } } else { false }
 }
 fn sw_opq(x: Str) -> Bool { substr(x, 0, 3) == "$o$" || substr(x, 0, 8) == "$len$$o$" || lit_is(x) }
-// ─── THE VERIFICATION PROFILE (ADR-0164 receipt/profile: artex-verify-1) ──────────────────────────
+// ─── THE VERIFICATION PROFILE (ADR-0164 receipt/profile: artex-verify-2) ──────────────────────────
 // The fragment `ax verify` models, as ONE table: every row [id, section, construct, in|out, note].
 // `ax verify --profile` prints it; docs/reference/verification.md mirrors it. A verdict that turns
 // on a construct of an "out" row reads OUTSIDE PROFILE (that row, the construct, its position) —
 // UNDECIDED is reserved for an obligation inside the profile that the solver could not decide.
 // Bump the version when a row moves: a receipt names the profile it was judged under.
-pub fn vprof_name() -> Str { "artex-verify-1" }
+pub fn vprof_name() -> Str { "artex-verify-2" }
 fn vpr(id: Str, sec: Str, what: Str, st: Str, note: Str) -> Dyn { push(push(push(push(push(list(), id), sec), what), st), note) }
 fn vprof_in() -> Dyn {
-    push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(list(),
+    push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(push(list(),
         vpr("t.int", "type", "`i64` values and integer literals", "in", "as unbounded integers: i64 overflow traps at run time (ADR-0154), so PROVED means \"whenever it returns normally\"")),
         vpr("t.bool", "type", "`Bool` values, `true`/`false`", "in", "as 0/1")),
         vpr("t.field", "type", "`Field[p]` parameters", "in", "as an integer in [0, p)")),
         vpr("t.len", "type", "a list, array or `Str` through `len(x)` of a variable", "in", "a non-negative integer; only lower bounds survive a call (lists grow in place)")),
         vpr("e.arith", "expression", "`+`, `-`, `*` over integers", "in", "products through sign, bound, square and small-range facts; a non-linear goal may stay UNDECIDED")),
         vpr("e.divc", "expression", "`/` and `%` by a nonzero integer constant", "in", "truncating, as at run time")),
+        vpr("e.bits", "expression", "`&`, `|`, `^`, `<<`, `>>`, `~` over integers", "in", "on numbers of 63 bits; a shift by a count that is not shown to be in 0..62 has an unknown result")),
         vpr("e.cmp", "expression", "comparisons `<` `<=` `>` `>=` `==` `!=`", "in", "")),
         vpr("e.bool", "expression", "`&&`, `||`, `!` over comparisons", "in", "")),
         vpr("e.app", "expression", "a call to a `pure fn` / `spec fn` whose parameters and result are all `i64` or `Bool`", "in", "an uninterpreted term with its contract; unfolded inside lemmas and by `unfold`")),
@@ -779,7 +792,7 @@ pub fn pf_term(e: AE, ft: Dyn) -> Dyn {
         ADiv(a, b) => if pf_const(b) { pf_or(pf_term(a, ft), b, ft) } else { pf3("o.divv", "`${pv_show(e)}`", ae_span(e)) },
         AMod(a, b) => if pf_const(b) { pf_or(pf_term(a, ft), b, ft) } else { pf3("o.divv", "`${pv_show(e)}`", ae_span(e)) },
         ACall(f, args, sp) =>
-            if substr(f, 0, 5) == "@app:" { pf_terms(args, 0, ft) }
+            if substr(f, 0, 5) == "@app:" || is_bit_builtin(f) { pf_terms(args, 0, ft) }
             else if streq(f, "len") > 0 && len(args) == 1 { match get(args, 0) { AVar(x, xsp) => list(), _ => pf3("o.lenexpr", "`${pv_show(e)}`", sp) } }
             else if sp_elig(ft, f) { pf_terms(args, 0, ft) }
             else { let d = pv_desc(e, dict(), ft)  pf3(get(d, 0), get(d, 1), sp) },
@@ -858,7 +871,7 @@ fn vpath_cat(path: Dyn, xs: Dyn) -> Dyn { vpath_copy(xs, 0, vpath_copy(path, 0, 
 // A pref the fragment cannot say (non-linear, or over a non-param name) fails closed.
 fn ct_goals_ok(hyps: Dyn, goals: Dyn, j: i64, ft: Dyn) -> Bool {
     if j < len(goals) {
-        if discharge_lia(fx_vc(push(push(push(push(list(), hyps), vpred(get(goals, j))), "universal"), "L1"), ft)) == 2 { ct_goals_ok(hyps, goals, j + 1, ft) } else { false }
+        if discharge_bits(fx_vc([hyps, vpred(get(goals, j)), vc_mode(ft, true), "L1"], ft)) { ct_goals_ok(hyps, goals, j + 1, ft) } else { false }
     } else { true }
 }
 fn ct_pre_ok(prefs: Dyn, i: i64, names: Dyn, args: Dyn, hyps: Dyn, dpre: Str, ft: Dyn) -> Bool {
@@ -882,6 +895,7 @@ fn sw_cv_call(e: AE, f: Str, args: Dyn, env: Dyn, ctr: Dyn, ft: Dyn, path: Dyn, 
     }
     // a spec-eligible pure fn (ADR-0161 round 2): the call is an uninterpreted TERM f(args) —
     // equal arguments, equal results — with its contract and unfolding as requests (sp_call).
+    else if sw_mode(ft) && !has(env, f) && is_bit_builtin(f) && len(args) == 2 { ACall(concat("@app:", f), sw_cv_list(args, 0, env, ctr, ft, path, facts, list()), 0 - 1) }
     else if sw_mode(ft) && !has(env, f) && sp_elig(ft, f) && len(args) == len(get(get(ft, f), 0)) { sp_call(f, args, env, ctr, ft, path, facts) }
     else if ct_is(f, args, env, ft) {
         let fd = get(ft, f)
@@ -938,6 +952,7 @@ pub fn sp_elig(ft: Dyn, f: Str) -> Bool {
 }
 fn sp_rbool(ft: Dyn, f: Str) -> Bool { get(get(ft, f), 5) == "Bool" }
 fn sp_isapp(f: Str) -> Bool { substr(f, 0, 5) == "@app:" }
+fn sp_isbit(f: Str) -> Bool { sp_isapp(f) && is_bit_builtin(substr(f, 5, len(f) - 5)) }
 // mark the eligible calls of a TERM (and of its arguments) as "@app:" nodes.
 fn ap_mark(e: AE, ft: Dyn) -> AE {
     match e {
@@ -946,10 +961,13 @@ fn ap_mark(e: AE, ft: Dyn) -> AE {
         AMul(a, b) => AMul(ap_mark(a, ft), ap_mark(b, ft)),
         ADiv(a, b) => ADiv(ap_mark(a, ft), ap_mark(b, ft)),
         AMod(a, b) => AMod(ap_mark(a, ft), ap_mark(b, ft)),
-        ACall(f, args, sp) => if !sp_isapp(f) && sp_elig(ft, f) && len(args) == len(get(get(ft, f), 0)) { ACall(concat("@app:", f), ap_marks(args, 0, ft, list()), sp) } else { e },
+        ACall(f, args, sp) => if (is_bit_builtin(f) && len(args) == 2) || (!sp_isapp(f) && sp_elig(ft, f) && len(args) == len(get(get(ft, f), 0))) { ACall(concat("@app:", f), ap_marks(args, 0, ft, list()), sp) } else { e },
         _ => e,
     }
 }
+// the bit operators alone, for a predicate that is read outside the contract walk
+fn bit_markp(p: AE) -> AE { ap_markp(p, dict()) }
+fn li_of(ft: Dyn, k: Str) -> AE { bit_markp(get(ft, concat("@loopinv:", k))) }
 fn ap_marks(xs: Dyn, i: i64, ft: Dyn, acc: Dyn) -> Dyn { if i < len(xs) { ap_marks(xs, i + 1, ft, push(acc, ap_mark(get(xs, i), ft))) } else { acc } }
 // ... and of a PREDICATE: a Bool-valued call in predicate position is `f(..) == 1`, `!p` pushes
 // inward, a Bool literal is `0 <= 0` / `1 <= 0`. A predicate with no eligible call is unchanged.
@@ -1001,7 +1019,7 @@ pub fn ap_reqs(e: AE, ft: Dyn, out: Dyn, tag: Str, gh: Bool, unf: Bool) -> i64 {
         ANe(a, b) => { let u = ap_reqs(a, ft, out, tag, gh, unf)  ap_reqs(b, ft, out, tag, gh, unf) },
         ACall(f, args, sp) => if sp_isapp(f) {
             let u = ap_reqs_l(args, 0, ft, out, tag, gh, unf)
-            ap_req1(e, substr(f, 5, len(f) - 5), ft, out, tag, gh, unf)
+            if sp_isbit(f) { 0 } else { ap_req1(e, substr(f, 5, len(f) - 5), ft, out, tag, gh, unf) }
         } else { 0 },
         _ => 0,
     }
@@ -1078,7 +1096,7 @@ fn fx_t(e: AE, sub: Dyn, ps: Dyn, ft: Dyn) -> Dyn {
         AMul(a, b) => fx_t2("mul", a, b, sub, ps, ft),
         ADiv(a, b) => fx_t2("div", a, b, sub, ps, ft),
         AMod(a, b) => fx_t2("mod", a, b, sub, ps, ft),
-        ACall(f, args, sp) => if sp_elig(ft, f) && len(args) == len(get(get(ft, f), 0)) { let xs = fx_ts(args, 0, sub, ps, ft, list())  if len(xs) == len(args) { fx1(bc2("app", f, xs)) } else { list() } } else { list() },
+        ACall(f, args, sp) => if is_bit_builtin(f) && len(args) == 2 { fx_t2(f, get(args, 0), get(args, 1), sub, ps, ft) } else if sp_elig(ft, f) && len(args) == len(get(get(ft, f), 0)) { let xs = fx_ts(args, 0, sub, ps, ft, list())  if len(xs) == len(args) { fx1(bc2("app", f, xs)) } else { list() } } else { list() },
         _ => list(),
     }
 }
@@ -1192,7 +1210,7 @@ pub fn fx_rec(ft: Dyn, f: Str) -> Dyn {
 pub fn fx_apps_t(t: Dyn, acc: Dyn) -> Dyn {
     let g = get(t, 0)
     if g == "app" { fx_apps_ts(get(t, 2), 0, insert(acc, get(t, 1), 1)) }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { fx_apps_t(get(t, 2), fx_apps_t(get(t, 1), acc)) }
+    else if vt_bin(g) { fx_apps_t(get(t, 2), fx_apps_t(get(t, 1), acc)) }
     else { acc }
 }
 fn fx_apps_ts(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { fx_apps_ts(xs, i + 1, fx_apps_t(get(xs, i), acc)) } else { acc } }
@@ -1224,6 +1242,17 @@ fn fx_close(ft: Dyn, todo: Dyn, i: i64, seen: Dyn, recs: Dyn) -> Dyn {
 fn fx_push_all(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { fx_push_all(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
 // attach the definitions a VC needs (slot 4); a VC that applies no fn is returned unchanged, so
 // every pre-existing obligation is byte-identical.
+// THE THIRD SLOT (ADR-0260). "universal": the names are integers of the running program, so they have 63 bits. "exact":
+// ghost code, which never runs, so a name can be any integer. Only the proof by bits makes a difference.
+pub fn vcs_exact(vcs: Dyn) -> Dyn { for vc in vcs { set(vc, 2, "exact") }  vcs }
+// ... for the function on the walk: a lemma, and with `pure` also a `pure fn`, whose contract ghost code can use (smt.ax tt_make)
+fn vc_mode(ft: Dyn, pure: Bool) -> Str {
+    let w = if has(ft, "@vwk") { get(ft, "@vwk") } else { "" }
+    var n := 0
+    while n < len(w) && substr(w, n, 1) != "|" { n := n + 1 }
+    let k = substr(w, 0, n)
+    if is_lemma(ft, k) || (pure && has(ft, "@pure:${k}")) { "exact" } else { "universal" }
+}
 // Lists only grow, says lia.ax len_up, and keeps `len(x) >= n` for good. In a program with a `list_cut` that is false, so there
 // no hypothesis may speak of a length (ADR-0263): it becomes a mark that says why, which also keeps every engine from refuting.
 fn fx_cuts(ft: Dyn) -> Bool {
@@ -1247,7 +1276,7 @@ pub fn fx_plen(p: Dyn) -> Bool {
 fn fx_tlen(t: Dyn) -> Bool {
     let g = get(t, 0)
     if g == "var" { substr(get(t, 1), 0, 5) == "$len$" }
-    else if g == "add" || g == "sub" || g == "mul" || g == "div" || g == "mod" { fx_tlen(get(t, 1)) || fx_tlen(get(t, 2)) }
+    else if vt_bin(g) { fx_tlen(get(t, 1)) || fx_tlen(get(t, 2)) }
     else if g == "app" { for x in get(t, 2) { if fx_tlen(x) { return true } }  false }
     else { false }
 }
@@ -1840,7 +1869,7 @@ fn lx_post(k: Str, ft: Dyn) -> Dyn {
         let brk = lx_kind(obs, 1)
         let ps = get(get(ft, k), 0)
         let all = lx_all(k, obs, ft)
-        let inv = all && has(ft, "@loopinv:${k}") && !sw_ob_bad(brk, 0, get(ft, "@loopinv:${k}"), ps, ft)
+        let inv = all && has(ft, "@loopinv:${k}") && !sw_ob_bad(brk, 0, li_of(ft, k), ps, ft)
         let rj = lx_ret(ps, 0)
         let rv = if all && rj >= 0 && lx_rets(brk, 0, rj) { get(ps, rj) } else { "" }
         insert(ft, key, [if inv { 1 } else { 0 }, if all && len(brk) == 0 { 1 } else { 0 }, rv])
@@ -1887,7 +1916,7 @@ fn sw_freshes(s: Dyn, i: i64, ctr: Dyn, acc: Dyn) -> Dyn {
 // the join call's own argument for it.
 fn sw_post_inv(f: Str, s: Dyn, fr: Dyn, ao: Dyn, path: Dyn, ft: Dyn) -> Dyn {
     if has(ft, concat("@loopinv:", f)) {
-        let inv = get(ft, concat("@loopinv:", f))
+        let inv = li_of(ft, f)
         let ps = get(get(ft, f), 0)
         if ae_pred_okv(inv) && len(sw_inv_bad(inv, ps)) == 0 && len(ps) == len(ao) { vpath_add(path, sw_subst_names(inv, ps, sw_condterms(ps, 0, len(s), fr, ao, list()), 0)) }
         else { path }
@@ -1896,9 +1925,10 @@ fn sw_post_inv(f: Str, s: Dyn, fr: Dyn, ao: Dyn, path: Dyn, ft: Dyn) -> Dyn {
 fn sw_condterms(ps: Dyn, i: i64, m: i64, fr: Dyn, ao: Dyn, acc: Dyn) -> Dyn {
     if i < len(ps) { sw_condterms(ps, i + 1, m, fr, ao, push(acc, if i < m { AVar(get(fr, i), 0 - 1) } else { get(ao, i) })) } else { acc }
 }
+fn bit_guard(e: AE) -> AE { match e { AIf(c, t, el) => AIf(bit_markp(c), t, el), _ => e } }
 // post-loop hypothesis 2: ¬cond — the loop exited, so its guard is false for the final state.
 fn sw_post_cond(f: Str, s: Dyn, fr: Dyn, ao: Dyn, path: Dyn, ft: Dyn) -> Dyn {
-    match get(get(ft, f), 1) {
+    match bit_guard(get(get(ft, f), 1)) {
         AIf(c, t, el) =>
         if sw_cmp_ok(c) && len(get(get(ft, f), 0)) == len(ao) {
             let ps = get(get(ft, f), 0)
@@ -2167,8 +2197,8 @@ fn sw_conj(e: AE, acc: Dyn) -> i64 {
 // (a call of a pure fn is a term the solver reads only with the definitions beside it: fx_vc.)
 fn sw_goal_bad(hyps: Dyn, goals: Dyn, j: i64, ft: Dyn) -> Bool {
     if j < len(goals) {
-        let vc = push(push(push(push(list(), hyps), vpred(get(goals, j))), "universal"), "L1")
-        if discharge_lia(fx_vc(vc, ft)) == 2 { sw_goal_bad(hyps, goals, j + 1, ft) } else { true }
+        let vc = [hyps, vpred(get(goals, j)), vc_mode(ft, false), "L1"]
+        if discharge_bits(fx_vc(vc, ft)) { sw_goal_bad(hyps, goals, j + 1, ft) } else { true }
     } else { false }
 }
 // a state argument with the path's own equations applied: `i := i + 1` reaches the self-call as a
@@ -2212,7 +2242,7 @@ fn sw_ob_bad(obs: Dyn, i: i64, inv: AE, s: Dyn, ft: Dyn) -> Bool {
 // the first name `inv` speaks that is NOT in the loop's state set ("" if none): the
 // invariant's vocabulary is the state set at the loop head (ADR-0116) — any call is out.
 fn sw_out1(ks: Dyn, i: i64, s: Dyn) -> Str {
-    if i < len(ks) { if has_elem(s, get(ks, i)) { sw_out1(ks, i + 1, s) } else { get(ks, i) } } else { "" }
+    if i < len(ks) { if has_elem(s, get(ks, i)) || sp_isbit(get(ks, i)) { sw_out1(ks, i + 1, s) } else { get(ks, i) } } else { "" }
 }
 fn sw_inv_bad(inv: AE, s: Dyn) -> Str {
     let bound = dict()
@@ -2220,7 +2250,7 @@ fn sw_inv_bad(inv: AE, s: Dyn) -> Str {
     let vars = dict()
     let u = rs_walk(inv, bound, calls, vars)
     let cv = sw_out1(keys(vars), 0, s)
-    if len(cv) > 0 { cv } else { if len(keys(calls)) > 0 { get(keys(calls), 0) } else { "" } }
+    if len(cv) > 0 { cv } else { sw_out1(keys(calls), 0, list()) }
 }
 // "" if helper `k`'s loop invariant is well-scoped, established on entry, and preserved by
 // the iteration — else the loop-vocabulary reason (positioned at the loop head by def_wrap's
@@ -2257,7 +2287,7 @@ fn li_obvcs(obs: Dyn, i: i64, inv: AE, s: Dyn, ft: Dyn, acc: Dyn) -> Dyn {
 }
 pub fn loopinv_vcs(k: Str, ftable: Dyn) -> Dyn {
     let m0 = insert(ftable, "@vmode", 1)
-    let inv = get(ftable, concat("@loopinv:", k))
+    let inv = li_of(ftable, k)
     let s = get(get(ftable, k), 0)
     let eobs = list()
     let u1 = sw_scan_all(keys(ftable), 0, k, ftable, eobs)
@@ -2271,7 +2301,7 @@ pub fn loopinv_vcs(k: Str, ftable: Dyn) -> Dyn {
 }
 fn loopinv_reason_go(k: Str, ftable: Dyn) -> Str {
     if has(ftable, concat("@loopinv:", k)) {
-        let inv = get(ftable, concat("@loopinv:", k))
+        let inv = li_of(ftable, k)
         // the invariant's vocabulary: every helper param — the loop's state (the `var`s it
         // updates) and the enclosing names it reads but never assigns (parameters, `let`s), which
         // the hoist passes through unchanged; establishment and preservation substitute each.
@@ -2599,6 +2629,7 @@ pub fn vcgen_fn_vcs_k(fd: Dyn, ft: Dyn, k: Str) -> Dyn {
         let post = if exact { bl_at(get(rref, 0), get(plan, 2), get(plan, 1)) } else { get(rref, 0) }
         let u2 = sw_go(body, env, entry, "", obs, lvs, ft, list())
         let r = fx_vcs(sw_leaf_vcs(lvs, 0, post, list(), !has(ft, "len"), ft, k), ft)
+        if len(k) > 0 && is_lemma(ft, k) { vcs_exact(r) }
         let m1 = insert(ft, "@vmode", 0)
         r
     }
@@ -2667,7 +2698,7 @@ fn cs_vcr(hyps: Dyn, goals: Dyn, j: i64, acc: Dyn, ft: Dyn) -> Dyn {
     if j < len(goals) {
         let rq = list()
         let u = ap_reqs(get(goals, j), ft, rq, "C${int_to_str(j)}_", true, false)
-        cs_vcr(hyps, goals, j + 1, push(acc, push(push(push(push(list(), vpreds(rq, 0, vpath_copy(hyps, 0, list()))), vpred(get(goals, j))), "universal"), "L1")), ft)
+        cs_vcr(hyps, goals, j + 1, push(acc, push(push(push(push(list(), vpreds(rq, 0, vpath_copy(hyps, 0, list()))), vpred(get(goals, j))), vc_mode(ft, false)), "L1")), ft)
     } else { acc }
 }
 // one obligation ENTRY per (site × sayable pref):
@@ -2819,7 +2850,8 @@ pub fn assert_obls(ft: Dyn) -> Dyn {
         let out = list()
         let u = ao_keys(keys(ft), 0, ft, out)
         let m1 = insert(ft, "@vmode", 0)
-        fx_ents(out, 0, 2, ft)
+        for a in fx_ents(out, 0, 2, ft) { if is_lemma(ft, get(a, 4)) { vcs_exact(get(a, 2)) } }
+        out
     }
 }
 // `decreases e` obligations: one entry per recursive (self-)call site, [fn, measure, site-tok, vcs,
@@ -2863,7 +2895,8 @@ pub fn dec_obls(ft: Dyn) -> Dyn {
     let out = list()
     let u = do_keys(keys(ft), 0, ft, out)
     let m1 = insert(ft, "@vmode", 0)
-    fx_ents(out, 0, 3, ft)
+    for d in fx_ents(out, 0, 3, ft) { vcs_exact(get(d, 3)) }
+    out
 }
 
 // ─── PROOF AUTHORING check-tier rules (ADR-0161) ───────────────────────────────────────────────
@@ -4494,7 +4527,7 @@ fn check_src(src: Str) -> Dyn { check_all(parse_unit(src)) }
 // `let`, calls to other fns in the unit, the loop helpers' carrier lists, panic/exit/assert and
 // Failure ops as deaths), capped at 200000 steps and call depth 400. Values: ["i", n] | ["l", xs]
 // | ["die"] (the run does not return normally) | ["?"] (outside the evaluator, over a cap, or a
-// magnitude past 2^60 — no conclusion). rp_check answers "" (confirmed, or no conclusion) or the
+// number past 63 bits — no conclusion). rp_check answers "" (confirmed, or no conclusion) or the
 // reason the refutation is NOT real: the function returns a value satisfying its postcondition,
 // or does not return at all. The report turns that into an INTERNAL ERROR (never REFUTED).
 // Only fns whose every parameter is `i64` are replayed (a Bool or collection parameter has no
@@ -4505,10 +4538,8 @@ fn rv_die() -> Dyn { push(list(), "die") }
 fn rv_unk() -> Dyn { push(list(), "?") }
 fn rv_isi(v: Dyn) -> Bool { get(v, 0) == "i" }
 fn rv_stop(v: Dyn) -> Bool { get(v, 0) == "die" || get(v, 0) == "?" }
-fn rp_big(n: i64) -> Bool { n > 1152921504606846976 || n < 0 - 1152921504606846976 }
-fn rp_abs(n: i64) -> i64 { if n < 0 { 0 - n } else { n } }
 fn rp_tick(fu: Dyn) -> Bool { let u = insert(fu, "n", get(fu, "n") + 1)  get(fu, "n") <= 200000 }
-fn rp_chk(n: i64) -> Dyn { if rp_big(n) { rv_unk() } else { rv_i(n) } }
+fn rp_chk(n: i64, over: Bool) -> Dyn { if over { rv_unk() } else { rv_i(n) } }
 fn rp_arith(g: Str, a: AE, b: AE, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
     let x = rp_eval(a, env, ft, fu)
     if !rv_isi(x) { if get(x, 0) == "l" { rv_unk() } else { x } }
@@ -4518,10 +4549,11 @@ fn rp_arith(g: Str, a: AE, b: AE, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
         else {
             let p = get(x, 1)
             let q = get(y, 1)
-            if g == "add" { rp_chk(p + q) }
-            else if g == "sub" { rp_chk(p - q) }
-            else if g == "mul" { if p != 0 && rp_abs(q) > 1152921504606846976 / rp_abs(p) { rv_unk() } else { rp_chk(p * q) } }
+            if g == "add" { let r = wrapping_add(p, q)  rp_chk(r, add_ovf(p, q, r)) }
+            else if g == "sub" { let r = wrapping_sub(p, q)  rp_chk(r, sub_ovf(p, q, r)) }
+            else if g == "mul" { let r = wrapping_mul(p, q)  rp_chk(r, mul_ovf(p, q, r)) }
             else if q == 0 { rv_die() }
+            else if q == 0 - 1 { if g == "div" { rp_chk(wrapping_sub(0, p), p < 0 && p == wrapping_sub(0, p)) } else { rv_i(0) } }
             else if g == "div" { rv_i(p / q) }
             else { rv_i(p % q) }
         }
@@ -4549,7 +4581,12 @@ fn rp_args(xs: Dyn, i: i64, env: Dyn, ft: Dyn, fu: Dyn, acc: Dyn) -> Dyn {
 }
 fn rp_bind(ns: Dyn, vs: Dyn, i: i64, env: Dyn) -> Dyn { if i < len(ns) { rp_bind(ns, vs, i + 1, insert(env, get(ns, i), get(vs, i))) } else { env } }
 fn rp_copy(xs: Dyn, i: i64, acc: Dyn) -> Dyn { if i < len(xs) { rp_copy(xs, i + 1, push(acc, get(xs, i))) } else { acc } }
-fn rp_builtin(f: Str, vs: Dyn) -> Dyn {
+fn rp_builtin(f: Str, vs: Dyn, fu: Dyn) -> Dyn {
+    if is_bit_builtin(f) && len(vs) == 2 {
+        if !rv_isi(get(vs, 0)) || !rv_isi(get(vs, 1)) { return rv_unk() }
+        let n = get(get(vs, 1), 1)
+        return if bit_bad(f, n) { insert(fu, "shift", n)  rv_die() } else { rv_i(bit_do(f, get(get(vs, 0), 1), n)) }
+    }
     if streq(f, "assert") > 0 && len(vs) == 2 && rv_isi(get(vs, 0)) { if get(get(vs, 0), 1) == 0 { rv_die() } else { rv_i(0) } }
     else if streq(f, "push") > 0 && len(vs) == 2 && get(get(vs, 0), 0) == "l" { rv("l", push(rp_copy(get(get(vs, 0), 1), 0, list()), get(vs, 1))) }
     else if streq(f, "get") > 0 && len(vs) == 2 && get(get(vs, 0), 0) == "l" && rv_isi(get(vs, 1)) {
@@ -4567,7 +4604,7 @@ fn rp_call(f: Str, args: Dyn, env: Dyn, ft: Dyn, fu: Dyn) -> Dyn {
         else if streq(f, "list") > 0 && len(args) == 0 { rv("l", list()) }
         else {
             let r = rp_args(args, 0, env, ft, fu, list())
-            if get(r, 0) == 0 { get(r, 1) } else { rp_builtin(f, get(r, 1)) }
+            if get(r, 0) == 0 { get(r, 1) } else { rp_builtin(f, get(r, 1), fu) }
         }
     }
     else if is_lemma(ft, f) { rv_i(0) }
@@ -4656,7 +4693,8 @@ fn rp_first(vcs: Dyn, i: i64) -> Dyn {
 // it is not a real counterexample (the report's INTERNAL ERROR text).
 pub fn rp_check(ft: Dyn, k: Str, vcs: Dyn) -> Str { let r = rp_run(ft, k, vcs)  if get(r, 0) == 2 { get(r, 1) } else { "" } }
 // [code, text]: 0 = replayed (the run breaks the postcondition; text = "inputs → result"),
-// 1 = no conclusion (text says why), 2 = does not replay (text = the INTERNAL ERROR reason).
+// 1 = no conclusion (text says why), 2 = does not replay (text = the INTERNAL ERROR reason),
+// 3 = the run ends at a shift, which the obligation does not say where its result is not used (ADR-0260).
 pub fn rp_run(ft: Dyn, k: Str, vcs: Dyn) -> Dyn {
     let fd = get(ft, k)
     if len(get(fd, 3)) == 0 || !rp_alli64(get(fd, 4), 0) || len(get(fd, 4)) != len(get(fd, 0)) { rp2(1, "not replayed (a parameter is not `i64`)") }
@@ -4668,7 +4706,8 @@ pub fn rp_run(ft: Dyn, k: Str, vcs: Dyn) -> Dyn {
             let fu = insert(insert(dict(), "n", 0), "d", 0)
             let r = rp_eval(get(fd, 1), dict_copy(get(inp, 0)), ft, fu)
             let at = if len(get(inp, 1)) == 0 { "with no arguments" } else { "on the counterexample ${get(inp, 1)}" }
-            if get(r, 0) == "die" { rp2(2, "the refutation does not replay: running `${k}` ${at} does not return normally (it panics, aborts or traps), so it cannot break the postcondition") }
+            if get(r, 0) == "die" && has(fu, "shift") { rp2(3, "the counterexample ${get(inp, 1)} ends the program at a shift by ${get(fu, "shift")}: a shift count is 0..62") }
+            else if get(r, 0) == "die" { rp2(2, "the refutation does not replay: running `${k}` ${at} does not return normally (it panics, aborts or traps), so it cannot break the postcondition") }
             else if rv_isi(r) {
                 let fu2 = insert(insert(dict(), "n", 0), "d", 0)
                 let pv = rp_eval(get(get(fd, 3), 0), insert(dict_copy(get(inp, 0)), "result", r), ft, fu2)
