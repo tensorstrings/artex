@@ -119,3 +119,6 @@ works this way through `mem_alloc` and friends):
   mechanism follows later; until then multi-shot keeps replay, with drops deferred to the end
   of a replayed extent in Owned mode.
 
+## Owner ruling (2026-12-29): Owned is the default
+
+A program that says nothing gets Owned memory once that is ready; see ADR-0258, which also holds the question that is still open.

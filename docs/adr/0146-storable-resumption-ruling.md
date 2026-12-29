@@ -23,6 +23,8 @@ bead: artex-c7a2 (the session — closes with this ADR); artex-30d9 (the epic); 
 
 # ADR-0146 — The storable-resumption ruling: async-lite now, the VM parking route pre-signed
 
+> **Changed by [ADR-0255](0255-waiting-is-an-effect.md) (2026-12-29):** code that waits gets a stack of its own, not the bytecode VM.
+
 ## Context
 
 C3/C4 (yield, async, channels) were blocked on one-shot STORABLE resumption — both
