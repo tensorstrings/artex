@@ -24,7 +24,7 @@ functions (private helpers included) are pure:
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
-| `bytes` | 24/66 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
+| `bytes` | 24/68 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
@@ -46,6 +46,7 @@ functions (private helpers included) are pure:
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
+| `stream` | 0/37 | they read, write, or change a buffer |
 | `sys` | 5/61 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
@@ -1308,6 +1309,59 @@ Limits:
 - An effect of your own whose operations do not take a `Host` cannot be forwarded to these handlers
   from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
   work outside.
+
+## `std::stream`: reading and writing with a buffer
+
+A `Reader` and a `Writer` over anything with a descriptor: files, pipes, sockets, the terminal. They read and write through the effect `Stream`.
+`with Streams { .. }` lets the system do it. `with MemoryStreams(m) { .. }` needs no file, and can be slow or fail as a test wants.
+
+```artex
+use std::bytes::{from_str}
+use std::option::{None, Some}
+use std::stream::{Streams, close, line, problem, put_line, reader_of, writer}
+
+fn main() -> i64 {
+    with Streams {
+        let r = reader_of(from_str("one\ntwo\n"))       // `reader(fd)` for an open file
+        let w = writer(1)                                // 1 is the standard output
+        while true { match line(r) { Some(s) => put_line(w, "${len(s)} ${s}"), None => break } }
+        if problem(r) < 0 { eprint(std::sys::why(problem(r))) }
+        close(w)
+    }
+}
+```
+
+```text
+3 one
+3 two
+```
+
+| `Reader` | Meaning |
+|---|---|
+| `reader(fd)` / `reader_of(bytes)` | over an open descriptor / over data that is here |
+| `line(r) -> Option[Str]` | the next line without `\n` or `\r\n` |
+| `until(r, x)`, `take(r, n) -> Option[Bytes]` | up to the next byte `x` / exactly `n` bytes, or `None` and nothing is taken |
+| `some(r, n)`, `peek(r)`, `skip(r, n)`, `rest(r, most)` | what is there at once / the next byte, or -1 / leave out / all, but not more than `most` |
+| `problem(r)` | 0, or the error that ended the reading. `None` alone does not tell an error from the end |
+| `longest(r, n)` | the longest line or piece accepted, 16 MB at first; a longer one is the error `-EFBIG` |
+
+| `Writer` | Meaning |
+|---|---|
+| `writer(fd)`, `put(w, s)`, `put_line(w, s)`, `put_bytes(w, b)` | collects, and writes 64 KB at a time |
+| `out(w)` | its `Buf`, for all that `std::bytes` can add: `add_u32be(out(w), 7)` |
+| `flush(w)` / `close(w)` | write what was held back / and close: 0, or the first error of this writer |
+| `pour(r, w)` | all that is left in a reader |
+
+| `Memory` | Meaning |
+|---|---|
+| `memory()`, `feed(m, s)`, `attach(m, buf, at_end)` | streams 0, 1 and 2 / a new one that reads `s` / one over a buffer; the last two answer its descriptor |
+| `content(m, fd)` | what is in it, read or written |
+| `slowly(m, fd, n)`, `failing(m, fd, at, e)` | `n` bytes with each call / the error `e` from byte `at` on |
+| `left_open(m)` | how many were not closed |
+
+- **A writer loses what it holds** when the program ends without `flush` or `close`.
+- An own handler of `Stream` (one that counts, or records) has three clauses: `stream_read`, `stream_write`, `stream_close`.
+- Two million lines of 19 bytes: 60 ns to write a line and 137 ns to read one, on a busy machine where Python took 258 and 132.
 
 ## `std::sys`: system calls
 

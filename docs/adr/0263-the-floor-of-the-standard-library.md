@@ -38,6 +38,14 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
 10. **Programs start through `posix_spawnp`**, never through `fork` in library code: `fork` copies the page tables of a large process, and only few functions are
     allowed between it and `exec`. Descriptors are closed in the child, except those the caller lists.
 
+### Reading and writing: `std::stream`
+
+11. **One small effect, `Stream`**, reads, writes and closes a descriptor. Files, pipes and sockets share it, so that a scheduler can later be a third
+    handler for all of them (ADR-0255). Opening things belongs to other effects.
+12. **An error stays in the reader or writer** and is asked for once, at the end, as in Go's `bufio`. A `Result` for each line would cost a cell and a `match` in each loop.
+    The price: a program can forget to ask `problem(r)`.
+13. **Every piece has a limit**, 16 MB unless changed.
+
 ## Alternatives
 
 | Way | Why not |
