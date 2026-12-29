@@ -684,6 +684,8 @@ names it.
 - **`-x` of the float `0.0` was `0.0`.** It is `-0.0` now, as in IEEE 754, on every tier and in a constant.
 - **A `///` between two variants was a variant**, and inside an expression an error. Where no `fn`, lemma or macro follows, `///` is a
   comment like `//`.
+- **`c::Red => ..` in a pattern, and `type A = m::T`, hid the declarations after them**: another module read "`second` is not pub in `q`".
+  A path to a function in a pattern (`m::helper => ..`) took every value; it is an error.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
