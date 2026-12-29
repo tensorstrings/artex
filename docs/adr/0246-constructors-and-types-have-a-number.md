@@ -53,3 +53,7 @@ and it answers 0.
 - **A jump table.** LLVM makes one from the comparisons when it pays. Our own backend compares in order; a miss is one
   comparison of a register with a constant.
 - **A sorted table of numbers per type for the Cast.** The type's own number needs no search.
+
+## Amendment (2026-12-29, ADR-0249 stage 2)
+
+The compiler no longer stops when two names have one number: the second takes the next free number. Nobody can rename a type in a dependency.

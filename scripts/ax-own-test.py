@@ -216,7 +216,7 @@ def self_build(tmp):
         r = run(cmd, 600, cap=16, **env)
         expect(f"{cmd[:2]}: status {r[0]}", r[0] == 0, r[1] + r[2])
     if ok:
-        r = run(["bash", "-c", "ulimit -s unlimited; exec \"$0\" emit selfhost/artex.ax axc_main", t + "/axc"], 300, ROOT + "/compiler", cap=16, AX_RT_INLINE="0", **env)
+        r = run(["bash", "-c", "ulimit -s unlimited; exec \"$0\" emit selfhost/artex.ax axc_main", t + "/axc"], 300, ROOT + "/compiler", cap=16, AX_RT_INLINE="0", AX_STD_DIR=ROOT + "/lib/std", **env)
         expect("the compiler built by LLVM emits another compiler", r[0] == 0 and r[1] == open(NATIVE + "/gen2.ll", "rb").read(), r[2])
     for b in ("own", "llvm"):
         for src, want, status, modes in ((PLAIN, b"7.0\n", 0, MODES), (FALLBACK, b"start\nstart\nstart\n103\n", 1, MODES[:2])):

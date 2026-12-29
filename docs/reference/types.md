@@ -21,6 +21,8 @@ The integer type is named `i64`, but **today it is a 63-bit tagged fixnum**, not
   compute modulo 2^63 over the same range.
 - `/` truncates toward zero, `%` is the matching remainder (`-7 / 2` is `-3`,
   `-7 % 3` is `-1`).
+- `&`, `|`, `^`, `~`, `<<` and `>>` work on the 63 bits. `<<` lets bits fall off and never overflows. A shift by a number outside
+  0..62 dies ([operators](lexical.md#operators)).
 - **Division or remainder by zero dies** with a named, positioned error.
 
 ```artex

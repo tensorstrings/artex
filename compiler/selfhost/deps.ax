@@ -1,0 +1,499 @@
+// selfhost/deps.ax - packages from repositories: `ax add`, `remove`, `update`, `tree`, `install` (ADR-0249, stage 3).
+//
+// WHICH VERSIONS. Start at the program and follow every `dep` line. A package is asked for with "at least this version, same
+// major". What artex.lock names stays while it fits; else the newest full release of that major is taken. There is nothing to
+// search through, since nobody can say "at most". A new choice can bring new `dep` lines, so the walk is repeated until it
+// finds nothing missing. Versions only go up, so that ends.
+//
+// WHAT IS FETCHED. The installed `git` gets one commit into a directory of its own. The files are read as objects and never
+// checked out, so no filter, hook or line-ending setting of anybody touches them. Only `.ax` files, `artex.pkg`, `README*` and
+// `LICENSE*` are taken. Everything is data until the names are safe and the hash is known; then one rename puts it in the cache.
+//
+// Transitional: `git` is started through a shell. The way out is in ADR-0249, point 9.
+
+use listops::{read_or_empty, sh_quote}
+use lockfile::{Lock, lk_copy, lk_cache, lk_dir, lk_key, lk_read, lk_text, lk_there, lk_url, lv_class, lv_cmp, lv_commit, lv_ok, lv_pre}
+use pkg::{pk_join, pk_locals}
+use project::{pj_argc, pj_fail, pj_find, pj_id_ok, pj_lines, pj_manifest, pj_pid, pj_root, pj_split, pj_starts, pj_url_err, pj_version_ok}
+use std::sha::{sha256}
+
+// one run: the program's directory and manifest, its packages so far (key -> Lock), the commits this run took, the `local`
+// directories, what may be done
+struct Run { root: Str, m: Dyn, picks: Dyn, took: Dyn, local: Dyn, offline: Bool, locked: Bool }
+// a `dep` line that no pick serves: the URL, the version or commit, and the package that has the line
+struct Miss { url: Str, want: Str, who: Str }
+
+fn dp_run(root: Str, picks: Dyn, m: Dyn, flags: Dyn) -> Run {
+    var off := getenv("AX_OFFLINE") == "1"
+    var lck := getenv("AX_LOCKED") == "1"
+    for f in flags { if f == "--offline" { off := true } else if f == "--locked" { lck := true } }
+    Run(root, m, picks, dict(), pk_locals(root, m), off, lck)
+}
+fn dp_url(d: Dyn) -> Bool { len(d[3]) > 0 }
+
+// ─── the shell and git ───────────────────────────────────────────────────────────────────────
+fn dp_q(a: Str, b: Str) -> Str { sh_quote(concat(a, b)) }
+fn dp_if(c: Bool, a: Str, b: Str) -> Str { if c { concat(a, b) } else { "" } }
+// a new directory in the cache, or ""
+fn dp_tmp(k: i64) -> Str {
+    let d = "${lk_cache()}tmp.${pj_pid()}.${k}"
+    if system("mkdir -p ${dp_q(lk_cache(), "pkg")} ${dp_q(lk_cache(), "seen")} && mkdir ${sh_quote(d)} 2>/dev/null") == 0 { "${d}/" } else if k == 9 { "" } else { dp_tmp(k + 1) }
+}
+fn dp_rm(d: Str) -> i64 { system("rm -rf ${sh_quote(d)}") }
+// rename(2). `mv` would put a directory into one that is there already
+fn dp_rename(a: Str, b: Str) -> Bool {
+    let x = concat(a, "\0")
+    let y = concat(b, "\0")
+    tag(call3(dlsym(sys_dlopen(untag(0)), "rename"), load64(x, 16), load64(y, 16), untag(0))) == 0
+}
+// the whole file or nothing of it
+fn dp_put(path: Str, text: Str) -> Bool {
+    let t = "${path}.${pj_pid()}.tmp"
+    write_file(t, text)
+    if read_or_empty(t) != text || !dp_rename(t, path) { system("rm -f ${sh_quote(t)}")  return false }
+    true
+}
+// git asks nothing, runs no hook, and speaks only the protocol of the URL
+fn dp_git(url: Str) -> Str {
+    let p = substr(url, 0, pj_find(url, ":", 0))
+    "env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY GIT_ALLOW_PROTOCOL=${p} GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND=\"\${GIT_SSH_COMMAND:-ssh -oBatchMode=yes}\" git -c core.hooksPath=/dev/null -c fetch.fsckObjects=true -c gc.auto=0"
+}
+// the versions a repository has as tags `v1.2.3`; (list, what is wrong)
+fn dp_tags(url: Str, t: Str) -> (Dyn, Str) {
+    let out: List[Str] = []
+    let f = "${t}tags"
+    if system("${dp_git(url)} ls-remote --tags --refs -- ${sh_quote(url)} > ${sh_quote(f)}") != 0 { return (out, "cannot read the versions of ${url}; what git said is above") }
+    for l in pj_lines(read_or_empty(f), 0, list()) {
+        let a = pj_find(l, "\t", 0)
+        let r = substr(l, a + 1, len(l) - a - 1)
+        if pj_starts(r, "refs/tags/v") { let v = substr(r, 11, len(r) - 11)  if pj_version_ok(v) { push(out, v)  0 } }
+    }
+    (out, "")
+}
+// the newest full release that serves `want`, else `want` itself when it is a pre-release; "" when there is none. An empty
+// `want` means any.
+fn dp_newest(tags: Dyn, want: Str) -> Str {
+    var best := ""
+    for v in tags {
+        let fits = v == want || (!lv_pre(v) && (len(want) == 0 || (lv_class(v) == lv_class(want) && lv_ok(v, want))))
+        if fits && (len(best) == 0 || lv_cmp(v, best) > 0) { best := v }
+    }
+    best
+}
+
+// ─── the content of a package ────────────────────────────────────────────────────────────────
+// is this file part of a package? Hidden files and directories are not.
+fn dp_part(p: Str) -> Bool {
+    let ss = pj_split(p, "/")
+    for s in ss { if pj_starts(s, ".") { return false } }
+    let f: Str = ss[len(ss) - 1]
+    p == "artex.pkg" || (len(f) > 3 && substr(f, len(f) - 3, 3) == ".ax") || (len(ss) == 1 && (pj_starts(f, "README") || pj_starts(f, "LICENSE")))
+}
+fn dp_low(s: Str) -> Str { var o := ""  for i in 0..len(s) { let c = ord(s[i])  o := concat(o, if c >= 65 && c <= 90 { chr(c + 32) } else { s[i] }) }  o }
+fn dp_plain(p: Str) -> Bool {
+    if len(p) == 0 || len(p) > 200 { return false }
+    for i in 0..len(p) {
+        let c = ord(p[i])
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 95 || c == 45 || c == 46 || c == 47) { return false }
+        if (c == 45 || c == 47) && (i == 0 || p[i - 1] == "/") { return false }
+    }
+    true
+}
+fn dp_max() -> i64 { 1 << 26 }                       // 64 MB of source
+// the files of a commit as [mode, object, path], or what is wrong. `ls` is what `git ls-tree -r -l -z` wrote.
+fn dp_files(ls: Str) -> (Dyn, Str) {
+    let out: List[Dyn] = []
+    let low = dict()
+    var size := 0
+    for e in pj_split(ls, chr(0)) {
+        let a = pj_find(e, "\t", 0)
+        let p = substr(e, a + 1, len(e) - a - 1)
+        if a < len(e) && dp_part(p) {
+            let ws: List[Str] = []
+            for w in pj_split(substr(e, 0, a), " ") { if len(w) > 0 { push(ws, w)  0 } }
+            if !dp_plain(p) { return (out, "the file name `${p}` is not allowed in a package: letters, digits, `_`, `-`, `.` and `/` only") }
+            if ws[0] != "100644" && ws[0] != "100755" { return (out, "`${p}` is a symbolic link, and a package holds none") }
+            if has(low, dp_low(p)) { return (out, "`${p}` and `${get(low, dp_low(p))}` differ only in their case") }
+            insert(low, dp_low(p), p)
+            size := size + str_to_int(ws[3])
+            if size > dp_max() || len(out) >= 20000 { return (out, "it is too large: more than 64 MB or 20,000 files") }
+            push(out, [ws[0], ws[2], p])
+        }
+    }
+    (out, if has(low, "artex.pkg") { "" } else { "it is no Artex package: it has no `artex.pkg`" })
+}
+fn dp_dir(p: Str) -> Str { var k := 0  for i in 0..len(p) { if p[i] == "/" { k := i } }  substr(p, 0, k) }
+/// The hash of a package: the SHA-256 of the lines `HASH  PATH` of its files, in the order of the paths. `sha256sum` prints the same lines.
+pub fn dp_hash(sums: Dyn) -> Str {
+    var t := ""
+    for p in keys(sums) { t := "${t}${get(sums, p)}  ${p}\n" }
+    sha256(t)
+}
+// write the files that `git cat-file --batch` put into `all` below `to`; the hash of the package, or ("", what is wrong)
+fn dp_unpack(fs: Dyn, all: Str, to: Str) -> (Str, Str) {
+    let dirs = dict()
+    for f in fs { insert(dirs, dp_dir(f[2]), 1) }
+    var mk := "mkdir -p ${sh_quote(to)}"
+    for d in keys(dirs) { if len(d) > 0 { mk := "${mk} ${dp_q(to, d)}" } }
+    if system(mk) != 0 { return ("", "cannot write to ${to}") }
+    let sums = dict()
+    var at := 0
+    for f in fs {
+        let e = pj_find(all, "\n", at)
+        let h = pj_split(substr(all, at, e - at), " ")
+        if len(h) != 3 || h[0] != f[1] || h[1] != "blob" { return ("", "git gave no content for `${f[2]}`") }
+        let n = str_to_int(h[2])
+        if e + 1 + n > len(all) { return ("", "git gave only a part of `${f[2]}`") }
+        let c = substr(all, e + 1, n)
+        write_file("${to}${f[2]}", c)
+        if n > 0 && read_or_empty("${to}${f[2]}") != c { return ("", "cannot write `${to}${f[2]}`; is the disk full?") }
+        insert(sums, f[2], sha256(c))
+        at := e + n + 2
+    }
+    (dp_hash(sums), "")
+}
+// what this machine saw first for a URL and version; a tag must never move
+fn dp_seen(url: Str, ver: Str) -> Str { let k = sha256("${lk_url(url)} ${ver}")  "${lk_cache()}seen/${k}" }
+
+// fetch one version (or commit) into the cache. `old` is what artex.lock says about it, or [].
+fn dp_fetch(url: Str, ver: Str, old: List[Lock]) -> (Dyn, Str) {
+    let t = dp_tmp(0)
+    if len(t) == 0 { return ([], "cannot make a directory in the cache ${lk_cache()}") }
+    let r = dp_fetch_in(t, url, ver, old)
+    dp_rm(t)
+    r
+}
+fn dp_fetch_in(t: Str, url: Str, ver: Str, old: List[Lock]) -> (Dyn, Str) {
+    let what = "${url} ${ver}"
+    let g = "${dp_git(url)} -C ${dp_q(t, "g")}"
+    let ref = if lv_commit(ver) { ver } else { "refs/tags/v${ver}" }
+    eprint("fetching ${what}")
+    if system("git init -q --bare --template= ${dp_q(t, "g")} && ${g} fetch -q --depth 1 --no-tags --no-recurse-submodules -- ${sh_quote(url)} ${ref}:refs/x && ${g} rev-parse --verify -q 'refs/x^{commit}' > ${dp_q(t, "id")} && ${g} ls-tree -r -l -z --full-tree refs/x > ${dp_q(t, "ls")}") != 0 { return ([], "cannot fetch ${what}; what git said is above") }
+    let id = pj_lines(read_or_empty("${t}id"), 0, list())
+    let commit: Str = if len(id) > 0 { id[0] } else { "" }
+    if !lv_commit(commit) { return ([], "cannot fetch ${what}: git named no commit") }
+    let (fs, fe) = dp_files(read_or_empty("${t}ls"))
+    if len(fe) > 0 { return ([], "${what}: ${fe}") }
+    var ask := ""
+    for f in fs { ask := "${ask}${f[1]}\n" }
+    if write_file("${t}ask", ask) == 0 { return ([], "cannot write to the cache ${lk_cache()}") }
+    if system("${g} cat-file --batch < ${dp_q(t, "ask")} > ${dp_q(t, "all")}") != 0 { return ([], "cannot read ${what}; what git said is above") }
+    let (hash, ue) = dp_unpack(fs, read_or_empty("${t}all"), "${t}p/")
+    if len(ue) > 0 { return ([], "${what}: ${ue}") }
+    let line = "${commit} ${hash}\n"
+    let seen = read_or_empty(dp_seen(url, ver))
+    if len(old) > 0 { let o = old[0]  if o.hash != hash || o.commit != commit { return ([], "${what} is not what `artex.lock` names: the tag was moved, or the repository changed\nhelp: ask its author. If the change is right, take the line out of `artex.lock` and run `ax install`") } }
+    if len(seen) > 0 && seen != line { return ([], "${what} is not what this machine got before under the same version: the tag was moved\nhelp: ask its author. If the change is right, remove the file ${dp_seen(url, ver)}") }
+    let m = pj_manifest(read_or_empty("${t}p/artex.pkg"))
+    if len(get(m, "err")) > 0 { return ([], "${what}: ${get(m, "err")}") }
+    if !lv_commit(ver) && len(get(m, "version")) > 0 && get(m, "version") != ver { return ([], "${what}: its `artex.pkg` says version ${get(m, "version")}") }
+    for d in get(m, "deps") { if !dp_url(d) || pj_starts(d[1], "file:") { return ([], "${what}: its `artex.pkg` needs `${d[1]}`, a place on the author's machine") } }
+    // nobody writes to a package by accident; a rename is all or nothing, and whoever comes second finds it there
+    if system("find ${dp_q(t, "p")} -type f -exec chmod a-w {} +") != 0 { return ([], "cannot write to the cache ${lk_cache()}") }
+    dp_rename("${t}p", substr(lk_dir(hash), 0, len(lk_dir(hash)) - 1))
+    if !lk_there(hash) { return ([], "cannot put ${what} into the cache ${lk_cache()}") }
+    if write_file(dp_seen(url, ver), line) == 0 { return ([], "cannot write to the cache ${lk_cache()}") }
+    let l: Dyn = Lock(if len(get(m, "name")) > 0 { get(m, "name") } else { "-" }, if lv_commit(ver) { "-" } else { ver }, url, commit, hash)
+    (l, "")
+}
+
+// ─── which packages ──────────────────────────────────────────────────────────────────────────
+// walk the `dep` lines from the package in `dir` on. `used` gets the keys of the picks that are needed. The first line that no
+// pick serves, or [].
+fn dp_walk(r: Run, dir: Str, who: Str, m: Dyn, used: Dyn, been: Dyn) -> List[Miss] {
+    if has(been, dir) { return [] }
+    insert(been, dir, 1)
+    for d in get(m, "deps") {
+        var to: Str := ""
+        if !dp_url(d) { to := pk_join(dir, d[1]) }
+        else if has(r.local, lk_url(d[1])) { to := get(r.local, lk_url(d[1])) }
+        else {
+            let k = lk_key(d[1], d[3])
+            if !has(r.picks, k) { return [Miss(d[1], d[3], who)] }
+            let l: Lock = get(r.picks, k)
+            if if lv_commit(d[3]) { l.commit != d[3] } else { !lv_ok(l.ver, d[3]) } { return [Miss(d[1], d[3], who)] }
+            insert(used, k, 1)
+            if !lk_there(l.hash) { return [Miss(d[1], if l.ver == "-" { l.commit } else { l.ver }, "artex.lock")] }
+            to := lk_dir(l.hash)
+        }
+        let x = dp_walk(r, to, d[0], pj_manifest(read_or_empty("${to}artex.pkg")), used, been)
+        if len(x) > 0 { return x }
+    }
+    []
+}
+// what `min` lines ask for, for packages that are used
+fn dp_mins(r: Run, m: Dyn, used: Dyn) -> List[Miss] {
+    for x in get(m, "mins") {
+        let k = lk_key(x[0], x[1])
+        if has(used, k) { let l: Lock = get(r.picks, k)  if !lv_ok(l.ver, x[1]) { return [Miss(x[0], x[1], "min")] } }
+    }
+    []
+}
+// serve one missing line
+fn dp_serve(r: Run, x: Miss) -> Str {
+    let k = lk_key(x.url, x.want)
+    let old: List[Lock] = []
+    if has(r.picks, k) { push(old, get(r.picks, k))  0 }
+    if r.offline { return "${x.url} ${x.want} is not on this machine, and the network may not be used" }
+    if x.who == "artex.lock" {                     // the version is known, the content is missing
+        let o = old[0]
+        let (l, e) = dp_fetch(o.url, x.want, old)
+        if len(e) == 0 { insert(r.picks, k, l) }
+        return e
+    }
+    if r.locked { return "`artex.lock` does not fit `artex.pkg`: ${x.url} ${x.want} is missing, and `--locked` forbids a change\nhelp: run `ax install` and commit `artex.lock`" }
+    if lv_commit(x.want) {
+        if len(old) > 0 { let o = old[0]  if o.commit != x.want && has(r.took, k) { return "two packages want different commits of ${x.url}: ${o.commit} and ${x.want}" } }
+        let (l, e) = dp_fetch(x.url, x.want, [])
+        if len(e) == 0 { insert(r.picks, k, l)  insert(r.took, k, 1) }
+        return e
+    }
+    let (v, te) = dp_choose(x.url, x.want)
+    if len(te) > 0 { return te }
+    let (l, e) = dp_fetch(x.url, v, [])
+    if len(e) == 0 { insert(r.picks, k, l) }
+    e
+}
+// the version to take for `want`, from the repository's tags
+fn dp_choose(url: Str, want: Str) -> (Str, Str) {
+    let t = dp_tmp(0)
+    if len(t) == 0 { return ("", "cannot make a directory in the cache ${lk_cache()}") }
+    let (tags, e) = dp_tags(url, t)
+    dp_rm(t)
+    if len(e) > 0 { return ("", e) }
+    let v = dp_newest(tags, want)
+    if len(v) > 0 { return (v, "") }
+    if len(tags) == 0 { return ("", "${url} has no version: a version is a tag such as `v1.4.0`\nhelp: a commit works too: `dep NAME = ${url} COMMIT`, all 40 digits") }
+    let n = dp_newest(tags, "")
+    ("", if len(want) == 0 { "${url} has only pre-releases; name one, such as `${tags[len(tags) - 1]}`" } else { "${url} has no version ${want} or newer with the same major${dp_if(len(n) > 0, "; the newest is ", n)}" })
+}
+// go on until every line is served: the packages that are used, or what is wrong
+fn dp_solve(r: Run) -> (Dyn, Str) {
+    if len(lk_cache()) == 0 { return (r.picks, "there is no place for packages: set HOME or XDG_CACHE_HOME") }
+    for i in 0..10000 {
+        let used = dict()
+        var x: List[Miss] := dp_walk(r, r.root, "", r.m, used, dict())
+        if len(x) == 0 { x := dp_mins(r, r.m, used) }
+        if len(x) == 0 {
+            let out = dict()
+            for k in keys(used) { insert(out, k, get(r.picks, k)) }
+            return (out, "")
+        }
+        let q = x[0]
+        let e = dp_serve(r, q)
+        if len(e) > 0 { return (r.picks, if len(q.who) > 0 && q.who != "min" && q.who != "artex.lock" { "${e}\n(the package `${q.who}` asks for it)" } else { e }) }
+    }
+    (r.picks, "the packages do not settle")
+}
+
+// ─── artex.lock and artex.pkg ────────────────────────────────────────────────────────────────
+fn dp_ver(l: Lock) -> Str { if l.ver == "-" { substr(l.commit, 0, 12) } else { l.ver } }
+fn dp_name(l: Lock) -> Str { if l.name == "-" { l.url } else { l.name } }
+// what changed, a line each on standard error; how many
+fn dp_told(old: Dyn, new: Dyn) -> i64 {
+    var n := 0
+    for k in keys(new) {
+        let b: Lock = get(new, k)
+        if !has(old, k) { eprint("  + ${dp_name(b)} ${dp_ver(b)}")  n := n + 1 }
+        else { let a: Lock = get(old, k)  if a.commit != b.commit { eprint("  ${dp_name(b)} ${dp_ver(a)} -> ${dp_ver(b)}")  n := n + 1 } }
+    }
+    for k in keys(old) { if !has(new, k) { let a: Lock = get(old, k)  eprint("  - ${dp_name(a)} ${dp_ver(a)}")  n := n + 1 } }
+    n
+}
+// write artex.lock when it says something else than `new`; "" or what is wrong
+fn dp_lock(r: Run, new: Dyn) -> Str {
+    let path = "${r.root}artex.lock"
+    let was = read_or_empty(path)
+    let text = lk_text(new)
+    if was == text || (len(was) == 0 && len(new) == 0) { return "" }
+    if r.locked { return "`artex.lock` does not fit `artex.pkg`, and `--locked` forbids a change\nhelp: run `ax install` and commit `artex.lock`" }
+    if dp_put(path, text) { "" } else { "cannot write ${path}" }
+}
+/// Before a program is compiled: fetch what its artex.lock names and the cache lacks, and add what a new `dep` line needs. "" or
+/// what is wrong. A program without dependencies costs one look at its artex.pkg.
+pub fn dp_ready(root: Str) -> Str {
+    let m = pj_manifest(read_or_empty("${root}artex.pkg"))
+    if len(get(m, "err")) > 0 || len(get(m, "deps")) == 0 { return "" }         // the loader reports a wrong file, with its line
+    let (picks, le) = lk_read(root)
+    if len(le) > 0 { return "" }
+    let r = dp_run(root, picks, m, [])
+    let used = dict()
+    if len(dp_walk(r, root, "", m, used, dict())) == 0 && len(dp_mins(r, m, used)) == 0 && len(used) == len(picks) { return "" }
+    let old = lk_copy(picks)
+    let (new, e) = dp_solve(r)
+    if len(e) > 0 { return e }
+    let w = dp_lock(r, new)
+    if len(w) == 0 { dp_told(old, new) }
+    w
+}
+
+// ─── the commands ────────────────────────────────────────────────────────────────────────────
+pub fn dp_is(cmd: Str) -> Bool { cmd == "add" || cmd == "remove" || cmd == "update" || cmd == "tree" || cmd == "install" }
+fn dp_usage(cmd: Str) -> Str {
+    if cmd == "add" { "usage: ax add SOURCE [VERSION] [--as NAME]\nSOURCE is the URL of a git repository, or a directory such as ../json" }
+    else if cmd == "remove" { "usage: ax remove NAME" } else if cmd == "update" { "usage: ax update [NAME]" }
+    else if cmd == "tree" { "usage: ax tree" } else { "usage: ax install [--offline] [--locked]" }
+}
+/// `add`, `remove`, `update`, `tree`, `install`
+pub fn dp_main(cmd: Str) -> i64 {
+    let flags: List[Str] = []
+    let xs: List[Str] = []
+    var name := ""
+    var i := 2
+    while i < pj_argc() {
+        let a = argv(i)
+        if a == "--as" && cmd == "add" && i + 1 < pj_argc() { i := i + 1  name := argv(i) }
+        else if a == "--offline" || a == "--locked" { push(flags, a)  0 }
+        else if pj_starts(a, "-") { return pj_fail("error: `ax ${cmd}` has no option `${a}`\n${dp_usage(cmd)}") }
+        else { push(xs, a)  0 }
+        i := i + 1
+    }
+    let n = len(xs)
+    if (cmd == "add" && n != 1 && n != 2) || (cmd == "remove" && n != 1) || (cmd == "update" && n > 1) || ((cmd == "tree" || cmd == "install") && n > 0) { return pj_fail(dp_usage(cmd)) }
+    let root = pj_root("", 128)
+    if root == "-" { return pj_fail("error: no `artex.pkg` in this directory or above it; `ax new NAME` creates a project") }
+    let text = read_or_empty("${root}artex.pkg")
+    let m = pj_manifest(text)
+    if len(get(m, "err")) > 0 { return pj_fail("error: ${root}${get(m, "err")}") }
+    let (picks, le) = lk_read(root)
+    if len(le) > 0 { return pj_fail("error: ${le}") }
+    let e = if cmd == "add" { dp_add(root, text, m, picks, flags, xs[0], if n == 2 { xs[1] } else { "" }, name) }
+        else if cmd == "remove" { dp_remove(root, text, m, picks, flags, xs[0]) }
+        else if cmd == "update" { dp_update(root, m, picks, flags, if n == 1 { xs[0] } else { "" }) }
+        else if cmd == "tree" { dp_tree(root, m, picks, flags) }
+        else { dp_install(root, m, picks, flags) }
+    if len(e) > 0 { pj_fail("error: ${e}") } else { 0 }
+}
+// solve for the manifest `text` and write both files, or neither
+fn dp_apply(r: Run, old: Dyn, text: Str) -> Str {
+    let (new, e) = dp_solve(r)
+    if len(e) > 0 { return e }
+    let path = "${r.root}artex.pkg"
+    if read_or_empty(path) != text && !dp_put(path, text) { return "cannot write ${path}" }
+    let w = dp_lock(r, new)
+    if len(w) == 0 { dp_told(old, new) }
+    w
+}
+fn dp_has(m: Dyn, name: Str) -> Bool { for d in get(m, "deps") { if d[0] == name { return true } }  false }
+// `line` after the last `dep` line, else at the end
+fn dp_insert(text: Str, m: Dyn, line: Str) -> Str {
+    var at := 0
+    for d in get(m, "deps") { if d[2] > at { at := d[2] } }
+    var out := ""
+    var i := 0
+    for l in pj_lines(text, 0, list()) { i := i + 1  out := if i == at { "${out}${l}\n${line}\n" } else { "${out}${l}\n" } }
+    if at == 0 { "${out}${line}\n" } else { out }
+}
+// the text without line `n`
+fn dp_cut(text: Str, n: i64) -> Str {
+    var out := ""
+    var i := 0
+    for l in pj_lines(text, 0, list()) { i := i + 1  if i != n { out := "${out}${l}\n" } }
+    out
+}
+// a package's own name as a name for `use`: `-` becomes `_`
+fn dp_id(s: Str) -> Str { var o := ""  for i in 0..len(s) { o := concat(o, if s[i] == "-" { "_" } else { s[i] }) }  o }
+fn dp_add(root: Str, text: Str, m: Dyn, picks: Dyn, flags: Dyn, src0: Str, ver0: Str, as_: Str) -> Str {
+    let old = lk_copy(picks)
+    let r0 = dp_run(root, picks, m, flags)
+    var src := src0
+    var ver := ver0
+    var name := as_
+    if pj_starts(src, "./") || pj_starts(src, "../") {
+        if len(ver) > 0 { return "a directory has no version" }
+        if len(root) > 0 { return "run this in the directory of `artex.pkg`: `${src}` is written there as it stands" }
+        let its = read_or_empty("${src}/artex.pkg")
+        if len(its) == 0 { return "`${src}` is no package: it has no `artex.pkg`" }
+        if len(name) == 0 { name := dp_id(get(pj_manifest(its), "name")) }
+    } else {
+        // `github.com/ada/json` is what people paste
+        if pj_find(src, ":", 0) == len(src) && pj_find(src, ".", 0) < pj_find(src, "/", 0) && pj_find(src, "/", 0) < len(src) { src := "https://${src}" }
+        src := lk_url(src)
+        let ue = pj_url_err(src)
+        if len(ue) > 0 { return ue }
+        if len(ver) > 0 && !pj_version_ok(ver) && !lv_commit(ver) { return "`${ver}` is neither a version such as 1.4.0 nor a commit of 40 digits" }
+        for d in get(m, "deps") { if dp_url(d) && lk_url(d[1]) == src && (len(ver) == 0 || lk_key(src, ver) == lk_key(d[1], d[3])) { return "`artex.pkg` line ${d[2]} has this package already: `dep ${d[0]}`\nhelp: `ax update ${d[0]}` takes the newest release of its major version; for another one edit the line" } }
+        if r0.locked { return "`--locked` forbids a change of `artex.lock`" }
+        if len(lk_cache()) == 0 { return "there is no place for packages: set HOME or XDG_CACHE_HOME" }
+        if r0.offline { return "`ax add` asks the repository, and the network may not be used" }
+        if !lv_commit(ver) { let (v, ve) = dp_choose(src, ver)  if len(ve) > 0 { return ve }  if len(ver) == 0 { ver := v } }
+        let (l, fe) = dp_fetch(src, ver, [])
+        if len(fe) > 0 { return fe }
+        let got: Lock = l
+        let k = lk_key(src, ver)
+        let have = has(picks, k) && !lv_commit(ver) && { let o: Lock = get(picks, k)  lv_ok(o.ver, ver) }
+        if !have { insert(picks, k, l)  0 }
+        if len(name) == 0 && got.name != "-" { name := dp_id(got.name) }
+    }
+    if len(name) == 0 { return "the package has no name of its own; give it one: `ax add ${src0} --as NAME`" }
+    if !pj_id_ok(name) { return "`${name}` is no name for a package: a letter, then letters, digits and `_`" }
+    if dp_has(m, name) { return "`artex.pkg` has a `dep ${name}` already; give this one another name: `--as NAME`" }
+    let new = dp_insert(text, m, "dep ${name} = ${src}${dp_if(len(ver) > 0, " ", ver)}")
+    let nm = pj_manifest(new)
+    if len(get(nm, "err")) > 0 { return get(nm, "err") }
+    let e = dp_apply(dp_run(root, picks, nm, flags), old, new)
+    if len(e) == 0 { eprint("added `dep ${name}`: use ${name}::MODULE") }
+    e
+}
+fn dp_remove(root: Str, text: Str, m: Dyn, picks: Dyn, flags: Dyn, name: Str) -> Str {
+    for d in get(m, "deps") {
+        if d[0] == name {
+            for l in get(m, "locals") { if l[0] == name { return "`artex.pkg` line ${l[2]} has a `local ${name}`; take that line out first" } }
+            let new = dp_cut(text, d[2])
+            let e = dp_apply(dp_run(root, picks, pj_manifest(new), flags), lk_copy(picks), new)
+            if len(e) == 0 { eprint("removed `dep ${name}`") }
+            return e
+        }
+    }
+    "`artex.pkg` has no `dep ${name}`"
+}
+fn dp_update(root: Str, m: Dyn, picks: Dyn, flags: Dyn, name: Str) -> Str {
+    let from = dict()
+    var hit := false
+    for k in keys(picks) {
+        let l: Lock = get(picks, k)
+        var is := len(name) == 0 || l.name == name
+        for d in get(m, "deps") { if dp_url(d) && d[0] == name && lk_key(d[1], d[3]) == k { is := true } }
+        if is { hit := true } else { insert(from, k, l)  0 }
+    }
+    if len(name) > 0 && !hit { return "no package of `artex.lock` is called `${name}`" }
+    let r = dp_run(root, from, m, flags)
+    let (new, e) = dp_solve(r)
+    if len(e) > 0 { return e }
+    let w = dp_lock(r, new)
+    if len(w) == 0 && dp_told(picks, new) == 0 { eprint("nothing newer") }
+    w
+}
+fn dp_install(root: Str, m: Dyn, picks: Dyn, flags: Dyn) -> Str {
+    let r = dp_run(root, lk_copy(picks), m, flags)
+    let (new, e) = dp_solve(r)
+    if len(e) > 0 { return e }
+    let w = dp_lock(r, new)
+    if len(w) == 0 { dp_told(picks, new)  eprint("${len(new)} package${if len(new) == 1 { "" } else { "s" }} from repositories, all here") }
+    w
+}
+fn dp_tree(root: Str, m: Dyn, picks: Dyn, flags: Dyn) -> Str {
+    let r = dp_run(root, picks, m, flags)
+    let (new, e) = dp_solve(r)
+    if len(e) > 0 { return e }
+    print(if len(get(m, "name")) > 0 { get(m, "name") } else { "this package" })
+    dp_twig(r, root, m, "", dict())
+    ""
+}
+fn dp_twig(r: Run, dir: Str, m: Dyn, pad: Str, been: Dyn) -> i64 {
+    let ds: List[Dyn] = get(m, "deps")
+    for i in 0..len(ds) {
+        let d = ds[i]
+        let end = i + 1 == len(ds)
+        var to := ""
+        var what := d[1]
+        if !dp_url(d) { to := pk_join(dir, d[1]) }
+        else if has(r.local, lk_url(d[1])) { to := get(r.local, lk_url(d[1]))  what := "${to} (local)" }
+        else { let l: Lock = get(r.picks, lk_key(d[1], d[3]))  to := lk_dir(l.hash)  what := "${dp_ver(l)}  ${l.url}" }
+        let again = has(been, to)
+        let m2 = pj_manifest(read_or_empty("${to}artex.pkg"))
+        print("${pad}${if end { "└── " } else { "├── " }}${d[0]} ${what}${if again && len(get(m2, "deps")) > 0 { "  (as above)" } else { "" }}")
+        if !again { insert(been, to, 1)  dp_twig(r, to, m2, "${pad}${if end { "    " } else { "│   " }}", been) }
+    }
+    0
+}

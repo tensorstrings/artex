@@ -202,19 +202,26 @@ shadowed on the interpreter tier. See [stdlib](stdlib.md) for the list and
 
 ## Operators
 
-From tightest to loosest, as implemented (`*`, `/`, `%` associate left to right; so do `+` and `-`):
+From tightest to loosest, as implemented (all but the comparisons associate left to right):
 
 | Operators | Meaning |
 |---|---|
-| `!` `-` (prefix) | boolean negation, numeric negation |
+| `!` `-` `~` (prefix) | boolean negation, numeric negation, all bits turned over |
 | `*` `/` `%` | multiply, truncating divide, remainder |
 | `+` `-` | add, subtract; `+` also joins two `Str` |
+| `<<` `>>` | shift left, where bits fall off; shift right, which keeps the sign. The count must be in 0..62 |
+| `&` | bits that are 1 in both |
+| `^` | bits that differ |
+| `\|` | bits that are 1 in either |
 | `<` `<=` `>` `>=` `==` `!=` | comparison; comparisons do not chain (`a < b < c` is an error, write `a < b && b < c`) |
 | `&&` | short-circuit and |
 | `\|\|` | short-circuit or |
 | `->` | pipe (see [functions](functions.md)) |
 | `:=` | rebind a `var` (a statement, not an expression) |
 
+The bit operators take integers and bind tighter than comparisons, so `x & 1 == 0` needs no parentheses. In a pattern `|` still
+separates alternatives.
+
 Ranges (`a..b`, `a..=b`) are legal only in a `for` header.
 
-*Design notes: ADR-0105 to ADR-0109 (control-flow and literal syntax), ADR-0016 (comments).*
+*Design notes: ADR-0254 (bit operators), ADR-0105 to ADR-0109 (control-flow and literal syntax), ADR-0016 (comments).*

@@ -131,6 +131,7 @@ runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<
 | Verb | What it does |
 |---|---|
 | `ax new <name>` | create a project (see [starting a project](#starting-a-project)). |
+| `ax add`, `remove`, `update`, `tree`, `install` | packages from git repositories and directories. See [packages from git](modules.md#packages-from-git). |
 | `ax check [--json] [--native-only] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. A call whose instance only the values can choose ([interfaces](types.md)) gives a `warning` before the `ok`; `--native-only` makes it an error. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1; a warning does not change it. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
 | `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
@@ -654,7 +655,7 @@ error[AX0005]: type error in `double`: ...
 | AX0023 | ambiguous bare name imported from two modules |
 | AX0024 | pipe misuse |
 | AX0025 | directed-perform receiver is not a capability, `with` names an undeclared handler, or a handler is for the builtin `IO` |
-| AX0026 | the same type name declared in two modules |
+| AX0026 | a type name that two modules declare, and nothing says which is meant |
 | AX0027 | handler clause resumes more or fewer times than the operation allows |
 | AX0028 | operation multiplicity and result type disagree |
 | AX0029 | multi-shot operation with more than three arguments |

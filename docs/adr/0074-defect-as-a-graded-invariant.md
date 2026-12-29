@@ -113,3 +113,16 @@ bodies. The fold statement this ADR dreamed of is **rung-(c)-gated**: it needs l
 sites the dispatch rung creates. The quantale arithmetic of this ADR (`+`/`max`/`≤` over
 integer ticks) is untouched by this note — what is corrected is only the claim that those
 ticks, multiplied out, constitute a proved `2nε` numerical bound.
+
+## Correction (2026-12-29, artex-08uz): what cannot be counted is refused
+
+"No loop/recursion accounting" above was read by the checker as "a loop counts once and a recursion nothing". So `defect <= 0` accepted a loop of a
+thousand steps, a call of an undeclared function that stepped, a lambda, a function passed by name, and a handler clause.
+
+- The count is now `defect.ax`, a walk of its own. A count is a number or "unknown" with its reason, and unknown is refused.
+- An undeclared callee is counted by its body. A function value is counted where it is called, with what is known of it.
+- `for` with two written bounds multiplies. Any other loop, and a recursion, must add up to 0.
+- `defect k` is checked against the body as `defect <= k` is. The number of a leaf stays a statement of its author.
+- Not done: bounds that depend on a parameter (`defect <= 2 * n`), a loop whose error shrinks by a fixed factor each turn (its sum has a limit), and
+  numbers that are no integers. The value at run time is measured by nothing yet
+  ([the audit](../design/differentiable-and-measured-2026-12-29.md)).

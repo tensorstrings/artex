@@ -26,7 +26,7 @@ if [[ -z "${AX_MLIR_BIN:-}" && -d "$HOME/.cache/artex-mlir/bin" ]]; then export 
 ulimit -s unlimited 2>/dev/null; t0=$SECONDS; bad=""
 at() { echo "$1: $((SECONDS - t0)) s"; }
 scripts/rebuild-native.sh > "$L"/rebuild.log 2>&1 || { echo rebuild FAILED; tail -20 "$L"/rebuild.log; exit 1; }
-scripts/seed-check.sh "$(git merge-base HEAD origin/main 2>/dev/null)" || exit 1
+scripts/seed-check.sh "$(git merge-base HEAD "${AX_GATE_BASE:-origin/main}" 2>/dev/null)" || exit 1    # AX_GATE_BASE: the branch this one stands on
 at "built after"
 C=$(mktemp -d "$cache/copy.XXXXXX"); trap 'rm -rf "$C"' EXIT
 mkdir "$C/tree" "$C/tmp"; tar --exclude=.git --exclude='*__ntest*' -cf - . | tar -C "$C/tree" -xf - || exit 1
@@ -47,12 +47,14 @@ r llvmsuite own env AX_BACKEND=llvm AX_TEST_J="$J" scripts/ax-test.sh &
 ( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
   r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r replay python3 scripts/ax-replay-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4
-  r loopexit python3 scripts/ax-loopexit-fuzz.py 1 200 4; r mix own python3 scripts/ax-mix-fuzz.py 1 150 4 --keep="$L" ) &
+  r loopexit python3 scripts/ax-loopexit-fuzz.py 1 200 4; r mix python3 scripts/ax-mix-fuzz.py 1 150 4 ) &
 r smoke scripts/native-smoke.sh &
 r lint scripts/lint-own.sh &      # only findings that are not in a lint.baseline fail (ADR-0253)
+r packages scripts/packages-smoke.sh &
 r llvmsmoke own env AX_BACKEND=llvm scripts/native-smoke.sh &
 ( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
-  for f in compiler/proofs/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
+  for f in compiler/proofs/*.lean compiler/proofs/selfproof/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
+( r coremodel compiler/proofs/core/check.sh 400 4 ) &
 for part in forms refuse divide self jit; do r owntest-$part own python3 scripts/ax-own-test.py -j 6 --part $part & done
 r owntest-planted own python3 scripts/ax-own-test.py -j 6 --part planted --no-gc &    # the comparison without the collector, then the planted errors
 r owntest-agree-gc own python3 scripts/ax-own-test.py -j 6 --part agree --gc-only &
@@ -64,7 +66,7 @@ r restricted scripts/ax-restricted-test.sh &
 r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
 wait
 at "all after"
-for n in lint suite llvmsuite loops table fuse join tier split fnval loopexit mix smoke llvmsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
+for n in lint packages suite llvmsuite loops table fuse join tier split replay fnval loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
   if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]
