@@ -117,6 +117,7 @@ class Gen:
     def lemma(s):
         vs = ["x", "y"][:s.r.randint(1, 2)]; e = s.ex(s.r.randint(1, 2), vs)
         pre = [("&&", ("<=", ("n", s.r.choice([0, -5, LO])), ("v", v)), ("<=", ("v", v), ("n", s.r.choice([9, 255, HI])))) if s.r.random() < .25 else None for v in vs]
+        if s.r.random() < .3: return vs, pre, None, s.r.choice([("<=", e, ("n", HI)), (">=", e, ("n", LO))])   # true of 63 bits only
         return vs, pre, None, (s.r.choice(["==", "==", "==", "<=", ">="]), e, s.same(e))
     def inputs(s, vs, k, wide=False):
         r = s.r; one = lambda: r.choice([r.choice(WIDE), r.randint(-2**80, 2**80), r.choice(EDGE)] if wide and r.random() < .6 else [r.choice(EDGE), r.randint(-9, 70), r.randint(LO, HI), r.randint(LO, HI) >> r.randint(1, 60)])
