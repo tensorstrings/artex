@@ -4,6 +4,7 @@
 // fits, which is nearly everything, and `VWide` for the rest. An integer always has the first form when it
 // can, so two equal integers look the same.
 
+use bytes::{buf, buf_free, text_at, text_start}
 use std::sb::{sb_new, sb_push, sb_push_char, sb_build}
 use std::str::{fmt_fixed}
 
@@ -344,12 +345,14 @@ pub fn to_num(v: Value) -> Value {
     }
 }
 
-// '-' with no number behind it is -0.0 in SQLite
+// '-' with no number or with 0 behind it is -0.0 in SQLite
 fn text_f64(s: Str) -> f64 {
     let t = scan_num(s)
-    if t.from == t.to { return if t.from < len(s) && s[t.from] == "-" { -0.0 } else { 0.0 } }
+    let zero = if t.from < len(s) && s[t.from] == "-" { -0.0 } else { 0.0 }
+    if t.from == t.to { return zero }
     match num_prefix(s, t) {
         VReal(x) => x,
+        VInt(0) => zero,
         n => int_f64(n),
     }
 }
@@ -434,7 +437,7 @@ pub fn apply_aff(v: Value, a: Aff) -> Value {
                 VText(s) => v,
                 VBlob(s) => v,
                 VNull => v,
-                _ => VText(to_text(v)),
+                _ => VText(text_of(v)),
             }
         },
         AffNone => v,
@@ -473,11 +476,11 @@ pub fn cast(v: Value, a: Aff) -> Value {
         VNull => v,
         _ => {
             match a {
-                AffText => VText(to_text(v)),
+                AffText => VText(text_of(v)),
                 AffBlob => {
                     match v {
                         VBlob(s) => v,
-                        _ => VBlob(to_text(v)),
+                        _ => VBlob(text_of(v)),
                     }
                 },
                 AffNone => v,
@@ -514,7 +517,7 @@ pub fn whole_num(v: Value) -> Value {
 // ── texts ──────────────────────────────────────────────────────────────────────────────────────────────
 
 /// The value as a text, as SQL converts it; NULL gives "".
-pub fn to_text(v: Value) -> Str {
+pub fn text_of(v: Value) -> Str {
     match v {
         VNull => "",
         VInt(n) => int_to_str(n),
@@ -612,6 +615,12 @@ pub fn real_text(x: f64) -> Str {
     concat(sign, digits_text(d, e, 14))
 }
 
+/// The text of a real that needs its exact digits; `w` is where its bits lie.
+pub fn real_text_slow(w: Ptr[u32]) -> Str {
+    let p = w as Ptr[f64]
+    real_text(p[0])
+}
+
 /// A real with as many digits as it takes to read the same number back.
 pub fn real_exact(x: f64) -> Str {
     if x == 0.0 && 1.0 / x < 0.0 { return "-0.0" }
@@ -676,7 +685,7 @@ pub fn quoted(v: Value) -> Str {
             let s = real_text(x)
             if fval(s) == x { s } else { real_exact(x) }
         },
-        _ => to_text(v),
+        _ => text_of(v),
     }
 }
 
@@ -695,15 +704,17 @@ pub enum Coll {
     CollUtf16be,
 }
 
-fn fold_case(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+pub fn fold_case(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
 
 fn cmp_nocase(a: Str, b: Str) -> i64 {
     let n = min(len(a), len(b))
-    for i in 0..n {
-        let d = fold_case(ord(a[i])) - fold_case(ord(b[i]))
-        if d != 0 { return d }
+    var i := 0
+    var d := 0
+    while d == 0 && i < n {
+        d := fold_case(ord(a[i])) - fold_case(ord(b[i]))
+        i := i + 1
     }
-    len(a) - len(b)
+    if d != 0 { d } else { len(a) - len(b) }
 }
 
 /// `s` without the spaces at its end.
@@ -774,31 +785,6 @@ pub fn cmp_values(a: Value, b: Value, c: Coll) -> i64 {
     }
 }
 
-/// A text that two values share exactly when `cmp_values` finds them equal: a key for grouping.
-pub fn value_key(v: Value, c: Coll) -> Str {
-    match v {
-        VNull => "n",
-        VInt(n) => concat("i", int_to_str(n)),
-        VWide(h, l) => concat("i", int_text(v)),
-        VReal(x) => {
-            match real_to_int(x) {
-                VReal(y) if y == -9223372036854775808.0 => "i-9223372036854775808",
-                VReal(y) => concat("r", to_str(y)),
-                n => concat("i", int_text(n)),
-            }
-        },
-        VText(s) => {
-            let t = match c {
-                CollNocase => std::str::to_lower(s),
-                CollRtrim => rtrimmed(s),
-                _ => s,
-            }
-            "t${len(t)}:${t}"
-        },
-        VBlob(s) => "b${len(s)}:${s}",
-    }
-}
-
 // ── UTF-8 and UTF-16 ───────────────────────────────────────────────────────────────────────────────────
 
 /// The code point that starts at byte `i` of `s`, and how many bytes it takes: see `point` and `width`.
@@ -848,26 +834,44 @@ pub fn push_code(b: Dyn, c: i64) -> i64 {
     0
 }
 
-fn unit16(s: Str, i: i64, big: Bool) -> i64 {
-    if big { ord(s[i]) << 8 | ord(s[i + 1]) } else { ord(s[i]) | ord(s[i + 1]) << 8 }
-}
-
 /// UTF-16 bytes as UTF-8. A half of a pair takes the next unit as its other half, whatever
 /// that is, as SQLite does; an odd byte at the end is dropped.
 pub fn utf8_of(s: Str, big: Bool) -> Str {
-    let n = len(s) / 2 * 2
-    let b = sb_new(n)
+    let p = buf(len(s) / 2 * 3 + 4)
+    let out = text_at(p, 0, utf8_to(text_start(s), len(s), big, p))
+    buf_free(p)
+    out
+}
+
+/// The same from `n` bytes at `p` to `q`, where 3 bytes for each 2 are enough: how many it wrote.
+pub fn utf8_to(p: Ptr[u8], n: i64, big: Bool, q: Ptr[u8]) -> i64 {
+    let hi = if big { 0 } else { 1 }
+    let lo = 1 - hi
+    let end = n - 1
     var i := 0
-    while i < n {
-        let u = unit16(s, i, big)
+    var o := 0
+    while i < end {
+        var c := p[i + hi] << 8 | p[i + lo]
         i := i + 2
-        if u < 0xD800 || u > 0xDFFF || i >= n { push_code(b, u) } else {
-            let v = unit16(s, i, big)
+        if c >= 0xD800 && c <= 0xDFFF && i < end {
+            c := 0x10000 + ((c & 0x3FF) << 10) + ((p[i + hi] << 8 | p[i + lo]) & 0x3FF)
             i := i + 2
-            push_code(b, 0x10000 + ((u & 0x3FF) << 10) + (v & 0x3FF))
         }
+        o := o + put_code(q, o, c)
     }
-    sb_build(b)
+    o
+}
+
+/// Write the code point `c` as UTF-8 to byte `i`: how many bytes that took.
+pub fn put_code(p: Ptr[u8], i: i64, c: i64) -> i64 {
+    if c < 0x80 {
+        p[i] := c
+        return 1
+    }
+    let n = if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    p[i] := (if n == 2 { 0xC0 } else if n == 3 { 0xE0 } else { 0xF0 }) | c >> 6 * (n - 1)
+    for k in 1..n { p[i + k] := 0x80 | c >> 6 * (n - 1 - k) & 63 }
+    n
 }
 
 /// UTF-8 as UTF-16 bytes.
@@ -922,7 +926,7 @@ fn is_null_value(v: Value) -> Bool {
 pub fn arith(op: Op, a: Value, b: Value) -> Value {
     if is_null_value(a) || is_null_value(b) { return VNull }
     match op {
-        Concat => return VText(concat(to_text(a), to_text(b))),
+        Concat => return VText(concat(text_of(a), text_of(b))),
         BitAnd => {
             let x = to_int(a)
             let y = to_int(b)

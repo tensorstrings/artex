@@ -295,7 +295,7 @@ def one(seed):
         open(d + "/p.ax", "w").write(src)
         env = {"AX_STD_DIR": ROOT + "/lib/std"}
         for t in ("eval", "prep"): res[t] = run([AXC, "interp-run", "p.ax"], {**env, "AX_INTERP": t}, d)
-        for t, g in (("native", "0"), ("gc", "1")):
+        for t, g in (("native", "0"),) + ((("gc", "1"),) if not os.environ.get("AX_DROPS") else ()):
             b = run([ROOT + "/scripts/ax", "build", "--native-only", "p.ax"], {**env, "AX_GC": g}, d)
             res[t] = run(["./p"], {"AX_GC_STRESS": "2000"} if g == "1" else {}, d) if b[0] == 0 else ("nobuild", b[1])
     return seed, src, want, res

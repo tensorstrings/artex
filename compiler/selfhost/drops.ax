@@ -13,6 +13,7 @@
 //
 // A drop frees the cell and the block only it points to (the bytes of a Str, the items of a List). What a list or a struct holds stays:
 // it can be known elsewhere. A value that comes back from a function, and that nothing else knows, is freed by the caller.
+// A container that owns its parts is freed with them: see `owned parts` below.
 //
 // Anything not recognised escapes. So a new form of line makes the pass free less, and not wrongly.
 
@@ -27,21 +28,33 @@ struct DFn { name: Str, lo: i64, hi: i64, ps: List[Str] }
 // How a name comes about (kind): 0 a value; 1 an address in the cell `base`, at word `off` (-1 unknown); 2 the address of the cell's block, as
 // an integer; 3 an address in that block; 4 a number or something else that cannot lead back to a cell
 struct DSt {
+    own: Str,                                           // the function
     ids: Dict[Str, i64], names: List[Str], up: List[i64], kind: List[i64], base: List[i64], off: List[i64], slot: List[i64], seen: List[i64],
-    esc: List[i64], src: List[i64],                    // by name, joined at its root: escapes; 1 made here, 2 a parameter, 4 from elsewhere
-    deps: List[i64],                                    // pairs: a result, the argument it can point into
+    // by name, joined at its root: escapes; 1 made here, 2 a parameter, 4 from elsewhere, 8 can be a machine word, 16 made here with
+    // parts from elsewhere
+    esc: List[i64], src: List[i64],
+    // the same: escapes in another way than into a container; a part of it is known elsewhere; something in it came as a parameter; a
+    // part of it is a result
+    hard: List[i64], leak: List[i64], held: List[i64], quer: List[i64],
+    parts: List[i64],                                   // pairs: a name, the container it is a part of
+    puts: List[i64],                                    // threes: line, value (-1: a machine word), the container it goes into
+    num: Dict[Str, i64],                                // 1: surely an integer or a Bool; 2: a text. The emitter says so (llvm.ax ll_hint)
+    deps: List[i64],                                    // threes: a result, an argument, and 1 the result can be it, 2 or point into it
     sites: List[i64],                                   // pairs: line, name of the result
     guard: Dict[Str, List[i64]],                        // the result can be one of these arguments itself
-    rets: List[i64], us: List[List[i64]], ds: List[i64], phis: List[i64], callee: List[Str]
+    rets: List[i64], us: List[List[i64]], ds: List[i64], phis: List[i64], callee: List[Str],
+    outs: List[i64],                                    // threes: a loop's result that is not the function's: its number, the name or -1, the line
+    call: List[List[Str]], got: List[Dict[Str, i64]]    // one element each: the last call [name, arguments ..], while its results can still be read; those that were
 }
 
-fn dr_new(n: i64) -> DSt {
+fn dr_new(own: Str, n: i64) -> DSt {
     let us: List[List[i64]] = list()
     let ds: List[i64] = list()
     let cs: List[Str] = list()
+    let none: List[Str] = list()
     var i := 0
     while i < n { push(us, list())  push(ds, 0 - 1)  push(cs, "")  i := i + 1 }
-    DSt(dict(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), dict(), list(), us, ds, list(), cs)
+    DSt(own, dict(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), list(), dict(), list(), list(), dict(), list(), us, ds, list(), cs, list(), [none], [dict()])
 }
 fn dr_id(s: DSt, n: Str) -> i64 {
     let k = get_or(s.ids, n, 0 - 1)
@@ -49,6 +62,7 @@ fn dr_id(s: DSt, n: Str) -> i64 {
     let i = len(s.names)
     insert(s.ids, n, i)
     push(s.names, n)  push(s.up, i)  push(s.kind, 0)  push(s.base, 0 - 1)  push(s.off, 0)  push(s.slot, 0)  push(s.seen, 0)  push(s.esc, 0)  push(s.src, 0)
+    push(s.hard, 0)  push(s.leak, 0)  push(s.held, 0)  push(s.quer, 0)
     i
 }
 fn dr_root(s: DSt, i: i64) -> i64 {
@@ -63,19 +77,29 @@ fn dr_join(s: DSt, a: i64, b: i64) -> i64 {
         set(s.up, y, x)
         set(s.esc, x, max(s.esc[x], s.esc[y]))
         set(s.src, x, s.src[x] | s.src[y])
+        for l in [s.hard, s.leak, s.held, s.quer] { set(l, x, max(l[x], l[y])) }
     }
     0
 }
 // the cell a name leads to, or -1
 fn dr_cell(s: DSt, i: i64) -> i64 { let k = s.kind[i]  if k == 0 { i } else if k == 4 { 0 - 1 } else { s.base[i] } }
-fn dr_esc(s: DSt, i: i64) -> i64 { let c = dr_cell(s, i)  if c >= 0 { set(s.esc, dr_root(s, c), 1) }  0 }
-fn dr_src(s: DSt, i: i64, b: i64) -> i64 { let r = dr_root(s, i)  set(s.src, r, s.src[r] | b)  0 }
+fn dr_esc(s: DSt, i: i64) -> i64 { let c = dr_cell(s, i)  if c >= 0 { set(s.esc, dr_root(s, c), 1)  set(s.hard, dr_root(s, c), 1) }  0 }
+fn dr_num(s: DSt, i: i64) -> i64 { get_or(s.num, s.names[i], 0) }
+fn dr_src(s: DSt, i: i64, b: i64) -> i64 { let t = dr_num(s, i)  if t != 1 && !(t == 2 && b == 16) { let r = dr_root(s, i)  set(s.src, r, s.src[r] | b) }  0 }
+fn dr_leak(s: DSt, i: i64) -> i64 { if dr_num(s, i) == 0 { set(s.leak, dr_root(s, i), 1) }  0 }
+// `i`, no value itself, goes where a value is kept: an integer the emitter vouches for, a machine word, or a word read out of a cell by its
+// place in memory. That can be a value too, and then it is a part of the cell
+fn dr_word8(s: DSt, i: i64, to: i64) -> i64 {
+    if dr_num(s, i) == 1 { 0 } else if s.kind[i] == 4 { dr_src(s, to, 8) } else { dr_part_of(s, to, s.base[i])  dr_src(s, to, 4) }
+}
 // a name of another kind than a value. When it was read before this line, a use may have been judged wrongly
 fn dr_kind(s: DSt, i: i64, k: i64, base: i64, off: i64) -> i64 {
     if s.seen[i] == 1 { dr_esc(s, i)  if base >= 0 { dr_esc(s, base) } }
     set(s.kind, i, k)  set(s.base, i, base)  set(s.off, i, off)
     0
 }
+// a name for the machine word or the integer `i` as a result
+fn dr_raw(s: DSt, i: i64) -> i64 { let w = dr_id(s, if s.kind[i] == 4 && dr_num(s, i) == 1 { "%.int" } else { "%.word" })  if s.names[w] == "%.word" { dr_src(s, w, 8) }  w }
 fn dr_use(s: DSt, at: i64, i: i64) -> i64 { set(s.seen, i, 1)  push(s.us[at], i)  0 }
 
 // ─── reading a line ──────────────────────────────────────────────────────────────────────────
@@ -121,23 +145,55 @@ fn dr_all(l: Str) -> List[Str] {
 }
 
 // ─── what the runtime's functions do ───────────────────────────────────────────────────────────
-// A letter for each argument: b read only; k kept; u the result is this argument; d the result can be it, or point into it.
+// A letter for each argument: b read only; k kept; u the result is this argument; i the result can be it; d and can point into it.
 // Then `:` and the result: F made by the call and known to nobody else; M the same, unless it is a `d` argument; G from elsewhere;
-// N nothing that could be freed. A function that is not here keeps everything.
+// N nothing that could be freed. A function that is not here keeps everything. A loop with more than one result (llvm.ax @lvr) has
+// such a text for each, with `;` between: first the function's own result, then the others by number.
 fn dr_rt() -> Dict[Str, Str] {
+    let t = dr_rt1()
+    let d = dr_rt2()
+    for k in keys(t) { let a = t[k]  let n = dr_colon(a)  insert(t, k, a + ":" + get_or(d, k, dr_ns("B", n) + ":D")) }
+    t
+}
+fn dr_ns(c: Str, n: i64) -> Str { if n < 1 { "" } else { c + dr_ns(c, n - 1) } }
+// The same for what an argument holds: B nothing of it becomes known; Q the result is a part of it; X parts of it become known; V the
+// argument goes into the result or another argument, and nowhere else. Then D: a new result has parts of its own only. All B and D
+// when it is not here. A text or a number has no parts, and what is said about lists does not touch it (dr_leak).
+fn dr_rt2() -> Dict[Str, Str] {
+    {"ax_arith_add": "XX:-", "ax_list_cat": "XX:-", "ax_dict_copy": "X:-", "ax_keys": "X:-", "ax_slice_of": "XBB:-", "ax_slice_from": "XB:-", "ax_ctor": "BBVVV:D", "ax_ctor_set": "BBV:D",
+        "ax_push": "BV:D", "ax_set": "BBV:D", "ax_set_p": "BBVB:D", "ax_insert": "BVV:D", "ax_insert_p": "BVVB:D", "ax_rt_insert_at": "BVVBB:D", "ax_closure_set": "BBX:D", "ax_closure_cap": "QB:-", "ax_rt_callee": "BBB:-",
+        "ax_rt_field": "QBB:-", "ax_field": "QB:-", "ax_get": "QB:-", "ax_get_p": "QBB:-", "ax_get_slow": "QBB:-", "ax_rt_at": "QBB:-", "ax_index_at": "QB:-", "ax_index_at_p": "QBB:-", "ax_getor": "QBB:-", "ax_rt_getor_at": "QBBB:-"}
+}
+fn dr_rt1() -> Dict[Str, Str] {
     {"ax_int_to_str": "b:F", "ax_fstr": "b:F", "ax_concat": "bb:F", "ax_rt_concat3": "bbb:F", "ax_rt_concat4": "bbbb:F", "ax_rt_concat8": "bbbbbbbb:F",
         "ax_display": "b:F", "ax_arith_add": "bb:F", "ax_list_cat": "bb:F", "ax_list": ":F", "ax_dict": ":F", "ax_dict_copy": "b:F", "ax_keys": "b:F",
         "ax_ctor": "bbkkk:F", "ax_ctor_set": "ubk:N", "ax_read_file": "b:F", "ax_read_file_p": "bb:F", "ax_argv": "b:F", "ax_getenv": "b:F",
-        "ax_to_str": "d:M", "ax_render": "d:M", "ax_substr": "dbb:M", "ax_slice_of": "dbb:M", "ax_slice_from": "db:M", "ax_slice_str": "dbb:M",
+        "ax_to_str": "i:M", "ax_render": "i:M", "ax_substr": "dbb:M", "ax_slice_of": "dbb:M", "ax_slice_from": "db:M", "ax_slice_str": "dbb:M",
         "ax_push": "uk:N", "ax_set": "ubk:N", "ax_set_p": "ubkb:N", "ax_insert": "ukk:N", "ax_insert_p": "ukkb:N", "ax_rt_insert_at": "ukkbb:N",
         "ax_print": "u:N", "ax_eprint": "u:N", "ax_len": "b:N", "ax_ord": "b:N", "ax_ord_char_at": "bb:N", "ax_ord_index_p": "bbb:N", "ax_ord_index_slow": "bbb:N",
         "ax_char_at": "bb:N", "ax_chr": "b:N", "ax_char_eq1": "bbb:N", "ax_index_eq1_p": "bbbb:N", "ax_index_eq1_slow": "bbbb:N", "ax_rt_substr_eq": "bbbb:N",
         "ax_str_eq": "bb:N", "ax_eq": "bb:N", "ax_ne": "bb:N", "ax_ord_lt": "bb:N", "ax_ord_le": "bb:N", "ax_ord_gt": "bb:N", "ax_ord_ge": "bb:N", "ax_has": "bb:N",
         "ax_str_to_int": "b:N", "ax_isstr": "b:N", "ax_islist": "b:N", "ax_isflt": "b:N", "ax_cast_tag": "bb:N", "ax_cast_buf": "b:N", "ax_cast_cell": "b:N", "ax_cast_tup": "bb:N",
         "ax_vkey": "b:N", "ax_tkey": "b:N", "ax_rt_find": "bb:N", "ax_write_file": "bb:N", "ax_rt_field": "bbb:G", "ax_field": "bb:G", "ax_get": "bb:G", "ax_get_p": "bbb:G",
-        "ax_get_slow": "bbb:G", "ax_rt_at": "bbb:G", "ax_index_at": "bb:G", "ax_index_at_p": "bbb:G", "ax_getor": "bbd:G", "ax_rt_getor_at": "bbdb:G"}
+        "ax_get_slow": "bbb:G", "ax_rt_at": "bbb:G", "ax_index_at": "bb:G", "ax_index_at_p": "bbb:G", "ax_getor": "bbd:G", "ax_rt_getor_at": "bbdb:G",
+        // numbers: a float is a cell, new for each result
+        "ax_arith_ok": "bbb:N", "ax_arith_sub": "bb:F", "ax_arith_mul": "bb:F", "ax_arith_div": "bb:F", "ax_arith_mod": "bb:F", "ax_fmod": "bb:F", "ax_boxf": "b:F", "ax_itof": "b:F",
+        "ax_fval": "b:F", "ax_fadd": "bb:F", "ax_fsub": "bb:F", "ax_fmul": "bb:F", "ax_fdiv": "bb:F", "ax_min": "ii:M", "ax_max": "ii:M", "ax_abs": "i:M", "ax_unboxf": "b:N", "ax_numf": "bb:N", "ax_ftoi": "b:N",
+        "ax_flt": "bb:N", "ax_fle": "bb:N", "ax_feq": "bb:N", "ax_has_p": "bbb:N", "ax_closure_cap": "bb:G", "ax_closure_set": "ubk:N", "ax_rt_callee": "bbb:G"}
 }
 fn dr_colon(s: Str) -> i64 { dr_find(s, ":", 0) }
+// the text of result `k` (0: the function's own)
+fn dr_part(s: Str, k: i64) -> Str {
+    var a := 0
+    var n := k
+    while n > 0 { let q = dr_find(s, ";", a)  if q < 0 { return "" }  a := q + 1  n := n - 1 }
+    let e = dr_find(s, ";", a)
+    substr(s, a, (if e < 0 { len(s) } else { e }) - a)
+}
+fn dr_know(f: Str, sums: Dict[Str, Str], rt: Dict[Str, Str]) -> Str { if len(f) > 1 && ord(f) == 64 { get_or(sums, substr(f, 1, len(f) - 1), get_or(rt, substr(f, 1, len(f) - 1), "")) } else { "" } }
+// the number behind the last ` i64 ` of a place in an @lvr area, and the function it belongs to
+fn dr_lvr(p: Str) -> i64 { var e := len(p)  while e > 0 && ord(p[e - 1]) != 41 { e := e - 1 }  let w = dr_last(substr(p, 0, e - 1))  str_to_int(w) }
+fn dr_lvf(p: Str) -> Str { let a = dr_find(p, "@lvr.", 0)  if a < 0 { "" } else { dr_word(p, a + 5) } }
 
 fn dr_ovf(f: Str) -> Bool { dr_pre(f, 0, "@llvm.") && dr_find(f, ".with.overflow", 0) > 0 }
 
@@ -153,7 +209,15 @@ fn dr_call(s: DSt, l: Str, at: i64, from: i64, dst: Str, sums: Dict[Str, Str], r
     let f = substr(l, a, b - a)
     let args = if b < len(l) { dr_parts(l, b + 1, e - 1) } else { list() }
     set(s.callee, at, f)
-    let known = if len(f) > 1 && ord(f) == 64 { get_or(sums, substr(f, 1, len(f) - 1), get_or(rt, substr(f, 1, len(f) - 1), "")) } else { "" }
+    let known = dr_part(dr_know(f, sums, rt), 0)
+    if !dr_ovf(f) {
+        let c: List[Str] = list()
+        push(c, f)
+        for p in args { push(c, dr_last(p)) }
+        set(s.call, 0, c)
+        set(s.got, 0, dict())
+        0
+    }
     let r = if len(dst) > 0 { dr_id(s, dst) } else { 0 - 1 }
     if dr_is(f) { dr_use(s, at, dr_id(s, f)) }
     if dies { for n in dr_all(substr(l, b, len(l) - b)) { dr_use(s, at, dr_id(s, n)) }  return 0 }
@@ -165,37 +229,71 @@ fn dr_call(s: DSt, l: Str, at: i64, from: i64, dst: Str, sums: Dict[Str, Str], r
     let c = dr_colon(known)
     let res = if c >= 0 { substr(known, c + 1, 1) } else { "G" }
     let g: List[i64] = list()
+    let vs: List[i64] = list()                          // what goes into the others
+    let to: List[i64] = list()
+    if r >= 0 { push(to, r) }
     var j := 0
     while j < len(args) {
         let n = dr_last(args[j])
         if dr_is(n) {
             let i = dr_id(s, n)
             let how = if j < c { substr(known, j, 1) } else { "k" }
+            let deep = if j < c { substr(known, c + 3 + j, 1) } else { "X" }
             dr_use(s, at, i)
-            if s.kind[i] != 0 || how == "k" { dr_esc(s, i) }
+            if s.kind[i] == 0 {
+                if deep == "X" { dr_leak(s, i) } else if deep == "Q" && r >= 0 { dr_part_of(s, r, i) }
+                if deep == "V" { if dr_num(s, i) != 1 { push(vs, i) } } else { push(to, i) }
+            } else if deep == "V" && dr_num(s, i) != 1 { push(vs, 0 - 1) }
+            if s.kind[i] == 0 && how == "k" && deep == "V" { set(s.esc, dr_root(s, i), 1)  0 }
+            else if s.kind[i] != 0 || how == "k" { dr_esc(s, i) }
             else if r >= 0 {
-                if how == "u" { dr_join(s, r, i) } else if how == "d" { push(s.deps, r)  push(s.deps, i)  push(g, i)  0 }
+                if how == "u" { dr_join(s, r, i) } else if how == "d" || how == "i" { dr_dep(s, r, i, how)  push(g, i)  0 }
             }
         }
         j := j + 1
     }
-    if r >= 0 {
-        if res == "F" || res == "M" {
-            dr_src(s, r, 1)
-            push(s.sites, at)  push(s.sites, r)
-            insert(s.guard, dst, g)
-            0
-        } else if res == "G" { dr_src(s, r, 4) }
+    for v in vs { for t in to { push(s.puts, at)  push(s.puts, v)  push(s.puts, t)  0 } }
+    if r >= 0 { dr_made(s, r, at, res, g, c >= 0 && substr(known, 2 * c + 4, 1) == "D") } else { 0 }
+}
+fn dr_part_of(s: DSt, x: i64, c: i64) -> i64 { if dr_num(s, x) == 0 || dr_num(s, x) == 2 { push(s.parts, x)  push(s.parts, c) }  0 }
+fn dr_dep(s: DSt, r: i64, i: i64, how: Str) -> i64 { push(s.deps, r)  push(s.deps, i)  push(s.deps, if how == "d" { 2 } else { 1 })  0 }
+// the result `r` of a call; `g`: the arguments it can be
+fn dr_made(s: DSt, r: i64, at: i64, res: Str, g: List[i64], own: Bool) -> i64 {
+    if !own { dr_src(s, r, if res == "N" { 8 } else { 16 }) }
+    if res == "F" || res == "M" {
+        dr_src(s, r, 1)
+        push(s.sites, at)  push(s.sites, r)
+        insert(s.guard, s.names[r], g)
+        0
+    } else if res == "G" { dr_src(s, r, 4) } else { 0 }
+}
+// `i` is read from the area of the loop that was called last: one of its results
+fn dr_result(s: DSt, i: i64, at: i64, p: Str, sums: Dict[Str, Str], rt: Dict[Str, Str]) -> i64 {
+    let k = dr_lvr(p)
+    let xs = s.call[0]
+    if len(xs) == 0 || xs[0] != "@" + dr_lvf(p) { return dr_src(s, i, 4) }
+    let was = get_or(s.got[0], int_to_str(k), 0 - 1)
+    if was >= 0 { return dr_join(s, was, i) }
+    insert(s.got[0], int_to_str(k), i)
+    let t = dr_part(dr_know(xs[0], sums, rt), k + 1)
+    let c = dr_colon(t)
+    if c < 0 { return dr_src(s, i, 4) }
+    let g: List[i64] = list()
+    for j in 0..c {
+        let how = substr(t, j, 1)
+        if j + 1 < len(xs) && dr_is(xs[j + 1]) && (how == "d" || how == "i") { let x = dr_id(s, xs[j + 1])  dr_use(s, at, x)  dr_dep(s, i, x, how)  push(g, x)  0 }
+        if j + 1 < len(xs) && dr_is(xs[j + 1]) && substr(t, c + 3 + j, 1) == "Q" { let x = dr_id(s, xs[j + 1])  dr_use(s, at, x)  if s.kind[x] == 0 { dr_part_of(s, i, x) } }
     }
-    0
+    dr_made(s, i, at, substr(t, c + 1, 1), g, substr(t, 2 * c + 4, 1) == "D")
 }
 // one line; `dies`: the program ends behind it
 fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], dies: Bool) -> i64 {
-    if len(l) == 0 || ord(l) == 59 || ord(l[len(l) - 1]) == 58 || dr_pre(l, 0, "br label") || l == "unreachable" || l == "ret void" { return 0 }
+    if len(l) > 0 && ord(l[len(l) - 1]) == 58 { let none: List[Str] = list()  set(s.call, 0, none)  return 0 }
+    if len(l) == 0 || ord(l) == 59 || dr_pre(l, 0, "br label") || l == "unreachable" || l == "ret void" { return 0 }
     if dr_pre(l, 0, "br i1 ") { let w = dr_word(l, 6)  if dr_is(w) { dr_use(s, at, dr_id(s, w)) }  return 0 }
     if dr_pre(l, 0, "ret i64 ") {
         let w = dr_word(l, 8)
-        if dr_is(w) { let i = dr_id(s, w)  dr_use(s, at, i)  if s.kind[i] == 0 { push(s.rets, i)  0 } else { dr_esc(s, i) } }
+        if dr_is(w) { let i = dr_id(s, w)  dr_use(s, at, i)  if s.kind[i] == 0 { push(s.rets, i)  0 } else { push(s.rets, dr_raw(s, i))  dr_esc(s, i) } }
         return 0
     }
     if dr_pre(l, 0, "store i64 ") {
@@ -208,11 +306,17 @@ fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], di
             let q = dr_id(s, p)
             if s.slot[q] == 1 {
                 set(s.ds, at, q)
-                if vi >= 0 { if s.kind[vi] == 0 { dr_join(s, q, vi) } else { dr_esc(s, vi) } }
+                if vi >= 0 { if s.kind[vi] == 0 { dr_join(s, q, vi) } else { dr_word8(s, vi, q)  dr_esc(s, vi) } }
                 return 0
             }
             dr_use(s, at, q)
             dr_esc(s, q)
+        }
+        // a result of this function's own loop
+        if len(s.own) > 0 && dr_find(ps[1], "@lvr.", 0) > 0 && dr_lvf(ps[1]) == s.own {
+            if vi >= 0 && s.kind[vi] != 0 && s.kind[vi] != 4 { dr_esc(s, vi) }
+            push(s.outs, dr_lvr(ps[1]))  push(s.outs, if vi < 0 { 0 - 1 } else if s.kind[vi] == 0 { vi } else { dr_raw(s, vi) })  push(s.outs, at)
+            return 0
         }
         if vi >= 0 { dr_esc(s, vi) }
         return 0
@@ -232,6 +336,7 @@ fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], di
     if op == "load" {
         let ps = dr_parts(l, a, len(l))
         let p = dr_last(ps[1])
+        if ps[0] == "i64" && dr_find(ps[1], "@lvr.", 0) > 0 { return dr_result(s, i, at, ps[1], sums, rt) }
         if !dr_is(p) || dr_find(ps[1], "(", 0) >= 0 { dr_src(s, i, 4)  return 0 }
         let pi = dr_id(s, p)
         dr_use(s, at, pi)
@@ -241,6 +346,7 @@ fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], di
             if s.off[pi] == 0 || s.off[pi] == 1 { return dr_kind(s, i, 4, 0 - 1, 0) }
             return dr_kind(s, i, 2, s.base[pi], 0)
         }
+        if s.kind[pi] == 3 { dr_part_of(s, i, s.base[pi]) }
         dr_src(s, i, 4)
         return 0
     }
@@ -282,7 +388,7 @@ fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], di
         for p in ps {
             // [ value, %label ]
             let xs = dr_parts(p, 1, len(p) - 1)
-            if dr_is(xs[0]) { let x = dr_id(s, dr_word(xs[0], 0))  set(s.seen, x, 1)  if s.kind[x] == 0 { dr_join(s, i, x) } else { dr_esc(s, x) } }
+            if dr_is(xs[0]) { let x = dr_id(s, dr_word(xs[0], 0))  set(s.seen, x, 1)  if s.kind[x] == 0 { dr_join(s, i, x) } else { dr_word8(s, x, i)  dr_esc(s, x) } }
         }
         return 0
     }
@@ -291,7 +397,7 @@ fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], di
         let c = dr_last(ps[0])
         if dr_is(c) { dr_use(s, at, dr_id(s, c)) }
         let v = dr_pre(ps[1], 0, "i64 ")
-        for z in 1..3 { let n = dr_last(ps[z])  if dr_is(n) { let x = dr_id(s, n)  dr_use(s, at, x)  if v && s.kind[x] == 0 { dr_join(s, i, x) } else { dr_esc(s, x) } } }
+        for z in 1..3 { let n = dr_last(ps[z])  if dr_is(n) { let x = dr_id(s, n)  dr_use(s, at, x)  if v && s.kind[x] == 0 { dr_join(s, i, x) } else { if v { dr_word8(s, x, i) }  dr_esc(s, x) } } }
         if !v { dr_kind(s, i, 4, 0 - 1, 0) }
         return 0
     }
@@ -307,7 +413,10 @@ fn dr_line(s: DSt, l: Str, at: i64, sums: Dict[Str, Str], rt: Dict[Str, Str], di
     if fine { dr_kind(s, i, 4, 0 - 1, 0) } else { dr_src(s, i, 4)  dr_esc(s, i) }
 }
 fn dr_scan(ls: List[Str], f: DFn, sums: Dict[Str, Str], rt: Dict[Str, Str]) -> DSt {
-    let s = dr_new(f.hi - f.lo)
+    let s = dr_new(f.name, f.hi - f.lo)
+    for i in f.lo + 1..f.hi {
+        if ord(ls[i]) == 59 { if dr_pre(ls[i], 0, "; num %") { insert(s.num, dr_word(ls[i], 6), 1)  0 } else if dr_pre(ls[i], 0, "; str %") { insert(s.num, dr_word(ls[i], 6), 2)  0 } }
+    }
     for p in f.ps { dr_src(s, dr_id(s, p), 2) }
     var i := f.lo + 1
     while i < f.hi { dr_line(s, dr_trim(ls[i]), i - f.lo, sums, rt, ls[i + 1] == "unreachable")  i := i + 1 }
@@ -319,51 +428,230 @@ fn dr_scan(ls: List[Str], f: DFn, sums: Dict[Str, Str], rt: Dict[Str, Str]) -> D
         while k < len(s.deps) {
             let r = dr_root(s, s.deps[k])
             let x = dr_root(s, s.deps[k + 1])
-            if s.esc[r] > s.esc[x] { set(s.esc, x, s.esc[r])  more := true }
-            k := k + 2
+            if s.esc[r] > s.esc[x] || s.esc[r] > s.hard[x] { set(s.esc, x, 1)  set(s.hard, x, 1)  more := true }
+            k := k + 3
         }
     }
+    dr_owned(ls, f, s)
     s
 }
-// the roots whose value is returned, or that the result points into
-fn dr_returned(s: DSt) -> Dict[Str, i64] {
-    let out: Dict[Str, i64] = dict()
-    for r in s.rets { insert(out, int_to_str(dr_root(s, r)), 1) }
-    var more := len(s.rets) > 0
+
+// ─── owned parts ─────────────────────────────────────────────────────────────────────────────────
+// Which containers hold only what nobody else knows? For each value put into one, all of this must hold (dr_put_ok):
+//   * it was made here or came as a parameter, and escapes in no other way; it is no part of something else, and no view into it;
+//   * it is no machine word: a drop looks at the last bit to tell an address from an integer, and a raw address has none;
+//   * behind the line no name for it, for a part of it or for something that points into it is read again. So it goes into one place, once.
+// If one of them fails, both the container and the value count as known elsewhere (leak). A value that came as a parameter makes the
+// container `held`: it is not freed with its parts here, because only the caller knows whether these conditions hold there too. The caller
+// checks them at the call (letter V), and the result counts as owned only then.
+// Reading a part is no harm while it only lives as long as the container: the names for parts count as names for the container (dr_members).
+// A part that escapes, is put elsewhere or is returned leaks. An element that `set` or `insert` replaces is not freed.
+fn dr_owned(ls: List[Str], f: DFn, s: DSt) -> i64 {
+    if len(s.puts) == 0 && len(s.parts) == 0 && len(s.deps) == 0 { return 0 }
+    let ret: Dict[Str, i64] = dict()
+    for j in 0..dr_nouts(s) + 1 { for x in keys(dr_returned(s, if j == 0 { s.rets } else { dr_outs(s, j - 1) })) { insert(ret, x, 1)  0 } }
+    var ok: List[i64] := list()
+    var more := true
     while more {
         more := false
         var k := 0
         while k < len(s.deps) {
-            let x = int_to_str(dr_root(s, s.deps[k + 1]))
-            if has(out, int_to_str(dr_root(s, s.deps[k]))) && !has(out, x) { insert(out, x, 1)  more := true }
+            let r = dr_root(s, s.deps[k])
+            let x = dr_root(s, s.deps[k + 1])
+            if s.leak[r] != s.leak[x] { set(s.leak, r, 1)  set(s.leak, x, 1)  more := true }
+            if s.held[r] > s.held[x] { set(s.held, x, 1)  more := true }
+            if s.quer[r] > s.quer[x] { set(s.quer, x, 1)  more := true }
+            k := k + 3
+        }
+        k := 0
+        while k < len(s.parts) {
+            let x = dr_root(s, s.parts[k])
+            let c = dr_root(s, s.parts[k + 1])
+            if x != c {
+                if max(s.esc[x], s.leak[x]) > s.leak[c] { set(s.leak, c, 1)  more := true }
+                if (s.quer[x] == 1 || has(ret, int_to_str(x))) && s.quer[c] == 0 { set(s.quer, c, 1)  more := true }
+            } else if has(ret, int_to_str(x)) && s.quer[c] == 0 { set(s.quer, c, 1)  more := true }
             k := k + 2
+        }
+        if len(ok) == 0 && len(s.puts) > 0 { ok := dr_dead(ls, f, s) }
+        k := 0
+        while k < len(s.puts) {
+            let v = s.puts[k + 1]
+            let c = dr_root(s, s.puts[k + 2])
+            let x = if v >= 0 { dr_root(s, v) } else { 0 - 1 }
+            if x < 0 || x == c || ok[k / 3] == 0 || s.hard[x] == 1 || s.leak[x] == 1 || (s.src[x] & 28) != 0 {
+                if s.leak[c] == 0 { set(s.leak, c, 1)  more := true }
+                if x >= 0 && (s.leak[x] == 0 || s.hard[x] == 0) { set(s.leak, x, 1)  set(s.hard, x, 1)  more := true }
+            } else if ((s.src[x] & 2) != 0 || s.held[x] == 1) && s.held[c] == 0 { set(s.held, c, 1)  more := true }
+            k := k + 3
+        }
+    }
+    0
+}
+// For each put: is the value new to the line, put once there, no view, and never read again behind it?
+fn dr_dead(ls: List[Str], f: DFn, s: DSt) -> List[i64] {
+    let out: List[i64] = list()
+    let b = dr_blocks(ls, f)
+    let u = dr_buf(ls, f, s, b)
+    let own = dr_by_root(s)
+    var k := 0
+    while k < len(s.puts) {
+        let at = s.puts[k]
+        let v = s.puts[k + 1]
+        var good := v >= 0
+        if good {
+            let x = dr_root(s, v)
+            var d := 0
+            while d < len(s.deps) { if dr_root(s, s.deps[d]) == x { good := false }  d := d + 3 }
+            // another value of the line with the same root
+            var j := 0
+            var twice := 0
+            for y in s.us[at] { if dr_root(s, y) == x { twice := twice + 1 } }
+            if twice != 1 { good := false }
+            if good { for m in dr_members(u, own, x, true) { if good && dr_alive(b, dr_ev(u, b, m), at) { good := false } } }
+        }
+        push(out, if good { 1 } else { 0 })
+        k := k + 3
+    }
+    out
+}
+// the reads (2 * line) and writes (2 * line + 1) of a name
+fn dr_ev(u: DBuf, b: DBl, m: i64) -> List[i64] {
+    let o: List[i64] = list()
+    for l in u.rd[m] { push(o, 2 * l) }
+    for l in u.wr[m] { push(o, 2 * l + 1) }
+    var k := 0
+    while k < len(u.phi) { if u.phi[k] == m { push(o, 2 * (b.hi[u.phi[k + 1]] - 1)) }  k := k + 2 }
+    o
+}
+// is a name with the reads and writes `ev` read again behind line `at` before it is written?
+fn dr_alive(b: DBl, ev: List[i64], at: i64) -> Bool {
+    if len(ev) == 0 { return false }
+    let seen: Dict[Str, i64] = dict()
+    let st: List[i64] = list()
+    push(st, b.of[at])
+    var from := 2 * at + 2
+    var i := 0
+    while i < len(st) {
+        let k = st[i]
+        var first := 0 - 1
+        for e in ev { if e >= from && e < 2 * b.hi[k] && (first < 0 || e < first) { first := e } }
+        if first >= 0 && first % 2 == 0 { return true }
+        if first < 0 { for t in b.next[k] { if !has(seen, int_to_str(t)) { insert(seen, int_to_str(t), 1)  push(st, t)  0 } } }
+        i := i + 1
+        if i < len(st) { from := 2 * b.lo[st[i]] }
+    }
+    false
+}
+// are all values of the sites texts? They have no parts
+fn dr_text1(s: DSt, sites: List[i64]) -> Bool { for k in sites { if dr_num(s, s.sites[k + 1]) != 2 { return false } }  true }
+// may a drop free the parts too?
+fn dr_deep(s: DSt, r: i64) -> Bool { s.src[r] == 1 && s.leak[r] == 0 && s.hard[r] == 0 && s.quer[r] == 0 && s.held[r] == 0 }
+// The roots that hold a result (`rs`: its names), with 1: the value itself; 2: something the result can point into
+fn dr_returned(s: DSt, rs: List[i64]) -> Dict[Str, i64] {
+    let out: Dict[Str, i64] = dict()
+    for r in rs { insert(out, int_to_str(dr_root(s, r)), 1) }
+    var more := len(rs) > 0
+    while more {
+        more := false
+        var k := 0
+        while k < len(s.deps) {
+            let r = int_to_str(dr_root(s, s.deps[k]))
+            let x = int_to_str(dr_root(s, s.deps[k + 1]))
+            if has(out, r) {
+                let w = max(out[r], s.deps[k + 2])
+                if w > get_or(out, x, 0) { insert(out, x, w)  more := true }
+            }
+            k := k + 3
         }
     }
     out
 }
+// how many results the function has besides its own, and whether each `ret` has them all behind it
+fn dr_nouts(s: DSt) -> i64 { var n := 0  var k := 0  while k < len(s.outs) { n := max(n, s.outs[k] + 1)  k := k + 3 }  n }
+fn dr_outs(s: DSt, j: i64) -> List[i64] { let o: List[i64] = list()  var k := 0  while k < len(s.outs) { if s.outs[k] == j && s.outs[k + 1] >= 0 { push(o, s.outs[k + 1]) }  k := k + 3 }  o }
 
 // ─── what the program's functions do ─────────────────────────────────────────────────────────────
 fn dr_worse(order: Str, a: Str, b: Str) -> Str { if dr_find(order, a, 0) >= dr_find(order, b, 0) { a } else { b } }
-fn dr_sum(s: DSt, f: DFn, old: Str) -> Str {
-    let ret = dr_returned(s)
+// One result with the names `rs`. `kept`: the letter k is for the function's own result only
+fn dr_sum1(s: DSt, f: DFn, old: Str, rs: List[i64], main: Bool, clash: Bool) -> Str {
+    let ret = dr_returned(s, rs)
     var src := 0
-    var esc := 0
+    var esc := if clash { 1 } else { 0 }
     // also of what the result can be itself: `substr(xs[0], 0, n)` can be the element
     for x in keys(ret) { src := src | s.src[str_to_int(x)]  esc := max(esc, s.esc[str_to_int(x)]) }
     // is the result one parameter and nothing else?
     var same := 0
-    for p in f.ps { let x = dr_root(s, dr_id(s, p))  for r in s.rets { if dr_root(s, r) == x { same := same + 1 } } }
+    for p in f.ps { let x = dr_root(s, dr_id(s, p))  for r in rs { if dr_root(s, r) == x { same := same + 1 } } }
     var out := ""
     var j := 0
     while j < len(f.ps) {
         let x = dr_root(s, dr_id(s, f.ps[j]))
-        let one = len(s.rets) == 1 && same == 1 && src == 2 && len(ret) == 1 && dr_root(s, s.rets[0]) == x
-        let k = if s.esc[x] == 1 { "k" } else if one { "u" } else if has(ret, int_to_str(x)) { "d" } else { "b" }
-        out := out + dr_worse("budk", k, substr(old, j, 1))
+        let one = main && len(rs) == 1 && same == 1 && src == 2 && len(ret) == 1 && dr_root(s, rs[0]) == x
+        let k = if main && s.esc[x] == 1 { "k" } else if one { "u" } else if has(ret, int_to_str(x)) { if ret[int_to_str(x)] == 2 { "d" } else { "i" } } else { "b" }
+        out := out + dr_worse("buidk", k, substr(old, j, 1))
         j := j + 1
     }
-    let k = if esc == 1 || (src & 4) != 0 { "G" } else if src == 0 || (src == 2 && dr_find(out, "u", 0) >= 0) { "N" } else if src == 1 && dr_find(out, "d", 0) < 0 { "F" } else { "M" }
-    "${out}:${dr_worse("NFMG", k, substr(old, len(f.ps) + 1, 1))}"
+    let some = dr_find(out, "d", 0) >= 0 || dr_find(out, "i", 0) >= 0
+    // the parts
+    let q = dr_queried(s, ret)
+    var deep := ""
+    j := 0
+    while j < len(f.ps) {
+        let x = dr_root(s, dr_id(s, f.ps[j]))
+        let own = main && s.kind[dr_id(s, f.ps[j])] == 0
+        let k = if own && (s.hard[x] == 1 || s.leak[x] == 1) { "X" } else if main && s.esc[x] == 1 { if s.quer[x] == 1 || has(ret, int_to_str(x)) { "X" } else { "V" } } else if has(q, int_to_str(x)) { "Q" } else { "B" }
+        deep := deep + dr_both(k, substr(old, len(f.ps) + 3 + j, 1))
+        j := j + 1
+    }
+    var own := (src & 28) == 0
+    for x in keys(ret) { let r = str_to_int(x)  if s.src[r] != 0 && (s.leak[r] == 1 || s.hard[r] == 1 || s.quer[r] == 1) { own := false } }
+    let d = if own && substr(old, 2 * len(f.ps) + 4, 1) == "D" { "D" } else { "-" }
+    src := src & 7
+    let k = if esc == 1 || (src & 4) != 0 { "G" } else if src == 0 || (src == 2 && dr_find(out, "u", 0) >= 0) { "N" } else if src == 1 && !some { "F" } else { "M" }
+    "${out}:${dr_worse("NFMG", k, substr(old, len(f.ps) + 1, 1))}:${deep}:${d}"
+}
+fn dr_both(a: Str, b: Str) -> Str { if a == b || b == "B" { a } else if a == "B" { b } else { "X" } }
+// the roots that a result (`ret`: its roots) can be a part of
+fn dr_queried(s: DSt, ret: Dict[Str, i64]) -> Dict[Str, i64] {
+    let out: Dict[Str, i64] = dict()
+    var more := len(s.parts) > 0
+    while more {
+        more := false
+        var k := 0
+        while k < len(s.parts) {
+            let x = int_to_str(dr_root(s, s.parts[k]))
+            let c = int_to_str(dr_root(s, s.parts[k + 1]))
+            if (has(ret, x) || has(out, x)) && !has(out, c) { insert(out, c, 1)  more := true }
+            k := k + 2
+        }
+        k := 0
+        while k < len(s.deps) {
+            let r = int_to_str(dr_root(s, s.deps[k]))
+            let x = int_to_str(dr_root(s, s.deps[k + 1]))
+            if has(out, r) && !has(out, x) { insert(out, x, 1)  more := true }
+            k := k + 3
+        }
+    }
+    out
+}
+// The summary of a function. Two results that can be one value, or of which one can point into the other, count as known elsewhere:
+// whoever calls would free it twice. So does a result that not every way to a `ret` has written (`sure`).
+fn dr_sum(s: DSt, f: DFn, old: Str, sure: Bool) -> Str {
+    let n = dr_nouts(s)
+    if n == 0 { return dr_sum1(s, f, old, s.rets, true, false) }
+    let rs: List[List[i64]] = list()
+    let by: List[Dict[Str, i64]] = list()
+    push(rs, s.rets)
+    for j in 0..n { push(rs, dr_outs(s, j)) }
+    for r in rs { push(by, dr_returned(s, r)) }
+    var out := ""
+    for j in 0..n + 1 {
+        var clash := !sure && j > 0
+        for i in 0..n + 1 { if i != j { for x in keys(by[j]) { if has(by[i], x) && (s.src[str_to_int(x)] & 1) != 0 { clash := true } } } }
+        out := out + (if j > 0 { ";" } else { "" }) + dr_sum1(s, f, dr_part(old, j), rs[j], j == 0, clash)
+    }
+    out
 }
 fn dr_fns(ls: List[Str]) -> List[DFn] {
     let out: List[DFn] = list()
@@ -406,27 +694,95 @@ fn dr_calls(ls: List[Str], fs: List[DFn], at: Dict[Str, i64]) -> List[List[i64]]
     }
     by
 }
-fn dr_rest(ls: List[Str], fs: List[DFn], by: List[List[i64]], rt: Dict[Str, Str]) -> Dict[Str, Str] {
+// Whom a function calls comes before it, as far as calls in a circle allow. So most functions are read once
+fn dr_order(by: List[List[i64]]) -> List[i64] {
+    let to: List[List[i64]] = list()
+    for x in by { push(to, list()) }
+    for i in 0..len(by) { for c in by[i] { push(to[c], i)  0 } }
+    let out: List[i64] = list()
+    let next: List[i64] = list()                        // -1 before the function is reached, then the callee that comes next
+    for x in by { push(next, 0 - 1) }
+    for i in 0..len(by) {
+        let st: List[i64] = list()
+        var top := 0 - 1
+        if next[i] < 0 { push(st, i)  set(next, i, 0)  top := 0 }
+        while top >= 0 {
+            let f = st[top]
+            let k = next[f]
+            if k < len(to[f]) {
+                let c = to[f][k]
+                set(next, f, k + 1)
+                if next[c] < 0 { set(next, c, 0)  top := top + 1  if top < len(st) { set(st, top, c)  0 } else { push(st, c)  0 } }
+            } else { push(out, f)  top := top - 1 }
+        }
+    }
+    out
+}
+// `kept`: what was read of each function. A function is read again when the summary of one it calls changes, so at the end all are up to date
+fn dr_rest(ls: List[Str], fs: List[DFn], by: List[List[i64]], rt: Dict[Str, Str], kept: Dict[Str, DSt]) -> Dict[Str, Str] {
     let sums: Dict[Str, Str] = dict()
-    var todo: List[i64] := list()
-    for i in 0..len(fs) { insert(sums, fs[i].name, "${dr_bs(len(fs[i].ps))}:N")  push(todo, i) }
-    while len(todo) > 0 {
-        let next: List[i64] = list()
-        let on: Dict[Str, i64] = dict()
-        for i in todo {
-            let f = fs[i]
-            let old = sums[f.name]
-            let new = dr_sum(dr_scan(ls, f, sums, rt), f, old)
-            if new != old {
-                insert(sums, f.name, new)
-                for c in by[i] { let k = int_to_str(c)  if !has(on, k) { insert(on, k, 1)  push(next, c)  0 } }
+    let todo: List[i64] = list()
+    for f in fs { insert(sums, f.name, dr_first(ls, f))  push(todo, 1) }
+    let order = dr_order(by)
+    var more := true
+    while more {
+        more := false
+        for i in order {
+            if todo[i] == 1 {
+                set(todo, i, 0)
+                let f = fs[i]
+                let old = sums[f.name]
+                let s = dr_scan(ls, f, sums, rt)
+                insert(kept, f.name, s)
+                let new = dr_sum(s, f, old, len(s.outs) == 0 || dr_sure(ls, f, s))
+                if new != old {
+                    insert(sums, f.name, new)
+                    for c in by[i] { set(todo, c, 1)  0 }
+                    more := true
+                }
             }
         }
-        todo := next
     }
     sums
 }
-fn dr_bs(n: i64) -> Str { if n < 1 { "" } else { concat("b", dr_bs(n - 1)) } }
+// Has each way to a `ret` written every result besides the function's own, with no call in between?
+fn dr_sure(ls: List[Str], f: DFn, s: DSt) -> Bool {
+    let n = dr_nouts(s)
+    if n > 60 { return false }
+    let all = (1 << n) - 1
+    let b = dr_blocks(ls, f)
+    let w: Dict[Str, i64] = dict()
+    var k := 0
+    while k < len(s.outs) { let at = int_to_str(s.outs[k + 2])  insert(w, at, get_or(w, at, 0) | (1 << s.outs[k]))  k := k + 3 }
+    let out: List[i64] = list()
+    for i in 0..len(b.lo) { push(out, all) }
+    var more := true
+    var ok := true
+    while more {
+        more := false
+        ok := true
+        for q in 0..len(b.lo) {
+            var have := if q == 0 { 0 } else { all }
+            for p in b.prev[q] { have := have & out[p] }
+            for i in b.lo[q]..b.hi[q] {
+                if len(s.callee[i]) > 0 && !dr_ovf(s.callee[i]) { have := 0 }
+                have := have | get_or(w, int_to_str(i), 0)
+                if have != all && dr_pre(dr_trim(ls[f.lo + i]), 0, "ret ") { ok := false }
+            }
+            if have != out[q] { set(out, q, have)  more := true }
+        }
+    }
+    ok
+}
+// the best a function can be: one text for each result
+fn dr_first(ls: List[Str], f: DFn) -> Str {
+    let one = "${dr_ns("b", len(f.ps))}:N:${dr_ns("B", len(f.ps))}:D"
+    var n := 0
+    if dr_pre(f.name, 0, "ax_$loop$") { for i in f.lo..f.hi { if dr_find(ls[i], "@lvr.", 0) > 0 && dr_pre(ls[i], 0, "store ") { let ps = dr_parts(ls[i], 6, len(ls[i]))  if dr_lvf(ps[1]) == f.name { n := max(n, dr_lvr(ps[1]) + 1) } } } }
+    var out := one
+    for i in 0..n { out := "${out};${one}" }
+    out
+}
 
 // ─── where a value dies ──────────────────────────────────────────────────────────────────────────
 // The blocks of a function: first line (its label) and last line, relative to `define`; the next and the previous blocks
@@ -478,7 +834,7 @@ fn dr_reach(b: DBl, from: i64, to: i64) -> Bool {
     false
 }
 fn dr_phi(l: Str) -> Bool { dr_find(l, " = phi ", 0) > 0 }
-fn dr_dull(l: Str) -> Bool { len(l) == 0 || ord(l[len(l) - 1]) == 58 || dr_pre(l, 0, "store i64 ") || dr_pre(l, 0, "br label") || dr_find(l, " = load i64,", 0) > 0 || dr_phi(l) }
+fn dr_dull(l: Str) -> Bool { len(l) == 0 || ord(l) == 59 || ord(l[len(l) - 1]) == 58 || dr_pre(l, 0, "store i64 ") || dr_pre(l, 0, "br label") || dr_find(l, " = load i64,", 0) > 0 || dr_phi(l) }
 // from line `i` on, is there nothing but the way of a result to its `ret`?
 fn dr_ends(ls: List[Str], f: DFn, b: DBl, i: i64) -> Bool {
     var k := i
@@ -536,17 +892,35 @@ struct DOut { after: Dict[Str, List[Str]], top: List[Str], n: List[i64] }
 fn dr_put(o: DOut, at: i64, t: Str) -> i64 { let k = int_to_str(at)  if !has(o.after, k) { insert(o.after, k, list()) }  push(o.after[k], t)  0 }
 
 fn dr_place(ls: List[Str], f: DFn, s: DSt, b: DBl, back: Dict[Str, i64], o: DOut) -> i64 {
-    let ret = dr_returned(s)
+    // by how many results a root is returned, and is it only as itself?
+    let ret: Dict[Str, i64] = dict()
+    for j in 0..dr_nouts(s) + 1 { 
+        let rs = if j == 0 { s.rets } else { dr_outs(s, j - 1) }
+        let one = dr_returned(s, rs)
+        let own: Dict[Str, i64] = dict()
+        for x in rs { insert(own, int_to_str(dr_root(s, x)), 1) }
+        for x in keys(one) { insert(ret, x, get_or(ret, x, 0) + (if one[x] == 1 && has(own, x) { 1 } else { 2 }))  0 }
+    }
     // the sites by root; names by root
     let by: Dict[Str, List[i64]] = dict()
     var k := 0
     while k < len(s.sites) {
         let r = dr_root(s, s.sites[k + 1])
         let key = int_to_str(r)
-        if s.esc[r] == 0 && !has(ret, key) { if !has(by, key) { insert(by, key, list()) }  push(by[key], k)  0 }
+        if s.esc[r] == 0 && get_or(ret, key, 0) < 2 { if !has(by, key) { insert(by, key, list()) }  push(by[key], k)  0 }
         k := k + 2
     }
     if len(by) == 0 { return 0 }
+    let own = dr_by_root(s)
+    let u = dr_buf(ls, f, s, b)
+    for key in keys(by) {
+        let r = str_to_int(key)
+        if !dr_deep(s, r) || dr_text1(s, by[key]) || !dr_value(ls, f, s, b, back, o, u, by[key], dr_members(u, own, r, true), has(ret, key), true) { dr_value(ls, f, s, b, back, o, u, by[key], dr_members(u, own, r, false), has(ret, key), false) }
+    }
+    0
+}
+// the names of each root
+fn dr_by_root(s: DSt) -> Dict[Str, List[i64]] {
     let own: Dict[Str, List[i64]] = dict()
     var i := 0
     while i < len(s.names) {
@@ -554,11 +928,10 @@ fn dr_place(ls: List[Str], f: DFn, s: DSt, b: DBl, back: Dict[Str, i64], o: DOut
         if c >= 0 { let key = int_to_str(dr_root(s, c))  if !has(own, key) { insert(own, key, list()) }  push(own[key], i)  0 }
         i := i + 1
     }
-    for key in keys(by) { dr_value(ls, f, s, b, back, o, by[key], dr_members(s, own, str_to_int(key))) }
-    0
+    own
 }
 // the names that hold the value at a root or point into it
-fn dr_members(s: DSt, own: Dict[Str, List[i64]], r: i64) -> List[i64] {
+fn dr_members(u: DBuf, own: Dict[Str, List[i64]], r: i64, deep: Bool) -> List[i64] {
     let out: List[i64] = list()
     let seen: Dict[Str, i64] = dict()
     let st = [r]
@@ -568,86 +941,204 @@ fn dr_members(s: DSt, own: Dict[Str, List[i64]], r: i64) -> List[i64] {
         if !has(seen, key) {
             insert(seen, key, 1)
             if has(own, key) { for n in own[key] { push(out, n) } }
-            var k := 0
-            while k < len(s.deps) { if dr_root(s, s.deps[k + 1]) == st[i] { push(st, dr_root(s, s.deps[k])) }  k := k + 2 }
+            for x in u.kids[st[i]] { push(st, x) }
+            if deep { for x in u.parts[st[i]] { push(st, x) } }
         }
         i := i + 1
     }
     out
 }
-// 60 names are what one integer can hold; a value with more is left alone
-fn dr_value(ls: List[Str], f: DFn, s: DSt, b: DBl, back: Dict[Str, i64], o: DOut, sites: List[i64], ms: List[i64]) -> i64 {
-    if len(ms) > 60 { return 0 }
-    let n = f.hi - f.lo
-    let bit: Dict[Str, i64] = dict()
-    for i in 0..len(ms) { insert(bit, int_to_str(ms[i]), 1 << i) }
-    // reads and writes by line; what a phi reads is read at the end of the block it comes from
-    let us: List[i64] = list()
-    let ds: List[i64] = list()
-    for i in 0..n {
-        var u := 0
-        for x in s.us[i] { u := u | get_or(bit, int_to_str(x), 0) }
-        push(us, u)
-        push(ds, if s.ds[i] >= 0 { get_or(bit, int_to_str(s.ds[i]), 0) } else { 0 })
+// Reading a function once for all its values: the lines that read and write each name, what each phi reads at the end of which block; the
+// roots that point into a root, and those that are part of it. The last four lists are by line, and all 0 between two values.
+struct DBuf { rd: List[List[i64]], wr: List[List[i64]], phi: List[i64], kids: List[List[i64]], parts: List[List[i64]], us: List[i64], ds: List[i64], live0: List[i64], live1: List[i64] }
+fn dr_buf(ls: List[Str], f: DFn, s: DSt, b: DBl) -> DBuf {
+    let u = DBuf(list(), list(), list(), list(), list(), list(), list(), list(), list())
+    for n in s.names { push(u.rd, list())  push(u.wr, list())  push(u.kids, list())  push(u.parts, list())  0 }
+    for i in 0..f.hi - f.lo {
+        for x in s.us[i] { push(u.rd[x], i)  0 }
+        if s.ds[i] >= 0 { push(u.wr[s.ds[i]], i)  0 }
+        push(u.us, 0)  push(u.ds, 0)  push(u.live0, 0)  push(u.live1, 0)
     }
-    let nb = len(b.lo)
-    let last: List[i64] = list()
-    let lin: List[i64] = list()
-    let lout: List[i64] = list()
-    for i in 0..nb { push(last, 0)  push(lin, 0)  push(lout, 0) }
     for p in s.phis {
         let l = dr_trim(ls[f.lo + p])
         for q in dr_parts(l, dr_find(l, "i64 ", 0) + 4, len(l)) {
             let xs = dr_parts(q, 1, len(q) - 1)
             let x = get_or(s.ids, dr_word(xs[0], 0), 0 - 1)
-            let v = if x >= 0 { get_or(bit, int_to_str(x), 0) } else { 0 }
-            if v != 0 { let u = b.at[substr(dr_word(xs[1], 0), 1, len(dr_word(xs[1], 0)) - 1)]  set(last, u, last[u] | v)  0 }
+            if x >= 0 { push(u.phi, x)  push(u.phi, b.at[substr(dr_word(xs[1], 0), 1, len(dr_word(xs[1], 0)) - 1)])  0 }
+        }
+    }
+    var k := 0
+    while k < len(s.deps) { push(u.kids[dr_root(s, s.deps[k + 1])], dr_root(s, s.deps[k]))  k := k + 3 }
+    k := 0
+    while k < len(s.parts) { push(u.parts[dr_root(s, s.parts[k + 1])], dr_root(s, s.parts[k]))  k := k + 2 }
+    u
+}
+// 60 names are what one integer can hold; a value with more is left alone
+fn dr_value(ls: List[Str], f: DFn, s: DSt, b: DBl, back: Dict[Str, i64], o: DOut, u: DBuf, sites: List[i64], ms: List[i64], given: Bool, deep: Bool) -> Bool {
+    if len(ms) > 60 { return false }
+    // reads and writes by line; what a phi reads is read at the end of the block it comes from
+    let us = u.us
+    let ds = u.ds
+    let nb = len(b.lo)
+    let last: List[i64] = list()
+    let lin: List[i64] = list()
+    let lout: List[i64] = list()
+    // what a block reads before it writes it, and what it writes
+    let gen: List[i64] = list()
+    let kill: List[i64] = list()
+    let own: List[i64] = list()                         // the block has a line that reads or writes the value
+    for i in 0..nb { push(last, 0)  push(lin, 0)  push(lout, 0)  push(gen, 0)  push(kill, 0)  push(own, 0) }
+    let bit: Dict[Str, i64] = dict()
+    for i in 0..len(ms) {
+        insert(bit, int_to_str(ms[i]), 1 << i)
+        for l in u.rd[ms[i]] { set(us, l, us[l] | (1 << i))  set(own, b.of[l], 1)  0 }
+        for l in u.wr[ms[i]] { set(ds, l, ds[l] | (1 << i))  set(own, b.of[l], 1)  0 }
+    }
+    var k := 0
+    while k < len(u.phi) { let v = get_or(bit, int_to_str(u.phi[k]), 0)  if v != 0 { set(last, u.phi[k + 1], last[u.phi[k + 1]] | v) }  k := k + 2 }
+    for q in 0..nb {
+        if own[q] == 1 {
+            var g := 0
+            var w := 0
+            var i := b.hi[q] - 1
+            while i >= b.lo[q] { g := (g & ~ds[i]) | us[i]  w := w | ds[i]  i := i - 1 }
+            set(gen, q, g)  set(kill, q, w)
         }
     }
     var more := true
     while more {
         more := false
-        var k := nb - 1
+        k := nb - 1
         while k >= 0 {
             var live := last[k]
             for t in b.next[k] { live := live | lin[t] }
             set(lout, k, live)
-            var i := b.hi[k] - 1
-            while i >= b.lo[k] { live := (live & ~ds[i]) | us[i]  i := i - 1 }
+            live := (live & ~kill[k]) | gen[k]
             if live != lin[k] { set(lin, k, live)  more := true }
             k := k - 1
         }
     }
+    let done = dr_value1(ls, f, s, b, back, o, u, sites, given, deep, lin, lout, own)
+    for m in ms { for l in u.rd[m] { set(us, l, 0) }  for l in u.wr[m] { set(ds, l, 0) } }
+    for q in 0..nb { if own[q] == 1 || lout[q] != 0 { for i in b.lo[q]..b.hi[q] { set(u.live0, i, 0)  set(u.live1, i, 0) } } }
+    done
+}
+fn dr_value1(ls: List[Str], f: DFn, s: DSt, b: DBl, back: Dict[Str, i64], o: DOut, u: DBuf, sites: List[i64], given: Bool, deep: Bool, lin: List[i64], lout: List[i64], own: List[i64]) -> Bool {
+    let us = u.us
+    let ds = u.ds
     // the places: after a line where the last name dies, and at the start of a block that one way in brings the value to
     let at: List[i64] = list()                          // the line before the drop
-    let live0: List[i64] = list()
-    for i in 0..n { push(live0, 0) }
-    for k in 0..nb {
-        var live := lout[k]
-        var i := b.hi[k] - 1
-        while i >= b.lo[k] {
-            if live == 0 && (us[i] != 0 || ds[i] != 0) { dr_at(ls, f, b, at, i, k) }
-            live := (live & ~ds[i]) | us[i]
-            set(live0, i, live)
-            i := i - 1
+    let live0 = u.live0
+    let live1 = u.live1
+    for k in 0..len(b.lo) {
+        if own[k] == 1 || lout[k] != 0 {
+            var live := lout[k]
+            var i := b.hi[k] - 1
+            while i >= b.lo[k] {
+                if live == 0 && (us[i] != 0 || ds[i] != 0) { dr_at(ls, f, b, at, i, k) }
+                set(live1, i, live)
+                live := (live & ~ds[i]) | us[i]
+                set(live0, i, live)
+                i := i - 1
+            }
         }
-        if live == 0 && k > 0 {
+        if lin[k] == 0 && k > 0 {
             var comes := false
             for p in b.prev[k] { if lout[p] != 0 { comes := true } }
-            // a phi can take the value in
-            var i2 := b.lo[k]
-            while i2 + 1 < b.hi[k] && (i2 == b.lo[k] || dr_phi(ls[f.lo + i2])) { i2 := i2 + 1 }
-            var i3 := b.lo[k]
-            var took := false
-            while i3 < i2 { if ds[i3] != 0 { took := true }  i3 := i3 + 1 }
-            if comes && !took { dr_at(ls, f, b, at, b.lo[k], k) }
+            if comes {
+                // a phi can take the value in
+                var i2 := b.lo[k]
+                while i2 + 1 < b.hi[k] && (i2 == b.lo[k] || dr_phi(ls[f.lo + i2])) { i2 := i2 + 1 }
+                var i3 := b.lo[k]
+                var took := false
+                while i3 < i2 { if ds[i3] != 0 { took := true }  i3 := i3 + 1 }
+                if !took { dr_at(ls, f, b, at, b.lo[k], k) }
+            }
         }
     }
-    for p in at { if dr_tail(ls, f, b, s, p + 1, back) { return 0 } }
-    // a site that runs again while a name still holds its last value has two values to look after
-    for k in sites { let l = s.sites[k]  if live0[l] != 0 && dr_reach(b, b.of[l], b.of[l]) { return 0 } }
-    for k in sites { dr_site(ls, f, s, b, o, at, s.sites[k], s.sites[k + 1]) }
-    0
+    for p in at { if dr_tail(ls, f, b, s, p + 1, back) { return false } }
+    // A site that runs while a name still holds an older value, or a value that is returned: see dr_one
+    var again := false
+    for k in sites { let l = s.sites[k]  if live0[l] != 0 && dr_reach(b, b.of[l], b.of[l]) { again := true } }
+    if again || given { return dr_one(ls, f, s, b, back, o, at, sites, ds, live0, live1, given, deep) }
+    for k in sites { dr_site(ls, f, s, b, o, at, s.sites[k], s.sites[k + 1], if deep { "@ax_rt_drop_deep" } else { "@ax_rt_drop" }) }
+    true
+}
+// ONE value at a time (a loop's `s := s + x`, or a value that is returned in the end). When nothing but the result of a site is alive
+// behind the site, whatever the group held before is dead there: no name that is read again holds it or points into it. So one slot
+// holds the value of the group, and each site frees what is in it and puts the new value there.
+//   * The new value can be the old one (a call that gives back its argument): compared, and kept.
+//   * It can point into the old one (`s := s[1:]`): the bytes must stay. Only a cell that is a view itself is freed (@ax_rt_drop_view).
+//   * At a `ret` the value goes to the caller, and nothing is freed.
+fn dr_one(ls: List[Str], f: DFn, s: DSt, b: DBl, back: Dict[Str, i64], o: DOut, at: List[i64], sites: List[i64], ds: List[i64], live0: List[i64], live1: List[i64], given: Bool, deep: Bool) -> Bool {
+    let root = dr_root(s, s.sites[sites[0] + 1])
+    let views = dr_returned(s, [root])[int_to_str(root)] == 2     // a value of the group can point into one that was there before
+    var old := false
+    for x in sites {
+        let l = s.sites[x]
+        if (live1[l] & ~ds[l]) != 0 || dr_tail(ls, f, b, s, l + 1, back) { return false }
+        if live0[l] != 0 { old := true }
+    }
+    let real: List[i64] = list()
+    for p in at { if !given || !dr_gives(ls, f, s, p, root) { push(real, p)  0 } }
+    if given {
+        // after it is given away no name may hold it
+        for i in 0..len(live1) { if dr_gives(ls, f, s, i, root) && (live1[i] & ~ds[i]) != 0 { return false } }
+        if !old && len(real) == 0 { return false }
+    }
+    if views && deep { return false }
+    let q = len(o.n)
+    push(o.n, 1)
+    let last = if deep { "@ax_rt_drop_deep" } else { "@ax_rt_drop" }
+    let drop = if views { "@ax_rt_drop_view" } else { last }
+    let sl = "%dr${q}.s"
+    push(o.top, "${sl} = alloca i64")
+    push(o.top, "store i64 0, i64* ${sl}")
+    for i in 0..len(sites) {
+        let l = s.sites[sites[i]]
+        let name = s.names[s.sites[sites[i] + 1]]
+        let v = dr_guard(s, o, l, name, "%dr${q}.g${i}")
+        if live0[l] == 0 && !dr_reach(b, b.of[l], b.of[l]) && !old { dr_put(o, l, "store i64 ${v}, i64* ${sl}") }
+        else {
+            let x = "%dr${q}.o${i}"
+            dr_put(o, l, "${x} = load i64, i64* ${sl}")
+            if len(s.guard[name]) == 0 {
+                dr_put(o, l, "${x}r = call i64 ${drop}(i64 ${x})")
+                dr_put(o, l, "store i64 ${v}, i64* ${sl}")
+            } else {
+                dr_put(o, l, "${x}c = icmp eq i64 ${x}, ${name}")
+                dr_put(o, l, "${x}d = select i1 ${x}c, i64 0, i64 ${x}")
+                dr_put(o, l, "${x}r = call i64 ${drop}(i64 ${x}d)")
+                dr_put(o, l, "${x}n = select i1 ${x}c, i64 ${x}, i64 ${v}")
+                dr_put(o, l, "store i64 ${x}n, i64* ${sl}")
+            }
+        }
+    }
+    for i in 0..len(real) {
+        dr_put(o, real[i], "%dr${q}.x${i} = load i64, i64* ${sl}")
+        dr_put(o, real[i], "%dr${q}.r${i} = call i64 ${last}(i64 %dr${q}.x${i})")
+        dr_put(o, real[i], "store i64 0, i64* ${sl}")
+    }
+    true
+}
+// does line `i` hand a value of the group `root` to the caller?
+fn dr_gives(ls: List[Str], f: DFn, s: DSt, i: i64, root: i64) -> Bool {
+    let l = dr_trim(ls[f.lo + i])
+    if dr_pre(l, 0, "ret ") { for x in s.us[i] { if dr_root(s, x) == root { return true } }  return false }
+    var k := 0
+    while k < len(s.outs) { if s.outs[k + 2] == i && s.outs[k + 1] >= 0 && dr_root(s, s.outs[k + 1]) == root { return true }  k := k + 3 }
+    false
+}
+// The value of a site, or 0 when the result is one of the arguments
+fn dr_guard(s: DSt, o: DOut, l: i64, name: Str, pre: Str) -> Str {
+    let gs = s.guard[name]
+    var v := name
+    for g in 0..len(gs) {
+        dr_put(o, l, "${pre}e${g} = icmp eq i64 ${name}, ${s.names[gs[g]]}")
+        dr_put(o, l, "${pre}v${g} = select i1 ${pre}e${g}, i64 0, i64 ${v}")
+        v := "${pre}v${g}"
+    }
+    v
 }
 // remember a place after line `i` of block `k`: behind the phis, once, and not where the program ends anyway
 fn dr_at(ls: List[Str], f: DFn, b: DBl, at: List[i64], i: i64, k: i64) -> i64 {
@@ -661,20 +1152,14 @@ fn dr_at(ls: List[Str], f: DFn, b: DBl, at: List[i64], i: i64, k: i64) -> i64 {
 fn dr_end(ls: List[Str], f: DFn, b: DBl, k: i64) -> i64 { var i := b.hi[k] - 1  while i > b.lo[k] && len(ls[f.lo + i]) == 0 { i := i - 1 }  i }
 // Write the drops of the value made at line `l`. Where the only way to a drop leads through the site, the name itself is dropped. Else a
 // slot says whether there is a value: 0 before the site and after a drop.
-fn dr_site(ls: List[Str], f: DFn, s: DSt, b: DBl, o: DOut, at: List[i64], l: i64, r: i64) -> i64 {
+fn dr_site(ls: List[Str], f: DFn, s: DSt, b: DBl, o: DOut, at: List[i64], l: i64, r: i64, drop: Str) -> i64 {
     let k = b.of[l]
     let again = dr_reach(b, k, k)
     let q = len(o.n)
     push(o.n, 1)
     let name = s.names[r]
     // the result may be an argument
-    let gs = s.guard[name]
-    var v := name
-    for g in 0..len(gs) {
-        dr_put(o, l, "%dr${q}.e${g} = icmp eq i64 ${name}, ${s.names[gs[g]]}")
-        dr_put(o, l, "%dr${q}.v${g} = select i1 %dr${q}.e${g}, i64 0, i64 ${v}")
-        v := "%dr${q}.v${g}"
-    }
+    let v = dr_guard(s, o, l, name, "%dr${q}.")
     let real: List[i64] = list()
     var plain := true
     for p in at {
@@ -686,10 +1171,10 @@ fn dr_site(ls: List[Str], f: DFn, s: DSt, b: DBl, o: DOut, at: List[i64], l: i64
     for p in real { for x in real { if x > p && b.of[x] == b.of[p] || x != p && dr_reach(b, b.of[p], b.of[x]) { plain := false } } }
     if !plain { push(o.top, "%dr${q}.s = alloca i64")  push(o.top, "store i64 0, i64* %dr${q}.s")  dr_put(o, l, "store i64 ${v}, i64* %dr${q}.s") }
     for i in 0..len(real) {
-        if plain { dr_put(o, real[i], "%dr${q}.r${i} = call i64 @ax_rt_drop(i64 ${v})") }
+        if plain { dr_put(o, real[i], "%dr${q}.r${i} = call i64 ${drop}(i64 ${v})") }
         else {
             dr_put(o, real[i], "%dr${q}.x${i} = load i64, i64* %dr${q}.s")
-            dr_put(o, real[i], "%dr${q}.r${i} = call i64 @ax_rt_drop(i64 %dr${q}.x${i})")
+            dr_put(o, real[i], "%dr${q}.r${i} = call i64 ${drop}(i64 %dr${q}.x${i})")
             dr_put(o, real[i], "store i64 0, i64* %dr${q}.s")
         }
     }
@@ -717,26 +1202,147 @@ fn dr_write(ls: List[Str], f: DFn, o: DOut, a: i64, out: List[Str]) -> i64 {
     f.hi + 1
 }
 
+// ─── loops ───────────────────────────────────────────────────────────────────────────────────────
+// A loop is a function that calls itself last (ADR-0116). What it carries from turn to turn would travel through that call, and there
+// is no place for a drop between the call and the `ret`. So the call is written as what both backends make of it: new values into the
+// slots of the parameters, and a jump behind the stores that fill them. Then a loop is a loop of blocks like any other.
+//
+// WHY IT IS THE SAME. Only a call whose result goes to `ret` untouched is replaced, with nothing but moves between; its arguments are
+// all computed before the first one is stored; a parameter is read from its slot and nowhere else. The slots of the body hold nothing
+// at the start of a turn that is read before it is written: they had no value at the start of the call either.
+
+// the results of a loop are read right behind its call, before anything else
+fn dr_norm(ls: List[Str]) -> List[Str] {
+    let out: List[Str] = list()
+    var hold: List[Str] := list()
+    var on := false
+    for l in ls {
+        let mine = on && dr_find(l, " = load i64, i64* getelementptr", 0) > 0 && dr_find(l, "@lvr.", 0) > 0
+        if on && !mine && !(ord(l) == 59 || dr_pre(l, 0, "store i64 1, i64* %") || (dr_pre(l, 0, "store i64 %") && dr_find(l, "(", 0) < 0)) {
+            for x in hold { push(out, x) }
+            hold := list()
+            on := false
+        }
+        if mine || !on { push(out, l) } else { push(hold, l) }
+        if dr_find(l, "= call i64 @ax_$loop$", 0) > 0 { on := true }
+    }
+    for x in hold { push(out, x) }
+    out
+}
+fn dr_calls_self(ls: List[Str], f: DFn) -> Bool { let w = "call i64 @${f.name}("  for i in f.lo + 1..f.hi { if dr_find(ls[i], w, 0) > 0 { return true } }  false }
+// does the value `t` go from line `i` to a `ret` with nothing but moves on the way?
+fn dr_goes(ls: List[Str], f: DFn, b: DBl, i: i64, t: Str) -> Bool {
+    let has1: Dict[Str, Bool] = dict()
+    insert(has1, t, true)
+    var k := i
+    var n := 0
+    while n < 4000 && k < f.hi - f.lo {
+        let l = dr_trim(ls[f.lo + k])
+        n := n + 1
+        k := k + 1
+        if len(l) == 0 || ord(l) == 59 || ord(l[len(l) - 1]) == 58 { 0 }
+        else if dr_pre(l, 0, "ret i64 ") { return get_or(has1, dr_word(l, 8), false) }
+        else if dr_pre(l, 0, "br label %") { k := b.lo[b.at[dr_word(l, 10)]]  0 }
+        else if dr_pre(l, 0, "store i64 ") {
+            let ps = dr_parts(l, 6, len(l))
+            if dr_find(ps[1], "(", 0) >= 0 || !dr_is(dr_last(ps[1])) { return false }
+            insert(has1, dr_last(ps[1]), get_or(has1, dr_last(ps[0]), false))
+            0
+        }
+        else if dr_find(l, " = load i64, i64* %", 0) > 0 { insert(has1, dr_word(l, 0), get_or(has1, dr_last(l), false))  0 }
+        else { return false }
+    }
+    false
+}
+// The function with its last calls of itself as jumps, or [] when it has none or something about it is unusual
+fn dr_loop(ls: List[Str], f: DFn) -> List[Str] {
+    let no: List[Str] = list()
+    if !dr_calls_self(ls, f) || ls[f.lo + 1] != "entry:" { return no }
+    // the slot of each parameter
+    let slot: Dict[Str, Str] = dict()
+    let mine: Dict[Str, i64] = dict()
+    for p in f.ps { insert(mine, p, 1) }
+    var top := f.lo + 2
+    var go := true
+    while go && top < f.hi {
+        let l = ls[top]
+        if dr_find(l, " = alloca ", 0) > 0 || (len(l) > 0 && ord(l) == 59) { top := top + 1 }
+        else if dr_pre(l, 0, "store ") {
+            let ps = dr_parts(l, 6, len(l))
+            let v = dr_last(ps[0])
+            if has(mine, v) && !has(slot, v) && dr_find(l, "(", 0) < 0 { insert(slot, v, dr_last(ps[1]))  top := top + 1 } else { go := false }
+        } else { go := false }
+    }
+    if len(slot) != len(f.ps) { return no }
+    for i in top..f.hi {
+        for n in dr_all(ls[i]) { if has(mine, n) { return no } }
+        if dr_phi(ls[i]) && dr_find(ls[i], "%entry ", 0) > 0 { return no }
+    }
+    let b = dr_blocks(ls, f)
+    let out: List[Str] = list()
+    dr_copy(ls, f.lo, top, out)
+    push(out, "br label %drl")
+    push(out, "drl:")
+    let w = " = call i64 @${f.name}("
+    var i := top
+    var n := 0
+    while i < f.hi {
+        let l = ls[i]
+        let q = dr_find(l, w, 0)
+        let k = b.of[i - f.lo]
+        let here = if q > 0 { let h = dr_trim(ls[f.lo + b.lo[k]])  if ord(h[len(h) - 1]) == 58 { substr(h, 0, len(h) - 1) } else { "entry" } } else { "" }
+        if q > 0 && dr_goes(ls, f, b, i - f.lo + 1, substr(l, 0, q)) && !dr_phied(ls, f, here) {
+            var e := len(l)
+            while ord(l[e - 1]) != 41 { e := e - 1 }
+            let args = dr_parts(l, q + len(w), e - 1)
+            if len(args) != len(f.ps) { return no }
+            for j in 0..len(args) { push(out, "store ${args[j]}, ${dr_word(args[j], 0)}* ${slot[f.ps[j]]}") }
+            push(out, "br label %drl")
+            i := f.lo + b.hi[k]
+            n := n + 1
+        } else { push(out, l)  i := i + 1 }
+    }
+    push(out, "}")
+    if n > 0 { out } else { no }
+}
+fn dr_phied(ls: List[Str], f: DFn, label: Str) -> Bool { for i in f.lo + 1..f.hi { if dr_phi(ls[i]) && dr_find(ls[i], "%${label} ", 0) > 0 { return true } }  false }
+
 /// The program's functions as text, with the drops.
 pub fn dr_text(t: Str) -> Str {
-    let ls: List[Str] = pj_lines(t, 0, list())
+    let ls = dr_norm(pj_lines(t, 0, list()))
     let fs = dr_fns(ls)
+    // the same with loops as loops, which is what is read
+    let ws: List[Str] = list()
+    let gs: List[DFn] = list()
     let at: Dict[Str, i64] = dict()
-    for i in 0..len(fs) { insert(at, fs[i].name, i) }
-    let by = dr_calls(ls, fs, at)
+    for i in 0..len(fs) {
+        let f = fs[i]
+        let w = dr_loop(ls, f)
+        let lo = len(ws)
+        if len(w) > 0 { for x in w { push(ws, x) } } else { dr_copy(ls, f.lo, f.hi + 1, ws) }
+        push(gs, DFn(f.name, lo, len(ws) - 1, f.ps))
+        insert(at, f.name, i)
+    }
+    let by = dr_calls(ws, gs, at)
     let rt = dr_rt()
-    let sums = dr_rest(ls, fs, by, rt)
+    let kept: Dict[Str, DSt] = dict()
+    let sums = dr_rest(ws, gs, by, rt, kept)
     let out: List[Str] = list()
     var done := 0
     let n: List[i64] = list()
     for i in 0..len(fs) {
         let f = fs[i]
+        let g = gs[i]
         let o = DOut(dict(), list(), n)
-        dr_place(ls, f, dr_scan(ls, f, sums, rt), dr_blocks(ls, f), dr_back(fs, by, i), o)
-        done := dr_write(ls, f, o, dr_copy(ls, done, f.lo + 1, out), out)
+        dr_place(ws, g, kept[g.name], dr_blocks(ws, g), dr_back(gs, by, i), o)
+        dr_copy(ls, done, f.lo, out)
+        done := f.hi + 1
+        // nothing to free: the function stays as it was
+        if len(o.after) == 0 { dr_copy(ls, f.lo, f.hi + 1, out)  0 } else { push(out, ws[g.lo])  dr_write(ws, g, o, g.lo + 1, out)  0 }
     }
-    let rest = dr_copy(ls, done, len(ls), out)
+    dr_copy(ls, done, len(ls), out)
     if getenv("AX_DROPS_SHOW") == "1" { dr_show(fs, sums, n) }
+    if getenv("AX_DROPS_SHOW") == "2" { eprint(join_nl(ws)) }
     join_nl(out)
 }
 fn dr_show(fs: List[DFn], sums: Dict[Str, Str], n: List[i64]) -> i64 {

@@ -3,7 +3,7 @@
 // The one thing the rest of the package asks for is `page_read`: a copy of a page in a buffer of the caller.
 // A copy costs a few dozen nanoseconds, and no caller can hold on to a page that the cache has given up.
 
-use bytes::{be16, be32, buf, buf_at, buf_copy, buf_free, c_path, file_close, file_open, file_open_at, file_read, file_reader, file_size, same_text, wal_sum}
+use bytes::{be16, be32, buf, buf_at, buf_copy, buf_free, c_path, file_close, file_open, file_open_at, file_read, file_reader, file_size, same_bytes, same_text, wal_sum}
 use fault::{Fault, corrupt, fail, sq_fail}
 use std::time::{sleep_ms}
 
@@ -43,6 +43,11 @@ pub extern struct Pager {
     now: Ptr[u8],
     wal_path: Ptr[u8],
     journal_path: Ptr[u8],
+    // pages that were read ahead: `near` is the first one, `have` how many; and the last page that was read once
+    ahead: Ptr[u8],
+    near: i64,
+    have: i64,
+    last: i64,
     // counters, for tests and for `.stats`
     reads: i64,
     hits: i64,
@@ -52,6 +57,9 @@ let WAYS = 4
 
 // the marks that `look` collects
 let SEEN = 96
+
+// how many bytes are read ahead
+let AHEAD = 65536
 
 // how often a file that is being written to is looked at again, with a millisecond between
 let TRIES = 50
@@ -110,6 +118,7 @@ pub fn pager_close(pg: Ptr[Pager]) -> i64 {
     free(pg.ages)
     free(pg.data)
     free(pg.map)
+    free(pg.ahead)
     free(pg.seen)
     free(pg.start)
     free(pg.now)
@@ -350,14 +359,12 @@ fn mark(pg: Ptr[Pager], fd: i64, off: i64, n: i64, to: Ptr[u8], at: i64) -> i64 
 // has nothing been added to the WAL between the reading of its frames and the marks?
 fn wal_same(pg: Ptr[Pager]) -> Bool { pg.wal < 0 || same_bytes(pg.start, 0, pg.seen, 16, 32) && same_bytes(pg.start, 32, pg.seen, 72, 24) }
 
-fn same_bytes(a: Ptr[u8], i: i64, b: Ptr[u8], j: i64, n: i64) -> Bool {
-    var k := 0
-    while k < n && a[i + k] == b[j + k] { k := k + 1 }
-    k == n
-}
-
 /// Before a query: is the file as it was when it was opened, and no write going on?
-pub fn pager_ready(pg: Ptr[Pager]) -> Bool { marks_same(pg) && !(pg.frames == 0 && hot_journal(pg)) }
+pub fn pager_ready(pg: Ptr[Pager]) -> Bool {
+    pg.have := 0
+    pg.last := 0
+    marks_same(pg) && !(pg.frames == 0 && hot_journal(pg))
+}
 
 /// After a query: was nothing written since `pager_ready`? The order of the two tests matters, see above.
 pub fn pager_same(pg: Ptr[Pager]) -> Bool { !(pg.frames == 0 && hot_journal(pg)) && marks_same(pg) }
@@ -400,9 +407,26 @@ pub fn page_read(pg: Ptr[Pager], no: i64, dst: Ptr[u8]) -> i64 performs sq_fail 
 pub fn page_read_once(pg: Ptr[Pager], no: i64, dst: Ptr[u8]) -> i64 performs sq_fail {
     exists(pg, no)
     let at = place_of(pg, no % pg.sets * WAYS, no)
-    if at < 0 { return page_fetch(pg, no, dst) }
+    if at < 0 {
+        // two in a row: probably many will follow
+        if no == pg.last + 1 && !(no >= pg.near && no < pg.near + pg.have) { read_ahead(pg, no) }
+        pg.last := no
+        if no < pg.near || no >= pg.near + pg.have { return page_fetch(pg, no, dst) }
+        pg.reads := pg.reads + 1
+        return buf_copy(dst, 0, pg.ahead, (no - pg.near) * pg.psize, pg.psize)
+    }
     pg.hits := pg.hits + 1
     buf_copy(dst, 0, pg.data, at * pg.psize, pg.psize)
+}
+
+// the pages from `no` on, as many as fit; none when their newest content may be in the WAL
+fn read_ahead(pg: Ptr[Pager], no: i64) -> i64 {
+    if pg.frames > 0 || 2 * pg.psize > AHEAD { return 0 }
+    if (pg.ahead as i64) == 0 { pg.ahead := buf(AHEAD) }
+    let got = file_read(pg.reader, pg.fd, pg.ahead, (no - 1) * pg.psize, AHEAD)
+    pg.near := no
+    pg.have := if got < 0 { 0 } else { got / pg.psize }
+    0
 }
 
 fn place_of(pg: Ptr[Pager], base: i64, no: i64) -> i64 {

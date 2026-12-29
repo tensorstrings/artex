@@ -1,7 +1,7 @@
 # sqlite: read SQLite files in Artex
 
 A package that opens SQLite database files and answers `SELECT` over one table. It is written in Artex alone and does not use
-the C library. It never writes to a file. [apps/sqlite](../../apps/sqlite) is a shell on it. Why it is made this way: ADR-0264.
+the C library. It never writes to a file. [apps/sqlite](../../apps/sqlite) is a shell on it. Why it is made this way: ADR-0264 and ADR-0290.
 
 ```
 // artex.pkg
@@ -40,9 +40,10 @@ fn line(row: List[Value]) -> Str {
 
 | Function | What it does |
 |---|---|
-| `open(path)`, `open_with(path, bytes)` | open a file; the second sets the size of the page cache, 2 MB otherwise |
+| `open(path)`, `open_with(path, cache, sort)` | open a file; the second sets how many bytes the page cache and rows that are sorted may take, 2 MB and 16 MB otherwise |
 | `query(db, sql)` | all rows of the answer, in memory |
 | `each(db, sql, head, f)` | hand each row to `f` as it is found, until `f` answers `false` |
+| `scan(db, sql, head, f)` | the same for many rows: `f` gets one `Row` that is filled again and again |
 | `tables(db)`, `schema_items(db)` | names of the tables; everything in `sqlite_schema` |
 | `page_counts(db)` | pages read from the file and found in the cache |
 | `close(db)` | close it |
@@ -52,6 +53,30 @@ fn line(row: List[Value]) -> Str {
 `VNull`, `VInt(i64)`, `VWide(high, low)`, `VReal(f64)`, `VText(Str)`, `VBlob(Str)`. Integers of SQLite have 64 bits and those of
 Artex 63. One that does not fit is a `VWide`, which means `high * 2^32 + low`. It is never cut off. Text is UTF-8 whatever the
 file holds.
+
+## Many rows
+
+`query` and `each` make a new value for each column. `scan` makes none: a `Row` is a view of the page, good until `f` returns.
+The functions of `sqlite::row` read it.
+
+```
+use sqlite::{Db, scan}
+use sqlite::row::{Row, Text, kind, text}
+
+// how many bytes the texts of the first column have
+fn bytes_of(db: Db, sql: Str) -> i64 {
+    let sum = alloc[i64](1)
+    scan(db, sql, fn(names: List[Str]) => 0, fn(row: Row) => count(sum, row))
+    sum[0]
+}
+
+fn count(sum: Ptr[i64], row: Row) -> Bool {
+    if kind(row, 0) == Text { sum[0] := sum[0] + len(text(row, 0)) }
+    true
+}
+```
+
+`width(row)`, `kind(row, i)`, `text(row, i)`, `value(row, i)` and `values(row)` (copies to keep), `add_number(buf, row, i, numbers)`.
 
 ## Faults
 
@@ -68,6 +93,7 @@ Every fault is an `Err(Fault)` with a `kind`, a message, and `at`: the byte of t
 | `refused` | SQL that SQLite knows and this package does not |
 | `value` | such as an integer sum beyond 64 bits |
 | `closed` | the database was closed |
+| `temp` | the temporary file for sorting cannot be made, written or read |
 
 ## What is there
 
@@ -88,6 +114,8 @@ Date functions, `printf` and `random` are not there either.
 
 - Text with very many digits becomes the nearest `f64`. SQLite is sometimes one unit in the last place off.
 - Without `ORDER BY` the order of rows can differ. So can which one of several equal values `DISTINCT` shows (`1` or `1.0`).
+- A sum of integers that leaves 64 bits on its way is refused. SQLite may add in the order of an index, so it can refuse other sums.
+- `rowid = -9223372036854775808.0` finds that row. SQLite does not find it by a real.
 - In UTF-16 files SQLite reads a number at the start of a text such as `'1.5é'` as 1. Here it is 1.5.
 - A damaged file can give a fault here and rows there, or the other way round. SQLite sometimes answers from an index alone where
   this package reads the table.
@@ -100,16 +128,26 @@ up to 20 times. With `each` the rows are out already, so a fault of kind `change
 
 ## Memory
 
-The page cache has a limit, but a normal build of Artex never gives memory back: a scan of a million rows takes 200 to 900 MB.
-Build with `AX_GC=1` for large files or programs that run long. The same scans then need 7 to 12 MB and about a third more time.
-Sorting all rows keeps them in memory in every build.
+In every build, also the default one that never gives values back:
+
+| Work | Memory |
+|---|---|
+| walking over a table, filters, sums, lookups | about 3 MB, and the page cache as it fills |
+| `ORDER BY` | the `sort` limit, 16 MB; what is more goes to a temporary file without a name in `$TMPDIR` or `/tmp` |
+| `ORDER BY` with `LIMIT` | the wanted rows only, up to the same limit |
+| `GROUP BY`, `DISTINCT`, `count(DISTINCT x)` | the groups or the values that are different |
+
+A statement itself leaves about 8 KB behind in the default build, for its text and its plan. A program that asks many thousands of
+them should be built with `AX_GC=1`. `query` and `each` give values, which a default build keeps; `scan` does not.
+In a default or `AX_GC=1` build each real that is added up takes 16 bytes and more until ADR-0270 is in the compiler.
 
 ## Tests
 
 ```
 cd lib/sqlite && ../../scripts/ax test
 scripts/sqlite-compare.py ./sqlite            # random files and queries against Python's sqlite3, damaged files, a writer
-scripts/sqlite-bench.py own=./sqlite real=sqlite3
+scripts/sqlite-bench.py --build --c command="sqlite3 -batch -csv"    # time and memory against C
 ```
 
-`bytes.ax` is the only module that touches raw memory of files and the system.
+The parts, from below: `bytes.ax` (raw memory and the file), `pager.ax` (pages), `cell.ax` (values outside the heap), `tree.ax`
+(rows), `order.ax` and `sort.ax` (sorting), `keys.ax` (groups), `lex.ax`, `parse.ax`, `plan.ax`, `eval.ax`, `funs.ax`, `exec.ax`.

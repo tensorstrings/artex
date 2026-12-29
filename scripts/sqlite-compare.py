@@ -11,9 +11,9 @@ must answer or name a fault, in time. Last, the library writes while the shell r
 the same queries, and the same files but for the rowids that the library picks at random. Exit status 1
 when anything differs. The files stay in a new directory under $TMPDIR; its name is printed.
 """
-import argparse, collections, math, os, random, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time
+import argparse, collections, math, os, random, re, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time
 
-KINDS = 'open format corrupt journal changed syntax name refused value closed'.split()
+KINDS = 'open format corrupt journal changed syntax name refused value closed temp'.split()
 PAGES = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
 MARK = 'mark-of-the-comparison'
 
@@ -56,10 +56,10 @@ def literals(s):
     return rows
 
 
-def ask(shell, db, queries, timeout=60, cache=None):
+def ask(shell, db, queries, timeout=60, cache=None, sort=None):
     """The answer to each query: a list of rows, or the text of the error."""
     text = '\n'.join("%s;\nSELECT '%s %d';" % (q, MARK, i) for i, q in enumerate(queries)) + '\n'
-    cmd = [shell, '--quote'] + (['--cache', str(cache)] if cache else []) + [db]
+    cmd = [shell, '--quote'] + (['--cache', str(cache)] if cache else []) + (['--sort', str(sort)] if sort else []) + [db]
     p = subprocess.run(cmd, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     out, rest = [], p.stdout
     for i in range(len(queries)):
@@ -91,6 +91,39 @@ def truth(con, q):
     # a message with a damaged name in it is no text for Python, and a damaged length can ask for all memory
     except (sqlite3.Error, UnicodeDecodeError, MemoryError) as e:
         return 'error: ' + str(e)
+
+
+def by_rowid(path, q):
+    """What the library says when it has no index to go through, so that it visits the rows as they are in the table."""
+    con, copy = connect(path), sqlite3.connect(':memory:')
+    con.backup(copy)
+    con.close()
+    for (n,) in copy.execute("SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL").fetchall(): copy.execute('DROP INDEX "%s"' % n)
+    copy.text_factory = Text
+    w = truth(copy, q)
+    copy.close()
+    return w
+
+
+def agree(g, w, fixed):
+    """The same rows, and in the same order when the query fixes it."""
+    if isinstance(w, str): return False
+    return bits(g) == bits(w) if fixed else sorted(bits(g)) == sorted(bits(w))
+
+
+def with_exact(path, q):
+    """What the library says when each real in the query comes to it as a number: from a text it sometimes takes the neighbour."""
+    vals, con = [], connect(path)
+
+    def number(m):
+        if m[0][0] == "'": return m[0]
+        vals.append(float(m[0]))
+        return '?'
+
+    q = re.sub(r"'(?:[^']|'')*'|(?<![\w.])\d+(?:\.\d+(?:e[+-]?\d+)?|e[+-]?\d+)", number, q)
+    try: return [[typed(v) for v in r] for r in con.execute(q, vals)]
+    except sqlite3.Error: return []
+    finally: con.close()
 
 
 def bits(rows):
@@ -261,7 +294,8 @@ class Gen:
     def expr(self, d=0):
         r = self.r
         k = r.random()
-        if d > 2 or k < .4: return self.col()
+        # a COLLATE deep inside may count for the whole
+        if d > 2 or k < .4: return self.col() + r.choice([''] * 12 + [' COLLATE NOCASE', ' COLLATE RTRIM', ' COLLATE BINARY'])
         if k < .55: return self.const()
         if k < .7:
             a, op, b = self.expr(d + 1), r.choice(['+', '-', '*', '/', '%', '||', '&', '|', '<<', '>>']), self.expr(d + 1)
@@ -271,7 +305,7 @@ class Gen:
         if k < .78: return 'CAST(%s AS %s)' % (self.expr(d + 1), r.choice(['INTEGER', 'TEXT', 'REAL', 'NUMERIC', 'BLOB']))
         if k < .82: return '(%s)' % self.cond(d + 1)
         if k < .86: return 'CASE WHEN %s THEN %s ELSE %s END' % (self.cond(d + 1), self.expr(d + 1), self.expr(d + 1))
-        if k < .88: return 'CASE %s WHEN %s THEN %s END' % (self.col(), self.const(), self.expr(d + 1))
+        if k < .88: return 'CASE (%s) WHEN %s THEN %s END' % (self.expr(d + 1), self.const(), self.expr(d + 1))
         a, b, c = self.expr(d + 1), self.expr(d + 1), self.expr(d + 1)
         i, j = r.randint(-5, 5), r.randint(-3, 6)
         return r.choice(['length(%s)' % a, 'upper(%s)' % a, 'lower(%s)' % a, 'typeof(%s)' % a, 'coalesce(%s, %s, %s)' % (a, b, c), 'ifnull(%s, %s)' % (a, b), 'nullif(%s, %s)' % (a, b), 'substr(%s, %d)' % (a, i),
@@ -407,7 +441,7 @@ def main():
         con = connect(path)
         want = [truth(con, q) for q, o in qs]
         con.close()
-        try: got = ask(a.shell, path, [q for q, o in qs], cache=r.choice([None, 1, 64]))
+        try: got = ask(a.shell, path, [q for q, o in qs], cache=r.choice([None, 1, 64]), sort=r.choice([None, 1, 40]))
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as e:
             bad('DIED', '%s (%s): %s' % (path, form, e))
             continue
@@ -416,16 +450,24 @@ def main():
             if isinstance(w, str) or isinstance(g, str):
                 if isinstance(w, str) and isinstance(g, str): count['both refuse'] += 1
                 elif isinstance(g, str) and 'overflow' in g and ' LIMIT ' in q: count['ours refuses for a row that LIMIT leaves out'] += 1
+                # the way to the rows decides in which order a sum adds, and only some orders stay within 64 bits
+                elif isinstance(g, str) and 'overflow in sum' in g and 'overflow' in str(by_rowid(path, q)): count['ours refuses a sum that leaves 64 bits in the order of the rowids'] += 1
+                elif isinstance(w, str) and 'integer overflow' in w and agree(g, by_rowid(path, q), fixed): count['sqlite refuses a sum that leaves 64 bits in the order of its index'] += 1
                 # `c IN () AND x` is 0 before it is looked at as a place in the result
                 elif isinstance(w, str) and 'term out of range' in w: count['sqlite refuses a condition that it folds to a number in GROUP or ORDER BY'] += 1
                 else: bad('ONE REFUSES', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(w)[:300], str(g)[:300]))
                 continue
             count['rows'] += len(w)
+            answer = g
             w, g = bits(w), bits(g)
             if not fixed: w, g = sorted(w), sorted(g)
             if w == g: count['equal'] += 1
             elif 'DISTINCT' in q and same_groups(w, g): count['equal but for which of equal values stands for all'] += 1
             elif near(w, g): count['equal but for the last bits of a real'] += 1
+            elif agree(answer, with_exact(path, q), fixed): count['equal but for a real that sqlite reads as its neighbour'] += 1
+            elif agree(answer, by_rowid(path, q), fixed): count['equal when sqlite goes through the table and not an index'] += 1
+            # as a place to go to, it takes this real for no rowid
+            elif '-9.223372036854776e+18' in q and agree(answer, by_rowid(path, re.sub(r'\b(rowid|id)\b', r'+\1', q)), fixed): count['equal but for the row -2^63, which sqlite does not find by a real'] += 1
             else:
                 d = next((x for x in zip(w, g) if x[0] != x[1]), (len(w), len(g)))
                 bad('DIFFERENT', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(d[0])[:300], str(d[1])[:300]))

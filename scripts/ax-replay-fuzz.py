@@ -74,7 +74,7 @@ def one(seed):
             if want[0] not in (0, 124): return seed, src, want, {"eval": want}
         else: return seed, src, want, {}
         res = {"prep": S.run([S.AXC, "interp-run", "p.ax"], {**env, "AX_INTERP": "prep"}, d)}
-        for t, g in (("native", "0"), ("gc", "1")) + ((("llvm", "0"),) if seed % 4 == 0 else ()):
+        for t, g in (("native", "0"),) + ((("gc", "1"),) if not os.environ.get("AX_DROPS") else ()) + ((("llvm", "0"),) if seed % 4 == 0 else ()):
             b = S.run([S.ROOT + "/scripts/ax", "build", "--native-only"] + ["--backend=llvm"] * (t == "llvm") + ["p.ax"], {**env, "AX_GC": g}, d)
             res[t] = S.run(["./p"], {"AX_GC_STRESS": "2000"} if g == "1" else {}, d) if b[0] == 0 else ("nobuild", b[1])
     return seed, src, want, res
