@@ -346,8 +346,23 @@ pub fn to_num(v: Value) -> Value {
     }
 }
 
+// '-' with no number behind it is -0.0 in SQLite
+fn text_f64(s: Str) -> f64 {
+    let t = scan_num(s)
+    if t.from == t.to { return if t.from < len(s) && s[t.from] == "-" { -0.0 } else { 0.0 } }
+    match num_prefix(s, t) {
+        VReal(x) => x,
+        n => int_f64(n),
+    }
+}
+
 /// The value as an f64; NULL is 0.
 pub fn to_f64(v: Value) -> f64 {
+    match v {
+        VText(s) => return text_f64(s),
+        VBlob(s) => return text_f64(s),
+        _ => 0,
+    }
     match to_num(v) {
         VReal(x) => x,
         VNull => 0.0,
@@ -472,13 +487,21 @@ pub fn cast(v: Value, a: Aff) -> Value {
                 AffReal => VReal(to_f64(v)),
                 AffNumeric => {
                     match v {
-                        VText(s) => whole_num(to_num(v)),
-                        VBlob(s) => whole_num(to_num(v)),
+                        VText(s) => small_whole(to_num(v)),
+                        VBlob(s) => small_whole(to_num(v)),
                         _ => v,
                     }
                 },
             }
         },
+    }
+}
+
+// CAST makes an integer of a real in a text only below 2^51
+fn small_whole(v: Value) -> Value {
+    match v {
+        VReal(x) if x < -2251799813685248.0 || x >= 2251799813685248.0 => v,
+        _ => whole_num(v),
     }
 }
 
@@ -547,6 +570,8 @@ fn digits_up(d: Str) -> Str {
 
 // x > 0 to `n` significant digits (15 or more), half away from zero: (digits without zeros at the end, exponent)
 fn round_digits(x: f64, n: i64) -> (Str, i64) {
+    // the numbers next to 0 have fewer digits than others, and their shortest text says little
+    if x < 2.2250738585072014e-308 { return tiny_digits(x, n) }
     let (d, e) = short_digits(x)
     if len(d) <= n { return (d, e) }
     // `d` is the shortest text of x and so on the same side of every shorter middle as x itself, unless it
@@ -559,11 +584,18 @@ fn round_digits(x: f64, n: i64) -> (Str, i64) {
     (cut_zeros(r), if len(r) > n { e + 1 } else { e })
 }
 
+fn tiny_digits(x: f64, n: i64) -> (Str, i64) {
+    let s = fmt_fixed(x, 360)
+    var i := 2
+    while s[i] == "0" { i := i + 1 }
+    let head = substr(s, i, n)
+    let r = if ord(s[i + n]) >= 53 { digits_up(head) } else { head }
+    (cut_zeros(r), if len(r) > n { 2 - i } else { 1 - i })
+}
+
 // is x at or above the decimal number with the digits `d` and the exponent `e`?
 fn above_middle(x: f64, d: Str, e: i64) -> Bool {
-    let places = len(d) - 1 - e
-    if places <= 0 { return true }
-    let s = fmt_fixed(x, places + 30)
+    let s = fmt_fixed(x, max(len(d) - 1 - e, 0) + 30)
     // the digits of s from the first that is not 0
     let ds = sb_new(64)
     for i in 0..len(s) { if s[i] != "." && (len(ds) > 0 || s[i] != "0") { sb_push(ds, s[i]) } }
@@ -584,6 +616,7 @@ pub fn real_text(x: f64) -> Str {
 
 /// A real with as many digits as it takes to read the same number back.
 pub fn real_exact(x: f64) -> Str {
+    if x == 0.0 && 1.0 / x < 0.0 { return "-0.0" }
     if x != x || x == 0.0 || x == x + x { return real_text(x) }
     let (d, e) = short_digits(if x < 0.0 { -x } else { x })
     concat(if x < 0.0 { "-" } else { "" }, digits_text(d, e, 16))
@@ -641,14 +674,11 @@ pub fn quoted(v: Value) -> Str {
         VReal(x) => {
             // 15 digits when they are enough, and all of them otherwise
             let s = real_text(x)
-            if fval(s) == x { s } else { exp_text(x) }
+            if fval(s) == x { s } else { real_exact(x) }
         },
         _ => to_text(v),
     }
 }
-
-// `%!.20e`: SQLite writes a real that 15 digits cannot hold this way. Here the shortest text that holds it
-fn exp_text(x: f64) -> Str { real_exact(x) }
 
 // ── the order of values ────────────────────────────────────────────────────────────────────────────────
 
@@ -752,6 +782,7 @@ pub fn value_key(v: Value, c: Coll) -> Str {
         VWide(h, l) => concat("i", int_text(v)),
         VReal(x) => {
             match real_to_int(x) {
+                VReal(y) if y == -9223372036854775808.0 => "i-9223372036854775808",
                 VReal(y) => concat("r", to_str(y)),
                 n => concat("i", int_text(n)),
             }
@@ -770,21 +801,34 @@ pub fn value_key(v: Value, c: Coll) -> Str {
 
 // ── UTF-8 and UTF-16 ───────────────────────────────────────────────────────────────────────────────────
 
-/// The code point that starts at byte `i` of `s`, and how many bytes it takes, as `point << 3 | bytes`.
-/// Bytes that are no UTF-8 count one by one as U+FFFD.
+/// The code point that starts at byte `i` of `s`, and how many bytes it takes: see `point` and `width`.
+/// Bytes that are no UTF-8 are read as SQLite reads them: one that cannot begin a character is itself, and
+/// one that can takes all bytes behind it that go on with a character.
 pub fn code_at(s: Str, i: i64) -> i64 {
     let c = ord(s[i])
-    if c < 128 { return c << 3 | 1 }
-    let n = if c >= 0xF0 && c < 0xF8 { 4 } else if c >= 0xE0 && c < 0xF0 { 3 } else if c >= 0xC2 && c < 0xE0 { 2 } else { 0 }
-    if n == 0 || i + n > len(s) { return 0xFFFD << 3 | 1 }
-    var v := c & (0xFF >> (n + 1))
-    for k in 1..n {
-        let d = ord(s[i + k])
-        if d & 0xC0 != 0x80 { return 0xFFFD << 3 | 1 }
-        v := v << 6 | d & 63
+    if c < 192 { return c << 30 | 1 }
+    var v := if c < 0xE0 { c & 31 } else if c < 0xF0 { c & 15 } else if c < 0xF8 { c & 7 } else if c < 0xFE { c & 3 & (if c < 0xFC { 3 } else { 1 }) } else { 0 }
+    var k := i + 1
+    while k < len(s) && ord(s[k]) & 0xC0 == 0x80 {
+        v := (v << 6 | ord(s[k]) & 63) & 0xFFFF_FFFF
+        k := k + 1
     }
-    v << 3 | n
+    if v < 0x80 || v >> 11 == 27 || v & 0xFFFF_FFFE == 0xFFFE { v := 0xFFFD }
+    v << 30 | k - i
 }
+
+/// The code point of what `code_at` gave.
+pub fn point(r: i64) -> i64 { r >> 30 }
+
+/// The same, but U+FFFD for bytes that are no UTF-8: for output.
+pub fn shown_point(r: i64) -> i64 {
+    let c = point(r)
+    let n = if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else if c < 0x110000 { 4 } else { 0 }
+    if n == width(r) { c } else { 0xFFFD }
+}
+
+/// Its bytes.
+pub fn width(r: i64) -> i64 { r & 0x3FFF_FFFF }
 
 /// Append the code point `c` to a string builder as UTF-8.
 pub fn push_code(b: Dyn, c: i64) -> i64 {
@@ -808,7 +852,8 @@ fn unit16(s: Str, i: i64, big: Bool) -> i64 {
     if big { ord(s[i]) << 8 | ord(s[i + 1]) } else { ord(s[i]) | ord(s[i + 1]) << 8 }
 }
 
-/// UTF-16 bytes as UTF-8. Half a pair becomes U+FFFD; an odd byte at the end is dropped.
+/// UTF-16 bytes as UTF-8. A half of a pair takes the next unit as its other half, whatever
+/// that is, as SQLite does; an odd byte at the end is dropped.
 pub fn utf8_of(s: Str, big: Bool) -> Str {
     let n = len(s) / 2 * 2
     let b = sb_new(n)
@@ -816,12 +861,10 @@ pub fn utf8_of(s: Str, big: Bool) -> Str {
     while i < n {
         let u = unit16(s, i, big)
         i := i + 2
-        if u < 0xD800 || u > 0xDFFF { push_code(b, u) } else {
-            let v = if u < 0xDC00 && i < n { unit16(s, i, big) } else { 0 }
-            if v >= 0xDC00 && v <= 0xDFFF {
-                push_code(b, 0x10000 + ((u - 0xD800) << 10) + v - 0xDC00)
-                i := i + 2
-            } else { push_code(b, 0xFFFD) }
+        if u < 0xD800 || u > 0xDFFF || i >= n { push_code(b, u) } else {
+            let v = unit16(s, i, big)
+            i := i + 2
+            push_code(b, 0x10000 + ((u & 0x3FF) << 10) + (v & 0x3FF))
         }
     }
     sb_build(b)
@@ -833,10 +876,10 @@ pub fn utf16_of(s: Str, big: Bool) -> Str {
     var i := 0
     while i < len(s) {
         let r = code_at(s, i)
-        i := i + (r & 7)
-        let c = r >> 3
+        i := i + width(r)
+        let c = point(r)
         if c < 0x10000 { push_unit(b, c, big) } else {
-            push_unit(b, 0xD800 + ((c - 0x10000) >> 10), big)
+            push_unit(b, 0xD800 + ((c - 0x10000) >> 10 & 0x3FF), big)
             push_unit(b, 0xDC00 + (c - 0x10000 & 0x3FF), big)
         }
     }
@@ -917,8 +960,8 @@ pub fn arith(op: Op, a: Value, b: Value) -> Value {
         // VNull: more than 64 bits, so the reals take over
         if !is_null_value(r) { return r }
     }
-    let p = to_f64(x)
-    let q = to_f64(y)
+    let p = to_f64(a)
+    let q = to_f64(b)
     match op {
         Add => real(p + q),
         Sub => real(p - q),
@@ -926,8 +969,8 @@ pub fn arith(op: Op, a: Value, b: Value) -> Value {
         Div => if q == 0.0 { VNull } else { real(p / q) },
         _ => {
             // `%` of reals works on their whole parts, and the result is a real
-            let m = to_int(x)
-            let n = to_int(y)
+            let m = to_int(a)
+            let n = to_int(b)
             if n == VInt(0) { VNull } else { VReal(int_f64(int_rem(m, n))) }
         },
     }
@@ -956,7 +999,8 @@ fn shift_count(v: Value) -> i64 {
 pub fn negate(v: Value) -> Value {
     match to_num(v) {
         VNull => VNull,
-        VReal(x) => VReal(-x),
+        // SQLite takes it from 0, so there is no -0.0 here
+        VReal(x) => VReal(0.0 - x),
         n => {
             match int_neg(n) {
                 VNull => VReal(-int_f64(n)),
