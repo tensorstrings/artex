@@ -3,7 +3,7 @@
      call sites for its IR templates, resolve.ax/typeck.ax/verify.ax assembled diagnostics as
      3-to-5-deep concat nests, and every message edit meant re-balancing parentheses. -->
 ---
-status: accepted
+status: accepted (ADR-0283 replaces the `istr:` token and allows an interpolated string in a hole)
 ---
 
 # String interpolation: `"${expr}"` desugars to concat
