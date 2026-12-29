@@ -82,7 +82,8 @@ Output:
 | tuple | `(1, "a", 2.5)` | read with `.0`, `.1` or destructure with `let (a, b, c) = t` |
 
 An integer literal larger than 4611686018427387903 (2^62 - 1) is rejected with `AX0030`,
-because integers are 63-bit; see [types](types.md).
+because integers are 63-bit; see [types](types.md). Behind a unary minus, 4611686018427387904 is the
+lowest integer: `-4611686018427387904`.
 
 There are no character literals (`'x'` is a lex error): a character is a one-character
 `Str`, obtained by `"x"` or `s[i]`.

@@ -57,6 +57,7 @@ module.exports = grammar({
     ')',
     '[',
     'return',
+    $._arm_minus,
   ],
 
   conflicts: $ => [
@@ -695,10 +696,13 @@ module.exports = grammar({
       $.paren_pattern,
       seq(optional($._qualifier), $.identifier),
       $.integer,
+      $.negative_pattern,
       $.float,
       $.string,
       $.boolean,
     ),
+    // at the start of a line, `-1 =>` is the next arm and no subtraction (src/scanner.c)
+    negative_pattern: $ => seq(choice('-', $._arm_minus), $.integer),
     or_pattern: $ => prec.left(seq($._pattern, '|', $._pattern)),
     constructor_pattern: $ => seq(
       optional($._qualifier),

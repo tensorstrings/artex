@@ -16,7 +16,7 @@ Arms accept:
 
 | Pattern | Example |
 |---|---|
-| integer, string or Bool literal | `0 =>`, `"a" =>`, `true =>` |
+| integer, string or Bool literal | `0 =>`, `-1 =>`, `"a" =>`, `true =>` |
 | or-pattern, also inside another pattern | `1 \| 2 =>`, `Some(1 \| 2) =>`, `A(x) \| B(x) =>` |
 | binder with guard | `k if k < 10 =>` |
 | wildcard | `_ =>` |

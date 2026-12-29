@@ -699,6 +699,9 @@ names it.
   now, and that of a builtin (`len`) as well (ADR-0280).
 - **`std::str::to_upper("a")` without `use std::str`** said that no module defines `to_upper`. It says which `use` is missing. With a
   path to no module at all, `junk::helper(1)` called any `helper` of the program; it is an error too.
+- **The lowest integer had no literal.** `-4611686018427387904` is one now, in patterns and contracts as well. A pattern may be any
+  negative integer (`-1 =>`), which was a syntax error. At the start of a line, `-1 =>` is the next arm; `- 1` without the `=>` still
+  goes on with the line before.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
