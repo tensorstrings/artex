@@ -1,14 +1,15 @@
 // sqlite/exec - running a planned query: the walk over the rows, groups, order and limits.
 
-use eval::{Env, Ex, XCol, XRowid, cond, ev}
+use eval::{Env, Ex, XCol, XColReal, XRowid, cond, ev}
 use fault::{Fault, corrupt, fail, sq_fail}
 use pager::{Pager}
 use plan::{AAvg, ACount, AConcat, AMax, AMin, ASum, ATotal, Agg, AggFn, Bound, PIndex, POne, PRange, PRowids, PScan, Path, Query, Sort}
+use sort::{cmp_lines, cmp_one, places}
 use schema::{Index, Table, coll_of}
 use std::list::{append, sort_by}
 use std::sb::{sb_new, sb_push, sb_build}
-use tree::{Cur, KeyPart, cmp_col, cmp_key, col_small, col_type, col_value, cur_count, cur_find_rowid, cur_first, cur_free, cur_new, cur_next, cur_rowid, cur_seek_key, cur_seek_rowid}
-use value::{Coll, VBlob, VInt, VNull, VReal, VText, Value, apply_aff, cmp_values, hi_of, int_add, int_f64, int_rem, int_sub, is_int, lo_of, to_f64, to_num, to_text, value_key, wide}
+use tree::{Cur, KeyPart, cmp_col, cmp_key, col_f64, col_small, col_type, col_value, cur_count, cur_find_rowid, cur_first, cur_free, cur_new, cur_next, cur_rowid, cur_seek_key, cur_seek_rowid}
+use value::{Coll, VInt, VNull, VReal, VText, Value, apply_aff, cmp_values, hi_of, int_add, int_f64, int_rem, int_sub, is_int, lo_of, to_f64, to_num, to_text, value_key, wide}
 
 // ── the walk ───────────────────────────────────────────────────────────────────────────────────────────
 
@@ -134,9 +135,21 @@ fn new_group(q: Query, key: List[Value]) -> Group {
 }
 
 fn kahan(a: Ptr[Acc], r: f64) -> i64 {
+    let p = alloc[f64](1)
+    p[0] := r
+    kahan_at(a, p)
+    free(p)
+    0
+}
+
+// add `p[0]`: a number that is handed over by its place takes no memory
+fn kahan_at(a: Ptr[Acc], p: Ptr[f64]) -> i64 {
+    let r = p[0]
     let s = a.rsum
     let t = s + r
-    if abs(s) > abs(r) { a.rerr := a.rerr + (s - t + r) } else { a.rerr := a.rerr + (r - t + s) }
+    let x = if s < 0.0 { 0.0 - s } else { s }
+    let y = if r < 0.0 { 0.0 - r } else { r }
+    if x > y { a.rerr := a.rerr + (s - t + r) } else { a.rerr := a.rerr + (r - t + s) }
     a.rsum := t
     0
 }
@@ -274,6 +287,25 @@ fn step(q: Query, g: Group, env: Env, first: Bool) -> i64 performs sq_fail {
 fn quick(a: Agg, acc: Ptr[Acc], env: Env) -> Bool performs sq_fail {
     if a.distinct || a.f == AConcat { return false }
     match a.arg[0] {
+        XRowid if a.f != ACount => {
+            let r = env.row
+            // small enough for an i64
+            if r.rhi > 0x1FFF_FFFF || r.rhi < 0 { return false }
+            add_small(acc, r.rhi << 32 | r.rlo)
+            true
+        },
+        XColReal(k, i) => {
+            if a.f == ACount || !acc.approx || col_type(env.row, k) != 7 { return false }
+            let r = env.row
+            col_f64(r, k)
+            let x = r.tmp[0]
+            if x == x {
+                acc.n := acc.n + 1
+                acc.over := false
+                kahan_at(acc, r.tmp)
+            }
+            true
+        },
         XCol(k, i) => {
             let t = col_type(env.row, k)
             if t <= 0 { return true }
@@ -332,16 +364,22 @@ struct Sink {
     f: (List[Value]) -> Bool,
 }
 
+// so few rows are wanted that they are kept in order all the time
+fn few(q: Query) -> Bool { q.limit >= 0 && q.limit < 65 && q.offset < 65 }
+
 // true: go on
 fn emit(s: Sink, env: Env) -> Bool performs sq_fail {
     let q = s.q
     let keys: List[Value] = list()
-    let few = q.limit >= 0 && q.limit < 65 && q.offset < 65
     if len(s.order) > 0 {
-        for o in s.order { push(keys, ev(o.e, env)) }
+        let first = ev(s.order[0].e, env)
+        let ls = s.lines[0]
+        let full = few(q) && len(ls) == q.limit + q.offset
+        if full && cmp_one(s.order[0], ls[len(ls) - 1].keys[0], first) < 0 { return true }
+        push(keys, first)
+        for i in 1..len(s.order) { push(keys, ev(s.order[i].e, env)) }
         // a row behind all that a LIMIT lets through is not computed, so it cannot fail either
-        let full = q.limit + q.offset
-        if few && len(s.lines[0]) == full && cmp_lines(s.order, s.lines[0][full - 1].keys, keys) <= 0 { return true }
+        if full && cmp_lines(s.order, ls[len(ls) - 1].keys, keys) <= 0 { return true }
     }
     let row: List[Value] = list()
     for e in q.outs { push(row, ev(e, env)) }
@@ -354,7 +392,7 @@ fn emit(s: Sink, env: Env) -> Bool performs sq_fail {
     }
     if len(s.order) == 0 { return give(s, row) }
     let l = Line(keys: keys, row: row)
-    if few {
+    if few(q) {
         sink_in(s, l)
         return true
     }
@@ -380,24 +418,10 @@ fn sink_in(s: Sink, l: Line) -> i64 {
 }
 
 fn in_order(s: Sink) -> List[Line] {
-    let order = s.order
-    sort_by(s.lines[0], fn(a: Line, b: Line) => cmp_lines(order, a.keys, b.keys))
-}
-
-fn cmp_lines(order: List[Sort], a: List[Value], b: List[Value]) -> i64 {
-    for i in 0..len(order) {
-        let o = order[i]
-        let x = a[i]
-        let y = b[i]
-        if x == VNull || y == VNull {
-            let d = bool_to_int(x == VNull) - bool_to_int(y == VNull)
-            if d != 0 { return if o.nulls_last { d } else { -d } }
-        } else {
-            let d = cmp_values(x, y, o.coll)
-            if d != 0 { return if o.desc { -d } else { d } }
-        }
-    }
-    0
+    let ls = s.lines[0]
+    // `sink_in` has done it already
+    if few(s.q) || len(ls) < 2 { return ls }
+    [ls[i] for i in places([l.keys for l in ls], s.order)]
 }
 
 fn give(s: Sink, row: List[Value]) -> Bool {

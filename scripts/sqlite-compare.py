@@ -373,6 +373,8 @@ def main():
             if isinstance(w, str) or isinstance(g, str):
                 if isinstance(w, str) and isinstance(g, str): count['both refuse'] += 1
                 elif isinstance(g, str) and 'overflow' in g and ' LIMIT ' in q: count['ours refuses for a row that LIMIT leaves out'] += 1
+                # `c IN () AND x` is 0 before it is looked at as a place in the result
+                elif isinstance(w, str) and 'term out of range' in w: count['sqlite refuses a condition that it folds to a number in GROUP or ORDER BY'] += 1
                 else: bad('ONE REFUSES', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(w)[:300], str(g)[:300]))
                 continue
             count['rows'] += len(w)
@@ -431,7 +433,10 @@ def main():
                 if g.split(': ')[1] not in KINDS: bad('DIED', '%s: %s: %s' % (path, q, g))
                 count['damaged queries, a fault' + (' from both' if isinstance(w, str) else ' from ours alone')] += 1
             elif isinstance(w, str): count['damaged queries, a fault from sqlite alone'] += 1
-            else: count['damaged queries, ' + ('same answer' if sorted(bits(w)) == sorted(bits(g)) else 'other answer')] += 1
+            else:
+                same = sorted(bits(w)) == sorted(bits(g))
+                count['damaged queries, ' + ('same answer' if same else 'other answer')] += 1
+                if not same and shown < a.show: print('OTHER: %s (%s, %s) %s: %d and %d rows' % (path, form, way, q, len(w), len(g)))
         con.close()
     for k in sorted(count): print('%8d  %s' % (count[k], k))
     return 1 if shown else 0
