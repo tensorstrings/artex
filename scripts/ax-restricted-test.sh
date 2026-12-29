@@ -61,7 +61,7 @@ test_public_input() {
   same status "$rc" 0; same stdout "$out" $'sum = 42\n'
 }
 test_library_and_nested_modules() {
-  put proj/artex.pkg 'marker\n'
+  put proj/artex.pkg 'unit\n'
   put proj/util/math.ax 'pub fn twice(x: i64) -> i64 { x + x }\n'
   put proj/app/go.ax 'use util::math::{twice}\nuse std::list::{map}\nfn main() -> i64 {\n    print(map([1, 2], fn(x) => twice(x)))\n    0\n}\n'
   restricted --root "$tmp/proj" "$tmp/proj/app/go.ax"
