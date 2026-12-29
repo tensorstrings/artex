@@ -107,7 +107,7 @@ Output: `[6, 4, 2]`.
 | `wrapping_add(a, b)`, `wrapping_sub(a, b)`, `wrapping_mul(a, b)` | integer arithmetic that wraps over the 63-bit range on purpose; plain `+ - *` die on overflow ([types](types.md)) |
 | `sqrt cbrt exp log log2 log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh floor ceil round trunc hypot` | math, returning floats |
 | `read_file(path)` / `write_file(path, text)` | whole-file I/O; `read_file` of a missing or unreadable path **dies** named (the total forms `read_file_opt` and `path_exists` are in `std::io`) |
-| `read_line()` | a line of standard input; `""` for both end of input and a blank line (use `std::io`) |
+| `read_line()` | a line of standard input; `""` for both end of input and a blank line (use `std::io`). It takes nothing past the line: a file is read in pieces, a pipe byte by byte |
 | `getenv(name)` / `argv(i)` / `system(cmd)` | environment, arguments (`argv(0)` is the program; an `i` past the last argument answers `""`), shell command (returns its status) |
 | `panic(msg)` / `assert(cond)` / `exit(n)` | stop with exit code 101 / 101 / `n`; a failed `assert` on a comparison prints both sides |
 

@@ -691,6 +691,9 @@ names it.
   type error at an early `return Err(r)`.
 - **`ax test` ran a file with a wrong constant, a type declared twice or a wrong macro.** It refuses what `ax check` refuses, in the
   same words.
+- **`read_line()` made a system call for each byte of a file**, and its time grew with the square of the length of a line. A file is
+  read in pieces now, and set back to the end of the line, so that `read_n` and a child process find the rest. A pipe has no way back
+  and is still read byte by byte, in linear time; `std::stream` reads one in pieces.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
