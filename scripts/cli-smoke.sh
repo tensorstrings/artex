@@ -148,12 +148,19 @@ grep -q '^note: not AOT-native' note || die 'late2.ax compiles natively'
 rm late.ax out bad.ax note dies.ax late2.ax dies dies.ll
 left 'args.ax helper.ax'
 
+# the linter (ADR-0253): the report is on standard output, and only an error or --deny-warnings makes the status 1
+printf 'fn main() -> i64 {\n    let a = 1 + 2\n    0\n}\n' >lint.ax
+[[ "$("$ax" lint lint.ax 2>/dev/null)" == 'warning[unread]: '*'lint: 0 errors, 1 warning' ]] || die 'ax lint'
+if "$ax" lint --deny-warnings lint.ax >/dev/null; then die 'ax lint --deny-warnings'; fi
+rm lint.ax
+left 'args.ax helper.ax'
+
 # help and version
 has 0 'ax -c' help
 has 0 'ax -c' --help
 [[ "$("$ax" build --help)" == '    ax build '* && "$("$ax" help build)" == "$("$ax" build -h)" ]] || die 'help for build'
 if "$ax" build --help | grep -E '^    ax +(run|check)' >/dev/null; then die 'help for build shows other commands'; fi
-for c in new check build run test emit doc explain fmt lsp verify spec repl expand algebra restricted; do
+for c in new check lint build run test emit doc explain fmt lsp verify spec repl expand algebra restricted; do
   [[ -n "$("$ax" help $c)" ]] || die "no help for $c"
 done
 has 2 'no help for' help nonsense
