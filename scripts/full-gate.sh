@@ -51,6 +51,7 @@ r llvmsuite own env AX_BACKEND=llvm AX_TEST_J="$J" scripts/ax-test.sh &
 r smoke scripts/native-smoke.sh &
 r lint scripts/lint-own.sh &      # only findings that are not in a lint.baseline fail (ADR-0253)
 r packages scripts/packages-smoke.sh &
+r sqlite scripts/sqlite-check.sh &
 r llvmsmoke own env AX_BACKEND=llvm scripts/native-smoke.sh &
 ( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
   for f in compiler/proofs/*.lean compiler/proofs/selfproof/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
