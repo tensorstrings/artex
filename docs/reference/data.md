@@ -306,7 +306,8 @@ error: key "b" is not in the dict - has(d, k) / get_or(d, k, default) are the to
 ```
 
 A string index past the end dies too, while a **slice** clamps to the string (`"abc"[1:10]`
-is `"bc"`). `get` does not read a string (use `s[i]`), and a slice takes only a string or a list: a
+is `"bc"`). `get` does not read a string (use `s[i]`), and a slice takes only a string, a list or an f32 array
+(of which it makes a `List`; a matrix cannot be sliced): a
 `Dyn` value of the wrong kind ends the program at that place.
 
 ```artex

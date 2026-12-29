@@ -380,6 +380,78 @@ Output:
 `return v` leaves the function, and any loop in it; `break` leaves only the loop. See
 [functions](functions.md#return).
 
+## `defer`
+
+`defer S` runs `S` when the block it stands in is left, whichever way that happens. `S` is an expression or a block in braces.
+
+```artex
+// The cleanup runs on every way out of the block it stands in: at the end, on `return`, on `continue`
+// and when a Failure passes through.
+effect Bad {
+    ghost bad(n: i64)
+}
+
+fn work(n: i64) -> i64 performs bad {
+    defer print("close ${n}")
+    if n == 1 { return 10 }
+    if n == 2 { bad(n) }
+    print("work ${n}")
+    n
+}
+
+fn main() -> i64 {
+    for i in 0..3 {
+        defer print("next")
+        let r = try { work(i) } handle Bad(e) => 0 - e
+        if r == 10 { continue }
+        print(r)
+    }
+    0
+}
+```
+
+*Snippet: `snippets/control_8.ax`*
+
+Output:
+
+```
+work 0
+close 0
+0
+next
+close 1
+next
+close 2
+-2
+next
+```
+
+**When it runs**
+
+- At the end of the block, on `return`, `break` and `continue`, when a Failure passes through, and when a handler ends the block
+  without `resume`. The block is the innermost pair of braces: a function body, a loop body (so once per round), a branch of an `if`.
+- Several run in the reverse of their order. One that was not reached does not run.
+- The value of the block, or of `return`, is computed first. The cleanup cannot change it.
+- Before the handler part of a `try`, and before a `with Region` around it closes. A handler clause that does not `resume` runs first, and the
+  cleanup after it.
+- Under a handler that resumes more than once, the body runs again for each `resume` ([pitfalls](pitfalls.md)), and each run cleans up what
+  it opened. There a run ends at the operation, so its cleanup comes before the clause.
+- It does not run when the program ends: a `panic`, a failing `assert`, `exit(n)`, a division by zero.
+
+**What `S` may do**
+
+- It uses the names that are bound where it stands, with the values they have there. A `var` is refused, because its value could change before
+  `S` runs. Fix it first: `let n_now = n`.
+- It cannot perform an operation or raise a Failure, also not through a function it calls. Inside its own `try` or `with` it can:
+  `defer { try { flush(f) } handle Io(e) => 0 }`. A parameter without a row cannot be checked; a Failure from one is dropped when another
+  exit is under way.
+- It cannot `return`, or `break` a loop around it.
+
+A call in the last place of a block with a `defer` is no tail call, because the cleanup follows it.
+
+`let p = mem_alloc(16)` with `defer mem_free(p)` at the start of a function is a stricter form, where the check follows the buffer
+([tooling](tooling.md)). `defer { mem_free(p) }` with braces is the ordinary one, for any size and any use of `p`.
+
 ## Ending the program
 
 `panic("message")` and a failing `assert(cond)` stop the program with exit code 101 and a
@@ -394,4 +466,4 @@ or `Option`/`Result` ([stdlib](stdlib.md)).
 - Labelled breaks.
 - Loops as expressions.
 
-*Design notes: ADR-0105, ADR-0109, ADR-0116, ADR-0120, ADR-0163.*
+*Design notes: ADR-0105, ADR-0109, ADR-0116, ADR-0120, ADR-0163, ADR-0267.*

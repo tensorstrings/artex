@@ -73,8 +73,8 @@ the tree is slightly coarser rather than ERROR-prone:
 - **`assert`**: `assert P` is an `assert_statement`; `assert(c, "msg")` is a
   `call_expression`. When P opens with `(`, it is the static form only if an
   operator follows the matching `)`, as in parse.ax.
-- **`unfold` and `defer`** are statements only when a name follows; anywhere else
-  they are ordinary identifiers.
+- **`unfold` and `defer`** are statements only when a name follows (`defer` also before
+  a block); anywhere else they are ordinary identifiers.
 - **Type prefixes**: a grade on a return or field type, or an unknown word before
   a signature type (`unknown_type_prefix`), parses here because it does in parse.ax;
   the checker is what refuses it.

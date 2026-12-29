@@ -12,9 +12,9 @@
 // String/comment content is already folded into str:/doc: tokens, so a brace inside a string
 // is never counted. (Finer parse errors — missing `=>`, bad params — remain future work.)
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
-use ugrade::{op_add}
+use ugrade::{op_add, ops_of, ug_h_effect, ug_h_handler, ug_performs}
 use lexer::{interp_hole_end, lex, scan_string}
-use ast::{op_direct_eligible}
+use ast::{df_of, df_run, fv_collect, op_direct_eligible}
 use nestlit::{fpl_pass, fpl_trigger}
 use iface::{ifc_pass}
 use ifparse::{ip_finish, ip_instance, ip_structure}
@@ -28,9 +28,9 @@ use typeck::{tl_ints, elaborate_evidence, elaborate_boundary, elaborate_cast, ty
 use consts::{cn_at, cn_end, cn_pass}
 use macro::{mc_at, mc_base, mc_read}
 use namedargs::{dflt_closed, kw_name, na_pass, na_trigger}
-use ret::{rt_body, rt_clause}
-use shadow::{hole_marks, istr_marks, istr_raw, local_body, local_marks, local_preds, sh_bare}
-use csplit::{cs_has, cs_helper}
+use ret::{has_ret, rt_body, rt_clause}
+use shadow::{hole_marks, istr_marks, istr_raw, local_body, local_marks, local_preds, sh_again, sh_bare}
+use csplit::{cs_free, cs_has, cs_helper}
 use reach::{rch_kids}
 use listops::{has_elem}
 use ast::{ae_dt, is_num_str, is_tail_resume, bool_sp, clause_ptypes, hclause_op, ae_respan, ae_span, ae_span2, dims_split, doc_text, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_render, dt_subst, dt_tadd, dt_vars, float_text, int_value, is_doc_tok, is_float_tok, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_upper, name_of, nlit_fields_raw, nlit_head, nlit_is, nlit_ref, nlit_tag, rs_names, rs_walk, skip_comma, str_text, streq}
@@ -352,13 +352,14 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
             AR(c, j) => parse_stmt_rest_s(toks, j, n, concat("$ga$", int_to_str(i)), ACall("@assert", push(list(), ACall("@unfold", push(list(), c), i)), i))
         }
     }
-    // Keep a positioned refusal until the whole scope has been checked.
-    // In particular, an unsupported placement must never just run the
-    // cleanup immediately as an ordinary expression statement.
-    else if t == "id:defer" && i + 1 < n && is_id_tok(get(toks, i + 1)) {
-        match parse_expr(toks, i + 1, n) {
-            AR(call, j) => parse_stmt_rest_s(toks, j, n, "$defer$${int_to_str(i)}",
-                ACall("@perr:${int_to_str(i)}:place `defer mem_free(p)` immediately after `let p = mem_alloc(bytes)` at function entry", push(list(), call), i))
+    else if t == "id:defer" && i + 1 < n && df_word(get(toks, i + 1)) {
+        AR(hz_perr(i, "`defer` takes an expression or a block: `defer { .. }`"), n)
+    }
+    else if t == "id:defer" && i + 1 < n && (is_id_tok(get(toks, i + 1)) || get(toks, i + 1) == "punct:{") {
+        match (if get(toks, i + 1) == "punct:{" { parse_loop_body(toks, i + 1, n) } else { parse_expr(toks, i + 1, n) }) {
+            AR(s, j) => match (if j < n && get(toks, j) == "punct:}" { AR(ANum(0, j), j + 1) } else { parse_stmts(toks, j, n) }) {
+                AR(rest, k) => AR(df_stmt(bif_fix(s), get(toks, i + 1) == "punct:{", rest, i), k)
+            }
         }
     }
     else if t == "id:while" { parse_while(toks, i, n) }
@@ -395,6 +396,42 @@ fn parse_stmts(toks: Dyn, i: i64, n: i64) -> AP {
         } }
     }
 }
+
+// `defer S` (ADR-0267): `S` waits as a function, the rest of the block is one value, and `S` runs behind it. Whatever else
+// leaves the block runs `S` too: `return` (ret.ax), `break` and `continue` (hz_leave), an abort or a handler (unwind_release).
+fn df_word(t: Str) -> Bool { has_elem(["id:for", "id:while", "id:let", "id:var", "id:return", "id:break", "id:continue", "id:defer"], t) }
+fn df_stmt(s: AE, block: Bool, rest: AE, i: i64) -> AE {
+    let id = int_to_str(i)
+    let u = concat("$unwind$df", id)
+    let body = if has_ret(s) { hz_perr(i, "a `defer` cannot `return`: it runs while the block is left") }
+        else { s }
+    ALet(concat("$dfc$", id), ALam(list(), list(), ALet(concat(if block { "$stmt$b" } else { "$stmt$" }, id), body, ANum(0, i))), ALet(u, rest, ALet(concat("$defer$df", id), df_run(id, i), AVar(u, i))))
+}
+// `let p = mem_alloc(..)  defer mem_free(q)` at the start of a function is the checked form of ADR-0168. It goes to df_finish as
+// a pending refusal, which df_lower takes away when the whole scope passes. With braces, `defer { mem_free(p) }`, it is an ordinary one.
+fn df_checked(e: AE) -> AE {
+    match e {
+        ALet(p, init, r) => match r {
+            ALet(c, lam, r2) => if substr(c, 0, 7) == "$defer$" { ALet(p, init, ALet(c, lam, df_checked(r2))) } else if substr(c, 0, 5) == "$dfc$" && df_alloc(init) {
+                match lam {
+                    ALam(ps, pty, sb) => match sb {
+                        ALet(sx, s, z) => match r2 {
+                            ALet(u, rest, d) => if df_free(s) && substr(sx, 0, 7) != "$stmt$b" { ALet(p, init, ALet(concat("$defer$", substr(c, 5, len(c) - 5)), ACall("@perr:${ae_span(z)}:defer", [s], ae_span(z)), df_checked(rest))) } else { e },
+                            _ => e,
+                        },
+                        _ => e,
+                    },
+                    _ => e,
+                }
+            } else { e },
+            _ => e,
+        },
+        _ => e,
+    }
+}
+fn df_alloc(e: AE) -> Bool { match e { ACall(f, a, sp) => f == "mem_alloc" && len(a) == 1 && df_lit(get(a, 0)) > 0, _ => false } }
+fn df_free(e: AE) -> Bool { match e { ACall(f, a, sp) => f == "mem_free" && len(a) == 1 && df_var(get(a, 0)), _ => false } }
+fn df_var(e: AE) -> Bool { match e { AVar(x, sp) => true, _ => false } }
 
 // `assert (a + b) / 2 <= b` — a static step whose predicate OPENS with a parenthesis: the token
 // after the matching `)` continues the expression (a binary operator), which never happens after
@@ -2251,6 +2288,7 @@ pub fn parse_defs(toks: Dyn, i: i64, n: i64, ftable: Dyn) -> i64 {
                                             if has(ftable, "@late:") { let w = hz_late(ftable)  0 }   // ADR-0210
                                             if na_trigger(toks, n, ftable) { let na = na_pass(toks, ftable)  0 }   // ADR-0196: named and default arguments
                                             if has(ftable, "@defer:") { let d = df_finish(ftable)  0 }
+                                            rows_done(ftable)
                                             let fl = if fpl_trigger(toks, 0, n) { fpl_pass(ftable) } else { 0 }   // artex-cjq: which float-first literals are lists
                                             let im = if has(ftable, "@impls") || has(ftable, "@carries") { im_finish(ftable) } else { 0 }   // ADR-0195
                                             let g = if gp_trigger(toks, 0, n) { ghost_pass(ftable) } else { 0 }
@@ -3190,6 +3228,11 @@ fn parse_def_body(toks: Dyn, i: i64, n: i64, ftable: Dyn, name: Str, names: Dyn,
     // `performs <=` in the selfhost unit, so no @pstrict key and the fixpoint is unchanged.
     let pstrict = pstrict_pairs(get(extras, 3), 0, list())
     let smark = if len(pstrict) > 0 { insert(ftable, concat("@pstrict:", name), pstrict) } else { ftable }
+    if has_performs(toks, i, brace) || len(prow) > 0 || len(pstrict) > 0 {
+        if !has(ftable, "@rowq:") { insert(ftable, "@rowq:", list()) }
+        push(get(ftable, "@rowq:"), [name, get(tp, 0)])
+        0
+    } else { 0 }
     // `decreases E` (ADR-0161): the termination measure, the last header clause before `{`.
     // SPARSE "@dec:NAME" -> E; a stray tail after E is the where_junk sentinel (positioned).
     let dcx = decreases_idx(toks, i, brace)
@@ -3508,11 +3551,45 @@ fn df_finish(ft: Dyn) -> i64 {
     }
     0
 }
-// pack the per-param row-variable list (frows) into [[index, rowvar], ..] for the row-poly params only.
+// ─── a row that names an effect (ADR-0266) ──────────────────────────────────────────────────────
+// `performs Net` is every operation of `Net`. An effect may be declared after the function, so the rows wait in "@rowq:"
+// and are written out when the declarations end. A bracket parameter keeps its name (a row variable), and so does an operation.
+fn row_ops(x: Str, tps: Dyn, ft: Dyn) -> Dyn {
+    if has_elem(tps, x) || has(ft, concat("@op:", x)) { return [x] }
+    let ops = ops_of(ft, x)
+    if len(ops) > 0 { ops } else { [x] }
+}
+fn row_wide(xs: Dyn, tps: Dyn, ft: Dyn) -> Dyn {
+    let out = list()
+    for x in xs { for o in row_ops(x, tps, ft) { if !has_elem(out, o) { push(out, o) } } }
+    out
+}
+fn rows_done(ft: Dyn) -> i64 {
+    if !has(ft, "@rowq:") || len(get(ft, "@rowq:")) == 0 { return 0 }
+    for q in get(ft, "@rowq:") {
+        let f = get(q, 0)
+        let tps = get(q, 1)
+        if has(ft, concat("@row:", f)) { insert(ft, concat("@row:", f), row_wide(get(ft, concat("@row:", f)), tps, ft)) }
+        for m in ["@prow:", "@pstrict:", "@fpre:"] {
+            if has(ft, concat(m, f)) {
+                let out = list()
+                for p in get(ft, concat(m, f)) {
+                    if m == "@prow:" { for o in row_ops(get(p, 1), tps, ft) { push(out, [get(p, 0), o]) } }
+                    else if m == "@pstrict:" { push(out, [get(p, 0), row_wide(get(p, 1), tps, ft)]) }
+                    else { for o in row_ops(get(p, 0), tps, ft) { push(out, [o, get(p, 1)]) } }
+                }
+                insert(ft, concat(m, f), out)
+            }
+        }
+    }
+    insert(ft, "@rowq:", list())
+    0
+}
+// pack the per-param row-variable list (frows) into [[index, name], ..], one entry per name of a row.
 fn prow_pairs(frows: Dyn, i: i64, acc: Dyn) -> Dyn {
     if i >= len(frows) { acc }
     else { let fr = get(frows, i)
-        if len(fr) > 0 && substr(fr, 0, 1) != "!" { prow_pairs(frows, i + 1, push(acc, push(push(list(), i), fr))) }
+        if len(fr) > 0 && substr(fr, 0, 1) != "!" { for x in split_csv(fr, 0, "", list()) { push(acc, [i, x]) }  prow_pairs(frows, i + 1, acc) }
         else { prow_pairs(frows, i + 1, acc) } }
 }
 // pack the per-param STRICT rows (the frow entries the "!" sentinel marks, from `performs <=`) into
@@ -3674,7 +3751,7 @@ fn nat_order_go(tps: Dyn, i: i64, nats: Dyn, acc: Dyn) -> Dyn {
 }
 
 pub fn finish_def(ftable: Dyn, name: Str, names: Dyn, body0: AE, prefs0: Dyn, rref0: Dyn, sig: Dyn, tp: Dyn, k: i64) -> i64 {
-    let body = local_body(body0, names, ftable)
+    let body = local_body(df_checked(body0), names, ftable)
     let prefs = local_preds(prefs0, names, ftable)
     let rref = local_preds(rref0, names, ftable)
     // the NAT normalization (ADR-0129): a dim-generic fn's body and refinement predicates
@@ -4310,13 +4387,16 @@ fn hz_hit(names: Dyn, i: i64, memb: Dyn) -> Str {
 // break/continue marker rewrite: inside a loop -> perform the loop op with [state.., flag]
 // (flag 1 = break, 0 = continue); the placement errors otherwise. lp encodings:
 //   []            not inside a loop        ["!lam"]  a lambda boundary was crossed
+//   ["!df"]       inside the statement of a `defer` (["!dfc"]: at it)
 //   ["!hdr"]      inside a loop HEADER     [op, S]   the active loop's op + state names
 //   [op, S, R]    the same, inside `with Region` blocks opened in the loop body: R = the names each
-//                 one assigns, innermost last. The jump closes them itself (hz_leave).
+//                 one assigns, innermost last, or ["!df", id] for the rest of a block with a `defer`.
+//                 The jump leaves them itself (hz_leave).
 fn hz_break(flag: i64, sp: i64, lp: Dyn) -> AE {
     let what = if flag == 1 { "break" } else { "continue" }
     if len(lp) == 0 { hz_perr(sp, "`${what}` outside a loop") }
     else if streq(get(lp, 0), "!lam") > 0 { hz_perr(sp, "`${what}` cannot cross a lambda — a lambda body is its own function; return a value and act on it in the loop body") }
+    else if get(lp, 0) == "!df" { hz_perr(sp, "a `defer` cannot `${what}`: it runs while the block is left") }
     else if streq(get(lp, 0), "!hdr") > 0 { hz_perr(sp, "`${what}` cannot appear in a loop header") }
     else {
         let es = push(hz_avars(get(lp, 1), 0, sp, list()), ANum(flag, sp))
@@ -4329,7 +4409,12 @@ fn hz_break(flag: i64, sp: i64, lp: Dyn) -> AE {
 fn hz_rgns(lp: Dyn) -> i64 { if len(lp) > 2 { len(get(lp, 2)) } else { 0 } }
 fn hz_leave(lp: Dyn, i: i64, sp: i64, jump: AE) -> AE {
     if i < 0 { jump }
-    else { hz_promote(get(lp, 1), 0, get(get(lp, 2), i), sp, ALet("$rgx$b", ACall("region_exit", list(), sp), hz_leave(lp, i - 1, sp, jump))) }
+    else {
+        let e = get(get(lp, 2), i)
+        let on = hz_leave(lp, i - 1, sp, jump)
+        if len(e) == 2 && get(e, 0) == "!df" { ALet("$stmt$db", df_run(get(e, 1), sp), on) }
+        else { hz_promote(get(lp, 1), 0, e, sp, ALet("$rgx$b", ACall("region_exit", list(), sp), on)) }
+    }
 }
 fn hz_keep(v: AE, sp: i64) -> AE { ACall("region_promote", push(push(list(), v), ANum(1, sp)), sp) }
 fn hz_promote(s: Dyn, i: i64, asn: Dyn, sp: i64, rest: AE) -> AE {
@@ -4340,7 +4425,10 @@ fn hz_promote(s: Dyn, i: i64, asn: Dyn, sp: i64, rest: AE) -> AE {
     } else { rest }
 }
 fn hz_rgn_lp(x: Str, v: AE, sc: Dyn, lp: Dyn) -> Dyn {
-    if substr(x, 0, 5) == "$rgv$" && len(lp) >= 2 { push(push(push(list(), get(lp, 0)), get(lp, 1)), hz_cat(hz_cat(list(), if len(lp) > 2 { get(lp, 2) } else { list() }, 0), push(list(), hz_asn_of(v, sc)), 0)) } else { lp }
+    let df = df_of(x)
+    if (df != "" || substr(x, 0, 5) == "$rgv$") && len(lp) >= 2 {
+        push(push(push(list(), get(lp, 0)), get(lp, 1)), hz_cat(hz_cat(list(), if len(lp) > 2 { get(lp, 2) } else { list() }, 0), push(list(), if df != "" { ["!df", df] } else { hz_asn_of(v, sc) }), 0))
+    } else { lp }
 }
 
 // ─── the EXPRESSION transformer: structural, rewriting markers wherever they sit ───────────
@@ -4368,7 +4456,14 @@ fn hz_lam(p: Dyn, pty: Dyn, b: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dy
     let vars = dict()
     rs_walk(b, bound, calls, vars)
     let cap = hz_lam_cap(keys(sc), 0, sc, vars, calls, bound)
-    if len(cap) > 0 { hz_perr(ae_span(b), "a lambda cannot capture the rebindable `${cap}` — pass it as a parameter, or snapshot it first: `let ${cap}_now = ${cap}` (ADR-0116 rung 0 escape ban)") }
+    if len(lp) > 0 && get(lp, 0) == "!dfc" {
+        let as = hz_asn_of(b, sc)
+        if len(cap) > 0 || len(as) > 0 {
+            let x = if len(as) > 0 { get(as, 0) } else { cap }
+            hz_perr(ae_span(b), "a `defer` cannot use the rebindable `${x}`: its value could change before the cleanup runs\nhelp: fix the value first: `let ${x}_now = ${x}`")
+        } else { ALam(p, pty, hz_expr(b, sc, fname, ft, push(list(), "!df"), hc)) }
+    }
+    else if len(cap) > 0 { hz_perr(ae_span(b), "a lambda cannot capture the rebindable `${cap}` — pass it as a parameter, or snapshot it first: `let ${cap}_now = ${cap}` (ADR-0116 rung 0 escape ban)") }
     else {
         let lp2 = if len(lp) > 0 { push(list(), "!lam") } else { list() }
         ALam(p, pty, hz_expr(b, hz_sc_addn(sc, p, 0, "l"), fname, ft, lp2, hc))
@@ -4505,6 +4600,7 @@ fn hz_stmt(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: D
 // an ordinary statement. If it ASSIGNS in-scope vars across its arms (if/match/block), it is
 // φ-THREADED: the statement yields [value, a1..ak] and the join rebinds — the SSA φ.
 fn hz_stmt_gen(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, hc: Dyn, tk: Dyn) -> AE {
+    if substr(x, 0, 5) == "$dfc$" { return ALet(x, hz_expr(v, sc, fname, ft, push(list(), "!dfc"), hc), hz_blk(rest, hz_sc_add(sc, x, "l"), fname, ft, lp, hc, tk)) }
     // a plain `let` re-binding a REBINDABLE name is refused: the φ carriers read the name at
     // the statement join, so an interposed immutable shadow would leak into the var's state.
     if has(sc, x) && streq(get(sc, x), "v") > 0 {
@@ -4520,7 +4616,7 @@ fn hz_stmt_gen(x: Str, v: AE, rest: AE, sc: Dyn, fname: Str, ft: Dyn, lp: Dyn, h
             ALet(get(a, 0), hz_phis(v, get(a, 0), sc, fname, ft, lv, hc), hz_blk(rest, sc, fname, ft, lp, hc, tk))
         }
         else {
-            let pv = concat("$phi$", hz_uid(hc))
+            let pv = concat(if df_of(x) != "" { "$unwind$" } else { "$phi$" }, hz_uid(hc))
             let sp = ae_span(v)
             ALet(pv, hz_phi(v, a, sc, fname, ft, lv, hc),
                 ALet(x, hz_get(pv, 0, sp), {
@@ -6044,12 +6140,12 @@ fn spz_fnkey(ftable: Dyn, g: Str) -> Bool {
 // by-name undischarged-site accounting (artex-d4hs) and the caller's declaration
 // obligations would silently vanish.
 // ADR-0215: that is a reason for the CHECKER only. The native path (`elaborate`) runs on a program that
-// already passed it, and marks its table "@spznat": there a row-declared callee specializes too, so a
+// already passed it, and marks its table "@spzall" (so does the interpreter's, `elaborate_run`): there a row-declared callee specializes too, so a
 // function that performs can be passed to `map` and still reach its handler natively.
-fn spz_callee_ok(f: Str, ftable: Dyn) -> Bool { !has(ftable, concat("@row:", f)) || has(ftable, "@spznat") }
+fn spz_callee_ok(f: Str, ftable: Dyn) -> Bool { has(ftable, "@spzall") || !(has(ftable, concat("@row:", f)) || has(ftable, concat("@prow:", f)) || has(ftable, concat("@pstrict:", f))) }
 // The body of `map` is a loop helper that takes the function on, so natively a helper is a callee too.
 fn spz_callkey(ftable: Dyn, f: Str) -> Bool {
-    spz_fnkey(ftable, f) || (has(ftable, "@spznat") && substr(f, 0, 6) == "$loop$" && has(ftable, f))
+    spz_fnkey(ftable, f) || (has(ftable, "@spzall") && substr(f, 0, 6) == "$loop$" && has(ftable, f))
 }
 fn spz_mark(ftable: Dyn, m: Str, f: Str, full: Str) -> i64 { if has(ftable, concat(m, f)) { insert(ftable, concat(m, full), get(ftable, concat(m, f)))  0 } else { 0 } }
 // a lifted function `l` passed on as a value: a lambda over the clone's capture params `$cap$si$..`.
@@ -6080,6 +6176,39 @@ fn spz_target(e: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Str {
             else { if spz_fnkey(ftable, x) { x } else { "" } }
         },
         _ => "",
+    }
+}
+// `let g = fn(..) => ..` and then `run(g)` is `run(fn(..) => ..)`: the alias of `g` is [the lambda, the names it uses]. A new
+// binding of one of those names ends the alias (spz_al_del). [] for any other argument.
+fn spz_let_lam(e: AE, aliases: Dyn) -> Dyn {
+    match e { AVar(x, sp) => if has(aliases, concat("$lam$", x)) { get(aliases, concat("$lam$", x)) } else { list() }, _ => list() }
+}
+fn spz_let_alias(x: Str, v: AE, ftable: Dyn) -> Dyn {
+    match v {
+        ALam(ps, pty, b) => {
+            let ns = dict()
+            let u = fv_collect(v, ns)
+            if has(ftable, "@spzall") && !has(ns, x) { [v, ns] } else { list() }
+        },
+        _ => list(),
+    }
+}
+// a lambda can name those bound right after it (ADR-0049): their `let` stays, even when nothing behind uses them
+fn spz_ahead(b: AE, v: AE, aliases: Dyn) -> i64 {
+    match b {
+        ALet(y, w, r) => match w {
+            ALam(ps, pty, wb) => match v {
+                ALam(qs, qty, vb) => {
+                    let ns = dict()
+                    let u = fv_collect(v, ns)
+                    if has(ns, y) { insert(aliases, concat("$fwd$", y), 1) }
+                    spz_ahead(r, v, aliases)
+                },
+                _ => 0,
+            },
+            _ => 0,
+        },
+        _ => 0,
     }
 }
 // the callee-side condition for param `p`: never read as a value, never rebound.
@@ -6140,16 +6269,14 @@ fn spz_arg_ok_arms(arms: Dyn, i: i64, p: Str, bnd: Dyn, ftable: Dyn, seen: Dyn) 
         match get(arms, i) { Arm(pt, g, b) => spz_arg_ok(b, p, bnd, ftable, seen) && spz_arg_ok_list(g, 0, p, bnd, ftable, seen) && spz_arg_ok_arms(arms, i + 1, p, bnd, ftable, seen) }
     } else { true }
 }
-// every name bound inside a body (artex-hhyk). A callee that binds its fn param again, or that has a local
-// named like the function passed in, is not specialized: the clone's calls would reach the wrong one.
+// every name bound inside a body (artex-hhyk)
 fn spz_binds(b: AE) -> Dyn { let bs = dict()  let u = rs_walk(b, bs, dict(), dict())  bs }
 fn spz_param_ok(f: Str, i: i64, ftable: Dyn, seen: Dyn) -> Bool {
     let key = "${f}#${int_to_str(i)}"
     if has(seen, key) { true }
     else {
-        let rec = get(ftable, f)
+        let rec = spz_callee(get(ftable, f), i)
         if i >= len(get(rec, 0)) { false }
-        else if has(spz_binds(get(rec, 1)), get(get(rec, 0), i)) { false }
         else { spz_arg_ok(get(rec, 1), get(get(rec, 0), i), spz_bound(get(rec, 0), 0, dict()), ftable, insert(dict_copy(seen), key, 1)) }
     }
 }
@@ -6251,7 +6378,7 @@ fn spz_no_local_call(ks: Dyn, i: i64, lb: Dyn, bound: Dyn) -> Bool {
 }
 // liftable = no directed perform (no cap capture/use) AND no call of a call-site local (a
 // captured closure call — out of scope; keeps the honest fallback).
-fn spz_apart(ks: Dyn, i: i64, bound: Dyn) -> Bool { if i < len(ks) { !has(bound, get(ks, i)) && spz_apart(ks, i + 1, bound) } else { true } }
+fn spz_apart(ks: Dyn, i: i64, bound: Dyn, b: AE) -> Bool { if i < len(ks) { !(has(bound, get(ks, i)) && cs_free(b, get(ks, i))) && spz_apart(ks, i + 1, bound, b) } else { true } }
 fn is_lam(e: AE) -> Bool { match e { ALam(ps, pty, b) => true, _ => false } }
 fn spz_lam_ok(ps: Dyn, b: AE, bound: Dyn) -> Bool {
     let calls = dict()
@@ -6259,9 +6386,10 @@ fn spz_lam_ok(ps: Dyn, b: AE, bound: Dyn) -> Bool {
     let lb = dict()
     let u1 = rs_names(ps, 0, lb)
     let u2 = rs_walk(b, lb, calls, vars)
-    // a name the lambda reads from outside and also binds itself: the capture would be missed (artex-hhyk)
+    // a name the lambda reads from outside and also binds itself: the capture would be missed (artex-hhyk). spz_fresh
+    // gave the inner one another name, but for a lambda that the one before it names.
     let ins = spz_binds(b)
-    spz_no_perform(b) && spz_no_local_call(keys(calls), 0, lb, bound) && spz_apart(keys(ins), 0, bound)
+    spz_no_perform(b) && spz_no_local_call(keys(calls), 0, lb, bound) && spz_apart(keys(ins), 0, bound, ALam(ps, list(), b))
 }
 // the ordered (keys() is sorted → deterministic) capture names: free VALUE refs of the lambda
 // that resolve to a call-site local.
@@ -6363,15 +6491,23 @@ fn spz_siteargs(specs: Dyn, i: i64, sp: i64, acc: Dyn) -> Dyn {
         spz_siteargs(specs, i + 1, sp, if len(s) == 2 { acc } else { spz_siteargs_one(get(s, 2), 0, sp, acc) })
     } else { acc }
 }
-// rename calls of param `p` to direct calls of `g` throughout the clone body.
+// rename the free uses of `p`, calls and values, to `g`: an inner binding of the same name keeps its own.
 fn spz_ren_list(xs: Dyn, i: i64, p: Str, g: Str, acc: Dyn) -> Dyn {
     if i < len(xs) { spz_ren_list(xs, i + 1, p, g, push(acc, spz_ren(get(xs, i), p, g))) } else { acc }
 }
 fn spz_ren_arms(arms: Dyn, i: i64, p: Str, g: Str, acc: Dyn) -> Dyn {
     if i < len(arms) {
-        match get(arms, i) { Arm(pt, gd, b) => spz_ren_arms(arms, i + 1, p, g, push(acc, Arm(pt, spz_ren_list(gd, 0, p, g, list()), spz_ren(b, p, g)))) }
+        match get(arms, i) {
+            Arm(pt, gd, b) => {
+                let ns = dict()
+                hz_pat_names(pt, ns)
+                spz_ren_arms(arms, i + 1, p, g, push(acc, if has(ns, p) { get(arms, i) } else { Arm(pt, spz_ren_list(gd, 0, p, g, list()), spz_ren(b, p, g)) }))
+            }
+        }
     } else { acc }
 }
+// is `p` one of the lambdas bound in a row from `b` on? A lambda right before them can name it (ADR-0049).
+fn spz_in_run(b: AE, p: Str) -> Bool { match b { ALet(x, v, r) => is_lam(v) && (x == p || spz_in_run(r, p)), _ => false } }
 fn spz_ren(e: AE, p: Str, g: Str) -> AE {
     match e {
         // V5 transitive: a pass-on read of the fn param becomes a bare reference to the
@@ -6380,8 +6516,11 @@ fn spz_ren(e: AE, p: Str, g: Str) -> AE {
         // never occurs as an AVar, so this arm is inert — the fixpoint is byte-preserved.
         AVar(x, sp) => if streq(x, p) > 0 { AVar(g, sp) } else { e },
         ACall(f, a, sp) => ACall(if streq(f, p) > 0 { g } else { f }, spz_ren_list(a, 0, p, g, list()), sp),
-        ALet(x, v, b) => ALet(x, spz_ren(v, p, g), spz_ren(b, p, g)),
-        ALam(ps, pty, b) => ALam(ps, pty, spz_ren(b, p, g)),
+        ALet(x, v, b) => {
+            let own = is_lam(v) && (x == p || spz_in_run(b, p))
+            ALet(x, if own { v } else { spz_ren(v, p, g) }, if x == p { b } else { spz_ren(b, p, g) })
+        },
+        ALam(ps, pty, b) => if spz_has_name(ps, p, 0) { e } else { ALam(ps, pty, spz_ren(b, p, g)) },
         AAdd(a, b) => AAdd(spz_ren(a, p, g), spz_ren(b, p, g)),
         ASub(a, b) => ASub(spz_ren(a, p, g), spz_ren(b, p, g)),
         AMul(a, b) => AMul(spz_ren(a, p, g), spz_ren(b, p, g)),
@@ -6400,11 +6539,97 @@ fn spz_ren(e: AE, p: Str, g: Str) -> AE {
         AField(b, f) => AField(spz_ren(b, p, g), f),
         AMatch(sc, arms) => AMatch(spz_ren(sc, p, g), spz_ren_arms(arms, 0, p, g, list())),
         AWith(h, b) => AWith(h, spz_ren(b, p, g)),
-        AWithCap(c, h, b) => AWithCap(c, h, spz_ren(b, p, g)),
-        ATry(b, m, hb) => ATry(spz_ren(b, p, g), m, spz_ren(hb, p, g)),
+        AWithCap(c, h, b) => if c == p { e } else { AWithCap(c, h, spz_ren(b, p, g)) },
+        ATry(b, m, hb) => ATry(spz_ren(b, p, g), m, if get(m, 1) == p { hb } else { spz_ren(hb, p, g) }),
         APerform(cx, o, ar) => APerform(spz_ren(cx, p, g), o, spz_ren_list(ar, 0, p, g, list())),
         _ => e,
     }
+}
+// ─── a lambda's own names against the names it reads (artex-h4br) ───────────────────────────
+// `fn() => { let i = i + 1  .. }` reads the `i` around it and binds another one. The lifted function takes the
+// outer one as a parameter, by name, so the inner one gets a new name first. The same goes for a binding between
+// `let g = fn() => i` and `run(g)`. In both cases an alias "$lam$.." holds the names that must stay visible.
+fn spz_guard(ps: Dyn, b: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Dyn {
+    let ns = dict()
+    for x in keys(spz_binds(b)) { if has(bound, x) && !spz_has_name(ps, x, 0) && cs_free(b, x) { insert(ns, x, 1) } }
+    if len(keys(ns)) == 0 { aliases } else { insert(dict_copy(aliases), "$lam$$in${int_to_str(spz_next(ftable))}", [ANum(0, 0), ns]) }
+}
+// the new name for a binding of `x`, or `x` itself. A lambda that the one before it names keeps its name.
+fn spz_new(x: Str, aliases: Dyn, ftable: Dyn) -> Str {
+    if has(aliases, "$fwd$${x}") { return x }
+    for k in keys(aliases) { if substr(k, 0, 5) == "$lam$" && has(get(get(aliases, k), 1), x) { return sh_again(x, spz_next(ftable)) } }
+    x
+}
+fn spz_pat_ren(p: APat, x: Str, z: Str) -> APat {
+    match p {
+        PVar(y) => if y == x { PVar(z) } else { p },
+        PCtor(t, ps) => PCtor(t, spz_pats_ren(ps, x, z)),
+        POr(ps) => POr(spz_pats_ren(ps, x, z)),
+        _ => p,
+    }
+}
+fn spz_pats_ren(ps: Dyn, x: Str, z: Str) -> Dyn {
+    let out = list()
+    for p in ps { push(out, spz_pat_ren(p, x, z)) }
+    out
+}
+fn spz_swap(xs: Dyn, x: Str, z: Str) -> Dyn {
+    let out = list()
+    for y in xs { push(out, if y == x { z } else { y }) }
+    out
+}
+fn spz_new_arm(a: AArm, aliases: Dyn, ftable: Dyn) -> AArm {
+    match a {
+        Arm(pt, gd, b) => {
+            let ns = dict()
+            hz_pat_names(pt, ns)
+            for x in keys(ns) {
+                let z = spz_new(x, aliases, ftable)
+                if z != x { return spz_new_arm(Arm(spz_pat_ren(pt, x, z), spz_ren_list(gd, 0, x, z, list()), spz_ren(b, x, z)), aliases, ftable) }
+            }
+            a
+        }
+    }
+}
+// `e` with new names for what it binds itself, where an alias needs the old ones
+fn spz_fresh(e: AE, aliases: Dyn, ftable: Dyn) -> AE {
+    match e {
+        ALet(x, v, b) => {
+            let z = spz_new(x, aliases, ftable)
+            if z == x { e } else { ALet(z, if is_lam(v) { spz_ren(v, x, z) } else { v }, spz_ren(b, x, z)) }
+        },
+        ALam(ps, pty, b) => {
+            for x in ps {
+                let z = spz_new(x, aliases, ftable)
+                if z != x { return spz_fresh(ALam(spz_swap(ps, x, z), pty, spz_ren(b, x, z)), aliases, ftable) }
+            }
+            e
+        },
+        AMatch(sc, arms) => {
+            let out = list()
+            for a in arms { push(out, spz_new_arm(a, aliases, ftable)) }
+            AMatch(sc, out)
+        },
+        AWithCap(c, h, b) => { let z = spz_new(c, aliases, ftable)  if z == c { e } else { AWithCap(z, h, spz_ren(b, c, z)) } },
+        ATry(b, m, hb) => {
+            let x = get(m, 1)
+            let z = spz_new(x, aliases, ftable)
+            if z == x { e } else { ATry(b, spz_put(m, 1, z), spz_ren(hb, x, z)) }
+        },
+        _ => e,
+    }
+}
+fn spz_put(xs: Dyn, at: i64, v: Dyn) -> Dyn {
+    let out = list()
+    for i in 0..len(xs) { push(out, if i == at { v } else { get(xs, i) }) }
+    out
+}
+// `f` for a function given as argument `i`: where the body binds that parameter's name again, the parameter gets another
+fn spz_callee(rec: Dyn, i: i64) -> Dyn {
+    if i >= len(get(rec, 0)) { return rec }
+    let p = get(get(rec, 0), i)
+    if !has(spz_binds(get(rec, 1)), p) { return rec }
+    spz_put(spz_put(rec, 0, spz_swap(get(rec, 0), p, "$p$${p}")), 1, spz_ren(get(rec, 1), p, "$p$${p}"))
 }
 // which args of a call to `f` are specializable. Each spec is either a NAME spec `[idx, g]`
 // (V4 — transitively, via spz_arg_ok) or a LAMBDA spec `[idx, Lname, caps, tag, arity, site]` (V5
@@ -6433,21 +6658,27 @@ fn spz_capnote(ftable: Dyn, f: Str, at: i64) -> i64 {
     insert(get(ftable, "@spzcap"), f, at)
     0
 }
-fn spz_spec1(f: Str, arg: AE, i: i64, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Dyn {
-    let rec = get(ftable, f)
+fn spz_spec1(f: Str, arg0: AE, i: i64, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Dyn {
+    let ll = spz_let_lam(arg0, aliases)
+    let arg1 = if len(ll) > 0 { get(ll, 0) } else { arg0 }
+    let rec = spz_callee(get(ftable, f), i)
     if i >= len(get(rec, 0)) { list() }
     else {
         let param = get(get(rec, 0), i)
-        let g = spz_target(arg, bound, aliases, ftable)
-        let bs = if is_lam(arg) || len(g) > 0 { spz_binds(get(rec, 1)) } else { dict() }
-        if has(bs, param) || has(bs, g) || spz_has_name(get(rec, 0), g, 0) { return list() }
+        let g = spz_target(arg1, bound, aliases, ftable)
+        // the callee has a parameter or a local named like the function passed in: that one goes in inside a lambda
+        let arg = if len(g) > 0 && (spz_has_name(get(rec, 0), g, 0) || has(spz_binds(get(rec, 1)), g)) {
+            let ps = list()
+            for j in 0..len(get(get(ftable, g), 0)) { push(ps, "$a$${int_to_str(j)}") }
+            ALam(ps, list(), ACall(g, spz_vars(ps, 0, ae_span(arg1), list()), ae_span(arg1)))
+        } else { arg1 }
         match arg {
             ALam(ps, pty, b) => {
                 // lifting: the receiving param must be strictly CALLED-only (spz_lift_ren only
                 // rewrites `p(..)`), and the lambda liftable (no directed perform / captured
                 // closure call). V4-transitive pass-on of a lifted lambda is out of scope.
                 // ADR-0215: natively the param may also be passed on (a loop helper of `map` takes it).
-                let ok = if has(ftable, "@spznat") { spz_arg_ok(get(rec, 1), param, spz_bound(get(rec, 0), 0, dict()), ftable, dict()) } else { spz_no_var(get(rec, 1), param) }
+                let ok = if has(ftable, "@spzall") { spz_arg_ok(get(rec, 1), param, spz_bound(get(rec, 0), 0, dict()), ftable, dict()) } else { spz_no_var(get(rec, 1), param) }
                 let eta = spz_eta(ps, pty, b)
                 if ok && eta != "" {
                     let all = match b { ACall(l, a, sp) => spz_eta_caps(a, 0, list()), _ => list() }
@@ -6463,7 +6694,8 @@ fn spz_spec1(f: Str, arg: AE, i: i64, bound: Dyn, aliases: Dyn, ftable: Dyn) -> 
                     let lname = "${pre}${f}$lft$${int_to_str(i)}$${n}"
                     let u = spz_mk_lifted(lname, ps, b, caps, sp, ftable)
                     if len(caps) > 0 { spz_capnote(ftable, lname, len(ps)) }
-                    push(push(push(push(push(push(list(), i), lname), caps), "lam$${n}"), len(ps)), site)
+                    // the tag of the name passed on (above), so that a clone that calls itself with the lambda is one function
+                    push(push(push(push(push(push(list(), i), lname), caps), "of$${lname}"), len(ps)), site)
                 } else { list() }
             },
             _ => {
@@ -6506,7 +6738,8 @@ fn spz_clone(f: Str, specs: Dyn, ftable: Dyn) -> Str {
     let full = concat(f, concat("$spz", spz_name("", specs, 0, "")))
     if has(ftable, full) { full }
     else {
-        let rec = get(ftable, f)
+        var rec := get(ftable, f)
+        for s in specs { rec := spz_callee(rec, get(s, 0)) }
         // V5: dropped fn-value params are removed (spz_keep); a lifted lambda's captures are
         // APPENDED as fresh Dyn params (threaded from the site) — one clone per (callee, specs).
         let params2 = hz_cat(spz_keep(get(rec, 0), specs, 0, list()), spz_capnames(specs, 0, list()), 0)
@@ -6549,35 +6782,128 @@ fn spz_rw_arms(arms: Dyn, i: i64, bound: Dyn, aliases: Dyn, ftable: Dyn, acc: Dy
         }
     } else { acc }
 }
-fn spz_rw(e: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> AE {
+// A lambda that is passed to a function performs where it is called (ADR-0265). Specialization gives that. A lambda that it
+// leaves alone is a value, which keeps the handlers around its creation. So where the function can handle an operation of the
+// lambda, the lambda gets the mark "@here:op" (ast.ax lam_here): it takes its handlers from the caller, on the interpreter.
+fn spz_here(f: Str, args: Dyn, bound: Dyn, aliases: Dyn, ftable: Dyn) -> Dyn {
+    if !has(ftable, "@spzall") || !has(ftable, "@opk") || !spz_effects(ftable) { return args }
+    let out = list()
+    for i in 0..len(args) {
+        let a = get(args, i)
+        let al = spz_let_lam(a, aliases)
+        let lam = if len(al) > 0 { get(al, 0) } else { a }
+        push(out, match lam {
+            ALam(ps, pty, b) => {
+                let op = if len(pty) > len(ps) || !spz_no_perform(b) || cs_has(b) { "" } else { spz_here_op(b, spz_handles(f, i, ftable), bound, ftable) }
+                if op == "" { a } else { ALam(ps, push(push_n(hz_cat(list(), pty, 0), len(ps)), "@here:${op}"), b) }
+            },
+            _ => a,
+        })
+    }
+    out
+}
+fn push_n(l: Dyn, n: i64) -> Dyn { while len(l) < n { push(l, "Dyn") }  l }
+// the first operation of `hs` that `b` performs; any of them where `b` calls a function it was given
+fn spz_here_op(b: AE, hs: Dyn, bound: Dyn, ftable: Dyn) -> Str {
+    let ks = keys(hs)
+    if len(ks) == 0 { return "" }
+    let mine = ug_performs(b, ftable)
+    for o in ks { if has(mine, o) { return o } }
+    let calls = dict()
+    let lb = dict()
+    rs_walk(b, lb, calls, dict())
+    for c in keys(calls) { if has(bound, c) && !has(lb, c) { return get(ks, 0) } }
+    ""
+}
+// does the program declare an operation? (`return` and `break` have some of their own)
+fn spz_effects(ftable: Dyn) -> Bool {
+    for o in get(ftable, "@opk") { if substr(o, 0, 1) != "$" { return true } }
+    false
+}
+// The operations handled around a place in `f`, or in a function it calls, that its parameter `i` can come to.
+fn spz_handles(f: Str, i: i64, ftable: Dyn) -> Dyn {
+    let key = "@handles:${f}:${i}"
+    if !has(ftable, key) {
+        let out = dict()
+        spz_handles_fn(f, i, ftable, dict(), out)
+        insert(ftable, key, out)
+    }
+    get(ftable, key)
+}
+fn spz_handles_fn(f: Str, i: i64, ftable: Dyn, seen: Dyn, out: Dyn) -> i64 {
+    let k = "${f}:${i}"
+    if has(seen, k) || !has(ftable, f) || substr(f, 0, 1) == "@" || i >= len(get(get(ftable, f), 0)) { return 0 }
+    insert(seen, k, 1)
+    // the names that can hold it, or something that holds it
+    let hold = insert(dict(), get(get(get(ftable, f), 0), i), 1)
+    spz_handles_in(get(get(ftable, f), 1), hold, ftable, seen, out)
+}
+fn spz_holds(e: AE, hold: Dyn) -> Bool {
+    let ns = dict()
+    fv_collect(e, ns)
+    for x in keys(hold) { if has(ns, x) { return true } }
+    false
+}
+fn spz_handles_in(e: AE, hold: Dyn, ftable: Dyn, seen: Dyn, out: Dyn) -> i64 {
+    if !spz_holds(e, hold) { return 0 }
+    let ops = match e {
+        AWith(h, b) => if spz_holds(b, hold) { ug_h_handler(h, ftable, dict()) } else { dict() },
+        AWithCap(c, h, b) => if spz_holds(b, hold) { ug_h_handler(h, ftable, dict()) } else { dict() },
+        ATry(b, m, hb) => if substr(get(m, 0), 0, 1) != "$" && spz_holds(b, hold) { ug_h_effect(get(m, 0), ftable, dict()) } else { dict() },   // not `return` or `break`
+        ALet(x, v, b) => { if spz_holds(v, hold) { insert(hold, x, 1) }  dict() },
+        AMatch(sc, arms) => {
+            if spz_holds(sc, hold) { for a in arms { match a { Arm(p, g, b) => hz_pat_names(p, hold) } } }
+            dict()
+        },
+        ACall(g, args, sp) => {
+            for i in 0..len(args) {
+                if spz_holds(get(args, i), hold) {
+                    spz_handles_fn(g, i, ftable, seen, out)
+                    // `push(q, f)`: `q` holds it from now on
+                    for a in args { match a { AVar(x, s) => { insert(hold, x, 1)  0 }, _ => 0 } }
+                }
+            }
+            dict()
+        },
+        _ => dict(),
+    }
+    for o in keys(ops) { insert(out, o, 1) }
+    for k in rch_kids(e) { spz_handles_in(k, hold, ftable, seen, out) }
+    0
+}
+fn spz_rw(e0: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> AE {
+    let e = if len(aliases) > 0 { spz_fresh(e0, aliases, ftable) } else { e0 }
     match e {
         ACall(f, a, sp) => {
             let a2 = spz_rw_list(a, 0, bound, aliases, ftable, list())
             if !has(bound, f) && spz_callkey(ftable, f) && spz_callee_ok(f, ftable) {
                 let specs = spz_specs(f, a2, 0, bound, aliases, ftable, list())
-                if len(specs) > 0 { ACall(spz_clone(f, specs, ftable), hz_cat(spz_keep(a2, specs, 0, list()), spz_siteargs(specs, 0, sp, list()), 0), sp) }
-                else { ACall(f, a2, sp) }
+                if len(specs) > 0 { ACall(spz_clone(f, specs, ftable), hz_cat(spz_here(f, spz_keep(a2, specs, 0, list()), bound, aliases, ftable), spz_siteargs(specs, 0, sp, list()), 0), sp) }
+                else { ACall(f, spz_here(f, a2, bound, aliases, ftable), sp) }
             } else { ACall(f, a2, sp) }
         },
         ALet(x, v, b) => {
             let v2 = spz_rw(v, bound, aliases, ftable)
             let g = spz_target(v, bound, aliases, ftable)
             let bound2 = insert(dict_copy(bound), x, 1)
-            let al2 = if len(g) > 0 { insert(dict_copy(aliases), x, g) } else { if has(aliases, x) { spz_al_del(aliases, x) } else { aliases } }
+            let ll = spz_let_alias(x, v2, ftable)
+            let al1 = spz_al_del(aliases, x)
+            let al2 = if len(g) > 0 { insert(dict_copy(al1), x, g) } else if len(ll) > 0 { insert(dict_copy(al1), concat("$lam$", x), ll) } else { al1 }
+            spz_ahead(b, v2, al2)
             let b2 = spz_rw(b, bound2, al2, ftable)
             // a CONSUMED alias let is dropped (ADR-0139 V4): when every use of `x` was
             // specialized away, the surviving `let x = <fn-ref>` would still emit the
             // fn-VALUE reference — and a rowed fn's reference is the V1 j8g4 refusal.
             // The value is a bare name (side-effect-free), so dropping is sound; any
             // remaining value/call use keeps the let.
-            if len(g) > 0 {
+            if (len(g) > 0 || len(ll) > 0) && !has(aliases, "$fwd$${x}") {
                 let calls = dict()
                 let vars = dict()
                 let u = rs_walk(b2, dict(), calls, vars)
                 if has(calls, x) || has(vars, x) { ALet(x, v2, b2) } else { b2 }
             } else { ALet(x, v2, b2) }
         },
-        ALam(ps, pty, b) => ALam(ps, pty, spz_rw(b, spz_bound(ps, 0, dict_copy(bound)), spz_al_dels(aliases, ps, 0), ftable)),
+        ALam(ps, pty, b) => ALam(ps, pty, spz_rw(b, spz_bound(ps, 0, dict_copy(bound)), spz_guard(ps, b, bound, spz_al_dels(aliases, ps, 0), ftable), ftable)),
         AAdd(a, b) => AAdd(spz_rw(a, bound, aliases, ftable), spz_rw(b, bound, aliases, ftable)),
         ASub(a, b) => ASub(spz_rw(a, bound, aliases, ftable), spz_rw(b, bound, aliases, ftable)),
         AMul(a, b) => AMul(spz_rw(a, bound, aliases, ftable), spz_rw(b, bound, aliases, ftable)),
@@ -6596,20 +6922,21 @@ fn spz_rw(e: AE, bound: Dyn, aliases: Dyn, ftable: Dyn) -> AE {
         AField(b, f) => AField(spz_rw(b, bound, aliases, ftable), f),
         AMatch(sc, arms) => AMatch(spz_rw(sc, bound, aliases, ftable), spz_rw_arms(arms, 0, bound, aliases, ftable, list())),
         AWith(h, b) => AWith(h, spz_rw(b, bound, aliases, ftable)),
-        AWithCap(c, h, b) => AWithCap(c, h, spz_rw(b, spz_bound(push(list(), c), 0, dict_copy(bound)), aliases, ftable)),
-        ATry(b, m, hb) => ATry(spz_rw(b, bound, aliases, ftable), m, spz_rw(hb, spz_bound(push(list(), get(m, 1)), 0, dict_copy(bound)), aliases, ftable)),
+        AWithCap(c, h, b) => AWithCap(c, h, spz_rw(b, spz_bound(push(list(), c), 0, dict_copy(bound)), spz_al_del(aliases, c), ftable)),
+        ATry(b, m, hb) => ATry(spz_rw(b, bound, aliases, ftable), m, spz_rw(hb, spz_bound(push(list(), get(m, 1)), 0, dict_copy(bound)), spz_al_del(aliases, get(m, 1)), ftable)),
         APerform(cx, o, ar) => APerform(spz_rw(cx, bound, aliases, ftable), o, spz_rw_list(ar, 0, bound, aliases, ftable, list())),
         _ => e,
     }
 }
-// aliases minus one/many (maps carry no delete — copy-skip).
-fn spz_al_del(aliases: Dyn, x: Str) -> Dyn { spz_al_del_go(keys(aliases), 0, aliases, x, dict()) }
-fn spz_al_del_go(ks: Dyn, i: i64, aliases: Dyn, x: Str, out: Dyn) -> Dyn {
-    if i < len(ks) {
-        let k = get(ks, i)
-        let u = if streq(k, x) == 0 { let w = insert(out, k, get(aliases, k))  0 } else { 0 }
-        spz_al_del_go(ks, i + 1, aliases, x, out)
-    } else { out }
+// aliases minus one/many (maps carry no delete — copy-skip); a let-bound lambda goes with every name it uses.
+fn spz_al_hit(aliases: Dyn, k: Str, x: Str) -> Bool { k == x || (substr(k, 0, 5) == "$lam$" && (k == concat("$lam$", x) || has(get(get(aliases, k), 1), x))) }
+fn spz_al_del(aliases: Dyn, x: Str) -> Dyn {
+    var hit := false
+    for k in keys(aliases) { hit := hit || spz_al_hit(aliases, k, x) }
+    if !hit { return aliases }
+    let out = dict()
+    for k in keys(aliases) { if !spz_al_hit(aliases, k, x) { insert(out, k, get(aliases, k)) } }
+    out
 }
 fn spz_al_dels(aliases: Dyn, xs: Dyn, i: i64) -> Dyn {
     if i < len(xs) { spz_al_dels(spz_al_del(aliases, get(xs, i)), xs, i + 1) } else { aliases }
@@ -6700,7 +7027,8 @@ fn memo_tables(ftable: Dyn, native: Bool) -> Dyn {
 pub fn elaborate(ftable: Dyn) -> Dyn {
     ifc_pass(ftable, false)   // ADR-0245: before every pass that reads a call by its name
     fuse(ftable)   // ADR-0199: a list pipeline as one loop; first, so every later pass sees its code
-    insert(ftable, "@spznat", 1)   // ADR-0215: the program is checked; specialize row-declared callees too
+    insert(ftable, "@spznat", 1)
+    insert(ftable, "@spzall", 1)   // ADR-0215: the program is checked; specialize row-declared callees too
     elaborate_spec(ftable)   // ADR-0139 V4: call-site specialization FIRST (clones ride the later passes)
     type_loops(ftable)   // ADR-0163: the loop helpers' param types (ev_defs reads them)
     elaborate_raw(ftable)   // ADR-0241
@@ -6721,7 +7049,9 @@ pub fn elaborate(ftable: Dyn) -> Dyn {
 pub fn elaborate_run(ftable: Dyn) -> Dyn {
     ifc_pass(ftable, false)   // ADR-0245: before every pass that reads a call by its name
     fuse(ftable)   // ADR-0199: a list pipeline as one loop; first, so every later pass sees its code
-    elaborate_spec(ftable)   // ADR-0139 V4: the same specialization — tier parity by construction
+    // the same specialization as natively: which handler a passed function reaches depends on it (ADR-0265)
+    insert(ftable, "@spzall", 1)
+    elaborate_spec(ftable)
     type_loops(ftable)   // ADR-0163: the loop helpers' param types (ev_defs reads them)
     elaborate_raw(ftable)   // ADR-0241
     elaborate_boundary(ftable)   // ADR-0147: the SAME box/guard rewrite the native path runs (tier parity)
@@ -7045,7 +7375,7 @@ fn has_performs(toks: Dyn, i: i64, brace: i64) -> Bool { performs_idx(toks, i, b
 // empty list (`performs {`) DECLARES a pure/effect-free fn — distinct from an absent clause.
 fn collect_row(toks: Dyn, i: i64, brace: i64, acc: Dyn) -> Dyn {
     if i >= brace || get(toks, i) == "id:defect" || get(toks, i) == "id:decreases" { acc }
-    else if get(toks, i) == "punct:," { collect_row(toks, i + 1, brace, acc) }
+    else if get(toks, i) == "punct:," || get(toks, i) == "punct:(" || get(toks, i) == "punct:)" { collect_row(toks, i + 1, brace, acc) }
     // a per-op FAILURE-PRECONDITION `op where P` (ADR-0096): skip the predicate here (it is collected
     // into @fpre by collect_fpre) so the row still lists just the op names. Selfhost uses no `performs
     // .. where`, so this branch is never taken compiling the compiler — fixpoint-neutral.
@@ -7068,7 +7398,7 @@ fn row_nalloc(toks: Dyn, i: i64, brace: i64) -> Bool {
 // op carrying a `where` (ADR-0096). `lastop` tracks the op a `where` attaches to. SPARSE + native-only.
 fn collect_fpre(toks: Dyn, i: i64, brace: i64, lastop: Str, acc: Dyn) -> Dyn {
     if i >= brace || get(toks, i) == "id:defect" || get(toks, i) == "id:decreases" { acc }
-    else if get(toks, i) == "punct:," { collect_fpre(toks, i + 1, brace, lastop, acc) }
+    else if get(toks, i) == "punct:," || get(toks, i) == "punct:(" || get(toks, i) == "punct:)" { collect_fpre(toks, i + 1, brace, lastop, acc) }
     else if get(toks, i) == "id:where" { match parse_expr(toks, i + 1, brace) { AR(p, k) => collect_fpre(toks, k, brace, lastop, push(acc, push(push(list(), lastop), p))) } }
     else { collect_fpre(toks, i + 1, brace, name_of(get(toks, i)), acc) }
 }
@@ -7625,6 +7955,7 @@ fn frow_scan(toks: Dyn, i: i64, e: i64) -> Str {
             // `performs E` is a row VARIABLE (rh1a slice b). A strict row is carried here with a leading
             // "!" sentinel so prow_pairs/pstrict_pairs route it away from @prow into @pstrict.
             if i + 2 < e && get(toks, i + 1) == "punct:<" && get(toks, i + 2) == "punct:=" { concat("!", strict_ops(toks, i + 3, e, "")) }
+            else if get(toks, i + 1) == "punct:(" { strict_ops(toks, i + 2, e, "") }     // `performs (recv, send)`: a bare comma would end the parameter
             else { name_of(get(toks, i + 1)) }
         } else { frow_scan(toks, i + 1, e) }
     } else { "" }
@@ -7633,7 +7964,7 @@ fn frow_scan(toks: Dyn, i: i64, e: i64) -> Str {
 // empty result (`performs <=` with no ops) is a PURE-ONLY contract: the argument must perform nothing.
 fn strict_ops(toks: Dyn, i: i64, e: i64, acc: Str) -> Str {
     if i >= e { acc }
-    else if get(toks, i) == "punct:," { strict_ops(toks, i + 1, e, acc) }
+    else if !is_id_tok(get(toks, i)) { strict_ops(toks, i + 1, e, acc) }
     else { strict_ops(toks, i + 1, e, if len(acc) == 0 { name_of(get(toks, i)) } else { "${acc},${name_of(get(toks, i))}" }) }
 }
 

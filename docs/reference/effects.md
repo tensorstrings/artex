@@ -106,8 +106,11 @@ error[AX0010]: type error in `bump`: unhandled effect `tick` not in declared eff
 help: add `tick` to this fn's `performs` row, or install a handler with `with H { .. }`
 ```
 
-Rows are labelled by operation names, not effect names. A row can be negated for memory:
-`performs !Alloc` declares a function that allocates nothing (checked).
+A row can name an effect: `performs Net` means every operation of `Net`. Operations and effects can be mixed. An effect needs no
+import to be named in a row, as a type needs none. Messages name the operation that is missing, not the effect. If a name is an
+operation and an effect, the row means the operation. An unknown name in a row is refused.
+
+A row can be negated for memory: `performs !Alloc` declares a function that allocates nothing (checked).
 
 ### Row polymorphism
 
@@ -117,6 +120,63 @@ operations of the function passed in, and the caller handles or declares them. T
 higher-order functions in the standard library (`map`, `filter`, `fold`, ...) are written
 this way, so a raising lambda is handled by the caller of `map`. A strict bound
 `performs <= ask` restricts which operations an argument may perform.
+
+### A function that installs a handler for another
+
+A library can run a function it is given under handlers of its own. The row of the parameter says what the function may perform.
+Write a row of more than one name in parentheses, since a comma alone ends the parameter:
+
+```artex
+effect Net {
+    recv() -> i64
+    send(n: i64) -> i64
+}
+effect Clock {
+    now() -> i64
+}
+
+handler Fake(start: i64) for Net {
+    recv() => resume(start)
+    send(n) => resume(n + start)
+}
+handler At(t: i64) for Clock {
+    now() => resume(t)
+}
+
+// `f` may perform every operation of `Net`, and whatever else its caller handles
+fn run[E](start: i64, f: () -> i64 performs (Net, E)) -> i64 performs E {
+    with Fake(start) { f() }
+}
+
+fn echo() -> i64 performs Net {
+    send(recv())
+}
+
+fn main() -> i64 {
+    print(run(5, echo))
+    let work = fn() => echo() + now()
+    print(with At(100) { run(7, work) })
+    print(with At(1) { run(1, fn() => run(20, echo) + recv()) + now() })
+    0
+}
+```
+
+*Snippet: `snippets/effects_10.ax`*
+
+Output:
+
+```
+10
+114
+42
+```
+
+What `run` handles is no longer the caller's: only `E` is left. Calling `f` counts as performing its row, so a `run` that forgot
+the `with` would be refused.
+
+**Which handler does an operation reach?** A function that is *passed* performs where it is called, so the innermost handler answers:
+the one of `run`, not one around the call of `run`. A lambda that is *kept as a value* and called later (`let f = with A { fn() => op() }`,
+then `with B { f() }`) keeps the handlers around its creation, and takes from its caller only what was not handled there (ADR-0265).
 
 ## Failures: `try ... handle`
 
@@ -434,7 +494,8 @@ Which handler shapes compile natively (ADR-0166):
   exit whatever the called functions do: typed `let`s, pushes onto lists they were given, I/O,
   a `panic` in some branch. An abort that leaves a `with Region { .. }` closes the region.
 - **A function passed as an argument** may perform: the callee is copied for that function, so its performs
-  reach the handler directly (ADR-0215). This holds for `map`, `filter` and `fold` of `std::list` and for your own.
+  reach the handler directly (ADR-0215). This holds for `map`, `filter` and `fold` of `std::list` and for your own, also when the
+  callee installs the handler itself. A lambda with a name (`let f = fn() => ..`, then `run(f)`) counts as passed.
 - **A handler whose clauses all end in `resume(..)`** (tail position) compiles each operation
   to a direct call of the clause. A perform used as a `match` scrutinee, or inside a loop with
   `continue`, is fine.
@@ -513,4 +574,4 @@ something takes the value as a parameter ([above](#handlers-that-take-values)).
 - Native code for a function that performs operations and is stored (in a list or a field) before the call.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows).*

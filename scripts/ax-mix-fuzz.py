@@ -168,7 +168,7 @@ class Gen:
         if same and g.p(.25): return g.use(g.ch(same))
         if g.p(.3) and any(l.t[0] == 'F' and l.t[2] == t for l in us): return g.x_local(t, c, d - 1)
         opts = [('own', 9), ('if', 1.5), ('block', .7), ('match', 1.6), ('call', 4), ('local', 5), ('lam', .8), ('generic', 1.3), ('get', 1.8),
-                ('with', 1.6), ('try', .9), ('op', 2.5), ('cast', 1.0), ('method', 1.3)]
+                ('with', 1.6), ('try', .9), ('run', 1.6), ('op', 2.5), ('cast', 1.0), ('method', 1.3)]
         for _ in range(4):
             k = g.pickw(opts); e = getattr(g, 'x_' + k)(t, c, d - 1)
             if e is not None: return e
@@ -467,7 +467,7 @@ class Gen:
         g.hit("field read"); return f"{x}.{k}"
     # effects
     def handler(g, t, c, d, need=None):
-        hs = [h for h in g.handlers if h['ans'] is None or h['ans'] == t]
+        hs = [h for h in g.handlers if (h['ans'] is None or h['ans'] == t) and set(h['needs']) <= c.effs]
         if not hs: return None
         h = g.ch(hs); e = h['eff']; args = f"({', '.join(g.expr(p.t, c, d) for p in h['params'])})" if h['params'] else ""
         multi = e['multi']; g.hit("handler that " + h['kind'], *(["handler with parameters"] if args else []))
@@ -487,6 +487,34 @@ class Gen:
         k = w[1]
         if g.p(.5): return f"({w[0]}{{ {g.expr(t, k, d + 1)} }})"
         return f"({w[0]}{g.block(t, k, d, n=2)})"
+    def runners(g):
+        """functions that install a handler around a function they are given, as a library does"""
+        o = []; g.runs = []
+        def add(eff, ps, ans, needs, head, tail, dflt=""):
+            n = f"run{len(g.runs)}_"; k = Ctx(); f = g.bind(k, 'i'); a = [g.bind(k, p.t) for p in ps]
+            while len({x.name for x in [f] + a}) <= len(a): k = Ctx(); f = g.bind(k, 'i'); a = [g.bind(k, p.t) for p in ps]
+            T = ty(ans) if ans else "T"; gen = "[E]" if ans else "[T, E]"; row = "".join(f", {x}" for x in needs)
+            arg = f"({', '.join(map(str, a))})" if a else ""; pre = "".join(f"{x}: {ty(x.t)}, " for x in a)
+            sty = g.r.randrange(4); body = f"{head}{arg} {{ {f}() }}{tail}"
+            if sty == 0 and not needs: o.append(f"pub fn {n}({', '.join(map(str, a + [f]))}) {{ {body} }}"); T = "Dyn"; g.hit("runner without types")
+            else: o.append(f"pub fn {n}{gen}({pre}{f}: () -> {T} performs ({eff['name'] if sty < 3 else ', '.join(eff['ops'])}, E)) -> {T} performs E{row} {{ {body} }}")
+            g.runs.append(dict(name=n, eff=eff, params=ps, ans=ans, needs=needs, dyn=T == "Dyn"))
+        for h in g.handlers:
+            if not h['eff']['multi']: add(h['eff'], h['params'], h['ans'], h['needs'], f"with {h['name']}", "")
+        for e in g.effects:
+            if e['fail']: add(e, [], 'i', [], "try", f" handle {e['name']}(z) => " + ("z + 100" if list(e['ops'].values())[0][0] == ['i'] else "7"))
+        return o
+    def x_run(g, t, c, d):
+        if c.mult > 40 or has_fn(t): return None
+        hs = [h for h in g.runs if h['ans'] in (None, t) and set(h['needs']) <= c.effs and (not h['dyn'] or t in ('i', 's', 'b'))]
+        if not hs: return None
+        h = g.ch(hs); g.hit("function run by a library", *(["with a clause that raises"] if h['needs'] else []))
+        a = "".join(g.expr(p.t, c, d) + ", " for p in h['params'])
+        k = c.lambda_(effs=c.effs | set(h['eff']['ops']), mult=c.mult)
+        b = f"fn() => {g.block(t, k, max(d, 1), n=2)}" if g.p(.4) else f"fn() => {g.expr(t, k, d + 1)}"
+        if g.p(.3): g.hit("lambda with a name for a library"); g.n += 1; l = Local(g.n, "fq_", t); e = f"({{ let {l} = {b}\n{h['name']}({a}{l}) }})"
+        else: e = f"{h['name']}({a}{b})"
+        return f"({e} as {ty(t)})" if h['dyn'] else e
     def x_try(g, t, c, d):
         e = g.ch([x for x in g.effects if x['fail']]); g.hit("try"); k = c.sub(effs=c.effs | set(e['ops'])); op = list(e['ops'].items())[0]
         b = f"{{ {g.expr(t, k, d + 1)} }}" if g.p(.5) else g.block(t, k, d, n=2)
@@ -535,7 +563,7 @@ class Gen:
     def vars_(g, c): return [l for i, l in c.last().values() if l.var and not l.locked and i >= c.lam and i >= c.asg]
     def stmt(g, c, d):
         k = g.pickw([('let', 6), ('var', 3), ('asg', 6 if g.vars_(c) else 0), ('for', 2.2), ('while', 1.6), ('if', 2), ('exit', 2.5 if c.loop else 0),
-                     ('ret', 1 if c.ret else 0), ('print', .8 if c.free("print") else 0), ('push', 1.2), ('destr', 1), ('match', .7), ('withs', .9), ('fnlet', 2.2)])
+                     ('ret', 1 if c.ret else 0), ('print', .8 if c.free("print") else 0), ('push', 1.2), ('destr', 1), ('match', .7), ('withs', .9), ('fnlet', 2.2), ('defer', .9 if c.free("print") else 0)])
         return getattr(g, 's_' + k)(c, d)
     def s_let(g, c, d, t=None):
         t = t or g.rty(); e = g.expr(t, c, d); l = g.bind(c, t, fresh=(e[0] == '['))
@@ -597,6 +625,15 @@ class Gen:
         if c.mult > 20: return None
         if c.hole: return f"print({g.expr(g.printable(), c, d)})"
         return f'print("{g.ch("pqr")} ${{{g.expr(g.printable(), c.sub(hole=True), d)}}}")'
+    def s_defer(g, c, d):
+        """prints when the block is left, whichever way (ADR-0267); a lambda's rules hold inside"""
+        if c.mult > 20: return None
+        g.hit("defer", *(["defer in a loop"] if c.loop else [])); k = c.lambda_(mult=c.mult); block = g.p(.4)
+        out = g.stmts(k, d - 1, 2) if block else []
+        if not k.free("print"): return None
+        e = g.expr(g.printable(), k.sub(hole=True), d - 1)
+        out.append(f"print({e})" if c.hole else f'print("{g.ch("def")} ${{{e}}}")')
+        return "defer {\n" + "\n".join(out) + "\n}" if block else f"defer {out[0]}"
     def s_push(g, c, d):
         ls = [l for l in c.usable() if l.t[0] == 'L' and l.fresh and c.grow]
         if not ls or not g.bi(c, "push"): return None
@@ -646,16 +683,21 @@ class Gen:
         o = []; k0 = 0
         for e in g.effects:
             if e['fail']: continue
-            for kind in (['resumes twice', 'resumes twice'] if e['multi'] else g.r.sample(['tail-resumes', 'tail-resumes', 'aborts', 'works after resume', 'resumes sometimes'], 3)):
+            for kind in (['resumes twice', 'resumes twice'] if e['multi'] else g.r.sample(['tail-resumes', 'tail-resumes', 'raises or resumes', 'aborts', 'works after resume', 'resumes sometimes'], 3)):
                 k0 += 1; name = f"H{k0}"; c = Ctx(); ps = []; head = ""
                 c.top = 0; c.mult = 30
                 if g.p(.3):
                     l = g.bind(c, g.scalar()); ps.append(l); head = f"({l}: {ty(l.t)})"
-                cl = []; ans = None if kind == 'tail-resumes' else g.ch(['i', 'i', 'i', 's', 'f']); 
+                cl = []; needs = []; ans = None if kind in ('tail-resumes', 'raises or resumes') else g.ch(['i', 'i', 'i', 's', 'f']); 
                 if kind == 'resumes twice': ans = g.ch(['i', 'i', 'f'])
                 for op, (pt, rt) in e['ops'].items():
                     k = c.sub(); k.pn = set(); bs = [g.binder(t, k) for t in pt]; E = lambda t, kk=k, d=1: g.expr(t, kk, d)
                     if kind == 'tail-resumes': b = g.ch([f"resume({E(rt)})", f"if {E('b')} {{ resume({E(rt)}) }} else {{ resume({E(rt)}) }}", f"{{ {g.s_let(k, 1)}\nresume({E(rt)}) }}"])
+                    elif kind == 'raises or resumes':
+                        q = next((x for x in g.effects if x['fail'] and not any(l.name in x['ops'] for l in k.scope)), None)
+                        if not q: b = f"resume({E(rt)})"; cl.append(f"{op}({', '.join(bs)}) => {b}"); continue
+                        no = f"{list(q['ops'])[0]}({E('i')})"; needs = list(q['ops'])
+                        b = g.ch([f"{{ if {E('b')} {{ {no} }}\nresume({E(rt)}) }}", f"if {E('b')} {{ {no} }} else {{ resume({E(rt)}) }}"])
                     elif kind == 'aborts': b = E(ans)
                     else:
                         x = k.sub(); res = f"resume({E(rt)})"; l = g.bind(x, ('Y', ans)); pre = f"let {l} = "
@@ -666,7 +708,7 @@ class Gen:
                         elif kind == 'resumes sometimes': b = f"if {E('b')} {{ {pre}{res}\n{use} }} else {{ {E(ans)} }}"
                         else: b = f"{{ {pre}{res}\n{use} }}"
                     cl.append(f"{op}({', '.join(bs)}) => {b}")
-                g.handlers.append(dict(name=name, eff=e, params=ps, ans=ans, kind=kind)); o.append(f"pub handler {name}{head} for {e['name']} {{ " + "\n".join(cl) + " }")
+                g.handlers.append(dict(name=name, eff=e, params=ps, ans=ans, kind=kind, needs=needs)); o.append(f"pub handler {name}{head} for {e['name']} {{ " + "\n".join(cl) + " }")
         return o
     def insts(g):
         o = ["pub structure Shape {\narea(a: T) -> f64\ntag(a: T) -> i64\nlabel(a: T) -> Str = \"<${a.tag()}>\"\n}", "pub structure Plus { add(a: T, b: T) -> T\nzero() -> T }",
@@ -718,7 +760,7 @@ class Gen:
         else:
             rec = False; body = g.block(ret, c, min(3, g.size + 1), n=g.size * 2 or 3)
             if ps and g.p(.15) and ps[-1].t in ('i', 'f', 's', 'b'): nd = 1; psig[-1] += f" = {g.lit(ps[-1].t).strip('()')}"; g.hit("default argument")
-        row = f" performs {', '.join(sorted(effs))}" if effs else ""
+        row = f" performs {', '.join(e['name'] if g.p(.5) else ', '.join(e['ops']) for e in g.effects if set(e['ops']) <= effs)}" if effs else ""
         f = Fn(name, ps, ret, effs, min(g.cost, 5000), mod, flips=fl, defaults=nd); f.rec = rec; f.pub = True; f.imp = False
         if not effs and g.p(.1) and not any(has_fn(p.t) for p in ps) and ret in ('i', 'f'):    # without any annotation: the result is a Dyn
             g.hit("unannotated function"); f.ret = ('Y', ret); f.defaults = 0; psig = [str(p) for p in ps]; sig = ""
@@ -727,12 +769,12 @@ class Gen:
     def program(g):
         T = g.types(); g.consts = []; cs = []
         if g.p(.5): g.consts = ["KA", "KB"]; cs = [f"pub let KA = {g.r.randrange(2, 9)}", "pub let KB = KA * 2 - 5"]
-        E = g.effs(); H = g.helpers(); g.handlers = []; g.fnsave = g.fns; I = g.insts(); W = g.handlers_()
+        E = g.effs(); H = g.helpers(); g.handlers = []; g.runs = []; g.fnsave = g.fns; I = g.insts(); W = g.handlers_(); W += g.runners()
         files = {}; mods = []; names = list(g.fnames)
         std = "use std::list::{map, filter, fold, sort, reverse, append}\n" if g.std else ""
         if g.std: g.hit("std::list")
         base = cs + T + E + H + I + W
-        exp = [h['name'] for h in g.handlers]
+        exp = [h['name'] for h in g.handlers + g.runs]; safe = [h for h in g.handlers if not h['needs']]
         if g.multi:
             g.hit("several modules"); vs = [v for x in g.enums.values() for v, _ in x]
             use = "use ty::{" + ", ".join(["dy_", "id_", "sel_", "or_", "map_", "tot_", "u8_", "arr_", "Box", "Opt", "Non", "Yes", "Shape", "Plus"] + list(g.structs) + list(g.enums) + vs + [e['name'] for e in g.effects] + exp + g.consts) + "}\n"
@@ -759,12 +801,12 @@ class Gen:
                     if not f.effs & set(e['ops']): continue
                     if e['fail']: call = f"(try {{ {call} }} handle {e['name']}(z) => {g.expr(t, Ctx(), 0)})"
                     else:
-                        hs = [h for h in g.handlers if h['eff'] is e and (h['ans'] is None or h['ans'] == t or t == 'i' and h['ans'] is None)]
+                        hs = [h for h in safe if h['eff'] is e and (h['ans'] is None or h['ans'] == t or t == 'i' and h['ans'] is None)]
                         if not hs:
-                            hs = [h for h in g.handlers if h['eff'] is e and h['ans'] == 's'] ; call = f"to_str({call})" if not has_fn(t) else call; t = 's'
-                            hs = hs or [h for h in g.handlers if h['eff'] is e and h['ans'] is None]
+                            hs = [h for h in safe if h['eff'] is e and h['ans'] == 's'] ; call = f"to_str({call})" if not has_fn(t) else call; t = 's'
+                            hs = hs or [h for h in safe if h['eff'] is e and h['ans'] is None]
                         if not hs:
-                            h = g.ch([h for h in g.handlers if h['eff'] is e]); call = f"len({call})"; t = 'i'
+                            h = g.ch([h for h in safe if h['eff'] is e]); call = f"len({call})"; t = 'i'
                             if h['ans'] == 'f': call = f"itof({call})"; t = 'f'
                             hs = [h]
                         h = g.ch(hs); a = f"({', '.join(g.lit(p.t) if p.t in BASE else g.leaf(p.t, Ctx()) for p in h['params'])})" if h['params'] else ""
@@ -1007,6 +1049,8 @@ def run(s):
     shutil.rmtree(d, True); return s, v, own, g, None
 def render_all(raw): return {n: render(t) for n, t in raw.items()}
 if __name__ == "__main__":
+    # the usual stack, also where the caller took the limit away: an endless recursion then ends the same way on every tier
+    resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
     sys.setrecursionlimit(5000); t0 = time.time(); st = Counter(); hits = Counter(); why = Counter(); bad = Counter(); limit = float(opt.get("seconds") or 1e9)
     if "show" in opt: run(seed)
     with ThreadPoolExecutor(jobs) as pool:
