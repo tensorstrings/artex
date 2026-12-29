@@ -667,6 +667,41 @@ interpreter).
 | `sb_build(b)` | the finished `Str` (no copy) |
 | `sb_join(xs, sep)` / `str_repeat(s, n)` | `join` of strings / `repeat` through a builder: one copy of each byte |
 
+## `std::bits`, `std::sha`
+
+The operators `& | ^ << >> ~` are part of the language ([lexical](lexical.md#operators)). An `i64` has 63 bits.
+
+| Function | Meaning |
+|---|---|
+| `bits::shr_zero(x, n)` | shift right with zeros from the left |
+| `bits::count_ones(x)` / `trailing_zeros(x)` | how many bits are 1 / how many are 0 below the lowest 1 (63 for 0) |
+| `bits::bit_length(x)` | how many bits it takes to write `x`; 63 for a negative number |
+| `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32 |
+| `sha::sha256(s) -> Str` | the SHA-256 of the bytes of `s` as 64 hexadecimal digits, as `sha256sum` prints it |
+
+```artex
+use std::bits::{count_ones, rotl32}
+use std::sha::{sha256}
+
+fn main() -> i64 {
+    let flags = 1 << 3 | 1 << 1
+    print(flags & 2 != 0)
+    print(flags ^ 2)
+    print(count_ones(flags))
+    print(rotl32(0x8000_0001, 4))
+    print(sha256("abc"))
+    0
+}
+```
+
+```text
+true
+8
+2
+24
+ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+```
+
 ## `std::rand`, `std::time`
 
 | Function | Meaning |

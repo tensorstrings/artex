@@ -24,13 +24,17 @@ const PREC = {
   or: 2,
   and: 3,
   cmp: 4,
-  add: 5,
-  mul: 6,
-  unary: 7,
-  cast: 8,
-  neg: 9,
-  postfix: 10,
-  call: 11,
+  bitor: 5,
+  bitxor: 6,
+  bitand: 7,
+  shift: 8,
+  add: 9,
+  mul: 10,
+  unary: 11,
+  cast: 12,
+  neg: 13,
+  postfix: 14,
+  call: 15,
 };
 
 module.exports = grammar({
@@ -567,7 +571,7 @@ module.exports = grammar({
 
     unary_expression: $ => choice(
       prec(PREC.neg, seq(field('operator', '-'), field('operand', $._expression))),
-      prec(PREC.unary, seq(field('operator', '!'), field('operand', $._expression))),
+      prec(PREC.unary, seq(field('operator', choice('!', '~')), field('operand', $._expression))),
     ),
 
     binary_expression: $ => {
@@ -575,6 +579,10 @@ module.exports = grammar({
         [PREC.or, '||'],
         [PREC.and, '&&'],
         [PREC.cmp, choice('==', '!=', '<', '>', '<=', '>=')],
+        [PREC.bitor, '|'],
+        [PREC.bitxor, '^'],
+        [PREC.bitand, '&'],
+        [PREC.shift, choice('<<', '>>')],
         [PREC.add, choice('+', '-')],
         [PREC.mul, choice('*', '/', '%')],
       ];
