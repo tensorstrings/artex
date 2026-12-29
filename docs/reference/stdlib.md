@@ -24,6 +24,7 @@ functions (private helpers included) are pure:
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `app` | 0/1 | it installs handlers for the system |
 | `args` | 0/35 | they fill lists and dicts |
 | `bytes` | 24/68 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
@@ -1312,6 +1313,27 @@ Limits:
 - An effect of your own whose operations do not take a `Host` cannot be forwarded to these handlers
   from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
   work outside.
+
+## `std::app`: the start of a program
+
+```artex
+// The one call in `main` that a program with files, streams and other programs needs.
+use std::app
+use std::fs::{Fs, exists}
+use std::option::{Err, Ok}
+use std::process::{Exec}
+
+fn work() -> i64 performs Fs, Exec {
+    print(exists("/"))
+    match std::process::run(["echo", "from echo"]) { Ok(o) => print("${o.code} ${o.out}"), Err(e) => print(std::sys::text(e)) }
+    0
+}
+
+fn main() -> i64 { std::app::run(fn() => work()) }
+```
+
+`std::app::run(f)` is `with Files { with Streams { with Programs { f() } } }`, and answers what `f` answers. Other effects of `f` go to the handlers around the
+call. A test calls `work()` with the handlers of `std::fake` instead. A program that needs only files writes `with Files { .. }` and is smaller.
 
 ## `std::fs`: files and directories
 
