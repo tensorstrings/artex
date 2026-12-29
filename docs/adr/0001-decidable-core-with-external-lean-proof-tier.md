@@ -4,6 +4,8 @@ status: accepted
 
 # Decidable indexed-refinement Core, with full dependency via promotion to an external Lean proof tier
 
+> **Changed by [ADR-0257](0257-the-kernel-reaches-leans-strength.md) (2026-12-29):** hard proofs are checked by a kernel in Artex. Lean checks behind it. The decidable core stays.
+
 > **Amended by [ADR-0039](0039-prover-agnostic-vc-ir-with-a-discharger-lattice.md):** Promotion's
 > target is widened from "a Lean term" to a **prover-neutral VC IR** with a modality-classified
 > discharger set (SMT/Lean universal; ZK existential, at a Cast). Lean stays the default universal

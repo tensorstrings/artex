@@ -318,6 +318,8 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_MEMORY=manual` | Build native code with region arenas and explicit release, without linking the collector. Reject interpreter fallback. |
 | `AX_MEMORY=manual-debug` | Instrument explicit raw allocations in native programs. Exit with status 1 on a detected memory error. |
 | `AX_MEMORY=collected` | Link the conservative collector. The existing runtime switch `AX_GC=0` still disables it when launching a collected binary. |
+| `AX_DROPS=1` | Experimental, native code only, at **build** time: free strings, lists and struct cells that provably never leave the function that made them (ADR-0261). Refused together with `AX_GC=1` or `AX_MEMORY`. |
+| `AX_DROPS=check` | The same for testing: freed memory is filled with a pattern and never used again, and a second free ends the program. |
 | `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. |
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
 | `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB, or 128 bytes per byte of source when the interpreter runs a unit over 32 KB; `0` turns automatic collection off). |

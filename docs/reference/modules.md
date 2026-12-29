@@ -121,6 +121,41 @@ lacks; after that they need no network.
   or wrong results. The wall is [`ax restricted`](tooling.md#running-untrusted-programs).
 - Nothing of a package runs when it is fetched or built. There are no install scripts.
 
+### One program with packages
+
+```
+#!/usr/bin/env ax
+// dep json = https://example.com/ada/json 1.4.0 sha256:9a41..
+use json::{decode}
+```
+
+`ax add https://example.com/ada/json --script tool.ax` writes that line. Then `ax tool.ax` works on any machine, without an `artex.pkg` or `artex.lock`.
+
+- `// dep` lines count from the first line on, up to the first line that is neither a comment nor empty.
+- **The project around the file does not count**, when there is one. Modules beside the file can be used as always.
+- The hash holds exactly that version of that package. When another package needs a newer one, it is an error. A line without a hash works too: the
+  newest release of the same major is taken once and then kept on this machine.
+- What those packages need themselves is not in the file. It is chosen once on each machine and kept in the cache.
+- For another version, take the line out and add it again.
+
+`ax x https://example.com/ada/tool@1.2.0 args..` runs the program of a package (its `entry`, or `main.ax`) and adds it to nothing. Without a version it asks
+for the newest one each time. The first time, it says what the code can do. It runs with all your rights.
+
+### Publishing a package
+
+A package is a git repository with an `artex.pkg` at its top that has a `name`, a `version` and what others may use (`lib`, `public`). Commit, then:
+
+```sh
+ax publish --dry-run     # check, test, compare with the last version
+ax publish               # the same, and make the tag; it prints the `git push` that publishes it
+```
+
+- **The version must fit the changes.** `ax publish` compares names, types, effect rows, `where` clauses and instances with the version before. When something can break users,
+  the first number must rise; for additions the second. Before 1.0.0 it is the second and the third.
+- When you know better, `ax publish --any-version`. It cannot see that a function does something else now.
+- A package can need only packages from repositories. `local json = ../json` stands in for one while you work on both; users never see that line.
+- A tag must never move: everybody who has the version would get an error. Publish the next one instead.
+
 `ax restricted` copies one source tree into its sandbox, so a dependency outside that tree is not found there.
 
 ## `use`
