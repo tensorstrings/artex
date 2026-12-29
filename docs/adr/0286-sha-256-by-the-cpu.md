@@ -13,13 +13,15 @@ knows no new builtin.
 
 ## Decision
 
-`std::sha` has a private function `cpu_sha256(state, text, from, n)` that only calls the plain `sha_blocks`. When `llvm.ax` emits a function with this
+`std::sha` has a private function `std__sha__cpu(state, text, from, n)` that only calls the plain `std__sha__blocks`. When `llvm.ax` emits a function with this
 name, these types and this body, it writes something else: test the place, copy the state, and call machine code. That code comes from `cpusha.ax`
 as the bytes of a function without a frame, in the IR (`naked`, `.byte ..`). LLVM's assembler places them; our backend reads that one form.
 
-- On x86-64 `cpuid` is asked once, at the first hash; the answer is kept in a global. Without the instructions `sha_blocks` runs.
+- On x86-64 `cpuid` is asked once, at the first hash; the answer is kept in a global. Without the instructions `std__sha__blocks` runs.
 - A Mac always has them, and nothing is asked. There is no Linux on arm64 among our targets.
-- The interpreters and the seed run `sha_blocks`. They know nothing of this.
+- Both functions carry names of the form `std__sha__..`, which the resolver keeps for names of `std`. With plain names a program's own `cpu_sha256` was
+  taken for this one and gave wrong answers, and the library lost its fast way when a program had a `sha_blocks`.
+- The interpreters and the seed run `std__sha__blocks`. They know nothing of this.
 
 | Bytes | |
 |---|---|
