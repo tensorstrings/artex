@@ -28,7 +28,7 @@ natively, and the owner chose the second. This record is about the reader and th
 - Programs can read SQLite files with no C at all. The shell is one file of about 0.7 MB.
 - A writer with `journal_mode=MEMORY` or `OFF` leaves no mark while it writes, so a query beside it can be wrong unseen. The test found 3 such answers in about
   10,000. Only SQLite's own file locks (`fcntl`) close this gap. Writing (Q3, Q4) needs them anyway.
-- The default build keeps all memory. Large files want `AX_GC=1` until owned memory (ADR-0258) is there.
+- Memory: ADR-0290 (rows are read into cells that are used again).
 
 ## Alternatives
 

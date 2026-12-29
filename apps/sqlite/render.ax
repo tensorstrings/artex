@@ -1,8 +1,12 @@
 // apps/sqlite/render.ax - rows as a table, CSV, JSON or SQL literals.
 
-use sqlite::value::{VBlob, VInt, VNull, VReal, VText, VWide, Value, code_at, hex_text, push_code, quoted, real_exact, shown_point, to_text, width}
-use std::sb::{sb_new, sb_push, sb_build}
-use std::str::{pad_end, pad_start}
+//
+// A row is written straight from where its values lie to the buffer, so that a million rows take no more memory than one.
+
+use sqlite::row::{Blob, Integer, Null, Numbers, Real, Row, Text, add_number, add_shown, kind, text, value}
+use sqlite::value::{code_at, shown_point, quoted}
+use std::bytes::{Buf, Bytes, view, add, add_byte, add_str, buf, buf_cut, buf_size, clear, to_str}
+use std::str::{repeat}
 
 pub enum Mode {
     Table,
@@ -22,134 +26,221 @@ pub fn find_mode(s: Str) -> List[Mode] {
     }
 }
 
+/// Where rows are written to, and what that needs.
+pub struct Pen {
+    b: Buf,
+    digits: Numbers,
+}
+
 // ── CSV ────────────────────────────────────────────────────────────────────────────────────────────────
+
+// a comma, a quotation mark and the ends of lines: most characters are above all of them
+fn special(c: i64) -> Bool { c <= 44 && (c == 44 || c == 34 || c == 10 || c == 13) }
 
 fn needs_quotes(s: Str) -> Bool {
     let n = len(s)
     if n == 0 || s[0] == " " || s[n - 1] == " " { return true }
-    for i in 0..n {
-        let c = ord(s[i])
-        // , " and the ends of lines
-        if c == 44 || c == 34 || c == 10 || c == 13 { return true }
-    }
-    false
+    var i := 0
+    while i < n && !special(ord(s[i])) { i := i + 1 }
+    i < n
 }
 
-fn csv_text(s: Str) -> Str { if needs_quotes(s) { "\"${std::str::replace(s, "\"", "\"\"")}\"" } else { s } }
+// `s` with each `mark` in it twice
+fn add_twice(b: Buf, s: Str, mark: Str) -> Buf {
+    for i in 0..len(s) {
+        add_byte(b, ord(s[i]))
+        if s[i] == mark { add_byte(b, ord(s[i])) }
+    }
+    b
+}
+
+fn csv_text(b: Buf, s: Str) -> Buf {
+    if !needs_quotes(s) { return add_str(b, s) }
+    add_str(b, "\"")
+    add_twice(b, s, "\"")
+    add_str(b, "\"")
+}
 
 /// NULL is an empty field and the empty text is `""`. A blob is written as X'..'.
-fn csv_field(v: Value) -> Str {
-    match v {
-        VNull => "",
-        VText(s) => csv_text(s),
-        VBlob(s) => quoted(v),
-        VReal(x) => real_exact(x),
-        _ => to_text(v),
+fn csv_field(p: Pen, r: Row, i: i64) -> Buf {
+    match kind(r, i) {
+        Null => p.b,
+        Text => csv_text(p.b, text(r, i)),
+        Blob => add_hex(p.b, text(r, i)),
+        _ => add_number(p.b, r, i, p.digits),
     }
 }
 
-fn csv_line(b: Dyn, fields: List[Str]) -> i64 {
-    for i in 0..len(fields) {
-        if i > 0 { sb_push(b, ",") }
-        sb_push(b, fields[i])
+// ── SQL ────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn add_hex(b: Buf, s: Str) -> Buf {
+    let digits = "0123456789ABCDEF"
+    add_str(b, "X'")
+    for i in 0..len(s) {
+        add_byte(b, ord(digits[ord(s[i]) >> 4]))
+        add_byte(b, ord(digits[ord(s[i]) & 15]))
     }
-    sb_push(b, "\n")
-    0
+    add_str(b, "'")
+}
+
+// as `quote` writes it, but a real with all its digits and its sign
+fn literal(p: Pen, r: Row, i: i64) -> Buf {
+    match kind(r, i) {
+        Null => add_str(p.b, "NULL"),
+        Text => {
+            add_str(p.b, "'")
+            add_twice(p.b, text(r, i), "'")
+            add_str(p.b, "'")
+        },
+        Blob => add_hex(p.b, text(r, i)),
+        Integer => add_number(p.b, r, i, p.digits),
+        Real => add_real(p, r, i),
+    }
+}
+
+// An infinite real is a number that is read as one: neither SQL nor JSON has a word for it
+fn add_real(p: Pen, r: Row, i: i64) -> Buf {
+    let from = buf_size(p.b)
+    add_number(p.b, r, i, p.digits)
+    // `Inf` or `-Inf`
+    if std::bytes::buf_byte(p.b, buf_size(p.b) - 1) != 102 { return p.b }
+    std::bytes::keep(p.b, from)
+    add_str(p.b, quoted(value(r, i)))
 }
 
 // ── JSON ───────────────────────────────────────────────────────────────────────────────────────────────
 
-fn json_text(b: Dyn, s: Str) -> i64 {
-    sb_push(b, "\"")
+fn json_text(b: Buf, s: Str) -> Buf {
+    add_str(b, "\"")
     var i := 0
     while i < len(s) {
-        let r = code_at(s, i)
-        let c = shown_point(r)
-        if c == 34 { sb_push(b, "\\\"") } else if c == 92 { sb_push(b, "\\\\") } else if c == 10 { sb_push(b, "\\n") } else if c < 32 { sb_push(b, "\\u00${hex_text(chr(c))}") } else {
-            // bytes that are no UTF-8 come out as U+FFFD
-            push_code(b, c)
+        let c = ord(s[i])
+        if c < 128 && c >= 32 && c != 34 && c != 92 {
+            add_byte(b, c)
+            i := i + 1
+        } else {
+            let r = code_at(s, i)
+            if c == 34 { add_str(b, "\\\"") } else if c == 92 { add_str(b, "\\\\") } else if c == 10 { add_str(b, "\\n") } else if c < 32 {
+                add_str(b, if c < 16 { "\\u000" } else { "\\u001" })
+                add_byte(b, ord("0123456789ABCDEF"[c & 15]))
+            } else {
+                // bytes that are no UTF-8 come out as U+FFFD
+                add_code(b, shown_point(r))
+            }
+            i := i + sqlite::value::width(r)
         }
-        i := i + width(r)
     }
-    sb_push(b, "\"")
-    0
+    add_str(b, "\"")
 }
 
-fn json_value(b: Dyn, v: Value) -> i64 {
-    match v {
-        VNull => sb_push(b, "null"),
-        VText(s) => json_text(b, s),
-        VBlob(s) => json_text(b, quoted(v)),
-        // JSON has no infinity: this number is read as one
-        VReal(x) => sb_push(b, if x == x + x && x != 0.0 { quoted(v) } else { real_exact(x) }),
-        _ => sb_push(b, to_text(v)),
-    }
-    0
+fn add_code(b: Buf, c: i64) -> Buf {
+    if c < 0x80 { return add_byte(b, c) }
+    let n = if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    add_byte(b, (if n == 2 { 0xC0 } else if n == 3 { 0xE0 } else { 0xF0 }) | c >> 6 * (n - 1))
+    for k in 1..n { add_byte(b, 0x80 | c >> 6 * (n - 1 - k) & 63) }
+    b
 }
 
-fn json_row(b: Dyn, names: List[Str], row: List[Value], first: Bool) -> i64 {
-    sb_push(b, if first { "[{" } else { ",\n{" })
-    for i in 0..len(row) {
-        if i > 0 { sb_push(b, ",") }
-        json_text(b, names[i])
-        sb_push(b, ":")
-        json_value(b, row[i])
+fn json_value(p: Pen, r: Row, i: i64) -> Buf {
+    match kind(r, i) {
+        Null => add_str(p.b, "null"),
+        Text => json_text(p.b, text(r, i)),
+        Blob => {
+            add_str(p.b, "\"")
+            add_hex(p.b, text(r, i))
+            add_str(p.b, "\"")
+        },
+        Integer => add_number(p.b, r, i, p.digits),
+        Real => add_real(p, r, i),
     }
-    sb_push(b, "}")
-    0
+}
+
+fn json_row(p: Pen, names: List[Str], r: Row, first: Bool) -> Buf {
+    add_str(p.b, if first { "[{" } else { ",\n{" })
+    for i in 0..r.n {
+        if i > 0 { add_str(p.b, ",") }
+        json_text(p.b, names[i])
+        add_str(p.b, ":")
+        json_value(p, r, i)
+    }
+    add_str(p.b, "}")
 }
 
 // ── rows one by one ────────────────────────────────────────────────────────────────────────────────────
 
 /// What comes before the rows.
-pub fn head(m: Mode, b: Dyn, names: List[Str]) -> i64 {
-    match m {
-        Csv => csv_line(b, [csv_text(n) for n in names]),
-        _ => 0,
+pub fn head(m: Mode, p: Pen, names: List[Str]) -> i64 {
+    if m != Csv { return 0 }
+    for i in 0..len(names) {
+        if i > 0 { add_str(p.b, ",") }
+        csv_text(p.b, names[i])
     }
-}
-
-// as `quote` writes it, but a real with all its digits and its sign
-fn literal(v: Value) -> Str {
-    match v {
-        VReal(x) if x != x + x || x == 0.0 => real_exact(x),
-        _ => quoted(v),
-    }
+    add_str(p.b, "\n")
+    0
 }
 
 /// One row, in every mode but `Table`.
-pub fn row_text(m: Mode, b: Dyn, names: List[Str], row: List[Value], first: Bool) -> i64 {
+pub fn row_text(m: Mode, p: Pen, names: List[Str], r: Row, first: Bool) -> i64 {
     match m {
         Csv => {
-            for i in 0..len(row) {
-                if i > 0 { sb_push(b, ",") }
-                sb_push(b, csv_field(row[i]))
+            for i in 0..r.n {
+                if i > 0 { add_str(p.b, ",") }
+                csv_field(p, r, i)
             }
-            sb_push(b, "\n")
-            0
+            add_str(p.b, "\n")
         },
-        Json => json_row(b, names, row, first),
+        Json => json_row(p, names, r, first),
         _ => {
-            for i in 0..len(row) {
-                if i > 0 { sb_push(b, "|") }
-                sb_push(b, literal(row[i]))
+            for i in 0..r.n {
+                if i > 0 { add_str(p.b, "|") }
+                literal(p, r, i)
             }
-            sb_push(b, "\n")
-            0
+            add_str(p.b, "\n")
         },
     }
+    0
 }
 
 /// What comes after `n` rows.
-pub fn foot(m: Mode, b: Dyn, n: i64) -> i64 {
-    if m == Json { sb_push(b, if n == 0 { "[]\n" } else { "]\n" }) }
+pub fn foot(m: Mode, p: Pen, n: i64) -> i64 {
+    if m == Json { add_str(p.b, if n == 0 { "[]\n" } else { "]\n" }) }
     0
 }
 
 // ── a table for people ─────────────────────────────────────────────────────────────────────────────────
+//
+// The first rows wait until the widths of the columns are known from them. The others are written at once, with the same
+// widths: a longer value further on moves the rest of its line to the right. So a table of any length takes no more
+// memory than its first rows, and the first screen does not wait for the last row.
+
+let FIRST = 1000
 
 /// The most characters of a value that a table shows.
-fn widest() -> i64 { 60 }
+let WIDEST = 60
+
+pub struct Grid {
+    heads: List[Str],
+    widths: List[i64],
+    // does a column hold numbers only: those go to the right
+    right: List[Bool],
+    // the first rows, until they are written
+    wait: List[List[Str]],
+    done: List[Bool],
+    // one value on its way, and a view of it that stays good
+    tmp: Buf,
+    text: Bytes,
+}
+
+pub fn grid(names: List[Str]) -> Grid {
+    let tmp = buf(256)
+    let heads = [head_text(tmp, n) for n in names]
+    Grid(heads: heads, widths: [chars_of(h) for h in heads], right: [true for h in heads], wait: [], done: [false], tmp: tmp, text: view(tmp))
+}
+
+fn head_text(tmp: Buf, s: Str) -> Str {
+    shown(clear(tmp), s)
+    to_str(buf_cut(tmp, 0, buf_size(tmp)))
+}
 
 fn chars_of(s: Str) -> i64 {
     var n := 0
@@ -157,66 +248,90 @@ fn chars_of(s: Str) -> i64 {
     n
 }
 
-// on one line, without control characters, cut to fit
-fn cell(v: Value) -> Str {
-    let s = match v {
-        VNull => "",
-        VBlob(x) => "X'${hex_text(substr(x, 0, widest()))}'",
-        _ => to_text(v),
-    }
-    let b = sb_new(len(s))
+// on one line, without control characters, cut to fit: how many characters
+fn shown(b: Buf, s: Str) -> i64 {
     var i := 0
     var n := 0
-    while i < len(s) && n < widest() {
+    while i < len(s) && n < WIDEST {
         let r = code_at(s, i)
-        i := i + width(r)
+        let c = shown_point(r)
+        i := i + sqlite::value::width(r)
         n := n + 1
-        if i < len(s) && n == widest() { sb_push(b, "…") } else { push_code(b, if shown_point(r) < 32 || shown_point(r) == 127 { 32 } else { shown_point(r) }) }
+        if i < len(s) && n == WIDEST { add_str(b, "…") } else { add_code(b, if c < 32 || c == 127 { 32 } else { c }) }
     }
-    sb_build(b)
+    n
 }
 
-fn is_number(v: Value) -> Bool {
-    match v {
-        VInt(n) => true,
-        VWide(h, l) => true,
-        VReal(x) => true,
-        _ => false,
+// column `i` of the row into `g.tmp`: how many characters
+fn cell(g: Grid, p: Pen, r: Row, i: i64) -> i64 {
+    clear(g.tmp)
+    match kind(r, i) {
+        Null => 0,
+        Text => shown(g.tmp, text(r, i)),
+        Blob => {
+            let s = text(r, i)
+            let from = buf_size(g.tmp)
+            add_hex(g.tmp, s[0:WIDEST])
+            // X'..' is longer than what is shown
+            let all = to_str(buf_cut(g.tmp, from, buf_size(g.tmp)))
+            shown(clear(g.tmp), all)
+        },
+        _ => buf_size(add_shown(g.tmp, r, i, p.digits)),
     }
 }
 
-fn padded(s: Str, width: i64, right: Bool) -> Str {
-    // the padding functions count bytes
-    let w = width + len(s) - chars_of(s)
-    if right { pad_start(s, w, " ") } else { pad_end(s, w, " ") }
-}
-
-fn line_of(b: Dyn, cells: List[Str], widths: List[i64], right: List[Bool]) -> i64 {
-    for i in 0..len(cells) {
-        if i > 0 { sb_push(b, "  ") }
-        // no spaces at the end of a line
-        sb_push(b, if i == len(cells) - 1 && !right[i] { cells[i] } else { padded(cells[i], widths[i], right[i]) })
-    }
-    sb_push(b, "\n")
+fn pad(b: Buf, n: i64) -> i64 {
+    for i in 0..n { add_byte(b, 32) }
     0
 }
 
-/// All rows in columns, numbers to the right.
-pub fn table_text(b: Dyn, names: List[Str], rows: List[List[Value]]) -> i64 {
-    let heads = [cell(VText(n)) for n in names]
-    let widths = [chars_of(h) for h in heads]
-    let right = [len(rows) > 0 for h in heads]
-    let cells: List[List[Str]] = list()
-    for row in rows {
-        let line = [cell(v) for v in row]
-        for i in 0..len(line) {
-            set(widths, i, max(widths[i], chars_of(line[i])))
-            if !is_number(row[i]) && row[i] != VNull { set(right, i, false) }
+fn put_cell(g: Grid, b: Buf, i: i64, x: Bytes, chars: i64) -> i64 {
+    if i > 0 { add_str(b, "  ") }
+    if g.right[i] { pad(b, g.widths[i] - chars) }
+    add(b, x)
+    // no spaces at the end of a line
+    if !g.right[i] && i < len(g.widths) - 1 { pad(b, g.widths[i] - chars) }
+    if i == len(g.widths) - 1 { add_str(b, "\n") }
+    0
+}
+
+fn put_line(g: Grid, b: Buf, cells: List[Str]) -> i64 {
+    for i in 0..len(cells) { put_cell(g, b, i, std::bytes::from_str(cells[i]), chars_of(cells[i])) }
+    0
+}
+
+/// One more row.
+pub fn grid_row(g: Grid, p: Pen, r: Row) -> i64 {
+    if g.done[0] {
+        for i in 0..r.n {
+            let n = cell(g, p, r, i)
+            put_cell(g, p.b, i, g.text, n)
         }
-        push(cells, line)
+        return 0
     }
-    line_of(b, heads, widths, right)
-    line_of(b, [std::str::repeat("-", w) for w in widths], widths, right)
-    for line in cells { line_of(b, line, widths, right) }
+    let line: List[Str] = list()
+    for i in 0..r.n {
+        set(g.widths, i, max(g.widths[i], cell(g, p, r, i)))
+        push(line, to_str(buf_cut(g.tmp, 0, buf_size(g.tmp))))
+        match kind(r, i) {
+            Text => { set(g.right, i, false) },
+            Blob => { set(g.right, i, false) },
+            _ => 0,
+        }
+    }
+    push(g.wait, line)
+    if len(g.wait) >= FIRST { grid_start(g, p) } else { 0 }
+}
+
+// the widths are known: write what waits
+fn grid_start(g: Grid, p: Pen) -> i64 {
+    set(g.done, 0, true)
+    if len(g.wait) == 0 { for i in 0..len(g.right) { set(g.right, i, false) } }
+    put_line(g, p.b, g.heads)
+    put_line(g, p.b, [repeat("-", w) for w in g.widths])
+    for line in g.wait { put_line(g, p.b, line) }
     0
 }
+
+/// After the last row.
+pub fn grid_end(g: Grid, p: Pen) -> i64 { if g.done[0] { 0 } else { grid_start(g, p) } }
