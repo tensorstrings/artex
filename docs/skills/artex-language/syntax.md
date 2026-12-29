@@ -13,7 +13,7 @@ Each row was checked with `scripts/ax check` (and run where it matters) at `e65c
 | `const N = 10` | `let LIMIT = 10` at the top level | a capital first letter; a number, `Bool` or `Str` |
 | `let x: i64 = 5` | same | typed `let` is checked |
 | `var xs: List[Str] = []` | `var xs: List[Str] := list()` | typed `var`; every later `:=` is checked |
-| `let (a, b) = pair` | same | also `let P(x, y) = p`, by field name; not an enum |
+| `let (a, b) = pair` | same | also `let P(x, y) = p`, by field name; of enums only one with a single variant |
 | `return x` | same | to leave early; the last expression is the result anyway |
 | a block ending in `let y = ..` | add the value after it | [AX0002] "a block cannot end with a `let`" |
 | `p.x = 5`, `p.x := 5` | `P(x: 5, ..p)` | no field assignment; this makes a changed copy |
@@ -129,6 +129,8 @@ fn area(s: Shape) -> i64 {
 ```
 
 - Build: `Point(x: 1, y: 2)` (all fields required [AX0015]); positional `Point(1, 2)` also works.
+- A variant's fields can have names, `Box(w: i64, h: i64)`: build `Box(h: 3, w: 2)`, match `Box(h: x, ..)`.
+  A pattern without `field:` or `..` goes by position: `Box(a, b)`. No `s.w` on an enum's value.
 - Read: `p.x`, also on an element of a typed list (`ps[i].x`, `for p in ps { p.x }`).
 - `==` on structs, enums, lists is structural. `<`/`>` order numbers with numbers and strings with
   strings (byte by byte, so `"B" < "a"`); `<` on two lists or structs dies at run time.

@@ -234,6 +234,7 @@ help: if only what the call does counts, write the call alone, without `let tota
 | `unreachable` | warning | code after `return`, `panic` or an `if` that leaves on both ways |
 | `repeated-condition` | warning | a condition asked twice in one `if` chain or one `&&` or `\|\|`, or an `if` with two equal branches |
 | `raw-memory` | warning | a function that uses `mem_alloc`, `load64` and the like, once for each function. `raw-memory = a.ax, b.ax` in `artex.pkg` lists the modules whose work it is. |
+| `swapped-fields` | warning | `Box(h, w)` by position, as a pattern or a value, for a variant declared `Box(w: .., h: ..)`: the names say another order than the declaration. Write `Box(h: h, w: w)`, or other names. |
 
 The report goes to standard output, errors first: at most 20 findings and 3 of a rule in one file, then the count. `--json` prints
 all, one object for each, with the keys of `ax check --json` and `rule`. An error makes the exit status 1; a warning does so only
@@ -651,7 +652,7 @@ error[AX0005]: type error in `double`: ...
 | AX0012 | failure-precondition violation |
 | AX0013 | usage-grade violation (`lin`, `aff`, `ghost`, `gr[n]`): used the wrong number of times, or passed, stored or rebound where its uses cannot be counted |
 | AX0014 | defect bound exceeded |
-| AX0015 | struct construction fault (missing, unknown or duplicate field) |
+| AX0015 | fault in the fields of a struct or a variant (missing, unknown or duplicate name, or names and positions mixed) |
 | AX0016 | structure/instance fault |
 | AX0017 | capitalised binder |
 | AX0018 | `var`/`:=`/`let` rebinding rule broken |
