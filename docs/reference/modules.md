@@ -29,17 +29,56 @@ entry = main.ax
 | `name = ...` | the project's name, used in messages. Optional. |
 | `entry = ...` | the main file, relative to this one. Default `main.ax`. |
 | `raw-memory = a.ax, b.ax` | the modules whose work is raw memory; `ax lint` does not report it there ([the linter](tooling.md#the-linter)). Optional. |
+| `version = ...` | `MAJOR.MINOR.PATCH`, such as `1.4.0`. Nothing reads it yet. |
+| `dep NAME = ../dir` | another [package](#packages) that this one uses. One line for each. |
+| `lib = ...` | the module others get with `use NAME`. Default `lib.ax`. |
+| `public = a, b::c` | the other modules they may use |
 | `unit` | accepted and ignored; a file holding just this word is a complete project file |
 | blank, or starting with `#` | ignored |
 
-`entry` must stay inside the project, end in `.ax`, and use only letters, digits, `_`, `-`, `.`
-and `/`. The [project commands](tooling.md#starting-a-project) reject unknown and repeated keys.
-Imports depend only on the file being present and not empty, so an error in it does not affect
-commands that name a source file.
+`entry` and `lib` must stay inside the project, end in `.ax`, and use only letters, digits, `_`, `-`, `.`
+and `/`. Unknown and repeated keys are errors, for every command that reads a program below the file.
 
 An explicit file given as a relative path is searched for `artex.pkg` only through the
 directories named in that path. From `tests/`, `ax test` finds the project; `ax test f_tests.ax`
 treats `tests/` as the root.
+
+## Packages
+
+A package is a directory with an `artex.pkg`. A `dep` line lets one package use another:
+
+```
+name = shop
+dep money = ../money
+```
+
+```
+use money::{Money, add}          // the package's main module, lib.ax
+use money::rates::{plus}         // a module its artex.pkg lists: public = rates
+```
+
+The complete example is `compiler/examples/packages`: `shop` uses `money`, and `money` uses `text`.
+
+- **The first word of a path** is `std`, a `dep` of this package, or a module of this package. A `dep` may not have the
+  name of a module or directory beside the `artex.pkg`, nor be called `std`, so a word never means two things. The name is
+  chosen in the `dep` line and need not be the package's own `name`.
+- **A package lets out little**: its main module and those in `public`, and of them what is `pub`. This holds for functions,
+  constants, types, constructors, effects, handlers and macros, also in methods (`x.f()`) and inside `${..}`.
+- **Each package sees its own dependencies only.** `shop` cannot name anything of `text`. It can still hold and pass on a value of a
+  type it cannot name. If `shop` needs `text` itself, it adds a `dep` line; both then share the one package.
+- A package that is reached in two ways, also through a symbolic link, is there once. Two packages may both have a
+  `util.ax`, and both may have a function `f`.
+- **Two packages cannot both declare a type, constructor, effect or handler of the same name**, not even a private one
+  (`AX0026`), as with two modules.
+- Packages may not need each other in a circle. A dependency may not have a directory `std`. The `std` of the program itself
+  replaces the library for its dependencies too, with a warning.
+- A file with `dep`, `lib`, `public` or `version` is a package, and its programs are always in the module dialect (below).
+- `NAME` in `dep NAME = ..` starts with a letter and has letters, digits and `_`. The source starts with `./` or `../`. A URL and a
+  version number are planned (ADR-0249) and are errors today.
+- In a test, the private names of its own package are free to use, those of a dependency are not.
+- A mistake in an `artex.pkg` is `AX0038`; a name that a package does not let out is `AX0007`.
+
+`ax restricted` copies one source tree into its sandbox, so a dependency outside that tree is not found there.
 
 ## `use`
 
@@ -221,7 +260,7 @@ Output: `42`.
 
 - Directory-nested namespace declarations (only the file path mapping exists).
 - Glob imports (`use foo::*` was not exercised).
-- Dependencies on other projects: `artex.pkg` has no way to declare them.
+- Packages from a URL, versions, and a lock file (ADR-0249, later stages).
 - Re-exporting (`pub use` was not exercised and is not documented).
 
-*Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects), ADR-0233 (library functions in reach).*
+*Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects), ADR-0233 (library functions in reach), ADR-0249 (packages).*
