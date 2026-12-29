@@ -588,7 +588,7 @@ help: write one, `instance Ord[Card] { .. }`
 | `List[T]`, `Dict[K, V]`, function types `(A) -> B` | Yes, when both sides' types are statically known: `let xs: List[i64] = ["a"]`, passing a `List[Str]` for a `List[i64]` parameter, and passing a function of the wrong type are `AX0005`. A `Dyn` element (or `List[Dyn]`) accepts anything. At run time an element read out of a declared `List[T]`/`Dict[K, V]` is checked (below) |
 | lambda arity | Yes where the expected function type is known (a parameter of type `(i64) -> i64` given a two-parameter lambda) |
 | narrow integers (`u8`, ...) | Yes: `let b: u8 = 300` is `AX0005`, and a computed value out of range stops the program ([above](#narrow-integers)) |
-| builtin calls | Arity is checked: `len([1, 2], 3)` is `AX0005` |
+| builtin calls | Yes, the number of arguments and each argument whose type is known: `len([1, 2], 3)` and `len(5)` are `AX0005` |
 | `Bool` | Yes: `let b: Bool = 5`, `true + 1`, `if 5 { .. }` and a Bool passed for an `i64` parameter are `AX0005` |
 | unannotated parameters and results | Not checked; arithmetic on them follows the dynamic rules (see `Dyn` above) |
 | `Array[T, n]`, `Vec`, `Mat` | At check time, including length checks; a `Dyn` value reaching an `Array` type is not checked at run time |

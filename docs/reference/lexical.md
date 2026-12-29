@@ -97,7 +97,12 @@ backslash; write `\\` for a literal backslash. (Before 2026-12-13 unknown escape
 among them, were kept as written, silently.)
 
 `${expr}` inside a string evaluates the expression and renders its value with the same
-renderer `print` uses, so numbers, lists and enums can be interpolated directly.
+renderer `print` uses, so numbers, lists and enums can be interpolated directly. The
+expression may be any, over several lines too, with braces, comments and strings in it, and
+those strings may have `${..}` again, to any depth. A `//` comment in it goes on to the end of
+its line, over a `}` and a `"` too: use `/* .. */`, or put the rest on the next line. A pattern
+can't have a `${..}`: write a guard (`s if s == "a${x}" => ..`). An error in the expression is
+reported at its place, and a `${` without its `}` at the `${`.
 
 ```artex
 // A line comment runs to the end of the line.
@@ -142,6 +147,8 @@ fn main() -> i64 {
     let n = 3
     // ${...} interpolates any expression and renders it
     print("name=${name} n+1=${n + 1} list=${[1, 2]}")
+    // strings in it may have ${..} again
+    print("hello ${if n > 1 { "${n} friends" } else { "friend" }}")
     // escapes: \n \t \" \\ and \${ for a literal ${
     print("a\tb \"quoted\" back\\slash \${not a hole}")
     print("two\nlines")
@@ -158,6 +165,7 @@ Output:
 
 ```
 name=artex n+1=4 list=[1, 2]
+hello 3 friends
 a	b "quoted" back\slash ${not a hole}
 two
 lines

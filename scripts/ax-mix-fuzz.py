@@ -78,7 +78,7 @@ class Ctx:
         s.grow = True   # pushing onto a list is fine here
         s.flips = [0]   # multi-shot operations this body may still perform
         s.top = 10**9   # functions with a lower number may be called
-        s.hole = False  # inside `${ }`: no further one
+        s.hole = 0      # how many `${ }` we are in
     def sub(s, **kw):
         c = Ctx.__new__(Ctx); c.__dict__.update(s.__dict__); c.scope = list(s.scope); c.__dict__.update(kw); return c
     def lambda_(s, **kw):
@@ -205,7 +205,9 @@ class Gen:
             g.hit("struct update"); keep = fs[:-1]; return f"{n}(" + ", ".join(f"{f}: {g.expr(t, c, d)}" for f, t in keep) + f", ..{g.expr(('S', n), c, d - 1)})"
         return f"{n}(" + ", ".join(f"{f}: {g.expr(t, c, d)}" for f, t in fs) + ")"
     def mkenum(g, n, c, d):
-        v, ps = g.ch(g.enums[n]); return f"{v}({', '.join(g.expr(t, c, d) for t in ps)})" if ps else v
+        v, ps = g.ch(g.enums[n]); fs = g.vfields.get(v)
+        if fs and g.p(.6): g.hit("variant built by name"); q = list(zip(fs, ps)); g.r.shuffle(q); return f"{v}({', '.join(f'{f}: {g.expr(t, c, d)}' for f, t in q)})"
+        return f"{v}({', '.join(g.expr(t, c, d) for t in ps)})" if ps else v
     def lam(g, t, c, d, effs=False):
         """a function value of type t"""
         if d > 0 and not effs:
@@ -290,9 +292,9 @@ class Gen:
         E = lambda t='s': g.expr(t, c, d)
         k = g.r.randrange(9)
         if k <= 3:
-            if c.hole: return g.lit('s')
-            n = g.ch([1, 1, 2]); g.hit("interpolation"); c = c.sub(hole=True); E = lambda t='s': g.expr(t, c, d)
-            return '"' + "".join(g.ch(["", "-", "z="]) + "${" + E(g.printable()) + "}" for _ in range(n)) + '"'
+            if c.hole > 2 or c.hole and g.p(.4): return g.lit('s')
+            n = g.ch([1, 1, 2]); g.hit("interpolation", *(["string in a hole"] if c.hole else [])); c = c.sub(hole=c.hole + 1); E = lambda t='s': g.expr(t, c, d)
+            return '"' + "".join(g.ch(["", "-", "z=", "\\${", "}"]) + "${" + g.ch(["", "", "", "", '/* } " ${ */ ']) + E('s' if g.p(.35) else g.printable()) + "}" for _ in range(n)) + g.ch(["", "", "}", "\\\"", " // no"]) + '"'
         if k == 4: return f"({E()} + {E()})"
         if k == 5 and g.bi(c, "to_str"): return f"to_str({E(g.printable())})"
         if k == 6: a = g.r.randrange(3); return f"{E()}[{a}:{a + g.r.randrange(4)}]"
@@ -371,7 +373,18 @@ class Gen:
             if part: return f"{t[1]}({ps[0]}, ..)", full
             return f"{t[1]}({', '.join(ps)})", full
         if t[0] == 'E':
-            v, us = g.ch(g.enums[t[1]]); ps = [g.pat(u, k, d - 1) for u in us]
+            v, us = g.ch(g.enums[t[1]]); fs = g.vfields.get(v)
+            if us and g.p(.1): return f"{v}(..)", False
+            if fs and g.p(.6):      # names alone go by position, so the order may only change beside a `field:` or a `..`
+                g.hit("variant matched by name"); q = list(zip(fs, us)); part = g.p(.3); ps = []; said = part
+                if part: g.r.shuffle(q); q = q[:g.r.randrange(1, len(q) + 1)]
+                for f, u in q:
+                    if g.p(.3) and f not in k.pn and f in g.names and not any(l.name == f and l.var for l in k.scope):
+                        k.pn.add(f); g.bind(k, u, name=f); ps.append(f"\x03{g.n}:{f}\x04")
+                    else: ps.append(f"{f}: {g.pat(u, k, d - 1)[0]}"); said = True
+                if said: g.r.shuffle(ps)
+                return f"{v}({', '.join(ps + ['..'] * part)})", False
+            ps = [g.pat(u, k, d - 1) for u in us]
             return (f"{v}({', '.join(q for q, _ in ps)})" if us else v), False
         if t[0] == 'O': return ("Non" if g.p(.3) else f"Yes({g.pat(t[1], k, d - 1)[0]})"), False
         return "_", True
@@ -623,16 +636,16 @@ class Gen:
         g.effuse += 1; g.hit("early return", *(["return out of a loop"] if c.loop else [])); return f"if {g.expr('b', c.sub(ret=None), d)} {{ return {g.expr(c.ret, c, d)} }}"
     def s_print(g, c, d):
         if c.mult > 20: return None
-        if c.hole: return f"print({g.expr(g.printable(), c, d)})"
-        return f'print("{g.ch("pqr")} ${{{g.expr(g.printable(), c.sub(hole=True), d)}}}")'
+        if c.hole > 2: return f"print({g.expr(g.printable(), c, d)})"
+        return f'print("{g.ch("pqr")} ${{{g.expr('s' if g.p(.3) else g.printable(), c.sub(hole=c.hole + 1), d)}}}")'
     def s_defer(g, c, d):
         """prints when the block is left, whichever way (ADR-0267); a lambda's rules hold inside"""
         if c.mult > 20: return None
         g.hit("defer", *(["defer in a loop"] if c.loop else [])); k = c.lambda_(mult=c.mult); block = g.p(.4)
         out = g.stmts(k, d - 1, 2) if block else []
         if not k.free("print"): return None
-        e = g.expr(g.printable(), k.sub(hole=True), d - 1)
-        out.append(f"print({e})" if c.hole else f'print("{g.ch("def")} ${{{e}}}")')
+        e = g.expr(g.printable(), k.sub(hole=c.hole + 1), d - 1)
+        out.append(f"print({e})" if c.hole > 2 else f'print("{g.ch("def")} ${{{e}}}")')
         return "defer {\n" + "\n".join(out) + "\n}" if block else f"defer {out[0]}"
     def s_push(g, c, d):
         ls = [l for l in c.usable() if l.t[0] == 'L' and l.fresh and c.grow]
@@ -666,8 +679,9 @@ class Gen:
         g.structs['Vec2'] = [("x", 'f'), ("n", 'i')]
         g.enums['E1'] = [("A0", []), ("A1", [g.scalar()]), ("A2", [g.scalar(), g.ch([('S', 'P'), 'f', 's'])])]
         g.enums['E2'] = [("B0", []), ("B1", [('E', 'E1')]), ("B2", [g.scalar(), g.scalar()])]
+        g.vfields = {v: r.sample(["len", "n", "x", "get", "v", "at", "a", "s"], len(ps)) for vs in g.enums.values() for v, ps in vs if ps and g.p(.6)}
         o = [f"pub struct {n} {{ {', '.join(f'{f}: {ty(t)}' for f, t in fs)} }}" for n, fs in g.structs.items()]
-        o += [f"pub enum {n} {{ {', '.join(v + (f'({chr(44).join(ty(t) for t in ps)})' if ps else '') for v, ps in vs)} }}" for n, vs in g.enums.items()]
+        o += [f"pub enum {n} {{ {', '.join(v + (f'({chr(44).join(f + ty(t) for f, t in zip([x + ": " for x in g.vfields[v]] if v in g.vfields else [""] * len(ps), ps))})' if ps else '') for v, ps in vs)} }}" for n, vs in g.enums.items()]
         o += ["pub struct Box[T] { len: T, n: i64 }", "pub enum Opt[T] { Non, Yes(T) }"]
         return o
     def effs(g):
@@ -889,8 +903,7 @@ def same(a, b, posn=True):
     x, y = (a[3], b[3]) if posn else (a[4], b[4])
     if not posn: x, y = [re.sub(r"\bv\d+_|`[^`]*`", "`", z) for z in (x, y)]
     return x == y
-KNOWN = [r"interpolation hole, but coexistence renames",      # ADR-0122: a documented restriction
-         r"a region-born value escapes"]                      # artex-rv79: a call of a local named as a builtin that allocates
+KNOWN = [r"a region-born value escapes"]                      # artex-rv79: a call of a local named as a builtin that allocates
 def known(m): return any(re.search(k, m) for k in KNOWN)
 def judge(raw, d, wseed, quick=None):
     """None, or (what differs, details); the second value is the outcome of the plain program"""
