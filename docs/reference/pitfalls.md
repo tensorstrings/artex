@@ -687,6 +687,8 @@ names it.
 - **`c::Red => ..` in a pattern, and `type A = m::T`, hid the declarations after them**: another module read "`second` is not pub in `q`".
   A path to a function in a pattern (`m::helper => ..`) took every value; it is an error.
 - **`for k in 0..SEEN` with a constant** was "not imported" from its own module in a package.
+- **`Result[(i64, i64), i64]`** and any other type with a tuple among its arguments was read as one with more arguments, which was a
+  type error at an early `return Err(r)`.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 
