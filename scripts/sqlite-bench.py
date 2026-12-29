@@ -89,7 +89,7 @@ def queries(rows):
         ('filter on real and LIKE', ["SELECT count(*), avg(b) FROM t WHERE b > 0.5 AND c LIKE '%mu%'"]),
         ('all rows written out', ['SELECT * FROM t']),
         ('GROUP BY, 1000 groups', ['SELECT a % 1000, count(*), sum(b) FROM t GROUP BY a % 1000']),
-        ('GROUP BY, 1 million groups', ['SELECT count(*) FROM t GROUP BY d LIMIT 1']),
+        ('GROUP BY, 1 million groups', ['SELECT count(*) FROM t GROUP BY c LIMIT 1']),
         ('ORDER BY, LIMIT 10', ['SELECT id, b FROM t ORDER BY b LIMIT 10']),
         ('ORDER BY, LIMIT 10000', ['SELECT id, c FROM t ORDER BY b LIMIT 10000']),
         ('ORDER BY, all rows', ['SELECT id FROM t ORDER BY b']),
@@ -140,7 +140,7 @@ def main():
     ap.add_argument('--build', action='store_true')
     ap.add_argument('--c', action='store_true')
     ap.add_argument('--copy', default='')
-    a = ap.parse_args()
+    a = ap.parse_intermixed_args()
     if not os.path.exists(a.file): make(a.file, a.rows)
     with tempfile.TemporaryDirectory(prefix='sqlite-bench-') as home:
         programs = [(n, c.split()) for n, c in (s.split('=', 1) for s in a.programs)]

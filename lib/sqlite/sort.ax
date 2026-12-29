@@ -1,45 +1,53 @@
 // sqlite/sort - rows in the order that ORDER BY asks for, with a limit on memory.
 //
-// A row that waits is a record of bytes: how many there are, its keys and then its results, as `put_cell` writes them.
-// Beside each record is one number of 62 bits, made of the first key, and a smaller number means an earlier row. So most comparisons do
-// not look at the record at all. The order of equal rows stays.
+// A row that waits is a record of bytes: how many there are, how long its key is, the key, and its results as `put_cell`
+// writes them. The key is made of all that ORDER BY names (order.ax) and of the number of the row, so no two keys are equal,
+// and equal rows stay in the order in which they came. Beside each record are 7 bytes of its key as a number, so most comparisons do not
+// look at the record.
 //
 // ALL ROWS: records are collected until they take `limit` bytes. Then they are put in order and written to a
 // temporary file as a run. At the end the runs are merged, each read through a small buffer.
 //
-// WITH A LIMIT, `most` rows are enough: a heap with the last of them on top. A row behind that one is not even
-// computed.
+// WITH A LIMIT, `most` rows are enough: a heap with the last of them on top. Of a row behind that one the results are not
+// even computed.
 
-use bytes::{be32, be_int, buf, buf_at, buf_copy, buf_free, buf_move, file_read, file_reader, put_be}
-use cell::{Cell, NULL, Pool, cells, cmp_cells, pool_copy, pool_free, pool_new, pool_reset, pool_take, rank_of, set_bytes, str_of}
+use bytes::{be32, buf, buf_at, buf_copy, buf_free, buf_move, file_read, file_reader, put_be}
+use cell::{Cell, Pool, cells, pool_copy, pool_free, pool_new, pool_reset, pool_take, set_bytes, str_of}
 use fault::{fail, sq_fail}
 use keys::{cell_room, get_cell, put_cell}
+use order::{ordered_room, put_ordered}
 use plan::{Sort}
 use std::bytes::{from_str}
 use std::sys
 
 pub extern struct Sorter {
-    keys: i64,
     outs: i64,
     // how many rows are wanted, or -1 for all; the most bytes for rows in memory
     most: i64,
     limit: i64,
-    // the rows in memory: the number that stands for the first key, and the record
-    n: i64,
+    // the key of the row that comes in
+    key: Ptr[u8],
+    size: i64,
     room: i64,
-    rank: Ptr[i64],
+    // how many rows came before it
+    came: i64,
+    // the rows in memory: 7 bytes of the key, and the record
+    n: i64,
+    places: i64,
+    head: Ptr[i64],
     at: Ptr[Ptr[u8]],
     pool: Ptr[Pool],
     used: i64,
-    // with `most`: when each row came, and how large the buffer of its record is
-    seq: Ptr[i64],
-    size: Ptr[i64],
-    next: i64,
+    // with `most`: how large the buffer of each record is
+    sizes: Ptr[i64],
+    // for choosing at random
+    dice: i64,
     // the temporary file, or -1; how much is in it, and where each run ends
     file: i64,
     end: i64,
     runs: i64,
     ends: Ptr[i64],
+    whole: Ptr[Cell],
     // giving them out: has it begun, which row in memory is next, what reads the file, the runs, and a heap of the
     // `live` runs that have a record, by that record
     begun: Bool,
@@ -48,9 +56,6 @@ pub extern struct Sorter {
     run: Ptr[Run],
     heap: Ptr[i64],
     live: i64,
-    // two rows of keys that are compared
-    a: Ptr[Cell],
-    b: Ptr[Cell],
 }
 
 // With more rows than this a heap has no advantage
@@ -59,24 +64,27 @@ let HEAP = 100_000
 // a buffer for writing a run
 let BLOCK = 65536
 
-/// For rows of `keys` keys and `outs` results.
-pub fn sorter_new(keys: i64, outs: i64, most: i64, limit: i64) -> Ptr[Sorter] {
+// where the key begins in a record, and how many bytes the number of the row takes at its end
+let HEAD = 8
+
+let NUMBER = 6
+
+/// For rows of `outs` results.
+pub fn sorter_new(outs: i64, most: i64, limit: i64) -> Ptr[Sorter] {
     let s = alloc[Sorter](1)
-    s.keys := keys
     s.outs := outs
     s.limit := limit
     s.file := -1
-    s.a := cells(keys)
-    s.b := cells(keys)
+    s.dice := 1
+    s.room := 256
+    s.key := buf(s.room)
+    s.whole := cells(1)
     s.pool := pool_new()
     s.most := if most >= 0 && most <= HEAP { most } else { -1 }
-    s.room := if s.most >= 0 { s.most + 1 } else { 256 }
-    s.rank := alloc[i64](s.room)
-    s.at := alloc[Ptr[u8]](s.room)
-    if s.most >= 0 {
-        s.seq := alloc[i64](s.room)
-        s.size := alloc[i64](s.room)
-    }
+    s.places := if s.most >= 0 { s.most + 1 } else { 256 }
+    s.head := alloc[i64](s.places)
+    s.at := alloc[Ptr[u8]](s.places)
+    if s.most >= 0 { s.sizes := alloc[i64](s.places) }
     s
 }
 
@@ -88,174 +96,162 @@ pub fn sorter_free(s: Ptr[Sorter]) -> i64 {
     free(s.run)
     free(s.heap)
     pool_free(s.pool)
-    free(s.rank)
+    buf_free(s.key)
+    free(s.head)
     free(s.at)
-    free(s.seq)
-    free(s.size)
+    free(s.sizes)
     free(s.ends)
-    free(s.a)
-    free(s.b)
+    free(s.whole)
     free(s)
+    0
+}
+
+// ── adding rows ────────────────────────────────────────────────────────────────────────────────────────
+
+/// Begin a row.
+pub fn sorter_row(s: Ptr[Sorter]) -> i64 {
+    s.size := 0
+    0
+}
+
+/// Add the next value of the key; `last` when it is the last one. False when the row cannot be among those that are
+/// wanted.
+pub fn sorter_key(s: Ptr[Sorter], o: Sort, c: Ptr[Cell], last: Bool) -> Bool {
+    let more = s.size + ordered_room(c) + NUMBER
+    if more > s.room {
+        let b = buf(2 * more)
+        buf_copy(b, 0, s.key, 0, s.size)
+        buf_free(s.key)
+        s.key := b
+        s.room := 2 * more
+    }
+    s.size := put_ordered(s.key, s.size, c, o.coll, o.desc, o.nulls_last)
+    if s.most < 0 || s.n < s.most { return true }
+    if s.most == 0 { return false }
+    // the last one of those that are wanted
+    let p = s.key
+    let q = buf_at(s.at[0], HEAD)
+    let n = s.size
+    var k := 0
+    while k < n && p[k] == q[k] { k := k + 1 }
+    if k < n { p[k] < q[k] } else { !last }
+}
+
+/// Add the row whose key is complete, with its results.
+pub fn sorter_add(s: Ptr[Sorter], outs: Ptr[Cell]) -> i64 performs sq_fail {
+    put_be(s.key, s.size, s.came, NUMBER)
+    s.size := s.size + NUMBER
+    s.came := s.came + 1
+    var room := HEAD + s.size
+    for i in 0..s.outs { room := room + cell_room(outs[i]) }
+    if s.most >= 0 { return heap_add(s, room, outs) }
+    let p = pool_take(s.pool, room)
+    put_record(s, p, outs)
+    append(s, p, room)
+}
+
+fn put_record(s: Ptr[Sorter], p: Ptr[u8], outs: Ptr[Cell]) -> i64 {
+    buf_copy(p, HEAD, s.key, 0, s.size)
+    var at := HEAD + s.size
+    for i in 0..s.outs { at := at + put_cell(p, at, outs[i]) }
+    put_be(p, 0, at, 4)
+    put_be(p, 4, s.size, 4)
+}
+
+fn append(s: Ptr[Sorter], p: Ptr[u8], room: i64) -> i64 performs sq_fail {
+    if s.n == s.places { more_places(s) }
+    s.head[s.n] := seven(p, HEAD)
+    s.at[s.n] := p
+    s.n := s.n + 1
+    // 16 bytes for the two numbers above
+    s.used := s.used + room + 20
+    if s.used > s.limit { write_run(s) } else { 0 }
+}
+
+fn more_places(s: Ptr[Sorter]) -> i64 {
+    let places = 2 * s.places
+    let h = alloc[i64](places)
+    let p = alloc[Ptr[u8]](places)
+    buf_copy(h as Ptr[u8], 0, s.head as Ptr[u8], 0, 8 * s.n)
+    buf_copy(p as Ptr[u8], 0, s.at as Ptr[u8], 0, 8 * s.n)
+    free(s.head)
+    free(s.at)
+    s.head := h
+    s.at := p
+    s.places := places
     0
 }
 
 // ── comparing ──────────────────────────────────────────────────────────────────────────────────────────
 
-fn cmp_one(o: Sort, x: Ptr[Cell], y: Ptr[Cell]) -> i64 {
-    if x.kind == NULL || y.kind == NULL {
-        let d = bool_to_int(x.kind == NULL) - bool_to_int(y.kind == NULL)
-        return if o.nulls_last { d } else { -d }
-    }
-    let d = cmp_cells(x, y, o.coll)
-    if o.desc { -d } else { d }
-}
+// 7 bytes as a number
+fn seven(p: Ptr[u8], i: i64) -> i64 { be32(p, i) << 24 | p[i + 4] << 16 | p[i + 5] << 8 | p[i + 6] }
 
-fn cmp_all(order: List[Sort], a: Ptr[Cell], b: Ptr[Cell]) -> i64 {
-    var i := 0
-    var d := 0
-    while d == 0 && i < len(order) {
-        d := cmp_one(order[i], a[i], b[i])
-        i := i + 1
-    }
-    d
-}
-
-fn rank(o: Sort, c: Ptr[Cell]) -> i64 {
-    let r = rank_of(c, o.coll)
-    if c.kind == NULL { if o.nulls_last { -r } else { r } } else if o.desc { -r } else { r }
-}
-
-// the first `n` values of a record; the place behind them
-fn load(p: Ptr[u8], to: Ptr[Cell], n: i64) -> i64 {
-    var at := 4
-    for k in 0..n { at := at + get_cell(p, at, to[k]) }
-    at
-}
-
-// two records whose numbers are equal
-fn cmp_records(s: Ptr[Sorter], order: List[Sort], p: Ptr[u8], q: Ptr[u8]) -> i64 {
-    load(p, s.a, s.keys)
-    load(q, s.b, s.keys)
-    cmp_all(order, s.a, s.b)
-}
-
-// ── adding rows ────────────────────────────────────────────────────────────────────────────────────────
-
-/// Can a row with these keys still be among those that are wanted? With `first` only the first key is known.
-pub fn sorter_wants(s: Ptr[Sorter], order: List[Sort], keys: Ptr[Cell], first: Bool) -> Bool {
-    if s.most < 0 || s.n < s.most { return true }
-    if s.most == 0 { return false }
-    let r = rank(order[0], keys)
-    if r != s.rank[0] { return r < s.rank[0] }
-    if first { return true }
-    load(s.at[0], s.b, s.keys)
-    cmp_all(order, keys, s.b) < 0
-}
-
-/// Add a row that `sorter_wants`.
-pub fn sorter_add(s: Ptr[Sorter], order: List[Sort], keys: Ptr[Cell], outs: Ptr[Cell]) -> i64 performs sq_fail {
-    var size := 0
-    for i in 0..s.keys { size := size + cell_room(keys[i]) }
-    for i in 0..s.outs { size := size + cell_room(outs[i]) }
-    let r = rank(order[0], keys)
-    if s.most >= 0 { return heap_add(s, order, r, size, keys, outs) }
-    if s.n == s.room { more_room(s) }
-    let p = pool_take(s.pool, 4 + size)
-    write_record(s, p, keys, outs)
-    append(s, order, r, p, size)
-}
-
-fn append(s: Ptr[Sorter], order: List[Sort], r: i64, p: Ptr[u8], size: i64) -> i64 performs sq_fail {
-    s.rank[s.n] := r
-    s.at[s.n] := p
-    s.n := s.n + 1
-    // 16 bytes for the two numbers above, and as many while they are put in order
-    s.used := s.used + size + 36
-    if s.used > s.limit { write_run(s, order) } else { 0 }
-}
-
-fn write_record(s: Ptr[Sorter], p: Ptr[u8], keys: Ptr[Cell], outs: Ptr[Cell]) -> i64 {
-    var at := 4
-    for i in 0..s.keys { at := at + put_cell(p, at, keys[i]) }
-    for i in 0..s.outs { at := at + put_cell(p, at, outs[i]) }
-    put_be(p, 0, at - 4, 4)
-}
-
-fn more_room(s: Ptr[Sorter]) -> i64 {
-    let room = 2 * s.room
-    let r = alloc[i64](room)
-    let p = alloc[Ptr[u8]](room)
-    buf_copy(r as Ptr[u8], 0, s.rank as Ptr[u8], 0, 8 * s.n)
-    buf_copy(p as Ptr[u8], 0, s.at as Ptr[u8], 0, 8 * s.n)
-    free(s.rank)
-    free(s.at)
-    s.rank := r
-    s.at := p
-    s.room := room
-    0
+// Does the key of record `p` come before that of `q`? The first `from` bytes are equal, and somewhere they differ
+fn before(p: Ptr[u8], q: Ptr[u8], from: i64) -> Bool {
+    let a = buf_at(p, HEAD + from) as Ptr[u32]
+    let b = buf_at(q, HEAD + from) as Ptr[u32]
+    var w := 0
+    while a[w] == b[w] { w := w + 1 }
+    var k := HEAD + from + 4 * w
+    while p[k] == q[k] { k := k + 1 }
+    p[k] < q[k]
 }
 
 // ── a few rows out of many ─────────────────────────────────────────────────────────────────────────────
 
-// does row `i` come behind row `j`? Of equal rows the one that came later does
-fn behind(s: Ptr[Sorter], order: List[Sort], i: i64, j: i64) -> Bool {
-    if s.rank[i] != s.rank[j] { return s.rank[i] > s.rank[j] }
-    let d = cmp_records(s, order, s.at[i], s.at[j])
-    if d != 0 { d > 0 } else { s.seq[i] > s.seq[j] }
+fn heap_add(s: Ptr[Sorter], room: i64, outs: Ptr[Cell]) -> i64 performs sq_fail {
+    // the row on top goes when there are enough
+    let i = if s.n < s.most { s.n } else { 0 }
+    if s.sizes[i] < room {
+        buf_free(s.at[i])
+        s.used := s.used + room - s.sizes[i]
+        s.at[i] := buf(room)
+        s.sizes[i] := room
+    }
+    put_record(s, s.at[i], outs)
+    s.head[i] := seven(s.at[i], HEAD)
+    if i == s.n {
+        s.n := s.n + 1
+        rise(s, i)
+    } else { sink(s) }
+    if s.used > s.limit { leave_heap(s) } else { 0 }
 }
 
+// does row `i` come behind row `j`?
+fn behind(s: Ptr[Sorter], i: i64, j: i64) -> Bool { if s.head[i] != s.head[j] { s.head[i] > s.head[j] } else { before(s.at[j], s.at[i], 7) } }
+
 fn swap(s: Ptr[Sorter], i: i64, j: i64) -> i64 {
-    let r = s.rank[i]
-    s.rank[i] := s.rank[j]
-    s.rank[j] := r
+    let h = s.head[i]
+    s.head[i] := s.head[j]
+    s.head[j] := h
     let p = s.at[i]
     s.at[i] := s.at[j]
     s.at[j] := p
-    let q = s.seq[i]
-    s.seq[i] := s.seq[j]
-    s.seq[j] := q
-    let z = s.size[i]
-    s.size[i] := s.size[j]
-    s.size[j] := z
+    let z = s.sizes[i]
+    s.sizes[i] := s.sizes[j]
+    s.sizes[j] := z
     0
 }
 
-fn heap_add(s: Ptr[Sorter], order: List[Sort], r: i64, size: i64, keys: Ptr[Cell], outs: Ptr[Cell]) -> i64 performs sq_fail {
-    // the row on top goes when there are enough
-    let i = if s.n < s.most { s.n } else { 0 }
-    if s.size[i] < size + 4 {
-        buf_free(s.at[i])
-        s.used := s.used + size + 4 - s.size[i]
-        s.at[i] := buf(size + 4)
-        s.size[i] := size + 4
-    }
-    write_record(s, s.at[i], keys, outs)
-    s.rank[i] := r
-    s.seq[i] := s.next
-    s.next := s.next + 1
-    if i == s.n {
-        s.n := s.n + 1
-        rise(s, order, i)
-    } else { sink(s, order, 0, s.n) }
-    if s.used > s.limit { leave_heap(s, order) } else { 0 }
-}
-
-fn rise(s: Ptr[Sorter], order: List[Sort], from: i64) -> i64 {
+fn rise(s: Ptr[Sorter], from: i64) -> i64 {
     var i := from
-    while i > 0 && behind(s, order, i, (i - 1) / 2) {
+    while i > 0 && behind(s, i, (i - 1) / 2) {
         swap(s, i, (i - 1) / 2)
         i := (i - 1) / 2
     }
     0
 }
 
-fn sink(s: Ptr[Sorter], order: List[Sort], from: i64, n: i64) -> i64 {
-    var i := from
+// the row on top is new: down to its place
+fn sink(s: Ptr[Sorter]) -> i64 {
+    let n = s.n
+    var i := 0
     var going := true
     while going {
         var last := i
-        if 2 * i + 1 < n && behind(s, order, 2 * i + 1, last) { last := 2 * i + 1 }
-        if 2 * i + 2 < n && behind(s, order, 2 * i + 2, last) { last := 2 * i + 2 }
+        if 2 * i + 1 < n && behind(s, 2 * i + 1, last) { last := 2 * i + 1 }
+        if 2 * i + 2 < n && behind(s, 2 * i + 2, last) { last := 2 * i + 2 }
         if last == i { going := false } else {
             swap(s, i, last)
             i := last
@@ -265,78 +261,102 @@ fn sink(s: Ptr[Sorter], order: List[Sort], from: i64, n: i64) -> i64 {
 }
 
 // The rows that are wanted take too much memory: go on as if all were
-fn leave_heap(s: Ptr[Sorter], order: List[Sort]) -> i64 performs sq_fail {
-    // in the order in which they came
-    for i in 0..s.n { s.rank[i] := s.seq[i] }
-    s.most := -1
-    in_order(s, order)
+fn leave_heap(s: Ptr[Sorter]) -> i64 performs sq_fail {
     let n = s.n
-    // `append` may write a run and put other arrays in place of these
+    // `append` may write a run and use the arrays again
     let at = s.at
-    s.at := alloc[Ptr[u8]](s.room)
+    s.at := alloc[Ptr[u8]](s.places)
+    s.most := -1
     s.n := 0
     s.used := 0
     for i in 0..n {
-        let p = at[i]
-        let size = be32(p, 0) + 4
-        load(p, s.a, 1)
-        let r = rank(order[0], s.a)
-        append(s, order, r, pool_copy(s.pool, p, size), size)
-        buf_free(p)
+        let size = be32(at[i], 0)
+        append(s, pool_copy(s.pool, at[i], size), size)
+        buf_free(at[i])
     }
     free(at)
     0
 }
 
 // ── putting them in order ──────────────────────────────────────────────────────────────────────────────
+//
+// Quicksort by 7 bytes at a time: the rows are divided into those before, at and behind one of them. The ones at it are divided by
+// the next 7 bytes. So a record is read once for each 7 bytes that it shares with others, and not for each comparison.
 
-// sort the rows in memory
-fn in_order(s: Ptr[Sorter], order: List[Sort]) -> i64 {
-    let n = s.n
-    if n < 2 { return 0 }
-    var rank2 := alloc[i64](s.room)
-    var at2 := alloc[Ptr[u8]](s.room)
-    var size := 1
-    while size < n {
-        var from := 0
-        while from < n {
-            merge(s, order, rank2, at2, from, min(from + size, n), min(from + 2 * size, n))
-            from := from + 2 * size
+fn in_order(s: Ptr[Sorter]) -> i64 { sort_part(s, 0, s.n, 0) }
+
+// the rows from `from` to before `to`, whose first `same` bytes are equal; `head` holds the 7 bytes behind those
+fn sort_part(s: Ptr[Sorter], from: i64, to: i64, same: i64) -> i64 {
+    let head = s.head
+    let at = s.at
+    var lo := from
+    var hi := to
+    var depth := same
+    while hi - lo > 12 {
+        let x = middle(s, lo, hi)
+        // [lo, a) before x, [a, i) at x, [b, hi) behind it
+        var a := lo
+        var i := lo
+        var b := hi
+        while i < b {
+            let h = head[i]
+            if h == x { i := i + 1 } else {
+                let p = at[i]
+                if h < x {
+                    head[i] := head[a]
+                    at[i] := at[a]
+                    head[a] := h
+                    at[a] := p
+                    a := a + 1
+                    i := i + 1
+                } else {
+                    b := b - 1
+                    head[i] := head[b]
+                    at[i] := at[b]
+                    head[b] := h
+                    at[b] := p
+                }
+            }
         }
-        let r = s.rank
-        let p = s.at
-        s.rank := rank2
-        s.at := at2
-        rank2 := r
-        at2 := p
-        size := 2 * size
+        sort_part(s, lo, a, depth)
+        sort_part(s, b, hi, depth)
+        lo := a
+        hi := b
+        depth := depth + 7
+        if hi - lo > 1 { for k in lo..hi { head[k] := seven(at[k], HEAD + depth) } }
     }
-    free(rank2)
-    free(at2)
+    insert_each(head, at, lo, hi, depth)
+}
+
+// a few rows
+fn insert_each(head: Ptr[i64], at: Ptr[Ptr[u8]], lo: i64, hi: i64, depth: i64) -> i64 {
+    for i in lo + 1..hi {
+        let h = head[i]
+        let p = at[i]
+        var j := i
+        while j > lo && (h < head[j - 1] || h == head[j - 1] && before(p, at[j - 1], depth + 7)) {
+            head[j] := head[j - 1]
+            at[j] := at[j - 1]
+            j := j - 1
+        }
+        head[j] := h
+        at[j] := p
+    }
     0
 }
 
-// [from, mid) and [mid, to), each in order, into the second pair of arrays
-fn merge(s: Ptr[Sorter], order: List[Sort], rank2: Ptr[i64], at2: Ptr[Ptr[u8]], from: i64, mid: i64, to: i64) -> i64 {
-    let rank = s.rank
-    let at = s.at
-    var i := from
-    var j := mid
-    var o := from
-    while o < to {
-        let left = j >= to || i < mid && (rank[i] < rank[j] || rank[i] == rank[j] && cmp_records(s, order, at[i], at[j]) <= 0)
-        if left {
-            rank2[o] := rank[i]
-            at2[o] := at[i]
-            i := i + 1
-        } else {
-            rank2[o] := rank[j]
-            at2[o] := at[j]
-            j := j + 1
-        }
-        o := o + 1
-    }
-    0
+// The middle one of three that are chosen at random: no order of the rows in a file is a bad one by design
+fn middle(s: Ptr[Sorter], lo: i64, hi: i64) -> i64 {
+    let n = hi - lo
+    let x = s.head[lo + roll(s) % n]
+    let y = s.head[lo + roll(s) % n]
+    let z = s.head[lo + roll(s) % n]
+    max(min(x, y), min(max(x, y), z))
+}
+
+fn roll(s: Ptr[Sorter]) -> i64 {
+    s.dice := s.dice * 1_103_515_245 + 12_345 & 0x7FFF_FFFF
+    s.dice >> 8
 }
 
 // ── runs in a file ─────────────────────────────────────────────────────────────────────────────────────
@@ -357,30 +377,24 @@ fn temp_file() -> i64 performs sq_fail {
     fd
 }
 
-// Put the rows in memory in order, write them behind the others and forget them. A record in the file has its number,
-// as two halves, and then what it has in memory
-fn write_run(s: Ptr[Sorter], order: List[Sort]) -> i64 performs sq_fail {
+// Put the rows in memory in order, write them behind the others and forget them
+fn write_run(s: Ptr[Sorter]) -> i64 performs sq_fail {
     if s.file < 0 { s.file := temp_file() }
-    in_order(s, order)
+    in_order(s)
     let b = buf(BLOCK)
     var k := 0
     var bad := 0
     for i in 0..s.n {
         let p = s.at[i]
-        let n = be32(p, 0) + 4
-        if k + 8 + n > BLOCK {
+        let n = be32(p, 0)
+        if k + n > BLOCK {
             if bad == 0 { bad := write_out(s, b, k) }
             k := 0
         }
-        if 8 + n > BLOCK {
-            // a record that is larger than the buffer goes out alone
-            put_be(b, 0, s.rank[i], 8)
-            if bad == 0 { bad := write_out(s, b, 8) }
-            if bad == 0 { bad := write_out(s, p, n) }
-        } else {
-            put_be(b, k, s.rank[i], 8)
-            buf_copy(b, k + 8, p, 0, n)
-            k := k + 8 + n
+        // a record that is larger than the buffer goes out alone
+        if n > BLOCK { if bad == 0 { bad := write_out(s, p, n) } } else {
+            buf_copy(b, k, p, 0, n)
+            k := k + n
         }
     }
     if bad == 0 { bad := write_out(s, b, k) }
@@ -400,9 +414,9 @@ fn write_run(s: Ptr[Sorter], order: List[Sort]) -> i64 performs sq_fail {
 // 0, or an error
 fn write_out(s: Ptr[Sorter], p: Ptr[u8], n: i64) -> i64 {
     if n == 0 { return 0 }
-    set_bytes(s.a, cell::BLOB, p, n)
+    set_bytes(s.whole, cell::BLOB, p, n)
     s.end := s.end + n
-    std::sys::write_all(s.file, from_str(str_of(s.a)))
+    std::sys::write_all(s.file, from_str(str_of(s.whole)))
 }
 
 // a run that is being read
@@ -415,8 +429,8 @@ extern struct Run {
     room: i64,
     have: i64,
     i: i64,
-    // the record in turn: its number, and where it lies
-    rank: i64,
+    // the record in turn: the first 7 bytes of its key, and where it lies
+    head: i64,
     at: Ptr[u8],
 }
 
@@ -443,11 +457,11 @@ fn need(s: Ptr[Sorter], r: Ptr[Run], n: i64) -> i64 performs sq_fail {
 // the next record of the run; false at its end
 fn step(s: Ptr[Sorter], r: Ptr[Run]) -> Bool performs sq_fail {
     if r.i == r.have && r.from == r.end { return false }
-    need(s, r, 12)
-    let n = 12 + be32(r.b, r.i + 8)
+    need(s, r, HEAD)
+    let n = be32(r.b, r.i)
     need(s, r, n)
-    r.rank := be_int(r.b, r.i, 8)
-    r.at := buf_at(r.b, r.i + 8)
+    r.at := buf_at(r.b, r.i)
+    r.head := seven(r.at, HEAD)
     r.i := r.i + n
     true
 }
@@ -456,11 +470,11 @@ fn step(s: Ptr[Sorter], r: Ptr[Run]) -> Bool performs sq_fail {
 
 /// Put the results of the next row into `outs`; false when there is none. Texts in them are good until the next call.
 /// No row can be added after the first call.
-pub fn sorter_next(s: Ptr[Sorter], order: List[Sort], outs: Ptr[Cell]) -> Bool performs sq_fail {
+pub fn sorter_next(s: Ptr[Sorter], outs: Ptr[Cell]) -> Bool performs sq_fail {
     if !s.begun {
         s.begun := true
-        if s.runs > 0 { open_runs(s, order) } else if s.most >= 0 { heap_to_list(s, order) } else { in_order(s, order) }
-    } else if s.runs > 0 { next_of_run(s, order) }
+        if s.runs > 0 { open_runs(s) } else { in_order(s) }
+    } else if s.runs > 0 { next_of_run(s) }
     if s.runs > 0 {
         if s.live == 0 { return false }
         give(s, s.run[s.heap[0]].at, outs)
@@ -473,25 +487,14 @@ pub fn sorter_next(s: Ptr[Sorter], order: List[Sort], outs: Ptr[Cell]) -> Bool p
 }
 
 fn give(s: Ptr[Sorter], p: Ptr[u8], outs: Ptr[Cell]) -> i64 {
-    var at := load(p, s.a, s.keys)
+    var at := HEAD + be32(p, 4)
     for k in 0..s.outs { at := at + get_cell(p, at, outs[k]) }
     at
 }
 
-// take the last row to the end again and again
-fn heap_to_list(s: Ptr[Sorter], order: List[Sort]) -> i64 {
-    var n := s.n
-    while n > 1 {
-        n := n - 1
-        swap(s, 0, n)
-        sink(s, order, 0, n)
-    }
-    0
-}
-
 // read the first record of each run
-fn open_runs(s: Ptr[Sorter], order: List[Sort]) -> i64 performs sq_fail {
-    if s.n > 0 { write_run(s, order) }
+fn open_runs(s: Ptr[Sorter]) -> i64 performs sq_fail {
+    if s.n > 0 { write_run(s) }
     s.reader := file_reader()
     s.run := alloc[Run](s.runs)
     s.heap := alloc[i64](s.runs)
@@ -509,39 +512,37 @@ fn open_runs(s: Ptr[Sorter], order: List[Sort]) -> i64 performs sq_fail {
         }
     }
     let n = s.live
-    for i in 0..n { settle(s, order, n - 1 - i) }
+    for i in 0..n { settle(s, n - 1 - i) }
     0
 }
 
 // the record on top was given out: the next one of its run takes its place
-fn next_of_run(s: Ptr[Sorter], order: List[Sort]) -> i64 performs sq_fail {
+fn next_of_run(s: Ptr[Sorter]) -> i64 performs sq_fail {
     if s.live == 0 { return 0 }
     let heap = s.heap
     if !step(s, s.run[heap[0]]) {
         s.live := s.live - 1
         heap[0] := heap[s.live]
     }
-    settle(s, order, 0)
+    settle(s, 0)
 }
 
-// does the record of run `i` come before that of run `j`? Of equal ones that of the earlier run does
-fn sooner(s: Ptr[Sorter], order: List[Sort], i: i64, j: i64) -> Bool {
+// does the record of run `i` come before that of run `j`?
+fn sooner(s: Ptr[Sorter], i: i64, j: i64) -> Bool {
     let a = s.run[i]
     let b = s.run[j]
-    if a.rank != b.rank { return a.rank < b.rank }
-    let d = cmp_records(s, order, a.at, b.at)
-    if d != 0 { d < 0 } else { i < j }
+    if a.head != b.head { a.head < b.head } else { before(a.at, b.at, 7) }
 }
 
-fn settle(s: Ptr[Sorter], order: List[Sort], from: i64) -> i64 {
+fn settle(s: Ptr[Sorter], from: i64) -> i64 {
     let heap = s.heap
     let n = s.live
     var i := from
     var going := i < n
     while going {
         var first := i
-        if 2 * i + 1 < n && sooner(s, order, heap[2 * i + 1], heap[first]) { first := 2 * i + 1 }
-        if 2 * i + 2 < n && sooner(s, order, heap[2 * i + 2], heap[first]) { first := 2 * i + 2 }
+        if 2 * i + 1 < n && sooner(s, heap[2 * i + 1], heap[first]) { first := 2 * i + 1 }
+        if 2 * i + 2 < n && sooner(s, heap[2 * i + 2], heap[first]) { first := 2 * i + 2 }
         if first == i { going := false } else {
             let k = heap[i]
             heap[i] := heap[first]

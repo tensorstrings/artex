@@ -3,18 +3,18 @@
 // Whatever a row needs is made once, before the first one: cursors, cells, pools (cell.ax). A row fills them again.
 // Only groups, the keys of DISTINCT and the rows that wait for their order take memory of their own.
 
-use cell::{BLOB, Cell, INT, Kept, NULL, Pool, REAL, TEXT, cell_in, cells, cmp_cells, high, keep, keep_more, low, pool_free, pool_new, pool_reset, set_halves, set_int, set_null, set_real, to_text, value_of}
-use eval::{Env, XCol, XColReal, XConst, XRowid, cond, ev}
+use cell::{Cell, INT, Kept, NULL, Pool, REAL, cell_in, cells, cmp_cells, high, keep, keep_more, low, pool_free, pool_new, pool_reset, set_halves, set_int, set_null, set_real, to_text, value_of}
+use eval::{Env, Ex, XCol, XColReal, XRowid, cond, ev}
 use fault::{Fault, corrupt, fail, sq_fail}
 use keys::{Keys, key_add, key_cells, key_find, key_new, keys_free, keys_new}
 use pager::{Pager}
 use plan::{AAvg, ACount, AConcat, AMax, AMin, ASum, ATotal, Agg, AggFn, Bound, PIndex, POne, PRange, PRowids, PScan, Path, Query, Sort}
 use real::{digits_free, digits_new}
 use row::{Row, values}
-use sort::{Sorter, sorter_add, sorter_free, sorter_new, sorter_next, sorter_wants}
+use sort::{Sorter, sorter_add, sorter_free, sorter_key, sorter_new, sorter_next, sorter_row}
 use schema::{Index, Table, coll_of}
 use std::list::{append}
-use tree::{Cur, KeyPart, cmp_key, col_small, col_to, col_type, cur_count, cur_find_rowid, cur_first, cur_free, cur_new, cur_next, cur_seek_key, cur_seek_rowid}
+use tree::{Cur, KeyPart, cmp_key, col_small, col_to, col_type, real_to, cur_count, cur_find_rowid, cur_first, cur_free, cur_new, cur_next, cur_seek_key, cur_seek_rowid}
 use value::{Coll, VInt, VNull, VText, Value, apply_aff, hi_of, int_add, int_f64, int_rem, int_sub, is_int, lo_of, to_num, wide}
 
 // ── the walk ───────────────────────────────────────────────────────────────────────────────────────────
@@ -37,10 +37,11 @@ struct Walk {
     tmp: Ptr[Cell],
 }
 
-// which key is in turn, and has its walk begun
+// which key is in turn, and has its walk begun; is it a walk over the whole table that has begun
 extern struct Turn {
     key: i64,
     begun: Bool,
+    scan: Bool,
 }
 
 fn walk_new(pg: Ptr[Pager], q: Query, t: Ptr[Cur], x: Ptr[Cur]) -> Walk {
@@ -57,12 +58,11 @@ fn walk_free(w: Walk) -> i64 {
 
 fn next_row(w: Walk) -> Bool performs sq_fail {
     let turn = w.turn
+    if turn.scan { return cur_next(w.t) }
     match w.path {
         PScan => {
-            if !turn.begun {
-                turn.begun := true
-                cur_first(w.t)
-            }
+            turn.scan := true
+            cur_first(w.t)
             cur_next(w.t)
         },
         POne => {
@@ -171,12 +171,34 @@ extern struct Acc {
     best: Ptr[Kept],
 }
 
+// What a function adds up
+let ROWS = 0
+
+let COLUMN = 1
+
+let ROWID = 2
+
+let LEAST = 3
+
+let OTHER = 4
+
+// how a function gets that: one of these, and the column
+extern struct Feed {
+    how: i64,
+    col: i64,
+    count: Bool,
+    // an integer in this column counts as a real
+    real: Bool,
+    tmp: Ptr[Cell],
+}
+
 // All groups: of each one the states of the functions, and the values that the query takes from one of its rows
 extern struct Groups {
     n: i64,
     room: i64,
     aggs: i64,
     slots: i64,
+    feed: Ptr[Feed],
     acc: Ptr[Acc],
     slot: Ptr[Kept],
     // what DISTINCT inside of functions has seen
@@ -187,6 +209,8 @@ fn groups_new(q: Query) -> Ptr[Groups] {
     let g = alloc[Groups](1)
     g.aggs := len(q.aggs)
     g.slots := len(q.slots)
+    g.feed := alloc[Feed](g.aggs + 1)
+    for i in 0..g.aggs { feed_of(q.aggs[i], g.feed[i]) }
     for a in q.aggs { if a.distinct && (g.seen as i64) == 0 { g.seen := keys_new() } }
     g
 }
@@ -200,6 +224,8 @@ fn groups_free(g: Ptr[Groups]) -> i64 {
         }
     }
     for i in 0..g.n * g.slots { free(g.slot[i].own) }
+    for i in 0..g.aggs { free(g.feed[i].tmp) }
+    free(g.feed)
     free(g.acc)
     free(g.slot)
     keys_free(g.seen)
@@ -362,24 +388,14 @@ fn result(a: Ptr[Acc], f: AggFn, to: Ptr[Cell]) -> i64 performs sq_fail {
 fn step(q: Query, gs: Ptr[Groups], g: i64, env: Ptr[Env], first: Bool, tmp: Ptr[Cell]) -> i64 performs sq_fail {
     var take := first
     let accs = gs.acc[g * gs.aggs]
-    for i in 0..len(q.aggs) {
-        let a = q.aggs[i]
-        let acc = accs[i]
-        if len(a.arg) == 0 { acc.n := acc.n + 1 } else if a.f == AMin || a.f == AMax {
-            ev(a.arg[0], env, tmp)
-            let old = acc.best as Ptr[Cell]
-            take := old.kind == NULL
-            if tmp.kind != NULL && (take || cmp_cells(tmp, old, a.coll) * (if a.f == AMin { -1 } else { 1 }) > 0) {
-                keep(acc.best, tmp)
-                take := true
-            }
-        } else if !quick(a, acc, env) {
-            ev(a.arg[0], env, tmp)
-            if tmp.kind != NULL && (!a.distinct || fresh(gs, g * gs.aggs + i, a, tmp)) { add(a, acc, env, tmp) }
+    for i in 0..gs.aggs {
+        let how = gs.feed[i].how
+        if how == ROWS { accs[i].n := accs[i].n + 1 } else if how != COLUMN && how != ROWID || !quick(gs.feed[i], accs[i], env.row) {
+            if general(q.aggs[i], gs, g * gs.aggs + i, i, env, tmp) { take := true } else if how == LEAST { take := false }
         }
     }
-    if take {
-        for i in 0..len(q.slots) {
+    if take && gs.slots > 0 {
+        for i in 0..gs.slots {
             ev(q.slots[i], env, tmp)
             keep(gs.slot[g * gs.slots + i], tmp)
         }
@@ -387,30 +403,66 @@ fn step(q: Query, gs: Ptr[Groups], g: i64, env: Ptr[Env], first: Bool, tmp: Ptr[
     0
 }
 
-// a column that holds a number goes into a sum without becoming a value first
-fn quick(a: Agg, acc: Ptr[Acc], env: Ptr[Env]) -> Bool performs sq_fail {
-    if a.distinct || a.f == AConcat { return false }
-    match a.arg[0] {
-        XRowid if a.f != ACount => {
-            let r = env.row
-            // small enough for an i64
-            if r.rhi > 0x1FFF_FFFF || r.rhi < 0 { return false }
-            add_small(acc, r.rhi << 32 | r.rlo)
-            true
-        },
-        XCol(k, i) => {
-            let t = col_type(env.row, k)
-            if t <= 0 { return true }
-            if a.f == ACount {
-                acc.n := acc.n + 1
-                return true
-            }
-            if t > 5 && t != 8 && t != 9 { return false }
-            add_small(acc, col_small(env.row, k, t))
-            true
-        },
-        _ => false,
+// function `a`, whose state is number `at`: true when the slots are to come from this row
+fn general(a: Agg, gs: Ptr[Groups], at: i64, i: i64, env: Ptr[Env], tmp: Ptr[Cell]) -> Bool performs sq_fail {
+    let acc = gs.acc[at]
+    ev(a.arg[0], env, tmp)
+    if gs.feed[i].how == LEAST {
+        let old = acc.best as Ptr[Cell]
+        let empty = old.kind == NULL
+        if tmp.kind == NULL || !empty && cmp_cells(tmp, old, a.coll) * (if a.f == AMin { -1 } else { 1 }) <= 0 { return empty }
+        keep(acc.best, tmp)
+        return true
     }
+    if tmp.kind != NULL && (!a.distinct || fresh(gs, at, a, tmp)) { add(a, acc, env, tmp) }
+    false
+}
+
+// a column that holds a number goes into a sum without becoming a value first; false when it holds something else
+fn quick(f: Ptr[Feed], acc: Ptr[Acc], c: Ptr[Cur]) -> Bool performs sq_fail {
+    if f.how == ROWID {
+        // small enough for an i64
+        if c.rhi > 0x1FFF_FFFF || c.rhi < 0 { return false }
+        add_small(acc, c.rhi << 32 | c.rlo)
+        return true
+    }
+    let k = f.col
+    let t = col_type(c, k)
+    if t <= 0 { return true }
+    if f.count {
+        acc.n := acc.n + 1
+        return true
+    }
+    if t == 7 {
+        real_to(c, k, f.tmp)
+        if f.tmp.kind == REAL { add_real(acc, f.tmp.x) }
+        return true
+    }
+    if f.real || t > 5 && t != 8 && t != 9 { return false }
+    add_small(acc, col_small(c, k, t))
+    true
+}
+
+// how the function gets what it adds up
+fn feed_of(a: Agg, f: Ptr[Feed]) -> i64 {
+    f.how := if len(a.arg) == 0 { ROWS } else if a.f == AMin || a.f == AMax { LEAST } else if a.distinct || a.f == AConcat { OTHER } else {
+        match a.arg[0] {
+            XRowid => if a.f == ACount { OTHER } else { ROWID },
+            XCol(k, i) => {
+                f.col := k
+                COLUMN
+            },
+            XColReal(k, i) => {
+                f.col := k
+                f.real := true
+                COLUMN
+            },
+            _ => OTHER,
+        }
+    }
+    f.count := a.f == ACount
+    f.tmp := cells(1)
+    0
 }
 
 // is it the first time that function `i` of all groups gets this value?
@@ -463,8 +515,8 @@ struct Sink {
     order: List[Sort],
     seen: Ptr[Keys],
     sorter: Ptr[Sorter],
-    // the keys and the results of the row in turn, each with room behind them for what they need on the way
-    keys: Ptr[Cell],
+    // a key and the results of the row in turn, each with room behind them for what they need on the way
+    key: Ptr[Cell],
     row: Row,
     count: Ptr[Count],
     out: Out,
@@ -481,15 +533,15 @@ fn sink_new(q: Query, limit: i64, out: Out) -> Sink {
     let none = 0 as Ptr[Sorter]
     let most = if q.limit < 0 || q.limit > 1 << 40 || q.offset > 1 << 40 { -1 } else { q.limit + q.offset }
     Sink(
-        q: q, order: order, seen: if q.distinct { keys_new() } else { 0 as Ptr[Keys] }, sorter: if len(order) > 0 { sorter_new(len(order), len(q.outs), most, limit) } else { none },
-        keys: cells(len(order) + q.cells), row: Row(cells: cells(len(q.outs) + q.cells), n: len(q.outs)), count: alloc[Count](1), out: out,
+        q: q, order: order, seen: if q.distinct { keys_new() } else { 0 as Ptr[Keys] }, sorter: if len(order) > 0 { sorter_new(len(q.outs), most, limit) } else { none },
+        key: cells(1 + q.cells), row: Row(cells: cells(len(q.outs) + q.cells), n: len(q.outs)), count: alloc[Count](1), out: out,
     )
 }
 
 fn sink_free(s: Sink) -> i64 {
     keys_free(s.seen)
     sorter_free(s.sorter)
-    free(s.keys)
+    free(s.key)
     free(s.row.cells)
     free(s.count)
     0
@@ -511,18 +563,24 @@ fn emit(s: Sink, env: Ptr[Env]) -> Bool performs sq_fail {
         if key_find(s.seen) < n || sorted && !wanted(s, env) { return true }
     }
     if !sorted { return give(s) }
-    sorter_add(s.sorter, s.order, s.keys, row)
+    sorter_add(s.sorter, row)
     true
 }
 
 // work out the keys of the row: can it be one of those that are given out?
 fn wanted(s: Sink, env: Ptr[Env]) -> Bool performs sq_fail {
     let n = len(s.order)
-    ev(s.order[0].e, env, s.keys)
-    if !sorter_wants(s.sorter, s.order, s.keys, n > 1) { return false }
-    if n == 1 { return true }
-    for i in 1..n { ev(s.order[i].e, env, s.keys[i]) }
-    sorter_wants(s.sorter, s.order, s.keys, false)
+    let to = s.sorter
+    sorter_row(to)
+    var k := 0
+    var good := true
+    while good && k < n {
+        let o = s.order[k]
+        ev(o.e, env, s.key)
+        k := k + 1
+        good := sorter_key(to, o, s.key, k == n)
+    }
+    good
 }
 
 fn give(s: Sink) -> Bool {
@@ -542,7 +600,7 @@ fn give(s: Sink) -> Bool {
 
 fn give_sorted(s: Sink) -> i64 performs sq_fail {
     var going := true
-    while going && sorter_next(s.sorter, s.order, s.row.cells) { going := give(s) }
+    while going && sorter_next(s.sorter, s.row.cells) { going := give(s) }
     0
 }
 
@@ -551,7 +609,8 @@ fn give_sorted(s: Sink) -> i64 performs sq_fail {
 /// Run `q` and hand each row of the result to `out`, until that answers false. How many rows it got. Rows that wait for
 /// their order take about `limit` bytes of memory at most. What the plan holds is given back at the end: it runs once.
 pub fn run(pg: Ptr[Pager], q: Query, limit: i64, out: Out) -> i64 performs sq_fail {
-    let t = cur_new(pg, q.table.root, q.table.plain, max(q.want, 1))
+    let count = if only_count(q) { smallest(q.table) } else { [] }
+    let t = if len(count) > 0 { cur_new(pg, count[0].root, true, 1) } else { cur_new(pg, q.table.root, q.table.plain, max(q.want, 1)) }
     t.once := q.path == PScan
     let x = index_cursor(pg, q, t)
     let w = walk_new(pg, q, t, x)
@@ -604,13 +663,14 @@ fn ordered(q: Query) -> Bool {
     }
 }
 
-fn accepts(q: Query, env: Ptr[Env], tmp: Ptr[Cell]) -> Bool performs sq_fail { len(q.filter) == 0 || cond(q.filter[0], env, tmp) == 1 }
+fn accepts(filter: List[Ex], env: Ptr[Env], tmp: Ptr[Cell]) -> Bool performs sq_fail { len(filter) == 0 || cond(filter[0], env, tmp) == 1 }
 
 fn run_rows(q: Query, w: Walk, s: Sink, env: Ptr[Env], tmp: Ptr[Cell]) -> i64 performs sq_fail {
+    let filter = q.filter
     var going := true
     while going && next_row(w) {
         pool_reset(env.pool)
-        if accepts(q, env, tmp) { going := emit(s, env) }
+        if accepts(filter, env, tmp) { going := emit(s, env) }
     }
     0
 }
@@ -622,6 +682,13 @@ fn only_count(q: Query) -> Bool {
     true
 }
 
+// an index with fewer columns than the table has fewer pages, and an entry for each row
+fn smallest(t: Table) -> List[Index] {
+    var best: List[Index] := []
+    for x in t.indexes { if !x.partial && len(x.cols) < len(if len(best) > 0 { best[0].cols } else { t.cols }) { best := [x] } }
+    best
+}
+
 fn run_groups(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit: i64, tmp: Ptr[Cell]) -> i64 performs sq_fail {
     if len(q.group) > 0 { return run_keyed(q, w, s, gs, env, limit, tmp) }
     group_add(gs, q)
@@ -629,10 +696,11 @@ fn run_groups(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit:
         let n = cur_count(w.t)
         for i in 0..len(q.aggs) { gs.acc[i].n := n }
     } else {
+        let filter = q.filter
         var first := true
         while next_row(w) {
             pool_reset(env.pool)
-            if accepts(q, env, tmp) {
+            if accepts(filter, env, tmp) {
                 step(q, gs, 0, env, first, tmp)
                 first := false
             }
@@ -647,7 +715,7 @@ fn run_keyed(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit: 
     let n = len(q.group)
     // SQLite gives groups in the order of their keys
     let order = [Sort(e: XRowid, desc: false, nulls_last: false, coll: c) for c in q.group_colls]
-    let sorter = sorter_new(n, 1, -1, limit)
+    let sorter = sorter_new(1, -1, limit)
     let key = cells(n)
     let number = cells(1)
     let bad = try {
@@ -655,10 +723,12 @@ fn run_keyed(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit: 
         for g in 0..gs.n {
             key_cells(keys, g, key, n)
             set_int(number, g)
-            sorter_add(sorter, order, key, number)
+            sorter_row(sorter)
+            for i in 0..n { sorter_key(sorter, order[i], key[i], i == n - 1) }
+            sorter_add(sorter, number)
         }
         var going := true
-        while going && sorter_next(sorter, order, number) { going := give_group(q, gs, number.n, s, env, tmp) }
+        while going && sorter_next(sorter, number) { going := give_group(q, gs, number.n, s, env, tmp) }
         Fault(kind: "", msg: "", at: 0)
     } handle SqFail(e) => e
     free(key)
@@ -671,9 +741,10 @@ fn run_keyed(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit: 
 
 // every row into its group
 fn collect(q: Query, w: Walk, gs: Ptr[Groups], keys: Ptr[Keys], env: Ptr[Env], tmp: Ptr[Cell]) -> i64 performs sq_fail {
+    let filter = q.filter
     while next_row(w) {
         pool_reset(env.pool)
-        if accepts(q, env, tmp) {
+        if accepts(filter, env, tmp) {
             key_new(keys)
             for i in 0..len(q.group) {
                 ev(q.group[i], env, tmp)

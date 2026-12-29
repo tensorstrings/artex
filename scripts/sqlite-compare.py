@@ -11,7 +11,7 @@ must answer or name a fault, in time. Last, the library writes while the shell r
 the same queries, and the same files but for the rowids that the library picks at random. Exit status 1
 when anything differs. The files stay in a new directory under $TMPDIR; its name is printed.
 """
-import argparse, collections, math, os, random, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time
+import argparse, collections, math, os, random, re, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time
 
 KINDS = 'open format corrupt journal changed syntax name refused value closed temp'.split()
 PAGES = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
@@ -91,6 +91,13 @@ def truth(con, q):
     # a message with a damaged name in it is no text for Python, and a damaged length can ask for all memory
     except (sqlite3.Error, UnicodeDecodeError, MemoryError) as e:
         return 'error: ' + str(e)
+
+
+def by_rowid(path, q):
+    con = connect(path)
+    w = truth(con, re.sub(r'( FROM t\d+)', r'\1 NOT INDEXED', q))
+    con.close()
+    return w
 
 
 def bits(rows):
@@ -416,8 +423,8 @@ def main():
             if isinstance(w, str) or isinstance(g, str):
                 if isinstance(w, str) and isinstance(g, str): count['both refuse'] += 1
                 elif isinstance(g, str) and 'overflow' in g and ' LIMIT ' in q: count['ours refuses for a row that LIMIT leaves out'] += 1
-                # which index is walked decides in which order a sum adds, and only some orders stay within 64 bits
-                elif isinstance(g, str) and 'overflow in sum' in g and any(isinstance(v[1], int) and abs(v[1]) > 1 << 62 for x in bits(w) for v in x if len(v) > 1): count['ours refuses a sum that leaves 64 bits on the way'] += 1
+                # the way to the rows decides in which order a sum adds, and only some orders stay within 64 bits
+                elif isinstance(g, str) and 'overflow in sum' in g and 'overflow' in str(by_rowid(path, q)): count['ours refuses a sum that leaves 64 bits in the order of the rowids'] += 1
                 # `c IN () AND x` is 0 before it is looked at as a place in the result
                 elif isinstance(w, str) and 'term out of range' in w: count['sqlite refuses a condition that it folds to a number in GROUP or ORDER BY'] += 1
                 else: bad('ONE REFUSES', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(w)[:300], str(g)[:300]))

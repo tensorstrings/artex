@@ -1,0 +1,157 @@
+// sqlite/order - values as bytes whose order is that of the values.
+//
+// So a key of several columns, some of them downwards, is one string, and two rows are compared without looking
+// at types, collations or directions. No value's bytes begin with all those of another value, so what stands behind them
+// does not count before they differ.
+//
+//   NULL      00, or FF when NULLS LAST
+//   numbers   01 below zero, 02 zero, 03 above; then the place of the highest bit (11 bits) and the 62 bits behind it.
+//             An integer and a real that are equal have the same bytes
+//   texts     04, the bytes as the collation sees them, 00 00. A zero byte in the text is 00 01
+//   blobs     05 and the same
+//
+// Below zero all bits of the size are turned round, and for DESC all bits of the whole.
+
+use bytes::{put_be}
+use cell::{BLOB, Cell, INT, NULL, REAL, TEXT, halves_of, str_of}
+use value::{Coll, CollBinary, CollNocase, CollRtrim, CollUtf16be, CollUtf16le, utf16_of}
+
+/// How many bytes `put_ordered` needs at most.
+pub fn ordered_room(c: Ptr[Cell]) -> i64 { if c.kind >= TEXT { 4 * c.size + 8 } else { 12 } }
+
+/// Write the value in `c` to byte `i` of `p`; the place behind it.
+pub fn put_ordered(p: Ptr[u8], i: i64, c: Ptr[Cell], coll: Coll, desc: Bool, nulls_last: Bool) -> i64 {
+    let k = c.kind
+    let turn = if desc { 255 } else { 0 }
+    if k == NULL {
+        p[i] := if nulls_last { 255 } else { 0 }
+        return i + 1
+    }
+    if k == INT { return put_whole(p, i, c.n, desc) }
+    if k == REAL {
+        let w = halves_of(c)
+        let h = w[1] & 0x7FFF_FFFF
+        if h | w[0] == 0 { return put_zero(p, i, desc) }
+        return put_size(p, i, h >> 20, ((h & 0xF_FFFF) << 32 | w[0]) << 10, w[1] > 0x7FFF_FFFF, desc)
+    }
+    if k < TEXT { return put_wide(p, i, c.n, c.low, desc) }
+    p[i] := (if k == TEXT { 4 } else { 5 }) ^ turn
+    if k == BLOB { return put_bytes(p, i + 1, c.at, c.size, turn) }
+    match coll {
+        CollBinary => put_bytes(p, i + 1, c.at, c.size, turn),
+        CollNocase => put_folded(p, i + 1, c.at, c.size, turn),
+        CollRtrim => put_bytes(p, i + 1, c.at, without_spaces(c.at, c.size), turn),
+        CollUtf16le => put_utf16(p, i + 1, c, false, turn),
+        CollUtf16be => put_utf16(p, i + 1, c, true, turn),
+    }
+}
+
+fn put_zero(p: Ptr[u8], i: i64, desc: Bool) -> i64 {
+    p[i] := if desc { 253 } else { 2 }
+    i + 1
+}
+
+// `e` says where the highest bit is, `f` holds the 62 bits behind it
+fn put_size(p: Ptr[u8], i: i64, e: i64, f: i64, below: Bool, desc: Bool) -> i64 {
+    let a = e << 20 | f >> 42
+    let b = f & 0x3FF_FFFF_FFFF
+    p[i] := (if below { 1 } else { 3 }) ^ (if desc { 255 } else { 0 })
+    let turned = below != desc
+    let x = if turned { 0xFFFF_FFFF - a } else { a }
+    let y = if turned { 0xFFFF_FFFF_FFFF - b } else { b }
+    p[i + 1] := x >> 24
+    p[i + 2] := x >> 16 & 255
+    p[i + 3] := x >> 8 & 255
+    p[i + 4] := x & 255
+    put_be(p, i + 5, y, 6)
+    i + 11
+}
+
+fn put_whole(p: Ptr[u8], i: i64, n: i64, desc: Bool) -> i64 {
+    if n == 0 { return put_zero(p, i, desc) }
+    // -2^62: its size has one bit more than an integer here
+    if n < -0x3FFF_FFFF_FFFF_FFFF { return put_size(p, i, 1023 + 62, 0, true, desc) }
+    var m := if n < 0 { -n } else { n }
+    // the highest bit goes to place 61
+    var e := 1023 + 61
+    if m < 1 << 30 {
+        m := m << 32
+        e := e - 32
+    }
+    if m < 1 << 46 {
+        m := m << 16
+        e := e - 16
+    }
+    if m < 1 << 54 {
+        m := m << 8
+        e := e - 8
+    }
+    if m < 1 << 58 {
+        m := m << 4
+        e := e - 4
+    }
+    if m < 1 << 60 {
+        m := m << 2
+        e := e - 2
+    }
+    if m < 1 << 61 {
+        m := m << 1
+        e := e - 1
+    }
+    put_size(p, i, e, m - (1 << 61) << 1, n < 0, desc)
+}
+
+// sizes from 2^62 to 2^63
+fn put_wide(p: Ptr[u8], i: i64, hi: i64, lo: i64, desc: Bool) -> i64 {
+    if hi >= 0 { return put_size(p, i, 1023 + 62, (hi & 0x3FFF_FFFF) << 32 | lo, false, desc) }
+    let h = if lo > 0 { -hi - 1 } else { -hi }
+    let l = if lo > 0 { 0x1_0000_0000 - lo } else { 0 }
+    if h == 0x8000_0000 { put_size(p, i, 1023 + 63, 0, true, desc) } else { put_size(p, i, 1023 + 62, (h & 0x3FFF_FFFF) << 32 | l, true, desc) }
+}
+
+fn put_bytes(p: Ptr[u8], i: i64, q: Ptr[u8], n: i64, turn: i64) -> i64 {
+    var at := i
+    for k in 0..n {
+        let b = q[k]
+        p[at] := b ^ turn
+        at := at + 1
+        if b == 0 {
+            p[at] := 1 ^ turn
+            at := at + 1
+        }
+    }
+    put_end(p, at, turn)
+}
+
+fn put_folded(p: Ptr[u8], i: i64, q: Ptr[u8], n: i64, turn: i64) -> i64 {
+    var at := i
+    for k in 0..n {
+        let b = q[k]
+        p[at] := (if b >= 65 && b <= 90 { b + 32 } else { b }) ^ turn
+        at := at + 1
+        if b == 0 {
+            p[at] := 1 ^ turn
+            at := at + 1
+        }
+    }
+    put_end(p, at, turn)
+}
+
+fn put_end(p: Ptr[u8], i: i64, turn: i64) -> i64 {
+    p[i] := turn
+    p[i + 1] := turn
+    i + 2
+}
+
+fn put_utf16(p: Ptr[u8], i: i64, c: Ptr[Cell], big: Bool, turn: i64) -> i64 {
+    with Region {
+        let s = utf16_of(str_of(c), big)
+        put_bytes(p, i, bytes::text_start(s), len(s), turn)
+    }
+}
+
+fn without_spaces(q: Ptr[u8], n: i64) -> i64 {
+    var m := n
+    while m > 0 && q[m - 1] == 32 { m := m - 1 }
+    m
+}

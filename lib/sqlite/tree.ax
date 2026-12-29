@@ -39,8 +39,12 @@ pub extern struct Cur {
     have: i64,
     // the next overflow page
     next: i64,
-    // room for an entry that is not on one page, and for texts that are UTF-16 there
+    // how much of an entry can be on its page, and how much is there of a larger one at least
+    most: i64,
+    least: i64,
+    // room for an entry that is not on one page, and for texts that are UTF-16 there; is something in it
     pool: Ptr[Pool],
+    lent: Bool,
     // the rowid as two halves of 32 bits, the high one signed
     rhi: i64,
     rlo: i64,
@@ -49,6 +53,8 @@ pub extern struct Cur {
     cols: i64,
     types: Ptr[i64],
     offs: Ptr[i64],
+    // how many bytes a value has, for each serial type below 128
+    sizes: Ptr[i64],
 }
 
 let DEEP = 40
@@ -66,6 +72,11 @@ pub fn cur_new(pg: Ptr[Pager], root: i64, index: Bool, want: i64) -> Ptr[Cur] {
     c.types := alloc[i64](want + 1)
     c.offs := alloc[i64](want + 1)
     c.pool := pool_new()
+    c.sizes := alloc[i64](128)
+    for t in 0..128 { c.sizes[t] := type_size(t) }
+    let u = pg.usable
+    c.most := if index { (u - 12) * 64 / 255 - 23 } else { u - 35 }
+    c.least := (u - 12) * 32 / 255 - 23
     c.left := pg.npages
     c.leftover := pg.npages
     c
@@ -77,6 +88,7 @@ pub fn cur_free(c: Ptr[Cur]) -> i64 {
     free(c.upi)
     free(c.types)
     free(c.offs)
+    free(c.sizes)
     pool_free(c.pool)
     free(c)
     0
@@ -117,7 +129,9 @@ fn visit(c: Ptr[Cur], no: i64) -> i64 performs sq_fail {
 
 // where entry `i` of the page begins
 fn cell_at(c: Ptr[Cur], i: i64) -> i64 performs sq_fail {
-    let at = be16(c.page, c.top + 2 * i)
+    let p = c.page
+    let k = c.top + 2 * i
+    let at = p[k] << 8 | p[k + 1]
     if at < c.top + 2 * c.n || at > c.pg.usable - 4 { corrupt("entry ${i} of page ${c.no} begins at byte ${at}") }
     at
 }
@@ -221,10 +235,13 @@ fn entry(c: Ptr[Cur]) -> Bool performs sq_fail {
     let pg = c.pg
     var at := cell_at(c, c.i)
     if !c.leaf { at := at + 4 }
-    let v = varint(p, at)
-    if v < 0 { corrupt("an entry of page ${c.no} has an impossible size") }
-    let size = v >> 4
-    at := at + (v & 15)
+    var size := p[at]
+    if size < 128 { at := at + 1 } else {
+        let v = varint(p, at)
+        if v < 0 { corrupt("an entry of page ${c.no} has an impossible size") }
+        size := v >> 4
+        at := at + (v & 15)
+    }
     if !c.index {
         let r = varint(p, at)
         if r >= 0 {
@@ -240,17 +257,19 @@ fn entry(c: Ptr[Cur]) -> Bool performs sq_fail {
     }
     // how much of the entry is on this page
     let u = pg.usable
-    let most = if c.index { (u - 12) * 64 / 255 - 23 } else { u - 35 }
     var here := size
-    if size > most {
-        let least = (u - 12) * 32 / 255 - 23
+    if size > c.most {
+        let least = c.least
         let k = least + (size - least) % (u - 4)
-        here := if k <= most { k } else { least }
+        here := if k <= c.most { k } else { least }
         if at + here + 4 > u { corrupt("an entry of page ${c.no} runs over its end") }
         if size > pg.npages * u { corrupt("an entry of page ${c.no} is larger than the file") }
         c.next := be32(p, at + here)
     } else if at + size > u { corrupt("an entry of page ${c.no} runs over its end") }
-    pool_reset(c.pool)
+    if c.lent {
+        pool_reset(c.pool)
+        c.lent := false
+    }
     c.body := buf_at(p, at)
     c.size := size
     c.have := here
@@ -266,6 +285,7 @@ fn fetch(c: Ptr[Cur], n: i64) -> i64 performs sq_fail {
     let u = c.pg.usable
     // whole pages, so that the next call goes on where this one ended
     let b = pool_take(c.pool, n + u)
+    c.lent := true
     buf_copy(b, 0, c.body, 0, c.have)
     c.body := b
     let p = pool_take(c.pool, c.pg.psize)
@@ -296,10 +316,11 @@ fn type_size(t: i64) -> i64 {
 
 /// Read where the first `want` columns of the entry are. It is done by the functions below when needed.
 fn open_row(c: Ptr[Cur]) -> i64 performs sq_fail {
-    let v = varint(c.body, 0)
+    let first = c.body[0]
+    let v = if first < 128 { first << 4 | 1 } else { varint(c.body, 0) }
     let head = v >> 4
     if v < 0 || head > c.size || head > 65536 * 2 { corrupt("a row of page ${c.no} has an impossible header") }
-    fetch(c, head)
+    if head > c.have { fetch(c, head) }
     let p = c.body
     var at := v & 15
     var off := head
@@ -307,21 +328,27 @@ fn open_row(c: Ptr[Cur]) -> i64 performs sq_fail {
     let want = c.want
     let types = c.types
     let offs = c.offs
+    let sizes = c.sizes
+    let size = c.size
     while at < head && k < want {
         let b = p[at]
         var t := b
-        if b < 128 { at := at + 1 } else {
+        types[k] := b
+        offs[k] := off
+        if b < 128 {
+            at := at + 1
+            off := off + sizes[b]
+        } else {
             let w = varint(p, at)
             if w < 0 { corrupt("a row of page ${c.no} has a column of an impossible type") }
             t := w >> 4
             at := at + (w & 15)
+            types[k] := t
+            off := off + type_size(t)
         }
         if t == 10 || t == 11 { corrupt("a row of page ${c.no} has a column of type ${t}") }
-        types[k] := t
-        offs[k] := off
-        off := off + type_size(t)
         // tested at each step: the sum of damaged sizes could leave the range of an integer
-        if off > c.size { corrupt("a row of page ${c.no} has columns beyond its end") }
+        if off > size { corrupt("a row of page ${c.no} has columns beyond its end") }
         k := k + 1
     }
     if at > head { corrupt("a row of page ${c.no} has columns beyond its end") }
@@ -344,6 +371,13 @@ pub fn col_small(c: Ptr[Cur], k: i64, t: i64) -> i64 performs sq_fail {
     be_int(c.body, off, n)
 }
 
+/// Put column `k`, whose type is 7, into `to`.
+pub fn real_to(c: Ptr[Cur], k: i64, to: Ptr[Cell]) -> i64 performs sq_fail {
+    let off = c.offs[k]
+    if off + 8 > c.have { fetch(c, off + 8) }
+    set_real_at(to, c.body, off)
+}
+
 /// Put column `k` into `to`; NULL when the row has fewer columns. A text stays where it is: it is good until the cursor
 /// moves.
 pub fn col_to(c: Ptr[Cur], k: i64, to: Ptr[Cell]) -> i64 performs sq_fail {
@@ -363,6 +397,7 @@ pub fn col_to(c: Ptr[Cur], k: i64, to: Ptr[Cell]) -> i64 performs sq_fail {
     if t & 1 == 0 { return set_bytes(to, BLOB, p, n) }
     if c.pg.enc == 1 { return set_bytes(to, TEXT, p, n) }
     let q = pool_take(c.pool, n / 2 * 3 + 4)
+    c.lent := true
     set_bytes(to, TEXT, q, utf8_to(p, n, c.pg.enc == 3, q))
 }
 
