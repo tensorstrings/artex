@@ -175,7 +175,8 @@ def test_names():
 
 def test_history():
     t = Term()
-    t.keys("fn f() -> i64 {\r7\r}\r", 'print("a\\\\b")\r', "\x04")
+    # Ctrl-D only at the prompt: while a line runs, the terminal takes the key for itself
+    t.keys("fn f() -> i64 {\r7\r}\r", 'print("a\\\\b")\r').shows('ax> print("a\\\\b")', "a\\b", "ax>").keys("\x04")
     t.ends()
     home = t.home
     u = Term(env={"AX_HISTORY": home + "/state/artex/history"})
