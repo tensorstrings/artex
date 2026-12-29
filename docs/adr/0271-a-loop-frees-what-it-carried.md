@@ -21,7 +21,7 @@ that is where loops lose their memory. And every allocation went through a call,
 4. **The new value can point into the old one** (`s := s[1:]`). Then only a cell that is itself a view is freed, whose bytes belong to another cell.
 5. **A value that is returned is freed on the way** as in 2, and given away at the `ret`.
 6. **Every result of a loop is known by itself.** A loop with several results leaves them in an area (`@lvr`, ADR-0169). Each has its own summary, and the caller frees it. Two
-   results that can be one value count as not known.
+   results that can reach one new value count as not known, also when both seem to be parts of it only: the slice of a whole text is that text.
 7. **The window stays in line until something is freed.** A freed block closes it, so that the next request looks for a freed block of its size. After 16
    requests in a row that found none it opens again, for 4 KB at a time.
 8. **Floats are freed too**, and `ax_arith_ok` was missing from the table of runtime functions: every checked `+` counted as a function that keeps its arguments.

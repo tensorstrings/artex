@@ -10,9 +10,9 @@ The decision itself is ADR-0258. The language design is `ownership-2026-12-19/de
 - **The compiler is the other end.** 694 such places ran, and 49 % of its bytes go through something the analysis cannot follow.
 - **Most bytes are not in values that stay in their function.** These are 4 % of the ledger's bytes in one report and 32 % in the other. Most values are returned, or end up inside a
   larger value. So the gain comes from *freeing a whole structure with its owner*, and not from the easy case.
-- **The easy case is built** (`AX_DROPS=1`, ADR-0261, off by default). No check that was run found a wrong free. **It pays in the compiler: 37 % less
-  peak memory (1,944 to 1,231 MB) and 12 % less time.** In the ledger it saves 4 to 25 % of memory for 2 to 5 % more time. Where everything is one big tree it saves nothing and costs
-  10 to 16 % time. So it is worth keeping and not ready to be the default.
+- **Three stages are built** (`AX_DROPS=1`, off by default: ADR-0261, ADR-0271, ADR-0272): values that never leave, values that a loop carries, and containers with all their parts.
+  No check that was run found a wrong free. `binary_trees` runs in 16 MB, not 690. The compiler needs 59 % less memory for itself, `register` 36 % less. `balance` gains 5 %,
+  because most of what it reads is shared (section 7.1).
 - **Recommended for a value that cannot be proved:** warn, and leave it to the collector; a strict setting refuses. The numbers support it: refusing would stop
   the compiler at hundreds of places and the ledger at 6.
 
@@ -134,32 +134,57 @@ There is a third way that costs nothing and can come first: **warn, and never fr
 ## 6. What was built
 
 `AX_DROPS=1 ax build` (`compiler/selfhost/drops.ax`, ADR-0261). It follows each new value through the IR, works out for every function what it does with its arguments, and frees the
-value where the last name for it is read for the last time. A value returned by a function is freed by the caller. A drop frees the cell and its own bytes or items, not the parts.
-Not freed: parts of containers, closures, floats, and values that travel from turn to turn of a loop.
+value where the last name for it is read for the last time. A value returned by a function is freed by the caller. A loop frees what the turn before carried. A container is freed with
+its parts when nobody else knows them. In a small program:
+
+```
+let t = full(16, "x")          // a tree of new nodes: freed with all its parts after the next line
+print(size(t))
+s := s + "ab"                  // in a loop: the old text is freed here
+let p = P(n: name, k: 1)       // `name` is read again below: the struct is freed, the text is not
+let q = make(i)  q.n           // a part is returned: the struct is freed, its parts are not, not even the others
+g(fn(x: i64) => len(xs))       // a closure and what it holds: not freed
+```
 
 ### 6.1 Effect
 
-Least processor time of 5 to 25 runs, peak memory, file size. Own backend, then LLVM.
+Least processor time of 15 runs that took turns without and with drops, peak memory, file size. Own backend, then LLVM. The machine was busy, so differences under about 5 % say little.
 
 | Program | Time off | on | Memory off | on | Size off | on |
 |---|---|---|---|---|---|---|
-| ledger `balance` | 74.2 ms | 78.2 (+5 %) | 44.8 MB | 42.9 (-4 %) | 296 KB | 307 KB |
-| ledger `register` | 99.5 | 103.9 (+4 %) | 103.3 | 77.3 (-25 %) | 296 | 307 |
-| `dict_str` | 280 | 248 (-11 %) | 139.1 | 108.8 (-22 %) | 97.3 | 97.5 |
-| **compiler**, writing its own IR | 4.22 s | 3.72 (-12 %) | 1944 | 1231 (-37 %) | 8056 | 8465 |
-| `binary_trees` | 42.9 | 47.3 (+10 %) | 149.4 | 149.5 | 98.4 | 98.8 |
-| `strbuild` | 111 | 112 (+1 %) | 22.6 | 23.1 | | |
-| `enum_interp` | 61.7 | 61.0 | 5.8 | 5.8 | | |
-| LLVM: `balance` | 44.5 | 45.6 (+2 %) | 45.3 | 43.1 (-5 %) | 312 | 322 |
-| LLVM: `register` | 71.6 | 74.3 (+4 %) | 103.4 | 77.5 (-25 %) | 312 | 322 |
-| LLVM: `dict_str` | 193 | 186 (-4 %) | 140.8 | 108.6 (-23 %) | 96.8 | 97.0 |
-| LLVM: **compiler** | 3.68 s | 3.25 (-12 %) | 1946 | 1233 (-37 %) | 9216 | 9530 |
-| LLVM: `binary_trees` | 28.1 | 32.6 (+16 %) | 149.3 | 149.5 | 98.0 | 98.3 |
+| `binary_trees` | 277 ms | 276 | 690 MB | **16** | 96.1 KB | 96.4 KB |
+| `dict_str` | 135 | 115 (-15 %) | 59.2 | **22.8** | 95.1 | 95.3 |
+| ledger `register` | 90.9 | 98.4 (+8 %) | 68.4 | **43.6** | 289 | 310 |
+| ledger `balance` | 84.1 | 86.6 (+3 %) | 46.3 | 43.9 | 289 | 310 |
+| `closures` | 3102 | 3034 (-2 %) | 1.9 | 1.9 | 98.4 | 98.6 |
+| `strbuild`, `enum_interp`, `floatloop` | | -3 to -2 % | same | same | | |
+| `list_sum` | 12.0 | 12.3 (+3 %) | 9.7 | 9.4 | 94.6 | 94.8 |
+| **compiler**, writing its own IR | 7.8 s | 9.4 | 2340 | **969** | 6058 | 6727 |
+| LLVM: `binary_trees` | 177 ms | 147 (-17 %) | 690 | **16** | 95.6 | 95.9 |
+| LLVM: `dict_str` | 108 | 85 (-22 %) | 58.8 | **22.8** | 94.5 | 94.8 |
+| LLVM: `register` | 68.5 | 75.9 (+11 %) | 68.4 | **43.6** | 304 | 320 |
+| LLVM: `balance` | 68.1 | 57.7 (-15 %) | 46.3 | 43.6 | 304 | 320 |
 
-The compiler gains time because reused memory is in the cache and fewer new pages are asked for. `binary_trees` shows the limit: every byte is a tree node inside another, so nothing is freed, and the slower allocator costs time. The allocator with free lists is a call; the one
-without is a few instructions in line.
+`s := s + "ab"` 20,000 times: 395 MB without, 1.7 MB with. The time of `binary_trees` without drops depends on whether the kernel has huge pages at hand: from 175 to 880 ms in different runs,
+with drops from 187 to 306. In a quiet run with huge pages drops cost it 7 %; without them they save up to 65 %. `register` was 4 to 8 % slower in all runs of the own backend,
+over the 3 % that stage 2 asked for, and has 36 % less memory where 40 % was the goal. The compiler's time went both ways in different runs (at stage 2 it was faster with drops).
 
-The pass itself is slow: writing the IR of the compiler takes 5.9 s with it and 3.8 s without.
+The SQLite shell, 1 million rows (94 MB), own backend. LLVM's memory is the same.
+
+| Query | Time off | on | Memory off | on |
+|---|---|---|---|---|
+| `count(*)`; sum of two columns | 0.05 s; 0.30 | 0.04; 0.32 | 2.7 MB | 2.7 |
+| longest text | 0.74 | 0.74 | 247 | 171 |
+| filter with `LIKE` | 0.67 | 0.84 | 148 | 125 |
+| all rows written out | 6.37 | 6.59 | 2775 | 1718 |
+| `GROUP BY`, 1000 groups | 0.70 | 0.73 | 312 | 279 |
+| `ORDER BY`, all rows | 1.75 | 1.53 | 616 | 560 |
+| 20,000 lookups by rowid; by index | 0.71; 0.91 | 0.70; 0.98 | 185; 241 | 116; 145 |
+
+The sum of two columns needs no memory with drops *off* either: ADR-0270 took away the box for each float. The rest is far from the 10 MB that the collector needs; section 7.1, step 4c, says why.
+
+The pass itself costs time and memory while compiling: the IR of the compiler takes 4.5 s and 2.3 GB without it and 9 s and 5.2 GB with it. It was 14.4 s and 6.1 GB before each function was
+read once for all its values. With drops off nothing changes: `axc` is as fast as before and 87 KB (2 %) larger.
 
 ### 6.2 How it was checked
 
@@ -167,32 +192,53 @@ The pass itself is slow: writing the IR of the compiler takes 5.9 s with it and 
 
 | What | Result |
 |---|---|
-| All 215 test files | 213 pass. The other 2 build programs with the collector, which `AX_DROPS` refuses; they pass with drops off. A few files run on the interpreter, where drops do nothing |
-| Examples and benchmarks, both backends | same output as without drops; 3 do not build either way. An echo server prints its two clients in either order |
-| Programs in the reference | same output, own backend only |
-| Handlers that run a body again (`ax-replay-fuzz.py`) | 270 programs, no difference; half of them on LLVM too |
-| `ax-split-fuzz.py`, `ax-algebra-fuzz.py` | 200 and 70 programs, no difference |
-| Native against the interpreter (`ax-tier-fuzz.sh`) | 647 programs, no difference |
-| Wrong drops put in on purpose (LLVM backend) | in a small program 7 of 8 were noticed. In `dict_str` 2 of 5; it was run without an argument, so its loops did not run |
-| The compiler builds itself | byte for byte, drops off |
-| The compiler built *with* drops, both backends, with and without the pattern | writes the same IR for the ledger and for itself, byte for byte |
+| All test files, both backends | all pass but two, which build programs with the collector; `AX_DROPS` refuses those. With drops off all pass on both |
+| Programs written for this (`scripts/ax-own-fuzz.py`): values shared, stored, caught, returned early, carried, passed through handlers and resumed | 5,900 programs after the last fix, no difference; 200 of them on LLVM too |
+| The other fuzzers (`mix`, `split`, `replay`, `fnval`, `loopexit`, `array`, `algebra`) with `check` | no difference |
+| The compiler built *with* drops, plain and `check` | writes the same IR for itself and for the ledger, byte for byte, as the compiler without |
+| The SQLite shell, 13 queries over 1 million rows | same output with and without |
+| 35 rules of the pass broken on purpose, one at a time | each was noticed in at least one round of 150 to 300 programs; several of them only by 1 or 2 programs. Two (an unknown call shares nothing; a word loaded from a cell is no part) were not noticed in the last round: other rules catch most of the same cases |
 
-The fuzzers were run without their collector and VM parts, since those builds refuse the setting.
+**Two wrong frees were found late**, by about 1 random program in 300, after the unit tests, the suite and the compiler itself had passed: two results of a loop that were one text (both
+freed), and a text that a handler's body read from its frame in memory and put into a struct (freed with the struct). Both are fixed and have a test. They show what to expect of the next
+stage: **the suite does not find such mistakes, only volume does.** After the fixes 5,900 programs ran without a difference.
+
+What these checks cannot see: a shape of program that the generator never writes; a wrong free in code that a test does not run; a value that is *not* freed (the unit tests count
+the drops, and the tables above show the memory). Programs that use raw memory are covered by the SQLite and library tests only.
 
 ## 7. Path, with a stop rule for each stage
 
 | # | Stage | Done when | Stop when |
 |---|---|---|---|
 | 1 | Built: free what never leaves, off by default | section 6 | reached: it pays in large programs, and not in all |
-| 2 | An allocator in line, and drops for values that travel through a loop | no program over 3 % slower with drops on; `register` at least 40 % less memory | `binary_trees` stays over 5 % slower after the allocator is in line: then drops are written only where the program frees more than it keeps |
-| 3 | Drops in the typed tree, and containers that own their parts, for values that never have two owners | the ledger's `balance` frees over 80 % of its bytes; `binary_trees` runs in constant memory | the checker gets over 25 % slower, or a program must be changed to stay correct |
+| 2 | **Built** (ADR-0271): an allocator in line, and drops for values that travel through a loop | no program over 3 % slower with drops on; `register` at least 40 % less memory | `binary_trees` stays over 5 % slower after the allocator is in line: then drops are written only where the program frees more than it keeps |
+| 3 | **Built in part** (ADR-0272, on the IR): containers that own their parts, for values that never have two owners | the ledger's `balance` frees over 80 % of its bytes; `binary_trees` runs in constant memory | the checker gets over 25 % slower, or a program must be changed to stay correct |
 | 4 | Strings: the count, and views that keep the whole alive | the "read out" places of the ledger are gone without a change in it | the count costs over 3 % on `strscan` and `dict_str` |
 | 5 | The line in the build and `ax memory`, which names each value that is not proved, and what would settle it | on the examples, someone new to a program can act on each line | over 1 value in 10 of the library is not proved: go back to the inference |
 | 6 | The collector for these values, in the same program | the collector tests pass with drops on; programs without such values contain no collector | the two heaps cannot be kept apart safely: then such a program runs entirely on the collector |
 | 7 | `strict`, per module, with `ref` and `mut` from the design | the ledger builds with `strict` and at most 10 marks | |
 | 8 | The switch (ADR-0258 point 3) | suite, examples, fuzzers and the compiler itself correct and not over 5 % slower | |
 
-Stage 3 is where most of the memory is. It needs artex-820.3 (fields and moves) and artex-820.4 (each value dropped once) for code *without* marks, and is the next thing to build.
+### 7.1 Where stage 3 stands, and what is left
+
+`binary_trees` runs in constant memory: done. The ledger's `balance` does not free 80 % of its bytes: with freed memory never used again its peak is 47.8 MB, with drops 44.7, so little is
+freed before the end. No program had to be changed, and the checker is untouched (the pass runs behind it and only with drops on).
+
+It is not one more rule for owned parts that is missing. The ledger, the SQLite shell and the compiler all *share* parts, mostly texts. So this order:
+
+| Step | What | How | Correct when | Price |
+|---|---|---|---|---|
+| 3a | Integers in programs that use raw memory | `ll_raw_words` switches the hints off for the whole program. Decide it for each function: a function that calls none of the raw builtins and gets no `Ptr` keeps its hints; the result of one that does counts as a machine word | `ax-own-fuzz.py` with functions that use `mem_alloc`; the SQLite suite with `AX_DROPS=check` | small. The shell's structs hold integers that now count as machine words |
+| 3b | An element that `set` or `insert` replaces | `@ax_set_drop` frees the old element before the new one goes in. Only where the container owns its parts (`dr_deep`) and no name for a part is alive behind the line (`dr_alive`) | the mutant that leaves out the second condition is red | small |
+| 3c | One owner for each field, not for the whole container | the second half of the summary gets a letter for each field of a struct. A shared `name` then no longer keeps the list beside it. A drop then needs a mask of the fields it may enter | as above, with structs that share one field | the pass gets slower; it reads the types of fields from the emitter |
+| 4a | A text that is read out of a container and kept | **needs decision 4 of section 8.** With a count: the first word of a text holds its kind in 3 bits; the rest can hold the count, so a text does not grow. `V` for a text that has another owner becomes "count up", and `ax_rt_drop_cell` counts down. Constants and views are never counted | a text in two lists, freed in either order; the count mutant red | every place that compares the first word of a text with 1 must mask it: in rt.ax, gc.ax and the casts of llvm.ax |
+| 4b | Views (`s[2:5]`) | a view of up to 64 bytes is copied; a longer one counts up the text it points into, which needs its address: 8 bytes more in a view | `strscan` within 3 % | the copy costs time where today nothing is copied |
+| 4c | A result that is new in one branch and a part in the other (`eval` of a constant or of a sum) | with 4a the part is counted up, so that every result is one the caller may drop. For lists and structs a copy, or not proved | the SQLite scans run in constant memory | this is what the shell's scans need |
+| 3d | Closures | a closure that does not leave the function owns what only it captured: letter `V` for `ax_closure_set`, and tag 5 in `ax_rt_drop_deep` | the fuzzer's closures, called after the function that made them is gone | small |
+| 3e | Two variables that swap in a loop | `dr_one` has one slot for each group. Give each name of the group that is alive at the head of the loop its own slot, and move the slots with the names | the loops of the fuzzer (`carry`), which have this already | medium; gain only in such loops |
+
+Steps 3a and 3b are small and safe. The large gain is 4a with 4c, and it waits for the owner. Moving the work into the typed tree, as this document proposed first, is not needed for any of
+these. It is needed for `strict` (stage 7), which must name a line of source for each value.
 
 ## 8. Decisions for the owner
 
@@ -203,4 +249,4 @@ Stage 3 is where most of the memory is. It needs artex-820.3 (fields and moves) 
 | 3 | `let b = a` on a list, both used later, one changed | keep today's meaning; not proved | make `b` a copy, or refuse | such code gets no benefit until it is changed |
 | 4 | Strings read out of a container and kept | a count, on strings only | copy each time; or refuse | one word more per string, and a count at each such place |
 | 5 | Is the compiler itself a condition for the switch? | yes for *warn*, no for *strict* | require strict, which means rewriting its shared tables first | the compiler keeps a collector for part of its memory |
-| 6 | `AX_DROPS` as it is | keep it off, as a base and a test tool | build `axc` with it now, for 37 % less memory; then the collector that is linked into `axc` must go, since the two exclude each other; or remove it | about 750 lines of compiler to maintain |
+| 6 | `AX_DROPS` as it is | keep it off, as a base and a test tool | build `axc` with it now, for 59 % less memory; then the collector that is linked into `axc` must go, since the two exclude each other; or remove it | about 1,300 lines of compiler to maintain |

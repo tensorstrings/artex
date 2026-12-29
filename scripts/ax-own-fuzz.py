@@ -27,6 +27,15 @@ fn some(n: i64, s: Str) -> List[Str] { let l: List[Str] = list()  for i in 0..n 
 fn keep(xs: List[Str], s: Str) -> i64 { push(xs, s)  len(xs) }
 fn same(s: Str) -> Str { if len(s) > 3 { s } else { s + ".." } }
 fn sames(xs: List[Str], s: Str) -> List[Str] { if len(xs) > 2 { xs } else { xs + [s] } }
+fn box(s: Str) -> i64 { let t = Fork(Leaf(s + "!"), Leaf(s))  size(t) }
+fn wrap(s: Str) -> i64 { let p = P(n: s, xs: ["in"], k: 1)  let n = len(p.n)  n + p.k }
+fn tail(xs: List[Str]) -> i64 { let p = P(n: "t", xs: xs, k: 1)  len(p.xs) }
+fn both(t: T) -> i64 { let u = Fork(t, t)  size(u) }
+fn last(xs: List[Str]) -> Str { var r := ""  for x in xs { r := x }  r }
+fn pack(s: Str, xs: List[Str]) -> Str { let p = P(n: s, xs: xs, k: 1)  let o = [p.n + "-", at(p.xs, 0) + "."]  at(o, 1) }
+fn hold(s: Str, xs: List[Str]) -> P { P(n: s, xs: xs, k: 2) }
+fn lead(s: Str) -> List[Str] { let o: List[Str] = list()  push(o, s)  push(o, "end")  o }
+fn junk(i: i64) -> i64 { let a = "takes the place of " + int_to_str(i * 991)  let b = [a, a + "!", int_to_str(i * 123456), int_to_str(i)]  let c = Fork(Leaf(b[1]), Leaf(b[2]))  len(b) + size(c) }
 fn grow(t: T, s: Str) -> T { if size(t) > 60 { t } else { Fork(Leaf(s), t) } }
 fn ptext(p: P) -> Str { "${p.n}/${p.xs}/${p.k}" }
 '''
@@ -78,6 +87,10 @@ class Gen:
     def handle(s, d, vs):
         r = s.r; e = r.choice(["give", "many", "stop"]); f, s.perf = s.perf, (e,)
         b = s.ex("S", d-1, vs) if r.random() < .3 else f"{{ let w: Str = {e}({s.ex('S', d-1, vs)})  {s.ex('S', d-1, vs + [('w', 'S', 0)])} + {e}({s.ex('S', 0, vs + [('w', 'S', 0)])}) }}" if e != "stop" else f"{{ if {s.cond(vs)} {{ stop({s.ex('S', d-1, vs)}) }}  {s.ex('S', d-1, vs)} }}"
+        if r.random() < .5:                            # variables from outside go into containers that die in the body
+            v, w = s.ex("S", 0, vs), s.ex("L", 0, vs); x = s.new("X")
+            y = r.choice([f"len(P(n: {v}, xs: {w}, k: 1).xs)", f"size(Fork(Leaf({v}), Leaf({v})))", f"len([{v}, \"-\"])", f"len(hold({v}, {w}).n)", f"box({v})", f"len(P(n: {v}, xs: [{v}], k: 2).n)"])
+            b = f"{{ let {x} = {y}  let {x}r: Str = {b}  if {x} > 1 {{ {x}r }} else {{ {v} }} }}"
         s.perf = f; h = {"give": "Once", "many": "Twice", "stop": "Halt"}[e] + str(r.randint(0, 1))
         return f"(with {h} {{ {b} }})"
     def eL(s, d, vs):
@@ -141,15 +154,19 @@ class Gen:
                     else: o.append(f"insert({x}, {s.ex('S', 1, vs)}, {s.ex('S', 1, vs)})")
             elif k < .78 and d > 0: o.append(f"if {s.cond(vs)} {{\n{s.block(d-1, vs, r.randint(1, 3))}\n0 }}" + (f" else {{\n{s.block(d-1, vs, r.randint(1, 2))}\n0 }}" if r.random() < .5 else ""))
             elif k < .83 and d > 0: a, b = s.carry(vs); o.append(a); vs += b
-            elif k < .91 and d > 0:
+            elif k < .85 and d > 0: o.append(s.owned(vs))
+            elif k < .87 and d > 0 and not s.perf:       # a handler in a loop
+                m = [v for v in vs if v[1] == "S" and v[2] == 1]; i = s.new("I")
+                if m: x = r.choice(m)[0]; o.append(f"for {i} in 0..{r.randint(1, 4)} {{ {x} := cut({s.handle(2, vs)} + int_to_str({i}))  print({x}) }}")
+            elif k < .94 and d > 0:
                 s.loop += 1; x = s.new("I"); y = r.random()
                 if y < .5: o.append(f"for {x} in 0..{r.randint(1, 5)} {{\n{s.block(d-1, vs + [(x, 'I', 0)], r.randint(1, 4))}\n0 }}")
                 elif y < .8: x = s.new("S"); o.append(f"for {x} in {s.ex('L', 1, vs)}[0:5] {{\n{s.block(d-1, vs + [(x, 'S', 0)], r.randint(1, 3))}\n0 }}")
                 else: o.append(f"var {x}: i64 := 0\nwhile {x} < {r.randint(1, 4)} {{\n{x} := {x} + 1\n{s.block(d-1, vs + [(x, 'I', 2)], r.randint(1, 3))}\n0 }}")
                 s.loop -= 1
-            elif k < .93 and s.ret and not s.perf: o.append(f"if {s.cond(vs)} {{ return {s.ex(s.ret, 1, vs)} }}")
-            elif k < .95 and s.loop: o.append(f"if {s.cond(vs)} {{ {r.choice(['break', 'continue'])} }}")
-            elif k < .975:
+            elif k < .955 and s.ret and not s.perf: o.append(f"if {s.cond(vs)} {{ return {s.ex(s.ret, 1, vs)} }}")
+            elif k < .965 and s.loop: o.append(f"if {s.cond(vs)} {{ {r.choice(['break', 'continue'])} }}")
+            elif k < .985:
                 t = r.choice("SLT"); g = s.new("G"); s.lam += 1; b = s.ex(t, 2, [(v, u, 0) for v, u, m in vs if not m] + [("z", "S", 0)]); s.lam -= 1
                 x = s.new(t); o.append(f"let {g} = fn(z: Str) => {b}\nlet {x}: {TY[t]} = {g}({s.ex('S', 1, vs)})"); vs.append((x, t, 0))
             else: x = s.r.choice(vs) if vs else None; x and o.append(s.out(x[0], x[1]))
@@ -161,6 +178,35 @@ class Gen:
         b = s.block(2, vs, r.randint(2, 6)); s.fns, f = s.fns, s.fns
         e = s.ex(t, 2, vs); p = s.perf; s.fns = f + [(f"f{i}", ps, t, p)]; s.perf = ()
         return f"fn f{i}({', '.join(f'p{j}: {TY[u]}' for j, u in enumerate(ps))}) -> {TY[t]}{' performs ' + ', '.join(p) if p else ''} {{\n{b}\nlet e: {TY[t]} = {e}\ne\n}}\n"
+    def owned(s, vs):
+        """a value is made, put into containers that die here, and perhaps read again; or a part of a container is read when it is gone"""
+        r = s.r; v = s.new("S"); w = s.new("L"); c = s.new("X"); d = s.new("X"); I = s.new("I"); n = r.randint(1, 9999)
+        any1 = lambda: r.choice([v, v, v, f"{v}[2:]", f"{v} + \"+\"", f"same({v})", f"to_str({v})", f"{w}[0]", "\"const\"", f"int_to_str({n} + {I})", s.ex("S", 1, vs)])
+        fresh = lambda: r.choice([f"int_to_str({n} + {I})", f"(\"new\" + int_to_str({I} * 77))", f"int_to_str({I} + 1000)", "\"const\""]); left = [1]
+        clean = r.random() < .6                        # all parts new but one: else some other part keeps the container from being freed
+        def one():
+            if not clean: return any1()
+            if left[0] and r.random() < .5: left[0] = 0; return r.choice([v, f"{v}[2:]", f"{v}[0:99]", f"same({v})", f"to_str({v})", f"{w}[0]", f"at({w}, 1)"])
+            return fresh()
+        lst = lambda: r.choice([f"[{one()}]", f"lead({one()})", f"[{one()}, {one()}]"]) if clean else r.choice([w, w, f"[{one()}]", f"[{one()}, {one()}]", f"lead({one()})", f"{w} + [{one()}]", f"{w}[0:1]", f"some(2, {one()})"])
+        def box(x):
+            k = r.randint(0, 5); o = [f"let {x} = " + [f"P(n: {one()}, xs: {lst()}, k: {n})", f"hold({one()}, {lst()})", f"Fork(Leaf({one()}), Leaf({one()}))", f"Fork(full(1, {one()}), Leaf({one()}))", f"[{one()}, {one()}]", f"lead({one()})"][k]]
+            part = [f"{x}.n", f"{x}.xs[0]", f"first({x})", f"first(left({x}))", f"{x}[0]", f"at({x}, 1)"][k if k != 1 else r.randint(0, 1)]
+            if k > 3 and r.random() < .5: o.append(r.choice([f"push({x}, {one()})", f"set({x}, 0, {one()})"]))
+            if k < 2 and r.random() < .4: o.append(f"push({x}.xs, {one()})")
+            return o, part
+        o = [f"let {v} = \"own\" + int_to_str({I} * {n} + 1000)", f"let {w} = [int_to_str({I} + {n}), \"w\"]"]; ps = []
+        for x in (c, d)[:r.randint(1, 2)]: a, q = box(x); o += a; ps.append(q); o += [r.choice([f"print({q})", f"print(len({q}))", "junk(3)"])]
+        if r.random() < .5: o.append(r.choice([f"print(box({v}))", f"print(pack({v}, {w}))", f"print(len(hold({v}, {w}).n))", f"print(wrap({v}))", f"print(tail({w}))"]))
+        k = r.random(); e = s.new("X"); g = s.new("G"); z = s.new("S")
+        if k < .2: o.append(f"let {e} = Leaf({one()})\nlet {e}f = Fork({e}, {e})\nprint(size({e}f))\njunk(4)")
+        elif k < .3: o.append(f"let {e} = Leaf({one()})\nprint(both({e}))\njunk(4)\nprint(show({e}))")
+        elif k < .5: o.append(f"let {g} = fn(y: List[Str]) => y[0]\nlet {e} = [{one()} + \"g\", {one()}]\nlet {z} = {g}({e})\njunk(4)\nprint({z})")
+        elif k < .7: o.append(f"let {e} = [{one()}, {one()} + \"f\"]\nvar {z} := \"\"\nfor {z}y in {e} {{ {z} := {z}y }}\njunk(4)\nprint({z})")
+        elif k < .8: o.append(f"let {z} = last([{one()}, {one()} + \"l\"])\njunk(4)\nprint({z})")
+        q = s.new("S"); o.append(f"let {q} = {r.choice(ps)}"); o.append(f"junk({I} + 5)")
+        for x in r.sample([v, w, q, ps[0]], r.randint(0, 2)): o.append(f"print({x})")
+        return f"let {q}o = {{\nvar {I}o := \"\"\nfor {I} in 0..{r.randint(1, 4)} {{\n" + "\n".join(o) + f"\n{I}o := {r.choice([q, q, v, f'{I}o + {q}', chr(34) + 'x' + chr(34)])}\n0 }}\njunk(8)\n{I}o }}\nprint({q}o)"
     def walk(s):
         """a function that hands a grown value or a part of the old one on to itself, so that both share one owner"""
         r = s.r; t = r.choice("SSL"); w = lambda: r.choice(['" and more words that are handed on"', 'int_to_str(i * 1111)', 'z', '"-"'])
