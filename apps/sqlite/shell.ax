@@ -1,0 +1,207 @@
+// apps/sqlite/shell.ax - the commands of the shell, as functions of its input.
+//
+// Output goes to an `Output`: standard output for the program, a list for a test. It is no effect because the
+// function that receives the rows is kept in a record inside the package, and a function that performs would
+// send the whole program to the interpreter from there.
+
+use render::{Mode, Table, find_mode, foot, head, row_text, table_text}
+use sqlite::{Db, each, page_counts, query, schema_items, tables}
+use sqlite::fault::{Fault, show_fault}
+use sqlite::schema::{Item}
+use sqlite::value::{Value}
+use std::option::{Err, Ok, Result}
+use std::sb::{sb_new, sb_build, sb_len, sb_push}
+use std::str::{split_whitespace, starts_with, to_lower, trim}
+
+pub struct Output {
+    // the text that waits to be written, as its only element
+    wait: List[Dyn],
+    // where to keep what is written; nothing here means standard output
+    kept: List[List[Str]],
+}
+
+/// Standard output, in pieces of about 64 KB.
+pub fn stdout() -> Output { Output(wait: [sb_new(1024)], kept: []) }
+
+/// Output that `written` gives back.
+pub fn captured() -> Output { Output(wait: [sb_new(1024)], kept: [[]]) }
+
+pub fn written(o: Output) -> Str {
+    flush(o)
+    std::str::join(o.kept[0], "")
+}
+
+pub fn flush(o: Output) -> i64 {
+    let n = sb_len(o.wait[0])
+    if n == 0 { return 0 }
+    let s: Str = sb_build(o.wait[0])
+    set(o.wait, 0, sb_new(1024))
+    if len(o.kept) > 0 { push(o.kept[0], s) } else {
+        // `print` ends the line itself
+        if s[n - 1] == "\n" { print(substr(s, 0, n - 1)) } else { print(s) }
+    }
+    0
+}
+
+fn line(o: Output, s: Str) -> i64 {
+    sb_push(o.wait[0], s)
+    sb_push(o.wait[0], "\n")
+    0
+}
+
+fn complain(o: Output, s: Str) -> i64 {
+    flush(o)
+    if len(o.kept) > 0 { line(o, s) } else { eprint(s) }
+    1
+}
+
+/// Tell what went wrong, and show the place in the query.
+pub fn explain(o: Output, f: Fault, sql: Str) -> i64 {
+    if f.at < 0 { return complain(o, "error: ${show_fault(f)}") }
+    var from := min(f.at, len(sql))
+    while from > 0 && sql[from - 1] != "\n" { from := from - 1 }
+    var to := min(f.at, len(sql))
+    while to < len(sql) && sql[to] != "\n" { to := to + 1 }
+    // a long line is shown around the place only
+    let a = max(from, f.at - 60)
+    let b = min(to, f.at + 60)
+    complain(o, "error: ${f.kind}: ${f.msg}\n  ${substr(sql, a, b - a)}\n  ${std::str::repeat(" ", f.at - a)}^")
+}
+
+/// Run one query and write its rows. 0, or 1 when it failed.
+pub fn run_query(db: Db, m: Mode, sql: Str, o: Output) -> i64 {
+    if m == Table {
+        return match query(db, sql) {
+            Ok(r) => table_text(o.wait[0], r.names, r.rows),
+            Err(f) => explain(o, f, sql),
+        }
+    }
+    let names: List[Str] = list()
+    let count = [0]
+    let r = each(db, sql, fn(ns: List[Str]) => {
+        for n in ns { push(names, n) }
+        head(m, o.wait[0], ns)
+    }, fn(row: List[Value]) => {
+        row_text(m, o.wait[0], names, row, count[0] == 0)
+        set(count, 0, count[0] + 1)
+        // `print` ends each piece with a new line; between the rows of JSON that does no harm
+        if sb_len(o.wait[0]) > 65536 { flush(o) }
+        true
+    })
+    match r {
+        Ok(n) => foot(m, o.wait[0], n),
+        Err(f) => explain(o, f, sql),
+    }
+}
+
+// ── commands ───────────────────────────────────────────────────────────────────────────────────────────
+
+/// What a session remembers: the mode, as the only element.
+pub struct Session {
+    db: Db,
+    mode: List[Mode],
+    out: Output,
+}
+
+fn help(o: Output) -> i64 {
+    line(o, "SELECT ..;           a query; it may go over several lines and ends with `;`")
+    line(o, ".tables              the names of the tables")
+    line(o, ".schema [NAME]       the statements that made all tables, or one")
+    line(o, ".mode MODE           table, csv, json or quote")
+    line(o, ".stats               pages read from the file and found in the cache")
+    line(o, ".quit                end")
+}
+
+fn show_schema(items: List[Item], name: Str, o: Output) -> i64 {
+    let want = to_lower(name)
+    var n := 0
+    for it in items {
+        if len(it.sql) > 0 && (len(want) == 0 || to_lower(it.name) == want || to_lower(it.table) == want) {
+            line(o, "${it.sql};")
+            n := n + 1
+        }
+    }
+    if n == 0 && len(want) > 0 { complain(o, "error: name: there is no table `${name}`") } else { 0 }
+}
+
+/// Run one line that begins with a point: 0 well, 1 failed, -1 the end is asked for.
+pub fn command(s: Session, text: Str) -> i64 {
+    let ws = split_whitespace(text)
+    let arg = if len(ws) > 1 { ws[1] } else { "" }
+    match ws[0] {
+        ".quit" | ".exit" => -1,
+        ".help" => help(s.out),
+        ".tables" => {
+            match tables(s.db) {
+                Ok(ts) => {
+                    for t in ts { line(s.out, t) }
+                    0
+                },
+                Err(f) => explain(s.out, f, ""),
+            }
+        },
+        ".schema" => {
+            match schema_items(s.db) {
+                Ok(items) => show_schema(items, arg, s.out),
+                Err(f) => explain(s.out, f, ""),
+            }
+        },
+        ".mode" => {
+            let m = find_mode(arg)
+            if len(m) == 0 { return complain(s.out, "error: `.mode` takes table, csv, json or quote") }
+            set(s.mode, 0, m[0])
+            0
+        },
+        ".stats" => {
+            let c = page_counts(s.db)
+            line(s.out, "${c[0]} pages read, ${c[1]} found in the cache")
+        },
+        _ => complain(s.out, "error: there is no command `${ws[0]}`; `.help` shows them"),
+    }
+}
+
+// does a text end with a `;` that is outside of quotes and comments?
+fn ends_query(s: Str) -> Bool {
+    let n = len(s)
+    var i := 0
+    var last := false
+    while i < n {
+        let c = s[i]
+        if c == "'" || c == "\"" || c == "`" || c == "[" {
+            let q = if c == "[" { "]" } else { c }
+            i := i + 1
+            while i < n && s[i] != q { i := i + 1 }
+            if i >= n { return false }
+            last := false
+        } else if c == "-" && i + 1 < n && s[i + 1] == "-" { while i < n && s[i] != "\n" { i := i + 1 } } else if c == ";" { last := true } else if c != " " && c != "\n" && c != "\t" && c != "\r" { last := false }
+        i := i + 1
+    }
+    last
+}
+
+/// Take lines from `next` until it has none (an empty list): commands and queries. The number of those that failed.
+pub fn session(s: Session, next: () -> List[Str]) -> i64 {
+    var failed := 0
+    var text := ""
+    var going := true
+    while going {
+        let got = next()
+        if len(got) == 0 { going := false } else if len(text) == 0 && starts_with(trim(got[0]), ".") {
+            let r = command(s, trim(got[0]))
+            if r < 0 { going := false } else { failed := failed + r }
+            flush(s.out)
+        } else {
+            text := if len(text) == 0 { got[0] } else { "${text}\n${got[0]}" }
+            if len(trim(text)) == 0 { text := "" } else if ends_query(text) {
+                failed := failed + run_query(s.db, s.mode[0], text, s.out)
+                flush(s.out)
+                text := ""
+            }
+        }
+    }
+    if len(trim(text)) > 0 {
+        failed := failed + run_query(s.db, s.mode[0], text, s.out)
+        flush(s.out)
+    }
+    failed
+}

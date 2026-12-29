@@ -106,6 +106,8 @@ scripts/ax build -o /tmp/ledger apps/ledger/main.ax
 /tmp/ledger balance apps/ledger/examples/sample.journal
 ```
 
+[A shell for SQLite files](apps/sqlite/) reads databases with no C library; the [package behind it](lib/sqlite/) can be used in other programs.
+
 ## Everyday code
 
 Most programs need no proofs. Constants, structs, lists and dicts look the way you would expect:
