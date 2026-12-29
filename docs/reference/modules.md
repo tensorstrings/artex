@@ -141,6 +141,21 @@ use json::{decode}
 `ax x https://example.com/ada/tool@1.2.0 args..` runs the program of a package (its `entry`, or `main.ax`) and adds it to nothing. Without a version it asks
 for the newest one each time. The first time, it says what the code can do. It runs with all your rights.
 
+### Publishing a package
+
+A package is a git repository with an `artex.pkg` at its top that has a `name`, a `version` and what others may use (`lib`, `public`). Commit, then:
+
+```sh
+ax publish --dry-run     # check, test, compare with the last version
+ax publish               # the same, and make the tag; it prints the `git push` that publishes it
+```
+
+- **The version must fit the changes.** `ax publish` compares names, types, effect rows, `where` clauses and instances with the version before. When something can break users,
+  the first number must rise; for additions the second. Before 1.0.0 it is the second and the third.
+- When you know better, `ax publish --any-version`. It cannot see that a function does something else now.
+- A package can need only packages from repositories. `local json = ../json` stands in for one while you work on both; users never see that line.
+- A tag must never move: everybody who has the version would get an error. Publish the next one instead.
+
 `ax restricted` copies one source tree into its sandbox, so a dependency outside that tree is not found there.
 
 ## `use`

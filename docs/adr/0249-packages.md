@@ -350,3 +350,20 @@ From there on nothing is special but the place of the lock file (`lockfile.ax` `
   `artex.lock` is not fetched. Without a version it asks the repository each time.
 - `AX_LOCKED` has no meaning for either: there is no `artex.lock` of the user's to protect. `AX_OFFLINE` holds.
 - `ax lsp` does not fetch; the program has to be checked or run once.
+
+## Stage 6 as built (2026-12-29)
+
+`api.ax` finds the public side of a package and compares two of them, `publish.ax` is the command. Tests: `api_tests.ax` and `packages-smoke.sh`.
+
+- **It looks at the commit, not at the files that lie there**, read as a fetched package is read. The public modules are checked in that copy without `local` lines, so a
+  file that was forgotten shows. The tests run in the working tree, since they may need files that a package does not carry.
+- The version before is the highest full release below the new one, from the tags of this repository. So `1.4.1` can still follow `1.4.0` after `2.0.0`.
+- **Breaks users:** something is gone or of another type, another parameter name (callers may use it), a parameter without a default, a stricter `where` on a parameter, a weaker
+  one on the result, a wider row, a field, a variant or an operation more, `pure` or a default value gone, an instance where neither the structure nor the type is
+  the package's own. **Adds:** the opposites, new names, another value of a `pub let`. Before 1.0.0 the first kind raises the middle number and the second the last one.
+- A public type of a hidden module counts when something public is made of it.
+- What is written counts. An effect that a function has and does not declare is not seen. A changed type or structure is always the first kind, even when only its layout in memory or a default operation is new.
+- A new word (point 6) does not decide the version. It is said, because `ax update` will refuse it to users.
+- `--any-version` publishes all the same, `--dry-run` makes no tag. Nothing is ever pushed.
+
+Open: one summary line for each package in `ax verify` (artex-1mai.9).

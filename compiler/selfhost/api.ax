@@ -1,0 +1,233 @@
+// selfhost/api.ax - what a package lets others use, and how large a change of it is (ADR-0249, point 6).
+//
+// It reads the tokens of the public modules: names, types, effect rows, `where` clauses, and the instances of the whole package. What a
+// function does is not seen. A change that is not known to be harmless counts as one that breaks users.
+
+use lexer::{lex}
+use lockfile::{lv_cmp}
+use project::{pj_find, pj_split, pj_starts}
+
+// a function: `needs` and `ens` are the parts of its `where`s, `row` its effects
+struct Fun { pure_: Bool, gens: Str, pars: List[Par], ret: Str, row: Dyn, ens: Dyn, defect: Str }
+struct Par { name: Str, ty: Str, needs: Dyn, dflt: Str }
+/// one public thing. `text`: what users depend on. `soft`: what may change without breaking them. `own`: the names it is made of
+/// (an instance: is its structure or its type of this package)
+pub struct Item { what: Str, name: Str, fun: Dyn, text: Str, soft: Str, own: Bool }
+/// a change: 1 adds something, 2 can break users
+pub struct Change { size: i64, text: Str }
+
+fn ap_at(ts: Dyn, i: i64) -> Str { if i < 0 || i >= len(ts) { "" } else { get(ts, i) } }
+fn ap_word(t: Str) -> Str { let k = pj_find(t, ":", 0)  substr(t, k + 1, len(t) - k - 1) }
+fn ap_id(t: Str) -> Bool { pj_starts(t, "id:") }
+fn ap_open(t: Str) -> i64 { if t == "punct:(" || t == "punct:[" || t == "punct:{" { 1 } else if t == "punct:)" || t == "punct:]" || t == "punct:}" { -1 } else { 0 } }
+fn ap_op(t: Str) -> Bool { len(t) == 7 && pj_starts(t, "punct:") && pj_find("<>=!&|+-*/%^", t[6], 0) < 12 }
+/// tokens a..b as text; the same tokens always give the same text
+fn ap_text(ts: Dyn, a: i64, b: i64) -> Str {
+    var out := ""
+    for i in a..b {
+        let t: Str = ts[i]
+        if !pj_starts(t, "doc:") {
+            let p = ap_at(ts, i - 1)
+            let gap = i > a && (!pj_starts(t, "punct:") && !pj_starts(p, "punct:") || p == "punct:," || p == "punct::" && t != "punct::" && ap_at(ts, i - 2) != "punct::" || ap_op(t) != ap_op(p) && ap_open(p) < 1 && ap_open(t) >= 0 || t == "punct:{" || p == "punct:{" || t == "punct:}")
+            let q = if pj_starts(t, "str:") { "\"" } else { "" }
+            out := "${out}${if gap { " " } else { "" }}${q}${ap_word(t)}${q}"
+        }
+    }
+    out
+}
+// the first token in a..b at the outermost depth that is `x`, else b
+fn ap_seek(ts: Dyn, a: i64, b: i64, x: Str) -> i64 {
+    var d := 0
+    for i in a..b { if d == 0 && ts[i] == x { return i }  d := d + ap_open(ts[i]) }
+    b
+}
+// behind the bracket that opens at a
+fn ap_past(ts: Dyn, a: i64, b: i64) -> i64 {
+    var d := 0
+    for i in a..b { d := d + ap_open(ts[i])  if d == 0 { return i + 1 } }
+    b
+}
+// `p && q` as a set of its parts
+fn ap_parts(ts: Dyn, a: i64, b: i64, out: Dyn) -> i64 {
+    if a >= b { return 0 }
+    var d := 0
+    var from := a
+    for i in a..b { if d == 0 && ts[i] == "punct:|" { insert(out, ap_text(ts, a, b), 1)  return 0 }  d := d + ap_open(ts[i]) }
+    d := 0
+    for i in a..b {
+        if d == 0 && ts[i] == "punct:&" && ap_at(ts, i + 1) == "punct:&" { insert(out, ap_text(ts, from, i), 1)  from := i + 2 }
+        d := d + ap_open(ts[i])
+    }
+    insert(out, ap_text(ts, from, b), 1)
+    0
+}
+fn ap_par(ts: Dyn, a: i64, b: i64) -> Par {
+    let e = ap_eq(ts, a, b)
+    let w = ap_seek(ts, a, e, "id:where")
+    let c = ap_seek(ts, a, w, "punct::")
+    let needs = dict()
+    ap_parts(ts, w + 1, e, needs)
+    Par(ap_text(ts, a, c), ap_text(ts, c + 1, w), needs, ap_text(ts, e + 1, b))
+}
+// the `=` of a default value: one that is no part of `==`, `<=`, `>=` or `!=`
+fn ap_eq(ts: Dyn, a: i64, b: i64) -> i64 {
+    var d := 0
+    for i in a..b {
+        let p = ap_at(ts, i - 1)
+        if d == 0 && ts[i] == "punct:=" && ap_at(ts, i + 1) != "punct:=" && p != "punct:=" && p != "punct:<" && p != "punct:>" && p != "punct:!" { return i }
+        d := d + ap_open(ts[i])
+    }
+    b
+}
+// the header of a function in a..b, from behind its name
+fn ap_fun(ts: Dyn, a: i64, b: i64, is_pure: Bool) -> Fun {
+    let g = if ap_at(ts, a) == "punct:[" { ap_past(ts, a, b) } else { a }
+    let z = ap_past(ts, g, b)
+    let pars: List[Par] = []
+    var i := g + 1
+    while i < z - 1 { let e = ap_seek(ts, i, z - 1, "punct:,")  push(pars, ap_par(ts, i, e))  i := e + 1 }
+    // the clauses behind the parameters, in any order
+    let row = dict()
+    let ens = dict()
+    var ret := ""
+    var defect := ""
+    i := z
+    while i < b {
+        var e := i + 1
+        while e < b && !(ts[e] == "id:performs" || ts[e] == "id:where" || ts[e] == "id:defect" || ts[e] == "id:decreases") { e := if ap_open(ts[e]) == 1 { ap_past(ts, e, b) } else { e + 1 } }
+        if ts[i] == "id:performs" { var k := i + 1  while k < e { let c = ap_seek(ts, k, e, "punct:,")  insert(row, ap_text(ts, k, c), 1)  k := c + 1 } }
+        else if ts[i] == "id:where" { ap_parts(ts, i + 1, e, ens)  0 }
+        else if ts[i] == "id:defect" { defect := ap_text(ts, i + 1, e) }
+        else if ts[i] == "punct:-" { ret := ap_text(ts, i + 2, e) }
+        i := e
+    }
+    Fun(is_pure, ap_text(ts, a, g), pars, ret, row, ens, defect)
+}
+
+fn ap_head(ts: Dyn, i: i64) -> Bool {
+    let t = ap_at(ts, i)
+    let x = ap_at(ts, i + 1)
+    if t == "id:instance" { return x == "punct:[" || ap_id(x) }
+    ap_id(x) && (t == "id:pub" || t == "id:pure" || t == "id:spec" || t == "id:strict" || t == "id:extern" || t == "id:fn" || t == "id:struct" || t == "id:enum" || t == "id:type" || t == "id:effect" || t == "id:handler"
+        || t == "id:structure" || t == "id:macro" || t == "id:let" || t == "id:lemma" || t == "id:use") || (t == "id:test" && pj_starts(x, "str:"))
+}
+/// the public things of one module, its instances, and the names of the rest ("private")
+pub fn ap_items(src: Str) -> List[Item] {
+    let ts = lex(src)
+    let n = len(ts)
+    let out: List[Item] = []
+    var i := 0
+    while i < n {
+        if !ap_head(ts, i) { i := if ap_open(ts[i]) == 1 { ap_past(ts, i, n) } else { i + 1 } }
+        else {
+            var k := i                                      // the word that says what it is
+            var is_pub := false
+            var is_pure := false
+            var kind := ""
+            while ts[k] == "id:pub" || ts[k] == "id:pure" || ts[k] == "id:spec" || ts[k] == "id:strict" || ts[k] == "id:extern" {
+                if ts[k] == "id:pub" { is_pub := true } else if ts[k] == "id:pure" { is_pure := true } else { kind := "${ap_word(ts[k])} " }
+                k := k + 1
+            }
+            kind := "${kind}${ap_word(ts[k])}"
+            var e := k + 1                                  // its end, and its last { .. }
+            var body := 0
+            while e < n && !ap_head(ts, e) { if ap_open(ts[e]) == 1 { if ts[e] == "punct:{" { body := e }  e := ap_past(ts, e, n) } else { e := e + 1 } }
+            let h = if body > 0 { body } else { e }
+            let name = ap_word(ap_at(ts, k + 1))
+            if ts[k] == "id:instance" { let g = if ts[k + 1] == "punct:[" { ap_past(ts, k + 1, h) } else { k + 1 }  push(out, Item(kind, ap_text(ts, k + 1, h), [], "${ap_word(ap_at(ts, g))} ${ap_word(ap_at(ts, g + 2))}", "", false))  0 }
+            else if !is_pub { push(out, Item("private", name, [], "", "", false))  0 }
+            else if ts[k] == "id:fn" { let f: Dyn = ap_fun(ts, k + 2, h, is_pure)  push(out, Item(kind, name, f, ap_text(ts, k + 1, h), "", false))  0 }
+            else if ts[k] == "id:let" { let q = ap_eq(ts, k, e)  push(out, Item(kind, name, [], ap_text(ts, k + 1, q), ap_text(ts, q, e), false))  0 }
+            else if ts[k] == "id:macro" || ts[k] == "id:handler" || ts[k] == "id:lemma" { push(out, Item(kind, name, [], ap_text(ts, k + 1, h), "", false))  0 }
+            else { push(out, Item(kind, name, [], ap_text(ts, k + 1, e), "", false))  0 }
+            i := e
+        }
+    }
+    out
+}
+fn ap_names(text: Str, out: Dyn) -> i64 { for t in lex(text) { if ap_id(t) { insert(out, ap_word(t), 1)  0 } }  0 }
+/// the public side of a package. `mods`: [module, text] for each file; `open`: the public modules -> 1. A public type of another
+/// module counts when something public is made of it.
+pub fn ap_of(mods: Dyn, open: Dyn) -> Dyn {
+    let out = dict()
+    let rest = dict()
+    let known = dict()
+    let used = dict()
+    let inst: List[Item] = []
+    for m in mods {
+        for x in ap_items(m[1]) {
+            let ty = x.what == "struct" || x.what == "enum" || x.what == "structure" || x.what == "effect" || x.what == "type" || x.what == "strict effect"
+            if ty || x.what == "private" { insert(known, x.name, 1)  0 }
+            if x.what == "private" { 0 }
+            else if x.what == "instance" { push(inst, x)  0 }
+            else if has(open, m[0]) { insert(out, "${m[0]}::${x.name}", x)  ap_names(x.text, used) }
+            else if ty { insert(rest, x.name, x)  0 }
+        }
+    }
+    var more := true
+    while more {
+        more := false
+        for k in keys(rest) { if has(used, k) && !has(out, k) { let x: Item = get(rest, k)  insert(out, k, x)  ap_names(x.text, used)  more := true } }
+    }
+    for x in inst { let w = pj_split(x.text, " ")  insert(out, "instance ${x.name}", Item(x.what, x.name, [], "", "", has(known, w[0]) || has(known, w[1]))) }
+    out
+}
+
+// ─── the difference ──────────────────────────────────────────────────────────────────────────
+fn ap_fun_diff(key: Str, a: Fun, b: Fun, out: List[Change]) -> i64 {
+    let say = fn(size: i64, s: Str) => push(out, Change(size, "`${key}`: ${s}"))
+    if a.gens != b.gens { say(2, "the type parameters are `${b.gens}` and were `${a.gens}`") }
+    if a.ret != b.ret { say(2, "gives `${b.ret}` and gave `${a.ret}`") }
+    for i in 0..len(b.pars) {
+        let q = b.pars[i]
+        if i >= len(a.pars) { if len(q.dflt) > 0 { say(1, "new parameter `${q.name}` with a default value") } else { say(2, "new parameter `${q.name}`") } }
+        else {
+            let p = a.pars[i]
+            if p.name != q.name { say(2, "parameter `${p.name}` is called `${q.name}` now") }
+            if p.ty != q.ty { say(2, "`${q.name}` is `${q.ty}` and was `${p.ty}`") }
+            for w in keys(q.needs) { if !has(p.needs, w) { say(2, "`${q.name}` must now meet `where ${w}`") } }
+            for w in keys(p.needs) { if !has(q.needs, w) { say(1, "`${q.name}` need no longer meet `where ${w}`") } }
+            if len(p.dflt) > 0 && len(q.dflt) == 0 { say(2, "`${q.name}` has no default value any more") }
+            else if p.dflt != q.dflt { say(1, "`${q.name}` has the default value ${q.dflt}") }
+        }
+    }
+    for i in len(b.pars)..len(a.pars) { let p = a.pars[i]  say(2, "parameter `${p.name}` is gone") }
+    for w in keys(b.row) { if !has(a.row, w) { say(2, "performs `${w}` now") } }
+    for w in keys(a.row) { if !has(b.row, w) { say(1, "no longer performs `${w}`") } }
+    for w in keys(a.ens) { if !has(b.ens, w) { say(2, "no longer promises `where ${w}`") } }
+    for w in keys(b.ens) { if !has(a.ens, w) { say(1, "promises `where ${w}` now") } }
+    if a.pure_ && !b.pure_ { say(2, "is not `pure` any more") } else if b.pure_ && !a.pure_ { say(1, "is `pure` now") }
+    if a.defect != b.defect { say(2, "`defect ${b.defect}` was `defect ${a.defect}`") }
+    0
+}
+/// what changed from `old` to `new`
+pub fn ap_diff(old: Dyn, new: Dyn) -> List[Change] {
+    let out: List[Change] = []
+    for k in keys(old) {
+        let a: Item = get(old, k)
+        if !has(new, k) { push(out, Change(2, "`${k}` is gone"))  0 }
+        else {
+            let b: Item = get(new, k)
+            if a.what != b.what { push(out, Change(2, "`${k}` is a `${b.what}` and was a `${a.what}`"))  0 }
+            else if a.what == "fn" || a.what == "spec fn" { ap_fun_diff(k, a.fun, b.fun, out) }
+            else if a.text != b.text { push(out, Change(2, "`${k}` is `${b.text}` and was `${a.text}`"))  0 }
+            else if a.soft != b.soft { push(out, Change(1, "`${k}` has another value"))  0 }
+        }
+    }
+    for k in keys(new) {
+        let b: Item = get(new, k)
+        if !has(old, k) { push(out, if b.what == "instance" && !b.own { Change(2, "new `${k}`, for a structure and a type of others; a program can have only one of these") } else { Change(1, "new `${k}`") })  0 }
+    }
+    out
+}
+/// the smallest version that may follow `last` after changes of this size
+pub fn ap_next(last: Str, size: i64) -> Str {
+    let v = pj_split(substr(last, 0, pj_find(last, "-", 0)), ".")
+    let a = str_to_int(v[0])
+    let b = str_to_int(v[1])
+    let c = str_to_int(v[2])
+    if a == 0 { if size == 2 { "0.${b + 1}.0" } else { "0.${b}.${c + 1}" } }
+    else if size == 2 { "${a + 1}.0.0" } else if size == 1 { "${a}.${b + 1}.0" } else { "${a}.${b}.${c + 1}" }
+}
+/// is `ver` large enough when `min` is the smallest? 2.0.0-beta.1 may announce 2.0.0.
+pub fn ap_fits(ver: Str, min: Str) -> Bool { lv_cmp(substr(ver, 0, pj_find(ver, "-", 0)), min) >= 0 }
