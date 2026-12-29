@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: superseded by ADR-0249
 ---
 
 # Package registry, `ax install`, and the lockfile — the bun-install moment

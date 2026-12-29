@@ -1,6 +1,6 @@
 # ADR-0249: Packages
 
-- Status: Proposed
+- Status: Accepted (2026-12-29)
 - Date: 2026-12-28
 - Tags: packages, projects, modules, tooling, ADR-0064, ADR-0122, ADR-0176, ADR-0181, ADR-0245, ADR-0246, ADR-0247
 - Beads: artex-1mai, artex-ma74.8
@@ -11,8 +11,8 @@
 
 A program can use its own files and `std`. It cannot use code from another project. The wish is the ease of bun, cargo and uv.
 
-ADR-0061 planned this in July, for a compiler that no longer exists. Kept from it: minimal version selection, a lock file with content
-hashes, one store per machine. Dropped: `artex.toml`, a registry as the first step, sources from git as an exception.
+ADR-0061 planned this in July, for a compiler that no longer exists. Kept from it: a lock file with content
+hashes, one store per machine. Dropped: minimal version selection, `artex.toml`, a registry as the first step, sources from git as an exception.
 
 Four facts about Artex decide much of the design. All were checked by running `ax`.
 
@@ -81,17 +81,23 @@ and asks for a rename, which nobody can do in a dependency. By that ADR's figure
 ### 3. Versions
 
 - Versions are `MAJOR.MINOR.PATCH`. For git, the tag `v1.4.0` is the version, and `version` in the package's file must agree.
-- **`1.4.0` means "at least 1.4.0, same major".** The version used is the highest of the minimums that the packages ask for. A new release
-  changes nothing until someone asks. No solver is needed.
-- `ax add` writes the newest version. `ax update` raises the minimums. For a package that only a dependency uses, it writes
-  `min https://.. = 1.4.2`, so that a fix below the first level does not have to wait.
+- **`1.4.0` means "at least 1.4.0, same major".** The version used is the newest full release of that major. A new major is never taken by itself.
+- **The lock file holds the versions.** A build changes only by `ax add`, `ax update` or an edit of `artex.pkg`. `ax add` and an edit resolve only what is
+  new; what the lock file names stays as it is while it still fits.
+- A pre-release (`2.0.0-beta.1`) is taken only when `artex.pkg` names it exactly.
+- **No solver is needed.** A package can only say "at least", so there are no conflicts to search through: start at the program, take the newest release of each
+  package and major that is asked for, and go on with what those ask for. The same tags give the same answer.
+- `ax update` moves everything, or one package with a name, to the newest. When there is a registry with true dates, it skips releases younger than a few days,
+  because bad ones are often found soon.
+- For a package that only a dependency uses, `min https://.. = 1.4.2` asks for a newer one than the dependency does.
 - **One version per major** in one program. For `0.x` the minor number counts as the major one, as in cargo.
 - Two majors of a package may stand side by side once types can share names. Their types are different types, and the error says so. Until then
   the second major is refused, with the two packages that ask for it.
 - A commit instead of a version is taken as it is. If two packages want different commits, that is an error.
 
-*Rejected:* the newest compatible version plus a lock file, as cargo, bun and uv do. It gives fixes sooner and also bad releases sooner,
-needs a solver, and makes the lock file a source of truth. *Rejected:* one version per package, as Elm does. One slow package
+*Rejected:* the highest of the stated minimums, as Go does. It was the first proposal here. Nothing changes until someone asks, but the lock file gives
+that too, and fixes in the packages below the first level hardly ever arrive. cargo, bun, npm and uv take the newest, and people expect it. The price:
+a bad release can arrive with an `ax add` or `ax update`. *Rejected:* one version per package, as Elm does. One slow package
 then holds back all others.
 
 ### 4. Lock file, hashes, cache
@@ -104,8 +110,8 @@ json 1.4.0 https://example.com/json 6f1c0b.. sha256:9a41.. may=-
 http 2.1.0 https://example.com/http 9d2f0c.. sha256:77be.. may=network
 ```
 
-- Versions follow from the `artex.pkg` files alone. The lock file adds what they cannot say: the commit, the hash of the content, and what the code
-  may do (point 6). A merge conflict is solved by running `ax install`.
+- The lock file says which versions are used. It also has the commit, the hash of the content, and what the code may do (point 6). A merge conflict is
+  solved by taking either side and running `ax install`, which adds what is missing.
 - **The hash is taken over the files, not over an archive:** SHA-256 of the sorted list of each file's SHA-256 and path. Archives of the same files
   can differ. The commit id is SHA-1 and only says where to look.
 - A package consists of its `.ax` files, `artex.pkg`, `README*` and `LICENSE*`. Nothing else is taken. Symbolic links, unsafe names and
@@ -254,14 +260,13 @@ in silence, so it should come first.
 Later, when builds get slow: take only the reachable functions of a package, as for `std` (ADR-0233), and check a package once per hash
 and compiler.
 
-## Questions for the user
+## Settled by the user (2026-12-29)
 
-1. **Versions: the highest stated minimum, or the newest that fits?** Recommended: the minimum. Nothing changes until `ax update`, and a bad release does
-   not arrive by itself. The price: fixes do not either, and it differs from bun, cargo and uv.
-2. **An update that may do more: refuse, or warn?** Recommended: refuse until `--allow`. The price is one more step for honest updates.
-3. **Modules of a package: hidden unless listed, or all visible?** Recommended: hidden. The price is one more line in `artex.pkg`.
-4. **`ax publish` with too small a version: refuse, or warn?** Recommended: refuse, with an override. The price is more major versions.
-5. **A registry: when, and who answers for it?** Recommended: not before people share packages through git. The price is long URLs until then.
+1. Versions: the newest full release of the same major, held by the lock file. Not the highest stated minimum, which was the proposal.
+2. An update that may do more is refused until `--allow`.
+3. Modules of a package are hidden unless `public` lists them.
+4. `ax publish` refuses too small a version, with an override.
+5. No central registry yet: local directories and git first.
 
 Not asked now: whether files and network should become effects in the row, as ADR-0011 once meant. It would make every signature say it, and
 change nearly every program. The report above does not need it.
