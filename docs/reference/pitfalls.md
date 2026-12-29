@@ -682,6 +682,8 @@ names it.
 ## Changed on 2026-12-29 (small things in the way)
 
 - **`-x` of the float `0.0` was `0.0`.** It is `-0.0` now, as in IEEE 754, on every tier and in a constant.
+- **A `///` between two variants was a variant**, and inside an expression an error. Where no `fn`, lemma or macro follows, `///` is a
+  comment like `//`.
 
 ## Changed on 2026-12-29 (names, mixed programs)
 

@@ -66,7 +66,7 @@ Output:
 |---|---|
 | `// text` | line comment, to the end of the line |
 | `/* text */` | block comment; block comments nest |
-| `/// text` | doc comment; a run of `///` lines attaches to the next `fn` and is shown by `ax doc` |
+| `/// text` | doc comment; a run of `///` lines attaches to the next `fn`, lemma or macro and is shown by `ax doc`; anywhere else it is a comment like `//` |
 
 ## Literals
 
