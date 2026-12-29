@@ -1,0 +1,464 @@
+// sqlite/cell - values in places that are used again.
+//
+// A `Value` is made anew for every row, and a normal build never gives its memory back. So a query that runs
+// works on cells: a fixed number of them, made once, which every row fills again. A text in a cell is not
+// copied. The cell says where it lies: on the page of the cursor, in the query, or in a pool.
+//
+// HOW LONG A TEXT IN A CELL LIVES: as long as its place. One that came from a row is good until the cursor
+// moves. `keep` copies it for longer.
+
+use bytes::{as_text, be32, buf, buf_at, buf_copy, buf_free, put_be, put_int, text_at, text_start}
+use real::{Digits, put_real}
+use value::{Aff, AffBlob, AffNone, AffReal, AffText, Coll, VBlob, VInt, VNull, VReal, VText, VWide, Value, apply_aff, cmp_str, cmp_values, truth, wide}
+
+pub let NULL = 0
+
+pub let INT = 1
+
+pub let WIDE = 2
+
+pub let REAL = 3
+
+pub let TEXT = 4
+
+pub let BLOB = 5
+
+/// One value. The first three fields are those of a `Str`, so that a text in a cell is one: see `str_of`.
+pub extern struct Cell {
+    one: i64,
+    size: i64,
+    at: Ptr[u8],
+    kind: i64,
+    // an integer; of one with 64 bits the high half, and the low one in `low`
+    n: i64,
+    low: i64,
+    x: f64,
+}
+
+// ── making them ────────────────────────────────────────────────────────────────────────────────────────
+
+/// `n` cells that hold NULL. Give them back with `free`.
+pub fn cells(n: i64) -> Ptr[Cell] {
+    let c = alloc[Cell](n + 1)
+    for i in 0..n { c[i].one := 1 }
+    c
+}
+
+pub fn copy(to: Ptr[Cell], from: Ptr[Cell]) -> i64 {
+    to[0] := from[0]
+    0
+}
+
+pub fn set_null(c: Ptr[Cell]) -> i64 {
+    c.kind := NULL
+    0
+}
+
+pub fn set_int(c: Ptr[Cell], n: i64) -> i64 {
+    c.kind := INT
+    c.n := n
+    0
+}
+
+/// The integer whose 64 bits are the halves `hi` (signed) and `lo`.
+pub fn set_halves(c: Ptr[Cell], hi: i64, lo: i64) -> i64 {
+    if hi >= -0x4000_0000 && hi < 0x4000_0000 { return set_int(c, hi << 32 | lo) }
+    c.kind := WIDE
+    c.n := hi
+    c.low := lo
+    0
+}
+
+/// A real, or NULL for what is not a number.
+pub fn set_real(c: Ptr[Cell], x: f64) -> i64 {
+    c.x := x
+    c.kind := if is_nan(c) { NULL } else { REAL }
+    0
+}
+
+/// The real with the 8 bytes at `p`, high byte first.
+pub fn set_real_at(c: Ptr[Cell], p: Ptr[u8], i: i64) -> i64 {
+    let w = words(c)
+    w[1] := be32(p, i)
+    w[0] := be32(p, i + 4)
+    c.kind := if is_nan(c) { NULL } else { REAL }
+    0
+}
+
+/// The `n` bytes at `p` as they lie there.
+pub fn set_bytes(c: Ptr[Cell], kind: i64, p: Ptr[u8], n: i64) -> i64 {
+    c.kind := kind
+    c.at := p
+    c.size := n
+    0
+}
+
+/// A text that is written in the program.
+pub fn set_word(c: Ptr[Cell], s: Str) -> i64 { set_bytes(c, TEXT, text_start(s), len(s)) }
+
+// the halves of the real: the low one first
+fn words(c: Ptr[Cell]) -> Ptr[u32] { buf_at(c as Ptr[u8], 48) as Ptr[u32] }
+
+fn is_nan(c: Ptr[Cell]) -> Bool {
+    let w = words(c)
+    let h = w[1] & 0x7FFF_FFFF
+    h > 0x7FF0_0000 || h == 0x7FF0_0000 && w[0] != 0
+}
+
+// ── reading them ───────────────────────────────────────────────────────────────────────────────────────
+
+/// The text or blob without a copy. It is good as long as the cell keeps it.
+pub fn str_of(c: Ptr[Cell]) -> Str { as_text(c as Ptr[u8]) }
+
+pub fn is_whole(c: Ptr[Cell]) -> Bool { c.kind == INT || c.kind == WIDE }
+
+/// The halves of an integer.
+pub fn high(c: Ptr[Cell]) -> i64 { if c.kind == INT { c.n >> 32 } else { c.n } }
+
+pub fn low(c: Ptr[Cell]) -> i64 { if c.kind == INT { c.n & 0xFFFF_FFFF } else { c.low } }
+
+/// The cell as a value of its own.
+pub fn value_of(c: Ptr[Cell]) -> Value {
+    let k = c.kind
+    if k == INT { VInt(c.n) } else if k == TEXT { VText(text_at(c.at, 0, c.size)) } else if k == REAL { VReal(c.x) } else if k == NULL { VNull } else if k == BLOB { VBlob(text_at(c.at, 0, c.size)) } else { VWide(c.n, c.low) }
+}
+
+/// Put `v` into `c`; its bytes go into `m`.
+pub fn set_value(c: Ptr[Cell], v: Value, m: Ptr[Pool]) -> i64 {
+    match v {
+        VNull => set_null(c),
+        VInt(n) => set_int(c, n),
+        VWide(h, l) => set_halves(c, h, l),
+        VReal(x) => set_real(c, x),
+        VText(s) => set_bytes(c, TEXT, pool_copy(m, text_start(s), len(s)), len(s)),
+        VBlob(s) => set_bytes(c, BLOB, pool_copy(m, text_start(s), len(s)), len(s)),
+    }
+}
+
+// ── a pool of bytes ────────────────────────────────────────────────────────────────────────────────────
+
+/// Room for the bytes that a row needs besides its page. Nothing in it moves; `pool_reset` empties it for the
+/// next row.
+pub extern struct Pool {
+    // the block in use. Its first 8 bytes say where the one before it is
+    block: Ptr[u8],
+    used: i64,
+    room: i64,
+}
+
+let HEAD = 16
+
+pub fn pool_new() -> Ptr[Pool] { alloc[Pool](1) }
+
+pub fn pool_free(m: Ptr[Pool]) -> i64 {
+    drop_blocks(m.block)
+    free(m)
+    0
+}
+
+fn drop_blocks(from: Ptr[u8]) -> i64 {
+    var b := from
+    while (b as i64) != 0 {
+        let older = (b as Ptr[Ptr[u8]])[0]
+        buf_free(b)
+        b := older
+    }
+    0
+}
+
+/// Empty the pool. One block stays.
+pub fn pool_reset(m: Ptr[Pool]) -> i64 {
+    if m.used == HEAD || m.room == 0 { return 0 }
+    let b = m.block as Ptr[Ptr[u8]]
+    drop_blocks(b[0])
+    b[0] := 0 as Ptr[u8]
+    m.used := HEAD
+    // one very large row does not keep its room for ever
+    if m.room > 1 << 20 {
+        buf_free(m.block)
+        m.block := 0 as Ptr[u8]
+        m.room := 0
+    }
+    0
+}
+
+/// Room for `size` bytes, and 16 more behind them that may be read. It begins at a multiple of 8.
+pub fn pool_take(m: Ptr[Pool], size: i64) -> Ptr[u8] {
+    let n = size + 7 & -8
+    if m.room == 0 || m.used + n > m.room {
+        // twice as large each time, up to a megabyte
+        let next = max(min(2 * m.room, 1 << 20), max(n + HEAD, 256))
+        let b = buf(next)
+        let link = b as Ptr[Ptr[u8]]
+        link[0] := m.block
+        m.block := b
+        m.room := next
+        m.used := HEAD
+    }
+    let p = buf_at(m.block, m.used)
+    m.used := m.used + n
+    p
+}
+
+pub fn pool_copy(m: Ptr[Pool], p: Ptr[u8], n: i64) -> Ptr[u8] {
+    if n == 0 { return p }
+    let to = pool_take(m, n)
+    buf_copy(to, 0, p, 0, n)
+    to
+}
+
+/// A cell in the pool with this value.
+pub fn cell_in(m: Ptr[Pool], v: Value) -> Ptr[Cell] {
+    let c = pool_take(m, sizeof[Cell]) as Ptr[Cell]
+    c.one := 1
+    set_value(c, v, m)
+    c
+}
+
+// ── a cell that owns its bytes ─────────────────────────────────────────────────────────────────────────
+
+/// A value that is kept over many rows, such as the largest one so far.
+pub extern struct Kept {
+    cell: Cell,
+    // the bytes that belong to it
+    own: Ptr[u8],
+    room: i64,
+}
+
+pub fn keep(k: Ptr[Kept], c: Ptr[Cell]) -> i64 {
+    let to = k as Ptr[Cell]
+    to[0] := c[0]
+    if c.kind < TEXT { return 0 }
+    if c.size > k.room {
+        buf_free(k.own)
+        // some more, so that a value that grows a little each time is not copied each time
+        k.room := c.size + c.size / 2 + 16
+        k.own := buf(k.room)
+    }
+    buf_copy(k.own, 0, c.at, 0, c.size)
+    to.at := k.own
+    0
+}
+
+/// Add the bytes of the text in `c` to the text that is kept.
+pub fn keep_more(k: Ptr[Kept], c: Ptr[Cell]) -> i64 {
+    let to = k as Ptr[Cell]
+    let have = if to.kind == TEXT { to.size } else { 0 }
+    if have + c.size > k.room {
+        let b = buf(2 * (have + c.size) + 16)
+        buf_copy(b, 0, k.own, 0, have)
+        buf_free(k.own)
+        k.own := b
+        k.room := 2 * (have + c.size) + 16
+    }
+    buf_copy(k.own, have, c.at, 0, c.size)
+    to.one := 1
+    set_bytes(to, TEXT, k.own, have + c.size)
+}
+
+// ── comparing ──────────────────────────────────────────────────────────────────────────────────────────
+
+// NULL, numbers, texts, blobs
+fn class(kind: i64) -> i64 { if kind >= TEXT { kind - 2 } else if kind == NULL { 0 } else { 1 } }
+
+/// The order of all values, as `cmp_values` has it.
+pub fn cmp_cells(a: Ptr[Cell], b: Ptr[Cell], coll: Coll) -> i64 {
+    let j = a.kind
+    let k = b.kind
+    if j == INT && k == INT { return if a.n < b.n { -1 } else if a.n == b.n { 0 } else { 1 } }
+    if j == REAL && k == REAL { return cmp_reals(a, b) }
+    let d = class(j) - class(k)
+    if d != 0 || j == NULL { return d }
+    if j == TEXT { return cmp_str(str_of(a), str_of(b), coll) }
+    if j == BLOB { return cmp_str(str_of(a), str_of(b), value::CollBinary) }
+    if j == INT && k == REAL && small(a.n) { return cmp_f64(itof(a.n), b.x) }
+    if j == REAL && k == INT && small(b.n) { return cmp_f64(a.x, itof(b.n)) }
+    cmp_values(value_of(a), value_of(b), coll)
+}
+
+// is it as an f64 what it is?
+fn small(n: i64) -> Bool { n < 0x20_0000_0000_0000 && n > -0x20_0000_0000_0000 }
+
+fn cmp_f64(x: f64, y: f64) -> i64 { if x < y { -1 } else if x == y { 0 } else { 1 } }
+
+// By their bits: the size of a real grows with them, and the first one is the sign
+fn cmp_reals(a: Ptr[Cell], b: Ptr[Cell]) -> i64 {
+    let v = words(a)
+    let w = words(b)
+    let ah = v[1]
+    let bh = w[1]
+    let al = v[0]
+    let bl = w[0]
+    if ah < 0x8000_0000 {
+        if bh < 0x8000_0000 { return if ah != bh { ah - bh } else { al - bl } }
+        // 0.0 equals -0.0
+        return if ah + al + bl == 0 && bh == 0x8000_0000 { 0 } else { 1 }
+    }
+    if bh >= 0x8000_0000 { return if ah != bh { bh - ah } else { bl - al } }
+    if bh + bl + al == 0 && ah == 0x8000_0000 { 0 } else { -1 }
+}
+
+/// A number that is not larger for the value that comes first, so that most comparisons need no more.
+pub fn rank_of(c: Ptr[Cell], coll: Coll) -> i64 {
+    let k = c.kind
+    if k == INT { return int_rank(c.n) }
+    if k == REAL {
+        let w = words(c)
+        let r = (w[1] & 0x7FFF_FFFF) << 28 | w[0] >> 4
+        return if w[1] > 0x7FFF_FFFF { -r } else { r }
+    }
+    if k == NULL { return -0x3FFF_FFFF_FFFF_FFFF }
+    if k == WIDE { return wide_rank(c.n, c.low) }
+    if k == BLOB { return 2 << 60 | first_bytes(c, false) }
+    1 << 60 | (match coll {
+        value::CollBinary => first_bytes(c, false),
+        value::CollNocase => first_bytes(c, true),
+        _ => 0,
+    })
+}
+
+// what an f64 of this number has: the place of its highest bit and the bits behind that
+fn int_rank(n: i64) -> i64 {
+    if n == 0 { return 0 }
+    // -2^62, whose size has one bit more than an integer here
+    if n < -0x3FFF_FFFF_FFFF_FFFF { return -(1085 << 48) }
+    var m := if n < 0 { -n } else { n }
+    var e := 1023 + 61
+    // the highest bit goes to place 61
+    if m < 1 << 30 {
+        m := m << 32
+        e := e - 32
+    }
+    if m < 1 << 46 {
+        m := m << 16
+        e := e - 16
+    }
+    if m < 1 << 54 {
+        m := m << 8
+        e := e - 8
+    }
+    if m < 1 << 58 {
+        m := m << 4
+        e := e - 4
+    }
+    if m < 1 << 60 {
+        m := m << 2
+        e := e - 2
+    }
+    if m < 1 << 61 {
+        m := m << 1
+        e := e - 1
+    }
+    // 48 bits behind the highest one are what `rank_of` takes of a real
+    let r = e << 48 | m >> 13 & 0xFFFF_FFFF_FFFF
+    if n < 0 { -r } else { r }
+}
+
+// the same for sizes from 2^62 to 2^63
+fn wide_rank(hi: i64, lo: i64) -> i64 {
+    if hi >= 0 { return 1085 << 48 | (hi & 0x3FFF_FFFF) << 18 | lo >> 14 }
+    let h = if lo > 0 { -hi - 1 } else { -hi }
+    let l = if lo > 0 { 0x1_0000_0000 - lo } else { 0 }
+    if h == 0x8000_0000 { -(1086 << 48) } else { -(1085 << 48 | (h & 0x3FFF_FFFF) << 18 | l >> 14) }
+}
+
+// the first 7 bytes as a number; `fold` makes small letters of A to Z
+fn first_bytes(c: Ptr[Cell], fold: Bool) -> i64 {
+    var r := 0
+    let n = c.size
+    let p = c.at
+    for i in 0..7 {
+        let b = if i < n { p[i] } else { 0 }
+        r := r << 8 | (if fold && b >= 65 && b <= 90 { b + 32 } else { b })
+    }
+    r
+}
+
+/// Convert as a comparison of this affinity does. What cannot be converted stays.
+pub fn cell_aff(c: Ptr[Cell], a: Aff, m: Ptr[Pool], d: Ptr[Digits]) -> i64 {
+    let k = c.kind
+    match a {
+        AffNone => 0,
+        AffBlob => 0,
+        AffText => if k == NULL || k >= TEXT { 0 } else { to_text(c, m, d) },
+        _ => {
+            // numbers stay but for integers in a REAL column
+            if k == TEXT || a == AffReal && is_whole(c) { with Region { set_value(c, apply_aff(value_of(c), a), m) } } else { 0 }
+        },
+    }
+}
+
+/// Make a text of the value, as SQL converts it; NULL stays.
+pub fn to_text(c: Ptr[Cell], m: Ptr[Pool], d: Ptr[Digits]) -> i64 {
+    let k = c.kind
+    if k == TEXT || k == NULL { return 0 }
+    if k == BLOB {
+        c.kind := TEXT
+        return 0
+    }
+    if k == WIDE { return with Region { set_value(c, VText(value::int_text(wide(c.n, c.low))), m) } }
+    let p = pool_take(m, 32)
+    let n = if k == INT { put_int(p, 0, c.n) } else { put_real(p, 0, words(c), 15, d) }
+    set_bytes(c, TEXT, p, n)
+}
+
+/// The truth of a value: 1 true, 0 false, 2 unknown (NULL).
+pub fn cell_truth(c: Ptr[Cell]) -> i64 {
+    let k = c.kind
+    if k == INT { return if c.n == 0 { 0 } else { 1 } }
+    if k == NULL { return 2 }
+    if k == REAL {
+        let w = words(c)
+        return if w[0] == 0 && w[1] & 0x7FFF_FFFF == 0 { 0 } else { 1 }
+    }
+    if k == WIDE { return 1 }
+    with Region { truth(value_of(c)) }
+}
+
+/// Write the number in the cell to byte `i` of `p`, a real with `digits` digits (15, or 17 for all it needs): how
+/// many bytes that took, 32 at most.
+pub fn put_number(p: Ptr[u8], i: i64, c: Ptr[Cell], digits: i64, d: Ptr[Digits]) -> i64 {
+    if c.kind == INT { return put_int(p, i, c.n) }
+    if c.kind == REAL { return put_real(p, i, words(c), digits, d) }
+    with Region {
+        let s = value::int_text(wide(c.n, c.low))
+        buf_copy(p, i, text_start(s), 0, len(s))
+        len(s)
+    }
+}
+
+/// The 8 bytes of a real, high byte first, to byte `i` of `p`.
+pub fn put_bits(p: Ptr[u8], i: i64, c: Ptr[Cell]) -> i64 {
+    let w = words(c)
+    put_be(p, i, w[1], 4)
+    put_be(p, i + 4, w[0], 4)
+}
+
+/// Is the real in `c` a whole number of up to 64 bits? Then it goes into `to` as an integer.
+pub fn whole_real(c: Ptr[Cell], to: Ptr[Cell]) -> Bool {
+    let w = words(c)
+    let e = w[1] >> 20 & 0x7FF
+    let minus = w[1] > 0x7FFF_FFFF
+    if e < 1023 {
+        set_int(to, 0)
+        return e == 0 && w[1] & 0xF_FFFF | w[0] == 0
+    }
+    let m = (w[1] & 0xF_FFFF | 0x10_0000) << 32 | w[0]
+    // the number is m * 2^(e - 1075)
+    let cut = 1075 - e
+    if cut > 0 {
+        let n = m >> cut
+        set_int(to, if minus { -n } else { n })
+        return n << cut == m
+    }
+    if cut >= -9 {
+        set_int(to, if minus { -(m << -cut) } else { m << -cut })
+        return true
+    }
+    if cut < -11 || cut == -11 && !(minus && m == 1 << 52) { return false }
+    // from 2^62 on, in halves
+    let h = m >> 32 + cut
+    let l = m << -cut & 0xFFFF_FFFF
+    if minus { set_halves(to, if l > 0 { -h - 1 } else { -h }, if l > 0 { 0x1_0000_0000 - l } else { 0 }) } else { set_halves(to, h, l) }
+    true
+}

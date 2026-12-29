@@ -1,15 +1,21 @@
 // sqlite/exec - running a planned query: the walk over the rows, groups, order and limits.
+//
+// Whatever a row needs is made once, before the first one: cursors, cells, pools (cell.ax). A row fills them again.
+// Only groups, the keys of DISTINCT and the rows that wait for their order take memory of their own.
 
-use eval::{Env, Ex, XCol, XColReal, XRowid, cond, ev}
+use cell::{BLOB, Cell, INT, Kept, NULL, Pool, REAL, TEXT, cell_in, cells, cmp_cells, high, keep, keep_more, low, pool_free, pool_new, pool_reset, set_halves, set_int, set_null, set_real, to_text, value_of}
+use eval::{Env, XCol, XColReal, XConst, XRowid, cond, ev}
 use fault::{Fault, corrupt, fail, sq_fail}
+use keys::{Keys, key_add, key_cells, key_find, key_new, keys_free, keys_new}
 use pager::{Pager}
 use plan::{AAvg, ACount, AConcat, AMax, AMin, ASum, ATotal, Agg, AggFn, Bound, PIndex, POne, PRange, PRowids, PScan, Path, Query, Sort}
-use sort::{cmp_lines, cmp_one, places}
+use real::{digits_free, digits_new}
+use row::{Row, values}
+use sort::{Sorter, sorter_add, sorter_free, sorter_new, sorter_next, sorter_wants}
 use schema::{Index, Table, coll_of}
-use std::list::{append, sort_by}
-use std::sb::{sb_new, sb_push, sb_build}
-use tree::{Cur, KeyPart, cmp_col, cmp_key, col_f64, col_small, col_type, col_value, cur_count, cur_find_rowid, cur_first, cur_free, cur_new, cur_next, cur_rowid, cur_seek_key, cur_seek_rowid}
-use value::{Coll, VInt, VNull, VReal, VText, Value, apply_aff, cmp_values, hi_of, int_add, int_f64, int_rem, int_sub, is_int, lo_of, to_f64, to_num, to_text, value_key, wide}
+use std::list::{append}
+use tree::{Cur, KeyPart, cmp_key, col_small, col_to, col_type, cur_count, cur_find_rowid, cur_first, cur_free, cur_new, cur_next, cur_seek_key, cur_seek_rowid}
+use value::{Coll, VInt, VNull, VText, Value, apply_aff, hi_of, int_add, int_f64, int_rem, int_sub, is_int, lo_of, to_num, wide}
 
 // ── the walk ───────────────────────────────────────────────────────────────────────────────────────────
 
@@ -20,82 +26,130 @@ struct Walk {
     // the table, and the index when the path has one
     t: Ptr[Cur],
     x: Ptr[Cur],
-    // which key is in turn, and has its walk begun
-    state: List[i64],
+    turn: Ptr[Turn],
+    // the key whose entries are walked over, and the value where a range ends: replaced for each key
+    key: List[List[KeyPart]],
+    stop: List[KeyPart],
+    // the primary key of a row, for a table without rowid
+    own: List[KeyPart],
+    // the values of those
+    pool: Ptr[Pool],
+    tmp: Ptr[Cell],
+}
+
+// which key is in turn, and has its walk begun
+extern struct Turn {
+    key: i64,
+    begun: Bool,
+}
+
+fn walk_new(pg: Ptr[Pager], q: Query, t: Ptr[Cur], x: Ptr[Cur]) -> Walk {
+    let m = pool_new()
+    let own = [KeyPart(v: cell_in(m, VNull), coll: coll_of(k.coll, pg.enc)[0], desc: k.desc) for k in q.table.key]
+    Walk(path: q.path, table: q.table, enc: pg.enc, t: t, x: x, turn: alloc[Turn](1), key: [[]], stop: [], own: own, pool: m, tmp: cells(1))
+}
+
+fn walk_free(w: Walk) -> i64 {
+    free(w.turn)
+    free(w.tmp)
+    pool_free(w.pool)
 }
 
 fn next_row(w: Walk) -> Bool performs sq_fail {
+    let turn = w.turn
     match w.path {
         PScan => {
-            if w.state[1] == 0 {
-                set(w.state, 1, 1)
+            if !turn.begun {
+                turn.begun := true
                 cur_first(w.t)
             }
             cur_next(w.t)
         },
         POne => {
-            set(w.state, 0, w.state[0] + 1)
-            w.state[0] == 1
+            turn.key := turn.key + 1
+            turn.key == 1
         },
-        PRowids(vs) => {
-            while w.state[0] < len(vs) {
-                let v = vs[w.state[0]]
-                set(w.state, 0, w.state[0] + 1)
-                if cur_find_rowid(w.t, hi_of(v), lo_of(v)) { return true }
-            }
-            false
-        },
+        PRowids(vs) => next_rowid(w, vs),
         PRange(lo, hi) => {
-            if w.state[1] == 0 {
-                set(w.state, 1, 1)
+            if !turn.begun {
+                turn.begun := true
                 if len(lo) > 0 { cur_seek_rowid(w.t, hi_of(lo[0]), lo_of(lo[0])) } else { cur_first(w.t) }
             }
-            cur_next(w.t) && (len(hi) == 0 || cmp_values(cur_rowid(w.t), hi[0], value::CollBinary) <= 0)
+            if !cur_next(w.t) { return false }
+            if len(hi) == 0 { return true }
+            let h = hi_of(hi[0])
+            w.t.rhi < h || w.t.rhi == h && w.t.rlo <= lo_of(hi[0])
         },
-        PIndex(x, keys, lo, hi) => {
-            while w.state[0] < len(keys) {
-                if next_entry(w, x, keys[w.state[0]], lo, hi) { return true }
-                set(w.state, 0, w.state[0] + 1)
-                set(w.state, 1, 0)
-            }
-            false
-        },
+        PIndex(x, keys, lo, hi) => next_of_keys(w, x, keys, lo, hi),
     }
 }
 
-fn part(x: Index, k: i64, v: Value, enc: i64) -> KeyPart { KeyPart(v: v, coll: coll_of(x.cols[k].coll, enc)[0], desc: x.cols[k].desc) }
+// the row of the next rowid that there is
+fn next_rowid(w: Walk, vs: List[Value]) -> Bool performs sq_fail {
+    let turn = w.turn
+    var found := false
+    while !found && turn.key < len(vs) {
+        let v = vs[turn.key]
+        turn.key := turn.key + 1
+        found := cur_find_rowid(w.t, hi_of(v), lo_of(v))
+    }
+    found
+}
 
-// the next entry of the index that begins with `key` and is in the range, and its row
-fn next_entry(w: Walk, x: Index, key: List[Value], lo: Bound, hi: Bound) -> Bool performs sq_fail {
-    let parts = [part(x, k, key[k], w.enc) for k in 0..len(key)]
+// the next entry for the key in turn, or for the one after it
+fn next_of_keys(w: Walk, x: Index, keys: List[List[Value]], lo: Bound, hi: Bound) -> Bool performs sq_fail {
+    let turn = w.turn
+    var found := false
+    while !found && turn.key < len(keys) {
+        found := next_entry(w, x, keys[turn.key], lo, hi)
+        if !found {
+            turn.key := turn.key + 1
+            turn.begun := false
+        }
+    }
+    found
+}
+
+fn part(w: Walk, x: Index, k: i64, v: Value) -> KeyPart { KeyPart(v: cell_in(w.pool, v), coll: coll_of(x.cols[k].coll, w.enc)[0], desc: x.cols[k].desc) }
+
+// stand before the first entry that begins with `key` and is in the range
+fn begin(w: Walk, x: Index, key: List[Value], lo: Bound, hi: Bound) -> i64 performs sq_fail {
+    let parts = [part(w, x, k, key[k]) for k in 0..len(key)]
     let n = len(key)
     let down = n < len(x.cols) && x.cols[n].desc
     let start = if down { hi } else { lo }
     let stop = if down { lo } else { hi }
-    if w.state[1] == 0 {
-        set(w.state, 1, 1)
-        if len(start.v) > 0 { cur_seek_key(w.x, append(parts, [part(x, n, start.v[0], w.enc)]), !start.incl) } else if len(stop.v) > 0 && !down {
-            // no comparison accepts NULL, and those come first
-            cur_seek_key(w.x, append(parts, [part(x, n, VNull, w.enc)]), true)
-        } else { cur_seek_key(w.x, parts, false) }
-    }
-    if !cur_next(w.x) || cmp_key(w.x, parts) != 0 { return false }
-    if len(stop.v) > 0 {
-        let p = part(x, n, stop.v[0], w.enc)
-        let c = cmp_col(w.x, n, p.v, p.coll)
-        let d = if down { -c } else { c }
-        if d > 0 || d == 0 && !stop.incl { return false }
+    w.turn.begun := true
+    set(w.key, 0, parts)
+    if len(stop.v) > 0 && len(w.stop) == 0 { push(w.stop, part(w, x, n, stop.v[0])) }
+    if len(start.v) > 0 { cur_seek_key(w.x, append(parts, [part(w, x, n, start.v[0])]), !start.incl, w.tmp) } else if len(stop.v) > 0 && !down {
+        // no comparison accepts NULL, and those come first
+        cur_seek_key(w.x, append(parts, [part(w, x, n, VNull)]), true, w.tmp)
+    } else { cur_seek_key(w.x, parts, false, w.tmp) }
+}
+
+// the next entry of the index that begins with `key` and is in the range, and its row
+fn next_entry(w: Walk, x: Index, key: List[Value], lo: Bound, hi: Bound) -> Bool performs sq_fail {
+    if !w.turn.begun { begin(w, x, key, lo, hi) }
+    if !cur_next(w.x) || cmp_key(w.x, w.key[0], w.tmp) != 0 { return false }
+    if len(w.stop) > 0 {
+        let p = w.stop[0]
+        col_to(w.x, len(key), w.tmp)
+        let c = cmp_cells(w.tmp, p.v, p.coll)
+        let d = if p.desc { -c } else { c }
+        if d > 0 || d == 0 && !(if p.desc { lo.incl } else { hi.incl }) { return false }
     }
     // a table without rowid is its own index
     if (w.x as i64) == (w.t as i64) { return true }
     if w.table.plain {
-        let full = [KeyPart(v: col_value(w.x, x.key_at[k]), coll: coll_of(w.table.key[k].coll, w.enc)[0], desc: w.table.key[k].desc) for k in 0..len(w.table.key)]
-        cur_seek_key(w.t, full, false)
-        if !cur_next(w.t) || cmp_key(w.t, full) != 0 { corrupt("the index `${x.name}` has an entry without a row") }
+        for k in 0..len(w.own) { col_to(w.x, x.key_at[k], w.own[k].v) }
+        cur_seek_key(w.t, w.own, false, w.tmp)
+        if !cur_next(w.t) || cmp_key(w.t, w.own, w.tmp) != 0 { corrupt("the index `${x.name}` has an entry without a row") }
         return true
     }
-    let id = col_value(w.x, len(x.cols))
-    if !is_int(id) || !cur_find_rowid(w.t, hi_of(id), lo_of(id)) { corrupt("the index `${x.name}` has an entry without a row") }
+    let id = w.tmp
+    col_to(w.x, len(x.cols), id)
+    if !cell::is_whole(id) || !cur_find_rowid(w.t, high(id), low(id)) { corrupt("the index `${x.name}` has an entry without a row") }
     true
 }
 
@@ -105,46 +159,80 @@ fn next_entry(w: Walk, x: Index, key: List[Value], lo: Bound, hi: Bound) -> Bool
 // then a real with the part that rounding lost (Kahan, Babuska, Neumaier).
 extern struct Acc {
     n: i64,
+    // the integer sum, and its low half when it is too large for one number
     sum: i64,
-    // the integer sum when it is too large for `sum`
-    big: Bool,
-    hi: i64,
     lo: i64,
+    big: Bool,
     approx: Bool,
     over: Bool,
     rsum: f64,
     rerr: f64,
-}
-
-struct Group {
-    key: List[Value],
-    acc: Ptr[Acc],
     // the least or largest value, or the text so far
-    best: List[Value],
-    texts: List[Dyn],
-    // what DISTINCT has seen
-    seen: List[Dyn],
-    slots: List[Value],
+    best: Ptr[Kept],
 }
 
-fn new_group(q: Query, key: List[Value]) -> Group {
-    Group(
-        key: key, acc: alloc[Acc](len(q.aggs) + 1), best: [VNull for a in q.aggs], texts: [if a.f == AConcat { sb_new(16) } else { 0 } for a in q.aggs],
-        seen: [if a.distinct { dict() } else { 0 } for a in q.aggs], slots: [VNull for x in q.slots],
-    )
+// All groups: of each one the states of the functions, and the values that the query takes from one of its rows
+extern struct Groups {
+    n: i64,
+    room: i64,
+    aggs: i64,
+    slots: i64,
+    acc: Ptr[Acc],
+    slot: Ptr[Kept],
+    // what DISTINCT inside of functions has seen
+    seen: Ptr[Keys],
 }
 
-fn kahan(a: Ptr[Acc], r: f64) -> i64 {
-    let p = alloc[f64](1)
-    p[0] := r
-    kahan_at(a, p)
-    free(p)
+fn groups_new(q: Query) -> Ptr[Groups] {
+    let g = alloc[Groups](1)
+    g.aggs := len(q.aggs)
+    g.slots := len(q.slots)
+    for a in q.aggs { if a.distinct && (g.seen as i64) == 0 { g.seen := keys_new() } }
+    g
+}
+
+fn groups_free(g: Ptr[Groups]) -> i64 {
+    for i in 0..g.n * g.aggs {
+        let b = g.acc[i].best
+        if (b as i64) != 0 {
+            free(b.own)
+            free(b)
+        }
+    }
+    for i in 0..g.n * g.slots { free(g.slot[i].own) }
+    free(g.acc)
+    free(g.slot)
+    keys_free(g.seen)
+    free(g)
     0
 }
 
-// add `p[0]`: a number that is handed over by its place takes no memory
-fn kahan_at(a: Ptr[Acc], p: Ptr[f64]) -> i64 {
-    let r = p[0]
+fn group_add(g: Ptr[Groups], q: Query) -> i64 {
+    if g.n == g.room {
+        let room = if g.room == 0 { 1 } else { 2 * g.room }
+        let acc = alloc[Acc](room * g.aggs + 1)
+        let slot = alloc[Kept](room * g.slots + 1)
+        for i in 0..g.n * g.aggs { acc[i] := g.acc[i] }
+        for i in 0..g.n * g.slots { slot[i] := g.slot[i] }
+        free(g.acc)
+        free(g.slot)
+        g.acc := acc
+        g.slot := slot
+        g.room := room
+    }
+    for i in 0..g.aggs {
+        match q.aggs[i].f {
+            AMin => { g.acc[g.n * g.aggs + i].best := alloc[Kept](1) },
+            AMax => { g.acc[g.n * g.aggs + i].best := alloc[Kept](1) },
+            AConcat => { g.acc[g.n * g.aggs + i].best := alloc[Kept](1) },
+            _ => 0,
+        }
+    }
+    g.n := g.n + 1
+    0
+}
+
+fn kahan(a: Ptr[Acc], r: f64) -> i64 {
     let s = a.rsum
     let t = s + r
     let x = if s < 0.0 { 0.0 - s } else { s }
@@ -181,7 +269,7 @@ fn go_approx(a: Ptr[Acc]) -> i64 {
     0
 }
 
-fn int_sum(a: Ptr[Acc]) -> Value { if a.big { wide(a.hi, a.lo) } else { VInt(a.sum) } }
+fn int_sum(a: Ptr[Acc]) -> Value { if a.big { wide(a.sum, a.lo) } else { VInt(a.sum) } }
 
 // two integers this small have a sum that fits
 fn half(n: i64) -> Bool { n < 0x2000_0000_0000_0000 && n > -0x2000_0000_0000_0000 }
@@ -192,7 +280,7 @@ fn add_small(a: Ptr[Acc], n: i64) -> i64 {
         a.sum := a.sum + n
         return 0
     }
-    add_int(a, VInt(n))
+    with Region { add_int(a, VInt(n)) }
 }
 
 fn add_int(a: Ptr[Acc], v: Value) -> i64 {
@@ -204,17 +292,32 @@ fn add_int(a: Ptr[Acc], v: Value) -> i64 {
         return kahan_int(a, v)
     }
     a.big := true
-    a.hi := hi_of(s)
+    a.sum := hi_of(s)
     a.lo := lo_of(s)
     0
 }
 
+fn add_real(a: Ptr[Acc], x: f64) -> i64 {
+    a.n := a.n + 1
+    if a.approx { a.over := false } else { with Region { go_approx(a) } }
+    kahan(a, x)
+}
+
+fn add_cell(a: Ptr[Acc], c: Ptr[Cell]) -> i64 {
+    let k = c.kind
+    if k == INT { return add_small(a, c.n) }
+    if k == REAL { return add_real(a, c.x) }
+    if k == NULL { return 0 }
+    with Region { add_value(a, value_of(c)) }
+}
+
+// integers of 64 bits, texts and blobs
 fn add_value(a: Ptr[Acc], v: Value) -> i64 {
     // a text that is a number counts as that number
     let w = match v {
         VText(s) => {
             let t = apply_aff(v, value::AffNumeric)
-            if t == v { VReal(to_f64(v)) } else { to_num(v) }
+            if t == v { value::VReal(value::to_f64(v)) } else { to_num(v) }
         },
         _ => v,
     }
@@ -222,10 +325,9 @@ fn add_value(a: Ptr[Acc], v: Value) -> i64 {
         VNull => 0,
         VInt(n) => add_small(a, n),
         _ => {
+            if !is_int(w) { return add_real(a, value::to_f64(w)) }
             a.n := a.n + 1
-            if is_int(w) { return add_int(a, w) }
-            if a.approx { a.over := false } else { go_approx(a) }
-            kahan(a, to_f64(w))
+            add_int(a, w)
         },
     }
 }
@@ -237,54 +339,56 @@ fn real_sum(a: Ptr[Acc]) -> f64 {
     if e != e || e == e + e && e != 0.0 { x } else { x + e }
 }
 
-fn real_value(x: f64) -> Value { if x != x { VNull } else { VReal(x) } }
-
-fn result(g: Group, i: i64, f: AggFn) -> Value performs sq_fail {
-    let a = g.acc[i]
+fn result(a: Ptr[Acc], f: AggFn, to: Ptr[Cell]) -> i64 performs sq_fail {
     match f {
-        ACount => VInt(a.n),
+        ACount => set_int(to, a.n),
         ASum => {
-            if a.n == 0 { return VNull }
-            if !a.approx { return int_sum(a) }
+            if a.n == 0 { return set_null(to) }
+            if !a.approx { return if a.big { set_halves(to, a.sum, a.lo) } else { set_int(to, a.sum) } }
             if a.over { fail("value", "integer overflow in sum()") }
-            real_value(real_sum(a))
+            set_real(to, real_sum(a))
         },
-        ATotal => real_value(if a.approx { real_sum(a) } else { int_f64(int_sum(a)) }),
-        AAvg => if a.n == 0 { VNull } else { real_value((if a.approx { real_sum(a) } else { int_f64(int_sum(a)) }) / itof(a.n)) },
-        AConcat => if a.n == 0 { VNull } else { VText(sb_build(g.texts[i])) },
-        _ => g.best[i],
+        ATotal => set_real(to, if a.approx { real_sum(a) } else { int_f64(int_sum(a)) }),
+        AAvg => if a.n == 0 { set_null(to) } else { set_real(to, (if a.approx { real_sum(a) } else { int_f64(int_sum(a)) }) / itof(a.n)) },
+        _ => {
+            to[0] := a.best.cell
+            0
+        },
     }
 }
 
-// one row for all functions of a group. The slots come from the first row, or from the one that has the
+// One row for all functions of group `g`. The slots come from the first row, or from the one that has the
 // least or largest value when the query asks for that
-fn step(q: Query, g: Group, env: Env, first: Bool) -> i64 performs sq_fail {
+fn step(q: Query, gs: Ptr[Groups], g: i64, env: Ptr[Env], first: Bool, tmp: Ptr[Cell]) -> i64 performs sq_fail {
     var take := first
+    let accs = gs.acc[g * gs.aggs]
     for i in 0..len(q.aggs) {
         let a = q.aggs[i]
-        let acc = g.acc[i]
+        let acc = accs[i]
         if len(a.arg) == 0 { acc.n := acc.n + 1 } else if a.f == AMin || a.f == AMax {
-            let v = ev(a.arg[0], env)
-            let old = g.best[i]
-            if old == VNull { take := true } else { take := false }
-            if v != VNull {
-                let d = if old == VNull { 1 } else { cmp_values(v, old, a.coll) * (if a.f == AMin { -1 } else { 1 }) }
-                if d > 0 {
-                    set(g.best, i, v)
-                    take := true
-                }
+            ev(a.arg[0], env, tmp)
+            let old = acc.best as Ptr[Cell]
+            take := old.kind == NULL
+            if tmp.kind != NULL && (take || cmp_cells(tmp, old, a.coll) * (if a.f == AMin { -1 } else { 1 }) > 0) {
+                keep(acc.best, tmp)
+                take := true
             }
         } else if !quick(a, acc, env) {
-            let v = ev(a.arg[0], env)
-            if v != VNull && fresh(g, i, a, v) { add(a, g, i, acc, v, env) }
+            ev(a.arg[0], env, tmp)
+            if tmp.kind != NULL && (!a.distinct || fresh(gs, g * gs.aggs + i, a, tmp)) { add(a, acc, env, tmp) }
         }
     }
-    if take { for i in 0..len(q.slots) { set(g.slots, i, ev(q.slots[i], env)) } }
+    if take {
+        for i in 0..len(q.slots) {
+            ev(q.slots[i], env, tmp)
+            keep(gs.slot[g * gs.slots + i], tmp)
+        }
+    }
     0
 }
 
-// a column that holds an integer goes into a sum without becoming a value first
-fn quick(a: Agg, acc: Ptr[Acc], env: Env) -> Bool performs sq_fail {
+// a column that holds a number goes into a sum without becoming a value first
+fn quick(a: Agg, acc: Ptr[Acc], env: Ptr[Env]) -> Bool performs sq_fail {
     if a.distinct || a.f == AConcat { return false }
     match a.arg[0] {
         XRowid if a.f != ACount => {
@@ -292,18 +396,6 @@ fn quick(a: Agg, acc: Ptr[Acc], env: Env) -> Bool performs sq_fail {
             // small enough for an i64
             if r.rhi > 0x1FFF_FFFF || r.rhi < 0 { return false }
             add_small(acc, r.rhi << 32 | r.rlo)
-            true
-        },
-        XColReal(k, i) => {
-            if a.f == ACount || !acc.approx || col_type(env.row, k) != 7 { return false }
-            let r = env.row
-            col_f64(r, k)
-            let x = r.tmp[0]
-            if x == x {
-                acc.n := acc.n + 1
-                acc.over := false
-                kahan_at(acc, r.tmp)
-            }
             true
         },
         XCol(k, i) => {
@@ -321,140 +413,175 @@ fn quick(a: Agg, acc: Ptr[Acc], env: Env) -> Bool performs sq_fail {
     }
 }
 
-fn fresh(g: Group, i: i64, a: Agg, v: Value) -> Bool {
-    if !a.distinct { return true }
-    let k = value_key(v, a.coll)
-    if has(g.seen[i], k) { return false }
-    insert(g.seen[i], k, 1)
-    true
+// is it the first time that function `i` of all groups gets this value?
+fn fresh(gs: Ptr[Groups], i: i64, a: Agg, v: Ptr[Cell]) -> Bool {
+    let s = gs.seen
+    key_new(s)
+    set_int(s.whole, i)
+    key_add(s, s.whole, value::CollBinary)
+    key_add(s, v, a.coll)
+    let n = s.n
+    key_find(s) == n
 }
 
-fn add(a: Agg, g: Group, i: i64, acc: Ptr[Acc], v: Value, env: Env) -> i64 performs sq_fail {
+// `tmp` holds the value, and the cells behind it are free
+fn add(a: Agg, acc: Ptr[Acc], env: Ptr[Env], tmp: Ptr[Cell]) -> i64 performs sq_fail {
     match a.f {
         ACount => {
             acc.n := acc.n + 1
             0
         },
         AConcat => {
-            if acc.n > 0 { sb_push(g.texts[i], if len(a.sep) > 0 { to_text(ev(a.sep[0], env)) } else { "," }) }
-            sb_push(g.texts[i], to_text(v))
+            if acc.n > 0 {
+                if len(a.sep) > 0 { ev(a.sep[0], env, tmp[1]) } else { cell::set_word(tmp[1], ",") }
+                // NULL adds nothing
+                if tmp[1].kind != NULL {
+                    to_text(tmp[1], env.pool, env.digits)
+                    keep_more(acc.best, tmp[1])
+                }
+            }
+            to_text(tmp, env.pool, env.digits)
+            keep_more(acc.best, tmp)
             acc.n := acc.n + 1
             0
         },
-        _ => add_value(acc, v),
+        _ => add_cell(acc, tmp),
     }
 }
 
 // ── results ────────────────────────────────────────────────────────────────────────────────────────────
 
-struct Line {
-    keys: List[Value],
-    row: List[Value],
+/// Who gets the rows: a function that reads the cells, or one that wants values of its own. It answers false to stop.
+pub enum Out {
+    Cells((Row) -> Bool),
+    Values((List[Value]) -> Bool),
 }
 
 // the way of a finished row out: DISTINCT, ORDER BY, OFFSET, LIMIT
 struct Sink {
     q: Query,
     order: List[Sort],
-    seen: Dyn,
-    // the rows that wait for their order, as the only element of a list, so that they can be replaced
-    lines: List[List[Line]],
-    // rows skipped, rows given out
-    count: List[i64],
-    f: (List[Value]) -> Bool,
+    seen: Ptr[Keys],
+    sorter: Ptr[Sorter],
+    // the keys and the results of the row in turn, each with room behind them for what they need on the way
+    keys: Ptr[Cell],
+    row: Row,
+    count: Ptr[Count],
+    out: Out,
 }
 
-// so few rows are wanted that they are kept in order all the time
-fn few(q: Query) -> Bool { q.limit >= 0 && q.limit < 65 && q.offset < 65 }
-
-// true: go on
-fn emit(s: Sink, env: Env) -> Bool performs sq_fail {
-    let q = s.q
-    let keys: List[Value] = list()
-    if len(s.order) > 0 {
-        let first = ev(s.order[0].e, env)
-        let ls = s.lines[0]
-        let full = few(q) && len(ls) == q.limit + q.offset
-        if full && cmp_one(s.order[0], ls[len(ls) - 1].keys[0], first) < 0 { return true }
-        push(keys, first)
-        for i in 1..len(s.order) { push(keys, ev(s.order[i].e, env)) }
-        // a row behind all that a LIMIT lets through is not computed, so it cannot fail either
-        if full && cmp_lines(s.order, ls[len(ls) - 1].keys, keys) <= 0 { return true }
-    }
-    let row: List[Value] = list()
-    for e in q.outs { push(row, ev(e, env)) }
-    if q.distinct {
-        let b = sb_new(32)
-        for i in 0..len(row) { sb_push(b, value_key(row[i], q.out_colls[i])) }
-        let k = sb_build(b)
-        if has(s.seen, k) { return true }
-        insert(s.seen, k, 1)
-    }
-    if len(s.order) == 0 { return give(s, row) }
-    let l = Line(keys: keys, row: row)
-    if few(q) {
-        sink_in(s, l)
-        return true
-    }
-    push(s.lines[0], l)
-    // with a LIMIT no more rows are kept than can still matter
-    if q.limit >= 0 && q.limit < 100_000 && q.offset < 100_000 && len(s.lines[0]) > 2 * (q.limit + q.offset) + 500 {
-        set(s.lines, 0, std::list::take(in_order(s), q.limit + q.offset))
-    }
-    true
+// rows skipped, rows given out
+extern struct Count {
+    skipped: i64,
+    given: i64,
 }
 
-// put `l` where it belongs among the others, which are in order; when there are enough, the last goes
-fn sink_in(s: Sink, l: Line) -> i64 {
-    let ls = s.lines[0]
-    if len(ls) < s.q.limit + s.q.offset { push(ls, l) }
-    var i := len(ls) - 1
-    while i > 0 && cmp_lines(s.order, ls[i - 1].keys, l.keys) > 0 {
-        set(ls, i, ls[i - 1])
-        i := i - 1
-    }
-    set(ls, i, l)
+fn sink_new(q: Query, limit: i64, out: Out) -> Sink {
+    let order = if ordered(q) { [] } else { q.order }
+    let none = 0 as Ptr[Sorter]
+    let most = if q.limit < 0 || q.limit > 1 << 40 || q.offset > 1 << 40 { -1 } else { q.limit + q.offset }
+    Sink(
+        q: q, order: order, seen: if q.distinct { keys_new() } else { 0 as Ptr[Keys] }, sorter: if len(order) > 0 { sorter_new(len(order), len(q.outs), most, limit) } else { none },
+        keys: cells(len(order) + q.cells), row: Row(cells: cells(len(q.outs) + q.cells), n: len(q.outs)), count: alloc[Count](1), out: out,
+    )
+}
+
+fn sink_free(s: Sink) -> i64 {
+    keys_free(s.seen)
+    sorter_free(s.sorter)
+    free(s.keys)
+    free(s.row.cells)
+    free(s.count)
     0
 }
 
-fn in_order(s: Sink) -> List[Line] {
-    let ls = s.lines[0]
-    // `sink_in` has done it already
-    if few(s.q) || len(ls) < 2 { return ls }
-    [ls[i] for i in places([l.keys for l in ls], s.order)]
+// true: go on
+fn emit(s: Sink, env: Ptr[Env]) -> Bool performs sq_fail {
+    let q = s.q
+    let sorted = len(s.order) > 0
+    // a row behind all that a LIMIT lets through is not computed, so it cannot fail either
+    if sorted && !q.distinct && !wanted(s, env) { return true }
+    let row = s.row.cells
+    for i in 0..len(q.outs) { ev(q.outs[i], env, row[i]) }
+    if q.distinct {
+        key_new(s.seen)
+        for i in 0..len(q.outs) { key_add(s.seen, row[i], q.out_colls[i]) }
+        let n = s.seen.n
+        // of equal rows the first one counts, also when a LIMIT leaves it out
+        if key_find(s.seen) < n || sorted && !wanted(s, env) { return true }
+    }
+    if !sorted { return give(s) }
+    sorter_add(s.sorter, s.order, s.keys, row)
+    true
 }
 
-fn give(s: Sink, row: List[Value]) -> Bool {
-    if s.count[0] < s.q.offset {
-        set(s.count, 0, s.count[0] + 1)
+// work out the keys of the row: can it be one of those that are given out?
+fn wanted(s: Sink, env: Ptr[Env]) -> Bool performs sq_fail {
+    let n = len(s.order)
+    ev(s.order[0].e, env, s.keys)
+    if !sorter_wants(s.sorter, s.order, s.keys, n > 1) { return false }
+    if n == 1 { return true }
+    for i in 1..n { ev(s.order[i].e, env, s.keys[i]) }
+    sorter_wants(s.sorter, s.order, s.keys, false)
+}
+
+fn give(s: Sink) -> Bool {
+    let c = s.count
+    if c.skipped < s.q.offset {
+        c.skipped := c.skipped + 1
         return true
     }
-    if s.q.limit >= 0 && s.count[1] >= s.q.limit { return false }
-    set(s.count, 1, s.count[1] + 1)
-    let f = s.f
-    f(row) && (s.q.limit < 0 || s.count[1] < s.q.limit)
+    if s.q.limit >= 0 && c.given >= s.q.limit { return false }
+    c.given := c.given + 1
+    let more = match s.out {
+        Cells(f) => f(s.row),
+        Values(f) => f(values(s.row)),
+    }
+    more && (s.q.limit < 0 || c.given < s.q.limit)
+}
+
+fn give_sorted(s: Sink) -> i64 performs sq_fail {
+    var going := true
+    while going && sorter_next(s.sorter, s.order, s.row.cells) { going := give(s) }
+    0
 }
 
 // ── running ────────────────────────────────────────────────────────────────────────────────────────────
 
-/// Run `q` and hand each row of the result to `f`, until it answers false. How many rows it got.
-pub fn run(pg: Ptr[Pager], q: Query, f: (List[Value]) -> Bool) -> i64 performs sq_fail {
+/// Run `q` and hand each row of the result to `out`, until that answers false. How many rows it got. Rows that wait for
+/// their order take about `limit` bytes of memory at most. What the plan holds is given back at the end: it runs once.
+pub fn run(pg: Ptr[Pager], q: Query, limit: i64, out: Out) -> i64 performs sq_fail {
     let t = cur_new(pg, q.table.root, q.table.plain, max(q.want, 1))
     t.once := q.path == PScan
     let x = index_cursor(pg, q, t)
-    let groups: List[Group] = list()
-    let s = Sink(q: q, order: if ordered(q) { [] } else { q.order }, seen: dict(), lines: [[]], count: [0, 0], f: f)
-    let w = Walk(path: q.path, table: q.table, enc: pg.enc, t: t, x: x, state: [0, 0])
+    let w = walk_new(pg, q, t, x)
+    let s = sink_new(q, limit, out)
+    let gs = groups_new(q)
+    let env = alloc[Env](1)
+    env.row := t
+    env.pool := pool_new()
+    env.digits := digits_new()
+    env.aggs := cells(len(q.aggs))
+    let tmp = cells(q.cells)
     let bad = try {
-        if q.limit != 0 { if q.grouped { run_groups(q, w, s, groups) } else { run_rows(q, w, s) } }
-        finish(s)
+        if q.limit != 0 { if q.grouped { run_groups(q, w, s, gs, env, limit, tmp) } else { run_rows(q, w, s, env, tmp) } }
+        if len(s.order) > 0 { give_sorted(s) }
         Fault(kind: "", msg: "", at: 0)
     } handle SqFail(e) => e
-    for g in groups { free(g.acc) }
+    let given = s.count.given
+    walk_free(w)
+    sink_free(s)
+    groups_free(gs)
+    digits_free(env.digits)
+    pool_free(env.pool)
+    free(env.aggs)
+    free(env)
+    free(tmp)
     if (x as i64) != (t as i64) && (x as i64) != 0 { cur_free(x) }
     cur_free(t)
+    pool_free(q.pool)
     if len(bad.kind) > 0 { sq_fail(bad) }
-    s.count[1]
+    given
 }
 
 fn index_cursor(pg: Ptr[Pager], q: Query, t: Ptr[Cur]) -> Ptr[Cur] {
@@ -477,12 +604,14 @@ fn ordered(q: Query) -> Bool {
     }
 }
 
-fn accepts(q: Query, env: Env) -> Bool performs sq_fail { len(q.filter) == 0 || cond(q.filter[0], env) == 1 }
+fn accepts(q: Query, env: Ptr[Env], tmp: Ptr[Cell]) -> Bool performs sq_fail { len(q.filter) == 0 || cond(q.filter[0], env, tmp) == 1 }
 
-fn run_rows(q: Query, w: Walk, s: Sink) -> i64 performs sq_fail {
-    let env = Env(row: w.t, slots: [], aggs: [])
+fn run_rows(q: Query, w: Walk, s: Sink, env: Ptr[Env], tmp: Ptr[Cell]) -> i64 performs sq_fail {
     var going := true
-    while going && next_row(w) { if accepts(q, env) { going := emit(s, env) } }
+    while going && next_row(w) {
+        pool_reset(env.pool)
+        if accepts(q, env, tmp) { going := emit(s, env) }
+    }
     0
 }
 
@@ -493,70 +622,76 @@ fn only_count(q: Query) -> Bool {
     true
 }
 
-fn run_groups(q: Query, w: Walk, s: Sink, groups: List[Group]) -> i64 performs sq_fail {
-    let env = Env(row: w.t, slots: [], aggs: [])
-    if len(q.group) == 0 {
-        let g = new_group(q, [])
-        push(groups, g)
-        if only_count(q) {
-            let n = cur_count(w.t)
-            for i in 0..len(q.aggs) { g.acc[i].n := n }
-        } else {
-            var first := true
-            while next_row(w) {
-                if accepts(q, env) {
-                    step(q, g, env, first)
-                    first := false
-                }
+fn run_groups(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit: i64, tmp: Ptr[Cell]) -> i64 performs sq_fail {
+    if len(q.group) > 0 { return run_keyed(q, w, s, gs, env, limit, tmp) }
+    group_add(gs, q)
+    if only_count(q) {
+        let n = cur_count(w.t)
+        for i in 0..len(q.aggs) { gs.acc[i].n := n }
+    } else {
+        var first := true
+        while next_row(w) {
+            pool_reset(env.pool)
+            if accepts(q, env, tmp) {
+                step(q, gs, 0, env, first, tmp)
+                first := false
             }
         }
-        give_group(q, g, s)
-        return 0
     }
-    let index = dict()
-    while next_row(w) {
-        if accepts(q, env) {
-            let key: List[Value] = list()
-            let b = sb_new(16)
-            for i in 0..len(q.group) {
-                let v = ev(q.group[i], env)
-                push(key, v)
-                sb_push(b, value_key(v, q.group_colls[i]))
-            }
-            let k = sb_build(b)
-            let at = get_or(index, k, -1) as i64
-            if at < 0 {
-                insert(index, k, len(groups))
-                push(groups, new_group(q, key))
-                step(q, groups[len(groups) - 1], env, true)
-            } else { step(q, groups[at], env, false) }
-        }
-    }
+    give_group(q, gs, 0, s, env, tmp)
+    0
+}
+
+fn run_keyed(q: Query, w: Walk, s: Sink, gs: Ptr[Groups], env: Ptr[Env], limit: i64, tmp: Ptr[Cell]) -> i64 performs sq_fail {
+    let keys = keys_new()
+    let n = len(q.group)
     // SQLite gives groups in the order of their keys
-    let colls = q.group_colls
-    let sorted: List[Group] = sort_by(groups, fn(a: Group, b: Group) => cmp_keys(a.key, b.key, colls))
-    for g in sorted { if !give_group(q, g, s) { return 0 } }
+    let order = [Sort(e: XRowid, desc: false, nulls_last: false, coll: c) for c in q.group_colls]
+    let sorter = sorter_new(n, 1, -1, limit)
+    let key = cells(n)
+    let number = cells(1)
+    let bad = try {
+        collect(q, w, gs, keys, env, tmp)
+        for g in 0..gs.n {
+            key_cells(keys, g, key, n)
+            set_int(number, g)
+            sorter_add(sorter, order, key, number)
+        }
+        var going := true
+        while going && sorter_next(sorter, order, number) { going := give_group(q, gs, number.n, s, env, tmp) }
+        Fault(kind: "", msg: "", at: 0)
+    } handle SqFail(e) => e
+    free(key)
+    free(number)
+    sorter_free(sorter)
+    keys_free(keys)
+    if len(bad.kind) > 0 { sq_fail(bad) }
     0
 }
 
-fn cmp_keys(a: List[Value], b: List[Value], colls: List[Coll]) -> i64 {
-    for i in 0..len(a) {
-        let d = cmp_values(a[i], b[i], colls[i])
-        if d != 0 { return d }
+// every row into its group
+fn collect(q: Query, w: Walk, gs: Ptr[Groups], keys: Ptr[Keys], env: Ptr[Env], tmp: Ptr[Cell]) -> i64 performs sq_fail {
+    while next_row(w) {
+        pool_reset(env.pool)
+        if accepts(q, env, tmp) {
+            key_new(keys)
+            for i in 0..len(q.group) {
+                ev(q.group[i], env, tmp)
+                key_add(keys, tmp, q.group_colls[i])
+            }
+            let before = keys.n
+            let g = key_find(keys)
+            if g == before { group_add(gs, q) }
+            step(q, gs, g, env, g == before, tmp)
+        }
     }
     0
 }
 
-fn give_group(q: Query, g: Group, s: Sink) -> Bool performs sq_fail {
-    let aggs: List[Value] = list()
-    for i in 0..len(q.aggs) { push(aggs, result(g, i, q.aggs[i].f)) }
-    let env = Env(row: 0 as Ptr[Cur], slots: g.slots, aggs: aggs)
-    if len(q.having) > 0 && cond(q.having[0], env) != 1 { return true }
+fn give_group(q: Query, gs: Ptr[Groups], g: i64, s: Sink, env: Ptr[Env], tmp: Ptr[Cell]) -> Bool performs sq_fail {
+    pool_reset(env.pool)
+    for i in 0..len(q.aggs) { result(gs.acc[g * gs.aggs + i], q.aggs[i].f, env.aggs[i]) }
+    env.slots := gs.slot[g * gs.slots]
+    if len(q.having) > 0 && cond(q.having[0], env, tmp) != 1 { return true }
     emit(s, env)
-}
-
-fn finish(s: Sink) -> i64 {
-    if len(s.order) == 0 { return 0 }
-    for l in in_order(s) { if !give(s, l.row) { return 0 } }
-    0
 }

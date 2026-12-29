@@ -1,0 +1,224 @@
+// sqlite/keys - a set of keys: for GROUP BY, DISTINCT and count(DISTINCT).
+//
+// A key is a few values in a row, written so that two keys have the same bytes exactly when all their values are
+// equal in SQL: 1 and 1.0, and 'a' and 'A' under NOCASE. The set gives each new key the next number.
+
+use bytes::{buf, buf_copy, buf_free, put_be, be32, same_bytes}
+use cell::{BLOB, Cell, INT, NULL, Pool, REAL, TEXT, WIDE, pool_free, pool_new, pool_take, set_bytes, set_halves, set_null, set_real_at, cells, whole_real}
+use value::{Coll, CollNocase, CollRtrim}
+
+pub extern struct Keys {
+    // the bytes of all keys, and where each begins: its length, its hash, its bytes
+    pool: Ptr[Pool],
+    at: Ptr[Ptr[u8]],
+    n: i64,
+    room: i64,
+    // a table with 2^k places: the number of a key and one more, or 0
+    table: Ptr[u32],
+    places: i64,
+    // the key that is being written, its bytes so far
+    key: Ptr[u8],
+    size: i64,
+    most: i64,
+    whole: Ptr[Cell],
+}
+
+pub fn keys_new() -> Ptr[Keys] {
+    let s = alloc[Keys](1)
+    s.pool := pool_new()
+    s.room := 16
+    s.at := alloc[Ptr[u8]](16)
+    s.places := 64
+    s.table := alloc[u32](64)
+    s.most := 256
+    s.key := buf(256)
+    s.whole := cells(1)
+    s
+}
+
+pub fn keys_free(s: Ptr[Keys]) -> i64 {
+    if (s as i64) == 0 { return 0 }
+    pool_free(s.pool)
+    free(s.at)
+    free(s.table)
+    buf_free(s.key)
+    free(s.whole)
+    free(s)
+    0
+}
+
+/// Begin a key.
+pub fn key_new(s: Ptr[Keys]) -> i64 {
+    s.size := 0
+    0
+}
+
+/// Add a value to the key.
+pub fn key_add(s: Ptr[Keys], c: Ptr[Cell], coll: Coll) -> i64 {
+    let more = cell_room(c)
+    if s.size + more > s.most {
+        let most = 2 * (s.size + more)
+        let b = buf(most)
+        buf_copy(b, 0, s.key, 0, s.size)
+        buf_free(s.key)
+        s.key := b
+        s.most := most
+    }
+    let from = s.size
+    if c.kind == REAL && whole_real(c, s.whole) {
+        s.size := from + put_cell(s.key, from, s.whole)
+        return 0
+    }
+    s.size := from + put_cell(s.key, from, c)
+    if c.kind != TEXT { return 0 }
+    // what the collation does not look at goes
+    match coll {
+        CollNocase => {
+            let p = s.key
+            for i in from + 5..s.size { if p[i] >= 65 && p[i] <= 90 { p[i] := p[i] + 32 } }
+        },
+        CollRtrim => {
+            while s.size > from + 5 && s.key[s.size - 1] == 32 { s.size := s.size - 1 }
+            put_be(s.key, from + 1, s.size - from - 5, 4)
+            0
+        },
+        _ => 0,
+    }
+    0
+}
+
+/// The number of the key: `s.n` as it was before when the key is new.
+pub fn key_find(s: Ptr[Keys]) -> i64 {
+    let n = s.size
+    let h = hash(s.key, n)
+    let mask = s.places - 1
+    var j := h & mask
+    var found := -1
+    while found < 0 && s.table[j] != 0 {
+        let p = s.at[s.table[j] - 1]
+        if be32(p, 4) == h && be32(p, 0) == n && same_bytes(p, 8, s.key, 0, n) { found := s.table[j] - 1 } else { j := j + 1 & mask }
+    }
+    if found >= 0 { return found }
+    let p = pool_take(s.pool, 8 + n)
+    put_be(p, 0, n, 4)
+    put_be(p, 4, h, 4)
+    buf_copy(p, 8, s.key, 0, n)
+    if s.n == s.room { more_keys(s) }
+    s.at[s.n] := p
+    s.n := s.n + 1
+    s.table[j] := s.n
+    if s.n * 2 > s.places { more_places(s) }
+    s.n - 1
+}
+
+fn more_keys(s: Ptr[Keys]) -> i64 {
+    let at = alloc[Ptr[u8]](2 * s.room)
+    buf_copy(at as Ptr[u8], 0, s.at as Ptr[u8], 0, 8 * s.room)
+    free(s.at)
+    s.at := at
+    s.room := 2 * s.room
+    0
+}
+
+fn more_places(s: Ptr[Keys]) -> i64 {
+    free(s.table)
+    s.places := 4 * s.places
+    let t = alloc[u32](s.places)
+    let mask = s.places - 1
+    for i in 0..s.n {
+        var j := be32(s.at[i], 4) & mask
+        while t[j] != 0 { j := j + 1 & mask }
+        t[j] := i + 1
+    }
+    s.table := t
+    0
+}
+
+fn hash(p: Ptr[u8], n: i64) -> i64 {
+    var h := n
+    var i := 0
+    // the bytes behind the end of a buffer may be read, and what is behind the end of a key is cut off
+    while i + 4 <= n {
+        h := mixed(h, be32(p, i))
+        i := i + 4
+    }
+    if i < n { h := mixed(h, be32(p, i) >> 8 * (4 - n + i)) }
+    h
+}
+
+fn mixed(h: i64, w: i64) -> i64 {
+    let x = (h ^ w) * 0x1A85_EC53
+    (x ^ x >> 27) & 0xFFFF_FFFF
+}
+
+/// Put the values of key `i` into `to`. Their bytes stay in the set.
+pub fn key_cells(s: Ptr[Keys], i: i64, to: Ptr[Cell], n: i64) -> i64 {
+    var at := 8
+    let p = s.at[i]
+    for k in 0..n { at := at + get_cell(p, at, to[k]) }
+    0
+}
+
+// ── values as bytes ────────────────────────────────────────────────────────────────────────────────────
+//
+// The first byte says what follows: 0 NULL, 1 to 8 an integer of so many bytes, 9 a real, 10 a text and 11 a blob,
+// both with their length in 4 bytes.
+
+/// Write the value in `c` to byte `i` of `p`: how many bytes that took. A text takes 5 more than it has.
+pub fn put_cell(p: Ptr[u8], i: i64, c: Ptr[Cell]) -> i64 {
+    let k = c.kind
+    if k == INT {
+        let n = c.n
+        let size = if n >= -0x80 && n < 0x80 { 1 } else if n >= -0x8000 && n < 0x8000 { 2 } else if n >= -0x80_0000 && n < 0x80_0000 { 3 } else if n >= -0x8000_0000 && n < 0x8000_0000 { 4 } else { 8 }
+        p[i] := size
+        put_be(p, i + 1, n, size)
+        return 1 + size
+    }
+    if k == NULL {
+        p[i] := 0
+        return 1
+    }
+    if k == REAL {
+        p[i] := 9
+        cell::put_bits(p, i + 1, c)
+        return 9
+    }
+    if k == WIDE {
+        p[i] := 8
+        put_be(p, i + 1, c.n, 4)
+        put_be(p, i + 5, c.low, 4)
+        return 9
+    }
+    p[i] := if k == TEXT { 10 } else { 11 }
+    put_be(p, i + 1, c.size, 4)
+    buf_copy(p, i + 5, c.at, 0, c.size)
+    5 + c.size
+}
+
+/// Read what `put_cell` wrote: how many bytes it has. A text in `c` lies where it was written.
+pub fn get_cell(p: Ptr[u8], i: i64, c: Ptr[Cell]) -> i64 {
+    let t = p[i]
+    if t == 0 {
+        set_null(c)
+        return 1
+    }
+    if t < 8 {
+        cell::set_int(c, bytes::be_int(p, i + 1, t))
+        return 1 + t
+    }
+    if t == 8 {
+        let h = be32(p, i + 1)
+        set_halves(c, if h >= 0x8000_0000 { h - 0x1_0000_0000 } else { h }, be32(p, i + 5))
+        return 9
+    }
+    if t == 9 {
+        set_real_at(c, p, i + 1)
+        return 9
+    }
+    let n = be32(p, i + 1)
+    set_bytes(c, if t == 10 { TEXT } else { BLOB }, bytes::buf_at(p, i + 5), n)
+    5 + n
+}
+
+/// How many bytes `put_cell` needs at most.
+pub fn cell_room(c: Ptr[Cell]) -> i64 { if c.kind >= TEXT { 5 + c.size } else { 9 } }

@@ -1,9 +1,12 @@
 // sqlite/funs - the functions of SQL on values, and the patterns of LIKE and GLOB.
 
+use bytes::{buf_at, find_byte, find_bytes, find_letter, text_start}
+use cell::{BLOB, Cell, INT, NULL, Pool, REAL, TEXT, WIDE, cmp_cells, pool_take, set_bytes, set_int, set_null, set_real, set_value, set_word, str_of, to_text, value_of}
 use fault::{fail, sq_fail}
+use real::{Digits}
 use std::sb::{sb_new, sb_build}
-use std::str::{fmt_fixed, to_lower, to_upper}
-use value::{Coll, VBlob, VInt, VNull, VReal, VText, Value, cmp_values, code_at, hex_text, hi_of, int_neg, int_of_f64, is_int, point, push_code, quoted, to_f64, to_int, to_text, type_name, utf16_of, utf8_of, width}
+use std::str::{fmt_fixed}
+use value::{Coll, VBlob, VInt, VNull, VReal, VText, Value, code_at, hex_text, hi_of, int_neg, int_of_f64, is_int, point, push_code, quoted, text_of, to_f64, to_int, utf16_of, utf8_of, width}
 
 pub enum Fn {
     FAbs,
@@ -79,46 +82,116 @@ fn blob(v: Value) -> Bool {
     }
 }
 
-/// Call `f`. The number of arguments was tested before.
-pub fn call_fn(f: Fn, xs: List[Value], coll: Coll) -> Value performs sq_fail {
-    let v = if len(xs) > 0 { xs[0] } else { VNull }
+/// Call `f` with the `n` arguments in the cells from `to` on; the result goes into the first. The functions that
+/// queries use most take no memory here, and the others go through `Value`.
+pub fn call_cells(f: Fn, to: Ptr[Cell], n: i64, coll: Coll, m: Ptr[Pool], g: Ptr[Digits]) -> i64 performs sq_fail {
+    let b = to[1]
+    let k = to.kind
     match f {
-        FTypeof => return VText(type_name(v)),
-        FQuote => return VText(quoted(v)),
-        FHex => return VText(hex_text(to_text(v))),
-        FChar => return char_fn(xs),
-        FNullif => return if !null(v) && !null(xs[1]) && cmp_values(v, xs[1], coll) == 0 { VNull } else { v },
+        FTypeof => return set_word(to, if k == NULL { "null" } else if k == INT || k == WIDE { "integer" } else if k == REAL { "real" } else if k == TEXT { "text" } else { "blob" }),
+        FNullif => return if k != NULL && b.kind != NULL && cmp_cells(to, b, coll) == 0 { set_null(to) } else { 0 },
+        FQuote => return slow(f, to, n, m),
+        FHex => return slow(f, to, n, m),
+        FChar => return slow(f, to, n, m),
         _ => 0,
     }
     // the others give NULL as soon as one argument is NULL
-    for x in xs { if null(x) { return VNull } }
+    for i in 0..n { if to[i].kind == NULL { set_null(to) } }
+    if to.kind == NULL { return 0 }
+    match f {
+        FLength => {
+            to_text(to, m, g)
+            set_int(to, if k == BLOB { to.size } else { count_chars(str_of(to)) })
+        },
+        FOctets => {
+            to_text(to, m, g)
+            set_int(to, to.size)
+        },
+        FAbs => if k == INT && to.n >= 0 { 0 } else if k == REAL { set_real(to, if to.x < 0.0 { 0.0 - to.x } else { to.x }) } else { slow(f, to, n, m) },
+        FLower => fold_text(to, 65, 32, m, g),
+        FUpper => fold_text(to, 97, -32, m, g),
+        // of equal ones max() takes the first and min() the last
+        FMax => {
+            for i in 1..n { if cmp_cells(to[i], to, coll) > 0 { to[0] := to[i] } }
+            0
+        },
+        FMin => {
+            for i in 1..n { if cmp_cells(to[i], to, coll) <= 0 { to[0] := to[i] } }
+            0
+        },
+        FSubstr => {
+            for i in 1..n { if to[i].kind != INT { with Region { set_value(to[i], to_int(value_of(to[i])), m) } } }
+            if k != BLOB { to_text(to, m, g) }
+            substr_cell(to, clamp_cell(b), if n > 2 { clamp_cell(to[2]) } else { ALL })
+        },
+        FTrim if n == 1 => trim_cell(to, true, true, m, g),
+        FLtrim if n == 1 => trim_cell(to, true, false, m, g),
+        FRtrim if n == 1 => trim_cell(to, false, true, m, g),
+        FInstr if n == 2 || k == BLOB && b.kind == BLOB => {
+            let raw = k == BLOB && b.kind == BLOB
+            to_text(to, m, g)
+            to_text(b, m, g)
+            let at = find_bytes(to.at, to.size, b.at, b.size)
+            set_int(to, if at < 0 { 0 } else if raw { at + 1 } else { chars_until(str_of(to), at) + 1 })
+        },
+        _ => slow(f, to, n, m),
+    }
+}
+
+fn slow(f: Fn, to: Ptr[Cell], n: i64, m: Ptr[Pool]) -> i64 performs sq_fail {
+    with Region {
+        let xs = [value_of(to[i]) for i in 0..n]
+        set_value(to, call_fn(f, xs), m)
+    }
+}
+
+// the letters from `first` on, 26 of them, moved by `by`
+fn fold_text(c: Ptr[Cell], first: i64, by: i64, m: Ptr[Pool], g: Ptr[Digits]) -> i64 {
+    to_text(c, m, g)
+    let p = c.at
+    let q = pool_take(m, c.size)
+    for i in 0..c.size { q[i] := if p[i] >= first && p[i] < first + 26 { p[i] + by } else { p[i] } }
+    set_bytes(c, TEXT, q, c.size)
+}
+
+fn trim_cell(c: Ptr[Cell], left: Bool, right: Bool, m: Ptr[Pool], g: Ptr[Digits]) -> i64 {
+    to_text(c, m, g)
+    let p = c.at
+    var a := 0
+    var b := c.size
+    if left { while a < b && p[a] == 32 { a := a + 1 } }
+    if right { while b > a && p[b - 1] == 32 { b := b - 1 } }
+    set_bytes(c, TEXT, buf_at(p, a), b - a)
+}
+
+/// Call one of the rarer functions. The number of arguments was tested before.
+fn call_fn(f: Fn, xs: List[Value]) -> Value performs sq_fail {
+    let v = if len(xs) > 0 { xs[0] } else { VNull }
+    match f {
+        FQuote => return VText(quoted(v)),
+        FHex => return VText(hex_text(text_of(v))),
+        FChar => return char_fn(xs),
+        _ => 0,
+    }
     match f {
         FAbs => abs_fn(v),
-        FLength => if blob(v) { VInt(len(to_text(v))) } else { VInt(count_chars(to_text(v))) },
-        FOctets => VInt(len(to_text(v))),
-        FOctets16 => VInt(if blob(v) { len(to_text(v)) } else { len(utf16_of(to_text(v), false)) }),
-        FLower => VText(to_lower(to_text(v))),
-        FUpper => VText(to_upper(to_text(v))),
-        FMax => extreme(xs, coll, 1),
-        FMin => extreme(xs, coll, -1),
+        FOctets16 => VInt(if blob(v) { len(text_of(v)) } else { len(utf16_of(text_of(v), false)) }),
         FSign => sign_fn(v),
         FRound => round_fn(v, xs),
-        FSubstr => substr_fn(v, to_int(xs[1]), if len(xs) > 2 { [to_int(xs[2])] } else { [] }),
         FTrim => trim_fn(v, xs, true, true),
         FLtrim => trim_fn(v, xs, true, false),
         FRtrim => trim_fn(v, xs, false, true),
         FInstr => {
             // a third argument says that the file is UTF-16, and which end comes first
-            if len(xs) == 2 || blob(v) && blob(xs[1]) { return instr_fn(v, xs[1]) }
             let big = xs[2] == VInt(1)
             instr_fn(unblob(v, big), unblob(xs[1], big))
         },
         FReplace => {
-            let from = to_text(xs[1])
-            if len(from) == 0 { VText(to_text(v)) } else { VText(std::str::replace(to_text(v), from, to_text(xs[2]))) }
+            let from = text_of(xs[1])
+            if len(from) == 0 { VText(text_of(v)) } else { VText(std::str::replace(text_of(v), from, text_of(xs[2]))) }
         },
         FUnicode => {
-            let s = to_text(v)
+            let s = text_of(v)
             if len(s) == 0 || ord(s) == 0 { VNull } else {
                 // an int of C, for what no character is
                 let c = point(code_at(s, 0))
@@ -127,12 +200,6 @@ pub fn call_fn(f: Fn, xs: List[Value], coll: Coll) -> Value performs sq_fail {
         },
         _ => VNull,
     }
-}
-
-// a text of SQL ends for some functions at its first zero byte
-fn before_zero(s: Str) -> Str {
-    for i in 0..len(s) { if ord(s[i]) == 0 { return substr(s, 0, i) } }
-    s
 }
 
 // the characters before the first zero byte
@@ -163,16 +230,6 @@ fn chars_until(s: Str, n: i64) -> i64 {
         k := k + 1
     }
     k
-}
-
-fn extreme(xs: List[Value], coll: Coll, sign: i64) -> Value {
-    var best := xs[0]
-    // of equal ones min() takes the last and max() the first
-    for x in xs {
-        let c = cmp_values(x, best, coll) * sign
-        if c > 0 || c == 0 && sign < 0 { best := x }
-    }
-    best
 }
 
 fn abs_fn(v: Value) -> Value performs sq_fail {
@@ -263,23 +320,29 @@ fn clamp_int(v: Value) -> i64 {
     }
 }
 
+// where a length that is not given ends
+let ALL = 0x4000_0000
+
+fn clamp_cell(c: Ptr[Cell]) -> i64 { if c.kind == INT { max(min(c.n, ALL), -ALL) } else if c.n < 0 { -ALL } else { ALL } }
+
 // SQLite's rules: positions count from 1, negative ones from the end, and a negative length takes the
 // characters before the position
-fn substr_fn(v: Value, start: Value, count: List[Value]) -> Value {
-    let raw = blob(v)
-    // a text ends at its first zero byte here, as in length()
-    let s = if raw { to_text(v) } else { before_zero(to_text(v)) }
-    if raw && len(s) == 0 { return VNull }
-    let n = if raw { len(s) } else { count_chars(s) }
-    var from := clamp_int(start)
-    var k := if len(count) > 0 { clamp_int(count[0]) } else { 0x4000_0000 }
+fn substr_cell(c: Ptr[Cell], start: i64, count: i64) -> i64 {
+    let raw = c.kind == BLOB
+    if raw && c.size == 0 { return set_null(c) }
+    if !raw {
+        // a text ends at its first zero byte here, as in length()
+        let end = find_byte(c.at, 0, c.size, 0)
+        if end >= 0 { c.size := end }
+    }
+    var from := start
+    var k := count
     let back = k < 0
     if back { k := -k }
     if from < 0 {
-        from := from + n
+        from := from + (if raw { c.size } else { count_chars(str_of(c)) })
         if from < 0 {
-            k := k + from
-            if k < 0 { k := 0 }
+            k := max(k + from, 0)
             from := 0
         }
     } else if from > 0 { from := from - 1 } else if k > 0 { k := k - 1 }
@@ -290,16 +353,20 @@ fn substr_fn(v: Value, start: Value, count: List[Value]) -> Value {
             from := 0
         }
     }
-    if k < 0 { k := 0 }
-    if raw { return VBlob(substr(s, from, min(k, max(n - from, 0)))) }
-    let a = char_start(s, from)
-    let rest = substr(s, a, len(s) - a)
-    VText(substr(rest, 0, char_start(rest, k)))
+    k := max(k, 0)
+    let p = c.at
+    if raw {
+        let a = min(from, c.size)
+        return set_bytes(c, BLOB, buf_at(p, a), min(k, c.size - a))
+    }
+    let a = char_start(str_of(c), from)
+    set_bytes(c, TEXT, buf_at(p, a), c.size - a)
+    set_bytes(c, TEXT, buf_at(p, a), char_start(str_of(c), k))
 }
 
 fn trim_fn(v: Value, xs: List[Value], left: Bool, right: Bool) -> Value {
-    let s = to_text(v)
-    let set = if len(xs) > 1 { to_text(xs[1]) } else { " " }
+    let s = text_of(v)
+    let set = if len(xs) > 1 { text_of(xs[1]) } else { " " }
     let chars: List[Str] = list()
     var i := 0
     while i < len(set) {
@@ -340,8 +407,8 @@ fn unblob(v: Value, big: Bool) -> Value {
 }
 
 fn instr_fn(v: Value, w: Value) -> Value {
-    let s = to_text(v)
-    let at = std::str::index_of(s, to_text(w))
+    let s = text_of(v)
+    let at = std::str::index_of(s, text_of(w))
     if at < 0 { return VInt(0) }
     if blob(v) && blob(w) { VInt(at + 1) } else { VInt(chars_until(s, at) + 1) }
 }
@@ -365,13 +432,16 @@ fn low(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
 /// `x LIKE pattern`; `esc` is the character of ESCAPE or "".
 pub fn like_match(pattern: Str, x: Str, esc: Str) -> Bool {
     let e = if len(esc) > 0 { point(code_at(esc, 0)) } else { -1 }
+    let n = len(x)
     var p := 0
     var i := 0
     // behind the last `%`, and where in the text it was tried
     var star := -1
     var from := 0
     var want := -1
-    while true {
+    // the answer, when it is known: 1 or 0
+    var done := -1
+    while done < 0 {
         var ok := false
         if p < len(pattern) {
             let r = code_at(pattern, p)
@@ -384,7 +454,7 @@ pub fn like_match(pattern: Str, x: Str, esc: Str) -> Bool {
                 i := skip_to(x, i, want)
                 from := i
                 ok := true
-            } else if i < len(x) {
+            } else if i < n {
                 let t = code_at(x, i)
                 if c == 95 && c != e {
                     p := p + 1
@@ -403,24 +473,29 @@ pub fn like_match(pattern: Str, x: Str, esc: Str) -> Bool {
                     }
                 }
             }
-        } else if i >= len(x) { return true }
+        } else if i >= n || star == p {
+            // the end of both, or a `%` at the end that takes the rest
+            ok := true
+            done := 1
+        }
         if !ok {
-            if star < 0 || from >= len(x) { return false }
-            from := skip_to(x, from + width(code_at(x, from)), want)
-            i := from
-            p := star
+            if star < 0 || from >= n { done := 0 } else {
+                from := skip_to(x, from + width(code_at(x, from)), want)
+                i := from
+                p := star
+            }
         }
     }
-    false
+    done == 1
 }
 
 // a character of a pattern that stands for itself, as a small letter; -1 for the others
 fn plain(c: i64, e: i64) -> i64 { if c < 128 && c != 37 && c != 95 && c != e { low(c) } else { -1 } }
 
 fn skip_to(x: Str, i: i64, want: i64) -> i64 {
-    var k := i
-    if want >= 0 { while k < len(x) && low(ord(x[k])) != want { k := k + 1 } }
-    k
+    if want < 0 { return i }
+    let at = find_letter(text_start(x), i, len(x), want)
+    if at < 0 { len(x) } else { at }
 }
 
 /// `x GLOB pattern`
@@ -429,7 +504,9 @@ pub fn glob_match(pattern: Str, x: Str) -> Bool {
     var i := 0
     var star := -1
     var from := 0
-    while true {
+    // the answer, when it is known: 1 or 0
+    var done := -1
+    while done < 0 {
         var ok := false
         if p < len(pattern) {
             let r = code_at(pattern, p)
@@ -454,15 +531,19 @@ pub fn glob_match(pattern: Str, x: Str) -> Bool {
                     ok := true
                 }
             }
-        } else if i >= len(x) { return true }
+        } else if i >= len(x) || star == p {
+            ok := true
+            done := 1
+        }
         if !ok {
-            if star < 0 || from >= len(x) { return false }
-            from := from + width(code_at(x, from))
-            i := from
-            p := star
+            if star < 0 || from >= len(x) { done := 0 } else {
+                from := from + width(code_at(x, from))
+                i := from
+                p := star
+            }
         }
     }
-    false
+    done == 1
 }
 
 // does the set that begins at `at` hold the character `c`? The place behind the set, or -1

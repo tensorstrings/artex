@@ -1,19 +1,26 @@
 // sqlite/eval - expressions whose names are resolved, and their values for a row.
+//
+// A value goes into a cell that the caller names. The cells behind it are free for what is needed on the way:
+// `a + b` puts `a` into `to[0]` and `b` into `to[1]`, and whatever `b` needs lies behind that. So a row takes no
+// memory. `need` tells how many cells that is. What is rare goes through `Value` and a region.
 
+use cell::{BLOB, Cell, INT, Kept, NULL, Pool, REAL, TEXT, WIDE, cell_aff, cell_truth, cmp_cells, copy, set_bytes, set_int, set_null, set_real, set_value, set_word, str_of, to_text, value_of}
 use fault::{fail, sq_fail}
-use funs::{FCoalesce, FIif, Fn, call_fn, glob_match, like_match}
+use funs::{FCoalesce, FIif, Fn, call_cells, glob_match, like_match}
 use parse::{CEq, CGe, CGt, CIs, CIsNot, CLe, CLt, CNe, CmpOp}
-use tree::{Cur, cmp_col, col_type, col_value, cur_rowid}
-use value::{Aff, Coll, Op, VInt, VNull, VReal, VText, VBlob, Value, apply_aff, arith, bit_not, cast, cmp_values, int_f64, is_int, negate, to_f64, to_text, truth, utf16_of, utf8_of}
+use real::{Digits}
+use tree::{Cur, col_to, col_type, rowid_to}
+use value::{Add, Aff, Coll, Concat, BitAnd, BitOr, Div, Mul, Op, Rem, Shr, Sub, VReal, VText, Value, arith, bit_not, cast, int_f64, negate, to_f64, utf16_of, utf8_of}
 
 pub enum Ex {
-    XConst(Value),
+    // the same value twice: for the plan, and for the rows
+    XConst(Value, Ptr[Cell]),
     // a column: its place in the row, and its number in the table
     XCol(i64, i64),
     // a REAL column: the file may hold it as an integer
     XColReal(i64, i64),
     // a column that older rows lack, its value there, and is it a REAL one
-    XColNew(i64, i64, Value, Bool),
+    XColNew(i64, i64, Ptr[Cell], Bool),
     XRowid,
     // a value taken from one row of a group, and the result of an aggregate function
     XSlot(i64),
@@ -27,8 +34,8 @@ pub enum Ex {
     XAnd(Ex, Ex),
     XOr(Ex, Ex),
     XCmp(CmpOp, Ex, Ex, Aff, Coll),
-    // the same for a column and a constant that need no conversion
-    XColCmp(CmpOp, i64, i64, Value, Coll),
+    // the same for a column and a constant that need no conversion; the flag: is it a REAL column
+    XColCmp(CmpOp, i64, i64, Bool, Value, Ptr[Cell], Coll),
     // IS TRUE and its kin: the truth asked for, and is it IS NOT
     XTruth(Ex, i64, Bool),
     XIn(Ex, List[Ex], Aff, Coll),
@@ -44,79 +51,195 @@ pub enum Ex {
 }
 
 /// What an expression is evaluated for: the row under a cursor, or a finished group.
-pub struct Env {
+pub extern struct Env {
     row: Ptr[Cur],
-    slots: List[Value],
-    aggs: List[Value],
+    slots: Ptr[Kept],
+    aggs: Ptr[Cell],
+    // texts that are made on the way. The caller empties it for each row
+    pool: Ptr[Pool],
+    digits: Ptr[Digits],
 }
 
-fn of_truth(t: i64) -> Value { if t == 2 { VNull } else { VInt(t) } }
-
-/// The value of `e`.
-pub fn ev(e: Ex, env: Env) -> Value performs sq_fail {
+/// Put the value of `e` into `to`. A text in it is good until the cursor moves or `env.pool` is emptied.
+pub fn ev(e: Ex, env: Ptr[Env], to: Ptr[Cell]) -> i64 performs sq_fail {
     match e {
-        XConst(v) => v,
-        XCol(k, i) => col_value(env.row, k),
-        XColReal(k, i) => as_real(col_value(env.row, k)),
+        XCol(k, i) => col_to(env.row, k, to),
+        XColReal(k, i) => {
+            col_to(env.row, k, to)
+            as_real(to)
+        },
+        XConst(v, c) => copy(to, c),
+        XRowid => rowid_to(env.row, to),
+        XSlot(i) => copy(to, env.slots[i].cell),
+        XAgg(i) => copy(to, env.aggs[i]),
+        XArith(op, a, b) => {
+            ev(a, env, to)
+            ev(b, env, to[1])
+            calc(op, env, to)
+        },
         XColNew(k, i, first, real) => {
-            if col_type(env.row, k) < 0 { return first }
-            let v = col_value(env.row, k)
-            if real { as_real(v) } else { v }
-        },
-        XRowid => cur_rowid(env.row),
-        XSlot(i) => env.slots[i],
-        XAgg(i) => env.aggs[i],
-        XArith(op, a, b) => arith(op, ev(a, env), ev(b, env)),
-        XNeg(a) => negate(ev(a, env)),
-        XBits(a) => bit_not(ev(a, env)),
-        XCast(a, aff) => cast(ev(a, env), aff),
-        XCase(ws, other) => {
-            var i := 0
-            while i < len(ws) {
-                if cond(ws[i], env) == 1 { return ev(ws[i + 1], env) }
-                i := i + 2
+            if col_type(env.row, k) < 0 { copy(to, first) } else {
+                col_to(env.row, k, to)
+                if real { as_real(to) }
             }
-            ev(other, env)
+            0
         },
-        XCall(f, xs, coll) => call(f, xs, coll, env),
+        XNeg(a) => {
+            ev(a, env, to)
+            if to.kind == INT && to.n > -0x3FFF_FFFF_FFFF_FFFF { set_int(to, -to.n) } else if to.kind == REAL { set_real(to, 0.0 - to.x) } else { with Region { set_value(to, negate(value_of(to)), env.pool) } }
+        },
+        XBits(a) => {
+            ev(a, env, to)
+            if to.kind == INT { set_int(to, ~to.n) } else { with Region { set_value(to, bit_not(value_of(to)), env.pool) } }
+        },
+        XCast(a, aff) => {
+            ev(a, env, to)
+            cast_cell(to, aff, env)
+        },
+        XCase(ws, other) => {
+            // no `return` inside the loop: it would take memory
+            var i := 0
+            while i < len(ws) && cond(ws[i], env, to) != 1 { i := i + 2 }
+            ev(if i < len(ws) { ws[i + 1] } else { other }, env, to)
+        },
+        XCall(f, xs, coll) => call_to(f, xs, coll, env, to),
         XBlobText(a, big, real) => {
-            match ev(a, env) {
-                VBlob(s) => if real { VReal(to_f64(VText(utf8_of(s, big)))) } else { VText(utf8_of(s, big)) },
-                v => v,
+            ev(a, env, to)
+            if to.kind != BLOB { return 0 }
+            with Region {
+                let s = utf8_of(str_of(to), big)
+                set_value(to, if real { VReal(to_f64(VText(s))) } else { VText(s) }, env.pool)
             }
         },
         XTextBlob(a, big, all) => {
-            match ev(a, env) {
-                VText(s) => VBlob(utf16_of(s, big)),
-                VNull => VNull,
-                VBlob(s) => VBlob(s),
-                v => if all { VBlob(utf16_of(to_text(v), big)) } else { v },
-            }
+            ev(a, env, to)
+            if to.kind == NULL || to.kind == BLOB || to.kind != TEXT && !all { return 0 }
+            to_text(to, env.pool, env.digits)
+            with Region { set_value(to, value::VBlob(utf16_of(str_of(to), big)), env.pool) }
         },
-        _ => of_truth(cond(e, env)),
+        _ => {
+            let t = cond(e, env, to)
+            if t == 2 { set_null(to) } else { set_int(to, t) }
+        },
     }
 }
 
-fn as_real(v: Value) -> Value { if is_int(v) { VReal(int_f64(v)) } else { v } }
+fn as_real(c: Ptr[Cell]) -> i64 { if c.kind == INT { set_real(c, itof(c.n)) } else if c.kind == WIDE { set_real(c, int_f64(value_of(c))) } else { 0 } }
 
-fn call(f: Fn, xs: List[Ex], coll: Coll, env: Env) -> Value performs sq_fail {
+fn cast_cell(c: Ptr[Cell], a: Aff, env: Ptr[Env]) -> i64 {
+    match a {
+        value::AffText => return to_text(c, env.pool, env.digits),
+        value::AffInteger => { if c.kind == INT { return 0 } },
+        value::AffReal => { if c.kind == REAL { return 0 } else if c.kind == INT { return as_real(c) } },
+        _ => 0,
+    }
+    with Region { set_value(c, cast(value_of(c), a), env.pool) }
+}
+
+// ── arithmetic ─────────────────────────────────────────────────────────────────────────────────────────
+
+// sums of two such integers fit, and so do quotients
+fn half(n: i64) -> Bool { n < 0x1000_0000_0000_0000 && n > -0x1000_0000_0000_0000 }
+
+fn quarter(n: i64) -> Bool { n < 0x4000_0000 && n > -0x4000_0000 }
+
+fn number(c: Ptr[Cell]) -> f64 { if c.kind == INT { itof(c.n) } else { c.x } }
+
+// `to[0] := to[0] op to[1]`
+fn calc(op: Op, env: Ptr[Env], to: Ptr[Cell]) -> i64 {
+    let b = to[1]
+    if to.kind == NULL || b.kind == NULL { return set_null(to) }
+    if to.kind == INT && b.kind == INT && half(to.n) && half(b.n) {
+        let m = to.n
+        let n = b.n
+        match op {
+            Add => return set_int(to, m + n),
+            Sub => return set_int(to, m - n),
+            Mul => { if quarter(m) && quarter(n) { return set_int(to, m * n) } },
+            Div => return if n == 0 { set_null(to) } else { set_int(to, m / n) },
+            Rem => return if n == 0 { set_null(to) } else { set_int(to, m % n) },
+            BitAnd => return set_int(to, m & n),
+            BitOr => return set_int(to, m | n),
+            Shr => { if n >= 0 && n < 62 { return set_int(to, m >> n) } },
+            _ => 0,
+        }
+    } else if (to.kind == REAL || to.kind == INT) && (b.kind == REAL || b.kind == INT) && (to.kind == REAL || b.kind == REAL) {
+        let x = number(to)
+        let y = number(b)
+        match op {
+            Add => return set_real(to, x + y),
+            Sub => return set_real(to, x - y),
+            Mul => return set_real(to, x * y),
+            Div => return if y == 0.0 { set_null(to) } else { set_real(to, x / y) },
+            _ => 0,
+        }
+    }
+    if op == Concat { return join(env, to) }
+    with Region { set_value(to, arith(op, value_of(to), value_of(b)), env.pool) }
+}
+
+fn join(env: Ptr[Env], to: Ptr[Cell]) -> i64 {
+    let b = to[1]
+    to_text(to, env.pool, env.digits)
+    to_text(b, env.pool, env.digits)
+    let p = cell::pool_take(env.pool, to.size + b.size)
+    bytes::buf_copy(p, 0, to.at, 0, to.size)
+    bytes::buf_copy(p, to.size, b.at, 0, b.size)
+    set_bytes(to, TEXT, p, to.size + b.size)
+}
+
+// ── functions ──────────────────────────────────────────────────────────────────────────────────────────
+
+fn call_to(f: Fn, xs: List[Ex], coll: Coll, env: Ptr[Env], to: Ptr[Cell]) -> i64 performs sq_fail {
     match f {
         // the two that do not look at all their arguments
         FCoalesce => {
-            for x in xs {
-                let v = ev(x, env)
-                if v != VNull { return v }
+            var i := 0
+            set_null(to)
+            while i < len(xs) && to.kind == NULL {
+                ev(xs[i], env, to)
+                i := i + 1
             }
-            VNull
+            0
         },
-        FIif => if cond(xs[0], env) == 1 { ev(xs[1], env) } else if len(xs) > 2 { ev(xs[2], env) } else { VNull },
+        FIif => if cond(xs[0], env, to) == 1 { ev(xs[1], env, to) } else if len(xs) > 2 { ev(xs[2], env, to) } else { set_null(to) },
         _ => {
-            let vs: List[Value] = list()
-            for x in xs { push(vs, ev(x, env)) }
-            call_fn(f, vs, coll)
+            for i in 0..len(xs) { ev(xs[i], env, to[i]) }
+            call_cells(f, to, len(xs), coll, env.pool, env.digits)
         },
     }
 }
+
+/// How many cells `ev` and `cond` use for `e`.
+pub fn need(e: Ex) -> i64 {
+    match e {
+        XArith(op, a, b) => max(need(a), 1 + need(b)),
+        XNeg(a) => need(a),
+        XBits(a) => need(a),
+        XCast(a, aff) => need(a),
+        XNot(a) => need(a),
+        XAnd(a, b) => max(need(a), need(b)),
+        XOr(a, b) => max(need(a), need(b)),
+        XCmp(op, a, b, aff, coll) => max(need(a), 1 + need(b)),
+        XTruth(a, want, neg) => need(a),
+        XIn(a, xs, aff, coll) => max(need(a), 1 + widest(xs, 0)),
+        XLike(glob, a, b, esc) => max(max(need(a), 1 + need(b)), 2 + widest(esc, 0)),
+        XCase(ws, other) => max(widest(ws, 0), need(other)),
+        XCall(f, xs, coll) => max(1, widest(xs, 1)),
+        XBlobText(a, big, real) => need(a),
+        XTextBlob(a, big, all) => need(a),
+        _ => 1,
+    }
+}
+
+// `step`: how much further on each one begins than the one before it
+fn widest(xs: List[Ex], step: i64) -> i64 {
+    var n := 1
+    for i in 0..len(xs) { n := max(n, i * step + need(xs[i])) }
+    n
+}
+
+// ── conditions ─────────────────────────────────────────────────────────────────────────────────────────
 
 fn holds(op: CmpOp, d: i64) -> i64 {
     let yes = match op {
@@ -132,82 +255,102 @@ fn holds(op: CmpOp, d: i64) -> i64 {
     if yes { 1 } else { 0 }
 }
 
-fn is_null_v(v: Value) -> Bool {
-    match v {
-        VNull => true,
-        _ => false,
-    }
-}
-
-/// The truth of `e`: 1 true, 0 false, 2 unknown.
-pub fn cond(e: Ex, env: Env) -> i64 performs sq_fail {
+/// The truth of `e`: 1 true, 0 false, 2 unknown. `to` and the cells behind it are changed.
+pub fn cond(e: Ex, env: Ptr[Env], to: Ptr[Cell]) -> i64 performs sq_fail {
     match e {
-        XColCmp(op, k, i, v, coll) => {
-            if col_type(env.row, k) <= 0 { 2 } else { holds(op, cmp_col(env.row, k, v, coll)) }
+        XColCmp(op, k, i, real, v, c, coll) => {
+            col_to(env.row, k, to)
+            if real { as_real(to) }
+            if to.kind == NULL { 2 } else { holds(op, cmp_cells(to, c, coll)) }
         },
         XAnd(a, b) => {
-            let x = cond(a, env)
+            let x = cond(a, env, to)
             if x == 0 { return 0 }
-            let y = cond(b, env)
+            let y = cond(b, env, to)
             if y == 0 { 0 } else if x == 1 && y == 1 { 1 } else { 2 }
         },
         XOr(a, b) => {
-            let x = cond(a, env)
+            let x = cond(a, env, to)
             if x == 1 { return 1 }
-            let y = cond(b, env)
+            let y = cond(b, env, to)
             if y == 1 { 1 } else if x == 0 && y == 0 { 0 } else { 2 }
         },
         XNot(a) => {
-            let x = cond(a, env)
+            let x = cond(a, env, to)
             if x == 2 { 2 } else { 1 - x }
         },
-        XCmp(op, a, b, aff, coll) => compare(op, ev(a, env), ev(b, env), aff, coll),
+        XCmp(op, a, b, aff, coll) => {
+            ev(a, env, to)
+            ev(b, env, to[1])
+            compare(op, to, aff, coll, env)
+        },
         XTruth(a, want, neg) => {
-            let x = cond(a, env)
+            let x = cond(a, env, to)
             if (x == want) != neg { 1 } else { 0 }
         },
         XIn(a, xs, aff, coll) => {
             if len(xs) == 0 { return 0 }
-            let v = apply_aff(ev(a, env), aff)
-            if is_null_v(v) { return 2 }
-            var unknown := false
-            for x in xs {
-                let w = apply_aff(ev(x, env), aff)
-                if is_null_v(w) { unknown := true } else if cmp_values(v, w, coll) == 0 { return 1 }
-            }
-            if unknown { 2 } else { 0 }
+            ev(a, env, to)
+            among(xs, aff, coll, env, to)
         },
-        XLike(glob, a, b, esc) => like(glob, ev(a, env), ev(b, env), if len(esc) > 0 { ev(esc[0], env) } else { VText("") }),
-        _ => truth(ev(e, env)),
+        XLike(glob, a, b, esc) => {
+            ev(a, env, to)
+            ev(b, env, to[1])
+            if len(esc) > 0 { ev(esc[0], env, to[2]) } else { set_word(to[2], "") }
+            like(glob, to, env)
+        },
+        _ => {
+            ev(e, env, to)
+            cell_truth(to)
+        },
     }
 }
 
-/// `x op y`, both converted by `aff` first.
-pub fn compare(op: CmpOp, x: Value, y: Value, aff: Aff, coll: Coll) -> i64 {
-    if is_null_v(x) || is_null_v(y) {
-        let both = is_null_v(x) && is_null_v(y)
+// `to[0] IN (xs)`
+fn among(xs: List[Ex], aff: Aff, coll: Coll, env: Ptr[Env], to: Ptr[Cell]) -> i64 performs sq_fail {
+    cell_aff(to, aff, env.pool, env.digits)
+    if to.kind == NULL { return 2 }
+    let w = to[1]
+    var unknown := false
+    var found := false
+    var i := 0
+    while !found && i < len(xs) {
+        ev(xs[i], env, w)
+        cell_aff(w, aff, env.pool, env.digits)
+        if w.kind == NULL { unknown := true } else { found := cmp_cells(to, w, coll) == 0 }
+        i := i + 1
+    }
+    if found { 1 } else if unknown { 2 } else { 0 }
+}
+
+// `to[0] op to[1]`, both converted by `aff` first
+fn compare(op: CmpOp, to: Ptr[Cell], aff: Aff, coll: Coll, env: Ptr[Env]) -> i64 {
+    let b = to[1]
+    if to.kind == NULL || b.kind == NULL {
+        let both = to.kind == NULL && b.kind == NULL
         return match op {
             CIs => bool_to_int(both),
             CIsNot => bool_to_int(!both),
             _ => 2,
         }
     }
-    holds(op, cmp_values(apply_aff(x, aff), apply_aff(y, aff), coll))
+    cell_aff(to, aff, env.pool, env.digits)
+    cell_aff(b, aff, env.pool, env.digits)
+    holds(op, cmp_cells(to, b, coll))
 }
 
-fn like(glob: Bool, x: Value, pattern: Value, esc: Value) -> i64 performs sq_fail {
-    if is_null_v(x) || is_null_v(pattern) || is_null_v(esc) { return 2 }
+// the text, the pattern and the character of ESCAPE are in the first three cells
+fn like(glob: Bool, to: Ptr[Cell], env: Ptr[Env]) -> i64 performs sq_fail {
+    let p = to[1]
+    let esc = to[2]
+    if to.kind == NULL || p.kind == NULL || esc.kind == NULL { return 2 }
     // as in the builds of SQLite with LIKE_DOESNT_MATCH_BLOBS
-    if is_blob(x) || is_blob(pattern) { return 0 }
-    if glob { return bool_to_int(glob_match(to_text(pattern), to_text(x))) }
-    let mark = to_text(esc)
+    if to.kind == BLOB || p.kind == BLOB { return 0 }
+    to_text(to, env.pool, env.digits)
+    to_text(p, env.pool, env.digits)
+    to_text(esc, env.pool, env.digits)
+    if glob { return bool_to_int(glob_match(str_of(p), str_of(to))) }
+    let mark = str_of(esc)
     if len(mark) > 0 && value::width(value::code_at(mark, 0)) != len(mark) { fail("value", "ESCAPE needs one character") }
-    bool_to_int(like_match(to_text(pattern), to_text(x), mark))
-}
-
-fn is_blob(v: Value) -> Bool {
-    match v {
-        VBlob(s) => true,
-        _ => false,
-    }
+    bool_to_int(like_match(str_of(p), str_of(to), mark))
 }

@@ -13,7 +13,7 @@ when anything differs. The files stay in a new directory under $TMPDIR; its name
 """
 import argparse, collections, math, os, random, shutil, sqlite3, struct, subprocess, sys, tempfile, threading, time
 
-KINDS = 'open format corrupt journal changed syntax name refused value closed'.split()
+KINDS = 'open format corrupt journal changed syntax name refused value closed temp'.split()
 PAGES = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536]
 MARK = 'mark-of-the-comparison'
 
@@ -56,10 +56,10 @@ def literals(s):
     return rows
 
 
-def ask(shell, db, queries, timeout=60, cache=None):
+def ask(shell, db, queries, timeout=60, cache=None, sort=None):
     """The answer to each query: a list of rows, or the text of the error."""
     text = '\n'.join("%s;\nSELECT '%s %d';" % (q, MARK, i) for i, q in enumerate(queries)) + '\n'
-    cmd = [shell, '--quote'] + (['--cache', str(cache)] if cache else []) + [db]
+    cmd = [shell, '--quote'] + (['--cache', str(cache)] if cache else []) + (['--sort', str(sort)] if sort else []) + [db]
     p = subprocess.run(cmd, input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     out, rest = [], p.stdout
     for i in range(len(queries)):
@@ -407,7 +407,7 @@ def main():
         con = connect(path)
         want = [truth(con, q) for q, o in qs]
         con.close()
-        try: got = ask(a.shell, path, [q for q, o in qs], cache=r.choice([None, 1, 64]))
+        try: got = ask(a.shell, path, [q for q, o in qs], cache=r.choice([None, 1, 64]), sort=r.choice([None, 1, 40]))
         except (RuntimeError, subprocess.TimeoutExpired, ValueError) as e:
             bad('DIED', '%s (%s): %s' % (path, form, e))
             continue
@@ -416,6 +416,8 @@ def main():
             if isinstance(w, str) or isinstance(g, str):
                 if isinstance(w, str) and isinstance(g, str): count['both refuse'] += 1
                 elif isinstance(g, str) and 'overflow' in g and ' LIMIT ' in q: count['ours refuses for a row that LIMIT leaves out'] += 1
+                # which index is walked decides in which order a sum adds, and only some orders stay within 64 bits
+                elif isinstance(g, str) and 'overflow in sum' in g and any(isinstance(v[1], int) and abs(v[1]) > 1 << 62 for x in bits(w) for v in x if len(v) > 1): count['ours refuses a sum that leaves 64 bits on the way'] += 1
                 # `c IN () AND x` is 0 before it is looked at as a place in the result
                 elif isinstance(w, str) and 'term out of range' in w: count['sqlite refuses a condition that it folds to a number in GROUP or ORDER BY'] += 1
                 else: bad('ONE REFUSES', '%s (%s)\n    %s\n    sqlite %s\n    ours   %s' % (path, form, q, str(w)[:300], str(g)[:300]))

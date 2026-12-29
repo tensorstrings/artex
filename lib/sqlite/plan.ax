@@ -1,12 +1,14 @@
 // sqlite/plan - a query with its names resolved, and the way to its rows.
 
-use eval::{Env, Ex, XAgg, XAnd, XArith, XBits, XBlobText, XCall, XCase, XCast, XCmp, XCol, XColCmp, XColNew, XColReal, XConst, XIn, XLike, XNeg, XNot, XOr, XRowid, XSlot, XTextBlob, XTruth, ev}
+use cell::{Cell, Pool, cell_in, cells, pool_free, pool_new, value_of}
+use eval::{Env, Ex, XAgg, XAnd, XArith, XBits, XBlobText, XCall, XCase, XCast, XCmp, XCol, XColCmp, XColNew, XColReal, XConst, XIn, XLike, XNeg, XNot, XOr, XRowid, XSlot, XTextBlob, XTruth, ev, need}
 use fault::{fail_at, sq_fail}
 use funs::{FOctets16, Fn, find_fn}
 use parse::{CEq, CGe, CGt, CIs, CIsNot, CLe, CLt, CNe, CmpOp, EAnd, EArith, EBetween, ECall, ECase, ECast, ECmp, ECollate, EConst, EIn, ELike, EName, EOr, EUn, Expr, Order, Out, Select, UBits, UNeg, UNot, UPlus, place}
 use schema::{Column, Index, KeyCol, Table, coll_of, col_index, same_name}
 use std::list::{append, sort_by, take}
-use tree::{Cur}
+use std::option::{Err, Ok}
+use real::{digits_free, digits_new}
 use value::{cmp_values, Aff, AffBlob, AffInteger, AffNone, AffReal, AffText, Coll, VInt, VNull, VReal, VWide, Value, aff_is_num, apply_aff, cmp_aff, int_f64, int_of_f64, is_int, whole_num}
 
 /// An aggregate function of a query.
@@ -77,6 +79,9 @@ pub struct Query {
     // -1 for no limit
     limit: i64,
     offset: i64,
+    // how many cells an expression of the query needs at most, and where its constants lie
+    cells: i64,
+    pool: Ptr[Pool],
 }
 
 // what the names of an expression can mean
@@ -95,6 +100,7 @@ struct Scope {
     slots: List[Ex],
     // the most columns looked at so far
     want: List[i64],
+    pool: Ptr[Pool],
 }
 
 // what an expression is like: its affinity, and the name of its collation, "" for none
@@ -172,9 +178,8 @@ fn column(s: Scope, i: i64, at: i64) -> Ex performs sq_fail {
     if len(c.initial) > 0 {
         // the row may be older than the column
         let none: List[Ex] = []
-        let v = ev(resolve(c.initial[0], Scope(table: no_table(), slots: none, ..s)), no_env())
-        let w = apply_aff(v, c.aff)
-        return XColNew(c.pos, i, if c.aff == AffInteger || c.aff == value::AffNumeric { whole_num(w) } else { w }, c.aff == AffReal)
+        let w = apply_aff(known(resolve(c.initial[0], Scope(table: no_table(), slots: none, ..s))), c.aff)
+        return XColNew(c.pos, i, cell_in(s.pool, if c.aff == AffInteger || c.aff == value::AffNumeric { whole_num(w) } else { w }), c.aff == AffReal)
     }
     if c.aff == AffReal { XColReal(c.pos, i) } else { XCol(c.pos, i) }
 }
@@ -186,7 +191,7 @@ fn name_of(s: Scope, t: Str, n: Str, at: i64) -> Ex performs sq_fail {
     let o = find_out(s, t, n)
     if len(o) > 0 { return resolve(o[0], Scope(names: false, ..s)) }
     if is_rowid(s, n) { return row_value(s, XRowid) }
-    if len(t) == 0 && (n == "true" || n == "false") { return XConst(VInt(bool_to_int(n == "true"))) }
+    if len(t) == 0 && (n == "true" || n == "false") { return konst(VInt(bool_to_int(n == "true")), s) }
     fail_at("name", "there is no column `${n}`; a text is written '${n}'", at)
 }
 
@@ -201,21 +206,46 @@ fn row_value(s: Scope, e: Ex) -> Ex {
 
 fn no_table() -> Table { Table(name: "", root: 0, cols: [], plain: false, key: [], indexes: []) }
 
-fn no_env() -> Env { Env(row: 0 as Ptr[Cur], slots: [], aggs: []) }
+fn konst(v: Value, s: Scope) -> Ex { XConst(v, cell_in(s.pool, v)) }
+
+// the value of an expression that needs no row
+fn known(e: Ex) -> Value performs sq_fail {
+    match e {
+        XConst(v, c) => v,
+        _ => {
+            let env = alloc[Env](1)
+            env.pool := pool_new()
+            env.digits := digits_new()
+            let to = cells(need(e))
+            let r = try {
+                ev(e, env, to)
+                Ok(value_of(to))
+            } handle SqFail(f) => Err(f)
+            free(to)
+            digits_free(env.digits)
+            pool_free(env.pool)
+            free(env)
+            match r {
+                Ok(v) => v,
+                Err(f) => sq_fail(f),
+            }
+        },
+    }
+}
 
 // ── expressions ────────────────────────────────────────────────────────────────────────────────────────
 
 fn constant(e: Ex) -> Bool {
     match e {
-        XConst(v) => true,
+        XConst(v, c) => true,
         _ => false,
     }
 }
 
 // work out what holds only constants
-fn fold(e: Ex, parts: List[Ex]) -> Ex performs sq_fail {
+fn fold(e: Ex, parts: List[Ex], s: Scope) -> Ex performs sq_fail {
     for p in parts { if !constant(p) { return e } }
-    XConst(ev(e, no_env()))
+    konst(known(e), s)
 }
 
 fn resolve_all(xs: List[Expr], s: Scope) -> List[Ex] performs sq_fail {
@@ -234,28 +264,28 @@ fn bool_name(e: Expr, s: Scope) -> i64 {
 // an operand that is used as a text or a number
 fn texty(e: Expr, s: Scope) -> Ex performs sq_fail { as_text(resolve(e, s), s, false) }
 
-fn as_text(x: Ex, s: Scope, real: Bool) -> Ex performs sq_fail { if s.enc == 1 { x } else { fold(XBlobText(x, s.enc == 3, real), [x]) } }
+fn as_text(x: Ex, s: Scope, real: Bool) -> Ex performs sq_fail { if s.enc == 1 { x } else { fold(XBlobText(x, s.enc == 3, real), [x], s) } }
 
 // `all`: numbers too
-fn as_blob(x: Ex, s: Scope, all: Bool) -> Ex performs sq_fail { if s.enc == 1 { x } else { fold(XTextBlob(x, s.enc == 3, all), [x]) } }
+fn as_blob(x: Ex, s: Scope, all: Bool) -> Ex performs sq_fail { if s.enc == 1 { x } else { fold(XTextBlob(x, s.enc == 3, all), [x], s) } }
 
 fn resolve(e: Expr, s: Scope) -> Ex performs sq_fail {
     match e {
-        EConst(v, at) => XConst(v),
+        EConst(v, at) => konst(v, s),
         EName(t, n, at) => name_of(s, t, n, at),
         EUn(op, a, at) => {
             let x = if op == UPlus { resolve(a, s) } else { texty(a, s) }
             match op {
                 UPlus => x,
-                UNeg => fold(XNeg(x), [x]),
-                UBits => fold(XBits(x), [x]),
-                UNot => fold(XNot(x), [x]),
+                UNeg => fold(XNeg(x), [x], s),
+                UBits => fold(XBits(x), [x], s),
+                UNot => fold(XNot(x), [x], s),
             }
         },
         EArith(op, a, b, at) => {
             let x = texty(a, s)
             let y = texty(b, s)
-            fold(XArith(op, x, y), [x, y])
+            fold(XArith(op, x, y), [x, y], s)
         },
         ECmp(op, a, b, at) => {
             let want = bool_name(b, s)
@@ -275,13 +305,13 @@ fn resolve(e: Expr, s: Scope) -> Ex performs sq_fail {
             for i in 0..len(ws) {
                 push(out, if i % 2 == 0 && len(base) > 0 { comparison(CEq, base[0], ws[i], s, at) } else if i % 2 == 0 { texty(ws[i], s) } else { resolve(ws[i], s) })
             }
-            XCase(out, if len(other) > 0 { resolve(other[0], s) } else { XConst(VNull) })
+            XCase(out, if len(other) > 0 { resolve(other[0], s) } else { konst(VNull, s) })
         },
         ECast(a, ty, at) => {
             let aff = schema::aff_of(if len(ty) == 0 { "num" } else { ty })
             let y = resolve(a, s)
             let x = if aff == AffBlob { as_blob(y, s, true) } else { as_text(y, s, false) }
-            fold(XCast(x, aff), [x])
+            fold(XCast(x, aff), [x], s)
         },
         ECollate(a, c, at) => {
             need_coll(c, s, at)
@@ -315,14 +345,16 @@ fn comparison(op: CmpOp, a: Expr, b: Expr, s: Scope, at: i64) -> Ex performs sq_
     let x = resolve(a, s)
     let y = resolve(b, s)
     match (x, y) {
-        (XCol(k, i), XConst(v)) if op != CIs && op != CIsNot && fits(s.table.cols[i].aff, aff) => col_cmp(op, k, i, apply_aff(v, aff), coll),
-        (XConst(v), XCol(k, i)) if op != CIs && op != CIsNot && fits(s.table.cols[i].aff, aff) => col_cmp(turned(op), k, i, apply_aff(v, aff), coll),
-        _ => fold(XCmp(op, x, y, aff, coll), [x, y]),
+        (XCol(k, i), XConst(v, c)) if op != CIs && op != CIsNot && fits(s.table.cols[i].aff, aff) => col_cmp(op, k, i, false, apply_aff(v, aff), coll, s),
+        (XConst(v, c), XCol(k, i)) if op != CIs && op != CIsNot && fits(s.table.cols[i].aff, aff) => col_cmp(turned(op), k, i, false, apply_aff(v, aff), coll, s),
+        (XColReal(k, i), XConst(v, c)) if op != CIs && op != CIsNot && fits(AffReal, aff) => col_cmp(op, k, i, true, apply_aff(v, aff), coll, s),
+        (XConst(v, c), XColReal(k, i)) if op != CIs && op != CIsNot && fits(AffReal, aff) => col_cmp(turned(op), k, i, true, apply_aff(v, aff), coll, s),
+        _ => fold(XCmp(op, x, y, aff, coll), [x, y], s),
     }
 }
 
-fn col_cmp(op: CmpOp, k: i64, i: i64, v: Value, coll: Coll) -> Ex {
-    if v == VNull { XConst(VNull) } else { XColCmp(op, k, i, v, coll) }
+fn col_cmp(op: CmpOp, k: i64, i: i64, real: Bool, v: Value, coll: Coll, s: Scope) -> Ex {
+    if v == VNull { konst(VNull, s) } else { XColCmp(op, k, i, real, v, cell_in(s.pool, v), coll) }
 }
 
 // ── functions ──────────────────────────────────────────────────────────────────────────────────────────
@@ -361,7 +393,7 @@ fn call(f: Str, xs: List[Expr], star: Bool, distinct: Bool, s: Scope, at: i64) -
         let args: List[Ex] = list()
         for i in 0..n { push(args, fn_arg(f, i, resolve(xs[i], s), s)) }
         // two blobs are searched byte by byte, anything else as texts
-        if f == "instr" && s.enc != 1 { push(args, XConst(VInt(s.enc - 2))) }
+        if f == "instr" && s.enc != 1 { push(args, konst(VInt(s.enc - 2), s)) }
         return XCall(if f == "octet_length" && s.enc != 1 { FOctets16 } else { id }, args, need_coll(coll, s, at))
     }
     if !s.aggs_ok || s.inside { fail_at("syntax", "the aggregate function ${f}() cannot stand here", at) }
@@ -369,7 +401,7 @@ fn call(f: Str, xs: List[Expr], star: Bool, distinct: Bool, s: Scope, at: i64) -
     if distinct && n > 1 { fail_at("syntax", "DISTINCT aggregates take one argument", at) }
     let inner = Scope(inside: true, ..s)
     let sums = a[0] == ASum || a[0] == ATotal || a[0] == AAvg
-    let x = if n > 0 { resolve(xs[0], inner) } else { XConst(VNull) }
+    let x = if n > 0 { resolve(xs[0], inner) } else { konst(VNull, s) }
     let arg = if n == 0 { [] } else if sums || a[0] == AConcat { [as_text(x, s, sums)] } else { [x] }
     let sep = if n > 1 { [texty(xs[1], inner)] } else { [] }
     let coll = need_coll(if n > 0 { kind_of(xs[0], s).coll } else { "" }, s, at)
@@ -417,8 +449,16 @@ fn any_agg(xs: List[Expr]) -> Bool {
 
 // ── the query ──────────────────────────────────────────────────────────────────────────────────────────
 
-/// Resolve `q` over `table`. `enc` is the text encoding of the file.
+/// Resolve `q` over `table`. `enc` is the text encoding of the file. `run` gives back the memory of the plan.
 pub fn plan(q: Select, table: Table, enc: i64) -> Query performs sq_fail {
+    let pool = pool_new()
+    try { plan_in(q, table, enc, pool) } handle SqFail(f) => {
+        pool_free(pool)
+        sq_fail(f)
+    }
+}
+
+fn plan_in(q: Select, table: Table, enc: i64, pool: Ptr[Pool]) -> Query performs sq_fail {
     let outs = expand(q, table)
     var grouped := len(q.group) > 0
     for o in outs { if any_agg(o.expr) { grouped := true } }
@@ -427,7 +467,7 @@ pub fn plan(q: Select, table: Table, enc: i64) -> Query performs sq_fail {
     if len(q.having) > 0 && !grouped { fail_at("refused", "HAVING needs GROUP BY or an aggregate function", place(q.having[0])) }
     let aggs: List[Agg] = list()
     let slots: List[Ex] = list()
-    let s = Scope(table: table, alias: q.alias, enc: enc, outs: outs, names: true, aggs_ok: false, inside: true, grouped: grouped, aggs: aggs, slots: slots, want: [0])
+    let s = Scope(table: table, alias: q.alias, enc: enc, outs: outs, names: true, aggs_ok: false, inside: true, grouped: grouped, aggs: aggs, slots: slots, want: [0], pool: pool)
     // rows are filtered and grouped before there are aggregates
     let filter = [texty(e, s) for e in q.filter]
     let group: List[Ex] = list()
@@ -449,11 +489,16 @@ pub fn plan(q: Select, table: Table, enc: i64) -> Query performs sq_fail {
     }
     let limit = if len(q.limit) > 0 { limit_of(q.limit[0], s) } else { -1 }
     let offset = if len(q.offset) > 0 { max(limit_of(q.offset[0], s), 0) } else { 0 }
+    // one more for the separator of group_concat
+    var most := 1
+    for es in [filter, group, xs, having, slots, [o.e for o in order], [e for a in aggs for e in a.arg], [e for a in aggs for e in a.sep]] {
+        for e in es { most := max(most, need(e)) }
+    }
     let path = if len(q.table) == 0 { POne } else { choose(table, filter, enc) }
     Query(
         table: table, path: path, want: s.want[0], filter: filter, names: [out_name(o, table) for o in outs], outs: xs, out_colls: colls,
         distinct: q.distinct, grouped: grouped, group: group, group_colls: group_colls, aggs: aggs, slots: slots, having: having,
-        order: order, limit: limit, offset: offset,
+        order: order, limit: limit, offset: offset, cells: most + 1, pool: pool,
     )
 }
 
@@ -523,7 +568,7 @@ fn order_expr(e: Expr, outs: List[Out]) -> Expr performs sq_fail {
 fn limit_of(e: Expr, s: Scope) -> i64 performs sq_fail {
     let bare: List[Out] = []
     let x = resolve(e, Scope(table: no_table(), outs: bare, ..s))
-    let v = apply_aff(ev(x, no_env()), value::AffNumeric)
+    let v = apply_aff(known(x), value::AffNumeric)
     let n = match v {
         VReal(f) if int_f64(int_of_f64(f)) == f => int_of_f64(f),
         _ => v,
@@ -554,23 +599,19 @@ fn tests_of(e: Ex, t: Table, enc: i64, to: List[Test]) -> i64 {
             tests_of(a, t, enc, to)
             tests_of(b, t, enc, to)
         },
-        XColCmp(op, k, i, v, coll) if op != CNe => {
+        XColCmp(op, k, i, real, v, c, coll) if op != CNe => {
             push(to, Test(col: i, op: op, vals: [v], coll: coll))
             0
         },
-        XCmp(op, XColReal(k, i), XConst(v), aff, coll) if op != CNe && op != CIsNot && v != VNull && fits(AffReal, aff) => {
-            push(to, Test(col: i, op: op, vals: [apply_aff(v, aff)], coll: coll))
-            0
-        },
-        XCmp(CIs, XCol(k, i), XConst(VNull), aff, coll) => {
+        XCmp(CIs, XCol(k, i), XConst(VNull, c), aff, coll) => {
             push(to, Test(col: i, op: CEq, vals: [VNull], coll: coll))
             0
         },
-        XCmp(op, XRowid, XConst(v), aff, coll) if op != CNe && op != CIsNot => {
+        XCmp(op, XRowid, XConst(v, c), aff, coll) if op != CNe && op != CIsNot => {
             push(to, Test(col: -1, op: op, vals: [whole_num(apply_aff(v, aff))], coll: bin))
             0
         },
-        XCmp(op, XConst(v), XRowid, aff, coll) if op != CNe && op != CIsNot => {
+        XCmp(op, XConst(v, c), XRowid, aff, coll) if op != CNe && op != CIsNot => {
             push(to, Test(col: -1, op: turned(op), vals: [whole_num(apply_aff(v, aff))], coll: bin))
             0
         },
@@ -585,7 +626,7 @@ fn in_test(col: i64, own: Aff, xs: List[Ex], aff: Aff, coll: Coll, to: List[Test
     let vs: List[Value] = list()
     for x in xs {
         match x {
-            XConst(v) => {
+            XConst(v, c) => {
                 if v != VNull { push(vs, whole_num(apply_aff(v, aff))) }
                 0
             },

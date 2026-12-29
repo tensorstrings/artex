@@ -1,0 +1,271 @@
+// sqlite/real - reals as decimal text, without memory for each one.
+//
+// `to_str` of the language gives the same digits, but as a new text each time. A table of a million rows with one
+// REAL column would take 50 MB for that. Here the digits go where the caller wants them.
+//
+// The method is that of the runtime (ADR-0227): Schubfach by R. Giulietti. The real is c * 2^q. With
+// k = floor(log10(2^q)) the numbers that are read back as it contain at least one multiple of 10^k and at most one
+// of 10^(k+1), so two candidates of each size are enough. Products of 5 limbs of 30 bits compare them exactly.
+
+use bytes::{buf_at, put_digits}
+use value::{real_text_slow}
+
+/// Room for one conversion, and the powers of ten that were needed so far.
+pub extern struct Digits {
+    // the last result: d * 10^k, with no zero at the end of d
+    d: i64,
+    k: i64,
+    // a product, lowest limb first
+    w: Array[i64, 5],
+    // for each k from -K0 on: is it there, its exponent, and 5 limbs
+    powers: Ptr[i64],
+}
+
+let K0 = 330
+
+let KS = 660
+
+let WORD = 7
+
+let LIMB = 0x3FFF_FFFF
+
+pub fn digits_new() -> Ptr[Digits] {
+    let g = alloc[Digits](1)
+    g.powers := alloc[i64](KS * WORD)
+    g
+}
+
+pub fn digits_free(g: Ptr[Digits]) -> i64 {
+    free(g.powers)
+    free(g)
+    0
+}
+
+// ── the powers of ten ──────────────────────────────────────────────────────────────────────────────────
+
+// The 150 leading bits of 5^(25i) for i = -12..12, rounded up: 5 limbs of 5 characters, with 6 bits in each from '0'
+let POWERS_0 = "1Xc9B:B:[dY]_F<lNJa\\Zg3n5W<J5a?gd5gZIcA7?BOnd\\D@WVNnOJ6\\IamVK>nH3A@BGC]dWjkDf\\jmh:X>35@a_m@PWLS_H@`_W?NED44@J:bnfoaWNmH?`oB@Z"
+
+let POWERS_1 = "72eYmAl>B5^Vf@PPKm`3bYcadaF2b26;:D43gFQFObSYjdGlkD]jTN7o1g^XCXLLNGYPMdf9eTemd1RJ[TkaFeIN7h70YO[goUg912mjQB<;8>:f2ad7>B`\\iiF<^"
+
+let POWERS_2 = "@4ZlG5Sfe4bF?VJZG0mgkg?BE18`CSmPoDR4jPmf]?^aEmiJ7[00000000000000000000P0000000000000000000D0DQ:Q5UAH00000Ynf[8nUR0Yo<Tc@R=Qf:"
+
+let POWERS_3 = "X_b:TUce@lcl7Qg72PR^SGjgHEW84MVL5nLQI?2H:HKieTTeY;h4?;_jUSI6;h@;NE3>HcUdG[CnlYeT455=^Oo:WHXBeN=W6VYL<T3V4ZJG<GaTH]TihF<]XKXKY"
+
+let POWERS_4 = "fd2Pn\\0FEQbd:?R[\\BdFYcS6_2j\\Dn=405E]SK<Im`;ng[>Ll_4Q_PlYke4@Qd?R3lZ@8o\\\\LMF@oc1CO>i=RLmJWD^N`2Q^=XFH`e9B<Si[eFcPA`Y0>\\gB_b7T@"
+
+fn power_text(i: i64) -> Str {
+    let part = match i / 5 {
+        0 => POWERS_0,
+        1 => POWERS_1,
+        2 => POWERS_2,
+        3 => POWERS_3,
+        _ => POWERS_4,
+    }
+    substr(part, i % 5 * 25, 25)
+}
+
+// floor(x / 2^22). For x = q * 1262611 it is floor(log10(2^q)), and for x = n * 9738872 it is floor(log2(5^n))
+fn log(x: i64) -> i64 { x >> 22 }
+
+fn five(n: i64) -> i64 {
+    var v := 1
+    for i in 0..n { v := v * 5 }
+    v
+}
+
+// 5^n as limbs at `t[2..7]` and their exponent in `t[1]`: exact, or a very little more
+fn make_power(t: Ptr[i64], n: i64) -> i64 {
+    let i = (n + 300) / 25
+    let b = (n + 300) % 25
+    let shift = 59 - log(b * 9738872)
+    let p = five(b) << shift
+    t[0] := 1
+    if i == 12 {
+        t[2] := 0
+        t[3] := 0
+        t[4] := 0
+        t[5] := p & LIMB
+        t[6] := p >> 30
+        t[1] := -90 - shift
+        return 0
+    }
+    let s = power_text(i)
+    for j in 0..5 {
+        var v := 0
+        for c in 0..5 { v := v << 6 | ord(s[5 * j + c]) - 48 }
+        t[2 + j] := v
+    }
+    product(t, t, 2, p)
+    t[2] := t[2] + 1
+    t[1] := log((i * 25 - 300) * 9738872) - 89 - shift
+    0
+}
+
+// the five limbs at `t[2..7]` times `a` below 2^60, divided by 2^60, into `to[at..]`
+fn product(t: Ptr[i64], to: Ptr[i64], at: i64, a: i64) -> i64 {
+    let h = a >> 30
+    let l = a & LIMB
+    let m0 = t[2]
+    let m1 = t[3]
+    let m2 = t[4]
+    let m3 = t[5]
+    let m4 = t[6]
+    let t1 = (l * m0 >> 30) + l * m1 + h * m0
+    let t2 = (t1 >> 30) + l * m2 + h * m1
+    let t3 = (t2 >> 30) + l * m3 + h * m2
+    let t4 = (t3 >> 30) + l * m4 + h * m3
+    let t5 = (t4 >> 30) + h * m4
+    to[at] := t2 & LIMB
+    to[at + 1] := t3 & LIMB
+    to[at + 2] := t4 & LIMB
+    to[at + 3] := t5 & LIMB
+    to[at + 4] := t5 >> 30
+    0
+}
+
+// x * 2^q / 10^k rounded down, and made odd when something is left over
+fn scaled(g: Ptr[Digits], t: Ptr[i64], x: i64) -> i64 {
+    let w = g.w
+    product(t, w, 0, x)
+    let r = w[4] << 30 | w[3]
+    if r & 1 == 0 && (w[2] | w[1] != 0 || w[0] >= 1024) { r + 1 } else { r }
+}
+
+// ── the digits ─────────────────────────────────────────────────────────────────────────────────────────
+
+/// The shortest digits that are read back as the real with the halves `lo` and `hi`, and of those the nearest: into
+/// `g.d` and `g.k`. It is positive and finite.
+fn shortest(g: Ptr[Digits], hi: i64, lo: i64) -> i64 {
+    let e = hi >> 20 & 0x7FF
+    let m = (hi & 0xF_FFFF) << 32 | lo
+    let c = if e == 0 { m } else { m | 1 << 52 }
+    let q = if e == 0 { -1074 } else { e - 1075 }
+    // the number below a power of two is only half as far away
+    let near = if m == 0 && e > 1 { 1 } else { 0 }
+    let k = log(q * 1262611 - near * 524031)
+    let t = buf_at(g.powers as Ptr[u8], 8 * (K0 - k) * WORD) as Ptr[i64]
+    if t[0] == 0 { make_power(t, -k) }
+    let shift = 150 + t[1] + q - k
+    // the ends of the numbers that are read back as this one, four times too large. They belong to it when c is even
+    let x = scaled(g, t, 4 * c << shift)
+    let from = scaled(g, t, 4 * c - 2 + near << shift) + (c & 1)
+    let to = scaled(g, t, 4 * c + 2 << shift) - (c & 1)
+    let s = x >> 2
+    let u = s / 10
+    let a = 40 * u >= from
+    let b = 40 * u + 40 <= to
+    if a != b { return without_zeros(g, if b { u + 1 } else { u }, k + 1) }
+    let a1 = 4 * s >= from
+    let b1 = 4 * s + 4 <= to
+    // the nearer one, and of two that are as near the even one
+    let up = if a1 != b1 { b1 } else { x - 4 * s - 2 + (s & 1) > 0 }
+    without_zeros(g, if up { s + 1 } else { s }, k)
+}
+
+fn without_zeros(g: Ptr[Digits], d: i64, k: i64) -> i64 {
+    var v := d
+    var j := k
+    while v % 10_000 == 0 {
+        v := v / 10_000
+        j := j + 4
+    }
+    while v % 10 == 0 {
+        v := v / 10
+        j := j + 1
+    }
+    g.d := v
+    g.k := j
+    0
+}
+
+fn ten(n: i64) -> i64 {
+    var v := 1
+    for i in 0..n { v := v * 10 }
+    v
+}
+
+fn count(d: i64) -> i64 {
+    var n := 1
+    var v := d
+    while v >= 10 {
+        v := v / 10
+        n := n + 1
+    }
+    n
+}
+
+// ── the text ───────────────────────────────────────────────────────────────────────────────────────────
+
+/// Write the real whose halves are `w[1]` and `w[0]` to byte `i` of `p` as SQL writes it, with a point: how many bytes
+/// that took, 32 at most. `most` is 15 for the text that a query sees, and 17 for one that reads back as the same real.
+pub fn put_real(p: Ptr[u8], i: i64, w: Ptr[u32], most: i64, g: Ptr[Digits]) -> i64 {
+    let hi = w[1] & 0x7FFF_FFFF
+    let lo = w[0]
+    var at := i
+    if w[1] > 0x7FFF_FFFF && (hi | lo != 0 || most > 15) {
+        p[at] := 45
+        at := at + 1
+    }
+    if hi | lo == 0 { return put_word(p, at, "0.0") - i }
+    if hi >= 0x7FF0_0000 { return put_word(p, at, if hi == 0x7FF0_0000 && lo == 0 { "Inf" } else { "NaN" }) - i }
+    // next to zero a real has fewer digits than 15, and SQL writes 15 all the same
+    if hi < 0x10_0000 && most == 15 { return put_word(p, i, real_text_slow(w)) - i }
+    shortest(g, hi, lo)
+    let n = count(g.d)
+    if n > most {
+        // half away from zero. The shortest digits are on the same side of every shorter middle as the real itself, unless
+        // they are that middle
+        let cut = ten(n - most)
+        let rest = g.d % cut
+        if 2 * rest == cut { return put_word(p, i, real_text_slow(w)) - i }
+        without_zeros(g, g.d / cut + (if 2 * rest > cut { 1 } else { 0 }), g.k + n - most)
+    }
+    put_scaled(p, at, g.d, g.k, most - 1) - i
+}
+
+fn put_word(p: Ptr[u8], i: i64, s: Str) -> i64 {
+    for k in 0..len(s) { p[i + k] := ord(s[k]) }
+    i + len(s)
+}
+
+// d * 10^k; the place behind it
+fn put_scaled(p: Ptr[u8], i: i64, d: i64, k: i64, most: i64) -> i64 {
+    let n = count(d)
+    // the exponent of the first digit
+    let e = k + n - 1
+    if e < -4 || e > most {
+        let f = max(n - 1, 1)
+        let all = if n == 1 { d * 10 } else { d }
+        put_digits(p, i + 1, all, f + 1)
+        p[i] := p[i + 1]
+        p[i + 1] := 46
+        let at = i + f + 2
+        p[at] := 101
+        p[at + 1] := if e < 0 { 45 } else { 43 }
+        let x = abs(e)
+        let m = if x > 99 { 3 } else { 2 }
+        put_digits(p, at + 2, x, m)
+        return at + 2 + m
+    }
+    if e < 0 {
+        // 0.000d
+        put_digits(p, i, 0, 1 - e)
+        p[i + 1] := 46
+        put_digits(p, i + 1 - e, d, n)
+        return i + 1 - e + n
+    }
+    if k >= 0 {
+        put_digits(p, i, d, n)
+        put_digits(p, i + n, 0, k + 2)
+        p[i + e + 1] := 46
+        return i + e + 3
+    }
+    // the point goes between: the digits behind it are written one place further on
+    let f = -k
+    let cut = ten(f)
+    put_digits(p, i, d / cut, n - f)
+    p[i + n - f] := 46
+    put_digits(p, i + n - f + 1, d % cut, f)
+    i + n + 1
+}
