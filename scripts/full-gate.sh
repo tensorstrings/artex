@@ -47,7 +47,7 @@ r llvmsuite own env AX_BACKEND=llvm AX_TEST_J="$J" scripts/ax-test.sh &
 ( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
   r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r replay python3 scripts/ax-replay-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4
-  r loopexit python3 scripts/ax-loopexit-fuzz.py 1 200 4 ) &
+  r loopexit python3 scripts/ax-loopexit-fuzz.py 1 200 4; r mix own python3 scripts/ax-mix-fuzz.py 1 150 4 --keep="$L" ) &
 r smoke scripts/native-smoke.sh &
 r lint scripts/lint-own.sh &      # only findings that are not in a lint.baseline fail (ADR-0253)
 r llvmsmoke own env AX_BACKEND=llvm scripts/native-smoke.sh &
@@ -64,7 +64,7 @@ r restricted scripts/ax-restricted-test.sh &
 r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
 wait
 at "all after"
-for n in lint suite llvmsuite loops table fuse join tier split fnval loopexit smoke llvmsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
+for n in lint suite llvmsuite loops table fuse join tier split fnval loopexit mix smoke llvmsmoke demos corpus $(cd compiler/proofs; ls *.lean | sed 's/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
   if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]
