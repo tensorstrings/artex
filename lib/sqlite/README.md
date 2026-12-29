@@ -11,7 +11,7 @@ dep sqlite = ../../lib/sqlite
 ```
 use sqlite::{close, open, query}
 use sqlite::fault::{show_fault}
-use sqlite::value::{VInt, VText}
+use sqlite::value::{VInt, VText, Value}
 use std::option::{Err, Ok}
 
 fn main() -> i64 {
@@ -20,17 +20,21 @@ fn main() -> i64 {
         Ok(db) => {
             match query(db, "SELECT title, year FROM album WHERE year > 1990 ORDER BY year LIMIT 5") {
                 Err(f) => print(show_fault(f)),
-                Ok(rs) => for row in rs.rows {
-                    match (row[0], row[1]) {
-                        (VText(t), VInt(y)) => print("${y} ${t}"),
-                        _ => print("a row of other types"),
-                    }
+                Ok(rs) => {
+                    for row in rs.rows { print(line(row)) }
                 },
             }
             close(db)
         },
     }
     0
+}
+
+fn line(row: List[Value]) -> Str {
+    match (row[0], row[1]) {
+        (VText(t), VInt(y)) => "${y} ${t}",
+        _ => "a row of other types",
+    }
 }
 ```
 
