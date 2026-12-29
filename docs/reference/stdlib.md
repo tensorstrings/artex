@@ -743,6 +743,11 @@ The operators `& | ^ << >> ~` are part of the language ([lexical](lexical.md#ope
 | `bits::bit_length(x)` | how many bits it takes to write `x`; 63 for a negative number |
 | `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32; the contract says 0 to 4294967295 |
 | `sha::sha256(s) -> Str` | the SHA-256 of the bytes of `s` as 64 hexadecimal digits, as `sha256sum` prints it |
+| `sha::sha256_raw(s) -> Str` | the same as 32 bytes |
+| `sha::sha_new()` / `sha_add(h, s)` / `sha_hex(h)` / `sha_raw(h)` | a hash in pieces, for what does not fit in memory. `h` is a value: `sha_add` answers a new one, and the old one stays as it was |
+| `sha::hmac_sha256(key, s) -> Str` | HMAC (RFC 2104): 32 bytes that only someone with the `key` can make |
+
+For a `Bytes`, write `sha256(to_str(b))`; that copies nothing. SHA-256 uses the instructions of the CPU where it has them (ADR-0286), and is then as fast as OpenSSL for long texts.
 
 ```artex
 use std::bits::{count_ones, rotl32}

@@ -926,7 +926,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | UDP, TLS, HTTP | Go, Python | absent | d | maybe: HTTP client is what agents ask for |
 | Dates and time | all | complete | d: UTC | have |
 | Time zones | Java, Python | absent | d: stdlib.md | maybe |
-| Hashes and encodings (SHA, base64) | Go, Python | partial | `std::sha` has SHA-256 | want |
+| Hashes and encodings (SHA, base64) | Go, Python | partial | `std::sha`: SHA-256, also in pieces, and HMAC, for long texts as fast as OpenSSL (ADR-0286); `std::encoding`: base64, hex | want: SHA-512 |
 | Compression | Go, Python | absent | d | no: library |
 | Logging | Go, Rust | absent | d | maybe: an effect with handlers |
 | Tracing of a run | OCaml, Go | absent | d | maybe: handlers |
