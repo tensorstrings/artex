@@ -1,0 +1,124 @@
+// selfhost/publish.ax - `ax publish`: check the package in the current commit, compare it with the last version, tag it (ADR-0249, stage 6).
+//
+// A version is a tag, so nothing is sent anywhere: the command to push is printed. What is looked at is what others will get, read
+// from the commit as deps.ax reads a fetched one, and not the files as they lie there.
+
+use api::{Change, Item, ap_diff, ap_fits, ap_next, ap_of}
+use deps::{dp_q, dp_rm, dp_take, dp_tmp}
+use listops::{read_or_empty, sh_quote}
+use lockfile::{lk_cache, lv_cmp, lv_pre}
+use powers::{pw_add, pw_more, pw_say, pw_text}
+use project::{pj_argc, pj_child, pj_fail, pj_lines, pj_manifest, pj_root, pj_starts, pj_test, pj_test_files, pj_version_ok}
+
+/// what is in one commit: the directory it was written to, the files, the public side, what the code can do
+struct Pack { dir: Str, files: List[Str], api: Dyn, may: Str }
+
+// what git prints for `cmd`, by lines, or "" as the first when it fails
+fn pb_git(g: Str, t: Str, cmd: Str) -> List[Str] {
+    if system("${g} ${cmd} > ${dp_q(t, "o")} 2> ${dp_q(t, "e")}") != 0 { return [""] }
+    pj_lines(read_or_empty("${t}o"), 0, list())
+}
+fn pb_stem(f: Str) -> Str { substr(f, 0, len(f) - 3) }
+fn pb_ax(f: Str) -> Bool { len(f) > 3 && substr(f, len(f) - 3, 3) == ".ax" }
+// the modules that others can use
+fn pb_open(m: Dyn) -> Dyn {
+    let out = dict()
+    insert(out, if len(get(m, "lib")) > 0 { pb_stem(get(m, "lib")) } else { "lib" }, 1)
+    for s in get(m, "public") { insert(out, s, 1) }
+    out
+}
+fn pb_pack(g: Str, t: Str, ref: Str, to: Str) -> (Dyn, Str) {
+    if system("${g} ls-tree -r -l -z --full-tree ${sh_quote(ref)} > ${dp_q(t, "ls")}") != 0 { return ([], "git cannot read ${ref}") }
+    let (fs, hash, e) = dp_take(g, t, to)
+    if len(e) > 0 { return ([], e) }
+    let m = pj_manifest(read_or_empty("${to}artex.pkg"))
+    if len(get(m, "err")) > 0 { return ([], get(m, "err")) }
+    let mods = []
+    let can = dict()
+    let files: List[Str] = []
+    for f in fs { let p: Str = f[2]  push(files, p)  if pb_ax(p) { let s = read_or_empty("${to}${p}")  push(mods, [pb_stem(p), s])  pw_add(s, can)  0 } }
+    let k: Dyn = Pack(to, files, ap_of(mods, pb_open(m)), pw_text(can))
+    (k, "")
+}
+
+/// `ax publish [--dry-run] [--any-version]`
+pub fn pb_main() -> i64 {
+    var dry := false
+    var any := false
+    for i in 2..pj_argc() {
+        if argv(i) == "--dry-run" { dry := true } else if argv(i) == "--any-version" { any := true }
+        else { return pj_fail("usage: ax publish [--dry-run] [--any-version]\nchecks and tests the package, compares it with its last version, and tags the commit") }
+    }
+    let root = pj_root("", 128)
+    if root == "-" { return pj_fail("error: no `artex.pkg` in this directory or above it") }
+    if len(lk_cache()) == 0 { return pj_fail("error: there is no place for temporary files: set HOME or XDG_CACHE_HOME") }
+    let t = dp_tmp(0)
+    if len(t) == 0 { return pj_fail("error: cannot make a directory in the cache ${lk_cache()}") }
+    let e = pb_go(root, t, dry, any)
+    dp_rm(t)
+    if len(e) > 0 { pj_fail("error: ${e}") } else { 0 }
+}
+// "" or what is wrong
+fn pb_go(root: Str, t: Str, dry: Bool, any: Bool) -> Str {
+    let m = pj_manifest(read_or_empty("${root}artex.pkg"))
+    if len(get(m, "err")) > 0 { return "${root}${get(m, "err")}" }
+    let ver: Str = get(m, "version")
+    let name: Str = get(m, "name")
+    if len(name) == 0 || len(ver) == 0 { return "`artex.pkg` needs a `name` and a `version`, such as `version = 0.1.0`" }
+    for d in get(m, "deps") { if len(d[3]) == 0 || pj_starts(d[1], "file:") { return "`artex.pkg` line ${d[2]}: nobody else has `${d[1]}`; a published package can need only packages from repositories\nhelp: publish that one first, `ax add` its URL, and use `local ${d[0]} = ..` for work on both" } }
+    let g = "git -C ${sh_quote(if len(root) == 0 { "." } else { root })}"
+    // the commit
+    let top = pb_git(g, t, "rev-parse --show-prefix")
+    if len(top) == 0 || len(read_or_empty("${t}e")) > 0 { return "this is no git repository with a commit, and a version is a tag in one" }
+    if len(top[0]) > 0 { return "`artex.pkg` must be at the top of the repository, and it is in `${top[0]}`" }
+    for l in pb_git(g, t, "status --porcelain --untracked-files=all") {
+        if len(l) > 3 && (!pj_starts(l, "??") || pb_ax(l)) { return "`${substr(l, 3, len(l) - 3)}` is not committed; a version is a commit\nhelp: `git status`" }
+    }
+    // the version before this one
+    var last := ""
+    for l in pb_git(g, t, "tag -l 'v*'") {
+        let v = if len(l) > 1 { substr(l, 1, len(l) - 1) } else { "" }
+        if v == ver { return "version ${ver} is there already: the tag v${ver}. A tag must never move\nhelp: put the next version into `artex.pkg` and commit it" }
+        if pj_version_ok(v) && !lv_pre(v) && lv_cmp(v, ver) < 0 && (len(last) == 0 || lv_cmp(v, last) > 0) { last := v }
+    }
+    let (n, ne) = pb_pack(g, t, "HEAD", "${t}p/")
+    if len(ne) > 0 { return ne }
+    let new: Pack = n
+    print("${name} ${ver}: ${len(new.files)} files${if new.may == "-" { "" } else { concat(", can use ", pw_say(new.may)) }}")
+    if len(last) == 0 { print("  the first version here (`git fetch --tags` gets those of others)") }
+    else {
+        let (o, oe) = pb_pack(g, t, "refs/tags/v${last}", "${t}q/")
+        if len(oe) > 0 { print("  not compared with ${last}: ${oe}") }
+        else {
+            let old: Pack = o
+            let cs = ap_diff(old.api, new.api)
+            var size := 0
+            print("  against ${last}:${if len(cs) == 0 { " the public side is the same" } else { "" }}")
+            for c in cs { if c.size == 2 { print("    breaks users  ${c.text}") }  if c.size > size { size := c.size } }
+            for c in cs { if c.size == 1 { print("    adds          ${c.text}") } }
+            let more = pw_more(new.may, old.may)
+            if more != "-" { print("    can now use ${pw_say(more)}: `ax update` refuses that to your users until they allow it") }
+            let min = ap_next(last, size)
+            if !ap_fits(ver, min) {
+                if !any { return "version ${ver} is too small for these changes: ${min} is the smallest\nhelp: put it into `artex.pkg` and commit it. If your users cannot notice, `ax publish --any-version`" }
+                print("    ${min} would be the smallest version; published as ${ver} because of --any-version")
+            }
+        }
+    }
+    for k in keys(new.api) { let x: Item = get(new.api, k)  if x.what == "instance" && !x.own { print("  warning: `${k}` is for a structure and a type of others. A program can have only one; a small package of its own lets others share it") } }
+    // does it stand alone: only its own files, and no `local`
+    var text := ""
+    for l in pj_lines(read_or_empty("${t}p/artex.pkg"), 0, list()) { if !pj_starts(l, "local") { text := "${text}${l}\n" } }
+    if write_file("${t}p/artex.pkg", text) == 0 { return "cannot write to the cache ${lk_cache()}" }
+    let lock = read_or_empty("${root}artex.lock")
+    if len(lock) > 0 && write_file("${t}p/artex.lock", lock) == 0 { return "cannot write to the cache ${lk_cache()}" }
+    var bad := 0
+    for s in keys(pb_open(m)) { if len(read_or_empty("${t}p/${s}.ax")) > 0 { print("  check ${s}.ax")  if pj_child("check", "${t}p/${s}.ax", " > ${dp_q(t, "o")}") != 0 { bad := bad + 1 } } }
+    if bad > 0 { return "the package does not stand by itself; nothing was tagged" }
+    if len(pj_test_files(root)) == 0 { print("  no tests (`*_tests.ax`)") }
+    else if pj_test(root, name, "") != 0 { return "a test fails; nothing was tagged" }
+    if dry { print("nothing was tagged (--dry-run)")  return "" }
+    if system("${g} tag v${ver}") != 0 { return "git could not make the tag; what it said is above" }
+    print("tagged v${ver}. Nothing was sent yet; this publishes it:\n    git push origin HEAD v${ver}")
+    ""
+}
