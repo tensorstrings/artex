@@ -41,6 +41,8 @@ On 0.10, use the equivalent `vim.lsp.start{ name = 'artex', cmd = {...} }` insid
 - An error in an imported module is published on *that* file (it need not be open) and
   is cleared when the error moves or you close the importing buffer.
 - Diagnostics carry the stable code (`AX0004`, …) and the CLI's `help:` text.
+- When the front end accepts the buffer, the findings of [`ax lint`](../reference/tooling.md#the-linter) in it
+  appear, all of them, with the rule as their code.
 
 ## Troubleshooting
 

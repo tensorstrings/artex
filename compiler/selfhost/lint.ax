@@ -1,0 +1,877 @@
+// selfhost/lint.ax - the rules of `ax lint` (ADR-0253): code that the checks accept and that is wrong or careless.
+//
+// lnt_run reads the parse the checks have made and writes nothing into it. Bodies are read as they were written
+// ("@src:", parse.ax hoist_body), before loops and `:=` become functions and new names. A rule that is not sure says
+// nothing. llvm.ax holds the command: what is printed, the limits, the stored counts, the exit status.
+//
+// A finding: [rule, "error" or "warning", module, offset in its text, message, help].
+
+use ast
+use ast::{ae_span, is_id_tok, is_int_tok, is_istr_tok, is_str_tok, is_test_name, is_bool_sp, name_of, nlit_is, plain_sp}
+use lexer::{lex, lex_pos}
+use macro::{mc_tok_end}
+use parse::{parse_once}
+use pkg::{pk_ref_id}
+use reach::{rch_kids}
+use shadow::{shadow_txt}
+
+/// The rules, each with its level. `ignored-outcome` is an error for a `Result`.
+pub fn lnt_rules() -> Dyn {
+    {"dropped-check": "error", "test-asserts-nothing": "error", "stub": "error", "leading-minus": "error", "bad-suppression": "error",
+        "ignored-outcome": "warning", "silent-parse": "warning", "unread": "warning", "unused-import": "warning", "unreachable": "warning",
+        "repeated-condition": "warning", "raw-memory": "warning"}
+}
+
+/// A module of the unit: name, text, its tokens in the unit (first, end), whether to report on it, whether raw memory is its job.
+pub struct LnMod { name: Str, text: Str, lo: i64, hi: i64, on: Bool, raw: Bool }
+/// `toks` are the unit's tokens as they were lexed, `pos` their offsets in `text`; `at(token)` is [module, offset] in the
+/// text the user wrote, or [] in code a macro made; `off` holds the rules that are off.
+pub struct Lint { p: Dyn, text: Str, toks: Dyn, pos: Dyn, mods: List[LnMod], at: Dyn, off: Dyn }
+
+// what one run collects
+struct LnSt { ft: Dyn, src: Dyn, out: Dyn, vals: Dyn, params: Dyn, memo: Dyn, stubs: Dyn }
+// one function: `rd` says for each binding whether it was read, `bs` holds the bindings, `late` the names read before
+// they are bound, `vars` the variables that get a new value, `rets` what `return` gives, `tys` the types of the parameters, `asked` what a
+// function that gives a Bool was asked about
+struct LnFn { name: Str, tok: i64, test: Bool, tests: Bool, rd: Dyn, bs: Dyn, late: Dyn, vars: Dyn, rets: Dyn, fl: Dyn, quiet: Dyn, tys: Dyn, asked: Dyn }
+
+fn lnt_pre(s: Str, p: Str) -> Bool { len(s) >= len(p) && substr(s, 0, len(p)) == p }
+fn lnt_has(s: Str, w: Str) -> Bool { for i in 0..len(s) - len(w) + 1 { if substr(s, i, len(w)) == w { return true } }  false }
+fn lnt_own(k: Str) -> Bool { if len(k) == 0 || ord(k) == 64 || ord(k) == 36 { return false }  for i in 0..len(k) { if ord(char_at(k, i)) == 36 { return false } }  true }
+fn lnt_quiet(x: Str) -> Bool { len(x) == 0 || ord(x) == 36 || ord(x) == 64 || ord(x) == 95 }
+fn lnt_add(l: Lint, s: LnSt, rule: Str, sev: Str, tok: i64, msg: Str, help: Str) -> i64 {
+    if tok < 0 || tok >= len(l.toks) || has(l.off, rule) { return 0 }
+    let at = l.at
+    let w = at(tok)
+    if len(w) > 0 { push(s.out, [rule, sev, w[0], w[1], shadow_txt(msg), help]) }
+    0
+}
+// the module of a token
+fn lnt_mod(l: Lint, tok: i64) -> i64 {
+    var lo := 0
+    var hi := len(l.mods)
+    while hi - lo > 1 { let m = (lo + hi) / 2  if l.mods[m].lo <= tok { lo := m } else { hi := m } }
+    lo
+}
+
+// ─── what a function does, asked only where a rule has a suspect ─────────────────────────────────
+fn lnt_pures() -> Dyn {
+    let d = dict()
+    for f in ["len", "char_at", "substr", "ord", "chr", "concat", "str_to_int", "int_to_str", "to_str", "get", "get_or", "has", "keys", "index_at", "slice_of", "slice_from",
+        "wrapping_add", "wrapping_sub", "wrapping_mul", "abs", "min", "max", "clamp", "sqrt", "exp", "log", "pow", "sin", "cos", "floor", "ceil", "round", "itof", "ftoi", "fval"] { insert(d, f, 1) }
+    d
+}
+fn lnt_rec(s: LnSt, f: Str) -> Bool { lnt_own(f) && has(s.ft, f) && len(get(s.ft, f)) >= 9 }
+fn lnt_body(s: LnSt, k: Str) -> AE {
+    if has(s.src, k) { get(s.src, k) } else if has(s.ft, concat("@gbody:", k)) { get(s.ft, concat("@gbody:", k)) } else { get(get(s.ft, k), 1) }
+}
+// nothing happens but the value. A function that calls itself is asked about the rest of its body; two that call each other are not pure here.
+fn lnt_pure(e: AE, s: LnSt) -> Bool {
+    let own = match e {
+        ACall(f, xs, sp) => lnt_pre(f, "@ty:") || lnt_pure_fn(f, s),
+        APerform(a, b, c) => false, AWith(a, b) => false, AWithCap(a, b, c) => false, ATry(a, b, c) => false, ALam(a, b, c) => false,
+        ACtor(t, xs, sp) => ord(t) != 64 || nlit_is(t),
+        _ => true,
+    }
+    if own { for k in rch_kids(e) { if !lnt_pure(k, s) { return false } } }
+    own
+}
+fn lnt_pure_fn(f: Str, s: LnSt) -> Bool {
+    if has(get(s.memo, "pure"), f) && !has(s.ft, f) { return true }
+    let k = concat("p:", f)
+    if has(s.memo, k) { return get(s.memo, k) == 1 }
+    if !lnt_rec(s, f) || has(s.ft, concat("@row:", f)) || has(s.ft, concat("@op:", f)) { return false }
+    insert(s.memo, k, if lnt_calls(lnt_body(s, f), f) { 1 } else { 0 })
+    let r = lnt_pure(lnt_body(s, f), s)
+    insert(s.memo, k, if r { 1 } else { 0 })
+    r
+}
+fn lnt_calls(e: AE, f: Str) -> Bool {
+    match e { ACall(g, xs, sp) => { if g == f { return true }  0 }, _ => 0 }
+    for k in rch_kids(e) { if lnt_calls(k, f) { return true } }
+    false
+}
+// may the body stop the program or a test with an error of its own?
+fn lnt_dies(e: AE, s: LnSt) -> Bool {
+    match e {
+        ACall(f, xs, sp) => { if f == "assert" || f == "panic" || f == "exit" || f == "@assert" || f == "@tupfail" || has(s.ft, concat("@op:", f)) || (lnt_rec(s, f) && lnt_dies_fn(f, s)) { return true }  0 },
+        APerform(a, b, c) => { return true },
+        _ => 0,
+    }
+    for k in rch_kids(e) { if lnt_dies(k, s) { return true } }
+    false
+}
+fn lnt_dies_fn(f: Str, s: LnSt) -> Bool {
+    let k = concat("d:", f)
+    if !has(s.memo, k) { insert(s.memo, k, 0)  insert(s.memo, k, if lnt_dies(lnt_body(s, f), s) { 1 } else { 0 }) }
+    get(s.memo, k) == 1
+}
+fn lnt_true(e: AE) -> Bool { match e { ANum(n, sp) => n == 1 && is_bool_sp(sp), _ => false } }
+
+// A check of a test: a function that gives only 0 or a fixed number, and says something or does nothing else; or a sum of such.
+fn lnt_check(f: Str, s: LnSt) -> Bool {
+    let k = concat("c:", f)
+    if has(s.memo, k) { return get(s.memo, k) == 1 }
+    insert(s.memo, k, 0)
+    if !lnt_rec(s, f) || get(get(s.ft, f), 5) != "i64" || is_test_name(f) { return false }
+    let b = lnt_body(s, f)
+    let d = dict()
+    lnt_leaves(b, d, s)
+    // without a parameter it is a check only when it joins others
+    let r = !has(d, "x") && (has(d, "c") || len(get(get(s.ft, f), 0)) > 0) && (has(d, "c") || (has(d, "0") && has(d, "1") && has(d, "said"))) && (lnt_calls(b, "print") || lnt_calls(b, "eprint") || has(d, "c") || lnt_pure(b, s))
+    insert(s.memo, k, if r { 1 } else { 0 })
+    r
+}
+// what a body can give: "0", "1" (another fixed number), "c" (the result of a check), "x" (anything else). "said": it asks a Bool or compares.
+fn lnt_leaves(e: AE, d: Dyn, s: LnSt) -> i64 {
+    match e {
+        ALet(x, v, b) => lnt_leaves(b, d, s),
+        AIf(c, t, el) => { insert(d, "said", 1)  lnt_leaves(t, d, s)  lnt_leaves(el, d, s) },
+        AMatch(a, arms) => { for w in arms { match w { Arm(p, g, b) => lnt_leaves(b, d, s) } }  0 },
+        AAdd(a, b) => { lnt_leaves(a, d, s)  lnt_leaves(b, d, s) },
+        ANum(n, sp) => { insert(d, if is_bool_sp(sp) { "x" } else if n == 0 { "0" } else { "1" }, 1)  0 },
+        ACall(f, xs, sp) => { insert(d, if lnt_check(f, s) { "c" } else { "x" }, 1)  0 },
+        _ => { insert(d, "x", 1)  0 },
+    }
+}
+
+// ─── two pieces of code that are the same, their places aside ────────────────────────────────────
+fn lnt_txt(l: Lint, a: i64, b: i64) -> Bool { a < 0 || b < 0 || a >= len(l.toks) || b >= len(l.toks) || get(l.toks, a) == get(l.toks, b) }
+fn lnt_same(a: AE, b: AE, l: Lint) -> Bool {
+    match a {
+        // two constants with the same value are not the same condition: the tokens decide
+        ANum(n, s) => match b { ANum(m, t) => n == m && lnt_txt(l, ae_span(a), ae_span(b)), _ => false },
+        AStr(n, s) => match b { AStr(m, t) => n == m && lnt_txt(l, s, t), _ => false },
+        AVar(n, s) => match b { AVar(m, t) => n == m, _ => false },
+        AField(x, f) => match b { AField(y, g) => f == g && lnt_same(x, y, l), _ => false },
+        ACall(f, xs, s) => match b { ACall(g, ys, t) => f == g && lnt_sames(xs, ys, l), _ => false },
+        ACtor(f, xs, s) => match b { ACtor(g, ys, t) => f == g && lnt_sames(xs, ys, l), _ => false },
+        APerform(x, f, xs) => match b { APerform(y, g, ys) => f == g && lnt_same(x, y, l) && lnt_sames(xs, ys, l), _ => false },
+        AAdd(x, y) => match b { AAdd(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        ASub(x, y) => match b { ASub(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AMul(x, y) => match b { AMul(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        ADiv(x, y) => match b { ADiv(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AMod(x, y) => match b { AMod(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        ALt(x, y) => match b { ALt(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AGt(x, y) => match b { AGt(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        ALe(x, y) => match b { ALe(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AGe(x, y) => match b { AGe(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AEq(x, y) => match b { AEq(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        ANe(x, y) => match b { ANe(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AAnd(x, y) => match b { AAnd(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AOr(x, y) => match b { AOr(z, w) => lnt_same(x, z, l) && lnt_same(y, w, l), _ => false },
+        AIf(x, y, u) => match b { AIf(z, w, v) => lnt_same(x, z, l) && lnt_same(y, w, l) && lnt_same(u, v, l), _ => false },
+        ALet(x, y, u) => match b { ALet(z, w, v) => (x == z || (lnt_quiet(x) && lnt_quiet(z))) && lnt_same(y, w, l) && lnt_same(u, v, l), _ => false },
+        _ => false,
+    }
+}
+fn lnt_sames(xs: Dyn, ys: Dyn, l: Lint) -> Bool {
+    if len(xs) != len(ys) { return false }
+    for i in 0..len(xs) { if !lnt_same(get(xs, i), get(ys, i), l) { return false } }
+    true
+}
+
+// ─── the walk over one body ──────────────────────────────────────────────────────────────────────
+// `env` is a chain [name, number of the binding, rest]. `d` says what becomes of the value: 0 it is used, 1 it is thrown
+// away, 2 it is thrown away with `let _ =`.
+fn lnt_find(env0: Dyn, x: Str) -> i64 {
+    var env := env0
+    while len(env) > 0 { if get(env, 0) == x { return get(env, 1) }  env := get(env, 2) }
+    0 - 1
+}
+fn lnt_bind(x: Str, what: Dyn, env: Dyn, f: LnFn) -> Dyn {
+    push(f.rd, if has(f.late, x) { 1 } else { 0 })
+    push(f.bs, what)
+    [x, len(f.rd) - 1, env]
+}
+fn lnt_binds(xs: Dyn, from: i64, env0: Dyn, f: LnFn) -> Dyn { var env := env0  for i in from..len(xs) { env := lnt_bind(get(xs, i), 0, env, f) }  env }
+fn lnt_pat(p: APat, env0: Dyn, f: LnFn) -> Dyn {
+    var env := env0
+    match p {
+        PVar(x) => lnt_bind(x, 0, env0, f),
+        PCtor(t, ps) => { for q in ps { env := lnt_pat(q, env, f) }  env },
+        POr(ps) => { for q in ps { env := lnt_pat(q, env, f) }  env },
+        _ => env0,
+    }
+}
+fn lnt_read(x: Str, env: Dyn, s: LnSt, f: LnFn) -> i64 {
+    let i = lnt_find(env, x)
+    if i >= 0 { set(f.rd, i, 1) } else if has(s.ft, x) { insert(s.vals, x, 1) } else { insert(f.late, x, 1) }
+    0
+}
+// the initial value without the marks of `var` and of a written type
+fn lnt_init(v: AE) -> AE { match v { ACall(g, xs, sp) => if g == "@vd" || lnt_pre(g, "@ty:") { lnt_init(get(xs, 0)) } else { v }, _ => v } }
+fn lnt_is_var(v: AE) -> Bool { match v { ACall(g, xs, sp) => g == "@vd", _ => false } }
+// after `v` nothing runs
+fn lnt_ends(v: AE, s: LnSt) -> i64 {
+    match v {
+        ACall(g, xs, sp) => if g == "@ret" || g == "@brk" || g == "@cnt" { 2 } else if g == "exit" || g == "panic" || (lnt_rec(s, g) && get(get(s.ft, g), 5) == "Never") { 1 } else { 0 },
+        AIf(c, t, el) => min(lnt_ends_in(t, s), lnt_ends_in(el, s)),
+        _ => 0,
+    }
+}
+fn lnt_ends_in(b: AE, s: LnSt) -> i64 { match b { ALet(x, v, r) => if lnt_pre(x, "$stmt$") && lnt_ends(v, s) > 0 { lnt_ends(v, s) } else { lnt_ends_in(r, s) }, _ => lnt_ends(b, s) } }
+// the `0` the parser puts where a block has no value of its own
+fn lnt_made(e: AE, l: Lint) -> Bool {
+    match e {
+        ANum(n, sp) => { let k = ae_span(e)  k < 0 || k >= len(l.toks) || lnt_pre(get(l.toks, k), "punct:") || get(l.toks, k) == "id:if" || get(l.toks, k) == "id:for" || get(l.toks, k) == "id:while" || get(l.toks, k) == "id:return" },
+        _ => false,
+    }
+}
+fn lnt_plain(e: AE) -> Bool { match e { ANum(n, sp) => true, AStr(t, sp) => true, AVar(x, sp) => true, ACtor(t, xs, sp) => len(xs) == 0, _ => false } }
+
+fn lnt_all(xs: Dyn, env: Dyn, l: Lint, s: LnSt, f: LnFn) -> i64 { for x in xs { lnt_w(x, env, 0, l, s, f) }  0 }
+fn lnt_w(e: AE, env: Dyn, d: i64, l: Lint, s: LnSt, f: LnFn) -> i64 {
+    match e {
+        ANum(n, sp) => 0,
+        AStr(t, sp) => 0,
+        AVar(x, sp) => lnt_read(x, env, s, f),
+        ALet(x, v, b) => lnt_let(x, v, b, env, d, l, s, f),
+        AIf(c, t, el) => {
+            lnt_w(c, env, 0, l, s, f)
+            lnt_if(c, t, el, l, s)
+            lnt_w(t, env, d, l, s, f)
+            lnt_w(el, env, d, l, s, f)
+        },
+        ACall(g, xs, sp) => {
+            if g == "@ret" { push(f.rets, xs) }
+            else if ord(g) != 64 {
+                let i = lnt_find(env, g)
+                if i >= 0 { set(f.rd, i, 1) }
+                else { lnt_call(g, xs, plain_sp(sp), d, env, l, s, f)  if !has(s.ft, g) { insert(f.late, g, 1) } }
+            }
+            lnt_all(xs, env, l, s, f)
+        },
+        ACtor(t, xs, sp) => if t == "@whl" {
+            lnt_w(get(xs, 0), env, 0, l, s, f)
+            if len(xs) > 2 { lnt_w(get(xs, 2), env, 0, l, s, f) }
+            lnt_w(get(xs, 1), env, 1, l, s, f)
+        } else if lnt_pre(t, "@for:") || lnt_pre(t, "@forl:") {
+            for i in 0..len(xs) - 1 { lnt_w(get(xs, i), env, 0, l, s, f) }
+            let x = if lnt_pre(t, "@forl:") { substr(t, 6, len(t) - 6) } else { substr(t, 5, len(t) - 7) }
+            lnt_w(get(xs, len(xs) - 1), lnt_bind(x, 0, env, f), 1, l, s, f)
+        } else { lnt_all(xs, env, l, s, f) },
+        AMatch(a, arms) => {
+            lnt_w(a, env, 0, l, s, f)
+            for w in arms { match w { Arm(p, g, b) => { let e2 = lnt_pat(p, env, f)  lnt_all(g, e2, l, s, f)  lnt_w(b, e2, d, l, s, f) } } }
+            0
+        },
+        AWith(h, b) => { lnt_read(h, env, s, f)  lnt_w(b, env, d, l, s, f) },
+        AWithCap(c, h, b) => { lnt_read(h, env, s, f)  lnt_w(b, lnt_bind(c, 0, env, f), d, l, s, f) },
+        ALam(ps, tys, b) => lnt_w(b, lnt_binds(ps, 0, env, f), 0, l, s, f),
+        ATry(b, m, h) => { lnt_w(b, env, d, l, s, f)  lnt_w(h, lnt_binds(m, 1, env, f), d, l, s, f) },
+        AAnd(a, b) => { lnt_twice(a, b, "&&", l, s)  lnt_w(a, env, 0, l, s, f)  lnt_w(b, env, 0, l, s, f) },
+        AOr(a, b) => { lnt_twice(a, b, "||", l, s)  lnt_w(a, env, 0, l, s, f)  lnt_w(b, env, 0, l, s, f) },
+        AEq(a, b) => { lnt_tested(a, b, f)  lnt_tested(b, a, f)  lnt_w(a, env, 0, l, s, f)  lnt_w(b, env, 0, l, s, f) },
+        ANe(a, b) => { lnt_tested(a, b, f)  lnt_tested(b, a, f)  lnt_w(a, env, 0, l, s, f)  lnt_w(b, env, 0, l, s, f) },
+        ALe(a, b) => { lnt_tested(a, b, f)  lnt_w(a, env, 0, l, s, f)  lnt_w(b, env, 0, l, s, f) },
+        ALt(a, b) => { lnt_tested(a, b, f)  lnt_w(a, env, 0, l, s, f)  lnt_w(b, env, 0, l, s, f) },
+        _ => lnt_all(rch_kids(e), env, l, s, f),
+    }
+}
+// `str_to_int(t) <= 0` and `"${n}" == t` find text that is no number
+fn lnt_tested(a: AE, b: AE, f: LnFn) -> i64 {
+    match a {
+        ACall(g, xs, sp) => if g == "str_to_int" && len(xs) == 1 { match b { ANum(n, k) => { if n == 0 || n == 1 { push(f.asked, get(xs, 0)) }  0 }, _ => 0 } }
+        else { if g == "concat" || g == "int_to_str" || g == "to_str" { push(f.asked, b) }  0 },
+        _ => 0,
+    }
+}
+fn lnt_let(x: Str, v: AE, b: AE, env: Dyn, d: i64, l: Lint, s: LnSt, f: LnFn) -> i64 {
+    if ord(x) == 36 {
+        if lnt_pre(x, "$as$") {
+            match v { ACall(g, xs, sp) => { insert(f.vars, substr(g, 4, len(g) - 4), 1)  lnt_all(xs, env, l, s, f) }, _ => 0 }
+        } else {
+            let stmt = lnt_pre(x, "$stmt$")
+            if stmt { lnt_status(v, b, env, l, s, f) }
+            lnt_w(v, env, if stmt { 1 } else { 0 }, l, s, f)
+            if stmt {
+                let k = lnt_ends(v, s)
+                if k > 0 && !lnt_made(b, l) && !(k == 1 && lnt_plain(b)) {
+                    lnt_add(l, s, "unreachable", "warning", ae_span(b), "nothing reaches this: what stands before it leaves", "delete it, or move it before the line that leaves")
+                }
+            }
+        }
+        return lnt_w(b, if lnt_pre(x, "$stmt$") || lnt_pre(x, "$as$") || lnt_pre(x, "$l") { env } else { lnt_bind(x, 0, env, f) }, d, l, s, f)
+    }
+    if x == "_" { lnt_status(v, b, env, l, s, f)  lnt_w(v, env, 2, l, s, f)  return lnt_w(b, env, d, l, s, f) }
+    lnt_w(v, env, 0, l, s, f)
+    lnt_w(b, lnt_bind(x, if lnt_loop_name(v) { 0 } else { [x, v, b, env] }, env, f), d, l, s, f)
+}
+
+// the counter of a `for .. where`, which the parser binds itself
+fn lnt_loop_name(v: AE) -> Bool { match v { AVar(x, sp) => lnt_has(x, "$c"), _ => false } }
+
+// ─── repeated-condition ──────────────────────────────────────────────────────────────────────────
+fn lnt_twice(a: AE, b: AE, op: Str, l: Lint, s: LnSt) -> i64 {
+    // `a || b || a`: the left side is itself a chain
+    var c := a
+    var more := true
+    while more {
+        let r = match c { AAnd(x, y) => if op == "&&" { y } else { c }, AOr(x, y) => if op == "||" { y } else { c }, _ => c }
+        if lnt_same(r, b, l) && ae_span(b) != ae_span(r) && lnt_pure(b, s) { lnt_add(l, s, "repeated-condition", "warning", ae_span(b), "this condition stands twice in the same `${op}`", "one of the two was meant to be another condition; if not, delete it")  return 0 }
+        more := match c { AAnd(x, y) => op == "&&", AOr(x, y) => op == "||", _ => false }
+        c := match c { AAnd(x, y) => x, AOr(x, y) => x, _ => c }
+    }
+    0
+}
+fn lnt_if(c: AE, t: AE, el: AE, l: Lint, s: LnSt) -> i64 {
+    if ae_span(t) >= 0 && ae_span(el) >= 0 && ae_span(t) != ae_span(el) && !lnt_made(t, l) && !lnt_made(el, l) && lnt_same(t, el, l) {
+        lnt_add(l, s, "repeated-condition", "warning", ae_span(c), "both branches of this `if` are the same", "one branch was meant to differ; if not, the `if` is not needed")
+    }
+    var r := el
+    var more := true
+    while more {
+        match r {
+            AIf(c2, t2, e2) => { if ae_span(c2) != ae_span(c) && lnt_same(c, c2, l) && lnt_pure(c, s) {
+                lnt_add(l, s, "repeated-condition", "warning", ae_span(c2), "this condition was asked before in the same `if`, so this branch never runs", "one of the two was meant to be another condition; if not, delete the branch")
+                return 0
+            }  0 },
+            _ => 0,
+        }
+        more := match r { AIf(c2, t2, e2) => true, _ => false }
+        r := match r { AIf(c2, t2, e2) => e2, _ => r }
+    }
+    0
+}
+
+// ─── calls: dropped-check, ignored-outcome, silent-parse, stub, raw-memory ───────────────────────
+fn lnt_raw(g: Str) -> Bool {
+    g == "mem_alloc" || g == "mem_realloc" || g == "mem_free" || g == "memcopy" || g == "load64" || g == "store64" || g == "load8" || g == "store8" || g == "load_f32" || g == "store_f32"
+    || g == "call3" || g == "call6" || g == "sys_dlopen" || g == "dlsym"
+}
+// a value of type `Result`; two modules that define the name give it the module's name too (ADR-0122)
+fn lnt_result(s: LnSt, g: Str) -> Bool { if !lnt_rec(s, g) { return false }  let t: Str = get(get(s.ft, g), 5)  t == "Result" || lnt_pre(t, "Result[") || lnt_pre(t, "Result__") }
+fn lnt_call(g: Str, xs: Dyn, sp: i64, d: i64, env: Dyn, l: Lint, s: LnSt, f: LnFn) -> i64 {
+    if d > 0 && lnt_result(s, g) {
+        lnt_add(l, s, "ignored-outcome", "error", sp, "`${g}` gives a `Result`, and nothing looks at it: a failure is lost", "`match` on it, or pass the error on; `let _ =` does not count as looking")
+    }
+    if d > 0 && f.tests && (f.test || lnt_check(f.name, s) || get_or(s.ft, f.name, [0, 0, 0, 0, 0, ""])[5] == "i64") && lnt_check(g, s) {
+        lnt_add(l, s, "dropped-check", "error", sp, "the result of the check `${g}` is thrown away, so the test passes when it fails", "add it to the result of the test: put `+` between the checks")
+    }
+    if g == "panic" && len(xs) > 0 { match get(xs, 0) { AStr(t, k) => if lnt_stub_text(lnt_lower(t)) { lnt_add(l, s, "stub", "error", sp, "a placeholder: this code is not written yet", "write it, or take the function out until it is needed") } else { 0 }, _ => 0 } }
+    if g == "str_to_int" && len(xs) == 1 && !f.tests && lnt_outside(get(xs, 0), env, s, f, 6) { insert(f.fl, "parse:${sp}", [sp, get(xs, 0)]) }
+    // a Bool asked about a text: the program tests it
+    if len(xs) == 1 && lnt_rec(s, g) && get(get(s.ft, g), 5) == "Bool" { push(f.asked, get(xs, 0)) }
+    if (g == "assert" && !(len(xs) > 0 && lnt_true(get(xs, 0)))) || g == "exit" { insert(f.fl, "asserts", 1) }
+    if lnt_digits(g) { insert(f.fl, "digits", 1) }
+    if lnt_raw(g) && !has(s.ft, g) && !has(f.fl, "raw") {
+        insert(f.fl, "raw", 1)
+        if !l.mods[lnt_mod(l, f.tok)].raw { lnt_add(l, s, "raw-memory", "warning", sp, "`${f.name}` works on raw memory: nothing checks the bounds, the type or the end of its life", "use lists, `std::sb` or `std::vec`, or list this module under `raw-memory` in `artex.pkg`") }
+    }
+    0
+}
+// the caller asks whether text is a number: `is_digit`, `all_digits`, `is_num`, ..
+fn lnt_digits(g: Str) -> Bool { lnt_has(g, "digit") || lnt_has(g, "is_num") || lnt_has(g, "numeric") || lnt_has(g, "is_int") }
+fn lnt_lower(t: Str) -> Str { var o := ""  for i in 0..min(len(t), 60) { let c = ord(char_at(t, i))  o := concat(o, if c >= 65 && c <= 90 { chr(c + 32) } else { char_at(t, i) }) }  o }
+fn lnt_stub_text(t: Str) -> Bool { lnt_pre(t, "not implemented") || lnt_pre(t, "not yet implemented") || lnt_pre(t, "unimplemented") || lnt_pre(t, "todo") || lnt_pre(t, "fixme") || lnt_pre(t, "implement me") }
+// The status of `write_file` or `system` that the statement `v` throws away. `b` runs after it: a file that is read back there is
+// looked at, and what a clean-up says is of no use.
+fn lnt_status(v: AE, b: AE, env: Dyn, l: Lint, s: LnSt, f: LnFn) -> i64 {
+    if f.tests { return 0 }
+    match v {
+        ACall(g, xs, sp) => { if lnt_pre(g, "@ty:") || g == "@vd" { return lnt_status(get(xs, 0), b, env, l, s, f) }
+            else if g == "write_file" && !has(s.ft, g) && len(xs) == 2 && !lnt_reads(b, get(xs, 0), l) {
+                lnt_add(l, s, "ignored-outcome", "warning", sp, "`write_file` answers 0 when it cannot write, and nothing looks at the answer", "test the answer and report the failure (an empty text also answers 0)")
+            }
+            else if g == "system" && !has(s.ft, g) && len(xs) == 1 && !lnt_clean(get(xs, 0), env, s, f) {
+                lnt_add(l, s, "ignored-outcome", "warning", sp, "nothing looks at the exit status of this command", "test the status and report the failure")
+            }  0 },
+        AIf(c, t, el) => { lnt_status_in(t, b, env, l, s, f)  lnt_status_in(el, b, env, l, s, f) },
+        AMatch(a, arms) => { for w in arms { match w { Arm(p, g, r) => lnt_status_in(r, b, env, l, s, f) } }  0 },
+        _ => 0,
+    }
+    0
+}
+// the value of a block that is thrown away. Its other statements are met by the walk.
+fn lnt_status_in(e: AE, b: AE, env: Dyn, l: Lint, s: LnSt, f: LnFn) -> i64 { match e { ALet(x, v, r) => lnt_status_in(r, b, env, l, s, f), _ => lnt_status(e, b, env, l, s, f) } }
+fn lnt_reads(e: AE, path: AE, l: Lint) -> Bool {
+    match e { ACall(g, xs, sp) => { if (lnt_pre(g, "read") || lnt_has(g, "file_exists") || lnt_has(g, "path_exists")) && len(xs) > 0 { if lnt_same(get(xs, 0), path, l) { return true } }  0 }, _ => 0 }
+    for k in rch_kids(e) { if lnt_reads(k, path, l) { return true } }
+    false
+}
+fn lnt_clean(e: AE, env: Dyn, s: LnSt, f: LnFn) -> Bool { let t = lnt_lead(e, env, s, f, 4)  lnt_pre(t, "rm ") || lnt_pre(t, "rmdir ") || lnt_pre(t, "kill ") }
+// how a text begins, as far as the program says it: through a `let` and through a function that puts a command together
+fn lnt_lead(e: AE, env: Dyn, s: LnSt, f: LnFn, n: i64) -> Str {
+    if n == 0 { return "" }
+    match e {
+        AStr(t, sp) => t,
+        AVar(x, sp) => { let w = lnt_let_of(env, x, f)  if len(w) == 0 { "" } else { lnt_lead(get(w, 0), get(w, 1), s, f, n - 1) } },
+        ALet(x, v, b) => lnt_lead(b, [], s, f, n),
+        AIf(c, t, el) => { let a = lnt_lead(t, env, s, f, n)  if len(a) > 0 { a } else { lnt_lead(el, env, s, f, n) } },
+        ACall(g, xs, sp) => if g == "to_str" && len(xs) == 1 { lnt_lead(get(xs, 0), env, s, f, n) } else if g == "concat" && len(xs) > 0 { let t = lnt_lead(get(xs, 0), env, s, f, n)  if t == "" && len(xs) > 1 { match get(xs, 0) { AStr(q, k) => lnt_lead(get(xs, 1), env, s, f, n), _ => "" } } else { t } }
+        else if lnt_rec(s, g) { lnt_lead(lnt_body(s, g), [], s, f, n - 1) } else { "" },
+        _ => "",
+    }
+}
+// what a `let` in scope gives the name: [value, the scope of that value], or []
+fn lnt_let_of(env0: Dyn, x: Str, f: LnFn) -> Dyn {
+    var env := env0
+    while len(env) > 0 {
+        if get(env, 0) == x {
+            let w = get(f.bs, get(env, 1))
+            if w == 0 { return [] }
+            if lnt_is_var(get(w, 1)) { return [] }
+            return [lnt_init(get(w, 1)), get(env, 2)]
+        }
+        env := get(env, 2)
+    }
+    []
+}
+// Text that comes from outside, or that the caller gave: `argv`, `getenv`, what is read, a parameter that is a `Str`, and parts of these.
+// What `substr` cuts out is not: there the program knows its own format.
+fn lnt_outside(e: AE, env: Dyn, s: LnSt, f: LnFn, n: i64) -> Bool {
+    if n == 0 { return false }
+    match e {
+        AVar(x, sp) => {
+            let i = lnt_find(env, x)
+            if i >= 0 && i < len(f.tys) { let t: Str = get(f.tys, i)  t == "Str" || t == "List[Str]" }
+            else { let w = lnt_let_of(env, x, f)  len(w) > 0 && lnt_outside(get(w, 0), get(w, 1), s, f, n - 1) }
+        },
+        ACall(g, xs, sp) => if g == "argv" || g == "getenv" || lnt_pre(g, "read_") { true }
+        else if len(xs) > 0 && (g == "get" || g == "get_or" || g == "index_at" || g == "slice_of" || g == "slice_from" || lnt_std(g, "trim") || lnt_std(g, "replace") || lnt_std(g, "split") || lnt_std(g, "lines")) { lnt_outside(get(xs, 0), env, s, f, n) }
+        else if lnt_rec(s, g) { lnt_outside(lnt_tail(lnt_body(s, g)), [], s, f, n - 1) } else { false },
+        _ => false,
+    }
+}
+fn lnt_tail(e: AE) -> AE { match e { ALet(x, v, b) => lnt_tail(b), AIf(c, t, el) => lnt_tail(t), _ => e } }
+// `trim`, or the same function under the name it gets when two modules have one
+fn lnt_std(g: Str, x: Str) -> Bool { g == x || (len(g) > len(x) + 2 && substr(g, len(g) - len(x) - 2, len(x) + 2) == concat("__", x)) }
+
+// ─── unread: values that a variable gets and nothing reads ───────────────────────────────────────
+// lnt_live gives the variables that may be read after `e` begins, `out` being those that may be read after it.
+fn lnt_uses(e: AE, acc: Dyn, f: LnFn) -> Dyn {
+    match e { AVar(x, sp) => { if has(f.vars, x) { insert(acc, x, 1) }  0 }, ACall(g, xs, sp) => { if has(f.vars, g) { insert(acc, g, 1) }  0 }, _ => 0 }
+    for k in rch_kids(e) { lnt_uses(k, acc, f) }
+    acc
+}
+fn lnt_join(a: Dyn, b: Dyn) -> Dyn { let r = dict_copy(a)  for k in keys(b) { insert(r, k, 1) }  r }
+fn lnt_less(d: Dyn, x: Str) -> Dyn { if !has(d, x) { return d }  let r = dict()  for k in keys(d) { if k != x { insert(r, k, 1) } }  r }
+fn lnt_live(e: AE, out: Dyn, lp: Dyn, l: Lint, s: LnSt, f: LnFn) -> Dyn {
+    match e {
+        ALet(x, v, b) => {
+            let after = lnt_live(b, out, lp, l, s, f)
+            match v {
+                ACall(g, xs, sp) => if lnt_pre(g, "@as:") {
+                    let y = substr(g, 4, len(g) - 4)
+                    if !has(after, y) && !has(f.quiet, y) && !lnt_quiet(y) { lnt_add(l, s, "unread", "warning", sp, "the value that `${y}` gets here is never read", "delete the assignment, or use the value before `${y}` gets the next one") }
+                    lnt_live(get(xs, 0), lnt_less(after, y), lp, l, s, f)
+                } else { lnt_live(v, lnt_less(after, x), lp, l, s, f) },
+                _ => lnt_live(v, lnt_less(after, x), lp, l, s, f),
+            }
+        },
+        AIf(c, t, el) => lnt_live(c, lnt_join(lnt_live(t, out, lp, l, s, f), lnt_live(el, out, lp, l, s, f)), lp, l, s, f),
+        AMatch(a, arms) => {
+            var u := dict_copy(out)
+            for w in arms { match w { Arm(p, g, b) => { u := lnt_join(u, lnt_live(b, out, lp, l, s, f))  for ge in g { lnt_uses(ge, u, f) } } } }
+            lnt_live(a, u, lp, l, s, f)
+        },
+        ACtor(t, xs, sp) => {
+            let u = lnt_uses(e, dict_copy(out), f)
+            if t == "@whl" { lnt_live(get(xs, 1), u, u, l, s, f) } else if lnt_pre(t, "@for") { lnt_live(get(xs, len(xs) - 1), u, u, l, s, f) }
+            u
+        },
+        ACall(g, xs, sp) => if g == "@ret" { lnt_uses(e, dict(), f) } else if g == "@brk" || g == "@cnt" { lp } else { lnt_uses(e, dict_copy(out), f) },
+        ANum(n, sp) => out,
+        AStr(t, sp) => out,
+        _ => lnt_uses(e, dict_copy(out), f),
+    }
+}
+
+// the token of the name in `let x = v`, looked for before the value
+fn lnt_let_tok(l: Lint, x: Str, v: AE, b: AE, f: LnFn) -> i64 {
+    let w = "id:${shadow_txt(x)}"
+    let from = if ae_span(v) >= 0 { ae_span(v) } else { ae_span(b) }
+    var i := min(from, len(l.toks) - 1)
+    let stop = max(1, i - 400)
+    while i >= stop {
+        if get(l.toks, i) == w { let p = get(l.toks, i - 1)  if p == "id:let" || p == "id:var" || p == "id:aff" { return i } }
+        i := i - 1
+    }
+    // neither has a place: the first binding of the name in the function
+    i := max(f.tok, 0) + 1
+    while i + 1 < len(l.toks) && get(l.toks, i) != "id:fn" {
+        if get(l.toks, i + 1) == w && (get(l.toks, i) == "id:let" || get(l.toks, i) == "id:var") { return i + 1 }
+        i := i + 1
+    }
+    f.tok
+}
+fn lnt_bindings(l: Lint, s: LnSt, f: LnFn) -> i64 {
+    for i in 0..len(f.rd) {
+        let w = get(f.bs, i)
+        if w != 0 && get(f.rd, i) == 0 {
+            let x: Str = get(w, 0)
+            let v: AE = get(w, 1)
+            let v1 = lnt_init(v)
+            let at = lnt_let_tok(l, x, v, get(w, 2), f)
+            let g = match v1 { ACall(g, xs, sp) => g, _ => "" }
+            insert(f.quiet, x, 1)
+            if lnt_status_let(g, v1, w, l, s, f) || ord(x) == 95 { 0 }     // `_x`: not read on purpose
+            else if has(f.vars, x) && lnt_is_var(v) { lnt_add(l, s, "unread", "warning", at, "`${x}` gets values, and nothing reads it", "delete it, or use it") }
+            else if lnt_pure(v1, s) { lnt_add(l, s, "unread", "warning", at, "nothing reads `${x}`", "delete the binding, or use the value") }
+            else { lnt_add(l, s, "unread", "warning", at, "nothing reads `${x}`", "if only what the call does counts, write the call alone, without `let ${shadow_txt(x)} =`; else use the value") }
+        }
+    }
+    0
+}
+// `let r = f()` where nothing reads `r` throws the value away as well. True when a rule about that has spoken.
+fn lnt_status_let(g: Str, v: AE, w: Dyn, l: Lint, s: LnSt, f: LnFn) -> Bool {
+    if len(g) == 0 { return false }
+    let n = len(s.out)
+    if lnt_result(s, g) || (f.tests && lnt_check(g, s)) { match v { ACall(h, xs, sp) => lnt_call(g, [], plain_sp(sp), 1, [], l, s, f), _ => 0 } }
+    else { lnt_status(v, get(w, 2), get(w, 3), l, s, f) }
+    len(s.out) > n
+}
+
+// ─── one function ────────────────────────────────────────────────────────────────────────────────
+fn lnt_new(k: Str, tok: i64, test: Bool, tests: Bool, tys: Dyn) -> LnFn { LnFn(k, tok, test, tests, [], [], dict(), dict(), [], dict(), dict(), tys, []) }
+fn lnt_flow(b: AE, l: Lint, s: LnSt, f: LnFn) -> i64 {
+    lnt_bindings(l, s, f)
+    if len(keys(f.vars)) > 0 { lnt_live(b, dict(), dict(), l, s, f) }
+    0
+}
+fn lnt_fn(k: Str, l: Lint, s: LnSt) -> i64 {
+    let r = get(s.ft, k)
+    let tok: i64 = get(r, 8)
+    let m = l.mods[lnt_mod(l, tok)]
+    if !m.on { return 0 }
+    let b = lnt_body(s, k)
+    let f = lnt_new(k, tok, is_test_name(k), is_test_name(k) || lnt_test_mod(m.name), get(r, 4))
+    let env = lnt_binds(get(r, 0), 0, [], f)
+    for w in [get(r, 2), get(r, 3)] { lnt_all(w, env, l, s, f) }
+    lnt_w(b, env, 0, l, s, f)
+    let ps = get(r, 0)
+    // a parameter with a usage grade says itself how often it is read
+    for i in 0..len(ps) { if get(f.rd, i) == 0 && !lnt_quiet(get(ps, i)) && (i >= len(get(r, 6)) || len(get(get(r, 6), i)) == 0) { push(s.params, [k, get(ps, i), tok]) } }
+    lnt_flow(b, l, s, f)
+    if !has(f.fl, "digits") { for q in keys(f.fl) { if lnt_pre(q, "parse:") && !lnt_asked(get(get(f.fl, q), 1), f, l) { lnt_add(l, s, "silent-parse", "warning", get(get(f.fl, q), 0), "`str_to_int` gives 0 for text that is no number, and `12abc` gives 12", "use `parse_int` of `std::str`, which gives an `Option`, or test the text first") } } }
+    if f.test && !has(f.fl, "asserts") && lnt_zero(b, s) && lnt_zeros(f.rets, s) && !lnt_dies(b, s) {
+        lnt_add(l, s, "test-asserts-nothing", "error", tok, "the test `${k}` cannot fail: it checks nothing and always gives 0", "compare what the code gives with what it should give, and return the number of failures")
+    }
+    if lnt_plain(b) || lnt_made(b, l) { push(s.stubs, [k, tok, max(ae_span(b), tok)]) }
+    0
+}
+fn lnt_asked(e: AE, f: LnFn, l: Lint) -> Bool { for q in f.asked { if lnt_same(q, e, l) { return true } }  false }
+fn lnt_test_mod(m: Str) -> Bool { len(m) > 6 && substr(m, len(m) - 6, 6) == "_tests" }
+fn lnt_zeros(rs: Dyn, s: LnSt) -> Bool { for xs in rs { if len(xs) > 0 { if !lnt_zero(get(xs, 0), s) { return false } } }  true }
+// always 0, whatever the code under test does
+fn lnt_zero(e: AE, s: LnSt) -> Bool {
+    match e {
+        ALet(x, v, b) => lnt_zero(b, s),
+        AIf(c, t, el) => lnt_zero(t, s) && lnt_zero(el, s),
+        AMatch(a, arms) => { for w in arms { match w { Arm(p, g, b) => { if !lnt_zero(b, s) { return false }  0 } } }  true },
+        AAdd(a, b) => lnt_zero(a, s) && lnt_zero(b, s),
+        ANum(n, sp) => n == 0 && !is_bool_sp(sp),
+        ACall(g, xs, sp) => g == "@ret" || (lnt_check(g, s) && lnt_any_true(xs)),
+        AWith(h, b) => lnt_zero(b, s),
+        ATry(b, m, h) => lnt_zero(b, s) && lnt_zero(h, s),
+        _ => false,
+    }
+}
+fn lnt_any_true(xs: Dyn) -> Bool { for x in xs { if lnt_true(x) { return true } }  false }
+fn lnt_clause(k: Str, l: Lint, s: LnSt) -> i64 {
+    let r = get(s.ft, k)
+    let b = if has(s.src, k) { get(s.src, k) } else { get(r, 1) }
+    let tok = ae_span(b)
+    if tok < 0 || !l.mods[lnt_mod(l, tok)].on { return 0 }
+    let f = lnt_new("a clause", tok, false, lnt_test_mod(l.mods[lnt_mod(l, tok)].name), [])
+    lnt_w(b, lnt_binds(get(r, 0), 0, [], f), 0, l, s, f)
+    lnt_flow(b, l, s, f)
+}
+// A parameter that nothing reads. A function that is passed as a value has the shape its caller wants.
+fn lnt_params(l: Lint, s: LnSt) -> i64 {
+    for w in s.params {
+        let k: Str = get(w, 0)
+        let x: Str = get(w, 1)
+        if !has(s.vals, k) {
+            let t = "id:${shadow_txt(x)}"
+            var i: i64 := get(w, 2) + 1
+            var at := 0 - 1
+            var n := 0
+            // a type, a row or a `decreases` in the head can read it too
+            while i < len(l.toks) && get(l.toks, i) != "punct:{" { if get(l.toks, i) == t { if at < 0 { at := i }  n := n + 1 }  i := i + 1 }
+            if n == 1 { lnt_add(l, s, "unread", "warning", at, "nothing in `${k}` reads the parameter `${x}`", "use it or take it out; if the shape is given, call it `_${shadow_txt(x)}`") }
+        }
+    }
+    0
+}
+
+// ─── rules on the tokens of a module: leading-minus, unused-import ───────────────────────────────
+fn lnt_first(l: Lint, i: i64) -> Bool {
+    var k: i64 := get(l.pos, i) - 1
+    while k >= 0 { let c = ord(char_at(l.text, k))  if c == 10 { return true }  if c != 32 && c != 9 { return false }  k := k - 1 }
+    true
+}
+fn lnt_minus(l: Lint, s: LnSt, m: LnMod) -> i64 {
+    var i := m.lo + 3
+    while i + 1 < m.hi {
+        if get(l.toks, i) == "punct:-" { if get(l.toks, i - 1) == "punct:)" && get(l.toks, i + 1) != "punct:>" { if lnt_first(l, i) { lnt_minus_at(l, s, m, i) } } }
+        i := i + 1
+    }
+    0
+}
+// The line before is a whole statement when it is a call that gives no number, or a call that does something with a plain
+// number after the minus that ends the block. A long sum is neither.
+fn lnt_minus_at(l: Lint, s: LnSt, m: LnMod, i: i64) -> i64 {
+    var k := i - 1
+    var d := 0
+    var on := true
+    while on && k > m.lo {
+        let t: Str = get(l.toks, k)
+        if t == "punct:)" { d := d + 1 } else if t == "punct:(" { d := d - 1 }
+        if d == 0 { on := false } else { k := k - 1 }
+    }
+    if k <= m.lo || !is_id_tok(get(l.toks, k - 1)) { return 0 }
+    let g = name_of(get(l.toks, k - 1))
+    if g == "if" || g == "while" || g == "match" || g == "return" || !(lnt_first(l, k - 1) || get(l.toks, k - 2) == "punct:{") { return 0 }
+    let ends = i + 2 < m.hi && is_int_tok(get(l.toks, i + 1)) && get(l.toks, i + 2) == "punct:}"
+    if lnt_noval(g) && !has(s.ft, g) || (ends && lnt_rec(s, g) && !lnt_pure_fn(g, s)) {
+        lnt_add(l, s, "leading-minus", "error", i, "this line goes on with the one before: it is `${g}(..) - ..`, not a value of its own", "put the value in parentheses, `(-1)`, or end the line before with the `-` if a subtraction is meant")
+    }
+    0
+}
+fn lnt_noval(g: Str) -> Bool { g == "print" || g == "eprint" || g == "push" || g == "insert" || g == "set" || g == "write_file" || g == "assert" || g == "store64" || g == "store8" || g == "mem_free" }
+
+// the names a module uses, its imports aside
+fn lnt_imports(l: Lint, s: LnSt, mi: i64, ms: Dyn) -> i64 {
+    let ts = get(get(ms, mi), 2)
+    let n = len(ts)
+    let sus = []                                  // [name, token, module it is from, first token of its `use`]
+    var i := 0
+    while i + 1 < n {
+        if get(ts, i) == "id:use" && is_id_tok(get(ts, i + 1)) && (i == 0 || get(ts, i - 1) != "id:pub") {
+            var j := i + 1
+            var stem := ""
+            while j + 2 < n && is_id_tok(get(ts, j)) && get(ts, j + 1) == "punct::" && get(ts, j + 2) == "punct::" { stem := "${stem}${name_of(get(ts, j))}/"  j := j + 3 }
+            if j < n && get(ts, j) == "punct:{" && len(stem) > 0 {
+                j := j + 1
+                while j < n && get(ts, j) != "punct:}" { if is_id_tok(get(ts, j)) { push(sus, [name_of(get(ts, j)), j, substr(stem, 0, len(stem) - 1), i]) }  j := j + 1 }
+            }
+            i := j
+        }
+        else { i := i + 1 }
+    }
+    if len(sus) == 0 { return 0 }
+    let want = dict()
+    for w in sus { insert(want, concat("id:", get(w, 0)), 0) }
+    var inuse := false
+    let used = dict()
+    for k in 0..n {
+        let t: Str = get(ts, k)
+        if t == "id:use" { inuse := true } else if inuse && (t == "punct:}" || t == "id:fn" || t == "id:pub") { inuse := false }
+        else if !inuse && has(want, t) { insert(want, t, 1) }
+        else if t == "punct:?" && has(want, "id:unwrap") { insert(want, "id:unwrap", 1) }   // `e?` is `unwrap(e)`
+    }
+    let bad = []
+    for w in sus { if get(want, concat("id:", get(w, 0))) == 0 && !lnt_in_text(ts, get(w, 0)) { push(bad, w) } }
+    if len(bad) == 0 { return 0 }
+    for t in ts { if is_id_tok(t) { insert(used, t, 1) } }
+    let ps = lex_pos(l.mods[mi].text)
+    for w in bad {
+        let from = lnt_mod_named(ms, pk_ref_id(get(ms, mi), get(w, 2)))
+        // the last names of an import go only when the module gives nothing else, such as an instance
+        let all = lnt_whole(sus, bad, get(w, 3))
+        if from >= 0 && !lnt_member(get(get(ms, from), 2), get(w, 0), used, all) && !has(l.off, "unused-import") {
+            push(s.out, ["unused-import", "warning", mi, get(ps, get(w, 1)), "`${get(w, 0)}` is imported and not used in this module", "take it out of the `use`"])
+        }
+    }
+    0
+}
+fn lnt_in_text(ts: Dyn, x: Str) -> Bool { for t in ts { if is_istr_tok(t) { if lnt_has(t, x) { return true } } }  false }
+fn lnt_mod_named(ms: Dyn, x: Str) -> i64 { for i in 0..len(ms) { if get(get(ms, i), 0) == x { return i } }  0 - 1 }
+fn lnt_whole(sus: Dyn, bad: Dyn, u: i64) -> Bool { var a := 0  var b := 0  for w in sus { if get(w, 3) == u { a := a + 1 } }  for w in bad { if get(w, 3) == u { b := b + 1 } }  a == b }
+// Is something that `x` brings along in use: an operation of the effect, a variant of the enum, a field, a method? Or does the module declare
+// what counts without being named, and nothing else of it is used (`all`)?
+fn lnt_member(ts: Dyn, x: Str, used: Dyn, all: Bool) -> Bool {
+    let n = len(ts)
+    let w = concat("id:", x)
+    for i in 1..n {
+        let t: Str = get(ts, i)
+        if all && (t == "id:instance" || t == "id:implement") { return true }
+        if t == w {
+            let p: Str = get(ts, i - 1)
+            if p == "id:macro" || p == "id:type" { return true }
+            if p == "id:effect" || p == "id:enum" || p == "id:struct" || p == "id:structure" || p == "id:interface" || p == "id:trait" || p == "id:handler" {
+                var k := i + 1
+                var d := 0
+                while k < n && !(d == 1 && get(ts, k) == "punct:}") {
+                    let q: Str = get(ts, k)
+                    if q == "punct:{" { d := d + 1 } else if q == "punct:}" { d := d - 1 } else if d > 0 && has(used, q) && !lnt_common(q) { return true }
+                    k := k + 1
+                }
+            }
+        }
+    }
+    false
+}
+fn lnt_common(q: Str) -> Bool { q == "id:i64" || q == "id:Str" || q == "id:Bool" || q == "id:Dyn" || q == "id:f64" || q == "id:List" || q == "id:fn" || q == "id:gr" || q == "id:law" || q == "id:forall" }
+
+// ─── comments: suppressions, and placeholders that are only a comment ────────────────────────────
+// the comments of a text that a rule may want: [offset of the `//`, what stands after it, whether it has its line alone]
+fn lnt_comments(src: Str) -> Dyn {
+    let out = []
+    let n = len(src)
+    var i := 0
+    while i + 4 < n {
+        if ord(char_at(src, i)) == 47 && ord(char_at(src, i + 1)) == 47 {
+            var a := i + 2
+            while a < n && ord(char_at(src, a)) == 32 { a := a + 1 }
+            var e := a
+            while e < n && ord(char_at(src, e)) != 10 { e := e + 1 }
+            let c = if a < n { ord(char_at(src, a)) } else { 0 }
+            if c == 97 || c == 84 || c == 70 || c == 80 || c == 83 || c == 46 || c == 114 || c == 101 || c == 40 || c == 116 || c == 115 || c == 112 {
+                let t = substr(src, a, e - a)
+                if lnt_pre(t, "ax:allow") || lnt_todo(t) || lnt_elided(t) {
+                    var b := i - 1
+                    while b >= 0 && (ord(char_at(src, b)) == 32 || ord(char_at(src, b)) == 9) { b := b - 1 }
+                    push(out, [i, t, b < 0 || ord(char_at(src, b)) == 10])
+                }
+            }
+            i := e
+        } else { i := i + 1 }
+    }
+    if len(out) == 0 { return out }
+    let ts = lex(src)
+    let ps = lex_pos(src)
+    let keep = []
+    var k := 0
+    for w in out {
+        while k + 1 < len(ps) && get(ps, k + 1) <= get(w, 0) { k := k + 1 }
+        let t = if k < len(ts) { get(ts, k) } else { "" }
+        let inside = k < len(ps) && get(ps, k) <= get(w, 0) && (is_str_tok(t) || is_istr_tok(t)) && mc_tok_end(src, t, get(ps, k), len(src)) > get(w, 0)
+        if !inside { push(keep, w) }
+    }
+    keep
+}
+fn lnt_todo(t: Str) -> Bool { let w = lnt_lower(substr(t, 0, min(len(t), 12)))  lnt_pre(w, "todo") || lnt_pre(w, "fixme") || lnt_pre(w, "stub") || lnt_pre(w, "placeholder") }
+// what a model writes in place of code it did not want to repeat
+fn lnt_elided(t0: Str) -> Bool {
+    if len(t0) > 60 { return false }
+    let t = lnt_lower(t0)
+    let dots = lnt_pre(t, "...") || (len(t) > 3 && substr(t, len(t) - 3, 3) == "...")
+    let says = lnt_has(t, "existing code") || lnt_has(t, "rest of the") || lnt_has(t, "rest of code") || lnt_has(t, "unchanged") || lnt_has(t, "remaining code")
+    (dots && says) || lnt_pre(t, "rest of the code") || lnt_pre(t, "rest of code") || lnt_pre(t, "existing code unchanged") || lnt_pre(t, "(existing code") || lnt_pre(t, "rest of the function unchanged") || lnt_pre(t, "rest of the file unchanged")
+}
+fn lnt_trim(t: Str) -> Str {
+    var a := 0
+    var b := len(t)
+    while a < b && ord(char_at(t, a)) <= 32 { a := a + 1 }
+    while b > a && ord(char_at(t, b - 1)) <= 32 { b := b - 1 }
+    substr(t, a, b - a)
+}
+fn lnt_cut(t: Str, c: Str) -> i64 { for i in 0..len(t) { if char_at(t, i) == c { return i } }  0 - 1 }
+fn lnt_line(src: Str, off: i64) -> i64 { var n := 1  for i in 0..min(off, len(src)) { if ord(char_at(src, i)) == 10 { n := n + 1 } }  n }
+fn lnt_bad(s: LnSt, mi: i64, off: i64, msg: Str) -> i64 { push(s.out, ["bad-suppression", "error", mi, off, msg, "write `// ax:allow <rule>: <why it is right here>` on the line above the finding, or repair the code"])  0 }
+// The suppressions of module `mi`: the good ones as [rule, line they cover, offset]; the others are findings.
+fn lnt_allows(l: Lint, s: LnSt, mi: i64, cs: Dyn) -> Dyn {
+    let out = []
+    let rules = lnt_rules()
+    let src = l.mods[mi].text
+    for w in cs {
+        let t: Str = get(w, 1)
+        if lnt_pre(t, "ax:allow") {
+            let r = lnt_trim(substr(t, 8, len(t) - 8))
+            let c = lnt_cut(r, ":")
+            let rule = lnt_trim(if c < 0 { r } else { substr(r, 0, c) })
+            let why = if c < 0 { "" } else { lnt_trim(substr(r, c + 1, len(r) - c - 1)) }
+            let at: i64 = get(w, 0)
+            if len(rule) == 0 { lnt_bad(s, mi, at, "this suppression names no rule") }
+            else if !has(rules, rule) { lnt_bad(s, mi, at, "there is no rule `${rule}`") }
+            else if rule == "bad-suppression" { lnt_bad(s, mi, at, "`bad-suppression` cannot be suppressed") }
+            else if len(why) == 0 { lnt_bad(s, mi, at, "this suppression of `${rule}` gives no reason") }
+            else if !get(w, 2) { lnt_bad(s, mi, at, "a suppression speaks for the next line, and this one stands after code") }
+            else { push(out, [rule, lnt_line(src, at) + 1, at]) }
+        }
+    }
+    // several in a row speak for the line after the last
+    var i := len(out) - 2
+    while i >= 0 {
+        let a = get(out, i)
+        let b = get(out, i + 1)
+        if get(a, 1) == lnt_line(src, get(b, 2)) { set(a, 1, get(b, 1)) }
+        i := i - 1
+    }
+    out
+}
+fn lnt_stubs(l: Lint, s: LnSt, mi: i64, cs: Dyn) -> i64 {
+    for w in cs {
+        let t: Str = get(w, 1)
+        let o: i64 = get(w, 0)
+        if lnt_elided(t) && get(w, 2) { push(s.out, ["stub", "error", mi, o, "this comment stands for code that is not here", "write the code it stands for, or delete the comment"]) }
+        else if lnt_todo(t) {
+            for q in s.stubs {
+                let at = l.at
+                let a = at(get(q, 1))
+                let b = at(get(q, 2))
+                if len(a) > 0 && len(b) > 0 && a[0] == mi && a[1] < o && lnt_line(l.mods[mi].text, o) <= lnt_line(l.mods[mi].text, b[1]) {
+                    push(s.out, ["stub", "error", mi, a[1], "`${shadow_txt(get(q, 0))}` only gives a fixed value, and a comment says that it is not written yet", "write it, or take the function out until it is needed"])
+                }
+            }
+        }
+    }
+    0
+}
+
+// ─── the run ─────────────────────────────────────────────────────────────────────────────────────
+fn lnt_key(w: Dyn) -> i64 { get(w, 2) * 1099511627776 + get(w, 3) }
+fn lnt_sort(xs: Dyn, lo: i64, hi: i64) -> Dyn {
+    if hi - lo < 1 { return [] }
+    if hi - lo == 1 { return [get(xs, lo)] }
+    let a = lnt_sort(xs, lo, lo + (hi - lo) / 2)
+    let b = lnt_sort(xs, lo + (hi - lo) / 2, hi)
+    let out = []
+    var i := 0
+    var j := 0
+    while i < len(a) || j < len(b) {
+        if j >= len(b) || (i < len(a) && lnt_key(get(a, i)) <= lnt_key(get(b, j))) { push(out, get(a, i))  i := i + 1 } else { push(out, get(b, j))  j := j + 1 }
+    }
+    out
+}
+/// The findings, in the order of the program. `ms` are the unit's modules as [name, text, tokens, ..].
+pub fn lnt_run(l: Lint, ms: Dyn) -> Dyn {
+    let ft = get(l.p, 3)
+    let s = LnSt(ft, if has(ft, "@src:") { get(ft, "@src:") } else { dict() }, [], dict(), [], insert(dict(), "pure", lnt_pures()), [])
+    // a notation moves the tokens of the parse: only the rules on tokens can tell where they are
+    if get(l.p, 4) {
+        for k in keys(ft) { if lnt_own(k) { if len(get(ft, k)) >= 9 { lnt_fn(k, l, s) } } else if lnt_pre(k, "@h:") { lnt_clause(k, l, s) } }
+        lnt_params(l, s)
+    }
+    let res = []
+    for mi in 0..len(l.mods) {
+        let m = l.mods[mi]
+        if m.on {
+            lnt_minus(l, s, m)
+            lnt_imports(l, s, mi, ms)
+        }
+    }
+    let allows = []
+    for mi in 0..len(l.mods) {
+        push(allows, if l.mods[mi].on { let cs = lnt_comments(l.mods[mi].text)  lnt_stubs(l, s, mi, cs)  lnt_allows(l, s, mi, cs) } else { [] })
+    }
+    let hit = dict()
+    for w in s.out {
+        let mi: i64 = get(w, 2)
+        var quiet := false
+        let as = get(allows, mi)
+        if len(as) > 0 && get(w, 0) != "bad-suppression" {
+            let ln = lnt_line(l.mods[mi].text, get(w, 3))
+            for a in as { if get(a, 0) == get(w, 0) && get(a, 1) == ln { quiet := true  insert(hit, "${mi}:${get(a, 2)}", 1) } }
+        }
+        if !quiet { push(res, w) }
+    }
+    let s2 = LnSt(ft, dict(), res, dict(), [], dict(), [])
+    for mi in 0..len(l.mods) { for a in get(allows, mi) { if !has(hit, "${mi}:${get(a, 2)}") && !has(l.off, get(a, 0)) { lnt_bad(s2, mi, get(a, 2), "nothing to suppress: `${get(a, 0)}` finds nothing on the next line") } } }
+    lnt_sort(res, 0, len(res))
+}
+/// The findings in a program of one module, a line each: `rule line`.
+pub fn lnt_text(src: Str) -> Str { lnt_text_in("main", src) }
+pub fn lnt_text_in(name: Str, src: Str) -> Str {
+    let ts = lex(src)
+    let ps = lex_pos(src)
+    let at = fn(t: i64) => [0, get(ps, t)]
+    let out = []
+    for w in lnt_run(Lint(parse_once(ts), src, ts, ps, [LnMod(name, src, 0, len(ts), true, false)], at, dict()), [[name, src, ts]]) { push(out, "${get(w, 0)} ${lnt_line(src, get(w, 3))}") }
+    var r := ""
+    for w in out { r := if len(r) == 0 { w } else { "${r}, ${w}" } }
+    r
+}

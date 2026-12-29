@@ -45,6 +45,7 @@ current source with LLVM's tools alone, and must end with `fixpoint byte-for-byt
 | `scripts/ax build -o out f.ax` | compile only, to `out`; without `-o` it leaves `f` and `f.ll` beside the source. `--release`: optimized by LLVM |
 | `scripts/ax test f_tests.ax` | check the file, then run every `fn test_*() -> i64`; `PASS`/`FAIL` lines and a count. `--list`, `--only=NAME`, `--failed` choose tests |
 | `scripts/ax verify f.ax` | proofs; see the `artex-proofs` skill |
+| `scripts/ax lint f.ax` | code that is legal and probably wrong: dropped test checks, ignored outcomes, unread values. Repair a finding; `// ax:allow rule: reason` on the line above is only for code that is right as it stands |
 | `scripts/ax fmt f.ax` / `--check` | format in place / exit 1 if a file would change |
 | `scripts/ax doc f.ax` | functions with their `///` comments |
 | `scripts/ax spec f.ax` | refinements as `requires`/`ensures` |

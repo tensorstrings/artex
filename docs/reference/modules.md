@@ -28,6 +28,7 @@ entry = main.ax
 |---|---|
 | `name = ...` | the project's name, used in messages. Optional. |
 | `entry = ...` | the main file, relative to this one. Default `main.ax`. |
+| `raw-memory = a.ax, b.ax` | the modules whose work is raw memory; `ax lint` does not report it there ([the linter](tooling.md#the-linter)). Optional. |
 | `version = ...` | `MAJOR.MINOR.PATCH`, such as `1.4.0`. Nothing reads it yet. |
 | `dep NAME = ../dir` | another [package](#packages) that this one uses. One line for each. |
 | `lib = ...` | the module others get with `use NAME`. Default `lib.ax`. |
