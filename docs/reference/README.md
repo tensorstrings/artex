@@ -43,7 +43,7 @@ The pages reflect behaviour as of **2026-12-13** (`490c59b`).
 | [effects.md](effects.md) | `effect`, `handler`, `with`, `resume`, `performs`, row polymorphism, `try ... handle`, multiplicity, `strict`, capabilities |
 | [grades.md](grades.md) | `lin`, `aff`, `ghost`, `gr[n]`, `defect`, and where a graded value may not go |
 | [verification.md](verification.md) | `where` refinements, loop invariants, `ax verify` verdicts (PROVED / REFUTED / UNDECIDED) and exit status, what it does and does not prove |
-| [modules.md](modules.md) | `use`, `artex.pkg`, `pub`, flat versus module dialect |
+| [modules.md](modules.md) | `use`, `artex.pkg`, packages, `pub`, flat versus module dialect |
 | [stdlib.md](stdlib.md) | builtins and one table per `lib/std` module |
 | [tooling.md](tooling.md) | every `scripts/ax` verb, environment variables, diagnostic codes |
 | [pitfalls.md](pitfalls.md) | sharp edges, known holes and tier differences, and lists of what changed on 2026-12-12 and 2026-12-13 |

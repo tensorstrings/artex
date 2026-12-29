@@ -59,6 +59,8 @@ runs in the directory you called it from.
   module that only a test imports is not included; name that file to check or verify it.
 - `test` runs every `*_tests.ax` file under the project root, skipping hidden directories and
   nested projects. It runs them all even when one fails. Exit status 1 if any fails or none exist.
+- The [packages](modules.md#packages) it depends on are read where they are. Their tests do not run, and
+  `ax fmt <project>` does not touch them, even when they lie inside the project. Run both in the package itself.
 - Options such as `--strict` or `--native-only` go before `--`. An unknown option is an error.
 - With no `artex.pkg` above, a missing file is a usage error. So is an empty argument
   (`ax check "$unset"`).
@@ -608,6 +610,7 @@ error[AX0005]: type error in `double`: ...
 | AX0035 | a restricted program can reach a builtin it may not use (`ax check --restricted`) |
 | AX0036 | a constant that breaks a rule ([bindings](bindings.md#constants)) |
 | AX0037 | a macro that breaks a rule ([macros](macros.md)) |
+| AX0038 | an `artex.pkg` that breaks a rule ([packages](modules.md#packages)) |
 
 `ax explain AXnnnn` gives the longer text. Run-time deaths are not coded; they print
 `error: ...` and, where the position is known, the source line with a caret. Examples:

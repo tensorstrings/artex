@@ -183,7 +183,7 @@ _Avoid_: FFI (nothing foreign — it is the runtime), unsafe Rust analogy (there
 
 **Unit**:
 The compilation unit: an entry file plus the transitive closure of its `use` graph, resolved from the **unit root** — the nearest ancestor directory holding a non-empty `artex.pkg` marker (ADR-0064, Rung 1 shipped). One unit, one flat-or-module dialect: *path syntax anywhere flips the whole unit* to the module dialect (private-by-default, `pub` exports); a unit with zero path syntax stays flat. Absent modules are tolerated by design (the stale-**Seed** re-anchor compiles pre-assembled units); unbound *names* are diagnosed at `check`/`build`.
-_Avoid_: crate/package (the registry notion is ADR-0061, not this), project
+_Avoid_: crate, project; a **package** is the directory below an `artex.pkg` (ADR-0249), and a unit may hold modules of several
 
 **Seed** / **Fixpoint**:
 The checked-in LLVM IR of the compiler itself (`compiler/seed/`), playing the role rustc's prebuilt beta plays: LLVM's `lli` + seed + current source rebuilds `axc` with no Rust (ADR-0036). The chain re-anchors on a byte-for-byte **fixpoint** — the compiler re-emits its own source and must reproduce itself exactly (gen2 == gen3). A change to the compiler's *own output* (codegen, or even its stdout formatting) stabilizes one generation later, which the chain has; the seed is refreshed only when it cannot build the source any more (ADR-0250). The native-seed-chain is the *only* migration vehicle for self-hosting changes (ADR-0064).
