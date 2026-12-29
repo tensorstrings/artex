@@ -46,8 +46,9 @@ functions (private helpers included) are pure:
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
-| `stream` | 0/37 | they read, write, or change a buffer |
-| `sys` | 5/61 | system calls |
+| `fs`, `fake`, `stream` | 0/39, 0/32, 0/27 | they read, write, or change a buffer |
+| `path` | 12/12 | |
+| `sys` | 6/62 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -1310,10 +1311,104 @@ Limits:
   from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
   work outside.
 
+## `std::fs`: files and directories
+
+All of it performs the effect `Fs`. `with Files { .. }` lets the system do it; `with MemoryFiles(d) { .. }` from [`std::fake`](#stdfake-files-and-streams-for-tests)
+uses a disk in memory. An error is a value with the path in it.
+
+```artex
+use std::fake::{MemoryFiles, all_files, disk, put_file}
+use std::fs::{Files, read, replace}
+use std::option::{Err, Ok}
+use std::sys::{text}
+
+fn upper(path: Str) -> i64 performs fs_load, fs_store {
+    match read(path) {
+        Err(e) => { print(text(e))  1 }
+        Ok(s) => match replace(path, std::str::to_upper(s)) { Err(e) => { print(text(e))  1 }, Ok(_) => 0 }
+    }
+}
+
+fn main() -> i64 {
+    with Files { upper("/no/such/file") }
+    let d = put_file(disk(), "/notes", "hello")       // a test: no real file is touched
+    with MemoryFiles(d) { upper("/notes")  print(read("/notes")) }
+    print(all_files(d))
+    0
+}
+```
+
+```text
+read /no/such/file: no such file or directory
+Ok(HELLO)
+[/notes]
+```
+
+| Function | Answer | Meaning |
+|---|---|---|
+| `read(path)` / `read_most(path, most)` | `Result[Str, Error]` | the whole file / the same, and the error `EFBIG` for a larger one |
+| `write(path, s)` / `append(path, s)` | `Result[i64, Error]` | over the old content / at the end |
+| `replace(path, s)` | `Result[i64, Error]` | in one step: others, and a crash, see the old content or the new. Waits for the disk |
+| `open(path)` / `create(path)` / `extend(path)` | `Result[Reader, Error]` / `Result[Writer, Error]` | piece by piece, with [`std::stream`](#stdstream-reading-and-writing-with-a-buffer); close with `end(r)` / `close(w)` |
+| `each_line(path, f)` | `Result[i64, Error]` | `f` for each line; how many there were |
+| `look(path)`, `exists`, `is_file`, `is_dir` | `Result[Stat, Error]`, `Bool` | what is there |
+| `list(path)` / `walk(path)` | `Result[List[Str], Error]` | the names in a directory / all files below it, both sorted. Links are not followed |
+| `make_dir(path)`, `remove(path)`, `remove_all(path)` | `Result[i64, Error]` | with those above it / a file or empty directory / with all in it; nothing there is fine for the last. It refuses the root and names ending in `.` or `..` |
+| `rename(from, to)`, `copy_file(from, to)`, `link(target, path)`, `set_mode(path, mode)` | `Result[i64, Error]` | |
+| `real_path(path)`, `link_target(path)`, `temp_file(prefix)`, `temp_dir(prefix)` | `Result[Str, Error]` | temporary ones are for this user alone, and the caller removes them |
+
+- A `Str` may hold any bytes, so these are for binary data too; `std::bytes::from_str` copies nothing.
+- `Error` has `code`, such as `-ENOENT` of `std::sys`, and `what`. `std::sys::text(e)` puts both into words.
+- `replace` keeps the rights of the old file, not its owner. A second name of it (a hard link) keeps the old content.
+
+## `std::path`: names of files
+
+Functions on text. None looks at a disk.
+
+```artex
+use std::path::{clean, ext, inside, join, name, parent}
+
+fn main() -> i64 {
+    print("${join("src", "main.ax")} ${parent("/usr/lib/x.so")} ${name("/usr/lib/x.so")} ${ext("x.tar.gz")} ${clean("a/./b/../c")}")
+    print(inside("site", "img/logo.png"))
+    print(inside("site", "../../etc/passwd"))
+    0
+}
+```
+
+```text
+src/main.ax /usr/lib x.so .gz a/c
+Some(site/img/logo.png)
+None
+```
+
+| Function | Meaning |
+|---|---|
+| `join(a, b)` / `at(dir, p)` | `b` below `a`, also when `b` begins with `/` / an absolute `p` stays as it is |
+| `clean(p)` | without `.`, `..` and doubled `/`, as far as the text tells |
+| `parent(p)`, `name(p)`, `stem(p)`, `ext(p)`, `parts(p)`, `absolute(p)` | the parts |
+| `inside(root, p) -> Option[Str]` | `p` below `root`; `None` for one that leads out. For names from outside |
+| `relative(from, to) -> Option[Str]` | the way from one directory to a path |
+
+## `std::fake`: files and streams for tests
+
+| Function | Meaning |
+|---|---|
+| `disk()`, `put_file(d, path, s)`, `all_files(d)` | a disk in memory with `/tmp` / put a file there, with its directories / all paths, sorted |
+| `refuse(d, path, e)` | every use of `path` answers the error `e`; 0 ends that |
+| `MemoryFiles(d)` | the handler for `Fs`. For readers and writers install `MemoryStreams(d.streams)` too |
+| `memory()`, `feed(m, s)`, `attach(m, buf, at_end)` | streams 0, 1 and 2 / a new one that reads `s` / one over a buffer; the last two answer its descriptor |
+| `content(m, fd)` | what is in it, read or written |
+| `slowly(m, fd, n)`, `failing(m, fd, at, e)` | `n` bytes with each call / the error `e` from byte `at` on |
+| `left_open(m)` | how many were not closed |
+
+The disk knows files, directories and symbolic links, and gives the errors the system gives; a test runs the same random operations on both. It keeps rights and
+does not enforce them, and has no hard links.
+
 ## `std::stream`: reading and writing with a buffer
 
 A `Reader` and a `Writer` over anything with a descriptor: files, pipes, sockets, the terminal. They read and write through the effect `Stream`.
-`with Streams { .. }` lets the system do it. `with MemoryStreams(m) { .. }` needs no file, and can be slow or fail as a test wants.
+`with Streams { .. }` lets the system do it. `with MemoryStreams(m) { .. }` from [`std::fake`](#stdfake-files-and-streams-for-tests) needs no file, and can be slow or fail as a test wants.
 
 ```artex
 use std::bytes::{from_str}
@@ -1343,6 +1438,7 @@ fn main() -> i64 {
 | `until(r, x)`, `take(r, n) -> Option[Bytes]` | up to the next byte `x` / exactly `n` bytes, or `None` and nothing is taken |
 | `some(r, n)`, `peek(r)`, `skip(r, n)`, `rest(r, most)` | what is there at once / the next byte, or -1 / leave out / all, but not more than `most` |
 | `problem(r)` | 0, or the error that ended the reading. `None` alone does not tell an error from the end |
+| `end(r)` | close the descriptor: 0, or the error that ended the reading |
 | `longest(r, n)` | the longest line or piece accepted, 16 MB at first; a longer one is the error `-EFBIG` |
 
 | `Writer` | Meaning |
@@ -1351,13 +1447,6 @@ fn main() -> i64 {
 | `out(w)` | its `Buf`, for all that `std::bytes` can add: `add_u32be(out(w), 7)` |
 | `flush(w)` / `close(w)` | write what was held back / and close: 0, or the first error of this writer |
 | `pour(r, w)` | all that is left in a reader |
-
-| `Memory` | Meaning |
-|---|---|
-| `memory()`, `feed(m, s)`, `attach(m, buf, at_end)` | streams 0, 1 and 2 / a new one that reads `s` / one over a buffer; the last two answer its descriptor |
-| `content(m, fd)` | what is in it, read or written |
-| `slowly(m, fd, n)`, `failing(m, fd, at, e)` | `n` bytes with each call / the error `e` from byte `at` on |
-| `left_open(m)` | how many were not closed |
 
 - **A writer loses what it holds** when the program ends without `flush` or `close`.
 - An own handler of `Stream` (one that counts, or records) has three clauses: `stream_read`, `stream_write`, `stream_close`.

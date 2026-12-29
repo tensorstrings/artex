@@ -46,6 +46,17 @@ lost its reason. Databases, HTTP and tools need a common base, and must agree on
     The price: a program can forget to ask `problem(r)`.
 13. **Every piece has a limit**, 16 MB unless changed.
 
+### Files: `std::fs`, `std::path`, `std::fake`
+
+14. **Files are an effect, `Fs`, with eight operations.** What changes names is one operation with an enum (`fs_change(Rename(a, b))`), since a row lists operations
+    and a handler has a clause for each. The easy functions are written over them once, for every handler.
+15. **An error carries what was tried**: `Error(code, what)`. "no such file or directory" without the path helps nobody.
+16. **`replace` is a function of its own.** It writes a file beside the old one, waits for the disk, renames, and waits for the directory. `write` does none of that and says so.
+17. **The disk in memory is tested against the real one** with the same random operations. That found a fault in `replace` on a link that leads to itself.
+18. **Handlers for tests are a module of their own**, `std::fake`, because a program carries the clauses of every handler it can name (53 KB here).
+19. **`remove_all` refuses** the root and names that end in `.` or `..`. The tests ask this only of the disk in memory.
+20. **Paths are text** and no type of their own. `inside(root, name)` is the function for names from outside.
+
 ## Alternatives
 
 | Way | Why not |
