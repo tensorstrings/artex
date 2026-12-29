@@ -1,0 +1,266 @@
+// std/args - options and arguments of a program, from a table (artex-30d9, ADR-0263).
+//
+//     let pack = command("pack", "Put files into an archive.", [
+//         flag("verbose", "v", "say what is done"),
+//         option("output", "o", "FILE", "where to write", "out.zip"),
+//         number("level", "l", "N", "how hard to press", 6),
+//         rest("FILES", "what to put in")])
+//     fn main() {
+//         let a = parse_or_exit(pack)                // pack -v --output=x.zip a.txt b.txt
+//         print("${value(a, "output")} ${whole(a, "level")} ${all(a, "FILES")} ${on(a, "verbose")}")
+//     }
+//
+// WHAT IS UNDERSTOOD. `--output x`, `--output=x`, `-o x`, `-ox`, and `-vo x` for two short ones. Behind `--` nothing is an option. `-` alone is an
+// argument. `--help` and `-h` show the help, `--version` the version when there is one.
+//
+// SUBCOMMANDS are commands in the table of a command: `group("git", "..", [flag(..)], [command("add", ..), command("log", ..)])`. `called(a)` says which one it was. The
+// options of a group may stand before the subcommand or after it.
+//
+// `parse` ends nothing and prints nothing: a test gives it a list and looks at the answer.
+
+use std::bytes
+use std::hashdict::{HashDict, hd_get_or, hd_has, hd_insert, hd_new}
+use std::list
+use std::option::{Err, None, Ok, Option, Result, Some}
+use std::str::{find, join, pad_end, parse_int, repeat, split, starts_with}
+use std::sys
+
+/// A command: what `command` and `group` make.
+pub struct Command { name: Str, about: Str, version: Str, items: List[Item], subs: List[Command] }
+/// One line of the table: what `flag`, `option` and the others make.
+pub struct Item { kind: Kind, long: Str, short: Str, word: Str, help: Str, default: Str }
+enum Kind { Flag, Value, Number, Many, One, Maybe, Rest }
+/// What was given.
+pub struct Args { called: Str, top: Command, given: HashDict[Str, List[Str]], items: List[Item] }
+/// Why a program should not go on: a text to show and the exit code. The code is 0 when help was asked for, and 2 for a mistake.
+pub struct Stop { code: i64, text: Str }
+
+/// A command with its options and arguments.
+pub fn command(name: Str, about: Str, items: List[Item]) -> Command { Command(name: name, about: about, version: "", items: items, subs: []) }
+/// A command that has subcommands. One of them must be given.
+pub fn group(name: Str, about: Str, items: List[Item], subs: List[Command]) -> Command { Command(name: name, about: about, version: "", items: items, subs: subs) }
+/// The same command with a version, for `--version`.
+pub fn versioned(c: Command, version: Str) -> Command { Command(name: c.name, about: c.about, version: version, items: c.items, subs: c.subs) }
+
+/// An option without a value: `--verbose`, `-v`. An empty `short` is none.
+pub fn flag(long: Str, short: Str, help: Str) -> Item { Item(kind: Flag, long: long, short: short, word: "", help: help, default: "") }
+/// An option with a value; `word` stands for it in the help. Given twice, the last one counts.
+pub fn option(long: Str, short: Str, word: Str, help: Str, default: Str) -> Item { Item(kind: Value, long: long, short: short, word: word, help: help, default: default) }
+/// An option whose value is a whole number. Anything else is refused.
+pub fn number(long: Str, short: Str, word: Str, help: Str, default: i64) -> Item { Item(kind: Number, long: long, short: short, word: word, help: help, default: int_to_str(default)) }
+/// An option that may be given again and again: see `all`.
+pub fn many(long: Str, short: Str, word: Str, help: Str) -> Item { Item(kind: Many, long: long, short: short, word: word, help: help, default: "") }
+/// An argument that must be there. Arguments are filled in the order of the table.
+pub fn argument(word: Str, help: Str) -> Item { Item(kind: One, long: "", short: "", word: word, help: help, default: "") }
+/// An argument that may be missing.
+pub fn maybe(word: Str, help: Str, default: Str) -> Item { Item(kind: Maybe, long: "", short: "", word: word, help: help, default: default) }
+/// All arguments that are left, also none.
+pub fn rest(word: Str, help: Str) -> Item { Item(kind: Rest, long: "", short: "", word: word, help: help, default: "") }
+
+// ─── what was given ──────────────────────────────────────────────────────────────────────────
+
+/// The subcommand, with a blank between the names of nested ones: `remote add`. Empty when there are none.
+pub fn called(a: Args) -> Str { a.called }
+fn key(i: Item) -> Str { if i.long != "" { i.long } else { i.word } }
+fn item(a: Args, name: Str) -> Item {
+    for i in a.items { if key(i) == name { return i } }
+    panic("std/args: `${name}` is not in the table of `${if a.called == "" { a.top.name } else { a.called }}`")
+}
+/// Everything given for an option or argument, in order. The name is that of the table, such as `output` or `FILES`; one that is not there stops the program.
+pub fn all(a: Args, name: Str) -> List[Str] { item(a, name)  hd_get_or(a.given, name, []) }
+/// Was the flag, or anything for this name, given?
+pub fn on(a: Args, name: Str) -> Bool { len(all(a, name)) > 0 }
+/// The value, or the one of the table when none was given.
+pub fn value(a: Args, name: Str) -> Str { let xs = all(a, name)  if len(xs) > 0 { xs[len(xs) - 1] } else { item(a, name).default } }
+/// The value of a `number`.
+pub fn whole(a: Args, name: Str) -> i64 { match parse_int(value(a, name)) { Some(n) => n, None => panic("std/args: `${name}` is not a number in the table") } }
+
+// ─── reading ─────────────────────────────────────────────────────────────────────────────────
+
+/// Read the arguments, without the name of the program.
+pub fn parse(top: Command, given: List[Str]) -> Result[Args, Stop] {
+    let got: HashDict[Str, List[Str]] = hd_new()
+    let path: List[Str] = []
+    let free: List[Str] = []
+    var c := top
+    var items := top.items
+    var i := 0
+    var plain := false
+    while i < len(given) {
+        let s = given[i]
+        i := i + 1
+        if plain || s == "-" || !starts_with(s, "-") {
+            if !plain && len(c.subs) > 0 {
+                match sub(c, s) {
+                    None => { return wrong(top, path, "there is no command `${s}`${near(s, [x.name for x in c.subs], "")}") }
+                    Some(x) => { c := x  push(path, s)  items := std::list::append(x.items, items) }
+                }
+            } else { push(free, s) }
+        } else if s == "--" { plain := true }
+        else if starts_with(s, "--") {
+            let eq = find(s, "=")
+            let name = if eq < 0 { s[2:len(s)] } else { s[2:eq] }
+            match by_long(items, name) {
+                None => {
+                    if name == "help" { return Err(Stop(0, help(top, path))) }
+                    if name == "version" && top.version != "" { return Err(Stop(0, "${top.name} ${top.version}\n")) }
+                    return wrong(top, path, "there is no option `--${name}`${near(name, [x.long for x in items if x.long != ""], "--")}")
+                }
+                Some(o) => {
+                    if is_flag(o) {
+                        if eq >= 0 { return wrong(top, path, "`--${name}` takes no value") }
+                        keep(got, o, "")
+                    } else {
+                        if eq < 0 && i >= len(given) { return wrong(top, path, "`--${name}` needs a value") }
+                        let v = if eq >= 0 { s[eq + 1:len(s)] } else { given[i] }
+                        if eq < 0 { i := i + 1 }
+                        if !fine(o, v) { return wrong(top, path, "`--${name}` needs a whole number, not `${v}`") }
+                        keep(got, o, v)
+                    }
+                }
+            }
+        } else {
+            var k := 1
+            while k < len(s) {
+                let name = s[k:k + 1]
+                k := k + 1
+                match by_short(items, name) {
+                    None => {
+                        if name == "h" { return Err(Stop(0, help(top, path))) }
+                        return wrong(top, path, "there is no option `-${name}`")
+                    }
+                    Some(o) => {
+                        if is_flag(o) { keep(got, o, "") }
+                        else {
+                            if k >= len(s) && i >= len(given) { return wrong(top, path, "`-${name}` needs a value") }
+                            let v = if k < len(s) { s[k:len(s)] } else { given[i] }
+                            if k >= len(s) { i := i + 1 }
+                            k := len(s)
+                            if !fine(o, v) { return wrong(top, path, "`-${name}` needs a whole number, not `${v}`") }
+                            keep(got, o, v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if len(c.subs) > 0 { return wrong(top, path, "a command is missing") }
+    var n := 0
+    for o in c.items {
+        if is_argument(o) {
+            if is_rest(o) { while n < len(free) { keep(got, o, free[n])  n := n + 1 } }
+            else if n < len(free) { keep(got, o, free[n])  n := n + 1  0 }
+            else if is_needed(o) { return wrong(top, path, "${o.word} is missing") }
+            else { 0 }
+        }
+    }
+    if n < len(free) { return wrong(top, path, "`${free[n]}` is one argument too many") }
+    Ok(Args(called: join(path, " "), top: top, given: got, items: items))
+}
+/// Read the arguments of this program. A mistake, or a question for help, is answered on the terminal and ends the program.
+pub fn parse_or_exit(c: Command) -> Args {
+    let given = std::sys::args()
+    match parse(c, given[1:len(given)]) {
+        Ok(a) => a
+        Err(s) => {
+            std::sys::write_all(if s.code == 0 { 1 } else { 2 }, std::bytes::from_str(s.text))
+            exit(s.code)
+        }
+    }
+}
+
+fn keep(got: HashDict[Str, List[Str]], o: Item, v: Str) -> i64 {
+    if !hd_has(got, key(o)) { hd_insert(got, key(o), []) }
+    push(hd_get_or(got, key(o), []), v)
+    0
+}
+fn is_flag(o: Item) -> Bool { match o.kind { Flag => true, _ => false } }
+fn is_rest(o: Item) -> Bool { match o.kind { Rest => true, _ => false } }
+fn is_needed(o: Item) -> Bool { match o.kind { One => true, _ => false } }
+fn is_argument(o: Item) -> Bool { o.long == "" }
+fn fine(o: Item, v: Str) -> Bool { match o.kind { Number => match parse_int(v) { Some(_) => true, None => false }, _ => true } }
+fn by_long(items: List[Item], name: Str) -> Option[Item] {
+    if name != "" { for o in items { if o.long == name { return Some(o) } } }
+    None
+}
+fn by_short(items: List[Item], name: Str) -> Option[Item] {
+    for o in items { if o.short == name { return Some(o) } }
+    None
+}
+fn sub(c: Command, name: Str) -> Option[Command] {
+    for x in c.subs { if x.name == name { return Some(x) } }
+    None
+}
+fn wrong(top: Command, path: List[Str], what: Str) -> Result[Args, Stop] {
+    let me = join(std::list::append([top.name], path), " ")
+    Err(Stop(2, "${top.name}: ${what}\nSee `${me} --help`.\n"))
+}
+// ", did you mean `--output`?" for the nearest name, when it is near
+fn near(s: Str, names: List[Str], dash: Str) -> Str {
+    var best := 3
+    var name := ""
+    for x in names { let d = distance(s, x)  if d < best && d < len(x) { best := d  name := x } }
+    if name == "" { "" } else { ". Did you mean `${dash}${name}`?" }
+}
+// how many letters to change, add or drop to make `b` of `a`
+fn distance(a: Str, b: Str) -> i64 {
+    if len(a) > 64 || len(b) > 64 { return 64 }
+    var row := [j for j in 0..len(b) + 1]
+    for i in 0..len(a) {
+        let next = [i + 1]
+        for j in 0..len(b) { push(next, min(min(row[j + 1], next[j]) + 1, row[j] + if a[i] == b[j] { 0 } else { 1 })) }
+        row := next
+    }
+    row[len(b)]
+}
+
+// ─── help ────────────────────────────────────────────────────────────────────────────────────
+
+/// The help for a command, or for a subcommand: `help(git, ["remote", "add"])`.
+pub fn help(top: Command, path: List[Str]) -> Str {
+    var c := top
+    var items := top.items
+    for s in path { match sub(c, s) { Some(x) => { c := x  items := std::list::append(x.items, items) }, None => { c := c } } }
+    let rows: List[(Str, Str)] = []
+    let words: List[(Str, Str)] = []
+    var usage := "usage: ${join(std::list::append([top.name], path), " ")} [options]"
+    for o in items {
+        if !is_argument(o) { push(rows, ((if o.short == "" { "    " } else { "-${o.short}, " }) + "--" + o.long + (if o.word == "" { "" } else { " ${o.word}" }), with_default(o))) }
+    }
+    for o in c.items {
+        if is_argument(o) {
+            usage := usage + " " + (if is_needed(o) { o.word } else if is_rest(o) { "[${o.word}...]" } else { "[${o.word}]" })
+            push(words, (o.word, with_default(o)))
+        }
+    }
+    push(rows, ((match by_short(items, "h") { Some(_) => "    ", None => "-h, " }) + "--help", "show this help"))
+    if top.version != "" { push(rows, ("    --version", "show the version")) }
+    let subs = [(x.name, x.about) for x in c.subs]
+    if len(subs) > 0 { usage := "${usage} COMMAND" }
+    "${usage}\n\n${c.about}\n${table("arguments", words)}${table("commands", subs)}${table("options", rows)}"
+}
+fn with_default(o: Item) -> Str { if o.default == "" { o.help } else { "${o.help} (${o.default})" } }
+fn table(title: Str, rows: List[(Str, Str)]) -> Str {
+    if len(rows) == 0 { return "" }
+    var w := 0
+    for r in rows { if len(r.0) <= 30 { w := max(w, len(r.0)) } }
+    let out = ["\n${title}:\n"]
+    for r in rows {
+        let text = wrap(r.1, 76 - w)
+        // a long name has a line of its own
+        push(out, if len(r.0) > w { "  ${r.0}\n${repeat(" ", w + 4)}" } else { "  ${pad_end(r.0, w, " ")}  " })
+        push(out, join(text, "\n${repeat(" ", w + 4)}"))
+        push(out, "\n")
+    }
+    join(out, "")
+}
+// lines of at most `w` letters, cut at blanks
+fn wrap(s: Str, w: i64) -> List[Str] {
+    let out: List[Str] = []
+    var at := ""
+    for x in split(s, " ") {
+        if at != "" && len(at) + 1 + len(x) > w { push(out, at)  at := x } else { at := if at == "" { x } else { "${at} ${x}" } }
+    }
+    push(out, at)
+    out
+}

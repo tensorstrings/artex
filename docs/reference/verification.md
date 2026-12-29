@@ -24,7 +24,7 @@ verdict line per obligation**:
 | `PROVED by z3 only` | the built-in solver could not decide it; the external solver Z3, when installed, proved it |
 | `REFUTED [native, checked]` / `REFUTED by z3 only` | proven false: every value that can reach the point violates the predicate, or a counterexample exists using only values the `where`s allow. The built-in solver refutes only on a concrete integer input it has evaluated against the predicate, and the checker re-evaluates that input |
 | `UNDECIDED` | inside the verification profile, neither proved nor refuted, with the reason: the counterexample depends on a value nothing constrains (an unrefined parameter, a length, a callee's postcondition that is too weak), or the built-in solver cannot decide it and Z3 is absent, gave up, or was disabled |
-| `OUTSIDE PROFILE (<construct> at L:C — <row>)` | the obligation turns on a construct the declared profile `artex-verify-1` does not model (a record field, a string, an opaque call, a variable divisor, an effect, ...): the construct is named and positioned, with the profile row it falls under ([below](#the-verification-profile-artex-verify-1)) |
+| `OUTSIDE PROFILE (<construct> at L:C — <row>)` | the obligation turns on a construct the declared profile `artex-verify-2` does not model (a record field, a string, an opaque call, a variable divisor, an effect, ...): the construct is named and positioned, with the profile row it falls under ([below](#the-verification-profile-artex-verify-2)) |
 
 The built-in solver is written in Artex (`compiler/selfhost/lia.ax`): linear integer arithmetic
 by Fourier–Motzkin elimination with case splits, `/` and `%` by a constant rewritten exactly
@@ -52,7 +52,7 @@ obligation, and `ax verify` exits `1` with `verify FAILED: INTERNAL ERROR`.
 
 `ax verify --cert out.json f.ax` also writes every checked certificate, one JSON record per
 distinct condition (`{"verdict", "obligation": {"hyps", "goal"}, "certificate"}`; the format is
-in ADR-0164). `ax verify --lean dir f.ax` writes `dir/<stem>.lean`: each condition as a Lean 4
+in ADR-0164, for bits in ADR-0260). `ax verify --lean dir f.ax` writes `dir/<stem>.lean`: each condition as a Lean 4
 theorem over `Int` (Artex `/` and `%` as `Int.tdiv` / `Int.tmod`), and each `PROVED` certificate
 replayed step by step for Lean's kernel to check. `scripts/ax-lean-oracle.sh` runs Lean over the
 oracle corpus and fails on any disagreement; it skips, with exit 0, where no Lean is installed.
@@ -253,9 +253,54 @@ postcondition, or does not return at all, the verdict is withdrawn and the repor
 A conjunctive postcondition is one obligation per conjunct, each with its own certificate, so a
 four-clause postcondition with `/` and `%` does not exhaust one obligation's case budget.
 
-A constant or coefficient beyond 2^32 in an obligation is not computed with: the obligation is
+A constant or coefficient beyond 2^32 in an obligation without bit operators is not computed with: the obligation is
 UNDECIDED (`coefficient out of range`). The solver works in 63-bit fixnums, and a verdict on
 wrapped numbers would be meaningless.
+
+### Bits
+
+Contracts can use `&`, `|`, `^`, `<<`, `>>` and `~`:
+
+```artex
+fn pack(hi: i64, lo: i64) -> i64 where 0 <= result && result <= 65535 {
+    ((hi & 255) << 8) | (lo & 255)
+}
+
+// `x & -x` is the lowest 1 of x: one bit, or none
+fn lowest(x: i64) -> i64 where result & (result - 1) == 0 {
+    x & -x
+}
+
+fn parity(x: i64) -> i64 where result == 0 || result == 1 {
+    var p := 0
+    for i in 0..63 where 0 <= p && p <= 1 { p := p ^ ((x >> i) & 1) }
+    p
+}
+
+fn main() -> i64 {
+    print(pack(1, 2))
+    print(lowest(12))
+    print(parity(7))
+    0
+}
+```
+
+*Snippet: `snippets/verification_34.ax`*
+
+All of these are `PROVED [native, checked]`. `~x`, `x >> 8` and `x & 255` are linear facts for the solver above. An obligation
+that needs more is written down bit by bit and searched by a small SAT solver (`compiler/selfhost/bitsat.ax`); the checker follows its proof
+step by step, and a counterexample is evaluated as always. The search stops after a fixed number of steps, a few seconds, and
+then the obligation goes to Z3. What to know:
+
+- **A shift by a count outside 0..62 ends the program**, so nothing is proved from its result or about it. If only such a count breaks
+  the contract, the report says `UNDECIDED` and which `where` decides it: `where 0 <= n && n <= 62`.
+- **A run has numbers of 63 bits**, and the proof uses that: a longer number has ended the program. A counterexample has no such number either.
+- **A lemma, a `spec fn` and a `pure fn` in ghost code do not run**, so there a name can be an integer of any size. `(x ^ y) ^ y == x`
+  holds for them all. `x & y <= x` needs a bound: `where 0 <= x && x <= 1000000`. A `pure fn` that is proved for 63 bits only is proved for its
+  calls in running code, and a proof in ghost code that uses it says `modulo the contract of ..`.
+- **Products of two variables are hard.** With a wide range on both, expect UNDECIDED.
+
+`ax verify --lean` leaves these obligations out. *Design notes: ADR-0260.*
 
 In a program of several modules, every position in the report and the receipt is the file's
 own: `L:C` in the file given to `ax verify`, `path:L:C` in an imported module.
@@ -842,7 +887,7 @@ ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fa
   callsite   count_pos: cannot prove `len(squares(xs, succ)) == len(xs)` for param `xs` at 34:11 — OUTSIDE PROFILE (`len(squares(xs, succ))` at 27:34 — the length of an expression that is not a variable)
   callsite   0/1 call-site `where` obligation(s) discharged (0 native, 0 by z3 only)
   refine     0 fn refinement(s) proved (0 native, 0 by z3 only)
-  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
+  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-2 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
   receipt    0 proved (checked), 0 assumed, 1 not proved
 ```
 
@@ -1405,7 +1450,7 @@ length 3` (the run-time check is the backstop the prover does not yet replace).
 
 - assume anything about a call through a closure or function value: its result is an
   unconstrained value;
-- reason about the 63-bit range: `PROVED` and `REFUTED` are judged over unbounded integers,
+- reason about the 63-bit range, except with bit operators ([bits](#bits)): `PROVED` and `REFUTED` are judged over unbounded integers,
   so a proved postcondition can still be violated by an overflow, which dies named at run
   time ([types](types.md));
 - prove termination without a `decreases` measure, measure mutual recursion, reason about
@@ -1437,6 +1482,10 @@ direct length reads, integer literals, variables, addition, subtraction
 and discarded writes. An unknown call could mutate a shared list through
 another parameter. For such calls, branches and other unsupported bodies,
 the verifier falls back to its ordinary mutable-length rules.
+
+A program that makes a list shorter (`list_cut`, or `truncate`, `clear` and `pop` of `std::list`) loses
+the assumption that lists only grow: facts about lengths are then not used, and an obligation that needs
+one is UNDECIDED.
 
 The verifier can also track independent fresh lists through consecutive direct
 calls. It checks each precondition using the length **before** the call
@@ -1551,7 +1600,7 @@ the exact report line. For the snippet above (abridged):
 The receipt is built from the same verdicts the report prints, at the same place, so the two
 cannot disagree.
 
-## The verification profile: `artex-verify-1`
+## The verification profile: `artex-verify-2`
 
 `ax verify` models a declared, named and versioned fragment of the language. A verdict that turns
 on something outside it reads `OUTSIDE PROFILE`, naming the construct, its position and the row
@@ -1565,6 +1614,7 @@ a receipt records the profile name.
 | type | `Bool` values, as 0/1; `Field[p]` parameters, as integers in `[0, p)` |
 | type | a list, array or `Str` through `len(x)` of a variable: a non-negative integer; only lower bounds survive a call |
 | expression | `+`, `-`, `*`; `/` and `%` by a nonzero integer constant (truncating); comparisons; `&&`, `\|\|`, `!` over comparisons |
+| expression | `&`, `\|`, `^`, `<<`, `>>`, `~`, on numbers of 63 bits; a shift by a count that is not shown to be in 0..62 has an unknown result |
 | expression | a call to a `pure fn` / `spec fn` whose parameters and result are all `i64` or `Bool` (a term with its contract, unfolded in lemmas and by `unfold`) |
 | expression | a call to a fn whose `where` contract is in the profile (its postcondition assumed once its preconditions prove) |
 | statement | `let`, `var`, `:=`, `if` and `match` (integer, Bool and variable patterns) on the statement spine; `while c where inv` and `for i in a..b`, through the invariant; `assert p`, `unfold`, lemma calls |
@@ -1612,7 +1662,7 @@ ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fa
   refine     1 fn refinement(s) proved (1 native, 0 by z3 only)
   certs      1 native verdict(s) certificate-checked (1 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
-  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
+  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-2 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
   receipt    1 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
 ```
 

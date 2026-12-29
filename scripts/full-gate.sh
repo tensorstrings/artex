@@ -18,7 +18,7 @@ if [[ -z "${AX_GATE_INNER:-}" ]] && systemd-run --user --scope -q true 2>/dev/nu
   AX_GATE_INNER=1 exec systemd-run --user --scope -q -p MemoryMax="$mem" -p MemorySwapMax=0 "$PWD/scripts/full-gate.sh" "$@"
 fi
 cache="${XDG_CACHE_HOME:-$HOME/.cache}/artex-gate"; L="${1:-$cache/logs}"
-mkdir -p "$cache" "$L" && L="$(cd "$L" && pwd)" || exit 2
+mkdir -p "$cache" "$L" && L="$(cd "$L" && pwd)" && touch "$L/.start" || exit 2
 find "$L" -maxdepth 1 \( -name '*.log' -o -name '*.sec' \) -delete
 cores="$(getconf _NPROCESSORS_ONLN)"; J=$(( cores / 3 > 12 ? 12 : cores / 3 > 0 ? cores / 3 : 1 )); J="${AX_GATE_J:-$J}"
 F=$(( J * 2 / 3 > 0 ? J * 2 / 3 : 1 ))   # jobs of the three longest fuzz runs
@@ -46,11 +46,12 @@ r suite env AX_TEST_J="$J" scripts/ax-test.sh &
 r llvmsuite own env AX_BACKEND=llvm AX_TEST_J="$J" scripts/ax-test.sh &
 ( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
-  r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r replay python3 scripts/ax-replay-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4
+  r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r replay python3 scripts/ax-replay-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4; r bitproof python3 scripts/ax-bits-fuzz.py 1 100 4
   r loopexit python3 scripts/ax-loopexit-fuzz.py 1 200 4; r mix python3 scripts/ax-mix-fuzz.py 1 90 4 ) &
 r smoke scripts/native-smoke.sh &
 r lint scripts/lint-own.sh &      # only findings that are not in a lint.baseline fail (ADR-0253)
 r packages scripts/packages-smoke.sh &
+r sqlite scripts/sqlite-check.sh &
 r llvmsmoke own env AX_BACKEND=llvm scripts/native-smoke.sh &
 ( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
   for f in compiler/proofs/*.lean compiler/proofs/selfproof/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
@@ -66,7 +67,10 @@ r restricted scripts/ax-restricted-test.sh &
 r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh &   # no bwrap: a sandbox does not start inside one
 wait
 at "all after"
-for n in lint packages suite llvmsuite loops table fuse join tier split replay fnval loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted; do
-  if [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
+# every step that wrote a log is judged, also one that this list forgets; the list is for a step that never started
+steps=(lint packages sqlite suite llvmsuite loops table fuse join tier split replay fnval bitproof loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted)
+for f in "$L"/*.log; do n=$(basename "$f" .log); if [[ $n != copy && $n != rebuild && "$f" -nt "$L/.start" && " ${steps[*]} " != *" $n "* ]]; then steps+=("$n"); fi; done
+for n in "${steps[@]}"; do
+  if [ "$L/$n.log" -nt "$L/.start" ] && [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
 done
 echo "gate: $([ -n "$bad" ] && echo RED || echo green)"; [ -z "$bad" ]

@@ -44,7 +44,7 @@ trap 'rm -rf "$work"' EXIT
 start=$(date +%s)
 echo "==> ax-lean-oracle: $("$lean" --version | head -1)"
 
-agree=0; red=0; work_n=0; unproved=0; both_u=0; total=0; failed=0; skipped=0
+agree=0; red=0; work_n=0; unproved=0; both_u=0; total=0; failed=0; skipped=0; left=0
 rp_ok=0; rp_skip=0; rp_red=0
 red_l=""; work_l=""; unp_l=""; rps_l=""
 for f in "${files[@]}"; do
@@ -70,6 +70,7 @@ for f in "${files[@]}"; do
   failed_thms=$(printf '%s\n' "$lo" | grep -E "^$lf:[0-9]+:[0-9]+: error" | sed -E "s|^$lf:([0-9]+):.*|\1|" |
     while read -r ln; do awk -v L="$ln" 'NR<=L && /^theorem /{n=$2} END{print n}' "$lf"; done | sort -u)
   gridcex=$(printf '%s\n' "$lo" | grep -o 'GRIDCEX ob_[0-9]*' | awk '{print $2}' | sort -u)
+  left=$((left + $(grep -c '^-- ob_[0-9]*: left out' "$lf")))   # obligations with bit operators (ADR-0260)
   isfail() { grep -qx "$1" <<<"$failed_thms"; }
   while read -r _ nm nat cert _ lab; do
     total=$((total + 1))
@@ -100,6 +101,7 @@ red=$((red + rp_red))
 printf '%s' "$red_l" "$work_l" "$unp_l" "$rps_l"
 echo "==> ax-lean-oracle: ${#files[@]} file(s), $total VC(s): $agree agree, $red RED, $work_n worklist (Lean proves, native undecided), $unproved Lean-could-not-prove (native PROVED), $both_u undecided by both"
 echo "==> certificate replay in Lean: $rp_ok replayed and accepted, $rp_skip not replayed (node kinds listed above), $rp_red rejected"
+[[ $left -gt 0 ]] && echo "==> ax-lean-oracle: $left VC(s) with bit operators left out"
 [[ $skipped -gt 0 ]] && echo "==> ax-lean-oracle: $skipped file(s) skipped for the time budget"
 if [[ $red -gt 0 ]]; then echo "==> FAIL: ax-lean-oracle — Lean and the native solver disagree on $red VC(s)"; fi
 if [[ $failed -gt 0 ]]; then echo "==> FAIL: ax-lean-oracle — $failed run(s) failed"; fi

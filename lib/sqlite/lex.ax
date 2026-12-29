@@ -1,0 +1,175 @@
+// sqlite/lex - SQL text as tokens.
+
+use fault::{fail_at, sq_fail}
+use std::sb::{sb_new, sb_push, sb_build}
+use std::str::{to_lower}
+use value::{Value, VNull, VReal, int_of_text, of_bits}
+
+pub enum Kind {
+    // a word that is not quoted; `text` is in small letters
+    TWord,
+    // a quoted name
+    TName,
+    TString,
+    TBlob,
+    TNumber,
+    // an operator or a bracket
+    TSign,
+    TEnd,
+}
+
+pub struct Token {
+    kind: Kind,
+    text: Str,
+    // the first byte and the one after the last
+    at: i64,
+    to: i64,
+    // the value of a number
+    num: Value,
+}
+
+fn is_digit(c: i64) -> Bool { c >= 48 && c <= 57 }
+
+fn is_word(c: i64) -> Bool { c >= 97 && c <= 122 || c >= 65 && c <= 90 || c == 95 || c >= 128 || is_digit(c) || c == 36 }
+
+fn hex_digit(c: i64) -> i64 {
+    if is_digit(c) { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 }
+}
+
+/// All tokens of `s`; the last one is a `TEnd`.
+pub fn lex(s: Str) -> List[Token] performs sq_fail {
+    let out: List[Token] = list()
+    var i := 0
+    while i < len(s) { i := lex_one(s, i, out) }
+    push(out, Token(kind: TEnd, text: "", at: len(s), to: len(s), num: VNull))
+    out
+}
+
+fn put(out: List[Token], kind: Kind, text: Str, at: i64, to: i64) -> i64 {
+    push(out, Token(kind: kind, text: text, at: at, to: to, num: VNull))
+    to
+}
+
+// read one token, or what lies between two, at `i`; where the next begins
+fn lex_one(s: Str, i: i64, out: List[Token]) -> i64 performs sq_fail {
+    let c = ord(s[i])
+    let d = if i + 1 < len(s) { ord(s[i + 1]) } else { 0 }
+    if c == 32 || c >= 9 && c <= 13 && c != 11 { return i + 1 }
+    if c == 45 && d == 45 {
+        var k := i
+        while k < len(s) && s[k] != "\n" { k := k + 1 }
+        return k
+    }
+    if c == 47 && d == 42 {
+        var k := i + 2
+        while k < len(s) && !(s[k] == "/" && s[k - 1] == "*" && k > i + 2) { k := k + 1 }
+        // as in SQLite, a comment may lack its end
+        return k + 1
+    }
+    if c == 39 { return quoted_text(s, i, "'", TString, out) }
+    if c == 34 { return quoted_text(s, i, "\"", TName, out) }
+    if c == 96 { return quoted_text(s, i, "`", TName, out) }
+    if c == 91 {
+        var k := i + 1
+        while k < len(s) && s[k] != "]" { k := k + 1 }
+        if k >= len(s) { fail_at("syntax", "a name in [..] has no end", i) }
+        return put(out, TName, substr(s, i + 1, k - i - 1), i, k + 1)
+    }
+    if (c == 120 || c == 88) && d == 39 { return blob(s, i, out) }
+    if is_digit(c) || c == 46 && is_digit(d) { return number(s, i, out) }
+    if is_word(c) && c != 36 {
+        var k := i
+        while k < len(s) && is_word(ord(s[k])) { k := k + 1 }
+        return put(out, TWord, to_lower(substr(s, i, k - i)), i, k)
+    }
+    let two = substr(s, i, 2)
+    if two == "||" || two == "<=" || two == ">=" || two == "<>" || two == "!=" || two == "==" || two == "<<" || two == ">>" {
+        return put(out, TSign, two, i, i + 2)
+    }
+    if two == "->" { fail_at("refused", "the operators `->` and `->>` for JSON are not supported", i) }
+    if std::str::contains("()+-*/%&|<>=~,.;", s[i]) { return put(out, TSign, s[i], i, i + 1) }
+    if c == 63 || c == 58 || c == 64 || c == 36 { fail_at("refused", "parameters are not supported; write the value itself", i) }
+    fail_at("syntax", "`${s[i]}` has no meaning here", i)
+}
+
+// a text between two marks `q`, where the mark twice means the mark
+fn quoted_text(s: Str, i: i64, q: Str, kind: Kind, out: List[Token]) -> i64 performs sq_fail {
+    let b = sb_new(16)
+    var k := i + 1
+    var from := k
+    while k < len(s) {
+        if s[k] == q {
+            sb_push(b, substr(s, from, k - from))
+            if k + 1 >= len(s) || s[k + 1] != q { return put(out, kind, sb_build(b), i, k + 1) }
+            // the second mark begins the next piece
+            from := k + 1
+            k := k + 1
+        }
+        k := k + 1
+    }
+    fail_at("syntax", "a text in ${q}..${q} has no end", i)
+}
+
+fn blob(s: Str, i: i64, out: List[Token]) -> i64 performs sq_fail {
+    let b = sb_new(16)
+    var k := i + 2
+    while k + 1 < len(s) && s[k] != "'" {
+        let h = hex_digit(ord(s[k]))
+        let l = hex_digit(ord(s[k + 1]))
+        if h < 0 || l < 0 { fail_at("syntax", "a blob is x'..' with two hexadecimal digits for each byte", i) }
+        sb_push(b, chr(h << 4 | l))
+        k := k + 2
+    }
+    if k >= len(s) || s[k] != "'" { fail_at("syntax", "a blob has no end", i) }
+    put(out, TBlob, sb_build(b), i, k + 1)
+}
+
+fn number(s: Str, i: i64, out: List[Token]) -> i64 performs sq_fail {
+    var k := i
+    if s[i] == "0" && i + 2 < len(s) && (s[i + 1] == "x" || s[i + 1] == "X") && hex_digit(ord(s[i + 2])) >= 0 {
+        var hi := 0
+        var lo := 0
+        k := i + 2
+        while k < len(s) && hex_digit(ord(s[k])) >= 0 {
+            if hi >> 28 != 0 { fail_at("syntax", "a hexadecimal number has at most 64 bits", i) }
+            hi := hi << 4 | lo >> 28
+            lo := (lo << 4 | hex_digit(ord(s[k]))) & 0xFFFF_FFFF
+            k := k + 1
+        }
+        return number_end(s, i, k, of_bits(hi, lo), out)
+    }
+    k := skip_digits(s, k)
+    var real := false
+    if k < len(s) && s[k] == "." {
+        real := true
+        k := skip_digits(s, k + 1)
+    }
+    if k < len(s) && (s[k] == "e" || s[k] == "E") {
+        let j = if k + 1 < len(s) && (s[k + 1] == "+" || s[k + 1] == "-") { k + 2 } else { k + 1 }
+        let e = skip_digits(s, j)
+        if e > j {
+            real := true
+            k := e
+        }
+    }
+    let t = substr(s, i, k - i)
+    let whole = if real { VNull } else { int_of_text(t, 0, len(t)) }
+    // an integer beyond 64 bits is a real
+    let v = match whole {
+        VNull => VReal(fval(t)),
+        n => n,
+    }
+    number_end(s, i, k, v, out)
+}
+
+fn skip_digits(s: Str, i: i64) -> i64 {
+    var k := i
+    while k < len(s) && is_digit(ord(s[k])) { k := k + 1 }
+    k
+}
+
+fn number_end(s: Str, i: i64, k: i64, v: Value, out: List[Token]) -> i64 performs sq_fail {
+    if k < len(s) && is_word(ord(s[k])) { fail_at("syntax", "a number is followed by `${s[k]}`", i) }
+    push(out, Token(kind: TNumber, text: substr(s, i, k - i), at: i, to: k, num: v))
+    k
+}

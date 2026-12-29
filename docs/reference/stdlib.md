@@ -18,12 +18,14 @@ Several modules define the same name (`map`, `sort`, `fold`, `join`, `find`, `re
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 331 of the 590
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 393 of the 952
 functions (private helpers included) are pure:
 
 | Module | pure / all | Why the others are not |
 |---|---|---|
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
+| `args` | 0/35 | they fill lists and dicts |
+| `bytes` | 24/68 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
@@ -31,7 +33,7 @@ functions (private helpers included) are pure:
 | `json` | 23/34 | the parser and the emitter thread an accumulator through named recursive helpers (`sj_str_go`, `sj_emit_go`, ...) that mutate it: the check follows a fresh list through loop state, not through an argument of another function |
 | `hashdict` | 15/25 | `hd_insert`, `hd_remove` and `hd_update` mutate the dict; `hd_from_list` and `hd_copy` fill a fresh one through helpers that do |
 | `hashset` | 6/13 | `hs_add` and `hs_remove` mutate the set; the functions that build one call them on a fresh set |
-| `list` | 45/50 | `chunk`, `windows`, `insert_at`, `remove_at` stop with a `panic` on a bad size or index; `group_by` fills its groups in place |
+| `list` | 45/53 | `chunk`, `windows`, `insert_at`, `remove_at` stop with a `panic` on a bad size or index; `group_by` fills its groups in place; `truncate`, `clear`, `pop` change their list |
 | `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
 | `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
 | `net` | 2/21 | sockets, raw memory |
@@ -45,6 +47,10 @@ functions (private helpers included) are pure:
 | `sb`, `wire` | 0/10, 0/17 | raw memory (`mem_alloc`, `tag`, `load8`, `store8`, `isfix`) |
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
+| `encoding`, `log` | 2/20, 3/15 | a `Buf` is raw memory; a log is written |
+| `fs`, `fake`, `process`, `stream` | 0/39, 0/39, 0/19, 0/27 | they read, write, or change a buffer |
+| `path` | 12/12 | |
+| `sys` | 6/68 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -52,7 +58,7 @@ functions (private helpers included) are pure:
 What a newly pure list or string function buys: it may be called in a `where`, an `assert` or
 a lemma statement, and from other pure code (`map(xs, f)` from a `pure fn` needs `f` to be a
 pure function value). It does not make the solver see lists: the result of such a call is
-outside the verification profile ([verification](verification.md#the-verification-profile-artex-verify-1)),
+outside the verification profile ([verification](verification.md#the-verification-profile-artex-verify-2)),
 and none of the 65 newly pure functions has only `i64` / `Bool` parameters and result, so no new
 function became a solver term.
 
@@ -86,6 +92,7 @@ Output: `[6, 4, 2]`.
 | `get_or(x, i, default)` | the total form of `get`: the element or value, or `default` when absent |
 | `push(xs, v)` | append in place, return the same list |
 | `set(xs, i, v)` | replace an element in place; an index out of range (including `len(xs)`) **dies** with a named error |
+| `list_cut(xs, n)` | keep the first `n` elements, in place, and return the list; use `truncate`, `clear` and `pop` of `std::list` |
 | `list()` / `dict()` | empty list / empty dict |
 | `insert(d, k, v)` | set a key in place (key must be a `Str`), returns `d` |
 | `has(d, k)` / `keys(d)` / `dict_copy(d)` | membership (a `Bool`) / sorted key list / shallow copy |
@@ -107,7 +114,8 @@ Output: `[6, 4, 2]`.
 ## `std::list`
 
 Lists are array-backed; `get` is O(1) and `push` is amortised O(1). Every function that
-returns a list returns a **new** one (the inputs are not mutated).
+returns a list returns a **new** one (the inputs are not mutated), except the three that make a list
+shorter: `truncate`, `clear` and `pop`.
 
 | Function | Meaning |
 |---|---|
@@ -148,6 +156,8 @@ returns a list returns a **new** one (the inputs are not mutated).
 | `chunk(xs, n)` | consecutive lists of `n` elements, the last one possibly shorter |
 | `windows(xs, n)` | every run of `n` neighbours; none when `n > len(xs)` |
 | `insert_at(xs, i, x)` / `remove_at(xs, i)` | a new list with `x` before index `i` (`i == len(xs)` appends) / without element `i` |
+| `truncate(xs, n)` / `clear(xs)` | forget the elements from index `n` on / all of them, in place; the room stays, so filling the list again needs no memory |
+| `pop(xs) -> Option` | take the last element off, in place: `Some(x)`, or `None` when the list is empty |
 
 - **Bad sizes and indices.** `chunk` and `windows` with `n < 1`, and `insert_at` and `remove_at` with an
   index outside the list, stop the program with a panic that names the value.
@@ -667,6 +677,60 @@ interpreter).
 | `sb_build(b)` | the finished `Str` (no copy) |
 | `sb_join(xs, sep)` / `str_repeat(s, n)` | `join` of strings / `repeat` through a builder: one copy of each byte |
 
+## `std::bytes`: binary data
+
+`Bytes` never changes, as `Str` never does: reading a number from it and cutting a piece out of it copy nothing. `Buf` grows and can be
+written to at any place. `be` in a name means the high byte first (networks, SQLite), `le` the low byte first (ZIP, WAV, x86).
+
+```artex
+use std::bytes::{add_str, add_u32be, add_zeros, buf, byte, cut, done, fits, set_be, to_str, u32be}
+
+fn main() -> i64 {
+    let b = buf(16)
+    add_u32be(b, 0xCAFE)
+    add_str(b, "hi")
+    add_zeros(b, 2)
+    set_be(b, 6, 513, 2)          // two bytes at place 6
+    let m = done(b)               // the data moves out, `b` is empty again
+    print(u32be(m, 0))
+    print(to_str(cut(m, 4, 6)))
+    print(byte(m, 7))
+    print(fits(m, 6, 4))          // ask before a read whose place comes from the data
+    0
+}
+```
+
+```text
+51966
+hi
+1
+false
+```
+
+| `Bytes` | Meaning |
+|---|---|
+| `from_str(s)` / `to_str(b)` | the bytes of a text / the bytes as a text; no copy, no check |
+| `size(b)`, `byte(b, at)`, `find_byte(b, x, from)` | length / one byte / place of the first `x`, or -1 |
+| `cut(b, from, to)` | a piece, without a copy; both ends are moved inside, as in `s[a:b]` |
+| `fits(b, at, n)` | are there `n` bytes from `at` on |
+| `u16be u16le u32be u32le`, `i16be i16le i32be i32le` `(b, at)` | 2 or 4 bytes as a number, without and with a sign |
+| `ube(b, at, n)` / `ule(b, at, n)` / `signed(x, bits)` | `n` bytes (0 to 7) / the low bits of `x` as a signed number |
+| `i64be i64le u64be u64le` `(b, at) -> Option[i64]` | 8 bytes; `None` when the number needs more than the 63 bits of an `i64` |
+| `f64be` / `f64le` `(b, at)` | 8 bytes as a float |
+
+| `Buf` | Meaning |
+|---|---|
+| `buf(room)` / `buf_of(bytes)` | empty, with room to start with / with a copy |
+| `done(b) -> Bytes` | the content; no copy, and `b` is empty and can be used again |
+| `add(b, bytes)`, `add_str`, `add_byte`, `add_zeros(b, n)` | add at the end; all return `b` |
+| `add_u16be add_u16le add_u32be add_u32le add_i64be add_i64le add_f64be add_f64le` `(b, x)`, `add_be(b, x, n)`, `add_le(b, x, n)` | add a number |
+| `set_byte(b, at, x)`, `set_be(b, at, x, n)`, `set_le`, `set_bytes(b, at, bytes)`, `move(b, from, to, n)` | write over what is there |
+| `buf_size(b)`, `buf_byte(b, at)`, `buf_be(b, at, n)`, `buf_le`, `buf_cut(b, from, to)` | read; `buf_cut` copies |
+| `keep(b, n)` / `clear(b)` / `release(b)` | drop all after the first `n` bytes / all, and keep the room / all, and give the memory back |
+
+A place outside of the data and a number that does not fit its bytes are mistakes of the program and stop it. Reading four bytes takes about 5 ns,
+adding a byte 4 to 7 ns.
+
 ## `std::bits`, `std::sha`
 
 The operators `& | ^ << >> ~` are part of the language ([lexical](lexical.md#operators)). An `i64` has 63 bits.
@@ -676,7 +740,7 @@ The operators `& | ^ << >> ~` are part of the language ([lexical](lexical.md#ope
 | `bits::shr_zero(x, n)` | shift right with zeros from the left |
 | `bits::count_ones(x)` / `trailing_zeros(x)` | how many bits are 1 / how many are 0 below the lowest 1 (63 for 0) |
 | `bits::bit_length(x)` | how many bits it takes to write `x`; 63 for a negative number |
-| `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32 |
+| `bits::low32(x)` / `rotl32(x, n)` / `rotr32(x, n)` | the low 32 bits / turned left / turned right, `n` in 0..32; the contract says 0 to 4294967295 |
 | `sha::sha256(s) -> Str` | the SHA-256 of the bytes of `s` as 64 hexadecimal digits, as `sha256sum` prints it |
 
 ```artex
@@ -1248,6 +1312,378 @@ Limits:
 - An effect of your own whose operations do not take a `Host` cannot be forwarded to these handlers
   from inside a handler clause; `apps/ledger/tests/host_tests.ax` shows an adapter that does the file
   work outside.
+
+## `std::fs`: files and directories
+
+All of it performs the effect `Fs`. `with Files { .. }` lets the system do it; `with MemoryFiles(d) { .. }` from [`std::fake`](#stdfake-files-streams-and-programs-for-tests)
+uses a disk in memory. An error is a value with the path in it.
+
+```artex
+use std::fake::{MemoryFiles, all_files, disk, put_file}
+use std::fs::{Files, read, replace}
+use std::option::{Err, Ok}
+use std::sys::{text}
+
+fn upper(path: Str) -> i64 performs fs_load, fs_store {
+    match read(path) {
+        Err(e) => { print(text(e))  1 }
+        Ok(s) => match replace(path, std::str::to_upper(s)) { Err(e) => { print(text(e))  1 }, Ok(_) => 0 }
+    }
+}
+
+fn main() -> i64 {
+    with Files { upper("/no/such/file") }
+    let d = put_file(disk(), "/notes", "hello")       // a test: no real file is touched
+    with MemoryFiles(d) { upper("/notes")  print(read("/notes")) }
+    print(all_files(d))
+    0
+}
+```
+
+```text
+read /no/such/file: no such file or directory
+Ok(HELLO)
+[/notes]
+```
+
+| Function | Answer | Meaning |
+|---|---|---|
+| `read(path)` / `read_most(path, most)` | `Result[Str, Error]` | the whole file / the same, and the error `EFBIG` for a larger one |
+| `write(path, s)` / `append(path, s)` | `Result[i64, Error]` | over the old content / at the end |
+| `replace(path, s)` | `Result[i64, Error]` | in one step: others, and a crash, see the old content or the new. Waits for the disk |
+| `open(path)` / `create(path)` / `extend(path)` | `Result[Reader, Error]` / `Result[Writer, Error]` | piece by piece, with [`std::stream`](#stdstream-reading-and-writing-with-a-buffer); close with `end(r)` / `close(w)` |
+| `each_line(path, f)` | `Result[i64, Error]` | `f` for each line; how many there were |
+| `look(path)`, `exists`, `is_file`, `is_dir` | `Result[Stat, Error]`, `Bool` | what is there |
+| `list(path)` / `walk(path)` | `Result[List[Str], Error]` | the names in a directory / all files below it, both sorted. Links are not followed |
+| `make_dir(path)`, `remove(path)`, `remove_all(path)` | `Result[i64, Error]` | with those above it / a file or empty directory / with all in it; nothing there is fine for the last. It refuses the root and names ending in `.` or `..` |
+| `rename(from, to)`, `copy_file(from, to)`, `link(target, path)`, `set_mode(path, mode)` | `Result[i64, Error]` | |
+| `real_path(path)`, `link_target(path)`, `temp_file(prefix)`, `temp_dir(prefix)` | `Result[Str, Error]` | temporary ones are for this user alone, and the caller removes them |
+
+- A `Str` may hold any bytes, so these are for binary data too; `std::bytes::from_str` copies nothing.
+- `Error` has `code`, such as `-ENOENT` of `std::sys`, and `what`. `std::sys::text(e)` puts both into words.
+- `replace` keeps the rights of the old file, not its owner. A second name of it (a hard link) keeps the old content.
+
+## `std::path`: names of files
+
+Functions on text. None looks at a disk.
+
+```artex
+use std::path::{clean, ext, inside, join, name, parent}
+
+fn main() -> i64 {
+    print("${join("src", "main.ax")} ${parent("/usr/lib/x.so")} ${name("/usr/lib/x.so")} ${ext("x.tar.gz")} ${clean("a/./b/../c")}")
+    print(inside("site", "img/logo.png"))
+    print(inside("site", "../../etc/passwd"))
+    0
+}
+```
+
+```text
+src/main.ax /usr/lib x.so .gz a/c
+Some(site/img/logo.png)
+None
+```
+
+| Function | Meaning |
+|---|---|
+| `join(a, b)` / `at(dir, p)` | `b` below `a`, also when `b` begins with `/` / an absolute `p` stays as it is |
+| `clean(p)` | without `.`, `..` and doubled `/`, as far as the text tells |
+| `parent(p)`, `name(p)`, `stem(p)`, `ext(p)`, `parts(p)`, `absolute(p)` | the parts |
+| `inside(root, p) -> Option[Str]` | `p` below `root`; `None` for one that leads out. For names from outside |
+| `relative(from, to) -> Option[Str]` | the way from one directory to a path |
+
+## `std::process`: other programs
+
+Programs are started by the effect `Exec`. `with Programs { .. }` lets the system do it; `with MemoryPrograms(p) { .. }` from
+[`std::fake`](#stdfake-files-streams-and-programs-for-tests) gives answers that a test has put there. The arguments are a list, and no shell reads them.
+
+```artex
+use std::option::{Err, Ok}
+use std::process::{Programs, run}
+use std::sys::{text}
+
+fn main() -> i64 {
+    with Programs {
+        match run(["sort", "-r"], input: "a\nb\n") { Ok(o) => print("${o.code}: ${o.out}"), Err(e) => print(text(e)) }
+        match run(["echo", "$(rm x)", "a  b"]) { Ok(o) => print(o.out), Err(e) => print(text(e)) }
+        match run(["sleep", "10"], timeout: 50) { Ok(o) => print(o.code), Err(e) => print(text(e)) }
+    }
+    0
+}
+```
+
+```text
+0: b
+a
+
+$(rm x) a  b
+
+run sleep: timed out
+```
+
+| Function | Meaning |
+|---|---|
+| `run(args) -> Result[Output, Error]` | run it to its end; `Output` has `code`, `out` and `err` |
+| `spawn(args) -> Result[Child, Error]` | start it and go on; it reads and writes where this program does |
+| `wait(c, timeout: ms) -> Result[i64, Error]` | how it ended; without `timeout` however long it takes |
+| `stop(c, grace: ms)`, `signal(c, n)` | ask it to end, and end it when it does not / send a signal |
+
+| Named argument | For | Meaning |
+|---|---|---|
+| `dir: Str` | both | where it starts |
+| `env: List[(Str, Str)]`, `only: Bool` | both | variables to add or change / no others |
+| `input: Str` | `run` | what it reads; without it an empty input |
+| `timeout: i64` | `run` | after so many milliseconds it and all it started are ended, and the answer is the error `ETIMEDOUT` |
+| `most: i64` | `run` | more output than this, 64 MB at first, is the error `EFBIG` |
+| `stdin`, `stdout`, `stderr` | `spawn` | `Same`, `Nowhere`, `Piped` or `Fd(n)`. The pipes are `c.stdin`, `c.stdout`, `c.stderr`, for `std::stream` |
+
+- An exit code other than 0 is not an `Err`: many programs mean something by it. A program ended by a signal has the code 256 + its number.
+- With `timeout` a program runs in a process group of its own, so Ctrl-C at the terminal does not reach it.
+- Whoever feeds a child through one pipe and reads it through another can wait for ever when both are full. `run` does both at once.
+
+## `std::args`: options and arguments of a program
+
+A table says what the program takes. Reading, defaults, mistakes and the help all come from it.
+
+```artex
+use std::args::{all, argument, command, flag, help, number, on, option, parse, rest, value, whole}
+use std::option::{Err, Ok}
+
+fn main() -> i64 {
+    let pack = command("pack", "Put files into an archive.", [
+        flag("verbose", "v", "say what is done"),
+        option("output", "o", "FILE", "where to write", "out.zip"),
+        number("level", "l", "N", "how hard to press", 6),
+        rest("FILES", "what to put in")])
+    // a program writes `let a = parse_or_exit(pack)`; `parse` takes any list
+    match parse(pack, ["-vo", "x.zip", "a.txt", "--level=9", "b.txt"]) {
+        Ok(a) => print("${value(a, "output")} ${whole(a, "level")} ${on(a, "verbose")} ${all(a, "FILES")}")
+        Err(s) => print(s.text)
+    }
+    match parse(pack, ["--ouput", "x"]) { Ok(_) => 0, Err(s) => print(s.text) }
+    print(help(pack, []))
+    0
+}
+```
+
+```text
+x.zip 9 true [a.txt, b.txt]
+pack: there is no option `--ouput`. Did you mean `--output`?
+See `pack --help`.
+
+usage: pack [options] [FILES...]
+
+Put files into an archive.
+
+arguments:
+  FILES  what to put in
+
+options:
+  -v, --verbose      say what is done
+  -o, --output FILE  where to write (out.zip)
+  -l, --level N      how hard to press (6)
+  -h, --help         show this help
+
+```
+
+| Table | Meaning |
+|---|---|
+| `command(name, about, items)` / `versioned(c, "1.2")` | a command / the same with `--version` |
+| `group(name, about, items, commands)` | one with subcommands. Its options may stand before the subcommand or after it |
+| `flag(long, short, help)`, `option(long, short, word, help, default)`, `number(..)`, `many(long, short, word, help)` | options without a value, with one, with a whole number, and one that can be repeated |
+| `argument(word, help)`, `maybe(word, help, default)`, `rest(word, help)` | what is no option: needed, not needed, and all that is left |
+
+| Answer | Meaning |
+|---|---|
+| `parse(c, list) -> Result[Args, Stop]` | reads a list. `Stop` has a `text` to show and a `code`: 0 after `--help`, 2 for a mistake |
+| `parse_or_exit(c) -> Args` | reads the arguments of the program; a `Stop` is shown and ends it |
+| `value(a, name)`, `whole(a, name)`, `all(a, name)`, `on(a, name)` | the last value or the default / as a number / all of them / was it given |
+| `called(a)` | the subcommand, such as `remote add` |
+
+`--name x`, `--name=x`, `-n x`, `-nx` and `-vn x` are understood, and behind `--` nothing is an option. A name that is not in the table stops the program, since that is a mistake
+in the program itself.
+
+## `std::log`: what a program says about its work
+
+A function that logs performs `log_write`, the one operation of the effect `Log`. `main` decides where the lines go, and a test reads them.
+
+```artex
+use std::fake::{MemoryLog, logged}
+use std::log::{Info, Log, LogFields, LogTo, info, text_log, warn}
+
+fn serve(id: Str) -> i64 performs log_write {
+    with LogFields([("request", id)]) {
+        info("started")
+        warn("disk nearly full", [("free", "3 MB")])
+    }
+}
+
+fn main() -> i64 {
+    with LogTo(text_log(2, Info)) { serve("7") }       // 2 is the standard error
+    let seen = []
+    with MemoryLog(seen) { serve("8") }
+    for s in logged(seen) { print(s) }
+    0
+}
+```
+
+```text
+INFO started request=8
+WARN disk nearly full request=8 free="3 MB"
+```
+
+| Name | Meaning |
+|---|---|
+| `debug`, `info`, `warn`, `problem` `(message, fields)` | the four levels; `fields` is a list of pairs of texts and may be left out |
+| `LogTo(text_log(fd, least))` | lines such as `2026-12-29T09:30:00.125Z WARN disk nearly full free="3 MB"`, from the level `least` on: `Debug`, `Info`, `Warn` or `Problem` |
+| `LogTo(json_log(fd, least))` | one JSON object on each line, with `time`, `level`, `message` and the fields |
+| `LogFields(fields)` | adds fields to all that is logged in its block |
+| `level_of(name) -> Option[Level]` | for an option or a variable: `debug`, `info`, `warn`, `error` |
+
+- Each record is one `write`. Line ends and control characters are escaped, so data from outside cannot forge a line.
+- A dropped record still costs making its message. A log that cannot be written is no error.
+- Do not take the names of fields from outside: a second `level` in a JSON object confuses its reader.
+
+## `std::encoding`: base64, hex, URLs, CSV
+
+```artex
+use std::bytes::{from_str}
+use std::encoding::{from_csv, from_hex, from_query, to_base64, to_csv, to_hex, to_query}
+
+fn main() -> i64 {
+    print("${to_base64(from_str("hi!"))} ${to_hex(from_str("hi!"))} ${from_hex("xyz")}")
+    print(to_query([("q", "a b"), ("n", "1&2")]))
+    print(from_query("q=a+b&n=1%262"))
+    print(to_csv([["name", "note"], ["Ann", "a, \"b\""]]))
+    print(from_csv("a;\"b;c\"\n", sep: ";"))
+    print(from_csv("a,\"b\n"))
+    0
+}
+```
+
+```text
+aGkh 686921 None
+q=a%20b&n=1%262
+Some([(q, a b), (n, 1&2)])
+name,note
+Ann,"a, ""b"""
+
+Ok([[a, b;c]])
+Err(line 1: a quote is not closed)
+```
+
+| Function | Meaning |
+|---|---|
+| `to_base64(bytes)` / `from_base64(s) -> Option[Bytes]` | with `+ / =`, on one line. Only the exact spelling is read: no blanks, no missing `=` |
+| `to_base64url(bytes)` / `from_base64url(s)` | with `- _` and without `=` |
+| `to_hex(bytes)` / `from_hex(s) -> Option[Bytes]` | small letters; both are read |
+| `to_percent(s)` / `from_percent(s) -> Option[Str]` | one part of a URL; `/` is escaped too |
+| `to_query(pairs)` / `from_query(s) -> Option[List[(Str, Str)]]` | what stands behind the `?`, and the body of a form. `+` is read as a blank |
+| `to_csv(rows)`, `csv_row(row)` / `from_csv(s) -> Result[List[List[Str]], Str]` | `sep: ";"` for another separator. A mistake has its line. `most: n` limits the number of fields, 10 million at first |
+
+Three MB at once with our own backend: base64 151 MB/s and back 90, hex 76 and back 68, CSV 64.
+
+## `std::fake`: files, streams and programs for tests
+
+| Function | Meaning |
+|---|---|
+| `disk()`, `put_file(d, path, s)`, `all_files(d)` | a disk in memory with `/tmp` / put a file there, with its directories / all paths, sorted |
+| `refuse(d, path, e)` | every use of `path` answers the error `e`; 0 ends that |
+| `MemoryFiles(d)` | the handler for `Fs`. For readers and writers install `MemoryStreams(d.streams)` too |
+| `memory()`, `feed(m, s)`, `attach(m, buf, at_end)` | streams 0, 1 and 2 / a new one that reads `s` / one over a buffer; the last two answer its descriptor |
+| `content(m, fd)` | what is in it, read or written |
+| `slowly(m, fd, n)`, `failing(m, fd, at, e)` | `n` bytes with each call / the error `e` from byte `at` on |
+| `left_open(m)` | how many were not closed |
+| `shelf()`, `answer(p, args, Output(code, out, err))`, `started(p)` | programs with their answers ready / what was started. `answer(p, ["git"], ..)` holds for `git` with any arguments that have no answer of their own |
+| `MemoryPrograms(p)` | the handler for `Exec`; pipes are in `p.streams` |
+| `MemoryLog(list)`, `logged(list)` | the handler for `Log`, which adds each record to the list / the records as lines without the time |
+
+The disk knows files, directories and symbolic links, and gives the errors the system gives; a test runs the same random operations on both. It keeps rights and
+does not enforce them, and has no hard links.
+
+## `std::stream`: reading and writing with a buffer
+
+A `Reader` and a `Writer` over anything with a descriptor: files, pipes, sockets, the terminal. They read and write through the effect `Stream`.
+`with Streams { .. }` lets the system do it. `with MemoryStreams(m) { .. }` from [`std::fake`](#stdfake-files-streams-and-programs-for-tests) needs no file, and can be slow or fail as a test wants.
+
+```artex
+use std::bytes::{from_str}
+use std::option::{None, Some}
+use std::stream::{Streams, close, line, problem, put_line, reader_of, writer}
+
+fn main() -> i64 {
+    with Streams {
+        let r = reader_of(from_str("one\ntwo\n"))       // `reader(fd)` for an open file
+        let w = writer(1)                                // 1 is the standard output
+        while true { match line(r) { Some(s) => put_line(w, "${len(s)} ${s}"), None => break } }
+        if problem(r) < 0 { eprint(std::sys::why(problem(r))) }
+        close(w)
+    }
+}
+```
+
+```text
+3 one
+3 two
+```
+
+| `Reader` | Meaning |
+|---|---|
+| `reader(fd)` / `reader_of(bytes)` | over an open descriptor / over data that is here |
+| `line(r) -> Option[Str]` | the next line without `\n` or `\r\n` |
+| `until(r, x)`, `take(r, n) -> Option[Bytes]` | up to the next byte `x` / exactly `n` bytes, or `None` and nothing is taken |
+| `some(r, n)`, `peek(r)`, `skip(r, n)`, `rest(r, most)` | what is there at once / the next byte, or -1 / leave out / all, but not more than `most` |
+| `problem(r)` | 0, or the error that ended the reading. `None` alone does not tell an error from the end |
+| `end(r)` | close the descriptor: 0, or the error that ended the reading |
+| `longest(r, n)` | the longest line or piece accepted, 16 MB at first; a longer one is the error `-EFBIG` |
+
+| `Writer` | Meaning |
+|---|---|
+| `writer(fd)`, `put(w, s)`, `put_line(w, s)`, `put_bytes(w, b)` | collects, and writes 64 KB at a time |
+| `out(w)` | its `Buf`, for all that `std::bytes` can add: `add_u32be(out(w), 7)` |
+| `flush(w)` / `close(w)` | write what was held back / and close: 0, or the first error of this writer |
+| `pour(r, w)` | all that is left in a reader |
+
+- **A writer loses what it holds** when the program ends without `flush` or `close`.
+- An own handler of `Stream` (one that counts, or records) has three clauses: `stream_read`, `stream_write`, `stream_close`.
+- Two million lines of 19 bytes: 60 ns to write a line and 137 ns to read one, on a busy machine where Python took 258 and 132.
+
+## `std::sys`: system calls
+
+The calls under `std::fs` and `std::process`, on Linux and on a Mac, for what those two do not have. A call that answers a number answers
+the error number with a minus when it fails; any other call answers a `Result` with that number. The numbers are those of Linux on both systems.
+
+```artex
+use std::sys::{ENOENT, O_READ, why}
+
+fn main() -> i64 {
+    let fd = std::sys::open("/no/such/file", O_READ, 0)
+    print("${fd}: ${std::sys::name(fd)}, ${why(fd)}")
+    print(fd == -ENOENT)
+    0
+}
+```
+
+```text
+-2: ENOENT, no such file or directory
+true
+```
+
+| Function | Meaning |
+|---|---|
+| `name(e)` / `why(e)` | an error number, with or without the minus, as `"ENOENT"` / in words |
+| `open(path, flags, mode)`, `close(fd)` | `O_READ O_WRITE O_RDWR`, with `O_CREATE O_EXCL O_TRUNC O_APPEND` |
+| `read(fd, buf, n)`, `write(fd, bytes, from)`, `write_all(fd, bytes)` | `read` adds to a `Buf` and answers how many bytes; 0 is the end |
+| `read_at(fd, buf, n, at)`, `write_at(fd, bytes, at)`, `seek`, `set_size`, `sync`, `lock` | at a place of the file; `sync` waits for the disk, on a Mac too |
+| `stat(path, follow)`, `stat_fd(fd)` | a `Stat`: kind, rights, size, time of change, links, and what tells two files apart |
+| `mkdir rmdir unlink rename link symlink chmod readlink real_path cwd chdir list_dir` | names and directories |
+| `pipe()`, `poll(fds, want, ms)`, `no_sigpipe()`, `is_tty(fd)` | pipes, and waiting for many descriptors |
+| `spawn(args, env, dir, fds, group)`, `wait(pid, block)`, `kill(pid, signal)`, `pid()`, `environ()`, `args()` | other programs; the environment and arguments of this one |
+| `random(n) -> Bytes` | bytes nobody can guess, for keys and tokens |
+
+- A signal that interrupts a call is no error: the call is made again. `poll` alone answers `-EINTR`.
+- Descriptors made here are closed in the programs that this one starts, except those given in `fds`.
+- A path with a zero byte inside answers `-EINVAL`. C would cut it there and take another file.
 
 ## Numeric and systems modules
 

@@ -1,0 +1,213 @@
+// sqlite/eval - expressions whose names are resolved, and their values for a row.
+
+use fault::{fail, sq_fail}
+use funs::{FCoalesce, FIif, Fn, call_fn, glob_match, like_match}
+use parse::{CEq, CGe, CGt, CIs, CIsNot, CLe, CLt, CNe, CmpOp}
+use tree::{Cur, cmp_col, col_type, col_value, cur_rowid}
+use value::{Aff, Coll, Op, VInt, VNull, VReal, VText, VBlob, Value, apply_aff, arith, bit_not, cast, cmp_values, int_f64, is_int, negate, to_f64, to_text, truth, utf16_of, utf8_of}
+
+pub enum Ex {
+    XConst(Value),
+    // a column: its place in the row, and its number in the table
+    XCol(i64, i64),
+    // a REAL column: the file may hold it as an integer
+    XColReal(i64, i64),
+    // a column that older rows lack, its value there, and is it a REAL one
+    XColNew(i64, i64, Value, Bool),
+    XRowid,
+    // a value taken from one row of a group, and the result of an aggregate function
+    XSlot(i64),
+    XAgg(i64),
+    XArith(Op, Ex, Ex),
+    XNeg(Ex),
+    XBits(Ex),
+    XCast(Ex, Aff),
+    // the conditions: true, false or unknown
+    XNot(Ex),
+    XAnd(Ex, Ex),
+    XOr(Ex, Ex),
+    XCmp(CmpOp, Ex, Ex, Aff, Coll),
+    // the same for a column and a constant that need no conversion
+    XColCmp(CmpOp, i64, i64, Value, Coll),
+    // IS TRUE and its kin: the truth asked for, and is it IS NOT
+    XTruth(Ex, i64, Bool),
+    XIn(Ex, List[Ex], Aff, Coll),
+    // GLOB?, text, pattern, ESCAPE (none or one)
+    XLike(Bool, Ex, Ex, List[Ex]),
+    // conditions and results in turn, then the rest
+    XCase(List[Ex], Ex),
+    XCall(Fn, List[Ex], Coll),
+    // In a file of UTF-16 the bytes of a blob become a text as UTF-16, and the other way round: a blob as
+    // text (the first flag: high byte first; the second: and then as a real), and a text as blob
+    XBlobText(Ex, Bool, Bool),
+    XTextBlob(Ex, Bool, Bool),
+}
+
+/// What an expression is evaluated for: the row under a cursor, or a finished group.
+pub struct Env {
+    row: Ptr[Cur],
+    slots: List[Value],
+    aggs: List[Value],
+}
+
+fn of_truth(t: i64) -> Value { if t == 2 { VNull } else { VInt(t) } }
+
+/// The value of `e`.
+pub fn ev(e: Ex, env: Env) -> Value performs sq_fail {
+    match e {
+        XConst(v) => v,
+        XCol(k, i) => col_value(env.row, k),
+        XColReal(k, i) => as_real(col_value(env.row, k)),
+        XColNew(k, i, first, real) => {
+            if col_type(env.row, k) < 0 { return first }
+            let v = col_value(env.row, k)
+            if real { as_real(v) } else { v }
+        },
+        XRowid => cur_rowid(env.row),
+        XSlot(i) => env.slots[i],
+        XAgg(i) => env.aggs[i],
+        XArith(op, a, b) => arith(op, ev(a, env), ev(b, env)),
+        XNeg(a) => negate(ev(a, env)),
+        XBits(a) => bit_not(ev(a, env)),
+        XCast(a, aff) => cast(ev(a, env), aff),
+        XCase(ws, other) => {
+            var i := 0
+            while i < len(ws) {
+                if cond(ws[i], env) == 1 { return ev(ws[i + 1], env) }
+                i := i + 2
+            }
+            ev(other, env)
+        },
+        XCall(f, xs, coll) => call(f, xs, coll, env),
+        XBlobText(a, big, real) => {
+            match ev(a, env) {
+                VBlob(s) => if real { VReal(to_f64(VText(utf8_of(s, big)))) } else { VText(utf8_of(s, big)) },
+                v => v,
+            }
+        },
+        XTextBlob(a, big, all) => {
+            match ev(a, env) {
+                VText(s) => VBlob(utf16_of(s, big)),
+                VNull => VNull,
+                VBlob(s) => VBlob(s),
+                v => if all { VBlob(utf16_of(to_text(v), big)) } else { v },
+            }
+        },
+        _ => of_truth(cond(e, env)),
+    }
+}
+
+fn as_real(v: Value) -> Value { if is_int(v) { VReal(int_f64(v)) } else { v } }
+
+fn call(f: Fn, xs: List[Ex], coll: Coll, env: Env) -> Value performs sq_fail {
+    match f {
+        // the two that do not look at all their arguments
+        FCoalesce => {
+            for x in xs {
+                let v = ev(x, env)
+                if v != VNull { return v }
+            }
+            VNull
+        },
+        FIif => if cond(xs[0], env) == 1 { ev(xs[1], env) } else if len(xs) > 2 { ev(xs[2], env) } else { VNull },
+        _ => {
+            let vs: List[Value] = list()
+            for x in xs { push(vs, ev(x, env)) }
+            call_fn(f, vs, coll)
+        },
+    }
+}
+
+fn holds(op: CmpOp, d: i64) -> i64 {
+    let yes = match op {
+        CEq => d == 0,
+        CNe => d != 0,
+        CLt => d < 0,
+        CLe => d <= 0,
+        CGt => d > 0,
+        CGe => d >= 0,
+        CIs => d == 0,
+        CIsNot => d != 0,
+    }
+    if yes { 1 } else { 0 }
+}
+
+fn is_null_v(v: Value) -> Bool {
+    match v {
+        VNull => true,
+        _ => false,
+    }
+}
+
+/// The truth of `e`: 1 true, 0 false, 2 unknown.
+pub fn cond(e: Ex, env: Env) -> i64 performs sq_fail {
+    match e {
+        XColCmp(op, k, i, v, coll) => {
+            if col_type(env.row, k) <= 0 { 2 } else { holds(op, cmp_col(env.row, k, v, coll)) }
+        },
+        XAnd(a, b) => {
+            let x = cond(a, env)
+            if x == 0 { return 0 }
+            let y = cond(b, env)
+            if y == 0 { 0 } else if x == 1 && y == 1 { 1 } else { 2 }
+        },
+        XOr(a, b) => {
+            let x = cond(a, env)
+            if x == 1 { return 1 }
+            let y = cond(b, env)
+            if y == 1 { 1 } else if x == 0 && y == 0 { 0 } else { 2 }
+        },
+        XNot(a) => {
+            let x = cond(a, env)
+            if x == 2 { 2 } else { 1 - x }
+        },
+        XCmp(op, a, b, aff, coll) => compare(op, ev(a, env), ev(b, env), aff, coll),
+        XTruth(a, want, neg) => {
+            let x = cond(a, env)
+            if (x == want) != neg { 1 } else { 0 }
+        },
+        XIn(a, xs, aff, coll) => {
+            if len(xs) == 0 { return 0 }
+            let v = apply_aff(ev(a, env), aff)
+            if is_null_v(v) { return 2 }
+            var unknown := false
+            for x in xs {
+                let w = apply_aff(ev(x, env), aff)
+                if is_null_v(w) { unknown := true } else if cmp_values(v, w, coll) == 0 { return 1 }
+            }
+            if unknown { 2 } else { 0 }
+        },
+        XLike(glob, a, b, esc) => like(glob, ev(a, env), ev(b, env), if len(esc) > 0 { ev(esc[0], env) } else { VText("") }),
+        _ => truth(ev(e, env)),
+    }
+}
+
+/// `x op y`, both converted by `aff` first.
+pub fn compare(op: CmpOp, x: Value, y: Value, aff: Aff, coll: Coll) -> i64 {
+    if is_null_v(x) || is_null_v(y) {
+        let both = is_null_v(x) && is_null_v(y)
+        return match op {
+            CIs => bool_to_int(both),
+            CIsNot => bool_to_int(!both),
+            _ => 2,
+        }
+    }
+    holds(op, cmp_values(apply_aff(x, aff), apply_aff(y, aff), coll))
+}
+
+fn like(glob: Bool, x: Value, pattern: Value, esc: Value) -> i64 performs sq_fail {
+    if is_null_v(x) || is_null_v(pattern) || is_null_v(esc) { return 2 }
+    // as in the builds of SQLite with LIKE_DOESNT_MATCH_BLOBS
+    if is_blob(x) || is_blob(pattern) { return 0 }
+    if glob { return bool_to_int(glob_match(to_text(pattern), to_text(x))) }
+    let mark = to_text(esc)
+    if len(mark) > 0 && value::width(value::code_at(mark, 0)) != len(mark) { fail("value", "ESCAPE needs one character") }
+    bool_to_int(like_match(to_text(pattern), to_text(x), mark))
+}
+
+fn is_blob(v: Value) -> Bool {
+    match v {
+        VBlob(s) => true,
+        _ => false,
+    }
+}

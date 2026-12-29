@@ -1,0 +1,341 @@
+// std/fake - files and streams in memory, for tests (artex-30d9, ADR-0263).
+//
+//     let d = put_file(disk(), "/etc/app.conf", "port = 80")
+//     with MemoryFiles(d) { with MemoryStreams(d.streams) {
+//         start()                                          // the program under test
+//     } }
+//     chk_s("log", all_files(d), ..)
+//
+// The handlers here answer the operations of `std::fs` and `std::stream` without the system, so a test leaves nothing behind, and can ask for
+// what a real disk seldom does: `refuse(d, path, -ENOSPC)`, `slowly(m, fd, 1)`, `failing(m, fd, 100, -EIO)`.
+//
+// Programs too: `with MemoryPrograms(p) { .. }`, after `answer(p, ["git", "log"], Output(0, "..", ""))`.
+//
+// They are a module of their own because a program carries the clauses of every handler it can name.
+
+use std::bytes::{Buf, Bytes, add, add_str, add_zeros, buf, buf_cut, buf_size, clear, cut, set_bytes, size, to_str}
+use std::fs::{Change, Fs, How, InOneStep, Link, MakeDir, Mode, Over, Remove, RemoveDir, Rename}
+use std::hashdict::{HashDict, hd_get_opt, hd_has, hd_insert, hd_keys, hd_new, hd_remove}
+use std::list::{sort}
+use std::log::{Log, Record, as_text}
+use std::option::{Err, None, Ok, Option, Result, Some}
+use std::path
+use std::process::{Child, Command, Exec, Io, Output, Piped}
+use std::str::{contains, split, starts_with}
+use std::stream::{Stream}
+use std::sys::{Stat}
+
+// ─── streams ────────────────────────────────────────────────────────────────────
+
+/// Streams in memory. 0, 1 and 2 are there from the start, 0 empty.
+pub struct Memory { data: List[Buf], st: List[List[i64]] }        // st: place, bytes at a time, error at, error, 1 to add at the end, 1 when open
+
+/// Handles `Stream` in memory: with it a test needs no file and no pipe.
+pub handler MemoryStreams(m: Memory) for Stream {
+    stream_read(fd, b, n) => resume(mem_read(m, fd, b, n))
+    stream_write(fd, x, from) => resume(mem_write(m, fd, x, from))
+    stream_close(fd) => resume(mem_close(m, fd))
+}
+pub fn memory() -> Memory {
+    let m = Memory(data: [], st: [])
+    for i in 0..3 { attach(m, buf(16), false) }
+    m
+}
+/// A new stream over a buffer: its descriptor. It reads the buffer from its start and writes there, or at its end with `at_end`.
+pub fn attach(m: Memory, b: Buf, at_end: Bool) -> i64 {
+    push(m.data, b)
+    push(m.st, [0, 1 << 40, 1 << 60, 0, if at_end { 1 } else { 0 }, 1])
+    len(m.data) - 1
+}
+/// A new stream that reads this text: its descriptor.
+pub fn feed(m: Memory, s: Str) -> i64 { attach(m, add_str(buf(len(s)), s), false) }
+/// All that is in stream `fd`, read or written.
+pub fn content(m: Memory, fd: i64) -> Str { let b = m.data[fd]  to_str(buf_cut(b, 0, buf_size(b))) }
+/// Let stream `fd` move at most `n` bytes with each call, as slow peers do.
+pub fn slowly(m: Memory, fd: i64, n: i64) -> i64 { set(m.st[fd], 1, max(n, 1))  fd }
+/// Let stream `fd` fail with an error such as -ENOSPC from byte `at` on.
+pub fn failing(m: Memory, fd: i64, at: i64, e: i64) -> i64 { set(m.st[fd], 2, at)  set(m.st[fd], 3, e)  fd }
+/// How many streams are open, without 0, 1 and 2: a test asks for 0 at its end.
+pub fn left_open(m: Memory) -> i64 { var n := 0  for i in 3..len(m.st) { n := n + m.st[i][5] }  n }
+
+fn mem_open(m: Memory, fd: i64) -> Bool { fd >= 0 && fd < len(m.st) && m.st[fd][5] == 1 }
+fn mem_read(m: Memory, fd: i64, b: Buf, n: i64) -> i64 {
+    if !mem_open(m, fd) { return 0 - std::sys::EBADF }
+    let st = m.st[fd]
+    let at = st[0]
+    if at >= st[2] { return st[3] }
+    let k = clamp(buf_size(m.data[fd]) - at, 0, min(n, min(st[1], st[2] - at)))
+    add(b, buf_cut(m.data[fd], at, at + k))
+    set(st, 0, at + k)
+    k
+}
+fn mem_write(m: Memory, fd: i64, x: Bytes, from: i64) -> i64 {
+    if !mem_open(m, fd) { return 0 - std::sys::EBADF }
+    let st = m.st[fd]
+    let b = m.data[fd]
+    let at = if st[4] == 1 { buf_size(b) } else { st[0] }
+    if at >= st[2] { return st[3] }
+    let k = min(size(x) - from, min(st[1], st[2] - at))
+    if at > buf_size(b) { add_zeros(b, at - buf_size(b)) }
+    let over = min(k, buf_size(b) - at)
+    set_bytes(b, at, cut(x, from, from + over))
+    add(b, cut(x, from + over, from + k))
+    set(st, 0, at + k)
+    k
+}
+fn mem_close(m: Memory, fd: i64) -> i64 {
+    if !mem_open(m, fd) { return 0 - std::sys::EBADF }
+    set(m.st[fd], 5, 0)
+    0
+}
+
+// ─── a disk ─────────────────────────────────────────────────────────────
+
+/// A disk in memory. Relative paths begin at its root. It knows files, directories and symbolic links; rights are kept and not enforced.
+pub struct Disk { names: HashDict[Str, Node], refused: HashDict[Str, i64], st: List[i64], streams: Memory }      // st: the last number, which is the clock too
+struct Node { kind: i64, data: Buf, target: Str, st: List[i64] }        // st: rights, time of change, number
+
+/// Handles `Fs` with a disk in memory.
+pub handler MemoryFiles(d: Disk) for Fs {
+    fs_load(path, most) => resume(mem_load(d, path, most))
+    fs_store(path, data, how) => resume(mem_store(d, path, data, how))
+    fs_open(path, flags) => resume(disk_open(d, path, flags))
+    fs_look(path, follow) => resume(mem_look(d, path, follow))
+    fs_list(path) => resume(mem_list(d, path))
+    fs_change(c) => resume(mem_change(d, c))
+    fs_where(path, link) => resume(mem_where(d, path, link))
+    fs_temp(dir, prefix, directory) => resume(mem_temp(d, dir, prefix, directory))
+}
+/// An empty disk with a directory `/tmp`. `d.streams` is for `MemoryStreams`, and opens and closes with the files.
+pub fn disk() -> Disk {
+    let d = Disk(names: hd_new(), refused: hd_new(), st: [0], streams: memory())
+    add_node(d, "/", 4, 493, "")
+    add_node(d, "/tmp", 4, 1023, "")
+    d
+}
+/// Put a file on the disk, with the directories above it.
+pub fn put_file(d: Disk, path: Str, data: Str) -> Disk {
+    let all = std::path::parts(path)
+    var at := "/"
+    for i in 0..len(all) - 1 {
+        at := std::path::join(at, all[i])
+        if !hd_has(d.names, at) { add_node(d, at, 4, 493, "")  0 }
+    }
+    let e = mem_store(d, path, data, Over)
+    if e < 0 { panic("std/fs: put_file ${path}: ${std::sys::why(e)}") }
+    d
+}
+/// From now on every use of `path` answers the error `e`, such as -ENOSPC. 0 ends that.
+pub fn refuse(d: Disk, path: Str, e: i64) -> Disk { hd_insert(d.refused, std::path::clean("/${path}"), e)  d }
+/// The paths of all files and links, sorted.
+pub fn all_files(d: Disk) -> List[Str] { sort([p for p in hd_keys(d.names) if node(d, p).kind != 4]) }
+
+fn tick(d: Disk) -> i64 { set(d.st, 0, d.st[0] + 1)  d.st[0] }
+fn add_node(d: Disk, p: Str, kind: i64, mode: i64, target: Str) -> Node {
+    let k = tick(d)
+    let n = Node(kind: kind, data: buf(16), target: target, st: [mode, k, k])
+    hd_insert(d.names, p, n)
+    n
+}
+fn node(d: Disk, p: Str) -> Node { match hd_get_opt(d.names, p) { Some(n) => n, None => Node(kind: 0, data: buf(16), target: "", st: [0, 0, 0]) } }
+fn push_names(todo: List[Str], p: Str) -> i64 {
+    let xs = split(p, "/")
+    for i in 0..len(xs) { let s = xs[len(xs) - 1 - i]  if s != "" { push(todo, s) } }
+    0
+}
+// the path without links; the last name may be missing, and is not followed unless `follow`
+fn find(d: Disk, path: Str, follow: Bool) -> Result[Str, i64] {
+    if path == "" { return Err(0 - std::sys::ENOENT) }
+    if contains(path, "\0") { return Err(0 - std::sys::EINVAL) }
+    let todo: List[Str] = []
+    push_names(todo, path)
+    var at := "/"
+    var hops := 0
+    while len(todo) > 0 {
+        let s = todo[len(todo) - 1]
+        std::list::truncate(todo, len(todo) - 1)
+        if s == ".." { at := std::path::parent(at) }
+        else if s != "." {
+            let p = std::path::join(at, s)
+            let n = node(d, p)
+            let last = len(todo) == 0
+            if n.kind == 0 { if last { at := p  break } else { return Err(0 - std::sys::ENOENT) } }
+            if n.kind == 10 && (follow || !last) {
+                hops := hops + 1
+                if hops > 40 { return Err(0 - std::sys::ELOOP) }
+                push_names(todo, n.target)
+                if std::path::absolute(n.target) { at := "/" }
+            } else if n.kind != 4 && !last { return Err(0 - std::sys::ENOTDIR) }
+            else { at := p }
+        }
+    }
+    match hd_get_opt(d.refused, at) { Some(e) => if e < 0 { Err(e) } else { Ok(at) }, None => Ok(at) }
+}
+fn disk_open(d: Disk, path: Str, flags: i64) -> i64 {
+    let new_only = flags & std::sys::O_EXCL != 0
+    match find(d, path, !new_only) {
+        Err(e) => e
+        Ok(p) => {
+            let old = node(d, p)
+            if old.kind == 0 && flags & std::sys::O_CREATE == 0 { return 0 - std::sys::ENOENT }
+            if old.kind != 0 && new_only { return 0 - std::sys::EEXIST }
+            if old.kind == 4 {
+                if flags & 3 != 0 { return 0 - std::sys::EISDIR }
+                return failing(d.streams, attach(d.streams, buf(16), false), 0, 0 - std::sys::EISDIR)
+            }
+            let n = if old.kind == 0 { add_node(d, p, 8, 420, "") } else { old }
+            if flags & std::sys::O_TRUNC != 0 { clear(n.data) }
+            if flags & 3 != 0 { set(n.st, 1, tick(d)) }
+            attach(d.streams, n.data, flags & std::sys::O_APPEND != 0)
+        }
+    }
+}
+fn mem_load(d: Disk, path: Str, most: i64) -> Result[Str, i64] {
+    match find(d, path, true) {
+        Err(e) => Err(e)
+        Ok(p) => {
+            let n = node(d, p)
+            if n.kind == 0 { Err(0 - std::sys::ENOENT) } else if n.kind == 4 { Err(0 - std::sys::EISDIR) } else if buf_size(n.data) > most { Err(0 - std::sys::EFBIG) }
+            else { Ok(to_str(buf_cut(n.data, 0, buf_size(n.data)))) }
+        }
+    }
+}
+fn mem_store(d: Disk, path: Str, data: Str, how: How) -> i64 {
+    match find(d, path, true) {
+        Err(e) => e
+        Ok(p) => {
+            let old = node(d, p)
+            if old.kind == 4 { return 0 - std::sys::EISDIR }
+            let n = match how {
+                InOneStep => add_node(d, p, 8, if old.kind == 0 { 420 } else { old.st[0] }, "")
+                _ => if old.kind == 0 { add_node(d, p, 8, 420, "") } else { old }
+            }
+            match how { Over => { clear(n.data)  0 }, _ => 0 }
+            add_str(n.data, data)
+            set(n.st, 1, tick(d))
+            0
+        }
+    }
+}
+fn mem_look(d: Disk, path: Str, follow: Bool) -> Result[Stat, i64] {
+    match find(d, path, follow) {
+        Err(e) => Err(e)
+        Ok(p) => {
+            let n = node(d, p)
+            if n.kind == 0 { Err(0 - std::sys::ENOENT) }
+            else { Ok(Stat(kind: n.kind, mode: n.st[0], size: if n.kind == 10 { len(n.target) } else { buf_size(n.data) }, changed: n.st[1], links: 1, id: n.st[2], disk: 1)) }
+        }
+    }
+}
+fn below(d: Disk, p: Str) -> List[Str] { [std::path::name(q) for q in hd_keys(d.names) if q != "/" && std::path::parent(q) == p] }
+fn mem_list(d: Disk, path: Str) -> Result[List[Str], i64] {
+    match find(d, path, true) {
+        Err(e) => Err(e)
+        Ok(p) => { let k = node(d, p).kind  if k == 0 { Err(0 - std::sys::ENOENT) } else if k != 4 { Err(0 - std::sys::ENOTDIR) } else { Ok(below(d, p)) } }
+    }
+}
+fn mem_change(d: Disk, c: Change) -> i64 {
+    match c {
+        MakeDir(path) => mem_new(d, path, 4, "")
+        Link(target, path) => if target == "" { 0 - std::sys::ENOENT } else { mem_new(d, path, 10, target) }
+        Remove(path) => mem_remove(d, path, false)
+        RemoveDir(path) => mem_remove(d, path, true)
+        Rename(a, b) => match (find(d, a, false), find(d, b, false)) { (Ok(p), Ok(q)) => mem_rename(d, p, q), (Err(e), _) => e, (_, Err(e)) => e }
+        Mode(path, m) => match find(d, path, true) { Err(e) => e, Ok(p) => { let n = node(d, p)  if n.kind == 0 { 0 - std::sys::ENOENT } else { set(n.st, 0, m & 4095)  0 } } }
+    }
+}
+fn mem_new(d: Disk, path: Str, kind: i64, target: Str) -> i64 {
+    match find(d, path, false) {
+        Err(e) => e
+        Ok(p) => if node(d, p).kind != 0 { 0 - std::sys::EEXIST } else { add_node(d, p, kind, if kind == 4 { 493 } else { 511 }, target)  0 }
+    }
+}
+fn mem_remove(d: Disk, path: Str, directory: Bool) -> i64 {
+    match find(d, path, false) {
+        Err(e) => e
+        Ok(p) => {
+            let k = node(d, p).kind
+            if k == 0 { 0 - std::sys::ENOENT } else if k == 4 && !directory { 0 - std::sys::EISDIR } else if k != 4 && directory { 0 - std::sys::ENOTDIR }
+            else if p == "/" { 0 - std::sys::EBUSY } else if k == 4 && len(below(d, p)) > 0 { 0 - std::sys::ENOTEMPTY }
+            else { hd_remove(d.names, p)  0 }
+        }
+    }
+}
+fn mem_rename(d: Disk, p: Str, q: Str) -> i64 {
+    let a = node(d, p)
+    let b = node(d, q)
+    if a.kind == 0 { return 0 - std::sys::ENOENT }
+    if p == q { return 0 }
+    if starts_with(q, "${p}/") || p == "/" { return 0 - std::sys::EINVAL }
+    if starts_with(p, "${q}/") || q == "/" { return 0 - std::sys::ENOTEMPTY }
+    if b.kind != 0 && a.kind == 4 && b.kind != 4 { return 0 - std::sys::ENOTDIR }
+    if b.kind == 4 && a.kind != 4 { return 0 - std::sys::EISDIR }
+    if b.kind == 4 && len(below(d, q)) > 0 { return 0 - std::sys::ENOTEMPTY }
+    for k in hd_keys(d.names) {
+        if k == p || starts_with(k, "${p}/") {
+            let n = node(d, k)
+            hd_remove(d.names, k)
+            hd_insert(d.names, "${q}${k[len(p):len(k)]}", n)
+            0
+        }
+    }
+    0
+}
+fn mem_where(d: Disk, path: Str, link: Bool) -> Result[Str, i64] {
+    match find(d, path, !link) {
+        Err(e) => Err(e)
+        Ok(p) => { let n = node(d, p)  if n.kind == 0 { Err(0 - std::sys::ENOENT) } else if !link { Ok(p) } else if n.kind == 10 { Ok(n.target) } else { Err(0 - std::sys::EINVAL) } }
+    }
+}
+fn mem_temp(d: Disk, dir: Str, prefix: Str, directory: Bool) -> Result[Str, i64] {
+    let p = std::path::join(if dir == "" { "/tmp" } else { dir }, "${prefix}${tick(d)}")
+    let r = if directory { mem_new(d, p, 4, "") } else { mem_store(d, p, "", Over) }
+    if r < 0 { return Err(r) }
+    mem_change(d, Mode(p, if directory { 448 } else { 384 }))
+    Ok(p)
+}
+
+// ─── programs ────────────────────────────────────────────────────────────────────────────────
+
+/// Programs that do not run and have their answers ready. Their pipes are in `streams`, for `MemoryStreams(p.streams)`.
+pub struct Shelf { answers: HashDict[Str, Output], started: List[Command], codes: List[i64], streams: Memory }
+
+/// Handles `Exec` with answers that were given before.
+pub handler MemoryPrograms(p: Shelf) for Exec {
+    exec_run(c) => resume(shelf_run(p, c))
+    exec_spawn(c) => resume(shelf_spawn(p, c))
+    exec_wait(pid, ms) => resume(if pid > 0 && pid <= len(p.codes) { Ok(p.codes[pid - 1]) } else { Err(0 - std::sys::ECHILD) })
+    exec_kill(pid, n) => resume(if pid > 0 && pid <= len(p.codes) { set(p.codes, pid - 1, 256 + n)  0 } else { 0 - std::sys::ESRCH })
+}
+/// No programs yet: every command is not found.
+pub fn shelf() -> Shelf { Shelf(answers: hd_new(), started: [], codes: [], streams: memory()) }
+/// What a command answers: that with these very arguments, or, when `args` is a name alone, that name with any arguments.
+pub fn answer(p: Shelf, args: List[Str], o: Output) -> Shelf { hd_insert(p.answers, std::str::join(args, "\0"), o)  p }
+/// The commands that were started, in order, each with its arguments joined by blanks.
+pub fn started(p: Shelf) -> List[Str] { [std::str::join(c.args, " ") for c in p.started] }
+
+fn shelf_run(p: Shelf, c: Command) -> Result[Output, i64] {
+    if len(c.args) == 0 { return Err(0 - std::sys::EINVAL) }
+    push(p.started, c)
+    match hd_get_opt(p.answers, std::str::join(c.args, "\0")) {
+        Some(o) => Ok(o)
+        None => match hd_get_opt(p.answers, c.args[0]) { Some(o) => Ok(o), None => Err(0 - std::sys::ENOENT) }
+    }
+}
+fn shelf_spawn(p: Shelf, c: Command) -> Result[Child, i64] {
+    match shelf_run(p, c) {
+        Err(e) => Err(e)
+        Ok(o) => {
+            push(p.codes, o.code)
+            Ok(Child(pid: len(p.codes), stdin: shelf_pipe(p, c.stdin, ""), stdout: shelf_pipe(p, c.stdout, o.out), stderr: shelf_pipe(p, c.stderr, o.err), st: [-1], what: c.args[0]))
+        }
+    }
+}
+fn shelf_pipe(p: Shelf, io: Io, s: Str) -> i64 { match io { Piped => feed(p.streams, s), _ => -1 } }
+
+// ─── the log ─────────────────────────────────────────────────────────────────────────────────
+
+/// Handles `Log` by adding each record to a list.
+pub handler MemoryLog(seen: List[Record]) for Log { log_write(r) => { push(seen, r)  resume(0) } }
+/// The records as `WARN disk nearly full free="3 MB"`, one text for each.
+pub fn logged(seen: List[Record]) -> List[Str] { [std::str::trim(as_text(r, "")) for r in seen] }

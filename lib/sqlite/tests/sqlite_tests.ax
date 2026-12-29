@@ -1,0 +1,204 @@
+// lib/sqlite/tests/sqlite_tests.ax - the reader on small files made by db.ax: the format, the answers to
+// queries, and faults as values.
+//   scripts/ax test --native-only lib/sqlite/tests/sqlite_tests.ax
+// Large random files, and SQLite's own answers next to ours: scripts/sqlite-compare.py.
+
+use tests::db::{be, blob_col, file, int_col, item, key, null_col, page, put, real_col, row, text_col, vi, wide_col}
+use fault::{Fault}
+use lib::{Db, close, each, open, query, schema_items, tables}
+use std::option::{Err, Ok}
+use std::str::{join, repeat}
+use value::{quoted}
+
+fn check(name: Str, got: Str, want: Str) -> i64 {
+    if got == want { 0 } else {
+        print("  ${name}: got ${got}, wanted ${want}")
+        1
+    }
+}
+
+/// The answer as text: `|` between columns, `;` between rows; a fault as its kind and place.
+fn ask(db: Db, sql: Str) -> Str {
+    match query(db, sql) {
+        Ok(r) => join([join([quoted(v) for v in l], "|") for l in r.rows], "; "),
+        Err(f) => "${f.kind}@${f.at}",
+    }
+}
+
+fn opened(path: Str) -> Db {
+    match open(path) {
+        Ok(db) => db,
+        Err(f) => panic("cannot open: ${f.msg}"),
+    }
+}
+
+/// Four columns with values of every kind, an index on `a`, and 1 row whose text needs overflow pages.
+fn sample() -> Str {
+    let long = repeat("0123456789", 120)
+    let rows = [
+        row(1, [null_col(), int_col(5), text_col("five"), real_col(0x3FF8_0000, 0)]), row(2, [null_col(), int_col(-7), text_col("Seven"), null_col()]),
+        row(5, [null_col(), text_col("x"), blob_col("ab"), real_col(0xC004_0000, 0)]),
+        row(9, [null_col(), wide_col(0x7FFF_FFFF, 0xFFFF_FFFF), null_col(), int_col(3)]),
+        // added before the last column was: the row is shorter
+        row(12, [null_col(), int_col(5), text_col("again")]),
+    ]
+    let big = record_with(long)
+    let index = [key([int_col(-7), int_col(2)]), key([int_col(5), int_col(1)]), key([int_col(5), int_col(12)]), key([wide_col(0x7FFF_FFFF, 0xFFFF_FFFF), int_col(9)]), key([text_col("x"), int_col(5)])]
+    let schema = [
+        item(1, "table", "t", "t", 2, "CREATE TABLE t (id INTEGER PRIMARY KEY, a, b TEXT COLLATE NOCASE, c REAL DEFAULT 0.5)"), item(2, "index", "t_a", "t", 3, "CREATE INDEX t_a ON t (a)"),
+        item(3, "table", "long", "long", 4, "CREATE TABLE long (s TEXT)"),
+    ]
+    put("sample", file(512, schema, [page(512, 0, 13, rows, 0), page(512, 0, 10, index, 0), page(512, 0, 13, [big], 0)] + spill(long)))
+}
+
+// The record has 3 bytes and the text. With 512 bytes to a page an entry keeps 39 + (1203 - 39) % 508 bytes, and
+// the rest goes to pages 5 and 6.
+fn record_with(s: Str) -> Str {
+    let all = vi(3) + vi(13 + 2 * len(s)) + s
+    vi(len(all)) + vi(1) + substr(all, 0, kept(len(all))) + be(5, 4)
+}
+
+fn kept(n: i64) -> i64 { 39 + (n - 39) % 508 }
+
+fn spill(s: Str) -> List[Str] {
+    let all = vi(3) + vi(13 + 2 * len(s)) + s
+    let k = kept(len(all))
+    [be(6, 4) + substr(all, k, 508), be(0, 4) + substr(all, k + 508, 508)]
+}
+
+fn test_every_kind_of_value() -> i64 {
+    let db = opened(sample())
+    let bad = check("all", ask(db, "SELECT * FROM t"), "1|5|'five'|1.5; 2|-7|'Seven'|NULL; 5|'x'|X'6162'|-2.5; 9|9223372036854775807|NULL|3.0; 12|5|'again'|0.5")
+    + check("types", ask(db, "SELECT typeof(a), typeof(b), typeof(c) FROM t WHERE id IN (5, 9)"), "'text'|'blob'|'real'; 'integer'|'null'|'real'")
+    + check("overflow", ask(db, "SELECT length(s), substr(s, 1195), instr(s, '90') FROM long"), "1200|'456789'|10")
+    close(db)
+    bad
+}
+
+fn test_ways_to_the_rows() -> i64 {
+    let db = opened(sample())
+    let bad = check("rowid", ask(db, "SELECT b FROM t WHERE id = 9 OR rowid = 2"), "'Seven'; NULL")
+    + check("index", ask(db, "SELECT id FROM t WHERE a = 5"), "1; 12") + check("index, a range", ask(db, "SELECT id FROM t WHERE a > 0 AND a < 100"), "1; 12")
+    + check("index, a text", ask(db, "SELECT id FROM t WHERE a = 'x'"), "5") + check("rowids", ask(db, "SELECT id FROM t WHERE id > 2 AND id < 12"), "5; 9")
+    + check("none", ask(db, "SELECT id FROM t WHERE id = 3"), "")
+    close(db)
+    bad
+}
+
+fn test_three_values_of_truth() -> i64 {
+    let db = opened(sample())
+    let bad = check("null", ask(db, "SELECT NULL = NULL, NULL IS NULL, NULL AND 0, NULL OR 1, NOT NULL, 1 IN (2, NULL), 1 IN (1, NULL), NULL IN ()"), "NULL|1|0|1|NULL|NULL|1|0")
+    + check("where", ask(db, "SELECT id FROM t WHERE NOT (c > 0)"), "5") + check("between", ask(db, "SELECT 5 BETWEEN NULL AND 3, 5 BETWEEN NULL AND 7"), "0|NULL")
+    + check("case", ask(db, "SELECT CASE WHEN NULL THEN 1 ELSE 2 END, CASE NULL WHEN NULL THEN 1 END"), "2|NULL")
+    close(db)
+    bad
+}
+
+fn test_comparing_across_types() -> i64 {
+    let db = opened(sample())
+    let bad = check("order of types", ask(db, "SELECT a FROM t ORDER BY a, id"), "-7; 5; 5; 9223372036854775807; 'x'")
+    + check("affinity", ask(db, "SELECT '5' = 5, CAST('5' AS INTEGER) = '5', id = '1' FROM t LIMIT 1"), "0|1|1") + check("nocase", ask(db, "SELECT id FROM t WHERE b = 'FIVE'"), "1")
+    + check("binary", ask(db, "SELECT id FROM t WHERE b = 'FIVE' COLLATE BINARY"), "") + check("rtrim", ask(db, "SELECT 'a ' = 'a', 'a ' = 'a' COLLATE RTRIM"), "0|1")
+    + check("integer and real", ask(db, "SELECT 9007199254740993 = 9007199254740992.0, 9223372036854775807 < 9223372036854775808.0"), "0|1")
+    close(db)
+    bad
+}
+
+fn test_integers_of_64_bits() -> i64 {
+    let db = opened(sample())
+    let bad = check("edge", ask(db, "SELECT 4611686018427387903 + 1, -4611686018427387904 - 1, 4611686018427387904 * -2"), "4611686018427387904|-4611686018427387905|-9223372036854775808")
+    + check("over", ask(db, "SELECT typeof(9223372036854775807 + 1), 9223372036854775807 - 1, -9223372036854775808"), "'real'|9223372036854775806|-9223372036854775808")
+    + check("division", ask(db, "SELECT 9223372036854775807 / 10, 9223372036854775807 % 10, -9223372036854775807 / 3, 1 / 0"), "922337203685477580|7|-3074457345618258602|NULL")
+    + check("bits", ask(db, "SELECT -1 >> 1, 1 << 63, ~9223372036854775807, -1 & 9223372036854775807"), "-1|-9223372036854775808|-9223372036854775808|9223372036854775807")
+    + check("sum", ask(db, "SELECT sum(a) FROM t WHERE id IN (2, 9)"), "9223372036854775800") + check("sum over", ask(db, "SELECT sum(a) FROM t WHERE id IN (1, 9)"), "value@-1")
+    close(db)
+    bad
+}
+
+fn test_groups_and_order() -> i64 {
+    let db = opened(sample())
+    let bad = check("aggregates", ask(db, "SELECT count(*), count(b), min(id), max(id), avg(id), total(c), sum(c) FROM t"), "5|4|1|12|5.8|2.5|2.5")
+    + check("no rows", ask(db, "SELECT count(*), sum(a), max(a), total(a) FROM t WHERE id > 100"), "0|NULL|NULL|0.0")
+    + check("groups", ask(db, "SELECT a, count(*), max(id) FROM t WHERE id != 9 GROUP BY a HAVING count(*) > 1 OR a = 'x'"), "5|2|12; 'x'|1|5") + check("distinct", ask(db, "SELECT DISTINCT a FROM t WHERE a < 6 ORDER BY 1 DESC"), "5; -7")
+    + check("limit", ask(db, "SELECT id FROM t ORDER BY c DESC NULLS FIRST, id LIMIT 2 OFFSET 1"), "9; 1") + check("the row of max()", ask(db, "SELECT b, max(id) FROM t"), "'again'|12")
+    close(db)
+    bad
+}
+
+fn test_functions() -> i64 {
+    let db = opened(sample())
+    let bad = check("like", ask(db, "SELECT 'Abc' LIKE 'a%', 'abc' LIKE '_b_', 'a%c' LIKE 'a!%c' ESCAPE '!', 'abc' GLOB 'A*', 'abc' GLOB '[a-c]?c'"), "1|1|1|0|1")
+    + check("text", ask(db, "SELECT upper('aé'), length('aé'), substr('héllo', 2, 2), trim('  x '), instr('héllo', 'l'), 'a' || 1 || NULL, 'a' || 1.0"), "'Aé'|2|'él'|'x'|3|NULL|'a1.0'")
+    + check("numbers", ask(db, "SELECT round(2.5), round(-2.567, 2), abs(-3), CAST('12abc' AS INTEGER), CAST(3.9 AS INTEGER), '3' + '4.5', 7 / 2, 7 / 2.0"), "3.0|-2.57|3|12|3|7.5|3|3.5")
+    + check("reals as text", ask(db, "SELECT CAST(1e15 AS TEXT), CAST(1e16 AS TEXT), CAST(0.1 + 0.2 AS TEXT), CAST(5e-324 AS TEXT), CAST(1e-5 AS TEXT)"), "'1.0e+15'|'1.0e+16'|'0.3'|'4.94065645841247e-324'|'1.0e-05'")
+    close(db)
+    bad
+}
+
+fn test_refused_with_the_place() -> i64 {
+    let db = opened(sample())
+    let bad = check("column", ask(db, "SELECT nope FROM t"), "name@7") + check("table", ask(db, "SELECT 1 FROM nope"), "name@14") + check("join", ask(db, "SELECT 1 FROM t, long"), "refused@15")
+    + check("subquery", ask(db, "SELECT (SELECT 1)"), "refused@8") + check("write", ask(db, "DELETE FROM t"), "refused@0") + check("syntax", ask(db, "SELECT 1 +"), "syntax@10")
+    + check("function", ask(db, "SELECT nope(1)"), "name@7") + check("nothing after it", ask(db, "SELECT 1; SELECT 2"), "syntax@10") + check("depth", ask(db, "SELECT ${repeat("(", 5000)}1"), "refused@207")
+    close(db)
+    bad + check("closed", ask(db, "SELECT 1"), "closed@-1")
+}
+
+fn kind(path: Str, sql: Str) -> Str {
+    match open(path) {
+        Err(f) => f.kind,
+        Ok(db) => {
+            let r = ask(db, sql)
+            close(db)
+            r
+        },
+    }
+}
+
+fn test_damaged_files() -> i64 {
+    let one = item(1, "table", "t", "t", 2, "CREATE TABLE t (a)")
+    let sql = "SELECT * FROM t"
+    let long = vi(200) + vi(1) + "abc"
+    check("no file", kind("/no/such/file.db", sql), "open") + check("text", kind(put("text", repeat("hello ", 200)), sql), "format") + check("short", kind(put("short", "SQLite format 3"), sql), "format")
+    + check("in a circle", kind(put("circle", file(512, [one], [page(512, 0, 5, [be(2, 4) + vi(1)], 2)])), sql), "corrupt@-1")
+    + check("a wrong page", kind(put("wrong", file(512, [one], [page(512, 0, 10, [], 0)])), sql), "corrupt@-1") + check("over the end", kind(put("over", file(512, [one], [page(512, 0, 13, [long], 0)])), sql), "corrupt@-1")
+    + check("a page that is not there", kind(put("gone", file(512, [item(1, "table", "t", "t", 77, "CREATE TABLE t (a)")], [])), sql), "corrupt@-1")
+    + check("a root below zero", kind(put("below", file(512, [item(1, "table", "t", "t", -99999999, "CREATE TABLE t (a)")], [])), sql), "corrupt@-1")
+    + check("a definition", kind(put("made", file(512, [item(1, "table", "t", "t", 2, "CREATE TABLE t (a")], [page(512, 0, 13, [], 0)])), sql), "corrupt@-1")
+}
+
+fn test_changed_while_it_is_open() -> i64 {
+    let one = item(1, "table", "t", "t", 2, "CREATE TABLE t (a)")
+    let path = put("change", file(512, [one], [page(512, 0, 13, [row(1, [int_col(1)])], 0)]))
+    let db = opened(path)
+    let first = ask(db, "SELECT a FROM t")
+    let more = file(512, [one], [page(512, 0, 13, [row(1, [int_col(2)]), row(2, [int_col(3)])], 0), page(512, 0, 13, [], 0)])
+    put("change", more)
+    let second = ask(db, "SELECT a FROM t")
+    // and while a query runs
+    let r = each(db, "SELECT a FROM t", fn(ns: List[Str]) => 0, fn(row: List[value::Value]) => {
+        put("change", file(512, [one], [page(512, 0, 13, [], 0)]))
+        true
+    })
+    let third = match r {
+        Ok(n) => "ok",
+        Err(f) => f.kind,
+    }
+    close(db)
+    check("before", first, "1") + check("after", second, "2; 3") + check("during", third, "changed")
+}
+
+fn test_names_of_things() -> i64 {
+    let db = opened(sample())
+    let names = match tables(db) {
+        Ok(ts) => join(ts, " "),
+        Err(f) => f.kind,
+    }
+    let n = match schema_items(db) {
+        Ok(items) => len(items),
+        Err(f) => -1,
+    }
+    let bad = check("tables", names, "long t") + check("items", "${n}", "3") + check("schema", ask(db, "SELECT name FROM sqlite_schema WHERE type = 'index'"), "'t_a'")
+    close(db)
+    bad
+}

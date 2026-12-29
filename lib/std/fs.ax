@@ -1,0 +1,290 @@
+// std/fs - files and directories, as an effect (artex-30d9, ADR-0263).
+//
+//     use std::fs::{Files, read, replace}
+//     fn main() {
+//         with Files {
+//             match read("notes.txt") {
+//                 Ok(s) => print(len(s))
+//                 Err(e) => eprint(std::sys::text(e))          // read notes.txt: no such file or directory
+//             }
+//         }
+//     }
+//
+// THE EFFECT. All that touches the disk performs an operation of `Fs`. `main` says that the system does it, `with Files { .. }`. A test
+// says `with MemoryFiles(d) { .. }`, from `std::fake`, with a disk in memory: nothing is left behind and any error can be asked for.
+//
+// Reading and writing piece by piece goes through `std::stream`: `open`, `create` and `extend` answer its `Reader` and `Writer`. Then a program installs
+// `Streams` too, and a test `MemoryStreams(d.streams)`.
+//
+// ERRORS are values with the path in them. Compare `e.code == -std::sys::ENOENT`, or show `std::sys::text(e)`.
+//
+// A `Str` may hold any bytes, so `read` and `write` are for binary data too: `std::bytes::from_str` and `to_str` copy nothing.
+//
+// The parts of a path are the matter of `std::path`.
+
+use std::bytes::{Bytes, buf, buf_size, done, from_str, size, to_str}
+use std::list::{sort}
+use std::option::{Err, None, Ok, Option, Result, Some}
+use std::path
+use std::str::{contains}
+use std::stream::{Reader, Stream, Writer, end, line, reader, writer}
+use std::sys::{Error, Stat}
+
+/// What there is to ask of a disk. Errors are the numbers of `std::sys`. The functions below are easier.
+pub effect Fs {
+    /// A whole file, of at most `most` bytes.
+    fs_load(path: Str, most: i64) -> Result[Str, i64]
+    /// Write a whole file, as `how` says.
+    fs_store(path: Str, data: Str, how: How) -> i64
+    /// A descriptor, with the flags of `std::sys::open`.
+    fs_open(path: Str, flags: i64) -> i64
+    /// About a file; for a symbolic link about what it leads to if `follow`.
+    fs_look(path: Str, follow: Bool) -> Result[Stat, i64]
+    /// The names in a directory, in no order.
+    fs_list(path: Str) -> Result[List[Str], i64]
+    fs_change(c: Change) -> i64
+    /// The path without links, or where a link points to.
+    fs_where(path: Str, link: Bool) -> Result[Str, i64]
+    /// Make a new empty file or directory whose name begins with `prefix`, for this user alone. An empty `dir` is the system's place for them.
+    fs_temp(dir: Str, prefix: Str, directory: Bool) -> Result[Str, i64]
+}
+/// Ways to write a file: from empty, at its end, or in one step that nobody sees half done.
+pub enum How { Over, AtEnd, InOneStep }
+/// What changes names and not content.
+pub enum Change { MakeDir(Str), Remove(Str), RemoveDir(Str), Rename(Str, Str), Link(Str, Str), Mode(Str, i64) }
+
+// ─── whole files ─────────────────────────────────────────────────────────────────────────────
+
+fn say[T](r: Result[T, i64], what: Str) -> Result[T, Error] { match r { Ok(x) => Ok(x), Err(e) => Err(Error(e, what)) } }
+fn done_or(r: i64, what: Str) -> Result[i64, Error] { if r < 0 { Err(Error(r, what)) } else { Ok(r) } }
+
+/// The whole content of a file. It has to fit in memory; see `read_most` for files from outside.
+pub fn read(path: Str) -> Result[Str, Error] performs fs_load { read_most(path, 1 << 40) }
+/// The same for a file of at most `most` bytes. A larger one is the error EFBIG.
+pub fn read_most(path: Str, most: i64) -> Result[Str, Error] performs fs_load { say(fs_load(path, most), "read ${path}") }
+/// Write a file, new or over the old content. A reader at the same time, or a crash, sees a part: see `replace`.
+pub fn write(path: Str, data: Str) -> Result[i64, Error] performs fs_store { done_or(fs_store(path, data, Over), "write ${path}") }
+/// Add at the end of a file, which is made when it is not there.
+pub fn append(path: Str, data: Str) -> Result[i64, Error] performs fs_store { done_or(fs_store(path, data, AtEnd), "append to ${path}") }
+/// Write a file in one step: others see the old content or the new one, also after a crash. The rights of an old file stay, its other names keep the old content.
+/// It waits for the disk, so it takes milliseconds.
+pub fn replace(path: Str, data: Str) -> Result[i64, Error] performs fs_store { done_or(fs_store(path, data, InOneStep), "replace ${path}") }
+/// Copy a file with its rights. The new one appears in one step.
+pub fn copy_file(from: Str, to: Str) -> Result[i64, Error] performs fs_load, fs_store, fs_look, fs_change {
+    match (read(from), look(from)) {
+        (Ok(data), Ok(s)) => { match replace(to, data) { Err(e) => Err(e), Ok(_) => set_mode(to, s.mode) } }
+        (Err(e), _) => Err(e)
+        (_, Err(e)) => Err(e)
+    }
+}
+
+// ─── piece by piece ──────────────────────────────────────────────────────────────────────────
+
+/// Open a file to read it. Close it with `std::stream::end`.
+pub fn open(path: Str) -> Result[Reader, Error] performs fs_open {
+    let fd = fs_open(path, 0)
+    if fd < 0 { Err(Error(fd, "open ${path}")) } else { Ok(reader(fd)) }
+}
+/// Open a file to write it, new or over the old content. Close it with `std::stream::close`, and look at the answer.
+pub fn create(path: Str) -> Result[Writer, Error] performs fs_open { to_write(path, std::sys::O_TRUNC) }
+/// Open a file to write at its end.
+pub fn extend(path: Str) -> Result[Writer, Error] performs fs_open { to_write(path, std::sys::O_APPEND) }
+fn to_write(path: Str, flag: i64) -> Result[Writer, Error] performs fs_open {
+    let fd = fs_open(path, std::sys::O_WRITE | std::sys::O_CREATE | flag)
+    if fd < 0 { Err(Error(fd, "open ${path}")) } else { Ok(writer(fd)) }
+}
+/// Call `f` with each line of a file: how many there were. Memory is needed for one line at a time.
+pub fn each_line[E](path: Str, f: (Str) -> Dyn performs E) -> Result[i64, Error] performs fs_open, stream_read, stream_close, E {
+    match open(path) {
+        Err(e) => Err(e)
+        Ok(r) => {
+            var n := 0
+            while true { match line(r) { Some(s) => { f(s)  n := n + 1 }, None => break } }
+            let e = end(r)
+            if e < 0 { Err(Error(e, "read ${path}")) } else { Ok(n) }
+        }
+    }
+}
+
+// ─── what is there ───────────────────────────────────────────────────────────────────────────
+
+/// Size, rights, times: a `std::sys::Stat`. For a symbolic link, about what it leads to.
+pub fn look(path: Str) -> Result[Stat, Error] performs fs_look { say(fs_look(path, true), "look at ${path}") }
+fn kind(path: Str, follow: Bool) -> i64 performs fs_look { match fs_look(path, follow) { Ok(s) => s.kind, Err(_) => 0 } }
+/// Is there something at `path`? What is there may be gone a moment later: open it and look at the error where that matters.
+pub fn exists(path: Str) -> Bool performs fs_look { kind(path, true) != 0 }
+/// Is it a file, not a directory or device?
+pub fn is_file(path: Str) -> Bool performs fs_look { kind(path, true) == 8 }
+/// Is it a directory?
+pub fn is_dir(path: Str) -> Bool performs fs_look { kind(path, true) == 4 }
+/// The names in a directory, sorted, without `.` and `..`.
+pub fn list(path: Str) -> Result[List[Str], Error] performs fs_list { match say(fs_list(path), "list ${path}") { Ok(xs) => Ok(sort(xs)), Err(e) => Err(e) } }
+/// All files below a directory, as paths from it, sorted name by name. Links are listed and not followed. Directories are not listed.
+pub fn walk(path: Str) -> Result[List[Str], Error] performs fs_list, fs_look {
+    let found: List[Str] = []
+    match walk_in(path, "", found) { Ok(_) => Ok(found), Err(e) => Err(e) }
+}
+fn walk_in(top: Str, at: Str, found: List[Str]) -> Result[i64, Error] performs fs_list, fs_look {
+    match list(std::path::join(top, at)) {
+        Err(e) => Err(e)
+        Ok(names) => {
+            for n in names {
+                let p = std::path::join(at, n)
+                if kind(std::path::join(top, p), false) == 4 { match walk_in(top, p, found) { Err(e) => { return Err(e) }, Ok(_) => 0 } }
+                else { push(found, p)  0 }
+            }
+            Ok(len(found))
+        }
+    }
+}
+/// The path without links, `.` and `..`, from the root. The file must exist.
+pub fn real_path(path: Str) -> Result[Str, Error] performs fs_where { say(fs_where(path, false), "find ${path}") }
+/// Where a symbolic link points to.
+pub fn link_target(path: Str) -> Result[Str, Error] performs fs_where { say(fs_where(path, true), "read the link ${path}") }
+
+// ─── changes ─────────────────────────────────────────────────────────────────────────────────
+
+/// Make a directory and those above it. One that is there already is fine.
+pub fn make_dir(path: Str) -> Result[i64, Error] performs fs_change, fs_look {
+    let r = fs_change(MakeDir(path))
+    if r == 0 || (r == 0 - std::sys::EEXIST && kind(path, true) == 4) { return Ok(0) }
+    let up = std::path::parent(path)
+    if r != 0 - std::sys::ENOENT || up == path || path == "" { return Err(Error(r, "make directory ${path}")) }
+    match make_dir(up) {
+        Err(e) => Err(e)
+        Ok(_) => { let again = fs_change(MakeDir(path))  if again == 0 - std::sys::EEXIST && kind(path, true) == 4 { Ok(0) } else { done_or(again, "make directory ${path}") } }
+    }
+}
+/// Remove a file, a link or an empty directory.
+pub fn remove(path: Str) -> Result[i64, Error] performs fs_change, fs_look { done_or(fs_change(if kind(path, false) == 4 { RemoveDir(path) } else { Remove(path) }), "remove ${path}") }
+/// Remove a directory with all that is in it, or a file. Links are removed, not followed. When nothing is there that is fine. The root, and names that end in `.` or `..`, are refused.
+pub fn remove_all(path: Str) -> Result[i64, Error] performs fs_change, fs_look, fs_list {
+    // `link/` is what the link leads to, `link` is the link
+    var z := len(path)
+    while z > 1 && path[z - 1] == "/" { z := z - 1 }
+    if z < len(path) { return remove_all(path[0:z]) }
+    let c = std::path::clean(path)
+    let last = std::path::name(path)
+    if c == "/" || last == "" || last == "." || last == ".." || c == "." || std::path::name(c) == ".." { return Err(Error(0 - std::sys::EINVAL, "remove all of ${path}")) }
+    let k = kind(path, false)
+    if k == 0 { return match fs_look(path, false) { Err(e) => if e == 0 - std::sys::ENOENT { Ok(0) } else { Err(Error(e, "remove ${path}")) }, Ok(_) => Ok(0) } }
+    if k == 4 {
+        match list(path) {
+            Err(e) => { return Err(e) }
+            Ok(names) => { for n in names { match remove_all(std::path::join(path, n)) { Err(e) => { return Err(e) }, Ok(_) => 0 } }  0 }
+        }
+    } else { 0 }
+    remove(path)
+}
+/// Give a file or directory another name on the same disk, in one step. A file that has the name is replaced.
+pub fn rename(from: Str, to: Str) -> Result[i64, Error] performs fs_change { done_or(fs_change(Rename(from, to)), "rename ${from} to ${to}") }
+/// Make `path` a symbolic link to `target`.
+pub fn link(target: Str, path: Str) -> Result[i64, Error] performs fs_change { done_or(fs_change(Link(target, path)), "link ${path}") }
+/// Set the rights, such as 493 (rwxr-xr-x) or 384 (rw-------).
+pub fn set_mode(path: Str, mode: i64) -> Result[i64, Error] performs fs_change { done_or(fs_change(Mode(path, mode)), "set the rights of ${path}") }
+/// A new empty file for this user alone: its path. The caller removes it.
+pub fn temp_file(prefix: Str) -> Result[Str, Error] performs fs_temp { say(fs_temp("", prefix, false), "make a temporary file") }
+/// A new directory for this user alone: its path. The caller removes it, with `remove_all`.
+pub fn temp_dir(prefix: Str) -> Result[Str, Error] performs fs_temp { say(fs_temp("", prefix, true), "make a temporary directory") }
+
+// ─── the system's disk ───────────────────────────────────────────────────────────────────────
+
+/// Handles `Fs` with the system's files.
+pub handler Files for Fs {
+    fs_load(path, most) => resume(real_load(path, most))
+    fs_store(path, data, how) => resume(real_store(path, data, how))
+    fs_open(path, flags) => resume(std::sys::open(path, flags, 438))
+    fs_look(path, follow) => resume(std::sys::stat(path, follow))
+    fs_list(path) => resume(std::sys::list_dir(path))
+    fs_change(c) => resume(real_change(c))
+    fs_where(path, link) => resume(if link { std::sys::readlink(path) } else { std::sys::real_path(path) })
+    fs_temp(dir, prefix, directory) => resume(real_temp(dir, prefix, directory, 384))
+}
+
+fn real_load(path: Str, most: i64) -> Result[Str, i64] {
+    let fd = std::sys::open(path, 0, 0)
+    if fd < 0 { return Err(fd) }
+    // one byte more than the size, to see the end at once; a file in /proc says 0
+    let hint = match std::sys::stat_fd(fd) { Ok(s) => s.size, Err(_) => 0 }
+    let b = buf(min(hint, most) + 1)
+    var e := 0
+    while true {
+        let n = std::sys::read(fd, b, max(hint + 1 - buf_size(b), 65536 * bool_to_int(buf_size(b) > hint) + 1))
+        if n <= 0 { e := n  break }
+        if buf_size(b) > most { e := 0 - std::sys::EFBIG  break }
+    }
+    std::sys::close(fd)
+    if e < 0 { std::bytes::release(b)  Err(e) } else { Ok(to_str(done(b))) }
+}
+fn real_store(path: Str, data: Str, how: How) -> i64 {
+    match how {
+        Over => store_at(path, data, std::sys::O_TRUNC, false)
+        AtEnd => store_at(path, data, std::sys::O_APPEND, false)
+        InOneStep => {
+            // a link stays a link: the file behind it is replaced
+            let to = match behind(path, 40) { Ok(p) => p, Err(e) => { return e } }
+            let old = match std::sys::stat(to, true) { Ok(s) => s.mode, Err(_) => -1 }
+            let up = std::path::parent(to)
+            match real_temp(up, ".${std::path::name(to)}.", false, if old >= 0 { 384 } else { 438 }) {
+                Err(e) => e
+                Ok(temp) => {
+                    var e := store_at(temp, data, 0, true)
+                    if e == 0 && old >= 0 { e := std::sys::chmod(temp, old) }
+                    if e == 0 { e := std::sys::rename(temp, to) }
+                    if e < 0 { std::sys::unlink(temp)  e } else { sync_dir(up) }
+                }
+            }
+        }
+    }
+}
+// the file that opening `path` to write would open or make
+fn behind(path: Str, hops: i64) -> Result[Str, i64] {
+    match std::sys::real_path(path) {
+        Ok(p) => Ok(p)
+        Err(e) => if e != 0 - std::sys::ENOENT { Err(e) } else {
+            match std::sys::readlink(path) {
+                Err(_) => Ok(path)
+                Ok(to) => if hops == 0 { Err(0 - std::sys::ELOOP) } else { behind(std::path::at(std::path::parent(path), to), hops - 1) }
+            }
+        }
+    }
+}
+fn store_at(path: Str, data: Str, flag: i64, sync: Bool) -> i64 {
+    let fd = std::sys::open(path, std::sys::O_WRITE | std::sys::O_CREATE | flag, 438)
+    if fd < 0 { return fd }
+    let w = std::sys::write_all(fd, from_str(data))
+    let s = if w == 0 && sync { std::sys::sync(fd) } else { w }
+    let c = std::sys::close(fd)
+    if s < 0 { s } else { c }
+}
+// the new name is on the disk when the directory is. Some file systems cannot do that, which is no error
+fn sync_dir(path: Str) -> i64 {
+    let fd = std::sys::open(path, 0, 0)
+    if fd >= 0 { std::sys::sync(fd)  std::sys::close(fd)  0 } else { 0 }
+}
+fn real_change(c: Change) -> i64 {
+    match c {
+        MakeDir(p) => std::sys::mkdir(p, 511)
+        Remove(p) => std::sys::unlink(p)
+        RemoveDir(p) => std::sys::rmdir(p)
+        Rename(a, b) => std::sys::rename(a, b)
+        Link(to, p) => std::sys::symlink(to, p)
+        Mode(p, m) => std::sys::chmod(p, m)
+    }
+}
+fn real_temp(dir: Str, prefix: Str, directory: Bool, mode: i64) -> Result[Str, i64] {
+    if contains(prefix, "/") { return Err(0 - std::sys::EINVAL) }
+    let own = getenv("TMPDIR")
+    let base = if dir != "" { dir } else if own != "" { own } else { "/tmp" }
+    for round in 0..100 {
+        let p = std::path::join(base, prefix + letters(std::sys::random(10)))
+        let r = if directory { std::sys::mkdir(p, 448) } else { std::sys::open(p, std::sys::O_RDWR | std::sys::O_CREATE | std::sys::O_EXCL, mode) }
+        if r >= 0 { if !directory { std::sys::close(r) }  return Ok(p) }
+        if r != 0 - std::sys::EEXIST { return Err(r) }
+    }
+    Err(0 - std::sys::EEXIST)
+}
+fn letters(x: Bytes) -> Str {
+    let abc = "0123456789abcdefghijklmnopqrstuv"
+    std::str::join([abc[std::bytes::byte(x, i) & 31] for i in 0..size(x)], "")
+}

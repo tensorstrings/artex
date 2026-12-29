@@ -91,7 +91,7 @@ label. Mutual recursion keeps the label even with measures (probe `v09`).
 
 ### `OUTSIDE PROFILE (<construct> at L:C — <row>)`
 
-**Establishes:** the obligation turns on something the declared profile `artex-verify-1` does not
+**Establishes:** the obligation turns on something the declared profile `artex-verify-2` does not
 model (a record field, a string, a list element, a call through a function value, an effect, a
 loop with no invariant). `ax verify --profile` prints the profile.
 

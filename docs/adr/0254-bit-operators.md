@@ -2,7 +2,7 @@
 
 - Status: Accepted (2026-12-29)
 - Date: 2026-12-29
-- Tags: operators, integers, standard library, ADR-0116, ADR-0154, ADR-0249, ADR-0250
+- Tags: operators, integers, standard library, ADR-0116, ADR-0154, ADR-0249, ADR-0250, ADR-0260
 - Beads: artex-ma74.3 (the 64-bit word stays open there)
 
 ## Context
@@ -23,7 +23,7 @@ Artex had no `&`, `|`, `^` or shifts. Packages need SHA-256, and hashes, compres
    not change. A function of such a name is refused (AX0031), since the operator would mean it.
 7. **The rest is a library.** `std::bits` counts and turns bits, `std::sha` has `sha256`.
 
-`ax verify` does not know the operators. A contract that needs them is reported as not proved, never as proved.
+`ax verify` proves and refutes contracts that use the operators: [ADR-0260](0260-proofs-about-bits.md).
 
 ## Alternatives
 

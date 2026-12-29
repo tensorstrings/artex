@@ -629,7 +629,7 @@ Each of these was reproduced on 2026-12-13 with a small program on both tiers (n
 ## 16. `ax verify` models a declared fragment, and says when you leave it
 
 `ax verify` reasons about integers and Bools on the statement spine (the profile
-`artex-verify-1`, `ax verify --profile`). An obligation that turns on anything else reads
+`artex-verify-2`, `ax verify --profile`). An obligation that turns on anything else reads
 `OUTSIDE PROFILE`, naming the construct, rather than `UNDECIDED`. Some shapes leave the profile
 without looking different:
 
@@ -672,7 +672,7 @@ ok, with 1 OUTSIDE PROFILE obligation(s) — not proved (`ax verify --strict` fa
   refine     2 fn refinement(s) proved (2 native, 0 by z3 only)
   certs      2 native verdict(s) certificate-checked (2 proved, 0 refuted), 0 rejected
   note       PROVED is over unbounded integers: a proved property holds whenever the function returns normally — i64 overflow traps at run time (ADR-0154), so PROVED does not mean it cannot trap
-  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-1 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
+  note       OUTSIDE PROFILE = the obligation turns on a construct the declared verification profile artex-verify-2 does not model (`ax verify --profile` lists it); not proved, and `ax verify --strict` fails on it
   receipt    2 proved (checked), 1 assumed, 1 not proved — assumed: the unbounded-integer model
 ```
 

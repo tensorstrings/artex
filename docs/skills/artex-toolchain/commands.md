@@ -16,7 +16,7 @@ sources, the rt.o cache, `ulimit -s unlimited`) and runs `compiler/target/native
 | `f.ax [args]`, `-c 'code' [args]`, `- [args]` | run at once and leave no files. Code is a whole program, or statements after any `use` items |
 | `test [--native-only] f.ax` | every `fn test_NAME() -> i64`: 0 = pass, else the number of failed checks. Prints `PASS`/`FAIL` lines and a count, exit 1 on any failure. A test whose body dies is a failure |
 | `verify [--strict] [--no-z3] [--oracle] [--cert out.json] [--lean dir] [--receipt out.json] f.ax` | see the `artex-proofs` skill. `--strict`: UNDECIDED and OUTSIDE PROFILE also exit 1 |
-| `verify --profile` | prints the verification profile `artex-verify-1` |
+| `verify --profile` | prints the verification profile `artex-verify-2` |
 | `emit f.ax` | LLVM IR on stdout |
 | `doc f.ax` | functions, `spec fn`s and lemmas with `///` comments (no parameter types) |
 | `spec f.ax` | refinements as `requires`/`ensures` |
