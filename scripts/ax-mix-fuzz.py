@@ -1049,6 +1049,8 @@ def run(s):
     shutil.rmtree(d, True); return s, v, own, g, None
 def render_all(raw): return {n: render(t) for n, t in raw.items()}
 if __name__ == "__main__":
+    # the usual stack, also where the caller took the limit away: an endless recursion then ends the same way on every tier
+    resource.setrlimit(resource.RLIMIT_STACK, (8 << 20, resource.getrlimit(resource.RLIMIT_STACK)[1]))
     sys.setrecursionlimit(5000); t0 = time.time(); st = Counter(); hits = Counter(); why = Counter(); bad = Counter(); limit = float(opt.get("seconds") or 1e9)
     if "show" in opt: run(seed)
     with ThreadPoolExecutor(jobs) as pool:

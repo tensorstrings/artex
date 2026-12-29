@@ -177,13 +177,17 @@ module.exports = grammar({
 
     // `performs op (where P), op` — an empty list declares a pure fn;
     // `performs <= op, ..` is a fn-typed param's strict row (ADR-0093).
+    // `performs (Net, E)` in a parameter's type, where a comma would end the parameter (ADR-0266).
     performs_clause: $ => prec.right(seq(
       'performs',
       optional('<='),
-      optional(commaSep1(choice(
-        prec.right(seq(optional($._qualifier), $.identifier, optional($.where_clause))),
-        $.alloc_free_assertion,
-      ))),
+      optional(choice(
+        commaSep1(choice(
+          prec.right(seq(optional($._qualifier), $.identifier, optional($.where_clause))),
+          $.alloc_free_assertion,
+        )),
+        seq('(', commaSep1(seq(optional($._qualifier), $.identifier)), ')'),
+      )),
     )),
     // `performs !Alloc` - the body allocates nothing (collect_row, ADR-0153)
     alloc_free_assertion: $ => seq('!', 'Alloc'),
