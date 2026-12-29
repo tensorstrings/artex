@@ -29,8 +29,11 @@ entry = main.ax
 | `name = ...` | the project's name, used in messages. Optional. |
 | `entry = ...` | the main file, relative to this one. Default `main.ax`. |
 | `raw-memory = a.ax, b.ax` | the modules whose work is raw memory; `ax lint` does not report it there ([the linter](tooling.md#the-linter)). Optional. |
-| `version = ...` | `MAJOR.MINOR.PATCH`, such as `1.4.0`. Nothing reads it yet. |
+| `version = ...` | `MAJOR.MINOR.PATCH`, such as `1.4.0`. Optional; in a package from git it must be that of the tag. |
 | `dep NAME = ../dir` | another [package](#packages) that this one uses. One line for each. |
+| `dep NAME = URL 1.4.0` | the same, from a [git repository](#packages-from-git): version 1.4.0 or newer, below 2.0.0. Or a commit, all 40 digits. |
+| `min URL = 1.5.0` | a newer version than any `dep` line asks for, also of a package that another one brings. |
+| `local NAME = ../dir` | use this directory in place of the package that `dep NAME` gets from its URL. For work on both at once. |
 | `lib = ...` | the module others get with `use NAME`. Default `lib.ax`. |
 | `public = a, b::c` | the other modules they may use |
 | `unit` | accepted and ignored; a file holding just this word is a complete project file |
@@ -72,10 +75,36 @@ The complete example is `compiler/examples/packages`: `shop` uses `money`, and `
 - Packages may not need each other in a circle. A dependency may not have a directory `std`. The `std` of the program itself
   replaces the library for its dependencies too, with a warning.
 - A file with `dep`, `lib`, `public` or `version` is a package, and its programs are always in the module dialect (below).
-- `NAME` in `dep NAME = ..` starts with a letter and has letters, digits and `_`. The source starts with `./` or `../`. A URL and a
-  version number are planned (ADR-0249) and are errors today.
+- `NAME` in `dep NAME = ..` starts with a letter and has letters, digits and `_`. The source starts with `./` or `../`, or is a
+  URL with a version or a commit.
 - In a test, the private names of its own package are free to use, those of a dependency are not.
 - A mistake in an `artex.pkg` is `AX0038`; a name that a package does not let out is `AX0007`.
+
+### Packages from git
+
+```sh
+ax add https://example.com/ada/json        # its newest release; or give a version, or a commit
+ax update                                  # newer releases, of all packages or of one: ax update json
+ax tree                                    # who needs what
+ax remove json
+```
+
+`ax add` writes the `dep` line and `artex.lock`. **Commit `artex.lock`**: it names the exact version, commit and content of every
+package, so everybody builds the same program. `ax run`, `build`, `check`, `lint`, `test` and `verify` fetch what it names and this machine
+lacks; after that they need no network.
+
+- **A release is a tag** such as `v1.4.0`. The newest full release of the same major version is taken (below 1.0.0: of the same `0.x`).
+  A pre-release such as `2.0.0-beta.1` is taken only when a line names it.
+- **Versions change only when you say so**: with `ax add`, `ax update`, or an edit of `artex.pkg`.
+- Two packages that need `json 1.2.0` and `json 1.4.0` share one `json`. One that needs `json 2.0.0` gets that beside it.
+- **The content is checked** against the SHA-256 in `artex.lock`. A tag that was moved is an error, also in a new project on the same machine.
+- A package is its `.ax` files, `artex.pkg`, `README*` and `LICENSE*`. Hidden files are left out. Symbolic links and names with other characters than
+  letters, digits, `_`, `-`, `.` and `/` are refused.
+- Packages are kept in `$XDG_CACHE_HOME/artex` (default `~/.cache/artex`), read-only. It can be deleted; the next command fetches again.
+- `AX_OFFLINE=1` never uses the network. `AX_LOCKED=1`, for CI, never changes `artex.lock`. `ax install` has both as options, `--offline` and `--locked`.
+- `ax lsp` and `ax restricted` never fetch.
+- The `git` command does the fetching, with its own settings for passwords and keys. `https://` and `ssh://` work.
+- After a merge conflict in `artex.lock` take either side and run `ax install`.
 
 `ax restricted` copies one source tree into its sandbox, so a dependency outside that tree is not found there.
 
@@ -270,7 +299,7 @@ Output: `42`.
 
 - Directory-nested namespace declarations (only the file path mapping exists).
 - Glob imports (`use foo::*` was not exercised).
-- Packages from a URL, versions, and a lock file (ADR-0249, later stages).
+- What a package may do (files, network, ..), scripts with packages, and `ax publish` (ADR-0249, later stages).
 - Re-exporting (`pub use` was not exercised and is not documented).
 
 *Design notes: ADR-0064 (modules), ADR-0117 (standard library), ADR-0122 (qualified coexistence), ADR-0181 (projects), ADR-0233 (library functions in reach), ADR-0249 (packages).*

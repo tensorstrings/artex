@@ -302,3 +302,23 @@ Where the text above was silent, the smallest rule was chosen:
 - Tests may use private functions of their own package only (ADR-0187).
 
 Open: a private operation of another package that is called as a method on a public type is not refused.
+
+## Stage 3 as built (2026-12-29)
+
+`lockfile.ax` (versions, `artex.lock`, where the cache is; no network), `deps.ax` (git, the choice of versions, the five commands), `pkg.ax` (finds the
+directory behind a `dep` line). Tests: `deps_tests.ax`, and `scripts/packages-smoke.sh` with repositories in a temporary directory.
+
+- **One package is a URL with a class**: the major version, `0.MINOR` before 1.0.0, or "a commit". A program has one version of each. Two different
+  commits of one repository are an error.
+- **The choice needs no search.** Walk the `dep` lines; for the first that nothing serves, take the newest release that does; walk again. Nobody can
+  say "at most", so versions only rise and the walk ends.
+- A full release serves a line that names an earlier pre-release: `2.0.0` serves `2.0.0-beta.1`.
+- `ax add` works out everything before it writes. When something is refused, neither file is changed.
+- Files are read out of git as objects (`git cat-file --batch`) and never checked out. So no filter, hook or line-ending setting changes the bytes that are hashed.
+- The hash is what `sha256sum` prints for the files in the order of their paths, put through `sha256sum` again.
+- A package from a repository may not have a `dep` with a directory or a `file://` URL: both are places on its author's machine. `file://` in the program's own
+  `artex.pkg` works.
+- When `version` in the package's `artex.pkg` is there, it must be that of the tag.
+- For commands other than those of this stage, the switches are the variables `AX_OFFLINE=1` and `AX_LOCKED=1`. `ax restricted` sets the first.
+- The column `may=` waits for stage 4. Extra columns are ignored, so an older `ax` reads a newer line.
+- The compiler uses `std` for the first time (`std::sha`), so its build sets `AX_STD_DIR`. It grew by 74 KB, 1.9 %.
