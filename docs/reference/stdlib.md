@@ -105,6 +105,7 @@ Output: `[6, 4, 2]`.
 | `ord(s)` / `chr(n)` | one-byte string to byte value / back |
 | `int_to_str(n)` / `str_to_int(s)` | decimal text; `str_to_int("junk")` is `0` (use `std::str::parse_int` to tell junk from zero) |
 | `to_str(v)` | the rendering used by `print` |
+| `copy(t)` / `shared(t)` / `free(t)` | a text of its own / one more owner of the same text / give a text back, in manual mode: [a text in two places](tooling.md#a-text-in-two-places) |
 | `itof(n)` / `ftoi(x)` | integer to float / float to integer (truncating) |
 | `abs min max clamp` | numeric, type-preserving (`abs` of the most negative `i64` dies as an overflow) |
 | `wrapping_add(a, b)`, `wrapping_sub(a, b)`, `wrapping_mul(a, b)` | integer arithmetic that wraps over the 63-bit range on purpose; plain `+ - *` die on overflow ([types](types.md)) |

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Fuzz of values that are freed by themselves (AX_DROPS, ADR-0261, ADR-0271). Random programs make texts, lists, structs, trees,
-dicts and floats, give them two names, put them into each other, read them out again, change them, carry them through loops, catch them in
+dicts and floats, give them two names, put them into each other, read them out again, change them, carry them through loops, copy and count texts (ADR-0293), catch them in
 closures, return them early, and pass them through handlers that abort, resume once and resume twice. Each program is built
 without drops, with them, and with AX_DROPS=check, where freed memory is filled with a pattern and never used again. All must
 print the same. A value that is freed while something can still read it shows as other output, a crash, or the error of a second free.
@@ -48,6 +48,7 @@ class Gen:
         return s.r.choice(xs[-4:]) if xs and s.r.random() < .8 else (s.r.choice(xs) if xs else None)
     def ex(s, t, d, vs):
         r = s.r; v = s.var(vs, t)
+        if t == "S" and r.random() < .12: return s.own(v if v and r.random() < .6 else getattr(s, "eS")(d-1, vs))
         if v and (d <= 0 or r.random() < .38): return v
         if d > 0 and r.random() < .1: return f"(if {s.cond(vs)} {{ {s.ex(t, d-1, vs)} }} else {{ {s.ex(t, d-1, vs)} }})"
         if d > 0 and r.random() < .16:
@@ -56,6 +57,7 @@ class Gen:
         if d > 0 and r.random() < .06 and not s.lam:
             x = s.new(t); u = r.choice("SLPT"); return f"{{ let {x}: {TY[u]} = {s.ex(u, d-1, vs)}  let {x}r: {TY[t]} = {s.ex(t, d-1, vs + [(x, u, 0)])}  {x}r }}"
         return getattr(s, "e" + t)(d, vs)
+    def own(s, x): return f"{s.r.choice(['copy', 'shared', 'shared'])}({x})"          # ADR-0293
     def eI(s, d, vs):
         r = s.r; k = r.random()
         if d <= 0 or k < .3: return str(r.randint(0, 9))
@@ -185,6 +187,8 @@ class Gen:
         fresh = lambda: r.choice([f"int_to_str({n} + {I})", f"(\"new\" + int_to_str({I} * 77))", f"int_to_str({I} + 1000)", "\"const\""]); left = [1]
         clean = r.random() < .6                        # all parts new but one: else some other part keeps the container from being freed
         def one():
+            x = one0(); return s.own(x) if r.random() < .3 else x
+        def one0():
             if not clean: return any1()
             if left[0] and r.random() < .5: left[0] = 0; return r.choice([v, f"{v}[2:]", f"{v}[0:99]", f"same({v})", f"to_str({v})", f"{w}[0]", f"at({w}, 1)"])
             return fresh()
@@ -204,6 +208,10 @@ class Gen:
         elif k < .5: o.append(f"let {g} = fn(y: List[Str]) => y[0]\nlet {e} = [{one()} + \"g\", {one()}]\nlet {z} = {g}({e})\njunk(4)\nprint({z})")
         elif k < .7: o.append(f"let {e} = [{one()}, {one()} + \"f\"]\nvar {z} := \"\"\nfor {z}y in {e} {{ {z} := {z}y }}\njunk(4)\nprint({z})")
         elif k < .8: o.append(f"let {z} = last([{one()}, {one()} + \"l\"])\njunk(4)\nprint({z})")
+        if r.random() < .35:                           # a closure keeps a text, dies here, lies in a list, or gives the text back
+            y = s.new("S"); f = s.new("G"); u = r.choice([y, f"{y} + z", f"{y}[1:]", f"at([{y}, z], len(z))", f"{y} + {w}[0]"])
+            o.append(f"let {y}: Str = {one()}\nlet {f} = fn(z: Str) => {u}")
+            o.append(r.choice([f"print({f}(\"q\"))", f"let {f}l = [{f}, fn(z: Str) => z + \"!\"]\njunk(3)\nprint({f}l[{r.randint(0, 1)}](\"q\"))", f"let {f}r: Str = {f}(\"rr\")\njunk(6)\nprint({f}r)", f"print({f}({y}))\njunk(2)\nprint({y})"]))
         q = s.new("S"); o.append(f"let {q} = {r.choice(ps)}"); o.append(f"junk({I} + 5)")
         for x in r.sample([v, w, q, ps[0]], r.randint(0, 2)): o.append(f"print({x})")
         return f"let {q}o = {{\nvar {I}o := \"\"\nfor {I} in 0..{r.randint(1, 4)} {{\n" + "\n".join(o) + f"\n{I}o := {r.choice([q, q, v, f'{I}o + {q}', chr(34) + 'x' + chr(34)])}\n0 }}\njunk(8)\n{I}o }}\nprint({q}o)"

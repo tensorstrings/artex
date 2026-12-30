@@ -299,6 +299,24 @@ debug_error 'out-of-bounds' 'let p = mem_alloc(16) store64(p, 1, 1) 0'
 debug_error 'out-of-bounds' 'let p = mem_alloc(4) store_f32(p, 4, 1.5) 0'
 debug_error 'out-of-bounds' 'let p = mem_alloc(8) let q = mem_alloc(4) memcopy(p, 0, q, 0, 8) 0'
 debug_error 'out-of-bounds' 'let p = mem_alloc(8) let q = mem_alloc(4) memcopy(q, 0, p, 0, 8) 0'
+# A text in two structs (ADR-0293): the message names where it was used, freed and made.
+text_error() {
+  printf 'struct User { name: Str }\nstruct LogLine { text: Str }\nfn main() -> i64 {\n    let name = int_to_str(42)\n    let a = User(name)\n    let b = LogLine(name)\n%b    0\n}\n' "$3" >text.ax
+  AX_MEMORY=manual-debug "$ax" build text.ax >/dev/null
+  local rc=0
+  ./text >text.log 2>&1 || rc=$?
+  if [[ $rc != "$1" ]] || ! grep -Fq "$2" text.log; then
+    cat text.log >&2
+    echo "expected $2 (exit $rc): $3" >&2
+    exit 1
+  fi
+}
+text_error 0 'manual-debug: leak: a text of 2 bytes was never freed, made at text.ax:4:16' '    print(b.text)\n'
+text_error 1 'manual-debug: double free at text.ax:8:5' '    free(a.name)\n    free(b.text)\n'
+text_error 1 'the text was freed at text.ax:7:5, made at text.ax:4:16' '    free(a.name)\n    free(b.text)\n'
+text_error 1 'manual-debug: use after free at text.ax:8:11' '    free(a.name)\n    print(b.text)\n'
+text_error 0 '42' '    print(b.text)\n    free(name)\n'
+if grep -q 'manual-debug' text.log; then cat text.log >&2; exit 1; fi
 cat > debug.ax <<'EOF'
 fn read_buf(p: Dyn) -> i64 { ftoi(load_f32(p, 4)) }
 fn test_debug() -> i64 {

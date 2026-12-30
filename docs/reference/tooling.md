@@ -317,10 +317,12 @@ refused too. ADR-0176 lists what is not contained.
 | `AX_HOST` | Set by the scripts to `linux-x86_64` or `darwin-arm64`. Selects host-specific code generation and linker flags. |
 | `AX_BLAS_LIB` | Library providing `cblas_sgemm` for `matmul_blas`. Defaults to `libopenblas.so.0`. On Apple Silicon set it to `/System/Library/Frameworks/Accelerate.framework/Accelerate` when running the program. The macOS suite selects Accelerate automatically. |
 | `AX_MEMORY=manual` | Build native code with region arenas and explicit release, without linking the collector. Reject interpreter fallback. |
-| `AX_MEMORY=manual-debug` | Instrument explicit raw allocations in native programs. Exit with status 1 on a detected memory error. |
+| `AX_MEMORY=manual-debug` | Check raw allocations and texts in native programs. Exit with status 1 on a detected memory error. |
 | `AX_MEMORY=collected` | Link the conservative collector. The existing runtime switch `AX_GC=0` still disables it when launching a collected binary. |
 | `AX_DROPS=1` | Experimental, native code only, at **build** time: free values where they are read for the last time, when that is proved: strings, lists, dicts and structs that nobody else knows, with their parts, and what a loop carried in the turn before (ADR-0261, ADR-0271, ADR-0272). What is not proved is kept until the program ends. Refused together with `AX_GC=1` or `AX_MEMORY`. |
-| `AX_DROPS=check` | The same for testing: freed memory is filled with a pattern and never used again, and a second free ends the program. |
+| `AX_DROPS=strict` | As `1`, and a [text with two owners](#a-text-in-two-places) stops the build. With `1` it is a warning. |
+| `AX_DROPS_SHOW=all` | With `AX_DROPS`: a warning for every such place, instead of the first five and a count. |
+| `AX_DROPS=check` | As `AX_DROPS=1`, for testing: freed memory is filled with a pattern and never used again, and a second free ends the program. |
 | `AX_GC=1` | at **build** time, link the conservative garbage collector into a native program. |
 | `AX_GC=0` | force the collector off everywhere (link and run time). |
 | `AX_GC_THRESHOLD=<bytes>` | allocation volume between automatic collections (default 4 MB, or 128 bytes per byte of source when the interpreter runs a unit over 32 KB; `0` turns automatic collection off). |
@@ -371,12 +373,68 @@ the executable. Rebuild with `AX_MEMORY=manual` for production.
 * Returning from `main` with live explicit heap buffers or an open region
   reports a leak. Region exit retires its remaining buffers automatically.
   This includes raw buffers allocated by library code and compiler-generated
-  array helpers. Runtime objects such as lists and strings are outside the
-  leak count.
+  array helpers.
+* A text that was made outside a region and never freed is listed with the place
+  where it was made. This does not change the exit status, because a text inside
+  a list or a dict cannot be freed by hand yet. Lists, dicts and structs are not
+  in the list.
+* A text that is freed twice, or read after it was freed, ends the program with
+  status 1.
 
 These checks cover executed paths in single-threaded code. They do not
 inspect accesses inside foreign functions or system calls, detect uninitialized
 reads, or run a leak check on abrupt termination.
+
+### A text in two places
+
+```
+let name = "user-${id}"
+let a = User(name)
+let b = LogLine(name)
+```
+
+Who frees `name`? Each memory mode has its own answer (ADR-0293):
+
+| Mode | As written | `copy(name)` | `shared(name)` |
+|---|---|---|---|
+| `AX_DROPS` | A warning at the second place. The text stays until the program ends | A new text with one owner | One more owner of the same text. The last one frees it |
+| collected, and the default | Nothing to do | The text itself: nothing is copied | The text itself: nothing is counted |
+| manual | Both hold the same text. Call `free` once | A new text. Call `free` for it too | The same text, with one more owner. Each owner calls `free` once, and the last call frees it |
+
+So a library that says `copy` or `shared` builds in every mode and gives the same answers.
+
+* The three words take a `Str`. For a `Dyn` that is a text, write `copy(v as Str)`. A function, an operation or a
+  local of your own by one of these names goes first.
+* A second *owner* is whatever keeps the text: a struct, a list, a dict, a closure, or the caller it is returned to.
+  Reading a text, or passing it to a function that only reads it, is no reason for a mark. Neither is handing it over
+  for good.
+* A text that is read out of one value and kept in another has two owners as well, and so has a text of which a part
+  (`s[2:5]`) is kept. `shared` of a part makes a copy of the part, because its bytes belong to the whole.
+* A constant has no owner. Nothing counts or frees it.
+* `free(t)` does nothing outside manual mode. In a region it does nothing either: the region frees the text.
+* In manual mode the compiler frees the texts that have no name: the pieces of `"${a}: ${b}"`, and what a `print`
+  statement made only to show it. A text of exactly two pieces, such as `"user-${id}"`, still leaves the shown number
+  behind, and `manual-debug` lists it.
+
+```
+warning: `name` is kept here and at log.ax:6, so it has two owners
+ --> log.ax:7:21
+  |
+7 |     let b = LogLine(name)
+  |                     ^
+help: `copy(name)` makes a text of its own; `shared(name)` counts the owners of the one text, and the last one frees it
+note: 1 place gives a text a second owner: such a text stays until the program ends
+```
+
+Under `AX_MEMORY=manual-debug` the same program can be wrong in three ways:
+
+```
+manual-debug: double free at log.ax:9:5
+    the text was freed at log.ax:8:5, made at log.ax:5:16
+manual-debug: use after free at log.ax:9:11
+    the text was freed at log.ax:8:5, made at log.ax:5:16
+manual-debug: leak: a text of 7 bytes was never freed, made at log.ax:5:16
+```
 
 ### Typed raw memory
 
