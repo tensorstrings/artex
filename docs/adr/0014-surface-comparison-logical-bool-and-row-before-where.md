@@ -4,6 +4,8 @@ status: accepted
 
 # Bare `<` / `>`, `&&` / `||`, `true` / `false`; effect row precedes `where`
 
+> `-> T <Row>` is no longer read: effects are written `performs` (ADR-0294), and the old form is an error since 2026-12-30.
+
 The surface gains the everyday operators self-hosting kept working around: bare `<` and
 `>` comparisons, short-circuiting `&&` / `||`, and `true` / `false` literals. The
 `<` / effect-row `<>` collision (ADR-0007) is resolved by **parsing the effect row
