@@ -57,3 +57,6 @@ What is left to win, in order of size:
 - **A special path in the backend for the operations of `f64`.** It would have to check that the instance is the usual one, and does nothing for structs.
 - **Write everything out, without limits.** Each level of nesting multiplies the body by about four.
 - **Leave it to LLVM.** LLVM did not remove the boxes, and our own backend is the default.
+
+A function that reaches out of the program (a file, a shell command, native code), by itself or through what it calls, stays a
+call: that work takes longer than a call, and `ax restricted` names the functions on the way to it.
