@@ -104,7 +104,7 @@ Output: `[6, 4, 2]`.
 | `concat(a, b)`, `a + b` | join two `Str` |
 | `char_at(s, i)`, `substr(s, start, len)`, `s[i]`, `s[a:b]` | byte-wise string access |
 | `ord(s)` / `chr(n)` | one-byte string to byte value / back |
-| `int_to_str(n)` / `str_to_int(s)` | decimal text; `str_to_int("junk")` is `0` (use `std::str::parse_int` to tell junk from zero) |
+| `int_to_str(n)` / `str_to_int(s)` | decimal text; `str_to_int("junk")` is `0`, and a number that an `i64` cannot hold stops the program (`std::str::parse_int` gives `None` for both) |
 | `to_str(v)` | the rendering used by `print` |
 | `copy(t)` / `shared(t)` / `free(t)` | a text of its own / one more owner of the same text / give a text back, in manual mode: [a text in two places](tooling.md#a-text-in-two-places) |
 | `itof(n)` / `ftoi(x)` | integer to float / float to integer (truncating) |
