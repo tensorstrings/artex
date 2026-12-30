@@ -108,10 +108,10 @@ if [[ "$("$ax" build --backend=llvm -o out args.ax 2>&1)" == 'ax: built out' ]];
 else rm -f out; has 1 'opt and llc' build --release -o out args.ax; fi
 left 'args.ax helper.ax'
 
-# a program that needs the interpreter: the same in every form, its arguments too
+# a program that needs the interpreter (its block runs twice, with a kept function in it): the same in every form, its arguments too
 cat >late.ax <<'A'
-effect Ask { ask() -> i64 }
-handler H(n: i64) for Ask { ask() => resume(n) }
+effect Ask { gr[2] ask() -> i64 }
+handler H(n: i64) for Ask { ask() => { let first = resume(n)  resume(first - 1) } }
 struct Cb { f: (i64) -> i64 }
 fn main() -> i64 {
     let cb = Cb(fn(x) => x + ask())

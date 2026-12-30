@@ -574,7 +574,7 @@ printf 'effect Nursery { spawn(f: Dyn) -> i64  wait(h: i64) -> i64 }\nhandler Cr
 nz_out=$( cap_vmem 8388608; timeout 300 "$root/scripts/ax" run "$nz_tmp/nursery_escape.ax" 2>&1 )
 nz_rc=$?
 rm -rf "$nz_tmp"
-if [[ $nz_rc -eq 0 ]] || ! grep -q 'directed perform `.spawn(..)` on a capability of handler `Crib`.*region CLOSED' <<<"$nz_out"; then
+if [[ $nz_rc -eq 0 ]] || ! grep -q 'directed perform `.spawn(..)` on a capability of handler `Crib` after its region closed' <<<"$nz_out"; then
   echo "==> FAIL: the nursery laundered-handle death must name the closed region AND exit nonzero (artex-z0ym; got rc=$nz_rc)"
   fail=1
 fi

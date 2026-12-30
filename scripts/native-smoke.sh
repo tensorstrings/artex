@@ -151,12 +151,15 @@ want="by libc, in a region, 115 115"
 AX_GC=1 "$ax" build --native-only clib.ax
 for n in 0 100 1000; do [[ "$(AX_GC_STRESS=$n ./clib)" == "$want" ]]; done
 
-# A program that passes the check runs, also when no handler can be found at compile time (artex-v8dk): the
+# A program that passes the check runs, also when the native code cannot (artex-v8dk): the
 # interpreter takes it, `ax build` makes a program of it, and --native-only says why not.
 cat > latent.ax <<'EOF'
-effect Ask { ask() -> i64 }
+effect Ask { gr[2] ask() -> i64 }
 effect Fail { fail(m: Str) -> Never }
-handler H(n: i64) for Ask { ask() => resume(n) }
+handler H(n: i64) for Ask { ask() => {
+    let first = resume(n)
+    resume(first - 1)
+} }
 struct Cb { f: (i64) -> i64 }
 fn g(n: i64) -> i64 { if n > 5 { fail("x") } else { n } }
 fn main() -> i64 {
@@ -173,7 +176,7 @@ if ./latent more > latent.out 2>&1; then false; fi
 grep -q '^6 3$' latent.out
 grep -q 'unhandled effect op `fail`' latent.out
 if "$ax" build --native-only latent.ax > latent.out 2>&1; then false; fi
-grep -q 'can be found at compile time' latent.out
+grep -q 'a function kept as a value can perform in it' latent.out
 
 # Cells in pages (ADR-0243): thousands of collections while blocks of every size are freed and used again.
 AX_GC=1 AX_GC_STRESS=5000 AX_GC_STATS=1 "$ax" test "$root/compiler/selfhost/tests/pages_tests.ax" > pages.log 2>&1
