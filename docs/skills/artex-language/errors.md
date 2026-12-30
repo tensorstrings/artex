@@ -36,6 +36,7 @@ typically takes one round per mistake (`docs/skills/examples/05-fix-from-diagnos
 | `error[AX0005]: ... no method \`double\` on \`P\` ...` | `p.double()` with no `fn double(p: P)` | define it, or call a function directly |
 | `error[AX0025]: ... directed perform \`.len(..)\` — the receiver must be a capability ...` | `xs.len()` on a receiver without a static type | `len(xs)` |
 | `error[AX0006]: type error in \`f\`: returns Int, expected Str` | body type differs from `-> T` | fix the body or the declared type |
+| `error[AX0010]: ... \`f\` performs \`op\`, which is not in the row of ..` | a function goes to a function type (parameter, field, list, result, `let`) whose row is smaller | state it in that type: `() -> T performs op`; or handle it there: `fn() => with H { f() }` |
 | `error[AX0010]: ... unhandled failure \`fail\` not in declared effect row ...` | a function performs an operation its `performs` clause omits | add it: `performs fail`; or handle it with `try { .. } handle Fail(m) => ..` (the help line says `handle fail(..)`: use the effect name) |
 | `error[AX0013]: grade error in \`twice\`: linear \`x\` used more than once` | `lin` parameter used twice | use it once, or drop `lin` |
 | `error[AX0015]: missing field \`y\` in \`P(..)\` — every field is required` | missing field | give every field |
