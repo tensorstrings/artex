@@ -184,12 +184,14 @@ module.exports = grammar({
       optional('<='),
       optional(choice(
         commaSep1(choice(
-          prec.right(seq(optional($._qualifier), $.identifier, optional($.where_clause))),
+          prec.right(seq(optional($._qualifier), $.identifier, optional($._effect_types), optional($.where_clause))),
           $.alloc_free_assertion,
         )),
-        seq('(', commaSep1(seq(optional($._qualifier), $.identifier)), ')'),
+        seq('(', commaSep1(seq(optional($._qualifier), $.identifier, optional($._effect_types))), ')'),
       )),
     )),
+    // `State[Str]` in a row and after a handler's `for` (ADR-0298)
+    _effect_types: $ => seq('[', commaSep1($._type), ']'),
     // `performs !Alloc` - the body allocates nothing (collect_row, ADR-0153)
     alloc_free_assertion: $ => seq('!', 'Alloc'),
 
@@ -315,6 +317,7 @@ module.exports = grammar({
       optional('strict'),
       'effect',
       field('name', alias($.identifier, $.type_identifier)),
+      optional(field('type_parameters', $.type_parameters)),
       '{', repeat(seq($.operation_signature, optional(','))), '}',
     ),
     // `ask() -> i64` / `ghost fail(e: T)` / `gr[*] sample(d: Dist) -> f64` /
@@ -339,6 +342,7 @@ module.exports = grammar({
       optional(field('parameters', $.parameters)),
       choice('for', ':'),
       optional($._qualifier), field('effect', alias($.identifier, $.type_identifier)),
+      optional($._effect_types),
       '{', repeat(seq($.handler_arm, optional(','))), '}',
     ),
     handler_arm: $ => seq(
