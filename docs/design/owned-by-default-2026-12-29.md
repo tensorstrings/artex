@@ -239,6 +239,9 @@ It is not one more rule for owned parts that is missing. The ledger, the SQLite 
 | 3d | Closures | a closure that does not leave the function owns what only it captured: letter `V` for `ax_closure_set`, and tag 5 in `ax_rt_drop_deep` | the fuzzer's closures, called after the function that made them is gone | small |
 | 3e | Two variables that swap in a loop | `dr_one` has one slot for each group. Give each name of the group that is alive at the head of the loop its own slot, and move the slots with the names | the loops of the fuzzer (`carry`), which have this already | medium; gain only in such loops |
 
+**2026-12-30, ADR-0293:** step 4a is built the way the owner chose it: nothing is counted unasked. The program writes `copy(t)` or `shared(t)`, and a place that needs one of them is a warning. The count is a word of
+its own behind the head of a text, only in programs that say `shared`, so no place that reads a text had to change. Closures (3d) own what they capture and are freed with it. 4b and 4c are not built.
+
 Steps 3a and 3b are small and safe. The large gain is 4a with 4c, and it waits for the owner. Moving the work into the typed tree, as this document proposed first, is not needed for any of
 these. It is needed for `strict` (stage 7), which must name a line of source for each value.
 
