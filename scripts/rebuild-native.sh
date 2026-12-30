@@ -189,6 +189,7 @@ fi
 # The optimized axc, beside the stages that follow: the same IR and runtime through LLVM. Kept like axc_seed under the
 # SHA-256 of what it is made of and how. -O2 for size is as fast here as plain -O2 and smaller. (`-Os` says nearly
 # the same, but LLVM after 22 refuses it.) Without -vectorize-slp=false LLVM 22 makes 21 KB of vector code of SHA-256, which is slower.
+# The target is named because LLVM 22 otherwise takes it that there is no memcpy, and copies byte by byte.
 fast_opts=(-O2 -force-attribute=optsize -vectorize-slp=false)
 fast_axc() {
   local d="$out/fast" key="" opt="$1" llc="$2"
@@ -196,7 +197,7 @@ fast_axc() {
   if [[ -n "$objs" ]]; then key="$objs/$({ cat "$out/gen2.ll" "$gcoff" "$gc" "$rt" selfhost/link.ax selfhost/elf.ax selfhost/macho.ax; echo "${fast_opts[@]}"; "$opt" --version; "$llc" --version; } | sha).fast"; fi
   if [[ -n "$key" && -s "$key" ]]; then cp "$key" "$d/axc"; touch "$key"; else
     if (( own )); then
-      "$opt" "${fast_opts[@]}" "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -relocation-model=static -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
+      "$opt" "${fast_opts[@]}" -mtriple=x86_64-unknown-linux-gnu "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -relocation-model=static -filetype=obj "$d/axc.bc" -o "$d/axc.o" \
         && "$boot" llvm-base "$d/base" "$gcoff" "$gc" "$rt" && "$boot" link-exe "$d/axc" "$d/base" "$d/axc.o" || return 1
     else
       "$opt" "${fast_opts[@]}" -mtriple=arm64-apple-macosx11.0.0 "$out/gen2.ll" -o "$d/axc.bc" && "$llc" -O2 -filetype=obj "$d/axc.bc" -o "$d/axc.o" \

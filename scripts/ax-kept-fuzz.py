@@ -123,8 +123,8 @@ def prog(s):
         for a,c in((1,2),(6,0),(13,5)):
             t=f"t{i}({a}, {c})"
             cs.append(f'    print("t{i} ${{try {{ try {{ with Into(xs) {{ with Out {{ {t} }} }} }} handle Fail(e) => 5000 + e }} handle Stop(e) => 7000 + e}}\\n")')
-    bare=r.random()<.15
-    o.append("fn main() -> i64 {\n    let xs: List[Str] = list()\n"+"\n".join(cs)+"\n    for x in xs { print(\"${x} \") }\n"+("    print(\"${mk(1)(2)}\\n\")\n" if bare else "")+"    0\n}"); return "\n".join(o)
+    bare=r.random()<.15        # a call with no handler around; `ax check` refuses it where it can follow the function, not out of a list of Dyn
+    o.append("fn main() -> i64 {\n    let xs: List[Str] = list()\n"+"\n".join(cs)+"\n    for x in xs { print(\"${x} \") }\n"+("    let kept: List[Dyn] = [mk(1)]\n    print(\"${kept[0](2)}\\n\")\n" if bare else "")+"    0\n}"); return "\n".join(o)
 def run(s):
     d=tempfile.mkdtemp(prefix="kf"); f=d+"/p.ax"; open(f,"w").write(prog(s)); e=dict(os.environ,AX_STD_DIR=R+"/lib/std")
     out=[]

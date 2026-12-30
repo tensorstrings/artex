@@ -75,10 +75,10 @@ So no mode has to keep a handler for a function that may come later. With the ol
 | a kept function performs in the block of a handler that can run its block more than once | the program runs on the interpreter, with a note (artex-1ies) |
 | the same with a named handler (`with c = H`) that has a clause which does not end in `resume(..)`, or that performs such an operation | the same |
 | `AX_MEMORY=manual-debug` and a handler that works on after `resume` | the checked build stops, as before this decision (artex-ns4b) |
-| a kept function whose type states no row is called with no handler around | not seen by `ax check`; the program stops at the operation and names it |
+| a function that `main` keeps in a list or a field whose type states no row is called with no handler around, or one that has been `Dyn` | not seen by `ax check` (ADR-0296); the program stops at the operation and names it |
 | a task and a handler that does not wait for it | seen when the program runs, not by `ax check`: the types do not say where a handler stands |
 
-An operation of a lambda still counts where the lambda is written, also if it is only stored there (ADR-0294). The handlers around that place no longer take it away, since they do not answer it.
+A lambda counts where it is called, and for a function that states a row also where it is kept (ADR-0296). The handlers around the place where it is made or kept do not take anything away, since they do not answer it.
 
 ## Alternatives
 

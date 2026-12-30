@@ -1,6 +1,6 @@
 # ADR-0294: A row in a function type is checked
 
-- Status: Proposed (2026-12-30); built
+- Status: Proposed (2026-12-30); built. Rows 1 to 3 of "What is not checked" and the last paragraph there are replaced by ADR-0296
 - Date: 2026-12-30
 - Tags: effects, types, diagnostics, ADR-0089, ADR-0090, ADR-0139, ADR-0265, ADR-0266
 - Tests: `compiler/selfhost/tests/rows_tests.ax`

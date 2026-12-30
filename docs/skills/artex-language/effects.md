@@ -32,13 +32,14 @@ Rules:
   parameter (typed when every operation of the effect has the same first parameter type).
 - The value of `try { .. } handle E(x) => h` is the body's value, or `h` if the operation was
   performed. The body stops at the operation; nothing after it runs.
-- A function with no `performs` clause is not row-checked. A function with `performs` and a
-  missing name is `AX0010`. `AX0010` also covers an operation that reaches `main` unhandled,
-  performed there or declared by a function it calls. A function given to a function type with a row
+- Every function has a derived row: what it performs through all it calls. `performs` is a promise that is checked against it:
+  a missing name is `AX0010`, also when the operation is behind functions that state no row. `AX0010` also covers an operation
+  that reaches `main` unhandled. An operation is left out if a handler answers it or if it cannot happen in this call:
+  `half(10)`, `if n >= 0 { half(n) }`, `calc(2, false)` for `if debug { say("x") }`. Ask `ax effects f.ax [function]` for the way to
+  each operation and why others are left out. A parameter whose type states no row performs what the function given performs. A function given to a function type with a row
   (`click: () -> i64 performs Log`: a parameter, field, element, result, `let`) that performs more is `AX0010` too, and a
-  `with H { .. }` performs what the clauses of `H` perform. Reached only through a function with no
-  `performs` clause or a lambda, it still passes and stops the program at run time ("unhandled
-  effect op").
+  `with H { .. }` performs what the clauses of `H` perform. Only a value that was `Dyn`, or for
+  `main` a function kept in a list or an untyped field, gets past the check; it then stops the program ("unhandled effect op").
 - Declare operation parameters with types; a struct payload works:
   `parse_fail(e: ParseError) -> Never`, then `handle ParseFail(e) => e.line`.
 - Both arms must have the same type. For an empty typed collection in a handler arm, bind it:
@@ -78,6 +79,10 @@ Prints `14`. `resume(v)` returns `v` to where the operation was performed.
 - An operation may be resumed at most once by default (`gr[0..1]`); a clause may also not resume
   (it then ends the whole `with` with the clause's value). `gr[2] op()` allows two resumes;
   `strict effect` requires exactly one. Violations are `AX0027`.
+- `resume` takes one value of the operation's result type (`resume()` only for an operation without a result). Arguments of an operation
+  are checked like those of a function. A clause that ends the block with a value of another type makes the `with` a `Dyn`.
+- An effect with a type parameter, `effect State[S] { get_s() -> S }`: the handler must write the type, `handler Cell(c: List[Str]) for State[Str]`,
+  or `State[Dyn]` for any. Rows can: `performs State[Str]`. `handler H[T]` does not exist.
 - Named handler instances: `with c = Count { c.tick() }`.
 - A handler can take values: `handler Keep(xs: List[i64]) for Log { log(x) => { push(xs, x)  resume(x) } }`,
   then `with Keep(l) { .. }` or `with k = Keep(l) { .. }`.

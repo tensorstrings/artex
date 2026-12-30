@@ -31,7 +31,7 @@ call site) found four causes.
 
 1. **A string that lives for one operation is not built.** `substr(h, s, l) == e` (and `!=`) lowers to
    `ax_rt_substr_eq`, which compares in place. A nest of `concat`s evaluates its pieces in order and calls
-   `ax_rt_concat3/4/8`, which allocate once. The usual rule applies: a function, local or effect operation
+   `ax_rt_concat3/4/8` (since ADR-0297 `ax_rt_cat2/3/4/8`), which allocate once. The usual rule applies: a function, local or effect operation
    that owns the name keeps the plain call. Values, evaluation order and errors are unchanged.
 2. **`ax test` is a driver and its phases are processes**: `test-scan` (the gates and the test names),
    `test-check` (names), `test-types`, `test-emit`, clang, the test program. The peak is that of the
