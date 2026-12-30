@@ -52,6 +52,7 @@ r smoke scripts/native-smoke.sh &
 r lint scripts/lint-own.sh &      # only findings that are not in a lint.baseline fail (ADR-0253)
 r packages scripts/packages-smoke.sh &
 r sqlite scripts/sqlite-check.sh &
+( r http python3 scripts/ax-http-fuzz.py 1 20000; r llvmhttp own python3 scripts/ax-http-fuzz.py 2 20000 --llvm ) &
 r llvmsmoke own env AX_BACKEND=llvm scripts/native-smoke.sh &
 ( r demos scripts/build-demos.sh; r corpus editors/tree-sitter-artex/corpus-check.sh
   for f in compiler/proofs/*.lean compiler/proofs/selfproof/*.lean; do r lean-$(basename $f .lean) lean $f; done ) &
@@ -68,7 +69,7 @@ r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh 
 wait
 at "all after"
 # every step that wrote a log is judged, also one that this list forgets; the list is for a step that never started
-steps=(lint packages sqlite suite llvmsuite loops table fuse join tier split replay fnval bitproof loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted)
+steps=(lint packages sqlite http llvmhttp suite llvmsuite loops table fuse join tier split replay fnval bitproof loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted)
 for f in "$L"/*.log; do n=$(basename "$f" .log); if [[ $n != copy && $n != rebuild && "$f" -nt "$L/.start" && " ${steps[*]} " != *" $n "* ]]; then steps+=("$n"); fi; done
 for n in "${steps[@]}"; do
   if [ "$L/$n.log" -nt "$L/.start" ] && [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi

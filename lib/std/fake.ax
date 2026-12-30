@@ -9,6 +9,8 @@
 // The handlers here answer the operations of `std::fs` and `std::stream` without the system, so a test leaves nothing behind, and can ask for
 // what a real disk seldom does: `refuse(d, path, -ENOSPC)`, `slowly(m, fd, 1)`, `failing(m, fd, 100, -EIO)`.
 //
+// Connections too: `with MemoryNetwork(n)`, after `coming(n, "GET / HTTP/1.1..")`, gives a server or a client under test the peer that the test wrote.
+//
 // Programs too: `with MemoryPrograms(p) { .. }`, after `answer(p, ["git", "log"], Output(0, "..", ""))`.
 //
 // They are a module of their own because no program needs them outside its tests.
@@ -18,6 +20,7 @@ use std::fs::{Change, Fs, How, InOneStep, Link, MakeDir, Mode, Over, Remove, Rem
 use std::hashdict::{HashDict, hd_get_opt, hd_has, hd_insert, hd_keys, hd_new, hd_remove}
 use std::list::{sort}
 use std::log::{Log, Record, as_text}
+use std::net::{Addr, Net}
 use std::option::{Err, None, Ok, Option, Result, Some}
 use std::path
 use std::process::{Child, Command, Exec, Io, Output, Piped}
@@ -28,7 +31,7 @@ use std::sys::{Stat}
 // ─── streams ────────────────────────────────────────────────────────────────────
 
 /// Streams in memory. 0, 1 and 2 are there from the start, 0 empty.
-pub struct Memory { data: List[Buf], st: List[List[i64]] }        // st: place, bytes at a time, error at, error, 1 to add at the end, 1 when open
+pub struct Memory { data: List[Buf], st: List[List[i64]] }        // st: place, bytes at a time, error at, error, 1 to add at the end, 1 when open, the stream that takes what is written or -1
 
 /// Handles `Stream` in memory: with it a test needs no file and no pipe.
 pub handler MemoryStreams(m: Memory) for Stream {
@@ -44,7 +47,7 @@ pub fn memory() -> Memory {
 /// A new stream over a buffer: its descriptor. It reads the buffer from its start and writes there, or at its end with `at_end`.
 pub fn attach(m: Memory, b: Buf, at_end: Bool) -> i64 {
     push(m.data, b)
-    push(m.st, [0, 1 << 40, 1 << 60, 0, if at_end { 1 } else { 0 }, 1])
+    push(m.st, [0, 1 << 40, 1 << 60, 0, if at_end { 1 } else { 0 }, 1, -1])
     len(m.data) - 1
 }
 /// A new stream that reads this text: its descriptor.
@@ -72,6 +75,7 @@ fn mem_read(m: Memory, fd: i64, b: Buf, n: i64) -> i64 {
 fn mem_write(m: Memory, fd: i64, x: Bytes, from: i64) -> i64 {
     if !mem_open(m, fd) { return 0 - std::sys::EBADF }
     let st = m.st[fd]
+    if st[6] >= 0 { return mem_write(m, st[6], x, from) }
     let b = m.data[fd]
     let at = if st[4] == 1 { buf_size(b) } else { st[0] }
     if at >= st[2] { return st[3] }
@@ -87,6 +91,49 @@ fn mem_close(m: Memory, fd: i64) -> i64 {
     if !mem_open(m, fd) { return 0 - std::sys::EBADF }
     set(m.st[fd], 5, 0)
     0
+}
+
+// ─── connections ─────────────────────────────────────────────────────────────────────────────
+
+/// Peers that a test wrote. `accept` and `connect` give them out in the order in which they were added.
+pub struct Wires { streams: Memory, peers: List[i64], st: List[i64], quiet: List[i64], dialed: List[Addr] }        // st: how many were given out
+
+/// Handles `Net` in memory. What goes over the connections needs `MemoryStreams(n.streams)`.
+pub handler MemoryNetwork(n: Wires) for Net {
+    net_open(a, waiting) => resume(attach(n.streams, buf(16), false))
+    net_take(fd) => resume(next_peer(n, 0 - std::sys::EINVAL))
+    net_dial(a, ms) => { push(n.dialed, a)  resume(next_peer(n, 0 - std::sys::ECONNREFUSED)) }
+    net_ready(fd, other, ms) => resume(wire_ready(n, fd))
+    net_limit(fd, ms) => resume(wire_open(n, fd))
+    net_finish(fd) => resume(wire_open(n, fd))
+    net_close_fd(fd) => resume(mem_close(n.streams, fd))
+    net_name(fd, peer) => resume(Err(min(wire_open(n, fd), 0 - std::sys::ENOSYS)))
+}
+/// No peers yet: `connect` is refused, and `accept` says that the listener is no good any more, which ends a server.
+pub fn wires() -> Wires { Wires(streams: memory(), peers: [], st: [0], quiet: [], dialed: []) }
+/// One more peer, which says `s` and then ends: its descriptor `fd`. `said_to(n, fd)` is what it was told. `slowly(n.streams, fd, 1)` lets it speak byte by byte.
+pub fn coming(n: Wires, s: Str) -> i64 {
+    let fd = feed(n.streams, s)
+    set(n.streams.st[fd], 6, attach(n.streams, buf(16), true))
+    push(n.peers, fd)
+    fd
+}
+/// Let a peer stay silent after its last byte, and not end.
+pub fn silent(n: Wires, fd: i64) -> i64 { push(n.quiet, fd)  fd }
+/// What a peer was told.
+pub fn said_to(n: Wires, fd: i64) -> Str { content(n.streams, n.streams.st[fd][6]) }
+fn next_peer(n: Wires, none: i64) -> i64 {
+    let k = n.st[0]
+    if k >= len(n.peers) { return none }
+    set(n.st, 0, k + 1)
+    n.peers[k]
+}
+fn wire_open(n: Wires, fd: i64) -> i64 { if mem_open(n.streams, fd) { 0 } else { 0 - std::sys::EBADF } }
+fn wire_ready(n: Wires, fd: i64) -> i64 {
+    if wire_open(n, fd) < 0 { return wire_open(n, fd) }
+    if n.streams.st[fd][0] < buf_size(n.streams.data[fd]) { return 1 }
+    for q in n.quiet { if q == fd { return 0 } }
+    1
 }
 
 // ─── a disk ─────────────────────────────────────────────────────────────
