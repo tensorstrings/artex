@@ -1,7 +1,7 @@
 <!-- opus-4.8 · 2026-07-12T23:20-0400 (EDT) · context: the ADR-0090 follow-up thread (artex-rh1a),
      picked up directly from the effect-keystone-arcs-1-to-4 handoff. -->
 ---
-status: accepted
+status: accepted; the advisory walk replaced by ADR-0296
 ---
 
 # Advisory row instantiation + nested row polymorphism

@@ -1,7 +1,7 @@
 <!-- opus-4.8 · 2026-07-12T22:36-0400 (EDT) · context: artex-r3ui, wiring the effect row's mult-0
      Failure surface into the verify path — the Arc-1→Arc-4 bridge (effects meet proof). -->
 ---
-status: accepted
+status: accepted; how the row check finds what is impossible is replaced by ADR-0296, `ax verify` is as here
 ---
 
 # The Failure surface as a checked verify obligation

@@ -1,8 +1,11 @@
 <!-- opus-4.8 · 2026-07-12T21:30-0400 (EDT) · context: rh1a slice (a), the gradual resolution of the
      undeclared-callee fork, decided in-session against VISION.md §2.1 (no-cliff). -->
 ---
-status: accepted
+status: accepted; the gradual rule replaced by ADR-0296
 ---
+
+> **Replaced in part by [ADR-0296](0296-the-row-of-every-function-is-derived.md)** (2026-12-30): a call of a function without a row now counts, for
+> callers with a row and for `main`. `performs` stays optional, and the inferred row is no longer only advice.
 
 # Effect-row inference for undeclared callees: gradual, advisory, no cliff
 
