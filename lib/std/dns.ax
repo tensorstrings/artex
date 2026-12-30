@@ -1,0 +1,160 @@
+// std/dns - the messages of the DNS as pure functions over bytes (RFC 1035, ADR-0292): the question for the addresses of a name, and what a server answered.
+//
+//     match wire_name("www.example.org") {
+//         Some(w) => { let q = question(4711, w, A)  ..  match answer_of(x, 4711, w, A) { Addresses(ips) => .., _ => .. } }
+//         None => ..                                       // no name that can be asked for
+//     }
+//
+// Nothing here is sent or received: `std::net::lookup` does that, and `std::net::connect` takes names.
+//
+// ANSWERS COME FROM ANYBODY. `answer_of` reads only inside of the message, whatever stands in it. A name in a message may go on at an earlier place; it must
+// be earlier each time, so it ends. An answer that does not have the id and the question that were sent is `NotOurs`, and has to be ignored and not
+// taken for a failure: it can be a late one, or somebody who guesses.
+
+use std::bytes::{Bytes, add_byte, add_str, add_u16be, buf, buf_size, byte, cut, done, fits, size, to_str, u16be}
+use std::option::{None, Option, Some}
+
+/// The kinds of address: IPv4 and IPv6.
+pub let A = 1
+pub let AAAA = 28
+let CNAME = 5
+
+/// What an answer says about the addresses of a name.
+pub enum Answer {
+    /// Some addresses, 4 or 16 bytes each.
+    Addresses(List[Bytes]),
+    /// The name is there and has no address of this kind.
+    NoAddress,
+    /// There is no such name, for any kind of address.
+    NoName,
+    /// The answer was too long for a datagram. Ask again over TCP.
+    Shortened,
+    /// The server could not answer: its code, such as 2 (it failed) or 5 (it refuses).
+    Failed(i64),
+    /// It answers the question and is malformed, or its aliases lead in a circle.
+    Malformed,
+    /// Not an answer to this question.
+    NotOurs,
+}
+
+/// A name as it stands in a message, in small letters: each part with its length before it. None for what cannot be asked: parts that are empty or longer than
+/// 63, more than 253 characters, and anything but letters, digits, `-` and `_`. One dot at the end is allowed.
+pub fn wire_name(name: Str) -> Option[Str] {
+    let n = if len(name) > 1 && name[len(name) - 1] == "." { len(name) - 1 } else { len(name) }
+    if n < 1 || n > 253 { return None }
+    let b = buf(n + 2)
+    var from := 0
+    for i in 0..n + 1 {
+        if i == n || name[i] == "." {
+            if i == from || i - from > 63 { return None }
+            add_byte(b, i - from)
+            for k in from..i { add_byte(b, small(ord(name[k]))) }
+            from := i + 1
+        } else if !is_plain(ord(name[i])) { return None }
+    }
+    add_byte(b, 0)
+    Some(to_str(done(b)))
+}
+pure fn small(c: i64) -> i64 { if c >= 65 && c <= 90 { c + 32 } else { c } }
+pure fn is_plain(c: i64) -> Bool { let s = small(c)  (s >= 97 && s <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 }
+
+/// The message that asks for the addresses of a name from `wire_name`. `id` is a random number of 16 bits, `kind` is `A` or `AAAA`.
+pub fn question(id: i64, name: Str, kind: i64) -> Bytes {
+    let b = buf(len(name) + 16)
+    add_u16be(b, id)
+    add_u16be(b, 256)        // the server shall ask others
+    add_u16be(b, 1)
+    add_u16be(b, 0)
+    add_u16be(b, 0)
+    add_u16be(b, 0)
+    add_str(b, name)
+    add_u16be(b, kind)
+    add_u16be(b, 1)
+    done(b)
+}
+
+// one record that matters: the alias or address of `owner`
+struct Record { owner: Str, kind: i64, data: Bytes, alias: Str }
+
+/// Read the message `x` as the answer to `question(id, name, kind)`.
+pub fn answer_of(x: Bytes, id: i64, name: Str, kind: i64) -> Answer {
+    if size(x) < 12 || u16be(x, 0) != id { return NotOurs }
+    let flags = u16be(x, 2)
+    // an answer (the highest bit) to a usual question (the next four), with this one question
+    if flags >> 11 != 16 || u16be(x, 4) != 1 { return NotOurs }
+    let q = name_at(x, 12)
+    if q.1 < 0 || q.0 != name || !fits(x, q.1, 4) || u16be(x, q.1) != kind || u16be(x, q.1 + 2) != 1 { return NotOurs }
+    if flags & 512 != 0 { return Shortened }
+    let code = flags & 15
+    if code == 3 { return NoName }
+    if code != 0 { return Failed(code) }
+    match records(x, q.1 + 4, u16be(x, 6), kind) { Some(all) => follow(all, name, kind), None => Malformed }
+}
+fn records(x: Bytes, start: i64, n: i64, kind: i64) -> Option[List[Record]] {
+    let all: List[Record] = []
+    var at := start
+    for i in 0..n {
+        let owner = name_at(x, at)
+        let p = owner.1
+        if p < 0 || !fits(x, p, 10) { return None }
+        let k = u16be(x, p)
+        let long = u16be(x, p + 8)
+        if !fits(x, p + 10, long) { return None }
+        if u16be(x, p + 2) == 1 {
+            if k == kind {
+                if long != (if kind == A { 4 } else { 16 }) { return None }
+                push(all, Record(owner: owner.0, kind: k, data: cut(x, p + 10, p + 10 + long), alias: ""))
+            } else if k == CNAME {
+                let to = name_at(x, p + 10)
+                if to.1 != p + 10 + long { return None }
+                push(all, Record(owner: owner.0, kind: k, data: cut(x, 0, 0), alias: to.0))
+            }
+        }
+        at := p + 10 + long
+    }
+    Some(all)
+}
+// from alias to alias, whatever order they stand in, to the addresses
+fn follow(all: List[Record], name: Str, kind: i64) -> Answer {
+    var at := name
+    for hop in 0..17 {
+        let found = [r.data for r in all if r.kind == kind && r.owner == at]
+        if len(found) > 0 { return Addresses(found) }
+        var next := ""
+        for r in all { if r.kind == CNAME && r.owner == at { next := r.alias  break } }
+        if next == "" { return NoAddress }
+        at := next
+    }
+    Malformed
+}
+// the name at a place of a message, as `wire_name` writes it, and the place behind it, or -1 when it is malformed
+fn name_at(x: Bytes, start: i64) -> (Str, i64) {
+    let b = buf(32)
+    var at := start
+    var from := start        // where the piece that is read began: the next one must begin before it
+    var behind := -1
+    var jumps := 0
+    while fits(x, at, 1) {
+        let n = byte(x, at)
+        if n == 0 {
+            add_byte(b, 0)
+            return (to_str(done(b)), if behind < 0 { at + 1 } else { behind })
+        }
+        if n >= 192 {
+            if !fits(x, at, 2) { return ("", -1) }
+            let to = (n & 63) << 8 | byte(x, at + 1)
+            if behind < 0 { behind := at + 2 }
+            jumps := jumps + 1
+            if to < 12 || to >= from || jumps > 127 { return ("", -1) }
+            at := to
+            from := to
+        } else {
+            // the whole name has at most 255 bytes, with the zero at its end
+            if n > 63 || !fits(x, at + 1, n) || buf_size(b) + n + 2 > 255 { return ("", -1) }
+            add_byte(b, n)
+            for i in 0..n { add_byte(b, small(byte(x, at + 1 + i))) }
+            at := at + n + 1
+        }
+    }
+    ("", -1)
+}
