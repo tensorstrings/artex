@@ -3,7 +3,7 @@
 - Status: Proposed (2026-12-30); built
 - Date: 2026-12-30
 - Tags: generics, structures, performance, codegen, ADR-0250
-- Beads: artex-vogk; left open: artex-elia (structs through a call that stays), artex-qfx4 (programs without a structure)
+- Beads: artex-vogk; left open: artex-elia (structs through a call that stays). Programs without a structure: ADR-0300
 - Tests: `compiler/selfhost/tests/opin_tests.ax`, `scripts/ax-generic-fuzz.py`
 
 ## Context
@@ -23,7 +23,7 @@ A new pass, `opin.ax`, runs right after the copies are made and before all other
 5. **A loop variable whose type is `f64` is a float in a register**, also where no float literal shows it.
 6. **There are limits**, in nodes of the syntax tree: no function grows by more than 3,000, and the program by no more than 7,000. Above them a call stays a call.
 
-A program without a `structure` does not run the pass, and its code is the same byte for byte.
+In a program without a `structure` only rules 4 and 5 apply (ADR-0300).
 
 ## Consequences
 
@@ -49,8 +49,6 @@ What is left to win, in order of size:
 
 - **Structs passed to and returned from a call that stays.** The fix is a second form of such a function that takes the fields as parameters and gives them
   back in registers, as is done for one `f64` now (`fdbl.ax`). It is a change of the calling convention, so it is a step of its own.
-- **Programs without a `structure`.** Rules 4 and 5 would help them too: `fibf` by hand takes 1.5 s where the generic one takes 0.15 s. It would change the
-  code of every such program, so it was left out here.
 
 ## Alternatives
 
