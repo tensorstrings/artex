@@ -1,4 +1,213 @@
-// std/net — async-lite v1: TCP sockets over the dlsym/call3 seam, a REAL N-fd readiness poll, and
+// std/net - TCP connections: addresses, listeners, connections as types (ADR-0291), and below them the older functions on bare numbers.
+//
+//     with Network { with Streams {
+//         match connect("127.0.0.1", 7000, 5000) {
+//             Err(e) => eprint(std::sys::text(e))          // connect to 127.0.0.1:7000: connection refused
+//             Ok(c) => {
+//                 let w = writer(c.fd)
+//                 put_line(w, "hello")
+//                 flush(w)                                 // all of it, or the error
+//                 match line(reader(c.fd)) { Some(s) => print(s), None => 0 }
+//                 close(c)
+//             }
+//         }
+//     } }
+//
+// THE EFFECT. Making and accepting connections are operations of `Net`. `main` installs `Network`; a test installs `MemoryNetwork` from `std::fake`
+// and needs no socket. What goes over a connection is read and written with `std::stream`, as with files.
+//
+// WHO CAN CONNECT is said each time: `listen` has no address of its own. "127.0.0.1" is for programs on this machine, "0.0.0.0" for everybody.
+//
+// NAMES. `connect` takes an address or "localhost". It does not ask the DNS yet.
+//
+// A peer that is gone is an error of the write (EPIPE) and does not end the program: `Network` turns SIGPIPE off with the first socket.
+
+use std::bytes::{Bytes, add_byte, buf, byte, done, size}
+use std::option::{Err, None, Ok, Option, Result, Some}
+use std::str::{contains, split}
+use std::sys::{Error, POLL_IN}
+use std::time::{mono_ms, sleep_ms}
+
+/// Making connections. The functions below are easier. Numbers below 0 are errors of `std::sys`.
+pub effect Net {
+    /// A listening socket on an address.
+    net_open(a: Addr, waiting: i64) -> i64
+    /// The next connection of a listener. It waits for one.
+    net_take(fd: i64) -> i64
+    net_dial(a: Addr, ms: i64) -> i64
+    /// `std::sys::ready` for reading: 1 when `fd` can be read, 2 when `other` can, 3 for both, 0 after `ms` milliseconds.
+    net_ready(fd: i64, other: i64, ms: i64) -> i64
+    /// No read or write waits longer than this.
+    net_limit(fd: i64, ms: i64) -> i64
+    /// Nothing more will be written.
+    net_finish(fd: i64) -> i64
+    net_close_fd(fd: i64) -> i64
+    net_name(fd: i64, peer: Bool) -> Result[Addr, i64]
+}
+
+/// The system's own.
+pub handler Network for Net {
+    net_open(a, waiting) => resume(open_listener(a, waiting))
+    net_take(fd) => resume(take_next(fd))
+    net_dial(a, ms) => resume(dial(a, ms))
+    net_ready(fd, other, ms) => resume(std::sys::ready(fd, POLL_IN, other, ms))
+    net_limit(fd, ms) => resume(std::sys::time_limit(fd, ms))
+    net_finish(fd) => resume(std::sys::end_writing(fd))
+    net_close_fd(fd) => resume(std::sys::close(fd))
+    net_name(fd, peer) => resume(match std::sys::address_of(fd, peer) { Ok(x) => Ok(Addr(x.0, x.1)), Err(e) => Err(e) })
+}
+
+// ─── addresses ───────────────────────────────────────────────────────────────────────────────
+
+/// An address of the internet and a port. `ip` has 4 bytes, or 16 for IPv6.
+pub struct Addr { ip: Bytes, port: i64 }
+
+/// The address in a text such as "127.0.0.1" or "::1", if it is one. Nothing is looked up.
+pub fn ip_of(s: Str) -> Option[Bytes] { if contains(s, ":") { ip6_of(s) } else { ip4_of(s) } }
+fn ip4_of(s: Str) -> Option[Bytes] {
+    let xs = split(s, ".")
+    if len(xs) != 4 { return None }
+    let b = buf(16)
+    for x in xs {
+        let n = small(x, 10)
+        // 010 is 8 for some programs and 10 for others
+        if n < 0 || n > 255 || (len(x) > 1 && x[0] == "0") { return None }
+        add_byte(b, n)
+    }
+    Some(done(b))
+}
+// a number of 1 to 4 digits, or -1
+fn small(s: Str, base: i64) -> i64 {
+    if len(s) == 0 || len(s) > 4 { return -1 }
+    var n := 0
+    for i in 0..len(s) {
+        let c = ord(s[i])
+        let d = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { 99 }
+        if d >= base { return -1 }
+        n := n * base + d
+    }
+    n
+}
+fn ip6_of(s: Str) -> Option[Bytes] {
+    let gap = std::str::index_of(s, "::")
+    let left = if gap < 0 { s } else { s[0:gap] }
+    let right = if gap < 0 { "" } else { s[gap + 2:len(s)] }
+    let a = buf(16)
+    let b = buf(16)
+    if !groups(left, a, gap < 0) || !groups(right, b, true) { return None }
+    let have = std::bytes::buf_size(a) + std::bytes::buf_size(b)
+    if (gap < 0 && have != 16) || (gap >= 0 && have > 14) { return None }
+    std::bytes::add_zeros(a, 16 - have)
+    std::bytes::add(a, done(b))
+    Some(done(a))
+}
+// the groups of a part of an IPv6 address; the last one of the whole may be an IPv4 address
+fn groups(s: Str, b: std::bytes::Buf, last: Bool) -> Bool {
+    if s == "" { return true }
+    let xs = split(s, ":")
+    for i in 0..len(xs) {
+        if last && i == len(xs) - 1 && contains(xs[i], ".") {
+            match ip4_of(xs[i]) { Some(x) => { std::bytes::add(b, x) }, None => { return false } }
+        } else {
+            let n = small(xs[i], 16)
+            if n < 0 { return false }
+            std::bytes::add_u16be(b, n)
+        }
+    }
+    true
+}
+/// An address without its port as text: "127.0.0.1", "2001:db8::1".
+pub fn ip_text(ip: Bytes) -> Str {
+    if size(ip) == 4 { return "${byte(ip, 0)}.${byte(ip, 1)}.${byte(ip, 2)}.${byte(ip, 3)}" }
+    // the longest run of two or more zero groups becomes `::` (RFC 5952)
+    var from := -1
+    var most := 1
+    for i in 0..8 {
+        var n := 0
+        while i + n < 8 && std::bytes::u16be(ip, (i + n) * 2) == 0 { n := n + 1 }
+        if n > most { from := i  most := n }
+    }
+    var s := ""
+    var i := 0
+    while i < 8 {
+        if i == from { s := s + "::"  i := i + most }
+        else {
+            s := s + (if i == 0 || i == from + most && from >= 0 { "" } else { ":" }) + hex(std::bytes::u16be(ip, i * 2))
+            i := i + 1
+        }
+    }
+    s
+}
+fn hex(n: i64) -> Str { let d = "0123456789abcdef"[n & 15:(n & 15) + 1]  if n < 16 { d } else { hex(n >> 4) + d } }
+/// An address with its port: "127.0.0.1:80", "[::1]:80".
+pub fn addr_text(a: Addr) -> Str { if size(a.ip) == 4 { "${ip_text(a.ip)}:${a.port}" } else { "[${ip_text(a.ip)}]:${a.port}" } }
+
+// ─── listeners and connections ───────────────────────────────────────────────────────────────
+
+/// A socket that others can connect to.
+pub struct Listener { fd: i64 }
+/// A connection. Read and write it with `reader(c.fd)` and `writer(c.fd)` of `std::stream`: a writer writes everything, however little the system takes at a time.
+pub struct Conn { fd: i64 }
+
+fn where_is(host: Str, port: i64) -> Result[Addr, i64] {
+    if port < 0 || port > 65535 { return Err(0 - std::sys::EINVAL) }
+    match ip_of(if host == "localhost" { "127.0.0.1" } else { host }) {
+        Some(ip) => Ok(Addr(ip, port))
+        None => Err(-99)        // EADDRNOTAVAIL
+    }
+}
+/// Take connections at this address of the machine: "127.0.0.1" for programs on it, "0.0.0.0" or "::" for everybody. Port 0 takes a free one, and
+/// `local` tells which. `waiting` connections may wait for `accept`.
+pub fn listen(host: Str, port: i64, waiting: i64 = 128) -> Result[Listener, Error] performs Net {
+    let e = match where_is(host, port) { Ok(a) => net_open(a, waiting), Err(e) => e }
+    if e < 0 { Err(Error(e, "listen on ${host}:${port}")) } else { Ok(Listener(e)) }
+}
+/// Wait for the next connection. An error is usual here and no reason to stop: a client can give up before it is its turn.
+pub fn accept(l: Listener) -> Result[Conn, Error] performs Net {
+    let fd = net_take(l.fd)
+    if fd < 0 { Err(Error(fd, "accept")) } else { Ok(Conn(fd)) }
+}
+/// Connect to an address, within `ms` milliseconds.
+pub fn connect(host: Str, port: i64, ms: i64 = 30000) -> Result[Conn, Error] performs Net {
+    let e = match where_is(host, port) { Ok(a) => net_dial(a, ms), Err(e) => e }
+    if e < 0 { Err(Error(e, "connect to ${host}:${port}")) } else { Ok(Conn(e)) }
+}
+/// Let no read and no write on it wait longer than `ms` milliseconds: it answers -EAGAIN then. 0 is for ever.
+pub fn limit(c: Conn, ms: i64) -> i64 performs Net { net_limit(c.fd, ms) }
+/// The address of this side of a connection.
+pub fn here(c: Conn) -> Result[Addr, i64] performs Net { net_name(c.fd, false) }
+/// The address of the other side.
+pub fn there(c: Conn) -> Result[Addr, i64] performs Net { net_name(c.fd, true) }
+/// The address a listener has. It tells the port when it was asked for port 0.
+pub fn local(l: Listener) -> Result[Addr, i64] performs Net { net_name(l.fd, false) }
+/// End a connection: 0, or an error.
+pub fn close(c: Conn) -> i64 performs Net { net_close_fd(c.fd) }
+/// Take no more connections. Those that were accepted stay.
+pub fn stop(l: Listener) -> i64 performs Net { net_close_fd(l.fd) }
+
+fn open_listener(a: Addr, waiting: i64) -> i64 {
+    std::sys::no_sigpipe()
+    let fd = std::sys::socket(size(a.ip) == 16, false)
+    if fd < 0 { return fd }
+    let b = std::sys::bind(fd, a.ip, a.port)
+    ready_or_closed(fd, if b < 0 { b } else { std::sys::listen(fd, waiting) })
+}
+fn dial(a: Addr, ms: i64) -> i64 {
+    std::sys::no_sigpipe()
+    let fd = std::sys::socket(size(a.ip) == 16, false)
+    if fd < 0 { return fd }
+    ready_or_closed(fd, std::sys::connect(fd, a.ip, a.port, ms))
+}
+fn ready_or_closed(fd: i64, e: i64) -> i64 { if e < 0 { std::sys::close(fd)  e } else { std::sys::no_delay(fd)  fd } }
+fn take_next(fd: i64) -> i64 {
+    let c = std::sys::accept(fd)
+    if c >= 0 { std::sys::no_delay(c) }
+    c
+}
+
+// ─── the older functions ─────────────────────────────────────────────────────────────────────
+//
+// async-lite v1: TCP sockets over the dlsym/call3 seam, a REAL N-fd readiness poll, and
 // the accept/dispatch event-loop pattern (ADR-0146 decision 1, bead artex-cdjr). PURE ARTEX over
 // the L8 dlsym seam (ADR-0100/0136, the call_sgemm/call3 template) — NO new native-floor intrinsic;
 // hardened from the C3 critic's proven echo-server probe (multi-client echo + real fd readiness).
@@ -26,11 +235,6 @@
 // — `Ok(fd)` on a live peer, `Err(msg)` on a refusal, so the outcome is a value the caller
 // destructures with `match` / `if let Ok(fd) = ..` instead of reading `d["ok"]`. The dict form STAYS
 // (net_tests + the echo_server example pin it); the Result form is added alongside as the primary.
-
-use std::bytes
-use std::option::{Result, Ok, Err}
-use std::sys
-use std::time::{mono_ms, sleep_ms}
 
 // call3 reads a whole register, but C int results define only the low 32 bits.
 // In particular, -1 can arrive as 4294967295. read/write return full-width ssize_t.

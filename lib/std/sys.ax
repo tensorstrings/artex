@@ -46,6 +46,8 @@ pub let ENAMETOOLONG = 36
 pub let ENOSYS = 38
 pub let ENOTEMPTY = 39
 pub let ELOOP = 40
+pub let EADDRINUSE = 98
+pub let ECONNABORTED = 103
 pub let ECONNRESET = 104
 pub let ETIMEDOUT = 110
 pub let ECONNREFUSED = 111
@@ -153,6 +155,18 @@ fn call_long(f: Str, a: Dyn, b: Dyn, c: Dyn, d: Dyn, e: Dyn) -> i64 {
     if is_null(p) { return 0 - ENOSYS }
     while true {
         let r = tag(call6(p, a, b, c, d, e, untag(0)))
+        if r != -1 { return r }
+        let x = failed()
+        if x != 0 - EINTR { return x }
+    }
+    0
+}
+// the same for a call that answers an `int`
+fn call_int6(f: Str, a: Dyn, b: Dyn, c: Dyn, d: Dyn, e: Dyn) -> i64 {
+    let p = dlsym(libc(), f)
+    if is_null(p) { return 0 - ENOSYS }
+    while true {
+        let r = int(call6(p, a, b, c, d, e, untag(0)))
         if r != -1 { return r }
         let x = failed()
         if x != 0 - EINTR { return x }
@@ -430,7 +444,7 @@ pub fn poll(fds: List[i64], want: List[i64], ms: i64) -> Result[List[i64], i64] 
 /// Take the next connection of a listening socket: its descriptor. Errors are usual here: -ECONNABORTED when the client gave up, -EMFILE when too many are open. A
 /// server goes on after them.
 pub fn accept(fd: i64) -> i64 {
-    if !is_mac() { return call_long("accept4", untag(fd), untag(0), untag(0), untag(524288), untag(0)) << 31 >> 31 }
+    if !is_mac() { return call_int6("accept4", untag(fd), untag(0), untag(0), untag(524288), untag(0)) }
     let r = call_int("accept", untag(fd), untag(0), untag(0))
     if r >= 0 { call_int("ioctl", untag(r), untag(536897025), untag(0)) }       // FIOCLEX
     r
@@ -442,10 +456,137 @@ pub fn nonblocking(fd: i64) -> i64 {
     let flags = call_int(f, untag(fd), untag(3), untag(0))
     if flags < 0 { flags } else { call_int(f, untag(fd), untag(4), untag(flags | if mac { 4 } else { 2048 })) }
 }
+/// Let them wait again, as they do at first.
+pub fn blocking(fd: i64) -> i64 {
+    let mac = is_mac()
+    let f = if mac { "__fcntl" } else { "fcntl" }
+    let flags = call_int(f, untag(fd), untag(3), untag(0))
+    if flags < 0 { flags } else { call_int(f, untag(fd), untag(4), untag(flags & ~(if mac { 4 } else { 2048 }))) }
+}
+/// Wait until `fd` is ready for `want` or `other` can be read, at most `ms` milliseconds (-1: for ever): 1 for the first, 2 for the second, 3 for
+/// both, 0 when the time is up. `other` below 0 is left out. A descriptor whose peer is gone counts as ready. It is `poll` without lists, for loops.
+pub fn ready(fd: i64, want: i64, other: i64, ms: i64) -> i64 {
+    let p = mem_alloc(16)
+    put_poll(p, 0, fd, want)
+    put_poll(p, 8, other, POLL_IN)
+    let r = call_int("poll", p, untag(2), untag(ms))
+    let a = load8(p, 6)
+    let b = load8(p, 14)
+    mem_free(p)
+    if r < 0 { r } else if (a | b) & 32 != 0 { 0 - EBADF } else { (if a != 0 { 1 } else { 0 }) | (if b != 0 { 2 } else { 0 }) }
+}
+fn put_poll(p: Dyn, at: i64, fd: i64, want: i64) -> i64 {
+    for k in 0..4 { store8(p, at + k, fd >> 8 * k & 255) }
+    store8(p, at + 4, want)
+    for k in 5..8 { store8(p, at + k, 0) }
+    0
+}
 /// Writing to a pipe or socket that nobody reads answers -EPIPE from now on. Without this it ends the program.
 pub fn no_sigpipe() -> i64 { sigpipe(1) }
 /// What SIGPIPE does: 0 ends the program, 1 nothing. Answers what it did before, to be set again later.
 pub fn sigpipe(how: i64) -> i64 { tag(call3(dlsym(libc(), "signal"), untag(13), untag(how), untag(0))) }
+
+// ─── sockets ─────────────────────────────────────────────────────────────────────────────────
+// `std::net` is the easy way. An `ip` has 4 or 16 bytes, the high one first. SIGPIPE: see `no_sigpipe`.
+
+/// A new socket, for TCP or with `udp` for UDP, and for IPv6 with `six`.
+pub fn socket(six: Bool, udp: Bool) -> i64 {
+    let mac = is_mac()
+    let fd = call_int("socket", untag(family(six)), untag((if udp { 2 } else { 1 }) | (if mac { 0 } else { 524288 })), untag(0))
+    if mac && fd >= 0 { call_int("ioctl", untag(fd), untag(536897025), untag(0)) }       // FIOCLEX
+    fd
+}
+fn family(six: Bool) -> i64 { if !six { 2 } else if is_mac() { 30 } else { 10 } }
+// `sockaddr_in` or `sockaddr_in6`, of `addr_size` bytes, to be freed. A Mac has its length in the first byte and the family in the second.
+fn addr_of(ip: Bytes, port: i64) -> Dyn {
+    let p = mem_alloc(28)
+    for i in 0..28 { store8(p, i, 0) }
+    let f = family(size(ip) == 16)
+    if is_mac() { store8(p, 0, addr_size(ip))  store8(p, 1, f) } else { store8(p, 0, f) }
+    store8(p, 2, port >> 8 & 255)
+    store8(p, 3, port & 255)
+    let at = if size(ip) == 16 { 8 } else { 4 }
+    for i in 0..size(ip) { store8(p, at + i, std::bytes::byte(ip, i)) }
+    p
+}
+fn addr_size(ip: Bytes) -> i64 { if size(ip) == 16 { 28 } else { 16 } }
+fn is_addr(ip: Bytes, port: i64) -> Bool { (size(ip) == 4 || size(ip) == 16) && port >= 0 && port < 65536 }
+/// Give a socket its own address. Port 0 takes a free one, and `address_of` tells which.
+pub fn bind(fd: i64, ip: Bytes, port: i64) -> i64 {
+    if !is_addr(ip, port) { return 0 - EINVAL }
+    // the port can be used again right after the program ends, and an IPv6 address does not take the IPv4 ones too
+    let mac = is_mac()
+    set_option(fd, if mac { 65535 } else { 1 }, if mac { 4 } else { 2 }, 1)
+    if size(ip) == 16 { set_option(fd, 41, if mac { 27 } else { 26 }, 1) }
+    let p = addr_of(ip, port)
+    let r = call_int("bind", untag(fd), p, untag(addr_size(ip)))
+    mem_free(p)
+    r
+}
+/// Let others connect; up to `n` of them wait for `accept`.
+pub fn listen(fd: i64, n: i64) -> i64 { call_int("listen", untag(fd), untag(n), untag(0)) }
+/// Connect within `ms` milliseconds (-1: as long as the system tries), else -ETIMEDOUT. For UDP it only says who is meant by `read` and `write`.
+pub fn connect(fd: i64, ip: Bytes, port: i64, ms: i64) -> i64 {
+    if !is_addr(ip, port) { return 0 - EINVAL }
+    let e = nonblocking(fd)
+    if e < 0 { return e }
+    let p = addr_of(ip, port)
+    let r = call_int("connect", untag(fd), p, untag(addr_size(ip)))
+    mem_free(p)
+    let end = if r != -115 { r } else {        // EINPROGRESS
+        let w = ready(fd, POLL_OUT, -1, ms)
+        if w == 0 { 0 - ETIMEDOUT } else if w < 0 { w } else { socket_error(fd) }
+    }
+    blocking(fd)
+    end
+}
+// the error that waits in a socket, with a minus
+fn socket_error(fd: i64) -> i64 {
+    let mac = is_mac()
+    let p = mem_alloc(16)
+    store64(p, 0, untag(0))
+    store64(p, 8, untag(4))
+    let r = call_int6("getsockopt", untag(fd), untag(if mac { 65535 } else { 1 }), untag(if mac { 4103 } else { 4 }), p, untag(tag(p) + 8))
+    let e = word32(p, 0)
+    mem_free(p)
+    if r < 0 { r } else if mac { 0 - from_mac(e) } else { 0 - e }
+}
+fn set_option(fd: i64, level: i64, what: i64, x: i64) -> i64 {
+    let p = mem_alloc(8)
+    store64(p, 0, untag(x))
+    let r = call_int6("setsockopt", untag(fd), untag(level), untag(what), p, untag(4))
+    mem_free(p)
+    r
+}
+/// Let `read` and `write` on a socket wait at most `ms` milliseconds, and answer -EAGAIN then. 0: for ever.
+pub fn time_limit(fd: i64, ms: i64) -> i64 {
+    let mac = is_mac()
+    let p = mem_alloc(16)        // seconds and microseconds
+    store64(p, 0, untag(ms / 1000))
+    store64(p, 8, untag(ms % 1000 * 1000))
+    let level = untag(if mac { 65535 } else { 1 })
+    let a = call_int6("setsockopt", untag(fd), level, untag(if mac { 4102 } else { 20 }), p, untag(16))
+    let b = call_int6("setsockopt", untag(fd), level, untag(if mac { 4101 } else { 21 }), p, untag(16))
+    mem_free(p)
+    min(a, b)
+}
+/// Send small pieces at once (TCP_NODELAY). Else the system may hold one back until the last one was confirmed.
+pub fn no_delay(fd: i64) -> i64 { set_option(fd, 6, 1, 1) }
+/// Say that nothing more will be written. The peer reads its end; what it still sends can be read here.
+pub fn end_writing(fd: i64) -> i64 { call_int("shutdown", untag(fd), untag(1), untag(0)) }
+/// The address and port of a socket, or with `peer` of the other side.
+pub fn address_of(fd: i64, peer: Bool) -> Result[(Bytes, i64), i64] {
+    let p = mem_alloc(136)
+    store64(p, 128, untag(128))
+    let r = call_int(if peer { "getpeername" } else { "getsockname" }, untag(fd), p, untag(tag(p) + 128))
+    let f = if is_mac() { load8(p, 1) } else { load8(p, 0) }
+    let x = if r < 0 { Err(r) } else if f != 2 && f != family(true) { Err(-97) } else {        // EAFNOSUPPORT
+        let ip = if f == 2 { text_at(untag(tag(p) + 4), 4) } else { text_at(untag(tag(p) + 8), 16) }
+        Ok((std::bytes::from_str(ip), load8(p, 2) << 8 | load8(p, 3)))
+    }
+    mem_free(p)
+    x
+}
 
 // ─── programs ────────────────────────────────────────────────────────────────────────────────
 
