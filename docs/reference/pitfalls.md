@@ -287,8 +287,8 @@ help: wrap the call in `with H { .. }`, where handler `H` has a clause for `ask`
 ```
 
 It does **not** report the operation when the path to it goes through a function without a
-`performs` clause, a lambda, or a handler's own clause. Those are the unchecked end of the
-gradient, and the program stops when the operation is performed:
+`performs` clause, or a lambda. Those are the unchecked end of the
+gradient ([effects](effects.md#what-the-check-does-not-see)), and the program stops when the operation is performed:
 `` error: unhandled effect op `ask` — no enclosing `try`/`with` region handles it ``. A Failure
 (an operation of type `-> Never`) that reaches `main` is accepted too: stopping the program is
 what it means there.
@@ -679,6 +679,13 @@ and is not a `pure fn` over integers, a call under a `with` handler, and a branc
 match arm built from any of these: no refutation is made on a path that passes one. Read the `receipt` line
 too: a run can be green while resting on a lemma or contract that is not proved, and the receipt
 names it.
+
+## Changed on 2026-12-30 (rows are checked where a function meets a function type)
+
+- **A function that performs more than a function type states is refused** ([effects](effects.md#a-function-that-meets-a-function-type)).
+  `pure(helper)`, where `pure` takes `() -> i64 performs` and `helper` logs, was accepted. Fields, lists, results and `let` had no check.
+- **`with H { .. }` performs what the clauses of `H` perform.** A function with an empty row could log through its handler.
+- **`let f: () -> i64 performs Log = helper` and `type Job = () -> i64 performs Log` parse.** An unknown name in the row of a field is refused.
 
 ## Changed on 2026-12-29 (functions that perform, given to functions)
 

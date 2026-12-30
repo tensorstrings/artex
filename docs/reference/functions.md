@@ -239,7 +239,8 @@ line begins a new expression ([lexical](lexical.md)). Calling a value that is
 not a function (`let k = 3` then `k(4)`) is a check error.
 
 A function that performs effect operations can be passed to another function, by name or as a lambda,
-and still compiles natively. One that is stored in a list or a field and called from there makes the
+and still compiles natively. The type of the parameter can say what it may perform, `f: () -> i64 performs Log`, and the check
+refuses a function that performs more ([effects](effects.md#a-function-that-meets-a-function-type)). One that is stored in a list or a field and called from there makes the
 program run on the interpreter tier; see [effects](effects.md) and [pitfalls](pitfalls.md).
 
 A function used as a value keeps its parameter types: wherever it ends up (a list, a `Dyn`

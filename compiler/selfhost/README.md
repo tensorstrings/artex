@@ -34,6 +34,7 @@ Rooted at `artex.ax`'s `use` list (axc resolves the graph itself):
 | `acir.ax`   | refinement → ACX-IR circuit lowering |
 | `typeck.ax` | the typechecker (`tc_ok`/`tc_err`) |
 | `grade.ax`  | grade/quantale checks (`gd_ok`/`gd_err`) |
+| `rows.ax` | a function that meets a function type performs no more than the type states, and what the clauses of a handler perform (ADR-0294) |
 | `ugrade.ax` | the unified body-grade — one walk producing the effect row + determinism corner (ADR-0059/0076) |
 | `lia.ax`    | Fourier–Motzkin LIA discharge, Z3-free (artex-6eq) |
 | `smt.ax`    | the native Z3 subprocess driver for nonlinear discharge (ADR-0099 step 3) |
