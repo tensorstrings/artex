@@ -414,9 +414,25 @@ So a library that says `copy` or `shared` builds in every mode and gives the sam
   (`s[2:5]`) is kept. `shared` of a part makes a copy of the part, because its bytes belong to the whole.
 * A constant has no owner. Nothing counts or frees it.
 * `free(t)` does nothing outside manual mode. In a region it does nothing either: the region frees the text.
-* In manual mode the compiler frees the texts that have no name: the pieces of `"${a}: ${b}"`, and what a `print`
-  statement made only to show it. A text of exactly two pieces, such as `"user-${id}"`, still leaves the shown number
-  behind, and `manual-debug` lists it.
+* A text with holes, `"${a}: ${b}"`, and joined texts, `a + ": " + b`, are written into one piece of memory (ADR-0297).
+  A number in a hole is written there directly, so nothing is left of it in any mode. In manual mode the compiler
+  frees the other texts that have no name: the text of a list or a struct in a hole, and what a `print` statement
+  made only to show it.
+
+In manual mode, write the `free` right behind the line that makes the text. `defer` runs it on every way out of the
+block: at the end, at a `return`, and when an effect leaves it.
+
+```ax
+fn greet(id: i64) -> i64 {
+    let name = "user-${id}"
+    defer free(name)
+    if id == 0 { return 0 }              // `name` is freed here too
+    let line = "hello ${name}"
+    defer free(line)
+    print(line)
+    len(line)
+}
+```
 
 ```
 warning: `name` is kept here and at log.ax:6, so it has two owners

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fuzz of values that are freed by themselves (AX_DROPS, ADR-0261, ADR-0271). Random programs make texts, lists, structs, trees,
 dicts and floats, give them two names, put them into each other, read them out again, change them, carry them through loops, copy and count texts (ADR-0293), catch them in
-closures, return them early, and pass them through handlers that abort, resume once and resume twice. Each program is built
+closures, write them into texts with holes, return them early, and pass them through handlers that abort, resume once and resume twice. Each program is built
 without drops, with them, and with AX_DROPS=check, where freed memory is filled with a pattern and never used again. All must
 print the same. A value that is freed while something can still read it shows as other output, a crash, or the error of a second free.
 
@@ -37,6 +37,10 @@ fn hold(s: Str, xs: List[Str]) -> P { P(n: s, xs: xs, k: 2) }
 fn lead(s: Str) -> List[Str] { let o: List[Str] = list()  push(o, s)  push(o, "end")  o }
 fn junk(i: i64) -> i64 { let a = "takes the place of " + int_to_str(i * 991)  let b = [a, a + "!", int_to_str(i * 123456), int_to_str(i)]  let c = Fork(Leaf(b[1]), Leaf(b[2]))  len(b) + size(c) }
 fn grow(t: T, s: Str) -> T { if size(t) > 60 { t } else { Fork(Leaf(s), t) } }
+fn dyn(x: Dyn) -> Dyn { x }
+struct Q { s: Str, f: f64, b: Bool }
+fn qtext(s: Str, x: f64) -> Str { let q = Q(s + "q", x * 1.5, x > 1.0)  let t = "${q.f}"  "${t}/${q.b}/${q.s}/${q.f}" }
+fn qlast(s: Str, x: f64) -> Str { let q = Q(s, x + 0.25, false)  "${q.f}" }
 fn ptext(p: P) -> Str { "${p.n}/${p.xs}/${p.k}" }
 '''
 
@@ -74,6 +78,7 @@ class Gen:
         r = s.r; k = r.random()
         if d <= 0: return '"' + r.choice(["a", "bc", "def", "longer text", ""]) + '"'
         i = s.ex("I", 0, vs)
+        if d > 0 and r.random() < .15: return f"cut({s.text(d, vs)})"
         if k < .12: return f'"${{{i}}}-${{{s.ex("S", 0, vs)}}}"' if '"' not in (e := s.ex("S", 0, vs)) and s.var(vs, "S") else f'int_to_str({i} + 1000)'
         if k < .34: return f"cut({s.ex('S', d-1, vs)} + {s.ex('S', d-1, vs)})"
         if k < .42: a = r.randint(0, 3); return f"{s.ex('S', d-1, vs)}[{a}:{a + r.randint(0, 9)}]"
@@ -86,6 +91,19 @@ class Gen:
         if k < .84 and s.perf and not s.lam: return f"{r.choice([p for p in s.perf])}({s.ex('S', d-1, vs)})" if "stop" not in s.perf or r.random() < .5 else f"give({s.ex('S', d-1, vs)})" if "give" in s.perf else f"cut({s.ex('S', d-1, vs)})"
         if k < .92 and not s.lam and not s.perf: return s.handle(d, vs)
         return f"cut({s.ex('S', d-1, vs)})"
+    def text(s, d, vs):
+        """a text of one to eleven pieces: constants, holes of every kind of value, and texts joined with + (ADR-0297)"""
+        r = s.r; o = []
+        for _ in range(r.choice([1, 1, 2, 2, 2, 3, 3, 4, 5, 6, 8, 9, 11])):
+            k = r.random(); t = r.choice("SSSIIIFFLPTDM")
+            if k < .3: o.append(r.choice(["k", "user-", ": ", "", "\u00e9"]))
+            elif k < .4: o.append(f"${{{s.cond(vs)}}}")
+            elif k < .5: o.append(f"${{dyn({s.ex(t, 0, vs)})}}")
+            elif k < .55: o.append(f"${{{r.choice(['-1', '0', '4611686018427387903', '-4611686018427387903 - 1', '-10', '9999', '10000', '1.0e300', '0.1 + 0.2'])}}}")
+            elif k < .62: o.append(f"${{{r.choice(['qtext', 'qlast'])}({s.ex('S', 0, vs)}, {s.ex('F', 1, vs)})}}" if r.random() < .6 else f"${{Q({s.ex('S', 0, vs)}, {s.ex('F', 1, vs)}, {s.cond(vs)}){r.choice(['', '.f', '.b', '.s'])}}}")
+            else: o.append(f"${{{s.ex(t, d-1 if r.random() < .4 else 0, vs)}}}")
+        x = '"' + "".join(o) + '"'
+        return x if r.random() < .7 else f"({x} + {s.ex('S', d-1, vs)} + int_to_str({s.ex('I', 0, vs)}))"
     def handle(s, d, vs):
         r = s.r; e = r.choice(["give", "many", "stop"]); f, s.perf = s.perf, (e,)
         b = s.ex("S", d-1, vs) if r.random() < .3 else f"{{ let w: Str = {e}({s.ex('S', d-1, vs)})  {s.ex('S', d-1, vs + [('w', 'S', 0)])} + {e}({s.ex('S', 0, vs + [('w', 'S', 0)])}) }}" if e != "stop" else f"{{ if {s.cond(vs)} {{ stop({s.ex('S', d-1, vs)}) }}  {s.ex('S', d-1, vs)} }}"

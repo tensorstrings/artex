@@ -360,8 +360,8 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Effect polymorphism | Koka | complete | r; ADR-0090 | have |
 | Handlers | Koka, OCaml 5, Unison | complete | r | have |
 | Handlers with parameters | Koka | complete | r; ADR-0216 | have |
-| Generic handlers | Koka | absent | r: a type parameter in a handler is unknown | maybe |
-| Generic effects | Koka, Unison | broken | r: `effect Fail[T]` is accepted; types of the payload unclear | want: define it |
+| Generic handlers | Koka | absent | r: `handler H[T]` is refused; ADR-0298 | maybe |
+| Generic effects | Koka, Unison | complete | r: `handler Cell for State[Str]`; ADR-0298 | have |
 | Several operations per effect | Koka | complete | r | have |
 | One handler for several effects | Eff, OCaml | broken | r: `for E, F` is accepted without a message, even if `F` does not exist | want: refuse |
 | Return clause of a handler | Koka, Eff | broken | r: `return(x) => x + 1` is accepted and ignored, the block gives 1 | want: refuse now; support is useful for state |

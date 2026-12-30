@@ -79,6 +79,10 @@ Prints `14`. `resume(v)` returns `v` to where the operation was performed.
 - An operation may be resumed at most once by default (`gr[0..1]`); a clause may also not resume
   (it then ends the whole `with` with the clause's value). `gr[2] op()` allows two resumes;
   `strict effect` requires exactly one. Violations are `AX0027`.
+- `resume` takes one value of the operation's result type (`resume()` only for an operation without a result). Arguments of an operation
+  are checked like those of a function. A clause that ends the block with a value of another type makes the `with` a `Dyn`.
+- An effect with a type parameter, `effect State[S] { get_s() -> S }`: the handler must write the type, `handler Cell(c: List[Str]) for State[Str]`,
+  or `State[Dyn]` for any. Rows can: `performs State[Str]`. `handler H[T]` does not exist.
 - Named handler instances: `with c = Count { c.tick() }`.
 - A handler can take values: `handler Keep(xs: List[i64]) for Log { log(x) => { push(xs, x)  resume(x) } }`,
   then `with Keep(l) { .. }` or `with k = Keep(l) { .. }`.

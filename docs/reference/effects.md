@@ -24,10 +24,12 @@ An **operation** is declared inside an `effect` with a signature `op(args) -> Re
 **handler** `handler Name for Effect { op(args) => body }` gives each operation a body.
 Inside the body, `resume(v)` returns `v` to the point where the operation was performed and
 runs the rest of that computation; the handler clause then continues with the value the rest
-of the computation produced.
+of the computation produced. `resume` takes exactly one value of the type that the operation gives; for an operation without a result
+write `resume()`. The call of an operation is checked like that of a function: the number of arguments, their types, and the type of its
+result.
 
 `with Handler { ... }` installs a handler over a block and is an expression (the value of
-the block). Operations are called like functions.
+the block). A clause that does not end in `resume` can end the block with its own value. If that has another type, the `with` is `Dyn`. Operations are called like functions.
 
 ```artex
 // An effect declares operations; a handler says how they are served.
@@ -133,16 +135,16 @@ fn main() -> i64 {
 }
 ```
 
-*Snippet: `snippets/effects_14_err.ax`*
+*Snippet: `snippets/effects_16_err.ax`*
 
 ```
 error[AX0010]: type error in `go`: unhandled effect `say` not in declared effect row: go -> both -> show -> say
-  --> docs/reference/snippets/effects_14_err.ax:15:5
+  --> docs/reference/snippets/effects_16_err.ax:15:5
    |
 15 |     both(1)
    |     ^
 help: add `say` to this fn's `performs` row, or install a handler with `with H { .. }`
-note: the row allows nothing; both at docs/reference/snippets/effects_14_err.ax:15, show at docs/reference/snippets/effects_14_err.ax:11, say at docs/reference/snippets/effects_14_err.ax:7
+note: the row allows nothing; both at docs/reference/snippets/effects_16_err.ax:15, show at docs/reference/snippets/effects_16_err.ax:11, say at docs/reference/snippets/effects_16_err.ax:7
 ```
 
 A row can name an effect: `performs Net` means every operation of `Net`. Operations and effects can be mixed. An effect needs no
@@ -197,14 +199,14 @@ fn main() -> i64 {
 }
 ```
 
-*Snippet: `snippets/effects_13.ax`*
+*Snippet: `snippets/effects_15.ax`*
 
 `total` performs nothing: `Quiet` answers `say`, `x * x` performs nothing, `half` fails only for a negative number, 10 is none, and the `if`
 says that `n` is none. `half(n)` without the `if` is refused. `ax effects f.ax` shows this for each function, or for one with
 `ax effects f.ax total`:
 
 ```
-total (docs/reference/snippets/effects_13.ax:29)  performs nothing; it states nothing
+total (docs/reference/snippets/effects_15.ax:29)  performs nothing; it states nothing
     not say: :30 show, answered by the handler Quiet at :30
     not fail: :32 half, only when n < 0, and here n is 10
     not fail: :33 half, only when n < 0, and here n >= 0
@@ -402,6 +404,113 @@ handler cannot state this; the check works it out.
 - A list or dictionary under two types: after `let b: List[() -> i64 performs Log] = a` a function that logs can get into `a` through `b`.
 
 An operation that gets past the check and finds no handler stops the program and is named.
+
+## Effects with a type parameter
+
+An effect can leave a type open. The handler says what it is, after `for`:
+
+```artex
+// An effect with a type parameter. A handler says what it is.
+effect State[S] {
+    get_s() -> S
+    put_s(x: S) -> i64
+}
+
+handler Words(c: List[Str]) for State[Str] {
+    get_s() => resume(c[0])
+    put_s(x) => {
+        set(c, 0, x)
+        resume(0)
+    }
+}
+
+handler Count(c: List[i64]) for State[i64] {
+    get_s() => resume(c[0])
+    put_s(x) => {
+        set(c, 0, x)
+        resume(0)
+    }
+}
+
+fn shout() -> i64 performs State[Str] {
+    put_s("${get_s()}!")
+}
+
+// works in every state: the call says what `T` is
+fn swap[T](x: T) -> T performs State[T] {
+    let old = get_s()
+    put_s(x)
+    old
+}
+
+fn main() -> i64 {
+    with Words(["hello"]) {
+        shout()
+        print(swap("bye"))
+        with Count([1]) {
+            put_s(get_s() + 41)
+            print(get_s())
+        }
+        print(get_s())
+    }
+    0
+}
+```
+
+*Snippet: `snippets/effects_13.ax`*
+
+Output:
+
+```
+hello!
+42
+bye
+```
+
+The handler that answers a call decides the types there, so each block has its own:
+
+```artex
+// Expected to FAIL `ax check`: under `Words` the state is a `Str`.
+effect State[S] {
+    get_s() -> S
+    put_s(x: S) -> i64
+}
+
+handler Words(c: List[Str]) for State[Str] {
+    get_s() => resume(c[0])
+    put_s(x) => {
+        set(c, 0, x)
+        resume(0)
+    }
+}
+
+fn main() -> i64 {
+    with Words(["hello"]) {
+        put_s(3)
+    }
+    0
+}
+```
+
+*Snippet: `snippets/effects_14_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0005]: type error in `main`: argument 1 of the operation `put_s` is a `Str` here, got `Int`
+  --> docs/reference/snippets/effects_14_err.ax:17:15
+   |
+17 |         put_s(3)
+   |               ^
+help: the handler around the call says what `State` works with, or the row of the function
+```
+
+- A handler of such an effect has to write its type. `for State[Dyn]` takes and gives values of any type.
+- A row can write it too, `performs State[Str]`, also in the type of a parameter: `f: () -> i64 performs (State[Str], E)`. A function whose row
+  says `State[i64]` cannot be called, or passed on, where the state is a `Str`.
+- Where nothing says the type, it is `Dyn` at the call: in a function without a row, in one whose row says only `State`, and for a capability that was passed on as a
+  value. The program then stops with a type mismatch when a value of another type reaches the clause or a place that has a type.
+- The payload that `try .. handle` gives is `Dyn`, because operations with different types can end the same block.
 
 ## Failures: `try ... handle`
 
@@ -701,7 +810,8 @@ Output:
 - Defaults, named arguments and `where` work as in a function call, and a wrong count or type is
   `AX0005`. Leaving the arguments out, or giving some to a handler that has no parameters, is `AX0025`.
 - An operation parameter with the same name hides the handler's parameter in that clause.
-- A parameter cannot be assigned or carry a grade such as `lin`. A handler has no type parameters.
+- A parameter cannot be assigned or carry a grade such as `lin`. A handler has no type parameters: it writes the type that it
+  handles, `for State[Str]`.
 - A program is native with such a handler if it is native with one that takes nothing.
 
 ## Native and interpreter tiers
@@ -799,4 +909,4 @@ something takes the value as a parameter ([above](#handlers-that-take-values)).
 - Native code for a function that performs operations and is stored (in a list or a field) before the call: such a program runs on the interpreter.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows), ADR-0296 (derived rows), ADR-0294 (functions and function types).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows), ADR-0294 (functions and function types), ADR-0296 (derived rows), ADR-0298 (types of operations).*
