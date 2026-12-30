@@ -18,7 +18,7 @@ Several modules define the same name (`map`, `sort`, `fold`, `join`, `find`, `re
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 396 of the 1097
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 398 of the 1133
 functions (private helpers included) are pure:
 
 | Module | pure / all | Why the others are not |
@@ -28,6 +28,7 @@ functions (private helpers included) are pure:
 | `args` | 0/35 | they fill lists and dicts |
 | `bytes` | 24/69 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
+| `dns` | 2/8 | names and messages are made in a buffer |
 | `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
 | `io` | 1/8 | reading input and files is I/O |
@@ -38,7 +39,7 @@ functions (private helpers included) are pure:
 | `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
 | `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
 | `http` | 3/97 | they read and change a message, or write to a buffer |
-| `net` | 2/43 | sockets, raw memory |
+| `net` | 2/67 | sockets, raw memory |
 | `option` | 10/11 | `unwrap` performs `opt_fail` |
 | `proc`, `region` | 0/7, 0/2 | processes, region brackets |
 | `time` | 14/20 | the clock and `sleep_ms`; the date functions are pure |
@@ -50,7 +51,7 @@ functions (private helpers included) are pure:
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
 | `encoding`, `log` | 2/20, 3/15 | a `Buf` is raw memory; a log is written |
-| `fs`, `fake`, `process`, `stream` | 0/39, 0/46, 0/19, 0/27 | they read, write, or change a buffer |
+| `fs`, `fake`, `process`, `stream` | 0/39, 0/50, 0/19, 0/27 | they read, write, or change a buffer |
 | `path` | 12/12 | |
 | `sys` | 6/86 | system calls |
 | `t3` | 5/5 | |
@@ -1627,6 +1628,7 @@ Three MB at once with our own backend: base64 151 MB/s and back 90, hex 76 and b
 | `MemoryPrograms(p)` | the handler for `Exec`; pipes are in `p.streams` |
 | `wires()`, `MemoryNetwork(n)` | connections without sockets / the handler for `Net`; what goes over them is in `n.streams`, so install `MemoryStreams(n.streams)` too |
 | `coming(n, s)`, `silent(n, fd)`, `said_to(n, fd)` | a client that has sent `s` and ends, for the next `accept`; its descriptor / it stays connected and says no more / what was written to it |
+| `answering(n, f)` | name servers in memory: `f(address, message, over_tcp)` answers a list of messages, and an empty one is silence |
 | `MemoryLog(list)`, `logged(list)` | the handler for `Log`, which adds each record to the list / the records as lines without the time |
 
 The disk knows files, directories and symbolic links, and gives the errors the system gives; a test runs the same random operations on both. It keeps rights and
@@ -1686,7 +1688,7 @@ TCP over IPv4 and IPv6. Making a connection is the effect `Net`: `with Network {
 [`std::stream`](#stdstream-reading-and-writing-with-a-buffer).
 
 ```artex
-use std::net::{Net, Network, accept, close, connect, listen, local, stop}
+use std::net::{Names, Net, Network, accept, close, connect, ip_text, listen, local, lookup, stop}
 use std::option::{Err, None, Ok, Some, unwrap}
 use std::stream::{Stream, Streams, flush, line, put_line, reader, writer}
 use std::sys::{text}
@@ -1708,7 +1710,8 @@ fn hello() -> Str performs Net, Stream, opt_fail {        // `?` leaves with an 
 fn main() -> i64 {
     with Network { with Streams {
         try { print(hello()) } handle OptFail(_) => print("no connection")
-        match connect("nowhere", 80) { Ok(_) => print("?"), Err(e) => print(text(e)) }
+        // these two texts stand for /etc/hosts and /etc/resolv.conf
+        with Names("10.0.0.7 db", "") { match lookup("db") { Ok(ips) => print(ip_text(ips[0])), Err(e) => print(text(e)) } }
     } }
     0
 }
@@ -1716,19 +1719,32 @@ fn main() -> i64 {
 
 ```text
 hello
-connect to nowhere:80: address not available
+10.0.0.7
 ```
 
 | Function | Meaning |
 |---|---|
 | `listen(host, port, waiting: 128) -> Result[Listener, Error]` | `"127.0.0.1"` for programs on this machine, `"0.0.0.0"` or `"::"` for everybody. There is no default |
 | `accept(l) -> Result[Conn, Error]` / `stop(l)` | the next connection / take no more |
-| `connect(host, port, ms: 30000) -> Result[Conn, Error]` | an address or `"localhost"`; names are not looked up yet |
+| `connect(host, port, ms: 30000) -> Result[Conn, Error]` | an address or a name. `ms` is for all of it. The addresses of a name are tried in turn |
+| `lookup(name, ms: 10000) -> Result[List[Bytes], Error]` | the addresses of a name, IPv6 and IPv4 in turn |
+| `Names(hosts, settings)` | a handler to put inside `with Network`: these texts instead of /etc/hosts and /etc/resolv.conf |
+| `hosts_of(text, name)`, `resolver_of(text) -> Resolver` | read such texts |
 | `limit(c, ms)`, `close(c)` | how long a read or a write may wait / end it: 0, or an error below 0 |
 | `local(l)`, `here(c)`, `there(c)` `-> Result[Addr, i64]` | the addresses of a listener, of this side and of the other side |
 | `ip_of(s) -> Option[Bytes]`, `ip_text(ip)`, `addr_text(a)` | 4 or 16 bytes from text / and back / with the port |
 
 A peer that is gone is the error `-EPIPE` of a write and does not end the program.
+
+Names: first /etc/hosts, then the servers in /etc/resolv.conf over UDP, and over TCP when an answer is too long. The next server is asked when one is silent or
+fails. `localhost` and the names below it are this machine, and nobody is asked. A name with a dot (`ndots`) is asked for as it is and never with the
+endings of `search`. The error is `-ENOHOST` when the name is not known, `-ENODNS` when no server answers, `-ETIMEDOUT` when the time is up.
+
+- Nothing is remembered: each `connect` asks again. /etc/nsswitch.conf is not read, and there is no DNSSEC and no encryption.
+- On a Mac, names that only a VPN or Bonjour (`.local`) knows are not found, since they are not in /etc/resolv.conf.
+- Only letters, digits, `-` and `_` can be in a name; others have to be written in their `xn--` form.
+
+`std::dns` has the messages alone, as functions over bytes: `wire_name(s)`, `question(id, name, kind)` and `answer_of(bytes, id, name, kind)`.
 
 ## `std::http`: HTTP/1.1
 
