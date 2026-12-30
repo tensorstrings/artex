@@ -1,0 +1,535 @@
+// selfhost/opin.ax - the operations of an instance, written out where they are called.
+//
+// After ifc_pass (iface.ax) an operation is a call of the instance's function: `x * y` at `T = f64` is `$im$Num$f64$mul(x, y)`.
+// The call hides from every later pass that this is a product of two floats. Here the body of a small operation takes the place
+// of the call, so the copy of a generic function for f64 is the text a person would write for f64, and all that is built for
+// that applies to it: loops with doubles in registers, no boxes (fdbl.ax), the fast loops of floop.ax.
+//
+// A struct that such an operation makes, and that only gives away its fields, is not made at all: `Du(a, b).v` is `a`. And a
+// struct that a loop carries is carried as its fields (`oi_split`) when that saves one in each pass.
+//
+// WHAT STAYS THE SAME. The arguments are worked out once each, in their order, before the body: in a `let` when that is not
+// plain to see (`oi_line`). A name of the body gets a new name (`$oi<n>`), so none can catch another. A body that uses a name
+// which the caller has bound to something else is left as a call. A place in the source stays the place of the operation.
+// A value whose type is not the declared one keeps its check (`@ty:`). An operation that calls itself, has a loop, a lambda, a
+// `match` or a handler, or is large, stays a call. What the operation does is what the instance says, also for f64.
+// Programs without a `structure` do not come here.
+
+use ast
+use ast::{ae_span, surface_fn}
+use iface::{ifc_txt}
+use parse::{hz_fbuiltin, set_body}
+use reach::{rch_kids}
+use table::{tb_binds, tb_kids, tb_with}
+use typeck::{fe_arm, fe_cap, fe_def_env, fe_lam, fe_let, fe_scrut, fe_try, tc, tl_tab, type_loops}
+
+fn oi_most() -> i64 { 600 }                 // the largest body that is written out, in nodes of the tree
+fn oi_grow() -> i64 { 6000 }                // no function grows by more than this
+fn oi_op(f: Str) -> Bool { ord(f) == 36 && (substr(f, 0, 4) == "$im$" || substr(f, 0, 8) == "$sp$$im$") }
+/// a name that this module made: bound once in the whole program
+pub fn oi_own(x: Str) -> Bool { ord(x) == 36 && substr(x, 0, 3) == "$oi" }
+fn oi_new(st: Dyn) -> Str { let n = get(st, "n")  insert(st, "n", n + 1)  "$oi${int_to_str(n)}" }
+fn oi_any(e: AE) -> Bool {
+    if match e { ACall(f, a, sp) => oi_op(f), _ => false } { return true }
+    for k in rch_kids(e) { if oi_any(k) { return true } }
+    false
+}
+fn oi_size(e: AE) -> i64 { var n := 1  for k in tb_kids(e) { n := n + oi_size(k) }  n }
+// a value that is there already: to name it twice costs nothing and does nothing
+fn oi_atom(e: AE) -> Bool { match e { ANum(n, sp) => true, AStr(s, sp) => true, AVar(x, sp) => true, ACall(f, a, sp) => f == "fval", ACtor(t, a, sp) => len(a) == 0, _ => false } }
+
+/// the pass, for native code and the interpreters alike.
+pub fn opin(ft: Dyn) -> i64 {
+    if !has(ft, "@ifc") || has(ft, "@opin") { return 0 }
+    insert(ft, "@opin", 1)
+    let ks = []
+    for k in keys(ft) { if ord(k) != 64 && oi_any(get(get(ft, k), 1)) { push(ks, k) } }
+    if len(ks) == 0 { return 0 }
+    type_loops(ft)
+    let st = insert(insert(insert(insert(insert(dict(), "ft", ft), "n", 0), "defs", dict()), "in", false), "left", 0)
+    for k in ks {
+        if oi_op(k) { oi_def(k, st) }
+        else {
+            let rec = get(ft, k)
+            insert(st, "left", oi_grow())
+            insert(ft, k, set_body(rec, oi_w(get(rec, 1), fe_def_env(k, rec, ft), st)))
+        }
+    }
+    oi_split(ks, st)
+    0
+}
+
+// ── what can be written out ──
+// The function as [parameters, body, their types, the names it uses of the program]; [] when it stays a call.
+fn oi_def(f: Str, st: Dyn) -> Dyn {
+    let ds = get(st, "defs")
+    if has(ds, f) { return get(ds, f) }
+    insert(ds, f, [])                       // while it is worked out: a call of itself stays a call
+    let ft = get(st, "ft")
+    let rec = get(ft, f)
+    let te = fe_def_env(f, rec, ft)
+    let was = get(st, "in")
+    let left = get(st, "left")
+    insert(st, "in", true)
+    insert(st, "left", oi_grow())
+    let b = oi_w(get(rec, 1), te, st)
+    insert(st, "in", was)
+    insert(st, "left", left)
+    if oi_op(f) { insert(ft, f, set_body(rec, b)) }
+    let mine = dict()
+    for p in get(rec, 0) { insert(mine, p, 1) }
+    let used = dict()
+    if oi_size(b) > oi_most() || !oi_plain(b, mine, used) { return [] }
+    let ret: Str = get(rec, 5)
+    let out = if ret == "Dyn" || ifc_txt(tc(b, te, ft)) == ret { b } else { ACall("@ty:${ret}", [b], 0 - 1) }
+    let d = [get(rec, 0), out, get(rec, 4), keys(used)]
+    insert(ds, f, d)
+    d
+}
+// only sums, comparisons, fields, constructors, `let`, `if` and calls by name. `used`: the names from outside.
+fn oi_plain(e: AE, mine: Dyn, used: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => { if !has(mine, x) { insert(used, x, 1) }  return true },
+        ALet(x, v, b) => { return (ord(x) != 36 || oi_own(x)) && oi_plain(v, mine, used) && oi_plain(b, insert(dict_copy(mine), x, 1), used) },
+        ACall(f, a, sp) => {
+            if has(mine, f) || f == "resume" || f == "defer" { return false }
+            if ord(f) == 64 { if substr(f, 0, 4) != "@ty:" { return false } }
+            else if ord(f) == 36 { if substr(f, 0, 4) != "$im$" && substr(f, 0, 4) != "$sp$" { return false } }
+            else { insert(used, f, 1) }
+        },
+        AMatch(s, arms) => { return false }, ALam(p, t, b) => { return false }, AWith(h, b) => { return false }, AWithCap(c, h, b) => { return false },
+        ATry(b, m, h) => { return false }, APerform(c, o, a) => { return false },
+        _ => { 0 },
+    }
+    for k in tb_kids(e) { if !oi_plain(k, mine, used) { return false } }
+    true
+}
+// A function without a bound that an operation calls, small and with a type at each place: `er(..)` in the instance for a value
+// with its error. Written out only inside of operations.
+fn oi_help(f: Str, st: Dyn) -> Bool {
+    let ft = get(st, "ft")
+    if !(get(st, "in") as Bool) || ord(f) == 64 || ord(f) == 36 || !has(ft, f) { return false }
+    let rec = get(ft, f)
+    if len(get(rec, 2)) + len(get(rec, 3)) + len(get(rec, 7)) > 0 || !oi_known(get(rec, 5), ft) { return false }
+    for t in get(rec, 4) { if !oi_known(t, ft) { return false } }
+    for g in get(rec, 6) { if len(g) > 0 { return false } }
+    for k in ["@row:", "@prow:", "@pstrict:", "@fpre:", "@defect:", "@dbound:", "@nalloc:"] { if has(ft, "${k}${f}") { return false } }
+    for k in ["@single:", "@mut:", "@defer:"] { if has(ft, k) && has(get(ft, k), f) { return false } }
+    oi_size(get(rec, 1)) <= oi_most()
+}
+fn oi_known(t: Str, ft: Dyn) -> Bool { t == "f64" || t == "i64" || t == "Bool" || (has(ft, "@s:${t}") && !has(ft, "@tp:${t}")) }
+
+// ── the walk ──
+fn oi_l(xs: Dyn, te: Dyn, st: Dyn) -> Dyn { let out = []  for x in xs { push(out, oi_w(x, te, st)) }  out }
+fn oi_w(e: AE, te: Dyn, st: Dyn) -> AE {
+    let ft = get(st, "ft")
+    match e {
+        ANum(n, sp) => e, AStr(s, sp) => e, AVar(x, sp) => e,
+        ALet(x, v, b) => { let v2 = oi_w(v, te, st)  oi_let(x, v2, oi_w(b, fe_let(x, v2, te, ft), st), st) },
+        ACall(f, a, sp) => {
+            let a2 = oi_l(a, te, st)
+            if !oi_op(f) && !oi_help(f, st) || has(te, f) || !has(ft, f) { return ACall(f, a2, sp) }
+            let d = oi_def(f, st)
+            if len(d) == 0 || len(a2) != len(d[0]) { return ACall(f, a2, sp) }
+            for x in d[3] { if has(te, x) { return ACall(f, a2, sp) } }
+            let n = oi_size(get(d, 1))
+            if n > get(st, "left") { return ACall(f, a2, sp) }
+            insert(st, "left", get(st, "left") - n)
+            oi_put(d, a, a2, te, st)
+        },
+        ACtor(t, a, sp) => {
+            let c = ACtor(t, oi_l(a, te, st), sp)
+            if oi_exact(t, a, te, ft) { c } else { ACall("@ty:${t}", [c], sp) }
+        },
+        AMatch(s, arms) => {
+            let s2 = oi_w(s, te, st)
+            let sy = fe_scrut(s2, te, ft)
+            let out = []
+            for a in arms { push(out, match a { Arm(p, g, b) => { let ae = fe_arm(p, sy, te, ft)  Arm(p, oi_l(g, ae, st), oi_w(b, ae, st)) } }) }
+            AMatch(s2, out)
+        },
+        AField(b, f) => oi_field(oi_w(b, te, st), f, st),
+        AWith(h, b) => AWith(h, oi_w(b, te, st)),
+        ALam(p, pty, b) => ALam(p, pty, oi_w(b, fe_lam(p, pty, te, ft), st)),
+        ATry(b, m, h) => ATry(oi_w(b, te, st), m, oi_w(h, fe_try(m, te, ft), st)),
+        AWithCap(c, h, b) => AWithCap(c, h, oi_w(b, fe_cap(c, te), st)),
+        APerform(r, o, a) => APerform(oi_w(r, te, st), o, oi_l(a, te, st)),
+        _ => tb_with(e, oi_l(tb_kids(e), te, st)),
+    }
+}
+// Has each value of a struct the type of its field? If not, the struct is made, with its checks, and nobody looks inside.
+fn oi_exact(t: Str, a: Dyn, te: Dyn, ft: Dyn) -> Bool {
+    if !has(ft, "@s:${t}") || len(a) != len(get(ft, "@s:${t}")) { return true }
+    let fs = get(ft, "@s:${t}")
+    let tps = if has(ft, "@tp:${t}") { get(ft, "@tp:${t}") } else { [] }
+    for i in 0..len(a) {
+        let want: Str = fs[i][1]
+        if want != "Dyn" && ifc_txt(tc(get(a, i), te, ft)) != want {
+            var open := false
+            for p in tps { if p == want { open := true } }
+            if !open { return false }
+        }
+    }
+    true
+}
+// the body of `d` for the call with the arguments `a`; `raw`: the same as they were, whose types are read off quickly
+fn oi_put(d: Dyn, raw: Dyn, a: Dyn, te: Dyn, st: Dyn) -> AE {
+    let ps = d[0]
+    let vs = []
+    let far = dict()                        // the parameters whose argument has something to do
+    var flt := true
+    for i in 0..len(ps) {
+        let want: Str = d[2][i]
+        let v = if want == "Dyn" || ifc_txt(tc(get(raw, i), te, get(st, "ft"))) == want { get(a, i) } else { ACall("@ty:${want}", [get(a, i)], 0 - 1) }
+        push(vs, v)
+        if !oi_atom(v) { insert(far, ps[i], len(far))  if want != "f64" { flt := false } }
+    }
+    let m = dict()
+    let see = insert(insert(dict(), "next", 0), "done", false)
+    if len(far) > 0 && !(flt && oi_line(get(d, 1), far, see) && get(see, "next") == len(far)) {
+        for i in 0..len(ps) { insert(m, ps[i], if has(far, ps[i]) { AVar(oi_new(st), 0 - 1) } else { get(vs, i) }) }
+        var b := oi_sub(get(d, 1), m, st)
+        for j in 0..len(ps) {
+            let i = len(ps) - 1 - j
+            if has(far, ps[i]) { match get(m, ps[i]) { AVar(x, sp) => { b := oi_let(x, get(vs, i), b, st)  0 }, _ => 0 } }
+        }
+        return b
+    }
+    for i in 0..len(ps) { insert(m, ps[i], get(vs, i)) }
+    oi_sub(get(d, 1), m, st)
+}
+// Does the body read each of the parameters `far` once, in their order, and before it does anything itself? Then the
+// arguments can stand in their places. For floats only: an integer sum can stop the program, and must name its own place.
+fn oi_line(e: AE, far: Dyn, see: Dyn) -> Bool {
+    match e {
+        AVar(x, sp) => {
+            if !has(far, x) { return true }
+            if get(see, "done") || get(far, x) != get(see, "next") { return false }
+            insert(see, "next", get(see, "next") + 1)
+            return true
+        },
+        AIf(c, t, el) => { return oi_line(c, far, see) && !oi_reads(t, far) && !oi_reads(el, far) },
+        AAnd(a, b) => { return oi_line(a, far, see) && !oi_reads(b, far) },
+        AOr(a, b) => { return oi_line(a, far, see) && !oi_reads(b, far) },
+        _ => { 0 },
+    }
+    for k in tb_kids(e) { if !oi_line(k, far, see) { return false } }
+    if !oi_atom(e) { insert(see, "done", true) }
+    true
+}
+fn oi_reads(e: AE, far: Dyn) -> Bool {
+    match e { AVar(x, sp) => { return has(far, x) }, _ => { 0 } }
+    for k in tb_kids(e) { if oi_reads(k, far) { return true } }
+    false
+}
+// a body with values for its names, and new names for those it binds. The place of a name stays.
+fn oi_sub(e: AE, m: Dyn, st: Dyn) -> AE {
+    match e {
+        AVar(x, sp) => if has(m, x) { oi_at(get(m, x), sp) } else { e },
+        ALet(x, v, b) => { let y = oi_new(st)  let v2 = oi_sub(v, m, st)  oi_let(y, v2, oi_sub(b, insert(dict_copy(m), x, AVar(y, 0 - 1)), st), st) },
+        AField(b, f) => oi_field(oi_sub(b, m, st), f, st),
+        _ => { let k = []  for x in tb_kids(e) { push(k, oi_sub(x, m, st)) }  tb_with(e, k) },
+    }
+}
+fn oi_at(e: AE, sp: i64) -> AE { match e { AVar(x, s) => AVar(x, sp), ACall(f, a, s) => if f == "fval" { ACall(f, a, sp) } else { e }, _ => e } }
+
+// ── structs that are not made ──
+fn oi_struct(t: Str, a: Dyn, st: Dyn) -> Bool { let ft = get(st, "ft")  len(a) > 0 && has(ft, "@s:${t}") && len(get(ft, "@s:${t}")) == len(a) }
+fn oi_index(t: Str, f: Str, st: Dyn) -> i64 { let fs = get(get(st, "ft"), "@s:${t}")  for i in 0..len(fs) { if fs[i][0] == f { return i } }  0 - 1 }
+// `b.f`, without the struct when it is made right here
+fn oi_field(b: AE, f: Str, st: Dyn) -> AE {
+    match b {
+        ACtor(t, a, sp) => {
+            let i = if oi_struct(t, a, st) { oi_index(t, f, st) } else { 0 - 1 }
+            if i < 0 { AField(b, f) } else { let x = oi_new(st)  oi_let(x, b, AField(AVar(x, sp), f), st) }
+        },
+        ALet(x, v, c) => if oi_own(x) { oi_let(x, v, oi_field(c, f, st), st) } else { AField(b, f) },
+        _ => AField(b, f),
+    }
+}
+// `let x = v  b`. When `v` makes a struct, its values get names and `x.f` is the name of the value.
+fn oi_let(x: Str, v: AE, b: AE, st: Dyn) -> AE {
+    match v {
+        ALet(y, w, c) => if oi_own(y) { oi_let(y, w, oi_let(x, c, b, st), st) } else { ALet(x, v, b) },
+        ACtor(t, a, sp) => {
+            if !oi_struct(t, a, st) { return ALet(x, v, b) }
+            let vs = []
+            let late = []
+            var bs := []
+            for e in a {
+                let ok = match e { AVar(y, s) => if oi_own(y) { true } else { if len(bs) == 0 { let d = dict()  tb_binds(b, d)  bs := [d] }  !has(bs[0], y) && y != x }, _ => oi_atom(e) }
+                if ok { push(vs, e) } else { let y = oi_new(st)  push(vs, AVar(y, 0 - 1))  push(late, [y, e]) }
+            }
+            let b2 = oi_proj(b, x, t, vs, st)
+            var r := oi_sink(x, ACtor(t, vs, sp), b2, oi_count(b2, x))
+            for j in 0..len(late) { let p = get(late, len(late) - 1 - j)  r := oi_let(get(p, 0), get(p, 1), r, st) }
+            r
+        },
+        AVar(y, sp) => if oi_own(x) && oi_own(y) { oi_same(b, x, y, st) } else { ALet(x, v, b) },
+        _ => ALet(x, v, b),
+    }
+}
+// `y` for `x`. Both are names of this module, so each is bound once and means the same everywhere.
+fn oi_same(e: AE, x: Str, y: Str, st: Dyn) -> AE {
+    match e {
+        AVar(z, sp) => if z == x { AVar(y, sp) } else { e },
+        ALam(p, t, b) => ALam(p, t, oi_same(b, x, y, st)),
+        AWith(h, b) => AWith(h, oi_same(b, x, y, st)),
+        AWithCap(c, h, b) => AWithCap(c, h, oi_same(b, x, y, st)),
+        ATry(b, m, h) => ATry(oi_same(b, x, y, st), m, oi_same(h, x, y, st)),
+        APerform(c, o, a) => { let k = []  for z in a { push(k, oi_same(z, x, y, st)) }  APerform(oi_same(c, x, y, st), o, k) },
+        _ => { let k = []  for z in tb_kids(e) { push(k, oi_same(z, x, y, st)) }  tb_with(e, k) },
+    }
+}
+// `x.f` as the value of that field, as far as `x` is the same name. What runs later or elsewhere (a lambda, a handler) is left.
+fn oi_proj(e: AE, x: Str, t: Str, vs: Dyn, st: Dyn) -> AE {
+    match e {
+        AField(b, f) => {
+            let i = match b { AVar(y, sp) => if y == x { oi_index(t, f, st) } else { 0 - 1 }, _ => 0 - 1 }
+            if i >= 0 { oi_at(get(vs, i), ae_span(b)) } else { oi_field(oi_proj(b, x, t, vs, st), f, st) }
+        },
+        ALet(y, v, b) => ALet(y, oi_proj(v, x, t, vs, st), if y == x { b } else { oi_proj(b, x, t, vs, st) }),
+        AMatch(s, arms) => {
+            let d = dict()
+            for a in arms { match a { Arm(p, g, b) => oi_pat(p, d) } }
+            if has(d, x) { return AMatch(oi_proj(s, x, t, vs, st), arms) }
+            let k = []
+            for y in tb_kids(e) { push(k, oi_proj(y, x, t, vs, st)) }
+            tb_with(e, k)
+        },
+        _ => { let k = []  for y in tb_kids(e) { push(k, oi_proj(y, x, t, vs, st)) }  tb_with(e, k) },
+    }
+}
+fn oi_pat(p: APat, d: Dyn) -> i64 {
+    match p {
+        PVar(x) => { insert(d, x, 1)  0 },
+        PCtor(t, ps) => { for q in ps { oi_pat(q, d) }  0 },
+        POr(ps) => { for q in ps { oi_pat(q, d) }  0 },
+        _ => 0,
+    }
+}
+// how often `x` is read in `e`, a name that hides it apart
+fn oi_count(e: AE, x: Str) -> i64 {
+    match e {
+        AVar(y, sp) => { return if y == x { 1 } else { 0 } },
+        ALet(y, v, b) => { return oi_count(v, x) + (if y == x { 0 } else { oi_count(b, x) }) },
+        _ => { 0 },
+    }
+    var n := match e { ACall(f, a, sp) => if f == x { 1 } else { 0 }, _ => 0 }
+    for k in rch_kids(e) { n := n + oi_count(k, x) }
+    n
+}
+// The struct `c` made as late as can be, where `x` is wanted as a whole: `n` times in `b`. Its values are names and constants, so
+// it does not matter when it is made, and a way through `b` that does not want it does not pay for it.
+fn oi_sink(x: Str, c: AE, b: AE, n: i64) -> AE {
+    if n == 0 { return b }
+    match b {
+        AVar(y, sp) => { return c },
+        ALet(y, v, r) => {
+            let k = oi_count(v, x)
+            if k == 0 { return ALet(y, v, oi_sink(x, c, r, n)) }
+            return if k == n { ALet(y, oi_sink(x, c, v, n), r) } else { ALet(x, c, b) }
+        },
+        AIf(q, t, el) => {
+            let k = oi_count(q, x)
+            if k == 0 { return AIf(q, oi_sink(x, c, t, oi_count(t, x)), oi_sink(x, c, el, oi_count(el, x))) }
+            return if k == n { AIf(oi_sink(x, c, q, n), t, el) } else { ALet(x, c, b) }
+        },
+        AAnd(p, q) => { return if oi_count(q, x) == 0 { AAnd(oi_sink(x, c, p, n), q) } else { ALet(x, c, b) } },
+        AOr(p, q) => { return if oi_count(q, x) == 0 { AOr(oi_sink(x, c, p, n), q) } else { ALet(x, c, b) } },
+        AMatch(s, arms) => { return if oi_count(s, x) == n { AMatch(oi_sink(x, c, s, n), arms) } else { ALet(x, c, b) } },
+        _ => { 0 },
+    }
+    let ks = tb_kids(b)
+    for i in 0..len(ks) {
+        if oi_count(get(ks, i), x) == n {
+            let k = []
+            for j in 0..len(ks) { push(k, if j == i { oi_sink(x, c, get(ks, j), n) } else { get(ks, j) }) }
+            return tb_with(b, k)
+        }
+    }
+    ALet(x, c, b)
+}
+
+// ── structs that a loop carries ──
+// A loop is a function that calls itself with its variables. A variable that is a struct becomes one variable for each field,
+// when the loop then makes fewer structs in a pass. One that is read or handed on as a whole in each pass stays.
+fn oi_split(ks: Dyn, st: Dyn) -> i64 {
+    let ft = get(st, "ft")
+    let kin = dict()                        // a function -> itself and its loops
+    for k in keys(ft) { if ord(k) != 64 { let f = surface_fn(k)  if !has(kin, f) { insert(kin, f, []) }  push(get(kin, f), k) } }
+    let tab = tl_tab(ft)
+    let hs = []
+    let seen = dict()
+    for k in ks {
+        let f = surface_fn(k)
+        if has(kin, f) && !has(seen, f) { insert(seen, f, 1)  for h in get(kin, f) { if substr(h, 0, 6) == "$loop$" { push(hs, h) } } }
+    }
+    for h in hs {
+        if has(tab, h) && has(ft, surface_fn(h)) && !(has(ft, "@mut:") && has(get(ft, "@mut:"), h)) {
+            var ts := []
+            for t in get(get(tab, h), 0) { push(ts, t) }
+            var i := 0
+            var left := 40
+            while i < len(get(get(ft, h), 0)) && i < len(ts) {
+                let r = if left > 0 { oi_try(h, i, get(ts, i), st) } else { [] }
+                left := left - 1
+                if len(r) == 0 { i := i + 1 }
+                else {
+                    // the new variables stand in the place of the old one and are looked at next
+                    let t2 = []
+                    for j in 0..len(ts) { if j == i { for t in get(r, 1) { push(t2, t) } } else { push(t2, get(ts, j)) } }
+                    ts := t2
+                    insert(ft, h, get(r, 0))
+                    for k in get(kin, surface_fn(h)) { if k != h { let q = get(ft, k)  insert(ft, k, set_body(q, oi_calls(get(q, 1), h, i, get(r, 2), st))) } }
+                }
+            }
+            if !has(ft, "@loopbc:${h}") { insert(ft, h, oi_floats(get(ft, h), h, ts)) }
+        }
+    }
+    0
+}
+// The variables of type f64 to which the loop gives a number that it works out: they travel as a double, as parse.ax hz_ptypes
+// says for a loop in which that can be seen without the types.
+fn oi_floats(rec: Dyn, h: Str, ts: Dyn) -> Dyn {
+    let ps = get(rec, 0)
+    if len(ts) != len(ps) { return rec }
+    let bs = dict()
+    oi_binds(get(rec, 1), bs)
+    let ok = dict()
+    for i in 0..len(ps) { if match get(ts, i) { TyF64 => true, _ => false } { insert(ok, get(ps, i), 1) } }
+    let calls = []
+    oi_args(get(rec, 1), h, calls)
+    let out = []
+    for i in 0..len(ps) {
+        var new := has(ok, get(ps, i)) && len(calls) > 0
+        var moved := false
+        for a in calls {
+            let v: AE = get(a, i)
+            if !oi_number(v, bs, ok, 8) { new := false }
+            if match v { AVar(x, sp) => x != get(ps, i) || has(bs, x), _ => true } { moved := true }
+        }
+        push(out, if new && moved { "f64" } else { get(get(rec, 4), i) })
+    }
+    let r = []
+    for j in 0..len(rec) { push(r, if j == 4 { out } else { get(rec, j) }) }
+    r
+}
+// name -> the values that a `let` gives it; one bound by a pattern has a text among them, which is no number
+fn oi_binds(e: AE, bs: Dyn) -> i64 {
+    match e {
+        ALet(x, v, b) => { if !has(bs, x) { insert(bs, x, []) }  push(get(bs, x), v)  0 },
+        AMatch(s, arms) => { let d = dict()  for a in arms { match a { Arm(p, g, b) => oi_pat(p, d) } }  for x in keys(d) { insert(bs, x, [AStr(x, 0 - 1)]) }  0 },
+        _ => 0,
+    }
+    for k in rch_kids(e) { oi_binds(k, bs) }
+    0
+}
+fn oi_args(e: AE, h: Str, out: Dyn) -> i64 {
+    match e { ACall(f, a, sp) => { if f == h { push(out, a)  0 } else { 0 } }, _ => 0 }
+    for k in rch_kids(e) { oi_args(k, h, out) }
+    0
+}
+// is `e`, whose type is f64, a number worked out here, and not one read from a list or a struct?
+fn oi_number(e: AE, bs: Dyn, ok: Dyn, deep: i64) -> Bool {
+    match e {
+        AAdd(a, b) => true, ASub(a, b) => true, AMul(a, b) => true, ADiv(a, b) => true,
+        ACall(f, a, sp) => hz_fbuiltin(f),
+        ALet(x, v, b) => oi_number(b, bs, ok, deep),
+        AIf(c, t, el) => oi_number(t, bs, ok, deep) && oi_number(el, bs, ok, deep),
+        AVar(x, sp) => {
+            if !has(bs, x) { return has(ok, x) }
+            for v in get(bs, x) { if deep == 0 || !oi_number(v, bs, ok, deep - 1) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+// the loop `h` with parameter `i` as its fields: [the new function, their types, their names]; [] when it saves nothing
+fn oi_try(h: Str, i: i64, t: Ty, st: Dyn) -> Dyn {
+    let ft = get(st, "ft")
+    let s = match t { TyApp(n, a) => n, TyCon(n, a) => n, TyEnum(n) => n, _ => "" }
+    if len(s) == 0 || !has(ft, "@s:${s}") || len(get(ft, "@s:${s}")) == 0 { return [] }
+    let rec = get(ft, h)
+    let p: Str = get(get(rec, 0), i)
+    if i < len(get(rec, 6)) && len(get(get(rec, 6), i)) > 0 { return [] }
+    let te = insert(dict(), p, t)
+    let fs = []
+    let ts = []
+    let ns = []
+    let vs = []
+    for f in get(ft, "@s:${s}") {
+        push(fs, f[0])
+        push(ts, fe_scrut(AField(AVar(p, 0 - 1), f[0]), te, ft))
+        let y = oi_new(st)
+        push(ns, y)
+        push(vs, AVar(y, 0 - 1))
+    }
+    let old = get(rec, 1)
+    let b = oi_let(p, ACtor(s, vs, 0 - 1), oi_calls(old, h, i, fs, st), st)
+    if oi_cost(b, h) >= oi_cost(old, h) { return [] }
+    let out = []
+    for j in 0..len(rec) {
+        let v = get(rec, j)
+        if j == 1 { push(out, b) }
+        else if j == 0 { push(out, oi_wide(v, i, ns)) }
+        else if j == 4 { let q = []  for f in fs { push(q, "Dyn") }  push(out, oi_wide(v, i, q)) }
+        else if j == 6 { let q = []  for f in fs { push(q, list()) }  push(out, oi_wide(v, i, q)) }
+        else { push(out, v) }
+    }
+    [out, ts, fs]
+}
+fn oi_wide(xs: Dyn, i: i64, by: Dyn) -> Dyn {
+    let out = []
+    for j in 0..len(xs) { if j == i { for x in by { push(out, x) } } else { push(out, get(xs, j)) } }
+    out
+}
+// each call of `h` with the fields `fs` of argument `i` in its place; every `let` is looked at again on the way
+fn oi_calls(e: AE, h: Str, i: i64, fs: Dyn, st: Dyn) -> AE {
+    match e {
+        ANum(n, sp) => e, AStr(s, sp) => e, AVar(x, sp) => e,
+        ALet(x, v, b) => oi_let(x, oi_calls(v, h, i, fs, st), oi_calls(b, h, i, fs, st), st),
+        ACall(f, a, sp) => {
+            let k = []
+            for x in a { push(k, oi_calls(x, h, i, fs, st)) }
+            if f != h { return ACall(f, k, sp) }
+            let v = get(k, i)
+            let plain = match v { AVar(y, s) => true, _ => false }
+            let y = if plain { "" } else { oi_new(st) }
+            let w = if plain { v } else { AVar(y, 0 - 1) }
+            let q = []
+            for f2 in fs { push(q, AField(w, f2)) }
+            let c = ACall(f, oi_wide(k, i, q), sp)
+            if plain { c } else { oi_let(y, v, c, st) }
+        },
+        AMatch(s, arms) => {
+            let out = []
+            for a in arms { push(out, match a { Arm(p, g, b) => { let g2 = []  for x in g { push(g2, oi_calls(x, h, i, fs, st)) }  Arm(p, g2, oi_calls(b, h, i, fs, st)) } }) }
+            AMatch(oi_calls(s, h, i, fs, st), out)
+        },
+        AWith(n, b) => AWith(n, oi_calls(b, h, i, fs, st)),
+        ALam(p, t, b) => ALam(p, t, oi_calls(b, h, i, fs, st)),
+        ATry(b, m, g) => ATry(oi_calls(b, h, i, fs, st), m, oi_calls(g, h, i, fs, st)),
+        AWithCap(c, n, b) => AWithCap(c, n, oi_calls(b, h, i, fs, st)),
+        APerform(r, o, a) => { let k = []  for x in a { push(k, oi_calls(x, h, i, fs, st)) }  APerform(oi_calls(r, h, i, fs, st), o, k) },
+        _ => { let k = []  for x in tb_kids(e) { push(k, oi_calls(x, h, i, fs, st)) }  tb_with(e, k) },
+    }
+}
+// how many structs are made on the ways through `e` that go on with the loop
+fn oi_loopy(e: AE, h: Str) -> Bool {
+    if match e { ACall(f, a, sp) => f == h, _ => false } { return true }
+    for k in rch_kids(e) { if oi_loopy(k, h) { return true } }
+    false
+}
+fn oi_cost(e: AE, h: Str) -> i64 {
+    match e {
+        ALet(x, v, b) => oi_made(v) + oi_cost(b, h),
+        AIf(c, t, el) => oi_made(c) + (if oi_loopy(t, h) { oi_cost(t, h) } else { 0 }) + (if oi_loopy(el, h) { oi_cost(el, h) } else { 0 }),
+        _ => oi_made(e),
+    }
+}
+fn oi_made(e: AE) -> i64 {
+    var n := match e { ACtor(t, a, sp) => if len(a) > 0 { 1 } else { 0 }, _ => 0 }
+    for k in rch_kids(e) { n := n + oi_made(k) }
+    n
+}
