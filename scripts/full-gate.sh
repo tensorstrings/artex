@@ -46,7 +46,7 @@ r suite env AX_TEST_J="$J" scripts/ax-test.sh &
 r llvmsuite own env AX_BACKEND=llvm AX_TEST_J="$J" scripts/ax-test.sh &
 ( r loops python3 scripts/ax-algebra-fuzz.py 7000 400 "$F" loops; r table python3 scripts/ax-algebra-fuzz.py 7000 100 4 table
   r fuse python3 scripts/ax-algebra-fuzz.py 7000 100 4 fuse; r join python3 scripts/ax-algebra-fuzz.py 7000 200 4 join
-  r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r replay python3 scripts/ax-replay-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4; r bitproof python3 scripts/ax-bits-fuzz.py 1 100 4; r words python3 scripts/ax-word-fuzz.py 1 100 4
+  r tier scripts/ax-tier-fuzz.sh; r split python3 scripts/ax-split-fuzz.py 1 100 4; r replay python3 scripts/ax-replay-fuzz.py 1 100 4; r fnval python3 scripts/ax-fnval-fuzz.py 1 100 4; r kept python3 scripts/ax-kept-fuzz.py 1 100 4; r bitproof python3 scripts/ax-bits-fuzz.py 1 100 4; r words python3 scripts/ax-word-fuzz.py 1 100 4
   r loopexit python3 scripts/ax-loopexit-fuzz.py 1 200 4; r mix python3 scripts/ax-mix-fuzz.py 1 90 4 ) &
 r smoke scripts/native-smoke.sh &
 r lint scripts/lint-own.sh &      # only findings that are not in a lint.baseline fail (ADR-0253)
@@ -70,7 +70,7 @@ r llvmrestricted env -C "$C/tree" AX_BACKEND=llvm scripts/ax-restricted-test.sh 
 wait
 at "all after"
 # every step that wrote a log is judged, also one that this list forgets; the list is for a step that never started
-steps=(lint packages sqlite http llvmhttp dns llvmdns suite llvmsuite loops table fuse join tier split replay fnval bitproof loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted)
+steps=(lint packages sqlite http llvmhttp dns llvmdns suite llvmsuite loops table fuse join tier split replay fnval kept bitproof loopexit mix smoke llvmsmoke demos corpus coremodel $(cd compiler/proofs; ls *.lean selfproof/*.lean | sed 's,.*/,,; s/^/lean-/; s/\.lean$//') owntest-{forms,refuse,divide,self,jit,planted,agree-gc} arrays llvmarrays llvmloops llvmjoin restricted llvmrestricted)
 for f in "$L"/*.log; do n=$(basename "$f" .log); if [[ $n != copy && $n != rebuild && "$f" -nt "$L/.start" && " ${steps[*]} " != *" $n "* ]]; then steps+=("$n"); fi; done
 for n in "${steps[@]}"; do
   if [ "$L/$n.log" -nt "$L/.start" ] && [ "$(tail -n1 "$L"/$n.log 2>/dev/null)" = "rc 0" ]; then echo "$n: ok $(cat "$L"/$n.sec) s | $(tail -n2 "$L"/$n.log | head -1 | cut -c1-110)"; else echo "$n: RED $(cat "$L"/$n.sec 2>/dev/null) s | $(tail -n2 "$L"/$n.log 2>&1 | head -1 | cut -c1-110)"; bad=1; fi
