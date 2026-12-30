@@ -15,7 +15,7 @@
      customers, one future seam). The §11 forks walked with the owner 2026-08-20;
      F4 WIDENED (transitive + lambda-lifting in-campaign). Design ACCEPTED. -->
 ---
-status: accepted; IMPLEMENTED 2026-08-27, V1–V5 all landed — V1 (74bc2e4) the honesty
+status: accepted; decision 2 replaced by ADR-0295 (2026-12-30); IMPLEMENTED 2026-08-27, V1–V5 all landed — V1 (74bc2e4) the honesty
   floor + the arity-floor and front-check riders; V2 (52811b4) fill-gaps seeding, the
   closure-effect semantics stated + the empty-$h addendum; V3 (f5b52b1) caps
   region-scoped for real, sal9 closed; V4 (a9dfd4a) call-site specialization, grad(f)
@@ -56,7 +56,7 @@ false-dead for crossings and false-live for escapes.
    the p2 wording union; p11 demote-or-refuse at the skim gate (the predicates are
    already computed there); and the NEW-4 attribution fix (the upstream zeros become
    abort-shaped so faces stop dying wearing the wr0n fold-coercion diagnosis).
-2. **The semantics: FILL-GAPS / CAPTURED-WINS (V2)** — "lexical where captured,
+2. *(Replaced by ADR-0295: the handler nearest to the call answers.)* **The semantics: FILL-GAPS / CAPTURED-WINS (V2)** — "lexical where captured,
    dynamic where absent." apply_local overlays only the caller keys the captured env
    LACKS. Fixes all four original faces on the honest tier; preserves every working
    capture shape (p7, the HVP carrier); the id-reuse collision dissolves; tier-

@@ -22,7 +22,8 @@ A row that can be wrong is worse than none, since people and programs build on i
    cannot state its row, so it is always worked out.
 4. **A call of a value whose type states a row performs that row**, as it did for parameters (ADR-0266).
 5. **A name in the row of any type must exist**, and `performs` may stand in the type of a `let` and of an alias.
-6. **Which handler answers at run time is as before** (ADR-0265).
+6. **Which handler answers at run time** is decided elsewhere: ADR-0265, and since ADR-0295 the one nearest to the call, always. So the handlers around the
+   place where a lambda is written take nothing out of its row.
 
 It is a pass of its own over the parsed unit, `rows.ax`: the types of the checker carry no rows, and to add them would touch every place that compares types. A unit
 without effects does not run it, so the compiler does not pay for it.

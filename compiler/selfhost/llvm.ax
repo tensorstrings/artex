@@ -25,7 +25,7 @@ use parse::{decl_trunc_err, decl_trunc_toks, elaborate, ghost_view, hz_pat_names
 use ast::{var_site_span, assert_cmp, cx_shown, assert_ops, bool_sp, tupfail_msg, unwind_release}
 use csplit::{cs_inplace, h_once, h_split}
 use ast::{hv_takes, hv_var, is_lst_sp, is_str_sp, plain_sp, narrow_hi, narrow_lo, range_head}
-use eval::{gather_run, group_members, group_size, is_builtin, is_index_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, tst_early_exit_msg, tst_nfail, tst_pick}
+use eval::{tie_early, gather_run, group_members, group_size, is_builtin, is_index_builtin, is_lam, is_math_builtin, is_minmax_builtin, run_program, tst_early_exit_msg, tst_nfail, tst_pick}
 use prep::{locs_pack, prep_run_at, prep_tests_at}
 use ugrade::{ops_of}
 use emit::{alloc, cat, handler_ops, match_is_legacy, member_names, pat_catchall, subs_refutable, try_params}
@@ -2204,6 +2204,7 @@ fn is_mem_intrinsic(f: Str) -> Bool {
     || f == "cell_val"                     // ADR-0152 bxnr.10: cell adoption — native identity (the word IS the value)
     || f == "region_enter" || f == "region_exit"   // ADR-0153 jzbq.3: the region bracket (rt.ax ax_region_enter/exit;
     // raw floor — lib/std/region.ax's `region(f)` is the blessed spelling; both no-op without GC state)
+    || f == "task_tie"                     // ADR-0295: std::task
     || f == "region_promote"               // ADR-0153 jzbq.10: the copy-out promotion primitive (rt.ax
     // ax_region_promote; identity without GC state/outside a region — lib/std/region.ax's `region_result(v)` is the blessed spelling)
 }
@@ -3028,6 +3029,12 @@ fn ll_mem(f: Str, args: Dyn, sp: i64, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
     // region. Emitted UNCONDITIONALLY like the bracket above (byte-identical IR GC/non-GC, the §5c
     // fixpoint argument); rt.ax's ax_region_promote is the IDENTITY without GC state or outside any
     // region. Closures/$buf refuse named; the depth cap dies named (the ax_eq walker's precedent).
+    // task_tie(f): `f` with a note of the handlers that answer here (ADR-0295; eval.ax tie_rows is the twin)
+    else if f == "task_tie" {
+        let v = emit_ll(get(args, 0), buf, ctr, scope)
+        if !hk_on(ctr) { v }
+        else { let t = lltmp(ctr)  push(buf, "${t} = call i64 @ax_rt_hk_tie(i64 ${v}, i64 ${lltag(len(get(get(ctr, "$ft"), "@kops")))}, i64 ${ll_fnptr("rt_hk_task", 1)}, i64 ${ll_fnptr("rt_hk_refuse", 1)})")  t }
+    }
     else if f == "region_promote" {
         let v = emit_ll(get(args, 0), buf, ctr, scope)
         if len(args) > 1 && fs_int(get(args, 0), ctr) { v }   // an integer has no storage (ADR-0211)
@@ -5805,6 +5812,11 @@ fn vd_call(f: Str, vname: Str, args: Str, buf: Dyn, ctr: Dyn) -> Str {
     }
 }
 fn ll_call_osh(f: Str, args: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
+    // one that calls itself inside another handler asks the table from there on, if all it performs is in it (ADR-0295)
+    let ft = get(ctr, "$ft")
+    if has(ft, "@form:${f}") && get_or(ft, "@vdeep:${f}", 0) > 0 && !has(ft, "@oshv:${f}#${osh_ctx_sig(keys(ft), ft, 0, "")}") {
+        return vd_call(f, ll_sym(f, cabi_of(ctr)), ll_args(args, 0, buf, ctr, scope, ""), buf, ctr)
+    }
     let vname = osh_variant(f, ctr)
     let argstr = hv_args(hv_fkeys(f, ctr), 0, ll_args(args, 0, buf, ctr, scope, ""), buf, ctr, scope)
     vd_call(f, vname, argstr, buf, ctr)
@@ -6294,7 +6306,7 @@ fn msw_drivable_call(f: Str, args: Dyn, sp: i64, ctr: Dyn, seen: Dyn, bound: Dyn
     else if f == "region_exit" { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     // region_promote (ADR-0153 jzbq.10): replay-safe like the bracket — the copy is a fresh
     // deterministic allocation per run (arena-per-run semantics make each run's promotion its own).
-    else if f == "region_promote" { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
+    else if f == "region_promote" || f == "task_tie" { msw_drivable_args(args, 0, ctr, seen, bound, born, wide) }
     // the ABORT gate's widening (ADR-0135 V3): one-shot + remainder-kill makes the full mem family
     // safe there — it runs at most once and never past an abort. The DRIVER gate (wide = 0) takes
     // only the birth-licensed arms above; a store through a pre-existing pointer stays its line.
@@ -7883,9 +7895,11 @@ fn hk_defs(ft: Dyn, buf: Dyn, gbuf: Dyn, sbuf: Dyn) -> i64 {
     if !has(ft, "@kops") { return 0 }
     let src = read_or_empty(rt_src_path())
     let k = dr_find(src, "\n//@kept\n", 0)
-    let rft = ll_parse_unit("fn ax_rt_hk_st() -> i64 { 0 }\nfn ax_cap_dead(m: i64) -> i64 { 0 }\nfn ax_raw_alloc(n: i64) -> i64 { 0 }\n${substr(src, k + 1, dr_find(src, "\n//@manual\n", 0) - k)}")
+    let rft = ll_parse_unit("fn ax_rt_hk_st() -> i64 { 0 }\nfn ax_cap_dead(m: i64) -> i64 { 0 }\nfn ax_raw_alloc(n: i64) -> i64 { 0 }\nfn ax_make_closure(f: i64, n: i64, a: i64) -> i64 { 0 }\n${substr(src, k + 1, dr_find(src, "\n//@manual\n", 0) - k)}")
     elaborate(rft)
-    for f in keys(rft) { if len(f) > 9 && substr(f, 0, 9) == "ax_rt_hk_" && f != "ax_rt_hk_st" { ll_func(f, get(rft, f), buf, gbuf, sbuf, rft, 1, list()) } }
+    let off = ["ax_rt_hk_st"]
+    if !has(ft, "@ktie") { for f in ["tie", "note", "task", "bar", "refuse"] { push(off, "ax_rt_hk_${f}") } }
+    for f in keys(rft) { if len(f) > 9 && substr(f, 0, 9) == "ax_rt_hk_" && !has_elem(off, f) { ll_func(f, get(rft, f), buf, gbuf, sbuf, rft, 1, list()) } }
     0
 }
 fn hk_note(region: Str, why: Str, buf: Dyn, ctr: Dyn) -> i64 {
@@ -7916,6 +7930,11 @@ fn hk_down(exit: Str, buf: Dyn, ctr: Dyn) -> i64 {
     if has(ctr, "@hkd:${exit}") && len(hk_stack(ctr)) > get(ctr, "@hkd:${exit}") { hk_back(get(hk_stack(ctr), get(ctr, "@hkd:${exit}")), buf) }
     0
 }
+// In a program with tasks the last capture of such a function is what to say when a task performs `o` and the block of `with h` does not wait for it.
+fn hk_early(t: Str, i: i64, o: Str, h: Str, buf: Dyn, ctr: Dyn) -> i64 {
+    push(buf, "call i64 @ax_rt_hk_cap(i64 ${t}, i64 ${lltag(i)}, i64 ${ll_str(concat(tie_early(o, h), "\n"), buf, ctr)})")
+    0
+}
 fn hk_open(h: Str, ops: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Dyn {
     let ft = get(ctr, "$ft")
     let q = hk_new(buf, ctr)
@@ -7929,7 +7948,9 @@ fn hk_open(h: Str, ops: Dyn, buf: Dyn, ctr: Dyn, scope: Dyn) -> Dyn {
             let free = hv_keys(b, ctr)
             let name = ll_build_define(ps, b, free, ctr)
             let t = lltmp(ctr)
-            push(buf, "${t} = call i64 @ax_rt_hk_clos(i64 ${ll_fnptr(name, len(ps) + 1)}, i64 ${lltag(len(free))}, i64 ${lltag(len(ps) + 1)})")
+            let ties = has(ft, "@ktie")
+            push(buf, "${t} = call i64 @ax_rt_hk_clos(i64 ${ll_fnptr(name, len(ps) + 1)}, i64 ${lltag(len(free) + (if ties { 1 } else { 0 }))}, i64 ${lltag(len(ps) + 1)})")
+            if ties { hk_early(t, len(free), o, h, buf, ctr) }
             for j in 0..len(free) { push(buf, "call i64 @ax_rt_hk_cap(i64 ${t}, i64 ${lltag(j)}, i64 ${ll_word(get(free, j), buf, ctr, scope)})") }
             push(buf, "call i64 @ax_rt_hk_put(i64 ${get(q, 2)}, i64 ${lltag(i)}, i64 ${t})")
         }
@@ -7956,7 +7977,9 @@ fn hk_block(h: Str, b: AE, buf: Dyn, ctr: Dyn, scope: Dyn) -> Str {
             push(get(ctr, "$fns"), "define i64 @ax_${w}(${ll_sig_n(len(ps) + 1, 0, "")}) nounwind {")
             cat(get(ctr, "$fns"), ["entry:", "%v = call i64 @ax_${name}(${as})", "%l = call i64 @ax_rt_hk_left(i64 %p0)", "ret i64 %v", "}"])
             let t = lltmp(ctr)
-            push(buf, "${t} = call i64 @ax_rt_hk_clos(i64 ${ll_fnptr(w, len(ps) + 1)}, i64 ${lltag(2)}, i64 ${lltag(len(ps) + 1)})")
+            let ties = has(ft, "@ktie")
+            push(buf, "${t} = call i64 @ax_rt_hk_clos(i64 ${ll_fnptr(w, len(ps) + 1)}, i64 ${lltag(if ties { 3 } else { 2 })}, i64 ${lltag(len(ps) + 1)})")
+            if ties { hk_early(t, 2, o, h, buf, ctr) }
             for j in 0..2 { push(buf, "call i64 @ax_rt_hk_cap(i64 ${t}, i64 ${lltag(j)}, i64 ${ll_word(get(free, j), buf, ctr, scope)})") }
             push(buf, "call i64 @ax_rt_hk_put(i64 ${get(q, 2)}, i64 ${lltag(i)}, i64 ${t})")
         }

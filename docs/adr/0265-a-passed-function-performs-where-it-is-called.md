@@ -1,6 +1,6 @@
 # ADR-0265: A passed function performs where it is called
 
-- Status: Accepted (2026-12-29)
+- Status: Accepted (2026-12-29); decision 2 replaced by ADR-0295: the handler nearest to the call answers for a kept lambda too
 - Tags: effects, closures, interpreter, native code
 - Changes: ADR-0139 (a closure keeps the handlers of its creation), ADR-0215 (native only)
 - Tests: `libgaps_tests.ax`, `ad_tests.ax`, `scripts/ax-mix-fuzz.py` (runners)
@@ -16,7 +16,7 @@ made a copy of the callee for the lambda, and there the *innermost* won. So `att
 
 1. A function that is passed to a function performs where it is called: the innermost handler answers. This holds for a named function, a
    lambda, and a lambda with a name (`let f = fn() => ..`, then `run(f)`).
-2. A lambda that is kept as a value and called elsewhere keeps the handlers of its creation, as ADR-0139 says. What they do not handle goes
+2. *(Replaced by ADR-0295.)* A lambda that is kept as a value and called elsewhere keeps the handlers of its creation, as ADR-0139 says. What they do not handle goes
    to the caller, one operation at a time. Before, one captured handler hid all of the caller's.
 3. All evaluators use the same specialization. Where it cannot copy the callee and the callee can handle an operation of the lambda, the lambda
    is marked and takes its handlers from the caller. Such a program runs on the interpreter.
@@ -35,4 +35,4 @@ made a copy of the callee for the lambda, and there the *innermost* won. So `att
   handlers in the callee and in what it calls, not a handler in a function that finds the lambda in a list later.
 - Names do not decide whether a copy is made (artex-h4br). A lambda that reads a name from outside and binds it again (`fn() => { let i = i + 1 .. }`),
   a binding between a named lambda and the call that gets it, and a callee that binds its parameter's name again: the inner name is renamed first.
-- A captured lambda whose `with` has already ended, called inside other handlers, still sees only its own.
+- *(No longer, ADR-0295.)* A captured lambda whose `with` has already ended, called inside other handlers, still sees only its own.

@@ -781,7 +781,7 @@ fn is_mem_builtin(f: Str) -> Bool {
     // "@rgn" birth rid at the CURRENT-MINUS-ONE context so the trail law agrees with native
     // (a promoted value crossing a perform must NOT die; a NESTED promotion still dies with
     // the parent). Outside any region it is the identity — the friendly law, both tiers.
-    || f == "region_promote"
+    || f == "region_promote" || f == "task_tie"
 }
 // ADR-0147 the transparent floor (interp twin): a buffer-address slot accepts a witnessed
 // `$buf` handle as well as a raw i64 address. On this tier the handle is `AVData("$buf",
@@ -2293,6 +2293,10 @@ pub fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
         if is_signal(v) { v }   // never recorded on the trail: the body must not run again on a death
         else if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(get(k, 0), get(k, 1), get(k, 2), v, ftable) } else { v }
     }
+    else if f == "task_tie" && len(args) == 1 && !has(ftable, f) && !has(env, f) {
+        let v = eval(get(args, 0), env, ftable)
+        match v { AVClosure(p, b, eg) => AVClosure(p, b, push(clos_pack(clos_env(eg), clos_grp(eg)), tie_rows(env, ftable))), _ => v }
+    }
     else if f == "@yield" { eval_yield(args, env, ftable) }
     else if f == "@drop" { let v = eval(get(args, 0), env, ftable)  if is_signal(v) { v } else { AVData("$mcap", push(push(list(), AVInt(get(get(env, framekey(as_i(get(env, "$cs")))), 7))), v)) } }
     else if f == "assert" && len(args) > 0 && bi_class_of(f, ftable) == 4 && !has(ftable, f) && !has(env, f) && len(assert_ops(get(args, 0))) == 2 { eval_assert(args, env, ftable, sp) }
@@ -2414,7 +2418,9 @@ pub fn apply_local(c: AV, argv: Dyn, caller: Dyn, ftable: Dyn, sp: i64) -> AV {
         // native tier's closure-arity guard is the twin.
         AVClosure(params, body, eg) => {
             if len(argv) == len(params) {
-                eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, fill_env(clos_env(eg), caller))), ftable)
+                let e0 = fill_env(clos_env(eg), caller)
+                let e1 = if len(eg) > 2 { ctx_put(with_handler(e0, "$tie"), framekey(len(get_h(e0))), [0, get(eg, 2), false]) } else { e0 }
+                eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, e1)), ftable)
             } else {
                 av_pf_die(ftable, sp, callee_arity_msg(len(params), len(argv)))
             }
@@ -2607,6 +2613,38 @@ pub fn perform(op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
     perform_walk(op, argv, stack, len(stack) - 1, env, ftable)
 }
 
+// ─── a task and the handlers around `spawn` (std::task, ADR-0295) ───
+// `task_tie(f)` is `f` with a note of the handlers that answer here: operation -> [place, handler, can its block run again?]. A `try` is not
+// noted. The scope runs the task inside the handlers around itself, so one that stood further in does not wait for the task.
+fn tie_rows(env: Dyn, ft: Dyn) -> Dyn {
+    let out = dict()
+    let st = get_h(env)
+    for k in keys(ft) {
+        if substr(k, 0, 4) == "@op:" {
+            let op = substr(k, 4, len(k) - 4)
+            let r = tie_find(op, st, len(st) - 1, env, ft)
+            if len(r) > 0 { insert(out, op, r) }
+        }
+    }
+    out
+}
+fn tie_find(op: Str, st: Dyn, i: i64, env: Dyn, ft: Dyn) -> Dyn {
+    if i < 0 { return list() }
+    let e = get(st, i)
+    if is_try_entry(e) { return if try_effect(e) == op_effect(op, ft) { list() } else { tie_find(op, st, i - 1, env, ft) } }
+    if e == "$tie" { let r = get_or(get(get(env, framekey(i)), 1), op, list())  return if tie_why(op, r, i) != "" { r } else { tie_find(op, st, i - 1, env, ft) } }
+    if !has(ft, clausekey(e, op)) { return tie_find(op, st, i - 1, env, ft) }
+    [i, e, len(h_split(e, ft)) == 0 && (is_multishot(op, ft) || !is_tail_resume(get(get(ft, clausekey(e, op)), 1)))]
+}
+/// Why a task that runs at place `t` cannot use the handler of the note `r`, or "".
+pub fn tie_why(op: Str, r: Dyn, t: i64) -> Str {
+    if len(r) == 0 { "" }
+    else if get(r, 0) >= t { tie_early(op, get(r, 1)) }
+    else if get(r, 2) { "error: a task performs `${op}`, and the handler `${get(r, 1)}` around its scope can run its block more than once\nhelp: give the task its own handler for `${op}`, or call the function without `spawn`" }
+    else { "" }
+}
+pub fn tie_early(op: Str, h: Str) -> Str { "error: a task performs `${op}`, and the block of `with ${h}` that answers it does not wait for the task\nhelp: open a `group` or `scope` inside `with ${h}`, or give the task its own `${h}`" }
+
 fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
     if i >= 0 {
         let entry = get(stack, i)
@@ -2617,6 +2655,13 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
                 AVData("$abort", if substr(op, 0, 1) == "$" { push(sg, AVInt(1)) } else { sg })
             }
             else { perform_walk(op, argv, stack, i - 1, env, ftable) }
+        } else if entry == "$tie" {
+            let r = get_or(get(get(env, framekey(i)), 1), op, list())
+            let why = tie_why(op, r, i)
+            if why == "" { return perform_walk(op, argv, stack, i - 1, env, ftable) }
+            eprint(why)
+            insert(ftable, "@rtdeath", 1)
+            AVData("$abort", push(push(list(), AVInt(0 - 1)), arg0(argv)))
         } else if has(ftable, clausekey(entry, op)) {
             let sc = h_split(entry, ftable)
             let clause = if len(sc) > 0 { get(sc, op) } else { get(ftable, clausekey(entry, op)) }

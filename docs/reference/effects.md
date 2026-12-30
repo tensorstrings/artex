@@ -174,9 +174,39 @@ Output:
 What `run` handles is no longer the caller's: only `E` is left. Calling `f` counts as performing its row, so a `run` that forgot
 the `with` would be refused.
 
-**Which handler does an operation reach?** A function that is *passed* performs where it is called, so the innermost handler answers:
-the one of `run`, not one around the call of `run`. A lambda that is *kept as a value* and called later (`let f = with A { fn() => op() }`,
-then `with B { f() }`) keeps the handlers around its creation, and takes from its caller only what was not handled there (ADR-0265).
+**Which handler does an operation reach?** The nearest one around the *call* (ADR-0295). So `run(f)` uses the handler of `run`, not one around
+the call of `run`. The same holds for a function that is kept in a variable, a field or a list and called later:
+
+```artex
+effect Log {
+    note(s: Str) -> i64
+}
+
+handler Say(p: Str) for Log {
+    note(s) => {
+        print("${p}: ${s}")
+        resume(0)
+    }
+}
+
+fn main() -> i64 {
+    let f = with Say("a") { fn() => note("hello") }     // made here, not called
+    with Say("b") { f() }
+    0
+}
+```
+
+*Snippet: `snippets/effects_13.ax`*
+
+Output:
+
+```
+b: hello
+```
+
+A handler whose block has ended never answers. If no handler is around the call, the program stops and names the operation. A function that
+must use one certain handler brings it along: `fn() => with Say("a") { note("hello") }`. Only a task of
+[`std::task`](stdlib.md#stdtask-tasks-that-belong-to-a-scope) looks at the handlers around the place where it was started.
 
 ### A function that meets a function type
 
@@ -591,8 +621,7 @@ Output:
 `ax run` compiles natively when it can. When one region of a program cannot be compiled
 natively, the whole program runs on the interpreter tier, typically 2 to 100 times
 slower, after a one-line `note:` that names the region, the construct that forced it, its
-position and the reason (for example a raising function that is stored in a list and called
-from there, [pitfalls](pitfalls.md) 9). `ax check --native f.ax` lists every such construct without building,
+position and the reason. `ax check --native f.ax` lists every such construct without building,
 and `ax build --native-only` refuses the fallback ([tooling](tooling.md)).
 
 Which handler shapes compile natively (ADR-0166):
@@ -603,6 +632,10 @@ Which handler shapes compile natively (ADR-0166):
 - **A function passed as an argument** may perform: the callee is copied for that function, so its performs
   reach the handler directly (ADR-0215). This holds for `map`, `filter` and `fold` of `std::list` and for your own, also when the
   callee installs the handler itself. A lambda with a name (`let f = fn() => ..`, then `run(f)`) counts as passed.
+- **A function that performs and is kept as a value** (in a list, a field, a variable) and called later (ADR-0295). The
+  program keeps a small table with the handlers in force for the operations of such functions. A program without such functions has no table.
+  One case still needs the interpreter: such a function performs inside the block of a handler that can run its block more than once, or of a
+  named handler (`with c = H`) with a clause that does not end in `resume(..)` or itself performs such an operation.
 - **A handler whose clauses all end in `resume(..)`** (tail position) compiles each operation
   to a direct call of the clause. A perform used as a `match` scrutinee, or inside a loop with
   `continue`, is fine.
@@ -678,7 +711,6 @@ something takes the value as a parameter ([above](#handlers-that-take-values)).
 ## Not yet available
 
 - Effect rows as named aliases (`type Row = <a, b>` does not parse).
-- Native code for a function that performs operations and is stored (in a list or a field) before the call: such a program runs on the interpreter.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows), ADR-0294 (functions and function types).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed functions), ADR-0295 (the nearest handler, tasks), ADR-0266 (effects in rows), ADR-0294 (functions and function types).*

@@ -95,8 +95,14 @@ naming the cause. `scripts/ax check --native f.ax` lists every cause without bui
   the body is **replayed** from its start for each resume, on both tiers, so side effects before
   the operation happen again. This is native too. Only a body that could store to raw memory from
   before the handler runs on the interpreter.
-- A lambda that performs an operation, passed to another function inside a `try`, sends the
-  program to the interpreter. Call the performing function directly inside the `try` instead.
+- A function that performs, passed to another function or kept in a list, a field or a variable: native.
+
+## Which handler answers
+
+The nearest one around the **call**, also for a lambda that was made elsewhere and kept. A handler whose block
+has ended never answers. To bind a handler to a function, write it inside: `fn() => with H { op() }`.
+A task of `std::task` uses the handlers around its `scope`. A `with` between `scope` and `spawn` needs a `group`
+inside it, or the program stops when the task performs an operation of that handler.
 
 Prefer `try`/`handle` for errors and tail-resumptive handlers for everything else.
 

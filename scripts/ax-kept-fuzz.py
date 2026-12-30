@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ax-kept-fuzz: random programs that keep functions which perform (in lists, fields, variables, results of functions) and
-call them later, under handlers with and without values, handlers whose clauses ask further out, stop the block or work on after `resume`, `try`, `defer`, loops
-that are left early, and functions that hand them on (ADR-0295). The nearest handler around the call must answer.
+call them later, under handlers with and without values, handlers whose clauses ask further out, stop the block or work on after
+`resume`, `try`, `defer`, loops that are left early, functions that hand them on, and tasks of std::task (ADR-0295).
+The nearest handler around the call must answer.
 The native program must print and stop like both interpreters; one program in three is also run with the collector, one with
 AX_DROPS=check, one with LLVM. A fallback to the interpreter is a failure.
 usage: ax-kept-fuzz.py [seed] [programs] [jobs]"""
@@ -9,7 +10,8 @@ import random,subprocess as S,sys,os,tempfile
 from concurrent.futures import ThreadPoolExecutor
 seed,count,jobs=[int(a) for a in (sys.argv[1:]+['1','100','4'][len(sys.argv)-1:])]
 R=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PRE='''effect Ask { ask(n: i64) -> i64 }
+PRE='''use std::task::{group, scope, spawn}
+effect Ask { ask(n: i64) -> i64 }
 effect Log { note(s: Str) -> i64 }
 effect Fail { fail(n: i64) -> Never }
 effect Stop { stop(n: i64) -> Never }
@@ -43,6 +45,10 @@ handler Into(xs: List[Str]) for Log {
     }
 }
 handler Pre(p: Str) for Log { note(s) => resume(note(p + s)) }
+fn add(ts: List[i64], n: i64) -> i64 {
+    push(ts, n + len(ts))
+    0
+}
 struct Job { run: (i64) -> i64, k: i64 }
 fn quiet(n: i64) -> i64 { n % 13 }
 fn asks(n: i64) -> i64 performs ask { ask(n) + ask(n + 1) }
@@ -51,6 +57,7 @@ fn odd(n: i64) -> i64 performs fail { if n % 3 == 1 { fail(n) } else { n } }
 fn quits(n: i64) -> i64 performs stop { if n % 4 == 2 { stop(n) } else { n + 2 } }
 fn call(f: Dyn, n: i64) -> i64 { f(n) }
 fn under(f: Dyn, n: i64) -> i64 { with Val(n % 7) { f(n) + 1 } }
+fn nest(f: Dyn, n: i64) -> i64 { if n % 5 == 0 { f(n) } else { with Via { nest(f, n % 5 - 1) + asks(n) } } }
 fn all(fs: List[Dyn], n: i64) -> i64 {
     var s := 0
     for f in fs { s := (s * 3 + f(n)) % 1009 }
@@ -75,7 +82,7 @@ fn upto(fs: List[Dyn], n: i64) -> i64 {
 fn mk(k: i64) -> Dyn { with Val(50) { fn(n) => ask(n + k) } }
 '''
 def ex(r,vs,fs,d):
-    k=r.randrange(17 if d>0 else 3); e=lambda:ex(r,vs,fs,d-1); f=lambda:fn(r,vs,fs,d-1)
+    k=r.randrange(19 if d>0 else 3); e=lambda:ex(r,vs,fs,d-1); f=lambda:fn(r,vs,fs,d-1)
     if k==0: return str(r.randrange(9))
     if k in(1,2): return r.choice(vs)
     if k==3: return f"({e()} + {e()}) % 211"
@@ -86,12 +93,18 @@ def ex(r,vs,fs,d):
     if k==8: return f"(with {r.choice(['Out','Via','Tells','Quit','Dbl','Far','Never','Val('+r.choice(vs)+')'])} {{ {e()} }})"
     if k==9: return f"(with Pre(\"p${{{r.choice(vs)}}}\") {{ {e()} }})"
     if k==10: return f"(try {{ {e()} }} handle {r.choice(['Fail','Stop'])}(e) => (e + {ex(r,vs,fs,max(d-2,0))}) % 211)"
-    if k in(11,12): return f"{r.choice(['call','under','safe','tidy'])}({f()}, {e()})"
+    if k in(11,12): return f"{r.choice(['call','under','safe','tidy','nest'])}({f()}, {e()})"
     if k==13: return f"{r.choice(['all','upto'])}([{', '.join(f() for _ in range(r.randrange(1,4)))}], {e()} % 6)"
     if k==14: return f"(Job({f()}, 1).run)({e()})"
+    if k in(17,18): return tasks(r,vs,fs,d)
     if fs: return f"{r.choice(fs)}({e()})"
     return f"mk({e()})({e()})"
-N=[0]
+# tasks add to a list, as the value of a task is not used; one in eight is started inside a `with` that does not wait
+def tasks(r,vs,fs,d):
+    e=lambda:ex(r,vs,fs,d-1); job=lambda:f"spawn(fn() => add(ts, {e()}))"
+    late=f"with Val(3) {{ {job()} }}" if r.random()<.12 else job()
+    inner=f"spawn(fn() => add(ts, group(fn() => {{\n            {job()}\n            {e()}\n        }})))" if d>1 and r.random()<.5 else job()
+    return f"{{\n        let ts: List[i64] = []\n        let v = scope(fn() => {{\n    {late}\n    {inner}\n    {e()}\n        }})\n        for t in ts {{ note(\"t${{t % 100}}\") }}\n        v + len(ts)\n    }}"
 def fn(r,vs,fs,d):
     k=r.randrange(6)
     if k==0: return r.choice(['asks','quiet','odd','quits'])

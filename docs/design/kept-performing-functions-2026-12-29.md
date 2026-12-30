@@ -1,6 +1,8 @@
 # Performing functions kept in a struct, list or dict, natively (C7)
 
-Written 2026-12-29. Not built: by the estimate below it is above the 400 lines set as the limit for doing it at once.
+**2026-12-30: built, with way A, see ADR-0295.** The text below is the plan as it was.
+
+Written 2026-12-29. Not built then: by the estimate below it is above the 400 lines set as the limit for doing it at once.
 How to read it: **(V)** checked in the source or by a run. **(I)** inferred. Sizes are estimates.
 
 ## What happens today
