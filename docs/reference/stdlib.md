@@ -1569,6 +1569,7 @@ WARN disk nearly full request=8 free="3 MB"
 | `LogTo(json_log(fd, least))` | one JSON object on each line, with `time`, `level`, `message` and the fields |
 | `LogFields(fields)` | adds fields to all that is logged in its block |
 | `level_of(name) -> Option[Level]` | for an option or a variable: `debug`, `info`, `warn`, `error` |
+| `stamp(ns) -> Str` | the time as the lines have it: UTC, always three decimals |
 
 - Each record is one `write`. Line ends and control characters are escaped, so data from outside cannot forge a line.
 - A dropped record still costs making its message. A log that cannot be written is no error.
