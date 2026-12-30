@@ -317,6 +317,68 @@ text_error 1 'the text was freed at text.ax:7:5, made at text.ax:4:16' '    free
 text_error 1 'manual-debug: use after free at text.ax:8:11' '    free(a.name)\n    print(b.text)\n'
 text_error 0 '42' '    print(b.text)\n    free(name)\n'
 if grep -q 'manual-debug' text.log; then cat text.log >&2; exit 1; fi
+# `free` in a loop, in `defer` on every way out, with a constant, and in a region (artex-820.34): no error, and nothing is left.
+cat > free.ax <<'EOF'
+effect Stop { stop() -> Never }
+handler Halt: Stop { stop() => 0 - 1 }
+struct User { name: Str }
+// the pattern of docs/reference: made, freed at the end of the block on every way out
+fn early(n: i64) -> i64 {
+    let name = "user-${n}"
+    defer free(name)
+    if n % 2 == 0 { return len(name) }
+    let line = "${name}: ${n * 2}"
+    defer free(line)
+    len(line)
+}
+fn halts(n: i64) -> i64 performs stop {
+    let name = "user-${n}"
+    defer free(name)
+    if n > 2 { stop() }
+    len(name)
+}
+fn main() -> i64 {
+    var sum := 0
+    for i in 0..1000 {
+        let s = "k${i}"
+        let t = s + ","
+        free(s)
+        sum := sum + len(t)
+        free(t)
+        sum := sum + early(i)
+        let u = User("n${i}")
+        let more = shared(u.name)
+        free(u.name)
+        sum := sum + len(more)
+        free(more)
+    }
+    for i in 0..4 { sum := sum + with Halt { halts(i) } }
+    for i in 0..100 {
+        defer free("a constant")
+        let c = if i > 50 { "one" } else { "two" }
+        free(c)
+        free(c)
+        let own = copy(c)
+        sum := sum + len(own)
+        free(own)
+    }
+    // a region frees its texts itself, and `free` leaves them alone
+    for i in 0..100 {
+        sum := sum + with Region {
+            let r = "region ${i}"
+            free(r)
+            let q = r + "!"
+            len(q) + len(r)
+        }
+    }
+    print(sum)
+    0
+}
+EOF
+for mode in manual manual-debug; do
+  AX_MEMORY=$mode "$ax" run free.ax >free.log 2>&1
+  if [[ "$(cat free.log)" != 21590 ]]; then cat free.log >&2; exit 1; fi
+done
 # Nothing is left of a text with a hole but the text itself, of two pieces as of more (artex-820.31).
 text_error 0 'user-42' '    let t = "user-${a.name}"\n    let u = "${len(t)}"\n    let v = "${1.5}, ${true}, ${[1, 2]}, ${len(t)}"\n    print(t)\n    free(t)\n    free(u)\n    free(v)\n    free(name)\n'
 if grep -q 'manual-debug' text.log; then cat text.log >&2; exit 1; fi
