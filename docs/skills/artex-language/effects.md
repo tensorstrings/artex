@@ -34,7 +34,9 @@ Rules:
   performed. The body stops at the operation; nothing after it runs.
 - A function with no `performs` clause is not row-checked. A function with `performs` and a
   missing name is `AX0010`. `AX0010` also covers an operation that reaches `main` unhandled,
-  performed there or declared by a function it calls. Reached only through a function with no
+  performed there or declared by a function it calls. A function given to a function type with a row
+  (`click: () -> i64 performs Log`: a parameter, field, element, result, `let`) that performs more is `AX0010` too, and a
+  `with H { .. }` performs what the clauses of `H` perform. Reached only through a function with no
   `performs` clause or a lambda, it still passes and stops the program at run time ("unhandled
   effect op").
 - Declare operation parameters with types; a struct payload works:

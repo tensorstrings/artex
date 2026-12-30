@@ -178,6 +178,113 @@ the `with` would be refused.
 the one of `run`, not one around the call of `run`. A lambda that is *kept as a value* and called later (`let f = with A { fn() => op() }`,
 then `with B { f() }`) keeps the handlers around its creation, and takes from its caller only what was not handled there (ADR-0265).
 
+### A function that meets a function type
+
+A function type can state a row wherever it stands: a parameter, a field, an element of a list, a result, a `let`, an alias. A
+function that goes there performs at most what the row says:
+
+```artex
+effect Log {
+    say(s: Str) -> i64
+}
+
+handler Print for Log {
+    say(s) => {
+        print(s)
+        resume(1)
+    }
+}
+
+// a list of functions that may log, and nothing else
+type Step = () -> i64 performs Log
+
+fn run_all(steps: List[Step]) -> i64 performs Log {
+    var n := 0
+    for s in steps {
+        n := n + s()
+    }
+    n
+}
+
+fn hello() -> i64 performs Log {
+    say("hello")
+}
+
+fn main() -> i64 {
+    let steps: List[Step] = [hello, fn() => 5]
+    print(with Print { run_all(steps) })
+    0
+}
+```
+
+*Snippet: `snippets/effects_11.ax`*
+
+Output:
+
+```
+hello
+6
+```
+
+A function that performs more is refused, where it is given:
+
+```artex
+// Expected to FAIL `ax check`: a `Button` holds a function that performs
+// nothing, and `hello` performs `say`.
+effect Log {
+    say(s: Str) -> i64
+}
+
+struct Button {
+    text: Str,
+    click: () -> i64 performs,
+}
+
+fn hello() -> i64 performs Log {
+    say("hello")
+}
+
+fn main() -> i64 {
+    let b = Button("hi", hello)
+    print(b.text)
+    0
+}
+```
+
+*Snippet: `snippets/effects_12_err.ax`*
+
+`ax check` output:
+
+```
+error[AX0010]: type error in `main`: `hello` performs `say`, which is not in the row of the field `click` of `Button` (`performs`: nothing)
+  --> docs/reference/snippets/effects_12_err.ax:17:26
+   |
+17 |     let b = Button("hi", hello)
+   |                          ^
+help: state it in that type, `performs say`, or handle it: `fn(..) => with H { .. }`, where the handler `H` has a clause for `say`
+```
+
+- The row of a function without a `performs` clause, and that of a lambda, is worked out from its body and from the functions it calls.
+- A function that performs less than the type says fits. A type that states no row, `() -> i64`, takes every function.
+- `fn f() -> () -> i64 performs Log` is the row of `f`. For the row of its result write `-> (() -> i64 performs Log)`.
+- Calling a value whose type states a row performs that row. So `(b.click)()` must be handled or declared.
+
+### What the clauses of a handler perform
+
+The clauses run outside of their handler. What they perform goes to the handlers around the `with`, and counts for the function that has
+the `with`: with `handler Audit for Db { put(k) => { say(k) resume(1) } }`, a function that says `with Audit { .. }` performs `say`. A
+handler cannot state this; the check works it out.
+
+### What the check does not see
+
+- A function that states a row and *calls* one that states none: the operations of the second one are not counted. Give it a row too.
+  The same holds for `main`.
+- A function given to a parameter whose type states no row. Only a lambda counts, for the function in which it is written.
+- A value that has been `Dyn`.
+- A list or dictionary under two types: after `let b: List[() -> i64 performs Log] = a` a function that logs can get into `a` through `b`.
+
+An operation that gets past the check and finds no handler stops the program and is named.
+
 ## Failures: `try ... handle`
 
 A **Failure** is an operation whose type is `-> Never`: it never resumes. Declare it like any
@@ -571,7 +678,7 @@ something takes the value as a parameter ([above](#handlers-that-take-values)).
 ## Not yet available
 
 - Effect rows as named aliases (`type Row = <a, b>` does not parse).
-- Native code for a function that performs operations and is stored (in a list or a field) before the call.
+- Native code for a function that performs operations and is stored (in a list or a field) before the call: such a program runs on the interpreter.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows), ADR-0294 (functions and function types).*

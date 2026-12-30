@@ -1,0 +1,947 @@
+// selfhost/rows.ax - a function meets a function type (ADR-0294).
+//
+// `() -> i64 performs Log` in a type says what a function of that type may perform. The types of the checker (typeck.ax)
+// carry no rows, so this pass follows them on its own: it walks every body once and knows, for each value it can follow, the
+// function types in it with their rows (`RT`). Where such a value reaches a place whose type states a row, the two are compared.
+// A function that states no row has the one its body gives, worked out once for the whole unit (rw_solve).
+// It runs over the parsed unit, only when the unit declares an operation, and it changes nothing but "@hrow:H", the operations
+// that the clauses of the handler H perform. ugrade.ax counts those for a `with H`.
+use ast
+use ast::{ae_span, hclause_op, is_id_tok, is_upper, name_of, nlit_fields_raw, nlit_is, nlit_tag, pos_at, surface_fn}
+use parse::{ops_named, param_type_head, paren_is_fn, qual_end, row_end, row_ops, split_csv, targ_end, tn_end, tup_type_end, type_params_at, let_ty_end}
+use ugrade::{ug_h_effect, ug_h_handler, ug_param_own}
+use listops::{has_elem, join_sep}
+use reach::{rch_kids}
+use shadow::{im_parts}
+use macro::{mc_close}
+
+// What is known of a value: nothing, a function (its row, its parameters, its result), a type with arguments, a type parameter.
+// An entry of a row is
+//   `op`           it performs `op`, or `E`, a row variable of the function it stands in
+//   `~op`          a lambda performs `op`, and a handler around the lambda answers it
+//   `=f|a,b|c`     what the function `f` performs, without a and b, and with `c` answered as in `~op`
+//   `?`            the type states no row
+//   `*`            a row variable of the function that is called: any row fits
+//   `<=`           a row written `performs <=` (ADR-0093): what the handlers around the call answer does not count
+pub enum RT { RNo, RFn(Dyn, Dyn, RT), RApp(Str, Dyn), RVar(Str) }
+
+// the place a value goes to: its type, whether it is an argument (it then performs where it is called, ADR-0265), and its name
+struct Want { rt: RT, arg: Bool, what: Str }
+// decl: a declaration -> where its types stand. sigs: a function -> its types. lams: the lambdas whose parameters state rows.
+// own: a function, or `@h:H` -> what it performs and whom it calls (rw_new). bad: the comparisons that can fail. vals: calls of
+// values whose type states a row. loops: a loop -> its variables. st: the function being walked. no: a name in a row that is none.
+// answers: see rw_answers.
+struct Rw { toks: Dyn, ft: Dyn, n: i64, decl: Dyn, sigs: Dyn, lams: Dyn, own: Dyn, bad: Dyn, vals: Dyn, loops: Dyn, st: Dyn, no: Dyn, answers: Dyn }
+
+fn rw_none() -> Want { Want(RNo, false, "") }
+fn rw_is(c: Rw, i: i64, t: Str) -> Bool { i >= 0 && i < c.n && get(c.toks, i) == t }
+fn rw_id(c: Rw, i: i64) -> Bool { i >= 0 && i < c.n && is_id_tok(get(c.toks, i)) }
+
+// ─── the types, read from the tokens ─────────────────────────────────────────────────────────────
+// `struct`, `enum`, `effect`, `type` and the lambdas: where the types in them stand.
+fn rw_decls(c: Rw) -> i64 {
+    var i := 0
+    while i + 2 < c.n {
+        let t: Str = get(c.toks, i)
+        if t == "id:fn" { if rw_is(c, i + 1, "punct:(") { rw_lam_decl(c, i + 1) } }
+        else if t == "id:type" { if rw_id(c, i + 1) && rw_is(c, i + 2, "punct:=") { insert(c.decl, "a:${name_of(get(c.toks, i + 1))}", i + 3)  0 } }
+        else if t == "id:structure" && rw_id(c, i + 1) && rw_is(c, i + 2, "punct:{") {
+            let e = mc_close(c.toks, i + 2)
+            var j := i + 3
+            while j < e {
+                if rw_id(c, j) && rw_is(c, j + 1, "punct:(") {
+                    let q = mc_close(c.toks, j + 1)
+                    let v = name_of(get(c.toks, j))
+                    let d = [rw_heads(c, j + 2, q - 1), if rw_is(c, q, "punct:-") { q + 2 } else { 0 - 1 }]
+                    insert(c.decl, "i:${name_of(get(c.toks, i + 1))}.${v}", d)
+                    insert(c.decl, "m:${v}", if has(c.decl, "m:${v}") { [[], 0 - 1] } else { d })      // two structures: unknown
+                    j := q
+                } else { j := j + 1 }
+            }
+            i := e - 1
+        }
+        else if (t == "id:struct" || t == "id:enum" || t == "id:effect") && rw_id(c, i + 1) {
+            let x = name_of(get(c.toks, i + 1))
+            let tps = type_params_at(c.toks, i + 2, c.n)
+            var j := if rw_is(c, i + 2, "punct:[") { mc_close(c.toks, i + 2) } else { i + 2 }
+            if rw_is(c, j, "punct:{") {
+                let e = mc_close(c.toks, j) - 1
+                if t == "id:struct" { insert(c.decl, "c:${x}", rw_fields(c, x, tps, j + 1, e)) }
+                else {
+                    j := j + 1
+                    while j < e {
+                        if rw_id(c, j) && rw_is(c, j + 1, "punct:(") {
+                            let q = mc_close(c.toks, j + 1)
+                            let v = name_of(get(c.toks, j))
+                            if t == "id:enum" { insert(c.decl, "c:${v}", rw_fields(c, x, tps, j + 2, q - 1)) }
+                            else { insert(c.decl, "o:${v}", [rw_heads(c, j + 2, q - 1), if rw_is(c, q, "punct:-") { q + 2 } else { 0 - 1 }]) }
+                            j := q
+                        } else { j := j + 1 }
+                    }
+                }
+                i := e
+            }
+        }
+        i := i + 1
+    }
+    0
+}
+// the fields in lo..e: [type, type parameters, names, heads]. A field without a name has the name "".
+fn rw_fields(c: Rw, x: Str, tps: Dyn, lo: i64, e: i64) -> Dyn {
+    let names = []
+    let heads = []
+    var j := lo
+    while j < e {
+        let named = rw_id(c, j) && rw_is(c, j + 1, "punct::") && !rw_is(c, j + 2, "punct::")
+        push(names, if named { name_of(get(c.toks, j)) } else { "" })
+        push(heads, if named { j + 2 } else { j })
+        j := rw_next(c, j, e)
+    }
+    [x, tps, names, heads]
+}
+// past the next comma that is not in brackets
+fn rw_next(c: Rw, j: i64, e: i64) -> i64 { let q = tup_type_end(c.toks, j, e, 0)  if q <= j { j + 1 } else if rw_is(c, q, "punct:,") { q + 1 } else { q } }
+// where the types of the parameters in lo..e stand, -1 for none
+fn rw_heads(c: Rw, lo: i64, e: i64) -> Dyn { get(rw_params(c, lo, e), 1) }
+fn rw_params(c: Rw, lo: i64, e: i64) -> Dyn {
+    let names = []
+    let heads = []
+    var j := lo
+    while j < e {
+        push(names, name_of(get(c.toks, j)))
+        push(heads, param_type_head(c.toks, j + 1, c.n))
+        j := rw_next(c, j, e)
+    }
+    [names, heads]
+}
+// `fn(..) => body`, `o` at the `(`: only those whose parameters state a row are kept
+fn rw_lam_decl(c: Rw, o: i64) -> i64 {
+    let e = mc_close(c.toks, o)
+    for j in o..e { if rw_is(c, j, "id:performs") { let ps = rw_params(c, o + 1, e - 1)  push(c.lams, [e + 2, ps[0], ps[1]])  return 0 } }
+    0
+}
+// the types of a lambda's parameters: the nearest one before its body that has the same names
+fn rw_lam_heads(c: Rw, names: Dyn, b: AE) -> Dyn {
+    let at = ae_span(b)
+    var i := len(c.lams) - 1
+    while i >= 0 {
+        let l = get(c.lams, i)
+        if get(l, 0) <= at && join_sep(get(l, 1), ",") == join_sep(names, ",") { return get(l, 2) }
+        i := i - 1
+    }
+    []
+}
+fn rw_all(c: Rw, heads: Dyn, tps: Dyn) -> Dyn { let out = []  for h in heads { push(out, rw_at(c, h, tps, true)) }  out }
+// The type at token h. `row`: may a `performs` after it belong to it? In `fn f() -> () -> i64 performs Net` it is the row of `f`,
+// and in `(A) -> (B) -> C performs Net` that of the outer function.
+fn rw_at(c: Rw, h0: i64, tps: Dyn, row: Bool) -> RT {
+    if h0 < 0 || h0 >= c.n { return RNo }
+    if rw_is(c, h0, "punct:(") {
+        let e = tn_end(c.toks, h0, c.n, 0)
+        let items = []
+        var j := h0 + 1
+        while j < e - 1 {
+            push(items, rw_at(c, j, tps, true))
+            j := rw_next(c, j, e - 1)
+        }
+        if paren_is_fn(c.toks, h0, c.n) {
+            let ret = rw_at(c, e + 2, tps, false)
+            return RFn(if row { rw_row(c, let_ty_end(c.toks, e + 2, c.n), tps) } else { ["?"] }, items, ret)
+        }
+        return if len(items) == 1 { get(items, 0) } else { RApp("$t", items) }
+    }
+    if !rw_id(c, h0) { return RNo }
+    let h = qual_end(c.toks, h0, c.n)
+    let x = name_of(get(c.toks, h))
+    if has_elem(tps, x) { return RVar(x) }
+    let args = []
+    if rw_is(c, h + 1, "punct:[") {
+        var j := h + 2
+        while j < c.n && !rw_is(c, j, "punct:]") {
+            push(args, rw_at(c, j, tps, true))
+            let q = targ_end(c.toks, j, c.n, 0)
+            j := if rw_is(c, q, "punct:,") { q + 1 } else { q }
+        }
+    }
+    else if has(c.decl, "a:${x}") {
+        let a: i64 = get(c.decl, "a:${x}")
+        if a < 0 { return RNo }                 // an alias of itself
+        insert(c.decl, "a:${x}", 0 - 1)
+        let t = rw_at(c, a, [], true)
+        insert(c.decl, "a:${x}", a)
+        return t
+    }
+    RApp(x, args)
+}
+// the row that starts at token q, ["?"] when none stands there
+fn rw_row(c: Rw, q: i64, tps: Dyn) -> Dyn {
+    if !rw_is(c, q, "id:performs") || rw_is(c, q + 1, "punct:!") { return ["?"] }
+    let out = []
+    if rw_is(c, q + 1, "punct:<") { push(out, "<=") }
+    for j in q + 1..row_end(c.toks, q, c.n) {
+        if rw_id(c, j) && !rw_is(c, j + 1, "punct::") {
+            let x = name_of(get(c.toks, j))
+            for o in row_ops(x, tps, c.ft) { if !has_elem(out, o) { push(out, o) } }
+            if !has_elem(tps, x) && !ops_named(x, c.ft) && get(c.st, "par") == 0 { push(c.no, pos_at(j, "unknown effect `${x}` in the row of a function type: no effect and no operation has this name\nhelp: declare it, or write the operations that the function may perform")) }
+        }
+    }
+    out
+}
+// is `o` a row variable?
+fn rw_var(c: Rw, o: Str) -> Bool { !has(c.ft, concat("@op:", o)) && o != "math_fail" && is_upper(o) }
+// The parameters and the result of a function: [types, result]. Its record knows the token of its name.
+fn rw_sig(c: Rw, f: Str) -> Dyn {
+    if has(c.sigs, f) { return get(c.sigs, f) }
+    let rec = get(c.ft, f)
+    let at: i64 = if len(rec) > 8 { get(rec, 8) } else { 0 - 1 }
+    let r = [[], RNo]
+    if rw_id(c, at) && substr(f, 0, 6) != "$loop$" {
+        let tps = type_params_at(c.toks, at + 1, c.n)
+        let o = if rw_is(c, at + 1, "punct:[") { mc_close(c.toks, at + 1) } else { at + 1 }
+        if rw_is(c, o, "punct:(") {
+            let e = mc_close(c.toks, o)
+            insert(c.st, "par", 1)
+            set(r, 0, rw_all(c, rw_heads(c, o + 1, e - 1), tps))
+            insert(c.st, "par", 0)
+            if rw_is(c, e, "punct:-") && rw_is(c, e + 1, "punct:>") { set(r, 1, rw_at(c, e + 2, tps, false)) }
+        }
+    }
+    if substr(f, 0, 4) == "$im$" {              // an instance: the structure has the types
+        let p = im_parts(f)
+        let m = "i:${p[0]}.${p[2]}"
+        if has(c.decl, m) { set(r, 0, rw_all(c, get(get(c.decl, m), 0), []))  set(r, 1, rw_at(c, get(get(c.decl, m), 1), [], true)) }
+    }
+    insert(c.sigs, f, r)
+    r
+}
+fn rw_nth(xs: Dyn, i: i64) -> RT { if i < len(xs) { get(xs, i) } else { RNo } }
+// the row of the function `f` as a value
+fn rw_frow(c: Rw, f: Str) -> Dyn {
+    if has(c.ft, concat("@row:", f)) { rw_real(c, get(c.ft, concat("@row:", f))) } else { ["=${f}||"] }
+}
+
+// ─── rows of values ──────────────────────────────────────────────────────────────────────────────
+fn rw_ref(o: Str) -> Dyn {
+    var i := 1
+    while substr(o, i, 1) != "|" { i := i + 1 }
+    var j := i + 1
+    while substr(o, j, 1) != "|" { j := j + 1 }
+    [substr(o, 1, i - 1), split_csv(substr(o, i + 1, j - i - 1), 0, "", list()), split_csv(substr(o, j + 1, len(o) - j - 1), 0, "", list())]
+}
+fn rw_mk(f: Str, less: Dyn, cap: Dyn) -> Str { "=${f}|${join_sep(less, ",")}|${join_sep(cap, ",")}" }
+fn rw_plus(xs: Dyn, ys: Dyn) -> Dyn { let d = dict()  for x in xs { insert(d, x, 1) }  for y in ys { insert(d, y, 1) }  keys(d) }
+// the type of an instantiated declaration: type parameters and row variables replaced by what `b` has
+fn rw_subst(c: Rw, t: RT, b: Dyn) -> RT {
+    match t {
+        RNo => RNo,
+        RVar(x) => if has(b, x) { get(b, x) } else { RNo },
+        RApp(h, xs) => RApp(h, rw_substs(c, xs, b)),
+        RFn(r, ps, ret) => {
+            let out = []
+            for o in r {
+                if rw_var(c, o) { for q in if has(b, concat("$", o)) { get(b, concat("$", o)) } else { ["?"] } { if !has_elem(out, q) { push(out, q) } } }
+                else { push(out, o) }
+            }
+            RFn(out, rw_substs(c, ps, b), rw_subst(c, ret, b))
+        },
+    }
+}
+fn rw_substs(c: Rw, xs: Dyn, b: Dyn) -> Dyn { let out = []  for x in xs { push(out, rw_subst(c, x, b)) }  out }
+// the type of a parameter, for the comparison: any row fits its row variables
+fn rw_flex(c: Rw, t: RT) -> RT {
+    match t {
+        RFn(r, ps, ret) => { let out = []  for o in r { push(out, if rw_var(c, o) { "*" } else { o }) }  RFn(out, rw_flexs(c, ps), rw_flex(c, ret)) },
+        RApp(h, xs) => RApp(h, rw_flexs(c, xs)),
+        _ => t,
+    }
+}
+fn rw_flexs(c: Rw, xs: Dyn) -> Dyn { let out = []  for x in xs { push(out, rw_flex(c, x)) }  out }
+// the same, where the arguments before it have given type parameters: a function passed to it takes those
+fn rw_flex_with(c: Rw, t: RT, b: Dyn) -> RT {
+    match rw_flex(c, t) {
+        RFn(r, ps, ret) => { let out = []  for p in ps { push(out, rw_put(p, b)) }  RFn(r, out, ret) },
+        _ => rw_flex(c, t),
+    }
+}
+fn rw_put(t: RT, b: Dyn) -> RT {
+    match t {
+        RVar(x) => if has(b, x) { get(b, x) } else { t },
+        RApp(h, xs) => { let out = []  for x in xs { push(out, rw_put(x, b)) }  RApp(h, out) },
+        _ => t,
+    }
+}
+// what the type parameters and row variables in `t` are when a value of `v` is given
+fn rw_bind(c: Rw, t: RT, v: RT, b: Dyn) -> i64 {
+    match t {
+        RNo => 0,
+        RVar(x) => { insert(b, x, if has(b, x) { rw_join(get(b, x), v) } else { v })  0 },
+        RApp(h, xs) => match v { RApp(g, ys) => if h == g { for i in 0..min(len(xs), len(ys)) { rw_bind(c, get(xs, i), get(ys, i), b) }  0 } else { 0 }, _ => 0 },
+        RFn(r, ps, ret) => match v {
+            RFn(r2, qs, ret2) => {
+                for o in r { if rw_var(c, o) { insert(b, concat("$", o), rw_plus(if has(b, concat("$", o)) { get(b, concat("$", o)) } else { [] }, rw_minus(r2, rw_real(c, r)))) } }
+                for i in 0..min(len(ps), len(qs)) { rw_bind(c, get(ps, i), get(qs, i), b) }
+                rw_bind(c, ret, ret2, b)
+            },
+            _ => 0,
+        },
+    }
+}
+// the entries of `r` that `s` does not name
+fn rw_minus(r: Dyn, s: Dyn) -> Dyn {
+    let out = []
+    for o in r {
+        if substr(o, 0, 1) == "=" { let q = rw_ref(o)  push(out, rw_mk(q[0], rw_plus(q[1], rw_names(s)), q[2])) }
+        else if !has_elem(s, if substr(o, 0, 1) == "~" { substr(o, 1, len(o) - 1) } else { o }) { push(out, o) }
+    }
+    out
+}
+fn rw_names(s: Dyn) -> Dyn { let out = []  for o in s { if o != "<=" && o != "*" && o != "?" { push(out, o) } }  out }
+// a value that is one of two
+fn rw_join(a: RT, b: RT) -> RT {
+    match a {
+        RNo => b,
+        RVar(x) => a,
+        RApp(h, xs) => match b { RApp(g, ys) => if h == g { if len(xs) == 0 { b } else { RApp(h, rw_joins(xs, ys)) } } else { a }, _ => a },
+        RFn(r, ps, ret) => match b { RFn(s, qs, ret2) => RFn(rw_plus(r, s), rw_joins(ps, qs), rw_join(ret, ret2)), _ => a },
+    }
+}
+fn rw_joins(xs: Dyn, ys: Dyn) -> Dyn { let out = []  for i in 0..len(xs) { push(out, if i < len(ys) { rw_join(get(xs, i), get(ys, i)) } else { get(xs, i) }) }  out }
+// a value under an annotation: the type written there, and what it leaves open as the value has it
+fn rw_under(t: RT, v: RT) -> RT {
+    match t {
+        RNo => v,
+        RFn(r, ps, ret) => match v { RFn(s, qs, ret2) => if has_elem(r, "?") { RFn(s, ps, rw_under(ret, ret2)) } else { t }, _ => t },
+        RApp(h, xs) => match v { RApp(g, ys) => if h == g && len(xs) <= len(ys) { let out = []  for i in 0..len(xs) { push(out, rw_under(get(xs, i), get(ys, i))) }  RApp(h, out) } else { t }, _ => t },
+        _ => t,
+    }
+}
+// `v` has left the handlers `hs`: what they answered for its lambdas stays answered
+fn rw_left(v: RT, hs: Dyn) -> RT {
+    match v {
+        RFn(r, ps, ret) => {
+            let out = []
+            for o in r {
+                if substr(o, 0, 1) == "~" { if !has(hs, substr(o, 1, len(o) - 1)) { push(out, o) } }
+                else if substr(o, 0, 1) == "=" {
+                    let q = rw_ref(o)
+                    let gone = []
+                    for x in q[2] { if has(hs, x) { push(gone, x) } }
+                    push(out, rw_mk(q[0], rw_plus(q[1], gone), q[2]))
+                }
+                else { push(out, o) }
+            }
+            RFn(out, ps, rw_left(ret, hs))
+        },
+        RApp(h, xs) => { let out = []  for x in xs { push(out, rw_left(x, hs)) }  RApp(h, out) },
+        _ => v,
+    }
+}
+
+// ─── the comparison ──────────────────────────────────────────────────────────────────────────────
+// `v` goes to the place `w`: what its rows have and those of `w` do not goes to `bad`, with the reference kept for later.
+// `who` names the value in the message.
+fn rw_meet(c: Rw, v: RT, w: Want, hs: Dyn, sp: i64, who: Str) -> RT { rw_sub(c, v, w.rt, w, hs, sp, who, false)  v }
+fn rw_sub(c: Rw, v: RT, t: RT, w: Want, hs: Dyn, sp: i64, who: Str, back: Bool) -> i64 {
+    match t {
+        RFn(r, ps, ret) => match v {
+            RFn(s, qs, ret2) => {
+                if !has_elem(r, "?") && !has_elem(r, "*") {
+                    for o in s {
+                        let e = rw_counts(o, w.arg, if has_elem(r, "<=") { hs } else { dict() })
+                        if e != "" && !has_elem(r, e) { push(c.bad, [get(c.st, "fn"), sp, e, r, w.what, who, back]) }
+                    }
+                }
+                for i in 0..min(len(ps), len(qs)) { rw_sub(c, get(ps, i), get(qs, i), w, hs, sp, who, !back) }
+                rw_sub(c, ret2, ret, w, hs, sp, "what ${who} gives", back)
+            },
+            _ => 0,
+        },
+        RApp(h, xs) => match v { RApp(g, ys) => { if h == g { for i in 0..min(len(xs), len(ys)) { rw_sub(c, get(ys, i), get(xs, i), w, hs, sp, "what ${who} holds", back) } }  0 }, _ => 0 },
+        _ => 0,
+    }
+}
+// the entry `o` as it counts here, or "". An argument performs where it is called, so there a captured handler does not answer.
+fn rw_counts(o: Str, arg: Bool, hs: Dyn) -> Str {
+    if o == "?" || o == "*" || o == "<=" { return "" }
+    if substr(o, 0, 1) == "=" {
+        let q = rw_ref(o)
+        return rw_mk(q[0], rw_plus(rw_plus(q[1], if arg { [] } else { q[2] }), rw_hs(hs)), [])
+    }
+    let x = if substr(o, 0, 1) != "~" { o } else if arg { substr(o, 1, len(o) - 1) } else { "" }
+    if x != "" && has(hs, x) { "" } else { x }
+}
+fn rw_hs(hs: Dyn) -> Dyn { let out = []  for k in keys(hs) { if substr(k, 0, 1) != "$" { push(out, k) } }  out }
+
+// ─── what a function performs ────────────────────────────────────────────────────────────────────
+// `k` collects for the function or lambda being walked: [operation -> token, called function -> what is handled there].
+fn rw_new() -> Dyn { [dict(), dict()] }
+// It performs the entries of `r` here. `who`: a value whose type states the row, for the check of its caller.
+fn rw_perform(c: Rw, r: Dyn, k: Dyn, hs: Dyn, sp: i64, who: Str) -> i64 {
+    for o in r {
+        let e = rw_counts(o, false, hs)
+        if e != "" && substr(e, 0, 1) != "$" {
+            insert(get(k, if substr(e, 0, 1) == "=" { 1 } else { 0 }), e, sp)
+            if who != "" && get(c.st, "deep") == 0 && substr(e, 0, 1) != "=" && !has_elem(r, "<=") { push(c.vals, [get(c.st, "fn"), sp, e, who]) }
+        }
+    }
+    0
+}
+// what the collected set is as the row of a lambda under the handlers `hs`
+fn rw_lam_row(k: Dyn, caps: Dyn) -> Dyn {
+    let out = []
+    for o in keys(get(k, 0)) { push(out, if has(caps, o) { "~${o}" } else { o }) }
+    for o in keys(get(k, 1)) { let q = rw_ref(o)  push(out, rw_mk(q[0], q[1], rw_hs(caps))) }
+    out
+}
+
+// ─── the walk ────────────────────────────────────────────────────────────────────────────────────
+// env: a local -> what is known of it. hs: the operations handled here; caps: those that a `with` around it answers, which a
+// lambda keeps. Both are in `h` = [hs, caps].
+fn rw_two(c: Rw, a: AE, b: AE, env: Dyn, h: Dyn, k: Dyn) -> RT { rw_w(c, a, env, h, k, rw_none())  rw_w(c, b, env, h, k, rw_none())  RNo }
+fn rw_w(c: Rw, e: AE, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    match e {
+        ANum(n, sp) => RNo,
+        AStr(s, sp) => RNo,
+        AVar(x, sp) => rw_meet(c, rw_name(c, x, env), w, get(h, 0), sp, "`${rw_shown(x)}`"),
+        AAdd(a, b) => rw_two(c, a, b, env, h, k),
+        ASub(a, b) => rw_two(c, a, b, env, h, k),
+        AMul(a, b) => rw_two(c, a, b, env, h, k),
+        ADiv(a, b) => rw_two(c, a, b, env, h, k),
+        AMod(a, b) => rw_two(c, a, b, env, h, k),
+        ALt(a, b) => rw_two(c, a, b, env, h, k),
+        AGt(a, b) => rw_two(c, a, b, env, h, k),
+        ALe(a, b) => rw_two(c, a, b, env, h, k),
+        AGe(a, b) => rw_two(c, a, b, env, h, k),
+        AEq(a, b) => rw_two(c, a, b, env, h, k),
+        ANe(a, b) => rw_two(c, a, b, env, h, k),
+        AAnd(a, b) => rw_two(c, a, b, env, h, k),
+        AOr(a, b) => rw_two(c, a, b, env, h, k),
+        ALet(x, v, b) => {
+            let old = rw_let(env, x, rw_w(c, v, env, h, k, rw_none()))
+            let r = rw_w(c, b, env, h, k, w)
+            rw_unlet(env, x, old)
+            r
+        },
+        AIf(q, t, el) => {
+            rw_w(c, q, env, h, k, rw_none())
+            let a = rw_w(c, t, env, h, k, w)
+            rw_join(a, rw_w(c, el, env, h, k, w))
+        },
+        AMatch(s, arms) => rw_arms(c, rw_w(c, s, env, h, k, rw_none()), arms, env, h, k, w),
+        ACall(f, args, sp) => rw_call(c, f, args, sp, env, h, k, w),
+        ACtor(t, args, sp) => rw_ctor(c, t, args, sp, env, h, k, w),
+        AField(b, f) => rw_meet(c, rw_field(c, rw_w(c, b, env, h, k, rw_none()), f), w, get(h, 0), ae_span(b), "`.${f}`"),
+        AWith(hn, b) => rw_with(c, hn, "", b, env, h, k, w),
+        AWithCap(x, hn, b) => rw_with(c, hn, x, b, env, h, k, w),
+        ATry(b, m, hb) => {
+            let old = rw_let(env, get(m, 1), if has(c.loops, get(m, 0)) { get(c.loops, get(m, 0)) } else { RNo })
+            let a = rw_w(c, b, env, [ug_h_effect(get(m, 0), c.ft, get(h, 0)), get(h, 1)], k, w)
+            // the loop's own `break` has given its state meanwhile
+            if has(c.loops, get(m, 0)) { insert(env, get(m, 1), get(c.loops, get(m, 0))) }
+            let r = rw_join(a, rw_w(c, hb, env, h, k, w))
+            rw_unlet(env, get(m, 1), old)
+            r
+        },
+        ALam(ps, pty, b) => {
+            let r = rw_lam(c, ps, b, env, h, w)
+            rw_perform(c, rw_row_of(r), k, get(h, 0), rw_lam_at(c, b), "this function")
+            rw_meet(c, r, w, get(h, 0), rw_lam_at(c, b), "this function")
+        },
+        APerform(cx, o, args) => rw_method(c, cx, o, args, env, h, k, w),
+    }
+}
+fn rw_let(env: Dyn, x: Str, v: RT) -> Dyn { let old = if has(env, x) { [get(env, x)] } else { [] }  insert(env, x, v)  old }
+// (a dictionary gives no key back: `RVar("")` stands for a name that is no longer there)
+fn rw_unlet(env: Dyn, x: Str, old: Dyn) -> i64 { insert(env, x, if len(old) > 0 { get(old, 0) } else { RVar("") })  0 }
+fn rw_in(env: Dyn, x: Str) -> Bool { has(env, x) && match get(env, x) { RVar(y) => y != "", _ => true } }
+fn rw_row_of(t: RT) -> Dyn { match t { RFn(r, ps, ret) => r, _ => [] } }
+fn rw_name(c: Rw, x: Str, env: Dyn) -> RT {
+    if rw_in(env, x) { return get(env, x) }
+    if has(c.ft, concat("@op:", x)) { return RFn([x], [], RNo) }
+    if !has(c.ft, x) || substr(x, 0, 1) == "@" { return RNo }
+    let s = rw_sig(c, x)
+    RFn(rw_frow(c, x), rw_flexs(c, get(s, 0)), rw_subst(c, get(s, 1), dict()))
+}
+fn rw_shown(x: Str) -> Str { if substr(x, 0, 4) == "$im$" || substr(x, 0, 4) == "$sp$" { x } else if substr(x, 0, 1) == "$" { "this value" } else { surface_fn(x) } }
+// the token `fn` of the lambda whose body is `b`
+fn rw_lam_at(c: Rw, b: AE) -> i64 {
+    var i := ae_span(b)
+    if i >= c.n { return i }
+    while i >= 0 && !(rw_is(c, i, "id:fn") && rw_is(c, i + 1, "punct:(")) { i := i - 1 }
+    if i >= 0 { i } else { ae_span(b) }
+}
+// a lambda is a function of its own; the variables around it are there too
+fn rw_lam(c: Rw, ps: Dyn, b: AE, env: Dyn, h: Dyn, w: Want) -> RT {
+    let heads = rw_lam_heads(c, ps, b)
+    let given = match w.rt { RFn(r, qs, ret) => qs, _ => [] }
+    let ret = match w.rt { RFn(r, qs, ret) => ret, _ => RNo }
+    let types = []
+    let olds = []
+    for i in 0..len(ps) {
+        push(types, if i < len(heads) && get(heads, i) >= 0 { rw_at(c, get(heads, i), get(c.st, "tps"), true) } else { rw_nth(given, i) })
+        push(olds, rw_let(env, get(ps, i), get(types, i)))
+    }
+    let k = rw_new()
+    insert(c.st, "deep", get(c.st, "deep") + 1)
+    let r = rw_w(c, b, env, [dict(), get(h, 1)], k, Want(ret, false, "the result of ${if w.what == "" { "this function" } else { w.what }}"))
+    insert(c.st, "deep", get(c.st, "deep") - 1)
+    for i in 0..len(ps) { rw_unlet(env, get(ps, len(ps) - 1 - i), get(olds, len(ps) - 1 - i)) }
+    RFn(rw_lam_row(k, get(h, 1)), types, r)
+}
+// `with H { b }`. The clauses run outside of H, so what they perform goes to the handlers around it.
+fn rw_with(c: Rw, hn: Str, x: Str, b: AE, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    if substr(hn, 0, 6) != "Region" { insert(get(k, 1), rw_mk("@h:${hn}", rw_hs(get(h, 0)), []), ae_span(b))  0 }
+    let old = rw_let(env, x, RApp("$cap", []))
+    let mine = ug_h_handler(hn, c.ft, dict())
+    let r = rw_w(c, b, env, [ug_h_handler(hn, c.ft, get(h, 0)), ug_h_handler(hn, c.ft, get(h, 1))], k, Want(w.rt, false, w.what))
+    rw_unlet(env, x, old)
+    rw_left(r, mine)
+}
+fn rw_arms(c: Rw, s: RT, arms: Dyn, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    var r := RNo
+    for a in arms {
+        match a {
+            Arm(p, g, b) => {
+                let olds = []
+                rw_pat(c, p, s, env, olds)
+                for q in g { rw_w(c, q, env, h, k, rw_none()) }
+                r := rw_join(r, rw_w(c, b, env, h, k, w))
+                for i in 0..len(olds) { let o = get(olds, len(olds) - 1 - i)  rw_unlet(env, get(o, 0), get(o, 1)) }
+                0
+            }
+        }
+    }
+    r
+}
+fn rw_pat(c: Rw, p: APat, s: RT, env: Dyn, olds: Dyn) -> i64 {
+    match p {
+        PVar(x) => { push(olds, [x, rw_let(env, x, s)])  0 },
+        PCtor(t, subs) => {
+            let fs = if substr(t, 0, 7) == "$tuple$" { match s { RApp(g, xs) => if g == "$t" { xs } else { [] }, _ => [] } } else { rw_ctor_types(c, t, s) }
+            for i in 0..len(subs) { rw_pat(c, get(subs, i), rw_nth(fs, i), env, olds) }
+            0
+        },
+        POr(alts) => { for a in alts { rw_pat(c, a, s, env, olds) }  0 },
+        _ => 0,
+    }
+}
+// the field types of the constructor `t` in a value of type `s`
+fn rw_ctor_types(c: Rw, t: Str, s: RT) -> Dyn {
+    if !has(c.decl, "c:${t}") { return [] }
+    let d = get(c.decl, "c:${t}")
+    let b = dict()
+    match s { RApp(g, xs) => { if g == get(d, 0) { for i in 0..min(len(xs), len(get(d, 1))) { insert(b, get(get(d, 1), i), get(xs, i)) } }  0 }, _ => 0 }
+    rw_substs(c, rw_all(c, get(d, 3), get(d, 1)), b)
+}
+fn rw_field(c: Rw, s: RT, f: Str) -> RT {
+    match s {
+        RApp(t, xs) => {
+            if t == "$t" { return if len(f) == 1 && ord(f) >= 48 && ord(f) <= 57 { rw_nth(xs, ord(f) - 48) } else { RNo } }
+            if !has(c.decl, "c:${t}") { return RNo }
+            let names = get(get(c.decl, "c:${t}"), 2)
+            for i in 0..len(names) { if get(names, i) == f { return rw_nth(rw_ctor_types(c, t, s), i) } }
+            RNo
+        },
+        _ => RNo,
+    }
+}
+// `T(..)`, positional or with the names of the fields
+fn rw_ctor(c: Rw, t0: Str, args: Dyn, sp: i64, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    if substr(t0, 0, 7) == "$tuple$" {
+        let ts = match w.rt { RApp(g, xs) => if g == "$t" { xs } else { [] }, _ => [] }
+        let out = []
+        for i in 0..len(args) { push(out, rw_w(c, get(args, i), env, h, k, Want(rw_nth(ts, i), false, w.what))) }
+        return RApp("$t", out)
+    }
+    let t = if nlit_is(t0) { nlit_tag(t0) } else { t0 }
+    let named = if nlit_is(t0) { split_csv(nlit_fields_raw(t0), 0, "", list()) } else { [] }
+    if !has(c.decl, "c:${t}") {
+        for a in args { rw_w(c, a, env, h, k, rw_none()) }
+        return RNo
+    }
+    let d = get(c.decl, "c:${t}")
+    let names = get(d, 2)
+    let fs = rw_all(c, get(d, 3), get(d, 1))
+    let b = dict()
+    let given = match w.rt { RApp(g, xs) => if g == get(d, 0) { xs } else { [] }, _ => [] }
+    for i in 0..len(args) {
+        var j := i
+        if i < len(named) { for q in 0..len(names) { if rw_starts(get(named, i), "${get(names, q)}@") { j := q } } }
+        let what = if j < len(names) && get(names, j) != "" { "the field `${get(names, j)}` of `${t}`" } else { "field ${j + 1} of `${t}`" }
+        let ft = rw_nth(fs, j)
+        rw_bind(c, ft, rw_w(c, get(args, i), env, h, k, Want(rw_flex(c, ft), false, what)), b)
+    }
+    let out = []
+    for i in 0..len(get(d, 1)) { push(out, rw_subst(c, RVar(get(get(d, 1), i)), b)) }
+    let r = RApp(get(d, 0), out)
+    if len(given) > 0 { rw_meet(c, r, w, get(h, 0), sp, "`${t}(..)`") } else { r }
+}
+fn rw_starts(s: Str, p: Str) -> Bool { len(s) >= len(p) && substr(s, 0, len(p)) == p }
+// `x.f(..)`: a method, or an operation of a named handler
+fn rw_method(c: Rw, cx: AE, o: Str, args: Dyn, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    let r = rw_w(c, cx, env, h, k, rw_none())
+    let named = match r { RApp(g, xs) => g == "$cap", _ => false }
+    if !named && has(c.ft, o) && !has(c.ft, concat("@op:", o)) && len(get(get(c.ft, o), 0)) == len(args) + 1 {
+        let all = [cx]
+        for a in args { push(all, a) }
+        // the receiver has been walked: its operations are in `k` already, and a second time changes nothing
+        return rw_call(c, o, all, ae_span(cx), dict_copy(env), h, k, w)
+    }
+    if has(c.ft, concat("@op:", o)) { return rw_op(c, o, args, ae_span(cx), env, h, k, w, true) }       // the capability `x` has its handler with it
+    let d = if has(c.decl, "m:${o}") { get(c.decl, "m:${o}") } else { [[], 0 - 1] }        // an operation of a structure
+    let ts = rw_all(c, get(d, 0), [])
+    for i in 0..len(args) { rw_w(c, get(args, i), env, h, k, Want(rw_nth(ts, i + 1), true, "argument ${i + 1} of `${o}`")) }
+    rw_meet(c, rw_at(c, get(d, 1), [], true), w, get(h, 0), ae_span(cx), "what `${o}` gives")
+}
+fn rw_op(c: Rw, o: Str, args: Dyn, sp: i64, env: Dyn, h: Dyn, k: Dyn, w: Want, named: Bool) -> RT {
+    let d = if has(c.decl, "o:${o}") { get(c.decl, "o:${o}") } else { [[], 0 - 1] }
+    let ts = rw_all(c, get(d, 0), [])
+    for i in 0..len(args) { rw_w(c, get(args, i), env, h, k, Want(rw_nth(ts, i), true, "argument ${i + 1} of `${o}`")) }
+    if !named { rw_perform(c, [o], k, get(h, 0), sp, "") }
+    rw_meet(c, rw_at(c, get(d, 1), [], true), w, get(h, 0), sp, "what `${o}` gives")
+}
+fn rw_call(c: Rw, f: Str, args: Dyn, sp: i64, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    if rw_in(env, f) { return rw_value_call(c, f, args, sp, env, h, k, w) }
+    if substr(f, 0, 4) == "@ty:" && len(args) == 1 {
+        // the token is that of the type, or that of a `return`
+        let ret = has(c.ft, "@retsp:${sp}")
+        let t = if ret { get(c.st, "ret") } else { rw_at(c, sp, get(c.st, "tps"), true) }
+        let v = rw_w(c, get(args, 0), env, h, k, Want(t, false, if ret { get(c.st, "retw") } else { "this annotation" }))
+        return rw_meet(c, rw_under(t, v), w, get(h, 0), sp, "this value")
+    }
+    if has(c.ft, concat("@op:", f)) {
+        if substr(f, 0, 4) == "$lx$" && len(args) == 1 {        // a loop leaves its body with its state
+            let key = "$le$${substr(f, 4, len(f) - 4)}"
+            let s = rw_state(c, get(args, 0), env, h, k)
+            insert(c.loops, key, if has(c.loops, key) { rw_join(get(c.loops, key), s) } else { s })
+            return RNo
+        }
+        return rw_op(c, f, args, sp, env, h, k, w, false)
+    }
+    if substr(f, 0, 6) == "$loop$" && has(c.ft, f) { return rw_loop(c, f, args, env, h, k) }
+    if has(c.ft, f) && substr(f, 0, 1) != "@" { return rw_fn_call(c, f, args, sp, env, h, k, w) }
+    if f == "resume" && len(args) == 1 { rw_w(c, get(args, 0), env, h, k, get(c.st, "resume"))  return RNo }
+    rw_builtin(c, f, args, sp, env, h, k, w)
+}
+// `f(..)` where `f` is a local
+fn rw_value_call(c: Rw, f: Str, args: Dyn, sp: i64, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    match get(env, f) {
+        RFn(r, ps, ret) => {
+            for i in 0..len(args) { rw_w(c, get(args, i), env, h, k, Want(rw_nth(ps, i), true, "argument ${i + 1} of ${rw_quoted(f)}")) }
+            rw_perform(c, r, k, get(h, 0), sp, rw_quoted(f))
+            rw_meet(c, ret, w, get(h, 0), sp, "what ${rw_quoted(f)} gives")
+        },
+        _ => { for a in args { rw_w(c, a, env, h, k, rw_none()) }  RNo },
+    }
+}
+fn rw_quoted(f: Str) -> Str { if substr(f, 0, 1) == "$" { "the function called here" } else { "`${f}`" } }
+fn rw_fn_call(c: Rw, f: Str, args: Dyn, sp: i64, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    let s = rw_sig(c, f)
+    let decl = has(c.ft, concat("@row:", f))
+    let b = dict()
+    for i in 0..len(args) {
+        let t = rw_nth(get(s, 0), i)
+        let own = if match t { RFn(r, ps, ret) => !has_elem(r, "?"), _ => false } { keys(ug_param_own(f, i, c.ft)) } else if match get(args, i) { ALam(ps, pty, b) => true, _ => false } { keys(rw_answers(c, f, i)) } else { [] }
+        let v = rw_w(c, get(args, i), env, if len(own) > 0 { [rw_more(get(h, 0), own), get(h, 1)] } else { h }, k, Want(rw_flex_with(c, t, b), true, rw_arg_name(c, f, i)))
+        rw_bind(c, t, v, b)
+        // what the argument performs beyond the names in the row of its parameter is the caller's (ADR-0090)
+        let r = rw_row_of(t)
+        if has_elem(r, "<=") { if decl { rw_perform(c, rw_minus(rw_row_of(v), own), k, get(h, 0), sp, "") } }
+        else { for o in r { if rw_var(c, o) && (!decl || has_elem(get(c.ft, concat("@row:", f)), o)) { rw_perform(c, rw_minus(rw_row_of(v), rw_real(c, r)), k, get(h, 0), sp, "") } } }
+    }
+    rw_perform(c, rw_frow(c, f), k, get(h, 0), sp, "")
+    rw_meet(c, rw_subst(c, get(s, 1), b), w, get(h, 0), sp, "what `${rw_shown(f)}` gives")
+}
+// The operations that `f` answers wherever it calls its parameter `i`, whose type states no row. All of them when it never does.
+fn rw_answers(c: Rw, f: Str, i: i64) -> Dyn {
+    let key = "${f}:${i}"
+    if has(c.answers, key) { return get(c.answers, key) }
+    let all = dict()
+    for o in get(c.ft, "@opk") { insert(all, o, 1) }
+    insert(c.answers, key, all)                 // a call of itself adds nothing
+    let ps = get(get(c.ft, f), 0)
+    if i >= len(ps) { return all }
+    let out = [all]
+    rw_uses(c, get(get(c.ft, f), 1), get(ps, i), dict(), out)
+    insert(c.answers, key, get(out, 0))
+    get(out, 0)
+}
+// `x` is used in `e` under the handlers `hs`: only what all of its uses answer stays in out[0]
+fn rw_uses(c: Rw, e: AE, x: Str, hs: Dyn, out: Dyn) -> i64 {
+    match e {
+        AVar(y, sp) => if y == x { rw_only(out, dict()) } else { 0 },       // kept, or given to something unknown
+        ACall(g, args, sp) => {
+            if g == x { rw_only(out, hs) }
+            for j in 0..len(args) {
+                let mine = match get(args, j) { AVar(y, sp2) => y == x, _ => false }
+                if mine && has(c.ft, g) && substr(g, 0, 1) != "@" { rw_only(out, rw_more(hs, keys(rw_answers(c, g, j)))) }
+                else { rw_uses(c, get(args, j), x, hs, out) }
+            }
+            0
+        },
+        AWith(h, b) => rw_uses(c, b, x, ug_h_handler(h, c.ft, hs), out),
+        AWithCap(y, h, b) => rw_uses(c, b, x, ug_h_handler(h, c.ft, hs), out),
+        ATry(b, m, hb) => { rw_uses(c, b, x, ug_h_effect(get(m, 0), c.ft, hs), out)  rw_uses(c, hb, x, hs, out) },
+        ALet(y, v, b) => { rw_uses(c, v, x, hs, out)  if y != x { rw_uses(c, b, x, hs, out) } else { 0 } },
+        ALam(ps, pty, b) => if has_elem(ps, x) { 0 } else { rw_uses(c, b, x, hs, out) },
+        AMatch(s, arms) => {
+            rw_uses(c, s, x, hs, out)
+            for a in arms { match a { Arm(p, g, b) => if rw_binds(p, x) { 0 } else { for q in g { rw_uses(c, q, x, hs, out) }  rw_uses(c, b, x, hs, out) } } }
+            0
+        },
+        _ => { for k in rch_kids(e) { rw_uses(c, k, x, hs, out) }  0 },
+    }
+}
+fn rw_binds(p: APat, x: Str) -> Bool {
+    match p {
+        PVar(y) => y == x,
+        PCtor(t, subs) => rw_bound(subs, x),
+        POr(alts) => rw_bound(alts, x),
+        _ => false,
+    }
+}
+fn rw_bound(ps: Dyn, x: Str) -> Bool { for p in ps { if rw_binds(p, x) { return true } }  false }
+fn rw_only(out: Dyn, hs: Dyn) -> i64 {
+    let d = dict()
+    for o in keys(get(out, 0)) { if has(hs, o) { insert(d, o, 1) } }
+    set(out, 0, d)
+    0
+}
+// the entries of a row without its row variables
+fn rw_real(c: Rw, r: Dyn) -> Dyn { let out = []  for o in r { if !rw_var(c, o) { push(out, o) } }  out }
+fn rw_more(hs: Dyn, xs: Dyn) -> Dyn { let d = dict_copy(hs)  for x in xs { insert(d, x, 1) }  d }
+fn rw_arg_name(c: Rw, f: Str, i: i64) -> Str {
+    let ps = get(get(c.ft, f), 0)
+    if len(f) > 5 && substr(f, len(f) - 5, 5) == "$with" { "the value `${get(ps, i)}` of the handler `${substr(f, 0, len(f) - 5)}`" }
+    else if i < len(ps) { "the parameter `${get(ps, i)}` of `${rw_shown(f)}`" } else { "an argument of `${rw_shown(f)}`" }
+}
+// Lists and dictionaries: what goes in must fit the type they state, and what comes out is what went in. One whose type is only
+// known from what went into it has a mark, `RNo`, behind its arguments: it takes everything, and remembers it.
+fn rw_builtin(c: Rw, f: Str, args: Dyn, sp: i64, env: Dyn, h: Dyn, k: Dyn, w: Want) -> RT {
+    let n = len(args)
+    let one = rw_none()
+    if f == "list" && n == 0 { return RApp("List", [RNo, RNo]) }
+    if f == "dict" && n == 0 { return RApp("Dict", [RNo, RNo, RNo]) }
+    if (f == "push" && n == 2) || ((f == "insert" || f == "set") && n == 3) {
+        let lit = match get(args, 0) { ACall(g, a, sp2) => g == f || g == "list" || g == "dict", _ => false }
+        let into = rw_w(c, get(args, 0), env, h, k, if lit { w } else { one })
+        if n == 3 { rw_w(c, get(args, 1), env, h, k, one) }
+        let at = if f == "insert" { 1 } else { 0 }
+        let t = if lit { w.rt } else if rw_states(into) { into } else { RNo }
+        let elem = match t { RApp(g, xs) => rw_nth(xs, at), _ => RNo }
+        let v = rw_w(c, get(args, n - 1), env, h, k, Want(elem, false, if lit { "an element of ${if w.what == "" { "the list" } else { w.what }}" } else { "an element of ${rw_named(get(args, 0))}" }))
+        let r = if rw_states(into) { into } else { match into {
+            RApp(g, xs) => { let out = []  for i in 0..len(xs) { push(out, if i == at { rw_join(get(xs, i), v) } else { get(xs, i) }) }  RApp(g, out) },
+            _ => RNo,
+        } }
+        match get(args, 0) { AVar(x, sp2) => { if rw_in(env, x) { insert(env, x, r) }  0 }, _ => 0 }
+        return if lit { r } else { rw_meet(c, r, w, get(h, 0), sp, "this value") }
+    }
+    if (f == "get" || f == "index_at") && n == 2 {
+        let from = rw_w(c, get(args, 0), env, h, k, one)
+        rw_w(c, get(args, 1), env, h, k, one)
+        let v = match from {
+            RApp(g, xs) => if g == "$t" { match get(args, 1) { ANum(i, sp2) => rw_nth(xs, i), _ => RNo } } else if g == "Dict" { rw_nth(xs, 1) } else if g == "List" { rw_nth(xs, 0) } else { RNo },
+            _ => RNo,
+        }
+        return rw_meet(c, v, w, get(h, 0), sp, "an element of ${rw_named(get(args, 0))}")
+    }
+    var r := RNo
+    for i in 0..n { let v = rw_w(c, get(args, i), env, h, k, one)  if i == 0 { r := v } }
+    if f == "slice_of" || f == "slice_from" { rw_meet(c, r, w, get(h, 0), sp, "this value") } else { RNo }
+}
+fn rw_states(t: RT) -> Bool { match t { RApp(g, xs) => g == "List" && len(xs) == 1 || g == "Dict" && len(xs) == 2, _ => false } }
+fn rw_named(e: AE) -> Str { match e { AVar(x, sp) => if substr(x, 0, 1) == "$" { "the list" } else { "`${x}`" }, _ => "the list" } }
+
+// ─── loops ───────────────────────────────────────────────────────────────────────────────────────
+// A loop is a function of its own (parse.ax hz_loop) that calls itself for the next round. It is walked where it is called, with
+// what is known of the variables there; when a round gives one of them more, it is walked again.
+fn rw_loop(c: Rw, f: Str, args: Dyn, env: Dyn, h: Dyn, k: Dyn) -> RT {
+    let vs = []
+    for a in args { push(vs, rw_w(c, a, env, h, k, rw_none())) }
+    if has(c.loops, f) && len(get(c.loops, f)) > 0 {
+        let now = get(get(c.loops, f), 0)
+        for i in 0..min(len(now), len(vs)) { set(now, i, rw_join(get(now, i), get(vs, i))) }
+        return RNo
+    }
+    let names = get(get(c.ft, f), 0)
+    let now = vs
+    let mine = dict()
+    var r := RNo
+    var round := 0
+    var more := true
+    while more {
+        let was = rw_txts(now)
+        for i in 0..min(len(names), len(now)) { insert(mine, get(names, i), get(now, i)) }
+        insert(c.loops, f, [now])
+        r := match get(get(c.ft, f), 1) {
+            AIf(q, t, x) => { rw_w(c, q, mine, h, k, rw_none())  rw_w(c, t, mine, h, k, rw_none())  rw_state(c, x, mine, h, k) },
+            _ => rw_w(c, get(get(c.ft, f), 1), mine, h, k, rw_none()),
+        }
+        insert(c.loops, f, [])
+        // a list that the body has filled is the list of the caller
+        for i in 0..min(len(names), len(now)) { set(now, i, rw_join(get(now, i), get(mine, get(names, i)))) }
+        round := round + 1
+        more := round < 3 && rw_txts(now) != was
+    }
+    for i in 0..min(len(args), len(now)) { match get(args, i) { AVar(x, sp) => { if rw_in(env, x) { insert(env, x, get(now, i)) }  0 }, _ => 0 } }
+    r
+}
+// the variables that a loop gives back: one, or a list of them, read by number
+fn rw_state(c: Rw, e: AE, env: Dyn, h: Dyn, k: Dyn) -> RT {
+    let es = []
+    if !rw_chain(e, es) { return rw_w(c, e, env, h, k, rw_none()) }
+    let out = []
+    for x in es { push(out, rw_w(c, x, env, h, k, rw_none())) }
+    RApp("$t", out)
+}
+fn rw_chain(e: AE, out: Dyn) -> Bool {
+    match e {
+        ACall(f, a, sp) => if f == "list" && len(a) == 0 { true } else if f == "push" && len(a) == 2 && rw_chain(get(a, 0), out) { push(out, get(a, 1))  true } else { false },
+        _ => false,
+    }
+}
+fn rw_txts(xs: Dyn) -> Str { let out = []  for x in xs { push(out, rw_txt(x)) }  join_sep(out, ";") }
+fn rw_txt(t: RT) -> Str {
+    match t {
+        RNo => "?",
+        RVar(x) => x,
+        RApp(h, xs) => "${h}[${rw_txts(xs)}]",
+        RFn(r, ps, ret) => "(${rw_txts(ps)}):${join_sep(r, "+")}:${rw_txt(ret)}",
+    }
+}
+
+// ─── the whole unit ──────────────────────────────────────────────────────────────────────────────
+fn rw_start(c: Rw, f: Str, tps: Dyn, ret: RT, what: Str) -> Want {
+    let w = Want(ret, false, what)
+    insert(insert(insert(insert(insert(c.st, "fn", f), "tps", tps), "ret", ret), "retw", what), "resume", rw_none())
+    w
+}
+fn rw_def(c: Rw, f: Str) -> i64 {
+    let rec = get(c.ft, f)
+    let s = rw_sig(c, f)
+    let w = rw_start(c, f, if len(rec) > 7 { get(rec, 7) } else { [] }, get(s, 1), "the result of `${rw_shown(f)}`")
+    let env = dict()
+    let ps = get(rec, 0)
+    for i in 0..len(ps) { insert(env, get(ps, i), rw_nth(get(s, 0), i)) }
+    let k = rw_new()
+    rw_w(c, get(rec, 1), env, [dict(), dict()], k, w)
+    insert(c.own, f, k)
+    0
+}
+// a clause `@h:H:op`: its parameters have the types of the operation, and `$hv` holds the values of the handler
+fn rw_clause(c: Rw, key: Str) -> i64 {
+    let op = hclause_op(key)
+    let hn = substr(key, 3, len(key) - len(op) - 4)
+    let d = if has(c.decl, "o:${op}") { get(c.decl, "o:${op}") } else { [[], 0 - 1] }
+    rw_start(c, key, [], RNo, "")
+    insert(c.st, "resume", Want(rw_at(c, get(d, 1), [], true), false, "the result of `${op}`"))
+    let env = dict()
+    let bs = get(get(c.ft, key), 0)
+    let ts = rw_all(c, get(d, 0), [])
+    for i in 0..len(bs) { insert(env, get(bs, i), if get(bs, i) != "$hv" { rw_nth(ts, i) } else { rw_values(c, hn) }) }
+    let g = "@h:${hn}"
+    if !has(c.own, g) { insert(c.own, g, rw_new()) }
+    rw_w(c, get(get(c.ft, key), 1), env, [dict(), dict()], get(c.own, g), rw_none())
+    0
+}
+fn rw_values(c: Rw, hn: Str) -> RT {
+    let f = "${hn}$with"
+    if !has(c.ft, f) { return RNo }
+    let ts = get(rw_sig(c, f), 0)
+    if len(ts) == 1 { get(ts, 0) } else { RApp("$t", ts) }
+}
+// what every function performs, its own operations and those of the functions it calls: f -> operation -> 1
+fn rw_solve(c: Rw) -> Dyn {
+    let rows = dict()
+    let callers = dict()
+    let todo = []
+    for f in keys(c.own) {
+        let k = get(c.own, f)
+        for o in keys(get(k, 0)) { if !rw_var(c, o) { rw_add(rows, f, o, todo) } }
+        for e in keys(get(k, 1)) {
+            let q = rw_ref(e)
+            if !has(callers, q[0]) { insert(callers, q[0], []) }
+            push(get(callers, q[0]), [f, q[1]])
+        }
+    }
+    var i := 0
+    while i < len(todo) {
+        let t = get(todo, i)
+        if has(callers, get(t, 0)) { for q in get(callers, get(t, 0)) { if !has_elem(get(q, 1), get(t, 1)) { rw_add(rows, get(q, 0), get(t, 1), todo) } } }
+        i := i + 1
+    }
+    rows
+}
+fn rw_add(rows: Dyn, f: Str, o: Str, todo: Dyn) -> i64 {
+    if !has(rows, f) { insert(rows, f, dict()) }
+    if has(get(rows, f), o) { return 0 }
+    insert(get(rows, f), o, 1)
+    push(todo, [f, o])
+    0
+}
+// the first operation of the entry `e` that is not in `r`, or ""
+fn rw_extra(e: Str, r: Dyn, rows: Dyn) -> Str {
+    if substr(e, 0, 1) != "=" { return if has_elem(r, e) { "" } else { e } }
+    let q = rw_ref(e)
+    if has(rows, q[0]) { for o in keys(get(rows, q[0])) { if !has_elem(q[1], o) && !has_elem(r, o) { return o } } }
+    ""
+}
+fn rw_says(c: Rw, r: Dyn) -> Str {
+    let xs = rw_names(r)
+    if len(xs) == 0 { return "`performs`: nothing" }
+    let all = join_sep(xs, ", ")
+    if len(xs) > 1 { "`performs (${all})`" } else { "`performs ${all}`" }
+}
+fn rw_msg(c: Rw, b: Dyn, o: Str) -> Str {
+    let r: Dyn = get(b, 3)
+    let what: Str = get(b, 4)
+    let who: Str = get(b, 5)
+    let all = rw_plus(rw_names(r), [o])
+    let put = if len(all) > 1 { "(${join_sep(all, ", ")})" } else { o }
+    if get(b, 6) { return "${what} may be given a function that performs `${o}`, and ${who} takes one that performs less\nhelp: state `performs ${put}` in the parameter of ${who}" }
+    let h = if rw_var(c, o) { "" } else { ", or handle it: `fn(..) => with H { .. }`, where the handler `H` has a clause for `${o}`" }
+    "${who} performs `${o}`, which is not in the row of ${what} (${rw_says(c, r)})\nhelp: state it in that type, `performs ${put}`${h}"
+}
+/// Checks every place where a function meets a function type that states a row: [function or clause, "@pos:..:message"], or [].
+/// It leaves "@hrow:H", what the clauses of a handler perform, in `ft`.
+pub fn rows_err(toks: Dyn, ft: Dyn) -> Dyn {
+    var any := false
+    if has(ft, "@opk") { for o in get(ft, "@opk") { if substr(o, 0, 1) != "$" { any := true } } }
+    if !any { return [] }
+    let st = insert(insert(dict(), "par", 0), "deep", 0)
+    let c = Rw(toks, ft, len(toks), dict(), dict(), [], dict(), [], [], dict(), st, [], dict())
+    rw_decls(c)
+    for k in keys(c.decl) { if substr(k, 0, 2) == "c:" { let d = get(c.decl, k)  rw_all(c, get(d, 3), get(d, 1)) } else if substr(k, 0, 2) == "a:" { rw_at(c, get(c.decl, k), [], true) } }     // the names in their rows
+    for k in keys(ft) {
+        if substr(k, 0, 3) == "@h:" { rw_clause(c, k) }
+        else if ord(k) != 64 && substr(k, 0, 6) != "$loop$" && len(get(ft, k)) > 1 { rw_def(c, k) }
+    }
+    let rows = rw_solve(c)
+    for g in keys(rows) { if substr(g, 0, 3) == "@h:" { insert(ft, "@hrow:${substr(g, 3, len(g) - 3)}", keys(get(rows, g))) } }
+    if len(c.no) > 0 { return ["", get(c.no, 0)] }
+    var at := 0 - 1
+    var out := []
+    for b in c.bad {
+        let sp: i64 = get(b, 1)
+        if at < 0 || sp < at {
+            let o = rw_extra(get(b, 2), get(b, 3), rows)
+            if o != "" {
+                at := sp
+                out := [get(b, 0), pos_at(sp, rw_msg(c, b, o))]
+            }
+        }
+    }
+    if len(out) > 0 { return out }
+    for v in c.vals {
+        let f: Str = get(v, 0)
+        let o: Str = get(v, 2)
+        if has(ft, concat("@row:", f)) {
+            if !has_elem(get(ft, concat("@row:", f)), o) { return [f, pos_at(get(v, 1), "unhandled effect `${o}` not in declared effect row: the type of ${get(v, 3)} states it\nhelp: add `${o}` to this fn's `performs` row, or install a handler with `with H { .. }`")] }
+        }
+        else if f == "main" && get(v, 3) != "this function" && has(ft, "@op:${o}") && !has(ft, "@mz:${o}") {
+            return [f, pos_at(get(v, 1), "unhandled effect `${o}` (performed by ${get(v, 3)}): no handler encloses it, and `main` has no caller to install one\nhelp: wrap the call in `with H { .. }`, where handler `H` has a clause for `${o}`")]
+        }
+    }
+    []
+}
