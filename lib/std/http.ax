@@ -1,0 +1,1085 @@
+// std/http - HTTP/1.1: one parser and one writer for requests and answers, a client for http:// and a small server (ADR-0291).
+//
+//     fn site(r: Message, w: Reply) -> i64 {
+//         if on(r, "GET", "/") { answer(w, 200, "text/plain", "hello\n") }
+//         else if on(r, "POST", "/len") { answer(w, 200, "text/plain", "${len(body(r))}\n") }
+//         else { answer(w, 404, "text/plain", "not here\n") }
+//     }
+//     with Network { with Streams {
+//         match std::net::listen("127.0.0.1", 8080) { Ok(l) => { let e = serve(l, site)  .. }, Err(e) => .. }
+//         match get("http://127.0.0.1:8080/") { Ok(r) => print("${r.status} ${r.body}"), Err(p) => eprint(why(p)) }
+//     } }
+//
+// THE PARSER does no input or output. `feed` gives it bytes, cut anywhere, and it says whether the message is whole; `next` goes on to the one behind it.
+// It is strict (RFC 9112): two programs that read one message in two ways are how requests are smuggled past a proxy. Refused are a line end that is not
+// CR LF, a blank before a colon, a folded line, a second Content-Length or Host, Content-Length together with Transfer-Encoding, any coding but
+// "chunked", and a chunk size that is no plain number. A refused message ends the connection, since nobody knows where the next one starts.
+//
+// LIMITS hold from the first byte: see `Limits`. A body is kept in memory.
+//
+// THE SERVER serves one connection at a time. It keeps a connection for further requests until another client waits, so nobody waits for an idle one. For
+// several cores start several processes on one listener.
+//
+// MEMORY. The server uses its buffers again and leaves nothing behind for a request. What the handler makes (`"${..}"`, `body(r)`) is kept in a default
+// build, as everywhere: build a server with AX_MEMORY=collected.
+//
+// No TLS, no HTTP/2, no redirects, no compression, no cookies. A server on the internet belongs behind a proxy that has TLS.
+
+use std::bytes::{Buf, Bytes, add, add_byte, add_str, begin, buf, buf_size, clear, from_str, keep, release, size, to_str, view}
+use std::net::{Addr, Listener, Net, ip_of}
+use std::option::{Err, None, Ok, Option, Result, Some}
+use std::stream::{Stream}
+use std::sys::{Error}
+use std::time::{mono_ms, now_ns, sleep_ms, utc_from_secs}
+
+// ─── what can be wrong ───────────────────────────────────────────────────────────────────────
+
+/// What is wrong with a message or a connection. `status_of` has the status a server answers, `why` the words.
+pub enum Problem {
+    /// The first line is no request line or status line.
+    BadLine,
+    /// Not HTTP/1.x.
+    BadVersion,
+    /// The first line is longer than allowed.
+    LongLine,
+    /// A name or value with characters that may not be there, a blank before the colon, a folded line, a bare CR or LF.
+    BadHeader,
+    /// Too many headers, or too long ones.
+    LongHeaders,
+    /// No Host, two of them, or one that is no host.
+    BadHost,
+    /// A Content-Length that is no number, or a second one.
+    BadLength,
+    /// Content-Length and Transfer-Encoding at once.
+    TwoLengths,
+    /// A Transfer-Encoding that does not end in one "chunked".
+    BadCoding,
+    /// A Transfer-Encoding that is not known here.
+    OtherCoding,
+    /// A chunk without a good size, or longer than it says.
+    BadChunk,
+    /// The body is longer than allowed.
+    LongBody,
+    /// The connection ended inside of the message.
+    Cut,
+    /// The time was up.
+    Slow,
+    /// Not a URL that starts with http://, or one with characters that may not be there.
+    BadUrl,
+    /// An error of the system, as in `std::sys`.
+    Broken(i64),
+}
+let BAD_LINE = -1
+let BAD_VERSION = -2
+let LONG_LINE = -3
+let BAD_HEADER = -4
+let LONG_HEADERS = -5
+let BAD_HOST = -6
+let BAD_LENGTH = -7
+let TWO_LENGTHS = -8
+let BAD_CODING = -9
+let OTHER_CODING = -10
+let BAD_CHUNK = -11
+let LONG_BODY = -12
+let CUT = -13
+let SLOW = -14
+let BAD_URL = -15
+let BROKEN = -1000        // and the error of the system
+fn problem(e: i64) -> Problem {
+    if e == BAD_LINE { BadLine } else if e == BAD_VERSION { BadVersion } else if e == LONG_LINE { LongLine } else if e == BAD_HEADER { BadHeader } else if e == LONG_HEADERS { LongHeaders }
+    else if e == BAD_HOST { BadHost } else if e == BAD_LENGTH { BadLength } else if e == TWO_LENGTHS { TwoLengths } else if e == BAD_CODING { BadCoding } else if e == OTHER_CODING { OtherCoding }
+    else if e == BAD_CHUNK { BadChunk } else if e == LONG_BODY { LongBody } else if e == CUT { Cut } else if e == SLOW { Slow } else if e == BAD_URL { BadUrl } else { Broken(e - BROKEN) }
+}
+/// The status with which a server answers a request that has this problem.
+pub pure fn status_of(p: Problem) -> i64 {
+    match p { BadVersion => 505, LongLine => 414, LongHeaders => 431, LongBody => 413, OtherCoding => 501, Slow => 408, _ => 400 }
+}
+/// The problem in words.
+pub pure fn why(p: Problem) -> Str {
+    match p {
+        BadLine => "the first line is not one of HTTP"
+        BadVersion => "not HTTP/1.0 or HTTP/1.1"
+        LongLine => "the first line is too long"
+        BadHeader => "a header is malformed"
+        LongHeaders => "too many headers, or too long ones"
+        BadHost => "the Host header is missing, malformed or there twice"
+        BadLength => "the Content-Length is malformed or there twice"
+        TwoLengths => "both Content-Length and Transfer-Encoding"
+        BadCoding => "the Transfer-Encoding does not end in one \"chunked\""
+        OtherCoding => "the Transfer-Encoding is not known"
+        BadChunk => "a chunk is malformed"
+        LongBody => "the body is too long"
+        Cut => "the connection ended inside of a message"
+        Slow => "the time is up"
+        BadUrl => "not a URL that starts with http://"
+        Broken(e) => std::sys::why(e)
+    }
+}
+
+/// How large a message may be: bytes of a line, number of headers, bytes before the body, bytes of the body. These are the values used when none are given.
+pub struct Limits { line: i64, headers: i64, head: i64, body: i64 }
+
+// ─── the parser ──────────────────────────────────────────────────────────────────────────────
+
+/// A message that is being read, and the bytes behind it. Copying the value shares it.
+pub struct Message { data: Buf, text: Str, st: List[i64], hs: List[i64], limits: Limits }
+// `text` is what is in `data` now, not a copy, so that each byte is read with a test of its place. `hs` has two numbers for each header: where its name and
+// its value are, as from << 32 | to. All places are places in `data`.
+// `st`:
+let BASE = 0          // where the message starts in `data`
+let AT = 1            // the next byte to look at
+let WHERE = 2         // what it belongs to
+let KIND = 3          // 0 a request, 1 an answer, 2 the answer to HEAD
+let MINOR = 4         // 1 for HTTP/1.1
+let STATUS = 5
+let NAME = 6          // from << 32 | to: the method
+let REST = 7          // the target or the reason
+let BODY = 8          // where the body starts
+let GOT = 9           // how many bytes of it stand there
+let LEFT = 10         // how many are to come, in all or of this chunk
+let FLAGS = 11
+let EXTRA = 12        // bytes of chunk lines and trailers that were no data
+let FAILED = 13       // the problem
+let SLOTS = 14
+
+let HUGE = 1 << 50     // a length larger than any body; the digits behind it are looked at all the same
+
+// WHERE
+let START = 0
+let HEADERS = 1
+let LENGTH = 2        // a body with a length
+let SIZE = 3          // the line with the size of a chunk
+let CHUNK = 4
+let CHUNK_END = 5
+let TRAILER = 6
+let UNTIL_END = 7     // a body that ends with the connection
+let WHOLE = 8
+
+// FLAGS
+let CLOSE = 1
+let KEEP = 2
+let HAS_LENGTH = 4
+let HAS_CODING = 8
+let HAS_HOST = 16
+let EXPECTS = 32
+let BLANK = 64        // the empty line before a request, of which one is allowed
+
+/// A parser for requests, as a server reads them.
+pub fn requests(limits: Limits = Limits(line: 8192, headers: 100, head: 65_536, body: 16_777_216)) -> Message { message(0, limits) }
+/// A parser for answers, as a client reads them.
+pub fn answers(limits: Limits = Limits(line: 8192, headers: 100, head: 65_536, body: 16_777_216)) -> Message { message(1, limits) }
+fn message(kind: i64, limits: Limits) -> Message {
+    let st = [0 for i in 0..SLOTS]
+    set(st, KIND, kind)
+    let data = buf(4096)
+    Message(data: data, text: to_str(view(data)), st: st, hs: [], limits: limits)
+}
+/// Say whether the next answer is one to a HEAD request. It has no body, whatever its headers say.
+pub fn answers_head(m: Message, yes: Bool) -> Message { set(m.st, KIND, if yes { 2 } else { 1 })  m }
+
+/// Add bytes that arrived: `Ok(true)` when the message is whole. Bytes behind it wait for `next`.
+pub fn feed(m: Message, x: Bytes) -> Result[Bool, Problem] {
+    to_front(m)
+    add(m.data, x)
+    outcome(step(m))
+}
+/// Say that no more bytes will come: `Ok(true)` when that ends the message, `Ok(false)` when there was none at all, else `Err(Cut)`.
+pub fn finish(m: Message) -> Result[Bool, Problem] { outcome(at_end(m, step(m))) }
+fn outcome(r: i64) -> Result[Bool, Problem] { if r < 0 { Err(problem(r)) } else { Ok(r == 1) } }
+fn at_end(m: Message, r: i64) -> i64 {
+    if r != 0 { r } else if m.st[WHERE] == UNTIL_END { set(m.st, WHERE, WHOLE)  1 } else if waiting(m) == 0 { 0 } else { fail(m, CUT) }
+}
+/// Go on to the message behind a whole one: `Ok(true)` when it is whole already.
+pub fn next(m: Message) -> Result[Bool, Problem] {
+    forward(m)
+    outcome(step(m))
+}
+fn forward(m: Message) -> i64 {
+    let st = m.st
+    if st[AT] < buf_size(m.data) { return reset(m, st[AT]) }
+    // one large body does not hold its memory for ever
+    if std::bytes::buf_room(m.data) > 1_048_576 { release(m.data) } else { clear(m.data) }
+    reset(m, 0)
+}
+fn reset(m: Message, base: i64) -> i64 {
+    let kind = m.st[KIND]
+    for i in 0..SLOTS { set(m.st, i, 0) }
+    set(m.st, KIND, kind)
+    set(m.st, BASE, base)
+    set(m.st, AT, base)
+    list_cut(m.hs, 0)
+    0
+}
+// forget everything
+fn restart(m: Message) -> i64 {
+    clear(m.data)
+    reset(m, 0)
+}
+// how many bytes have arrived for this message and behind it
+fn waiting(m: Message) -> i64 { buf_size(m.data) - m.st[BASE] }
+fn fail(m: Message, e: i64) -> i64 { set(m.st, FAILED, e)  e }
+fn flag(m: Message, f: i64) -> Bool { m.st[FLAGS] & f != 0 }
+fn raise_flag(m: Message, f: i64) -> i64 { set(m.st, FLAGS, m.st[FLAGS] | f)  0 }
+
+// Go on with what is there: 1 when the message is whole, 0 when more is needed, or a problem. A line that is not complete is looked at from its start
+// the next time, so that nothing but its start has to be remembered. Where the bytes were cut makes no difference to the result.
+fn step(m: Message) -> i64 {
+    let st = m.st
+    if st[FAILED] != 0 { return st[FAILED] }
+    let s = m.text
+    let have = len(s)
+    while true {
+        let w = st[WHERE]
+        let r = if w == HEADERS { headers_of(m, s, have) }
+        else if w == START { if st[KIND] != 0 { status_line(m, s, have) } else if st[AT] < have && ord(s[st[AT]]) == 13 { blank_line(m, s, have) } else { request_line(m, s, have) } }
+        else if w == LENGTH || w == CHUNK { data_of(m, have) }
+        else if w == SIZE { size_line(m, s, have) }
+        else if w == CHUNK_END { chunk_end(m, s, have) }
+        else if w == TRAILER { trailer(m, s, have) }
+        else if w == UNTIL_END { until_end(m, have) }
+        else { 1 }
+        if r < 0 { return fail(m, r) }
+        if r == 0 { return 0 }
+        if st[WHERE] == WHOLE { return 1 }
+    }
+    0
+}
+
+// The functions below answer 1 when they are done with their part, 0 when it is not all there, or a problem.
+
+// where to stop looking: at the end of the bytes, or where the line or the head gets too long
+fn line_end(m: Message, have: i64) -> i64 { min(have, min(m.st[AT] + m.limits.line + 2, m.st[BASE] + m.limits.head)) }
+
+// an empty line before a request, which some clients leave behind a body: one is allowed
+fn blank_line(m: Message, s: Str, have: i64) -> i64 {
+    let at = m.st[AT]
+    if flag(m, BLANK) || (at + 1 < have && ord(s[at + 1]) != 10) { return BAD_LINE }
+    if at + 1 == have { return 0 }
+    raise_flag(m, BLANK)
+    set(m.st, AT, at + 2)
+    1
+}
+fn request_line(m: Message, s: Str, have: i64) -> i64 {
+    let st = m.st
+    let at = st[AT]
+    let end = line_end(m, have)
+    let more = if end < have { LONG_LINE } else { 0 }
+    let a = name_end(s, at, end)
+    if a == end { return more }
+    if a == at || ord(s[a]) != 32 { return BAD_LINE }
+    let b = visible_end(s, a + 1, end)
+    if b == end { return more }
+    if ord(s[b]) != 32 || !is_target(s, at, a, b) { return BAD_LINE }
+    let v = version(s, b + 1, end)
+    if v < 0 { return v }
+    if v == 0 || b + 11 > end { return more }
+    if ord(s[b + 9]) != 13 || (b + 10 < end && ord(s[b + 10]) != 10) { return BAD_LINE }
+    set(st, MINOR, v - 1)
+    set(st, NAME, at << 32 | a)
+    set(st, REST, a + 1 << 32 | b)
+    set(st, WHERE, HEADERS)
+    set(st, AT, b + 11)
+    1
+}
+// "HTTP/1.x" at `at`: 1 for x = 0, 2 for any other digit, 0 when it is not all there
+fn version(s: Str, at: i64, end: i64) -> i64 {
+    let http = "HTTP/"
+    for i in 0..min(5, end - at) { if ord(s[at + i]) != ord(http[i]) { return BAD_LINE } }
+    if at + 5 >= end { return 0 }
+    if ord(s[at + 5]) < 48 || ord(s[at + 5]) > 57 { return BAD_LINE }
+    if ord(s[at + 5]) != 49 { return BAD_VERSION }
+    if at + 6 >= end { return 0 }
+    if ord(s[at + 6]) != 46 { return BAD_LINE }
+    if at + 7 >= end { return 0 }
+    if ord(s[at + 7]) < 48 || ord(s[at + 7]) > 57 { return BAD_LINE }
+    // what may follow is looked at here, so that a wrong byte is found as soon as it is there
+    if at + 8 < end && ord(s[at + 8]) != 13 && ord(s[at + 8]) != 32 { return BAD_LINE }
+    if at + 9 < end && ord(s[at + 8]) == 13 && ord(s[at + 9]) != 10 { return BAD_LINE }
+    if ord(s[at + 7]) == 48 { 1 } else { 2 }
+}
+// the target from m + 1 to t, of a request whose method ends at m: a path, a URL, `*` for OPTIONS, a host for CONNECT
+fn is_target(s: Str, from: i64, m: i64, t: i64) -> Bool {
+    let at = m + 1
+    if at == t { return false }
+    let seven = m - from == 7
+    if seven && ord(s[from]) == 67 && s[from:m] == "CONNECT" { return is_host(s, at, t) }
+    if ord(s[at]) == 47 { return true }
+    if t == at + 1 { return seven && ord(s[at]) == 42 && s[from:m] == "OPTIONS" }
+    (t - at > 7 && same(s, at, at + 7, "http://")) || (t - at > 8 && same(s, at, at + 8, "https://"))
+}
+fn status_line(m: Message, s: Str, have: i64) -> i64 {
+    let st = m.st
+    let at = st[AT]
+    let end = line_end(m, have)
+    let more = if end < have { LONG_LINE } else { 0 }
+    let v = version(s, at, end)
+    if v < 0 { return v }
+    if v == 0 { return more }
+    var n := 0
+    for i in at + 8..min(at + 12, end) {
+        let c = ord(s[i])
+        if i == at + 8 { if c != 32 { return BAD_LINE } }
+        else if c < 48 || c > 57 { return BAD_LINE }
+        else { n := n * 10 + c - 48 }
+    }
+    if at + 12 >= end { return more }
+    if n < 100 { return BAD_LINE }
+    // some servers leave out the blank when there is no reason
+    let from = if ord(s[at + 12]) == 32 { at + 13 } else { at + 12 }
+    if from == at + 12 && ord(s[from]) != 13 { return BAD_LINE }
+    let to = text_end(s, from, end)
+    if to == end { return more }
+    if ord(s[to]) != 13 { return BAD_LINE }
+    if to + 1 == end { return more }
+    if ord(s[to + 1]) != 10 { return BAD_LINE }
+    set(st, MINOR, v - 1)
+    set(st, STATUS, n)
+    set(st, REST, from << 32 | to)
+    set(st, WHERE, HEADERS)
+    set(st, AT, to + 2)
+    1
+}
+
+// the end of the letters that a name may have
+fn name_end(s: Str, at: i64, end: i64) -> i64 {
+    var i := at
+    while i < end && ((ord(s[i]) > 96 && ord(s[i]) < 123) || ord(s[i]) == 45 || is_token(ord(s[i]))) { i := i + 1 }
+    i
+}
+fn is_token(c: i64) -> Bool {
+    (c >= 94 && c <= 122) || (c >= 65 && c <= 90) || c == 45 || (c >= 48 && c <= 57) || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 46 || c == 124 || c == 126
+}
+// the end of what a target may have: no blank, no control character, nothing beyond ASCII, no `#`
+fn visible_end(s: Str, at: i64, end: i64) -> i64 {
+    var i := at
+    while i < end && ord(s[i]) > 32 && ord(s[i]) < 127 && ord(s[i]) != 35 { i := i + 1 }
+    i
+}
+// the end of what a value may have: everything but control characters; a tab is fine
+fn text_end(s: Str, at: i64, end: i64) -> i64 {
+    var i := at
+    var go := true
+    while go && i + 4 <= end {
+        // four at once: is one of them below 32 or 127? A borrow from the byte before can only say yes too often
+        let x = ord(s[i]) | ord(s[i + 1]) << 8 | ord(s[i + 2]) << 16 | ord(s[i + 3]) << 24
+        go := ((x - 0x2020_2020) | ((x ^ 0x7f7f_7f7f) - 0x0101_0101)) & ~x & 0x8080_8080 == 0
+        if go { i := i + 4 }
+    }
+    while i < end && ((ord(s[i]) > 31 && ord(s[i]) != 127) || ord(s[i]) == 9) { i := i + 1 }
+    i
+}
+fn is_host(s: Str, at: i64, end: i64) -> Bool {
+    for i in at..end {
+        let c = ord(s[i])
+        // letters, digits and -._~%!$&'()*+;=:[]
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 59) && c != 47 || (c >= 65 && c <= 91) || c == 93 || c == 95 || c == 126 || c == 33 || (c >= 36 && c <= 46 && c != 44) || c == 61) { return false }
+    }
+    true
+}
+// are the bytes from `at` to `end` the text `want`, which has small letters, in any case?
+fn same(s: Str, at: i64, end: i64, want: Str) -> Bool {
+    if end - at != len(want) { return false }
+    for i in 0..len(want) {
+        let c = ord(s[at + i])
+        if (if c >= 65 && c <= 90 { c + 32 } else { c }) != ord(want[i]) { return false }
+    }
+    true
+}
+
+fn headers_of(m: Message, s: Str, have: i64) -> i64 {
+    let st = m.st
+    while true {
+        let at = st[AT]
+        let end = line_end(m, have)
+        let more = if end < have { LONG_HEADERS } else { 0 }
+        if at >= end { return more }
+        if ord(s[at]) == 13 {
+            if at + 1 == end { return more }
+            if ord(s[at + 1]) != 10 { return BAD_HEADER }
+            set(st, AT, at + 2)
+            return head_done(m)
+        }
+        let r = one_header(m, s, at, end, true)
+        if r < 0 { return r }
+        if r == 0 { return more }
+        set(st, AT, r)
+    }
+    0
+}
+// the header that starts at `at`: where the next line starts, 0 when it is not all there, or a problem
+fn one_header(m: Message, s: Str, at: i64, end: i64, store: Bool) -> i64 {
+    let a = name_end(s, at, end)
+    if a == end { return 0 }
+    if a == at || ord(s[a]) != 58 { return BAD_HEADER }
+    var b := a + 1
+    while b < end && (ord(s[b]) == 32 || ord(s[b]) == 9) { b := b + 1 }
+    let e = text_end(s, b, end)
+    if e == end { return 0 }
+    if ord(s[e]) != 13 { return BAD_HEADER }
+    if e + 1 == end { return 0 }
+    if ord(s[e + 1]) != 10 { return BAD_HEADER }
+    var c := e
+    while c > b && (ord(s[c - 1]) == 32 || ord(s[c - 1]) == 9) { c := c - 1 }
+    if store {
+        if len(m.hs) >= m.limits.headers * 2 { return LONG_HEADERS }
+        let r = known_header(m, s, at, a, b, c)
+        if r < 0 { return r }
+        push(m.hs, at << 32 | a)
+        push(m.hs, b << 32 | c)
+    }
+    e + 2
+}
+// the headers that say where the message ends; the name from `at` to `a`, the value from `b` to `c`
+fn known_header(m: Message, s: Str, at: i64, a: i64, b: i64, c: i64) -> i64 {
+    let n = a - at
+    if n == 14 && same(s, at, a, "content-length") {
+        if flag(m, HAS_LENGTH) || b == c { return BAD_LENGTH }
+        var x := 0
+        for i in b..c {
+            if ord(s[i]) < 48 || ord(s[i]) > 57 { return BAD_LENGTH }
+            x := min(x * 10 + ord(s[i]) - 48, HUGE)
+        }
+        set(m.st, LEFT, x)
+        raise_flag(m, HAS_LENGTH)
+    }
+    else if n == 17 && same(s, at, a, "transfer-encoding") {
+        if flag(m, HAS_CODING) { return BAD_CODING }
+        if !same(s, b, c, "chunked") {
+            let last = c - 7
+            return if last > b && same(s, last, c, "chunked") && (ord(s[last - 1]) == 44 || ord(s[last - 1]) == 32 || ord(s[last - 1]) == 9) { OTHER_CODING } else { BAD_CODING }
+        }
+        raise_flag(m, HAS_CODING)
+    }
+    else if n == 4 && same(s, at, a, "host") {
+        if flag(m, HAS_HOST) || !is_host(s, b, c) { return BAD_HOST }
+        raise_flag(m, HAS_HOST)
+    }
+    else if n == 10 && same(s, at, a, "connection") {
+        // a list with commas
+        var i := b
+        while i < c {
+            var k := i
+            while k < c && ord(s[k]) != 44 { k := k + 1 }
+            var z := k
+            while z > i && (ord(s[z - 1]) == 32 || ord(s[z - 1]) == 9) { z := z - 1 }
+            while i < z && (ord(s[i]) == 32 || ord(s[i]) == 9) { i := i + 1 }
+            if same(s, i, z, "close") { raise_flag(m, CLOSE) } else if same(s, i, z, "keep-alive") { raise_flag(m, KEEP) }
+            i := k + 1
+        }
+        0
+    }
+    else if n == 6 && same(s, at, a, "expect") && same(s, b, c, "100-continue") { raise_flag(m, EXPECTS) }
+    else { 0 }
+}
+// all headers are read: what follows them?
+fn head_done(m: Message) -> i64 {
+    let st = m.st
+    set(st, BODY, st[AT])
+    let kind = st[KIND]
+    if kind == 0 && !flag(m, HAS_HOST) && st[MINOR] == 1 { return BAD_HOST }
+    if flag(m, HAS_CODING) {
+        if flag(m, HAS_LENGTH) { return TWO_LENGTHS }
+        if st[MINOR] == 0 { return BAD_CODING }
+    }
+    let code = st[STATUS]
+    if kind == 2 || (kind == 1 && (code < 200 || code == 204 || code == 304)) { set(st, WHERE, WHOLE) }
+    else if flag(m, HAS_CODING) { set(st, WHERE, SIZE) }
+    else if flag(m, HAS_LENGTH) {
+        if st[LEFT] > m.limits.body || st[LEFT] == HUGE { return LONG_BODY }
+        set(st, WHERE, LENGTH)
+    }
+    else { set(st, WHERE, if kind == 0 { WHOLE } else { UNTIL_END }) }
+    1
+}
+
+fn data_of(m: Message, have: i64) -> i64 {
+    let st = m.st
+    let at = st[AT]
+    let k = min(st[LEFT], have - at)
+    // the data of chunks is moved together, over the lines between them
+    let to = st[BODY] + st[GOT]
+    if to != at { slide(m.data, at, to, k) }
+    set(st, GOT, st[GOT] + k)
+    set(st, LEFT, st[LEFT] - k)
+    set(st, AT, at + k)
+    if st[LEFT] > 0 {
+        if to != at { keep(m.data, to + k)  set(st, AT, to + k) }
+        return 0
+    }
+    set(st, WHERE, if st[WHERE] == LENGTH { WHOLE } else { CHUNK_END })
+    1
+}
+// move `n` bytes down; the two places may overlap
+fn slide(b: Buf, from: i64, to: i64, n: i64) -> i64 {
+    if n < 256 { std::bytes::move(b, from, to, n) }
+    else { call3(dlsym(sys_dlopen(untag(0)), "memmove"), untag(begin(b) + to), untag(begin(b) + from), untag(n)) }
+    0
+}
+fn size_line(m: Message, s: Str, have: i64) -> i64 {
+    let st = m.st
+    let at = st[AT]
+    let end = min(have, at + m.limits.line + 2)
+    let more = if end < have { BAD_CHUNK } else { 0 }
+    var i := at
+    var n := 0
+    var digit := 0
+    while i < end && digit >= 0 {
+        let c = ord(s[i])
+        digit := if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 { c - 87 } else if c >= 65 && c <= 70 { c - 55 } else { -1 }
+        if digit >= 0 {
+            n := n << 4 | digit
+            if n + st[GOT] > m.limits.body { return LONG_BODY }
+            i := i + 1
+        }
+    }
+    if i == end { return more }
+    if i == at { return BAD_CHUNK }
+    // an extension, which is read over: `;name=value`
+    let digits = i
+    while i < end && (ord(s[i]) == 32 || ord(s[i]) == 9) { i := i + 1 }
+    if i == end { return more }
+    if i > digits && ord(s[i]) != 59 { return BAD_CHUNK }
+    if ord(s[i]) == 59 { i := text_end(s, i, end) }
+    if i == end { return more }
+    if ord(s[i]) != 13 { return BAD_CHUNK }
+    if i + 1 == end { return more }
+    if ord(s[i + 1]) != 10 { return BAD_CHUNK }
+    set(st, EXTRA, st[EXTRA] + i - digits)
+    if st[EXTRA] > m.limits.head { return BAD_CHUNK }
+    set(st, LEFT, n)
+    set(st, AT, i + 2)
+    set(st, WHERE, if n == 0 { TRAILER } else { CHUNK })
+    1
+}
+fn chunk_end(m: Message, s: Str, have: i64) -> i64 {
+    let at = m.st[AT]
+    if at < have && ord(s[at]) != 13 { return BAD_CHUNK }
+    if at + 1 >= have { return 0 }
+    if ord(s[at + 1]) != 10 { return BAD_CHUNK }
+    set(m.st, AT, at + 2)
+    set(m.st, WHERE, SIZE)
+    1
+}
+// headers behind the last chunk are checked and left out: nobody may trust them
+fn trailer(m: Message, s: Str, have: i64) -> i64 {
+    let st = m.st
+    while true {
+        let at = st[AT]
+        let end = min(have, at + min(m.limits.line + 2, m.limits.head - st[EXTRA]))
+        let more = if end < have { LONG_HEADERS } else { 0 }
+        if at >= end { return more }
+        if ord(s[at]) == 13 {
+            if at + 1 == end { return more }
+            if ord(s[at + 1]) != 10 { return BAD_HEADER }
+            set(st, AT, at + 2)
+            set(st, WHERE, WHOLE)
+            return 1
+        }
+        let r = one_header(m, s, at, end, false)
+        if r < 0 { return r }
+        if r == 0 { return more }
+        set(st, EXTRA, st[EXTRA] + r - at)
+        set(st, AT, r)
+    }
+    0
+}
+fn until_end(m: Message, have: i64) -> i64 {
+    let st = m.st
+    set(st, GOT, have - st[BODY])
+    set(st, AT, have)
+    if st[GOT] > m.limits.body { LONG_BODY } else { 0 }
+}
+
+// ─── what a message says ─────────────────────────────────────────────────────────────────────
+// All of these answer copies. They can be asked when the message is whole.
+
+fn piece(m: Message, x: i64) -> Str { let s = m.text  s[x >> 32:x & 0xffff_ffff] + "" }        // `+` makes the copy
+/// The method of a request, such as "GET". It is written in capitals, and "get" is another one.
+pub fn method(m: Message) -> Str { piece(m, m.st[NAME]) }
+/// What is asked for, as it was sent: "/a%20b?x=1", or a whole URL when the client takes us for a proxy.
+pub fn target(m: Message) -> Str { piece(m, m.st[REST]) }
+/// The path of the target, as it was sent: "/a%20b". `std::encoding::from_percent` decodes it; look for `..` only after that.
+pub fn path(m: Message) -> Str { piece(m, path_of(m)) }
+/// What stands behind the `?`, or "": for `std::encoding::from_query`.
+pub fn query(m: Message) -> Str {
+    let t = m.st[REST] & 0xffff_ffff
+    let q = (path_of(m) & 0xffff_ffff) + 1
+    if q >= t { "" } else { piece(m, q << 32 | t) }
+}
+fn path_of(m: Message) -> i64 {
+    let s = m.text
+    let end = m.st[REST] & 0xffff_ffff
+    var at := m.st[REST] >> 32
+    if end - at > 7 && ord(s[at]) != 47 {
+        // http://host/path
+        var i := at
+        while i < end && ord(s[i]) != 58 { i := i + 1 }
+        if i + 2 < end && ord(s[i + 1]) == 47 {
+            i := i + 3
+            while i < end && ord(s[i]) != 47 && ord(s[i]) != 63 { i := i + 1 }
+            at := i
+        }
+    }
+    var e := at
+    while e < end && ord(s[e]) != 63 { e := e + 1 }
+    at << 32 | e
+}
+/// Is it this method and this path? Quicker than comparing texts, and leaves no memory behind. A HEAD request counts as GET: the server leaves out the body.
+pub fn on(m: Message, method: Str, path: Str) -> Bool {
+    let x = path_of(m)
+    exactly(m, x, path) && (exactly(m, m.st[NAME], method) || (method == "GET" && exactly(m, m.st[NAME], "HEAD")))
+}
+fn exactly(m: Message, x: i64, s: Str) -> Bool {
+    let at = x >> 32
+    if (x & 0xffff_ffff) - at != len(s) { return false }
+    let t = m.text
+    for i in 0..len(s) { if ord(t[at + i]) != ord(s[i]) { return false } }
+    true
+}
+/// The status of an answer, such as 200; 0 for a request.
+pub fn status(m: Message) -> i64 { m.st[STATUS] }
+/// The words behind the status. They mean nothing.
+pub fn reason(m: Message) -> Str { if m.st[KIND] == 0 { "" } else { piece(m, m.st[REST]) } }
+/// The value of the first header with this name, in any case.
+pub fn header(m: Message, name: Str) -> Option[Str] {
+    let want = std::str::to_lower(name)
+    for i in 0..len(m.hs) / 2 { if same(m.text, m.hs[i * 2] >> 32, m.hs[i * 2] & 0xffff_ffff, want) { return Some(piece(m, m.hs[i * 2 + 1])) } }
+    None
+}
+/// All headers in their order, with names as they were sent.
+pub fn headers(m: Message) -> List[(Str, Str)] { [(piece(m, m.hs[i * 2]), piece(m, m.hs[i * 2 + 1])) for i in 0..len(m.hs) / 2] }
+/// The body, with the chunks put together.
+pub fn body(m: Message) -> Str { piece(m, m.st[BODY] << 32 | m.st[BODY] + m.st[GOT]) }
+/// Does the sender want to go on with this connection?
+pub fn stays(m: Message) -> Bool { !flag(m, CLOSE) && (m.st[MINOR] == 1 || flag(m, KEEP)) }
+
+// ─── the writer ──────────────────────────────────────────────────────────────────────────────
+
+// Can it be the name of a header, or a method?
+fn is_name(s: Str) -> Bool {
+    for i in 0..len(s) { if !is_token(ord(s[i])) { return false } }
+    len(s) > 0
+}
+// Can it be a value? A line end in it would start a header of its own.
+fn is_value(s: Str) -> Bool {
+    for i in 0..len(s) { let c = ord(s[i])  if (c < 32 && c != 9) || c == 127 { return false } }
+    true
+}
+fn is_visible(s: Str) -> Bool {
+    for i in 0..len(s) { let c = ord(s[i])  if c < 33 || c > 126 || c == 35 { return false } }
+    len(s) > 0
+}
+// the lengths are written here and nowhere else
+fn may_give(name: Str, value: Str) -> Bool {
+    if !is_name(name) || !is_value(value) { return false }
+    let n = len(name)
+    if n != 4 && n != 14 && n != 17 { return true }
+    let s = std::str::to_lower(name)
+    s != "content-length" && s != "transfer-encoding" && s != "host"
+}
+fn add_header(b: Buf, name: Str, value: Str) -> Buf { add_str(add_str(add_str(add_str(b, name), ": "), value), "\r\n") }
+fn add_number(b: Buf, n: i64) -> Buf {
+    if n > 9 { add_number(b, n / 10) }
+    add_byte(b, 48 + n % 10)
+}
+fn add_headers(b: Buf, headers: List[(Str, Str)]) -> Bool {
+    for h in headers {
+        if !may_give(h.0, h.1) { return false }
+        add_header(b, h.0, h.1)
+    }
+    true
+}
+
+/// Write a request behind what is in `b`. `host` is "example.com" or "127.0.0.1:8080". Host and Content-Length are written here and refused among the
+/// headers, and so is everything that would not arrive as it is: after an error nothing was added.
+pub fn write_request(b: Buf, method: Str, host: Str, target: Str, headers: List[(Str, Str)] = [], body: Str = "") -> Result[Buf, Problem] {
+    let n = buf_size(b)
+    if !is_name(method) || !is_visible(target) { return Err(BadLine) }
+    if !is_host(host, 0, len(host)) { return Err(BadHost) }
+    add_str(add_str(add_str(add_str(b, method), " "), target), " HTTP/1.1\r\n")
+    add_header(b, "host", host)
+    if !add_headers(b, headers) { keep(b, n)  return Err(BadHeader) }
+    if len(body) > 0 || method == "POST" || method == "PUT" || method == "PATCH" { add_str(add_number(add_str(b, "content-length: "), len(body)), "\r\n") }
+    Ok(add_str(add_str(b, "\r\n"), body))
+}
+/// Write an answer behind what is in `b`. One with status 1xx, 204 or 304 has no body, and it is an error to give one.
+pub fn write_answer(b: Buf, status: i64, headers: List[(Str, Str)] = [], body: Str = "") -> Result[Buf, Problem] {
+    let n = buf_size(b)
+    let bare = status < 200 || status == 204 || status == 304
+    if status < 100 || status > 999 || (bare && len(body) > 0) { return Err(BadLine) }
+    status_text(b, status)
+    if !add_headers(b, headers) { keep(b, n)  return Err(BadHeader) }
+    if !bare { add_str(add_number(add_str(b, "content-length: "), len(body)), "\r\n") }
+    Ok(add_str(add_str(b, "\r\n"), body))
+}
+/// Write a piece of a body whose length was not known: the headers must have had "transfer-encoding: chunked", which only a program that writes them itself can do.
+pub fn add_chunk(b: Buf, s: Str) -> Buf {
+    // an empty chunk would be the end
+    if len(s) == 0 { return b }
+    add_hex(b, len(s))
+    add_str(add_str(add_str(b, "\r\n"), s), "\r\n")
+}
+/// Write the end of such a body.
+pub fn end_chunks(b: Buf) -> Buf { add_str(b, "0\r\n\r\n") }
+fn add_hex(b: Buf, n: i64) -> Buf {
+    if n > 15 { add_hex(b, n >> 4) }
+    let d = n & 15
+    add_byte(b, if d < 10 { 48 + d } else { 87 + d })
+}
+fn status_text(b: Buf, status: i64) -> Buf {
+    if status == 200 { add_str(b, "HTTP/1.1 200 OK\r\n") }
+    else { add_str(add_str(add_str(add_number(add_str(b, "HTTP/1.1 "), status), " "), reason_of(status)), "\r\n") }
+}
+/// The usual words for a status, or "".
+pub pure fn reason_of(status: i64) -> Str {
+    match status {
+        100 => "Continue", 101 => "Switching Protocols", 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content"
+        301 => "Moved Permanently", 302 => "Found", 303 => "See Other", 304 => "Not Modified", 307 => "Temporary Redirect", 308 => "Permanent Redirect"
+        400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 406 => "Not Acceptable", 408 => "Request Timeout"
+        409 => "Conflict", 410 => "Gone", 411 => "Length Required", 412 => "Precondition Failed", 413 => "Content Too Large", 414 => "URI Too Long", 415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable", 417 => "Expectation Failed", 422 => "Unprocessable Content", 426 => "Upgrade Required", 429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway", 503 => "Service Unavailable"
+        504 => "Gateway Timeout", 505 => "HTTP Version Not Supported"
+        _ => ""
+    }
+}
+/// A time as HTTP writes it: "Sun, 06 Nov 1994 08:49:37 GMT".
+pub fn http_date(secs: i64) -> Str { let b = buf(32)  add_date(b, secs)  to_str(std::bytes::done(b)) }
+fn add_date(b: Buf, secs: i64) -> Buf {
+    let t = utc_from_secs(secs)
+    let day = ((secs - t.hour * 3600 - t.minute * 60 - t.second) / 86400 % 7 + 11) % 7        // 1970 began on a Thursday
+    add_str(b, "SunMonTueWedThuFriSat"[day * 3:day * 3 + 3])
+    add_str(b, ", ")
+    add_str(two(b, t.day), " ")
+    add_str(b, "JanFebMarAprMayJunJulAugSepOctNovDec"[t.month * 3 - 3:t.month * 3])
+    add_str(add_number(add_str(b, " "), t.year), " ")
+    add_str(two(add_str(two(add_str(two(b, t.hour), ":"), t.minute), ":"), t.second), " GMT")
+}
+fn two(b: Buf, n: i64) -> Buf { add_byte(add_byte(b, 48 + n / 10), 48 + n % 10) }
+
+// ─── reading and writing a connection ────────────────────────────────────────────────────────
+
+// Make room by moving what waits to the front of the buffer, with all places in it.
+fn to_front(m: Message) -> i64 {
+    let st = m.st
+    let base = st[BASE]
+    if base == 0 { return 0 }
+    let n = waiting(m)
+    slide(m.data, base, 0, n)
+    keep(m.data, n)
+    set(st, BASE, 0)
+    set(st, AT, st[AT] - base)
+    set(st, BODY, max(st[BODY] - base, 0))
+    let both = base << 32 | base
+    if st[NAME] > 0 { set(st, NAME, st[NAME] - both) }
+    if st[REST] > 0 { set(st, REST, st[REST] - both) }
+    for i in 0..len(m.hs) { set(m.hs, i, m.hs[i] - both) }
+    0
+}
+// Read until the message is whole: 1, or 0 when the connection ended before its first byte, or a problem. `since` is when the time began to run,
+// 0 for: with the first bytes. A large body gets more of it. `w` takes the "100 Continue" that a client may wait for.
+fn receive(m: Message, fd: i64, timeout: i64, since: i64) -> i64 performs net_ready, stream_read, stream_write {
+    var r := step(m)
+    var start := since
+    while r == 0 {
+        if start != 0 || waiting(m) > 0 {
+            let now = mono_ms()
+            if start == 0 { start := now }
+            if flag(m, EXPECTS) && m.st[WHERE] > HEADERS {
+                if m.st[AT] == len(m.text) && m.st[GOT] == 0 && m.st[KIND] == 0 && m.st[MINOR] == 1 { send(fd, from_str("HTTP/1.1 100 Continue\r\n\r\n"), timeout) }
+                set(m.st, FLAGS, m.st[FLAGS] & ~EXPECTS)
+            }
+            let left = start + timeout * (1 + (waiting(m) >> 20)) - now
+            let ready = if left <= 0 { 0 } else { net_ready(fd, -1, left) }
+            if ready == 0 { return fail(m, SLOW) }
+            if ready < 0 { return fail(m, BROKEN + ready) }
+        }
+        to_front(m)
+        let n = stream_read(fd, m.data, clamp(m.st[LEFT], 16_384, 1_048_576))
+        if n == 0 { return at_end(m, 0) }
+        if n < 0 { return fail(m, if n == 0 - std::sys::EAGAIN { SLOW } else { BROKEN + n }) }
+        r := step(m)
+    }
+    r
+}
+// write all of it: 0, or an error. Each MB may take the time once.
+fn send(fd: i64, x: Bytes, timeout: i64) -> i64 performs stream_write {
+    var at := 0
+    var since := 0
+    while at < size(x) {
+        let n = stream_write(fd, x, at)
+        if n <= 0 { return if n == 0 { 0 - std::sys::EIO } else { n } }
+        at := at + n
+        if at < size(x) {
+            let now = mono_ms()
+            if since == 0 { since := now }
+            if now - since > timeout * (1 + (at >> 20)) { return 0 - std::sys::ETIMEDOUT }
+        }
+    }
+    0
+}
+
+// ─── the server ──────────────────────────────────────────────────────────────────────────────
+
+/// The answer to one request, as the handler writes it. It is sent when the handler is done.
+pub struct Reply { out: Buf, all: Bytes, extra: Buf, lines: Bytes, date: Buf, day: Bytes, st: List[i64] }
+// `all`, `lines` and `day` are what is in `out`, `extra` and `date` now, made once so that a request leaves nothing behind
+let SAID = 0          // was there an answer
+let STAYS = 1         // does the connection go on
+let HEAD = 2          // is the body left out
+let WRONG = 3         // was a header refused
+let SECOND = 4        // the time in `date`
+
+fn new_reply() -> Reply {
+    let out = buf(4096)
+    let extra = buf(256)
+    let date = buf(32)
+    Reply(out: out, all: view(out), extra: extra, lines: view(extra), date: date, day: view(date), st: [0, 0, 0, 0, 0])
+}
+fn begin_reply(w: Reply, stay: Bool, head: Bool) -> i64 {
+    clear(w.out)
+    clear(w.extra)
+    set(w.st, SAID, 0)
+    set(w.st, STAYS, if stay { 1 } else { 0 })
+    set(w.st, HEAD, if head { 1 } else { 0 })
+    set(w.st, WRONG, 0)
+    0
+}
+/// Add a header to the answer, before `answer` is called. One that cannot be sent as it is, because of a line end in it, makes the answer a 500.
+/// So does one that is written here: Date, Connection, Content-Length, Transfer-Encoding.
+pub fn with_header(w: Reply, name: Str, value: Str) -> Reply {
+    if may_give(name, value) && !((len(name) == 4 || len(name) == 10) && std::str::contains(" date connection ", " ${std::str::to_lower(name)} ")) { add_header(w.extra, name, value) } else { set(w.st, WRONG, 1) }
+    w
+}
+/// Answer with a status, a type such as "text/plain; charset=utf-8" ("" for none) and a body. A second call replaces the first.
+pub fn answer(w: Reply, status: i64, kind: Str, body: Str) -> Reply {
+    if status < 200 || status > 999 || !is_value(kind) { set(w.st, WRONG, 1) }
+    if w.st[WRONG] == 1 { return put_answer(w, 500, "text/plain", "the server made a mistake\n") }
+    put_answer(w, status, kind, body)
+}
+fn put_answer(w: Reply, status: i64, kind: Str, body: Str) -> Reply {
+    let b = clear(w.out)
+    set(w.st, SAID, 1)
+    status_text(b, status)
+    add_str(add(add_str(b, "date: "), today(w)), "\r\n")
+    if w.st[WRONG] == 0 && buf_size(w.extra) > 0 { add(b, w.lines) }
+    if kind != "" { add_header(b, "content-type", kind) }
+    // the client must know both ways: HTTP/1.0 ends a connection unless told, and HTTP/1.1 keeps it
+    add_str(b, if w.st[STAYS] == 1 { "connection: keep-alive\r\n" } else { "connection: close\r\n" })
+    if status == 204 || status == 304 { add_str(b, "\r\n") }
+    else {
+        add_str(add_number(add_str(b, "content-length: "), len(body)), "\r\n\r\n")
+        if w.st[HEAD] == 0 { add_str(b, body) }
+    }
+    w
+}
+// the date, made once in a second
+fn today(w: Reply) -> Bytes {
+    let s = now_ns() / 1_000_000_000
+    if s != w.st[SECOND] {
+        add_date(clear(w.date), s)
+        set(w.st, SECOND, s)
+    }
+    w.day
+}
+
+/// A server with its buffers, for a program that wants a loop of its own: see `serve_next`.
+pub struct Server { listener: Listener, m: Message, w: Reply, idle: i64, timeout: i64 }
+/// A server on a listener. `idle` is how long a connection may be silent between two requests, `timeout` how long a request may take to arrive, and its
+/// answer to leave, both in milliseconds. A MB of a body adds one more `timeout`.
+pub fn server(l: Listener, idle: i64 = 5000, timeout: i64 = 30_000, limits: Limits = Limits(line: 8192, headers: 100, head: 65_536, body: 16_777_216)) -> Server {
+    Server(listener: l, m: message(0, limits), w: new_reply(), idle: idle, timeout: timeout)
+}
+/// Serve every connection that comes, one after the other, with `f`. It ends only when the listener cannot be used any more, with that error.
+///
+/// The `Message` that `f` gets is good until `f` ends: the next request uses its memory. What its functions answer (`path(r)`, `body(r)`) are copies and stay.
+/// When `f` answers nothing the client gets a 500. A Failure that leaves `f` ends the server.
+pub fn serve[T, E](l: Listener, f: (Message, Reply) -> T performs E, idle: i64 = 5000, timeout: i64 = 30_000, limits: Limits = Limits(line: 8192, headers: 100, head: 65_536, body: 16_777_216)) -> Error performs (Net, Stream, E) {
+    let s = server(l, idle: idle, timeout: timeout, limits: limits)
+    var e := 0
+    while e == 0 { e := serve_next(s, f) }
+    Error(e, "accept")
+}
+/// Wait for one connection and serve it to its end: 0, or an error of the listener.
+pub fn serve_next[T, E](s: Server, f: (Message, Reply) -> T performs E) -> i64 performs (Net, Stream, E) {
+    let fd = net_take(s.listener.fd)
+    if fd < 0 {
+        // EBADF, EINVAL, ENOTSOCK, ENOTSUP: it is no listener. All else passes: a client gave up, or too many files are open
+        if fd == -9 || fd == -22 || fd == -88 || fd == -95 { return fd }
+        if fd != 0 - std::sys::ECONNABORTED { sleep_ms(10) }
+        return 0
+    }
+    net_limit(fd, s.timeout)
+    talk(s, fd, f)
+    net_close_fd(fd)
+    0
+}
+fn talk[T, E](s: Server, fd: i64, f: (Message, Reply) -> T performs E) -> i64 performs (Net, Stream, E) {
+    let m = s.m
+    let w = s.w
+    let other = s.listener.fd
+    restart(m)
+    var first := true
+    while true {
+        // does another client wait? Then this one is told that its connection ends with the answer
+        var r := 0
+        if waiting(m) > 0 { r := net_ready(fd, other, 0) | 1 }
+        else {
+            r := net_ready(fd, other, s.idle)
+            // a new client gets its time, and one that was told to stay a moment, for its next request may be on the way
+            if r == 2 { r := net_ready(fd, -1, if first { s.idle } else { 10 }) | 2 }
+        }
+        if r < 0 || r & 1 == 0 { return 0 }
+        let e = receive(m, fd, s.timeout, 0)
+        if e == 0 || e <= BROKEN { return e }
+        if e < 0 {
+            begin_reply(w, false, false)
+            let p = problem(e)
+            put_answer(w, status_of(p), "text/plain", why(p))
+            send(fd, w.all, s.timeout)
+            return leave(fd)
+        }
+        begin_reply(w, stays(m) && r & 2 == 0, exactly(m, m.st[NAME], "HEAD"))
+        f(m, w)
+        if w.st[SAID] == 0 { put_answer(w, 500, "text/plain", "the server has no answer\n") }
+        if send(fd, w.all, s.timeout) < 0 { return 0 }
+        if std::bytes::buf_room(w.out) > 1_048_576 { release(w.out) }
+        forward(m)
+        if w.st[STAYS] == 0 { return if waiting(m) > 0 { leave(fd) } else { 0 } }
+        first := false
+    }
+    0
+}
+// End a connection on which the client may still be sending. Closing it at once would throw away the answer that is under way, so its bytes are
+// read for a moment first.
+fn leave(fd: i64) -> i64 performs net_finish, net_ready, stream_read {
+    net_finish(fd)
+    let end = mono_ms() + 500
+    let b = buf(16)
+    var n := 1
+    var all := 0
+    while n > 0 && all < 4_194_304 {
+        let left = end - mono_ms()
+        n := if left > 0 && net_ready(fd, -1, left) == 1 { stream_read(fd, clear(b), 65_536) } else { 0 }
+        all := all + n
+    }
+    release(b)
+    0
+}
+
+// ─── the client ──────────────────────────────────────────────────────────────────────────────
+
+/// An answer that has arrived.
+pub struct Response { status: i64, reason: Str, headers: List[(Str, Str)], body: Str }
+/// The value of the first header with this name, in any case.
+pub fn field(r: Response, name: Str) -> Option[Str] {
+    let want = std::str::to_lower(name)
+    for h in r.headers { if std::str::to_lower(h.0) == want { return Some(h.1) } }
+    None
+}
+struct Url { host: Str, port: i64, named: Str, target: Str }        // `named`: host and port as they stood there
+fn url_of(s: Str) -> Option[Url] {
+    if len(s) < 8 || std::str::to_lower(s[0:7]) != "http://" { return None }
+    var end := 7
+    while end < len(s) && !std::str::contains("/?#", s[end]) { end := end + 1 }
+    let named = s[7:end]
+    let hash = std::str::index_of(s, "#")
+    let rest = s[end:if hash < 0 { len(s) } else { hash }]
+    let target = if rest == "" || rest[0] == "?" { "/" + rest } else { rest }
+    // the last colon, unless it is one of an IPv6 address
+    let colon = std::str::rfind(named, ":")
+    let has = colon >= 0 && colon > std::str::rfind(named, "]")
+    let name = if has { named[0:colon] } else { named }
+    let digits = if has { named[colon + 1:len(named)] } else { "80" }
+    var port := 0
+    for i in 0..len(digits) { let c = ord(digits[i])  port := if c < 48 || c > 57 || port > 65535 { 1 << 20 } else { port * 10 + c - 48 } }
+    let six = len(name) > 2 && name[0] == "[" && name[len(name) - 1] == "]"
+    let host = if six { name[1:len(name) - 1] } else { name }
+    if !six && (std::str::contains(name, ":") || std::str::contains(name, "[") || std::str::contains(name, "]")) { return None }
+    if host == "" || port < 1 || port > 65535 || !is_visible(target) || !is_host(named, 0, len(named)) { None } else { Some(Url(host: host, port: port, named: named, target: target)) }
+}
+
+/// A client that keeps its connection to one server. It is for one request at a time.
+pub struct Client { url: Url, addr: Addr, m: Message, out: Buf, st: List[i64], timeout: i64 }        // st: the descriptor or -1
+/// A client for the server in a URL such as "http://127.0.0.1:8080". It connects with the first request.
+pub fn client(url: Str, timeout: i64 = 30_000, limits: Limits = Limits(line: 8192, headers: 100, head: 65_536, body: 16_777_216)) -> Result[Client, Problem] {
+    match url_of(url) {
+        None => Err(BadUrl)
+        Some(u) => match ip_of(if u.host == "localhost" { "127.0.0.1" } else { u.host }) {
+            None => Err(Broken(-99))        // EADDRNOTAVAIL: names need the DNS, which is not there yet
+            Some(ip) => Ok(Client(url: u, addr: Addr(ip, u.port), m: message(1, limits), out: buf(1024), st: [-1], timeout: timeout))
+        }
+    }
+}
+/// Send a request and wait for the answer, all of it within the client's `timeout`; a MB of the answer adds one more. A status such as 404 is an answer and
+/// no error. When the server had closed the connection meanwhile, a new one is made; a request that may not be sent twice is not.
+pub fn ask(c: Client, method: Str, target: Str, headers: List[(Str, Str)] = [], body: Str = "") -> Result[Response, Problem] performs Net, Stream {
+    match write_request(clear(c.out), method, c.url.named, target, headers, body) {
+        Err(p) => Err(p)
+        Ok(b) => {
+            let since = mono_ms()
+            // bytes that nobody asked for, or the end: this connection is of no use any more
+            if c.st[0] >= 0 && net_ready(c.st[0], -1, 0) != 0 { hang_up(c) }
+            let old = c.st[0] >= 0
+            var e := exchange(c, method, since)
+            if e < 0 && old && waiting(c.m) == 0 && e != SLOW && std::str::contains(" GET HEAD PUT DELETE OPTIONS TRACE ", " ${method} ") { hang_up(c)  e := exchange(c, method, since) }
+            if e < 0 { hang_up(c)  return Err(problem(e)) }
+            let m = c.m
+            let r = response_of(m)
+            forward(m)
+            if e == 2 || waiting(m) > 0 { hang_up(c) }
+            Ok(r)
+        }
+    }
+}
+fn response_of(m: Message) -> Response { Response(status: status(m), reason: reason(m), headers: headers(m), body: body(m)) }
+// 1 when the answer is there and the connection goes on, 2 when it does not, or a problem
+fn exchange(c: Client, method: Str, since: i64) -> i64 performs Net, Stream {
+    let m = c.m
+    restart(m)
+    set(m.st, KIND, if method == "HEAD" { 2 } else { 1 })
+    if c.st[0] < 0 {
+        let fd = net_dial(c.addr, c.timeout)
+        if fd < 0 { return if fd == 0 - std::sys::ETIMEDOUT { SLOW } else { BROKEN + fd } }
+        set(c.st, 0, fd)
+        net_limit(fd, c.timeout)
+    }
+    let fd = c.st[0]
+    // a server may answer before it has read everything, and close: its answer counts
+    let sent = send(fd, view(c.out), c.timeout)
+    var interim := 0
+    while true {
+        let r = receive(m, fd, c.timeout, since)
+        if r <= 0 { return if sent < 0 { BROKEN + sent } else if r == 0 { CUT } else { r } }
+        let s = m.st[STATUS]
+        // 1xx: the answer itself comes later. Nobody asked for another protocol (101)
+        if s == 101 || interim > 9 { return BAD_LINE }
+        if s >= 200 { return if sent < 0 || !stays(m) || !framed(m) { 2 } else { 1 } }
+        interim := interim + 1
+        forward(m)
+    }
+    0
+}
+// does it say itself where it ends?
+fn framed(m: Message) -> Bool { m.st[STATUS] == 204 || m.st[STATUS] == 304 || m.st[KIND] == 2 || flag(m, HAS_LENGTH | HAS_CODING) }
+/// End the client's connection. The client can be used again and makes a new one then.
+pub fn hang_up(c: Client) -> i64 performs net_close_fd {
+    let fd = c.st[0]
+    set(c.st, 0, -1)
+    if fd < 0 { 0 } else { net_close_fd(fd) }
+}
+/// Send one request to a URL and wait for the answer.
+pub fn request(method: Str, url: Str, headers: List[(Str, Str)] = [], body: Str = "", timeout: i64 = 30_000, limits: Limits = Limits(line: 8192, headers: 100, head: 65_536, body: 16_777_216)) -> Result[Response, Problem] performs Net, Stream {
+    match client(url, timeout: timeout, limits: limits) {
+        Err(p) => Err(p)
+        Ok(c) => {
+            let r = ask(c, method, c.url.target, headers: headers + [("connection", "close")], body: body)
+            hang_up(c)
+            release(c.out)
+            release(c.m.data)
+            r
+        }
+    }
+}
+/// Get what is at a URL.
+pub fn get(url: Str, timeout: i64 = 30_000) -> Result[Response, Problem] performs Net, Stream { request("GET", url, timeout: timeout) }

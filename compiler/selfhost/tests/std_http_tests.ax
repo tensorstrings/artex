@@ -1,0 +1,357 @@
+// selfhost/tests/std_http_tests.ax - std::http (ADR-0291): what is refused and why, the same result wherever the bytes are cut, what is written is read
+// back, and the server and the client against peers in memory and over real sockets.
+
+use tests::prelude::{chk, chk_i, chk_s}
+use std::bytes::{buf, buf_cut, buf_size, clear, done, from_str, to_str}
+use std::fake::{MemoryNetwork, MemoryStreams, Wires, coming, left_open, said_to, silent, slowly, wires}
+use std::http::{BadHeader, Limits, Message, Problem, Reply, Response, Server, add_chunk, answer, answers, answers_head, ask, body, client, end_chunks, feed, field, finish, get, hang_up, header, headers, http_date, method, next, on, path, query, reason, request, requests, serve, serve_next, server, status, status_of, stays, target, with_header, write_answer, write_request}
+use std::net::{Net, Network}
+use std::option::{Err, None, Ok, Option, Result, Some, is_err}
+use std::proc::{proc_fork, proc_libc}
+use std::rand::{new, range}
+use std::str::{ends_with, join, repeat, starts_with}
+use std::stream::{Stream, Streams}
+
+// ─── the parser ──────────────────────────────────────────────────────────────────────────────
+
+fn small() -> Limits { Limits(line: 60, headers: 4, head: 150, body: 40) }
+fn fresh(kind: Str) -> Message {
+    if kind == "Q" { requests(limits: small()) } else { answers_head(answers(limits: small()), kind == "H") }
+}
+fn shown(m: Message) -> Str {
+    let hs = join(["${h.0}=${h.1}" for h in headers(m)], ",")
+    let first = if status(m) == 0 { "${method(m)} ${target(m)}" } else { "${status(m)} ${reason(m)}" }
+    "(${first}|${hs}|${body(m)}|${if stays(m) { "+" } else { "-" }})"
+}
+// Everything that is in `s`, message after message, when it comes in pieces that end at the places in `cuts`.
+fn read_as(kind: Str, s: Str, cuts: List[i64]) -> Str {
+    let m = fresh(kind)
+    var out := ""
+    var from := 0
+    for i in 0..len(cuts) + 1 {
+        let to = if i < len(cuts) { cuts[i] } else { len(s) }
+        var r := feed(m, from_str(s[from:to]))
+        from := to
+        var go := true
+        while go {
+            match r {
+                Ok(true) => { out := out + shown(m)  r := next(m) }
+                Ok(false) => { go := false }
+                Err(p) => { return "${out}${p}" }
+            }
+        }
+    }
+    match finish(m) { Ok(true) => out + shown(m), Ok(false) => out, Err(p) => "${out}${p}" }
+}
+// the same, whole, byte by byte, and cut once at every place
+fn everywhere(what: Str, kind: Str, s: Str, want: Str) -> i64 {
+    var bad := chk_s(what, read_as(kind, s, []), want) + chk_s("${what}, byte by byte", read_as(kind, s, [i for i in 1..len(s)]), want)
+    for i in 1..len(s) { if bad == 0 { bad := chk_s("${what}, cut at ${i}", read_as(kind, s, [i]), want) } }
+    bad
+}
+fn all_of(cases: List[(Str, Str, Str)]) -> i64 {
+    var bad := 0
+    for c in cases { bad := bad + everywhere(c.1, c.0, c.1, c.2) }
+    bad
+}
+
+fn test_good_requests() -> i64 {
+    all_of([
+        ("Q", "", ""),
+        ("Q", "GET / HTTP/1.1\r\nHost: a\r\n\r\n", "(GET /|Host=a||+)"),
+        ("Q", "\r\nGET / HTTP/1.1\r\nHost:\r\n\r\n", "(GET /|Host=||+)"),
+        ("Q", "GET /a%20b?c=/?d HTTP/1.0\r\n\r\n", "(GET /a%20b?c=/?d|||-)"),
+        ("Q", "GET / HTTP/1.0\r\nConnection: x, Keep-Alive\r\n\r\n", "(GET /|Connection=x, Keep-Alive||+)"),
+        ("Q", "GET / HTTP/1.1\r\nHost:a\r\nConnection: ,close ,x\r\n\r\n", "(GET /|Host=a,Connection=,close ,x||-)"),
+        ("Q", "GET / HTTP/1.7\r\nhOsT: \t a:80\t \r\nX: a \x80\tb\r\n\r\n", "(GET /|hOsT=a:80,X=a \x80\tb||+)"),
+        ("Q", "OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n", "(OPTIONS *|Host=a||+)"),
+        ("Q", "CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", "(CONNECT a:443|Host=a||+)"),
+        ("Q", "GET http://a/b HTTP/1.1\r\nHost: a\r\n\r\n", "(GET http://a/b|Host=a||+)"),
+        ("Q", "P /1 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabcP /2 HTTP/1.1\r\nHost: a\r\n\r\n", "(P /1|Host=a,Content-Length=3|abc|+)(P /2|Host=a||+)"),
+        ("Q", "P / HTTP/1.1\r\nHost: a\r\nContent-Length: 000\r\n\r\n", "(P /|Host=a,Content-Length=000||+)"),
+        ("Q", "P / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nabc\r\n0A;x=\"y\"\r\n0123456789\r\n0\r\nT: 1\r\n\r\nP / HTTP/1.0\r\n\r\n",
+            "(P /|Host=a,Transfer-Encoding=Chunked|abc0123456789|+)(P /|||-)"),
+        ("Q", "P / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1 \t;a\r\n\r\r\n000\r\n\r\n", "(P /|Host=a,Transfer-Encoding=chunked|\r|+)"),
+    ])
+}
+
+fn test_good_answers() -> i64 {
+    all_of([
+        ("A", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhiHTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n", "(200 OK|Content-Length=2|hi|+)(404 Not Found|Content-Length=0||+)"),
+        ("A", "HTTP/1.1 200\r\nContent-Length: 0\r\n\r\n", "(200 |Content-Length=0||+)"),
+        ("A", "HTTP/1.1 100 \r\n\r\nHTTP/1.1 204 No\r\nContent-Length: 5\r\n\r\nHTTP/1.1 304 x\r\nTransfer-Encoding: chunked\r\n\r\n", "(100 |||+)(204 No|Content-Length=5||+)(304 x|Transfer-Encoding=chunked||+)"),
+        ("H", "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n", "(200 OK|Content-Length=500||+)"),
+        ("A", "HTTP/1.0 200 OK\r\nA: b\r\n\r\nall that comes", "(200 OK|A=b|all that comes|-)"),
+        ("A", "HTTP/1.1 200 \xe9\r\n\r\n", "(200 \xe9|||+)"),
+        ("A", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhi\r\n0\r\n\r\n", "(200 OK|Transfer-Encoding=chunked|hi|+)"),
+    ])
+}
+
+// ways in which one program sees one request and another one two
+fn test_smuggling() -> i64 {
+    let h = "P / HTTP/1.1\r\nHost: a\r\n"
+    let te = "${h}Transfer-Encoding: chunked\r\n\r\n"
+    let bad: List[(Str, Str)] = [
+        ("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "TwoLengths"), ("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n", "TwoLengths"),
+        ("Content-Length: 5\r\nContent-Length: 5\r\n\r\nabcde", "BadLength"), ("Content-Length: 5\r\nContent-Length: 6\r\n\r\nabcde", "BadLength"),
+        ("Content-Length: 5, 5\r\n\r\nabcde", "BadLength"), ("Content-Length: +5\r\n\r\nabcde", "BadLength"), ("Content-Length: -5\r\n\r\nabcde", "BadLength"),
+        ("Content-Length: 0x5\r\n\r\nabcde", "BadLength"), ("Content-Length: 5 5\r\n\r\nabcde", "BadLength"), ("Content-Length: \r\n\r\nabcde", "BadLength"),
+        ("Content-Length: 1_0\r\n\r\nabcde", "BadLength"), ("Content-Length: 18446744073709551621\r\n\r\nabcde", "LongBody"), ("Content-Length: 41\r\n\r\n", "LongBody"),
+        ("Content-Length : 5\r\n\r\nabcde", "BadHeader"), ("Content-Length\t: 5\r\n\r\nabcde", "BadHeader"), (" Content-Length: 5\r\n\r\nabcde", "BadHeader"),
+        ("Content-Length: 5\r\n , 6\r\n\r\nabcde", "BadHeader"), ("X: a\r\n\tb\r\n\r\n", "BadHeader"), ("X: a\n\r\n", "BadHeader"), ("X: a\rContent-Length: 5\r\n\r\n", "BadHeader"),
+        ("X: a\r\r\n\r\n", "BadHeader"), ("X: \0\r\n\r\n", "BadHeader"), ("X: \x7f\r\n\r\n", "BadHeader"), ("X\0: a\r\n\r\n", "BadHeader"), ("X\r\n\r\n", "BadHeader"), (": a\r\n\r\n", "BadHeader"),
+        ("X(: a\r\n\r\n", "BadHeader"), ("X\xe9: a\r\n\r\n", "BadHeader"), ("X: a\r\n\rY", "BadHeader"), ("X: a\r\n\n", "BadHeader"),
+        ("Transfer-Encoding: xchunked\r\n\r\n", "BadCoding"), ("Transfer-Encoding: chunked, identity\r\n\r\n", "BadCoding"), ("Transfer-Encoding: identity\r\n\r\n", "BadCoding"),
+        ("Transfer-Encoding: \x0bchunked\r\n\r\n", "BadHeader"), ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n", "BadCoding"), ("Transfer-Encoding: \"chunked\"\r\n\r\n", "BadCoding"),
+        ("Transfer-Encoding: gzip, chunked\r\n\r\n", "OtherCoding"), ("Transfer-Encoding: chunked, chunked\r\n\r\n", "OtherCoding"), ("Transfer-Encoding:\r\n\r\n", "BadCoding"),
+        ("Host: b\r\n\r\n", "BadHost"), ("Host: a\r\n\r\n", "BadHost"),
+    ]
+    let chunks: List[(Str, Str)] = [
+        ("\r\n", "BadChunk"), ("g\r\n", "BadChunk"), ("0x3\r\nabc\r\n0\r\n\r\n", "BadChunk"), ("+3\r\nabc\r\n0\r\n\r\n", "BadChunk"), ("-3\r\nabc\r\n0\r\n\r\n", "BadChunk"), (" 3\r\nabc\r\n0\r\n\r\n", "BadChunk"),
+        ("3 \r\nabc\r\n0\r\n\r\n", "BadChunk"), ("3\nabc\r\n0\r\n\r\n", "BadChunk"), ("3\rabc", "BadChunk"), ("3;a\nabc\r\n0\r\n\r\n", "BadChunk"), ("3;a\rb\r\nabc\r\n", "BadChunk"), ("3\r\nabcd\r\n0\r\n\r\n", "BadChunk"),
+        ("3\r\nabc\n0\r\n\r\n", "BadChunk"), ("3\r\nabc0\r\n\r\n", "BadChunk"), ("3\r\nabc\rx", "BadChunk"), ("ffffffffffffffffffff\r\n", "LongBody"), ("29\r\n", "LongBody"), ("14\r\n01234567890123456789\r\n15\r\n", "LongBody"),
+        ("0\r\nT : 1\r\n\r\n", "BadHeader"), ("0\r\n T: 1\r\n\r\n", "BadHeader"), ("0\r\nT: 1\n\r\n", "BadHeader"), ("3\r\nab", "Cut"), ("3\r\nabc\r\n0\r\n", "Cut"), ("3\r\nabc\r\n0\r\n\r", "Cut"),
+    ]
+    all_of([("Q", h + x.0, x.1) for x in bad]) + all_of([("Q", te + x.0, x.1) for x in chunks])
+    + all_of([("Q", x.0, x.1) for x in [
+        ("GET  / HTTP/1.1\r\n", "BadLine"), ("GET /  HTTP/1.1\r\n", "BadLine"), ("GET / HTTP/1.1 \r\n", "BadLine"), (" GET / HTTP/1.1\r\n", "BadLine"), ("GET\t/ HTTP/1.1\r\n", "BadLine"), ("GET /\r\n\r\n", "BadLine"),
+        ("GET / http/1.1\r\n", "BadLine"), ("GET / HTTP/1.1\nHost: a\r\n\r\n", "BadLine"), ("GET / HTTP/1.1\rHost: a\r\n\r\n", "BadLine"), ("GET /\0 HTTP/1.1\r\n", "BadLine"), ("GET /\xe9 HTTP/1.1\r\n", "BadLine"),
+        ("GET /#a HTTP/1.1\r\n", "BadLine"), ("GET a HTTP/1.1\r\n", "BadLine"), ("GET * HTTP/1.1\r\n", "BadLine"), ("GET ftp://a/ HTTP/1.1\r\n", "BadLine"), ("CONNECT /a HTTP/1.1\r\nHost: a\r\n\r\n", "BadLine"), ("CONNECT http://a/ HTTP/1.1\r\n", "BadLine"), ("options * HTTP/1.1\r\n", "BadLine"),
+        ("G(T / HTTP/1.1\r\n", "BadLine"), ("\r\n\r\nGET / HTTP/1.1\r\n", "BadLine"), ("\nGET / HTTP/1.1\r\n", "BadLine"), ("\rGET / HTTP/1.1\r\n", "BadLine"), ("GET / HTTP/11\r\n", "BadLine"), ("GET / HTTP/1.10\r\n", "BadLine"),
+        ("GET / HTTP/2.0\r\n\r\n", "BadVersion"), ("GET / HTTP/0.9\r\n\r\n", "BadVersion"), ("GET / HTTP/1.1\r\n\r\n", "BadHost"), ("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", "BadHost"), ("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", "BadHost"),
+        ("GET / HTTP/1.1\r\nHost: a,b\r\n\r\n", "BadHost"), ("GET / HTTP/1.1\r\nHost: u@a\r\n\r\n", "BadHost"), ("P / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n", "BadCoding"), ("GET / HT", "Cut"), ("GET / HTTP/1.1\r\nHost: a\r\n", "Cut"),
+    ]])
+    + all_of([("A", x.0, x.1) for x in [
+        ("HTTP/1.1 20 OK\r\n", "BadLine"), ("HTTP/1.1 2000 OK\r\n", "BadLine"), ("HTTP/1.1 099 OK\r\n", "BadLine"), ("HTTP/1.1  200 OK\r\n", "BadLine"), ("HTTP/1.1 200 O\0K\r\n", "BadLine"), ("HTTP/1.1 200 OK\n", "BadLine"),
+        ("\r\nHTTP/1.1 200 OK\r\n", "BadLine"), ("HTTP/2 200\r\n", "BadVersion"), ("ICY 200 OK\r\n", "BadLine"), ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nh", "Cut"), ("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n", "TwoLengths"),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 junk", "(200 OK|Content-Length=0||+)BadLine"), ("HTTP/1.1 200 OK\r\n\r\n${repeat("x", 41)}", "LongBody"),
+    ]])
+}
+
+fn test_limits() -> i64 {
+    let h = "GET / HTTP/1.1\r\nHost: a\r\n"
+    // 60 bytes in a line, 4 headers, 150 bytes before the body
+    all_of([
+        ("Q", "GET /${repeat("a", 46)} HTTP/1.1\r\nHost: a\r\n\r\n", "(GET /${repeat("a", 46)}|Host=a||+)"), ("Q", "GET /${repeat("a", 47)} HTTP/1.1\r\nHost: a\r\n\r\n", "LongLine"), ("Q", repeat("a", 63), "LongLine"),
+        ("Q", "${h}X: ${repeat("b", 57)}\r\n\r\n", "(GET /|Host=a,X=${repeat("b", 57)}||+)"), ("Q", "${h}X: ${repeat("b", 58)}\r\n\r\n", "LongHeaders"), ("Q", "${h}${repeat("b", 63)}", "LongHeaders"),
+        ("Q", "${h}A:\r\nB:\r\nC:\r\n\r\n", "(GET /|Host=a,A=,B=,C=||+)"), ("Q", "${h}A:\r\nB:\r\nC:\r\nD:\r\n\r\n", "LongHeaders"),
+        ("Q", "${h}A: ${repeat("b", 50)}\r\nB: ${repeat("b", 50)}\r\nC: 12345678\r\n\r\n", "(GET /|Host=a,A=${repeat("b", 50)},B=${repeat("b", 50)},C=12345678||+)"),
+        ("Q", "${h}A: ${repeat("b", 50)}\r\nB: ${repeat("b", 50)}\r\nC: 123456789\r\n\r\n", "LongHeaders"), ("A", "HTTP/1.1 200 ${repeat("a", 47)}\r\nContent-Length: 0\r\n\r\n", "(200 ${repeat("a", 47)}|Content-Length=0||+)"),
+        ("A", "HTTP/1.1 200 ${repeat("a", 48)}\r\n", "LongLine"),
+        ("Q", "P / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;${repeat("e", 59)}\r\nx", "BadChunk"),
+        ("Q", "P / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n1;${repeat("e", 58)}\r\nx\r\n1;${repeat("e", 58)}\r\nx\r\n1;${repeat("e", 58)}\r\nx\r\n", "BadChunk"),
+        ("Q", "P / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nA: ${repeat("e", 50)}\r\nB: ${repeat("e", 50)}\r\nC: ${repeat("e", 50)}\r\n\r\n", "LongHeaders"),
+    ])
+}
+
+// messages made at random, written, cut at random places and read
+fn test_what_is_written_is_read() -> i64 {
+    let g = new(11)
+    let names = ["x-a", "Accept", "b", "Content-Type"]
+    let values = ["", "1", "a b", "text/html;q=0.1, */*", "\xe9\t!"]
+    var bad := 0
+    for round in 0..80 {
+        let b = buf(16)
+        var want := ""
+        let answering = range(g, 0, 2) == 1
+        for i in 0..range(g, 1, 5) {
+            let hs: List[(Str, Str)] = []
+            for k in 0..range(g, 0, 3) { push(hs, (names[range(g, 0, 4)], values[range(g, 0, 5)])) }
+            let x = repeat("0\r\n", range(g, 0, 13))
+            let t = join(["${h.0}=${h.1}," for h in hs], "")
+            let r = if answering { write_answer(b, 200 + range(g, 0, 4), headers: hs, body: x) } else { write_request(b, "PUT", "h:1", "/${i}", headers: hs, body: x) }
+            bad := bad + match r { Ok(_) => 0, Err(p) => chk_s("written", "${p}", "") }
+            want := want + if answering { "|${t}Content-Length=${len(x)}|${x}|+)" } else { "(PUT /${i}|host=h:1,${t}content-length=${len(x)}|${x}|+)" }
+        }
+        let s = to_str(done(b))
+        let cuts: List[i64] = []
+        var at := 0
+        while at < len(s) { at := at + range(g, 1, 40)  if at < len(s) { push(cuts, at) } }
+        let got = read_as(if answering { "A" } else { "Q" }, s, cuts)
+        // an answer begins with its status, which is not repeated here
+        bad := bad + if answering { chk("round ${round}: ${got}", std::str::count(got, "content-length") == std::str::count(want, "Content-Length") && ends_with(got, "|+)")) } else { chk_s("round ${round}", got, want) }
+    }
+    bad
+}
+
+fn text_of(r: Result) -> Str { match r { Ok(b) => to_str(buf_cut(b, 0, buf_size(b))), Err(p) => "${p}" } }
+fn test_the_writer() -> i64 {
+    let b = buf(16)
+    let q = fn(m: Str, h: Str, t: Str, hs: List[(Str, Str)]) => text_of(write_request(clear(b), m, h, t, headers: hs))
+    chk_s("request", q("GET", "a", "/", []), "GET / HTTP/1.1\r\nhost: a\r\n\r\n") + chk_s("POST says 0", q("POST", "a", "/", [("A", "b")]), "POST / HTTP/1.1\r\nhost: a\r\nA: b\r\ncontent-length: 0\r\n\r\n")
+    + chk_s("method", q("GE T", "a", "/", []), "BadLine") + chk_s("target", q("GET", "a", "/ HTTP/1.1\r\nX: 1", []), "BadLine") + chk_s("no target", q("GET", "a", "", []), "BadLine") + chk_s("host", q("GET", "a\r\nX: 1", "/", []), "BadHost")
+    + chk_s("a line end in a value", q("GET", "a", "/", [("A", "b\r\nC: d")]), "BadHeader") + chk_s("in a name", q("GET", "a", "/", [("A: b\r\nC", "d")]), "BadHeader") + chk_s("no name", q("GET", "a", "/", [("", "d")]), "BadHeader")
+    + chk_s("a length of its own", q("GET", "a", "/", [("CONTENT-length", "5")]), "BadHeader") + chk_s("a coding of its own", q("GET", "a", "/", [("transfer-encoding", "chunked")]), "BadHeader") + chk_i("nothing was added", buf_size(b), 0)
+    + chk_s("answer", text_of(write_answer(clear(b), 404, body: "no")), "HTTP/1.1 404 Not Found\r\ncontent-length: 2\r\n\r\nno") + chk_s("204", text_of(write_answer(clear(b), 204)), "HTTP/1.1 204 No Content\r\n\r\n")
+    + chk_s("204 with a body", text_of(write_answer(clear(b), 204, body: "x")), "BadLine") + chk_s("no status", text_of(write_answer(clear(b), 20)), "BadLine")
+    + chk_s("chunks", text_of(Ok(end_chunks(add_chunk(add_chunk(add_chunk(clear(b), "abc"), ""), repeat("x", 26))))), "3\r\nabc\r\n1a\r\n${repeat("x", 26)}\r\n0\r\n\r\n")
+    + chk_s("dates", "${http_date(784111777)}, ${http_date(0)}, ${http_date(951782400)}", "Sun, 06 Nov 1994 08:49:37 GMT, Thu, 01 Jan 1970 00:00:00 GMT, Tue, 29 Feb 2000 00:00:00 GMT")
+    + chk_i("statuses", status_of(BadHeader) + status_of(std::http::LongBody) + status_of(std::http::Slow), 400 + 413 + 408)
+}
+
+fn test_parts_of_a_request() -> i64 {
+    let m = requests()
+    var bad := 0
+    for x in [("/a/b?c=d?e", "/a/b", "c=d?e"), ("/", "/", ""), ("/?", "/", ""), ("http://h:1/p?q", "/p", "q"), ("HTTP://h?q", "", "q"), ("//h/p", "//h/p", "")] {
+        match feed(m, from_str("HEAD ${x.0} HTTP/1.1\r\nHost: h\r\nx-A: 1\r\nX-a: 2\r\n\r\n")) { Ok(true) => 0, _ => { bad := bad + chk(x.0, false) } }
+        bad := bad + chk_s("path of ${x.0}", path(m), x.1) + chk_s("query of ${x.0}", query(m), x.2) + chk("on", on(m, "GET", x.1) && on(m, "HEAD", x.1) && !on(m, "POST", x.1) && !on(m, "GET", "${x.1}x"))
+        bad := bad + chk_s("header", match header(m, "X-A") { Some(s) => s, None => "none" }, "1") + chk_s("no header", match header(m, "x") { Some(s) => s, None => "none" }, "none")
+        next(m) == Ok(false)
+    }
+    bad
+}
+
+// bytes that never end with a message do not pile up
+fn test_a_long_conversation_needs_no_memory() -> i64 {
+    let m = requests()
+    let one = "GET /abc HTTP/1.1\r\nHost: a\r\n\r\n"
+    var whole := 0
+    for i in 0..3000 {
+        var r := feed(m, from_str("${one[5:]}${one[:5]}"[if i == 0 { len(one) - 5 } else { 0 }:len(one)]))
+        while r == Ok(true) { whole := whole + 1  r := next(m) }
+        if is_err(r) { return chk("round ${i}: ${r}", false) }
+    }
+    chk_i("messages", whole, 2999) + chk("memory", std::bytes::buf_room(m.data) <= 4096)
+}
+
+// ─── the server, with peers in memory ────────────────────────────────────────────────────────
+
+fn site(r: Message, w: Reply) -> i64 {
+    if on(r, "GET", "/") { answer(w, 200, "text/plain", "home") }
+    else if on(r, "POST", "/echo") { answer(with_header(w, "x-n", "${len(body(r))}"), 201, "", body(r)) }
+    else if on(r, "GET", "/none") { answer(w, 204, "", "") }
+    else if on(r, "GET", "/evil") { answer(with_header(w, "location", "/\r\nset-cookie: a=b"), 302, "", "") }
+    else if on(r, "GET", "/date") { answer(with_header(w, "Date", "today"), 200, "", "") }
+    else if on(r, "GET", "/twice") { answer(answer(w, 200, "", "first"), 404, "", "second") }
+    else if on(r, "GET", "/silent") { w }
+    else { answer(w, 404, "text/plain", "no") }
+    0
+}
+// what a peer is told; the date is left out
+fn told(n: Wires, fd: i64) -> Str { join([l for l in std::str::split(said_to(n, fd), "\r\n") if !starts_with(l, "date: ")], "\n") }
+// what a server says to one peer that sends `s`
+fn talk_to(s: Str, quiet: Bool, slow: i64) -> Str {
+    let n = wires()
+    let fd = slowly(n.streams, coming(n, s), slow)
+    if quiet { silent(n, fd) }
+    with MemoryNetwork(n) { with MemoryStreams(n.streams) { match std::net::listen("127.0.0.1", 80) { Ok(l) => serve_next(server(l, limits: small()), site), Err(e) => e.code } } }
+    "${told(n, fd)}${if left_open(n.streams) > 3 { "OPEN" } else { "" }}"
+}
+fn said(status: Str, more: Str, stay: Bool, size: Str, body: Str) -> Str { "HTTP/1.1 ${status}\n${more}connection: ${if stay { "keep-alive" } else { "close" }}\n${if size == "" { "" } else { "content-length: ${size}\n" }}\n${body}" }
+fn test_the_server_answers() -> i64 {
+    let get = fn(p: Str) => "GET ${p} HTTP/1.1\r\nHost: a\r\n\r\n"
+    let plain = "content-type: text/plain\n"
+    let mistake = said("500 Internal Server Error", plain, true, "26", "the server made a mistake\n")
+    var bad := 0
+    for slow in [1, 7, 1000] {
+        let t = fn(what: Str, s: Str, want: Str) => chk_s("${what} (${slow})", talk_to(s, false, slow), want)
+        bad := bad + t("one", get("/"), said("200 OK", plain, true, "4", "home")) + t("three behind each other", get("/") + get("/x") + "GET / HTTP/1.0\r\n\r\n" + get("/"),
+            said("200 OK", plain, true, "4", "home") + said("404 Not Found", plain, true, "2", "no") + said("200 OK", plain, false, "4", "home"))
+        + t("HEAD", "HEAD / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n", said("200 OK", plain, false, "4", "")) + t("no content", get("/none"), said("204 No Content", "", true, "", ""))
+        + t("a body", "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello", said("201 Created", "x-n: 5\n", true, "5", "hello")) + t("nothing at all", "", "")
+        + t("chunks", "POST /echo HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n" + get("/"), said("201 Created", "x-n: 5\n", true, "5", "hello") + said("200 OK", plain, true, "4", "home"))
+        + t("a header that ends its line", get("/evil"), mistake) + t("a header of the server", get("/date"), mistake) + t("a second answer", get("/twice"), said("404 Not Found", "", true, "6", "second"))
+        + t("no answer", get("/silent"), said("500 Internal Server Error", plain, true, "25", "the server has no answer\n"))
+        + t("refused", get("/") + "GET / HTTP/1.1\r\nHost : a\r\n\r\n" + get("/"), said("200 OK", plain, true, "4", "home") + said("400 Bad Request", plain, false, "21", "a header is malformed"))
+        + t("too long", "POST /echo HTTP/1.1\r\nHost: a\r\nContent-Length: 41\r\n\r\n", said("413 Content Too Large", plain, false, "20", "the body is too long"))
+        + t("cut", "GET / HTTP/1.1\r\nHo", said("400 Bad Request", plain, false, "40", "the connection ended inside of a message"))
+    }
+    bad
+}
+fn test_waiting_clients() -> i64 {
+    let first = "POST /echo HTTP/1.1\r\nHost: a\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n"
+    let slow = said("408 Request Timeout", "content-type: text/plain\n", false, "14", "the time is up")
+    chk_s("silent from the start", talk_to("", true, 9), "") + chk_s("silent between two requests", talk_to("GET / HTTP/1.1\r\nHost: a\r\n\r\n", true, 9), said("200 OK", "content-type: text/plain\n", true, "4", "home"))
+    + chk_s("silent in a request", talk_to("GET / HTT", true, 9), slow) + chk_s("waits for a word", talk_to(first, true, 9), "HTTP/1.1 100 Continue\n\n${slow}")
+}
+
+// ─── the client, with peers in memory ────────────────────────────────────────────────────────
+
+fn ok(r: Result[Response, Problem]) -> Str { match r { Ok(x) => "${x.status} ${x.body}", Err(p) => "${p}" } }
+fn with_peers(answers: List[Str], f: (Wires) -> Str performs (Net, Stream)) -> Str {
+    let n = wires()
+    for a in answers { coming(n, a) }
+    let s = with MemoryNetwork(n) { with MemoryStreams(n.streams) { f(n) } }
+    "${s}${if left_open(n.streams) > 2 * len(n.peers) - n.st[0] { " OPEN" } else { "" }}"
+}
+fn test_the_client() -> i64 {
+    let hi = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi"
+    let one = fn(a: Str) => with_peers([a], fn(n) => ok(get("http://127.0.0.1/")))
+    let sent = with_peers([hi], fn(n) => { ok(request("PUT", "http://localhost:81?q#f", headers: [("A", "b")], body: "xyz")) + "\n" + said_to(n, n.peers[0]) + std::net::addr_text(n.dialed[0]) })
+    let named = with_peers(["HTTP/1.1 302 Found\r\nLOCATION: /a\r\nlocation: /b\r\nContent-Length: 0\r\n\r\n"], fn(n) => match get("http://127.0.0.1") { Ok(r) => "${field(r, "Location")} ${field(r, "x")}", Err(p) => "${p}" })
+    chk_s("a header of the answer", named, "Some(/a) None") + chk_s("what is sent", sent, "200 hi\nPUT /?q HTTP/1.1\r\nhost: localhost:81\r\nA: b\r\nconnection: close\r\ncontent-length: 3\r\n\r\nxyz127.0.0.1:81") + chk_s("until the end", one("HTTP/1.0 200 OK\r\n\r\nall"), "200 all")
+    + chk_s("after others", one("HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: a\r\n\r\n${hi}"), "200 hi") + chk_s("nothing", one(""), "Cut") + chk_s("half", one("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nhi"), "Cut")
+    + chk_s("another protocol", one("HTTP/1.1 101 x\r\n\r\n"), "BadLine") + chk_s("no HTTP", one("SSH-2.0"), "BadLine") + chk_s("nobody there", with_peers([], fn(n) => ok(get("http://127.0.0.1/"))), "Broken(-111)")
+    + chk_s("HEAD", with_peers(["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"], fn(n) => ok(request("HEAD", "http://127.0.0.1/"))), "200 ")
+    + chk_s("a header of ours", with_peers([hi], fn(n) => ok(request("GET", "http://127.0.0.1/", headers: [("A", "b\r\n")]))), "BadHeader")
+}
+fn test_urls() -> i64 {
+    var bad := 0
+    for u in ["https://a/", "a", "http://", "http:///x", "http://127.0.0.1:0/", "http://127.0.0.1:65536/", "http://127.0.0.1:99999999999999999999/", "http://127.0.0.1:x/", "http://u@127.0.0.1/", "http://127.0.0.1/a b", "http://127.0.0.1/\r\nX: 1", "http://127.0.0.1\r\n/", "http://[::1/", "http://::1/", "http://a]/"] {
+        bad := bad + chk_s(u, with_peers([], fn(n) => ok(get(u))), "BadUrl")
+    }
+    for x in [("HTTP://127.0.0.1", "127.0.0.1:80"), ("http://[::1]:8080/a", "[::1]:8080"), ("http://127.0.0.1:/", "?")] {
+        bad := bad + chk_s(x.0, with_peers([], fn(n) => { ok(get(x.0))  if len(n.dialed) == 0 { "?" } else { std::net::addr_text(n.dialed[0]) } }), x.1)
+    }
+    bad
+}
+fn test_a_connection_is_used_again() -> i64 {
+    let hi = fn(s: Str) => "HTTP/1.1 200 OK\r\nContent-Length: ${len(s)}\r\n\r\n${s}"
+    let three = fn(n: Wires) => {
+        match client("http://127.0.0.1:80") {
+            Err(p) => "${p}"
+            Ok(c) => {
+                let a = ok(ask(c, "GET", "/1"))
+                let b = ok(ask(c, "GET", "/2"))
+                let d = ok(ask(c, "POST", "/3", body: "x"))
+                hang_up(c)
+                "${a}, ${b}, ${d}: ${n.st[0]} used"
+            }
+        }
+    }
+    chk_s("one after the other", with_peers([hi("a")], fn(n) => { silent(n, n.peers[0])  match client("http://127.0.0.1") { Ok(c) => { let a = ok(ask(c, "GET", "/"))  hang_up(c)  a }, Err(p) => "${p}" } }), "200 a")
+    // the peer ends after each answer: the next request notices and connects anew
+    + chk_s("three connections", with_peers([hi("a"), hi("b"), hi("c")], three), "200 a, 200 b, 200 c: 3 used")
+    // an answer that nobody asked for is not taken for the next one
+    + chk_s("one too many", with_peers([hi("a") + hi("evil"), hi("b"), hi("c")], three), "200 a, 200 b, 200 c: 3 used")
+}
+
+// ─── over real sockets ───────────────────────────────────────────────────────────────────────
+
+fn talk_for_real(l: std::net::Listener, port: i64, big: Str) -> Str performs Net, Stream {
+    let base = "http://127.0.0.1:${port}"
+    match client(base) {
+        Err(p) => "${p}"
+        Ok(c) => {
+            let a = ok(ask(c, "GET", "/"))
+            let b = match ask(c, "POST", "/echo", body: big) { Ok(r) => if r.body == big { "same" } else { "other" }, Err(p) => "${p}" }
+            let d = ok(ask(c, "GET", "/nothing"))
+            // the server has one connection at a time: this one ends the first, which then notices
+            let e = ok(get("${base}/"))
+            let f = ok(ask(c, "GET", "/"))
+            hang_up(c)
+            "${a}, ${b}, ${d}, ${e}, ${f}"
+        }
+    }
+}
+fn test_over_sockets() -> i64 {
+    let big = repeat("0123456789abcdef", 200_000)
+    with Network { with Streams {
+        match std::net::listen("127.0.0.1", 0) {
+            Err(e) => chk_s("listen", std::sys::text(e), "")
+            Ok(l) => {
+                let port = match std::net::local(l) { Ok(a) => a.port, Err(e) => e }
+                let child = proc_fork(proc_libc())
+                if is_null(child) {
+                    serve(l, site)
+                    sys_exit(1)
+                }
+                let got = talk_for_real(l, port, big)
+                std::sys::kill(tag(child), 9)
+                match std::sys::wait(tag(child), true) { Ok(_) => 0, Err(e) => e }
+                std::net::stop(l)
+                chk_s("five requests", got, "200 home, same, 404 no, 200 home, 200 home") + chk_s("nobody listens any more", ok(get("http://127.0.0.1:${port}/")), "Broken(-111)")
+            }
+        }
+    } }
+}
