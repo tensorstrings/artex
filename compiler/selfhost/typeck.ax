@@ -1540,12 +1540,16 @@ fn phi_ty(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
             for a in arms { out := phi_join(out, match a { Arm(p, g, b) => phi_ty(b, bind_pat(p, st, dict_copy(tenv), ftable), ftable) }) }
             out
         },
+        ATry(b, m, h) => phi_join(phi_ty(b, tenv, ftable), phi_ty(h, try_tenv(m, tenv, ftable), ftable)),
+        // the block of a handler that hands its value on (hz_wkind 0); the others give the list after the block
+        AWith(h, b) => phi_ty(b, tenv, ftable),
+        AWithCap(c, h, b) => phi_ty(b, insert(dict_copy(tenv), c, TyAny), ftable),
         ACall(f, args, sp) => {
             if f == "get" { return TyAny }
             if f != "push" || len(args) != 2 { return if ord(f) == 36 { TyErr } else { TyAny } }     // `$lx$..`: this way does not come back
             let back = []
             var c := e
-            while !tl_empty(c) { match c { ACall(g, a, s2) => { if g != "push" { return TyAny }  push(back, tc(get(a, 1), tenv, ftable))  c := get(a, 0) }, _ => { return TyAny } } }
+            while !tl_empty(c) { match c { ACall(g, a, s2) => { if g != "push" { return TyAny }  push(back, if phi_cell(get(a, 1)) { TyErr } else { tc(get(a, 1), tenv, ftable) })  c := get(a, 0) }, _ => { return TyAny } } }
             let ts = []
             for i in 0..len(back) { push(ts, get(back, len(back) - 1 - i)) }
             TyTuple(ts)
@@ -1553,6 +1557,8 @@ fn phi_ty(e: AE, tenv: Dyn, ftable: Dyn) -> Ty {
         _ => TyAny,
     }
 }
+// `get($wc$N, i)`: a variable out of the cell a `with` block left it in (hz_wcell). The other way has the same variable, and its type.
+fn phi_cell(e: AE) -> Bool { match e { ACall(f, a, sp) => f == "get" && len(a) == 2 && (match get(a, 0) { AVar(x, s) => substr(x, 0, 4) == "$wc$", _ => false }), _ => false } }
 // a way that does not come back (TyErr) says nothing.
 fn phi_join(a: Ty, b: Ty) -> Ty {
     match a {
@@ -2097,7 +2103,7 @@ fn list_elems(args: Dyn, i: i64, tenv: Dyn, ftable: Dyn, es: Dyn) -> Dyn {
 // see tl_ret). Whole rounds repeat until the table is stable (a later loop's entry types depend
 // on an earlier loop's result; a helper not typed yet answers BOTTOM — TyErr, which joins as
 // nothing — so a nested loop cannot widen its enclosing loop's state before it is known); a
-// table that does not settle in 8 rounds is dropped (every helper back to all-Dyn).
+// table that does not settle is dropped (every helper back to all-Dyn).
 // Codegen and the boundary Cast never read @lptab: checker types are gradual (Dyn + Int types
 // Int; a `get` from a List[i64] is trusted), not kind proof (ADR-0156) — see ADR-0163.
 pub fn tl_tab(ftable: Dyn) -> Dyn { if has(ftable, "@lptab") { get(ftable, "@lptab") } else { dict() } }
@@ -2237,12 +2243,20 @@ fn tl_roots(ks: Dyn, i: i64, rs: Dyn, sink: Dyn, ftable: Dyn) -> i64 {
 }
 // type each observed helper under its observed param types; re-type when its observation
 // widened (its own self-call, or a newly reached nested loop). Terminates: a param only widens
-// once (T -> Dyn).
+// once (T -> Dyn). A helper with a param nothing is known of yet waits (`tl_late`): of two loops side by side in a third,
+// the second is entered with what the first one answers, and typed as Dyn now it would make the state Dyn for good
+// (artex-eni3). Only when nothing else moves is such a param taken as Dyn (`force`).
+fn tl_late(h: Str, sink: Dyn) -> Bool {
+    let obs = get(sink, "obs")
+    if has(sink, "force") || !has(obs, h) { return false }
+    for t in get(obs, h) { if !not_err(t) { return true } }
+    false
+}
 fn tl_drain_once(hs: Dyn, i: i64, sink: Dyn, ftable: Dyn, done: Dyn, acc: i64) -> i64 {
     if i < len(hs) {
         let h = get(hs, i)
         let obs = get(sink, "obs")
-        if has(obs, h) {
+        if has(obs, h) && !tl_late(h, sink) {
             let ts = tl_noerr(get(obs, h), 0, list())
             let kk = tl_keys(ts, 0, "")
             if has(done, h) && get(done, h) == kk { tl_drain_once(hs, i + 1, sink, ftable, done, acc) }
@@ -2264,10 +2278,12 @@ fn tl_drain(hs: Dyn, sink: Dyn, ftable: Dyn, done: Dyn, guard: i64) -> Bool {
 // A round tells a loop what the one before it gave in the last round, so eight loops in a row need nine (artex-ya31). Types only get
 // more exact from round to round; the bound is there in case one does not. A loop is called from the function it stands in and nowhere
 // else, so a round looks again only at the functions `todo` where the last one changed the type of a loop. `was`: a loop -> its type as text.
-fn tl_rounds(ks: Dyn, hs: Dyn, ftable: Dyn, todo: Dyn, was: Dyn, round: i64) -> i64 {
+// `late`: the functions with a loop that still waits; when no type changes any more, they are typed with what is known.
+fn tl_rounds(ks: Dyn, hs: Dyn, ftable: Dyn, todo: Dyn, was: Dyn, late: Dyn, force: Bool, round: i64) -> i64 {
     let sink = dict()
     let obs = dict()
     let u = insert(sink, "obs", obs)
+    if force { insert(sink, "force", 1)  0 }
     tl_roots(ks, 0, todo, sink, ftable)
     let mine = list()
     for h in hs { if has(todo, tl_owner(h)) { push(mine, h)  0 } }
@@ -2275,7 +2291,10 @@ fn tl_rounds(ks: Dyn, hs: Dyn, ftable: Dyn, todo: Dyn, was: Dyn, round: i64) -> 
     let tab = tl_tab(ftable)
     let nt = dict()
     let next = dict()
+    let wait = dict()
+    for o in keys(late) { if !has(todo, o) { insert(wait, o, 1)  0 } }
     for h in hs {
+        if tl_late(h, sink) { insert(wait, tl_owner(h), 1)  0 }
         if has(tab, h) && (has(obs, h) || !has(todo, tl_owner(h))) { insert(nt, h, get(tab, h))  0 }
         if has(todo, tl_owner(h)) {
             let e = if has(nt, h) { get(nt, h) } else { list() }
@@ -2284,9 +2303,10 @@ fn tl_rounds(ks: Dyn, hs: Dyn, ftable: Dyn, todo: Dyn, was: Dyn, round: i64) -> 
         }
     }
     insert(ftable, "@lptab", nt)
-    if !ok || round > len(hs) + 7 { insert(ftable, "@lptab", dict())  0 }
-    else if len(next) == 0 { 0 }
-    else { tl_rounds(ks, hs, ftable, next, was, round + 1) }
+    if !ok || round > 2 * len(hs) + 7 { insert(ftable, "@lptab", dict())  0 }
+    else if len(next) > 0 { tl_rounds(ks, hs, ftable, next, was, wait, force, round + 1) }
+    else if len(wait) > 0 { tl_rounds(ks, hs, ftable, wait, was, dict(), true, round + 1) }
+    else { 0 }
 }
 // the pass entry (both front ends and both elaborate paths run it; idempotent: it rebuilds
 // the table from scratch). A loop-free unit is untouched.
@@ -2297,10 +2317,15 @@ pub fn type_loops(ftable: Dyn) -> Dyn {
     else {
         let u = insert(ftable, "@lptab", dict())
         let lc = insert(ftable, "@lct", dict())
-        let r = tl_rounds(ks, hs, ftable, tl_rootset(hs, 0, dict()), dict(), 0)
+        let r = tl_rounds(ks, hs, ftable, tl_rootset(hs, 0, dict()), dict(), dict(), false, 0)
         let w = tl_slot4(hs, 0, ftable)
         ftable
     }
+}
+/// is parameter `i` of loop `f` an f64 by its type?
+pub fn tl_flt(f: Str, i: i64, ftable: Dyn) -> Bool {
+    let tab = tl_tab(ftable)
+    has(tab, f) && i < len(get(get(tab, f), 0)) && (match get(get(get(tab, f), 0), i) { TyF64 => true, _ => false })
 }
 // the loop helpers whose every parameter is an integer (algebra.ax reads them as polynomials).
 pub fn tl_ints(ftable: Dyn) -> Dyn {
