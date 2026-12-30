@@ -3,6 +3,8 @@
 Each program is some random generic functions over a structure of numbers, called at f64, i64, a struct, and dual numbers of those. The same
 functions are written a second time for each type by hand, with plain functions for the operations and no structure, so nothing of opin.ax runs.
 Both must print the same, and end the same way, with our own backend, LLVM, the collector, AX_DROPS=check, manual memory and both interpreters.
+Every second program has no structure at all: loops over f64, i64 and struct variables as a person writes them, whose floats travel without a cell
+(llvm.ax lpi_doubles, ADR-0300). There the interpreter that walks the tree says what is right.
 
 usage: ax-generic-fuzz.py [seed] [programs] [jobs]"""
 import concurrent.futures as cf, os, random, re, subprocess, sys, tempfile
@@ -147,7 +149,78 @@ def performs(s):
     s = re.sub(r"(?m)^    print\((g\d.*)\)$", r"    print(with Tell { \1 })", s)
     return "effect Log { say(n: i64) -> i64 }\nhandler Tell for Log { say(n) => {\n    print(n)\n    resume(n + 1)\n} }\n" + s
 
-WAYS = [("own", {}), ("llvm", {"AX_BACKEND": "llvm"}), ("gc", {"AX_GC": "1"}), ("drops", {"AX_DROPS": "check"}), ("manual", {"AX_MEMORY": "manual"}), ("eval", {"AX_INTERP": "eval"}), ("prep", {"AX_INTERP": "prep"})]
+# ── plain loops ──
+class Plain:
+    def __init__(s, r): s.r, s.n, s.fns = r, 0, []
+    def new(s, p): s.n += 1; return p + str(s.n)
+    def f(s, sc, d):
+        r = s.r; k = r.random(); fs = [x for x in sc if sc[x] == "f"]; ps = [x for x in sc if sc[x] == "P"]
+        if d == 0 or k < .2:
+            if ps and r.random() < .3: return r.choice(ps) + r.choice([".x", ".y"])
+            return r.choice(fs) if fs and r.random() < .8 else r.choice(["0.5", "1.5", "0.0", "0.1", "3.0", "-0.0", "1000000.0"])
+        if k < .65: return f"({s.f(sc, d - 1)} {r.choice('+-*+-*/')} {s.f(sc, d - 1)})"
+        if k < .7: return f"({s.f(sc, d - 1)} {r.choice('+-*')} {s.i(sc, 0)})"
+        if k < .75: return f"itof({s.i(sc, d - 1)})"
+        if k < .8: return f"{r.choice(['abs', 'sqrt', 'floor'])}({s.f(sc, d - 1)})"
+        if k < .84: return f"{r.choice(['min', 'max'])}({s.f(sc, d - 1)}, {s.f(sc, d - 1)})"
+        if k < .92 or not s.fns: return f"(if {s.c(sc, d - 1)} {{ {s.f(sc, d - 1)} }} else {{ {s.f(sc, d - 1)} }})"
+        return f"{r.choice(s.fns)}({s.f(sc, d - 1)}, {s.f(sc, 0)}, {s.i(sc, 0)} & 3)"
+    def i(s, sc, d):
+        r = s.r; vs = [x for x in sc if sc[x] in "ic"]
+        if d == 0 or r.random() < .4: return r.choice(vs) if vs and r.random() < .75 else str(r.choice([0, 1, 2, 7, 3000000000]))
+        return f"({s.i(sc, d - 1)} {r.choice('+-*&')} {s.i(sc, d - 1)})"
+    def c(s, sc, d): return f"{s.f(sc, d)} {s.r.choice(['<', '>', '<=', '>=', '==', '!='])} {s.f(sc, d)}" if s.r.random() < .7 else f"{s.i(sc, d)} {s.r.choice(['<', '==', '>='])} {s.i(sc, d)}"
+    def val(s, t, sc, d): return s.f(sc, d) if t == "f" else s.i(sc, d) if t == "i" else f"P({s.f(sc, d)}, {s.f(sc, d)}, {s.i(sc, 0)})"
+    # `sc`: name -> f, i, P or c (a counter, which nothing changes); `vs`: those that are a `var`
+    def block(s, sc, vs, d, loop, n, ind):
+        r, out, sc, vs, p = s.r, [], dict(sc), list(vs), "    " * ind
+        for _ in range(n):
+            k = r.random()
+            if k < .2:
+                t = r.choice("ffiP"); x = r.choice([s.new("a"), r.choice(["q", "w"])])
+                if x in vs: continue
+                out.append(f"{p}let {x} = {s.val(t, sc, 2)}"); sc[x] = t
+            elif k < .3: t = r.choice("ffiP"); x = s.new("m"); out.append(f"{p}var {x} := {s.val(t, sc, 1)}"); sc[x] = t; vs.append(x)
+            elif k < .58 and vs: x = r.choice(vs); out.append(f"{p}{x} := {s.val(sc[x], sc, 2)}")
+            elif k < .66 and d:
+                out += [f"{p}if {s.c(sc, 1)} {{", *s.block(sc, vs, d - 1, loop, 2, ind + 1), p + "    print(1)", p + "} else {", *s.block(sc, vs, d - 1, loop, 1, ind + 1), p + "    print(2)", p + "}"]
+            elif k < .82 and d:
+                x = s.new("i"); out += [f"{p}for {x} in 0..{r.randint(0, 5)} {{", *s.block({**sc, x: "c"}, vs, d - 1, True, r.randint(1, 4), ind + 1), f"{p}    print({x})", p + "}"]
+            elif k < .88 and d:
+                x = s.new("k"); out += [f"{p}var {x} := 0", f"{p}while {x} < {r.randint(1, 6)} {{", f"{p}    {x} := {x} + 1", *s.block({**sc, x: "c"}, vs, d - 1, True, r.randint(1, 4), ind + 1), f"{p}    print({x})", p + "}"]
+            elif k < .92 and loop: out.append(f"{p}if {s.c(sc, 1)} {{ {r.choice(['break', 'continue', 'return ' + s.f(sc, 1)])} }}")
+            elif k < .95:
+                x = r.choice(["q", "w", s.new("o")])
+                if x in vs: continue
+                y = s.new("e"); out += [f"{p}let {y} = match pick({s.i(sc, 0)}, {s.f(sc, 1)}) {{ No => {s.f(sc, 1)}, One({x}) => {s.f({**sc, x: 'f'}, 1)}, Two(n0, {x}) => {s.f({**sc, x: 'f'}, 1)} }}"]; sc[y] = "f"
+            elif k < .97 and vs: y = s.new("l"); out += [f"{p}let {y} = fn(z0: f64) => {s.f({x: t for x, t in sc.items() if x not in vs and t != 'c'} | {'z0': 'f'}, 1)}", f"{p}print({y}({s.f(sc, 1)}))"]
+            else: x = r.choice([x for x in sc if sc[x] != "P"]); out.append(f"{p}say({x})" if sc[x] == "f" else f"{p}print({x})")
+        return out
+def plain(seed):
+    r = random.Random(seed); g = Plain(r)
+    s = "struct P { x: f64, y: f64, n: i64 }\nenum O { No, One(f64), Two(i64, f64) }\nfn pick(n: i64, x: f64) -> O { if n & 3 == 0 { No } else if n & 3 == 1 { One(x) } else { Two(n, x + 0.5) } }\n"
+    for _ in range(r.randint(1, 3)):
+        sc = {"x": "f", "y": "f", "n": "i"}
+        b = ["    var r := " + g.f(sc, 1), "    var c := 0"] + g.block({**sc, "r": "f", "c": "i"}, ["r", "c"], 3, False, r.randint(3, 7), 1) + ["    say(r)", "    r"]
+        f = f"g{len(g.fns)}"; g.fns.append(f)
+        s += f"fn {f}(x: f64, y: f64, n: i64) -> f64 {{\n" + "\n".join(b) + "\n}\n"
+    vals = ["0.3", "1.5", "-2.0", "0.0", "-0.0", "1000000.0", "(0.0 / 0.0)"]
+    calls = [f"{f}({r.choice(vals)}, {r.choice(vals)}, {r.choice([0, 1, 3, 7])})" for f in g.fns for _ in range(2)]
+    if r.random() < .5: return s + "fn say(x: f64) -> i64 {\n    print(x)\n    0\n}\nfn main() -> i64 {\n" + "".join(f"    print({c})\n" for c in calls) + "    0\n}\n"
+    s = re.sub(r"(?m)^(fn g\d.*) \{$", r"\1 performs say {", s)      # the loops perform
+    return "effect Log { say(x: f64) -> i64 }\nhandler Tell for Log { say(x) => {\n    print(x)\n    resume(1)\n} }\n" + s + "fn main() -> i64 {\n" + "".join(f"    print(with Tell {{ {c} }})\n" for c in calls) + "    0\n}\n"
+def one_plain(seed):
+    with tempfile.TemporaryDirectory() as d:
+        open(f"{d}/p.ax", "w").write(plain(seed))
+        ref = run(f"{d}/p.ax", "eval", {"AX_INTERP": "eval"})
+        for w, env in WAYS:
+            if w == "eval": continue
+            got = run(f"{d}/p.ax", w, env)
+            if w == "own" and "error[AX" in got: return seed, "a plain program is refused: " + got[-300:], False
+            if got != ref: return seed, f"{w}: a plain program differs\n  the interpreter {ref[-300:]!r}\n  here {got[-300:]!r}", False
+    return seed, "", "-- ok" in ref
+
+WAYS = [("own", {}), ("llvm", {"AX_BACKEND": "llvm"}), ("gc", {"AX_GC": "1", "AX_GC_THRESHOLD": "4096"}), ("drops", {"AX_DROPS": "check"}), ("manual", {"AX_MEMORY": "manual"}), ("eval", {"AX_INTERP": "eval"}), ("prep", {"AX_INTERP": "prep"})]
 def run(path, way, env):
     interp = way in ("eval", "prep")
     cmd = [ROOT + "/compiler/target/native/axc", "interp-run", path] if interp else [ROOT + "/scripts/ax", "run", path]
@@ -156,6 +229,7 @@ def run(path, way, env):
     err = next((l for l in p.stderr.splitlines() if l.strip()), "")
     return p.stdout + "\n-- " + ("ok" if p.returncode == 0 else re.sub(r"(?: at |-->).*", "", err))
 def one(seed):
+    if seed % 2 == 0: return one_plain(seed)
     g, h = program(seed)
     with tempfile.TemporaryDirectory() as d:
         for n, t in (("g.ax", g), ("h.ax", h)): open(f"{d}/{n}", "w").write(t)
@@ -169,7 +243,7 @@ def one(seed):
 def main():
     a = [int(x) for x in sys.argv[1:]]; seed, n, jobs = (a + [1, 40, 4][len(a):])[:3]
     if n == 0:
-        for name, t in zip("gh", program(seed)): print(f"// {name}\n{t}")
+        for name, t in [("p", plain(seed))] if seed % 2 == 0 else zip("gh", program(seed)): print(f"// {name}\n{t}")
         return 0
     bad = whole = none = 0
     with cf.ThreadPoolExecutor(jobs) as ex:
