@@ -37,6 +37,7 @@ Casts that exist do the rest. A program whose effects have no type parameter pay
 |---|---|
 | a call through a function without a row, or with the row `State` | stops when it runs, if the type is wrong |
 | a function value in a variable, a field, a list, or an alias whose row has a type | the same |
+| an operation in a function that is kept, not only called: the handler nearest to its call says the types (ADR-0295) | the same |
 | a row with a type parameter of its function, `fn f[T](x: T) performs State[T]`, against the types at the call | the same |
 | the value of a `with` that a clause ended | `Dyn` if the types differ, checked where a type is stated |
 | a payload in `try .. handle` | `Dyn`: operations of different types can end one block |

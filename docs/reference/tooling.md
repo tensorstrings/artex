@@ -135,6 +135,7 @@ runs with Enter. The history is in `~/.local/state/artex/history`; `AX_HISTORY=<
 | `ax check [--json] [--native-only] f.ax` | type check, effect row check and grade check. Prints `ok` or the first error with code, position and caret. A call whose instance only the values can choose ([interfaces](types.md)) gives a `warning` before the `ok`; `--native-only` makes it an error. `--json` prints one JSON object per diagnostic (`code`, `severity`, `message`, `file`, `line`, `col`, `help`); nothing is printed for a clean file. Exit status is 0 or 1; a warning does not change it. |
 | `ax check --native f.ax` | check, then compile without building, and list every construct that keeps the program off the native tier (see [native or interpreter](#native-or-interpreter)). Prints `ok: f.ax compiles natively` with exit status 0, or the list with exit status 1. For programs (a file with `main`); for a test unit, `ax test` prints the cause. |
 | `ax check --restricted [--json] f.ax` | check, then refuse a program that can reach a builtin outside a fixed list, with the call path. An early refusal, not a sandbox. See [below](#running-untrusted-programs). |
+| `ax effects [--json] f.ax [FUNCTION]` | what each function performs, worked out through everything it calls: for each operation the way to it with lines, and what is left out and why (a handler at a line, or a condition that cannot hold). See [effects](effects.md#what-is-left-out-and-why). `--json` prints one object per function: `function`, `file`, `line`, `col`, `stated` (`null` if no row is written), `performs` (`effect`, `path`, and `stored` for a function that is only kept), `performs_of` (parameters whose effects are its own), `gives` and `left_out` (`why` is `handled` or `impossible`). |
 | `ax lint [--json] [--deny-warnings] [--no-baseline] [f.ax]` | check, then report code that is legal and probably wrong or careless. See [the linter](#the-linter). |
 | `ax run [-o PATH] [--release] [--native-only] f.ax [args]` | check, compile to a native executable next to the source (or at `PATH`), run it with the arguments. Options stand before the file. A `--` after the file (or after `--native-only` there) is dropped, and what follows it is passed as is. The exit status is `main`'s result. A program the native compiler cannot handle runs on the interpreter after a one-line `note:` naming the cause; `--native-only` makes that an error instead. |
 | `ax build [-o PATH] [--native-only] f.ax` | same compile, no run. Without `-o` it leaves `f` and `f.ll` beside the source. With `-o PATH` it writes the program there and nothing else. |
@@ -235,6 +236,7 @@ help: if only what the call does counts, write the call alone, without `let tota
 | `repeated-condition` | warning | a condition asked twice in one `if` chain or one `&&` or `\|\|`, or an `if` with two equal branches |
 | `raw-memory` | warning | a function that uses `mem_alloc`, `load64` and the like, once for each function. `raw-memory = a.ax, b.ax` in `artex.pkg` lists the modules whose work it is. |
 | `swapped-fields` | warning | `Box(h, w)` by position, as a pattern or a value, for a variant declared `Box(w: .., h: ..)`: the names say another order than the declaration. Write `Box(h: h, w: w)`, or other names. |
+| `unstated-row` | warning | a public function of a library performs something and states no row. A library is a file under `lib/`, or a project whose `artex.pkg` has `public`. |
 
 The report goes to standard output, errors first: at most 20 findings and 3 of a rule in one file, then the count. `--json` prints
 all, one object for each, with the keys of `ax check --json` and `rule`. An error makes the exit status 1; a warning does so only
@@ -412,9 +414,25 @@ So a library that says `copy` or `shared` builds in every mode and gives the sam
   (`s[2:5]`) is kept. `shared` of a part makes a copy of the part, because its bytes belong to the whole.
 * A constant has no owner. Nothing counts or frees it.
 * `free(t)` does nothing outside manual mode. In a region it does nothing either: the region frees the text.
-* In manual mode the compiler frees the texts that have no name: the pieces of `"${a}: ${b}"`, and what a `print`
-  statement made only to show it. A text of exactly two pieces, such as `"user-${id}"`, still leaves the shown number
-  behind, and `manual-debug` lists it.
+* A text with holes, `"${a}: ${b}"`, and joined texts, `a + ": " + b`, are written into one piece of memory (ADR-0297).
+  A number in a hole is written there directly, so nothing is left of it in any mode. In manual mode the compiler
+  frees the other texts that have no name: the text of a list or a struct in a hole, and what a `print` statement
+  made only to show it.
+
+In manual mode, write the `free` right behind the line that makes the text. `defer` runs it on every way out of the
+block: at the end, at a `return`, and when an effect leaves it.
+
+```ax
+fn greet(id: i64) -> i64 {
+    let name = "user-${id}"
+    defer free(name)
+    if id == 0 { return 0 }              // `name` is freed here too
+    let line = "hello ${name}"
+    defer free(line)
+    print(line)
+    len(line)
+}
+```
 
 ```
 warning: `name` is kept here and at log.ax:6, so it has two owners

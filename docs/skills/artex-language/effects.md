@@ -32,13 +32,14 @@ Rules:
   parameter (typed when every operation of the effect has the same first parameter type).
 - The value of `try { .. } handle E(x) => h` is the body's value, or `h` if the operation was
   performed. The body stops at the operation; nothing after it runs.
-- A function with no `performs` clause is not row-checked. A function with `performs` and a
-  missing name is `AX0010`. `AX0010` also covers an operation that reaches `main` unhandled,
-  performed there or declared by a function it calls. A function given to a function type with a row
+- Every function has a derived row: what it performs through all it calls. `performs` is a promise that is checked against it:
+  a missing name is `AX0010`, also when the operation is behind functions that state no row. `AX0010` also covers an operation
+  that reaches `main` unhandled. An operation is left out if a handler answers it or if it cannot happen in this call:
+  `half(10)`, `if n >= 0 { half(n) }`, `calc(2, false)` for `if debug { say("x") }`. Ask `ax effects f.ax [function]` for the way to
+  each operation and why others are left out. A parameter whose type states no row performs what the function given performs. A function given to a function type with a row
   (`click: () -> i64 performs Log`: a parameter, field, element, result, `let`) that performs more is `AX0010` too, and a
-  `with H { .. }` performs what the clauses of `H` perform. Reached only through a function with no
-  `performs` clause or a lambda, it still passes and stops the program at run time ("unhandled
-  effect op").
+  `with H { .. }` performs what the clauses of `H` perform. Only a value that was `Dyn`, or for
+  `main` a function kept in a list or an untyped field, gets past the check; it then stops the program ("unhandled effect op").
 - Declare operation parameters with types; a struct payload works:
   `parse_fail(e: ParseError) -> Never`, then `handle ParseFail(e) => e.line`.
 - Both arms must have the same type. For an empty typed collection in a handler arm, bind it:
@@ -99,8 +100,14 @@ naming the cause. `scripts/ax check --native f.ax` lists every cause without bui
   the body is **replayed** from its start for each resume, on both tiers, so side effects before
   the operation happen again. This is native too. Only a body that could store to raw memory from
   before the handler runs on the interpreter.
-- A lambda that performs an operation, passed to another function inside a `try`, sends the
-  program to the interpreter. Call the performing function directly inside the `try` instead.
+- A function that performs, passed to another function or kept in a list, a field or a variable: native.
+
+## Which handler answers
+
+The nearest one around the **call**, also for a lambda that was made elsewhere and kept. A handler whose block
+has ended never answers. To bind a handler to a function, write it inside: `fn() => with H { op() }`.
+A task of `std::task` uses the handlers around its `scope`. A `with` between `scope` and `spawn` needs a `group`
+inside it, or the program stops when the task performs an operation of that handler.
 
 Prefer `try`/`handle` for errors and tail-resumptive handlers for everything else.
 

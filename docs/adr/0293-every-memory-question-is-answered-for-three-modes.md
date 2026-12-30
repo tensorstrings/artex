@@ -94,7 +94,7 @@ larger, from the runtime. `axc` grew from 4,515,776 to 4,556,096 bytes (0.9 %).
 - **A text that is read again after it was kept** has one owner, so there is no warning, but it is not freed either (artex-820.32).
 - **An element that `set` or `insert` replaces** is not freed (artex-820.29). A variable that is written again is.
 - Programs that use raw memory free less, because the compiler does not say there which words are integers (artex-820.28).
-- Manual: a text of exactly two pieces leaves the shown number behind (artex-820.31). Loops, regions and constants with `free` have no tests yet (artex-820.34).
+- (Closed by ADR-0297: a text of two pieces leaves no number behind (artex-820.31), and `free` in loops, regions and with constants has tests (artex-820.34).)
 - Manual: `free` of a list, a dict or a struct, and allocators as values (ADR-0241 section 3), so point 4's "from the allocator the program chose" is not built (artex-820.35).
 - Values other than texts. The rule of this ADR holds for them; the words do not take them yet.
 - A count is not atomic. Between threads (ADR-0256) a text must be copied.

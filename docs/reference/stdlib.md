@@ -55,6 +55,7 @@ functions (private helpers included) are pure:
 | `path` | 12/12 | |
 | `sys` | 6/86 | system calls |
 | `t3` | 5/5 | |
+| `task` | 0/3 | they start and run tasks |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
 
@@ -103,7 +104,7 @@ Output: `[6, 4, 2]`.
 | `concat(a, b)`, `a + b` | join two `Str` |
 | `char_at(s, i)`, `substr(s, start, len)`, `s[i]`, `s[a:b]` | byte-wise string access |
 | `ord(s)` / `chr(n)` | one-byte string to byte value / back |
-| `int_to_str(n)` / `str_to_int(s)` | decimal text; `str_to_int("junk")` is `0` (use `std::str::parse_int` to tell junk from zero) |
+| `int_to_str(n)` / `str_to_int(s)` | decimal text; `str_to_int("junk")` is `0`, and a number that an `i64` cannot hold stops the program (`std::str::parse_int` gives `None` for both) |
 | `to_str(v)` | the rendering used by `print` |
 | `copy(t)` / `shared(t)` / `free(t)` | a text of its own / one more owner of the same text / give a text back, in manual mode: [a text in two places](tooling.md#a-text-in-two-places) |
 | `itof(n)` / `ftoi(x)` | integer to float / float to integer (truncating) |
@@ -1682,6 +1683,65 @@ fn main() -> i64 {
 - **A writer loses what it holds** when the program ends without `flush` or `close`.
 - An own handler of `Stream` (one that counts, or records) has three clauses: `stream_read`, `stream_write`, `stream_close`.
 - Two million lines of 19 bytes: 60 ns to write a line and 137 ns to read one, on a busy machine where Python took 258 and 132.
+
+## `std::task`: tasks that belong to a scope
+
+```artex
+use std::task::{group, scope, spawn}
+
+effect Log {
+    note(s: Str) -> i64
+}
+
+handler Say(p: Str) for Log {
+    note(s) => {
+        print("${p}: ${s}")
+        resume(0)
+    }
+}
+
+fn work(n: i64) -> i64 performs Log { note("task ${n}") }
+
+fn main() -> i64 {
+    with Say("all") {
+        scope(fn() => {
+            for n in 1..3 { spawn(fn() => work(n)) }
+            spawn(fn() => with Say("three") { group(fn() => spawn(fn() => work(3))) })
+            note("started")
+        })
+    }
+}
+```
+
+*Snippet: `snippets/stdlib_task.ax`*
+
+```text
+all: started
+all: task 1
+all: task 2
+three: task 3
+```
+
+| Function | Meaning |
+|---|---|
+| `scope(f)` | runs `f`, then the tasks that it started and those that they start. Gives what `f` gave |
+| `spawn(f) -> i64` | starts `f: () -> i64` as a task of the nearest `scope` or `group`. Its result is dropped |
+| `group(f)` | a scope inside a task: the task goes on when the tasks of the group have ended |
+
+- **Tasks do not take turns yet.** A task runs from its start to its end, after the function given to `scope`, and the next one follows, in the order of `spawn`.
+  Waiting for many things at once needs a stack for each task, which is not built (ADR-0255).
+- **A task uses the handlers around its scope.** Nothing has to be written for that.
+- **A handler between the scope and `spawn` has ended when the task runs**, so it cannot answer. If the task performs an operation that this handler
+  answers, the program stops. It does not go to another handler in silence:
+
+  ```text
+  error: a task performs `note`, and the block of `with Say` that answers it does not wait for the task
+  help: open a `group` or `scope` inside `with Say`, or give the task its own `Say`
+  ```
+
+- **A Failure in a task** ends the scope: the tasks after it do not run, and the `try` around the scope gets it. A `try` between the scope and `spawn` does not see it.
+  A handler around the scope that does not resume ends the scope in the same way.
+- A handler around the scope that can run its block more than once (`gr[2]`, `gr[*]`) cannot answer a task. The program stops and says so.
 
 ## `std::net`: connections
 

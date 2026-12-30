@@ -70,13 +70,13 @@ asked: second
 
 ## Effect rows: `performs`
 
-`fn f(...) -> T performs op1, op2 { ... }` states which operations may escape `f`. The
-checker infers the body's row and requires it to fit the declaration (`AX0010` if an
-operation escapes). The row is **opt-in**: a function with no `performs` clause is not
-checked (the gradual end), and an empty clause `performs` says the function is effect-free,
-so everything is handled inside. `main` is the exception: nothing can handle an operation that
-leaves it, so an operation it performs, or that a function it calls declares, must be handled
-there (`AX0010`). A Failure (`-> Never`, below) may still end the program at `main`.
+The compiler works out for every function which operations leave it: what its body performs, and what the functions it calls
+perform, however deep, also through recursion. This is its derived row, and nobody has to write it.
+
+`fn f(...) -> T performs op1, op2 { ... }` is a promise: the derived row has no more than this. If it has, the program is refused
+(`AX0010`). An empty clause, `performs`, promises that nothing leaves `f`. A function with no `performs` clause promises nothing, but what
+it performs counts for the functions that call it. Nothing can handle an operation that leaves `main`, so every operation must be handled
+before (`AX0010`). A Failure (`-> Never`, below) may still end the program at `main`.
 
 ```artex
 // Expected to FAIL `ax check`: `bump` performs `tick` but declares an
@@ -106,6 +106,45 @@ error[AX0010]: type error in `bump`: unhandled effect `tick` not in declared eff
 8 |     tick()
   |     ^
 help: add `tick` to this fn's `performs` row, or install a handler with `with H { .. }`
+note: the row allows nothing
+```
+
+When the operation is behind other calls, the message shows the way to it:
+
+```artex
+// Expected to FAIL `ax check`: `go` allows nothing, and `say` is two calls below it.
+effect Out {
+    say(s: Str) -> i64
+}
+
+fn show(n: i64) -> i64 {
+    say("n is ${n}")
+}
+
+fn both(n: i64) -> i64 {
+    show(n) + show(n + 1)
+}
+
+fn go() -> i64 performs {
+    both(1)
+}
+
+fn main() -> i64 {
+    print(go())
+    0
+}
+```
+
+*Snippet: `snippets/effects_16_err.ax`*
+
+```
+error[AX0010]: type error in `go`: unhandled effect `say` not in declared effect row: go -> both -> show -> say
+  --> docs/reference/snippets/effects_16_err.ax:15:5
+   |
+15 |     both(1)
+   |     ^
+help: add `say` to this fn's `performs` row, or install a handler with `with H { .. }`
+note: the row allows nothing; both at docs/reference/snippets/effects_16_err.ax:15, show at docs/reference/snippets/effects_16_err.ax:11, say at docs/reference/snippets/effects_16_err.ax:7
 ```
 
 A row can name an effect: `performs Net` means every operation of `Net`. Operations and effects can be mixed. An effect needs no
@@ -114,9 +153,90 @@ operation and an effect, the row means the operation. An unknown name in a row i
 
 A row can be negated for memory: `performs !Alloc` declares a function that allocates nothing (checked).
 
+### What is left out, and why
+
+An operation is left out of a row only for a proven reason: a handler answers it, or it cannot happen in this call.
+
+```artex
+effect Out {
+    say(s: Str) -> i64
+}
+
+effect Fail {
+    fail(why: Str) -> Never
+}
+
+handler Quiet for Out {
+    say(s) => resume(0)
+}
+
+fn half(n: i64) -> i64 performs fail {
+    if n < 0 { fail("negative") }
+    n / 2
+}
+
+fn show(n: i64) -> i64 {
+    say("n is ${n}")
+}
+
+fn each(xs: List[i64], f: (i64) -> i64) -> i64 {
+    var t := 0
+    for x in xs { t := t + f(x) }
+    t
+}
+
+// it performs nothing, and says so
+fn total(n: i64) -> i64 performs {
+    let a = with Quiet { show(1) }
+    let b = each([1, 2], fn(x) => x * x)
+    let c = half(10)
+    a + b + c + if n >= 0 { half(n) } else { 0 }
+}
+
+fn main() -> i64 {
+    print(total(8))
+    0
+}
+```
+
+*Snippet: `snippets/effects_15.ax`*
+
+`total` performs nothing: `Quiet` answers `say`, `x * x` performs nothing, `half` fails only for a negative number, 10 is none, and the `if`
+says that `n` is none. `half(n)` without the `if` is refused. `ax effects f.ax` shows this for each function, or for one with
+`ax effects f.ax total`:
+
+```
+total (docs/reference/snippets/effects_15.ax:29)  performs nothing; it states nothing
+    not say: :30 show, answered by the handler Quiet at :30
+    not fail: :32 half, only when n < 0, and here n is 10
+    not fail: :33 half, only when n < 0, and here n >= 0
+```
+
+This holds for every operation, not only for Failures: `if debug { say("x") }` performs `say` only where `debug` can be true, so
+`calc(2, false)` does not. The conditions are carried up through calls. When the compiler does not know, the operation counts.
+
+| It follows | It does not follow |
+|---|---|
+| `i64` parameters, numbers, `let`, `+ - * / %`, comparisons, `&&`, <code>&#124;&#124;</code>, `!`, `Bool` parameters | text, floats, lengths, fields, elements, what a call gives back |
+| `if`, `match` on numbers and `Bool` with guards, a statement that leaves (`if n < 0 { return 0 }`), `assert` | `is_some(x)` and then `unwrap(x)` |
+| the function's own `where`, the counter of `for i in a..b` | the range of another number that a loop changes, or that two branches give |
+
+Whole numbers stop the program when they leave their range, they never wrap round, so `n * n` is never negative and `half(n * n)` cannot fail.
+A `where` of a function that is called is not taken for granted: `ax check` does not refuse a caller that breaks it, `ax verify` does.
+
+### A parameter whose type states no row
+
+`each` above calls `f`, and its type `(i64) -> i64` states no row. Then `each` performs what `f` performs, and this is filled in at each
+call: `each(xs, square)` performs nothing, `each(xs, show)` performs `say`. The same holds for a function that is given back:
+`fn compose(f, g) { fn(x) => f(g(x)) }` performs nothing, and to call what it gives performs what `f` and `g` perform.
+
+A function that is kept in a list or a field whose type states no row can be called later, by anyone. For a function that states a row it
+counts where it is kept, and a handler around that place does not answer it: only one around the call does. For `main` it does not count, since it
+may be called under a handler.
+
 ### Row polymorphism
 
-A bracket parameter on a function may stand for "whatever the argument performs":
+To promise the same in the signature, a bracket parameter stands for "whatever the argument performs":
 `fn twice[E](f: () -> i64 performs E) -> i64 performs E`. A call instantiates `E` with the
 operations of the function passed in, and the caller handles or declares them. The
 higher-order functions in the standard library (`map`, `filter`, `fold`, ...) are written
@@ -176,9 +296,39 @@ Output:
 What `run` handles is no longer the caller's: only `E` is left. Calling `f` counts as performing its row, so a `run` that forgot
 the `with` would be refused.
 
-**Which handler does an operation reach?** A function that is *passed* performs where it is called, so the innermost handler answers:
-the one of `run`, not one around the call of `run`. A lambda that is *kept as a value* and called later (`let f = with A { fn() => op() }`,
-then `with B { f() }`) keeps the handlers around its creation, and takes from its caller only what was not handled there (ADR-0265).
+**Which handler does an operation reach?** The nearest one around the *call* (ADR-0295). So `run(f)` uses the handler of `run`, not one around
+the call of `run`. The same holds for a function that is kept in a variable, a field or a list and called later:
+
+```artex
+effect Log {
+    note(s: Str) -> i64
+}
+
+handler Say(p: Str) for Log {
+    note(s) => {
+        print("${p}: ${s}")
+        resume(0)
+    }
+}
+
+fn main() -> i64 {
+    let f = with Say("a") { fn() => note("hello") }     // made here, not called
+    with Say("b") { f() }
+    0
+}
+```
+
+*Snippet: `snippets/effects_17.ax`*
+
+Output:
+
+```
+b: hello
+```
+
+A handler whose block has ended never answers. If no handler is around the call, the program stops and names the operation. A function that
+must use one certain handler brings it along: `fn() => with Say("a") { note("hello") }`. Only a task of
+[`std::task`](stdlib.md#stdtask-tasks-that-belong-to-a-scope) looks at the handlers around the place where it was started.
 
 ### A function that meets a function type
 
@@ -267,7 +417,8 @@ help: state it in that type, `performs say`, or handle it: `fn(..) => with H { .
 ```
 
 - The row of a function without a `performs` clause, and that of a lambda, is worked out from its body and from the functions it calls.
-- A function that performs less than the type says fits. A type that states no row, `() -> i64`, takes every function.
+- A function that performs less than the type says fits. A type that states no row, `() -> i64`, takes every function, and what the function performs
+  counts for the caller (above).
 - `fn f() -> () -> i64 performs Log` is the row of `f`. For the row of its result write `-> (() -> i64 performs Log)`.
 - Calling a value whose type states a row performs that row. So `(b.click)()` must be handled or declared.
 
@@ -279,9 +430,7 @@ handler cannot state this; the check works it out.
 
 ### What the check does not see
 
-- A function that states a row and *calls* one that states none: the operations of the second one are not counted. Give it a row too.
-  The same holds for `main`.
-- A function given to a parameter whose type states no row. Only a lambda counts, for the function in which it is written.
+- For `main`: a function that is kept in a list or a field whose type states no row.
 - A value that has been `Dyn`.
 - A list or dictionary under two types: after `let b: List[() -> i64 performs Log] = a` a function that logs can get into `a` through `b`.
 
@@ -701,8 +850,7 @@ Output:
 `ax run` compiles natively when it can. When one region of a program cannot be compiled
 natively, the whole program runs on the interpreter tier, typically 2 to 100 times
 slower, after a one-line `note:` that names the region, the construct that forced it, its
-position and the reason (for example a raising function that is stored in a list and called
-from there, [pitfalls](pitfalls.md) 9). `ax check --native f.ax` lists every such construct without building,
+position and the reason. `ax check --native f.ax` lists every such construct without building,
 and `ax build --native-only` refuses the fallback ([tooling](tooling.md)).
 
 Which handler shapes compile natively (ADR-0166):
@@ -713,6 +861,10 @@ Which handler shapes compile natively (ADR-0166):
 - **A function passed as an argument** may perform: the callee is copied for that function, so its performs
   reach the handler directly (ADR-0215). This holds for `map`, `filter` and `fold` of `std::list` and for your own, also when the
   callee installs the handler itself. A lambda with a name (`let f = fn() => ..`, then `run(f)`) counts as passed.
+- **A function that performs and is kept as a value** (in a list, a field, a variable) and called later (ADR-0295). The
+  program keeps a small table with the handlers in force for the operations of such functions. A program without such functions has no table.
+  One case still needs the interpreter: such a function performs inside the block of a handler that can run its block more than once, or of a
+  named handler (`with c = H`) with a clause that does not end in `resume(..)` or itself performs such an operation.
 - **A handler whose clauses all end in `resume(..)`** (tail position) compiles each operation
   to a direct call of the clause. A perform used as a `match` scrutinee, or inside a loop with
   `continue`, is fine.
@@ -788,7 +940,6 @@ something takes the value as a parameter ([above](#handlers-that-take-values)).
 ## Not yet available
 
 - Effect rows as named aliases (`type Row = <a, b>` does not parse).
-- Native code for a function that performs operations and is stored (in a list or a field) before the call: such a program runs on the interpreter.
 - Effect rows are not first-class values you can store or pass around.
 
-*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed and kept functions), ADR-0266 (effects in rows), ADR-0294 (functions and function types), ADR-0298 (types of operations).*
+*Design notes: ADR-0008 (operations as row labels), ADR-0009 (capabilities), ADR-0126 (multiplicity grades), ADR-0191 (host effects), ADR-0210 (assignment in a block), ADR-0216 (handlers that take values), ADR-0265 (passed functions), ADR-0295 (the nearest handler, tasks), ADR-0266 (effects in rows), ADR-0294 (functions and function types), ADR-0296 (derived rows), ADR-0298 (types of operations).*

@@ -2,8 +2,7 @@
 """ax-fnval-fuzz: random programs that pass functions (lambdas with captures, names, shadowed names) to
 map/filter/fold and to functions of their own, under raising, resuming and stopping handlers (ADR-0215).
 The native program must print what the interpreter prints for the same program with every such function
-hidden behind `op(..)`, which the specializer cannot see through. A fallback to the interpreter also fails,
-except for `rw`, which wraps its own argument and calls itself: that needs a stored function (ADR-0215).
+hidden behind `op(..)`, which the specializer cannot see through. A fallback to the interpreter also fails.
 usage: ax-fnval-fuzz.py [seed] [programs] [jobs]"""
 import random,subprocess as S,sys,os,tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -78,11 +77,11 @@ def run(s):
     err=lambda p: next((l for l in (p.stdout+p.stderr).split("\n") if l.startswith("error: ")), "") if p.returncode else ""
     if err(x) and err(x)==err(y): return s,"both refuse",(x.stdout+x.stderr)[:200],d
     if (x.stdout.split(),x.returncode)!=(y.stdout.split(),y.returncode): return s,"RED",(x.stdout+x.stderr)[-150:]+" | "+(y.stdout+y.stderr)[-150:],d
-    S.run(["rm","-r",d]); m=(b.stdout+b.stderr)[:330]; return s,"ok" if nat else "recursion" if "`rw$" in m else "slow",m,d
+    S.run(["rm","-r",d]); m=(b.stdout+b.stderr)[:330]; return s,"ok" if nat else "slow",m,d
 c={}
 with ThreadPoolExecutor(jobs) as p:
     for s,k,m,d in p.map(run,range(seed,seed+count)):
         c[k]=c.get(k,0)+1
         if k!="ok" and c[k]<=3: print(s,k,d,m)
 print(c)
-sys.exit(0 if set(c) <= {"ok","both refuse","recursion"} and c.get("ok",0) > count//2 else 1)
+sys.exit(0 if set(c) <= {"ok","both refuse"} and c.get("ok",0) > count//2 else 1)

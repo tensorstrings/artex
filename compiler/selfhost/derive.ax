@@ -1,0 +1,389 @@
+// selfhost/derive.ax - what every function performs (ADR-0296).
+//
+// rows.ax walks the bodies and leaves `own`: for each function the operations it performs and the calls it makes, each call with its
+// site: the function that is called, the conditions under which the call is reached, and what is known of the arguments. From that
+// this module derives the rows, in three steps:
+//   dv_grow    what a function does with the functions it is given is filled in at each call: `each(xs, f)` performs what `f`
+//              performs, and what `compose(f, g)` gives back performs that when it is called.
+//   dv_solve   which operations a function can perform when no condition is looked at: a least fixpoint over the calls. Cheap, and
+//              the end of it for every program that states enough.
+//   dv_sum     only for an operation that some function does not state: under which conditions on its parameters each function
+//              performs it, again a least fixpoint. A call whose conditions contradict each other does not count. The solver is
+//              the native one of the check (lia.ax), so "not proved" keeps the effect.
+// Conditions are over whole numbers and Bool. `+ - *` stop the program outside the range of `i64` and never wrap, so a condition that
+// is impossible for all whole numbers is impossible at run time.
+use ast
+use ast::{fv_collect}
+use listops::{has_elem, join_sep}
+use reach::{rch_kids}
+use ugrade::{vcmp_is, vcmp_neg}
+use verify::{ae_show, vpred}
+use lia::{discharge_lia}
+use rows::{Rw, rw_ref, rw_real, rw_shown, rw_var}
+
+// One reason why a function performs something: it calls `to` (`!op`, `^p`, `<f`: see `sites` in rows.ax) at token `sp`, when `path`
+// holds, with `args` (a parameter of `to` -> its value) and `fns` (a parameter -> the edges of the function that is given for it). `by`: through which callees,
+// [name, token], when `to` is a function that was given to them. `less` is answered on the way, by the handlers `on` (rows.ax rw_on). `soft`: a
+// function is stored or given back there and may be called later.
+pub struct Edge { to: Str, path: Dyn, args: Dyn, less: Dyn, sp: i64, soft: Bool, on: Dyn, fns: Dyn, by: Dyn }
+
+// ─── conditions ──────────────────────────────────────────────────────────────────────────────────
+pub fn dv_num(n: i64) -> AE { ANum(n, 0 - 1) }
+pub fn dv_bool(b: Bool) -> AE { ALe(dv_num(if b { 0 } else { 1 }), dv_num(0)) }
+pub fn dv_what() -> AE { AVar("?", 0 - 1) }        // a part of a condition that is not known
+/// is `e` a condition, and not a number?
+pub fn dv_cond(e: AE) -> Bool { match e { AAnd(a, b) => true, AOr(a, b) => true, _ => vcmp_is(e) } }
+pub fn dv_known(e: AE) -> Bool { let d = dict()  fv_collect(e, d)  !has(d, "?") }
+pub fn dv_neg(e: AE) -> AE { match e { AAnd(a, b) => AOr(dv_neg(a), dv_neg(b)), AOr(a, b) => AAnd(dv_neg(a), dv_neg(b)), _ => vcmp_neg(e) } }
+/// the node of `e` over `a` and `b`
+pub fn dv_mk(e: AE, a: AE, b: AE) -> AE {
+    match e {
+        AAdd(x, y) => AAdd(a, b), ASub(x, y) => ASub(a, b), AMul(x, y) => AMul(a, b), ADiv(x, y) => ADiv(a, b), AMod(x, y) => AMod(a, b),
+        ALt(x, y) => ALt(a, b), ALe(x, y) => ALe(a, b), AGt(x, y) => AGt(a, b), AGe(x, y) => AGe(a, b),
+        AAnd(x, y) => AAnd(a, b), AOr(x, y) => AOr(a, b),
+        // a Bool `p` is the condition `p == 1`: with a condition for `p` it is that one
+        AEq(x, y) => if dv_cond(a) { a } else { AEq(a, b) },
+        ANe(x, y) => if dv_cond(a) { dv_neg(a) } else { ANe(a, b) },
+        _ => dv_what(),
+    }
+}
+/// adds to `out` what is known when `e` is `yes`
+pub fn dv_fact(e: AE, yes: Bool, out: Dyn) -> i64 {
+    match e {
+        AAnd(a, b) => if yes { dv_fact(a, true, out)  dv_fact(b, true, out) } else { dv_add(dv_neg(e), out) },
+        AOr(a, b) => if yes { dv_add(e, out) } else { dv_fact(a, false, out)  dv_fact(b, false, out) },
+        _ => if vcmp_is(e) { dv_add(if yes { e } else { vcmp_neg(e) }, out) } else { 0 },
+    }
+}
+fn dv_add(e: AE, out: Dyn) -> i64 { if dv_known(e) { push(out, e) }  0 }
+fn dv_sub(e: AE, m: Dyn) -> AE {
+    match e {
+        AVar(x, sp) => if has(m, x) { get(m, x) } else { dv_what() },
+        ANum(n, sp) => e,
+        _ => { let ks = rch_kids(e)  dv_mk(e, dv_sub(get(ks, 0), m), dv_sub(get(ks, 1), m)) },
+    }
+}
+pub fn dv_cat(a: Dyn, b: Dyn) -> Dyn { let out = []  for p in a { push(out, p) }  for p in b { push(out, p) }  out }
+// `path`, and the conditions `d` of a function that is called with `m`
+fn dv_join(path: Dyn, d: Dyn, m: Dyn) -> Dyn {
+    if len(d) == 0 { return path }
+    let out = []
+    for p in path { push(out, p) }
+    for p in d { dv_fact(dv_sub(p, m), true, out) }
+    out
+}
+/// can all of `ps` hold? Yes when it is not proved that they cannot.
+pub fn dv_sat(ps: Dyn) -> Bool {
+    if len(ps) == 0 { return true }
+    let hs = []
+    for p in ps { push(hs, vpred(p)) }
+    discharge_lia([hs, vpred(dv_bool(false)), "universal", "L1"]) != 2
+}
+
+// ─── the rows ────────────────────────────────────────────────────────────────────────────────────
+pub fn dv_edge(c: Rw, e: Str, sp: i64, soft: Bool) -> Edge {
+    if substr(e, 0, 1) != "=" { return Edge("!${e}", [], dict(), [], sp, soft, [], dict(), []) }
+    let q = rw_ref(e)
+    let s = get(c.sites, str_to_int(get(q, 0)))
+    let fns = dict()
+    for p in keys(get(s, 5)) { let xs = []  for x in get(get(s, 5), p) { if ord(x) != 63 && ord(x) != 42 && ord(x) != 60 { push(xs, dv_edge(c, x, get(s, 3), false)) } }  insert(fns, p, xs) }
+    Edge(get(s, 0), get(s, 1), get(s, 2), get(q, 1), get(s, 3), soft, get(s, 4), fns, [])
+}
+fn dv_edges(c: Rw) -> i64 {
+    let done = dict()
+    for f in keys(c.own) {
+        let k = get(c.own, f)
+        for j in 0..3 {
+            let out = []
+            for e in keys(get(k, j)) { push(out, dv_edge(c, e, get(get(k, j), e), j == 1)) }
+            if j == 0 { insert(c.edges, f, out) }
+            else if j == 1 { for e in out { push(get(c.edges, f), e) } }
+            else { insert(c.gives, f, out) }
+        }
+        let had = dict()
+        for e in get(c.edges, f) { insert(had, dv_key(e), 1) }
+        insert(done, f, had)
+    }
+    // What a call adds can add something to a call of its function in turn, so again until nothing is new. Only few edges take part.
+    let part = dict()
+    for f in keys(c.edges) { for e in get(c.edges, f) { if dv_part(e) { insert(part, f, 1) } } }
+    var more := true
+    while more {
+        more := false
+        for f in keys(part) { if dv_grow(c, get(c.edges, f), get(done, f)) { more := true } }
+    }
+    0
+}
+fn dv_part(e: Edge) -> Bool { len(keys(e.fns)) > 0 || substr(e.to, 0, 1) == "<" }
+fn dv_key(e: Edge) -> Str { "${e.to}|${join_sep(e.less, ",")}|${e.sp}|${if e.soft { 1 } else { 0 }}|${len(keys(e.fns))}" }
+/// `e` and what follows from the functions given to it
+pub fn dv_all(c: Rw, e: Edge) -> Dyn { let es = [e]  dv_grow(c, es, insert(dict(), dv_key(e), 1))  es }
+// adds to the edges `es` of one function what follows from the functions it gives away. `had`: the keys of what is there.
+fn dv_grow(c: Rw, es: Dyn, had: Dyn) -> Bool {
+    let n = len(es)
+    var i := 0
+    while i < len(es) {
+        let e: Edge = get(es, i)
+        if dv_part(e) {
+            let back = substr(e.to, 0, 1) == "<"
+            let g = if back { substr(e.to, 1, len(e.to) - 1) } else { e.to }
+            let from = if back { c.gives } else { c.edges }
+            if has(from, g) {
+                let new = []
+                for q in get(from, g) { if back || substr(q.to, 0, 1) == "^" { dv_at_call(q, e, new, 0) } }
+                for x in new { let k = dv_key(x)  if !has(had, k) { insert(had, k, 1)  push(es, x) } }
+            }
+        }
+        i := i + 1
+    }
+    len(es) > n
+}
+// The edge `q` of a function, as it is for the one that calls it with `e`. Functions in functions in functions: from the third on
+// all of them count as called.
+fn dv_at_call(q: Edge, e: Edge, out: Dyn, deep: i64) -> i64 {
+    let path = dv_join(e.path, q.path, e.args)
+    let less = dv_union(q.less, e.less)
+    let soft = q.soft || e.soft
+    if substr(q.to, 0, 1) == "^" {
+        let p = substr(q.to, 1, len(q.to) - 1)
+        if has(e.fns, p) { for x in get(e.fns, p) { push(out, Edge(x.to, dv_cat(path, x.path), x.args, dv_union(x.less, less), x.sp, soft, dv_onto(x.on, dv_onto(q.on, e.on)), x.fns, dv_cat([[if substr(e.to, 0, 1) == "<" { substr(e.to, 1, len(e.to) - 1) } else { e.to }, e.sp]], x.by))) } }
+        return 0
+    }
+    let fns = dict()
+    for p in keys(q.fns) {
+        let xs = []
+        for x in get(q.fns, p) { dv_at_call(x, e, xs, deep + 1) }
+        if deep < 2 { insert(fns, p, xs) } else { for x in xs { push(out, x) } }
+    }
+    push(out, Edge(q.to, path, dict(), less, e.sp, soft, dv_onto(q.on, e.on), fns, []))
+    0
+}
+// the handlers `a`, and `b` around them
+pub fn dv_onto(a: Dyn, b: Dyn) -> Dyn { if len(a) == 0 { b } else if len(b) == 0 { a } else { [get(a, 0), get(a, 1), get(a, 2), dv_onto(get(a, 3), b)] } }
+fn dv_union(a: Dyn, b: Dyn) -> Dyn { if len(b) == 0 { return a }  let d = dict()  for x in a { insert(d, x, 1) }  for x in b { insert(d, x, 1) }  keys(d) }
+fn dv_stated(c: Rw, f: Str) -> Bool { has(c.ft, concat("@row:", f)) }
+fn dv_is_op(e: Edge) -> Bool { substr(e.to, 0, 1) == "!" }
+/// f -> operation -> 1. A row that is stated stands: it is compared with the body where the function is, not at its callers.
+pub fn dv_solve(c: Rw) -> i64 {
+    dv_edges(c)
+    let callers = dict()
+    let todo = []
+    for f in keys(c.edges) {
+        if dv_stated(c, f) { for o in rw_real(c, get(c.ft, concat("@row:", f))) { dv_can(c.rows, f, o, todo) } }
+        else { for e in get(c.edges, f) {
+            if dv_is_op(e) { for o in dv_ops(c, e) { dv_can(c.rows, f, o, todo) } }
+            else {
+                if !has(callers, e.to) { insert(callers, e.to, []) }
+                push(get(callers, e.to), [f, e.less])
+            }
+        } }
+    }
+    var i := 0
+    while i < len(todo) {
+        let t = get(todo, i)
+        if has(callers, get(t, 0)) { for q in get(callers, get(t, 0)) { if !has_elem(get(q, 1), get(t, 1)) { dv_can(c.rows, get(q, 0), get(t, 1), todo) } } }
+        i := i + 1
+    }
+    0
+}
+fn dv_can(rows: Dyn, f: Str, o: Str, todo: Dyn) -> i64 {
+    if !has(rows, f) { insert(rows, f, dict()) }
+    if has(get(rows, f), o) { return 0 }
+    insert(get(rows, f), o, 1)
+    push(todo, [f, o])
+    0
+}
+/// the operations of an edge, before conditions are looked at
+pub fn dv_ops(c: Rw, e: Edge) -> Dyn {
+    let out = []
+    if dv_is_op(e) { let o = substr(e.to, 1, len(e.to) - 1)  if !rw_var(c, o) && !has_elem(e.less, o) { push(out, o) } }
+    else if has(c.rows, e.to) { for o in keys(get(c.rows, e.to)) { if !has_elem(e.less, o) { push(out, o) } } }
+    out
+}
+// Under which conditions does each function perform `o`? f -> [conditions, the edge that gave the first]. Conditions: a list of
+// lists, one of which holds; [[]] is always. `hard`: without what is only stored.
+fn dv_sum(c: Rw, o: Str, hard: Bool) -> Dyn {
+    let key = if hard { "${o}!" } else { o }
+    if has(c.sums, key) { return get(c.sums, key) }
+    let sum = dict()
+    let rel = dict()
+    let callers = dict()
+    let todo = []
+    insert(c.sums, key, sum)
+    for f in keys(c.rows) {
+        if has(get(c.rows, f), o) {
+            let es = []
+            if has(c.edges, f) { for e in get(c.edges, f) { if !(hard && e.soft) && (e.to == "!${o}" || has(c.rows, e.to) && has(get(c.rows, e.to), o)) && !has_elem(e.less, o) {
+                push(es, e)
+                if !has(callers, e.to) { insert(callers, e.to, []) }
+                push(get(callers, e.to), f)
+            } } }
+            insert(rel, f, es)
+            // a row that says more than the body does: it is the author's word
+            insert(sum, f, if len(es) == 0 && dv_stated(c, f) { [[[]], []] } else { [[], []] })
+            push(todo, f)
+        }
+    }
+    var i := 0
+    while i < len(todo) {
+        let f: Str = get(todo, i)
+        let mine = get(sum, f)
+        var more := false
+        for e in get(rel, f) {
+            for d in if dv_is_op(e) { [[]] } else { get(get(sum, e.to), 0) } {
+                if !dv_always(get(mine, 0)) {
+                    let ps = dv_join(e.path, d, e.args)
+                    if dv_sat(ps) && dv_put(mine, dv_mine(c, f, ps)) { more := true  if len(get(mine, 1)) == 0 { push(get(mine, 1), e)  0 } }
+                }
+            }
+        }
+        if more && has(callers, f) { for g in get(callers, f) { push(todo, g) } }
+        i := i + 1
+    }
+    sum
+}
+fn dv_always(ds: Dyn) -> Bool { len(ds) == 1 && len(get(ds, 0)) == 0 }
+// what of `ps` speaks of the parameters of `f`: its callers know nothing else
+fn dv_mine(c: Rw, f: Str, ps: Dyn) -> Dyn {
+    let own = dict()
+    if has(c.ft, f) { for x in get(get(c.ft, f), 0) { insert(own, x, 1) } }
+    let out = dict()
+    for p in ps {
+        let vs = dict()
+        fv_collect(p, vs)
+        var all := len(keys(vs)) > 0 && len(keys(out)) < 6
+        for x in keys(vs) { all := all && has(own, x) }
+        if all { insert(out, ae_show(p), p) }
+    }
+    out
+}
+// `d` is one more case, unless one that is there has it in it. Five cases, then it is always: a recursion can give new ones for ever.
+fn dv_put(mine: Dyn, d: Dyn) -> Bool {
+    let ks = keys(d)
+    if len(ks) == 0 || len(get(mine, 0)) == 5 { set(mine, 0, [[]])  return true }
+    for q in get(mine, 0) {
+        var old := true
+        for p in q { old := old && has(d, ae_show(p)) }
+        if old { return false }
+    }
+    let ps = []
+    for k in ks { push(ps, get(d, k)) }
+    push(get(mine, 0), ps)
+    true
+}
+/// Does the edge perform `o` when `hyps` hold? Yes when it is not proved that it does not.
+pub fn dv_may(c: Rw, e: Edge, o: Str, hyps: Dyn, hard: Bool) -> Bool {
+    if hard && e.soft { return false }
+    let ps = []
+    for p in hyps { push(ps, p) }
+    for p in e.path { push(ps, p) }
+    for d in dv_when(c, e, o, hard) { if dv_sat(dv_join(ps, d, e.args)) { return true } }
+    false
+}
+// under which conditions the function that the edge calls performs `o`
+pub fn dv_when(c: Rw, e: Edge, o: Str, hard: Bool) -> Dyn { if dv_is_op(e) { [[]] } else { let s = dv_sum(c, o, hard)  if has(s, e.to) { get(get(s, e.to), 0) } else { [] } } }
+/// the edges from `e` to the operation `o`, `e` first. Ends early at a function that only states it.
+pub fn dv_way(c: Rw, e: Edge, o: Str) -> Dyn {
+    let out = [e]
+    if dv_is_op(e) { return out }
+    let s = dv_sum(c, o, false)
+    var at: Str := e.to
+    while has(s, at) && len(get(get(s, at), 1)) > 0 && len(out) < 40 {
+        let n: Edge = get(get(get(s, at), 1), 0)
+        push(out, n)
+        at := n.to
+    }
+    out
+}
+pub fn dv_name(f: Str) -> Str { if substr(f, 0, 1) == "!" { substr(f, 1, len(f) - 1) } else if substr(f, 0, 3) == "@h:" { "handler ${substr(f, 3, len(f) - 3)}" } else { rw_shown(f) } }
+// the steps of a way: [name, token]
+fn dv_steps(c: Rw, w: Dyn) -> Dyn { let out = []  for x in w { for b in x.by { push(out, b) }  push(out, [x.to, x.sp]) }  out }
+/// `f -> plain -> say`, when the operation is behind more than one call; else ""
+pub fn dv_path(c: Rw, from: Str, e: Edge, o: Str) -> Str {
+    let w = dv_steps(c, dv_way(c, e, o))
+    if len(w) < 3 && !(len(w) == 2 && !dv_stated(c, e.to)) { return "" }
+    let out = if from == "" { [] } else { [dv_name(from)] }
+    for x in w { push(out, dv_name(get(x, 0))) }
+    join_sep(out, " -> ")
+}
+/// where the steps are, for the note under a message, "" for one step. The place of a token is `\u0003token\u0003`: llvm.ax dg_places.
+pub fn dv_places(c: Rw, e: Edge, o: Str) -> Str {
+    let out = []
+    for x in dv_steps(c, dv_way(c, e, o)) { push(out, "${dv_name(get(x, 0))} at ${chr(3)}${get(x, 1)}${chr(3)}") }
+    if len(out) < 2 { "" } else { join_sep(out, ", ") }
+}
+/// the first operation of the edge that `r` does not have and that is not proved impossible, or ""
+pub fn dv_extra(c: Rw, e: Edge, r: Dyn, hyps: Dyn) -> Str {
+    for o in dv_ops(c, e) { if !has_elem(r, o) && dv_may(c, e, o, hyps, false) { return o } }
+    ""
+}
+/// what `f` performs, for every value of its parameters that its `where` allows
+pub fn dv_derived(c: Rw, f: Str) -> Dyn {
+    let out = dict()
+    if has(c.edges, f) { for e in get(c.edges, f) { for o in dv_ops(c, e) { if !has(out, o) && dv_may(c, e, o, if has(c.hyps, f) { get(c.hyps, f) } else { [] }, false) { insert(out, o, 1) } } } }
+    keys(out)
+}
+
+// ─── `ax effects` ────────────────────────────────────────────────────────────────────────────────
+// a condition as the program writes it: without the number behind the name of a value
+fn dv_show(e: AE) -> Str {
+    let t = ae_show(e)
+    if t == "1 <= 0" { return "false" }
+    if t == "0 <= 0" { return "true" }
+    var out := ""
+    var i := 0
+    while i < len(t) {
+        if char_at(t, i) == "$" { i := i + 1  while i < len(t) && ord(char_at(t, i)) >= 48 && ord(char_at(t, i)) <= 57 { i := i + 1 } }
+        else { out := concat(out, char_at(t, i))  i := i + 1 }
+    }
+    out
+}
+fn dv_shows(ps: Dyn) -> Dyn { let d = dict()  for p in ps { insert(d, dv_show(p), 1) }  keys(d) }
+// who answers `o`: [name, token], from the handlers around an edge
+fn dv_who(on: Dyn, o: Str) -> Dyn {
+    var at := on
+    while len(at) > 0 {
+        if has(get(at, 2), o) { return [get(at, 0), get(at, 1)] }
+        at := get(at, 3)
+    }
+    ["", 0 - 1]
+}
+// What `ax effects` says of `f`: {"performs": [[operation, steps, only stored?]], "params": the parameters whose effects are its own,
+// "gives": what the function that it gives back performs, "left": [[operation, name, token, handler, its token, needs, here]]}.
+pub fn dv_report(c: Rw, f: Str) -> Dyn {
+    let hyps = if has(c.hyps, f) { get(c.hyps, f) } else { [] }
+    let done = dict()
+    let params = dict()
+    let left = dict()
+    for hard in [true, false] {
+        for e in if has(c.edges, f) { get(c.edges, f) } else { [] } {
+            if e.soft != hard {
+                if hard && substr(e.to, 0, 1) == "^" { insert(params, substr(e.to, 1, len(e.to) - 1), 1) }
+                let v = substr(e.to, 1, len(e.to) - 1)
+                if dv_is_op(e) && rw_var(c, v) && !has(done, v) { insert(done, v, [v, [[e.to, e.sp]], e.soft]) }      // the row variable `E` of f
+                for o in dv_ops(c, e) {
+                    if has(done, o) { 0 }
+                    else if dv_may(c, e, o, hyps, false) { insert(done, o, [o, dv_steps(c, dv_way(c, e, o)), e.soft])  0 }
+                    else if len(dv_when(c, e, o, false)) > 0 {
+                        let needs = []
+                        for d in dv_when(c, e, o, false) { let t = join_sep(dv_shows(d), " and ")  if t != "" { push(needs, t) } }
+                        let here = dv_shows(dv_cat(hyps, e.path))
+                        for p in keys(e.args) { let t = dv_show(get(e.args, p))  if t != p && len(needs) > 0 { push(here, "${p} is ${t}") } }
+                        insert(left, "${e.sp}:${o}", [o, dv_name(e.to), e.sp, "", 0 - 1, join_sep(needs, ", or "), join_sep(here, " and ")])
+                        0
+                    } else { 0 }
+                }
+                for o in e.less { if dv_does(c, e.to, o) { let w = dv_who(e.on, o)  insert(left, "${e.sp}:${o}", [o, dv_name(e.to), e.sp, get(w, 0), get(w, 1), "", ""]) } }
+            }
+        }
+    }
+    for q in c.seen { if get(q, 0) == f { let w = dv_who(get(q, 3), get(q, 1))  insert(left, "${get(q, 2)}:${get(q, 1)}", [get(q, 1), get(q, 1), get(q, 2), get(w, 0), get(w, 1), "", ""]) } }
+    let gives = dict()
+    if has(c.gives, f) { for g in get(c.gives, f) { for e in dv_all(c, g) {
+        if substr(e.to, 0, 1) == "^" { insert(gives, "what `${substr(e.to, 1, len(e.to) - 1)}` performs", 1) }
+        for o in dv_ops(c, e) { insert(gives, o, 1) }
+    } } }
+    {"performs": dv_vals(done), "params": keys(params), "gives": keys(gives), "left": dv_vals(left)}
+}
+fn dv_does(c: Rw, f: Str, o: Str) -> Bool { f == "!${o}" || has(c.rows, f) && has(get(c.rows, f), o) }
+fn dv_vals(d: Dyn) -> Dyn { let out = []  for k in keys(d) { push(out, get(d, k)) }  out }

@@ -5,7 +5,7 @@
 
 // ── module-dialect selector imports (ADR-0098 ilt3 flip) ──
 use lexer::{lex, lex_pos}
-use ast::{lam_here, is_bit_builtin, shift_msg, unwind_release}
+use ast::{is_bit_builtin, shift_msg, unwind_release}
 use csplit::{h_split}
 use ast::{cx_shown, narrow_hi, narrow_lo, range_head, range_tail}
 use ast::{assert_cmp, assert_ops}
@@ -21,19 +21,21 @@ use shadow::{shadow_txt}
 use rawmem::{raw_copy, raw_drop, raw_fits, raw_is, raw_neg_msg, raw_new, raw_new_msg, raw_rd, raw_rdf, raw_wide_msg, raw_wr, raw_wrf, txt_is}
 
 // the value of a FATAL error (artex-dkr): poison the exit and answer the $abort signal no `try` owns
-// (id -1; real ids are stack depths). Every evaluation position hands a signal straight out, and
+// (id -1; real ids are positive). Every evaluation position hands a signal straight out, and
 // eval_args stops at one, so nothing after a death runs. A death arm must never answer an
 // ordinary placeholder value: the program would go on, side effects included.
 fn rt_dead(ft: Dyn) -> AV {
     let dd = insert(ft, "@rtdeath", 1)
     AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
 }
+// the id of a `try` or `with` that is being entered, one for each time: a block that has ended is never taken for one that is open
+fn new_id(ft: Dyn) -> i64 { let n = get_or(ft, "@ids", 0) + 1  insert(ft, "@ids", n)  n }
 fn is_dead(ft: Dyn) -> Bool { if has(ft, "@rtdeath") { get(ft, "@rtdeath") != 0 } else { false } }
 // the AVar miss (ADR-0139 V1 death floor + the V2 0-CAPTURE RUNG): a name missing from
 // the env used to hit the raw map get — a segfault (artex-cfbs; p1/p3/p9's interp
 // SIGSEGVs). The hit path pays one has(). A unit fn read as a VALUE now builds a
-// 0-CAPTURE closure over the fn's row (V2): its captured env is EMPTY, so fill_gaps
-// overlays the caller's FULL effect context at application — exactly seed_call's
+// 0-CAPTURE closure over the fn's row (V2): its captured env is EMPTY, so fill_env
+// gives it the caller's FULL effect context at application — exactly seed_call's
 // semantics, converging fn values with named calls on this tier. (The native tier keeps
 // the V1 named refusal/degrade until V4's specialization — the honest capability
 // gradient: interp-correct vs native-named, never silent.) A genuine unbound (incl.
@@ -94,7 +96,7 @@ pub fn eval(e: AE, env: Dyn, ftable: Dyn) -> AV {
         // multi-shot perform raises (ADR-0045), the way eval_try catches `$abort`.
         AWith(h, body) => eval_with(h, body, env, ftable),
         // `fn(params) => body` captures the current env, becoming a first-class closure value.
-        ALam(params, pty, body) => AVClosure(params, body, clos_pack(if lam_here(params, pty) == "" { dict_copy(env) } else { env_here(env) }, list())),
+        ALam(params, pty, body) => AVClosure(params, body, clos_pack(env_here(env), list())),
         // `try { body } handle E(e) => h` — install a mult-0 abort frame (artex-awj).
         ATry(body, meta, hbody) => eval_try(body, get(meta, 0), get(meta, 1), hbody, env, ftable),
         // `with c = H { body }` — install H AND bind c as a Capability value referencing H.
@@ -779,7 +781,7 @@ fn is_mem_builtin(f: Str) -> Bool {
     // "@rgn" birth rid at the CURRENT-MINUS-ONE context so the trail law agrees with native
     // (a promoted value crossing a perform must NOT die; a NESTED promotion still dies with
     // the parent). Outside any region it is the identity — the friendly law, both tiers.
-    || f == "region_promote"
+    || f == "region_promote" || f == "task_tie"
 }
 // ADR-0147 the transparent floor (interp twin): a buffer-address slot accepts a witnessed
 // `$buf` handle as well as a raw i64 address. On this tier the handle is `AVData("$buf",
@@ -1022,7 +1024,7 @@ fn eval_mem(f: Str, argv: Dyn, ftable: Dyn, sp: i64) -> AV {
 //     passthrough convention, a raw buffer pointer — dies NAMED (+ "@rtdeath" + the $abort
 //     unwind, so the store never applies) when the pointer is not in the run's born set.
 // The born set rides the DYNAMIC EXTENT of the run: is_eff_key carries "$born" through
-// seed_call/seed_clause/fill_gaps exactly like "$ts:*" — a helper storing through a born pointer
+// seed_call/seed_clause/fill_env exactly like "$ts:*" — a helper storing through a born pointer
 // passed to it stays licensed (the store-through-param demote shape answers 12 here, exactly:
 // each replay's mem_alloc is fresh-born, dynamically). DRAWN LINE (the narrow law, scope-honest):
 // only the raw-pointer store family is checked. A store64/store8 through a Str/F64 CELL (the
@@ -2283,23 +2285,27 @@ pub fn eval_call(f: Str, args: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
     // catchall is `@tupfail` — reached only when the RHS is not a matching-arity tuple. Die NAMED
     // (print + @rtdeath + the $abort unwind), never a garbage bind. The native twin is ll_call's arm.
     else if f == "@tupfail" { av_pf_die(ftable, sp, tupfail_msg()) }
-    // `resume(e)`: a multi-shot clause (it carries "$kont"=[frame_id, slot]) records e at its slot
+    // `resume(e)`: a multi-shot clause (it carries "$kont"=[frame, trail, slot]) records e at its slot
     // and RE-EXECUTES the delimited body (ADR-0045, positional trail); a one-shot clause has no
     // "$kont", so resume is the identity substitution (resume(e) = e — the performed op's value).
     else if f == "resume" {
         let v = eval(get(args, 0), env, ftable)
         if is_signal(v) { v }   // never recorded on the trail: the body must not run again on a death
-        else if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(as_i(get(k, 0)), as_i(get(k, 1)), v, env, ftable) } else { v }
+        else if has(env, "$kont") { let k = get(env, "$kont")  resume_ms(get(k, 0), get(k, 1), get(k, 2), v, ftable) } else { v }
+    }
+    else if f == "task_tie" && len(args) == 1 && !has(ftable, f) && !has(env, f) {
+        let v = eval(get(args, 0), env, ftable)
+        match v { AVClosure(p, b, eg) => AVClosure(p, b, push(clos_pack(clos_env(eg), clos_grp(eg)), tie_rows(env, ftable))), _ => v }
     }
     else if f == "@yield" { eval_yield(args, env, ftable) }
-    else if f == "@drop" { let v = eval(get(args, 0), env, ftable)  if is_signal(v) { v } else { AVData("$mcap", push(push(list(), get(env, "$cs")), v)) } }
+    else if f == "@drop" { let v = eval(get(args, 0), env, ftable)  if is_signal(v) { v } else { AVData("$mcap", push(push(list(), AVInt(get(get(env, framekey(as_i(get(env, "$cs")))), 7))), v)) } }
     else if f == "assert" && len(args) > 0 && bi_class_of(f, ftable) == 4 && !has(ftable, f) && !has(env, f) && len(assert_ops(get(args, 0))) == 2 { eval_assert(args, env, ftable, sp) }
     else {
         let argv = eval_args(args, env, ftable, 0, list())
         let ab = arg_abort(argv, 0)                                              // a mult-0 abort or multi-shot capture in an argument propagates
         if is_signal(ab) { ab }
         // a local name wins over a function, builtin or operation of that name, whatever it holds (artex-dqon);
-        // the caller env feeds fill_gaps (V2)
+        // the caller's env has its handlers
         else if has(env, f) { if is_closure(get(env, f)) { apply_local(get(env, f), argv, env, ftable, sp) } else { av_callee_die(get(env, f), ftable, sp) } }
         else {
         // the builtin classes, ONE memoized read (bi_class_of — the predicates below, same order)
@@ -2387,83 +2393,34 @@ fn clos_pack(env: Dyn, grp: Dyn) -> Dyn { push(push(list(), env), grp) }
 fn clos_env(eg: Dyn) -> Dyn { get(eg, 0) }
 fn clos_grp(eg: Dyn) -> Dyn { get(eg, 1) }
 
-// ─── FILL-GAPS seeding (ADR-0139 V2, the signed closure-effect semantics) ────────────────
-// "Lexical where captured, dynamic where absent": a closure evaluates in its CAPTURED env
-// overlaid with ONLY the effect-context keys it LACKS, taken from the CALLER — "$h" (the
-// ambient handler stack: the captured handlers lie on top of the caller's, so an operation that none
-// of them handles goes to the caller), every
-// "$ts:*"/"$f:*" frame key (presence-based — captured stale frames win, the p7/p5b
-// capture semantics; V3 owns the liveness flip), and "$kont" (absence-based — a
-// clause-born closure captures its clause's pending continuation and keeps it). Ordinary
-// VARIABLES never cross: only the "$"-prefixed effect families are scanned — lexical
-// scoping for values is untouched. Cost: one caller-env key scan per closure call, on
-// top of the dict_copy the application already paid.
-fn fg_keys(ks: Dyn, i: i64, caller: Dyn, all: Bool, out: Dyn) -> i64 {
-    if i < len(ks) {
-        let k = get(ks, i)
-        let u = if is_eff_key(k) && (all || !has(out, k)) { let w = insert(out, k, get(caller, k))  0 } else { 0 }
-        fg_keys(ks, i + 1, caller, all, out)
-    } else { 0 }
-}
-// `env` without its handlers, for a lambda with the mark of parse.ax spz_here: all of them come from the caller
+// ─── which handlers a closure sees (ADR-0295) ─────────────────────────────────────────────────
+// Those around its CALL, always: "$h", the frames ("$ts:*"/"$f:*") and "$born" come from the caller and are not kept in the
+// closure. A closure made in a clause keeps one thing of that kind, "$kont": which `with` its `resume` goes on with. That carries
+// its frame, as another handler may stand at that place in the caller's stack.
 fn env_here(env: Dyn) -> Dyn {
     let out = dict()
-    for k in keys(env) { if !is_eff_key(k) && k != "$h" && k != "$kont" { insert(out, k, get(env, k)) } }
+    for k in keys(env) { if ord(k) != 36 || (k != "$h" && !is_eff_key(k)) { insert(out, k, get(env, k)) } }
     out
 }
-fn fill_gaps(cenv: Dyn, caller: Dyn) -> Dyn {
-    let out = dict_copy(cenv)
-    let own = get_h(cenv)
-    let hs = get_h(caller)
-    let all = len(hs) > 0 && h_open(own, cenv, hs, caller, 0)
-    let u1 = if all { let w = insert(out, "$h", h_over(own, hs))  0 } else { 0 }
-    let u2 = if has(caller, "$eff") { fg_keys(keys(caller), 0, caller, all, out) } else { 0 }
-    let u3 = if has(caller, "$kont") && !has(cenv, "$kont") { let w = insert(out, "$kont", get(caller, "$kont"))  0 } else { 0 }
+fn fill_env(cenv: Dyn, caller: Dyn) -> Dyn {
+    let out = insert(dict_copy(cenv), "$h", get_h(caller))
+    if has(caller, "$eff") { for k in keys(caller) { if is_eff_key(k) { insert(out, k, get(caller, k)) } } }
+    if has(caller, "$kont") && !has(cenv, "$kont") { insert(out, "$kont", get(caller, "$kont")) }
     out
-}
-// Are the captured handlers the lowest ones of the caller, still open? A frame is known by its place in the stack, so
-// only then can the two stacks be one. Otherwise the captured handlers are all there is.
-fn h_open(own: Dyn, cenv: Dyn, hs: Dyn, caller: Dyn, i: i64) -> Bool {
-    if i == len(own) { true }
-    else if i >= len(hs) || get(own, i) != get(hs, i) { false }
-    else {
-        let k = tskey(i)
-        if has(cenv, k) && has(caller, k) {
-            // the same trail, not an equal one: a mark on this one shows on that one
-            let a = get(cenv, k)
-            let u = insert(a, "m", 1)
-            let same = get_or(get(caller, k), "m", 0) == 1
-            let w = insert(a, "m", 0)
-            same && h_open(own, cenv, hs, caller, i + 1)
-        } else { !has(cenv, k) && h_open(own, cenv, hs, caller, i + 1) }
-    }
-}
-// The caller's stack with the captured entries once more on top, so an operation they handle finds them first: "$a:H:i" is
-// the handler H of frame i. A closure that calls itself finds them there already.
-fn h_over(own: Dyn, hs: Dyn) -> Dyn {
-    let d = len(hs) - len(own)
-    if d == 0 || len(own) == 0 { return hs }
-    let out = take_n(hs, len(hs), 0, list())
-    var there := d >= len(own)
-    for i in 0..len(own) {
-        let e = get(own, i)
-        let a = if substr(e, 0, 1) == "$" { e } else { "$a:${e}:${i}" }
-        push(out, a)
-        there := there && get(hs, d + i) == a
-    }
-    if there { hs } else { out }
 }
 pub fn apply_local(c: AV, argv: Dyn, caller: Dyn, ftable: Dyn, sp: i64) -> AV {
     match c {
         // bind the recursive GROUP (ADR-0049) into the captured outer env so self/sibling
-        // references resolve, then bind the args over the FILL-GAPS overlay (V2). group=[]
+        // references resolve, then bind the args. group=[]
         // (an ordinary closure) reconstructs nothing.
         // WRONG ARITY dies NAMED first (ADR-0139 V1, artex-j8g4's p9): an under-arity
         // call used to OOB-read the argv list inside bind_params (a raw segfault); the
         // native tier's closure-arity guard is the twin.
         AVClosure(params, body, eg) => {
             if len(argv) == len(params) {
-                eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, fill_gaps(clos_env(eg), caller))), ftable)
+                let e0 = fill_env(clos_env(eg), caller)
+                let e1 = if len(eg) > 2 { ctx_put(with_handler(e0, "$tie"), framekey(len(get_h(e0))), [0, get(eg, 2), false]) } else { e0 }
+                eval(body, bind_params(params, argv, 0, bind_group(clos_grp(eg), clos_env(eg), 0, e1)), ftable)
             } else {
                 av_pf_die(ftable, sp, callee_arity_msg(len(params), len(argv)))
             }
@@ -2504,7 +2461,7 @@ fn clausekey(h: Str, op: Str) -> Str { "@h:${h}:${op}" }
 // a mutable TRAIL — a shared map handle ("n"=length, "c"=replay cursor, "<i>"=the value decided at
 // slot i). A perform of a multi-shot op consults the frame's trail: cursor < length REPLAYS the
 // recorded value (advancing the cursor, no handler re-entry — this is what lets MULTIPLE perform
-// sites coexist); at the frontier (cursor == length) it runs the clause with "$kont"=[frame_id, slot]
+// sites coexist); at the frontier (cursor == length) it runs the clause with "$kont"=[frame, trail, slot]
 // so `resume(v)` records v at that slot and re-executes the body from the top. Sound because maps are
 // mutable shared handles (insert mutates in place) and dict_copy is shallow (the trail handle is
 // shared across every re-execution). Note: like the mult-0 abort, a perform in a raw ARITHMETIC
@@ -2526,10 +2483,10 @@ fn tskey(id: i64) -> Str { concat("$ts:", int_to_str(id)) }
 // this baseline (perform_capture before the clause, resume_ms around every re-execution,
 // eval_with/eval_withcap at drive completion) so the depth cannot drift.
 // slot 5: what the clauses of a split handler still have to do (csplit.ax), run by ev_posts.
-// slot 6: the values of a handler that takes some (ADR-0216), read by perform_at.
-fn mk_frame(body: AE, henv: Dyn, rp: Bool, d0: i64) -> Dyn {
+// slot 6: the values of a handler that takes some (ADR-0216), read by perform_at. slot 7: the id that its `$mcap` names.
+fn mk_frame(body: AE, henv: Dyn, rp: Bool, d0: i64, uid: i64) -> Dyn {
     let y = hv_var(body)
-    push(push(push(push(push(push(push(list(), body), henv), rp), 0), d0), list()), if len(y) > 0 { get(henv, y) } else { AVInt(0) })
+    [body, henv, rp, 0, d0, list(), if len(y) > 0 { get(henv, y) } else { AVInt(0) }, uid]
 }
 fn frame_closed(frame: Dyn) -> Bool { get(frame, 3) == 1 }
 // can handler `h` re-run its body? Only through a clause the trail driver runs (perform_walk's gate).
@@ -2572,14 +2529,13 @@ fn is_multishot(op: Str, ftable: Dyn) -> Bool { if has(ftable, concat("@m:", op)
 //     Seeding "$kont" across a clause application would re-drive the WRONG frame (an outer clause's
 //     pending decision) from an inner tail-resumptive clause.
 // "$born" (artex-hkga) rides with the trails: the current replay run's born set is a property of
-// the run's DYNAMIC EXTENT, so it crosses calls, clauses, and closure fill-gaps exactly as "$ts:*".
+// the run's DYNAMIC EXTENT, so it crosses calls, clauses and closure calls exactly as "$ts:*".
 // (every effect key starts with '$' (36): the alloc-free ord guard skips the substr + literal cells
 // for each ordinary local — this runs over every caller-env key on EVERY user call; artex-6bih.)
 // `len(k) < 3` first: "$h" (in every env, scanned on every user call) answers without the
 // substr/literal allocations below (ord/len read in place).
 fn is_eff_key(k: Str) -> Bool { if ord(k) != 36 { false } else if len(k) < 3 { false } else if substr(k, 0, 4) == "$ts:" { true } else { if substr(k, 0, 3) == "$f:" { true } else { k == "$born" || k == "$eff" } } }
-// put an effect-context key into an env (not named eff_*: `@ax_eff` marks the effect runtime in the
-// IR). "$eff" marks an env that holds one, so a call from an env without it (every call outside a
+// put an effect-context key into an env. "$eff" marks an env that holds one, so a call from an env without it (every call outside a
 // multi-shot region) carries nothing and never lists the env's keys.
 fn ctx_put(env: Dyn, k: Str, v: Dyn) -> Dyn { insert(insert(env, k, v), "$eff", 1) }
 fn carry_ts(ks: Dyn, i: i64, env: Dyn, acc: Dyn) -> Dyn {
@@ -2612,7 +2568,7 @@ fn eval_with(h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let ts = ts_new()                                   // this frame's shared, mutable decision trail
     let snap = ctx_put(dict_copy(henv), tskey(id), ts)    // re-exec snapshot: handler stack + the trail
     let d0 = rgn_depth(ftable)                          // install-time region depth (jzbq.4)
-    let frame = mk_frame(body, snap, h_replays(h, ftable), d0)   // [body, snapshot, replays, live, rgn-depth]
+    let frame = mk_frame(body, snap, h_replays(h, ftable), d0, new_id(ftable))   // [body, snapshot, replays, live, rgn-depth]
     ctx_put(snap, framekey(id), frame)        // snap carries the frame too, so a frontier
     // perform DURING a re-execution can find it
     // (mutates the shared snap handle; the cycle is
@@ -2620,7 +2576,7 @@ fn eval_with(h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let benv = ctx_put(ctx_put(henv, framekey(id), frame), tskey(id), ts)   // body sees the frame + trail
     let r = eval(body, benv, ftable)
     let rd = rgn_restore(ftable, d0)                    // the drive is over: undo any frontier-skipped exits
-    let v = if is_mcap(r) && mcap_id(r) == id { mcap_val(r) } else { r }
+    let v = if is_mcap(r) && mcap_id(r) == get(frame, 7) { mcap_val(r) } else { r }
     ev_posts(get(frame, 5), len(get(frame, 5)) - 1, v, env, ftable)
 }
 // the rest of each clause that resumed, the newest first, on the value of the `with` block (ADR-0208). One
@@ -2656,12 +2612,41 @@ pub fn perform(op: Str, argv: Dyn, env: Dyn, ftable: Dyn) -> AV {
     perform_walk(op, argv, stack, len(stack) - 1, env, ftable)
 }
 
+// ─── a task and the handlers around `spawn` (std::task, ADR-0295) ───
+// `task_tie(f)` is `f` with a note of the handlers that answer here: operation -> [place, handler, can its block run again?]. A `try` is not
+// noted. The scope runs the task inside the handlers around itself, so one that stood further in does not wait for the task.
+fn tie_rows(env: Dyn, ft: Dyn) -> Dyn {
+    let out = dict()
+    let st = get_h(env)
+    for k in keys(ft) {
+        if substr(k, 0, 4) == "@op:" {
+            let op = substr(k, 4, len(k) - 4)
+            let r = tie_find(op, st, len(st) - 1, env, ft)
+            if len(r) > 0 { insert(out, op, r) }
+        }
+    }
+    out
+}
+fn tie_find(op: Str, st: Dyn, i: i64, env: Dyn, ft: Dyn) -> Dyn {
+    if i < 0 { return list() }
+    let e = get(st, i)
+    if is_try_entry(e) { return if try_effect(e) == op_effect(op, ft) { list() } else { tie_find(op, st, i - 1, env, ft) } }
+    if e == "$tie" { let r = get_or(get(get(env, framekey(i)), 1), op, list())  return if tie_why(op, r, i) != "" { r } else { tie_find(op, st, i - 1, env, ft) } }
+    if !has(ft, clausekey(e, op)) { return tie_find(op, st, i - 1, env, ft) }
+    [i, e, len(h_split(e, ft)) == 0 && (is_multishot(op, ft) || !is_tail_resume(get(get(ft, clausekey(e, op)), 1)))]
+}
+/// Why a task that runs at place `t` cannot use the handler of the note `r`, or "".
+pub fn tie_why(op: Str, r: Dyn, t: i64) -> Str {
+    if len(r) == 0 { "" }
+    else if get(r, 0) >= t { tie_early(op, get(r, 1)) }
+    else if get(r, 2) { "error: a task performs `${op}`, and the handler `${get(r, 1)}` around its scope can run its block more than once\nhelp: give the task its own handler for `${op}`, or call the function without `spawn`" }
+    else { "" }
+}
+pub fn tie_early(op: Str, h: Str) -> Str { "error: a task performs `${op}`, and the block of `with ${h}` that answers it does not wait for the task\nhelp: open a `group` or `scope` inside `with ${h}`, or give the task its own `${h}`" }
+
 fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -> AV {
     if i >= 0 {
-        let e0 = get(stack, i)
-        let al = substr(e0, 0, 3) == "$a:"
-        let entry = if al { try_effect(e0) } else { e0 }
-        let at = if al { try_id(e0) } else { i }
+        let entry = get(stack, i)
         if is_try_entry(entry) {
             // a `try` for op's effect aborts to it; otherwise keep walking outward.
             if try_effect(entry) == op_effect(op, ftable) {
@@ -2669,6 +2654,13 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
                 AVData("$abort", if substr(op, 0, 1) == "$" { push(sg, AVInt(1)) } else { sg })
             }
             else { perform_walk(op, argv, stack, i - 1, env, ftable) }
+        } else if entry == "$tie" {
+            let r = get_or(get(get(env, framekey(i)), 1), op, list())
+            let why = tie_why(op, r, i)
+            if why == "" { return perform_walk(op, argv, stack, i - 1, env, ftable) }
+            eprint(why)
+            insert(ftable, "@rtdeath", 1)
+            AVData("$abort", push(push(list(), AVInt(0 - 1)), arg0(argv)))
         } else if has(ftable, clausekey(entry, op)) {
             let sc = h_split(entry, ftable)
             let clause = if len(sc) > 0 { get(sc, op) } else { get(ftable, clausekey(entry, op)) }
@@ -2678,7 +2670,7 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
             // clause (multi-shot, non-tail resume, or a DROP clause — whose value must become
             // the REGION's value, drop = abort-to-handler) takes the trail-replay driver, which
             // eval_with seeds for every frame.
-            perform_at(op, clause, argv, at, take_n(stack, at, 0, list()), if len(sc) > 0 { 2 } else if !is_multishot(op, ftable) && is_tail_resume(get(clause, 1)) { 1 } else { 0 }, env, ftable)
+            perform_at(op, clause, argv, i, take_n(stack, i, 0, list()), if len(sc) > 0 { 2 } else if !is_multishot(op, ftable) && is_tail_resume(get(clause, 1)) { 1 } else { 0 }, env, ftable)
         } else { perform_walk(op, argv, stack, i - 1, env, ftable) }
     } else {
         // ANY unhandled perform (ADR-0152, artex-y219 — closing the resumable half of the
@@ -2687,7 +2679,7 @@ fn perform_walk(op: Str, argv: Dyn, stack: Dyn, i: i64, env: Dyn, ftable: Dyn) -
         // arm used to answer a silent AVInt(0) (the silent-zero-gradients hazard — a d_*
         // op escaping its region yielded 0, no diagnostic). ONE law now: loud line +
         // the "@rtdeath" exit poison (ADR-0134 M1) + an UNMATCHED abort signal (id -1 —
-        // real try ids are stack depths >= 0): it unwinds every frame to the top, so
+        // real try ids are positive): it unwinds every frame to the top, so
         // nothing downstream runs on a placeholder. The native tier refuses the same
         // edge at build with THIS text when the entry reaches the op (llvm.ax ccu_err's
         // `@unh:` arm, ADR-0152 wording parity) — both tiers refuse, each at its earliest
@@ -2750,7 +2742,7 @@ fn perform_ms(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: Dyn) -
     else { perform_capture(op, clause, argv, id, env, ftable) }
 }
 
-// the FRONTIER (ADR-0045): the first not-yet-decided perform. Run the clause with "$kont"=[id, slot]
+// the FRONTIER (ADR-0045): the first not-yet-decided perform. Run the clause with "$kont"=[frame, trail, slot]
 // so its `resume` records at this slot and re-executes the body; when the clause returns (all its
 // resumes done), truncate the trail back to this decision and unwind the clause value as $mcap(id)
 // to the installing with-frame — the continuation is consumed, so it is the region's value.
@@ -2766,28 +2758,26 @@ fn perform_capture(op: Str, clause: Dyn, argv: Dyn, id: i64, env: Dyn, ftable: D
         let slot = ts_cur(ts)
         let below = take_n(get_h(env), id, 0, list())                       // outer handler stack (clause's own performs)
         let base = ctx_put(bind_params(get(clause, 0), argv, 0, seed_clause(env, below)), framekey(id), frame)
-        let cenv = insert(ctx_put(base, tskey(id), ts), "$kont", push(push(list(), AVInt(id)), AVInt(slot)))
+        let cenv = insert(ctx_put(base, tskey(id), ts), "$kont", [frame, ts, slot])
         // the clause runs when the body is left (mcap_val): a `defer` in the body comes before it, as natively
-        AVData("$mcap", push(push(push(list(), AVInt(id)), AVInt(0)), fn() => { let value = eval(get(clause, 1), cenv, ftable)  ts_truncate(ts, slot)  value }))
+        AVData("$mcap", push(push(push(list(), AVInt(get(frame, 7))), AVInt(0)), fn() => { let value = eval(get(clause, 1), cenv, ftable)  ts_truncate(ts, slot)  value }))
     }
 }
 
-// resume(v) inside a multi-shot clause (env carries "$kont"=[frame_id, slot]): record v at the
+// resume(v) inside a multi-shot clause (env carries "$kont"=[frame, trail, slot]): record v at the
 // perform's slot and RE-EXECUTE the delimited body from the top — the trail replays the decided
 // prefix positionally to the next undecided perform. A DEEPER frontier for this same frame unwinds
 // $mcap(frame_id): caught here, its value is this resume's result (that inner region IS this resume's
 // continuation), letting the outer clause keep combining across multiple perform sites.
-fn resume_ms(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
+fn resume_ms(frame: Dyn, ts: Dyn, slot: i64, v: AV, ftable: Dyn) -> AV {
     // the region-born trail law (ADR-0153 row 9, artex-jzbq.4): a resumed value is RECORDED
     // on the trail and replays into every later run — the interp twin of rt.ax's
     // ax_ms_extend range check. A value born under a still-open region dies NAMED at the
     // record point, before it is recorded.
     if rgn_val_bad(v, ftable) { rgn_trail_die(ftable) }
-    else { resume_ms_go(frame_id, slot, v, env, ftable) }
+    else { resume_ms_go(frame, ts, slot, v, ftable) }
 }
-fn resume_ms_go(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
-    let frame = get(env, framekey(frame_id))
-    let ts = get(env, tskey(frame_id))
+fn resume_ms_go(frame: Dyn, ts: Dyn, slot: i64, v: AV, ftable: Dyn) -> AV {
     ts_record(ts, slot, v)
     // every RE-EXECUTION opens a FRESH replay extent (artex-hkga): seed a new born set into the
     // snapshot env, so the born discipline (eval_mem_born) checks this run's stores against this
@@ -2802,7 +2792,7 @@ fn resume_ms_go(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
     let rd0 = rgn_restore(ftable, get(frame, 4))
     let r = eval(get(frame, 0), get(frame, 1), ftable)                  // re-exec body in its snapshot
     let rd1 = rgn_restore(ftable, get(frame, 4))
-    if is_mcap(r) { if mcap_id(r) == frame_id { mcap_val(r) } else { r } } else { r }
+    if is_mcap(r) && mcap_id(r) == get(frame, 7) { mcap_val(r) } else { r }
 }
 
 // `with c = H { body }` — the capability region. Since artex-xru8 it seeds a driver frame
@@ -2813,11 +2803,13 @@ fn resume_ms_go(frame_id: i64, slot: i64, v: AV, env: Dyn, ftable: Dyn) -> AV {
 // for non-tail clauses (probe: non-tail let-resume gave 7 for 12; a drop clause 43 for 42).
 fn eval_withcap(c: Str, h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     let id = len(get_h(env))                            // frame id = install depth (eval_with's rule)
-    let henv = insert(with_handler(env, h), c, AVData("$cap", push(push(list(), AVStr(h)), AVInt(id))))
+    let capf = [AVStr(h), AVInt(id)]
+    let henv = insert(with_handler(env, h), c, AVData("$cap", capf))
     let ts = ts_new()
     let snap = ctx_put(dict_copy(henv), tskey(id), ts)
     let d0 = rgn_depth(ftable)                          // install-time region depth (jzbq.4)
-    let frame = mk_frame(body, snap, h_replays(h, ftable), d0)
+    let frame = mk_frame(body, snap, h_replays(h, ftable), d0, new_id(ftable))
+    push(capf, frame)
     ctx_put(snap, framekey(id), frame)                   // frontier performs during re-exec find the frame
     let benv = ctx_put(ctx_put(henv, framekey(id), frame), tskey(id), ts)
     let r = eval(body, benv, ftable)
@@ -2825,7 +2817,7 @@ fn eval_withcap(c: Str, h: Str, body: AE, env: Dyn, ftable: Dyn) -> AV {
     // the region CLOSES here (ADR-0139 V3): the capability's lifetime IS this extent —
     // mark the shared frame, so a captured cap's post-extent perform dies named.
     // A clause that still has to run (mcap_val) is inside it.
-    let v = if is_mcap(r) && mcap_id(r) == id { mcap_val(r) } else { r }
+    let v = if is_mcap(r) && mcap_id(r) == get(frame, 7) { mcap_val(r) } else { r }
     let cl = set(frame, 3, 1)
     ev_posts(get(frame, 5), len(get(frame, 5)) - 1, v, env, ftable)
 }
@@ -2843,33 +2835,28 @@ fn cap_frame(cap: AV) -> i64 {
 // directed site): a multi-shot op, or a clause that is not provably tail-resumptive (including
 // the drop clause, whose value is the REGION's — drop = abort), takes the trail-replay driver
 // of the capability's own frame.
-pub fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: i64) -> AV {
+pub fn perform_directed(cap: AV, op: Str, argv: Dyn, env0: Dyn, ftable: Dyn, sp: i64) -> AV {
     let ab = arg_abort(argv, 0)
     if is_signal(ab) { ab }
     else {
         let h = cap_handler(cap)
         if has(ftable, clausekey(h, op)) {
             let clause = get(ftable, clausekey(h, op))
-            // REGION-SCOPED capabilities (ADR-0133 E2, artex-r23a's ruled semantics): the
-            // frame is invalidated at region close, so a POST-EXTENT perform is a defect —
-            // including the tail shape this tier formerly allowed (declared part of the
-            // bug, not a semantics to preserve). The frame's env keys are the liveness
-            // witness: inside the region (and every seeded callee/clause) they are carried;
-            // after close they are gone. The ADR-0128 loud-death family: name the
-            // capability's handler and the rule, and die — never a plausible value.
-            if has(env, framekey(cap_frame(cap))) && frame_closed(get(env, framekey(cap_frame(cap)))) {
+            // REGION-SCOPED capabilities (ADR-0133 E2, artex-r23a's ruled semantics): the capability
+            // holds its frame, which is marked at region close, so a POST-EXTENT perform is a defect.
+            // The ADR-0128 loud-death family: name the capability's handler and the rule, and die.
+            let fr = cap_raw(cap)
+            if frame_closed(fr) {
                 let e = rt_die_say(ftable, sp, "directed perform `.${op}(..)` on a capability of handler `${h}` after its region closed — capabilities are region-scoped (artex-sal9; the ADR-0133 E2 escape lineage dies loud); a value that must legally carry an effect world is the capability-object rung (planned)")
-                let dd = insert(ftable, "@rtdeath", 1)
-                AVData("$abort", push(push(list(), AVInt(0 - 1)), AVInt(0)))
-            }
-            else if !has(env, framekey(cap_frame(cap))) {
-                let e = eprint("error: interpreter: directed perform `.${op}(..)` on a capability of handler `${h}` whose region frame is not carried here — either the region CLOSED (capabilities are region-scoped; `with c = ${h} { .. }` invalidates at close) or a closure crossed INTO the region without its effect context (artex-j8g4 — fill-gaps seeding arrives at V2; call the circuit by NAME meanwhile; first-class capability objects are a planned rung)")
                 rt_dead(ftable)
             }
             // the per-op fast path gates on the SHARED eligibility predicate (ADR-0133 E1:
             // ast.ax::op_direct_eligible — the same read the native compile-away gates on,
             // so the tiers cannot drift). Behavior-identical to the old inline condition.
             else {
+                // a clause runs under a shorter stack, where another handler can stand at this place: then the frame's own env
+                let fk = framekey(cap_frame(cap))
+                let env = if has(env0, fk) && get(get(env0, fk), 7) == get(fr, 7) { env0 } else { get(fr, 1) }
                 let sc = h_split(h, ftable)
                 if len(sc) > 0 { perform_at(op, get(sc, op), argv, cap_frame(cap), get_h(env), 2, env, ftable) }
                 else { perform_at(op, clause, argv, cap_frame(cap), take_n(get_h(env), cap_frame(cap), 0, list()), if op_direct_eligible(h, op, ftable) { 1 } else { 0 }, env, ftable) }
@@ -2886,7 +2873,8 @@ pub fn perform_directed(cap: AV, op: Str, argv: Dyn, env: Dyn, ftable: Dyn, sp: 
     }
 }
 
-// the handler name carried by a Capability value $cap(H).
+fn cap_raw(cap: AV) -> Dyn { match cap { AVData(t, fs) => get(fs, 2), _ => 0 } }
+// the handler name carried by a Capability value $cap(H, id, frame).
 fn cap_handler(cap: AV) -> Str {
     match cap { AVData(t, fs) => str_of(get(fs, 0)), AVInt(n) => "", AVBool(b) => "", AVStr(s) => "", AVList(l) => "", AVMap(m) => "", AVClosure(p, b, e) => "" }
 }
@@ -2935,7 +2923,7 @@ fn try_id(e: Str) -> i64 { str_to_int(substr(e, find_colon(e, 3) + 1, len(e) - f
 // `try { body } handle E(binder) => hbody`: install a try frame, run body; if it unwinds an
 // abort targeting THIS frame, run the handler with `binder` = the aborted value; else pass through.
 fn eval_try(body: AE, eff: Str, binder: Str, hbody: AE, env: Dyn, ftable: Dyn) -> AV {
-    let id = len(get_h(env))   // a fresh frame id: the install-time stack depth (unique per active frame)
+    let id = new_id(ftable)
     // push onto a COPY of the stack (artex-v81g — the same shared-handle leak as with_handler).
     let st = get_h(env)
     let d0 = rgn_depth(ftable)        // ADR-0166: an abort closes every region opened since the try (the native ax_region_unwind twin)
@@ -3043,10 +3031,12 @@ pub fn run_main_status(ftable: Dyn) -> i64 {
         let p = eprint("error: interp-run: no `main` function to run in this unit")
         1
     } else {
-        let v = av_status(eval(get(get(ftable, "main"), 1), dict(), ftable))
-        if has(ftable, "@rtdeath") { 1 } else { v }
+        let v = eval(get(get(ftable, "main"), 1), dict(), ftable)
+        if has(ftable, "@rtdeath") { 1 } else if is_signal(v) { eprint(ended_msg())  1 } else { av_status(v) }
     }
 }
+/// A kept `resume` ran the rest of a block whose own surroundings are gone, and that wanted to leave through them.
+pub fn ended_msg() -> Str { "error: a `resume` that was kept went on after the `try` or `with` around its block had ended" }
 // run main() with the JIT tier FORCED on (the test seam — env-independent differential runs).
 pub fn run_program_jit(src: Str) -> i64 { as_i(run_unit_av_tier(src, "main", true)) }
 

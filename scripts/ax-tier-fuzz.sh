@@ -308,7 +308,7 @@ selftest() {
   st_expect "position of a death, prep" "DIFF interp/prep:position:div0" 'prep:s/print(100/print( 100/' "$p"
   st_expect "a program prep refuses" "DIFF prep:norun" 'prep:s/^    0$/    nosuch(8)  0/' "$f"
   # a program that needs the interpreter is not a native pass
-  st_expect "no silent fallback" "DIFF native:norun" "" "$root/docs/reference/snippets/pitfalls_9.ax"
+  st_expect "no silent fallback" "DIFF native:norun" "" "$root/docs/reference/snippets/tooling_3.ax"
   # the VM refuses a builtin it does not have, instead of answering something else
   printf 'fn main() -> i64 {\n    let xs = [1, 2]\n    set(xs, 0, 5)\n    print(xs)\n    0\n}\n' > "$p"
   st_expect "vm: unknown builtin" SAME "" "$p"

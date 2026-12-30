@@ -174,6 +174,10 @@ lines
 
 (The gap in the second line is a tab.)
 
+A text with holes is written into one piece of memory, numbers included, and so is a chain of `+` between texts
+(ADR-0297). The holes run from left to right. A list or a struct is shown as it is when its hole is reached, whatever a
+later hole does to it.
+
 ## Identifiers and keywords
 
 An identifier starts with a letter or underscore and continues with letters, digits and

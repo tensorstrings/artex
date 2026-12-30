@@ -1,0 +1,189 @@
+// selfhost/kept.ax - functions that are kept as values and perform (ADR-0295).
+//
+// The handler nearest to the CALL answers an operation. For a function that stays a value the compiler does not know the call, so its
+// code may not contain the clauses of the handlers around the place where it is written. `kp_called` finds the lambdas for which that
+// makes no difference: a local one that is only called, and with the same handlers around the call.
+
+use ast::{fv_collect, is_tail_resume, rs_walk}
+use eval::{gather_run, group_size, is_builtin, is_lam}
+use llvm::{ccu_open, lam_acts, ms_pcopy, ms_reached, ms_reached_plain, ms_recv_any}
+use parse::{hz_pat_names}
+use reach::{rch_kids}
+
+fn kp_in(e: AE, x: Str) -> Bool {
+    let ns = dict()
+    fv_collect(e, ns)
+    has(ns, x)
+}
+fn kp_meet(ops: Dyn, hs: Dyn) -> Bool {
+    for o in hs { if has(ops, o) { return true } }
+    false
+}
+fn kp_all(es: Dyn, x: Str, ops: Dyn, ft: Dyn, seen: Dyn) -> Bool {
+    for e in es { if !kp_called(e, x, ops, ft, seen) { return false } }
+    true
+}
+/// Is `x`, which performs `ops`, only called in `e`, never kept or passed on, and with no handler for one of `ops` around a call?
+pub fn kp_called(e: AE, x: Str, ops: Dyn, ft: Dyn, seen: Dyn) -> Bool {
+    match e {
+        AVar(y, sp) => y != x,
+        ALam(ps, pty, b) => !kp_in(b, x),
+        ALet(y, v, b) => if y == x { !kp_in(b, x) && kp_called(v, x, ops, ft, seen) } else { kp_called(v, x, ops, ft, seen) && kp_called(b, x, ops, ft, seen) },
+        AWith(h, b) => !kp_in(b, x) || (!kp_meet(ops, kp_ops(h, ft)) && kp_called(b, x, ops, ft, seen)),
+        AWithCap(c, h, b) => !kp_in(b, x) || (!kp_meet(ops, kp_ops(h, ft)) && kp_called(b, x, ops, ft, seen)),
+        ATry(b, m, hb) => (!kp_in(b, x) || (!kp_eff(ops, get(m, 0), ft) && kp_called(b, x, ops, ft, seen))) && kp_called(hb, x, ops, ft, seen),
+        AMatch(s, arms) => {
+            for a in arms { match a { Arm(p, g, b) => { let ns = dict()  hz_pat_names(p, ns)  if has(ns, x) { return false } } } }
+            kp_all(rch_kids(e), x, ops, ft, seen)
+        },
+        ACall(f, args, sp) => {
+            for i in 0..len(args) {
+                let a = get(args, i)
+                // a loop is a function of its own, which gets the names it uses
+                if match a { AVar(y, s) => y == x && substr(f, 0, 6) == "$loop$", _ => false } { if !kp_loop(f, i, ops, ft, seen) { return false } }
+                else if !kp_called(a, x, ops, ft, seen) { return false }
+            }
+            true
+        },
+        _ => kp_all(rch_kids(e), x, ops, ft, seen),
+    }
+}
+fn kp_loop(f: Str, i: i64, ops: Dyn, ft: Dyn, seen: Dyn) -> Bool {
+    let k = "${f}:${i}"
+    if has(seen, k) { return true }
+    insert(seen, k, 1)
+    if !has(ft, f) { return false }
+    kp_called(get(get(ft, f), 1), get(get(get(ft, f), 0), i), ops, ft, seen)
+}
+fn kp_ops(h: Str, ft: Dyn) -> Dyn {
+    let k = "@hops:${h}"
+    if !has(ft, k) {
+        let out = list()
+        let p = "@h:${h}:"
+        for y in keys(ft) { if substr(y, 0, len(p)) == p { push(out, substr(y, len(p), len(y) - len(p))) } }
+        insert(ft, k, out)
+    }
+    get(ft, k)
+}
+fn kp_eff(ops: Dyn, eff: Str, ft: Dyn) -> Bool {
+    for o in keys(ops) { if has(ft, "@op:${o}") && get(ft, "@op:${o}") == eff { return true } }
+    false
+}
+
+// ─── which programs keep such functions, and what they need ───
+// "@kops": each operation that a kept function performs, with its number. The program keeps a table of the handlers that answer these now
+// (rt.ax ax_hk_push), and a kept function asks it. A program without one has no "@kops", and its code is as before.
+
+fn kp_ref(f: Str, ft: Dyn) -> Bool { has(ft, f) && ord(f) != 64 }
+fn kp_open(e: AE, ft: Dyn, out: Dyn) -> i64 {
+    if !lam_acts(e, ft) { return 0 }
+    for o in keys(ms_reached_plain(e, ft)) { if ccu_open(o, ft) { insert(out, o, 1) } }
+    0
+}
+// the operations of the functions that `e` keeps go into `k`, those it performs itself into `used`
+fn kp_keeps(e: AE, ft: Dyn, k: Dyn, used: Dyn) -> i64 {
+    match e {
+        AVar(x, sp) => { if kp_ref(x, ft) { kp_open(ACall(x, list(), 0 - 1), ft, k) }  0 },
+        ACall(f, args, sp) => { if has(ft, "@op:${f}") && ccu_open(f, ft) { insert(used, f, 1) }  0 },
+        ALam(ps, pty, b) => kp_open(b, ft, k),
+        ALet(x, v, b) => {
+            if !is_lam(v) { return kp_keeps(v, ft, k, used) + kp_keeps(b, ft, k, used) }
+            let run = gather_run(x, v, b, list())
+            let n = group_size(run)
+            for i in 0..max(n, 1) { if !kp_near(run, n, i, ft) { kp_open(get(get(run, i), 2), ft, k) }  kp_keeps(get(get(run, i), 2), ft, k, used) }
+            return kp_keeps(get(get(run, max(n, 1) - 1), 3), ft, k, used)
+        },
+        _ => 0,
+    }
+    for c in rch_kids(e) { kp_keeps(c, ft, k, used) }
+    0
+}
+/// Is member `i` of the group of lambdas `run` (`n` = its size, 0 for a lambda that does not call itself) only called where it is made?
+pub fn kp_near(run: Dyn, n: i64, i: i64, ft: Dyn) -> Bool {
+    let ops = dict()
+    if !has(ft, "@effp") { return true }
+    kp_open(get(get(run, i), 2), ft, ops)
+    if len(ops) == 0 { return true }
+    let x = get(get(run, i), 0)
+    for j in 0..n { if !kp_called(get(get(run, j), 2), x, ops, ft, dict()) { return false } }
+    kp_called(get(get(run, max(n, 1) - 1), 3), x, ops, ft, dict())
+}
+// does this body perform an operation of the table, or call a function that it got as a value?
+fn kp_asks(ps: Dyn, b: AE, ft: Dyn, k: Dyn) -> Bool {
+    let bound = dict()
+    let calls = dict()
+    rs_walk(b, bound, calls, dict())
+    for p in ps { insert(bound, p, 1) }
+    for c in keys(calls) { if c == "task_tie" || has(k, c) || (has(bound, c) && !kp_ref(c, ft)) { return true } }
+    false
+}
+/// Find them. `live`: the functions of the program, all when it is empty.
+pub fn kp_plan(ft: Dyn, live: Dyn) -> i64 {
+    let k = dict()
+    let used = dict()
+    let fs = list()
+    for f in keys(ft) { if (kp_ref(f, ft) && (len(live) == 0 || has(live, f))) || (substr(f, 0, 3) == "@h:" && len(get(ft, f)) > 1) { push(fs, f) } }
+    for f in fs { kp_keeps(get(get(ft, f), 1), ft, k, used) }
+    if len(k) == 0 { return 0 }
+    for o in keys(used) { if has(ft, "@mz:${o}") { insert(k, o, 1) } }
+    // An operation answers through the table too when its clause asks the table: the clause runs with the handlers around its own.
+    for f in fs { if kp_ties(get(get(ft, f), 1)) { insert(ft, "@ktie", 1) } }
+    let asks = dict()                                   // the functions and clauses that do
+    let names = dict()
+    for f in fs { let ns = dict()  fv_collect(get(get(ft, f), 1), ns)  insert(names, f, ns) }
+    var more := true
+    while more {
+        more := false
+        for f in fs {
+            if !has(asks, f) && (kp_asks(get(get(ft, f), 0), get(get(ft, f), 1), ft, k) || kp_some(get(names, f), asks)) {
+                insert(asks, f, 1)
+                more := true
+                let o = kp_last(f)
+                if ord(f) == 64 && !has(k, o) { insert(k, o, 1) }
+            }
+        }
+    }
+    let no = dict()
+    for o in keys(k) { insert(no, o, len(no))  if has(ft, "@mz:${o}") { insert(ft, "@kfail", 1) } }
+    // a clause that can stop its block needs the way out of a failure
+    for f in fs { if ord(f) == 64 && has(no, kp_last(f)) && !is_tail_resume(get(get(ft, f), 1)) { insert(ft, "@kfail", 1) } }
+    insert(ft, "@kops", no)
+    insert(ft, "@kasks", asks)
+    // a function whose operations are all in the table has a form of its own
+    for f in fs {
+        if has(ft, "@sup5:${f}") && !ms_recv_any(get(get(ft, f), 1), ms_pcopy(get(get(ft, f), 0), 0, list()), 0, ft) {
+            var all := true
+            for o in keys(ms_reached(ACall(f, list(), 0 - 1), ft)) { if ccu_open(o, ft) && !has(no, o) { all := false } }
+            if all { insert(ft, "@form:${f}", 1) }
+        }
+    }
+    0
+}
+fn kp_ties(e: AE) -> Bool {
+    if match e { ACall(f, a, sp) => f == "task_tie", _ => false } { return true }
+    for c in rch_kids(e) { if kp_ties(c) { return true } }
+    false
+}
+fn kp_some(ns: Dyn, asks: Dyn) -> Bool {
+    for n in keys(ns) { if has(asks, n) { return true } }
+    false
+}
+// "@h:H:op" -> "op"
+fn kp_last(k: Str) -> Str {
+    var i := len(k)
+    while i > 0 && k[i - 1] != ":" { i := i - 1 }
+    substr(k, i, len(k) - i)
+}
+/// Can code of `e`, or a clause of a handler in it, ask the table or change it?
+pub fn kp_touches(e: AE, ft: Dyn) -> Bool {
+    let no = get(ft, "@kops")
+    let hs = match e { AWith(h, b) => h, AWithCap(c, h, b) => h, _ => "" }
+    if hs != "" { for o in kp_ops(hs, ft) { if has(no, o) || has(get(ft, "@kasks"), "@h:${hs}:${o}") { return true } } }
+    if match e {
+        ACall(f, a, sp) => has(no, f) || has(get(ft, "@kasks"), f) || (!has(ft, f) && !has(ft, "@op:${f}") && ord(f) != 64 && !is_builtin(f) && f != "print" && f != "resume"),
+        ATry(b, m, hb) => substr(get(m, 0), 0, 1) != "$",
+        _ => false,
+    } { return true }
+    for c in rch_kids(e) { if kp_touches(c, ft) { return true } }
+    false
+}

@@ -49,13 +49,12 @@ use lexer::{lex}
 use ast::{is_id_tok, ty_commas, is_narrow, lst_sp, str_sp, narrow_hi, narrow_lo, is_bit_builtin}
 use emit::{match_is_legacy}
 use structform::{sp_covers}
-use ast::{ae_dt, hclause_op, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, call_site_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_base, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
+use ast::{ae_dt, hclause_op, ae_span, bool_sp, is_bool_sp, clause_ptypes, ae_span2, ae_tail_span, dims_split, dt_ae, dt_bare_var, dt_is_lit, dt_mentions, dt_subst, dt_vars, dym_best, fv_collect, is_num_str, is_tail_resume, is_tuple_tag, is_wrapping_builtin, name_of, nlit_base, nlit_is, nlit_tag, nlit_fields_raw, pos_at, pos_wrap, skip_comma, streq, surface_fn}
 use parse::{elaborate_spec, ghost_view, split_csv, dim_gate, hz_pat_names, instcarrier_gate, ldefect_gate, named_fix, nat_of_ptype, nat_order, nf_fields, nat_set, parse_defs, parse_once, parsed_types, read, skip_to_brace, skip_type, tok_name, type_name_at, type_params_at}
-use llvm::{esc}
-use verify::{fail_pre_reason, loopinv_reason, undischarged_failops, vpred}
-use ugrade::{ae_pred_ok, body_grade, body_row_deep, gd_seed_guards, strict_walk, ug_row, ug_site, ug_site_of, ug_start, ug_start_all, ug_vfirst_sp, ug_vundis}
+use verify::{fail_pre_reason, loopinv_reason, vpred}
+use ugrade::{ae_pred_ok, body_grade, gd_seed_guards, strict_walk, ug_start, ug_start_all}
 use lia::{discharge_lia}
-use reach::{main_reach_reason, never_reason, rch_kids}
+use reach::{never_reason, rch_kids}
 use shadow::{sh_bares, shadow_txt, unshadow}
 use listops::{has_elem, join_sep}
 use iface
@@ -65,7 +64,8 @@ use nestlit::{fpl_ctor_tys}
 use rawmem::{raw_addr_ty, raw_bad, raw_bad_msg, raw_err, raw_field, raw_fields, raw_is, raw_kind, raw_mark, raw_mine, raw_target, raw_ty, raw_word}
 use visibility::{vis_setall}
 use drops::{dr_mode}
-use rows::{rows_err}
+use rows::{rows_err, rows_walk}
+use derive::{dv_derived}
 
 // the checked type. TyAny is the dynamic pole (compatible with everything, like host Dyn);
 // TyEnum(name) is a constructed value of a NOMINAL enum; TyArray(elem, dims) is a shaped
@@ -2041,7 +2041,7 @@ fn bi_ret_ty(f: Str, args: Dyn, tenv: Dyn, ftable: Dyn) -> Ty {
     else if f == "itof" || f == "fadd" || f == "fsub" || f == "fmul" || f == "fdiv" { TyF64 }
     else if f == "keys" { TyCon("List", list()) }
     // print and eprint return their argument (docs/program-io.md); so does the copy a region hands on (ADR-0211)
-    else if ((f == "print" || f == "eprint") && len(args) == 1) || (f == "region_promote" && len(args) == 2) { tc(get(args, 0), tenv, ftable) }
+    else if ((f == "print" || f == "eprint" || f == "task_tie") && len(args) == 1) || (f == "region_promote" && len(args) == 2) { tc(get(args, 0), tenv, ftable) }
     // a slice has its receiver's type; one of an f32 array is a list, as its length is not known here (bd_param_ty boxes it).
     else if (f == "slice_of" || f == "slice_from" || f == "list_cut") && len(args) > 0 {
         match tc(get(args, 0), tenv, ftable) { TyStr => TyStr, TyCon(h, es) => if h == "List" { TyCon(h, es) } else { TyAny }, TyArray(el, ds) => if f == "list_cut" { TyAny } else { TyCon("List", push(list(), TyF64)) }, _ => TyAny }
@@ -3753,119 +3753,35 @@ fn check_instances(names: Dyn, ftable: Dyn, i: i64) -> Str {
     } else { "" }
 }
 
-// ─── EFFECT-ROW TYPING (artex-2czn) — the keystone's typed half ───────────────────────────────
-// Effects RUN in eval.ax (perform/resume/handlers, ADR-0045) but typed as TyAny — the effect ROW
-// (the scoped-label set of Operations a fn may perform *unhandled*, ADR-0003/0008) had no type-level
-// presence. This gate INFERS a fn's row and checks it against a DECLARED row (`fn f() -> T performs
-// op..`, parse.ax @row:). An op that is neither handled by an enclosing `with H {}` / `try handle E`
-// NOR declared is a first-class effect error. OPT-IN & GRADUAL: a fn with no `performs` clause has no
-// @row: key and is unchecked (dynamic) — the gradient gains no new cliff. Deterministic Koka-style
-// scoped labels, no subtyping. The row filtered to multiplicity-0 ops (parse.ax @mz:, a `-> Never`
-// resume type) is the fn's ERROR SURFACE, read here to classify a violation (Failure vs ordinary).
-
-// The R factor's body-walk lives in ugrade.ax::body_grade (the unified grade); the row check
-// reads its `ug_row` projection off the ONE grade value the caller computed (the ADR-0125 grade
-// cache: def_err/check_defs compute `body_grade` once per fn and pass it to every consumer —
-// row check, failure discharge, and precondition check all read projections of the same walk).
-// the COMPLETE inferred row (rh1a slice a, ADR-0089): like fn_escaping but recurses through
-// UNDECLARED callees (ug body_grade_deep), so it surfaces every op the fn can actually perform —
-// including those reached via an unchecked helper. ADVISORY: this is for SURFACING / climbing
-// guidance (and the substrate row polymorphism's call-site instantiation reuses), never for the
-// enforcement gate — undeclared code stays a gradual hole in `fn_escaping` (VISION.md §5). `pub`
-// so tests/tooling can query it.
-pub fn fn_inferred_row(fdef: Dyn, ftable: Dyn) -> Dyn { body_row_deep(get(fdef, 1), dict(), ftable) }
-// query by NAME: the complete inferred row of fn `name`, or [] if it is not a function key.
-pub fn inferred_row_of(name: Str, ftable: Dyn) -> Dyn {
-    if has(ftable, name) && substr(name, 0, 1) != "@" { fn_inferred_row(get(ftable, name), ftable) } else { list() }
+// ─── effect rows: rows.ax, derive.ax (ADR-0294, ADR-0296) ─────────────────────────────────────
+/// the walk of a parsed unit and its rows, for `ax effects`: [] when it declares no effects
+pub fn rows_of(p: Dyn) -> Dyn {
+    let toks = get(p, 1)
+    let ftable = parsed_types(p)
+    ghost_view(ftable)
+    unshadow(ftable)
+    scan_enums(toks, 0, len(toks), ftable)
+    if len(annotation_err(ftable)) == 0 && len(ifc_err(ftable)) == 0 { ifc_pass(ftable, true) }
+    rows_walk(toks, ftable)
 }
-// SURFACE the complete inferred row of fn `name` in `src` as "op,op,.." (or "" if none / not a fn).
-// Mirrors tc_err's ftable build (lex -> read -> parse_defs -> scan_enums). Advisory query surface.
+/// what the function `name` performs, "op,op,..", as `ax effects` gives it
 pub fn inferred_row_str(src: Str, name: Str) -> Str {
     let toks = read(lex(src))
     let ftable = dict()
     parse_defs(toks, 0, len(toks), ftable)
     unshadow(ftable)
-    scan_enums(toks, 0, len(toks), ftable)
-    join_sep(inferred_row_of(name, ftable), ",")
+    let w = rows_walk(toks, ftable)
+    if len(w) == 0 { "" } else { join_sep(dv_derived(get(w, 0), name), ",") }
 }
-// the first escaping op NOT in the declared row `decl`, or "" if the declaration is respected.
-fn row_undeclared(esc: Dyn, decl: Dyn, i: i64) -> Str {
-    if i < len(esc) { if has_elem(decl, get(esc, i)) { row_undeclared(esc, decl, i + 1) } else { get(esc, i) } } else { "" }
-}
-// PROOF-refined variant (artex-r3ui, ADR-0091): the first un-declared escaping op that is a genuine
-// violation. An escaping op is OK if declared; a FAILURE (@mz:) that is NOT in `undis` (the reachable
-// Failures — verify.ax::undischarged_failops) is DISCHARGED by proof (provably unreachable) and skipped;
-// an ordinary effect, or a reachable Failure, is a violation. So `f performs {}` with a `raise` ruled
-// out by its precondition now typechecks — proof refines the gradual row gate.
-fn row_undeclared_p(esc: Dyn, decl: Dyn, undis: Dyn, ftable: Dyn, i: i64) -> Str {
-    if i < len(esc) {
-        let op = get(esc, i)
-        if has_elem(decl, op) { row_undeclared_p(esc, decl, undis, ftable, i + 1) }
-        else if has(ftable, concat("@mz:", op)) {
-            if has(undis, op) { op } else { row_undeclared_p(esc, decl, undis, ftable, i + 1) }
-        } else { op }
-    } else { "" }
-}
-// the blame set for a row violation of `op`: the op itself, plus every declared-row callee
-// that CONTRIBUTES it — so the op-site scan finds `risky(3)` when the leak rides a callee's
-// declared row, not just a direct `raise(x)` (rung 3, artex-y0yw.14).
-fn row_blame_add(ks: Dyn, op: Str, ftable: Dyn, i: i64, acc: Dyn) -> Dyn {
-    if i < len(ks) {
-        let k = get(ks, i)
-        let acc2 = if substr(k, 0, 5) == "@row:" && has_elem(get(ftable, k), op) { insert(acc, substr(k, 5, len(k) - 5), 1) } else { acc }
-        row_blame_add(ks, op, ftable, i + 1, acc2)
-    } else { acc }
-}
-fn row_blame_params(name: Str, op: Str, fdef: Dyn, ft: Dyn, acc: Dyn) -> Dyn {
-    if has(ft, concat("@prow:", name)) { for p in get(ft, concat("@prow:", name)) { if get(p, 1) == op { insert(acc, get(get(fdef, 0), get(p, 0)), 1) } } }
-    acc
-}
-fn row_blame_set(op: Str, ftable: Dyn) -> Dyn { row_blame_add(keys(ftable), op, ftable, 0, insert(dict(), op, 1)) }
-// a fn that DECLARES a row (`performs`) must perform no op outside it (unhandled), UNLESS proof shows a
-// Failure is unreachable (ADR-0091). "" = ok, else the diagnostic — reading @mz: to classify the
-// offending op as a Failure (mult-0 error surface) or an ordinary effect. A fn with no @row: key is
-// unchecked (opt-in), so this returns "" immediately — and never invokes the prover. The violation is
-// POSITIONED at the offending OP SITE (the perform/raise/call token — rung 3, artex-y0yw.14); a body
-// with no findable site (a synthetic subtree) falls back to the fn-name anchor via def_wrap.
-fn row_reason(name: Str, fdef: Dyn, ftable: Dyn, g: Dyn) -> Str {
-    let r = row_reason_decl(name, fdef, ftable, g)
-    if len(r) == 0 && name == "main" { main_reach_reason(ftable) } else { r }
-}
-fn row_reason_decl(name: Str, fdef: Dyn, ftable: Dyn, g: Dyn) -> Str {
-    if has(ftable, concat("@row:", name)) {
-        let declrow = get(ftable, concat("@row:", name))
-        let bad = row_undeclared_p(ug_row(g), declrow, undischarged_failops(name, ftable, g), ftable, 0)
-        if len(bad) == 0 { "" }
-        else if has(ftable, concat("@mz:", bad)) {
-            // SITE-SP BLAME (ADR-0125, owner fork 2): a Failure violation's position comes off the
-            // grade's V facet — the textually-first undischarged site of the op. A raise inside a
-            // hoisted `$loop$` body now gets its real position (it was fn-name-anchored: the old
-            // call_site_span re-scan could not see through the helper — that re-scan died here).
-            pos_at(ug_vfirst_sp(ug_vundis(g, declrow), bad, 0), "unhandled failure `${bad}` not in declared effect row (mult-0 error surface)\nhelp: add `${bad}` to this fn's `performs` row, or handle it in a `try { .. } handle ${bad}(..) => ..` region")
-        }
-        // an ORDINARY effect never carries a V site (V collects `@mz:` leaves only, by the
-        // ADR-0125 pin), so its blame keeps the op-site scan — this is a position SOURCE, not a
-        // re-derivation of anything the grade carries.
-        else {
-            let hs = ug_start(name, ftable)
-            let at0 = ug_site(get(fdef, 1), bad, hs, ftable)
-            let at = if at0 >= 0 { at0 } else { call_site_span(get(fdef, 1), row_blame_params(name, bad, fdef, ftable, row_blame_set(bad, ftable))) }
-            let by = ug_site_of(get(fdef, 1), bad, at, hs, ftable)
-            pos_at(at, "unhandled effect `${bad}` not in declared effect row${if by == "" { "" } else { concat(": a clause of the handler `", concat(by, "` performs it")) }}\nhelp: add `${bad}` to this fn's `performs` row, or install a handler with `with H { .. }`")
-        }
-    } else { "" }
-}
-// functions that meet function types (rows.ax). "@toks" gives the place of a `with`.
+// a function that performs more than it states, or than a function type states. "@toks" gives the place of a `with`.
 fn rows_txt(toks: Dyn, ftable: Dyn) -> Str {
     insert(ftable, "@toks", toks)
     let r = rows_err(toks, ftable)
-    insert(ftable, "@hrows", 1)
     if len(r) == 0 { "" }
     else if len(get(r, 0)) == 0 { get(r, 1) }
     else if substr(get(r, 0), 0, 3) == "@h:" { pos_wrap("in handler clause `${substr(get(r, 0), 3, len(get(r, 0)) - 3)}`: ", get(r, 1)) }
     else { def_wrap(get(r, 0), get(r, 1), ftable) }
 }
-fn row_ok(name: Str, fdef: Dyn, ftable: Dyn, g: Dyn) -> Bool { len(row_reason(name, fdef, ftable, g)) == 0 }
 // opt-in STRICT param-row check (ADR-0093): "" (ok) if every `performs <=` hard-contract fn-param is
 // respected at this fn's call sites, else the first violation. ugrade.ax::strict_walk walks the body
 // (hset empty at entry; with/try extend it). A fn that calls no @pstrict callee returns "" — so the
@@ -3877,11 +3793,11 @@ fn strict_ok(name: Str, fdef: Dyn, ftable: Dyn) -> Bool { len(strict_walk(get(fd
 fn fail_pre_ok(name: Str, ftable: Dyn, g: Dyn) -> Bool { len(fail_pre_reason(name, ftable, g)) == 0 }
 
 // THE GRADE CACHE (ADR-0125, owner-ratified): one `body_grade` walk per fn, computed lazily —
-// only when a consumer's gate key (@row:/@fpre:) is present — and passed to every consumer.
+// only when a consumer's gate key (@fpre:) is present — and passed to every consumer.
 // Safe: the gate keys are parse-time, "@lseen:" is set/restored by the walk, and entry hset is
 // empty in every consumer; the transparent `$loop$` recursion never reuses the cache (its V is
 // hset-context-dependent and it is re-walked inside its enclosing fn's own grade).
-fn grade_needed(k: Str, ftable: Dyn) -> Bool { has(ftable, concat("@row:", k)) || has(ftable, concat("@fpre:", k)) }
+fn grade_needed(k: Str, ftable: Dyn) -> Bool { has(ftable, concat("@fpre:", k)) }
 fn grade_of(k: Str, ftable: Dyn) -> Dyn {
     if grade_needed(k, ftable) { body_grade(get(get(ftable, k), 1), ug_start(k, ftable), ftable) } else { list() }
 }
@@ -3910,7 +3826,7 @@ fn check_defs(names: Dyn, ftable: Dyn, i: i64) -> Bool {
         else if substr(k, 0, 1) == "@" { check_defs(names, ftable, i + 1) }
         else if bounds_ok(k, ftable) && def_ok_b(k, get(ftable, k), ftable) {
             let g = grade_of(k, ftable)
-            if row_ok(k, get(ftable, k), ftable, g) && strict_ok(k, get(ftable, k), ftable) && fail_pre_ok(k, ftable, g) { check_defs(names, ftable, i + 1) } else { false }
+            if strict_ok(k, get(ftable, k), ftable) && fail_pre_ok(k, ftable, g) { check_defs(names, ftable, i + 1) } else { false }
         } else { false }
     } else { true }
 }
@@ -5031,29 +4947,18 @@ fn def_err(names: Dyn, ftable: Dyn, i: i64) -> Str {
         }
     } else { "" }
 }
-// the PURE per-def GRADE-chain verdict (row/strict/fpre/dperf — walks + rendering,
+// the PURE per-def GRADE-chain verdict (strict/fpre/dperf — walks + rendering,
 // no ftable writes beyond pre-seeded guard flips): hoisted so def_err runs it inside a
 // per-iteration region bracket; only the verdict Str promotes out ("" for the clean fn).
 fn def_err1_gd(k: Str, ftable: Dyn) -> Str {
-    // the ADR-0125 grade cache: ONE body_grade walk (lazy — only when @row:/@fpre:
-    // gates a consumer), its projections read by the row check AND the fpre check.
-    let g = grade_of(k, ftable)
-    let rr = row_reason(k, get(ftable, k), ftable, g)
-    if len(rr) > 0 { def_wrap(k, rr, ftable) }
-    else {
-        let sr = strict_walk(get(get(ftable, k), 1), ug_start_all(k, ftable), ftable)
-        if len(sr) > 0 { def_wrap(k, sr, ftable) }
-        else {
-            let fp = fail_pre_reason(k, ftable, g)
-            if len(fp) > 0 { def_wrap(k, fp, ftable) }
-            else {
-                // artex-vkj8: a directed perform on a provably-non-capability
-                // receiver is a check error, not a silent runtime 0.
-                let dp = dperf_reason(k, ftable)
-                if len(dp) > 0 { def_wrap(k, dp, ftable) } else { "" }
-            }
-        }
-    }
+    let sr = strict_walk(get(get(ftable, k), 1), ug_start_all(k, ftable), ftable)
+    if len(sr) > 0 { return def_wrap(k, sr, ftable) }
+    let fp = fail_pre_reason(k, ftable, grade_of(k, ftable))
+    if len(fp) > 0 { return def_wrap(k, fp, ftable) }
+    // artex-vkj8: a directed perform on a provably-non-capability
+    // receiver is a check error, not a silent runtime 0.
+    let dp = dperf_reason(k, ftable)
+    if len(dp) > 0 { def_wrap(k, dp, ftable) } else { "" }
 }
 // ─── EVIDENCE MATERIALIZATION (ADR-0129 N3) ───────────────────────────────────────────────
 // Nat evidence = ordinary i64 params APPENDED at elaboration (record slots 0/4/6), with
@@ -6260,7 +6165,7 @@ fn ck_callk(f: Str, args: Dyn, env: Dyn, cx: Dyn, ftable: Dyn) -> i64 {
     else if ck_elf(f) > 0 { ck_elk(ck_elf(f), f, args, env, cx, ftable) }
     else if has(get(cx, 9), f) { get(get(cx, 9), f) }
     else if has(get(cx, 17), f) { ck_numres(f, args, env, cx, ftable) }
-    else if ((f == "print" || f == "eprint") && len(args) == 1) || (f == "region_promote" && len(args) == 2) { ck_k(get(args, 0), env, cx, ftable) }   // its argument
+    else if ((f == "print" || f == "eprint" || f == "task_tie") && len(args) == 1) || (f == "region_promote" && len(args) == 2) { ck_k(get(args, 0), env, cx, ftable) }   // its argument
     else { 0 }
 }
 // the element builtins (by length + first byte before any Str compare — a literal allocates):
@@ -6663,7 +6568,11 @@ fn ck_letv(x: Str, v: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
         ACall(f, args, sp) => if ck_at_sign(f) && substr(f, 0, 4) == "@ty:" && len(args) == 1 {
             let tn = substr(f, 4, len(f) - 4)
             let n0 = ck_n(cnt)
-            let a2 = ck_site(get(args, 0), ck_tyk(tn, get(env, "@tps"), ftable, cx, env), tn, 3, "`let ${x}: ${tn}`", "", 0, sp, env, cx, ftable, cnt)
+            // the argument of a call that opin.ax has written out keeps its name
+            let arg: Dyn = if has(ftable, "@oiarg") { get_or(get(ftable, "@oiarg"), x, []) } else { [] }
+            let k = ck_tyk(tn, get(env, "@tps"), ftable, cx, env)
+            let a2 = if len(arg) == 2 { ck_site(get(args, 0), k, tn, 0, get(arg, 0), "", get(arg, 1), sp, env, cx, ftable, cnt) }
+                else { ck_site(get(args, 0), k, tn, 3, "`let ${x}: ${tn}`", "", 0, sp, env, cx, ftable, cnt) }
             if ck_n(cnt) == n0 { v } else { ACall(f, push(list(), a2), sp) }
         } else { ck_w(v, env, cx, ftable, cnt) },
         _ => ck_w(v, env, cx, ftable, cnt),
@@ -6727,6 +6636,17 @@ fn ck_w(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
     if has(ftable, "@txtsp") { let k = txt_key(e)  if len(k) > 0 && ck_k(e, env, cx, ftable) == 5 { insert(get(ftable, "@txtsp"), k, 1)  0 } }   // ADR-0293, only with drops
     ck_w1(e, env, cx, ftable, cnt)
 }
+// is `f` the builtin here, and no name of the program?
+fn ck_free(f: Str, env: Dyn, cx: Dyn, ftable: Dyn) -> Bool { !ck_local(env, f) && !has(ftable, f) && !has(get(cx, 6), f) }
+// `to_str(v)`: a text is shown as itself. For a number and a Bool the type is written down, so that llvm.ax need not ask the value.
+fn ck_shown(e: AE, f: Str, v: AE, v2: AE, sp: i64, n0: i64, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
+    let k = ck_k(v, env, cx, ftable)
+    if k == 5 && f == "to_str" { set(cnt, 0, ck_n(cnt) + 1)  return v2 }
+    let ty = if k == 3 || ck_isnw(k) { "@ty:i64" } else if k == 9 && f == "to_str" { "@ty:Bool" } else if k == 4 && f == "to_str" { "@ty:f64" } else { "" }
+    let w = match v { ANum(n, q) => 0, ACall(g, a, q) => if g == ty { 0 } else { len(ty) }, _ => len(ty) }
+    if w > 0 { set(cnt, 0, ck_n(cnt) + 1)  ACall(f, [ACall(ty, [v2], sp)], sp) }
+    else if ck_n(cnt) == n0 { e } else { ACall(f, [v2], sp) }
+}
 fn ck_w1(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
     match e {
         // the leaves first: every arm test is a variant compare, and atoms are most of the tree.
@@ -6757,6 +6677,7 @@ fn ck_w1(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
                 else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
             }
             else if f == "len" && len(args) == 1 && has(ftable, "@spznat") && !ck_local(env, f) && !has(ftable, f) && !has(get(cx, 6), f) { ck_known(e, f, ck_fx(ck_k(get(args, 0), env, cx, ftable)), a2, sp, n0, cnt) }
+            else if (f == "to_str" || f == "int_to_str") && len(args) == 1 && ck_free(f, env, cx, ftable) { ck_shown(e, f, get(args, 0), get(a2, 0), sp, n0, env, cx, ftable, cnt) }
             else if ck_elf(f) > 0 && !ck_local(env, f) && !has(ftable, f) && !has(get(cx, 6), f) { ck_elem(ck_elf(f), e, f, args, a2, sp, n0, env, cx, ftable, cnt) }
             else if ck_n(cnt) == n0 { e } else { ACall(f, a2, sp) }
         },
@@ -6776,7 +6697,14 @@ fn ck_w1(e: AE, env: Dyn, cx: Dyn, ftable: Dyn, cnt: Dyn) -> AE {
         AMatch(s, arms) => { let n0 = ck_n(cnt)  let s2 = ck_scrut(s, arms, env, cx, ftable, cnt)  let r2 = ck_arms(arms, ck_k(s, env, cx, ftable), false, 0, "", "", env, cx, ftable, cnt, 0, list())  let r3 = ck_last(s, arms, r2, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AMatch(s2, r3) } },
         AEq(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AEq(a2, b2) } },
         ALt(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { ALt(a2, b2) } },
-        AAdd(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AAdd(a2, b2) } },
+        AAdd(a, b) => {
+            let n0 = ck_n(cnt)
+            let a2 = ck_w(a, env, cx, ftable, cnt)
+            let b2 = ck_w(b, env, cx, ftable, cnt)
+            // two texts are joined, whoever holds them: `concat` needs no test, and llvm.ax writes a nest of them as one text (ADR-0297)
+            if ck_free("concat", env, cx, ftable) && ck_k(b2, env, cx, ftable) == 5 && ck_k(a2, env, cx, ftable) == 5 { set(cnt, 0, ck_n(cnt) + 1)  ACall("concat", [a2, b2], ae_span(a)) }
+            else if ck_n(cnt) == n0 { e } else { AAdd(a2, b2) }
+        },
         ASub(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_w(a, env, cx, ftable, cnt)  let b2 = ck_w(b, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { ASub(a2, b2) } },
         AAnd(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_cond(a, 2, env, cx, ftable, cnt)  let b2 = ck_cond(b, 2, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AAnd(a2, b2) } },
         AOr(a, b) => { let n0 = ck_n(cnt)  let a2 = ck_cond(a, 3, env, cx, ftable, cnt)  let b2 = ck_cond(b, 3, env, cx, ftable, cnt)  if ck_n(cnt) == n0 { e } else { AOr(a2, b2) } },

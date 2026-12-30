@@ -333,7 +333,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Error propagation operator | Rust, Zig, Swift | partial | r: performs an operation, drops the `Err` value; artex-v8dk | want: keep the value |
 | Exceptions | Java, Python, C++ | absent | d: effects.md | no: Failure operations |
 | Checked exceptions | Java, Scala `CanThrow` | complete | r: effect rows | have |
-| Inferred error sets | Zig | partial | d: ADR-0089, rows are inferred, declaration is optional | have |
+| Inferred error sets | Zig | partial | d: ADR-0296, rows are worked out through all calls, declaration is optional | have |
 | Panic that ends the program | Rust, Go, Zig | complete | r | have |
 | Catching a panic | Rust, Go | refused | d: effects.md | no: isolate in a process |
 | Supervision and restart | Erlang | partial | d: `std::proc` waits and kills | maybe: library after concurrency |
@@ -356,7 +356,7 @@ Not opened: APL, Prolog's standard, Dafny, TLA+, SQL and the other languages nam
 | Feature | Known from | Artex | Evidence | Verdict |
 |---|---|---|---|---|
 | Effect rows in types | Koka, Unison | complete | r | have |
-| Rows that are optional | few | complete | r; ADR-0089 | have |
+| Rows that are optional | few | complete | r; ADR-0296 | have |
 | Effect polymorphism | Koka | complete | r; ADR-0090 | have |
 | Handlers | Koka, OCaml 5, Unison | complete | r | have |
 | Handlers with parameters | Koka | complete | r; ADR-0216 | have |

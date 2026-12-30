@@ -1,6 +1,6 @@
 # ADR-0255: Waiting is an effect, and its handler is the scheduler
 
-- Status: Accepted as a direction (owner, 2026-12-29); not built
+- Status: Accepted as a direction (owner, 2026-12-29); not built, except that `std::task` has scopes whose tasks run one after the other (ADR-0295)
 - Date: 2026-12-29
 - Tags: concurrency, effects, runtime, standard library, ADR-0060
 - Changes: ADR-0087 (which refused to switch the machine stack), ADR-0146 (which chose the bytecode VM for waiting code)

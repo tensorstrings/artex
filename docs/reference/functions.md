@@ -240,8 +240,8 @@ not a function (`let k = 3` then `k(4)`) is a check error.
 
 A function that performs effect operations can be passed to another function, by name or as a lambda,
 and still compiles natively. The type of the parameter can say what it may perform, `f: () -> i64 performs Log`, and the check
-refuses a function that performs more ([effects](effects.md#a-function-that-meets-a-function-type)). One that is stored in a list or a field and called from there makes the
-program run on the interpreter tier; see [effects](effects.md) and [pitfalls](pitfalls.md).
+refuses a function that performs more ([effects](effects.md#a-function-that-meets-a-function-type)). One that is stored in a list or a field and called from there is native too.
+The handlers around the call answer, not those around the place where it was made; see [effects](effects.md) and [pitfalls](pitfalls.md) 9.
 
 A function used as a value keeps its parameter types: wherever it ends up (a list, a `Dyn`
 value, another function's parameter), a call through it checks its typed parameters when the
@@ -341,10 +341,5 @@ parameter used as `performs E` is a row parameter (see [effects](effects.md)).
 | usage grades | `x: lin i64`, `gr[2] i64` on parameters | [grades](grades.md) |
 | defect bound | `defect 1`, `defect <= 2` | [grades](grades.md) |
 | refinements | `where 0 <= x`, `where 0 <= result` | [verification](verification.md) |
-
-## Not yet available
-
-- Native code for a performing function that is stored in a list or a field and called from there
-  ([pitfalls](pitfalls.md) 9). Passing one to a function is native.
 
 *Design notes: ADR-0109 (blocks as expressions), ADR-0118 (the pipe), ADR-0200 (`return`), ADR-0159 (checks on function values and lambda parameters).*

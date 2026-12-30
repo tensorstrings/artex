@@ -84,6 +84,8 @@ finds a wrong element. Own types need an `instance Ord[..]`, `Eq[..]` and so on.
 - `std::set` (string sets over dicts), `std::rand`, `std::json`.
 - `std::time`: `now_ms()`, `mono_ms()`, `sleep_ms(n)`; UTC dates: `utc_from_secs(n)`, `utc_to_secs(t)`,
   `utc_iso(t)`, `utc_parse(s) -> Option`.
+- `std::task`: `scope(f)`, `spawn(f)`, `group(f)`: tasks that end with their scope. They run one after the
+  other, after `f`; no waiting for several things at once yet.
 - `std::region`: `region(f)`, `region_result(v)`; and the `with Region { .. }` form.
 - `std::prop`: seeded property tests with shrinking and replay tokens:
   `prop_check(name, gen, pred, seed)` inside a `test_*` function; generators `gen_int`, `gen_list`,

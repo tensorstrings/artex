@@ -172,7 +172,7 @@ fn main() -> i64 {
 ```
 
 - Declare the operations a function performs: `performs fail` (operation names, comma
-  separated). A function with no `performs` clause is not checked; an empty `performs` means
+  separated). It is optional: without it the compiler works the row out for the callers. An empty `performs` means
   "performs nothing".
 - `handle` names the **effect** (`Fail`), not the operation. (The `AX0010` help line says
   `handle fail(..)`: that is wrong; use the effect name.)

@@ -396,16 +396,12 @@ that defines or imports it, the name is the function (ADR-0280).
 
 Avoid builtin names for functions and operations (see the list in [stdlib](stdlib.md)).
 
-## 9. A performing function kept in a list or a field runs on the interpreter
+## 9. A function kept as a value does not keep its handlers
 
-A lambda or a named function that performs an operation can be passed to a function: `map(xs, fn(x) =>
-safe_div(8, x))` under `try` compiles natively (ADR-0215), because the compiler makes a copy of `map` for
-that lambda. When the function is stored first and called later, the compiler cannot tell which one the
-call reaches. The result is correct, only slower:
+A lambda that is made inside a `with` or a `try` and called after it has ended uses the handlers around the call:
 
 ```artex
-// A function that performs, kept in a list and called from there, under `try`: the compiler cannot
-// see which function the call reaches, so the program runs on the interpreter tier.
+// The `try` around the lambda has ended before the lambda is called, so the one around the call answers.
 effect Fail {
     raise(code: i64) -> Never
 }
@@ -414,13 +410,9 @@ fn safe_div(a: i64, b: i64) -> i64 performs raise {
     if b == 0 { raise(1) } else { a / b }
 }
 
-fn first(fs: Dyn) -> Dyn {
-    let f = get(fs, 0)
-    f()
-}
-
 fn main() -> i64 {
-    let r = try { first([fn() => safe_div(8, 2)]) } handle Fail(c) => 999
+    let fs = try { [fn() => safe_div(8, 0)] } handle Fail(c) => []
+    let r = try { fs[0]() } handle Fail(c) => 100 + c
     print(r)
     0
 }
@@ -431,11 +423,11 @@ fn main() -> i64 {
 Output:
 
 ```
-note: not AOT-native — this program runs on the dynamic tier (the embedded interpreter, typically 2-100x slower): `safe_div` performs the unhandled effect op `raise` — the fn has no native form (neither this region's handler, an outer region, nor a `try` handles the op; handle it or drop the perform). See artex-5ccu, artex-17n0. (the native code would call a fn that has no native form here)
-4
+101
 ```
 
-To stay native, pass the function straight to the one that calls it.
+Without the second `try` the program stops with `unhandled effect op raise`. To give a function its own handler, write the
+handler inside: `fn() => try { safe_div(8, 0) } handle Fail(c) => 0`. Such programs compile natively ([effects](effects.md#native-and-interpreter-tiers)).
 
 ## 10. `argv(i)` out of range answers `""`
 

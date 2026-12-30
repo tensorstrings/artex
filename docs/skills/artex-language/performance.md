@@ -43,7 +43,6 @@ The whole program runs on the interpreter when one effect region cannot be compi
 - a handler clause that does work after `resume`, or resumes more than once, around a body that
   does I/O or mutates a list made before the handler;
 - `resume` inside a loop in a clause body;
-- a performing lambda passed to another function under `try`;
 - multi-shot handlers in general (`gr[*]`).
 
 `ax run`/`ax build` print one `note: not AOT-native — ...` line naming the cause.
