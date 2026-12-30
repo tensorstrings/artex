@@ -79,3 +79,9 @@ since nothing says that they stand around its call. If the type of the parameter
 - **Ask for a row on every function.** The same safety with much more to write, and small helpers would copy long rows.
 - **Z3 in `ax check`.** It proves more, but the verdict of a check would depend on a program that may be missing, and on time.
 - **Count what `main` keeps.** Programs that build a table of functions and call them under a handler would be refused.
+
+## Effects that are never performed
+
+`performs !Net` (artex-ajzp) was read as a row that allows `Net`. It says now that the function never performs an operation of `Net`, and
+the derived row decides it, with the same reasons for leaving an operation out. A parameter whose type states no row is refused
+there, since what it performs is not known. A function type cannot say it: a type states what may happen.

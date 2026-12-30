@@ -151,7 +151,9 @@ A row can name an effect: `performs Net` means every operation of `Net`. Operati
 import to be named in a row, as a type needs none. Messages name the operation that is missing, not the effect. If a name is an
 operation and an effect, the row means the operation. An unknown name in a row is refused.
 
-A row can be negated for memory: `performs !Alloc` declares a function that allocates nothing (checked).
+`performs !Net` states the opposite: the function never performs an operation of `Net`, itself or through what it calls (checked against
+the derived row). It can stand beside other effects, `performs Log, !Net`. A function parameter must then state its row, because what it
+performs is not known otherwise. `performs !Alloc` declares a function that allocates nothing (checked). A function type cannot say `!Net`.
 
 ### What is left out, and why
 
