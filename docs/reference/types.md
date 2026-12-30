@@ -540,9 +540,15 @@ round, 12.0
   one chooses and the other is an error. `T.zero()` has no value to choose by, so such a call is
   refused. `--native-only` or `AX_NATIVE_ONLY=1` turns the warning into an error.
 - **Inside the function** `T` is a type of its own. Only the operations of its bounds are there.
-- **No cost at run time** when the type is known. The compiler makes one copy of the function for each combination of types
-  with a bound. A function that calls itself with an ever larger type (`f(x)` calling `f([x])`) is
-  refused, and so is a function with bounds used as a value: write `fn(x: i64) => f(x)`.
+- **At a known type it is as fast as the function written by hand**, for numbers and for small
+  structs of numbers. The compiler makes one copy of the function for each combination of types with
+  a bound, and writes the body of each small operation in place of its call. A struct that only
+  passes values from one operation to the next is not made. An operation that calls itself, or has a
+  loop, a lambda, a `match` or a handler, stays a call. So does one that would make the program much
+  larger, as with structs nested four deep
+  ([ADR-0299](../adr/0299-operations-of-an-instance-are-written-out.md)).
+- **Refused**: a function that calls itself with an ever larger type (`f(x)` calling `f([x])`), and
+  a function with bounds used as a value: write `fn(x: i64) => f(x)`.
 - **Bounds on a `struct` or `enum`** (`struct Heap[T: Ord] { .. }`) are checked where a value is
   made. A function that uses the operations states the bound in its own header.
 - **Operators**: `+ - * /` and `==` on a struct or enum use the operations `add`, `sub`, `mul`, `div`
