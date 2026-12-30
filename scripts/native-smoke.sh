@@ -317,6 +317,9 @@ text_error 1 'the text was freed at text.ax:7:5, made at text.ax:4:16' '    free
 text_error 1 'manual-debug: use after free at text.ax:8:11' '    free(a.name)\n    print(b.text)\n'
 text_error 0 '42' '    print(b.text)\n    free(name)\n'
 if grep -q 'manual-debug' text.log; then cat text.log >&2; exit 1; fi
+# Nothing is left of a text with a hole but the text itself, of two pieces as of more (artex-820.31).
+text_error 0 'user-42' '    let t = "user-${a.name}"\n    let u = "${len(t)}"\n    let v = "${1.5}, ${true}, ${[1, 2]}, ${len(t)}"\n    print(t)\n    free(t)\n    free(u)\n    free(v)\n    free(name)\n'
+if grep -q 'manual-debug' text.log; then cat text.log >&2; exit 1; fi
 cat > debug.ax <<'EOF'
 fn read_buf(p: Dyn) -> i64 { ftoi(load_f32(p, 4)) }
 fn test_debug() -> i64 {
