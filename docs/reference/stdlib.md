@@ -18,7 +18,7 @@ Several modules define the same name (`map`, `sort`, `fold`, `join`, `find`, `re
 `where`, an `assert` or a lemma statement; one whose parameters and result are all `i64` or
 `Bool` (`std::str::str_in`, `std::net::net_in`'s helpers) is also a term the solver reasons
 about. The marker changes nothing at run time. Since the purity check follows loop
-accumulators, function-typed parameters and `break` (ADR-0161, round 3), 393 of the 952
+accumulators, function-typed parameters and `break` (ADR-0161, round 3), 396 of the 1097
 functions (private helpers included) are pure:
 
 | Module | pure / all | Why the others are not |
@@ -26,7 +26,7 @@ functions (private helpers included) are pure:
 | `ad` | 65/81 | they mutate a tape or gradient record passed in (`tape_put`, `tape_id`, `rid_next`, ...), call a backward function read out of a node record (`bpull`, `badd`, `bmul`, `bscale`, `tlpull`), or build matrices and vectors through `mat_new` / `mat_tabulate` / `vec_new` (not in the pure builtin set) |
 | `app` | 0/1 | it installs handlers for the system |
 | `args` | 0/35 | they fill lists and dicts |
-| `bytes` | 24/68 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
+| `bytes` | 24/69 | a `Buf` is raw memory; the two readers of floats make a cell by hand |
 | `dict` | 7/8 | `update` mutates the dict it is given |
 | `generic` | 4/13 | the operations of an instance may perform effects or change what they are given |
 | `host` | 7/26 | they change or read the state of a `Host`, or reach the machine |
@@ -37,7 +37,8 @@ functions (private helpers included) are pure:
 | `list` | 45/53 | `chunk`, `windows`, `insert_at`, `remove_at` stop with a `panic` on a bad size or index; `group_by` fills its groups in place; `truncate`, `clear`, `pop` change their list |
 | `mat` | 6/14 | `mat_new` / `mat_tabulate` / `vec_tabulate`, the raw float stores, `getenv` / `dlopen` / `print` |
 | `mc` | 9/18 | `mc_add` mutates the graph passed in (and `mc_graph`, `mc_judge_eventually`, `mc_eventually` build through it or read the clock); `mc_check_g` calls invariant predicates read out of the machine record; the report and emit functions print |
-| `net` | 2/21 | sockets, raw memory |
+| `http` | 3/97 | they read and change a message, or write to a buffer |
+| `net` | 2/43 | sockets, raw memory |
 | `option` | 10/11 | `unwrap` performs `opt_fail` |
 | `proc`, `region` | 0/7, 0/2 | processes, region brackets |
 | `time` | 14/20 | the clock and `sleep_ms`; the date functions are pure |
@@ -49,9 +50,9 @@ functions (private helpers included) are pure:
 | `set` | 5/11 | `add` mutates the set; `from_list`, `remove`, `union`, `intersect`, `difference` build their result by calling `add` on a fresh set (an argument of another function, which the check does not follow) |
 | `str` | 44/44 | |
 | `encoding`, `log` | 2/20, 3/15 | a `Buf` is raw memory; a log is written |
-| `fs`, `fake`, `process`, `stream` | 0/39, 0/39, 0/19, 0/27 | they read, write, or change a buffer |
+| `fs`, `fake`, `process`, `stream` | 0/39, 0/46, 0/19, 0/27 | they read, write, or change a buffer |
 | `path` | 12/12 | |
-| `sys` | 6/68 | system calls |
+| `sys` | 6/86 | system calls |
 | `t3` | 5/5 | |
 | `trace` | 5/11 | they mutate the trace or tape passed in, or perform `tr_matmul` |
 | `vec` | 5/23 | the raw `f32` loads and stores, `mem_alloc`, `math_fail`, `print` |
@@ -727,6 +728,7 @@ false
 | `add_u16be add_u16le add_u32be add_u32le add_i64be add_i64le add_f64be add_f64le` `(b, x)`, `add_be(b, x, n)`, `add_le(b, x, n)` | add a number |
 | `set_byte(b, at, x)`, `set_be(b, at, x, n)`, `set_le`, `set_bytes(b, at, bytes)`, `move(b, from, to, n)` | write over what is there |
 | `buf_size(b)`, `buf_byte(b, at)`, `buf_be(b, at, n)`, `buf_le`, `buf_cut(b, from, to)` | read; `buf_cut` copies |
+| `buf_room(b)` | how many bytes it can hold before it must grow |
 | `keep(b, n)` / `clear(b)` / `release(b)` | drop all after the first `n` bytes / all, and keep the room / all, and give the memory back |
 
 A place outside of the data and a number that does not fit its bytes are mistakes of the program and stop it. Reading four bytes takes about 5 ns,
@@ -1623,6 +1625,8 @@ Three MB at once with our own backend: base64 151 MB/s and back 90, hex 76 and b
 | `left_open(m)` | how many were not closed |
 | `shelf()`, `answer(p, args, Output(code, out, err))`, `started(p)` | programs with their answers ready / what was started. `answer(p, ["git"], ..)` holds for `git` with any arguments that have no answer of their own |
 | `MemoryPrograms(p)` | the handler for `Exec`; pipes are in `p.streams` |
+| `wires()`, `MemoryNetwork(n)` | connections without sockets / the handler for `Net`; what goes over them is in `n.streams`, so install `MemoryStreams(n.streams)` too |
+| `coming(n, s)`, `silent(n, fd)`, `said_to(n, fd)` | a client that has sent `s` and ends, for the next `accept`; its descriptor / it stays connected and says no more / what was written to it |
 | `MemoryLog(list)`, `logged(list)` | the handler for `Log`, which adds each record to the list / the records as lines without the time |
 
 The disk knows files, directories and symbolic links, and gives the errors the system gives; a test runs the same random operations on both. It keeps rights and
@@ -1675,6 +1679,126 @@ fn main() -> i64 {
 - An own handler of `Stream` (one that counts, or records) has three clauses: `stream_read`, `stream_write`, `stream_close`.
 - Two million lines of 19 bytes: 60 ns to write a line and 137 ns to read one, on a busy machine where Python took 258 and 132.
 
+## `std::net`: connections
+
+TCP over IPv4 and IPv6. Making a connection is the effect `Net`: `with Network { .. }` lets the system do it, `MemoryNetwork(n)` from
+[`std::fake`](#stdfake-files-streams-and-programs-for-tests) needs no socket. What goes over a connection is read and written with
+[`std::stream`](#stdstream-reading-and-writing-with-a-buffer).
+
+```artex
+use std::net::{Net, Network, accept, close, connect, listen, local, stop}
+use std::option::{Err, None, Ok, Some, unwrap}
+use std::stream::{Stream, Streams, flush, line, put_line, reader, writer}
+use std::sys::{text}
+
+fn hello() -> Str performs Net, Stream, opt_fail {        // `?` leaves with an error
+    let l = listen("127.0.0.1", 0)?                       // port 0: any free one
+    let port = match local(l) { Ok(a) => a.port, Err(_) => 0 }
+    let there = connect("127.0.0.1", port, ms: 1000)?     // it waits in the queue of the listener
+    let here = accept(l)?
+    let w = writer(there.fd)
+    put_line(w, "hello")
+    flush(w)
+    let got = match line(reader(here.fd)) { Some(s) => s, None => "nothing" }
+    close(here)
+    close(there)
+    stop(l)
+    got
+}
+fn main() -> i64 {
+    with Network { with Streams {
+        try { print(hello()) } handle OptFail(_) => print("no connection")
+        match connect("nowhere", 80) { Ok(_) => print("?"), Err(e) => print(text(e)) }
+    } }
+    0
+}
+```
+
+```text
+hello
+connect to nowhere:80: address not available
+```
+
+| Function | Meaning |
+|---|---|
+| `listen(host, port, waiting: 128) -> Result[Listener, Error]` | `"127.0.0.1"` for programs on this machine, `"0.0.0.0"` or `"::"` for everybody. There is no default |
+| `accept(l) -> Result[Conn, Error]` / `stop(l)` | the next connection / take no more |
+| `connect(host, port, ms: 30000) -> Result[Conn, Error]` | an address or `"localhost"`; names are not looked up yet |
+| `limit(c, ms)`, `close(c)` | how long a read or a write may wait / end it: 0, or an error below 0 |
+| `local(l)`, `here(c)`, `there(c)` `-> Result[Addr, i64]` | the addresses of a listener, of this side and of the other side |
+| `ip_of(s) -> Option[Bytes]`, `ip_text(ip)`, `addr_text(a)` | 4 or 16 bytes from text / and back / with the port |
+
+A peer that is gone is the error `-EPIPE` of a write and does not end the program.
+
+## `std::http`: HTTP/1.1
+
+One parser and one writer for requests and answers, a client for `http://` and a small server. A handler gets the request and a `Reply` to
+write to. Here a fake network carries one connection with two requests:
+
+```artex
+use std::fake::{MemoryNetwork, MemoryStreams, coming, said_to, wires}
+use std::http::{Message, Reply, answer, body, on, query, serve_next, server}
+use std::net::{listen}
+use std::option::{Err, Ok}
+use std::str::{contains}
+
+fn site(r: Message, w: Reply) -> i64 {
+    if on(r, "GET", "/") { answer(w, 200, "text/plain", "you asked for ${query(r)}\n") }
+    else if on(r, "POST", "/len") { answer(w, 200, "text/plain", "${len(body(r))}\n") }
+    else { answer(w, 404, "text/plain", "not here\n") }
+    0
+}
+fn main() -> i64 {
+    let n = wires()
+    let c = coming(n, "GET /?a=1 HTTP/1.1\r\nHost: x\r\n\r\nPOST /len HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nhello")
+    with MemoryNetwork(n) { with MemoryStreams(n.streams) {
+        match listen("127.0.0.1", 80) { Ok(l) => { serve_next(server(l), site) }, Err(_) => { 0 } }
+    } }
+    let s = said_to(n, c)
+    print(contains(s, "you asked for a=1"))
+    print(s[len(s) - 2:len(s) - 1])
+    0
+}
+```
+
+```text
+true
+5
+```
+
+A real server is `with Network { with Streams { match listen("127.0.0.1", 8080) { Ok(l) => serve(l, site), .. } } }`, and a client
+`get("http://127.0.0.1:8080/")` inside the same two handlers.
+
+| Server | Meaning |
+|---|---|
+| `serve(l, f, idle: 5000, timeout: 30000, limits) -> Error` | serve all that come, one connection at a time; it ends with the error of the listener |
+| `server(l, ..)`, `serve_next(s, f)` | the same for a loop of your own: one connection to its end |
+| `on(r, "GET", "/x")`, `method path query target` `(r)`, `header(r, name)`, `headers(r)`, `body(r)` | the request. `on` copies nothing |
+| `with_header(w, name, value)`, `answer(w, status, type, body)` | the answer; headers first. Date, length and connection are written for you |
+
+| Client | Meaning |
+|---|---|
+| `get(url, timeout: 30000)`, `request(method, url, headers, body, timeout, limits)` | one request: `Result[Response, Problem]` with `status`, `reason`, `headers`, `body` |
+| `client(url, ..)`, `ask(c, method, target, headers, body)`, `hang_up(c)` | many over one connection |
+| `field(r, name) -> Option[Str]` | a header of a `Response` |
+
+| Parser and writer | Meaning |
+|---|---|
+| `requests(limits)` / `answers(limits)` | an empty message to feed. `answers_head(m, true)`: the answer to a HEAD has no body |
+| `feed(m, bytes) -> Result[Bool, Problem]` | the next bytes, cut anywhere: is the message whole? |
+| `next(m)` / `finish(m)` | go on to the message behind it / no more bytes will come |
+| `status(m)`, `reason(m)`, `stays(m)` | of an answer / does the connection go on |
+| `write_request(b, method, host, target, headers, body)`, `write_answer(b, status, headers, body)`, `add_chunk`, `end_chunks` | into a `Buf` |
+| `status_of(p)`, `why(p)`, `reason_of(status)`, `http_date(secs)` | a `Problem` as a status / in words |
+
+- **It is strict**, because two programs that read one message in two ways let requests be smuggled past a proxy. Lines end with CR LF; a blank before a
+  colon, a folded line, a second `Content-Length` or `Host`, a length together with `Transfer-Encoding` and a malformed chunk size are refused.
+- `Limits(line: 8192, headers: 100, head: 65536, body: 16777216)` hold from the first byte.
+- **The `Message` is good until the handler ends.** The texts that its functions answer are copies and stay.
+- One connection is served at a time. It is kept until it is silent for `idle` ms or another client waits.
+- The server itself leaves nothing behind for a request. What a handler makes stays in a default build: build a server with `AX_MEMORY=collected`.
+- No TLS, no redirects, no compression, no HTTP/2, and bodies are kept in memory. A server on the internet belongs behind a proxy with TLS.
+
 ## `std::sys`: system calls
 
 The calls under `std::fs` and `std::process`, on Linux and on a Mac, for what those two do not have. A call that answers a number answers
@@ -1706,6 +1830,9 @@ true
 | `mkdir rmdir unlink rename link symlink chmod readlink real_path cwd chdir list_dir` | names and directories |
 | `pipe()`, `poll(fds, want, ms)`, `no_sigpipe()`, `is_tty(fd)` | pipes, and waiting for many descriptors |
 | `spawn(args, env, dir, fds, group)`, `wait(pid, block)`, `kill(pid, signal)`, `pid()`, `environ()`, `args()` | other programs; the environment and arguments of this one |
+| `socket(six, udp)`, `bind(fd, ip, port)`, `listen(fd, n)`, `accept(fd)`, `connect(fd, ip, port, ms)`, `address_of(fd, peer)` | sockets; `ip` has 4 or 16 bytes. [`std::net`](#stdnet-connections) is easier |
+| `time_limit(fd, ms)`, `no_delay(fd)`, `end_writing(fd)`, `blocking(fd)` | how long a read or write waits / send small pieces at once / nothing more will be written / let it wait again |
+| `ready(fd, want, other, ms)` | wait for one or two descriptors without a list: 1, 2, 3 for both, 0 when the time is up |
 | `random(n) -> Bytes` | bytes nobody can guess, for keys and tokens |
 
 - A signal that interrupts a call is no error: the call is made again. `poll` alone answers `-EINTR`.
@@ -1725,7 +1852,7 @@ These modules are specialised and are only listed; read the header comment of ea
 | `std::ad` | `dnew dvar dadd dmul`, `dfnew ...`, tape and tensor carriers | forward and reverse mode automatic differentiation algebra |
 | `std::quantum` | `cnew cadd cmul qsim_new qsim_h qsim_cnot qsim_measure` | a statevector simulator |
 | `std::trace` | `trace_cell trace_leaf replay` | capturing a computation graph with a handler |
-| `std::net` | `net_listen net_accept net_connect net_read net_write poll_ready` | TCP sockets over `dlsym` (native only). `net_listen` is for programs on this machine; `net_listen_all` opens the port to the network |
+| `std::net`, the older part | `net_listen net_accept net_connect net_read net_write poll_ready` | TCP sockets as bare numbers (native only). New programs use [the types above](#stdnet-connections) |
 | `std::wire` | `wire_frame wire_whole wire_unframe wire_write wire_read` | length-prefixed binary serialisation of values; `wire_whole` tells whether bytes from outside are a complete message |
 | `std::proc` | `proc_fork proc_kill proc_wait proc_wait_timeout` | supervised child processes |
 
